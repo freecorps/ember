@@ -29,6 +29,55 @@ const BASE = "http://localhost:8787";
 const SETTLE_MS = 150;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** The Worker refresh's counters (#217 b5) at zero, spelled out: a counter added, renamed or moved fails below. */
+const ZERO_REFRESH = {
+  refreshes: 0,
+  refreshFallbacks: {
+    "api-key": 0,
+    "bad-grant": 0,
+    "claims-version": 0,
+    "client-fresh": 0,
+    "cookie-cache": 0,
+    "cookie-cache-missing": 0,
+    "do-disabled": 0,
+    error: 0,
+    expired: 0,
+    "feed-epoch": 0,
+    "feed-floor": 0,
+    "feed-stale": 0,
+    "iat-behind": 0,
+    invalidated: 0,
+    "no-grant": 0,
+    "no-issuer": 0,
+    "no-key": 0,
+    "no-token": 0,
+    reconfirm: 0,
+    "slide-due": 0,
+    spilled: 0,
+    "token-mismatch": 0,
+  },
+  feedReads: { colo: 0, do: 0 },
+  admissionHeld: 0,
+  claimsDrift: 0,
+};
+type Fallback = keyof typeof ZERO_REFRESH.refreshFallbacks;
+/** The refresh counters with these set (everything else 0). */
+const refreshStats = (o: { refreshes?: number; fallbacks?: Partial<Record<Fallback, number>>; feedDo?: number } = {}) => ({
+  ...ZERO_REFRESH,
+  refreshes: o.refreshes ?? 0,
+  refreshFallbacks: { ...ZERO_REFRESH.refreshFallbacks, ...o.fallbacks },
+  feedReads: { colo: 0, do: o.feedDo ?? 0 },
+});
+/** Each numeric counter of `after` less `before` (the same shape): what one step changed. */
+function delta<T>(before: T, after: T): T {
+  if (typeof after === "number") return ((after as number) - (before as number)) as T;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(after as object)) out[k] = delta((before as Record<string, unknown>)[k], (after as Record<string, unknown>)[k]);
+  return out as T;
+}
+/** `emberAuth`'s own counters besides the refresh's (its JWT checks): none moved in a refresh. */
+const NO_VERIFY = { workerHashes: 0, workerVerifies: 0 };
+
 /** The singleton RPCs this isolate made while `fn` ran (and settled), in order. */
 async function singletonCalls(fn: () => Promise<unknown>): Promise<Calls> {
   await sleep(SETTLE_MS);
@@ -177,7 +226,8 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
       expect(first.grant).toMatch(/^eg1\./);
       const cold = await singletonCalls(async () => refresh(lazy, token, first.grant!));
       expect(cold, "cold isolate").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.signingKey"] });
-      expect(lazy.workerStats()).toMatchObject({ refreshes: 1, refreshFallbacks: { "no-grant": 1 } });
+      // The lazy form reports the refresh counters only: one DO-path refresh (no grant), one Worker mint.
+      expect(lazy.workerStats()).toEqual(refreshStats({ refreshes: 1, fallbacks: { "no-grant": 1 } }));
       let jwt = "";
       expect(
         await singletonCalls(async () => {
@@ -185,7 +235,7 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
         }),
         "warm",
       ).toEqual(NONE);
-      expect(lazy.workerStats().refreshes).toBe(4);
+      expect(lazy.workerStats()).toEqual(refreshStats({ refreshes: 4, fallbacks: { "no-grant": 1 } }));
       expect(lazy.loaded(), "the lazy Worker never loaded Better Auth").toBe(false);
       expect(await lazy.verify(jwt)).toMatchObject({ subject: expect.any(String) });
     });
@@ -195,9 +245,18 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
       const { grant } = await refresh(workerAuth, ana.token);
       await refresh(workerAuth, ana.token, grant!); // this isolate's key and snapshot
       await sleep(2_100); // A = feedMaxAge = 2 s
-      const before = workerAuth.workerStats().refreshes;
-      expect(await singletonCalls(async () => refresh(workerAuth, ana.token, grant!)), "idle past A").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.invalidations"] });
-      expect(workerAuth.workerStats().refreshes).toBe(before + 1);
+      const before = workerAuth.workerStats();
+      const calls = await singletonCalls(async () => refresh(workerAuth, ana.token, grant!));
+      const d = delta(before, workerAuth.workerStats());
+      // The feed read, then the Worker mints. Its wait is real time (250 ms per run, D-b20): a feed read slower than that
+      // (a loaded machine) takes the DO path as feed-stale, exactly so, never anything else.
+      if (d.refreshes === 1) {
+        expect(calls, "idle past A").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.invalidations"] });
+        expect(d).toEqual({ ...NO_VERIFY, ...refreshStats({ refreshes: 1, feedDo: 1 }) });
+      } else {
+        expect(calls, "idle past A, the read slower than the wait").toEqual({ counts: { global: 0, system: 0, auth: 2 }, calls: ["auth.invalidations", "auth.handle"] });
+        expect(d).toEqual({ ...NO_VERIFY, ...refreshStats({ fallbacks: { "feed-stale": 1 }, feedDo: 1 }) });
+      }
     });
 
     it("an old client without a grant takes the DO path; a bearer client that keeps a cookie jar the Worker's", async () => {
@@ -216,7 +275,7 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
       await old();
       const before = workerAuth.workerStats();
       expect(await singletonCalls(old), "old client: the DO path").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.handle"] });
-      expect(workerAuth.workerStats().refreshFallbacks["no-grant"]).toBe(before.refreshFallbacks["no-grant"] + 1);
+      expect(delta(before, workerAuth.workerStats())).toEqual({ ...NO_VERIFY, ...refreshStats({ fallbacks: { "no-grant": 1 } }) });
       const { grant } = await refresh(workerAuth, token);
       const withJar = async () => {
         const r = await selfFetch(`${BASE}/api/auth/token`, { headers: { origin: BASE, authorization: `Bearer ${token}`, cookie: jar, "x-ember-grant": grant! } });
@@ -225,9 +284,9 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
         expect(r.headers.get("set-auth-grant")).toMatch(/^eg1\./);
       };
       await withJar();
-      const minted = workerAuth.workerStats().refreshes;
+      const minted = workerAuth.workerStats();
       expect(await singletonCalls(withJar), "bearer + cookie jar: the Worker path").toEqual(NONE);
-      expect(workerAuth.workerStats().refreshes).toBe(minted + 1);
+      expect(delta(minted, workerAuth.workerStats())).toEqual({ ...NO_VERIFY, ...refreshStats({ refreshes: 1 }) });
     });
   });
 });

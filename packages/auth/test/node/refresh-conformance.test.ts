@@ -191,6 +191,7 @@ async function walk(CFG: Config, seed: number, steps: number) {
   let refreshes = 0;
   let minted = 0;
   const reasons = new Set<string>();
+  let cv2 = 0;
   for (let step = 0; step < steps; step++) {
     let all: ReturnType<typeof successors>;
     try {
@@ -222,6 +223,8 @@ async function walk(CFG: Config, seed: number, steps: number) {
     const s1 = structuredClone(s);
     adoptImplState(s1, path, m.served);
     const label = `refresh(${g.sid}@${g.seq}/${g.at}) at ${s.t}`;
+    // A grant on the version two bumps back while it is still in the record (§2.6's `cv2` branch of check 7).
+    if (s.d.cv.v2 !== null && g.cv === s.d.cv.v2) cv2++;
     trace.push(label);
     const where = () => `${CFG.name}, seed ${seed}, ${label}\n  ${trace.join("\n  ")}`;
     const o = refreshStep(CFG, structuredClone(s1), s1, 0, gi);
@@ -243,24 +246,28 @@ async function walk(CFG: Config, seed: number, steps: number) {
     } else reasons.add(o.why);
     s = s1;
   }
-  return { refreshes, minted, reasons };
+  return { refreshes, minted, reasons, cv2 };
 }
 
 describe("conformance: the model's traces replayed against the Worker module (§8)", () => {
   it("2 × 60 seeded walks of 60 steps (CONFORMANCE_SEEDS): the same decision, reason and effective point at every refresh", async () => {
     let refreshes = 0;
     let minted = 0;
+    let cv2 = 0;
     const reasons = new Set<string>();
     for (const cfg of CONFIGS) {
       for (let seed = Number(process.env.CONFORMANCE_FROM ?? 1); seed <= SEEDS; seed++) {
         const r = await walk(cfg, seed, 60);
         refreshes += r.refreshes;
         minted += r.minted;
+        cv2 += r.cv2;
         for (const x of r.reasons) reasons.add(x);
       }
     }
     // The walks reach both sides of every check the subset can trigger (a coverage floor, not a tuning target).
     expect(minted).toBeGreaterThan(refreshes / 4);
     expect([...reasons].sort()).toEqual(expect.arrayContaining(["claims-version", "invalidated", "reconfirm"]));
+    // Two bumps close together are in the domain: grants on `cv2` are refreshed and compared.
+    expect(cv2).toBeGreaterThan(0);
   }, 600_000);
 });

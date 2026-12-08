@@ -12,8 +12,14 @@ import { createAuth } from "../web/src/auth";
 import worker, { auth } from "./worker";
 
 const BASE = "http://localhost:8787";
-const A = 2_000;
 const B = 3_000;
+const JWT = /^[\w-]+\.[\w-]+\.[\w-]+$/;
+const GRANT = /^eg1\./;
+/** A 401 of the DO path once the Worker's snapshot holds the sign-out, or once it is too old to decide on. */
+const refused = (r: { status: number; jwt: string | null; minted: boolean; reason: string | null }) => {
+  expect({ status: r.status, jwt: r.jwt, minted: r.minted }).toEqual({ status: 401, jwt: null, minted: false });
+  expect(["invalidated", "feed-stale"]).toContain(r.reason);
+};
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const claimsOf = (jwt: string) => JSON.parse(atob(jwt.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))) as { sid: string; sub: string; iat: number };
 
@@ -57,11 +63,9 @@ describe("Worker refresh and revocation (#217 b5)", () => {
     const shard = `org:refresh-out-${Date.now()}-${n++}`;
     // No grant yet: the DO path issues one. Then the Worker mints, which leaves this isolate a fresh snapshot.
     const first = await token(session);
-    expect(first).toMatchObject({ status: 200, minted: false, reason: "no-grant" });
+    expect(first).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: false, reason: "no-grant" });
     const grant = first.grant!;
-    expect(grant).toMatch(/^eg1\./);
-    expect(await token(session, grant)).toMatchObject({ status: 200, minted: true });
-    const warmAt = Date.now();
+    expect(await token(session, grant)).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: true, reason: null });
     const { sid } = claimsOf(first.jwt!);
 
     const out = await selfFetch(`${BASE}/api/auth/sign-out`, { method: "POST", headers: { origin: BASE, authorization: `Bearer ${session}`, "content-type": "application/json" }, body: "{}" });
@@ -70,20 +74,20 @@ describe("Worker refresh and revocation (#217 b5)", () => {
     // The app's session-end hook (Better Auth `databaseHooks.session.delete.after`), after the Auth DO's write.
     await worker.revokeSockets(env as never, shard, { claim: "sid", value: sid });
 
-    // Inside the window the Worker still decides on its snapshot from before the sign-out (younger than A): it mints,
-    // backdated to that snapshot minus S, so every shard that recorded the revocation refuses the token.
+    // Inside the window the Worker may still decide on its snapshot from before the sign-out (younger than A): it
+    // mints, backdated to that snapshot minus S, so every shard that recorded the revocation refuses the token. A
+    // snapshot refreshed since holds the sign-out: the DO path, a 401. Which one depends on the snapshot's age, not on
+    // anything this test measures, so both are asserted exactly.
     const inside = await token(session, grant);
-    if (Date.now() - warmAt < A) expect(inside.minted, "a snapshot younger than A serves the request").toBe(true);
     if (inside.minted) {
+      expect(inside).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: true, reason: null });
       expect(claimsOf(inside.jwt!).sid).toBe(sid);
-      expect(await query(shard, inside.jwt!)).toMatchObject({ status: 400, body: { ok: false, error: { code: "unauthenticated", revoked: true } } });
-    } else {
-      expect(inside.status).toBe(401);
-    }
+      expect(await query(shard, inside.jwt!)).toEqual({ status: 400, body: { ok: false, error: expect.objectContaining({ code: "unauthenticated", revoked: true }) } });
+    } else refused(inside);
 
     // B after the sign-out every snapshot the Worker may use holds the session's row: the DO path, a 401.
     await sleep(Math.max(0, signedOutAt + B + 50 - Date.now()));
-    expect(await token(session, grant)).toMatchObject({ status: 401, minted: false, reason: "invalidated" });
+    refused(await token(session, grant));
   });
 
   it("a member-removed revocation ({ subject }): `fresh` re-auths the socket and an HTTP mutation", async () => {
@@ -100,7 +104,8 @@ describe("Worker refresh and revocation (#217 b5)", () => {
       const r = await selfFetch(`${BASE}/api/mutation`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${jwt}` },
-        body: JSON.stringify({ fn: "rates:setRate", args: { base: `M${n}`, quote: "ZZZ", rate }, shard: "global:main" }),
+        // A row of its own per call: each write is a fresh insert, never an update of the one before.
+        body: JSON.stringify({ fn: "rates:setRate", args: { base: `M${n++}`, quote: "ZZZ", rate }, shard: "global:main" }),
       });
       return { status: r.status, body: (await r.json()) as { ok: boolean; error?: { code: string; revoked?: boolean } } };
     };

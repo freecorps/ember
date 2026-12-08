@@ -38,7 +38,11 @@ async function setup(requireSignature: boolean) {
   const a = await signUp("a@example.com");
   const b = await signUp("b@example.com");
   const sidOf = (token: string) => String(db.session!.find((s) => s.token === token)!.id);
-  /** The session Better Auth's `/token` mints for, as the Auth DO asks it; null: 401. */
+  /**
+   * The session Better Auth's `/token` mints for, as the Auth DO asks it; null: 401 (Better Auth's answer to a request
+   * without a session). The DO's own call is `this.auth.handler(strictSessionRequest(request, basePath))` (its fetch
+   * in `src/worker.ts`, under the plan store, which only scopes the plan): the same wrapper, the same request.
+   */
   const minted = async (headers: Record<string, string>): Promise<string | null> => {
     const r = await auth.handler(strictSessionRequest(new Request(`${ORIGIN}/api/auth/token`, { headers }), "/api/auth"));
     if (r.status !== 200) return null;

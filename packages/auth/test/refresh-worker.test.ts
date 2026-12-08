@@ -10,6 +10,8 @@ import { ORIGIN, rnd, worker } from "./helpers.ts";
 import { feedDefaults, feedSwitch, feedWorkerOf } from "./worker.ts";
 
 const B = 3_000;
+const JWT = /^[\w-]+\.[\w-]+\.[\w-]+$/;
+const GRANT = /^eg1\./;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 type Route = "feed-worker" | "feed-worker-lazy";
@@ -61,8 +63,7 @@ describe("Worker refresh against a real Auth DO (#217 b5)", () => {
     const subjects = new Set<string>();
     for (const route of ["feed-worker", "feed-worker-lazy", "feed-worker-lazy", "feed-worker"] as const) {
       const r = await refresh(name, route, session, grant);
-      expect(r, route).toMatchObject({ status: 200, minted: true, reason: null });
-      expect(r.grant).toMatch(/^eg1\./);
+      expect(r, route).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: true, reason: null });
       subjects.add((await w.full.verify(r.jwt!))!.subject);
     }
     expect(subjects.size).toBe(1);
@@ -73,26 +74,27 @@ describe("Worker refresh against a real Auth DO (#217 b5)", () => {
     // A tampered grant: the same fallback (and the DO's answer) whichever Worker form takes it.
     const bad = `${grant.slice(0, -2)}${grant.endsWith("A") ? "B" : "A"}A`;
     for (const route of ["feed-worker", "feed-worker-lazy"] as const) {
-      expect(await refresh(name, route, session, bad), route).toMatchObject({ status: 200, minted: false, reason: "bad-grant" });
+      // The DO path renews (a new grant: the tampered one's `prev` is refused, the session is fine).
+      expect(await refresh(name, route, session, bad), route).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: false, reason: "bad-grant" });
     }
     expect(w.lazy.loaded()).toBe(false);
   });
 
   it("mode off under a worker-mode Worker (D-b8): no Worker mint B after the boot that turned it off; the DO path serves", async () => {
     const { name, session, grant, w } = await world();
-    expect(await refresh(name, "feed-worker", session, grant)).toMatchObject({ status: 200, minted: true });
+    expect(await refresh(name, "feed-worker", session, grant)).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: true, reason: null });
     // A deploy that turns the mode off (or a rollback): the object boots with it off.
     feedSwitch.on = false;
     const stub = env.AUTH_FEED.get(env.AUTH_FEED.idFromName(name));
     await evictDurableObject(stub);
     await runInDurableObject(stub, () => undefined);
-    const off = Date.now();
-    await sleep(off + B + 50 - Date.now());
+    // B after that boot (within B the Worker may still mint on a snapshot from before it: D-b8 bounds it, no more).
+    await sleep(B + 50);
     const minted = w.full.workerStats().refreshes;
     for (let i = 0; i < 3; i++) {
       const r = await refresh(name, "feed-worker", session, grant);
-      // The DO path mints, with the mode off: no grant.
-      expect(r, `refresh ${i}`).toMatchObject({ status: 200, minted: false, grant: null });
+      // The DO path mints, with the mode off: no grant. The Worker learnt the mode is off (RefreshDisabled).
+      expect(r, `refresh ${i}`).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: null, minted: false, reason: "do-disabled" });
       expect(await w.full.verify(r.jwt!)).toMatchObject({ subject: expect.any(String) });
     }
     expect(w.full.workerStats().refreshes).toBe(minted);

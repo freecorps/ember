@@ -171,6 +171,11 @@ describe("GET /api/_ember/auth/status (#217)", () => {
     expect(await get({ ...auth, ...refresh })).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 0, claimsVersion, sessions: 12, reconfirmRate: 0.5, beyondSupportedScale: false } });
     const wrong = { status: async () => ({ grantKey: "ok", wrappedUnder: 0, claimsVersion: "2", sessions: "12", reconfirmRate: null, beyondSupportedScale: 1 }) };
     expect(await get({ ...auth, ...wrong })).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 0 } });
+    // Each field on its own: a well-typed one passes whatever the others are.
+    const mixed = { status: async () => ({ grantKey: "ok", wrappedUnder: 0, claimsVersion: "2", sessions: 12, reconfirmRate: null, beyondSupportedScale: true }) };
+    expect(await get({ ...auth, ...mixed })).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 0, sessions: 12, beyondSupportedScale: true } });
+    const onlyRecord = { status: async () => ({ grantKey: "ok", wrappedUnder: 0, claimsVersion, sessions: "12", reconfirmRate: 3, beyondSupportedScale: 1 }) };
+    expect(await get({ ...auth, ...onlyRecord })).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 0, claimsVersion, reconfirmRate: 3 } });
     expect(ADMIN_FEATURES).toContain("keys/rotate-once");
     expect((await get(auth, "POST")).status).toBe(405);
     // The hook is called with its receiver: a class-based hook reading `this` works.
