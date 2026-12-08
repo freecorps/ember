@@ -33,6 +33,24 @@ export function wellFormed(s: string): string {
   return from === 0 ? s : out + s.slice(from);
 }
 
+/**
+ * Compares two strings by Unicode code point (catalog §6.1), which is SQLite's `BINARY` collation over UTF-8: the
+ * order of every catalog source. JS `<` compares UTF-16 code units, which puts U+E000..U+FFFF after astral characters;
+ * this maps each unit so surrogates sort above U+FFFF. Lone surrogates (never in a canonical catalog key, §2) sort as
+ * their unit. Returns a negative number, 0 or a positive number.
+ */
+export function compareCodePoints(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const x = a.charCodeAt(i);
+    const y = b.charCodeAt(i);
+    if (x === y) continue;
+    // 0xD800..0xDFFF → above 0xFFFF's slot; 0xE000..0xFFFF → down by 0x800, so both stay ordered within themselves.
+    return (x >= 0xd800 ? (x <= 0xdfff ? x + 0x2000 : x - 0x800) : x) - (y >= 0xd800 ? (y <= 0xdfff ? y + 0x2000 : y - 0x800) : y);
+  }
+  return a.length - b.length;
+}
+
 /** The smallest and largest N a layout may have (catalog §2): a power of two in 16..4096. */
 export const DIR_MIN_BUCKETS = 16;
 export const DIR_MAX_BUCKETS = 4096;
