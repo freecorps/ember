@@ -89,6 +89,8 @@ export type ErrorCode =
   | "TooManyDocumentsRead"
   | "TooManyWrites"
   | "DocumentTooLarge"
+  /** A write would grow a `.replicated()` group past the pull layout's cap (#220) */
+  | "LimitExceeded"
   /** `insert(table, doc, { id })` with an id (or µs slot) already taken: an insert never overwrites */
   | "DocumentExists"
   | "SchemaError"

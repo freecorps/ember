@@ -46,6 +46,12 @@ export type EmberErrorCode =
   /** `ctx.db.insert(table, doc, { id })` with an id a document already has (an insert never overwrites). */
   | "DocumentExists"
   /**
+   * A write would grow a `.replicated()` set group past the pull layout's cap (20,000 rows or 32 MiB decoded,
+   * docs/design/replicated-snapshots.md Q6): nothing was written. `data`: `{ limit: "replicatedGroup", rows, bytes,
+   * maxRows, maxBytes }`. Only under the pull layout (#220).
+   */
+  | "LimitExceeded"
+  /**
    * Nothing was written or read; retry later. `data` is an `UnavailableData` when the runtime knows why (the bucketed
    * shard catalog, #218): `reason` names the cause and `retryAfterMs`, when present, when to retry. The `.e2ee()`
    * catalog gate already returned this code (untyped, without `data`).
