@@ -34,7 +34,7 @@ import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import type { OrderedJwks } from "./refresh/keys.ts";
-import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
+import { isAuthPath, isDisabledAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
 import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } from "./refresh/wire.ts";
 import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
@@ -304,6 +304,8 @@ export function emberAuthLazy(
       if (!active || isLoaded) return (await loadOnce()).fetch(request, env, ctx);
       const path = new URL(request.url).pathname;
       if (!isAuthPath(path, active)) return null;
+      // #358: as the full `fetch` does, a path Better Auth's `disabledPaths` lists goes straight to the DO (its 404).
+      if (isDisabledAuthPath(path, active)) return send(request, env, ctx);
       const route = path.startsWith(active.basePath) ? path.slice(active.basePath.length) || "/" : path;
       // What the full `fetch` does, in the same order, without evaluating Better Auth in this isolate: the JWKS from
       // the verifier's cache, the Turnstile gate, the password plan, then the DO.

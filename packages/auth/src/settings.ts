@@ -10,7 +10,7 @@ import type { JSONWebKeySet } from "jose";
 import type { AuthEnv, EmberAuthConfig, EmberAuthFactory } from "./define.ts";
 import type { PasswordRule } from "./password-rules.ts";
 import type { TurnstileIpAddressOptions } from "./turnstile.ts";
-import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
+import { disabledByBetterAuth, disabledPathsOf, jwtTtlSeconds, refreshOptionsOf, workerRefreshOffReason } from "./refresh/options.ts";
 import { DEFAULT_BASE_PATH } from "./types.ts";
 import { createVerifier, type SessionInfo, type SessionQuery, type Verifier } from "./verify.ts";
 
@@ -130,15 +130,19 @@ function apiKeyHeadersOf(plugin: unknown): { headers: string[]; custom: boolean 
   return { headers: [...names].sort(), custom };
 }
 
-/** `AuthStaticSettings.refresh` of a resolved config: absent unless `ember.refresh.mode` is `"worker"`. */
+/**
+ * `AuthStaticSettings.refresh` of a resolved config: absent unless `ember.refresh.mode` is `"worker"`, and absent when
+ * Better Auth's `disabledPaths` lists `/token` (#358, `workerRefreshOffReason`).
+ */
 export function refreshStaticOf(config: {
+  disabledPaths?: unknown;
   plugins?: readonly unknown[] | undefined;
   ember?: { refresh?: unknown; jwtTtl?: unknown; cookieCacheMaxAge?: unknown } | undefined;
   advanced?: unknown;
   session?: { cookieCache?: { enabled?: unknown; maxAge?: unknown; strategy?: unknown; version?: unknown } | undefined } | undefined;
 }): AuthRefreshStaticSettings | undefined {
   const r = refreshOptionsOf(config.ember, "auth");
-  if (r?.mode !== "worker") return undefined;
+  if (r?.mode !== "worker" || workerRefreshOffReason(config) !== null) return undefined;
   const plugins = (config.plugins ?? []) as Array<{ id?: unknown; options?: { requireSignature?: unknown } }>;
   const keys = plugins.filter((p) => p?.id === "api-key").map(apiKeyHeadersOf);
   const cookie = refreshCookieOf(config.advanced);
@@ -220,6 +224,12 @@ export interface AuthStaticSettings {
    * path is off (also in settings from an older CLI, which `sameStaticSettings` treats as equal: the Auth DO decides).
    */
   refresh?: AuthRefreshStaticSettings;
+  /**
+   * Better Auth's `disabledPaths` (#358), when it lists any: a request to one of them goes to the Auth DO as is, where
+   * Better Auth answers its 404 first, so the Worker serves none of them itself (`/jwks` from its cache, the captcha,
+   * the password work). Absent: none (also in settings from an older CLI, which `sameStaticSettings` tells apart).
+   */
+  disabledPaths?: string[];
 }
 
 export interface AuthWorkerSettings {
@@ -253,9 +263,15 @@ export function isAuthPath(path: string, s: AuthStaticSettings): boolean {
   return s.issuerMetadata === true && ISSUER_METADATA_PATHS.has(path);
 }
 
+/** Whether Better Auth answers `path` with its own 404 (`disabledPaths`, #358): the Worker then only forwards it. */
+export function isDisabledAuthPath(path: string, s: AuthStaticSettings): boolean {
+  return disabledByBetterAuth(s.disabledPaths, path, s.basePath);
+}
+
 /** From a resolved Better Auth config (`EmberAuthConfig`, the value form). */
 export function staticSettingsOfResolved(config: {
   basePath?: string | undefined;
+  disabledPaths?: unknown;
   baseURL?: unknown;
   session?: { cookieCache?: { strategy?: unknown } | undefined } | undefined;
   plugins?: readonly { id?: unknown }[] | undefined;
@@ -267,6 +283,7 @@ export function staticSettingsOfResolved(config: {
   const ipAddress = ipAddressOf(config.advanced?.ipAddress);
   const rules = config.ember?.passwordRules;
   const refresh = refreshStaticOf(config as Parameters<typeof refreshStaticOf>[0]);
+  const disabledPaths = [...new Set(disabledPathsOf(config))];
   return {
     basePath: config.basePath ?? DEFAULT_BASE_PATH,
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
@@ -279,6 +296,7 @@ export function staticSettingsOfResolved(config: {
       ...(rules && Object.keys(rules).length ? { passwordRules: rules } : {}),
     },
     ...(refresh ? { refresh } : {}),
+    ...(disabledPaths.length ? { disabledPaths } : {}),
   };
 }
 
@@ -292,7 +310,10 @@ export function sameStaticSettings(a: AuthStaticSettings, b: AuthStaticSettings)
     // An older CLI's settings have no `worker` (that isolate then loads the config for the Worker's own work).
     (a.worker === undefined || b.worker === undefined || JSON.stringify(a.worker) === JSON.stringify(b.worker)) &&
     // An older CLI embeds no `refresh` (the Auth DO decides the mode, §6.1): absent on either side is no difference.
-    (a.refresh === undefined || b.refresh === undefined || JSON.stringify(a.refresh) === JSON.stringify(b.refresh))
+    (a.refresh === undefined || b.refresh === undefined || JSON.stringify(a.refresh) === JSON.stringify(b.refresh)) &&
+    // #358: compared as they are (an older CLI's settings carry none): a config that disables a path the build did not
+    // know about loads the full path, which reads them from the config.
+    JSON.stringify(a.disabledPaths ?? []) === JSON.stringify(b.disabledPaths ?? [])
   );
 }
 
