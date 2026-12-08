@@ -10,10 +10,12 @@ import type { JSONWebKeySet } from "jose";
 import type { AuthEnv, EmberAuthConfig, EmberAuthFactory } from "./define.ts";
 import type { PasswordRule } from "./password-rules.ts";
 import type { TurnstileIpAddressOptions } from "./turnstile.ts";
+import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
 import { DEFAULT_BASE_PATH } from "./types.ts";
 import { createVerifier, type SessionInfo, type SessionQuery, type Verifier } from "./verify.ts";
 
 export { DEFAULT_BASE_PATH } from "./types.ts";
+export { authDurationMs, jwtTtlSeconds } from "./refresh/options.ts";
 
 /** The JWT issuer Ember pins when `baseURL` is static; null means "resolved per request". */
 export function jwtIssuer(baseURL: string | undefined): string | null {
@@ -30,40 +32,63 @@ export function staticIssuer(o: { baseURL?: string | undefined; env: AuthEnv; co
   return jwtIssuer(o.baseURL ?? stringEnv(o.env, "EMBER_AUTH_URL") ?? o.config.baseURL);
 }
 
-// Better Auth's `utils/time.mjs`, constant for constant: the result is `Math.round(n * unitMs / 1000)`, and rounding
-// the same float product is what keeps `exp - iat` equal to the DO's for every fractional TTL ("2.175m": 130 s).
-const SEC = 1e3;
-const MIN = SEC * 60;
-const HOUR = MIN * 60;
-const DAY = HOUR * 24;
-const WEEK = DAY * 7;
-const MONTH = DAY * 30;
-const YEAR = DAY * 365.25;
-const DURATION_RE = /^(\+|-)? ?(\d+|\d+\.\d+) ?(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w|months?|mo|years?|yrs?|y)(?: (ago|from now))?$/i;
-const UNIT_MS: Record<string, number> = {
-  years: YEAR, year: YEAR, yrs: YEAR, yr: YEAR, y: YEAR,
-  months: MONTH, month: MONTH, mo: MONTH,
-  weeks: WEEK, week: WEEK, w: WEEK,
-  days: DAY, day: DAY, d: DAY,
-  hours: HOUR, hour: HOUR, hrs: HOUR, hr: HOUR, h: HOUR,
-  minutes: MIN, minute: MIN, mins: MIN, min: MIN, m: MIN,
-  seconds: SEC, second: SEC, secs: SEC, sec: SEC, s: SEC,
-};
+/**
+ * What the Worker needs for its refresh path (§11 row 2), known without Better Auth. Absent: the Worker path is off.
+ * The rollout window comes from the DO's pages (`cvW`), never from here; `cookie`/`cookieCache` arrive with b7.
+ */
+export interface AuthRefreshStaticSettings {
+  mode: "worker";
+  /** A. */
+  feedMaxAgeMs: number;
+  reconfirmAfterMs: number;
+  /** `ember.jwtTtl` in seconds (`jwtTtlSeconds`). */
+  jwtTtlS: number;
+  /** The bearer plugin's `requireSignature`. */
+  requireSignature: boolean;
+  /** The headers the api-key plugin reads a key from (its configurations that create sessions), lower case. */
+  apiKeyHeaders: string[];
+  /** The api-key plugin has a `customAPIKeyGetter` (or its headers could not be read): the Worker path is off. */
+  apiKeyCustomGetter: boolean;
+}
 
 /**
- * `ember.jwtTtl` in seconds, as Better Auth's jwt plugin reads a string `expirationTime` (`exp = iat + sec(ttl)`,
- * `better-auth/dist/utils/time.mjs`), without loading Better Auth. Default `"5m"`. Null when the Worker cannot mint
- * with it: a number, which Better Auth reads as an absolute `exp` (§2.6), or a string it would refuse.
+ * The headers the api-key plugin reads a key from, read off its own session hook (`hooks.before`' matcher, which looks
+ * for a key in every configuration with `enableSessionForAPIKeys`): Better Auth exposes no options on the plugin
+ * object. The matcher is asked with a request that holds no header, recording the names it reads; anything else it
+ * touches (a `customAPIKeyGetter` reads what it likes), or a throw, says `custom`.
  */
-export function jwtTtlSeconds(ttl: unknown): number | null {
-  if (ttl === undefined) return 300;
-  if (typeof ttl !== "string") return null;
-  const m = DURATION_RE.exec(ttl);
-  if (!m || (m[4] && m[1])) return null;
-  const unit = UNIT_MS[m[3]!.toLowerCase()];
-  if (unit === undefined) return null;
-  const ms = parseFloat(m[2]!) * unit;
-  return Math.round((m[1] === "-" || m[4] === "ago" ? -ms : ms) / 1000);
+function apiKeyHeadersOf(plugin: unknown): { headers: string[]; custom: boolean } {
+  const hooks = (plugin as { hooks?: { before?: Array<{ matcher?: unknown }> } }).hooks?.before ?? [];
+  const names = new Set<string>();
+  let custom = false;
+  const headers = { get: (name: unknown) => (typeof name === "string" ? names.add(name.toLowerCase()) : (custom = true), null) };
+  const ctx = new Proxy({}, { get: (_t, k) => (k === "headers" ? headers : ((custom = true), undefined)) });
+  for (const h of hooks) {
+    if (typeof h.matcher !== "function") continue;
+    try {
+      (h.matcher as (c: unknown) => unknown)(ctx);
+    } catch {
+      custom = true;
+    }
+  }
+  return { headers: [...names].sort(), custom };
+}
+
+/** `AuthStaticSettings.refresh` of a resolved config: absent unless `ember.refresh.mode` is `"worker"`. */
+export function refreshStaticOf(config: { plugins?: readonly unknown[] | undefined; ember?: { refresh?: unknown; jwtTtl?: unknown } | undefined }): AuthRefreshStaticSettings | undefined {
+  const r = refreshOptionsOf(config.ember, "auth");
+  if (r?.mode !== "worker") return undefined;
+  const plugins = (config.plugins ?? []) as Array<{ id?: unknown; options?: { requireSignature?: unknown } }>;
+  const keys = plugins.filter((p) => p?.id === "api-key").map(apiKeyHeadersOf);
+  return {
+    mode: "worker",
+    feedMaxAgeMs: r.feedMaxAgeMs,
+    reconfirmAfterMs: r.reconfirmAfterMs,
+    jwtTtlS: jwtTtlSeconds(config.ember?.jwtTtl)!,
+    requireSignature: plugins.some((p) => p?.id === "bearer" && p.options?.requireSignature === true),
+    apiKeyHeaders: [...new Set(keys.flatMap((k) => k.headers))].sort(),
+    apiKeyCustomGetter: keys.some((k) => k.custom),
+  };
 }
 
 export const stringEnv = (env: AuthEnv, k: string) => (typeof env[k] === "string" && env[k] ? (env[k] as string) : undefined);
@@ -120,6 +145,11 @@ export interface AuthStaticSettings {
    * (`ember.passwordRules`). Absent in settings from an older CLI: the Worker loads the config for that work, as before.
    */
   worker?: AuthWorkerSettings;
+  /**
+   * Worker-side refresh (`ember.refresh.mode: "worker"`, docs/design/auth-refresh.md §11 row 2). Absent: the Worker
+   * path is off (also in settings from an older CLI, which `sameStaticSettings` treats as equal: the Auth DO decides).
+   */
+  refresh?: AuthRefreshStaticSettings;
 }
 
 export interface AuthWorkerSettings {
@@ -161,11 +191,12 @@ export function staticSettingsOfResolved(config: {
   plugins?: readonly { id?: unknown }[] | undefined;
   emailAndPassword?: { password?: { hash?: unknown; verify?: unknown } | undefined } | undefined;
   advanced?: { ipAddress?: unknown } | undefined;
-  ember?: { passwordRules?: Record<string, PasswordRule> | undefined } | undefined;
+  ember?: { passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown } | undefined;
 }): AuthStaticSettings {
   const pw = config.emailAndPassword?.password;
   const ipAddress = ipAddressOf(config.advanced?.ipAddress);
   const rules = config.ember?.passwordRules;
+  const refresh = refreshStaticOf(config as Parameters<typeof refreshStaticOf>[0]);
   return {
     basePath: config.basePath ?? DEFAULT_BASE_PATH,
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
@@ -177,6 +208,7 @@ export function staticSettingsOfResolved(config: {
       ...(ipAddress ? { ipAddress } : {}),
       ...(rules && Object.keys(rules).length ? { passwordRules: rules } : {}),
     },
+    ...(refresh ? { refresh } : {}),
   };
 }
 
@@ -188,7 +220,9 @@ export function sameStaticSettings(a: AuthStaticSettings, b: AuthStaticSettings)
     a.cookieStrategy === b.cookieStrategy &&
     a.issuerMetadata === b.issuerMetadata &&
     // An older CLI's settings have no `worker` (that isolate then loads the config for the Worker's own work).
-    (a.worker === undefined || b.worker === undefined || JSON.stringify(a.worker) === JSON.stringify(b.worker))
+    (a.worker === undefined || b.worker === undefined || JSON.stringify(a.worker) === JSON.stringify(b.worker)) &&
+    // An older CLI embeds no `refresh` (the Auth DO decides the mode, §6.1): absent on either side is no difference.
+    (a.refresh === undefined || b.refresh === undefined || JSON.stringify(a.refresh) === JSON.stringify(b.refresh))
   );
 }
 

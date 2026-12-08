@@ -24,6 +24,7 @@ export {
   assertNoReservedTables,
   authSchemaSQL,
   authReplicaSpec,
+  authRefreshOptions,
   authReplicaTables,
   authTablesManifest,
   codegenOptions,
@@ -48,7 +49,8 @@ export {
 } from "./ddl.ts";
 export type { ColumnSpec, MigrateOptions, SqlLike, TableSpec } from "./ddl.ts";
 export { authStaticSettings } from "./settings.ts";
-export type { AuthStaticSettings } from "./settings.ts";
+export type { AuthRefreshStaticSettings, AuthStaticSettings } from "./settings.ts";
+export type { AuthDuration, RefreshSettings } from "./refresh/options.ts";
 export { assertPasswordRules, CREDENTIAL_KEYS, PASSWORD_RULES } from "./password.ts";
 export type { CredentialKey, CredentialLookup, PasswordPlan, PasswordRule } from "./password.ts";
 export { HIDDEN_FIELDS, hiddenFieldsOf } from "./hidden.ts";

@@ -14,6 +14,7 @@ import type { BetterAuthOptions } from "better-auth";
 import { installFetchTimeout } from "./fetch-timeout.ts";
 import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
 import type { ReservedClaim } from "./refresh/claims.ts";
+import { refreshOptionsOf, type RefreshSettings } from "./refresh/options.ts";
 
 // Before auth.config.ts builds its clients (it imports defineAuth first): one that captures `globalThis.fetch` when
 // built, like the Stripe SDK's `createFetchHttpClient()`, then gets the bounded fetch (`ember.fetchTimeoutMs`).
@@ -70,6 +71,15 @@ export interface EmberAuthExtras {
    * Nothing else in the isolate is affected (the Worker, other Durable Objects, actions).
    */
   fetchTimeoutMs?: number | false;
+  /**
+   * Worker-side `/token` renewal (docs/design/auth-refresh.md, contracts.md "Auth"). `mode: "worker"`: a client that
+   * holds a grant (the `set-auth-grant` header of its last `/token` answer, sent back as `x-ember-grant`) gets its JWT
+   * from the Worker, without the `Auth` Durable Object, while the DO's invalidation feed shows nothing changed for its
+   * session and user; a revocation reaches the Worker within `feedMaxAge`. Absent or `mode: "do"`: every `/token` is
+   * served by the DO, as before. Bump `claimsVersion` when a change to `claims` must reach tokens before
+   * `reconfirmAfter`; list in `ignoreColumns` the columns no claim reads that the app writes often.
+   */
+  refresh?: RefreshSettings;
 }
 
 /** Options Ember owns; setting them in auth.config.ts is an error. */
@@ -169,6 +179,7 @@ function assertEmberExtras(ember: unknown): void {
     throw new Error('defineAuth: ember.hiddenUserFields must be an array of user field names, like ["pluginSecret"]');
   }
   fetchTimeoutMsOf(e.fetchTimeoutMs, "defineAuth");
+  refreshOptionsOf(e as { refresh?: unknown; jwtTtl?: unknown }, "defineAuth");
 }
 
 /** A valid `ember.fetchTimeoutMs` as milliseconds (0: no bound); anything else throws, so a typo never turns it off. */
