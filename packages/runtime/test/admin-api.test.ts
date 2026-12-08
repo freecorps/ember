@@ -167,6 +167,17 @@ describe("GET /api/_ember/auth/status (#217)", () => {
     const auth = { verify: () => null, rotateKeys: async () => ({ keys: [] }), status: async (env: unknown) => (seen.push(env), { grantKey: "ok", wrappedUnder: 2, extra: "dropped" }) };
     expect(await get(auth)).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 2 } });
     expect(seen).toEqual([{}]);
+    // Worker refresh's fields (#217 b5) pass through, when well-typed.
+    const claimsVersion = { cv: "2", cvAt: 1, cvW: 0, cv1: "1", cvAt1: 0, cvW1: 0, cv2: null, open: false, previousOpen: false };
+    const refresh = { status: async () => ({ grantKey: "ok", wrappedUnder: 0, claimsVersion, sessions: 12, reconfirmRate: 0.5, beyondSupportedScale: false, extra: 1 }) };
+    expect(await get({ ...auth, ...refresh })).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 0, claimsVersion, sessions: 12, reconfirmRate: 0.5, beyondSupportedScale: false } });
+    const wrong = { status: async () => ({ grantKey: "ok", wrappedUnder: 0, claimsVersion: "2", sessions: "12", reconfirmRate: null, beyondSupportedScale: 1 }) };
+    expect(await get({ ...auth, ...wrong })).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 0 } });
+    // Each field on its own: a well-typed one passes whatever the others are.
+    const mixed = { status: async () => ({ grantKey: "ok", wrappedUnder: 0, claimsVersion: "2", sessions: 12, reconfirmRate: null, beyondSupportedScale: true }) };
+    expect(await get({ ...auth, ...mixed })).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 0, sessions: 12, beyondSupportedScale: true } });
+    const onlyRecord = { status: async () => ({ grantKey: "ok", wrappedUnder: 0, claimsVersion, sessions: "12", reconfirmRate: 3, beyondSupportedScale: 1 }) };
+    expect(await get({ ...auth, ...onlyRecord })).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 0, claimsVersion, reconfirmRate: 3 } });
     expect(ADMIN_FEATURES).toContain("keys/rotate-once");
     expect((await get(auth, "POST")).status).toBe(405);
     // The hook is called with its receiver: a class-based hook reading `this` works.

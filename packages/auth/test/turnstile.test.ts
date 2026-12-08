@@ -60,7 +60,39 @@ describe("auth.turnstile (Better Auth captcha, provider cloudflare-turnstile)", 
       const r = await call("/api/auth/sign-up/email", { email: `t-${rnd()}@vip.test`, password, name: "T" }, TOKEN);
       expect(r).toMatchObject({ status: 403, json: { code: "VERIFICATION_FAILED" } });
       expect((await call("/api/auth/sign-in/email", { email: "a@b.test", password }, TOKEN)).status).toBe(403);
-      expect(auth.workerStats()).toEqual({ workerHashes: 0, workerVerifies: 0 });
+      // Every counter, the Worker refresh's too (#217 b5): a refused captcha reaches none of them.
+      expect(auth.workerStats()).toEqual({
+        workerHashes: 0,
+        workerVerifies: 0,
+        refreshes: 0,
+        refreshFallbacks: {
+          "api-key": 0,
+          "bad-grant": 0,
+          "claims-version": 0,
+          "client-fresh": 0,
+          "cookie-cache": 0,
+          "cookie-cache-missing": 0,
+          "do-disabled": 0,
+          error: 0,
+          expired: 0,
+          "feed-epoch": 0,
+          "feed-floor": 0,
+          "feed-stale": 0,
+          "iat-behind": 0,
+          invalidated: 0,
+          "no-grant": 0,
+          "no-issuer": 0,
+          "no-key": 0,
+          "no-token": 0,
+          reconfirm: 0,
+          "slide-due": 0,
+          spilled: 0,
+          "token-mismatch": 0,
+        },
+        feedReads: { colo: 0, do: 0 },
+        admissionHeld: 0,
+        claimsDrift: 0,
+      });
     }
   });
 

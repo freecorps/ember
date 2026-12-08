@@ -8,6 +8,8 @@ import type { DBFieldAttribute } from "@better-auth/core/db";
 import { resolveAuthConfig, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { resolveAuthOptions } from "./options.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf } from "./hidden.ts";
+import { feedDDL } from "./refresh/feed.ts";
+import { refreshOptionsOf } from "./refresh/options.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
 
 export const AUTH_TABLE_PREFIX = "auth:";
@@ -99,6 +101,15 @@ export const codegenOptions = (config: EmberAuthConfig | EmberAuthFactory | Bett
   // The function form is called with an empty env: the tables must not depend on the environment.
   resolveAuthOptions(resolveAuthConfig(config, {}), { project: o.project ?? "ember" });
 
+/**
+ * `ember.refresh`'s claims version and rollout window as `ember deploy` compares them with the deployed Auth DO's
+ * (`GET /api/_ember/auth/status`, §2.6); null unless the mode is `"worker"`.
+ */
+export function authRefreshOptions(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions): { claimsVersion: string; claimsRollout: number | "auto" } | null {
+  const r = refreshOptionsOf((resolveAuthConfig(config, {}) as { ember?: { refresh?: unknown; jwtTtl?: unknown } }).ember, "auth");
+  return r?.mode === "worker" ? { claimsVersion: r.claimsVersion, claimsRollout: r.claimsRollout } : null;
+}
+
 export function authTablesManifest(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}): AuthTableDescriptor[] {
   const resolved = resolveAuthConfig(config, {});
   const options = codegenOptions(resolved, o);
@@ -106,6 +117,9 @@ export function authTablesManifest(config: EmberAuthConfig | EmberAuthFactory | 
   const specs = new Map(tableSpecs(options).map((s) => [s.key, s]));
   // `ember.hiddenUserFields`: checked here (codegen), so a typo fails before a deploy.
   const hiddenUser = hiddenUserFieldsOf(resolved);
+  // `ember.refresh.ignoreColumns` against the tables, as the Auth DO will build its triggers (`feedDDL`).
+  const refresh = refreshOptionsOf((resolved as { ember?: { refresh?: unknown; jwtTtl?: unknown } }).ember, "auth");
+  if (refresh?.mode === "worker") feedDDL(options, refresh.ignoreColumns);
   const out: AuthTableDescriptor[] = [];
   for (const [model, table] of Object.entries(tables)) {
     const spec = specs.get(model);

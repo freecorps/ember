@@ -20,6 +20,23 @@ const stubOf = (ns: DurableObjectNamespace, name: string) => ns.get(ns.idFromNam
  * `lookupSession` too) is also reported as an unhandled rejection of the object's isolate, failing the run.
  */
 const refused = (stub: DurableObjectStub, re: RegExp) => runInDurableObject(stub, async (instance) => expect((instance as unknown as AuthRpc).signingKey()).rejects.toThrow(re));
+/** When this file started: no Auth DO it reaches booted before. */
+const T0 = Date.now();
+/** A time in ms between T0 and now (asserted when read: a DO's boot time is not known in advance). */
+const since = { asymmetricMatch: (x: unknown) => Number.isInteger(x) && (x as number) >= T0 && (x as number) <= Date.now(), toString: () => "a time since this file started", toAsymmetricMatcher: () => "a time since this file started" };
+/**
+ * `authStatus()` of an Auth DO serving the Worker refresh mode (#217 b5) with no session and `claimsVersion` 0 never
+ * bumped: the grant key fields plus the claims version record (its start time the DO's first boot), the live sessions,
+ * D-b22's reconfirmation rate and whether it is beyond the supported scale.
+ */
+const refreshStatus = (grantKey: "ok" | "unreadable", wrappedUnder: number | null) => ({
+  grantKey,
+  wrappedUnder,
+  claimsVersion: { cv: "0", cvAt: since, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null, open: false, previousOpen: false },
+  sessions: 0,
+  reconfirmRate: 0,
+  beyondSupportedScale: false,
+});
 const grantRow = async (stub: DurableObjectStub) =>
   runInDurableObject(stub, (_i, state) => {
     const row = state.storage.sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'grant_keys'`).toArray()[0];
@@ -75,7 +92,7 @@ for (const [name, ns, auth] of [
       const stored = (await grantRow(stub))!;
       expect(stored.kid).toBe(first.grant.kid);
       expect(stored.key).not.toContain(first.grant.key);
-      expect(await stub.authStatus()).toEqual({ grantKey: "ok", wrappedUnder: 0 });
+      expect(await stub.authStatus()).toEqual(refreshStatus("ok", 0));
       expect((await stub.stats()).grantKeyUnreadable).toBe(0);
 
       const imported = await importSigningKey(first, "acme");
@@ -105,7 +122,7 @@ for (const [name, ns, auth] of [
       // The held key's token still verifies (the retired key stays published), in the Worker and against /jwks.
       expect((await auth.verify(token))?.subject).toBe("user-1");
       await expect(jwtVerify(token, createLocalJWKSet(await stub.getJwks()), { issuer: ORIGIN, audience: ORIGIN })).resolves.toBeTruthy();
-      expect(await auth.status()).toEqual({ grantKey: "ok", wrappedUnder: 0 });
+      expect(await auth.status()).toEqual(refreshStatus("ok", 0));
     });
   });
 }
@@ -119,7 +136,7 @@ describe("D-b12 in the Auth DO: re-wrap at boot and in rotateJwks", () => {
     await runInDurableObject(stub, (_i, state) => {
       state.storage.sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('grant_keys', ?)`, JSON.stringify({ kid: "0badc0de", key: legacy }));
     });
-    expect(await stub.authStatus()).toEqual({ grantKey: "ok", wrappedUnder: 0 });
+    expect(await stub.authStatus()).toEqual(refreshStatus("ok", 0));
     return { stub, key };
   }
 
@@ -155,8 +172,8 @@ describe("D-b12 in the Auth DO: re-wrap at boot and in rotateJwks", () => {
       await refused(stub, /GrantKeyUnreadable/);
       await refused(stub, /GrantKeyUnreadable/);
       // Only readable material counts: the JWT key's generation 0, never the grant key's 7.
-      expect(await stub.authStatus()).toEqual({ grantKey: "unreadable", wrappedUnder: 0 });
-      expect(await stub.authStatus()).toEqual({ grantKey: "unreadable", wrappedUnder: 0 });
+      expect(await stub.authStatus()).toEqual(refreshStatus("unreadable", 0));
+      expect(await stub.authStatus()).toEqual(refreshStatus("unreadable", 0));
       // Two refusals; status reads count nothing; a rotation that cannot re-wrap it counts once.
       expect((await stub.stats()).grantKeyUnreadable).toBe(2);
       expect((await stub.rotateJwks()).wrappedUnder).toBe(0);

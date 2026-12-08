@@ -1,8 +1,13 @@
 // `GET /api/_ember/auth/status` and `keys/rotate`'s `wrappedUnder` (#217 slice b1, docs/design/auth-refresh.md §4.3)
 // against this app's real runtime and Auth DO on workerd: what `ember keys status` and `ember keys rotate
-// --auth-secret` read. This app runs with the auth secret's generation 0 only, and Worker-side refresh off (no grant key).
+// --auth-secret` read. This app runs with the auth secret's generation 0 only, and Worker-side refresh on (#217 b5).
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+
+/** When this file started: the Auth DO it reaches boots after. */
+const T0 = Date.now();
+/** A time in ms between T0 and now (a DO's boot time is not known in advance). */
+const since = { asymmetricMatch: (x: unknown) => Number.isInteger(x) && (x as number) >= T0 && (x as number) <= Date.now(), toString: () => "a time since this file started", toAsymmetricMatcher: () => "a time since this file started" };
 
 const admin = (path: string, init: { method?: string; token?: string; body?: string } = {}) =>
   SELF.fetch(`http://localhost:8787/api/_ember/${path}`, {
@@ -27,8 +32,19 @@ describe("auth key status (admin)", () => {
 
     const status = await admin("auth/status");
     expect(status.status).toBe(200);
-    // No grant key: Worker-side refresh is off, so nothing generated one.
-    expect(await status.json()).toEqual({ ok: true, grantKey: "absent", wrappedUnder: 0 });
+    // Worker-side refresh is on (`ember.refresh` mode "worker", test/worker.ts): a grant key, and what `ember deploy`
+    // checks a claimsVersion bump against (#217 b5): the version record, the live sessions, the reconfirmation rate.
+    expect(await status.json()).toEqual({
+      ok: true,
+      grantKey: "ok",
+      wrappedUnder: 0,
+      // claimsVersion 0, never bumped: its record starts at the Auth DO's first boot, in this file.
+      claimsVersion: { cv: "0", cvAt: since, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null, open: false, previousOpen: false },
+      // No sign-up in this file: no live session, no reconfirmation renewal.
+      sessions: 0,
+      reconfirmRate: 0,
+      beyondSupportedScale: false,
+    });
   });
 
   it("keys/rotate with a rotation id: applied once, a retry answers the recorded rotation; keys are the Auth DO's set", async () => {

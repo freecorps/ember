@@ -10,6 +10,10 @@
  */
 import type { BetterAuthOptions } from "better-auth";
 import { tableSpecs, type SqlLike, type TableSpec } from "../ddl.ts";
+import { b64url, hashRowKey, MAX_PAGES, PAGE_SIZE, pageMacInput, pageOf, ROW_BYTES } from "./wire.ts";
+
+// The wire format lives in `wire.ts` (the Worker reads it without the DDL); re-exported for the DO side and its tests.
+export { hashRowKey, MAX_PAGES, PAGE_SIZE, pageMacInput, pageOf, ROW_BYTES };
 
 /** The feed table (§3.1). */
 export const FEED_TABLE = "_ember_auth_invalidations";
@@ -18,12 +22,6 @@ export const FEED_TABLE = "_ember_auth_invalidations";
  * a real gap (new epoch). Raise it only with a fix to what the triggers cover (release-noted: every grant renews once).
  */
 export const FEED_COVERAGE = 1;
-/** Sequence numbers per page (§3.3). */
-export const PAGE_SIZE = 4096;
-/** Pages one `invalidations({ from })` answer carries at most (§3.3). */
-export const MAX_PAGES = 8;
-/** Bytes per row on the wire: `seq − PAGE_SIZE·n` as a big-endian u16, then `Kf(k)[0..12]` (§3.3). */
-export const ROW_BYTES = 14;
 /** At most one prune per this many ms, inside `invalidations()` (§3.3: not in an alarm, which the outbox owns). */
 export const PRUNE_EVERY_MS = 60_000;
 
@@ -125,7 +123,6 @@ export interface AuthFeedSpill {
   mac: string;
 }
 
-export const pageOf = (seq: number) => Math.floor(seq / PAGE_SIZE);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // DDL (§3.1)
@@ -285,11 +282,6 @@ export function feedCurrent(sql: SqlLike, ddl: FeedDDL): boolean {
   return sql.exec(`SELECT name FROM sqlite_master WHERE name IN (?, ?, ?)`, SESSION_EXPIRY_INDEX, SPILL_TABLE, FOLDED_TABLE).toArray().length === 3 && spillShaped(sql);
 }
 
-const b64url = (bytes: Uint8Array) => {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-};
 
 /**
  * Creates (or re-creates) the feed; the caller runs it in one `transactionSync`, so no write escapes between a trigger's
@@ -402,6 +394,16 @@ export function liveSessions(sql: SqlLike, options: BetterAuthOptions, now: numb
   return Number(one(sql, `SELECT count(*) AS n FROM (SELECT 1 FROM ${q(s.name)} WHERE ${q(exp)} > ? LIMIT ?)`, new Date(now).toISOString(), limit)?.n ?? 0);
 }
 
+/**
+ * The live count `"auto"` and the status endpoint read (D-b21): at most `150 · reconfirmAfter` (seconds) index
+ * entries, at least 1 (a sub-second window still counts). The one formula both use: what the status reports is what
+ * a bump's W was computed from.
+ */
+export function boundedLiveSessions(sql: SqlLike, options: BetterAuthOptions, now: number, reconfirmAfterMs: number): { n: number; limit: number } {
+  const limit = Math.max(1, Math.floor((ROLLOUT_RATE * reconfirmAfterMs) / 1000));
+  return { n: liveSessions(sql, options, now, limit), limit };
+}
+
 export function readClaimsVersion(sql: SqlLike): ClaimsVersionRecord | null {
   const v = readMeta(sql, CLAIMS_VERSION_META);
   if (v === null) return null;
@@ -414,7 +416,7 @@ export function readClaimsVersion(sql: SqlLike): ClaimsVersionRecord | null {
 }
 
 /** A rollout is open for `min(W, reconfirmAfter)` after its start (§2.6). */
-const openUntil = (at: number | null, w: number | null, reconfirmAfterMs: number) => (at === null ? -Infinity : at + Math.min(w ?? Infinity, reconfirmAfterMs));
+export const openUntil = (at: number | null, w: number | null, reconfirmAfterMs: number) => (at === null ? -Infinity : at + Math.min(w ?? Infinity, reconfirmAfterMs));
 
 /**
  * Records the configured claims version at boot (§2.6): unchanged, nothing; absent, the first record; otherwise a bump,
@@ -429,9 +431,7 @@ export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s:
   if (!old) {
     record = { cv: s.claimsVersion, cvAt: now, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null };
   } else {
-    // 150 · reconfirmAfter (seconds), at least 1: a sub-second window still counts.
-    const limit = Math.max(1, Math.floor((ROLLOUT_RATE * s.reconfirmAfterMs) / 1000));
-    const n = liveSessions(sql, options, now, limit);
+    const { n, limit } = boundedLiveSessions(sql, options, now, s.reconfirmAfterMs);
     const auto = n >= limit ? null : Math.ceil((n * 1000) / ROLLOUT_RATE);
     let w = auto;
     if (s.claimsRollout !== "auto") {
@@ -461,6 +461,64 @@ export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s:
   }
   writeMeta(sql, CLAIMS_VERSION_META, JSON.stringify(record));
   return { record, warnings };
+}
+
+/** D-b22: the reconfirmation rate the supported scale leaves (≈ 390/s of ceiling minus 150/s for a rollout). */
+export const SUPPORTED_RECONFIRM_RATE = 240;
+const RECONFIRM_WINDOW_MS = 600_000;
+const RECONFIRM_META = "reconfirm_rate";
+const RECONFIRM_SAVE_MS = 10_000;
+
+/**
+ * D-b22: the DO's reconfirmation renewals over a rolling 10 minutes: the current window's count and the last one's,
+ * weighted by how much of it still overlaps; in memory, persisted once per window (when it rolls).
+ */
+export class ReconfirmRate {
+  #w: { start: number; count: number; last: number } | null = null;
+  #savedAt = -Infinity;
+
+  #load(sql: SqlLike, now: number): { start: number; count: number; last: number } {
+    if (this.#w) return this.#w;
+    try {
+      const v = JSON.parse(readMeta(sql, RECONFIRM_META) ?? "null") as { start?: unknown; count?: unknown; last?: unknown } | null;
+      if (v && typeof v.start === "number" && typeof v.count === "number" && typeof v.last === "number") return (this.#w = { start: v.start, count: v.count, last: v.last });
+    } catch {
+      // A missing or unreadable record: a new window.
+    }
+    return (this.#w = { start: now, count: 0, last: 0 });
+  }
+
+  #roll(sql: SqlLike | null, now: number) {
+    const w = this.#w!;
+    if (now - w.start < RECONFIRM_WINDOW_MS) return;
+    const windows = Math.floor((now - w.start) / RECONFIRM_WINDOW_MS);
+    this.#w = { start: w.start + windows * RECONFIRM_WINDOW_MS, count: 0, last: windows === 1 ? w.count : 0 };
+    if (sql) writeMeta(sql, RECONFIRM_META, JSON.stringify(this.#w));
+  }
+
+  /** Counts one renewal at `now`; answers the rate per second. */
+  note(sql: SqlLike, now: number): number {
+    this.#load(sql, now);
+    this.#roll(sql, now);
+    this.#w!.count++;
+    // The open window too, at most once per 10 s: a restart (every deploy) or an eviction loses at most 10 s of
+    // counts, so the rate `ember deploy` reads right after a deploy still says when it is beyond the supported scale.
+    if (now - this.#savedAt >= RECONFIRM_SAVE_MS) {
+      writeMeta(sql, RECONFIRM_META, JSON.stringify(this.#w));
+      this.#savedAt = now;
+    }
+    return this.rate(now, sql);
+  }
+
+  /** Renewals per second over the last 10 minutes. */
+  rate(now: number, sql?: SqlLike): number {
+    if (!this.#w && sql) this.#load(sql, now);
+    if (!this.#w) return 0;
+    this.#roll(null, now);
+    const w = this.#w;
+    const overlap = Math.max(0, 1 - (now - w.start) / RECONFIRM_WINDOW_MS);
+    return (w.last * overlap + w.count) / (RECONFIRM_WINDOW_MS / 1000);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -504,14 +562,6 @@ export function pointCurrent(sql: SqlLike, p: FeedPoint): boolean {
   return floor === p.floor && readMeta(sql, EPOCH_META) === p.ep && spill?.from === p.spill?.from && spill?.to === p.spill?.to;
 }
 
-const utf8 = new TextEncoder();
-
-/** The bytes a page's `mac` covers: every other field, in the order of `AuthFeedPage`. */
-export function pageMacInput(p: Omit<AuthFeedPage, "mac">): Uint8Array<ArrayBuffer> {
-  return utf8.encode(
-    JSON.stringify(["ember/feed-page/v1", p.ep, p.kid, p.n, p.closed, p.head, p.at, p.floor, p.spill && [p.spill.from, p.spill.to], p.cv, p.cvAt, p.cvW, p.cv1, p.cvAt1, p.cvW1, p.cv2, p.rows]),
-  ) as Uint8Array<ArrayBuffer>;
-}
 
 /** Integers or null only: `JSON.stringify` maps `NaN`/`±Infinity` to `null` and `-0` to `0`, which the MAC would not tell apart. */
 function assertSignable(p: Omit<AuthFeedPage, "mac">): void {
@@ -529,10 +579,6 @@ export async function signPage(kf: CryptoKey, p: Omit<AuthFeedPage, "mac">): Pro
   return { ...p, mac: b64url(new Uint8Array(await crypto.subtle.sign("HMAC", kf, pageMacInput(p)))) };
 }
 
-/** The 12-byte keyed hash of a row's key (`Kf(k)[0..12]`): no id leaves the DO. */
-export async function hashRowKey(kf: CryptoKey, k: string): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.sign("HMAC", kf, utf8.encode(k)), 0, 12);
-}
 
 /**
  * The hashed rows of recent pages, kept in memory (§3.3), so a page read costs no hashing: per page, its rows up to the

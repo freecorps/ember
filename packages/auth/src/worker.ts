@@ -21,7 +21,7 @@ import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
-import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
+import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
   defaultHasher,
@@ -68,7 +68,7 @@ import {
   type SigningKeyMemo,
 } from "./refresh/keys.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
-import { internalRefreshSettings, rotationDelayForTests } from "./refresh/test-flag.ts";
+import { refreshSettingsOf, rotationDelayForTests } from "./refresh/test-flag.ts";
 import {
   buildPages,
   dropFeed,
@@ -85,6 +85,11 @@ import {
   FeedPointStale,
   readFeedPoint,
   recordClaimsVersion,
+  readClaimsVersion,
+  boundedLiveSessions,
+  openUntil,
+  ReconfirmRate,
+  SUPPORTED_RECONFIRM_RATE,
   FEED_TABLE,
   SPILL_TABLE,
   SafePoint,
@@ -95,6 +100,8 @@ import {
 import { grantSubkeys } from "./refresh/mint.ts";
 import { buildSpillFilter } from "./refresh/spill.ts";
 import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
+import { DRIFT_HEADER, withoutInternalHeaders } from "./refresh/wire.ts";
+import { emptyRefreshStats, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
 import { answerIdentity, answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
@@ -103,6 +110,9 @@ import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type
 import { listSessions, listUsers, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type UserQuery } from "./admin.ts";
 
 export type { AuthEnv };
+
+/** How long the status endpoint keeps its bounded live count (m3). */
+const LIVE_COUNT_TTL_MS = 5 * 60_000;
 
 /** Context handed to the profile-sync hook, inside the Auth DO. */
 export type UserChangeContext = { storage: DurableObjectStorage; env: AuthEnv };
@@ -291,8 +301,11 @@ export interface EmberAuth {
   basePath: string;
   /** The `Auth` Durable Object class: export it from the Worker entry under the binding's class name. */
   Auth: AuthClass;
-  /** Handle `<basePath>/*` (password work in the Worker); null for other paths. */
-  fetch(request: Request, env?: AuthEnv): Promise<Response | null>;
+  /**
+   * Handle `<basePath>/*` (password work in the Worker); null for other paths. `ctx`: the Worker's `ExecutionContext`,
+   * for the background feed refreshes of `ember.refresh` mode `"worker"` (without it they run inline).
+   */
+  fetch(request: Request, env?: AuthEnv, ctx?: WaitUntil): Promise<Response | null>;
   /** `EmberAuthHook.verify`: JWT → cookie-cache value → session token. */
   verify(token: string, o?: VerifyOptions): Promise<Identity | null>;
   /** Always the authoritative DO lookup (revocation-exact). */
@@ -325,25 +338,22 @@ export interface EmberAuth {
     revoke(env: AuthEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number }>;
   };
   verifier(): Verifier;
-  workerStats(): { workerHashes: number; workerVerifies: number };
+  /** This isolate's counters: password work done in the Worker, and the `/token` refresh path (`ember.refresh`). */
+  workerStats(): EmberAuthWorkerStats;
   /** What the Worker needs from the config without Better Auth (`lazy.ts` checks the CLI's copy against it). */
   staticSettings: AuthStaticSettings;
   /**
    * `fetch` for a request that already passed the Turnstile gate (`lazy.ts`, which gates without loading Better Auth):
    * the rest of the same handler. Tokens are single-use, so the gate must not run twice.
    */
-  fetchGated(request: Request, env?: AuthEnv): Promise<Response | null>;
+  fetchGated(request: Request, env?: AuthEnv, ctx?: WaitUntil): Promise<Response | null>;
 }
+
+/** `EmberAuth.workerStats()`. */
+export type EmberAuthWorkerStats = { workerHashes: number; workerVerifies: number } & RefreshWorkerStats;
 
 /** A 200 of `route` that carries a JWT: `/token`, or `/get-session` with Better Auth's `set-auth-jwt`. */
 const mintsJwt = (route: string, response: Response) => route === "/token" || (route === "/get-session" && response.headers.has("set-auth-jwt"));
-/** An answer without the internal headers only `#handleRefresh` sets (one a hook set never passes through). */
-const withoutInternalHeaders = (r: Response): Response => {
-  const headers = new Headers(r.headers);
-  headers.delete(REFRESH_HEADER);
-  headers.delete(RESET_HEADER);
-  return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
-};
 
 /**
  * Whether the journal triggers in the database are exactly the ones `ddl` creates (same SQL text) and none it drops is
@@ -368,6 +378,8 @@ function triggersCurrent(sql: SqlStorage, ddl: string[]): boolean {
   for (const name of gone) if (have.has(name)) return false;
   return true;
 }
+
+let tokenHooksWarned = false;
 
 export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, settings: EmberAuthSettings): EmberAuth {
   const getEnv = (): AuthEnv => settings.env ?? (workerEnv as unknown as AuthEnv);
@@ -442,12 +454,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** `signingKey()`'s decrypted material, by the stored ciphertexts it came from (§4.1). */
     #keyMemo: SigningKeyMemo | null = null;
     #grantUnreadableLogged = false;
+    /** D-b22: reconfirmation renewals over a rolling 10 minutes (loaded at boot), and its warning, once per wake. */
+    readonly #reconfirm = new ReconfirmRate();
+    /** The status endpoint's last bounded live count (m3): at most one per `LIVE_COUNT_TTL_MS`. */
+    #liveCount: { at: number; n: number } | null = null;
+    #scaleLogged = false;
     private applied: string[] = [];
     /**
-     * Worker-side refresh (#217): the settings this object booted with, off unless the internal test flag is set
-     * (`refresh/test-flag.ts`; b5's option later), read at boot. `#serving`: the boot installed the feed (D-b8).
+     * Worker-side refresh (#217): the settings this object booted with (`ember.refresh` with `mode: "worker"`, or the
+     * internal test flag), read at boot. `#serving`: the boot installed the feed (D-b8).
      */
-    #refresh: ReturnType<typeof internalRefreshSettings> = null;
+    #refresh: ReturnType<typeof refreshSettingsOf> = null;
     #serving = false;
     readonly #safe = new SafePoint();
     readonly #index = new FeedIndex();
@@ -523,8 +540,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         // Only `ember dev` sets it (never EMBER_ENV, which `ember deploy --env local` would also produce).
         ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
         routable: (request) => this.#routable(request),
-        // Only with the refresh on (the internal test flag until b5): the shipped build adds no hook.
-        ...(internalRefreshSettings(settings)
+        // Only with the refresh on: an app without `ember.refresh` adds no hook.
+        ...(refreshSettingsOf(settings, config)
           ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: captureInto } }
           : {}),
       });
@@ -564,7 +581,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
-      this.#refresh = internalRefreshSettings(settings);
+      this.#refresh = refreshSettingsOf(settings, config);
+      // §2.6: `/token` hooks run only on DO renewals. Under `ember dev` only: Better Auth runs `hooks.before`/`after` on
+      // every path, so most apps with hooks never act on `/token`, and a production log would only be noise.
+      const hooks = (config as { hooks?: { before?: unknown; after?: unknown } }).hooks;
+      if (this.#refresh && this.env[LOCAL_DEV_VAR] === "1" && (hooks?.before || hooks?.after) && !tokenHooksWarned) {
+        tokenHooksWarned = true;
+        console.warn("ember: auth refresh mode \"worker\": the Worker renews most /token requests without the Auth DO, so hooks.before/after (and plugin hooks) on /token run only on DO renewals; if your hooks act on /token, do that work elsewhere");
+      }
       // A real gap is read before `migrate()` (what earlier boots left) and again after it (what it did itself, below).
       let gap = true;
       let ddl: ReturnType<typeof feedDDL> | null = null;
@@ -914,7 +938,24 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Reports only: an unreadable grant key is counted where something is refused (`grantKeyUnreadable`). */
     async authStatus(): Promise<AuthKeyStatus> {
       const { sql, n, c } = await this.#keyContext();
-      return keyStatus(sql, n, c);
+      const status = await keyStatus(sql, n, c);
+      const r = this.#refresh;
+      if (!r || !this.#serving) return status;
+      // §11 row 10 (b5): the claims version and its rollouts, the bounded live count `"auto"` reads, the rate of D-b22.
+      const now = this.#now();
+      const record = readClaimsVersion(sql);
+      // The bounded count reads up to 150 · reconfirmAfter index entries (≈ 0.3 s at 12.96M, §2.6), inside the object:
+      // kept for 5 minutes, so the CLI's polls (`ember keys rotate --auth-secret` reads this up to 20 times) and
+      // dashboards do not stall renewals. A bump computes its own at boot (`recordClaimsVersion`).
+      if (!this.#liveCount || now - this.#liveCount.at >= LIVE_COUNT_TTL_MS) this.#liveCount = { at: now, n: boundedLiveSessions(sql, this.options, now, r.reconfirmAfterMs).n };
+      const rate = this.#reconfirm.rate(now, sql);
+      return {
+        ...status,
+        ...(record ? { claimsVersion: { ...record, open: now < openUntil(record.cvAt, record.cvW, r.reconfirmAfterMs), previousOpen: record.cv2 !== null && now < openUntil(record.cvAt1, record.cvW1, r.reconfirmAfterMs) } } : {}),
+        sessions: this.#liveCount.n,
+        reconfirmRate: rate,
+        beyondSupportedScale: rate > SUPPORTED_RECONFIRM_RATE,
+      };
     }
 
     /** The user's current row for profile sync (outbox recovery of a lost hook), or null when it is gone. */
@@ -982,9 +1023,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const cap = caps.length === 1 ? caps[0]!.c : undefined;
       if (route === "/token" && response.status === 200 && caps.length === 0) this.#noteNoCapture();
       let grant: string | null = null;
+      const drift = { drift: false };
       if (cap && point && route) {
         try {
-          grant = await this.#grantFor(request, response, route, cap, point, opts.prev);
+          grant = await this.#grantFor(request, response, route, cap, point, opts.prev, drift);
         } catch (e) {
           // No grant is never an error: the next refresh takes the DO path again.
           console.error(`ember: auth refresh grant failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -1000,6 +1042,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Only this code sets the internal headers: one an app or plugin hook set never passes through.
       headers.delete(REFRESH_HEADER);
       headers.delete(RESET_HEADER);
+      headers.delete(DRIFT_HEADER);
+      if (drift.drift) headers.set(DRIFT_HEADER, "1");
       if (caps.length > 0 && point) {
         // Every captured session that is not a row now and was not synthetic when captured ended during the request
         // (its `s:` row after `h0`, or rows since `h0` no longer kept: a prune or a new epoch during a long request):
@@ -1178,7 +1222,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * answer carries (none over `MAX_P_BYTES`), `iat` backdated by S (the JWT's own on `client-fresh`), `cd` from the
      * `session_data` it set. The row check is the caller's, as the answer leaves. Runs the claims drift check (§2.5).
      */
-    async #grantFor(request: Request, response: Response, route: string, cap: CapturedSession, point: FeedPoint, prev: string | undefined): Promise<string | null> {
+    async #grantFor(request: Request, response: Response, route: string, cap: CapturedSession, point: FeedPoint, prev: string | undefined, out: { drift: boolean }): Promise<string | null> {
       const jwt = await answerJwt(route, response);
       if (!jwt) return null;
       let keys: { kid: string; kg: CryptoKey };
@@ -1190,7 +1234,19 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         throw e;
       }
       const th = await hash16(cap.session.token);
-      if (typeof prev === "string") await this.#checkDrift(prev, keys, cap, th, jwt.p, point);
+      const g = typeof prev === "string" ? ((await openGrant(prev, (kid) => (kid === keys.kid ? keys.kg : null)))?.payload ?? null) : null;
+      if (g) out.drift = await this.#checkDrift(g, cap, th, jwt.p, point);
+      // D-b22: a renewal of this session's grant that its age or its slide sent here (check 5 or 6).
+      const r = this.#refresh;
+      if (r && route === "/token" && g?.sid === cap.session.id && (point.at - g.conf > r.reconfirmAfterMs || (g.slide !== 0 && g.slide <= point.at + SKEW_MS))) {
+        if (this.#reconfirm.note(this.ctx.storage.sql, point.at) > SUPPORTED_RECONFIRM_RATE && !this.#scaleLogged) {
+          this.#scaleLogged = true;
+          console.warn(
+            `ember: auth reconfirmation renewals above ${SUPPORTED_RECONFIRM_RATE}/s over the last 10 minutes: beyond the supported scale of Worker refresh ` +
+              "(docs/design/auth-refresh.md D-b22); raise ember.refresh.reconfirmAfter, or expect the Auth DO to saturate during a claimsVersion rollout",
+          );
+        }
+      }
       if (!pFits(jwt.p)) return null;
       const fresh = request.headers.get(GRANT_HEADER) === "none";
       const secret = ((await this.auth.$context) as { secretConfig: SecretConfig }).secretConfig;
@@ -1221,9 +1277,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * just signed. A difference means `claims` read something the triggers do not cover, or its code changed without a
      * `claimsVersion` bump.
      */
-    async #checkDrift(prev: string, keys: { kid: string; kg: CryptoKey }, cap: CapturedSession, th: string, p: Record<string, unknown>, point: FeedPoint): Promise<void> {
-      const g = (await openGrant(prev, (kid) => (kid === keys.kid ? keys.kg : null)))?.payload;
-      if (!g || g.sid !== cap.session.id || g.th !== th || g.ep !== point.ep || g.cv !== point.record.cv || g.seq < point.floor || g.seq > point.head) return;
+    async #checkDrift(g: GrantPayload, cap: CapturedSession, th: string, p: Record<string, unknown>, point: FeedPoint): Promise<boolean> {
+      if (g.sid !== cap.session.id || g.th !== th || g.ep !== point.ep || g.cv !== point.record.cv || g.seq < point.floor || g.seq > point.head) return false;
       const sql = this.ctx.storage.sql;
       // Rows up to the head now, not `h0`: `p` was computed after the session read, so a row committed while the
       // endpoint awaited (another tab's org switch, an admin's role change) explains a difference too.
@@ -1232,18 +1287,19 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const touched =
         sql.exec(`SELECT 1 AS x FROM ${qi(FEED_TABLE)} WHERE seq > ? AND seq <= ? AND k IN (SELECT value FROM json_each(?)) LIMIT 1`, g.seq, head, list).toArray().length > 0 ||
         sql.exec(`SELECT 1 AS x FROM ${qi(SPILL_TABLE)} WHERE seq > ? AND k IN (SELECT value FROM json_each(?)) LIMIT 1`, g.seq, list).toArray().length > 0;
-      if (touched) return;
+      if (touched) return false;
       const changed = driftedClaims(g.p, p);
-      if (!changed.length) return;
+      if (!changed.length) return false;
       this.counters.claimsDrift++;
       const local = this.env[LOCAL_DEV_VAR] === "1";
-      if (!local && this.#driftLogged) return;
+      if (!local && this.#driftLogged) return true;
       this.#driftLogged = true;
       console.warn(
         `ember: auth claims changed at a DO renewal with no feed row and no claimsVersion bump (${changed.join(", ")}): ` +
           "`claims` reads something the refresh feed does not cover (only { session, user }, minus ignoreColumns), or its code changed: " +
           "bump ember.refresh.claimsVersion so tokens get the change before reconfirmAfter (docs/design/auth-refresh.md §2.5)",
       );
+      return true;
     }
 
     /**
@@ -1592,7 +1648,22 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
    * Handle `<basePath>/*`: returns null for other paths. Password work for known endpoints happens
    * here, in the Worker, before the request reaches the DO.
    */
-  async function fetchHandler(request: Request, env: AuthEnv = getEnv(), gated = false): Promise<Response | null> {
+  /** `ember.refresh` mode `"worker"` (static settings): `/token` tries the Worker first (`refresh/worker-path.ts`). */
+  const refreshPath = staticSettings.refresh
+    ? sharedRefreshPath(
+        { binding: bindingName, instance },
+        {
+          project: settings.project,
+          basePath,
+          settings: staticSettings.refresh,
+          issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: staticSettings }),
+          secret: (env) => secretOf(settings, env),
+          stub: (env) => stubOf(env),
+        },
+      )
+    : null;
+
+  async function fetchHandler(request: Request, env: AuthEnv = getEnv(), gated = false, ctx?: WaitUntil): Promise<Response | null> {
     const url = new URL(request.url);
     if (!isAuthPath(url.pathname, staticSettings)) return null;
     const route = url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) || "/" : url.pathname;
@@ -1606,15 +1677,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     if (rejected) return rejected;
     const stub = stubOf(env);
     const { request: forward, plan } = await preparePasswordPlan(request, route, countingHasher, (by) => stub.credentialHash(by), rules);
-    return stub.handle(forward, plan);
+    if (refreshPath) return refreshPath.send(forward, env, ctx, plan);
+    return withoutInternalHeaders(await stub.handle(forward, plan));
   }
 
   return {
     basePath,
     /** The `Auth` Durable Object class: export it from the Worker entry under the binding's class name. */
     Auth,
-    fetch: (request: Request, env?: AuthEnv) => fetchHandler(request, env),
-    fetchGated: (request: Request, env?: AuthEnv) => fetchHandler(request, env, true),
+    fetch: (request: Request, env?: AuthEnv, ctx?: WaitUntil) => fetchHandler(request, env, false, ctx),
+    fetchGated: (request: Request, env?: AuthEnv, ctx?: WaitUntil) => fetchHandler(request, env, true, ctx),
     /** `EmberAuthHook.verify`: JWT → cookie-cache value → session token. */
     verify: (token: string, o?: VerifyOptions): Promise<Identity | null> => getVerifier().verify(token, o),
     verifySensitive: (token: string) => getVerifier().verify(token, { sensitive: true }),
@@ -1650,7 +1722,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     status: (env: AuthEnv = getEnv()) => stubOf(env).authStatus(),
     jwks: (env: AuthEnv = getEnv()) => stubOf(env).getJwks(),
     verifier: getVerifier,
-    workerStats: () => ({ ...workerStats }),
+    workerStats: (): EmberAuthWorkerStats => ({ ...workerStats, ...structuredClone(refreshPath?.stats ?? emptyRefreshStats()) }),
     staticSettings,
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {

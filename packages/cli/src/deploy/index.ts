@@ -23,6 +23,7 @@ import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, replicatedDeploy
 /** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
 export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
 import { E2eeCoverageError, e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
+import { claimsVersionWarnings } from "./claims.ts";
 import { checkCredentialUrl } from "../secure-url.ts";
 
 export * from "./plan.ts";
@@ -612,6 +613,23 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       }
       if (!e2eeReport.tooOld && accepted > 0) log(`  e2ee: ${accepted} shard(s) accept the .e2ee() changes${e2eeFlags.migration || e2eeFlags.downgrade ? ` (${[e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean).join(" ")})` : ""}`);
     }
+  }
+  // §2.6, D-b22: a changed claimsVersion, read against the deployed Auth DO before anything is uploaded (warnings only).
+  // `ember.refresh` mode "worker": the claims version the build carries (a `--prebuilt` one too).
+  const refreshOpts = build.authRefresh;
+  if (refreshOpts === undefined && build.auth?.kind === "local" && current.exists) {
+    // What to do about it depends on why the build has none (a build from an older CLI says neither).
+    const why =
+      build.authRefreshMissing === "auth-package"
+        ? "the project's @freecorps/ember-auth has no authRefreshOptions: upgrade it to the CLI's version"
+        : build.authRefreshMissing === "not-evaluated"
+          ? "the build did not evaluate ember/auth.config.ts: pass codegen's `loaded` to buildWorker"
+          : "the build carries no refresh options: rebuild it with this CLI's buildWorker";
+    log(`  warning: auth claimsVersion not checked (${why})`);
+  } else if (refreshOpts && current.exists) {
+    const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
+    if (!adminToken || !base) log(`  warning: auth claimsVersion not checked (${!adminToken ? "no EMBER_ADMIN_TOKEN" : "no deployment URL: pass --url"})`);
+    else for (const w of await claimsVersionWarnings({ url: base, adminToken, refresh: refreshOpts, ...(opts.fetch ? { fetch: opts.fetch } : {}) })) log(`  ${w}`);
   }
   // The allowance is never built for an upload the guard did not fully check (CodeRabbit advisory a, round 7): a
   // schema-less prebuilt input (nothing to plan), a first deploy (no Worker to ask), or any path above that did not

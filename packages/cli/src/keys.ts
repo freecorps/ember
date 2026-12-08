@@ -473,20 +473,36 @@ async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep
 async function resumeEmergency(o: RotateOptions, log: (l: string) => void, _sleep: (ms: number) => Promise<void>, f: typeof fetch): Promise<NonNullable<RotateResult["jwt"]>> {
   checkCredentialUrl(o.url);
   await checkEmergencyFeature(o, f, "--emergency --resume");
-  const read = async (when: string) => {
+  // `written`: the read that checks a write already made (#323). Its failure changes nothing more, but the secret was
+  // written: from an authoritative read, so it is right unless another emergency rotation committed between that read
+  // and the write, which a failed check cannot rule out.
+  const read = async (when: string, written = false) => {
+    const fail = (why: string) =>
+      new Error(
+        written
+          ? `keys rotate --emergency --resume: EMBER_AUTH_JWKS was written but not verified: the Auth DO's keys could not be read ${when} (${why}); ` +
+              `run \`${RESUME}\` again once no other rotation is running`
+          : `keys rotate --emergency --resume: the Auth DO's keys could not be read ${when} (${why}); nothing was changed`,
+      );
     let r: Response;
     let body: { ok?: unknown; keys?: unknown; order?: unknown; error?: { code?: string; message?: string } } | null;
     try {
       r = await f(apiUrl(o.url, "/api/_ember/keys/rotate-emergency"), { headers: { authorization: `Bearer ${o.adminToken}`, "cache-control": "no-cache" } });
       body = (await r.json().catch(() => null)) as typeof body;
     } catch (e) {
-      throw new Error(`keys rotate --emergency --resume: the Auth DO's keys could not be read ${when} (${(e as Error).message}); nothing was changed`);
+      throw fail((e as Error).message);
     }
     if (!r.ok || body?.ok !== true || !Array.isArray(body.keys)) {
-      throw new Error(`keys rotate --emergency --resume: the Auth DO's keys could not be read ${when} (${body?.error?.code ?? `HTTP ${r.status}`}${body?.error?.message ? `: ${body.error.message}` : ""}); nothing was changed`);
+      throw fail(`${body?.error?.code ?? `HTTP ${r.status}`}${body?.error?.message ? `: ${body.error.message}` : ""}`);
     }
     const keys = body.keys as Array<Record<string, unknown>>;
-    if (!keys.length) throw new Error(`keys rotate --emergency --resume: the Auth DO lists no key ${when}; nothing was changed`);
+    if (!keys.length) {
+      throw new Error(
+        written
+          ? `keys rotate --emergency --resume: EMBER_AUTH_JWKS was written but not verified: the Auth DO lists no key ${when}; run \`${RESUME}\` again once no other rotation is running`
+          : `keys rotate --emergency --resume: the Auth DO lists no key ${when}; nothing was changed`,
+      );
+    }
     return { keys, ...(body.order !== undefined ? { order: body.order } : {}) };
   };
   let names: string[];
@@ -518,10 +534,15 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, _slee
   // The secret never holds a key the Auth DO no longer has: a later read that drops one (a rotation meanwhile) is
   // written instead, up to 3 times.
   for (let i = 0; ; i++) {
-    const last = await read("after the rewrite");
+    const last = await read("after the rewrite", true);
     const gone = written.filter((k) => !last.keys.some((x) => String(x.kid) === k));
     if (!gone.length) break;
-    if (i === 3) throw new Error(`keys rotate --emergency --resume: the Auth DO keeps dropping keys EMBER_AUTH_JWKS holds (${gone.join(", ")}; rotations meanwhile?): run \`${RESUME}\` again once they stop`);
+    if (i === 3) {
+      throw new Error(
+        `keys rotate --emergency --resume: EMBER_AUTH_JWKS was written, but the Auth DO keeps dropping keys it holds (${gone.join(", ")}; rotations meanwhile?): ` +
+          `run \`${RESUME}\` again once they stop`,
+      );
+    }
     log(`  jwt: the Auth DO no longer has ${gone.join(", ")}: rewriting EMBER_AUTH_JWKS`);
     written = await write(last);
   }

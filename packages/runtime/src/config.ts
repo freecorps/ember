@@ -69,8 +69,11 @@ export interface EmberAuthHook {
    * Runs in the Worker (HTTP and WS upgrade) and in the Shard (`hello`/`auth`, sensitive mutations).
    */
   verify(token: string, opts?: EmberAuthVerifyOptions): Promise<Identity | null> | Identity | null;
-  /** Serves the auth routes (`/api/auth/*`); null/undefined for other paths. Tried before the 404. */
-  fetch?(request: Request, env: EmberEnv): Promise<Response | null | undefined> | Response | null | undefined;
+  /**
+   * Serves the auth routes (`/api/auth/*`); null/undefined for other paths. Tried before the 404. `ctx`: the request's,
+   * for work that outlives the answer (`ember.refresh`'s background feed refreshes).
+   */
+  fetch?(request: Request, env: EmberEnv, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<Response | null | undefined> | Response | null | undefined;
   /**
    * Key rotation (`ember keys rotate --jwt`, admin `POST /api/_ember/keys/rotate`): retire the current JWT signing
    * key(s) and mint a new one; returns the new public JWKS (old keys stay published for their grace period) and
@@ -97,7 +100,15 @@ export interface EmberAuthHook {
    * `GET /api/_ember/auth/status` (`ember keys status`): the grant key's state and the generation the key material is
    * wrapped under (docs/design/auth-refresh.md §4.3).
    */
-  status?(env: EmberEnv): Promise<{ grantKey: "ok" | "unreadable" | "absent"; wrappedUnder: number | null }>;
+  status?(env: EmberEnv): Promise<{
+    grantKey: "ok" | "unreadable" | "absent";
+    wrappedUnder: number | null;
+    /** `ember.refresh` mode "worker" (#217 b5, §11 row 10): the claims version record, live sessions, D-b22's rate. */
+    claimsVersion?: object;
+    sessions?: number;
+    reconfirmRate?: number;
+    beyondSupportedScale?: boolean;
+  }>;
   /**
    * `GET /api/_ember/keys/rotate-emergency` (`ember keys rotate --jwt --emergency --resume`): the Auth DO's current
    * public JWKS, read from it, never from a cached copy (an isolate's, or a cache in front of `/api/auth/jwks`).

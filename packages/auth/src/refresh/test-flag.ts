@@ -5,6 +5,7 @@
  * `auth.config.ts` can carry it, and only the repo's tests (from source) set it.
  */
 import type { FeedSettings } from "./feed.ts";
+import { refreshOptionsOf } from "./options.ts";
 
 const INTERNAL_REFRESH = Symbol("ember.auth.internalRefreshForTests");
 
@@ -50,6 +51,18 @@ export function internalRefreshSettings(settings: object): (FeedSettings & { now
     now: f.now ?? Date.now,
     ...(f.beforeKeyPage ? { beforeKeyPage: f.beforeKeyPage } : {}),
   };
+}
+
+/**
+ * The feed settings the Auth DO boots with: the test flag's when it is set (`on: false` included, so a test turns the
+ * mode off under any config), else `ember.refresh` when its mode is `"worker"`; null: the DO does not serve the mode.
+ */
+export function refreshSettingsOf(settings: object, config: unknown): ReturnType<typeof internalRefreshSettings> {
+  if (flagOf(settings)) return internalRefreshSettings(settings);
+  const r = refreshOptionsOf((config as { ember?: { refresh?: unknown; jwtTtl?: unknown } } | null)?.ember, "auth");
+  if (r?.mode !== "worker") return null;
+  const { claimsVersion, claimsRollout, reconfirmAfterMs, feedRetentionMs, ignoreColumns } = r;
+  return { claimsVersion, claimsRollout, reconfirmAfterMs, feedRetentionMs, ignoreColumns, now: Date.now };
 }
 
 const ROTATION_DELAY = Symbol("ember.auth.rotationDelayForTests");

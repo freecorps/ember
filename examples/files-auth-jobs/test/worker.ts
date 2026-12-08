@@ -2,7 +2,7 @@
 // generates is: functions + crons + the Better Auth Durable Object.
 import { authOutbox, createEmberWorker, type EmberWorker } from "@freecorps/ember-runtime";
 import { fromInternet } from "@freecorps/ember-example-testing/edge";
-import { authReplicaSpec } from "@freecorps/ember-auth";
+import { authReplicaSpec, defineAuth } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
 import { emberAuthLazy } from "@freecorps/ember-auth/lazy";
 import app from "../ember/ember.config.ts";
@@ -25,12 +25,20 @@ const outbox = authOutbox({
   replicate: authReplicaSpec(authConfig, { project: "files-auth-jobs" })!,
   replication: { backoffBaseMs: 20, backoffMaxMs: 100 },
 });
-const auth = emberAuth(authConfig, { project: "files-auth-jobs", onUserChange: outbox.onUserChange });
+/**
+ * Worker-side refresh (#217 b5, `ember.refresh`): this app's config with the mode on. `AUTH`: `feedMaxAge` 2 s, so
+ * B = A + S = 3 s bounds the revocation tests (refresh.test.ts). `AUTH_LAZY`: 60 s, so a measure of singleton RPCs
+ * (singletons.test.ts) never meets a snapshot refresh that a clock decided.
+ */
+const withRefresh = (feedMaxAge: string) => defineAuth({ ...authConfig, ember: { ...authConfig.ember, refresh: { mode: "worker", feedMaxAge } } });
+export const refreshConfig = withRefresh("2s");
+export const lazyRefreshConfig = withRefresh("60s");
+export const auth = emberAuth(refreshConfig, { project: "files-auth-jobs", onUserChange: outbox.onUserChange });
 export const Auth = outbox.wrap(auth.Auth);
 // The form the generated entry uses (`emberAuthLazy`, Better Auth loaded on the object's first event), with the same
 // outbox: its own binding (AUTH_LAZY), reached directly by profile-sync-off.test.ts.
 export const LazyAuth = outbox.wrap(
-  emberAuthLazy(async () => ({ default: authConfig }), { project: "files-auth-jobs", onUserChange: outbox.onUserChange, binding: "AUTH_LAZY" }).Auth,
+  emberAuthLazy(async () => ({ default: lazyRefreshConfig }), { project: "files-auth-jobs", onUserChange: outbox.onUserChange, binding: "AUTH_LAZY" }).Auth,
 );
 /** Alarm runs of each Auth object (by `id.toString()`), counted around the outbox's handler (profile-sync-off.test.ts). */
 export const authAlarms = new Map<string, number>();

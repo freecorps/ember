@@ -13,7 +13,7 @@ import type { BetterAuthOptions } from "better-auth";
 import type { JSONWebKeySet } from "jose";
 import { tableSpecs, type SqlLike } from "../ddl.ts";
 import { jwtTtlSeconds } from "../settings.ts";
-import type { AuthFeedPage } from "./feed.ts";
+import type { AuthFeedPage, ClaimsVersionRecord } from "./feed.ts";
 
 /** What `Auth.signingKey()` answers (§4.1; `page`, the open feed page, from slice b2). Internal. */
 export interface AuthSigningKey {
@@ -46,6 +46,16 @@ export interface AuthKeyStatus {
    * when there is no such material.
    */
   wrappedUnder: number | null;
+  /**
+   * From b5, while the DO serves `ember.refresh` mode `"worker"` (§11 row 10): the claims version record with whether
+   * its rollout (`open`) and the one before it (`previousOpen`: a bump now drops `cv2`'s unturned grants) are open.
+   */
+  claimsVersion?: ClaimsVersionRecord & { open: boolean; previousOpen: boolean };
+  /** Live sessions, at most `150 · reconfirmAfter` (the count `"auto"` reads, D-b21). */
+  sessions?: number;
+  /** Reconfirmation renewals per second over the last 10 minutes, and whether that is above 240/s (D-b22). */
+  reconfirmRate?: number;
+  beyondSupportedScale?: boolean;
 }
 
 /**
