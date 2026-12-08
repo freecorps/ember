@@ -11,6 +11,8 @@
 // `_json`: DDL unchanged, the plan is one `noop`).
 // PR #207 re-recorded `components/audit` (hash and DDL) on purpose: `purges` and `scrubLocks` tables (with `by_key`
 // index) for archive purge-generation fencing and per-archive scrub leases; the migration is additive (createTable).
+// #218 (slice 3) re-recorded `components/audit` (hash and DDL) on purpose: the `fanout` table (one row, no index)
+// keeps the resumable cron fan-out's position and learned page size; the migration is additive (createTable).
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";
