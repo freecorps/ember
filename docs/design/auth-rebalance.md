@@ -1,6 +1,6 @@
 # Rebalance of the sharded Auth DO (#217 slice c8)
 
-Status: **Deferred: not approved for implementation** (owner, 2026-12-08, D-49 on #250); follow-up issue #TBD. Not part of epic #250. It is to be built when a real app needs to move existing users off shard 0; `ember auth shards enable` already spreads new users over N shards ([`auth-sharding.md`](auth-sharding.md) §11.2).
+Status: **Deferred: not approved for implementation** (owner, 2026-12-08, D-49 on #250); follow-up issue #327. Not part of epic #250. It is to be built when a real app needs to move existing users off shard 0; `ember auth shards enable` already spreads new users over N shards ([`auth-sharding.md`](auth-sharding.md) §11.2).
 
 This note holds the rebalance, slice c8 in two PRs (c8a, the move; c8b, clients, keys and the command), as revision 6 of [`auth-sharding.md`](auth-sharding.md) specified it (commit 25d263f0 on PR #300's branch). The text was moved, not rewritten, when that note was accepted without it. It keeps revision 6's section numbers (§11.3, §11.3.1–§11.3.9, and §17, §18, Appendix B and Q13 for the moved rows), so the references in auth-sharding.md's Appendix A resolve here. Every other section number in this note points into auth-sharding.md.
 
@@ -15,11 +15,11 @@ The rebalance builds on c1–c7b as accepted, and needs back the parts that the 
 - c5c's per-user inbox on app shards, `sev` and the gap recovery (§5.2, §10.1), which `sessionRekeyed` and the `sev` rows in the snapshot extend across moves;
 - `enable` and its directory backfill (§11.2): no move starts while `legacyProbe` is on;
 - (b)'s feed (§7.2): shard 0 keeps 16 pages, which bounds the rebalance's rate;
-- c1's React Native adoption of `set-auth-token` (§15 row 23, D-c20), kept in c1.
+- the React Native client's adoption of `set-auth-token` (§15 row 23, D-c20), which ships with #328 before c1 (D-51).
 
 ## Model R's code
 
-Model R is `docs/spikes/auth-sharding/move-model.ts`, described in `docs/spikes/auth-sharding/README.md`. It stays there, and #250 plans no CI row for it. c8a would move it into `packages/auth/test/move-model/` with its own CI row (§17 below). Two of auth-sharding.md's slices cite its jobs as evidence, run from the spike at their reviews: c5a the `refAdd` race (R2, R3) and c5c the session-event gap recovery (R17, R18, R19).
+Model R is `docs/spikes/auth-sharding/move-model.ts`, described in `docs/spikes/auth-sharding/README.md`. Its move jobs stay there, and #250 plans no CI row for them. Its no-move part goes to CI with the slices that rely on it (D-52, auth-sharding.md §18): c5a moves it into `packages/auth/test/move-model/` and runs R2 and R3 with `moves: 0` in CI's `auth model` row, and c5c adds R17 and R18 with `moves: 0` and R19 (which has no move), each with the seeds that need no move. c8a would add the move jobs and seeds next to them, with their own CI row (§17 below).
 
 
 ## 11.3 Rebalance: moving users to their natural shard (`ember auth shards rebalance`)
@@ -473,9 +473,9 @@ Slice: c2 (control queue), c8a (waiting table).
 
 > | D-c19 | **Protocol messages travel in per-pair queues**: durable, FIFO, deduplicated by sequence at the receiver, never parked. **No user's message waits at a queue head**: one that must wait for its user is acknowledged and held per user on the receiver (`_ember_auth_waiting`, RB4-4). That rule is what prevents the move's head-of-line deadlock. The move's control messages also have a queue of their own per pair, as defence in depth (A5-8, RB5-12). Session events and profile sync to app shards never park either: the app shard's runtime records them per user before app code runs, and a session-event gap closes by itself through a resync from the user's home (§5.2, §10.1, A4-4, RB4-3, A5-1, RB5-2). | Today's Auth outbox is one global FIFO that parks a row after 10 attempts (`auth-outbox.ts:35-38,177-180,358`). One down shard would stall every target, and a parked `release`, `userDeleted` or `refDel` would be lost (RA15). Revision 3's model found a deadlock when a waiting user message held a shared FIFO in front of the `activate`. The waiting table removes it: model R's probe with one FIFO per pair and the waiting tables passes (§11.3.6). Revision 4 let a waiting message hold its pair's FIFO, which stalls every other user on that pair, and let a parked session event wedge its user (RB4-3, RB4-4, A4-4, A4-5). Revision 5 left a lost session event to an operator (A5-1, RB5-2). |
 
-### D-c20: kept in c1; its revision 6 reason
+### D-c20: kept, shipped with #328 before c1 (D-51); its revision 6 reason
 
-Slice: c1 (kept).
+Slice: #328, before c1 (kept).
 
 > | D-c20 | **Ember's React Native client adopts `set-auth-token`**, from c1 on, **only from an answer for the session still signed in**, as a re-issue that keeps the answer's JWT and fires no identity listener (A5-3, RB5-3). | A shipped client that never adopts a re-issued token still works through the alias, but pays a forward on each auth request (§11.3.8, RA4, RB2). |
 

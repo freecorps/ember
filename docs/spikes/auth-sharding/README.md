@@ -1,6 +1,6 @@
 # Sharded Auth: reservation and move models
 
-Evidence for [`docs/design/auth-sharding.md`](../../design/auth-sharding.md) §5.4 and [`docs/design/auth-rebalance.md`](../../design/auth-rebalance.md) §11.3.6. The rebalance is deferred (D-49 on #250), so model R stays here and has no CI row; auth-sharding.md's slices c5a and c5c run its jobs R2, R3 and R17–R19 from here at their reviews. Both models run on the explicit-state checker of #218's directory model (`packages/runtime/test/directory-model/checker.ts`). Each file's header states its steps, invariants and bounds.
+Evidence for [`docs/design/auth-sharding.md`](../../design/auth-sharding.md) §5.4 and [`docs/design/auth-rebalance.md`](../../design/auth-rebalance.md) §11.3.6. The rebalance is deferred (D-49 on #250), so model R's move jobs stay here, with no CI row, for #327. Its no-move part goes to CI with auth-sharding.md's slices (D-52): c5a moves it into `packages/auth/test/move-model/` with R2 and R3 at `moves: 0`, and c5c adds R17 and R18 at `moves: 0` and R19. Both models run on the explicit-state checker of #218's directory model (`packages/runtime/test/directory-model/checker.ts`). Each file's header states its steps, invariants and bounds.
 
 ## `reservation-model.ts`: the uniqueness directory (§5)
 
@@ -99,4 +99,4 @@ Each run exits non-zero when a correct job fails or a seeded bug is not caught. 
 
 Run each job under the shared heavy lock (AGENTS.md), **one job per acquisition**, so queued work can get in between. The design note lists each job's numbers and the bounds that stay unchecked.
 
-Slice c2 moves the reservation model into `packages/auth/test/` (auth-sharding.md §17); c8a would move model R, if the deferred rebalance is built (auth-rebalance.md §17). Nothing imports this directory.
+Slice c2 moves the reservation model into `packages/auth/test/` (auth-sharding.md §17); c5a moves model R's no-move part (D-52); c8a would move the rest, if the deferred rebalance is built (auth-rebalance.md §17, #327). Nothing imports this directory.
