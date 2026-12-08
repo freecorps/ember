@@ -291,8 +291,8 @@ export class RefreshPath {
       const kc = resetKc ?? (feed && token ? await kcOf(feed.kc, token) : null);
       if (kc && !(await tier.delete(tier.grantKey(kc)))) this.#refuseColoGrant(kc);
     }
-    // A grant goes to the colo cache only from a `/token` answer to a request that sent none (an older SDK, a jar
-    // that drops the grant cookie).
+    // A grant goes to the colo cache only from a `/token` or `/get-session` answer to a request that sent none (an
+    // older SDK, a jar that drops the grant cookie; get-session-worker.md §3.3).
     const feed = this.feed;
     if (tier && feed && !reset && grant && carried && !carried.grant) {
       const c = await who();
