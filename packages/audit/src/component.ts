@@ -244,6 +244,8 @@ function list(ctx: QCtx, a: ListArgs) {
 }
 
 const archiveRef = "lib:archive";
+/** `config.shardKinds` in order, each once: the fan-out walks kinds by position, so a repeated kind would never end. */
+const fanKinds = (ctx: { component: { config: Config } }): string[] => [...new Set(ctx.component.config?.shardKinds ?? [])];
 const fanBeginRef = unsafeRef<"mutation">("lib:fanBegin");
 const fanStartRef = unsafeRef<"mutation">("lib:fanStart");
 const fanEndRef = unsafeRef<"mutation">("lib:fanEnd");
@@ -720,7 +722,7 @@ export const functions = {
     fanBegin: internalMutation({
       args: {},
       handler: (ctx) => {
-        const kinds = ctx.component.config?.shardKinds ?? [];
+        const kinds = fanKinds(ctx);
         if (!kinds.length) return null;
         const row = ctx.db.query("fanout").first();
         if (!row) {
@@ -804,7 +806,7 @@ export const functions = {
         const size: PageSize = a.outcome === "budget" ? afterBudgetFailure(row) : a.full ? afterSuccess(row) : row;
         let pos: { kind: string; cursor: string | null; lap: number } = { kind: row.kind, cursor: row.cursor, lap: row.lap };
         if (a.outcome === "ok") {
-          const kinds = ctx.component.config?.shardKinds ?? [];
+          const kinds = fanKinds(ctx);
           const i = kinds.indexOf(row.kind);
           // A kind the config no longer lists (a deploy mid-run): this run starts over from the first kind, once round.
           if (i < 0) pos = { kind: kinds[0] ?? row.kind, cursor: null, lap: 1 };

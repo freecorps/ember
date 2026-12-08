@@ -230,6 +230,20 @@ describe("the fan-out over the real engine", () => {
     expect(f.state()).toMatchObject({ kind: "org", cursor: null, lap: 1, running: true, trying: false });
   });
 
+  test("a kind listed twice is walked once: the run ends, and the kind after it is archived too (CodeRabbit r4834972388)", async () => {
+    const f = setup({ retainDays: 1, shardKinds: ["org", "org", "team"] });
+    await f.seed();
+    for (const s of ["team:a", "team:b"]) await f.t.mutation(unsafeRef<"mutation">("users:create"), { name: s }, { shard: s });
+    await f.t.advance(2 * DAY);
+    await f.cron();
+    // A chain that never ends would hit the harness's bound instead of draining.
+    await f.t.finishScheduled();
+    expect(allOnce(f.runs)).toBe(true);
+    expect(f.runs.get("team:a")).toBe(1);
+    expect(f.runs.get("team:b")).toBe(1);
+    expect(f.state()).toMatchObject({ kind: "org", cursor: null, running: false, trying: false });
+  });
+
   test("a second daily run while one is live starts no second chain", async () => {
     const f = setup();
     expect(f.direct("fanBegin")).toBe("started");
