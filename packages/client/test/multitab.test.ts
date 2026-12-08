@@ -1448,7 +1448,7 @@ describe("multiTab: a 1013 close of the shared socket (catalog slice 4c)", () =>
     expect(server.closeHolding(SHARD)).toBe(1);
     await until(() => server.heldMutations(SHARD) === 2, 10_000);
     const fresh = shardSockets(server)[0]!;
-    expect(sentOf(fresh, "mut").map((m) => (m as { args: { body: string } }).args.body)).toEqual(["m1", "m2"]);
+    expect(sentOf(fresh, "mut").map((m) => (m as unknown as { args: { body: string } }).args.body)).toEqual(["m1", "m2"]);
     server.releaseMutations(SHARD);
     await until(() => b2.client.connectionState().pendingMutations === 0, 10_000);
     expect(order).toEqual(["m1", "m2"]);

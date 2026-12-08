@@ -328,7 +328,8 @@ describe("bucket RPCs (catalog §3, §5)", () => {
     const b = 11;
     const [s1, s2] = namesIn(b, "org", 2);
     const r1 = await bucket(b).dirRegister({ ...L, b, shard: s1!, gen: 0 });
-    expect(r1).toMatchObject({ ok: true, gen: 0, p: DIR_PROTOCOL, layout: REC, legacy: null });
+    // `legacy` is the root's phase as the bucket learned it from `dirOccupy` (slice 4a1; null before): `global` here.
+    expect(r1).toMatchObject({ ok: true, gen: 0, p: DIR_PROTOCOL, layout: REC, legacy: "global" });
     const at1 = (r1 as { registeredAt: number }).registeredAt;
     await new Promise((r) => setTimeout(r, 5));
     // A later registration keeps the first registeredAt (MIN) and raises gen (MAX).
