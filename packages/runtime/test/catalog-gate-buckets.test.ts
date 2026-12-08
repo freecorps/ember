@@ -585,6 +585,11 @@ describe("`start` and a restore of global:main exclude each other (catalog §4.6
     }
   }
 
+  it("under the test flag, capabilities advertise `shards-migration-start` (level 25)", async () => {
+    const res = await SELF.fetch("http://ember/api/_ember/capabilities", { headers: { authorization: "Bearer admin-secret" } });
+    expect(await res.json()).toMatchObject({ ok: true, level: 25, features: expect.arrayContaining(["shards-migration", "shards-migration-start"]) });
+  });
+
   it("POST start with a fence below the root's: 409 directory_fenced, nothing recorded on global:main", async () => {
     expect(await root().adopt({ record: REC, fence: 9_000 })).toMatchObject({ ok: true });
     const res = await startReq({ fence: 10 });

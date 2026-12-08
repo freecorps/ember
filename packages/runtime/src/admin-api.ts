@@ -22,7 +22,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 24;
+export const ADMIN_API_LEVEL = 25;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -137,6 +137,9 @@ export const ADMIN_FEATURES = [
   // `emergency_unconfirmed` when the auth package did not confirm it. `ember keys rotate --jwt --emergency` refuses a
   // runtime that does not list it
   "keys/rotate-emergency",
+  // level 25 (#218 slice 4a1): `POST shards/migration { start, n, incarnation, fence? }` (catalog §9.1 step 2).
+  // Advertised only where it is served: under the test flag until slice 6b sets the bucket-support marker
+  "shards-migration-start",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -173,10 +176,11 @@ export type AdminFeature = (typeof ADMIN_FEATURES)[number];
  * The features `capabilities` lists. Without AsyncLocalStorage (an embedded Worker with neither `nodejs_als` nor
  * `nodejs_compat`) nothing is counted and doubles 10..12 read 0: leaving `metrics/singletons` out makes the dashboard
  * say "not reported" rather than show a 0 nobody measured. (Worker entry points wait for AsyncLocalStorage to settle
- * before the handler runs, worker.ts.)
+ * before the handler runs, worker.ts.) `shards-migration-start` is served only under the bucketed catalog's test flag
+ * (catalog §13: no deployed Worker carries it before slice 6b), so a deployed runtime does not list it.
  */
 export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
-  return ADMIN_FEATURES.filter((f) => f !== "metrics/singletons" || singletonScopes);
+  return ADMIN_FEATURES.filter((f) => (f !== "metrics/singletons" || singletonScopes) && (f !== "shards-migration-start" || DIR_TEST_FLAG));
 }
 
 export interface AdminCapabilities {

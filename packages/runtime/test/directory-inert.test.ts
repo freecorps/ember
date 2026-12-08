@@ -60,7 +60,10 @@ describe("the build without the test flag (the one that ships)", () => {
   it("the always-on admin endpoints answer a global layout and an empty quarantine", async () => {
     const m = (await (await call("/api/_ember/shards/migration")).json()) as Record<string, unknown>;
     expect(m).toMatchObject({ ok: true, layout: "global", legacy: "global", legacyFrozenAt: null, quarantined: 0 });
-    // `start` (slice 4a1) is not served without the flag: POST stays 405, with or without a body.
+    // `start` (slice 4a1, level 25) is not served without the flag: not advertised, and POST stays 405, with or without a body.
+    const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
+    expect(caps.level).toBe(25);
+    expect(caps.features).not.toContain("shards-migration-start");
     expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(405);
     expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, n: 32, incarnation: "inc" }) })).status).toBe(405);
     expect(await (await call("/api/_ember/shards/quarantine")).json()).toEqual({ ok: true, entries: [], drops: [], next: null, dropped: [] });
