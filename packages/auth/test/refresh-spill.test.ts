@@ -5,7 +5,7 @@
  * worst-case time against the 100 ms budget, and step 3's gate (the prune probe's grant stays `invalidated`, then
  * `feed-floor` once the spill drains).
  */
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { FEED_TABLE, FOLDED_TABLE, PAGE_SIZE, PRUNE_FOLDED_PER_CALL, pageMacInput, SPILL_CAP_PAGES, SPILL_TABLE, WINDOW_PAGES, type AuthFeedPage, type AuthFeedSpill } from "../src/refresh/feed.ts";
 import { grantSubkeys } from "../src/refresh/mint.ts";
@@ -19,6 +19,10 @@ const fresh = () => env.AUTH_FEED.get(env.AUTH_FEED.idFromName(`spill-${rnd()}`)
 const sql = <T = Record<string, unknown>>(stub: DurableObjectStub, q: string, ...p: unknown[]) =>
   runInDurableObject(stub, (_i, state) => state.storage.sql.exec(q, ...p).toArray() as T[]);
 const count = async (stub: DurableObjectStub, table: string) => Number((await sql<{ n: number }>(stub, `SELECT count(*) AS n FROM "${table}"`))[0]!.n);
+const reboot = async (stub: DurableObjectStub) => {
+  await evictDurableObject(stub);
+  await sql(stub, "SELECT 1");
+};
 const floorOf = async (stub: DurableObjectStub) => Number((await sql<{ value: string }>(stub, `SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'feed_floor'`))[0]!.value);
 const pages = async (stub: FeedStub, from: number) => (await stub.invalidations({ from })) as AuthFeedPage[];
 const filter = async (stub: FeedStub, to: number) => (await stub.invalidations({ spill: to })) as AuthFeedSpill | null;
@@ -151,7 +155,56 @@ describe("the filter after successive folds", () => {
     // A key folded from two pages has a row in each: deleting the older page (cap, prune) leaves the newer one's.
     expect(Number((await sql<{ n: number }>(stub, `SELECT count(*) AS n FROM "${SPILL_TABLE}" WHERE k = 'u:re-1'`))[0]!.n)).toBe(2);
     await addRows(stub, 3 * PAGE_SIZE);
-    await expectExact();
+    const f3 = await expectExact();
+    // The filter a fresh wake builds from scratch (no cache) is the cached one, bit for bit.
+    await reboot(stub);
+    const again = (await filter(stub, 0))!;
+    expect([again.from, again.to, again.bits]).toEqual([f3.from, f3.to, f3.bits]);
+  });
+
+  it("a grant key replaced with the epoch kept (a regenerated grant-key row): every folded page is hashed again under the new Kf", async () => {
+    const stub = fresh();
+    const k1 = await kfOf(stub);
+    const kid1 = (await stub.signingKey()).grant.kid;
+    // Page 0: `u:victim` and `u:only-before`; the window fills, page 0 folds, a filter read hashes it under Kf₁.
+    await addRows(stub, 1, { prefix: "u:victim", mod: 1 });
+    await addRows(stub, 1, { prefix: "u:only-before", mod: 1 });
+    await addRows(stub, WINDOW_PAGES * PAGE_SIZE - 2);
+    const f1 = (await filter(stub, 0))!;
+    expect(f1.kid).toBe(kid1);
+    expect(filterHas(fromB64url(f1.bits), await k1.index("u:victim0"))).toBe(true);
+    const epoch = await sql<{ value: string }>(stub, `SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'feed_epoch'`);
+    // The grant-key row gone: the next boot generates a new `Kr`, and the feed keeps its epoch.
+    await sql(stub, `DELETE FROM "_ember_auth_meta" WHERE "key" = 'grant_keys'`);
+    await reboot(stub);
+    const k2 = await kfOf(stub);
+    const kid2 = (await stub.signingKey()).grant.kid;
+    expect(kid2).not.toBe(kid1);
+    expect(await sql(stub, `SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'feed_epoch'`)).toEqual(epoch);
+    // `u:victim` written again (its user updated, banned) and folded.
+    await addRows(stub, 1, { prefix: "u:victim", mod: 1 });
+    await addRows(stub, PAGE_SIZE);
+    const f2 = (await filter(stub, 0))!;
+    expect(f2.kid).toBe(kid2);
+    expect(await k2.spill(f2)).toBe(true);
+    const bits = fromB64url(f2.bits);
+    // Both keys' bits under Kf₂, the key the filter's MAC names, including the one only the page hashed under Kf₁ held.
+    expect(filterHas(bits, await k2.index("u:victim0"))).toBe(true);
+    expect(filterHas(bits, await k2.index("u:only-before0"))).toBe(true);
+    expect(new Set((await sql<{ kid: string }>(stub, `SELECT kid FROM "${FOLDED_TABLE}"`)).map((r) => r.kid))).toEqual(new Set([kid2]));
+  });
+
+  it("a spill table missing next to the feed (a partial restore) is a gap: a new epoch, the spill empty", async () => {
+    const stub = fresh();
+    await addRows(stub, (WINDOW_PAGES + 1) * PAGE_SIZE);
+    expect(await count(stub, FOLDED_TABLE)).toBe(2);
+    const epoch = (await sql<{ value: string }>(stub, `SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'feed_epoch'`))[0]!.value;
+    await sql(stub, `DROP TABLE "${SPILL_TABLE}"`);
+    await reboot(stub);
+    expect((await sql<{ value: string }>(stub, `SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'feed_epoch'`))[0]!.value).not.toBe(epoch);
+    expect(await count(stub, FOLDED_TABLE)).toBe(0);
+    expect(await count(stub, SPILL_TABLE)).toBe(0);
+    expect((await pages(stub, 0))[0]!.spill).toBeNull();
   });
 });
 

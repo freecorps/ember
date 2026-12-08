@@ -6,6 +6,7 @@ import { withInternalRefreshForTests, withRotationDelayForTests } from "../src/r
 import { defineAuth, resolveAuthConfig, type EmberAuthConfig } from "../src/define.ts";
 import { authStaticSettings, staticSettingsOfResolved } from "../src/settings.ts";
 import { apiKey } from "@better-auth/api-key";
+import { createAuthMiddleware, dispatchAuthEndpoint, getSession } from "better-auth/api";
 import config from "./auth.config.ts";
 import passwordsConfig from "./passwords.config.ts";
 
@@ -97,6 +98,10 @@ export const feedSwitch = {
   claimsHold: undefined as (() => Promise<void>) | undefined,
   /** b3: `ember.claims` also reads `user.image` (a claim on a column `ignoreColumns` leaves out: the drift check). */
   claimsImage: false,
+  /** b3, variant `nested`: the cookie header an app after-hook on `/token` reads another session with (`auth.api`-style dispatch). */
+  nestedCookie: undefined as string | undefined,
+  /** b3, variant `nested`: awaited by an app before-hook on `/token`, after the safe point and before the session read. */
+  beforeHold: undefined as (() => Promise<void>) | undefined,
 };
 export const feedDefaults = { ...feedSwitch };
 const feedFlag: InternalRefreshForTests = {
@@ -179,7 +184,24 @@ const requiredConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
   return { ...c, session: { ...c.session, additionalFields: { deviceLabel: { type: "string", required: true } } } };
 });
-type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey";
+type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested";
+/** An app after-hook that, on `/token`, reads another session through Better Auth's hook pipeline (as `auth.api.getSession` does). */
+const nestedConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
+  return {
+    ...c,
+    hooks: {
+      ...c.hooks,
+      before: createAuthMiddleware(async (ctx) => {
+        if (ctx.path === "/token") await feedSwitch.beforeHold?.();
+      }),
+      after: createAuthMiddleware(async (ctx) => {
+        if (ctx.path !== "/token" || !feedSwitch.nestedCookie) return;
+        await dispatchAuthEndpoint(getSession(), { context: ctx.context, headers: new Headers({ cookie: feedSwitch.nestedCookie }), query: { disableCookieCache: true } } as never);
+      }),
+    },
+  };
+});
 const variantOf = (): Variant => feedSwitch.variant ?? (feedSwitch.rebuild ? "required" : feedSwitch.column ? "column" : "base");
 const VARIANT_CONFIGS: Record<Variant, ReturnType<typeof defineAuth>> = {
   base: feedConfig,
@@ -190,6 +212,9 @@ const VARIANT_CONFIGS: Record<Variant, ReturnType<typeof defineAuth>> = {
   short: sessionVariant({ expiresIn: 3600, updateAge: 600 }),
   defer: sessionVariant({ deferSessionRefresh: true }),
   apikey: apiKeyConfig,
+  /** The JWE cookie-cache strategy (`cd` decrypts `session_data`). */
+  jwe: sessionVariant({ cookieCache: { enabled: true, strategy: "jwe" } }),
+  nested: nestedConfig,
 };
 const feedFactories = new Map<string, EmberAuth>();
 /** The `emberAuth` serving the feed object `name` (its Worker side: `fetch` routes to that object). */

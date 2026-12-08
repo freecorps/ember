@@ -11,6 +11,7 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FEED_TABLE } from "../src/refresh/feed.ts";
+import { symmetricDecodeJWT } from "better-auth/crypto";
 import { hash16, openGrant, type GrantPayload } from "../src/refresh/grant.ts";
 import { REFRESH_HEADER, RESET_HEADER, setCookieValue } from "../src/refresh/issue.ts";
 import { grantSubkeys } from "../src/refresh/mint.ts";
@@ -81,11 +82,11 @@ const expiresAtOf = async (w: World, sid: string) => new Date(String((await sql<
  * Holds the next `ember.claims` call (inside the DO) until `release()`. Plain flags polled on each side's own timers:
  * workerd refuses a DO resuming on a promise the test created (I/O of another context).
  */
-function holdClaims() {
+function holdClaims(at: "claimsHold" | "beforeHold" = "claimsHold") {
   const g = { entered: false, open: false };
   const tick = () => new Promise((r) => setTimeout(r, 2));
-  feedSwitch.claimsHold = async () => {
-    feedSwitch.claimsHold = undefined;
+  feedSwitch[at] = async () => {
+    feedSwitch[at] = undefined;
     g.entered = true;
     while (!g.open) await tick();
   };
@@ -413,3 +414,147 @@ describe("an unreadable grant key in handle (b1-7)", () => {
     expect(err.mock.calls.filter((c) => String(c[0]).includes("grant key unreadable"))).toHaveLength(1);
   });
 });
+
+/** `n` feed rows of filler keys, as the triggers write them (moves the head; enough of them fold pages). */
+const fill = (w: World, n: number) =>
+  sql(w.stub, `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) INSERT INTO "${FEED_TABLE}" (k, at) SELECT 's:fill-' || x, ? FROM c`, n, Date.now());
+const signOutElsewhere = async (w: World) => {
+  const other = new FeedClient(w.name);
+  other.jar = new Map(w.c.jar);
+  expect((await other.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
+};
+
+describe("the final check when the sign-out's row moved (review round 1)", () => {
+  it("its s: row folded into the spill during the request: still Better Auth's 401, no grant", async () => {
+    const w = await world();
+    const hold = holdClaims();
+    const pending = handle(w, "/api/auth/token");
+    await hold.inside();
+    await signOutElsewhere(w);
+    await fill(w, 17 * 4096);
+    expect(await sql(w.stub, `SELECT 1 FROM "${FEED_TABLE}" WHERE k = ?`, `s:${w.session.id}`)).toHaveLength(0);
+    expect(await sql(w.stub, `SELECT 1 FROM "_ember_auth_feed_spill" WHERE k = ?`, `s:${w.session.id}`)).toHaveLength(1);
+    hold.release();
+    const r = await pending;
+    expect(r.status).toBe(401);
+    expect(r.headers.get(REFRESH_HEADER)).toBeNull();
+  });
+
+  it("its s: row pruned during the request (a request that outlived feedRetention): the request runs again, 401, no grant", async () => {
+    const w = await world();
+    const hold = holdClaims();
+    const pending = handle(w, "/api/auth/token");
+    await hold.inside();
+    const h0 = await headOf(w);
+    await signOutElsewhere(w);
+    await fill(w, 17 * 4096);
+    // Past feedRetention: the prune drops the folded page (the sign-out's row with it), then the aged exact pages.
+    feedSwitch.offset += 3 * 3600_000;
+    await w.stub.invalidations({ from: 0 });
+    expect(await sql(w.stub, `SELECT 1 FROM "${FEED_TABLE}" WHERE k = ? UNION ALL SELECT 1 FROM "_ember_auth_feed_spill" WHERE k = ?`, `s:${w.session.id}`, `s:${w.session.id}`)).toHaveLength(0);
+    const floor = Number((await sql<{ value: string }>(w.stub, `SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'feed_floor'`))[0]!.value);
+    expect(floor).toBeGreaterThan(h0 + 1);
+    hold.release();
+    const r = await pending;
+    expect(r.status).toBe(401);
+    expect(r.headers.get(REFRESH_HEADER)).toBeNull();
+    expect(setCookieValue(r.headers.getSetCookie(), "acme.session_data")).toBeNull();
+  });
+
+  it("an api-key session whose history was pruned during the request: the rerun answers as Better Auth does (a JWT), no grant", async () => {
+    feedSwitch.variant = "apikey";
+    const w = await world();
+    const key = ((await w.c.req("/api/auth/api-key/create", { body: { name: "k" } })).json as { key: string }).key;
+    const hold = holdClaims();
+    const pending = handle(w, "/api/auth/token", { headers: { "x-api-key": key, cookie: "" } });
+    await hold.inside();
+    await fill(w, 17 * 4096);
+    feedSwitch.offset += 3 * 3600_000;
+    await w.stub.invalidations({ from: 0 });
+    hold.release();
+    const r = await pending;
+    expect(r.status, r.text).toBe(200);
+    expect((r.json as { token?: string }).token).toBeTruthy();
+    expect(r.headers.get(REFRESH_HEADER)).toBeNull();
+  });
+});
+
+describe("x-ember-grant-reset: identity kept from before the endpoint (review round 1)", () => {
+  it("a sign-out (its own session row deleted by the endpoint) carries the reset", async () => {
+    const w = await world();
+    const r = await handle(w, "/api/auth/sign-out", { opts: { refresh: false }, body: {} });
+    expect(r.status, r.text).toBe(200);
+    expect(r.headers.get(RESET_HEADER)).toBe("1");
+  });
+
+  it("a bearer request (no cookie) that writes its own user carries the reset; another user's bearer write does not reset this one", async () => {
+    const w = await world();
+    const signed = decodeURIComponent(w.c.jar.get("acme.session_token")!);
+    const r = await handle(w, "/api/auth/update-user", { opts: { refresh: false }, headers: { authorization: `Bearer ${signed}`, cookie: "" }, body: { name: "Bearer" } });
+    expect(r.status, r.text).toBe(200);
+    expect(r.headers.get(RESET_HEADER)).toBe("1");
+    // An inbound header of that name (a hook, a client) never passes through on an answer without a reset.
+    const read = await handle(w, "/api/auth/list-sessions", { opts: { refresh: false }, headers: { authorization: `Bearer ${signed}`, cookie: "" } });
+    expect(read.headers.get(RESET_HEADER)).toBeNull();
+  });
+});
+
+describe("cd under the JWE strategy, chunked (review round 1)", () => {
+  it("the digest of the decrypted [session, user, version], the chunks joined", async () => {
+    feedSwitch.variant = "jwe";
+    const w = await world();
+    await sql(w.stub, `UPDATE "user" SET "image" = ? WHERE id = ?`, `https://img.example/${"b".repeat(6000)}`, w.session.userId);
+    const r = await handle(w, "/api/auth/token");
+    expect(r.status).toBe(200);
+    const cookies = r.headers.getSetCookie();
+    expect(cookies.some((c) => c.startsWith("acme.session_data.0="))).toBe(true);
+    const joined = decodeURIComponent(setCookieValue(cookies, "acme.session_data")!);
+    const secret = await runInDurableObject(w.stub, async (i) => (await (i as unknown as { inner: { auth: { $context: Promise<{ secretConfig: unknown }> } } }).inner.auth.$context).secretConfig);
+    const d = (await symmetricDecodeJWT(joined, secret as never, "better-auth-session")) as { session: unknown; user: { image: string }; version?: string };
+    expect(d.user.image).toContain("bbbb");
+    expect((await grantOf(w, r))!.cd).toBe(await hash16(JSON.stringify([d.session, d.user, d.version ?? "1"])));
+  });
+});
+
+describe("the capture binds the outer request's session (review round 1)", () => {
+  it("an app after-hook reading another session through the hook pipeline does not change the grant's session", async () => {
+    feedSwitch.variant = "nested";
+    const a = await world();
+    const b = await world();
+    feedSwitch.nestedCookie = b.c.cookieHeader();
+    // b's object differs from a's: give the hook a session of a's own object, signed in by a second client.
+    const second = new FeedClient(a.name);
+    expect((await second.req("/api/auth/sign-in/email", { body: { email: a.email, password: a.password } })).status).toBe(200);
+    feedSwitch.nestedCookie = second.cookieHeader();
+    const other = (await second.req("/api/auth/get-session")).json as { session: { id: string } };
+    expect(other.session.id).not.toBe(a.session.id);
+    const r = await handle(a, "/api/auth/token");
+    expect(r.status, r.text).toBe(200);
+    const g = (await grantOf(a, r))!;
+    expect(g.sid).toBe(a.session.id);
+    expect(g.th).toBe(await hash16(a.session.token));
+    void b;
+  });
+});
+
+describe("the claims drift check reads rows past h0 (review round 1)", () => {
+  it("a covered write committed after h0 and before the session read explains a claims change: no drift", async () => {
+    feedSwitch.variant = "nested";
+    feedSwitch.claimsImage = true;
+    feedSwitch.ignoreColumns = { user: ["image"] };
+    const w = await world();
+    const prev = (await handle(w, "/api/auth/token")).headers.get(REFRESH_HEADER)!;
+    const before = (await stats(w)).claimsDrift;
+    const hold = holdClaims("beforeHold");
+    const pending = handle(w, "/api/auth/token", { opts: { refresh: true, prev } });
+    await hold.inside();
+    // After h0, before the endpoint reads the session: the image (ignored) and the name (a u: row).
+    await sql(w.stub, `UPDATE "user" SET "image" = 'https://img.example/new.png', "name" = 'Renamed' WHERE id = ?`, w.session.userId);
+    hold.release();
+    const r = await pending;
+    expect(r.status).toBe(200);
+    expect((await openGrant(r.headers.get(REFRESH_HEADER)!, () => w.kg))!.payload.p.img).toBe("https://img.example/new.png");
+    expect((await stats(w)).claimsDrift).toBe(before);
+  });
+});
+
