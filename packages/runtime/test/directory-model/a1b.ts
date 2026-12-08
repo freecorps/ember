@@ -10,8 +10,9 @@
 // period running / the period's attempt in flight / period running and evicted: memory cleared, `hold` set and the
 // alarm armed, AA2; the wake its own step, its boot scan cutting every socket that carries `hold`), its FIFO `pending`,
 // its dedup rows, and per socket (the current one and the one before it) whether it is open, cut, or carries `hold`;
-// on the `sensitive` path, m2's frame awaiting its session check (a separate step, during which a period can end, the
-// socket close, or the attempt register the shard). Channels: client → shard frames per socket in order, shard →
+// on the `sensitive` path, m2's frames awaiting their session checks, one per socket, each completing as its own step
+// (during which a period can end, the socket close, or the attempt register the shard; a check on the current socket
+// never replaces one still pending on the old socket, CodeRabbit review 6238166411). Channels: client → shard frames per socket in order, shard →
 // client frames (`mres`, the 1013 close), and the client-side close of the old socket (`webSocketClose` in flight,
 // ordered after that socket's frames).
 //
@@ -153,7 +154,7 @@ interface State {
   open: number[]; // per socket: open on the shard's side
   cut: number[];
   hold: number[];
-  chk: number; // m2's frame awaiting its session check: 0 none, 1 + socket
+  chk: number; // m2's frames awaiting their session check, a bit per socket (1 the current, 2 the one before it)
   f: number; // the job's one fault used
   // Ghosts.
   first: number; // the mutation that ran first (0 none yet)
@@ -317,7 +318,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
     }
     if (s0.sock === DOWN) {
       // A new socket: the one before the current one must have drained (≤ 2 sockets).
-      const drained = !s0.up.some((u) => u >>> 2 === 1) && !s0.down.some((x) => x >>> 3 === 1) && !s0.pend.some((p) => p >>> 2 === 1) && s0.wc !== 2 && s0.chk !== 2 && !s0.open[1];
+      const drained = !s0.up.some((u) => u >>> 2 === 1) && !s0.down.some((x) => x >>> 3 === 1) && !s0.pend.some((p) => p >>> 2 === 1) && s0.wc !== 2 && !(s0.chk & 2) && !s0.open[1];
       if (drained) {
         add("client:connect", "client", "progress", (st) => {
           const shift = (x: number, bit: number) => (x >>> bit === 0 ? x | (1 << bit) : x);
@@ -325,7 +326,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
           st.down = st.down.map((x) => shift(x, 3));
           st.pend = st.pend.map((p) => shift(p, 2));
           if (st.wc === 1) st.wc = 2;
-          if (st.chk === 1) st.chk = 2;
+          st.chk = (st.chk & 1) << 1; // the old socket's check (drained: none was pending on it)
           st.open = [1, st.open[0]!];
           st.cut = [0, st.cut[0]!];
           st.hold = [0, st.hold[0]!];
@@ -396,7 +397,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
     }
 
     // ---- the shard
-    const busy = (s: number) => s0.chk === 1 + s; // the socket's chain waits on a session check
+    const busy = (s: number) => (s0.chk & (1 << s)) !== 0; // the socket's chain waits on its session check
     // The first frame of each socket: in order per socket, in any order across sockets (two connections; the runtime
     // serializes messages per socket, shard.ts), CodeRabbit r4838031059.
     for (const s of [0, 1]) {
@@ -408,15 +409,17 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
           st.up.splice(j, 1);
           if (!st.open[s]) return;
           if (st.g === EVIC && !st.wk) bootScan(st, s); // the frame wakes the shard: the boot scan runs first
-          if (sc.path === "sensitive" && mid === 2) st.chk = 1 + s;
+          if (sc.path === "sensitive" && mid === 2) st.chk |= 1 << s;
           else enqueue(st, mid, s, false);
         });
       }
     }
-    if (s0.chk) {
-      add("shard:session check done", "shard", "progress", (st) => {
-        const s = st.chk - 1;
-        st.chk = 0;
+    // Each socket's pending check completes on its own (CodeRabbit review 6238166411: one socket's check never
+    // replaces another's).
+    for (const s of [0, 1]) {
+      if (!(s0.chk & (1 << s))) continue;
+      add(`shard:session check done@${s ? "old" : "cur"}`, "shard", "progress", (st) => {
+        st.chk &= ~(1 << s);
         enqueue(st, 2, s, true);
       });
     }
@@ -553,7 +556,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
     show: (s) =>
       `client{m1:${CM[s.c[0]!]}${s.o[0] ? "!" : ""} m2:${CM[s.c[1]!]}${s.o[1] ? "!" : ""} ${SOCK[s.sock]} att${s.att}${s.sl ? " slowed" : ""} k${s.k}${hub ? ` slots[${s.slot.map((x) => SLOT[x]).join(",")}]` : ""}} ` +
       `up[${s.up.map((x) => showFrame(x, 2))}] down[${s.down.map((x) => showFrame(x, 3))}]${s.wc ? ` wsClose@${s.wc === 1 ? "cur" : "old"}` : ""} ` +
-      `shard{${GATE[s.g]}${s.g === EVIC ? (s.wk ? " woken" : " asleep") : ""} pend[${s.pend.map((x) => showFrame(x, 2))}] dedup[${s.d}] open[${s.open}] cut[${s.cut}] hold[${s.hold}]${s.chk ? ` check@${s.chk === 1 ? "cur" : "old"}` : ""}} first:${s.first || "-"}`,
+      `shard{${GATE[s.g]}${s.g === EVIC ? (s.wk ? " woken" : " asleep") : ""} pend[${s.pend.map((x) => showFrame(x, 2))}] dedup[${s.d}] open[${s.open}] cut[${s.cut}] hold[${s.hold}]${s.chk ? ` check@${[s.chk & 1 ? "cur" : "", s.chk & 2 ? "old" : ""].filter(Boolean).join("+")}` : ""}} first:${s.first || "-"}`,
     invariant(s) {
       if (s.first === 2) return "I14: m2 ran before m1 (call order)";
       if (s.v & V_I12) return "I12: a held mutation was not answered within one period";
@@ -583,7 +586,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
       ["pending (sequences over 4 entries)", Array.from({ length: MAX_PEND + 1 }, (_, k) => 4 ** k).reduce((a, b) => a + b, 0)],
       ["dedup rows (3 per mutation)", 9],
       ["sockets: open × cut × hold, 2 sockets", 64],
-      ["session check (none / cur / old)", sc.path === "sensitive" ? 3 : 1],
+      ["session checks (a bit per socket)", sc.path === "sensitive" ? 4 : 1],
       ["fault used", 2],
       ["first runner (ghost)", 3],
     ],
