@@ -413,7 +413,8 @@ export class Publisher {
     return Number(this.meta("pub_intent") ?? 0);
   }
 
-  private ensureTables(): void {
+  /** The log, the meta and the publisher's tables (at `global:main`'s boot: its first commit logs). */
+  ensureTables(): void {
     ensureBroadcastTables(this.db);
     for (const s of PUBLISH_DDL) this.db.exec(s);
   }

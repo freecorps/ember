@@ -1,0 +1,87 @@
+// The replicated tables' publisher without its test flag (#220 slice 1, docs/design/replicated-snapshots.md D-r15):
+// the `runtime` project builds without `__EMBER_REPLICAS_TEST__`, as a deployed Worker does, and binds `EMBER_REPLICAS`
+// (wrangler.test.jsonc). `global:main` with `.replicated()` tables must then run today's push path only: nothing is
+// written to the bucket, no publisher table exists, the push drain delivers to a target, the admin status has no
+// `publish` and capabilities do not list `replicas/publish`. The flag-on behaviour: replicated-publish-shard.test.ts.
+import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { defineSchema, defineShard, defineTable, mutation, query, v, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
+import { setEmberConfig } from "../src/config.ts";
+import { REPLICAS_TEST_FLAG } from "../src/replicated-publish.ts";
+import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
+import { appWithoutScreens } from "./components-app.ts";
+import { sleep } from "./helpers.ts";
+import { config } from "./worker.ts";
+
+const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
+type Db = { insert(table: string, doc: Record<string, unknown>): unknown; query(table: string): { collect(): unknown[] } };
+const inertConfig: EmberConfig = {
+  ...base,
+  app: appWithoutScreens,
+  schema: defineSchema({
+    shards: { team: defineShard({ key: v.string() }) },
+    tables: { rates: defineTable({ base: v.string(), rate: v.number() }).replicated() },
+  }),
+  functions: {
+    t: {
+      putRate: mutation({ args: { base: v.string() }, handler: (ctx: MutationCtx, a: { base: string }) => (ctx.db as unknown as Db).insert("rates", { base: a.base, rate: 1 }) }),
+      rates: query({ handler: (ctx: QueryCtx) => (ctx.db as unknown as Db).query("rates").collect().length }),
+    },
+  },
+};
+
+const byName = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
+let worker: ReturnType<typeof createEmberWorker>;
+async function call(path: string, body?: unknown): Promise<Record<string, unknown>> {
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(
+    new Request(`http://ember${path}`, { method: body === undefined ? "GET" : "POST", headers: { "content-type": "application/json", ...(path.startsWith("/api/_ember/") ? { authorization: "Bearer admin-secret" } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
+    env as never,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return (await res.json()) as Record<string, unknown>;
+}
+
+beforeAll(async () => {
+  worker = createEmberWorker(inertConfig);
+  for (const name of ["global:main", "team:inert"]) {
+    await evictDurableObject(byName(name)).catch((e: unknown) => {
+      if (!/not currently running/.test(String(e))) throw e;
+    });
+  }
+});
+afterAll(() => setEmberConfig(config));
+
+describe("without the test flag (the build that ships)", () => {
+  it("has the flag off and the binding present", () => {
+    expect(REPLICAS_TEST_FLAG).toBe(false);
+    expect(env.EMBER_REPLICAS).toBeDefined();
+  });
+
+  it("global:main pushes as today and writes nothing to EMBER_REPLICAS", async () => {
+    expect(await call("/api/mutation", { fn: "t:putRate", args: { base: "EUR" }, shard: "global:main" })).toMatchObject({ ok: true });
+    // A target registers (its first call) and gets its copy by push.
+    expect(await call("/api/query", { fn: "t:rates", args: {}, shard: "team:inert" })).toMatchObject({ ok: true });
+    let copied = 0;
+    for (let n = 0; n < 300 && copied !== 1; n++) {
+      await runDurableObjectAlarm(byName("global:main"));
+      copied = Number(((await call("/api/query", { fn: "t:rates", args: {}, shard: "team:inert" })) as { value: number }).value);
+      if (copied !== 1) await sleep(10);
+    }
+    expect(copied).toBe(1);
+    expect((await env.EMBER_REPLICAS.list()).objects).toEqual([]);
+    const tables = await runInDurableObject(byName("global:main"), (_i: Shard, s) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE name LIKE '_ember_rep_%'").toArray());
+    expect(tables).toEqual([]);
+    const meta = await runInDurableObject(byName("global:main"), (_i: Shard, s) => s.storage.sql.exec("SELECT k FROM _ember_bcast_meta WHERE k LIKE 'pub_%'").toArray());
+    expect(meta).toEqual([]);
+  });
+
+  it("the admin status has no `publish`, and capabilities do not list `replicas/publish`", async () => {
+    const status = (await call("/api/_ember/replicas?source=global:main")) as { ok: boolean; sources: Record<string, Record<string, unknown>> };
+    expect(status.ok).toBe(true);
+    expect(status.sources["global:main"]).not.toHaveProperty("publish");
+    const caps = (await call("/api/_ember/capabilities")) as { features: string[] };
+    expect(caps.features).not.toContain("replicas/publish");
+  });
+});
