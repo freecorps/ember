@@ -14,7 +14,7 @@
     "typecheck": "tsgo -b packages/*/tsconfig.json",
     "typecheck:tsc": "tsc -b packages/*/tsconfig.json",
     "test": "bun run --filter '*' test",
-    "check": "bun run typecheck && bun run lint:any && bun run lint:singletons && bun run knip && bun run test:scripts && bun run test && bun run --cwd packages/runtime test:model",
+    "check": "bun run typecheck && bun run lint:any && bun run lint:singletons && bun run knip && bun run test:scripts && bun run test && bun run --cwd packages/runtime test:model && bun run --cwd packages/auth test:model",
     "check:changed": "bun scripts/check-changed.ts",
     "knip": "knip --no-progress",
     "test:scripts": "bun test ./scripts/",
