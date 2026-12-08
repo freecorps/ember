@@ -1,0 +1,48 @@
+{
+  "teardown": {
+    "at": "2026-12-08T20:47:17.647Z",
+    "steps": [
+      { "label": "wipe objects through the Worker", "ok": false, "error": "HTTP 403" },
+      {
+        "label": "detach the Custom Domain",
+        "ok": true,
+        "result": { "detached": 1 }
+      },
+      {
+        "label": "the bench DNS record is gone",
+        "ok": true,
+        "result": { "gone": true, "waitedMs": 0 }
+      },
+      {
+        "label": "delete the Worker",
+        "ok": true,
+        "result": { "ok": true, "detail": "deleted" }
+      },
+      {
+        "label": "delete the R2 bucket",
+        "ok": true,
+        "result": { "ok": false, "detail": "404 [{\"code\":10006,\"message\":\"The specified bucket does not exist.\"}]" }
+      },
+      {
+        "label": "verify by listing",
+        "ok": true,
+        "result": {
+          "left": []
+        }
+      }
+    ],
+    "inventoryAfter": {
+      "totals": { "workers": 27, "r2Buckets": 9, "doNamespaces": 17, "queues": 6, "d1": 6 },
+      "emberBench": {
+        "workers": [],
+        "r2Buckets": [],
+        "doNamespaces": [],
+        "queues": [],
+        "d1": []
+      }
+    },
+    "dnsAfter": { "records": 72, "hostnames": 42, "sha256OfSortedHostnames": "d754d481dbff48d9fe89d144f87dd89629196767d10b0757a631690efa872513" },
+    "dnsUnchanged": true,
+    "left": []
+  }
+}
