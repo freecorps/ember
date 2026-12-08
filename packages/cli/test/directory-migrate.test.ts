@@ -410,7 +410,7 @@ describe("--abort (§9.1 Abort) and --dry-run", () => {
     await expect(w.run({ acceptQuarantined: true })).rejects.toThrow(/crash at open/);
     expect(w.rt.s).toMatchObject({ state: "open", marker: true });
     expect((await w.record())!).toMatchObject({ step: "opening" });
-    await expect(w.run({ abort: true })).rejects.toThrow(/open was sent and may have run; run `ember shards directory migrate --env prod --yes` to finish it/);
+    await expect(w.run({ abort: true })).rejects.toThrow(/the migration is open: there is no rollback.*; run `ember shards directory migrate --env prod --yes` to finish it/);
     expect(w.deploys.filter((d) => d.version)).toEqual([]);
     // The plain re-run completes `open` idempotently (the runtime's reopen branch).
     expect(await w.run({ acceptQuarantined: true })).toMatchObject({ step: "done" });
@@ -419,6 +419,44 @@ describe("--abort (§9.1 Abort) and --dry-run", () => {
     await w.reg.exec("UPDATE environments SET dir_migrate = json_set(json_remove(dir_migrate, '$.openedAt'), '$.step', 'verified') WHERE project = ? AND env = ?", P, E);
     await expect(w.run({ abort: true })).rejects.toThrow(/the migration is open: there is no rollback/);
     expect(w.deploys.filter((d) => d.version)).toEqual([]);
+  });
+
+  it("Gitar: a resumed --abort still redeploys the previous version the first attempt failed to (the secret's deploy ran, pausedAt unsaved)", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    const secret = w.deps.deploySecret;
+    w.deps.deploySecret = async (a) => {
+      await secret(a);
+      throw new Error("crash after the deploy");
+    };
+    await expect(w.run()).rejects.toThrow(/crash after the deploy/);
+    expect((await w.record())!).toMatchObject({ step: "started" });
+    expect((await w.record())!.pausedAt).toBeUndefined();
+    const previous = w.deps.deployVersion;
+    w.deps.deployVersion = async () => {
+      throw new Error("the redeploy failed");
+    };
+    await expect(w.run({ abort: true })).rejects.toThrow(/the redeploy failed/);
+    expect((await w.record())!).toMatchObject({ step: "aborting", abortFrom: "started" });
+    w.deps.deployVersion = previous;
+    await w.run({ abort: true });
+    expect(w.deploys.filter((d) => d.version)).toEqual([{ version: "v1" }]);
+    expect(w.rt.s.deployed).toBe(false);
+    expect((await w.record())!).toMatchObject({ step: "aborted" });
+  });
+
+  it("Gitar: an open refused before the marker leaves the record at opening; --abort proceeds once the runtime says moved: false", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    const real = w.deps.admin.fetch!;
+    w.deps.admin.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST" && String(init.body).includes('"open":true')) w.rt.s.deployed = false; // the secret gone: not_deployed
+      return real(input, init);
+    }) as typeof fetch;
+    await expect(w.run()).rejects.toThrow(/not_deployed/);
+    expect((await w.record())!).toMatchObject({ step: "opening" });
+    expect(w.rt.s).toMatchObject({ marker: false, state: "closed" });
+    await w.run({ abort: true });
+    expect((await w.record())!).toMatchObject({ step: "aborted" });
+    expect(w.rt.s).toMatchObject({ rootRecord: null, state: null });
   });
 
   it("a run stopped before its bookmark never sent start: --abort asks nothing of the runtime, frees the lock", async () => {

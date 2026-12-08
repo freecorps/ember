@@ -48,6 +48,8 @@ export interface MigrateRecord {
   keepLegacy?: boolean;
   /** `--abort`'s own progress: 1 = the previous version deployed, 2 = the root dropped its record, 3 = the registry cleared. */
   abortStep?: number;
+  /** The step the abort started from, kept across its resumes (what it must undo; Gitar on #351). */
+  abortFrom?: MigrateRecord["step"];
 }
 
 export interface MigrateDeps {
@@ -398,21 +400,24 @@ async function abort(deps: MigrateDeps, o: MigrateOptions, rec: MigrateRecord | 
   if (rec.openedAt !== undefined || rec.step === "opened" || rec.step === "done") throw new MigrateError(opened);
   // `open` may have run though its answer was lost (#351 M1): nothing is deployed before the runtime says it did not.
   const finish = `; run \`ember shards directory migrate --env ${env} --yes\` to finish it`;
-  if (rec.step === "opening") throw new MigrateError(`${where}: the migration's open was sent and may have run${finish}`);
   if (rec.step !== "locked") {
     const s = await adminRequest<Status>(deps.admin, "GET", "/api/_ember/shards/migration");
     if (s.moved === true || s.state === "open") throw new MigrateError(`${opened}${s.moved === true && rec.step !== "aborting" ? finish : ""}`);
+    // The marker is written before the root opens: only a runtime that says `moved: false` proves an `open` did not run.
+    if (rec.step === "opening" && s.moved !== false) throw new MigrateError(`${where}: the migration's open was sent and may have run${finish}`);
   }
   if (!o.yes) throw new MigrateError(`--abort deploys the previously deployed version (${rec.previousVersion ?? "unknown"}) to 100%, wipes what the copy wrote, and returns ${where} to the global layout: pass --yes`);
   const lock = await takeLock(deps, rec);
   const save = (patch: Partial<MigrateRecord>) => saveRecord(deps, lock, (rec = { ...rec!, ...patch }));
-  const was = rec.step;
+  // Kept in the record before anything runs, so a resumed abort undoes what the first attempt had to (an abort record
+  // from before this field: unknown, so the redeploy runs).
+  const from = rec.step === "aborting" ? rec.abortFrom : rec.step;
   try {
-    await save({ step: "aborting", holder: lock.holder });
+    await save({ step: "aborting", holder: lock.holder, ...(from ? { abortFrom: from } : {}) });
     const stepped = rec.abortStep ?? 0;
     if (stepped < 1) {
       // Only once the layout secret may have been deployed (step 4 started) is there a version to undo.
-      if (was === "started" || rec.pausedAt !== undefined) {
+      if ((from !== "locked" && from !== "bookmarked") || rec.pausedAt !== undefined) {
         if (!rec.previousVersion) throw new MigrateError(`${where}: the version deployed before the migration is unknown; deploy it by hand, then --abort again`);
         await deps.deployVersion(rec.previousVersion);
         log(`  deployed ${rec.previousVersion} again (no layout secret)`);
@@ -422,8 +427,8 @@ async function abort(deps: MigrateDeps, o: MigrateOptions, rec: MigrateRecord | 
     // The root's record, then every bucket's rows, 32 per call (#351 B1, M2). A run that stopped before its bookmark
     // never sent `start`: the runtime holds nothing of it, so there is nothing to ask.
     if (rec.abortStep! < 2) {
-      for (let from: number | null = was === "locked" ? null : 0; from !== null; ) {
-        from = (await adminRequest<{ next: number | null }>(deps.admin, "POST", "/api/_ember/shards/migration", { abort: true, incarnation: rec.incarnation, n: rec.n, from })).next;
+      for (let at: number | null = from === "locked" ? null : 0; at !== null; ) {
+        at = (await adminRequest<{ next: number | null }>(deps.admin, "POST", "/api/_ember/shards/migration", { abort: true, incarnation: rec.incarnation, n: rec.n, from: at })).next;
       }
       await save({ abortStep: 2 });
     }
