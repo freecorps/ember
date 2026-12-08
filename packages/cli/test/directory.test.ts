@@ -96,6 +96,13 @@ describe("`ember shards directory` options", () => {
       const e = await main(args).then(() => null, (x: unknown) => x);
       expect(String(e), args.join(" ")).not.toMatch(/Unknown option/);
     }
+    // `--quarantine` reads an environment's registry: with --url it is refused, never answered for another environment.
+    for (const args of [
+      ["shards", "directory", "status", "--url", "http://127.0.0.1:8787", "--quarantine"],
+      ["shards", "directory", "status", "--quarantine", "--env", "prod", "--url", "http://127.0.0.1:8787"],
+    ]) {
+      await expect(main(args), args.join(" ")).rejects.toThrow("shards directory status --quarantine reads the registry of an environment: pass --env, not --url");
+    }
   });
 
   it("`--kind` is refused by `shards directory`, which scopes nothing by kind, and still taken by `shards ls` (CodeRabbit r4833492316)", async () => {

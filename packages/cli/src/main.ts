@@ -140,7 +140,7 @@ Commands:
   shards directory status [--env name | --url URL] [--json] [--quarantine]
                                           The bucketed shard catalog's layout (the directory root's record, the
                                           legacy catalog's extent; read-only); --quarantine: the names the migration
-                                          could not copy (registry)
+                                          could not copy (registry; --env only)
   shards directory migrate --env name [--yes] [--dry-run | --abort | --unlock | --drop-legacy]
                           [--accept-quarantined] [--keep-legacy]
                                           Bucket the environment's shard catalog under a short planned pause of
@@ -750,6 +750,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const own = positionals[1] === "status" ? ["quarantine"] : positionals[1] === "migrate" ? ["yes", "dry-run", "abort", "unlock", "accept-quarantined", "keep-legacy", "drop-legacy"] : [];
         const other = Object.keys(values).find((k) => k in directoryOptions && !(k in sharedOptions) && !own.includes(k));
         if (other) throw new TypeError(`Unknown option '--${other}'`);
+        // `--quarantine` reads the registry of an --env: a --url names no environment, so it is refused, never dropped.
+        if ("quarantine" in values && values.quarantine && values.url) throw new Error("shards directory status --quarantine reads the registry of an environment: pass --env, not --url");
       }
       const project = loadProject();
       if (sub === "directory") return await shardsDirectory(project, positionals.slice(1), values);
