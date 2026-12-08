@@ -235,7 +235,7 @@ const NAMES = ["Ana", "Bo", "Zoë Ñandú", "李雷", "O'Brien \"Q\"", "x".repea
 const CLAIM_FUNCTIONS: Array<{ name: string; fn: Claims | undefined }> = [
   { name: "none", fn: undefined },
   { name: "role and nested", fn: (s) => ({ role: s.user.email.startsWith("a") ? "admin" : "member", meta: { tier: 2, tags: ["a", "é"] } }) },
-  { name: "every registered name", fn: (s) => ({ iss: "evil", sub: "someone-else", aud: "x", exp: 9_999_999_999, nbf: 1, iat: 1, jti: "j", kept: s.session.id.length }) },
+  { name: "every registered name", fn: (s) => ({ iss: "evil", sub: "someone-else", aud: "x", exp: 9_999_999_999, nbf: 1, iat: 1, jti: "j", sid: "another-session", kept: s.session.id.length }) },
   { name: "overrides a built-in", fn: (s) => ({ email: s.user.email.toUpperCase(), emailVerified: "maybe", n: null }) },
   { name: "org copy", fn: (s) => ({ orgCopy: (s.session.activeOrganizationId as string | null | undefined) ?? "none" }) },
 ];
@@ -296,6 +296,9 @@ describe("Worker minter = Better Auth's getJwtToken (differential, random sessio
         expect(payload).not.toHaveProperty("nbf");
         expect(payload).not.toHaveProperty("jti");
         expect(w).not.toHaveProperty("nbf");
+        // `sid` is Ember's (the session's id), whatever `claims` returns.
+        expect(typeof payload.sid).toBe("string");
+        expect(payload.sid).not.toBe("another-session");
         // Both verify against the JWKS Better Auth publishes.
         const set = createLocalJWKSet(await d.jwks());
         await expect(jwtVerify(doToken, set, { issuer, audience: issuer })).resolves.toBeTruthy();
