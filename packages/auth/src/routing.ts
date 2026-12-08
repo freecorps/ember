@@ -95,12 +95,13 @@ export type PlaceKey = CryptoKey;
 
 /** Imports `K_place` from 32 raw bytes, or their base64url / hex text. */
 export async function importPlaceKey(raw: Uint8Array | string): Promise<PlaceKey> {
-  const bytes = typeof raw === "string" ? decodeKey(raw) : raw;
+  // A copy: its own ArrayBuffer (never a shared one), and the caller's array is not kept.
+  const bytes: Uint8Array<ArrayBuffer> = typeof raw === "string" ? decodeKey(raw) : new Uint8Array(raw);
   if (bytes.length !== 32) throw new Error("auth: the placement key K_place is 32 bytes");
   return crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 }
 
-function decodeKey(s: string): Uint8Array {
+function decodeKey(s: string): Uint8Array<ArrayBuffer> {
   if (/^[0-9a-f]{64}$/i.test(s)) return Uint8Array.from(s.match(/../g)!, (h) => parseInt(h, 16));
   const b64 = s.replace(/-/g, "+").replace(/_/g, "/");
   try {
