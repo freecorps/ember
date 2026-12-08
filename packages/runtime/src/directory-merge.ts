@@ -8,8 +8,9 @@
 //   across buckets, `org2:z` < `org:a` by name).
 // - Duplicates (the dual read: a row in a bucket and in the legacy table) are merged on the full identity (kind AND
 //   key), keeping the earliest `registeredAt`, before `next` is decided.
-// - Each call (first attempt, refill, retry) spends one subrequest of the invocation's budget, and none is made that
-//   would leave fewer than 2 unspent (DD3): the page then fails with `reason: "subrequests"`. Up to 3 attempts per
+// - Each call (first attempt, refill, retry) is a Durable Object RPC and spends one of the invocation's 1,000 (the
+//   platform's cap, measured in docs/spikes/remote/catalog-r18.md), and none is made that would leave fewer than 2
+//   unspent (DD3): the page then fails with `reason: "subrequests"` (the reason's name predates R18). Up to 3 attempts per
 //   call (backoff 50, 200 ms), then the page fails with `reason: "directory"`: never a partial page.
 // - A legacy call times out after 30 s per attempt, and a page that merges the legacy source fails once 5 minutes
 //   passed since its occupancy read was sent (CR5, DD11); a late reply is discarded, never merged.
@@ -39,22 +40,31 @@ export interface MergeSource<R extends CatalogRow> {
   fetch(after: string | null, limit: number): Promise<SourcePage<R>>;
 }
 
-/** Subrequests kept unspent for the caller (DD3): enough to record a failure and schedule a continuation. */
-export const SUBREQUEST_RESERVE = 2;
+/**
+ * The platform's cap on Durable Object RPCs per invocation (catalog §6.1, §14; measured in
+ * docs/spikes/remote/catalog-r18.md): the 1,001st fails with "Too many API requests by single Worker invocation", and so
+ * does every later one. It is separate from the Worker's `limits.subrequests` (Free 50, Paid 10,000), which counts
+ * `fetch` calls and does not move it. The catalog reader makes no `fetch`.
+ */
+export const DO_RPC_CAP = 1_000;
+
+/** Durable Object RPCs kept unspent for the caller (DD3): enough to record a failure and schedule a continuation. */
+export const RPC_RESERVE = 2;
 
 /**
- * An invocation's subrequest budget (catalog §6.1, X-m6): the cap and what was spent. The runtime counts every shard
- * call an action makes through it; the reader takes one per call and refuses a call that would leave fewer than
- * {@link SUBREQUEST_RESERVE} unspent.
+ * An invocation's Durable Object RPC budget against {@link DO_RPC_CAP} (catalog §6.1, X-m6): the cap and what was
+ * spent. The runtime counts every shard RPC an action invocation makes through it (the queue consumer's claim and
+ * settle included); the reader takes one per call and refuses a call that would leave fewer than {@link RPC_RESERVE}
+ * unspent.
  */
-export class SubrequestBudget {
+export class RpcBudget {
   constructor(
     readonly cap: number,
     public spent = 0,
   ) {}
-  /** Spends one subrequest, or returns false (nothing spent) when that would leave fewer than the reserve. */
+  /** Spends one RPC, or returns false (nothing spent) when that would leave fewer than the reserve. */
   take(): boolean {
-    if (this.cap - this.spent - 1 < SUBREQUEST_RESERVE) return false;
+    if (this.cap - this.spent - 1 < RPC_RESERVE) return false;
     this.spent++;
     return true;
   }
@@ -106,16 +116,16 @@ function unavailableOf(e: unknown): EmberError | null {
 }
 
 /**
- * One call with its retries (§6.1): each attempt takes a subrequest first (none taken: `subrequests`), a legacy attempt
+ * One call with its retries (§6.1): each attempt takes one RPC of the budget first (none taken: `subrequests`), a legacy attempt
  * races its 30 s timeout, and on a page with a deadline (it merges the legacy source) no call starts and no reply is
  * used after it. After the last attempt: `directory`.
  */
-export async function attempt<T>(name: string, call: () => Promise<T>, budget: SubrequestBudget, t: MergeTiming, legacy = false): Promise<T> {
+export async function attempt<T>(name: string, call: () => Promise<T>, budget: RpcBudget, t: MergeTiming, legacy = false): Promise<T> {
   let last: unknown;
   for (let i = 0; i < MERGE_ATTEMPTS; i++) {
     if (i > 0) await t.sleep(t.backoffMs[i - 1] ?? t.backoffMs.at(-1) ?? 0);
     if (t.deadline !== null && t.now() >= t.deadline) throw unavailable("directory", `the shard catalog page passed its deadline reading ${name}; retry`);
-    if (!budget.take()) throw unavailable("subrequests", `the shard catalog page needs more subrequests than this invocation has left (${budget.spent} of ${budget.cap} spent, ${SUBREQUEST_RESERVE} kept); list a smaller page or continue in another invocation`);
+    if (!budget.take()) throw unavailable("subrequests", `the shard catalog page needs more Durable Object calls than this invocation has left (${budget.spent} of ${budget.cap} spent, ${RPC_RESERVE} kept); list a smaller page or continue in another invocation`);
     try {
       const out = await (legacy ? withTimeout(call(), t.legacyAttemptMs, name) : call());
       // A reply after the page's deadline is never merged (CR5, DD11): the page fails.
@@ -160,7 +170,7 @@ export interface MergeOptions {
   after: string | null;
   /** `kinds=all`: the full-name order and full-name cursors. */
   all: boolean;
-  budget: SubrequestBudget;
+  budget: RpcBudget;
   timing: MergeTiming;
   /** @internal Tests: each source's `m` (model E forces refills with 1), and the heap's order (the seeded CR4 bug). */
   test?: { limit?: (s: number) => number; order?: (a: CatalogRow, b: CatalogRow) => number };
@@ -179,7 +189,7 @@ export async function mergePage<R extends CatalogRow>(sources: readonly MergeSou
   const m = (i: number) => o.test?.limit?.(i) ?? sourceLimit(sources[i]!.legacy, o.limit, k);
   const fetch = (i: number, after: string | null) => attempt(sources[i]!.name, () => sources[i]!.fetch(after, m(i)), o.budget, o.timing, sources[i]!.legacy);
 
-  // First pages, at most 32 in flight; every slot takes its subrequest before its call (attempt).
+  // First pages, at most 32 in flight; every slot takes its RPC from the budget before its call (attempt).
   const buf: R[][] = new Array(sources.length);
   const more: boolean[] = new Array(sources.length).fill(false);
   let next = 0;

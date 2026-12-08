@@ -15,7 +15,7 @@
 //   GET  /r18/noop           the CPU baseline
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "../../../../packages/server/src/index.ts";
 import { dirLayoutOf } from "../../../../packages/runtime/src/directory.ts";
-import { SubrequestBudget } from "../../../../packages/runtime/src/directory-merge.ts";
+import { RpcBudget } from "../../../../packages/runtime/src/directory-merge.ts";
 import { readCatalogPage, type LegacyReader } from "../../../../packages/runtime/src/directory-reader.ts";
 import { createEmberWorker as create, authOutbox, lazyActions, Shard, System } from "../../../../packages/runtime/src/worker-entry.ts";
 
@@ -90,7 +90,7 @@ async function r18(req: Request, env: Env, url: URL): Promise<Response> {
   if (p === "page") {
     const kind = url.searchParams.get("kind") ?? "t";
     const limit = Number(url.searchParams.get("limit") ?? 1000);
-    const budget = new SubrequestBudget(Number(url.searchParams.get("cap") ?? 50));
+    const budget = new RpcBudget(Number(url.searchParams.get("cap") ?? 50));
     const gm = stub(env, "global:main") as unknown as LegacyReader;
     try {
       const page = await readCatalogPage(env as never, layout, gm, { kind }, { after: url.searchParams.get("after"), limit, budget });

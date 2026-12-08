@@ -41,8 +41,8 @@ import type { aiSearch, ExternalIndexRpc, SearchDeps, vectorSearch } from "./ai-
 import type { JobInput, MutationOutcome } from "./shard.ts";
 import { stringify } from "./wire.ts";
 import { dirLayoutOf, type LegacyDirectoryPage } from "./directory.ts";
-import { SubrequestBudget } from "./directory-merge.ts";
-import { readCatalogPage, subrequestCap } from "./directory-reader.ts";
+import type { RpcBudget } from "./directory-merge.ts";
+import { invocationBudget, readCatalogPage, readerLimits } from "./directory-reader.ts";
 
 /** What an action needs from a shard: the Shard DO's RPC surface (a stub, or the DO itself). */
 export interface ShardApi extends FileRpc, ExternalIndexRpc {
@@ -58,16 +58,21 @@ export interface ShardApi extends FileRpc, ExternalIndexRpc {
   legacyPage(o?: { after?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
 }
 
+/** The platform's refusal past its Durable Object RPC cap, word for word (docs/spikes/remote/catalog-r18.md). */
+export const DO_RPC_CAP_ERROR = "Too many API requests by single Worker invocation.";
+
 /**
- * Counts every call made through `api` against the invocation's subrequest budget (catalog §6.1, X-m6): each one is an
- * RPC to a Durable Object, which the design budgets as a subrequest.
+ * Counts every call made through `api` against the invocation's Durable Object RPC budget (catalog §6.1, X-m6): each
+ * one is an RPC, which the platform caps per invocation. Under the tests' `readerLimits.standIn`, a call past the cap
+ * throws the platform's error, as Cloudflare does (and so does every later one).
  */
-function counted(api: ShardApi, budget: SubrequestBudget): ShardApi {
+function counted<T extends object>(api: T, budget: RpcBudget): T {
   return new Proxy(api, {
     get(target, prop) {
       const v = Reflect.get(target, prop) as unknown;
       if (typeof v !== "function") return v;
       return (...args: unknown[]) => {
+        if (readerLimits.standIn && budget.spent >= budget.cap) return Promise.reject(new Error(`${DO_RPC_CAP_ERROR} (ember test stand-in: ${budget.cap} calls)`));
         budget.spent++;
         // Reflect.apply, never `v.apply`: on an RPC stub's method, `apply` is a remote property like any other.
         return Reflect.apply(v as (...a: unknown[]) => unknown, target, args);
@@ -179,8 +184,11 @@ export function lazyBrowser(env: Record<string, unknown>, importBrowser: () => P
 }
 
 export class ActionRunner {
-  /** This invocation's subrequests (catalog §6.1): every shard call below spends one, and the catalog reader its own. */
-  private readonly budget: SubrequestBudget;
+  /**
+   * This invocation's Durable Object RPCs (catalog §6.1): every shard RPC below spends one, the catalog reader its own,
+   * and the queue consumer its claim and settle (`count`).
+   */
+  private readonly budget: RpcBudget;
   private readonly shardApi: (shard: string) => ShardApi;
 
   constructor(
@@ -188,9 +196,19 @@ export class ActionRunner {
     private readonly env: EmberEnv,
     /** Uncounted: the catalog reader spends the budget per call itself. */
     private readonly rawApi: (shard: string) => ShardApi,
+    /**
+     * `local`: the shard whose calls are not RPCs (an action job run by its own shard reaches it directly), so they
+     * are not counted. `budget`: an invocation's budget shared by several runners (one alarm running several jobs).
+     */
+    o: { local?: string; budget?: RpcBudget } = {},
   ) {
-    this.budget = new SubrequestBudget(subrequestCap(env));
-    this.shardApi = (shard) => counted(rawApi(shard), this.budget);
+    this.budget = o.budget ?? invocationBudget();
+    this.shardApi = (shard) => (shard === o.local ? rawApi(shard) : counted(rawApi(shard), this.budget));
+  }
+
+  /** `api`'s calls counted against this invocation's RPC budget (the queue consumer's claim and settle). */
+  count<T extends object>(api: T): T {
+    return counted(api, this.budget);
   }
 
   /** Visibility/type check, same rules as queries and mutations (contracts.md). */
@@ -398,7 +416,7 @@ export class ActionRunner {
   /**
    * `ctx.shards` (PLAN §22 L5): the shard catalog and a bounded fan-out over it. A page reads `global:main`'s legacy
    * table, or, for a reader that knows the `buckets` layout, the merge of the occupied buckets (catalog §6.1). It is
-   * retried within the invocation's subrequest budget, then throws `Unavailable` (`reason: "directory"` or
+   * retried within the invocation's Durable Object RPC budget, then throws `Unavailable` (`reason: "directory"` or
    * `"subrequests"`). `list("global")` is answered here, with no RPC.
    */
   private shards(identity: Identity | null, scope: Scope, system: boolean): ShardsApi {

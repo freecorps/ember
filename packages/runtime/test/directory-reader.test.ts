@@ -1,15 +1,16 @@
 // The bucketed shard catalog's readers, slice 3 (#218, docs/design/catalog.md §6.1, §6.2, §13 rows 3a/3b), under the
 // test flag (the `catalog` project): the merge of the root's occupied buckets with global:main's legacy table, refills,
 // full-identity dedup keeping the earliest `registeredAt`, the full-name order of `kinds=all` (CR4), the legacy
-// source's 30 s attempt timeout and the 5-minute page deadline (CR5, DD11), retries inside the subrequest budget with
-// 2 in reserve and `Unavailable` (`directory`, `subrequests`), `GET /api/_ember/shards?kinds=all`,
-// `capabilities.directory`, and `ctx.shards` over the merge. The flag-off build is test/directory-inert.test.ts.
+// source's 30 s attempt timeout and the 5-minute page deadline (CR5, DD11), retries inside the invocation's Durable
+// Object RPC budget with 2 in reserve and `Unavailable` (`directory`, `subrequests`), the budget exhausted the way the
+// platform exhausts it (R18), `GET /api/_ember/shards?kinds=all`, `capabilities.directory`, and `ctx.shards` over the
+// merge. The flag-off build is test/directory-inert.test.ts.
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { action, bucketOf, compareCodePoints, DIR_PROTOCOL, parseDirLayout, query, unsafeRef, v, type ActionCtx, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirTest } from "../src/directory.ts";
-import { LEGACY_ATTEMPT_MS, LEGACY_PAGE_MS, MERGE_BACKOFF_MS, SubrequestBudget, type CatalogRow } from "../src/directory-merge.ts";
-import { readCatalogPage, readerLimits, subrequestCap, type CatalogRange, type LegacyReader } from "../src/directory-reader.ts";
+import { DO_RPC_CAP, LEGACY_ATTEMPT_MS, LEGACY_PAGE_MS, MERGE_BACKOFF_MS, RpcBudget, type CatalogRow } from "../src/directory-merge.ts";
+import { invocationBudget, readCatalogPage, readerLimits, type CatalogRange, type LegacyReader } from "../src/directory-reader.ts";
 import { ActionRunner, type EmberConfig, type Shard, type ShardApi } from "../src/index.ts";
 import { BROADCAST_DDL } from "../src/replicated.ts";
 import { shardStub as runtimeShardStub } from "../src/stubs.ts";
@@ -54,7 +55,7 @@ function expected(rows: Row[], all: boolean): CatalogRow[] {
   return out.sort(all ? (a, b) => compareCodePoints(a.shard, b.shard) : (a, b) => compareCodePoints(a.key, b.key));
 }
 
-const read = (range: CatalogRange, after: string | null, limit: number, budget = new SubrequestBudget(10_000), layout: DirLayout | null = LAYOUT) =>
+const read = (range: CatalogRange, after: string | null, limit: number, budget = new RpcBudget(10_000), layout: DirLayout | null = LAYOUT) =>
   readCatalogPage(env as never, layout, gm() as unknown as LegacyReader, range, { after, limit, budget });
 
 /** Every page of `range` at `limit`, checking the page rule (≤ limit rows, `next` = the last row's cursor iff more). */
@@ -163,7 +164,7 @@ describe("the merge with the root (catalog §6.1)", () => {
   });
 });
 
-describe("timeouts, retries and the subrequest budget (catalog §6.1)", () => {
+describe("timeouts, retries and the Durable Object RPC budget (catalog §6.1)", () => {
   /** A kind of 3 shards in 3 buckets, in both sources: a page costs 1 (root) + 3 (buckets) + 1 (legacy) calls. */
   async function three(): Promise<string> {
     const kind = freshKind("rb");
@@ -182,14 +183,14 @@ describe("timeouts, retries and the subrequest budget (catalog §6.1)", () => {
     const kind = await three();
     readerLimits.legacyAttemptMs = 40;
     dirTest.legacyDelayMs = 150;
-    const budget = new SubrequestBudget(100);
+    const budget = new RpcBudget(100);
     const t0 = Date.now();
     expect(await reason(read({ kind }, null, 10, budget))).toMatchObject({ code: "Unavailable", reason: "directory", message: expect.stringMatching(/global:main could not be read after 3 attempts \(global:main did not answer within 40 ms\)/) });
     // Three attempts with the 50 and 200 ms backoff between them.
     expect(Date.now() - t0).toBeGreaterThanOrEqual(3 * 40 + 250);
     expect(budget.spent).toBe(1 + 3 + 3);
     // A reader without the layout reads today's way: the slow answer is waited for.
-    expect((await read({ kind }, null, 10, new SubrequestBudget(100), null)).shards).toHaveLength(3);
+    expect((await read({ kind }, null, 10, new RpcBudget(100), null)).shards).toHaveLength(3);
   });
 
   it("a page that merges the legacy source fails once its deadline (from the occupancy read's send) passed; a late reply is discarded", async () => {
@@ -205,18 +206,18 @@ describe("timeouts, retries and the subrequest budget (catalog §6.1)", () => {
   it("retries a failed call within the page (3 attempts), then fails with reason directory", async () => {
     const kind = await three();
     dirTest.failLegacy = 2;
-    const budget = new SubrequestBudget(100);
+    const budget = new RpcBudget(100);
     expect((await read({ kind }, null, 10, budget)).shards).toHaveLength(3);
     expect(budget.spent).toBe(1 + 3 + 3);
     dirTest.failLegacy = 3;
     expect(await reason(read({ kind }, null, 10))).toMatchObject({ code: "Unavailable", reason: "directory", message: expect.stringMatching(/after 3 attempts \(injected legacy read failure/) });
     // Today's path (no layout) retries the same way inside the budget: one call per attempt.
     dirTest.failLegacy = 2;
-    const today = new SubrequestBudget(100);
+    const today = new RpcBudget(100);
     expect((await read({ kind }, null, 10, today, null)).shards).toHaveLength(3);
     expect(today.spent).toBe(3);
     dirTest.failLegacy = 3;
-    expect(await reason(read({ kind }, null, 10, new SubrequestBudget(100), null))).toMatchObject({ code: "Unavailable", reason: "directory" });
+    expect(await reason(read({ kind }, null, 10, new RpcBudget(100), null))).toMatchObject({ code: "Unavailable", reason: "directory" });
   });
 
   it("a reader without the layout refuses a retired catalog under kinds=all instead of returning its partial legacy rows", async () => {
@@ -227,7 +228,7 @@ describe("timeouts, retries and the subrequest budget (catalog §6.1)", () => {
       shardDirectory: async () => ({ shards: [], next: null }),
       legacyPage: async (o) => (sent.push(o), { shards: [{ shard: "org:a", kind: "org", key: "a", registeredAt: 1, retired: true }], next: null, legacy: "retired" }),
     };
-    const page = readCatalogPage(env as never, null, retired, { all: true }, { after: null, limit: 10, budget: new SubrequestBudget(10_000) });
+    const page = readCatalogPage(env as never, null, retired, { all: true }, { after: null, limit: 10, budget: new RpcBudget(10_000) });
     await expect(page).rejects.toMatchObject({ code: "Unavailable", data: { reason: "directory" } });
     expect(sent).toEqual([{ after: null, limit: 10, p: DIR_PROTOCOL }]);
   });
@@ -244,27 +245,27 @@ describe("timeouts, retries and the subrequest budget (catalog §6.1)", () => {
     expect(page).toMatchObject({ legacy: "global", next: page.shards[0]!.shard });
   });
 
-  it("the cap is the EMBER_SUBREQUESTS var when it is a positive integer, else the Paid default", () => {
-    expect(subrequestCap({})).toBe(10_000);
-    expect(subrequestCap({ EMBER_SUBREQUESTS: "50" })).toBe(50);
-    expect(subrequestCap({ EMBER_SUBREQUESTS: 100_000 })).toBe(100_000);
-    for (const bad of ["0", "-5", "1e3", "12x", "", 1.5, 0]) expect(subrequestCap({ EMBER_SUBREQUESTS: bad })).toBe(10_000);
+  it("the cap is the platform's Durable Object RPC cap, 1,000 per invocation (R18), and no var moves it", () => {
+    expect(DO_RPC_CAP).toBe(1_000);
+    expect(readerLimits.rpcs).toBe(DO_RPC_CAP);
+    expect(invocationBudget()).toMatchObject({ cap: 1_000, spent: 0 });
+    expect(readerLimits.standIn).toBe(false);
   });
 
-  it("spends one subrequest per call and keeps 2 unspent: the call that would take them fails the page with reason subrequests", async () => {
+  it("spends one RPC per call and keeps 2 unspent: the call that would take them fails the page with reason subrequests", async () => {
     const kind = await three();
     // 5 calls fit a cap of 7 (2 kept).
-    const fits = new SubrequestBudget(7);
+    const fits = new RpcBudget(7);
     expect((await read({ kind }, null, 10, fits)).shards).toHaveLength(3);
     expect(fits.spent).toBe(5);
     // A cap of 6: the fifth call would leave 1.
-    const short = new SubrequestBudget(6);
+    const short = new RpcBudget(6);
     expect(await reason(read({ kind }, null, 10, short))).toMatchObject({ code: "Unavailable", reason: "subrequests" });
     expect(short.spent).toBe(4);
     expect(short.cap - short.spent).toBe(2);
     // A retry is a call too: one failure at a cap of 7 needs a sixth call, which would leave 1.
     dirTest.failLegacy = 1;
-    const retry = new SubrequestBudget(7);
+    const retry = new RpcBudget(7);
     expect(await reason(read({ kind }, null, 10, retry))).toMatchObject({ code: "Unavailable", reason: "subrequests" });
     expect(retry.cap - retry.spent).toBe(2);
   });
@@ -312,6 +313,80 @@ describe("ctx.shards, the admin listing and capabilities over the reader", () =>
     expect(legacyCalls.map((c) => (c.args[1] as { limit: number }).limit)).toEqual([4]);
     dirTest.failLegacy = 3;
     expect(await runner.run("rd:page", { kind }, "rd:x", null, { internal: true })).toMatchObject({ ok: false, error: { code: "Unavailable", data: { reason: "directory" } } });
+  });
+
+  it("an exhausted budget behaves as the platform's (R18): every RPC counts, the cap's next call and every later one fail with the platform's error, the reader keeps 2", async () => {
+    // Under the tests' stand-in for Cloudflare's per-invocation cap (Miniflare enforces none). A page over one kind in
+    // all 32 buckets and the legacy table costs 1 (root) + 32 + 1 (legacy) = 34 calls; the action makes its write-ahead
+    // stand-in, the page, one call per listed shard and its end call, all RPCs (it runs in the Worker, as the queue
+    // consumer runs it).
+    dirTest.layout = SECRET;
+    readerLimits.standIn = true;
+    const kind = freshKind("bx");
+    const rows = Array.from({ length: N }, (_, b) => names(kind, 2, b)).flat().map((shard, i) => ({ shard, registeredAt: i }));
+    await inBuckets(rows);
+    await inLegacy(rows.slice(0, 8));
+    const page = action({
+      args: { kind: v.string() },
+      handler: async (ctx: ActionCtx, a: { kind: string }) => {
+        const call = async (h: { runQuery: ActionCtx["runQuery"] }) => {
+          try {
+            // A query every shard of the test Worker knows (the test's own functions exist only in this runner).
+            await h.runQuery(unsafeRef<"query">("messages:list"), { channel: "budget" });
+            return "ok";
+          } catch (e) {
+            return String((e as Error).message);
+          }
+        };
+        const start = await call(ctx);
+        let shards: string[] = [];
+        let list = "ok";
+        try {
+          shards = (await ctx.shards.list(a.kind, { limit: 1000 })).shards.map((x) => x.shard);
+        } catch (e) {
+          list = String((e as { data?: { reason?: string } }).data?.reason ?? (e as Error).message);
+        }
+        const per: string[] = [];
+        for (const s of shards) per.push(await call(ctx.onShard(s)));
+        const end = await call(ctx);
+        return { start, list, listed: shards.length, ok: per.filter((x) => x === "ok").length, refused: per.find((x) => x !== "ok") ?? null, end, after: [await call(ctx), await call(ctx)] };
+      },
+    });
+    const cfg: EmberConfig = { ...config, functions: { ...(config.functions as Record<string, unknown>), rd: { page } } };
+    const raw = (s: string) => runtimeShardStub(env as never, cfg.schema.manifest, s) as unknown as ShardApi;
+    const run = async (rpcs: number, o: { local?: string; budget?: RpcBudget } = {}, e: object = env) => {
+      readerLimits.rpcs = rpcs;
+      const out = await new ActionRunner(cfg, e as never, raw, o).run("rd:page", { kind }, "rd:x", null, { internal: true });
+      expect(out.ok).toBe(true);
+      return (out as { value: { start: string; list: string; listed: number; ok: number; refused: string | null; end: string; after: string[] } }).value;
+    };
+    const REFUSED = /^Too many API requests by single Worker invocation\./;
+    // 1 + 34 + 64 + 1 = 100 calls fit a cap of 100 exactly; the 101st and every later one are refused.
+    let r = await run(100);
+    expect(r).toMatchObject({ start: "ok", list: "ok", listed: 64, ok: 64, refused: null, end: "ok" });
+    expect(r.after).toEqual([expect.stringMatching(REFUSED), expect.stringMatching(REFUSED)]);
+    // One fewer: only the end call runs past the cap, so the page records nothing (§9.6: the watchdog finds it open).
+    r = await run(99);
+    expect(r).toMatchObject({ list: "ok", ok: 64, refused: null, end: expect.stringMatching(REFUSED) });
+    // The shard calls run out mid-page: 80 − 35 = 45 succeed, the 46th and the end call are refused.
+    r = await run(80);
+    expect(r).toMatchObject({ list: "ok", listed: 64, ok: 45, refused: expect.stringMatching(REFUSED), end: expect.stringMatching(REFUSED) });
+    // The reader stops itself first: with 36, after the write-ahead and 33 listing calls the next would leave 1, so the
+    // page throws `subrequests` with 2 left, and the caller can still record it and schedule a continuation.
+    r = await run(36);
+    expect(r).toMatchObject({ start: "ok", list: "subrequests", listed: 0, end: "ok" });
+    expect(r.after).toEqual(["ok", expect.stringMatching(REFUSED)]);
+    // The cap is the platform's, whatever the env says.
+    r = await run(1_000, {}, { ...(env as object), EMBER_SUBREQUESTS: "50" });
+    expect(r).toMatchObject({ list: "ok", ok: 64, end: "ok", after: ["ok", "ok"] });
+    // A shard-run action reaches its own shard without an RPC: those calls are not counted (99 is then enough).
+    r = await run(99, { local: "rd:x" });
+    expect(r).toMatchObject({ start: "ok", list: "ok", ok: 64, end: "ok", after: ["ok", "ok"] });
+    // One invocation's runners share its budget (an alarm turn running several jobs).
+    const shared = new RpcBudget(130);
+    expect((await run(1_000, { budget: shared })).end).toBe("ok");
+    expect(shared.spent).toBe(102);
+    expect(await run(1_000, { budget: shared })).toMatchObject({ start: "ok", list: "subrequests" });
   });
 
   it("GET /api/_ember/shards?kinds=all: a page that cannot be read answers 503 directory_unavailable", async () => {

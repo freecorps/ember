@@ -10,7 +10,7 @@
 
 import { describe, expect, test } from "vitest";
 import { compareCodePoints, EmberError } from "@freecorps/ember-server";
-import { mergePage, orderOf, SUBREQUEST_RESERVE, SubrequestBudget, type CatalogRow, type MergeSource, type MergeTiming } from "../../src/directory-merge.ts";
+import { mergePage, orderOf, RPC_RESERVE, RpcBudget, type CatalogRow, type MergeSource, type MergeTiming } from "../../src/directory-merge.ts";
 
 /** mulberry32: a small seeded generator (each case replays from its seed). */
 function rng(seed: number): () => number {
@@ -131,7 +131,7 @@ async function check(c: Case, bug?: (a: CatalogRow, b: CatalogRow) => number): P
     }));
     let clock = 0;
     const timing: MergeTiming = { now: () => clock, sleep: async (ms) => void (clock += ms), backoffMs: [50, 200], legacyAttemptMs: 1_000_000, deadline: null };
-    const budget = new SubrequestBudget(c.cap);
+    const budget = new RpcBudget(c.cap);
     const test = { ...(c.m !== null ? { limit: () => c.m! } : {}), ...(bug ? { order: bug } : {}) };
     let got: { rows: CatalogRow[]; next: string | null };
     try {
@@ -141,14 +141,14 @@ async function check(c: Case, bug?: (a: CatalogRow, b: CatalogRow) => number): P
       if (!(e instanceof EmberError) || e.code !== "Unavailable") return end(`page ${page}: threw ${String(e)}`, page);
       const reason = (e.data as { reason?: string }).reason;
       if (sourceCalls !== budget.spent) return end(`page ${page}: ${sourceCalls} calls but ${budget.spent} subrequests spent`, page);
-      if (reason === "subrequests") return end(budget.cap - budget.spent !== SUBREQUEST_RESERVE ? `page ${page}: subrequests with ${budget.cap - budget.spent} left` : null, page, "subrequests");
+      if (reason === "subrequests") return end(budget.cap - budget.spent !== RPC_RESERVE ? `page ${page}: subrequests with ${budget.cap - budget.spent} left` : null, page, "subrequests");
       if (reason === "directory") return end(failedThrice ? null : `page ${page}: directory without a call failing 3 times`, page, "directory");
       return end(`page ${page}: reason ${String(reason)}`, page);
     }
     calls += sourceCalls;
     if (failedThrice) return end(`page ${page}: a call failed 3 times, the page succeeded`, page);
     if (sourceCalls !== budget.spent) return end(`page ${page}: ${sourceCalls} calls but ${budget.spent} subrequests spent`, page);
-    if (budget.cap - budget.spent < SUBREQUEST_RESERVE) return end(`page ${page}: fewer than 2 subrequests left`, page);
+    if (budget.cap - budget.spent < RPC_RESERVE) return end(`page ${page}: fewer than 2 subrequests left`, page);
     const rest = want.filter((row) => after(c, row, cur));
     const expectRows = rest.slice(0, c.limit);
     const expectNext = rest.length > c.limit ? cursorOf(c, expectRows.at(-1)!) : null;

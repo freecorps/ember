@@ -3,7 +3,7 @@
 //
 // - A reader that does not know `buckets` (no layout secret: every `global` environment, and every deployed Worker
 //   until the bucket-support marker of slice 6b) reads `global:main`'s legacy table as today, with today's RPC and
-//   answer (K1); the call is retried inside the invocation's subrequest budget and fails with `Unavailable`.
+//   answer (K1); the call is retried inside the invocation's Durable Object RPC budget and fails with `Unavailable`.
 // - A reader that knows `buckets` starts every page with the root's occupancy read, then merges the occupied buckets
 //   and, while the root's `legacy` is below `retired`, the legacy table (directory-merge.ts). A root without the
 //   method, or one that answers without `p` (a split with code that predates the root), sends the page to the legacy
@@ -12,7 +12,7 @@
 import { DIR_PROTOCOL, type DirLayout } from "@freecorps/ember-server";
 import type { EmberEnv } from "./config.ts";
 import { legacyRank, type DirAnswer, type DirOccupancyAnswer, type DirPageArgs, type DirShardRow, type LegacyDirectoryPage } from "./directory.ts";
-import { attempt, LEGACY_ATTEMPT_MS, LEGACY_PAGE_MS, MERGE_BACKOFF_MS, mergePage, SourceRefused, unavailable, type CatalogRow, type MergeSource, type MergeTiming, type SourcePage, type SubrequestBudget } from "./directory-merge.ts";
+import { attempt, DO_RPC_CAP, LEGACY_ATTEMPT_MS, LEGACY_PAGE_MS, MERGE_BACKOFF_MS, mergePage, SourceRefused, unavailable, type CatalogRow, type MergeSource, type MergeTiming, type SourcePage, RpcBudget } from "./directory-merge.ts";
 import { dirStub, rootStub } from "./stubs.ts";
 
 /** What the reader asks `global:main` (its counted stub, or the Shard itself). */
@@ -22,26 +22,24 @@ export interface LegacyReader {
 }
 
 /**
- * @internal The reader's limits: the invocation's subrequest cap (the Paid default; the platform reports no budget, so
- * this is what the reader assumes, catalog §6.1, §14) and the legacy timings. Tests lower them.
+ * @internal The reader's limits: the invocation's Durable Object RPC cap ({@link DO_RPC_CAP}, measured, catalog §6.1,
+ * §14) and the legacy timings. Tests lower them. `standIn`, tests only: the runtime refuses an action's RPC past `rpcs`
+ * with the platform's own error, as Cloudflare does past its cap (Miniflare enforces none), so a test can exhaust a
+ * small budget the way a real invocation exhausts the real one.
  */
-export const readerLimits: { subrequests: number; legacyAttemptMs: number; legacyPageMs: number; backoffMs: readonly number[] } = {
-  subrequests: 10_000,
+export const readerLimits: { rpcs: number; standIn: boolean; legacyAttemptMs: number; legacyPageMs: number; backoffMs: readonly number[] } = {
+  rpcs: DO_RPC_CAP,
+  standIn: false,
   legacyAttemptMs: LEGACY_ATTEMPT_MS,
   legacyPageMs: LEGACY_PAGE_MS,
   backoffMs: MERGE_BACKOFF_MS,
 };
 
 /**
- * The invocation's subrequest cap the reader budgets against (catalog §6.1, X-m6): the `EMBER_SUBREQUESTS` var when it
- * is a positive integer (set it to the Worker's `limits.subrequests` on a Paid plan that raised it, or to 50 on Free),
- * else {@link readerLimits}' default (10,000, the Paid default). The platform reports no budget, so this is declared.
+ * A new invocation's RPC budget (catalog §6.1, X-m6): the platform's cap, not configurable. The platform reports no
+ * remaining budget, so the runtime counts the calls it makes itself.
  */
-export function subrequestCap(env: object): number {
-  const raw = (env as { EMBER_SUBREQUESTS?: unknown }).EMBER_SUBREQUESTS;
-  const n = typeof raw === "string" && /^[1-9]\d{0,8}$/.test(raw) ? Number(raw) : typeof raw === "number" && Number.isInteger(raw) && raw > 0 ? raw : null;
-  return n ?? readerLimits.subrequests;
-}
+export const invocationBudget = (): RpcBudget => new RpcBudget(readerLimits.rpcs);
 
 /** One kind (`ctx.shards.list`, one kind of the admin listing), or every kind by full shard name (`kinds=all`). */
 export type CatalogRange = { kind: string } | { all: true };
@@ -82,7 +80,7 @@ function legacyFetch(gm: LegacyReader, range: CatalogRange, p: number | undefine
  * `kinds=all`) and `next` iff a distinct row follows. `layout`: the `buckets` layout the reader knows (null: today's
  * path). Every call spends `budget`. Throws `Unavailable` (`directory`, `subrequests`, `protocol` or `catalog-moved`).
  */
-export async function readCatalogPage(env: EmberEnv, layout: DirLayout | null, gm: LegacyReader, range: CatalogRange, o: { after: string | null; limit: number; budget: SubrequestBudget }): Promise<CatalogPage> {
+export async function readCatalogPage(env: EmberEnv, layout: DirLayout | null, gm: LegacyReader, range: CatalogRange, o: { after: string | null; limit: number; budget: RpcBudget }): Promise<CatalogPage> {
   if (!layout) return legacyOnly(gm, range, o, undefined);
   // The deadline counts from right before the occupancy read is sent, not from its answer (DD11).
   const t0 = Date.now();
@@ -121,7 +119,7 @@ export async function readCatalogPage(env: EmberEnv, layout: DirLayout | null, g
 }
 
 /** The legacy table alone: today's path (no `p`), or a bucket-aware reader's fallback (with `p`, refusing `retired`). */
-async function legacyOnly(gm: LegacyReader, range: CatalogRange, o: { after: string | null; limit: number; budget: SubrequestBudget }, p: number | undefined): Promise<CatalogPage> {
+async function legacyOnly(gm: LegacyReader, range: CatalogRange, o: { after: string | null; limit: number; budget: RpcBudget }, p: number | undefined): Promise<CatalogPage> {
   // The 30 s attempt timeout only for a bucket-aware reader (§13 slice 3a, always-on item 7): today's path is unchanged.
   const page = await attempt("global:main", () => legacyFetch(gm, range, p)(o.after, o.limit), o.budget, timing(null), p !== undefined);
   // Any answer that names its phase (a reader with `p`, and every `kinds=all` page, which always sends one): a retired

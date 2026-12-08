@@ -14,8 +14,7 @@ import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirRootStatus, type LegacyDirectoryPage } from "./directory.ts";
-import { SubrequestBudget } from "./directory-merge.ts";
-import { readCatalogPage, subrequestCap, type CatalogRange } from "./directory-reader.ts";
+import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
 import { CALLER_MAX, QUARANTINE_PAGE, type LegacyStatus, type QuarantineDrop, type QuarantineEntry } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
@@ -742,7 +741,7 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
   const limit = limitText === null ? SHARDS_PAGE_MAX : Number(limitText);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > SHARDS_PAGE_MAX) return deps.error(400, "bad_request", `limit must be 1..${SHARDS_PAGE_MAX}`);
   const cursor = url.searchParams.get("cursor");
-  const budget = new SubrequestBudget(subrequestCap(deps.env));
+  const budget = invocationBudget();
   const layout = dirLayoutOf(deps.env);
   const read = (range: CatalogRange, after: string | null, n: number) => readCatalogPage(deps.env, layout, deps.stub(REPLICATED_SOURCE), range, { after, limit: n, budget });
   try {

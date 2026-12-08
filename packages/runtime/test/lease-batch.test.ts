@@ -10,6 +10,7 @@ import type { ActionJobMessage } from "../src/config.ts";
 import { api, shardStub, sleep } from "./helpers.ts";
 import { leaseDeadline } from "../src/worker.ts";
 import worker, { probes } from "./worker.ts";
+import { readerLimits } from "../src/directory-reader.ts";
 
 async function until<T>(f: () => Promise<T>, ok: (v: T) => boolean, timeoutMs = 3000): Promise<T> {
   const end = Date.now() + timeoutMs;
@@ -114,6 +115,26 @@ describe("leased action jobs, per shard and batch", () => {
     await sleep(300);
     expect(await labels(shard)).toEqual(["quick", "slow"]);
     expect((await shardStub(shard).inspect()).jobs).toEqual([]);
+  });
+
+  it("the batch's claim and settle are RPCs of its invocation, counted under the cap its actions share (catalog §6.1, R18)", async () => {
+    // Under the tests' stand-in for the platform's per-invocation Durable Object RPC cap: the claim (1) and the two
+    // jobs' mutations (2, 3) fit a cap of 3, and the settle, the 4th call, is refused before it reaches the shard.
+    const limits = { ...readerLimits };
+    try {
+      readerLimits.standIn = true;
+      for (const [cap, settles] of [[3, 0], [4, 1]] as const) {
+        const shard = `leaseb:cap${cap}`;
+        readerLimits.rpcs = cap;
+        const msgs = await dispatched(shard, "actions:record", [`${cap}-1`, `${cap}-2`]);
+        const { env: e, calls } = countingEnv();
+        await deliverBatch(msgs, e);
+        expect(await labels(shard)).toEqual([`${cap}-1`, `${cap}-2`]);
+        expect({ claims: calls.filter((c) => c === "claimActionJobs").length, settles: calls.filter((c) => c === "settleActionJobs").length }).toEqual({ claims: 1, settles });
+      }
+    } finally {
+      Object.assign(readerLimits, limits);
+    }
   });
 
   it("one claim and one settle RPC per shard for the whole batch (was one of each per message)", async ({ annotate }) => {

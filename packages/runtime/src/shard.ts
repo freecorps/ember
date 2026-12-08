@@ -75,6 +75,8 @@ import {
   type LocalSearch,
 } from "./ai-indexes.ts";
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
+import type { RpcBudget } from "./directory-merge.ts";
+import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
   DEFAULT_CREATE_ENGINE,
@@ -4036,10 +4038,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.armAlarm(undefined, true);
   }
 
-  /** Actions run from this shard: calls to this shard skip the RPC hop. */
+  /**
+   * The current alarm turn's Durable Object RPC budget (catalog §6.1): one invocation, so the action jobs it runs one
+   * after another share the platform's cap.
+   */
+  private alarmBudget: RpcBudget | null = null;
+
+  /** Actions run from this shard: calls to this shard skip the RPC hop, so they are not counted against the cap. */
   private actionRunner(): ActionRunner {
     const self: ShardApi = this;
-    return new ActionRunner(this.cfg, this.env, (shard) => (shard === this.shardName ? self : (shardStub(this.env, this.cfg.schema.manifest, shard) as unknown as ShardApi)));
+    const raw = (shard: string) => (shard === this.shardName ? self : (shardStub(this.env, this.cfg.schema.manifest, shard) as unknown as ShardApi));
+    return new ActionRunner(this.cfg, this.env, raw, { ...(this.shardName ? { local: this.shardName } : {}), ...(this.alarmBudget ? { budget: this.alarmBudget } : {}) });
   }
 
   override async alarm(): Promise<void> {
@@ -4048,6 +4057,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // setAlarm because its target equals the one that just fired.
     this.lastArmed = undefined;
     this.resetAlarmCache();
+    this.alarmBudget = invocationBudget();
     let ran = 0;
     try {
       if (this.refused) {
@@ -4111,6 +4121,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } catch (e) {
       console.error("ember: alarm failed", e);
     }
+    this.alarmBudget = null;
     this.lastArmed = undefined;
     this.resetAlarmCache();
     this.armAlarm();
