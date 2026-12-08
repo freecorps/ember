@@ -1,6 +1,7 @@
 // `ember shards directory status` (#218, docs/design/catalog.md §9.2, §15 row 33): the bucketed shard catalog's layout
 // as the runtime reports it (`GET /api/_ember/shards/migration`). Read-only.
 
+import type { LossFacts, LossRow } from "./directory-losses.ts";
 import { adminRequest, AdminApiError, type AdminTarget } from "./shards.ts";
 
 export interface MigrationStatus {
@@ -22,6 +23,8 @@ export interface MigrationStatus {
   state?: "closed" | "open" | null;
   /** Level 27: `global:main` keeps its legacy table after `open` (`migrate --keep-legacy`). */
   keepLegacy?: boolean;
+  /** Level 29 (#218 slice 5a′): the root's loss counters and its newest loss rows; null before any loss, absent before level 29. */
+  losses?: LossFacts | null;
   note?: string;
 }
 
@@ -30,6 +33,29 @@ type Answer = { [K in keyof MigrationStatus]?: unknown } & { copy?: { maxRowid?:
 
 const isCount = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
 const isText = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const isTime = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** The root's loss facts as answered; any field that does not fit makes the whole status unreadable (a lossy read never looks complete). */
+function lossesOf(v: unknown, bad: (field: string) => never): LossFacts | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  const o = v as { since?: unknown; acked?: unknown; rows?: unknown };
+  if (typeof v !== "object" || !isCount(o.since) || !isCount(o.acked) || !Array.isArray(o.rows)) return bad("losses");
+  const rows: LossRow[] = o.rows.map((x: Record<string, unknown>) => {
+    const kind = x?.kind === "legacy" || x?.kind === "bump" ? x.kind : bad("losses");
+    if (!isCount(x.loss) || !isText(x.cause) || !isText(x.scope) || !isTime(x.at)) return bad("losses");
+    const gen = x.gen === null || x.gen === undefined ? null : isCount(x.gen) ? x.gen : bad("losses");
+    const deployedAt = x.deployedAt === null || x.deployedAt === undefined ? null : isTime(x.deployedAt) ? x.deployedAt : bad("losses");
+    const refined = x.refined === "new" || x.refined === "reset" ? x.refined : null;
+    return {
+      loss: x.loss, cause: x.cause, kind, scope: x.scope, gen, at: x.at, deployedAt, ackFast: x.ackFast === true,
+      ...(typeof x.rebuilt === "boolean" ? { rebuilt: x.rebuilt } : {}),
+      ...(typeof x.conservative === "boolean" ? { conservative: x.conservative } : {}),
+      ...(x.refined !== undefined ? { refined } : {}),
+    };
+  });
+  return { since: o.since, acked: o.acked, rows };
+}
 
 /**
  * The answer as a {@link MigrationStatus}, or an error naming the field that does not fit: a status that cannot be
@@ -46,7 +72,8 @@ function migrationStatusOf(raw: Answer): MigrationStatus {
   const dirDoId = raw.dirDoId === null || raw.dirDoId === undefined ? null : isText(raw.dirDoId) ? raw.dirDoId : bad("dirDoId");
   const maxRowid = isCount(raw.maxRowid) ? raw.maxRowid : isCount(raw.copy?.maxRowid) ? raw.copy.maxRowid : null;
   const state = raw.state === "closed" || raw.state === "open" ? raw.state : raw.state === null ? null : raw.state === undefined ? undefined : bad("state");
-  return { layout, n, incarnation, root, dirDoId, maxRowid, ...(state !== undefined ? { state } : {}), ...(typeof raw.keepLegacy === "boolean" ? { keepLegacy: raw.keepLegacy } : {}), ...(isText(raw.note) ? { note: raw.note } : {}) };
+  const losses = lossesOf(raw.losses, bad);
+  return { layout, n, incarnation, root, dirDoId, maxRowid, ...(state !== undefined ? { state } : {}), ...(losses !== undefined ? { losses } : {}), ...(typeof raw.keepLegacy === "boolean" ? { keepLegacy: raw.keepLegacy } : {}), ...(isText(raw.note) ? { note: raw.note } : {}) };
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -79,6 +106,7 @@ export function formatDirectoryStatus(s: MigrationStatus | null): string {
     `legacy      ${s.maxRowid === null ? "unknown" : `max rowid ${s.maxRowid}`} (global:main's catalog table${s.keepLegacy ? ", kept: --keep-legacy" : ""})`,
   ];
   if (s.state) lines.push(`state       ${s.state}${s.state === "closed" ? " (a migration pauses shard registrations: `ember shards directory migrate` resumes it)" : ""}`);
+  if (s.losses) lines.push(`losses      ${s.losses.since > s.losses.acked ? `LOSSY: loss ${s.losses.since} recorded, acknowledged up to ${s.losses.acked} (\`ember shards directory ack-loss ${s.losses.since}\`)` : `${s.losses.since} recorded, all acknowledged`}`, ...s.losses.rows.map((r) => `  ${String(r.loss).padStart(4)}  ${r.cause}  scope ${r.scope}  ${new Date(r.at).toISOString()}${r.loss <= s.losses!.acked ? `  acknowledged${r.ackFast ? " (fast)" : ""}` : ""}`));
   if (s.note) lines.push(`note        ${s.note}`);
   return lines.join("\n");
 }

@@ -44,6 +44,8 @@ function runtime(legacy: string[]) {
     calls: [] as string[],
     /** Throws on the call whose label matches (once). */
     failOn: null as string | null,
+    /** The root's loss mirror (`POST /shards/losses`, registry bound: records carry their number, acks merge). */
+    losses: null as { since: number; acked: number; rows: Array<Record<string, unknown>> } | null,
   };
   const hash = (items: Array<{ shard: string; at: number }>) => {
     const h = new DocSetHash();
@@ -72,9 +74,24 @@ function runtime(legacy: string[]) {
       if (!s.rootRecord) return fail("verify:buckets", "not_adopted");
       return answer("verify:buckets", { ok: true, ...hash([...s.buckets].map(([shard, at]) => ({ shard, at }))), held: s.held, unoccupied: s.unoccupied, next: null, dirDoId: s.dirDoId, state: s.state });
     }
+    if (url.pathname === "/api/_ember/shards/losses") {
+      if (!s.rootRecord) return fail("losses", "not_adopted");
+      const l = (s.losses ??= { since: 0, acked: 0, rows: [] });
+      const rec = body.record as Record<string, unknown> | undefined;
+      if (rec) {
+        if (typeof rec.loss !== "number") return fail("losses:record", "registry_allocates");
+        if (!l.rows.some((r) => r.cause === rec.cause)) l.rows.push({ ...rec, ackFast: false });
+        l.since = Math.max(l.since, rec.loss);
+        return answer("losses:record", { ok: true, loss: rec.loss, since: l.since, acked: l.acked });
+      }
+      const ack = body.ack as { loss: number; fast?: boolean };
+      l.acked = Math.max(l.acked, ack.loss);
+      l.since = Math.max(l.since, ack.loss);
+      return answer("losses:ack", { ok: true, since: l.since, acked: l.acked });
+    }
     if (url.pathname !== "/api/_ember/shards/migration") throw new Error(`unexpected ${url.pathname}`);
     if (init?.method !== "POST") {
-      return answer("status", { ok: true, layout: s.rootRecord ? "buckets" : "global", n: s.rootRecord?.n ?? null, incarnation: s.rootRecord?.incarnation ?? null, root: "decided", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: s.state, keepLegacy: s.keep, moved: s.marker });
+      return answer("status", { ok: true, layout: s.rootRecord ? "buckets" : "global", n: s.rootRecord?.n ?? null, incarnation: s.rootRecord?.incarnation ?? null, root: "decided", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: s.state, keepLegacy: s.keep, moved: s.marker, ...(s.rootRecord ? { losses: s.losses } : {}) });
     }
     if (body.start) {
       if (s.rootRecord && s.rootRecord.incarnation !== body.incarnation) return fail("start", "bad_request", 400);
@@ -298,6 +315,32 @@ describe("migrate, start to finish (§9.1)", () => {
     const losses = await w.reg.exec("SELECT loss, cause, kind, scope FROM dir_losses");
     expect(losses).toEqual([{ loss: 1, cause: `flip:${rec.incarnation}`, kind: "legacy", scope: "all" }]);
     expect((await w.reg.exec("SELECT dir_loss_since FROM environments"))[0]!.dir_loss_since).toBe(1);
+    // Mirrored to the root (slice 5a′, BB5): its `/shards` answers 503 directory_lossy until `ack-loss 1`.
+    expect(w.rt.s.losses).toMatchObject({ since: 1, acked: 0, rows: [{ loss: 1, cause: `flip:${rec.incarnation}`, kind: "legacy", scope: "all", gen: null }] });
+  });
+
+  it("lossy: the root's answer to the mirror is lost: the run stops at `opening`, the re-run re-sends the same loss (one number, one row)", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.lossy = true;
+    w.rt.s.failOn = "losses:record";
+    await expect(w.run()).rejects.toThrow(/crash at losses:record/);
+    expect((await w.record())!.step).toBe("opening");
+    expect(await w.reg.exec("SELECT loss FROM dir_losses")).toEqual([{ loss: 1 }]);
+    await w.run();
+    expect((await w.record())!.loss).toBe(1);
+    expect(await w.reg.exec("SELECT loss FROM dir_losses")).toEqual([{ loss: 1 }]);
+    expect(w.rt.s.losses).toMatchObject({ since: 1, rows: [{ loss: 1 }] });
+  });
+
+  it("lossy, seeded (V9): the root allocated losses before the registry was bound: they are adopted and the flip loss numbers above them", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.lossy = true;
+    w.rt.s.losses = { since: 4, acked: 3, rows: [{ loss: 4, cause: "bump:2", kind: "bump", scope: "all", gen: 2, at: 50, deployedAt: 60, ackFast: false }] };
+    await w.run();
+    expect((await w.record())!.loss).toBe(5);
+    expect(await w.reg.exec("SELECT loss, cause FROM dir_losses ORDER BY loss")).toEqual([{ loss: 4, cause: "bump:2" }, { loss: 5, cause: `flip:${(await w.record())!.incarnation}` }]);
+    expect(await w.reg.exec("SELECT dir_loss_since, dir_loss_acked FROM environments")).toEqual([{ dir_loss_since: 5, dir_loss_acked: 3 }]);
+    expect(w.rt.s.losses).toMatchObject({ since: 5, acked: 3 });
   });
 
   it("--keep-legacy reaches open; --drop-legacy clears it later (only once open)", async () => {

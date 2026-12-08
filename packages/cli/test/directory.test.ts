@@ -63,6 +63,19 @@ describe("ember shards directory status", () => {
     expect(formatDirectoryStatus(unknown)).toMatch(/root\s+unknown[\s\S]*note\s+the directory root could not be read/);
   });
 
+  it("level 29 (#218 slice 5a′): the root's losses are read, every field checked; a lossy directory says which loss to acknowledge", async () => {
+    const row = { loss: 2, cause: "flip:inc", kind: "legacy", scope: "all", gen: null, at: Date.UTC(2027, 0, 1), deployedAt: null, ackFast: false };
+    const lossy = { ...BUCKETS, losses: { since: 2, acked: 1, rows: [row] } };
+    const s = await directoryStatus(fakeWorker({ status: [lossy] }).target);
+    expect(s).toEqual(lossy);
+    expect(formatDirectoryStatus(s)).toMatch(/losses\s+LOSSY: loss 2 recorded, acknowledged up to 1 \(`ember shards directory ack-loss 2`\)\n\s+2  flip:inc  scope all  2027-01-01T00:00:00.000Z$/);
+    expect(formatDirectoryStatus({ ...BUCKETS, losses: { since: 2, acked: 2, rows: [{ ...row, ackFast: true }] } })).toMatch(/losses\s+2 recorded, all acknowledged\n.*acknowledged \(fast\)$/);
+    expect(await directoryStatus(fakeWorker({ status: [{ ...BUCKETS, losses: null }] }).target)).toEqual({ ...BUCKETS, losses: null });
+    for (const bad of [{ since: -1, acked: 0, rows: [] }, { since: 1, acked: 0 }, { since: 1, acked: 0, rows: [{ ...row, kind: "other" }] }, { since: 1, acked: 0, rows: [{ ...row, at: "x" }] }, "lossy"]) {
+      await expect(directoryStatus(fakeWorker({ status: [{ ...BUCKETS, losses: bad }] }).target), JSON.stringify(bad)).rejects.toThrow(/answered an unexpected losses/);
+    }
+  });
+
   it("buckets: the layout record and the root", async () => {
     const text = formatDirectoryStatus(BUCKETS);
     expect(text).toMatch(/layout\s+buckets \(n = 32, incarnation inc\)/);

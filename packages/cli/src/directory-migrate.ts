@@ -11,6 +11,8 @@
 
 import { randomBytes } from "node:crypto";
 import { D1_NOW_MS, DirectoryLock, DirectoryLockError, lockedMessage, readDirectoryEnv, type RegistryExec } from "./directory-registry.ts";
+import { adoptRootLosses, allocateLoss, syncRootLosses } from "./directory-losses.ts";
+import { directoryStatus } from "./directory.ts";
 import { adminRequest, AdminApiError, type AdminTarget } from "./shards.ts";
 
 /** The registry's sentinel row of a kind (catalog §7.3; the runtime's `SENTINEL_KEY`): its key fails `isValidShardName`. */
@@ -361,31 +363,25 @@ async function open(deps: MigrateDeps, lock: DirectoryLock, rec: MigrateRecord, 
   const lossy = r.lossy || rec.lossy === true;
   rec = await save({ lossy, ...(o.keepLegacy ? { keepLegacy: true } : {}) }, "openedAt");
   const held = (await sumSide(deps.admin, "buckets")).held;
-  const loss = lossy ? await recordFlipLoss(deps.exec, deps.project, deps.env, rec.incarnation, lock) : undefined;
+  const loss = lossy ? await recordFlipLoss(deps, rec.incarnation, lock) : undefined;
   await save({ step: "opened", held, downtimeMs: rec.openedAt! - rec.pausedAt!, ...(loss !== undefined ? { loss } : {}) });
 }
 
 /**
  * The `legacy` loss `migrate` records at `open` when lossy (catalog §4.4, cause `flip:<incarnation>`): allocated once
- * by its cause. The note's allocator is one atomic D1 batch; the CLI's query API runs one parameterized statement per
- * call, so the same effect comes from three idempotent statements: the row is inserted with a number above every
- * recorded one (and above the counters), then `dir_loss_since` is raised to it. A crash between the two leaves the row,
- * and a re-run (keyed by the cause) raises the counter. No other loss allocator runs before slice 5a′.
+ * by its cause through the registry's allocator (slice 5a′, `allocateLoss`), seeded with the root's counter, then
+ * mirrored to the root with any registry loss it lacks (BB5). A failure keeps the step at `opening`, so a re-run
+ * records and sends it again.
  */
-export async function recordFlipLoss(exec: RegistryExec, project: string, env: string, incarnation: string, lock: DirectoryLock): Promise<number> {
-  const cause = `flip:${incarnation}`;
-  await exec(
-    `INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at, deployed_at)
-     SELECT project, env, ?, MAX(dir_loss_since, dir_loss_acked, COALESCE((SELECT MAX(loss) FROM dir_losses l WHERE l.project = e.project AND l.env = e.env AND l.incarnation = ?), 0)) + 1, ?, 'legacy', 'all', NULL, ${D1_NOW_MS}, NULL
-     FROM environments e WHERE project = ? AND env = ? AND dir_op = ?
-       AND NOT EXISTS (SELECT 1 FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?)
-     ON CONFLICT DO NOTHING`,
-    incarnation, incarnation, cause, project, env, lock.holder, project, env, incarnation, cause,
-  );
-  const [row] = await exec("SELECT loss FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?", project, env, incarnation, cause);
-  if (!row) throw new MigrateError(`${project}/${env}: the registry did not record the migration's loss (${cause}); re-run migrate to record it`);
-  await exec("UPDATE environments SET dir_loss_since = MAX(dir_loss_since, ?) WHERE project = ? AND env = ?", Number(row.loss), project, env);
-  return Number(row.loss);
+export async function recordFlipLoss(deps: Pick<MigrateDeps, "exec" | "project" | "env" | "admin" | "log">, incarnation: string, lock: DirectoryLock): Promise<number> {
+  const status = await directoryStatus(deps.admin);
+  const root = status?.losses ?? null;
+  if (root) await adoptRootLosses(deps.exec, deps.project, deps.env, incarnation, root);
+  const loss = await allocateLoss(deps.exec, { project: deps.project, env: deps.env, incarnation, cause: `flip:${incarnation}`, kind: "legacy", scope: "all", gen: null, seed: root?.since ?? 0, holder: lock.holder }).catch((e: unknown) => {
+    throw new MigrateError(`${deps.project}/${deps.env}: the registry did not record the migration's loss (flip:${incarnation}): ${(e as Error).message}; re-run migrate to record it`);
+  });
+  await syncRootLosses({ exec: deps.exec, project: deps.project, env: deps.env, incarnation, admin: deps.admin, status, log: deps.log });
+  return loss;
 }
 
 /** `--abort` (§9.1 "Abort"), before `open` only, each step recorded so a crashed abort resumes. */
