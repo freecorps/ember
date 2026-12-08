@@ -1,6 +1,7 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { anyApi, fromAuth, defineErrors, defineSchema, defineTriggers, defineShard, defineTable, actionGeneric as action, mutationGeneric as mutation, queryGeneric as query, internalMutationGeneric as internalMutation, unsafeRef, v, type ApiFromModules } from "@freecorps/ember-server";
 import { emberTest, expectError } from "../src/index.ts";
+import { harnessCatalog } from "../src/catalog-layout.ts";
 
 const schema = defineSchema({
   shards: { room: defineShard({ key: v.string() }), org: defineShard({ key: v.string() }) },
@@ -353,13 +354,22 @@ describe("the registration gate (catalog §5, §9.6): t.directory.failRegistrati
   };
   const napi = anyApi as unknown as ApiFromModules<{ notes: typeof notes }>;
   const plain = defineSchema({ shards, tables });
+  /** A harness of the bucketed layout (the internal module: not a public option, catalog §15 row 42). */
+  const buckets = (o: Parameters<typeof emberTest>[0]) => {
+    harnessCatalog.layout = "buckets";
+    try {
+      return emberTest(o);
+    } finally {
+      harnessCatalog.layout = "global";
+    }
+  };
   const sealed = defineSchema({
     shards,
     tables: { ...tables, vault: defineTable({ orgId: v.string(), body: v.string() }).e2ee({ mode: "optional", scope: { kind: "org", field: "orgId" }, exclude: ["orgId"] }) },
   });
 
   it("buckets: a client's mutation is held, then committed in call order once a period's attempt succeeds; an action caller gets Unavailable", async () => {
-    const t = emberTest({ schema: plain, modules: { notes }, directory: { layout: "buckets" } });
+    const t = buckets({ schema: plain, modules: { notes } });
     t.directory.failRegistration(2);
     const done: string[] = [];
     const p1 = t.mutation(napi.notes.add, { body: "one" }, { shard: "org:a" }).then(() => void done.push("one"));
@@ -387,7 +397,7 @@ describe("the registration gate (catalog §5, §9.6): t.directory.failRegistrati
   });
 
   it("buckets: a scheduled mutation the gate refuses waits 30 s (no attempt counted), then runs", async () => {
-    const t = emberTest({ schema: plain, modules: { notes }, directory: { layout: "buckets" } });
+    const t = buckets({ schema: plain, modules: { notes } });
     const id = await t.run((ctx) => ctx.scheduler.runAfter(0, unsafeRef<"mutation">("notes:add"), { body: "job" }), { shard: "org:b" });
     t.directory.failRegistration(1);
     await t.advance(0);

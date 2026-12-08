@@ -80,6 +80,7 @@ import {
   type Visibility,
 } from "@freecorps/ember-values";
 import { collectFiles, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN, testSigner } from "./storage.ts";
+import { harnessCatalog } from "./catalog-layout.ts";
 
 type Ref<T extends "query" | "mutation" | "action"> = FunctionReference<T, Visibility, object, unknown, ErrorSpec, ShardSpec | null>;
 type Options = { shard?: string };
@@ -123,13 +124,6 @@ export interface EmberTestOptions {
    * `@freecorps/ember-auth` for Better Auth organizations. Read-only for functions; fill them with `t.seedReplica`.
    */
   replicas?: ReplicaTableSpec[];
-  /**
-   * The shard catalog's layout the harness runs (docs/design/catalog.md §5, §9.6). `"global"` (default): only the
-   * named shards of a schema with `.e2ee()` tables wait for their registration, and a failed one is final (today's
-   * runtime). `"buckets"`: every named shard but `global:main` does, and a failed one holds the mutation
-   * (`t.directory.failRegistration`).
-   */
-  directory?: { layout?: "global" | "buckets" };
 }
 
 /**
@@ -205,11 +199,12 @@ export interface EmberTest {
     failNext(n: number, reason?: "directory" | "subrequests"): void;
     /**
      * The next `n` registrations of gated shards fail (catalog §5, W1): a shard's first mutation, or an attempt at the
-     * end of its backoff period. Layout `"buckets"`: `t.mutation` stays pending (held, as a client's mutation is held
-     * and resent) until `t.advance` reaches the end of the period (1 s, doubling up to 60 s) and the attempt there
-     * succeeds, then commits in call order; an action's `ctx.runMutation` throws `Unavailable` with
-     * `data: { reason: "registration", retryAfterMs }`; a scheduled mutation waits 30 s. Layout `"global"`: only a
-     * `.e2ee()` schema's shards are gated, and the mutation fails with `Unavailable`, as today (Z12).
+     * end of its backoff period. The harness runs today's `global` layout: only a `.e2ee()` schema's shards are gated,
+     * and the mutation fails with `Unavailable` (Z12). Under the bucketed layout (this repository's own tests only,
+     * through an internal module), `t.mutation` stays pending (held, as a client's mutation is held and resent) until
+     * `t.advance` reaches the end of the period (1 s, doubling up to 60 s) and the attempt there succeeds, then commits
+     * in call order; an action's `ctx.runMutation` throws `Unavailable` with `data: { reason: "registration",
+     * retryAfterMs }`; a scheduled mutation waits 30 s.
      */
     failRegistration(n: number): void;
   };
@@ -239,8 +234,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   let failReason: "directory" | "subrequests" = "directory";
   // The registration gate (catalog §5, §9.6): registered shards, runs left to fail, each shard's failure state (no
   // jitter: deterministic) and its held mutations, in call order.
-  const layout = options.directory?.layout ?? "global";
-  if (layout !== "global" && layout !== "buckets") throw new Error('emberTest: directory.layout must be "global" or "buckets"');
+  const layout = harnessCatalog.layout;
   const registered = new Set<string>();
   let failRegs = 0;
   const failing = new Map<string, { backoff: number; until: number }>();
