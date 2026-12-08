@@ -23,7 +23,7 @@
 // isolate tier; the colo tier and the colo grant are for the custom-domain proof of #283.
 // Only `ember-bench-*` resources; synthetic users only (`@example.com`); secrets never printed; output redacted.
 
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { loadProject } from "../../../../packages/cli/src/config.ts";
@@ -228,14 +228,16 @@ async function heavyLock(): Promise<() => void> {
           alive = true;
         } catch {}
       }
-      // No pid file: the holder died between mkdir and the write (or never wrote it); stale once a minute old.
-      const orphan = !pid && existsSync(dir) && Date.now() - statSync(dir).mtimeMs > 60_000;
-      if ((!alive && pid) || orphan) rmSync(dir, { recursive: true, force: true });
+      // Stale only when its pid is dead; a lock with no pid file is someone else's, never removed: wait for it.
+      if (pid && !alive) rmSync(dir, { recursive: true, force: true });
       else await sleep(30_000);
     }
   }
   writeFileSync(`${dir}/pid`, String(process.pid));
-  const release = () => rmSync(dir, { recursive: true, force: true });
+  const release = () => {
+    process.off("exit", release);
+    rmSync(dir, { recursive: true, force: true });
+  };
   process.on("exit", release);
   return release;
 }
@@ -491,8 +493,8 @@ async function analyticsPhase() {
     ev.analytics.durableObjectsTotal = { rowsWritten: rows.reduce((x, r) => x + r.rowsWritten, 0), rowsRead: rows.reduce((x, r) => x + r.rowsRead, 0), exceededCpuErrors: rows.reduce((x, r) => x + r.exceededCpuErrors, 0) };
     say("analytics durable objects:", ev.analytics.durableObjectsTotal);
     const wk = await gql(
-      `query($a:String!,$s:Time!,$e:Time!){viewer{accounts(filter:{accountTag:$a}){workersInvocationsAdaptive(limit:100,filter:{scriptName_in:${JSON.stringify([...SCRIPT_NAMES, LOADGEN])},datetime_geq:$s,datetime_leq:$e}){sum{requests errors} dimensions{scriptName status}}}}}`,
-      { s: new Date((st.session?.start ?? 0) - 60_000).toISOString(), e: new Date((st.session?.end ?? Date.now()) + 300_000).toISOString() },
+      `query($a:String!,$s:Time!,$e:Time!,$w:[String!]){viewer{accounts(filter:{accountTag:$a}){workersInvocationsAdaptive(limit:100,filter:{scriptName_in:$w,datetime_geq:$s,datetime_leq:$e}){sum{requests errors} dimensions{scriptName status}}}}}`,
+      { s: new Date((st.session?.start ?? 0) - 60_000).toISOString(), e: new Date((st.session?.end ?? Date.now()) + 300_000).toISOString(), w: [...SCRIPT_NAMES, LOADGEN] },
     );
     ev.analytics.workersTotal = (wk.workersInvocationsAdaptive as any[]).map((x) => ({ script: x.dimensions.scriptName, status: x.dimensions.status, requests: x.sum.requests, errors: x.sum.errors }));
     say("analytics workers:", ev.analytics.workersTotal);
