@@ -127,7 +127,8 @@ const feedFlag: InternalRefreshForTests = {
  */
 const feedConfig = defineAuth((e) => {
   const c = resolveAuthConfig(config, e as Record<string, unknown>) as EmberAuthConfig;
-  const claims = c.ember!.claims!;
+  const claims = c.ember?.claims;
+  if (!claims) throw new Error("test harness: auth.config.ts must define ember.claims (the feed config wraps it)");
   return {
     ...c,
     emailAndPassword: { ...c.emailAndPassword!, revokeSessionsOnPasswordReset: true },
@@ -178,13 +179,15 @@ const requiredConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
   return { ...c, session: { ...c.session, additionalFields: { deviceLabel: { type: "string", required: true } } } };
 });
-type Variant = "base" | "column" | "required" | "updateAge0" | "defer" | "apikey";
+type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey";
 const variantOf = (): Variant => feedSwitch.variant ?? (feedSwitch.rebuild ? "required" : feedSwitch.column ? "column" : "base");
 const VARIANT_CONFIGS: Record<Variant, ReturnType<typeof defineAuth>> = {
   base: feedConfig,
   column: columnConfig,
   required: requiredConfig,
   updateAge0: sessionVariant({ updateAge: 0 }),
+  /** Non-default `expiresIn` / `updateAge` (seconds, as Better Auth reads them): pins the units `slide` uses. */
+  short: sessionVariant({ expiresIn: 3600, updateAge: 600 }),
   defer: sessionVariant({ deferSessionRefresh: true }),
   apikey: apiKeyConfig,
 };

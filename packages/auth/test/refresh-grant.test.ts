@@ -211,6 +211,27 @@ describe("x-ember-refresh (§2.2)", () => {
     // Not slid: the next is due a day after the last.
     g = (await grantOf(w, await handle(w, "/api/auth/token")))!;
     expect(g.exp).toBe(slid);
+
+    // /get-session slides too, and its grant holds the slid session (Better Auth's answer), not the row it read: the
+    // hook's `ctx.path` is the route without the base path (`dispatchAuthEndpoint`: `path: endpoint.path`).
+    w = await world();
+    await sql(w.stub, `UPDATE "session" SET "expiresAt" = ? WHERE id = ?`, stale, w.session.id);
+    g = (await grantOf(w, await handle(w, "/api/auth/get-session", { opts: { refresh: false } })))!;
+    const slidGet = await expiresAtOf(w, w.session.id);
+    expect(slidGet).toBeGreaterThan(new Date(stale).getTime());
+    expect(g.exp).toBe(slidGet);
+    expect(g.slide).toBe(slidGet - 7 * day + day);
+  });
+
+  it("slide in Better Auth's units: expiresIn 3600 s and updateAge 600 s give a slide due 600 s after the session's start", async () => {
+    feedSwitch.variant = "short";
+    const w = await world();
+    const exp = await expiresAtOf(w, w.session.id);
+    const g = (await grantOf(w, await handle(w, "/api/auth/token")))!;
+    expect(g.exp).toBe(exp);
+    expect(exp - Date.now()).toBeGreaterThan(3500_000);
+    expect(exp - Date.now()).toBeLessThanOrEqual(3600_000);
+    expect(g.slide).toBe(exp - 3600_000 + 600_000);
   });
 });
 
@@ -356,8 +377,9 @@ describe("the claims drift check (§2.5)", () => {
     expect(warn.mock.calls.some((c) => String(c[0]).includes("claims changed") && String(c[0]).includes("img"))).toBe(true);
     // The same prev again with matching claims: no drift.
     const g2 = r.headers.get(REFRESH_HEADER)!;
+    const afterDrift = (await stats(w)).claimsDrift;
     await handle(w, "/api/auth/token", { opts: { refresh: true, prev: g2 } });
-    expect((await stats(w)).claimsDrift).toBe(0 + 1);
+    expect((await stats(w)).claimsDrift).toBe(afterDrift);
 
     // Another session's prev: nothing.
     const other = await world();
