@@ -64,7 +64,7 @@ describe("ember shards directory status", () => {
   });
 
   it("level 29 (#218 slice 5a′): the root's losses are read, every field checked; a lossy directory says which loss to acknowledge", async () => {
-    const row = { loss: 2, cause: "flip:inc", kind: "legacy", scope: "all", gen: null, at: Date.UTC(2027, 0, 1), deployedAt: null, ackFast: false };
+    const row = { loss: 2, cause: "flip:inc", kind: "legacy" as const, scope: "all", gen: null, at: Date.UTC(2027, 0, 1), deployedAt: null, ackFast: false };
     const lossy = { ...BUCKETS, losses: { since: 2, acked: 1, rows: [row] } };
     const s = await directoryStatus(fakeWorker({ status: [lossy] }).target);
     expect(s).toEqual(lossy);

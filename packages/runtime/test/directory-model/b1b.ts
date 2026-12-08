@@ -123,7 +123,7 @@ export function b1bModel(sc: B1bScenario, bugs: ReadonlySet<B1bBug> = new Set(),
   const bumpScript = sc.script === "bump" || sc.script === "legacyBump";
   const final = { none: 0, legacy: 1, bump: 2, legacyBump: 3, rootFirst: 4, conservative: 0 }[sc.script];
   /** The script's registry operation holds the registry lock (migrate, reregister; rootFirst's migrate from its read). */
-  const locked = (s: State) => s[ALLOC] !== 0 || (sc.script === "rootFirst" ? s[SP] === 2 || s[SP] === 3 : s[SP] < final);
+  const locked = (s: State) => s[ALLOC] !== 0 || (sc.script === "rootFirst" ? s[SP] === 2 || s[SP] === 3 : s[SP]! < final);
   /** The cause the script allocates next (null: none). */
   const allocating = (s: State): number | null => {
     if (sc.script === "legacy") return s[SP] === 0 ? FLIP : null;
@@ -133,7 +133,7 @@ export function b1bModel(sc: B1bScenario, bugs: ReadonlySet<B1bBug> = new Set(),
     return null;
   };
   const recorded = (s: State, c: number) => s[RN + c] !== 0 || s[MN + c] !== 0;
-  const number = (s: State, c: number) => s[RN + c] || s[MN + c];
+  const number = (s: State, c: number) => s[RN + c]! || s[MN + c]!;
   const maxRows = (s: State, base: number) => Math.max(s[base]!, s[base + 1]!, s[base + 2]!, s[base + 3]!);
   const copy = (s: State) => Uint8Array.from(s);
 
@@ -246,7 +246,7 @@ export function b1bModel(sc: B1bScenario, bugs: ReadonlySet<B1bBug> = new Set(),
         if (!adopt(n)) return false;
         n[SP] = 3;
       });
-      if (s[BOUND] && s[SP] >= 2 && !recorded(s, EVID)) add("root:another loss", "root", "progress", (n) => rootLoss(n, EVID));
+      if (s[BOUND] && s[SP]! >= 2 && !recorded(s, EVID)) add("root:another loss", "root", "progress", (n) => rootLoss(n, EVID));
     }
     // The root's rebuilds, the refinement, the late re-assertion and its rule, the pull.
     for (const [cause, i] of [[RESET, 0], [EVID, 1]] as const) {

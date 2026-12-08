@@ -125,8 +125,9 @@ describe("a global environment (no layout): the always-on items only", () => {
   it("GET /shards/migration answers layout global, writes nothing; the quarantine endpoint is gone", async () => {
     expect(DIR_TEST_FLAG).toBe(true); // the define reached the modules the Worker and the DOs run
     const m = await getJson("/api/_ember/shards/migration");
-    // Level 27 (slice 4b2′) adds the migration state and the legacy table's keep flag (under the flag only).
-    expect(m).toEqual({ ok: true, layout: "global", n: null, incarnation: null, root: "none", dirDoId: null, maxRowid: expect.any(Number), state: null, keepLegacy: false, moved: false });
+    // Level 27 (slice 4b2′) adds the migration state and the legacy table's keep flag, level 29 (5a′) `losses`: none in a
+    // global environment (under the flag only).
+    expect(m).toEqual({ ok: true, layout: "global", n: null, incarnation: null, root: "none", dirDoId: null, maxRowid: expect.any(Number), state: null, keepLegacy: false, moved: false, losses: null });
     expect((await call("/api/_ember/shards/quarantine")).status).toBe(404);
     // Under the flag a POST is `start` or the copy, which needs its body (the shipped build answers 405: directory-inert.test.ts).
     expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(400);
