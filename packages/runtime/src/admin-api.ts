@@ -747,6 +747,9 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
   const read = (range: CatalogRange, after: string | null, n: number) => readCatalogPage(deps.env, layout, deps.stub(REPLICATED_SOURCE), range, { after, limit: n, budget });
   try {
     if (all !== null) {
+      // This mode's cursor is a shard name (`kind:key`); the kind-by-kind cursor (`<kind index>.<inner>`) starts with a
+      // digit, so one mode's cursor handed to the other is refused, never read as a position.
+      if (cursor && !/^[A-Za-z][A-Za-z0-9_]*:/.test(cursor)) return deps.error(400, "bad_request", "invalid cursor");
       const page = await read({ all: true }, cursor || null, limit);
       return deps.json({ ok: true, shards: page.shards, next: page.next });
     }

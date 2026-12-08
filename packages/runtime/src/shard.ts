@@ -1943,8 +1943,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.assertNotAhead();
     const p = opts.p === undefined ? null : negotiateDirProtocol(opts.p);
     if (p === null) this.assertCatalogHere();
-    if (DIR_TEST_FLAG) await legacyReadHooks();
     if (kind === "global") return { shards: [{ shard: REPLICATED_SOURCE, kind: "global", key: "main", registeredAt: 0 }], next: null };
+    if (DIR_TEST_FLAG) await legacyReadHooks();
     const page = listDirectory(this.driver, kind, opts);
     return p === null ? page : this.byCaller(page);
   }

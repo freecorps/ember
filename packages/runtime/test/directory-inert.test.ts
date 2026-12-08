@@ -96,7 +96,12 @@ describe("slice 3's readers without the test flag (catalog §13 rows 3a/3b, the 
     expect(await runner.run("inert:page", { kind: "global" }, "inert:x", null, { internal: true })).toMatchObject({ ok: true, value: { shards: [{ shard: "global:main" }], next: null } });
     expect(calls).toEqual([]);
     expect(await runner.run("inert:fan", { kind, limit: 2 }, "inert:x", null, { internal: true })).toMatchObject({ ok: true, value: shards.slice(0, 2) });
-    expect(calls.filter((c) => c.method === "shardDirectory").map((c) => c.args[1])).toEqual([{ cursor: null, limit: 2 }]);
+    // One listing call (a page that ends exactly at the limit with more rows left asks for no second page, never with
+    // limit 0), then one call per target shard and nothing else.
+    expect(calls[0]).toEqual({ shard: "global:main", method: "shardDirectory", args: [kind, { cursor: null, limit: 2 }] });
+    expect(calls.slice(1).map((c) => c.shard)).toEqual(shards.slice(0, 2));
+    expect(new Set(calls.slice(1).map((c) => c.method)).size).toBe(1);
+    expect(calls[1]!.method).not.toBe("shardDirectory");
   });
 
   it("capabilities.directory: layout global, no protocol, no instance without the secret", async () => {
@@ -112,6 +117,9 @@ describe("slice 3's readers without the test flag (catalog §13 rows 3a/3b, the 
     const names = body.shards.map((r) => r.shard);
     expect(names.length).toBeGreaterThan(0);
     expect([...names].sort()).toEqual(names);
+    // A kind-by-kind cursor handed to this mode, and a shard name handed to the kind-by-kind mode, are refused.
+    expect((await call("/api/_ember/shards?kinds=all&cursor=0.k3")).status).toBe(400);
+    expect((await call(`/api/_ember/shards?cursor=${encodeURIComponent(names[0]!)}`)).status).toBe(400);
   });
 });
 
