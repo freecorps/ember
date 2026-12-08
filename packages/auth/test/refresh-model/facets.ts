@@ -1,10 +1,10 @@
 /**
- * The model's searches (docs/design/auth-refresh.md §8). The note's two CI jobs, protocol and assembly, plus a third,
- * combinations, each run as a set of facets: one BFS per facet, each enabling the actors and steps of one part of the design within its bounds, so
- * that every search is exhaustive within its bounds and under the time budget. The third job holds the facets whose
- * parts cross (boots with keys, folds with two isolates, `signingKey()`'s steps with the prune, the colo cache with a
- * revocation) and the steps and clocks no other facet reaches (slides and org switches, RPC failures, clocks past R
- * and K), each job under 2 minutes.
+ * The model's searches (docs/design/auth-refresh.md §8): one BFS per facet, each enabling the actors and steps of one
+ * part of the design within its bounds, so that every search is exhaustive within its bounds. The facets are grouped
+ * by part: the protocol, the assembly, and the combinations review A asked for, whose parts cross (boots with keys,
+ * folds with two isolates, `signingKey()`'s steps with the prune, the colo cache with a revocation) or whose steps and
+ * clocks no other facet reaches (slides and org switches, RPC failures, clocks past R and K). `JOBS` packs them into
+ * CI jobs, each under 2 minutes.
  * Each seeded bug runs on the facet that reaches it, with the invariants its counterexample may break (§8's list).
  */
 import { S, type Act, type Boot, type Config, type Inv } from "./model.ts";
@@ -68,7 +68,7 @@ export const ASSEMBLY: Facet[] = [
 
 /**
  * The combinations review A asked for (b2-8): parts of the design two at a time, and the steps and clocks no other facet
- * reaches. A third job, under 2 minutes like the others.
+ * reaches.
  */
 export const COMBINATIONS: Facet[] = [
   // The same with two sessions (one's transaction open while the other's grants refresh), on a shorter clock.
@@ -104,6 +104,31 @@ export const SEED_ONLY: Facet[] = [
   { ...base, name: "interleave-crash", maxWrites: 2, horizon: 7, actions: [...worker, "interleave", "crash", "signOut", "signIn"], quietTx: true },
   { ...base, name: "secrets-late", maxWrites: 0, horizon: 0, actions: ["secrets"], krAfter: 1 },
 ];
+
+/**
+ * The CI jobs (§8: each under 2 minutes). A job is a budget unit, not a part of the design: the facets above are
+ * grouped by part; the jobs pack them so that each takes at most ≈ 65 s on CI's runner (≈ 1.5× the dev laptop), 60 %
+ * of the budget with room for runner variance. Every facet is in exactly one job (`model.test.ts` checks it). CI time
+ * in seconds per facet, from run 47969811224, in the comments.
+ */
+const JOB_LAYOUT: Array<[string, string[]]> = [
+  // 17.1 + 0.1 + 4.6 + 15.3 + 14.5 + 10.7 + 0.5 + 0 = 62.8
+  ["protocol", ["revoke", "pages", "two-isolates", "token-steps", "claims", "fresh", "forge", "secrets"]],
+  // 25.9 + 9.0 + 19.5 + 4.0 = 58.4
+  ["keys", ["keys", "emergency", "keys-boots", "key-prune"]],
+  // 15.9 + 18.0 + 31.5 = 65.4
+  ["boots", ["mode", "rebuild", "renewals"]],
+  // 27.4 + 1.0 + 22.2 = 50.6
+  ["assembly", ["spill", "filters", "prune-gate"]],
+  // 23.2 + 14.2 + 18.8 = 56.2: orderings over time (an open transaction, long clocks, a fold under a held key)
+  ["sequences", ["interleave", "long", "spill-keys"]],
+  // 48.0 + 2.6 + 6.0 = 56.6: more than one actor (two sessions, two isolates, the shared colo cache)
+  ["actors", ["interleave-2s", "two-isolates-folds", "colo"]],
+];
+const FACETS = [...PROTOCOL, ...ASSEMBLY, ...COMBINATIONS];
+export const JOBS: Array<[string, Facet[]]> = JOB_LAYOUT.map(([job, names]) => [job, names.map((n) => facetOf(n))]);
+/** Every shipped facet's name (each must be in exactly one job). */
+export const FACET_NAMES: string[] = FACETS.map((f) => f.name);
 
 export interface SeededBug {
   n: number;

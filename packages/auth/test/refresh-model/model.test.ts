@@ -1,11 +1,11 @@
 /**
- * The model check of docs/design/auth-refresh.md §8 (#217 slice b2): the three jobs, each facet an exhaustive search within
+ * The model check of docs/design/auth-refresh.md §8 (#217 slice b2): every job of `JOBS`, each facet an exhaustive search within
  * its bounds that must find no violation; every seeded bug must produce a counterexample of one of its invariants
  * within 30 s, or the run fails; the masked seeds (one layer of a defence in depth removed) must find nothing.
  */
 import { describe, expect, it } from "vitest";
 import { explore } from "./check.ts";
-import { ASSEMBLY, BUGS, COMBINATIONS, configOf, facetOf, MASKED, PROTOCOL } from "./facets.ts";
+import { BUGS, configOf, FACET_NAMES, facetOf, JOBS, MASKED } from "./facets.ts";
 
 /** Per facet: the search must complete well within it (a facet that grows past it has outgrown its bounds). */
 const FACET_MS = 60_000;
@@ -14,11 +14,11 @@ const JOB_MS = 120_000;
 /** §8: each seeded bug within 30 s. */
 const BUG_MS = 30_000;
 
-for (const [job, facets] of [
-  ["protocol", PROTOCOL],
-  ["assembly", ASSEMBLY],
-  ["combinations", COMBINATIONS],
-] as const) {
+it("every facet runs in exactly one job", () => {
+  expect(JOBS.flatMap(([, fs]) => fs.map((f) => f.name)).sort()).toEqual([...FACET_NAMES].sort());
+});
+
+for (const [job, facets] of JOBS) {
   describe(`${job} job`, () => {
     let total = 0;
     for (const f of facets) {
