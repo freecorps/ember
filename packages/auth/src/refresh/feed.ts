@@ -459,14 +459,14 @@ export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s:
     const hidden = before && visible ? hiddenSince(before, visible) : [];
     const toggled = withoutBodyVersion(old.cv) === withoutBodyVersion(s.claimsVersion) && (old.cv.includes("~b") !== s.claimsVersion.includes("~b"));
     let w = auto;
-    if (hidden.length) {
+    if (toggled) w = null;
+    else if (hidden.length) {
       w = 0;
       warnings.push(
         `ember: auth /get-session's output no longer shows ${hidden.join(", ")}: every grant on claims version ${old.cv} (up to ${n}${n >= limit ? "+" : ""} live sessions) ` +
           "renews at the Auth DO on its next request, at once, not spread (docs/design/get-session-worker.md G11); ship such a change off-peak",
       );
-    } else if (toggled) w = null;
-    else if (s.claimsRollout !== "auto") {
+    } else if (s.claimsRollout !== "auto") {
       w = s.claimsRollout;
       if (auto === null || w < auto) {
         warnings.push(
