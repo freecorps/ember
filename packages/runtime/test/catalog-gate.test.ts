@@ -92,7 +92,7 @@ describe("#207: the catalog barrier holds for scheduled mutations", () => {
   it("the global layout keeps today's answer over HTTP: a gate failure is 400 Unavailable, never 503 + Retry-After (slice 4a1, K2)", async () => {
     // Slice 4a1's Worker answers 503 only to a mutation the `buckets` gate refused (its internal `gate` field); this
     // build has no layout, so the `.e2ee()` gate's failure keeps its final 400.
-    const shard = `gate-http:${crypto.randomUUID()}`;
+    const shard = `gate_http:${crypto.randomUUID()}`;
     await runInDurableObject(shardStub(shard), async (inst: Shard) => {
       const inner = inst as unknown as Inner;
       inner.hasE2eeTablesMemo = true;
@@ -100,7 +100,7 @@ describe("#207: the catalog barrier holds for scheduled mutations", () => {
         throw new Error("rpc exploded");
       };
     });
-    const r = await api("mutation", { fn: "jobs:record", args: { label: "http-global" }, shard });
+    const r = await api("mutation", { fn: "messages:send", args: { channel: "c", body: "http-global" }, shard });
     expect(r.status).toBe(400);
     expect(r.body).toMatchObject({ ok: false, error: { code: "Unavailable" } });
     expect(r.body.error.data).toBeUndefined();
