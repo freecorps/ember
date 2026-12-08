@@ -7,7 +7,10 @@ import { apiKey } from "@better-auth/api-key";
 import { bearer } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
 import { authRefreshOptions, authStaticSettings as staticOf, authTablesManifest, defineAuth } from "../../src/index.ts";
+import { resolveAuthConfig } from "../../src/define.ts";
+import { resolveAuthOptions } from "../../src/options.ts";
 import { refreshOptionsOf } from "../../src/refresh/options.ts";
+import { refreshSettingsOf } from "../../src/refresh/test-flag.ts";
 import { sameStaticSettings } from "../../src/settings.ts";
 
 /** A config object's static settings (never null for one). */
@@ -92,6 +95,27 @@ describe("static settings (§11 row 2)", () => {
     expect(authStaticSettings(defineAuth({ plugins: [bearer({ requireSignature: true })], ember: { refresh: { mode: "worker" } } })).refresh?.requireSignature).toBe(true);
   });
 
+  it("the static cookieCache and feedRetentionMs are what the Auth DO resolves (resolveAuthOptions, refreshOptionsOf), not a copy of their defaults", () => {
+    const configs: Array<Record<string, unknown>> = [
+      {},
+      { ember: { cookieCacheMaxAge: 120 } },
+      { session: { cookieCache: { maxAge: 60, strategy: "jwe", version: "7" } } },
+      { session: { cookieCache: { enabled: true } }, ember: { cookieCacheMaxAge: 45 } },
+      { session: { cookieCache: { version: () => "2" } } },
+      { session: { cookieCache: { enabled: false } } },
+    ];
+    for (const c of configs) {
+      const ember = { ...(c.ember as object), refresh: { mode: "worker", feedRetention: "2h" } };
+      const config = defineAuth({ ...c, ember } as never);
+      const resolved = resolveAuthOptions(resolveAuthConfig(config, {}), { project: "acme" });
+      const cc = resolved.session!.cookieCache!;
+      const expected = cc.enabled ? { maxAge: cc.maxAge, strategy: cc.strategy ?? "compact", version: cc.version === undefined ? "1" : typeof cc.version === "string" ? cc.version : null } : undefined;
+      const s = authStaticSettings(config).refresh!;
+      expect(s.cookieCache, JSON.stringify(c)).toEqual(expected);
+      expect(s.feedRetentionMs).toBe(refreshOptionsOf(ember, "test")!.feedRetentionMs);
+    }
+  });
+
   it("the cookie transport's settings (b7): Better Auth's cookie options as plain data, the cookie cache as resolved", () => {
     const of = (o: Record<string, unknown>) => authStaticSettings(defineAuth({ ...o, ember: { refresh: { mode: "worker" }, ...(o.ember as object) } } as never)).refresh!;
     expect(
@@ -129,6 +153,17 @@ describe("static settings (§11 row 2)", () => {
     expect(cv({ enabled: true, version: "1" })).toBe("3");
     expect(cv({ enabled: true, version: () => "2" })).toBe("3");
     expect(cv({ enabled: true, version: "2" })).toBe("3:2");
+    // Anything else Better Auth would read as "1": refused in mode "worker", never ignored; mode "do" is unchanged.
+    expect(() => cv({ enabled: true, version: 2 })).toThrow('defineAuth: session.cookieCache.version must be a string or a function (Better Auth reads anything else as "1"), got number');
+    expect(() => defineAuth({ session: { cookieCache: { enabled: true, version: 2 } }, ember: { refresh: { mode: "do" } } } as never)).not.toThrow();
+  });
+
+  it("the folded cv is one string on both sides of ember deploy's comparison: what the Auth DO boots with is what authRefreshOptions answers", () => {
+    for (const version of [undefined, "1", "2", () => "2"]) {
+      const config = defineAuth({ session: { cookieCache: { enabled: true, ...(version ? { version } : {}) } }, ember: { refresh: { mode: "worker", claimsVersion: 3 } } } as never);
+      const resolved = resolveAuthConfig(config, {});
+      expect(refreshSettingsOf({}, resolved)!.claimsVersion).toBe(authRefreshOptions(config)!.claimsVersion);
+    }
   });
 
   it("reads the api-key plugin's headers off its own session hook, every configuration that creates sessions; a custom getter turns the path off", () => {
