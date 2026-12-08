@@ -14,8 +14,10 @@ export type RefreshDeployOptions = {
   ignoreColumns?: { user?: string[]; session?: string[] };
 };
 
-/** The `~b<bv>` suffix Q12 folds into the claims version (docs/design/get-session-worker.md G11). */
-const withoutBodyVersion = (cv: string) => cv.replace(/~b[A-Za-z0-9_-]*$/, "");
+/** The `~b<bv>` suffix Q12 folds into the claims version (docs/design/get-session-worker.md G11): `bv` is 22 base64url characters. */
+const BODY_VERSION = /~b[A-Za-z0-9_-]{22}$/;
+const withoutBodyVersion = (cv: string) => cv.replace(BODY_VERSION, "");
+const hasBodyVersion = (cv: string) => BODY_VERSION.test(cv);
 
 /**
  * What `ember deploy` prints of `/get-session` for every deploy in mode "worker" (docs/design/get-session-worker.md G8,
@@ -68,10 +70,15 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
     // Both sides in ms: claimsRollout against ceil(n · 1000 / ROLLOUT_RATE), the time n live sessions take at that rate.
     const w = o.refresh.claimsRollout;
     // Q12 turned on or off adds or drops only the `~b` suffix: the Auth DO takes no rollout for it (W null, G11).
-    const toggled = withoutBodyVersion(cv) === withoutBodyVersion(o.refresh.claimsVersion) && cv.includes("~b") !== o.refresh.claimsVersion.includes("~b");
-    if (toggled) {
-      out.push(`auth claimsVersion ${cv} → ${o.refresh.claimsVersion}: /get-session served in the Worker turned ${cv.includes("~b") ? "off" : "on"}, no rollout (grants renew at their reconfirmation)`);
-    } else if (cv.includes("~b") && o.refresh.claimsVersion.includes("~b") && withoutBodyVersion(cv) === withoutBodyVersion(o.refresh.claimsVersion)) {
+    const toggled = withoutBodyVersion(cv) === withoutBodyVersion(o.refresh.claimsVersion) && hasBodyVersion(cv) !== hasBodyVersion(o.refresh.claimsVersion);
+    if (toggled && hasBodyVersion(cv)) {
+      out.push(`auth claimsVersion ${cv} → ${o.refresh.claimsVersion}: /get-session served in the Worker turned off, no rollout (grants renew at their reconfirmation)`);
+    } else if (toggled) {
+      out.push(
+        `auth claimsVersion ${cv} → ${o.refresh.claimsVersion}: /get-session served in the Worker turned on, no rollout (grants renew at their reconfirmation), ` +
+          "unless its output hid a field since it was last on, within reconfirmAfter: then every grant renews at the Auth DO at once (docs/design/get-session-worker.md G11)",
+      );
+    } else if (hasBodyVersion(cv) && hasBodyVersion(o.refresh.claimsVersion) && withoutBodyVersion(cv) === withoutBodyVersion(o.refresh.claimsVersion)) {
       out.push(
         `auth claimsVersion ${cv} → ${o.refresh.claimsVersion}: /get-session's output changed; if it hides a field, every grant renews at the Auth DO at once, ` +
           "not spread (docs/design/get-session-worker.md G11): ship such a change off-peak",

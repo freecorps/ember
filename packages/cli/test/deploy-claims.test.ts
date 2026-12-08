@@ -58,18 +58,25 @@ describe("claimsVersionWarnings", () => {
 
   it("Q12 turned on or off (only the ~b suffix): no rollout, so no rollout warning; an output change is flagged", async () => {
     const body = (cv: string) => ({ ok: true, claimsVersion: record({ cv }), sessions: 15_000, reconfirmRate: 0, beyondSupportedScale: false });
-    const on = { claimsVersion: "3~bAAAA", claimsRollout: 1_000 };
-    expect((await warn(body("3"), on)).w).toEqual(["auth claimsVersion 3 → 3~bAAAA: /get-session served in the Worker turned on, no rollout (grants renew at their reconfirmation)"]);
-    expect((await warn(body("3~bAAAA"), { claimsVersion: "3", claimsRollout: 1_000 })).w).toEqual([expect.stringMatching(/turned off, no rollout/)]);
+    // bv is 22 base64url characters.
+    const [A, B] = ["A".repeat(22), "B".repeat(22)];
+    const on = { claimsVersion: `3~b${A}`, claimsRollout: 1_000 };
+    expect((await warn(body("3"), on)).w).toEqual([
+      `auth claimsVersion 3 → 3~b${A}: /get-session served in the Worker turned on, no rollout (grants renew at their reconfirmation), ` +
+        "unless its output hid a field since it was last on, within reconfirmAfter: then every grant renews at the Auth DO at once (docs/design/get-session-worker.md G11)",
+    ]);
+    expect((await warn(body(`3~b${A}`), { claimsVersion: "3", claimsRollout: 1_000 })).w).toEqual([expect.stringMatching(/turned off, no rollout/)]);
     // A third version still drops the oldest: said for a toggle too.
     expect((await warn({ ...body("3"), claimsVersion: record({ cv: "3", previousOpen: true }) }, on)).w).toEqual([expect.stringMatching(/turned on/), expect.stringMatching(/while the rollout before 3 is still open/)]);
     // The output schema changed (bv): a bump as any other, plus G11's note that a hidden field is not spread.
-    expect((await warn(body("3~bAAAA"), { claimsVersion: "3~bBBBB", claimsRollout: 1_000 })).w).toEqual([
-      expect.stringMatching(/3~bAAAA → 3~bBBBB: \/get-session's output changed; if it hides a field, every grant renews at the Auth DO at once/),
+    expect((await warn(body(`3~b${A}`), { claimsVersion: `3~b${B}`, claimsRollout: 1_000 })).w).toEqual([
+      expect.stringMatching(new RegExp(`3~b${A} → 3~b${B}: /get-session's output changed; if it hides a field, every grant renews at the Auth DO at once`)),
       expect.stringMatching(/with claimsRollout 1000 ms: 15000 live sessions/),
     ]);
+    // A version that only looks like it carries a suffix (a configured "~b", not 22 characters after it) is no toggle.
+    expect((await warn(body("3~b"), { claimsVersion: "3", claimsRollout: 1_000 })).w).toEqual([expect.stringMatching(/with claimsRollout 1000 ms/)]);
     // A changed base with the suffix on both sides is a plain bump.
-    expect((await warn(body("3~bAAAA"), { claimsVersion: "4~bAAAA", claimsRollout: "auto" })).w).toEqual([]);
+    expect((await warn(body(`3~b${A}`), { claimsVersion: `4~b${A}`, claimsRollout: "auto" })).w).toEqual([]);
   });
 
   it("getSessionLines: on, off with why, the hooks an opt-in skips, the ignored columns (get-session-worker.md G8, §4)", () => {
