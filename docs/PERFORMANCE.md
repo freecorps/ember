@@ -61,6 +61,12 @@ DO rows read and written, jobs, and requests, measured in each PR's counter test
 - **Bundles (#154):** `import()` on cold paths: `chat` example Worker 399 → 380 KiB, source maps 1.8 MiB → 566 KiB.
 - **Client (#146, #160, #162):** ack every 30 s instead of a frame 2 s after each mutation; batched `httpFirst` (`POST /api/query/batch`, one request per turn and shard); `multiTab`: one WebSocket per shard across all tabs of the same identity.
 - **Offline (#155):** a frame settling mutations between updates: 3 commits → 1; cold record compared by fingerprint without reading rows.
+- **Auth DO at 1M users (B1, #217/#283, remote, N = 1, slice (b) and the rate limiter on):**
+  - Auth DO CPU per operation at 10k / 50k / 1M users: `/get-session` 2.81 / 2.86 / 3.14 ms; DO-path refresh 2.79 / 3.04 / 3.18; sign-in 2.74 / 3.10 / 3.67; sign-up 3.99 / 4.16 / 5.18; `sensitive` check 0.25 / 0.29 / 0.32; limiter `consume` 0.26 / 0.42 / 0.35.
+  - One Auth DO saturates at 0.71 / 0.69 / 0.61 CPU-s/s under Q2's mix.
+  - Q2's switch rule gives (i), B = 1.06 against C / 2 = 0.31 at f = 4 with Q12.
+  - Cost: 12.7M rows written, ≈ $13.34.
+  - Details in `spikes/remote/auth-b1.md`.
 
 ## Post-0.9.0: sparse indexes and one write per document (0.10 PR 3a)
 
