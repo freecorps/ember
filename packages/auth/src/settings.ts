@@ -11,6 +11,7 @@ import type { AuthEnv, EmberAuthConfig, EmberAuthFactory } from "./define.ts";
 import type { PasswordRule } from "./password-rules.ts";
 import type { TurnstileIpAddressOptions } from "./turnstile.ts";
 import { disabledPathsOf, workerRefreshOffReason, type DisabledPaths } from "./disabled-paths.ts";
+import { getSessionStaticOf, type GetSessionStatic } from "./refresh/get-session-static.ts";
 import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
 import { DEFAULT_BASE_PATH } from "./types.ts";
 import { createVerifier, type SessionInfo, type SessionQuery, type Verifier } from "./verify.ts";
@@ -56,6 +57,12 @@ export interface AuthRefreshStaticSettings {
   cookie?: AuthRefreshCookieSettings;
   /** The cookie cache (`session.cookieCache`, b7); absent when it is off. `version` null: a function, never re-issued. */
   cookieCache?: { maxAge: number; strategy: "compact" | "jwe"; version: string | null };
+  /**
+   * Whether the Worker answers `GET /get-session` from the grant (docs/design/get-session-worker.md §1.5, G5, G8), why
+   * not, and the app hooks an opt-in skips there. Absent (settings from an older CLI) or `on: false`: every
+   * `/get-session` is one plain Auth DO call, as before.
+   */
+  getSession?: GetSessionStatic;
 }
 
 /** Cookie attributes as Better Auth merges them (`createCookieGetter`), plain data only. */
@@ -141,6 +148,10 @@ export function refreshStaticOf(config: {
   ember?: { refresh?: unknown; jwtTtl?: unknown; cookieCacheMaxAge?: unknown } | undefined;
   advanced?: unknown;
   session?: { cookieCache?: { enabled?: unknown; maxAge?: unknown; strategy?: unknown; version?: unknown } | undefined } | undefined;
+  disabledPaths?: unknown;
+  hooks?: unknown;
+  account?: unknown;
+  rateLimit?: unknown;
 }): AuthRefreshStaticSettings | undefined {
   const r = refreshOptionsOf(config.ember, "auth");
   if (r?.mode !== "worker" || workerRefreshOffReason(config.disabledPaths, "/token") !== null) return undefined;
@@ -163,6 +174,7 @@ export function refreshStaticOf(config: {
     feedRetentionMs: r.feedRetentionMs,
     ...(cookie ? { cookie } : {}),
     ...(cookieCache ? { cookieCache } : {}),
+    getSession: getSessionStaticOf(config),
   };
 }
 

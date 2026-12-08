@@ -4,8 +4,12 @@
  * module, which is no entry point of the package (`package.json` `exports`): no published option type, `ember.json` or
  * `auth.config.ts` can carry it, and only the repo's tests (from source) set it.
  */
+import type { BetterAuthOptions } from "better-auth";
+import { resolveAuthOptions } from "../options.ts";
+import { outputSchemaOf, withBodyVersion } from "./body-version.ts";
 import type { FeedSettings } from "./feed.ts";
 import { workerRefreshOffReason } from "../disabled-paths.ts";
+import { getSessionStaticOf } from "./get-session-static.ts";
 import { claimsVersionOf, refreshOptionsOf } from "./options.ts";
 
 const INTERNAL_REFRESH = Symbol("ember.auth.internalRefreshForTests");
@@ -26,6 +30,8 @@ export interface InternalRefreshForTests {
   now?: () => number;
   /** Awaited in `signingKey()` between the key and its page (a test interleaves a prune there: b2, B1). */
   beforeKeyPage?: () => Promise<void> | void;
+  /** The DO issues grant bodies and folds `bv` into the claims version (get-session-worker.md, Q12). Default off. */
+  getSession?: boolean;
 }
 
 /** `settings` with the flag on (tests only), optionally with feed settings. */
@@ -39,7 +45,7 @@ const flagOf = (settings: object): InternalRefreshForTests | null => {
 };
 
 /** The feed settings the flag carries, with b5's defaults (`claimsVersion` 0, `"auto"`, 24 h, 1 h), read now; null when off. */
-export function internalRefreshSettings(settings: object): (FeedSettings & { now: () => number; beforeKeyPage?: () => Promise<void> | void }) | null {
+export function internalRefreshSettings(settings: object): (FeedSettings & { now: () => number; beforeKeyPage?: () => Promise<void> | void; getSession: boolean }) | null {
   const f = flagOf(settings);
   if (f === null || f.on === false) return null;
   return {
@@ -51,7 +57,15 @@ export function internalRefreshSettings(settings: object): (FeedSettings & { now
     ignoreColumns: f.ignoreColumns ?? {},
     now: f.now ?? Date.now,
     ...(f.beforeKeyPage ? { beforeKeyPage: f.beforeKeyPage } : {}),
+    getSession: f.getSession ?? false,
   };
+}
+
+/** Whether the Auth DO serves the mode at all (`refreshSettingsOf` is not null), without computing its settings. */
+export function refreshOnOf(settings: object, config: unknown): boolean {
+  const f = flagOf(settings);
+  if (f) return f.on !== false;
+  return refreshOptionsOf((config as { ember?: { refresh?: unknown; jwtTtl?: unknown } } | null)?.ember, "auth")?.mode === "worker";
 }
 
 /**
@@ -59,14 +73,26 @@ export function internalRefreshSettings(settings: object): (FeedSettings & { now
  * mode off under any config), else `ember.refresh` when its mode is `"worker"`; null: the DO does not serve the mode.
  * Null as well, flag or not, when the config's `disabledPaths` disables `/token` (#358, `workerRefreshOffReason`): no
  * feed, no grant, and `signingKey()` refuses, so even a Worker that built its refresh path never mints.
+ * With `/get-session` served by the Worker (`getSession`, get-session-worker.md G11), the claims version carries the
+ * output schema's version `bv` of `options` (the config's, resolved, when not given): what `ember deploy` compares.
  */
-export function refreshSettingsOf(settings: object, config: unknown): ReturnType<typeof internalRefreshSettings> {
+export function refreshSettingsOf(settings: object, config: unknown, options?: BetterAuthOptions): ReturnType<typeof internalRefreshSettings> {
   if (workerRefreshOffReason((config as { disabledPaths?: unknown } | null)?.disabledPaths, "/token") !== null) return null;
-  if (flagOf(settings)) return internalRefreshSettings(settings);
-  const r = refreshOptionsOf((config as { ember?: { refresh?: unknown; jwtTtl?: unknown } } | null)?.ember, "auth");
-  if (r?.mode !== "worker") return null;
-  const { claimsVersion, claimsRollout, reconfirmAfterMs, feedRetentionMs, ignoreColumns } = r;
-  return { claimsVersion: claimsVersionOf(claimsVersion, config), claimsRollout, reconfirmAfterMs, feedRetentionMs, ignoreColumns, now: Date.now };
+  const r0 = flagOf(settings) ? internalRefreshSettings(settings) : null;
+  const r = flagOf(settings) ? null : refreshOptionsOf((config as { ember?: { refresh?: unknown; jwtTtl?: unknown } } | null)?.ember, "auth");
+  if (!r0 && r?.mode !== "worker") return null;
+  const out = r0 ?? {
+    claimsVersion: claimsVersionOf(r!.claimsVersion, config),
+    claimsRollout: r!.claimsRollout,
+    reconfirmAfterMs: r!.reconfirmAfterMs,
+    feedRetentionMs: r!.feedRetentionMs,
+    ignoreColumns: r!.ignoreColumns,
+    now: Date.now,
+    getSession: getSessionStaticOf(config as Parameters<typeof getSessionStaticOf>[0]).on,
+  };
+  if (!out.getSession) return out;
+  const o = options ?? resolveAuthOptions(config as BetterAuthOptions, { project: "ember" });
+  return { ...out, claimsVersion: withBodyVersion(out.claimsVersion, outputSchemaOf(o)) };
 }
 
 const ROTATION_DELAY = Symbol("ember.auth.rotationDelayForTests");

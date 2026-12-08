@@ -10,8 +10,9 @@ import { resolveAuthOptions } from "./options.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf } from "./hidden.ts";
 import { feedDDL } from "./refresh/feed.ts";
 import { betterAuthPath, disabledPathsOf, workerRefreshOffReason } from "./disabled-paths.ts";
-import { claimsVersionOf, refreshOptionsOf } from "./refresh/options.ts";
+import { refreshOptionsOf } from "./refresh/options.ts";
 import { DEFAULT_BASE_PATH } from "./types.ts";
+import { refreshSettingsOf } from "./refresh/test-flag.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
 
 export const AUTH_TABLE_PREFIX = "auth:";
@@ -111,7 +112,8 @@ export const codegenOptions = (config: EmberAuthConfig | EmberAuthFactory | Bett
 export function authRefreshOptions(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions): { claimsVersion: string; claimsRollout: number | "auto" } | null {
   const resolved = resolveAuthConfig(config, {});
   const r = refreshOptionsOf((resolved as { ember?: { refresh?: unknown; jwtTtl?: unknown } }).ember, "auth");
-  return r?.mode === "worker" && workerRefreshOffReason((resolved as { disabledPaths?: unknown }).disabledPaths, "/token") === null ? { claimsVersion: claimsVersionOf(r.claimsVersion, resolved), claimsRollout: r.claimsRollout } : null;
+  // The Auth DO's own computation (`refreshSettingsOf`): with `/get-session` served by the Worker, `bv` folded in (Q12).
+  return r?.mode === "worker" && workerRefreshOffReason((resolved as { disabledPaths?: unknown }).disabledPaths, "/token") === null ? { claimsVersion: refreshSettingsOf({}, resolved)!.claimsVersion, claimsRollout: r.claimsRollout } : null;
 }
 
 /** The line `ember dev`/`ember deploy` print when `disabledPaths` turns the Worker refresh off (`reason`: `workerRefreshOffReason`). */
