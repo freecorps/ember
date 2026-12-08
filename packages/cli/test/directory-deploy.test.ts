@@ -371,6 +371,13 @@ describe("a migration's deploy: the stale-upload re-checks (§4.1 rule 2) fail c
     const unreadable = await migrationDeploy((u, m, d) => (active(u, m, d) ? failing() : null));
     expect(unreadable.error?.message).toMatch(/cannot tell which single version is deployed .* \(the deployments list is unreadable or split\)/);
     expect(unreadable.deploys).toBe(2);
+    // A newer upload deployed by another tool meanwhile: the re-send's own stale-upload re-check refuses it, so that
+    // version is never overwritten.
+    const overwritten = await migrationDeploy((u, m, d) =>
+      active(u, m, d) ? Response.json({ success: true, errors: [], messages: [], result: { deployments: [{ versions: [{ version_id: "v-newer", percentage: 100 }] }] } }) : latest(u, m) && d > 0 ? Response.json({ success: true, errors: [], messages: [], result: { items: [{ id: "v-newer" }] } }) : null,
+    );
+    expect(overwritten.error?.message).toMatch(/another version was uploaded after .*: the migration's deploy stops before deploying it again/);
+    expect(overwritten.deploys).toBe(1);
     // Unreadable once (not retried by the client), then its own version: the re-deploy and its read settle it.
     let reads = 0;
     const once = await migrationDeploy((u, m, d) => (active(u, m, d) && reads++ === 0 ? failing(403) : null));

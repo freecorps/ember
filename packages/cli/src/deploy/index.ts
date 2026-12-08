@@ -791,23 +791,28 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         case "deploy": {
           if (!versionId) throw new Error("internal: no version to deploy");
           const versions = step.versions.map((v) => ({ ...v, version_id: v.version_id === NEW_VERSION ? versionId! : v.version_id }));
-          // A migration's stale-upload re-check (catalog §4.1 rule 2): another upload since this one aborts the deploy.
-          // It fails closed: an unreadable list stops it too (migrate resumes on a re-run), each with its own message.
-          if (opts.directory) {
+          // A migration's stale-upload re-check (catalog §4.1 rule 2), right before each of its deploy calls: another
+          // upload since this one aborts the deploy. It fails closed: an unreadable list stops it too (migrate resumes
+          // on a re-run), each with its own message. `again`: before the post-deploy re-send.
+          const stillLatest = async (again: boolean) => {
             const latest = await latestVersion(client, worker);
-            if (latest === null) throw new Error(`cannot read the Worker's latest version to check ${versionId} is still the latest upload: the migration's deploy stops before deploying it; re-run migrate`);
-            if (latest !== versionId) throw new Error(`another version was uploaded after ${versionId}: the migration's deploy stops before deploying it; re-run migrate`);
-          }
+            const before = `the migration's deploy stops before deploying it${again ? " again" : ""}; re-run migrate`;
+            if (latest === null) throw new Error(`cannot read the Worker's latest version to check ${versionId} is still the latest upload: ${before}`);
+            if (latest !== versionId) throw new Error(`another version was uploaded after ${versionId}: ${before}`);
+          };
+          if (opts.directory) await stillLatest(false);
           const body = { strategy: "percentage", versions, annotations: { "workers/message": message.slice(0, 100) } };
           await client.call(step.method, step.path, body);
           log(`  deployed ${versions.map((v) => `${v.version_id.slice(0, 8)}@${v.percentage}%`).join(" + ")}`);
           live = true;
-          // ... and after it: its version must be the deployed one; once more, then stop and report.
-          // Null (an unreadable list, or a split another deploy made) is sent again too: re-deploying the same version
-          // is harmless, and it undoes a split. Still null after it: its own message, never "another deploy ran".
+          // ... and after it: its version must be the deployed one; once more (re-checked first, so a newer upload
+          // another tool deployed meanwhile is never overwritten), then stop and report. Null (an unreadable list, or a
+          // split another deploy made) is sent again too: re-deploying the same version is harmless, and it undoes a
+          // split. Still null after it: its own message, never "another deploy ran".
           if (opts.directory) {
             let active = await activeVersion(client, worker);
             if (active !== versionId) {
+              await stillLatest(true);
               await client.call(step.method, step.path, body);
               active = await activeVersion(client, worker);
             }
