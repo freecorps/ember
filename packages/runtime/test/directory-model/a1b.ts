@@ -37,7 +37,7 @@
 // the one out for that mid was answered (a ghost per mid) and keeping no slot across the shared socket's close, the 4c
 // client's `attempt` unchanged by every `ready` while it is slowed (the exact value, not only "not reset"), and
 // liveness (every mutation final). Every check reads a ghost the protocol's own steps set; the seeded bugs (15, 25, 27,
-// 28, 29, 30, 34, "4c-reset", "4c-dec", "hub-early") show each is wired.
+// 28, 29, 30, 34, "4c-reset", "4c-dec", "4c-noslow", "hub-early") show each is wired.
 //
 // Bounds (S, §12.1 Z8): ≤ 1 frame in flight per direction, `pending` ≤ 1 entry (the two-held-entries job: ≤ 2 entries
 // and ≤ 2 shard → client frames, BB6); F (`A1B_F_JOBS`, weekly): ≤ 2 frames per direction, ≤ 2 entries. Both: one
@@ -94,10 +94,11 @@ export const A1B_F: A1bBounds = { up: 2, down: 2, pend: 2 };
  * after an eviction the socket is never closed: liveness); 34 (the drop of a cut socket's frames keyed on the gate state
  * instead of its cut marker: BB1, I14); "4c-reset" (a 4c client that resets its reconnection attempt at `ready` after a
  * 1013 close: the 4c check) and "4c-dec" (one that lowers it by one there: the exact-attempt check, CodeRabbit
- * r4838031066); "hub-early" (a hub that forwards this tab's attempt while the left member's is still unanswered and
+ * r4838031066); "4c-noslow" (one that ignores the 1013 close code, so the next `ready` resets the attempt with no
+ * slowed flag to check: the across-closes check, `att` against the ghost count of 1013 closes); "hub-early" (a hub that forwards this tab's attempt while the left member's is still unanswered and
  * records it queued: the outstanding-attempt check, CodeRabbit r4838031050).
  */
-export type A1bBug = 15 | 25 | "25-noclose" | 27 | 28 | 29 | 30 | 34 | "4c-reset" | "4c-dec" | "hub-early";
+export type A1bBug = 15 | 25 | "25-noclose" | 27 | 28 | 29 | 30 | 34 | "4c-reset" | "4c-dec" | "4c-noslow" | "hub-early";
 
 // Client mutation states.
 const N = 0; // not called yet
@@ -265,7 +266,8 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
     st.sock = DOWN;
     for (const i of [0, 1]) if (st.c[i] === SENT) st.c[i] = Q;
     if (code1013) {
-      if (v4c) st.sl = 1;
+      // Seeded bug "4c-noslow": the client ignores the close code (every close is a plain one).
+      if (v4c && !bugs.has("4c-noslow")) st.sl = 1;
       st.k = Math.min(st.k + 1, 2);
     }
     if (hub) {

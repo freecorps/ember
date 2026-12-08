@@ -38,6 +38,8 @@ describe("A1b seeded bugs (each must produce a counterexample within 30 s)", () 
     ["4c-reset", /4c: the reconnection attempt was reset across ready after a 1013 close|4c: a slowed client's ready changed its reconnection attempt/],
     // Slice 4c: a slowed client's `ready` lowers its attempt by one (CodeRabbit r4838031066).
     ["4c-dec", /4c: a slowed client's ready changed its reconnection attempt/],
+    // Slice 4c: a client that ignores the 1013 close code; only the across-closes check sees it (re-check N2).
+    ["4c-noslow", /^4c: the reconnection attempt was reset across ready after a 1013 close$/],
     // AA1: the hub forwards this tab's attempt while the left member's is unanswered (CodeRabbit r4838031050).
     ["hub-early", /AA1: the hub sent an attempt while one of the same mid was unanswered/],
   ];
