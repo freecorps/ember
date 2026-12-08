@@ -74,7 +74,8 @@ export const A1B_F: A1bBounds = { up: 2, down: 2, pend: 2 };
  * its session check: I14, BB1); 29 (a boot that cuts only the socket whose frame woke it, so after an alarm wake a later
  * mutation on a socket that held before the eviction runs first: I14); 30 (held mutations in memory only, no `hold`:
  * after an eviction the socket is never closed: liveness); 34 (the drop of a cut socket's frames keyed on the gate state
- * instead of its cut marker: BB1, I14).
+ * instead of its cut marker: BB1, I14); "4c-reset" (a 4c client that resets its reconnection attempt at `ready` after a
+ * 1013 close: the 4c check).
  */
 export type A1bBug = 15 | 25 | "25-noclose" | 27 | 28 | 29 | 30 | 34 | "4c-reset";
 
@@ -135,7 +136,7 @@ interface State {
   f: number; // the job's one fault used
   // Ghosts.
   first: number; // the mutation that ran first (0 none yet)
-  v: number; // sticky violations: 1 I12, 2 BB1, 4 hub slot kept, 8 settled twice, 16 4c attempt reset
+  v: number; // sticky violations: 1 I12, 2 BB1, 4 hub slot kept, 8 settled twice
 }
 
 const clone = (s: State): State => ({

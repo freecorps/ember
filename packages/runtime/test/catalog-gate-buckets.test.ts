@@ -178,6 +178,37 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     expect(await bodies(name)).toEqual([]);
   });
 
+  it("an ack that arrives after its attempt's deadline commits what the failed period held, and clears the failure state", async () => {
+    const name = fresh();
+    dirTest.attemptMs = 50;
+    // The first attempt hangs until the test releases it, then registers for real; the two others fail at once.
+    type Late = { released?: boolean };
+    await runInDurableObject(byName(name), (i: Shard) => {
+      const real = inner(i).registerOnce.bind(inner(i));
+      let calls = 0;
+      inner(i).registerOnce = async (n: string) => {
+        if (++calls > 1) throw new Error("test: the bucket cannot be reached");
+        while (!(i as unknown as Late).released) await sleep(5);
+        return real(n);
+      };
+    });
+    const c = await socket(name);
+    send(c, 1, "m1");
+    await sleep(50);
+    await settled(name);
+    expect(await meta(name, "dir_reg_backoff")).toBe("1000");
+    expect(c.frames.filter((m) => m.t === "mres")).toEqual([]);
+    await runInDurableObject(byName(name), (i: Shard) => void ((i as unknown as Late).released = true));
+    const r = await c.waitFor(is("mres", (m) => m.mid === 1));
+    expect((r as { ok: boolean }).ok).toBe(true);
+    expect(await bodies(name)).toEqual(["m1"]);
+    expect(await meta(name, "dir_registered")).not.toBeNull();
+    for (const k of ["dir_reg_backoff", "dir_reg_until", "dir_reg_due", "dir_reg_attempt"]) expect(await meta(name, k), k).toBeNull();
+    const after = await runInDurableObject(byName(name), (_i: Shard, s) => s.getWebSockets().map((w) => (w.deserializeAttachment() as { hold?: number }).hold));
+    expect(after).toEqual([undefined]);
+    c.close();
+  });
+
   it("an action whose mutation the gate refuses throws Unavailable: POST /api/action answers 400, not 503 (BB4)", async () => {
     const name = fresh();
     dirTest.failRegister = 100;

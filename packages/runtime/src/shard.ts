@@ -2002,8 +2002,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       deleteMeta: (k) => this.deleteMeta(k),
       transaction: (fn) => this.driver.transaction(fn),
       // A hung RPC (the bucket waiting on the root, or `global:main`) is a failed attempt: held mutations still get
-      // their answer within the period (I12). A late ack is persisted as any ack, and the next run finds it.
-      attempt: () => withTimeout(this.registerOnce(this.shardName!), dirTest.attemptMs ?? GATE_ATTEMPT_MS, `${this.shardName}'s registration attempt`),
+      // their answer within the period (I12). A late ack registers the shard after the gate counted the failure, and
+      // nothing runs the gate once the shard is not gated: it settles here what waits, and clears the failure state.
+      attempt: () => {
+        const sent = this.registerOnce(this.shardName!);
+        void sent.then(
+          () => {
+            if (!this.regGate.inFlight && !this.gatedOnCatalog()) {
+              this.regGate.clear();
+              this.gateSettled({ ok: true });
+            }
+          },
+          () => {},
+        );
+        return withTimeout(sent, dirTest.attemptMs ?? GATE_ATTEMPT_MS, `${this.shardName}'s registration attempt`);
+      },
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       now: () => Date.now(),
       random: () => Math.random(),
