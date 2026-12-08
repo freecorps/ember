@@ -32,7 +32,6 @@ describe("ci-changes", () => {
     for (const f of [
       "packages/runtime/test/directory-model/checker.ts",
       "packages/runtime/test/directory-model/a1a.ts",
-      "packages/runtime/test/directory-model/e.test.ts",
       "packages/runtime/vitest.model.config.ts",
       "packages/runtime/package.json",
       "packages/runtime/src/directory.ts",

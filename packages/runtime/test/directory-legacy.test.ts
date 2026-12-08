@@ -453,7 +453,8 @@ describe("the legacy copy (catalog §9.2), driven call by call", () => {
       expect(await bucketRow(rows.find((r) => bucketOf(r, N) === buckets[0])!)).toMatchObject({ origin: "legacy" });
       expect(await bucketRow(rows.find((r) => bucketOf(r, N) === second)!)).toBeNull();
       const answers = await copyAll(from);
-      // The repeated call imported every group again (the `MIN` upsert inserts nothing twice).
+      // `copied` counts the rows a call sent: the repeated call sends every group again (the `MIN` upsert inserts nothing
+      // twice, which the bucket counts below check).
       expect(answers[0]!.copied).toBe(rows.length);
     } finally {
       proto.copy = realCopy;

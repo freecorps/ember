@@ -372,7 +372,7 @@ Under the flag, the gate (§5):
   - **Jobs and imports.** Due jobs are deferred 30 s, and an import batch is refused.
 - **`start` (§9.1)**, `POST /api/_ember/shards/migration { start: true, n, incarnation }` (`ADMIN_API_LEVEL` 25, feature `shards-migration-start`, catalog §15 row 35). `advertisedFeatures` lists the feature only where `start` is served: under the test flag. Without the flag (every deployed Worker until slice 6b) the method answers 405 and `capabilities` leaves the feature out. `global:main`:
   1. Refuses while a restore of it is reserved or pending: 409 `directory_busy`.
-  2. Asks the root's `dirStartCheck`.
+  2. Asks the root's `dirStartCheck` for its restore records (`restores`, `restoresLost`), which step 3 reads.
   3. Decides `lossy`: true with no registry, with a restore count or loss at the root, or with a restore trace on `global:main` (a `restore:` outcome or an `undo:` bookmark).
   4. Has the root adopt the record: a layout mismatch is 400.
 
