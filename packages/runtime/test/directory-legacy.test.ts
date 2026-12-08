@@ -402,7 +402,7 @@ describe("the legacy copy (catalog §9.2)", () => {
   function fencedRoot() {
     const meta = new Map<string, string>();
     const sent: Array<{ legacy: string | undefined; fence: number | undefined }> = [];
-    const root = { legacy: "global" as LegacyPhase, maxFence: 0, lose: "before" as "before" | "after" | null };
+    const root = { legacy: "global" as LegacyPhase, maxFence: 0, lose: "before" as "before" | "after" | null, refuseUnfenced: false };
     const host: LegacyHost = {
       db: { exec: () => ({ rows: [] }) as unknown as ReturnType<LegacyHost["db"]["exec"]>, transaction: <T>(f: () => T) => f() },
       getMeta: (k) => meta.get(k) ?? null,
@@ -414,6 +414,7 @@ describe("the legacy copy (catalog §9.2)", () => {
         sent.push({ legacy: a.legacy, fence: a.fence });
         if (root.lose === "before") throw new Error("the call was lost before the root merged it");
         if (a.fence !== undefined && a.fence < root.maxFence) return { ok: false, code: "DirectoryFenced", reason: "fence", message: `fence ${a.fence} is below ${root.maxFence}` };
+        if (a.fence === undefined && root.refuseUnfenced) return { ok: false, code: "DirectoryMismatch", reason: "protocol", message: "the root refuses the read back" };
         if (a.fence !== undefined) root.maxFence = Math.max(root.maxFence, a.fence);
         if (legacyRank(a.legacy) > legacyRank(root.legacy)) root.legacy = a.legacy!;
         if (root.lose === "after") throw new Error("the root merged the call; its answer was lost");
@@ -463,6 +464,31 @@ describe("the legacy copy (catalog §9.2)", () => {
     root.lose = null;
     await legacy.tick();
     // Refused for its fence, the replay's read back commits the root's `copying`: nothing is left ahead of global:main.
+    expect(legacy.phase).toBe("copying");
+    expect(meta.has("dir_root_pending")).toBe(false);
+  });
+
+  it("a fenced replay whose read back is refused keeps the pending raise: the root may have merged it (A7, CodeRabbit r4839392099)", async () => {
+    const { meta, sent, root, legacy } = fencedRoot();
+    // `start` (fence 1): the root merges `copying`, the answer is lost.
+    root.lose = "after";
+    expect(await legacy.start({ ...START, fence: 1 })).toMatchObject({ ok: false, code: "directory_unavailable" });
+    expect(root.legacy).toBe("copying");
+    // Another holder raises the fence; the alarm replays fence 1, refused, and the read back is refused too.
+    root.maxFence = 2;
+    root.lose = null;
+    root.refuseUnfenced = true;
+    await legacy.tick();
+    expect(sent.slice(-2)).toEqual([
+      { legacy: "copying", fence: 1 },
+      { legacy: "global", fence: undefined },
+    ]);
+    // Nothing was learned: global:main stays below a root that holds `copying`, so the raise stays pending.
+    expect(legacy.phase).toBe("global");
+    expect(JSON.parse(meta.get("dir_root_pending")!)).toEqual({ legacy: "copying", fence: 1 });
+    // Once the root answers the read back, the next replay brings global:main up to it.
+    root.refuseUnfenced = false;
+    await legacy.tick();
     expect(legacy.phase).toBe("copying");
     expect(meta.has("dir_root_pending")).toBe(false);
   });

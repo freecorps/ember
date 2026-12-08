@@ -206,7 +206,9 @@ export class LegacyCatalog {
             this.commitRootAnswer(back);
             throw new Error(`${ans.code} (${ans.reason}): ${ans.message}; the root's state was read back`);
           }
-          ans = back;
+          // The read back refused too: the root's state is unknown, so the pending raise stays (as when it throws).
+          this.rootRefusal = back;
+          throw new Error(`${ans.code} (${ans.reason}): ${ans.message}; the read back was refused: ${back.code} (${back.reason}): ${back.message}`);
         }
         if (!ans.ok) {
           this.rootRefusal = ans;
