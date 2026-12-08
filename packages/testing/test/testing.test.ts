@@ -342,3 +342,75 @@ describe(".replicated() tables and ctx.shards", () => {
     expect(ids.size).toBe(2_500);
   });
 });
+
+describe("the registration gate (catalog §5, §9.6): t.directory.failRegistration", () => {
+  const shards = { org: defineShard({ key: v.string() }) };
+  const tables = { notes: defineTable({ body: v.string() }) };
+  const notes = {
+    add: mutation({ args: { body: v.string() }, handler: (ctx, { body }) => ctx.db.insert("notes", { body }) }),
+    list: query({ args: {}, handler: (ctx) => ctx.db.query("notes").collect().map((n) => n.body) }),
+    viaAction: action({ args: { body: v.string() }, handler: async (ctx, { body }) => ctx.runMutation(unsafeRef<"mutation">("notes:add"), { body }) }),
+  };
+  const napi = anyApi as unknown as ApiFromModules<{ notes: typeof notes }>;
+  const plain = defineSchema({ shards, tables });
+  const sealed = defineSchema({
+    shards,
+    tables: { ...tables, vault: defineTable({ orgId: v.string(), body: v.string() }).e2ee({ mode: "optional", scope: { kind: "org", field: "orgId" }, exclude: ["orgId"] }) },
+  });
+
+  it("buckets: a client's mutation is held, then committed in call order once a period's attempt succeeds; an action caller gets Unavailable", async () => {
+    const t = emberTest({ schema: plain, modules: { notes }, directory: { layout: "buckets" } });
+    t.directory.failRegistration(2);
+    const done: string[] = [];
+    const p1 = t.mutation(napi.notes.add, { body: "one" }, { shard: "org:a" }).then(() => void done.push("one"));
+    const p2 = t.mutation(napi.notes.add, { body: "two" }, { shard: "org:a" }).then(() => void done.push("two"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(done).toEqual([]);
+    // Inside the period (1 s): an action's ctx.runMutation is refused at once, with the remaining period.
+    await expect(t.action(napi.notes.viaAction, { body: "x" }, { shard: "org:a" })).rejects.toMatchObject({ code: "Unavailable", data: { reason: "registration", retryAfterMs: 1000 } });
+    // global:main is never gated.
+    await t.mutation(napi.notes.add, { body: "gm" });
+    // The period's attempt fails (the second failure): still held, the next period is 2 s.
+    await t.advance(1000);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(done).toEqual([]);
+    await t.advance(1999);
+    expect(done).toEqual([]);
+    await t.advance(1);
+    await Promise.all([p1, p2]);
+    expect(done).toEqual(["one", "two"]);
+    expect(await t.query(napi.notes.list, {}, { shard: "org:a" })).toEqual(["one", "two"]);
+    // Registered: never gated again.
+    t.directory.failRegistration(5);
+    await t.mutation(napi.notes.add, { body: "three" }, { shard: "org:a" });
+    expect(() => t.directory.failRegistration(-1)).toThrow(/non-negative/);
+  });
+
+  it("buckets: a scheduled mutation the gate refuses waits 30 s (no attempt counted), then runs", async () => {
+    const t = emberTest({ schema: plain, modules: { notes }, directory: { layout: "buckets" } });
+    const id = await t.run((ctx) => ctx.scheduler.runAfter(0, unsafeRef<"mutation">("notes:add"), { body: "job" }), { shard: "org:b" });
+    t.directory.failRegistration(1);
+    await t.advance(0);
+    expect(t.scheduled().map((j) => [j.id, j.runAt - t.now()])).toEqual([[id, 30_000]]);
+    await t.advance(30_000);
+    expect(await t.query(napi.notes.list, {}, { shard: "org:b" })).toEqual(["job"]);
+  });
+
+  it("global (default): only a .e2ee() schema's shards are gated, and a failed registration is final (Z12)", async () => {
+    const t = emberTest({ schema: sealed, modules: { notes } });
+    t.directory.failRegistration(1);
+    const e = await t.mutation(napi.notes.add, { body: "lost" }, { shard: "org:a" }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(e).toMatchObject({ code: "Unavailable" });
+    expect((e as { data?: unknown }).data).toBeUndefined();
+    await t.mutation(napi.notes.add, { body: "kept" }, { shard: "org:a" });
+    expect(await t.query(napi.notes.list, {}, { shard: "org:a" })).toEqual(["kept"]);
+    // A schema without `.e2ee()` tables is not gated in `global`: the failures are not consumed.
+    const u = emberTest({ schema: plain, modules: { notes } });
+    u.directory.failRegistration(1);
+    await u.mutation(napi.notes.add, { body: "free" }, { shard: "org:a" });
+    expect(await u.query(napi.notes.list, {}, { shard: "org:a" })).toEqual(["free"]);
+  });
+});

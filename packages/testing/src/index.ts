@@ -123,6 +123,13 @@ export interface EmberTestOptions {
    * `@freecorps/ember-auth` for Better Auth organizations. Read-only for functions; fill them with `t.seedReplica`.
    */
   replicas?: ReplicaTableSpec[];
+  /**
+   * The shard catalog's layout the harness runs (docs/design/catalog.md §5, §9.6). `"global"` (default): only the
+   * named shards of a schema with `.e2ee()` tables wait for their registration, and a failed one is final (today's
+   * runtime). `"buckets"`: every named shard but `global:main` does, and a failed one holds the mutation
+   * (`t.directory.failRegistration`).
+   */
+  directory?: { layout?: "global" | "buckets" };
 }
 
 /**
@@ -196,6 +203,15 @@ export interface EmberTest {
      * `"subrequests"`, a page the invocation's subrequest budget stopped).
      */
     failNext(n: number, reason?: "directory" | "subrequests"): void;
+    /**
+     * The next `n` registrations of gated shards fail (catalog §5, W1): a shard's first mutation, or an attempt at the
+     * end of its backoff period. Layout `"buckets"`: `t.mutation` stays pending (held, as a client's mutation is held
+     * and resent) until `t.advance` reaches the end of the period (1 s, doubling up to 60 s) and the attempt there
+     * succeeds, then commits in call order; an action's `ctx.runMutation` throws `Unavailable` with
+     * `data: { reason: "registration", retryAfterMs }`; a scheduled mutation waits 30 s. Layout `"global"`: only a
+     * `.e2ee()` schema's shards are gated, and the mutation fails with `Unavailable`, as today (Z12).
+     */
+    failRegistration(n: number): void;
   };
   /**
    * Frees the harness: closes its SQLite databases, drops pending jobs and stored files. Later calls throw. Also
@@ -221,6 +237,71 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   /** Catalog reads left to fail (`t.directory.failNext`). */
   let failReads = 0;
   let failReason: "directory" | "subrequests" = "directory";
+  // The registration gate (catalog §5, §9.6): registered shards, runs left to fail, each shard's failure state (no
+  // jitter: deterministic) and its held mutations, in call order.
+  const layout = options.directory?.layout ?? "global";
+  if (layout !== "global" && layout !== "buckets") throw new Error('emberTest: directory.layout must be "global" or "buckets"');
+  const registered = new Set<string>();
+  let failRegs = 0;
+  const failing = new Map<string, { backoff: number; until: number }>();
+  const held = new Map<string, Array<{ run: () => unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void }>>();
+  /** One registration run (the in-shard attempts, or a period's attempt): true once registered. */
+  const registerRun = (shard: string): boolean => {
+    if (failRegs > 0) {
+      failRegs--;
+      if (layout === "buckets") {
+        const prev = failing.get(shard)?.backoff ?? 0;
+        const backoff = prev ? Math.min(prev * 2, 60_000) : 1_000;
+        failing.set(shard, { backoff, until: now() + backoff });
+      }
+      return false;
+    }
+    registered.add(shard);
+    failing.delete(shard);
+    return true;
+  };
+  /** Whether `shard` may commit now: true, or the remaining period (ms; 0 in `global`, where a failure is final). */
+  const admit = (shard: string): true | number => {
+    if (registered.has(shard) || shard === REPLICATED_SOURCE || !shardKindOf(shard)) return true;
+    if (layout === "global" && !Object.values(schema.manifest.tables).some((t) => (t as { e2ee?: unknown }).e2ee !== undefined)) return true;
+    const f = failing.get(shard);
+    if (f && now() < f.until) return f.until - now();
+    return registerRun(shard) || Math.max(0, (failing.get(shard)?.until ?? now()) - now());
+  };
+  const gateError = (shard: string, wait: number) =>
+    layout === "global"
+      ? errorFromWire({ code: "Unavailable", message: `ember: ${shard} is not in ${REPLICATED_SOURCE}'s shard catalog yet (its registration failed); nothing was written, retry` })
+      : errorFromWire({ code: "Unavailable", message: `ember: ${shard} is not registered in the shard catalog yet; nothing was written, retry`, data: { reason: "registration", retryAfterMs: wait } });
+  /** A scheduled mutation the gate refused (it waits `CATALOG_JOB_RETRY_MS`, 30 s, as in the runtime). */
+  class Deferred extends Error {}
+  /** Runs `run` through the gate as `caller` sees it: a client's mutation is held (`buckets`), the others refused. */
+  const gated = <T>(shard: string, caller: "client" | "rpc" | "job", run: () => T): T | Promise<T> => {
+    const ok = admit(shard);
+    if (ok === true) return run();
+    if (caller === "job") throw new Deferred();
+    if (caller === "rpc" || layout === "global") throw gateError(shard, ok);
+    return new Promise<T>((resolve, reject) => {
+      const q = held.get(shard) ?? [];
+      q.push({ run, resolve: resolve as (v: unknown) => void, reject });
+      held.set(shard, q);
+    });
+  };
+  /** The end of each holding shard's period (`advance`): one attempt; a success commits what it held, in order. */
+  const gateTick = () => {
+    for (const [shard, q] of [...held]) {
+      const f = failing.get(shard);
+      if (f && now() < f.until) continue;
+      if (!registerRun(shard)) continue;
+      held.delete(shard);
+      for (const h of q) {
+        try {
+          h.resolve(h.run());
+        } catch (e) {
+          h.reject(e);
+        }
+      }
+    }
+  };
   const composed = options.app ? composeApp({ schema: options.schema, functions: options.modules, app: options.app, http: options.http ?? null }) : null;
   /**
    * App routes, then the components' under their mounts (each runs in its own scope), as the Worker matches them. Read
@@ -322,6 +403,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     if (closed) return;
     closed = true;
     jobs.length = 0;
+    for (const q of held.values()) for (const h of q) h.reject(new Error("emberTest: this harness is closed (t.close())"));
+    held.clear();
     for (const d of drivers.values()) {
       try {
         d.close();
@@ -490,7 +573,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       const handle = (s: string) => ({
         shard: s,
         runQuery: async (ref: AnyFunctionReference, args?: unknown) => runQuery(resolve(scope, ref), args, s),
-        runMutation: async (ref: AnyFunctionReference, args?: unknown) => runMutation(resolve(scope, ref), args, s),
+        runMutation: async (ref: AnyFunctionReference, args?: unknown) => gated(s, "rpc", () => runMutation(resolve(scope, ref), args, s)),
         scheduler: {
           runAfter: async (ms: number, ref: unknown, args?: unknown) => schedule(s, scope, now() + Math.max(0, ms), ref, args),
           runAt: async (ts: number | Date, ref: unknown, args?: unknown) => schedule(s, scope, ts instanceof Date ? ts.getTime() : ts, ref, args),
@@ -538,7 +621,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         const out = [];
         for (const s of targets) {
           try {
-            out.push({ shard: s, ok: true as const, value: f.type === "query" ? runQuery(ref, args, s) : runMutation(ref, args, s) });
+            out.push({ shard: s, ok: true as const, value: f.type === "query" ? runQuery(ref, args, s) : gated(s, "rpc", () => runMutation(ref, args, s)) });
           } catch (e) {
             const { code, message, data } = errorInfo(e);
             out.push({ shard: s, ok: false as const, error: { code, message, ...(data !== undefined ? { data } : {}) } });
@@ -592,6 +675,13 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           else await (system as unknown as { _action(name: string, args: unknown, shard: string): Promise<unknown> })._action(j.fn, j.args, j.shard);
         }, true);
       } catch (e) {
+        if (e instanceof Deferred) {
+          // Not run (no attempt counted): back in the queue 30 s later, as the runtime defers due mutation jobs.
+          setState(j.id, { kind: "pending" });
+          jobs.push({ ...j, runAt: now() + 30_000 });
+          jobs.sort((a, b) => a.runAt - b.runAt);
+          return;
+        }
         setState(j.id, { kind: "failed", error: `${(e as { code?: string }).code ?? "Error"}: ${(e as Error)?.message ?? String(e)}` });
         throw e;
       }
@@ -672,7 +762,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       mutation: (ref, ...rest) =>
         tracked(async () => {
           const { args, opts } = split(rest);
-          return runMutation(ref, args, shardOf(ref, args, opts?.shard, identity));
+          const shard = shardOf(ref, args, opts?.shard, identity);
+          return gated(shard, system ? "job" : "client", () => runMutation(ref, args, shard));
         }),
       action: (ref, ...rest) =>
         tracked(async () => {
@@ -695,6 +786,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           n++;
         }
         reach(until);
+        gateTick();
         // The shards' file GC runs on their alarm: files stored and never referenced go after the grace period.
         for (const [shard, d] of drivers) collectFiles(d, shard, bucket, now());
         return n;
@@ -756,6 +848,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           if (reason !== "directory" && reason !== "subrequests") throw new Error('t.directory.failNext: reason must be "directory" or "subrequests"');
           failReads = n;
           failReason = reason;
+        },
+        failRegistration(n: number) {
+          if (!Number.isInteger(n) || n < 0) throw new Error("t.directory.failRegistration: n must be a non-negative integer");
+          failRegs = n;
         },
       },
       close,
