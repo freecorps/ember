@@ -979,3 +979,5 @@ Slice b6 merges §10's rows b6 (colo tier and colo grant), b7 (cookie transport)
 | Mean wait (share of waits needing a DO read) | 43 ms (33 %, of 8 waits) | 13 ms (3 %) | 16 ms (6 %) | 13 ms (3 %) | 15 ms (4 %) | 44 ms (25 %) |
 
 The shares are higher than the table's where §5 said they would be (joiners of an in-flight refresh now wait too, and two stale isolates can both read the DO); no wait exceeds 500 ms.
+
+**Cookie path, measured** (Node 24 on the dev laptop, the whole `RefreshPath.send` over the fake DO, wall time per refresh, median of 5 rounds of 2,000, every request minted): bearer 113 µs; a cookie request 134 µs with the cookie cache off (+21 µs: the signed session cookie and the grant cookie), 198 µs compact (+85 µs), 338 µs JWE (+224 µs). §2.4's estimate (≈ 5–40 µs for the re-issue) counted the encoding alone; the measure adds the decode, its HMAC or JWE check, the `cd` digest and the cookie parse and serialization, all of which a cookie request needs.
