@@ -14,6 +14,12 @@ const fail = (status: number, code: number, message: string) => new Response(JSO
 export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now?: () => number } = {}) {
   /** With `namespaces`: the DO classes each Script PUT provisioned (`exports`), listed like the API does. */
   const provisioned = new Map<string, string[]>();
+  /**
+   * Each provisioned class's namespace id (`<script>/<class>` → id): assigned when the class is first provisioned and
+   * kept by later uploads; a deleted Worker's go with it, so a recreated Worker gets new ones (R18).
+   */
+  const nsIds = new Map<string, string>();
+  let nsN = 0;
   const dbs = new Map<string, { name: string; db: DatabaseSync }>();
   const calls: Array<{ method: string; path: string; json?: any; metadata?: any }> = [];
   const workers = new Set<string>();
@@ -38,9 +44,15 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
   };
   const clock = { now: () => Date.now() };
   let versionN = 0;
+  /**
+   * Each version's secrets (name → value) as the Worker held them once the version was uploaded: an upload keeps the
+   * secrets it does not send (`keep_bindings`), so a version carries them too.
+   */
+  const versionSecrets = new Map<string, Map<string, string>>();
   const addVersion = (w: string, bindings: unknown[]) => {
     const id = `v${versionN++}`;
     (versionsOf.get(w) ?? versionsOf.set(w, new Map()).get(w)!).set(id, bindings);
+    versionSecrets.set(id, new Map(secrets.get(w) ?? []));
     return id;
   };
   /** Secret names per Worker (values kept for assertions: a real account never returns them). */
@@ -123,6 +135,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
         if ([...queues.values()].some((q) => q.consumers.some((c) => c.script === name))) return fail(400, 10064, "the Worker is a queue consumer");
         if (!workers.delete(name!)) return fail(404, 10007, "no worker");
         provisioned.delete(name!);
+        for (const k of [...nsIds.keys()]) if (k.startsWith(`${name}/`)) nsIds.delete(k);
         settings.delete(name!);
         secrets.delete(name!);
         return ok(null);
@@ -139,6 +152,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
       if (method === "PUT" && rest === "") {
         workers.add(name!);
         provisioned.set(name!, Object.keys(call.metadata?.exports ?? {}));
+        for (const c of provisioned.get(name!)!) if (!nsIds.has(`${name}/${c}`)) nsIds.set(`${name}/${c}`, `ns-${++nsN}-${name}-${c}`);
         settings.set(name!, call.metadata);
         for (const b of call.metadata?.bindings ?? []) if (b.type === "secret_text") secretsOf(name!).set(b.name, b.text);
         if (o.versions) deployNow(name!, [{ version_id: addVersion(name!, call.metadata?.bindings ?? []), percentage: 100 }]);
@@ -167,7 +181,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
     }
     if (method === "GET" && path === "/workers/scripts") return ok([...workers].map((id) => ({ id })));
     if (method === "GET" && path.startsWith("/workers/durable_objects/namespaces"))
-      return ok(o.namespaces ? [...provisioned].flatMap(([script, classes]) => classes.map((c) => ({ id: `${script}-${c}`, script, class: c }))) : []);
+      return ok(o.namespaces ? [...provisioned].flatMap(([script, classes]) => classes.map((c) => ({ id: nsIds.get(`${script}/${c}`) ?? `${script}-${c}`, script, class: c }))) : []);
     if (method === "GET" && path === "/workers/subdomain") return ok({ subdomain: "acme" });
     if (method === "GET" && path === "/zones") return ok(url.searchParams.get("name") === "example.com" ? [{ id: "z1", name: "example.com" }] : []);
     if (method === "GET" && path === "/workers/domains") return ok(customDomains.filter((d) => d.zone_id === url.searchParams.get("zone_id")));
@@ -236,7 +250,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
   }) as typeof fetch;
   const client = new CfClient({ accountId: "acc", token: "t", fetch: fetchImpl, sleep: async () => {} });
   return {
-    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState, versionsOf, deployments, history, deployNow, addVersion, clock,
+    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState, versionsOf, versionSecrets, deployments, history, deployNow, addVersion, clock, nsIds,
     get failSettings() { return state.failSettings; },
     set failSettings(v: boolean) { state.failSettings = v; },
     get failDeployments() { return state.failDeployments; },
