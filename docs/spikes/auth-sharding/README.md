@@ -1,6 +1,6 @@
 # Sharded Auth: reservation and move models
 
-Evidence for [`docs/design/auth-sharding.md`](../../design/auth-sharding.md) §5.4 and §11.3.6. Both models run on the explicit-state checker of #218's directory model (`packages/runtime/test/directory-model/checker.ts`). Each file's header states its steps, invariants and bounds.
+Evidence for [`docs/design/auth-sharding.md`](../../design/auth-sharding.md) §5.4 and [`docs/design/auth-rebalance.md`](../../design/auth-rebalance.md) §11.3.6. The rebalance is deferred (D-49 on #250), so model R stays here and has no CI row; auth-sharding.md's slices c5a and c5c run its jobs R2, R3 and R17–R19 from here at their reviews. Both models run on the explicit-state checker of #218's directory model (`packages/runtime/test/directory-model/checker.ts`). Each file's header states its steps, invariants and bounds.
 
 ## `reservation-model.ts`: the uniqueness directory (§5)
 
@@ -31,7 +31,7 @@ What the run checks:
 
   Each seed names the property it must violate (`why`: U1, U2 or `liveness`). Before each seed, the correct model runs at the same bounds and must pass (`BASELINE FAILS` otherwise), and a seed caught by another property fails the run (`WRONG REASON`, CodeRabbit r4830239443).
 
-## `move-model.ts`: the rebalance's move protocol (§11.3, model R)
+## `move-model.ts`: the rebalance's move protocol (auth-rebalance.md §11.3, model R)
 
 One user U moves between three Auth shards (A is G, the shard its id names), with an org shard O, the app shard APP, the directory shard DIR of U's key K and, from revision 4, a rival user V who signs up with K. From revision 5, V can move once and ask D about its moved marker, a third user W signs up with K after V, and messages for V travel on the pairs U's messages use (A4-2, RB4-3, RB4-4). A message that must wait for U goes to the receiver's per-user waiting table, and APP buffers session events per user. The move runs concurrently with:
 - sign-in, refresh grants, revocation, password changes and profile updates;
@@ -55,7 +55,7 @@ bun docs/spikes/auth-sharding/move-model.ts --seeded   # 44 seeded bugs: every r
 bun docs/spikes/auth-sharding/move-model.ts --probes   # variants expected to pass: defence-in-depth rules
 ```
 
-The jobs, with revision 6's state counts (each a pass, one heavy-lock acquisition each; the design note's §11.3.6 has the bounds and times):
+The jobs, with revision 6's state counts (each a pass, one heavy-lock acquisition each; auth-rebalance.md §11.3.6 has the bounds and times):
 
 | Job | States |
 |---|---|
@@ -99,4 +99,4 @@ Each run exits non-zero when a correct job fails or a seeded bug is not caught. 
 
 Run each job under the shared heavy lock (AGENTS.md), **one job per acquisition**, so queued work can get in between. The design note lists each job's numbers and the bounds that stay unchecked.
 
-Slices c2 and c8a move these models into `packages/auth/test/` (design note §17). Nothing imports this directory.
+Slice c2 moves the reservation model into `packages/auth/test/` (auth-sharding.md §17); c8a would move model R, if the deferred rebalance is built (auth-rebalance.md §17). Nothing imports this directory.
