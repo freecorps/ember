@@ -1,0 +1,715 @@
+// Model check of the sharded-Auth uniqueness directory (docs/design/auth-sharding.md §5): the reservation protocol
+// that keeps a globally unique key (an email, a username, an OAuth account key...) held by at most one Auth shard.
+// Revision 2: reservations happen before Better Auth's transaction, a binding is identified by the request id that
+// acquired it, an aborted transaction fences its grant and cancels its entry, and D keeps a tombstone set of request
+// ids instead of a per-home high-water mark.
+//
+// One key K. Its directory entry lives in the Auth shard D = bucketOf(K, N). Two homes, A and B, each an Auth shard
+// that may commit a row holding K (a user with that email). In the "colo" scenario A is D itself (the common case:
+// a user signs up on the shard that holds its email's entry, so the entry and the row commit in one transaction);
+// in "remote" D is a third shard. B always goes through the remote protocol. Request ids are unique (128-bit random
+// in the design; distinct small integers here) and never reused, even after an abort. The binding id of a row that
+// holds K is the request id that acquired it (the co-located create draws one too).
+//
+//   reserve(h, r) → D        (sent before the transaction opens; no cross-shard call is made inside a transaction)
+//                            D: the entry is (h, r) → grant again (a duplicate);
+//                               r is in D's tombstone set → stale (answered as conflict here), nothing changes;
+//                               else add r to the set; no entry → pending(h, r), grant; an entry → conflict, and mark
+//                               an active entry disputed so D asks its holder whether it still holds it
+//   grant(r) → h             h: records grant r outside any transaction (unless r is fenced)
+//   commit (transaction)     h: only with grant r recorded and unfenced: row := r, grant used, outbox += confirm(r)
+//   abort (transaction)      h: the transaction rolls back (row unchanged); then, outside it, h fences r and writes
+//                            cancel(r) to its outbox
+//   confirm(h, r) → D        D: pending(h, r) → active
+//   cancel(h, r) → D         D: pending(h, r) → none
+//   delete (transaction)     h: row := none, outbox += release(binding)
+//   release(h, b) → D        D: entry (h, b) → none
+//   query(r, b) → h          D asks the holder of a pending (timed out) or disputed entry; h answers in one atomic
+//                            step: held when its row's binding is b; otherwise it FENCES r and answers free
+//   held / free → D          D: held → active (undisputed); free → entry cleared if it is still (h, r, b)
+//
+// The Auth DO serializes RPCs with its own transactions (auth-refresh.md D-b7), so "answer and fence" and "commit"
+// are atomic steps that cannot interleave. Every message can be lost (a fault: the sender's retry re-sends it) or
+// duplicated (a fault); a home can crash (its in-memory request state is lost, its SQLite is kept).
+//
+// Properties, in every reachable state:
+//   U1  at most one home holds K;
+//   U2  a home that holds K with binding b is named by the entry: (home, binding) = (h, b), pending or active;
+// and liveness (the checker's F12 pass): from every non-quiescent state the progress steps (faults excluded) reach a
+// quiescent state without a cycle, and a quiescent state is consistent:
+//   U3  no messages, no outbox rows, no request in flight, no pending or disputed entry, and the entry is active
+//       exactly when its home holds K with that binding (no orphaned reservation, no unregistered row).
+//
+// Revision 3 adds three things, each off in the revision 2 jobs (whose numbers are unchanged):
+//   owner     every create draws the id of the row it will commit (the entry's `owner`), and a re-run may draw another;
+//             the reserve names the id known then, the confirm and `held` name the committed one, and D takes it.
+//             U2 then also requires an active entry's owner to be its holder's row id (reviews RA9, RB6);
+//   re-run    a rollback for a re-run (the adapter's prefetch-and-retry, §4.2) keeps its grant: no fence, no cancel,
+//             and the next run commits with the same grant (RB4). With `timely` (a request ends within D's pending
+//             timeout) and `mustCommit` (no competitor, no exogenous abort), every quiescent state has A's row
+//             committed: the K-key re-run completes without AUTH_BUSY;
+//   clock     abstract time: reserves carry the sender's `sentAt` (its clock may run ahead by up to `skew`), D refuses
+//             one older than `age`, and drops a tombstone `tomb` ticks after its answer (CodeRabbit r4828402788). Safe
+//             while age + skew < tomb, provided `sentAt` is fixed when the request id is drawn and every re-send of
+//             that id carries it (the job "remote 2/0/1 clock all" failed with re-sends stamped at the current time).
+//
+// Run: `bun docs/spikes/auth-sharding/reservation-model.ts [--seeded | --job <label>]` (prints each job's statistics
+// and each seeded bug's counterexample; exits non-zero if a correct job fails or a seeded bug is not caught). Run one
+// job per heavy-lock acquisition (AGENTS.md): `--job` selects it.
+
+import { check, formatStats, Violation, type Model, type Step } from "../../../packages/runtime/test/directory-model/checker.ts";
+
+type Ph = 0 | 1 | 2 | 3; // idle, reserving, granted (transaction running), conflicted
+type MsgT = "reserve" | "grant" | "conflict" | "confirm" | "cancel" | "release" | "query" | "held" | "free";
+/** r: the request id; b: the binding id the row would hold (= r, except in the old-protocol seeded bugs). */
+interface Msg { t: MsgT; h: number; r: number; b: number; o?: number; s?: number }
+interface Home {
+  row: number; // 0 = holds nothing, else the binding id of the row holding K
+  ph: Ph;
+  r: number; // current request id (0 = none)
+  b: number; // binding id the current request would commit
+  att: number; // request ids drawn (each create and each retry draws a fresh one)
+  tries: number; // reserve attempts of the current create
+  creates: number; // creates started (bounded)
+  reuse: number; // seeded bug "reservation-in-transaction" only: the id a rolled-back counter hands out again
+  bumped: boolean; // seeded bug "binding-bumped-by-update" only: the one profile update has happened (and with it, the
+  //                  row version the bug's query compares no longer matches)
+  grants: Array<[number, "g" | "f" | "u"]>; // granted, fenced, used: written outside any transaction
+  outbox: Msg[]; // confirm / release written with the row change; cancel written after an abort
+  own: number; // revision 3: the id of the row the current run would commit (the entry's owner)
+  rowOwn: number; // the id of the committed row that holds K
+  runs: number; // re-runs of the current request
+  s0: number; // the clock: the sentAt of the current request id, fixed when the id is drawn; every re-send carries it
+}
+/** `seen`: D's tombstone set for K, every request id it has answered (kept when the entry is cleared). */
+interface Dir { st: 0 | 1 | 2; home: number; req: number; ver: number; disputed: boolean; seen: number[]; owner: number; seenAt: number[] }
+interface State { dir: Dir; homes: [Home, Home]; net: Msg[]; losses: number; dups: number; crashes: number; now: number }
+
+export type Scenario = "colo" | "remote";
+export type Bug =
+  | "gc-without-asking" // D frees a pending entry on timeout without asking its home
+  | "free-without-fence" // the home answers free without fencing the request
+  | "release-without-binding" // D clears the entry on any release from its home, whatever the binding
+  | "commit-without-grant" // the home's transaction commits without checking the recorded grant
+  | "confirm-without-request" // D activates the entry on a confirm whatever request it names
+  | "takeover-without-asking" // D replaces a conflicting entry instead of asking its holder
+  | "delete-without-release" // the home deletes its row without writing the release row
+  | "colo-checks-row-only" // the co-located create checks the local user table, not the entry
+  | "reserve-without-tombstone" // D grants any reserve that finds no entry, even one for a request it already answered
+  | "abort-without-cancel" // an aborted transaction leaves its pending entry to D's timeout (liveness still holds) and
+  //                          its grant unfenced: not a safety bug, kept to show the cancel is an optimisation (see SEEDED)
+  | "reservation-in-transaction" // revision 1 (reviews A1, B1): the reserve runs inside Better Auth's transaction, so an
+  //                               abort rolls back the grant and the id counter (the next request reuses the id), and
+  //                               the binding is a per-home create counter instead of the request id
+  | "binding-restarts-per-row" // review B3 ("VREUSE"): the binding is a row version that starts at 1 for every row
+  | "binding-bumped-by-update" // review A9: an unrelated profile update bumps the row version the query compares
+  | "stale-owner" // reviews RA9, RB6: the confirm and `held` do not name the committed row, so D keeps the reserve's owner
+  | "rerun-fences" // review RB4: a rollback for a re-run fences and cancels its grant, as an abort does
+  | "tomb-expiry-without-age" // CodeRabbit r4828402788: tombstones expire, and D does not check the reserve's age
+  | "skew-beyond-margin" // the same, with the age check, but a sender clock ahead by more than tomb - age
+  | "resend-refreshes-sentat"; // a re-send of a request id is stamped with the current time, not the id's own sentAt
+
+export interface Bounds {
+  createsA: number; createsB: number; tries: number; losses: number; dups: number; crashes: number;
+  /** Revision 3: re-runs per request (0: the revision 2 jobs). */
+  reruns?: number;
+  /** Abstract time: `age` and `tomb` in ticks, `skew` the most a sender's clock runs ahead, `tmax` the last tick. */
+  clock?: { age: number; tomb: number; skew: number; tmax: number };
+  /** A request ends within D's pending timeout: D asks about a pending entry only once its request is over. */
+  timely?: boolean;
+  /** No exogenous abort (only a fenced grant aborts), and every quiescent state must have A's row committed. */
+  mustCommit?: boolean;
+}
+// The target bounds: two creates per home (a delete and a re-create), two reserve attempts per create, one loss, one
+// duplicate and one crash per trace. They exceed the 5M-state budget, so the run checks the JOBS below (design note
+// §5.4 lists each job's numbers and the bounds that stay unchecked).
+export const S_BOUNDS: Bounds = { createsA: 2, createsB: 2, tries: 2, losses: 1, dups: 1, crashes: 1 };
+const ALL = { losses: 1, dups: 1, crashes: 1 };
+export const JOBS: Array<{ scenario: Scenario; label: string; bounds: Bounds }> = [
+  { scenario: "colo", label: "colo 2/1/2 all", bounds: { createsA: 2, createsB: 1, tries: 2, ...ALL } },
+  { scenario: "colo", label: "colo 2/2/1 all", bounds: { createsA: 2, createsB: 2, tries: 1, ...ALL } },
+  { scenario: "colo", label: "colo 1/2/2 all", bounds: { createsA: 1, createsB: 2, tries: 2, ...ALL } },
+  { scenario: "colo", label: "colo 2/2/2 loss+crash", bounds: { createsA: 2, createsB: 2, tries: 2, losses: 1, dups: 0, crashes: 1 } },
+  { scenario: "remote", label: "remote 1/1/2 all", bounds: { createsA: 1, createsB: 1, tries: 2, ...ALL } },
+  { scenario: "remote", label: "remote 2/1/1 all", bounds: { createsA: 2, createsB: 1, tries: 1, ...ALL } },
+  // The class that found revision 1's bug and the reviews' ones: a duplicate, a delete and re-create, and a retry,
+  // on one home, against a competitor. B makes one create; no loss or crash.
+  { scenario: "remote", label: "remote 2/1/2 dup", bounds: { createsA: 2, createsB: 1, tries: 2, losses: 0, dups: 1, crashes: 0 } },
+  // Symmetric bounds: A and B are interchangeable in "remote", and the canonical form orders them.
+  { scenario: "remote", label: "remote 2/2/1 dup", bounds: { createsA: 2, createsB: 2, tries: 1, losses: 0, dups: 1, crashes: 0 } },
+  // The same class with no competitor: A's re-create conflicts with its own old entry until the release lands, so it
+  // retries, and a duplicate of any message can arrive late. Kept small so it fits when "remote 2/1/2 dup" does not.
+  { scenario: "remote", label: "remote 2/0/2 dup", bounds: { createsA: 2, createsB: 0, tries: 2, losses: 0, dups: 1, crashes: 0 } },
+  { scenario: "remote", label: "remote 2/0/2 all", bounds: { createsA: 2, createsB: 0, tries: 2, ...ALL } },
+  // Revision 3. Owners and re-runs: every create may re-run twice (two keys discovered inside its transaction), each
+  // re-run drawing a new row id, against a competitor and every fault.
+  { scenario: "remote", label: "R3 remote 1/1/1 rerun2 all", bounds: { createsA: 1, createsB: 1, tries: 1, ...ALL, reruns: 2 } },
+  { scenario: "colo", label: "R3 colo 1/1/2 rerun1 all", bounds: { createsA: 1, createsB: 1, tries: 2, ...ALL, reruns: 1 } },
+  { scenario: "remote", label: "R3 remote 2/0/2 rerun1 dup", bounds: { createsA: 2, createsB: 0, tries: 2, losses: 0, dups: 1, crashes: 0, reruns: 1 } },
+  // The K-key re-run with no contention: two re-runs, a duplicate and a loss, and A must commit (no AUTH_BUSY).
+  { scenario: "remote", label: "R3 remote 1/0/1 rerun2 must-commit", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 1, dups: 1, crashes: 0, reruns: 2, timely: true, mustCommit: true } },
+  // Tombstone expiry with the age check and clock skew (age 1, tomb 3, skew 1: age + skew < tomb).
+  { scenario: "remote", label: "R3 remote 1/0/2 clock dup", bounds: { createsA: 1, createsB: 0, tries: 2, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 5 } } },
+  { scenario: "remote", label: "R3 remote 1/1/1 clock dup", bounds: { createsA: 1, createsB: 1, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 5 } } },
+  { scenario: "remote", label: "R3 remote 2/0/1 clock all", bounds: { createsA: 2, createsB: 0, tries: 1, ...ALL, clock: { age: 1, tomb: 3, skew: 1, tmax: 4 } } },
+  // The re-send rule's own jobs: the seeded bug "resend-refreshes-sentat" fails at these bounds' shape.
+  { scenario: "remote", label: "R3 remote 1/0/1 clock loss dup", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 1, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 4 } } },
+  { scenario: "remote", label: "R3 remote 1/0/1 clock all", bounds: { createsA: 1, createsB: 0, tries: 1, ...ALL, clock: { age: 1, tomb: 3, skew: 1, tmax: 4 } } },
+];
+
+const A = 0;
+const B = 1;
+const name = (h: number) => (h === A ? "A" : "B");
+const reqId = (h: number, n: number) => (h + 1) * 10 + n; // A: 11.., B: 21..
+const swapId = (x: number) => (x >= 20 ? x - 10 : x >= 10 ? x + 10 : x);
+const swapOwn = (o: number) => (o === 0 ? 0 : swapId(Math.floor(o / 10)) * 10 + (o % 10));
+const clone = (s: State): State => JSON.parse(JSON.stringify(s)) as State;
+const grantOf = (h: Home, r: number) => h.grants.find(([x]) => x === r)?.[1];
+const setGrant = (h: Home, r: number, g: "g" | "f" | "u") => {
+  const i = h.grants.findIndex(([x]) => x === r);
+  if (i >= 0) h.grants[i] = [r, g];
+  else h.grants.push([r, g]);
+};
+const msgKey = (m: Msg) => `${m.t}:${m.h}:${m.r}:${m.b}${m.o !== undefined ? `:o${m.o}` : ""}${m.s !== undefined ? `:s${m.s}` : ""}`;
+const inFlight = (s: State, p: (m: Msg) => boolean) => s.net.some(p);
+const cleared = (d: Dir): Dir => ({ st: 0, home: 0, req: 0, ver: 0, disputed: false, seen: d.seen, owner: 0, seenAt: d.seenAt });
+const addSeen = (d: Dir, r: number, now: number, clocked: boolean) => {
+  if (d.seen.includes(r)) return;
+  const pairs = d.seen.map((x, i) => [x, d.seenAt[i] ?? 0] as [number, number]);
+  pairs.push([r, clocked ? now : 0]);
+  pairs.sort((x, y) => x[0] - y[0]);
+  d.seen = pairs.map((p) => p[0]);
+  d.seenAt = clocked ? pairs.map((p) => p[1]) : [];
+};
+/** The row id a request's run draws (revision 3): request r's run k. Ember pins it per request; the model lets every
+ *  re-run draw a new one, the worst case. */
+const ownerOf = (r: number, run: number) => r * 10 + run;
+
+export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, bug?: Bug): Model<State> {
+  const colo = scenario === "colo";
+  const maxCreates = [bounds.createsA, bounds.createsB];
+  const oldProtocol = bug === "reservation-in-transaction";
+  // Symmetry reduction: only where A and B are interchangeable (remote, equal bounds) and for the correct protocol
+  // (seeded runs keep their traces readable: a trace shows canonical states, which a swap would relabel).
+  const symmetric = !colo && bounds.createsA === bounds.createsB && !bug;
+  const reruns = bounds.reruns ?? 0;
+  const clk = bounds.clock;
+  /** The reserve(s) a home sends: one per clock skew the sender may have (only with the clock). */
+  const reserves = (h: number, r: number, b: number, o: number, now: number): Msg[] =>
+    !clk ? [{ t: "reserve", h, r, b, o }] : [...new Set([now, Math.min(now + clk.skew, clk.tmax + clk.skew)])].map((s) => ({ t: "reserve" as MsgT, h, r, b, o, s }));
+
+  /** The binding id a new request of h would commit. */
+  const bindingOf = (x: Home, r: number) => (oldProtocol ? x.creates : bug === "binding-restarts-per-row" ? 1 : r);
+
+  const steps = (s: State): Step<State>[] => {
+    const out: Step<State>[] = [];
+    const push = (label: string, actor: string, kind: "progress" | "fault", next: State) => out.push({ label, actor, chans: ["*"], kind, next });
+
+    for (const h of [A, B]) {
+      const me = s.homes[h]!;
+      const remote = !(colo && h === A);
+      const fresh = (x: Home) => {
+        if (oldProtocol && x.reuse) {
+          const r = x.reuse;
+          x.reuse = 0;
+          return r;
+        }
+        x.att++;
+        return reqId(h, x.att);
+      };
+      // Start a create (the request that would insert a user with K).
+      if (me.ph === 0 && me.row === 0 && me.creates < maxCreates[h]!) {
+        const n = clone(s);
+        const x = n.homes[h]!;
+        x.creates++;
+        x.tries = 0;
+        if (remote) {
+          x.ph = 1;
+          x.tries = 1;
+          x.r = fresh(x);
+          x.b = bindingOf(x, x.r);
+          x.runs = 0;
+          x.own = ownerOf(x.r, 0);
+          for (const m of reserves(h, x.r, x.b, x.own, s.now)) {
+            const v = clone(n);
+            v.net.push(m);
+            v.homes[h]!.s0 = m.s ?? 0;
+            push(`${name(h)} reserves r${x.r}${m.s !== undefined ? ` sentAt ${m.s}` : ""} (create ${x.creates}, before its transaction)`, name(h), "progress", v);
+          }
+        } else {
+          // Co-located: the entry and the row in one local transaction.
+          const r = fresh(x);
+          const free = bug === "colo-checks-row-only" ? true : n.dir.st === 0;
+          if (free) {
+            n.dir = { st: 2, home: h, req: r, ver: r, disputed: false, seen: n.dir.seen, owner: ownerOf(r, 0), seenAt: n.dir.seenAt };
+            x.row = r;
+            x.rowOwn = ownerOf(r, 0);
+            push(`${name(h)} creates b${r} locally (entry + row, one transaction)`, name(h), "progress", n);
+          } else {
+            // A conflict: the user sees "already exists"; mark an active entry disputed so D asks its holder.
+            if (n.dir.home !== h && n.dir.st === 2) n.dir.disputed = true;
+            push(`${name(h)} create refused locally (entry held by ${name(n.dir.home)})`, name(h), "progress", n);
+          }
+        }
+      }
+      // Resend a reserve whose exchange was lost.
+      if (me.ph === 1 && !inFlight(s, (m) => m.r === me.r && (m.t === "reserve" || m.t === "grant" || m.t === "conflict"))) {
+        // A re-send carries the sentAt drawn with the request id (revision 3: the clock job "remote 2/0/1 clock all"
+        // found that a re-send stamped with the current time outlives the tombstone; seeded as "resend-refreshes-sentat").
+        const again = !clk ? reserves(h, me.r, me.b, me.own, s.now) : bug === "resend-refreshes-sentat" ? reserves(h, me.r, me.b, me.own, s.now) : [{ t: "reserve" as MsgT, h, r: me.r, b: me.b, o: me.own, s: me.s0 }];
+        for (const m of again) {
+          const n = clone(s);
+          n.net.push(m);
+          push(`${name(h)} re-sends reserve r${me.r}${m.s !== undefined ? ` sentAt ${m.s}` : ""}`, name(h), "progress", n);
+        }
+      }
+      // After a conflict (or a stale answer): retry with a NEW request id, or give up.
+      if (me.ph === 3) {
+        const g = clone(s);
+        g.homes[h]!.ph = 0;
+        push(`${name(h)} gives up (already exists, or AUTH_BUSY after a stale answer)`, name(h), "progress", g);
+        if (me.tries < bounds.tries) {
+          const n = clone(s);
+          const x = n.homes[h]!;
+          x.tries++;
+          x.ph = 1;
+          x.r = fresh(x);
+          x.b = bindingOf(x, x.r);
+          x.runs = 0;
+          x.own = ownerOf(x.r, 0);
+          for (const m of reserves(h, x.r, x.b, x.own, s.now)) {
+            const v = clone(n);
+            v.net.push(m);
+            v.homes[h]!.s0 = m.s ?? 0;
+            push(`${name(h)} retries with reserve r${x.r}${m.s !== undefined ? ` sentAt ${m.s}` : ""}`, name(h), "progress", v);
+          }
+        }
+      }
+      // The transaction: commit (needs grant r recorded and unfenced), or abort for any reason.
+      if (me.ph === 2) {
+        const ok = bug === "commit-without-grant" ? true : grantOf(me, me.r) === "g";
+        if (ok && me.row === 0) {
+          const n = clone(s);
+          const x = n.homes[h]!;
+          x.row = x.b;
+          x.rowOwn = x.own;
+          setGrant(x, x.r, "u");
+          x.outbox.push(bug === "stale-owner" ? { t: "confirm", h, r: x.r, b: x.b } : { t: "confirm", h, r: x.r, b: x.b, o: x.own });
+          x.ph = 0;
+          push(`${name(h)} commits b${x.b} (r${x.r}, owner ${x.own})`, name(h), "progress", n);
+        }
+        // A rollback for a re-run (the transaction needed a remote read or another key's reservation): the grant is
+        // kept, and the next run may draw a new row id. In seeded bug "rerun-fences" it is fenced and cancelled.
+        if (me.runs < reruns) {
+          const n = clone(s);
+          const x = n.homes[h]!;
+          x.runs++;
+          x.own = ownerOf(x.r, x.runs);
+          if (bug === "rerun-fences") {
+            if (grantOf(x, x.r) !== "u") setGrant(x, x.r, "f");
+            x.outbox.push({ t: "cancel", h, r: x.r, b: x.b });
+          }
+          push(`${name(h)} rolls back r${me.r} for re-run ${x.runs} (grant kept)`, name(h), "progress", n);
+        }
+        // Abort: a hook throws, another key's reservation failed, the grant was fenced, ... The rollback leaves the
+        // row unchanged; after it, outside the transaction, the home fences its grant and writes cancel(r).
+        // With `mustCommit`, only a fenced grant aborts (no exogenous abort).
+        if (!bounds.mustCommit || grantOf(me, me.r) === "f") {
+        const a = clone(s);
+        const y = a.homes[h]!;
+        y.ph = 0;
+        if (oldProtocol) {
+          // Revision 1: the grant row and the id counter were written inside the transaction and roll back with it.
+          y.grants = y.grants.filter(([x]) => x !== me.r);
+          y.reuse = me.r;
+          push(`${name(h)} transaction for r${me.r} aborts (grant and id counter roll back)`, name(h), "progress", a);
+        } else {
+          if (bug !== "abort-without-cancel") {
+            if (grantOf(y, me.r) !== "u") setGrant(y, me.r, "f");
+            y.outbox.push({ t: "cancel", h, r: me.r, b: me.b });
+          }
+          push(`${name(h)} transaction for r${me.r} aborts; fences r${me.r}, writes cancel`, name(h), "progress", a);
+        }
+        }
+      }
+      // An unrelated profile update (name, image). The binding is separate from it; in seeded bug A9 the query compares
+      // a row version that every update bumps.
+      if (bug === "binding-bumped-by-update" && me.ph === 0 && me.row !== 0 && !me.bumped) {
+        const n = clone(s);
+        n.homes[h]!.bumped = true; // the binding is unchanged; the row version the bug's query compares is not
+        push(`${name(h)} updates its profile (row version bumped)`, name(h), "progress", n);
+      }
+      // Delete the row (user deleted, or its email changed). Not in a `mustCommit` job, whose goal is the committed row.
+      if (me.ph === 0 && me.row !== 0 && !bounds.mustCommit) {
+        const n = clone(s);
+        const x = n.homes[h]!;
+        const b = x.row;
+        x.row = 0;
+        x.rowOwn = 0;
+        if (remote) {
+          if (bug !== "delete-without-release") x.outbox.push({ t: "release", h, r: 0, b });
+          push(`${name(h)} deletes b${b}`, name(h), "progress", n);
+        } else {
+          if (bug !== "delete-without-release" && n.dir.home === h && n.dir.ver === b) n.dir = cleared(n.dir);
+          push(`${name(h)} deletes b${b} and its entry locally`, name(h), "progress", n);
+        }
+      }
+      // Deliver an outbox row (at-least-once: a lost message returns to the outbox).
+      for (let i = 0; i < me.outbox.length; i++) {
+        const n = clone(s);
+        const [m] = n.homes[h]!.outbox.splice(i, 1);
+        n.net.push(m!);
+        push(`${name(h)} sends ${m!.t} r${m!.r} b${m!.b}`, name(h), "progress", n);
+      }
+      // Crash: the in-memory request is lost; SQLite (row, grants, outbox) is kept. A crash during the transaction
+      // is an abort without the fence and the cancel: D's timeout check cleans up.
+      if (s.crashes < bounds.crashes && me.ph !== 0) {
+        const n = clone(s);
+        n.homes[h]!.ph = 0;
+        n.crashes++;
+        push(`${name(h)} crashes`, name(h), "fault", n);
+      }
+    }
+
+    // D's check of a pending entry (a timeout, at any time) or a disputed active one.
+    const pendingTimedOut = !bounds.timely || !(s.homes[s.dir.home]!.r === s.dir.req && s.homes[s.dir.home]!.ph !== 0);
+    if (((s.dir.st === 1 && pendingTimedOut) || (s.dir.st === 2 && s.dir.disputed)) && !inFlight(s, (m) => (m.t === "query" || m.t === "held" || m.t === "free") && m.h === s.dir.home)) {
+      if (s.dir.st === 1 && bug === "gc-without-asking") {
+        const n = clone(s);
+        n.dir = cleared(n.dir);
+        push(`D frees pending r${s.dir.req} on timeout`, "D", "progress", n);
+      } else {
+        const n = clone(s);
+        n.net.push({ t: "query", h: s.dir.home, r: s.dir.req, b: s.dir.ver });
+        push(`D asks ${name(s.dir.home)} about r${s.dir.req} b${s.dir.ver}`, "D", "progress", n);
+      }
+    }
+
+    // Time passes (revision 3, with the clock): D drops the tombstones older than `tomb`.
+    if (clk && s.now < clk.tmax) {
+      const n = clone(s);
+      n.now++;
+      const d = n.dir;
+      const keep = d.seen.map((r, i) => [r, d.seenAt[i]!] as [number, number]).filter(([, at]) => n.now - at < clk.tomb);
+      d.seen = keep.map((p) => p[0]);
+      d.seenAt = keep.map((p) => p[1]);
+      push(`time passes (tick ${n.now})`, "clock", "fault", n);
+    }
+
+    // Deliveries (the network is a multiset: any order).
+    const done = new Set<string>();
+    for (let i = 0; i < s.net.length; i++) {
+      const m = s.net[i]!;
+      const k = msgKey(m);
+      if (done.has(k)) continue;
+      done.add(k);
+      const n = clone(s);
+      n.net.splice(i, 1);
+      const d = n.dir;
+      const home = n.homes[m.h]!;
+      let label = `deliver ${m.t} r${m.r} b${m.b} (${name(m.h)})`;
+      switch (m.t) {
+        case "reserve": {
+          if (d.st !== 0 && d.home === m.h && d.req === m.r) {
+            // A duplicate of the entry's own request: its id is unique, so the binding it will commit is the
+            // entry's. The tombstone set does not apply: the request is still the entry's.
+            n.net.push({ t: "grant", h: m.h, r: m.r, b: m.b });
+          } else if (
+            (bug !== "reserve-without-tombstone" && d.seen.includes(m.r)) ||
+            (clk && bug !== "tomb-expiry-without-age" && m.s !== undefined && s.now - m.s > clk.age)
+          ) {
+            // Stale: D already answered this request (granted then cleared, or refused), or the reserve is older than
+            // `age` by its sentAt. The set is not changed.
+            n.net.push({ t: "conflict", h: m.h, r: m.r, b: m.b });
+            label = `D refuses stale reserve r${m.r} (${name(m.h)})`;
+          } else {
+            addSeen(d, m.r, s.now, !!clk);
+            if (d.st === 0 || bug === "takeover-without-asking") {
+              n.dir = { st: 1, home: m.h, req: m.r, ver: m.b, disputed: false, seen: d.seen, owner: m.o ?? 0, seenAt: d.seenAt };
+              n.net.push({ t: "grant", h: m.h, r: m.r, b: m.b });
+            } else {
+              if (d.st === 2) d.disputed = true; // a pending entry is asked only on its timeout
+              n.net.push({ t: "conflict", h: m.h, r: m.r, b: m.b });
+            }
+          }
+          break;
+        }
+        case "grant":
+          if (home.ph === 1 && home.r === m.r) {
+            if (grantOf(home, m.r) === "f") home.ph = 0;
+            else {
+              setGrant(home, m.r, "g");
+              home.ph = 2;
+            }
+          }
+          break;
+        case "conflict":
+          if (home.ph === 1 && home.r === m.r) home.ph = 3;
+          break;
+        case "confirm":
+          if (d.st === 1 && d.home === m.h && (bug === "confirm-without-request" || d.req === m.r)) n.dir = { ...d, st: 2, owner: m.o ?? d.owner };
+          else if (bug === "confirm-without-request" && d.st === 0) n.dir = { st: 2, home: m.h, req: m.r, ver: m.b, disputed: false, seen: d.seen, owner: m.o ?? 0, seenAt: d.seenAt };
+          break;
+        case "cancel":
+          if (d.st === 1 && d.home === m.h && d.req === m.r) n.dir = cleared(d);
+          break;
+        case "release":
+          if (d.st !== 0 && d.home === m.h && (bug === "release-without-binding" || d.ver === m.b)) n.dir = cleared(d);
+          break;
+        case "query": {
+          // The home's answer is one atomic step, serialized with its transactions (D-b7).
+          const bumped = bug === "binding-bumped-by-update" && home.bumped;
+          if (home.row !== 0 && home.row === m.b && !bumped) n.net.push(bug === "stale-owner" ? { t: "held", h: m.h, r: m.r, b: m.b } : { t: "held", h: m.h, r: m.r, b: m.b, o: home.rowOwn });
+          else {
+            if (bug !== "free-without-fence" && grantOf(home, m.r) !== "u") setGrant(home, m.r, "f");
+            n.net.push({ t: "free", h: m.h, r: m.r, b: m.b });
+          }
+          label = `${name(m.h)} answers query r${m.r} b${m.b}`;
+          break;
+        }
+        case "held":
+          if (d.st !== 0 && d.home === m.h && d.ver === m.b) n.dir = { ...d, st: 2, disputed: false, owner: m.o ?? d.owner };
+          break;
+        case "free":
+          // The query names the entry's own (req, binding): a free for an older entry is ignored.
+          if (d.st !== 0 && d.home === m.h && d.ver === m.b && d.req === m.r) n.dir = cleared(d);
+          break;
+      }
+      push(label, "net", "progress", n);
+      if (s.losses < bounds.losses) {
+        const l = clone(s);
+        l.net.splice(i, 1);
+        l.losses++;
+        // An outbox row that was lost goes back to its outbox (the sender retries until it is applied).
+        if (m.t === "confirm" || m.t === "release" || m.t === "cancel") l.homes[m.h]!.outbox.push(m);
+        push(`lose ${m.t} r${m.r} b${m.b}`, "net", "fault", l);
+      }
+      if (s.dups < bounds.dups) {
+        const u = clone(s);
+        u.net.push({ ...m });
+        u.dups++;
+        push(`duplicate ${m.t} r${m.r} b${m.b}`, "net", "fault", u);
+      }
+    }
+    // A quiescent state stutters (so it is not a deadlock).
+    if (out.every((x) => x.kind === "fault") && quiescent(s)) push("quiescent", "-", "progress", s);
+    return out;
+  };
+
+  const quiescent = (s: State) =>
+    s.net.length === 0 && s.homes.every((h) => h.outbox.length === 0 && h.ph === 0) && s.dir.st !== 1 && !s.dir.disputed;
+
+  const norm = (s: State): State => ({
+    ...s,
+    net: [...s.net].sort((x, y) => msgKey(x).localeCompare(msgKey(y))),
+    homes: s.homes.map((h) => ({
+      ...h,
+      s0: h.ph === 1 ? h.s0 : 0, // read only by a re-send while reserving: elsewhere it carries no behaviour
+      grants: [...h.grants].sort((x, y) => x[0] - y[0] || x[1].localeCompare(y[1])),
+      outbox: [...h.outbox].sort((x, y) => msgKey(x).localeCompare(msgKey(y))),
+    })) as [Home, Home],
+  });
+  const swap = (s: State): State => {
+    const sm = (m: Msg): Msg => ({ ...m, h: 1 - m.h, r: swapId(m.r), b: swapId(m.b), ...(m.o !== undefined ? { o: swapOwn(m.o) } : {}) });
+    const sh = (h: Home): Home => ({ ...h, row: swapId(h.row), r: swapId(h.r), b: swapId(h.b), own: swapOwn(h.own), rowOwn: swapOwn(h.rowOwn), grants: h.grants.map(([r, g]) => [swapId(r), g] as [number, "g" | "f" | "u"]), outbox: h.outbox.map(sm) });
+    const d = s.dir;
+    return {
+      ...s,
+      dir: { ...d, home: d.st === 0 ? 0 : 1 - d.home, req: swapId(d.req), ver: swapId(d.ver), owner: swapOwn(d.owner), ...(() => {
+        const p = d.seen.map((r, i) => [swapId(r), d.seenAt[i] ?? 0] as [number, number]).sort((x, y) => x[0] - y[0]);
+        return { seen: p.map((q) => q[0]), seenAt: d.seenAt.length ? p.map((q) => q[1]) : [] };
+      })() },
+      homes: [sh(s.homes[1]), sh(s.homes[0])],
+      net: s.net.map(sm),
+    };
+  };
+  const enc = new TextEncoder();
+  const canonical = (s: State) => {
+    const a = JSON.stringify(norm(s));
+    if (!symmetric) return { bytes: enc.encode(a), rename: (l: string) => l };
+    const b = JSON.stringify(norm(swap(s)));
+    return { bytes: enc.encode(a <= b ? a : b), rename: (l: string) => l };
+  };
+
+  const home0 = (): Home => ({ row: 0, ph: 0, r: 0, b: 0, att: 0, tries: 0, creates: 0, reuse: 0, bumped: false, grants: [], outbox: [], own: 0, rowOwn: 0, runs: 0, s0: 0 });
+  return {
+    name: `reservation:${scenario}${bug ? `:${bug}` : ""}`,
+    initial: () => [{ dir: { st: 0, home: 0, req: 0, ver: 0, disputed: false, seen: [], owner: 0, seenAt: [] }, homes: [home0(), home0()], net: [], losses: 0, dups: 0, crashes: 0, now: 0 }],
+    steps,
+    canonical,
+    decode: (b) => JSON.parse(new TextDecoder().decode(b)) as State,
+    show: (s) => {
+      const d = s.dir.st === 0 ? "none" : `${s.dir.st === 1 ? "pending" : "active"}(${name(s.dir.home)} r${s.dir.req} b${s.dir.ver} owner ${s.dir.owner}${s.dir.disputed ? " disputed" : ""})`;
+      const h = (x: Home, i: number) => `${name(i)}{row ${x.row ? `b${x.row}` : "-"} ph ${["idle", "reserving", "granted", "conflicted"][x.ph]} r${x.r} grants ${x.grants.map(([r, g]) => `r${r}:${g}`).join(",") || "-"} outbox ${x.outbox.map((m) => `${m.t}r${m.r}b${m.b}`).join(",") || "-"}}`;
+      return `${clk ? `t${s.now} ` : ""}D:${d} seen[${s.dir.seen.map((r, i) => (clk ? `${r}@${s.dir.seenAt[i]}` : `${r}`)).join(",")}] ${s.homes.map(h).join(" ")} net[${s.net.map(msgKey).join(" ")}]`;
+    },
+    invariant: (s) => {
+      const holders = s.homes.filter((h) => h.row !== 0).length;
+      if (holders > 1) return "U1 violated: two homes hold K";
+      for (const i of [A, B]) {
+        const h = s.homes[i]!;
+        if (h.row !== 0 && !(s.dir.st !== 0 && s.dir.home === i && s.dir.ver === h.row)) return `U2 violated: ${name(i)} holds K b${h.row} but the entry does not name it`;
+        if (h.row !== 0 && s.dir.st === 2 && s.dir.owner !== h.rowOwn) return `U2 violated: the active entry names owner ${s.dir.owner}, but ${name(i)}'s row holding K is ${h.rowOwn}`;
+      }
+      return null;
+    },
+    goal: (s) => {
+      if (!quiescent(s)) return false;
+      // U3: a quiescent state is consistent (otherwise it is not a goal, and the liveness pass reports a deadlock).
+      const holder = s.homes.findIndex((h) => h.row !== 0);
+      if (bounds.mustCommit && s.homes[A]!.creates > 0 && s.homes[A]!.row === 0) return false;
+      if (s.dir.st === 2) return holder === s.dir.home && s.homes[holder]!.row === s.dir.ver;
+      return holder < 0;
+    },
+    // Reporting only (the checker prints the product): generous per-component domains.
+    vector: [
+      ["dir", 3 * 2 * 32 * 32 * 2 * 2 ** 8],
+      ["homeA", 64 * 4 * 32 * 32 * 8 * 4 * 3 * 64 * 64],
+      ["homeB", 64 * 4 * 32 * 32 * 8 * 4 * 3 * 64 * 64],
+      ["net", 2 ** 16],
+      ["faults", 8],
+    ],
+  };
+}
+
+// Each seeded bug runs at the smallest bounds that reach it (the checker's liveness pass runs only after the full
+// safety pass, so a bug caught by U3 needs a state space small enough to finish within its time limit).
+const NO_FAULTS = { losses: 0, dups: 0, crashes: 0 };
+// `why` is the property a caught bug must violate (a prefix: U1, U2 or "liveness"); a catch for another reason fails
+// the run (CodeRabbit r4830239443). Each seeded run is preceded by the unmutated model at the same bounds, which must
+// pass, so a catch cannot come from the bounds themselves. One seed is its bounds: `skew-beyond-margin` is the correct
+// protocol with a sender clock outside the margin (tomb - age), so its baseline runs the same shape at the margin
+// (`baseline`), and the seed shows the margin is needed.
+export const SEEDED: Array<{ bug: Bug; scenario: Scenario; bounds: Bounds; expect: "caught" | "passes"; why?: string; baseline?: Bounds }> = [
+  { bug: "gc-without-asking", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "free-without-fence", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  // Revision 4: no competitor (2/0/2), since 2/1/2 with duplicates is over the budget for the baseline (§5.4).
+  { bug: "release-without-binding", scenario: "remote", bounds: { createsA: 2, createsB: 0, tries: 2, losses: 0, dups: 1, crashes: 0 }, expect: "caught", why: "U2" },
+  { bug: "commit-without-grant", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "confirm-without-request", scenario: "remote", bounds: { createsA: 2, createsB: 0, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "takeover-without-asking", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "delete-without-release", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, ...NO_FAULTS }, expect: "caught", why: "liveness" },
+  { bug: "colo-checks-row-only", scenario: "colo", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U1" },
+  { bug: "reserve-without-tombstone", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0 }, expect: "caught", why: "liveness" },
+  { bug: "reservation-in-transaction", scenario: "remote", bounds: { createsA: 1, createsB: 2, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "binding-restarts-per-row", scenario: "remote", bounds: { createsA: 2, createsB: 0, tries: 2, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "binding-bumped-by-update", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 2, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  // Not a bug: without the cancel, D's timeout query still clears the entry. The run must pass (the cancel only saves
+  // the 30 s a same-home retry would otherwise wait, review A14).
+  { bug: "abort-without-cancel", scenario: "remote", bounds: { createsA: 2, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "passes" },
+  // Revision 3.
+  { bug: "stale-owner", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, ...NO_FAULTS, reruns: 1 }, expect: "caught", why: "U2" },
+  { bug: "rerun-fences", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 2, ...NO_FAULTS, reruns: 1, timely: true, mustCommit: true }, expect: "caught", why: "liveness" },
+  { bug: "tomb-expiry-without-age", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 5 } }, expect: "caught", why: "liveness" },
+  { bug: "skew-beyond-margin", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 2, tmax: 6 } }, expect: "caught", why: "liveness", baseline: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 6 } } },
+  { bug: "resend-refreshes-sentat", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 1, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 0, tmax: 3 } }, expect: "caught", why: "liveness" },
+];
+
+/**
+ * The command line: no arguments runs every job, then every seeded bug; `--job <label>` runs one job; `--seeded` runs
+ * every seeded bug; `--seeded --job <bug>` runs one seeded bug. Anything else (an unknown flag or label, a missing or
+ * repeated `--job`) is refused with exit code 2, so a script never reads "nothing ran" as a pass.
+ */
+const parseArgs = (args: string[], jobs: string[], bugs: string[]): { seeded: boolean; only?: string } | string => {
+  let seeded = false;
+  let only: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--seeded") {
+      if (seeded) return "--seeded given twice";
+      seeded = true;
+    } else if (a === "--job") {
+      const v = args[i + 1];
+      if (v === undefined || v.startsWith("--")) return "--job needs a label";
+      if (only !== undefined) return "--job given twice";
+      only = v;
+      i++;
+    } else return `unknown argument ${JSON.stringify(a)}`;
+  }
+  const names = seeded ? bugs : jobs;
+  if (only !== undefined && !names.includes(only)) {
+    return `no ${seeded ? "seeded bug" : "job"} named ${JSON.stringify(only)}; known: ${names.join(", ")}`;
+  }
+  return { seeded, only };
+};
+
+const main = () => {
+  const g = globalThis as unknown as { process: { exitCode?: number; argv: string[]; env: Record<string, string | undefined> } };
+  const proc = g.process;
+  const argv = proc.argv;
+  const BUDGET = 5_000_000;
+  const end = (ran: number) => {
+    if (ran === 0) {
+      console.error("nothing ran");
+      proc.exitCode = 1;
+    }
+  };
+  const parsed = parseArgs(argv.slice(2), JOBS.map((j) => j.label), SEEDED.map((b) => b.bug));
+  if (typeof parsed === "string") {
+    console.error(`${parsed}\nusage: bun <model>.ts [--job <label>] | --seeded [--job <bug>]`);
+    proc.exitCode = 2;
+    return;
+  }
+  const { seeded: seededOnly, only } = parsed;
+  // Counts the checks that ran: a run that checked nothing must not exit 0, whatever the arguments were.
+  let ran = 0;
+  if (!seededOnly) {
+    for (const { scenario, label, bounds } of JOBS) {
+      if (only !== undefined && label !== only) continue;
+      ran++;
+      try {
+        console.log(`${label}: ${formatStats(check(reservationModel(scenario, bounds), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 900_000 }))}`);
+      } catch (e) {
+        // A violation fails the job; a budget or time-limit error leaves it unchecked at these bounds (not a pass).
+        const what = e instanceof Violation ? "FAIL" : "UNCHECKED";
+        console.log(`${what} ${label}: ${e instanceof Error ? e.message : String(e)}`);
+        proc.exitCode = 1;
+      }
+    }
+  }
+  if (only !== undefined && !seededOnly) return end(ran);
+  for (const { bug, scenario, bounds, expect, why = "", baseline = bounds } of SEEDED) {
+    if (only !== undefined && bug !== only) continue;
+    ran++;
+    try {
+      // The correct model at the seed's bounds can be much larger than the seed's run, which stops at the first
+      // violation, so the baseline gets a job's time limit.
+      check(reservationModel(scenario, baseline), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 900_000 });
+    } catch (e) {
+      console.log(`BASELINE FAILS for ${bug}: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
+      proc.exitCode = 1;
+      continue;
+    }
+    const t0 = performance.now();
+    try {
+      check(reservationModel(scenario, bounds, bug), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 60_000 });
+      if (expect === "passes") console.log(`passes ${bug} (${scenario}) in ${Math.round(performance.now() - t0)} ms, as expected`);
+      else {
+        console.log(`NOT CAUGHT ${bug}`);
+        proc.exitCode = 1;
+      }
+    } catch (e) {
+      if (!(e instanceof Violation)) {
+        // A budget or time-limit error is not a catch: report it as such, not as a found bug.
+        console.log(`INCONCLUSIVE ${bug}: ${e instanceof Error ? e.message : String(e)}`);
+        proc.exitCode = 1;
+        continue;
+      }
+      if (expect === "passes") {
+        console.log(`UNEXPECTED VIOLATION ${bug}: ${e.property.split("\n")[0]}`);
+        proc.exitCode = 1;
+        continue;
+      }
+      if (!e.property.startsWith(why)) {
+        console.log(`WRONG REASON ${bug}: expected ${why}, got ${e.property.split("\n")[0]}`);
+        proc.exitCode = 1;
+        continue;
+      }
+      console.log(`caught ${bug} (${scenario}) in ${Math.round(performance.now() - t0)} ms: ${e.property.split("\n")[0]} [trace of ${e.trace.length - 1} steps]`);
+      if (proc.env.SHOW_TRACES) console.log(e.trace.join("\n"));
+    }
+  }
+  end(ran);
+};
+
+if ((import.meta as unknown as { main?: boolean }).main) main();
