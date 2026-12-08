@@ -9,6 +9,7 @@ import { codegen } from "./codegen/index.ts";
 import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { versionDirectoryReader } from "./deploy/directory.ts";
+import { ackLossCommand, activeVersionIds, cloudflareHistory, scrubFacts } from "./directory-losses.ts";
 import { DEFAULT_DASHBOARD_NAME, deployDashboard } from "./dashboard.ts";
 import { deployWithDashboard, destroyDashboard, revealOnce, rotateDashboardToken, type DashboardIo } from "./dashboard-link.ts";
 import { interactive, terminalPrompter } from "./prompt.ts";
@@ -158,6 +159,9 @@ Commands:
                                           Re-deploy the deployed version (only a build the registry recorded) with
                                           the registry's directory secrets and EMBER_INSTANCE_ID (one deploy to
                                           100%: every Durable Object resets)
+  shards directory ack-loss <L> --env name [--force]
+                                          Acknowledge catalog loss L once it is recovered (every active version
+                                          bucketed, its holding period over); --force waives the time conditions only
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
@@ -246,7 +250,9 @@ Commands:
                                           --purge-audit redact|delete (encrypt): once done, the table's plaintext
                                           history leaves the app's audit log (E2eeMigrations({ audit })), shards
                                           then R2 archives (only with --all, no --kind: they hold every
-                                          shard's history); the server side needs --wait.
+                                          shard's history); the server side needs --wait. On a bucketed
+                                          catalog the archives are refused after any catalog loss, a
+                                          quarantined name or an unchecked one (--accept-directory-loss).
                                           --user-field: the field naming each document's user (scope "user").
                                           --policy-module: the app's policy module of the table (decrypt).
                                           --accept-policy-change: confirm the signed policy change the run printed.
@@ -367,13 +373,15 @@ type DirectoryFlags = {
   quarantine?: boolean;
   "previous-instance"?: boolean;
   "secrets-only"?: boolean;
+  force?: boolean;
 };
 
 const DIRECTORY_USAGE =
   "usage: ember shards directory status [--env name | --url URL] [--json] [--quarantine]\n" +
   "       ember shards directory migrate --env name [--yes] [--dry-run | --abort | --unlock | --drop-legacy] [--accept-quarantined] [--keep-legacy]\n" +
   "       ember shards directory prune --previous-instance --env name --yes\n" +
-  "       ember shards directory reregister --secrets-only --env name --yes";
+  "       ember shards directory reregister --secrets-only --env name --yes\n" +
+  "       ember shards directory ack-loss <L> --env name [--force]";
 
 /**
  * `ember shards directory status | migrate | prune | reregister` (#218, catalog §9.1, §9.2, §7.3, §4.3): the admin
@@ -381,7 +389,7 @@ const DIRECTORY_USAGE =
  */
 async function shardsDirectory(project: Project, args: string[], values: DirectoryFlags): Promise<number> {
   const sub = args[0];
-  if (args.length !== 1 || (sub !== "status" && sub !== "migrate" && sub !== "prune" && sub !== "reregister")) throw new Error(DIRECTORY_USAGE);
+  if (sub === "ack-loss" ? args.length !== 2 : args.length !== 1 || (sub !== "status" && sub !== "migrate" && sub !== "prune" && sub !== "reregister")) throw new Error(DIRECTORY_USAGE);
   const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
   if (!adminToken) throw new Error("ember shards directory uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
   const registry = (env: string) => D1Registry.open(accountClient(project, undefined, env), registryName(values.registry), { create: false });
@@ -426,6 +434,32 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
         log: (l) => console.log(l),
       },
       values.yes ? { yes: true } : {},
+    );
+    return 0;
+  }
+  if (sub === "ack-loss") {
+    // §4.4, §15 row 4: acknowledges loss <L> once it is recovered (or with --force, its time conditions waived).
+    const L = /^[1-9]\d{0,14}$/.test(args[1]!) ? Number(args[1]) : NaN;
+    const client = accountClient(project, undefined, env);
+    const reg = await registry(env);
+    const worker = workerName(project.config.project, env);
+    const url = resolveBaseUrl(project, { env });
+    const admin = { url, adminToken, headers: { "x-ember-env": env } };
+    await ackLossCommand(
+      {
+        exec: (sql, ...p) => reg.exec(sql, ...p),
+        project: project.config.project,
+        env,
+        admin,
+        activeVersions: () => activeVersionIds(client, worker),
+        readVersion: versionDirectoryReader({ worker, adminToken, url: async () => url }),
+        history: () => cloudflareHistory(client, worker),
+        // The shed records are slice 6a′'s (`/shards/buckets`, with the generation bump): no `bump` loss exists before it.
+        shed: async () => null,
+        log: (l) => console.log(l),
+      },
+      L,
+      values.force ? { force: true } : {},
     );
     return 0;
   }
@@ -813,7 +847,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const sharedOptions = { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } } as const;
       const shardsOptions = { ...sharedOptions, kind: { type: "string" } } as const;
       const flag = { type: "boolean" } as const;
-      const directoryOptions = { ...sharedOptions, yes: flag, "dry-run": flag, abort: flag, unlock: flag, "accept-quarantined": flag, "keep-legacy": flag, "drop-legacy": flag, quarantine: flag, "previous-instance": flag, "secrets-only": flag } as const;
+      const directoryOptions = { ...sharedOptions, yes: flag, "dry-run": flag, abort: flag, unlock: flag, "accept-quarantined": flag, "keep-legacy": flag, "drop-legacy": flag, quarantine: flag, "previous-instance": flag, "secrets-only": flag, force: flag } as const;
       const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: shardsOptions }).positionals[0] === "directory";
       const { values, positionals } = isDirectory
         ? parseArgs({ args: rest, allowPositionals: true, options: directoryOptions })
@@ -821,7 +855,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const [sub, shard] = positionals;
       if (sub === "directory") {
         // Each subcommand's own flags: `status` takes `--quarantine` only, `migrate` the rest (parseArgs' wording).
-        const own: Record<string, string[]> = { status: ["quarantine"], migrate: ["yes", "dry-run", "abort", "unlock", "accept-quarantined", "keep-legacy", "drop-legacy"], prune: ["yes", "previous-instance"], reregister: ["yes", "secrets-only"] };
+        const own: Record<string, string[]> = { status: ["quarantine"], migrate: ["yes", "dry-run", "abort", "unlock", "accept-quarantined", "keep-legacy", "drop-legacy"], prune: ["yes", "previous-instance"], reregister: ["yes", "secrets-only"], "ack-loss": ["force"] };
         const mine = own[positionals[1] ?? ""] ?? [];
         const other = Object.keys(values).find((k) => k in directoryOptions && !(k in sharedOptions) && !mine.includes(k));
         if (other) throw new TypeError(`Unknown option '--${other}'`);
@@ -1114,6 +1148,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           "drop-unreachable-grants": { type: "string" },
           "drop-grant": { type: "string", multiple: true },
           "purge-audit": { type: "string" },
+          "accept-directory-loss": { type: "boolean" },
           "user-field": { type: "string" },
           as: { type: "string" },
           "concurrency-docs": { type: "string" },
@@ -1180,6 +1215,16 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values["drop-unreachable-grants"] !== undefined ? { dropUnreachableGrants: values["drop-unreachable-grants"] } : {}),
         ...(values["drop-grant"] !== undefined ? { dropGrant: values["drop-grant"] } : {}),
         ...(values["purge-audit"] !== undefined ? { purgeAudit: values["purge-audit"] as "redact" | "delete" } : {}),
+        ...(values["accept-directory-loss"] ? { acceptDirectoryLoss: true } : {}),
+        // The bucketed catalog's refusals (#218 slice 5a′): read from the registry and the root; a `global` environment reads neither.
+        ...(env
+          ? {
+              directoryFacts: async () => {
+                const reg = await registry();
+                return scrubFacts((sql, ...p) => reg.exec(sql, ...p), project.config.project, env.name, { url, adminToken, headers: { "x-ember-env": env.name } });
+              },
+            }
+          : {}),
         ...(values["user-field"] ? { userField: values["user-field"] } : {}),
         ...(values["concurrency-docs"] ? { clientConcurrency: Math.max(1, num("concurrency-docs") || 4) } : {}),
         ...(values["delay-ms"] ? { delayMs: Math.max(0, num("delay-ms") || 0) } : {}),

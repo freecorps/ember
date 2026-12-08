@@ -179,23 +179,28 @@ export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminT
 
 /** Admin feature of global:main's shard catalog (`GET /api/_ember/shards`, level 19). */
 export const SHARDS_FEATURE = "shards";
+/** `lossy=ok` on `GET /shards` and the root's loss facts (admin level 29, #218 slice 5a′, catalog §4.4). */
+export const LOSSES_FEATURE = "shards-losses";
 
 /**
  * Every shard of the runtime's catalog (`GET /api/_ember/shards`, pages until `next` is null), on the pinned version
  * (`headers`). `kindsAll` (a runtime with `shards-kinds-all`, catalog §6.2): every kind the catalog holds, the ones
  * dropped from the schema included; else the deployed schema's kinds. Throws when a page cannot be read.
  */
-export async function directoryShards(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs"> & { headers?: Record<string, string>; kindsAll?: boolean }): Promise<string[]> {
+export async function directoryShards(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs"> & { headers?: Record<string, string>; kindsAll?: boolean; onLossy?: () => void }): Promise<string[]> {
   const out: string[] = [];
   let cursor: string | null = null;
   for (let pages = 0; pages < 100_000; pages++) {
-    const query = [...(o.kindsAll ? ["kinds=all"] : []), ...(cursor ? [`cursor=${encodeURIComponent(cursor)}`] : [])];
+    // `onLossy` (a runtime with `shards-losses`, §4.4): the caller reads a lossy catalog (`lossy=ok`) and is told, so
+    // it never counts the list as complete. Without it a lossy catalog answers 503 `directory_lossy` (fail closed).
+    const query = [...(o.kindsAll ? ["kinds=all"] : []), ...(o.onLossy ? ["lossy=ok"] : []), ...(cursor ? [`cursor=${encodeURIComponent(cursor)}`] : [])];
     const path: string = `/api/_ember/shards${query.length ? `?${query.join("&")}` : ""}`;
     const res = await (o.fetch ?? fetch)(apiUrl(o.url, path), { headers: { ...(o.headers ?? {}), authorization: `Bearer ${o.adminToken}` }, signal: deadline(o) });
-    const body = (await getJson(res)) as (Body & { shards?: Array<{ shard?: unknown }>; next?: unknown }) | null;
+    const body = (await getJson(res)) as (Body & { shards?: Array<{ shard?: unknown }>; next?: unknown; lossy?: unknown }) | null;
     const bad = tokenError(res, body);
     if (bad) throw bad;
     if (!res.ok || !body?.ok || !Array.isArray(body.shards)) throw new Error(`GET /api/_ember/shards answered HTTP ${res.status}${body?.error?.message ? `: ${body.error.message}` : ""}`);
+    if (body.lossy === true) o.onLossy?.();
     for (const x of body.shards) if (typeof x.shard === "string") out.push(x.shard);
     if (body.next === null || body.next === undefined) return out;
     if (typeof body.next !== "string" || body.next === cursor) throw new Error("GET /api/_ember/shards: a page without progress");
@@ -496,11 +501,12 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
   // registry's best-effort list. With a relaxing flag, one that cannot be read checks nothing (fail closed).
   // An unread catalog (a warning without a relaxing flag) never makes the guard `complete`.
   let directoryRead = true;
+  let lossy = false;
   if (o.directory && !o.shards?.length) {
     try {
       if (!(support.features ?? []).includes(SHARDS_FEATURE)) throw new Error("the deployed runtime has no GET /api/_ember/shards (admin level 19)");
       // `kinds=all` adds the shards of kinds dropped from the schema (catalog §13 slice 3a: stricter, never less complete).
-      shards = [...new Set([...shards, ...(await directoryShards({ ...o, headers: pin, kindsAll: (support.features ?? []).includes("shards-kinds-all") }))])];
+      shards = [...new Set([...shards, ...(await directoryShards({ ...o, headers: pin, kindsAll: (support.features ?? []).includes("shards-kinds-all"), ...((support.features ?? []).includes(LOSSES_FEATURE) ? { onLossy: () => (lossy = true) } : {}) }))])];
     } catch (e) {
       const error = `global:main's shard catalog could not be read (${(e as Error).message})`;
       if (o.arm) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error }], ...deployed, ...(plannerMismatch ? { plannerMismatch } : {}), complete: false };
@@ -515,6 +521,8 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
   const refusals = e2eeRefusals(outcomes);
   const unchecked = [
     ...gaps,
+    // A lossy catalog (§4.4): read with `lossy=ok`, never complete until `ember shards directory ack-loss`.
+    ...(lossy ? [{ shard: "*", error: "the bucketed catalog is lossy (an unacknowledged loss): shards may be missing from it until `ember shards directory ack-loss`" }] : []),
     ...unknown.map((shard) => ({ shard, error: "not in the registry catalog" })),
     ...outcomes.flatMap((x) => (x.state === "error" ? [{ shard: x.shard, error: x.error }] : x.state === "unchecked" && x.answer.result.status === "unchecked" ? [{ shard: x.shard, error: x.answer.result.message }] : [])),
     // Armed: a shard that planned `ok` but did not record the token would not apply the allowance (it keeps its refusal).
@@ -549,6 +557,7 @@ async function catalogGaps(o: PreflightOptions, support: { features?: string[]; 
     if (s.root !== "decided") out.push({ shard: "*", error: `the directory root answered "${s.root}", not decided` });
     if (!(support.features ?? []).includes("shards-occupancy-check")) out.push({ shard: "*", error: "this runtime cannot cross-check the bucketed catalog's occupancy (shards-occupancy-check): a bucketed environment is not checked complete before it" });
     if (support.directory?.protocol == null) out.push({ shard: "*", error: "the pinned version reports no bucket support: it would read the legacy table alone" });
+    if (s.losses && s.losses.since > s.losses.acked) out.push({ shard: "*", error: `the directory root records loss ${s.losses.since}, acknowledged up to ${s.losses.acked}: the catalog may miss shards` });
   }
   return out;
 }

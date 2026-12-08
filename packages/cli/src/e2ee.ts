@@ -36,6 +36,7 @@ import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import type { EmberManifest } from "./codegen/index.ts";
 import type { Project } from "./config.ts";
 import { directoryShards } from "./deploy/preflight.ts";
+import { scrubRefusals, type LossFacts } from "./directory-losses.ts";
 import { KINDS_ALL_FEATURE, runtimeFeatures } from "./catalog.ts";
 import { manifestOf, pool } from "./migrations.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
@@ -134,6 +135,14 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
    * `delete` its rows, in each shard, then the R2 archives once. The server side needs `--wait`.
    */
   purgeAudit?: "redact" | "delete";
+  /**
+   * The bucketed catalog's facts the archive scrub refuses on (#218 slice 5a′, catalog §4.4 layer 1: `scrubFacts`): any
+   * recorded loss, a registry quarantine, an `unchecked` name. Absent: no registry for the target (the scrub, which
+   * needs `--all` and so `--env`, always has it).
+   */
+  directoryFacts?: () => Promise<{ layout: "global" | "buckets"; losses: LossFacts; quarantined: number }>;
+  /** `--accept-directory-loss`: scrub the archives despite those refusals (the operator accepts that a lost shard's archives keep plaintext). */
+  acceptDirectoryLoss?: boolean;
   /** Client-side runs of a `scope: "user"` table: the document field holding its user (`user:<doc[field]>`). */
   userField?: string;
   /** Client-side throttling: documents transformed at once, pause between batches (ms). */
@@ -593,6 +602,18 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
     catalog = await directoryShards({ ...t, kindsAll: features.includes(KINDS_ALL_FEATURE) });
   } catch (e) {
     return incomplete(`global:main's shard catalog could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
+  }
+  // The bucketed catalog's refusals (§4.4, I8): a loss, even acknowledged, may hide a shard whose archives would keep
+  // the table's plaintext while the run reports them scrubbed.
+  if (o.directoryFacts) {
+    let refusals: string[];
+    try {
+      refusals = scrubRefusals({ ...(await o.directoryFacts()), catalog });
+    } catch (e) {
+      return incomplete(`the shard directory's losses could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
+    }
+    if (refusals.length && !o.acceptDirectoryLoss) return incomplete(`${refusals.join("; ")}. --accept-directory-loss scrubs anyway (the archives of a shard missing from the catalog keep their rows)`);
+    if (refusals.length && !o.json) log(`  warning: --accept-directory-loss: ${refusals.join("; ")}`);
   }
   const covered = new Set(outs.map((x) => x.shard));
   const missing = catalog.filter((x) => !covered.has(x));

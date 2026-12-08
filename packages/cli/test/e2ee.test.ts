@@ -461,6 +461,40 @@ describe("ember e2ee", () => {
     runtimeCatalog = ["org:a", "org:b"];
     listed.length = 0;
 
+    // #218 slice 5a′ (catalog §4.4 layer 1): on a bucketed catalog, any loss (acknowledged too), a quarantined name or
+    // an unchecked one refuses the archive scrub (--accept-directory-loss overrides); a global environment never.
+    const loss = { loss: 1, cause: "flip:i1", kind: "legacy" as const, scope: "all", gen: null, at: 1, deployedAt: null, ackFast: false };
+    const none = { since: 0, acked: 0, rows: [] };
+    for (const [facts, why, catalog] of [
+      [{ layout: "buckets", losses: { since: 1, acked: 1, rows: [loss] }, quarantined: 0 }, "the directory recorded loss(es) 1 (flip:i1): shards may be missing from the list, acknowledged or not", null],
+      [{ layout: "buckets", losses: none, quarantined: 2 }, "2 name(s) are quarantined in the registry", null],
+      [{ layout: "buckets", losses: none, quarantined: 0 }, "1 listed shard name(s) are unchecked", ["org:a", "org:�"]],
+      [null, "the shard directory's losses could not be read (root down)", null],
+    ] as const) {
+      runtimeCatalog = catalog ? [...catalog] : ["org:a", "org:b"];
+      const directoryFacts = async () => {
+        if (!facts) throw new Error("root down");
+        return { ...facts, losses: { ...facts.losses, rows: [...facts.losses.rows] } };
+      };
+      purges.length = 0;
+      lines.length = 0;
+      const refused = await e2eeMigrate({ ...o, directoryFacts, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+      expect(purges.some((x) => x.args.archives)).toBe(false);
+      expect(lines.some((l) => l.startsWith(`  audit archives (R2): not scrubbed: ${why}`))).toBe(true);
+      expect(e2eeExitCode(refused, "migrate")).toBe(1);
+      if (!facts) continue;
+      // --accept-directory-loss: scrubbed, the refusal said out loud (an unchecked name is still one the registry missed).
+      purges.length = 0;
+      lines.length = 0;
+      await e2eeMigrate({ ...o, directoryFacts, acceptDirectoryLoss: true, ...(catalog ? { catalog: async () => [...catalog] } : {}), table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+      expect(lines.some((l) => l.startsWith(`  warning: --accept-directory-loss: ${why.slice(0, 20)}`))).toBe(true);
+      expect(purges.some((x) => x.args.archives)).toBe(true);
+    }
+    runtimeCatalog = ["org:a", "org:b"];
+    purges.length = 0;
+    await e2eeMigrate({ ...o, directoryFacts: async () => ({ layout: "global", losses: { since: 1, acked: 0, rows: [loss] }, quarantined: 3 }), table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+    expect(purges.some((x) => x.args.archives)).toBe(true);
+
     // A page that is not done without a cursor is an error on its shard, never read as the end of the purge.
     const r4 = runner();
     const noCursor = (async (input: string, init?: RequestInit) => {

@@ -787,6 +787,10 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           return directoryStatus({ url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) }, opts.sleep ? { sleep: opts.sleep } : {});
         },
         shardNamespace: () => listShardNamespace(client, worker),
+        admin: async () => {
+          const base = await dirUrl();
+          return adminToken && base ? { url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) } : null;
+        },
         ...(opts.directory?.secretsOnly ? { secretsOnly: true } : {}),
         log,
       });
@@ -967,6 +971,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           recorded = true;
           // The namespace the instance went to (catalog §7.3, m4); a failure leaves it for the next deploy to record.
           await dir?.delivered().catch((err: unknown) => log(`  warning: the Worker's Shard namespace was not recorded (${(err as Error).message}); the next deploy records it`));
+          // A bucketed environment: the version's `dir_deployments` row and the root's loss re-send (#218 slice 5a′, BB5).
+          await dir?.recorded(versionId);
           break;
       }
     }
