@@ -804,6 +804,9 @@ export class FakeEmberServer {
    */
   private publish(shard: ShardState, writes: Set<string>, origin?: { ws: FakeSocket; mid: Id }): void {
     for (const ws of this.open(shard.name)) {
+      // As the runtime (`deliverOne`): a socket whose token expired or was revoked gets nothing until its `auth`, which
+      // evaluates every subscription again.
+      if (this.expired(ws.identity)) continue;
       const changes: PatchChange[] = [];
       for (const sub of ws.subs.values()) {
         if (sub.reads && ![...sub.reads].some((t) => writes.has(t))) continue;

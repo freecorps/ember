@@ -127,6 +127,58 @@ describe("revoked refusals over the socket", () => {
     c.close();
   });
 
+  it("a plain refresh overtaken by the revocation's fresh one never sends its older token after it", async () => {
+    let refuseUpTo = 0;
+    const server = messagesServer({ revoked: (t) => Number(t.split(":")[2]) <= refuseUpTo });
+    let releasePlain: ((t: string) => void) | null = null;
+    let plainNext = false;
+    const c = makeClient(server, {
+      auth: (o) => {
+        if (o?.fresh) return "user:ana:4000000009";
+        if (!plainNext) return "user:ana:4000000001";
+        // The plain refresh hangs (a slow refresh endpoint) and then answers a token from before the revocation.
+        return new Promise<string>((r) => (releasePlain = r));
+      },
+    });
+    const values: unknown[] = [];
+    c.subscribe(me, {}, {}, (s) => void (s.value !== undefined && values.push(s.value)));
+    await until(() => values.includes("ana"));
+    const sock = server.open(SHARD)[0]!;
+    const auths = () => sock.sent.filter((m) => (m as { t?: string }).t === "auth").map((m) => (m as { token?: string }).token);
+    plainNext = true;
+    server.expireAuth(SHARD);
+    await until(() => releasePlain !== null);
+    refuseUpTo = 4_000_000_008;
+    server.revokeSockets(SHARD);
+    await until(() => auths().length === 1);
+    expect(auths()).toEqual(["user:ana:4000000009"]);
+    releasePlain!("user:ana:4000000002");
+    for (let i = 0; i < 5; i++) await settled(new Promise((r) => setTimeout(r, 10)));
+    expect(auths()).toEqual(["user:ana:4000000009"]);
+    expect(sock.identity?.exp).toBe(4_000_000_009);
+    c.close();
+  });
+
+  it("the fake delivers nothing to a revoked socket until its fresh `auth` (as the runtime)", async () => {
+    const server = messagesServer();
+    let release: ((t: string) => void) | null = null;
+    const c = makeClient(server, { auth: (o) => (o?.fresh ? new Promise<string>((r) => (release = r)) : "user:ana:4000000001") });
+    const values: unknown[] = [];
+    c.subscribe(list, { channel: "a" }, {}, (s) => void (s.value !== undefined && values.push(s.value)));
+    await until(() => values.length === 1);
+    server.revokeSockets(SHARD);
+    await until(() => release !== null);
+    const patches = () => server.open(SHARD)[0]!.received.filter((m) => m !== "pong" && m.t === "patch").length;
+    const before = patches();
+    server.mutateDirect(SHARD, "messages:send", { channel: "a", body: "while revoked" });
+    for (let i = 0; i < 3; i++) await settled(new Promise((r) => setTimeout(r, 10)));
+    expect(patches()).toBe(before);
+    expect(values.at(-1)).toEqual([]);
+    release!("user:ana:4000000002");
+    await until(() => values.some((v) => Array.isArray(v) && v.includes("while revoked")));
+    c.close();
+  });
+
   it("a `hello` refused as revoked restarts the socket with a fresh token (1, 2, 4… s) instead of running signed out", async () => {
     let refuseUpTo = 4_000_000_003;
     const server = messagesServer({ revoked: (t) => Number(t.split(":")[2]) <= refuseUpTo });
@@ -228,6 +280,27 @@ describe("revoked refusals over HTTP", () => {
     c.close();
   });
 
+  it("a first fresh fetch that hands back the refused token still gets the delayed one 2 s later", async () => {
+    const server = messagesServer({ revoked: (t) => t === "user:ana:4000000001" });
+    const calls: Array<boolean | undefined> = [];
+    const at: number[] = [];
+    let next = "user:ana:4000000001";
+    const c = httpClient(server, (o) => {
+      calls.push(o?.fresh);
+      at.push(Date.now());
+      const t = next;
+      // A cache that only has the new token after a moment.
+      if (o?.fresh) next = "user:ana:4000000002";
+      return t;
+    });
+    const t0 = Date.now();
+    expect(await settled(c.query(list, { channel: "a" }), 10_000)).toEqual([]);
+    expect(calls).toEqual([undefined, true, true]);
+    expect(at[2]! - t0).toBeGreaterThanOrEqual(2_000);
+    expect(server.httpRequests.map((r) => r.authorization)).toEqual(["Bearer user:ana:4000000001", "Bearer user:ana:4000000002"]);
+    c.close();
+  });
+
   it("close() during the 2 s wait ends it at once: no timer left, the call fails with the refusal, nothing sent again", async () => {
     const server = messagesServer({ revoked: () => true });
     const tok = fetcher();
@@ -292,6 +365,35 @@ describe("revoked refusals over HTTP", () => {
     expect(e.code).toBe("unauthenticated");
     expect(e.data).toBeUndefined();
     expect(tok.calls).toEqual([undefined, undefined]);
+    c.close();
+  });
+
+  it("a batch entry refused as revoked, queued before any token was known, is refused (identity_changed) when the identity changed while the batch was out", async () => {
+    let answer: ((r: Response) => void) | null = null;
+    const posts: string[] = [];
+    const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      posts.push(`${path} ${new Headers(init?.headers).get("authorization")}`);
+      if (path === "/api/query/batch") return new Promise<Response>((r) => (answer = r));
+      return json({ ok: true, value: "bob's", version: 1, epoch: "e", ik: "k" });
+    }) as typeof globalThis.fetch;
+    let user = "ana";
+    // JWT-shaped, so the client learns who each one is.
+    const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub, exp: 4_000_000_001 })).replace(/=+$/, "")}.sig`;
+    const c = new EmberClient({ url: "https://ember.test", WebSocket: null, fetch, connectivity: null, heartbeat: false, defaultShard: SHARD, auth: () => jwt(user) });
+    const a = c.query(list, { channel: "a" }).catch((e: unknown) => e);
+    const b = c.query(list, { channel: "b" }).catch((e: unknown) => e);
+    await until(() => answer !== null);
+    // Another identity learned while the batch is out (a refresh answering for someone else).
+    user = "bob";
+    await (c as unknown as { fetchToken(): Promise<unknown> }).fetchToken();
+    const revoked = { ok: false, error: { code: "unauthenticated", message: "access revoked: sign in again", revoked: true } };
+    answer!(json({ ok: true, results: [{ ok: true, value: "ana's", version: 1, epoch: "e", ik: "k" }, revoked] }));
+    expect(await settled(a)).toBe("ana's");
+    expect(((await settled(b)) as EmberError).code).toBe("identity_changed");
+    // Never asked again as bob.
+    expect(posts).toEqual([`/api/query/batch Bearer ${jwt("ana")}`]);
     c.close();
   });
 

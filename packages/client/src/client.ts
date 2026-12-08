@@ -1297,6 +1297,10 @@ export class EmberClient {
           } else this.rememberIdentity(null);
           // `fromAuth` stores follow the token's claim (another active org moves them).
           if (changed) this.emitClaims();
+        } else if (gen === this.authGen) {
+          // Overtaken (a fresh fetch started later answered first): the newer token is the answer, so no caller sends
+          // this older one (possibly from before a revocation) after it.
+          return this.token;
         }
         return t;
       } catch (e) {
@@ -1571,6 +1575,7 @@ export class EmberClient {
     // A fresh one (a refusal as revoked) does not wait for a plain one in flight, which may bring a pre-revocation token.
     if (conn.reauth && (!fresh || conn.reauthFresh)) return conn.reauth;
     const gen = conn.gen;
+    const seq = conn.authSeq;
     const p: Promise<ReauthOutcome> = (async () => {
       let token: string | null;
       try {
@@ -1580,6 +1585,8 @@ export class EmberClient {
         return gen === conn.gen ? "failed" : "gone";
       }
       if (gen !== conn.gen || !conn.ready) return "gone";
+      // Another `auth` carried this very token meanwhile (a fetch that overtook this one): frames sent again run under it.
+      if (token && token === conn.lastToken && conn.authSeq !== seq) return "sent";
       // No token, or the very one the shard just refused as expired: sending it again would only bounce.
       if (!token || token === conn.lastToken) {
         if (!quiet) this.report(new EmberError("auth_expired", "auth expired and no new token is available"), { shard: conn.shard });
@@ -2657,6 +2664,12 @@ export class EmberClient {
           // Fresh every time: a token another call renewed meanwhile may be a plain one, from before the revocation
           // (fresh fetches in flight are shared all the same).
           fresh = await this.fetchToken(true).catch(() => null);
+          if (fresh === token && gen === this.authGen) {
+            // The fetcher had nothing newer yet: the delayed fresh fetch still comes (the last try).
+            await this.revokedWait();
+            fresh = this.closed ? null : await this.fetchToken(true).catch(() => null);
+            tries++;
+          }
         } else {
           // Single-flight: calls refused together share one renewal (`fetchToken` dedupes those in flight), and one
           // refused after another call renewed it already sends that token, without asking the fetcher again.
@@ -2724,7 +2737,12 @@ export class EmberClient {
             chunk.forEach((i, n) => {
               // Refused as revoked (#217 b4): sent again alone, where `post` retries it with a fresh token.
               const e = results[n] as { ok?: unknown; error?: { revoked?: unknown } } | null;
-              if (e?.ok === false && e.error?.revoked === true && current(i)) return void this.post("query", queryEntry(i.fn, i.args, shard)).then(i.resolve, i.reject);
+              if (e?.ok === false && e.error?.revoked === true) {
+                // Bound to the identity the batch went as first: one that changed meanwhile is refused, not asked as.
+                if (i.identityGen === null) i.identityGen = r.identityGen;
+                if (current(i)) this.post("query", queryEntry(i.fn, i.args, shard)).then(i.resolve, i.reject);
+                return;
+              }
               i.resolve({ ...r, body: results[n] });
             });
             return;
