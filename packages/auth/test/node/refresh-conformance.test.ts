@@ -199,10 +199,12 @@ async function walk(CFG: Config, seed: number, steps: number) {
       // A violation in a branch the walk did not take yet: the model's own refresh of the same state.
       throw new Error(`${CFG.name}, seed ${seed}, after\n  ${trace.join("\n  ")}\n${(e as Error).message}`);
     }
-    // No bump while the current rollout is open: a third live version is outside §2.6's domain (the deploy warns
-    // about it), and the model's `claims` facet, two writes at most, never reaches it either.
-    const rolling = s.d.cv.v1 !== null && (s.d.cv.w === null || s.t < s.d.cv.at + s.d.cv.w);
-    const next = all.filter(([label]) => (!label.startsWith("token") || !label.includes("fresh")) && !(rolling && label === "bump"));
+    // No bump that would drop a version still live: the record keeps three (v, v1, v2), and a bump forgets v2, valid
+    // until its turn in the rollout after it (§2.6). The model's `claims` facet (facets.ts: two writes, horizon 10,
+    // ROLLOUT 8) reaches a second bump inside the first rollout, three live versions, and never a third bump.
+    const cv = s.d.cv;
+    const v2Live = cv.v2 !== null && (cv.w1 === null || s.t < cv.at1 + cv.w1) && (cv.w === null || s.t < cv.at + cv.w);
+    const next = all.filter(([label]) => (!label.startsWith("token") || !label.includes("fresh")) && !(v2Live && label === "bump"));
     const kinds = [...new Set(next.map(([label]) => kindOf(label)))];
     let r = random() * kinds.reduce((a, k) => a + WEIGHTS[k], 0);
     const kind = kinds.find((k) => (r -= WEIGHTS[k]) < 0) ?? kinds[kinds.length - 1]!;
