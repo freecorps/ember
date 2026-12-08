@@ -1,6 +1,6 @@
 # Replicated tables as pulled snapshots (#220)
 
-> **Status:** design, not implemented (revision 2). Part of epic #250 (Hyperscale 0: no singleton on the hot path). Until the slices in §13 land, contracts.md "Replicated tables" describes the code; each slice updates it for what it ships. Code is cited at `origin/main` 3f71e7aa. The protocol core is model-checked by [`docs/spikes/replicated-snapshots/model.ts`](../spikes/replicated-snapshots/model.ts) (§12); slice 1 moves it into `packages/runtime/test/replicated-model/` with a CI row. Owner questions: §17. Follow-ups: §18.
+> **Status:** accepted 2026-12-08 (D-61 on #250: Q2, Q5, Q6 and Q7 as recommended, §17); not implemented (revision 2). Part of epic #250 (Hyperscale 0: no singleton on the hot path). Until the slices in §13 land, contracts.md "Replicated tables" describes the code; each slice updates it for what it ships. Code is cited at `origin/main` 3f71e7aa. The protocol core is model-checked by [`docs/spikes/replicated-snapshots/model.ts`](../spikes/replicated-snapshots/model.ts) (§12); slice 1 moves it into `packages/runtime/test/replicated-model/` with a CI row. Owner decisions: §17. Follow-ups, each with its issue: §18.
 >
 > **Revision 2** answers the independent review of revision 1 (3 blockers, 8 majors, 7 minors, 3 nits; the changes are listed in Appendix B), and applies four decisions taken on #250 since:
 > - **D-53:** an existing environment migrates with a short planned downtime, not a live cutover.
@@ -656,7 +656,7 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
 |---|---|---|---|---|---|
 | **1. Publisher** | **Publish path:** `replicated-publish.ts`; groups and their versions (C1, E1); codec (NDJSON gzip chunks, SHA-256, boot id in keys) (C1); head CAS with stamps, intent, boot check, lineage, **fence** (C5: restore → resync); log-gap check (C5, safety of E1 after a rollback); one-turn snapshots with the cap and `LimitExceeded` (C3); merging, retention, object ledger and GC (E1: bounded cost per write); repair of lost objects (C2: targets keep converging); log GC rule (C5). **Also:** admin status `publish: {…}` (C1's test reads it); the model moved to `packages/runtime/test/replicated-model/` with its CI row (C5). | 1,300 (with fuzzy snapshots) | 1,300 | +170 (fence 40, gap check 20, versions 30, merging 60, cap 20); −250 fuzzy → F2 | **≈ 1,220** |
 | **2. Pull** | **Checks:** the target's check (single-flight, wait, staleness, backoff) (C2); the D-55 subscription alarm (C2, "active"); head memo and Cache API by read time (C4). **Applying:** decision table (C2, C5); coalesced catch-up (C2); the switch as one re-validated applier call, the `end` check, the pull row (C5: gap → snapshot). **Also:** `EMBER_REPLICAS` stripped from `ctx.env` (security of C2's data); singleton-guard `pull` scenario (C1, D16); `emberTest` internal pull variant; contracts.md | 1,400 (with paged switch) | 1,400 | +155 (alarm 80, cache/memo 20, re-validation and one call 30, strip 15, coalescing 10); −200 paged switch → F2 | **≈ 1,355** |
-| **3. Layout and migration** | **New environments:** `ember deploy` provisions and binds the bucket and writes the layout (C1–C4). **Existing environments:** `ember replicas migrate` with bookmark, pause, verify (`DocSetHash`), record, resume and abort (E1 for them, D-56); the layout floor in `ember deploy` (B1). **Pull layout:** the push drain and target registrations off (C1: 0 RPCs; D16), with paged deletion of the old rows; admin resync in the pull layout (`{ all }`); cost notes (C1, E1). **Also:** catalog §8 rewrite and allowlist update (D16); PLAN §5, §22 L5 and contracts.md; remote R-r1, R-r2 (C2, C4) | 700 + remote ("default on") | ≈ 810 (no auto-switch −40, migrate +150) | +90 (floor 40, registrations off 50) | **≈ 900 + remote** |
+| **3. Layout and migration** | **New environments:** `ember deploy` provisions and binds the bucket and writes the layout (C1–C4). **Existing environments:** `ember replicas migrate` with bookmark, pause, verify (`DocSetHash`), record, resume and abort (E1 for them, D-56); the layout floor in `ember deploy` (B1). **Pull layout:** the push drain and target registrations off (C1: 0 RPCs; D16), with paged deletion of the old rows; admin resync in the pull layout (`{ all }`); cost notes (C1, E1). **Acceptance item (owner, D-61):** `packages/flags/README.md` and `docs/design/contracts.md` ("Replicated tables") document the freshness change, ≤ 33 s in the pull layout instead of push's seconds. It lands in this slice, with the behaviour, so the docs never describe what is not shipped. **Also:** catalog §8 rewrite and allowlist update (D16); PLAN §5, §22 L5 and contracts.md; remote R-r1, R-r2 (C2, C4) | 700 + remote ("default on") | ≈ 810 (no auto-switch −40, migrate +150) | +90 (floor 40, registrations off 50) | **≈ 900 + remote** |
 | ~~Push hybrid and crossing~~ | → follow-up F1 (no criterion) | 1,200 | ≈ 1,040 (no old-target guard or marker −60, no crossing down −100) | — | **0** (F1 ≈ 1,040) |
 | **Total in #220** | | **4,600, 4 PRs** | **≈ 4,550, 4 PRs** | | **≈ 3,475, 3 PRs** |
 
@@ -665,13 +665,10 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
 - **The owner's scope rule:** −1,490 lines. Push hybrid and crossing (F1) is −1,040; fuzzy snapshots and the paged switch (F2) are −450.
 - **The review's fixes:** +415 lines.
 
-**What can start before this note merges.** Once this revision has no open blocker:
-- **Slices 1 and 2 can start.** They do not depend on the open questions:
-  - Q2 (the bucket) affects only provisioning in slice 3; slices 1–2 bind a Miniflare bucket in tests;
-  - Q5 (criterion 4's wording) affects only a test and R-r1;
-  - Q6 (the cap) fixes slice 1's cap either way. If the owner wants large groups now, F2 is added after slice 2 and the cap is lifted, without changing slice 1's protocol.
-- **R-r1 runs before slice 2's cache code** (m3), as an independent bench task.
-- **Slice 3 waits for Q2.**
+**Order.** With the owner's decisions taken (§17), nothing in the slices is open:
+- slices 1 and 2 can start at once;
+- **R-r1 runs before slice 2's cache code** (m3), as an independent bench task;
+- slice 3 follows slice 2.
 
 ## 14. Singleton guard (D16)
 
@@ -689,7 +686,7 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
 | **C1** With 10k targets, a write makes 0 RPCs to targets, and its rows written do not depend on the number of targets | The pull layout keeps no target row and makes no RPC at any count. Per write: one log row (today's). Per publish turn: meta, group and ledger rows (§4.3) | workerd: 10k synthetic targets is too heavy locally, so the test counts RPCs and `global:main`'s rows written per write at 5 and 50 targets (0 and equal); R-r2 at 10k |
 | **C2** An active target sees the write within 35 s and `replicaStatus` reports it | §6.7: 33 s at the defaults, 2 s of slack; "active" includes live replicated subscriptions (D-55) | workerd with a fake clock for `staleness`/`headTtl` (request-triggered and alarm-triggered); R-r2 measures p50, p99 and max under a concurrent publisher load |
 | **C3** A deploy changing replicated tables costs O(replicated rows), with no transaction over per-target rows | §8.1 | rows read and written by `global:main` at boot with 5 and 500 targets: equal |
-| **C4** 100 head reads from one colo within the TTL cause ≤ 1 R2 GET | §9 (Cache API by read time + memo) | Miniflare: 100 targets in one isolate and in separate objects, staggered and concurrent, R2 GET counter; R-r1 in production (caveats: §9, Q5) |
+| **C4** (restated, Q5) Head reads within the TTL cause ≤ 1 R2 GET per colo when staggered, ≤ 1 per isolate in a simultaneous burst | §9 (Cache API by read time + memo + single-flight) | Miniflare: 100 targets in one isolate and in separate objects, staggered and as one burst, with an R2 GET counter; R-r1 in production (§9) |
 | **C5** Gap → snapshot and restore → resync covered; flags and `replicated.test.ts` unchanged | §5, §6.2, §8.2–8.3, §11.1 | §16's tests; the model |
 | **E1** (#250) A write to a replicated table costs O(1) at the source | §4.3: one log row per change, one debounced turn per burst, ≤ groups + 1 PUTs per turn, independent of targets | C1's test; R-r2 |
 
@@ -747,48 +744,39 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
     - rows written by `global:main` per write.
   - **R-r3** (with F2 only): a 100k-row group's fuzzy snapshot and 5 targets switching to it (≈ 500k rows written).
 
-## 17. Decisions for the owner
+## 17. Owner decisions (D-61, 2026-12-08)
 
-- **Q1 (closed by D-55).** Live subscribers of replicated data are served by an alarm that exists only while such a subscription does (§6.1). For information:
-  - the cadence is `staleness`, 25 s here rather than D-55's 30 s, so that criterion 2 keeps 2 s of slack (§6.7);
-  - the cost is $0.52/day per 1,000 such shards in requests, plus ≈ $0.05 of duration.
-- **Q2. A new R2 bucket per environment** (`ember-<project>-<env>-replicas`), created by `ember deploy` for new environments and by `ember replicas migrate` for existing ones. Accounts without R2 keep push with today's limits, with a deploy warning. **Recommendation:** accept (a separate bucket keeps replicated rows out of any public files setup, §10.1).
-- **Q3 (→ follow-up F3).** `replicaStatus.checkedAt` is public API beyond the issue, and no criterion needs it.
-- **Q4 (→ follow-up F10).** No `ember.json` knobs in #220. `staleness`, `headTtl` and `waitMs` stay internal constants, and so would `pushTargets` with F1.
-- **Q5. Criterion 4 as worded** ("100 head reads from one colo within the TTL cause ≤ 1 R2 GET"):
-  - It holds for staggered reads where DOs have the Cache API (R-r1).
-  - It does not hold for a concurrent burst across isolates, because `caches.default` does not coalesce misses: each isolate's first read goes to R2.
-  - **Recommendation:** restate it as "≤ 1 R2 GET per colo per `headTtl` for reads after the first fill, and ≤ 1 per isolate for a concurrent burst". If R-r1 finds no Cache API in DOs, restate it per isolate, and take the Worker-entry fallback (§9) as a follow-up.
-- **Q6. A size cap on replicated groups in the pull layout** (D-r11): 20,000 rows or 32 MiB decoded per group. A commit that would pass it fails with `LimitExceeded`.
-  - The alternative is to build F2 now (fuzzy snapshots and paged switches, ≈ 450 lines): no criterion needs it, because the criteria are about cost, not size.
-  - Today's push has no such cap; it pages snapshots per target.
-  - **Recommendation:** accept the cap; build F2 when an app needs a larger replicated table. The production apps' replicated tables are far below it.
-- **Q7. The push fast path as a follow-up** (D-r6, F1), applying the owner's scope rule.
-  - In the pull layout, small apps see writes within ≤ 33 s instead of push's seconds. Live subscribers are kept by D-55's alarm, at the same bound.
-  - The issue's proposal (point 3) includes push, but no criterion measures it, and the DX contract documents freshness as `staleness` plus the fetch.
-  - This reverses the earlier plan to keep push below `pushTargets` (D-56(4) assumed it). **Recommendation:** accept; F1's design (§7) and its model facets are ready if an app needs seconds-latency.
+- **Q1, closed by D-55.** Live subscribers of replicated data are served by an alarm that exists only while such a subscription does (§6.1):
+  - its cadence is `staleness`: 25 s here rather than D-55's 30 s, so criterion 2 keeps 2 s of slack (§6.7);
+  - its cost is $0.52/day per 1,000 such shards in requests, plus ≈ $0.05 of duration.
+- **Q2, accepted: one private R2 bucket per environment** (`ember-<project>-<env>-replicas`). `ember deploy` creates it for new environments, and `ember replicas migrate` for existing ones. Accounts without R2 keep today's push, with today's limits and a deploy warning. A separate bucket keeps replicated rows out of any public files setup (§10.1).
+- **Q3, a follow-up** (F3, #340). `replicaStatus.checkedAt` is public API beyond the issue, and no criterion needs it.
+- **Q4, a follow-up** (F10, #346). #220 adds no `ember.json` setting: `staleness`, `headTtl` and `waitMs` stay internal constants, as `pushTargets` would with F1.
+- **Q5, accepted: criterion 4 is restated** as "≤ 1 R2 GET per colo when reads are staggered, ≤ 1 per isolate in a simultaneous burst" (§15; #220's issue body is updated). `caches.default` does not coalesce misses: in a burst, each isolate's first read goes to R2. If R-r1 finds no Cache API in Durable Objects, the per-colo half holds per isolate, and the Worker-entry fallback (§9) is F11 (#347).
+- **Q6, accepted: a size cap on replicated groups in the pull layout** (D-r11): 20,000 rows or 32 MiB decoded per group, and a commit that would pass it fails with `LimitExceeded`. Large groups (fuzzy snapshots, paged switches) are F2 (#339). That issue notes F2 may become a prerequisite of the Convex epic. Today's push has no such cap: it pages snapshots per target.
+- **Q7, accepted: the push fast path is deferred** (D-r6, F1, #338). In the pull layout, small apps see writes within ≤ 33 s instead of push's seconds, and live subscribers within the same bound through D-55's alarm. Slice 3 documents the change (§13). F1's design (§7) and its model facets are ready if an app needs seconds of latency.
 
 **Acceptance criteria and the issue's proposal.**
-- C4 holds per colo only for staggered reads, and only if DOs have the Cache API (Q5).
+- C4 as first worded does not hold for a simultaneous burst across isolates. It is restated (Q5), and its per-colo half depends on the Cache API in DOs (R-r1).
 - The proposal's point 4 ("a target whose `rv` is ahead of the head resyncs") is insufficient, and with a second delivery path, harmful:
   - A restored `global:main` writes new rows under seq numbers targets already hold, so a target can be behind *and* wrong, which only the lineage (D-r2) detects (seeded bugs 1, 2 and 6).
   - A target legitimately ahead of a head it read before a delivery must not resync (seeded bugs 15 + 24).
 
 ## 18. Follow-ups (not needed by a criterion)
 
-| # | Follow-up | Design here | ≈ lines |
-|---|---|---|---|
-| F1 | Push fast path below `pushTargets`: deltas only, capped at the head, lineage in every push, re-announcements, crossing up only (Q7) | §7; facets `push`, `pushRestore`, `switch`, `crossing`, `deploy` | 1,040 |
-| F2 | Large replicated groups: fuzzy snapshots with their closing delta as one unit, deltas kept publishing during the walk, paged switches, the applier's foreign-page refusal (Q6) | §4.4; facet `fuzzy` | 450 |
-| F3 | `ReplicaStatus.checkedAt?: number` | §6.6 | 30 |
-| F4 | Sign `head.json` with a key only the runtime holds | §10.1 | 80 |
-| F5 | `.replicated({ live: false })`: opt a table out of D-55's alarm | §6.1 | 20 |
-| F6 | Per-target admin resync in the pull layout, through the target's own RPC | §8.4 | 60 |
-| F7 | Orphan sweep: a daily `list` of the prefix, deleting keys unknown to the ledger, unnamed by the head and older than 24 h | §5.3 | 60 |
-| F8 | The publisher as a generic publication for #249 | §10.4 | — |
-| F9 | The flags and example test files run a second time with R2 bound | §11.1 | test only |
-| F10 | `ember.json` `replicated: { staleness?, pushTargets? }` | §11.4 | 40 |
-| F11 | The Worker entry passes a cached head with the request (only if R-r1 finds no Cache API in DOs) | §9 | 60 |
+| # | Follow-up | Issue | Design here | ≈ lines |
+|---|---|---|---|---|
+| F1 | Push fast path below `pushTargets`: deltas only, capped at the head, lineage in every push, re-announcements, crossing up only (Q7) | #338 | §7; facets `push`, `pushRestore`, `switch`, `crossing`, `deploy` | 1,040 |
+| F2 | Large replicated groups: fuzzy snapshots with their closing delta as one unit, deltas kept publishing during the walk, paged switches, the applier's foreign-page refusal (Q6) | #339 | §4.4; facet `fuzzy` | 450 |
+| F3 | `ReplicaStatus.checkedAt?: number` | #340 | §6.6 | 30 |
+| F4 | Sign `head.json` with a key only the runtime holds | #341 | §10.1 | 80 |
+| F5 | `.replicated({ live: false })`: opt a table out of D-55's alarm | #342 | §6.1 | 20 |
+| F6 | Per-target admin resync in the pull layout, through the target's own RPC | #343 | §8.4 | 60 |
+| F7 | Orphan sweep: a daily `list` of the prefix, deleting keys unknown to the ledger, unnamed by the head and older than 24 h | #344 | §5.3 | 60 |
+| F8 | The publisher as a generic publication for #249 | a comment on #249 | §10.4 | — |
+| F9 | The flags and example test files run a second time with R2 bound | #345 | §11.1 | test only |
+| F10 | `ember.json` `replicated: { staleness?, pushTargets? }` | #346 | §11.4 | 40 |
+| F11 | The Worker entry passes a cached head with the request (only if R-r1 finds no Cache API in DOs) | #347 | §9 | 60 |
 
 ## Appendix A: invariants
 
