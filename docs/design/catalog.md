@@ -1750,7 +1750,7 @@ Departures from this note in slice 4a1's implementation (PR #322), and readings 
 
 ### Slice 4b2′ as built
 
-Departures from this note in slice 4b2′'s implementation (`ember shards directory migrate`, admin API level 27), and readings of it the slice chose. No fence, lease or freeze was added (D-53). Open questions for the owner are marked **Q**.
+Departures from this note in slice 4b2′'s implementation (`ember shards directory migrate`, admin API level 28), and readings of it the slice chose. No fence, lease or freeze was added (D-53). Open questions for the owner are marked **Q**.
 
 | ID | Departure or reading | Why | Where |
 |---|---|---|---|

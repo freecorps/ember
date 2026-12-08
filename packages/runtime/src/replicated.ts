@@ -80,8 +80,8 @@ export function logReplicated(db: Db, tables: ReadonlySet<string>, changes: read
   return n;
 }
 
-/** The last seq the log assigned (deleted rows included): a resync's cut. */
-function currentSeq(db: Db): number {
+/** The last seq the log assigned (deleted rows included): a resync's cut, and a publish turn's (replicated-publish.ts). */
+export function currentSeq(db: Db): number {
   const r = rows(db, `SELECT seq FROM sqlite_sequence WHERE name = '${BROADCAST_LOG}'`)[0];
   return r ? Number(r.seq) : 0;
 }

@@ -9,12 +9,13 @@ Read the PR diff and inspect related callers, types, tests, and contracts in the
 
 Act as an adversarial reviewer trying to break the change. Trace each of the five axes below against the actual code paths changed in the PR:
 
-## 1. Crash and Partial-Failure Traces
+## 1. Crash, Resume, Abort, and Restore Traces
 
 For every multi-step state transition (SQLite write + R2/Queue/Alarm/DO RPC, CLI deploy/restore/migrations/e2ee steps, auth rotation):
-- Pick the boundary between step N and step N+1 and assume the process crashes, times out, or throws there.
-- Trace what a retry, reconnect, alarm fire, or operator `--resume` does next.
-- Flag any path that causes silent data loss, duplicate side effects, stuck in-progress state with no recovery, or an acknowledgment returned before durable commit.
+- **Crash → resume:** pick the boundary between step N and step N+1 and assume the process crashes, times out, or throws there. Trace what a retry, reconnect, alarm fire, or operator `--resume` does next, and flag silent data loss, duplicate side effects, leaked/unreferenced objects, stuck transitional states (e.g., `opening`/`aborting`), or an acknowledgment returned before durable commit.
+- **Abort → re-run (and interrupted abort):** trace `start → partial work → --abort → re-run` and `partial --abort → resumed --abort` step by step. At every step ask: **"what does the next run assume is still there (or was cleaned up)?"** Flag any cleanup that deletes a derived index, sentinel, or registry entry that a later skip-if-present / idempotent step never refills, or that leaves the environment unable to retry.
+- **Rollback & isolation:** after a thrown error or SQLite rollback, trace in-memory counters, caches, queues, and per-group budgets—flag any state that stays poisoned (false `LimitExceeded`) or any single-group missing/corrupt delta that stalls unrelated groups.
+- **PITR restore & cold isolate:** trace a DO rebooting from an older PITR bookmark (can in-flight remote writes land post-restore? can restore slip past a `start`/cutover gate? can a recovery marker keep blocking steady state?) and a cold Worker isolate with no warmed lazy secrets/caches (can it still execute invalidation/delete paths?).
 
 ## 2. Concurrency, Ordering, and Stale State
 

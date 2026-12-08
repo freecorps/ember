@@ -19,6 +19,28 @@ describe("ci-changes", () => {
     expect(r.test_e2ee_example).toBe(false);
     expect(r.test_browser).toBe(false);
     expect(r.test_rest).toBe(false);
+    expect(r.test_directory_model).toBe(false);
+    expect(r.test_replicated_model).toBe(false);
+  });
+
+  test("the replicated tables' model check runs on its own paths (#220)", () => {
+    for (const files of [["packages/runtime/src/stubs.ts"], ["packages/server/src/limits.ts"], ["packages/runtime/src/directory.ts"], ["packages/runtime/test/replicated-publish.test.ts"]]) {
+      expect(detectChanges(files, workspaces).test_replicated_model, files[0]).toBe(false);
+    }
+    for (const f of [
+      "packages/runtime/test/replicated-model/model.ts",
+      "packages/runtime/test/replicated-model/job.ts",
+      "packages/runtime/package.json",
+      "packages/runtime/src/replicated-publish.ts",
+      "packages/runtime/src/replicated.ts",
+      "packages/runtime/src/shard.ts",
+      "packages/server/src/replica.ts",
+    ]) {
+      expect(detectChanges([f], workspaces).test_replicated_model, f).toBe(true);
+    }
+    expect(detectChanges([".github/workflows/ci.yml"], workspaces).test_replicated_model).toBe(true);
+    expect(detectChanges(["docs/design/replicated-snapshots.md"], workspaces).test_replicated_model).toBe(false);
+    expect(detectChanges(null, workspaces).test_replicated_model).toBe(true);
   });
 
   test("the directory model check runs on its own paths, not on the runtime gate (#218, D-25)", () => {

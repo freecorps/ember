@@ -253,6 +253,11 @@ export interface EmberEnv {
   EMBER_ACTIONS?: ActionQueue;
   /** Files bucket (R2). With EMBER_R2_* S3 credentials URLs are presigned; otherwise they go through the Worker. */
   EMBER_FILES?: R2Bucket;
+  /**
+   * The replicated tables' bucket of the pull layout (#220, docs/design/replicated-snapshots.md D-r4). Read only by
+   * `global:main`'s publisher, and only under the test flag until slice 3: a deployed Worker ignores it.
+   */
+  EMBER_REPLICAS?: R2Bucket;
   [k: string]: unknown;
 }
 

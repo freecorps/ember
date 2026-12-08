@@ -51,7 +51,8 @@
     "test:workerd": "vitest run --passWithNoTests",
     "test:model": "vitest run -c vitest.model.config.ts",
     "test:model:job": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings test/directory-model/job.ts",
-    "test:model:f": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings --max-old-space-size=6144 test/directory-model/run.ts"
+    "test:model:f": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings --max-old-space-size=6144 test/directory-model/run.ts",
+    "test:model:replicated": "node --experimental-transform-types --no-warnings test/replicated-model/job.ts"
   },
   "dependencies": {
     "@freecorps/ember-values": "workspace:*",

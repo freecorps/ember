@@ -9,6 +9,7 @@
 //   health    { n }                                 n sequential GET /health (connection and subrequest probe)
 //   signUp    { users: [{email,password,name,ip}] } POST /api/auth/sign-up/email, one user after the other
 //   signIn    { users, keepTokens }                 POST /api/auth/sign-in/email; keepTokens: return the session tokens
+//                                                   and the cookies the answer set (`name=value` pairs)
 //   ok        { n, ip }                             n sequential GET /api/auth/ok (Worker → Auth DO baseline)
 //   mint      { sessions: [{token, ip}] }           GET /api/auth/token once per session → JWTs (not timed)
 //   token     { sessions, ips, durationMs, maxRequests }     GET /api/auth/token in a loop (JWT refresh)
@@ -18,6 +19,10 @@
 //             GET /api/auth/token in a loop sending `x-ember-grant` (the Worker refresh, #217 b8), keeping each
 //             session's newest grant; for the sessions in `watch` (indexes), the time of the last 200 and the first 401
 //   signOut   { sessions: [{token, ip}], at }       POST /api/auth/sign-out per session at `at`; the time of each answer
+//   cookieRefresh { sessions: [{cookies, ip}], ips, durationMs, maxRequests }
+//             GET /api/auth/token in a loop as a browser would: no bearer, a cookie jar per session seeded with the
+//             sign-in's cookies and updated from every answer's Set-Cookie (the cookie transport, #217 b7); counts the
+//             grant cookies and `session_data` re-issues the answers set
 // `ip` goes in the `x-bench-ip` header, which the bench project's auth config names as Better Auth's client-IP header:
 // each synthetic user (and each refresh, from a pool of addresses) is its own client for Better Auth's per-IP rate
 // limit, as real clients are. Addresses are from 198.18.0.0/15 (RFC 2544, benchmarking).
@@ -46,6 +51,19 @@ function stats() {
       return { ok, failed, errors, lat };
     },
   };
+}
+
+const pairOf = (setCookie) => setCookie.split(";")[0];
+/** Applies an answer's Set-Cookie to a jar: an empty value or `Max-Age=0` deletes the cookie. */
+function applyCookies(jar, setCookies) {
+  for (const sc of setCookies) {
+    const [pair = "", ...attrs] = sc.split(";");
+    const i = pair.indexOf("=");
+    const name = pair.slice(0, i).trim();
+    const value = pair.slice(i + 1);
+    if (value === "" || attrs.some((a) => /^\s*max-age=0\s*$/i.test(a))) jar.delete(name);
+    else jar.set(name, value);
+  }
 }
 
 const errKey = async (r) => {
@@ -93,7 +111,11 @@ async function runSign(target, task, path) {
         if (task.keepTokens && !token) s.fail("200 without set-auth-token");
         else {
           s.okAt(Date.now() - t);
-          if (task.keepTokens) tokens.push({ email: u.email, token });
+          if (task.keepTokens) {
+            const jar = new Map();
+            applyCookies(jar, r.headers.getSetCookie());
+            tokens.push({ email: u.email, token, cookies: [...jar].map(([k, v]) => `${k}=${v}`).join("; ") });
+          }
         }
       } else s.fail(await errKey(r));
     } catch (e) {
@@ -281,6 +303,55 @@ async function runSignOut(target, task) {
   return { signOuts: out };
 }
 
+// The cookie transport: what a browser sends and keeps. The first request of a session carries no grant cookie (the DO
+// path, which sets it); every later one carries the grant cookie the previous answer set.
+async function runCookieRefresh(target, task) {
+  const s = stats();
+  const startedAt = Date.now();
+  const end = startedAt + task.durationMs;
+  const jars = task.sessions.map((x) => {
+    const jar = new Map();
+    for (const p of x.cookies.split("; ")) {
+      const i = p.indexOf("=");
+      if (i > 0) jar.set(p.slice(0, i), p.slice(i + 1));
+    }
+    return jar;
+  });
+  const set = { grantCookie: 0, grantCookieCleared: 0, sessionData: 0, sessionToken: 0, sentWithoutGrant: 0 };
+  let i = task.offset ?? 0;
+  let issued = 0;
+  while (Date.now() < end && issued < task.maxRequests) {
+    const k = i % task.sessions.length;
+    const jar = jars[k];
+    const ip = task.ips[(i * 7919) % task.ips.length];
+    i++;
+    issued++;
+    if (![...jar.keys()].some((n) => n.endsWith(".session_grant"))) set.sentWithoutGrant++;
+    const t = Date.now();
+    try {
+      const r = await fetch(`${target}/api/auth/token`, { headers: { cookie: [...jar].map(([n, v]) => `${n}=${v}`).join("; "), "x-bench-ip": ip } });
+      const done = Date.now();
+      const sc = r.headers.getSetCookie();
+      for (const c of sc) {
+        const [name, value] = [pairOf(c).slice(0, pairOf(c).indexOf("=")), pairOf(c).slice(pairOf(c).indexOf("=") + 1)];
+        const cleared = value === "" || /;\s*max-age=0\s*(;|$)/i.test(c);
+        if (name.endsWith(".session_grant")) set[cleared ? "grantCookieCleared" : "grantCookie"]++;
+        else if (name.includes(".session_data") && !cleared) set.sessionData++;
+        else if (name.endsWith(".session_token") && !cleared) set.sessionToken++;
+      }
+      applyCookies(jar, sc);
+      if (r.status === 200) {
+        const b = await r.json();
+        if (typeof b.token === "string" && b.token.split(".").length === 3) s.okAt(done - t);
+        else s.fail("200 without a JWT");
+      } else s.fail(await errKey(r));
+    } catch (e) {
+      s.fail(String(e).slice(0, 160));
+    }
+  }
+  return { ...s.out(), issued, capped: issued >= task.maxRequests, startedAt, endedAt: Date.now(), cookies: set };
+}
+
 async function colo() {
   try {
     const t = await (await fetch("https://cloudflare.com/cdn-cgi/trace")).text();
@@ -304,6 +375,7 @@ export class Agent extends DurableObject {
       grants: runGrants,
       refresh: runRefresh,
       signOut: runSignOut,
+      cookieRefresh: runCookieRefresh,
     };
     try {
       if (!runners[task.kind]) throw new Error(`unknown task kind ${JSON.stringify(task.kind)}`);

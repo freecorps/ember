@@ -73,6 +73,11 @@ if (plan.test_directory_model) {
   results.push(runStep("test:model (@freecorps/ember-runtime, directory model)", "bun", ["run", "--cwd", "packages/runtime", "test:model"]));
 }
 
+// The replicated tables' model check runs on its own paths too (CI's `test (replicated-model, <job>)` rows, here every job in one process).
+if (plan.test_replicated_model) {
+  results.push(runStep("test:model:replicated (@freecorps/ember-runtime, replicated tables' model)", "bun", ["run", "--cwd", "packages/runtime", "test:model:replicated", "all"]));
+}
+
 // The auth refresh model check (CI's `test (auth model)` row) runs with the auth package's suites, never in `bun run test`.
 if (plan.test_auth) {
   results.push(runStep("test:model (@freecorps/ember-auth, refresh model)", "bun", ["run", "--cwd", "packages/auth", "test:model"]));

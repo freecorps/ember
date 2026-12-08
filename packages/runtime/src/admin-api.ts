@@ -14,6 +14,7 @@ import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { REPLICAS_TEST_FLAG } from "./replicated-publish.ts";
 import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
@@ -22,7 +23,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 27;
+export const ADMIN_API_LEVEL = 28;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -143,7 +144,11 @@ export const ADMIN_FEATURES = [
   // level 26 (#218 R): `POST shards/migration { copy, n, incarnation, after, end?, done? }`, one call of the CLI-driven
   // copy of the legacy table into the buckets. Advertised only where it is served, as `shards-migration-start`
   "shards-migration-copy",
-  // level 27 (#218 slice 4b2′): `POST shards/migration { open, maxRowid, keepLegacy? } | { abort, incarnation } |
+  // level 27 (#220 slice 1): `GET replicas` answers, for source `global:main` in the pull layout, `publish: { layout,
+  // lineage, seq, publishedAt, groups, lastError }` (docs/design/replicated-snapshots.md §11.4 row 6). Advertised only
+  // where it is served: under the replicated tables' test flag until slice 3
+  "replicas/publish",
+  // level 28 (#218 slice 4b2′): `POST shards/migration { open, maxRowid, keepLegacy? } | { abort, incarnation } |
   // { dropLegacy }` and `GET shards/migration/verify` (`side=legacy&after=` or `side=buckets&from=`), the rest of the
   // CLI-driven migration (catalog §9.1, §15 row 54); `start` adopts the record in state `closed`. Advertised only where
   // it is served, as `shards-migration-start`
@@ -186,10 +191,15 @@ export type AdminFeature = (typeof ADMIN_FEATURES)[number];
  * say "not reported" rather than show a 0 nobody measured. (Worker entry points wait for AsyncLocalStorage to settle
  * before the handler runs, worker.ts.) `shards-migration-start` and `shards-migration-copy` are served only under the
  * bucketed catalog's test flag (catalog §13: no deployed Worker carries it before slice 6b), so a deployed runtime
- * does not list them.
+ * does not list them; nor `replicas/publish`, served only under the replicated tables' test flag until #220 slice 3.
  */
 export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
-  return ADMIN_FEATURES.filter((f) => (f !== "metrics/singletons" || singletonScopes) && ((f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate") || DIR_TEST_FLAG));
+  return ADMIN_FEATURES.filter(
+    (f) =>
+      (f !== "metrics/singletons" || singletonScopes) &&
+      ((f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate") || DIR_TEST_FLAG) &&
+      (f !== "replicas/publish" || REPLICAS_TEST_FLAG),
+  );
 }
 
 export interface AdminCapabilities {

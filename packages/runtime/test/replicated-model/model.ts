@@ -1,11 +1,17 @@
 // The protocol core of docs/design/replicated-snapshots.md (#220), model-checked: publish, pull, the push fast path,
 // the snapshot switch and restores. Pure state machines over plain JSON states, explored breadth first; not the code.
 //
-//   node --experimental-transform-types --no-warnings docs/spikes/replicated-snapshots/model.ts [facet|bugN|maskedN] [facetMs]
+//   node --experimental-transform-types --no-warnings packages/runtime/test/replicated-model/model.ts [facet|bugN|maskedN] [facetMs]
 //
 // Every facet must be explored completely with no violation; every seeded bug must produce a counterexample of one of
 // the invariants it names; every masked seed (one layer of a defence in depth removed) must find nothing. Exits non-zero
-// otherwise. Slice 1 moves this file to packages/runtime/test/replicated-model/ with a CI row (note §13).
+// otherwise. CI runs it in jobs under 2 minutes each (job.ts, `bun run --cwd packages/runtime test:model:replicated
+// <job>`); this file's own runner is for one case at a time.
+//
+// Since slice 1 (#220), which moved it here from docs/spikes/replicated-snapshots/: a snapshot's version is the
+// group's last row only when the publisher knows it (its entry in a head of its own lineage and set, and no log gap);
+// otherwise it is the publish cut, which is what replicated-publish.ts does (the code has no ghost log to find the last
+// row of a group whose log was collected). See the note's appendix "Slice 1 as built".
 //
 // Actors: the source S (`global:main`: its table, its log, its publisher's meta and at most one push row, for the one
 // target), R2 (the head and the immutable objects; with `zombie`, a head PUT that is still on the network when S is
@@ -237,11 +243,13 @@ function publish(cfg: Config, st: St): Head | null {
   const snap = s.needSnap || (setChange && !cfg.bugs.has(12)) || (grow && h!.g.deltas.length >= cfg.k);
   if (snap && !cfg.fuzzy) {
     s.intent = s.seq;
+    // The code knows the group's last row only from its own head entry plus the log above it (slice 1, as built).
+    const sv = own && !gap && !setChange ? v : s.seq;
     const key = `s${s.tl.join("-")}.${s.seq}.${st.sSet}`;
-    putObj(st, key, { k: "s", tl: s.tl, seq: v, set: st.sSet, rows: truth(s, s.seq, st.sSet) });
+    putObj(st, key, { k: "s", tl: s.tl, seq: sv, set: st.sSet, rows: truth(s, s.seq, st.sSet) });
     s.needSnap = false;
     s.fresh = false;
-    return { tl: s.tl, seq: s.seq, set: st.sSet, mode: s.mode, g: { seq: v, base: v, snap: key, deltas: [] } };
+    return { tl: s.tl, seq: s.seq, set: st.sSet, mode: s.mode, g: { seq: sv, base: sv, snap: key, deltas: [] } };
   }
   // A fuzzy snapshot starts its walk at c0; its group's deltas keep publishing on the old entry meanwhile (M2).
   if (snap && !s.fz) s.fz = { c0: s.seq };
