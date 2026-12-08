@@ -1,0 +1,1121 @@
+{
+  "inventoryBeforeRun": {
+    "totals": {
+      "workers": 27,
+      "queues": 6,
+      "r2Buckets": 9,
+      "d1": 6,
+      "doNamespaces": 17
+    },
+    "emberBench": {
+      "workers": [],
+      "queues": [],
+      "r2Buckets": [],
+      "d1": [],
+      "doNamespaces": []
+    }
+  },
+  "deploy": {
+    "ms": 43404,
+    "at": "2026-12-08T19:04:43.990Z",
+    "versionId": null,
+    "log": [
+      "deploy ember-bench-auth-rf: create (new DO classes: Shard, System, Auth)",
+      "  bundle 1625.1 KiB (main module 51.3 KiB + 48 chunks) sha256 8811c2d2738a",
+      "  auth: https://ember-bench-auth-rf.<subdomain>.workers.dev (EMBER_AUTH_SECRET generated now)",
+      "  uploaded ember-bench-auth-rf (created Shard, System, Auth)",
+      "  cron triggers: none",
+      "  auth: embedded the JWKS (1 key) as EMBER_AUTH_JWKS",
+      "\nember-bench-auth-rf → https://ember-bench-auth-rf.<subdomain>.workers.dev",
+      "waiting for shards to migrate (schema ea51af92e538)...",
+      "  status endpoint answered HTTP 500; retrying",
+      "  shards ready: global:main"
+    ]
+  },
+  "smoke": {
+    "signUp": 200,
+    "first": 200,
+    "grant": true,
+    "second": 200,
+    "nextGrant": true,
+    "jwtParts": 3
+  },
+  "setup": {
+    "signUp": {
+      "label": "setup-sign-up",
+      "concurrency": 20,
+      "requests": 200,
+      "ok": 200,
+      "failed": 0,
+      "errorRate": 0,
+      "opsPerSec": 64.1,
+      "p50": 207,
+      "p95": 465,
+      "p99": 600,
+      "max": 719,
+      "wallMs": 3122,
+      "errors": {},
+      "agentColos": [
+        "ATL",
+        "EWR",
+        "IAD",
+        "MIA",
+        "ORD"
+      ],
+      "coordinator": "VCP",
+      "capped": 0,
+      "startedAt": "2026-12-08T18:53:05.000Z",
+      "endedAt": "2026-12-08T18:53:08.122Z"
+    },
+    "signIn": {
+      "label": "setup-sign-in",
+      "concurrency": 20,
+      "requests": 200,
+      "ok": 200,
+      "failed": 0,
+      "errorRate": 0,
+      "opsPerSec": 65.6,
+      "p50": 244,
+      "p95": 420,
+      "p99": 517,
+      "max": 553,
+      "wallMs": 3051,
+      "errors": {},
+      "agentColos": [
+        "ATL",
+        "EWR",
+        "IAD",
+        "MIA",
+        "ORD"
+      ],
+      "coordinator": "VCP",
+      "capped": 0,
+      "startedAt": "2026-12-08T18:54:05.000Z",
+      "endedAt": "2026-12-08T18:54:08.051Z"
+    },
+    "sessions": 200,
+    "withGrant": 200,
+    "withCookies": 200,
+    "grantErrors": {}
+  },
+  "refresh": [
+    {
+      "label": "refresh-c20",
+      "concurrency": 20,
+      "requests": 40000,
+      "ok": 40000,
+      "failed": 0,
+      "errorRate": 0,
+      "opsPerSec": 2253.1,
+      "p50": 4,
+      "p95": 9,
+      "p99": 12,
+      "max": 619,
+      "wallMs": 17753,
+      "errors": {},
+      "agentColos": [
+        "ATL",
+        "EWR",
+        "IAD",
+        "MIA",
+        "ORD"
+      ],
+      "coordinator": "VCP",
+      "capped": 20,
+      "startedAt": "2026-12-08T18:56:05.000Z",
+      "endedAt": "2026-12-08T18:56:22.753Z",
+      "grantsDropped": 0
+    },
+    {
+      "label": "refresh-c50",
+      "concurrency": 50,
+      "requests": 40000,
+      "ok": 40000,
+      "failed": 0,
+      "errorRate": 0,
+      "opsPerSec": 3443.5,
+      "p50": 4,
+      "p95": 12,
+      "p99": 20,
+      "max": 195,
+      "wallMs": 11616,
+      "errors": {},
+      "agentColos": [
+        "ATL",
+        "EWR",
+        "IAD",
+        "MIA",
+        "ORD"
+      ],
+      "coordinator": "VCP",
+      "capped": 50,
+      "startedAt": "2026-12-08T18:57:05.000Z",
+      "endedAt": "2026-12-08T18:57:16.616Z",
+      "grantsDropped": 0,
+      "revocation": [
+        {
+          "session": 0,
+          "signOutStatus": 200,
+          "lastOkAfterSignOutMs": 2950,
+          "firstUnauthorizedAfterSignOutMs": null,
+          "okAfterUnauthorized": 0,
+          "unauthorized": 0
+        },
+        {
+          "session": 1,
+          "signOutStatus": 200,
+          "lastOkAfterSignOutMs": 2904,
+          "firstUnauthorizedAfterSignOutMs": null,
+          "okAfterUnauthorized": 0,
+          "unauthorized": 0
+        },
+        {
+          "session": 2,
+          "signOutStatus": 200,
+          "lastOkAfterSignOutMs": 2859,
+          "firstUnauthorizedAfterSignOutMs": null,
+          "okAfterUnauthorized": 0,
+          "unauthorized": 0
+        },
+        {
+          "session": 3,
+          "signOutStatus": 200,
+          "lastOkAfterSignOutMs": 2812,
+          "firstUnauthorizedAfterSignOutMs": null,
+          "okAfterUnauthorized": 0,
+          "unauthorized": 0
+        },
+        {
+          "session": 4,
+          "signOutStatus": 200,
+          "lastOkAfterSignOutMs": 2762,
+          "firstUnauthorizedAfterSignOutMs": null,
+          "okAfterUnauthorized": 0,
+          "unauthorized": 0
+        },
+        {
+          "session": 5,
+          "signOutStatus": 200,
+          "lastOkAfterSignOutMs": 2705,
+          "firstUnauthorizedAfterSignOutMs": null,
+          "okAfterUnauthorized": 0,
+          "unauthorized": 0
+        },
+        {
+          "session": 6,
+          "signOutStatus": 200,
+          "lastOkAfterSignOutMs": 2645,
+          "firstUnauthorizedAfterSignOutMs": null,
+          "okAfterUnauthorized": 0,
+          "unauthorized": 0
+        },
+        {
+          "session": 7,
+          "signOutStatus": 200,
+          "lastOkAfterSignOutMs": 2596,
+          "firstUnauthorizedAfterSignOutMs": null,
+          "okAfterUnauthorized": 0,
+          "unauthorized": 0
+        },
+        {
+          "session": 8,
+          "signOutStatus": 200,
+          "lastOkAfterSignOutMs": 2541,
+          "firstUnauthorizedAfterSignOutMs": null,
+          "okAfterUnauthorized": 0,
+          "unauthorized": 0
+        },
+        {
+          "session": 9,
+          "signOutStatus": 200,
+          "lastOkAfterSignOutMs": 2484,
+          "firstUnauthorizedAfterSignOutMs": null,
+          "okAfterUnauthorized": 0,
+          "unauthorized": 0
+        }
+      ]
+    },
+    {
+      "label": "refresh-c100",
+      "concurrency": 100,
+      "requests": 40000,
+      "ok": 38000,
+      "failed": 2000,
+      "errorRate": 0.05,
+      "opsPerSec": 3060.3,
+      "p50": 5,
+      "p95": 10,
+      "p99": 17,
+      "max": 358,
+      "wallMs": 12417,
+      "errors": {
+        "401 {\"message\":\"Unauthorized\",\"code\":\"UNAUTHORIZED\"}": 2000
+      },
+      "agentColos": [
+        "ATL",
+        "EWR",
+        "IAD",
+        "MIA",
+        "ORD"
+      ],
+      "coordinator": "VCP",
+      "capped": 100,
+      "startedAt": "2026-12-08T18:58:05.000Z",
+      "endedAt": "2026-12-08T18:58:17.417Z",
+      "grantsDropped": 0
+    }
+  ],
+  "cookie": {
+    "label": "cookie-c50",
+    "concurrency": 50,
+    "requests": 40000,
+    "ok": 40000,
+    "failed": 0,
+    "errorRate": 0,
+    "opsPerSec": 3996.4,
+    "p50": 5,
+    "p95": 11,
+    "p99": 17,
+    "max": 480,
+    "wallMs": 10009,
+    "errors": {},
+    "agentColos": [
+      "ATL",
+      "EWR",
+      "IAD",
+      "MIA",
+      "ORD"
+    ],
+    "coordinator": "VCP",
+    "capped": 50,
+    "startedAt": "2026-12-08T18:59:05.000Z",
+    "endedAt": "2026-12-08T18:59:15.009Z",
+    "sessions": 190,
+    "cookies": {
+      "grantCookie": 40000,
+      "grantCookieCleared": 0,
+      "sessionData": 40000,
+      "sessionToken": 0,
+      "sentWithoutGrant": 190
+    }
+  },
+  "teardown": {
+    "log": [
+      "  deleted worker ember-bench-auth-rf"
+    ],
+    "result": {
+      "deleted": [
+        "worker ember-bench-auth-rf"
+      ],
+      "warnings": [],
+      "kept": []
+    },
+    "workerSettingsAfter": {
+      "ember-bench-auth-rf": "10007 (gone)",
+      "ember-bench-auth-loadgen": "10007 (gone)"
+    },
+    "inventoryBefore": {
+      "totals": {
+        "workers": 29,
+        "queues": 6,
+        "r2Buckets": 9,
+        "d1": 6,
+        "doNamespaces": 21
+      },
+      "emberBench": {
+        "workers": [
+          "ember-bench-auth-loadgen",
+          "ember-bench-auth-rf"
+        ],
+        "queues": [],
+        "r2Buckets": [],
+        "d1": [],
+        "doNamespaces": [
+          "ember-bench-auth-loadgen:ember-bench-auth-loadgen_Agent",
+          "ember-bench-auth-rf:ember-bench-auth-rf_Auth",
+          "ember-bench-auth-rf:ember-bench-auth-rf_Shard",
+          "ember-bench-auth-rf:ember-bench-auth-rf_System"
+        ]
+      }
+    },
+    "inventoryAfter": {
+      "totals": {
+        "workers": 27,
+        "queues": 6,
+        "r2Buckets": 9,
+        "d1": 6,
+        "doNamespaces": 17
+      },
+      "emberBench": {
+        "workers": [],
+        "queues": [],
+        "r2Buckets": [],
+        "d1": [],
+        "doNamespaces": []
+      }
+    },
+    "at": "2026-12-08T19:09:47.259Z"
+  },
+  "analytics": {
+    "steps": {
+      "setup-sign-up": {
+        "window": {
+          "start": "2026-12-08T18:53:05.000Z",
+          "end": "2026-12-08T18:53:09.122Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 94,
+          "seconds": [
+            {
+              "t": "2026-12-08T18:53:05Z",
+              "n": 73
+            },
+            {
+              "t": "2026-12-08T18:53:06Z",
+              "n": 94
+            },
+            {
+              "t": "2026-12-08T18:53:07Z",
+              "n": 33
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 200,
+            "errors": 0,
+            "subrequests": 200,
+            "cpuP50ms": 81.491,
+            "cpuP99ms": 167.294,
+            "wallP50ms": 154.834
+          }
+        ],
+        "durableObjects": []
+      },
+      "setup-sign-in": {
+        "window": {
+          "start": "2026-12-08T18:54:05.000Z",
+          "end": "2026-12-08T18:54:09.051Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 79,
+          "seconds": [
+            {
+              "t": "2026-12-08T18:54:05Z",
+              "n": 72
+            },
+            {
+              "t": "2026-12-08T18:54:06Z",
+              "n": 79
+            },
+            {
+              "t": "2026-12-08T18:54:07Z",
+              "n": 42
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 193,
+            "errors": 0,
+            "subrequests": 386,
+            "cpuP50ms": 78.048,
+            "cpuP99ms": 168.827,
+            "wallP50ms": 193.929
+          }
+        ],
+        "durableObjects": []
+      },
+      "setup-grants": {
+        "window": {
+          "start": "2026-12-08T18:55:05.000Z",
+          "end": "2026-12-08T18:55:01.999Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": null,
+          "seconds": []
+        },
+        "worker": [],
+        "durableObjects": []
+      },
+      "refresh-c20": {
+        "window": {
+          "start": "2026-12-08T18:56:05.000Z",
+          "end": "2026-12-08T18:56:23.753Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 1918,
+          "seconds": [
+            {
+              "t": "2026-12-08T18:56:05Z",
+              "n": 3412
+            },
+            {
+              "t": "2026-12-08T18:56:06Z",
+              "n": 4373
+            },
+            {
+              "t": "2026-12-08T18:56:07Z",
+              "n": 4545
+            },
+            {
+              "t": "2026-12-08T18:56:08Z",
+              "n": 4127
+            },
+            {
+              "t": "2026-12-08T18:56:09Z",
+              "n": 4092
+            },
+            {
+              "t": "2026-12-08T18:56:10Z",
+              "n": 4727
+            },
+            {
+              "t": "2026-12-08T18:56:11Z",
+              "n": 4015
+            },
+            {
+              "t": "2026-12-08T18:56:12Z",
+              "n": 2855
+            },
+            {
+              "t": "2026-12-08T18:56:13Z",
+              "n": 1918
+            },
+            {
+              "t": "2026-12-08T18:56:14Z",
+              "n": 1354
+            },
+            {
+              "t": "2026-12-08T18:56:15Z",
+              "n": 1225
+            },
+            {
+              "t": "2026-12-08T18:56:16Z",
+              "n": 861
+            },
+            {
+              "t": "2026-12-08T18:56:17Z",
+              "n": 871
+            },
+            {
+              "t": "2026-12-08T18:56:18Z",
+              "n": 520
+            },
+            {
+              "t": "2026-12-08T18:56:19Z",
+              "n": 578
+            },
+            {
+              "t": "2026-12-08T18:56:20Z",
+              "n": 287
+            },
+            {
+              "t": "2026-12-08T18:56:21Z",
+              "n": 141
+            },
+            {
+              "t": "2026-12-08T18:56:22Z",
+              "n": 81
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 39982,
+            "errors": 0,
+            "subrequests": 48,
+            "cpuP50ms": 0.597,
+            "cpuP99ms": 4.47,
+            "wallP50ms": 0.863
+          }
+        ],
+        "durableObjects": []
+      },
+      "refresh-c50": {
+        "window": {
+          "start": "2026-12-08T18:57:05.000Z",
+          "end": "2026-12-08T18:57:17.616Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 1011,
+          "seconds": [
+            {
+              "t": "2026-12-08T18:57:05Z",
+              "n": 9446
+            },
+            {
+              "t": "2026-12-08T18:57:06Z",
+              "n": 12652
+            },
+            {
+              "t": "2026-12-08T18:57:07Z",
+              "n": 10606
+            },
+            {
+              "t": "2026-12-08T18:57:08Z",
+              "n": 3259
+            },
+            {
+              "t": "2026-12-08T18:57:09Z",
+              "n": 1677
+            },
+            {
+              "t": "2026-12-08T18:57:10Z",
+              "n": 933
+            },
+            {
+              "t": "2026-12-08T18:57:11Z",
+              "n": 1011
+            },
+            {
+              "t": "2026-12-08T18:57:12Z",
+              "n": 413
+            },
+            {
+              "t": "2026-12-08T18:57:13Z",
+              "n": 216
+            },
+            {
+              "t": "2026-12-08T18:57:14Z",
+              "n": 352
+            },
+            {
+              "t": "2026-12-08T18:57:15Z",
+              "n": 87
+            },
+            {
+              "t": "2026-12-08T18:57:16Z",
+              "n": 70
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 40722,
+            "errors": 0,
+            "subrequests": 61,
+            "cpuP50ms": 0.567,
+            "cpuP99ms": 4.977,
+            "wallP50ms": 0.815
+          }
+        ],
+        "durableObjects": []
+      },
+      "refresh-c100": {
+        "window": {
+          "start": "2026-12-08T18:58:05.000Z",
+          "end": "2026-12-08T18:58:18.417Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 4788,
+          "seconds": [
+            {
+              "t": "2026-12-08T18:58:07Z",
+              "n": 1
+            },
+            {
+              "t": "2026-12-08T18:58:08Z",
+              "n": 725
+            },
+            {
+              "t": "2026-12-08T18:58:09Z",
+              "n": 3760
+            },
+            {
+              "t": "2026-12-08T18:58:10Z",
+              "n": 6404
+            },
+            {
+              "t": "2026-12-08T18:58:11Z",
+              "n": 4788
+            },
+            {
+              "t": "2026-12-08T18:58:12Z",
+              "n": 5638
+            },
+            {
+              "t": "2026-12-08T18:58:13Z",
+              "n": 8252
+            },
+            {
+              "t": "2026-12-08T18:58:14Z",
+              "n": 5467
+            },
+            {
+              "t": "2026-12-08T18:58:15Z",
+              "n": 3883
+            },
+            {
+              "t": "2026-12-08T18:58:16Z",
+              "n": 776
+            },
+            {
+              "t": "2026-12-08T18:58:17Z",
+              "n": 125
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 39819,
+            "errors": 0,
+            "subrequests": 2160,
+            "cpuP50ms": 0.674,
+            "cpuP99ms": 5.17,
+            "wallP50ms": 0.985
+          }
+        ],
+        "durableObjects": []
+      },
+      "cookie-c50": {
+        "window": {
+          "start": "2026-12-08T18:59:05.000Z",
+          "end": "2026-12-08T18:59:16.009Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 3649,
+          "seconds": [
+            {
+              "t": "2026-12-08T18:59:05Z",
+              "n": 2135
+            },
+            {
+              "t": "2026-12-08T18:59:06Z",
+              "n": 10577
+            },
+            {
+              "t": "2026-12-08T18:59:07Z",
+              "n": 10749
+            },
+            {
+              "t": "2026-12-08T18:59:08Z",
+              "n": 7546
+            },
+            {
+              "t": "2026-12-08T18:59:09Z",
+              "n": 3649
+            },
+            {
+              "t": "2026-12-08T18:59:10Z",
+              "n": 2240
+            },
+            {
+              "t": "2026-12-08T18:59:11Z",
+              "n": 1412
+            },
+            {
+              "t": "2026-12-08T18:59:12Z",
+              "n": 598
+            },
+            {
+              "t": "2026-12-08T18:59:13Z",
+              "n": 470
+            },
+            {
+              "t": "2026-12-08T18:59:14Z",
+              "n": 144
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 39520,
+            "errors": 0,
+            "subrequests": 252,
+            "cpuP50ms": 0.777,
+            "cpuP99ms": 4.808,
+            "wallP50ms": 1.038
+          }
+        ],
+        "durableObjects": []
+      },
+      "revocation-setup-sign-up": {
+        "window": {
+          "start": "2026-12-08T19:06:05.000Z",
+          "end": "2026-12-08T19:06:07.486Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": null,
+          "seconds": [
+            {
+              "t": "2026-12-08T19:06:05Z",
+              "n": 44
+            },
+            {
+              "t": "2026-12-08T19:06:06Z",
+              "n": 6
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 50,
+            "errors": 0,
+            "subrequests": 50,
+            "cpuP50ms": 97.952,
+            "cpuP99ms": 188.911,
+            "wallP50ms": 196.586
+          }
+        ],
+        "durableObjects": []
+      },
+      "revocation-setup-sign-in": {
+        "window": {
+          "start": "2026-12-08T19:07:05.000Z",
+          "end": "2026-12-08T19:07:07.130Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": null,
+          "seconds": [
+            {
+              "t": "2026-12-08T19:07:05Z",
+              "n": 68
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 68,
+            "errors": 0,
+            "subrequests": 136,
+            "cpuP50ms": 77.847,
+            "cpuP99ms": 210.402,
+            "wallP50ms": 231.355
+          }
+        ],
+        "durableObjects": []
+      },
+      "revocation-setup-grants": {
+        "window": {
+          "start": "2026-12-08T19:08:05.000Z",
+          "end": "2026-12-08T19:08:06.409Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": null,
+          "seconds": [
+            {
+              "t": "2026-12-08T19:08:05Z",
+              "n": 47
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 47,
+            "errors": 0,
+            "subrequests": 47,
+            "cpuP50ms": 1.486,
+            "cpuP99ms": 12.574,
+            "wallP50ms": 58.448
+          }
+        ],
+        "durableObjects": []
+      },
+      "revocation-c10": {
+        "window": {
+          "start": "2026-12-08T19:09:05.000Z",
+          "end": "2026-12-08T19:09:26.024Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 878,
+          "seconds": [
+            {
+              "t": "2026-12-08T19:09:05Z",
+              "n": 1396
+            },
+            {
+              "t": "2026-12-08T19:09:06Z",
+              "n": 1361
+            },
+            {
+              "t": "2026-12-08T19:09:07Z",
+              "n": 1956
+            },
+            {
+              "t": "2026-12-08T19:09:08Z",
+              "n": 1981
+            },
+            {
+              "t": "2026-12-08T19:09:09Z",
+              "n": 2197
+            },
+            {
+              "t": "2026-12-08T19:09:10Z",
+              "n": 1718
+            },
+            {
+              "t": "2026-12-08T19:09:11Z",
+              "n": 1546
+            },
+            {
+              "t": "2026-12-08T19:09:12Z",
+              "n": 711
+            },
+            {
+              "t": "2026-12-08T19:09:13Z",
+              "n": 872
+            },
+            {
+              "t": "2026-12-08T19:09:14Z",
+              "n": 975
+            },
+            {
+              "t": "2026-12-08T19:09:15Z",
+              "n": 1012
+            },
+            {
+              "t": "2026-12-08T19:09:16Z",
+              "n": 732
+            },
+            {
+              "t": "2026-12-08T19:09:17Z",
+              "n": 834
+            },
+            {
+              "t": "2026-12-08T19:09:18Z",
+              "n": 878
+            },
+            {
+              "t": "2026-12-08T19:09:19Z",
+              "n": 791
+            },
+            {
+              "t": "2026-12-08T19:09:20Z",
+              "n": 813
+            },
+            {
+              "t": "2026-12-08T19:09:21Z",
+              "n": 840
+            },
+            {
+              "t": "2026-12-08T19:09:22Z",
+              "n": 951
+            },
+            {
+              "t": "2026-12-08T19:09:23Z",
+              "n": 800
+            },
+            {
+              "t": "2026-12-08T19:09:24Z",
+              "n": 833
+            },
+            {
+              "t": "2026-12-08T19:09:25Z",
+              "n": 42
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 23239,
+            "errors": 0,
+            "subrequests": 2278,
+            "cpuP50ms": 0.765,
+            "cpuP99ms": 5.42,
+            "wallP50ms": 1.119
+          }
+        ],
+        "durableObjects": []
+      }
+    },
+    "durableObjectsPerMinute": [],
+    "durableObjectsTotal": {
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "exceededCpuErrors": 0
+    },
+    "workersTotal": [
+      {
+        "script": "__unknown__",
+        "status": "success",
+        "requests": 184091,
+        "errors": 0
+      },
+      {
+        "script": "__unknown__",
+        "status": "scriptThrewException",
+        "requests": 13,
+        "errors": 13
+      }
+    ]
+  },
+  "revocation-setup": {
+    "signUp": {
+      "label": "revocation-setup-sign-up",
+      "concurrency": 20,
+      "requests": 50,
+      "ok": 50,
+      "failed": 0,
+      "errorRate": 0,
+      "opsPerSec": 33.6,
+      "p50": 334,
+      "p95": 928,
+      "p99": 964,
+      "max": 964,
+      "wallMs": 1486,
+      "errors": {},
+      "agentColos": [
+        "ATL",
+        "EWR",
+        "IAD",
+        "MIA",
+        "ORD"
+      ],
+      "coordinator": "VCP",
+      "capped": 0,
+      "startedAt": "2026-12-08T19:06:05.000Z",
+      "endedAt": "2026-12-08T19:06:06.486Z"
+    },
+    "signIn": {
+      "label": "revocation-setup-sign-in",
+      "concurrency": 20,
+      "requests": 50,
+      "ok": 50,
+      "failed": 0,
+      "errorRate": 0,
+      "opsPerSec": 44.2,
+      "p50": 317,
+      "p95": 556,
+      "p99": 806,
+      "max": 806,
+      "wallMs": 1130,
+      "errors": {},
+      "agentColos": [
+        "EWR",
+        "IAD",
+        "MIA",
+        "ORD"
+      ],
+      "coordinator": "VCP",
+      "capped": 0,
+      "startedAt": "2026-12-08T19:07:05.000Z",
+      "endedAt": "2026-12-08T19:07:06.130Z"
+    },
+    "sessions": 50,
+    "withGrant": 50,
+    "withCookies": 50,
+    "grantErrors": {}
+  },
+  "revocation": {
+    "label": "revocation-c10",
+    "concurrency": 10,
+    "requests": 20827,
+    "ok": 20827,
+    "failed": 0,
+    "errorRate": 0,
+    "opsPerSec": 1040.1,
+    "p50": 5,
+    "p95": 9,
+    "p99": 14,
+    "max": 260,
+    "wallMs": 20024,
+    "errors": {},
+    "agentColos": [
+      "ATL",
+      "EWR",
+      "IAD",
+      "MIA",
+      "ORD"
+    ],
+    "coordinator": "VCP",
+    "capped": 0,
+    "startedAt": "2026-12-08T19:09:05.000Z",
+    "endedAt": "2026-12-08T19:09:25.024Z",
+    "grantsDropped": 0,
+    "revocation": [
+      {
+        "session": 0,
+        "signOutStatus": 200,
+        "lastOkAfterSignOutMs": 2298,
+        "firstUnauthorizedAfterSignOutMs": 531,
+        "okAfterUnauthorized": 0,
+        "unauthorized": 230
+      },
+      {
+        "session": 1,
+        "signOutStatus": 200,
+        "lastOkAfterSignOutMs": 2252,
+        "firstUnauthorizedAfterSignOutMs": 517,
+        "okAfterUnauthorized": 0,
+        "unauthorized": 229
+      },
+      {
+        "session": 2,
+        "signOutStatus": 200,
+        "lastOkAfterSignOutMs": 1893,
+        "firstUnauthorizedAfterSignOutMs": 494,
+        "okAfterUnauthorized": 0,
+        "unauthorized": 227
+      },
+      {
+        "session": 3,
+        "signOutStatus": 200,
+        "lastOkAfterSignOutMs": 1848,
+        "firstUnauthorizedAfterSignOutMs": 479,
+        "okAfterUnauthorized": 0,
+        "unauthorized": 227
+      },
+      {
+        "session": 4,
+        "signOutStatus": 200,
+        "lastOkAfterSignOutMs": 1804,
+        "firstUnauthorizedAfterSignOutMs": 463,
+        "okAfterUnauthorized": 0,
+        "unauthorized": 227
+      },
+      {
+        "session": 5,
+        "signOutStatus": 200,
+        "lastOkAfterSignOutMs": 1758,
+        "firstUnauthorizedAfterSignOutMs": 441,
+        "okAfterUnauthorized": 0,
+        "unauthorized": 227
+      },
+      {
+        "session": 6,
+        "signOutStatus": 200,
+        "lastOkAfterSignOutMs": 1705,
+        "firstUnauthorizedAfterSignOutMs": 419,
+        "okAfterUnauthorized": 0,
+        "unauthorized": 227
+      },
+      {
+        "session": 7,
+        "signOutStatus": 200,
+        "lastOkAfterSignOutMs": 1654,
+        "firstUnauthorizedAfterSignOutMs": 388,
+        "okAfterUnauthorized": 0,
+        "unauthorized": 226
+      },
+      {
+        "session": 8,
+        "signOutStatus": 200,
+        "lastOkAfterSignOutMs": 1608,
+        "firstUnauthorizedAfterSignOutMs": 368,
+        "okAfterUnauthorized": 0,
+        "unauthorized": 225
+      },
+      {
+        "session": 9,
+        "signOutStatus": 200,
+        "lastOkAfterSignOutMs": 1557,
+        "firstUnauthorizedAfterSignOutMs": 343,
+        "okAfterUnauthorized": 0,
+        "unauthorized": 225
+      }
+    ],
+    "windowAfterLastSignOutMs": 14391,
+    "verdict": "pass"
+  }
+}

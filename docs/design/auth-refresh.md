@@ -1,6 +1,6 @@
 # Worker-side JWT refresh: a signed refresh grant and an invalidation feed (#217 slice b)
 
-> **Status:** revision 5; slices b1–b5 shipped (bearer requests refresh in the Worker, opt-in); b6–b8 shipped as one PR (the colo tier, the colo grant and the cookie transport; the remote proof of §12 is written and pending its run: `docs/spikes/remote/auth-refresh.md`). Slice (b) of #217, part of epic #250 (Hyperscale 0). Slice (a) measured today's path (`docs/spikes/remote/auth-r7.md`, PR #286). Slice (c) (sharding the `Auth` DO) is out of scope. Until the slices in §10 land, contracts.md "Auth" describes the code; each slice updates it for what it ships. The public surface (§11) is option C of #217's own proposal, approved by the manager; §13 lists only what changes a PLAN decision. Review rounds 1–4 and how each finding was resolved: [Appendix A](#appendix-a-review-resolutions). Code is cited at `origin/main` a5841121; `BA:` is `better-auth@1.7.28/dist/`.
+> **Status:** revision 5; slices b1–b5 shipped (bearer requests refresh in the Worker, opt-in); b6–b8 shipped as one PR (the colo tier, the colo grant and the cookie transport; the remote proof of §12 ran on 2026-12-08 and passed on `*.workers.dev`: `docs/spikes/remote/auth-refresh.md`; the colo tier's proof needs a custom domain and stays with #283). Slice (b) of #217, part of epic #250 (Hyperscale 0). Slice (a) measured today's path (`docs/spikes/remote/auth-r7.md`, PR #286). Slice (c) (sharding the `Auth` DO) is out of scope. Until the slices in §10 land, contracts.md "Auth" describes the code; each slice updates it for what it ships. The public surface (§11) is option C of #217's own proposal, approved by the manager; §13 lists only what changes a PLAN decision. Review rounds 1–4 and how each finding was resolved: [Appendix A](#appendix-a-review-resolutions). Code is cited at `origin/main` a5841121; `BA:` is `better-auth@1.7.28/dist/`.
 
 **Goal.** A signed-in client refreshes its 5-minute JWT without a call to the single `Auth` DO in steady state, so refresh throughput scales with Worker isolates (33,000/s for 10M clients) instead of stopping at ≈ 390/s. Revocation stays bounded and stated; `sensitive` stays exact; no routine event sends the fleet back to the DO at once (D-b9).
 
@@ -633,6 +633,30 @@ All new types use `unknown` over `any` and are exported from `@freecorps/ember-a
 - **Expected:** throughput tracks the agents (no plateau at 390/s); DO renewals = the 200 first grants, then none, although each session refreshes every 0.1–0.5 s (D-b17; `iat-behind` and `feed-floor` ≈ 0); Auth DO requests during the steady part ≈ isolates / 5 s for feed reads plus isolates / 600 s for keys, ≪ 1 % of refreshes; Worker CPU per refresh ≈ 0.6 ms (+ ≈ 15 µs).
 - **Revocation:** mid-step at c = 50, sign out 10 sessions through `/sign-out`; record per session the time from the sign-out's response to its last 200 and its first 401 across agents. Expected: last 200 ≤ B = 11 s, every request after it 401.
 - Same envelope as slice (a): ≤ 240,000 requests, cost ≈ $0.10.
+
+**Result (2026-12-08, [`docs/spikes/remote/auth-refresh.md`](../spikes/remote/auth-refresh.md), passed).**
+
+What was measured: the isolate tier and the cookie transport. `*.workers.dev` has no colo tier (b6's m2), so the colo
+grant and the shared snapshot per colo stay with #283's custom-domain proof below. The run added two things to the
+plan above:
+
+- a cookie step: c = 50 over the 190 sessions still signed in, each a browser cookie jar;
+- a revocation phase of its own: 50 users, c = 10, a sign-out 5 s into a 20 s step. At c = 50 the step's 40,000-request
+  cap ends it 3.6 s after the sign-out, before B.
+
+Numbers from 184,091 Worker requests:
+
+- **Throughput:** every step hit its 40,000-request cap before 20 s, never a DO limit. The peak was 12,652 refreshes/s
+  in one second at c = 50, against the 390/s plateau.
+- **Worker CPU:** 0.57–0.67 ms p50 per bearer refresh, and 0.78 ms per cookie refresh (`session_data` re-signed, grant
+  cookie set).
+- **Auth DO calls:** 48 and 61 per 40,000 refreshes (0.12–0.15 %), counted as the Worker's subrequests. Cloudflare's DO
+  analytics were empty after the teardown.
+- **Cookie step:** every one of 40,000 answers set the grant cookie and re-issued `session_data`. 190 first requests
+  took the DO path.
+- **Revocation:** every signed-out session saw its first 401 at 0.34–0.53 s and its last 200 at 1.56–2.30 s, ≤ B =
+  11 s. No agent saw a 200 after its own 401, and a minute later 2,000 of 2,000 requests were refused.
+- **Teardown:** verified by listing; the account totals were the same before and after.
 
 **Draft for #283** (replaces (C) once b6 lands; needs a custom domain on an `ember-bench-*` zone of the FreeCorps account):
 
