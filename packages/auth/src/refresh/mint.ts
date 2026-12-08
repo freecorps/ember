@@ -8,8 +8,11 @@ import { importJWK, SignJWT } from "jose";
 import { withoutRegisteredClaims } from "./claims.ts";
 import type { AuthSigningKey } from "./keys.ts";
 
-/** The grant key's subkeys (§2.1): HKDF-SHA256(`Kr`, salt `"ember"`, info `"ember/refresh-<use>/v1/" + project`). */
-export type GrantSubkeys = { grant: CryptoKey; cache: CryptoKey; feed: CryptoKey };
+/**
+ * The grant key's subkeys (§2.1): HKDF-SHA256(`Kr`, salt `"ember"`, info `"ember/refresh-<use>/v1/" + project`). `body`
+ * is `Kb` (get-session-worker.md §1.2), an HKDF key from which each grant body derives its own AES-GCM key (`body.ts`).
+ */
+export type GrantSubkeys = { grant: CryptoKey; cache: CryptoKey; feed: CryptoKey; body: CryptoKey };
 
 /** A `signingKey()` answer as the isolate keeps it: no key material left as JSON, nothing extractable. */
 export interface ImportedSigningKey {
@@ -28,22 +31,23 @@ function fromB64url(s: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-/** The three HMAC-SHA256 subkeys of a grant key, derived once per isolate per `kid`. */
+/** The HMAC-SHA256 subkeys of a grant key and its body key, derived once per isolate per `kid`. */
 export async function grantSubkeys(key: string, project: string): Promise<GrantSubkeys> {
   const raw = fromB64url(key);
   if (raw.length !== 32) throw new Error("auth: a grant key is 32 bytes");
-  const ikm = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+  const ikm = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey", "deriveBits"]);
   raw.fill(0);
-  const derive = (use: string) =>
-    crypto.subtle.deriveKey(
-      { name: "HKDF", hash: "SHA-256", salt: utf8.encode("ember"), info: utf8.encode(`ember/refresh-${use}/v1/${project}`) },
-      ikm,
-      { name: "HMAC", hash: "SHA-256", length: 256 },
-      false,
-      ["sign", "verify"],
-    );
-  const [grant, cache, feed] = await Promise.all([derive("grant"), derive("cache"), derive("feed")]);
-  return { grant, cache, feed };
+  const params = (use: string) => ({ name: "HKDF", hash: "SHA-256", salt: utf8.encode("ember"), info: utf8.encode(`ember/refresh-${use}/v1/${project}`) });
+  const derive = (use: string) => crypto.subtle.deriveKey(params(use), ikm, { name: "HMAC", hash: "SHA-256", length: 256 }, false, ["sign", "verify"]);
+  // `Kb` is itself an HKDF key (each body derives `Kb'` from it with its own salt): its bits, imported non-extractable.
+  const bodyKey = async () => {
+    const bits = new Uint8Array(await crypto.subtle.deriveBits(params("body"), ikm, 256));
+    const key = await crypto.subtle.importKey("raw", bits, "HKDF", false, ["deriveKey"]);
+    bits.fill(0);
+    return key;
+  };
+  const [grant, cache, feed, body] = await Promise.all([derive("grant"), derive("cache"), derive("feed"), bodyKey()]);
+  return { grant, cache, feed, body };
 }
 
 /** Imports a `signingKey()` answer: the JWT key for signing only, non-extractable; the grant key as its subkeys. */
