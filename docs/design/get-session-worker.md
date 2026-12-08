@@ -447,7 +447,7 @@ No new RPC and no new method on `AuthRpc`:
 
 ## 7. Slice
 
-**One PR**, ≈ 1,150 non-test lines (tests, the model and docs excluded). Estimates are against the code each part touches:
+**One PR**, ≈ 1,090 non-test lines (tests, the model and docs excluded): 150 + 80 + 60 + 250 + 330 + 80 + 90 + 50 = 1,090, the rows below. Estimates are against the code each part touches:
 
 | Part | Lines |
 |---|---|
