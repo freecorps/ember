@@ -10,7 +10,7 @@ const S_BUDGET = 2_500_000;
 
 describe("A1b at S bounds (client order across holds and 1013 closes)", () => {
   test.each(a1bSJobs())("%o: safety and liveness", (sc) => {
-    const stats = check(a1bModel(sc), { budget: S_BUDGET });
+    const stats = check(a1bModel(sc), { budget: S_BUDGET, timeLimitMs: 60_000 });
     console.log(formatStats(stats));
     expect(stats.states).toBeLessThanOrEqual(S_BUDGET);
   });
@@ -54,16 +54,13 @@ describe("A1b seeded bugs (each must produce a counterexample within 30 s)", () 
     console.log(`seeded bug ${bug}: ${found!.property} (${found!.trace.length - 1} steps, ${Math.round(performance.now() - t0)} ms)`);
   });
 
-  test("the 4c client's kept attempt is checked: a v0.10.0 client reconnecting after two 1013 closes would fail it", () => {
-    // The check reads the client's own `attempt`: a 4c client that reset it at `ready` (v0.10.0's rule) is caught.
+  test("the 4c client keeps its reconnection attempt across `ready` after a 1013 close", () => {
     const sc = { client: "4c", path: "direct" } as const;
     const model = a1bModel(sc);
     const [init] = model.initial().filter((s) => s.c[1] === 1 && s.g === 2 && s.o[0] === 0 && s.o[1] === 0);
     expect(init).toBeDefined();
     const run = (labels: string[], st = init!) => labels.reduce((s, l) => model.steps(s).find((x) => x.label === l)?.next ?? (() => { throw new Error(`${l} not enabled in ${model.show(s)}`); })(), st);
     const s = run(["client:send m1", "shard:recv m1@cur", "gate:period ends", "gate:period's attempt failed", "client:recv close 1013@cur", "client:connect", "client:ready"]);
-    expect(s.att).toBe(1); // kept across ready
-    const reset = { ...s, att: 0, sock: 1, k: 2 };
-    expect(model.invariant(reset)).toMatch(/4c: the reconnection attempt was reset/);
+    expect(s.att).toBe(1); // kept across ready; the seeded "4c-reset" row shows the search catches a reset
   });
 });

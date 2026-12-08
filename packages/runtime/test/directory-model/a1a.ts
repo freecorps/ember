@@ -342,7 +342,11 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
       sh.n = 1;
     }
     // A lost holder is closed at once: its entry is gone, the client resends, the registered shard commits it.
-    if (sh.m === "l") sh.m = "r";
+    // Its pending wake has nothing left to close (as `crashShard` clears it).
+    if (sh.m === "l") {
+      sh.m = "r";
+      sh.W = 0;
+    }
   }
 
   const label = (m: number) => {

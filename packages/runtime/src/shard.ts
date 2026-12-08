@@ -2043,7 +2043,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private gateSettled(o: GateOutcome): void {
     if (o.ok) {
-      for (const [ws, how] of this.holders) {
+      for (const [ws, how] of [...this.holders]) {
         if (how === "lost") this.closeHolder(ws);
         else {
           const { hold: _done, ...att } = this.attachmentOf(ws);

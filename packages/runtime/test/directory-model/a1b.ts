@@ -240,8 +240,11 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
     if (hub) {
       // The hub drops every member (each slot's queue empties) and clears its slots (multitab.ts `end`).
       if (!bugs.has(27)) st.slot = [SL_NONE, SL_NONE];
-      else for (const i of [0, 1]) if (st.slot[i] === SL_LQ) st.slot[i] = SL_L;
-      else if (st.slot[i] === SL_TQ) st.slot[i] = SL_T;
+      else
+        for (const i of [0, 1]) {
+          if (st.slot[i] === SL_LQ) st.slot[i] = SL_L;
+          else if (st.slot[i] === SL_TQ) st.slot[i] = SL_T;
+        }
       if (st.slot.some((x) => x !== SL_NONE)) st.v |= V_HUB;
     }
   }
@@ -306,7 +309,9 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
       const kind = x & 7;
       add(`client:recv ${kind === D_CLOSE ? "close 1013" : `mres m${kind <= 2 ? 1 : 2} ${kind % 2 ? "ok" : "err"}`}@${s ? "old" : "cur"}`, "client", "progress", (st) => {
         st.down.shift();
-        if (s !== 0 || st.sock === DOWN) return; // a closed socket's frame: discarded
+        // A closed socket's frame never reaches the client: the old socket's (its handlers are detached at the close,
+        // client.ts `detachSocket`) and the current one's once it closed. The frame only leaves the channel.
+        if (s !== 0 || st.sock === DOWN) return;
         if (kind === D_CLOSE) return clientDown(st, true);
         const mid = kind <= 2 ? 1 : 2;
         const err = kind % 2 === 0;

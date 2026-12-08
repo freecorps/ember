@@ -861,10 +861,10 @@ async function handleMigrationStart(request: Request, deps: AdminDeps): Promise<
   } catch {
     // b stays null
   }
-  if (!b || b.start !== true || typeof b.n !== "number" || typeof b.incarnation !== "string" || (b.fence !== undefined && typeof b.fence !== "number")) return deps.error(400, "bad_request", usage);
+  if (!b || b.start !== true || !Number.isSafeInteger(b.n) || typeof b.incarnation !== "string" || (b.fence !== undefined && !(Number.isSafeInteger(b.fence) && (b.fence as number) >= 1))) return deps.error(400, "bad_request", usage);
   let r: StartAnswer;
   try {
-    r = await deps.stub(REPLICATED_SOURCE).dirStart({ n: b.n, incarnation: b.incarnation, ...(b.fence !== undefined ? { fence: b.fence as number } : {}) });
+    r = await deps.stub(REPLICATED_SOURCE).dirStart({ n: b.n as number, incarnation: b.incarnation, ...(b.fence !== undefined ? { fence: b.fence as number } : {}) });
   } catch (e) {
     return deps.error(503, "directory_unavailable", `global:main could not start the migration: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
   }
