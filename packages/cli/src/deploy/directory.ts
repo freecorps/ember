@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import { DIR_P_FLOOR } from "@freecorps/ember-server";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
-import { DIR_SPREAD_S, DirectoryLockError, layoutSecret, lockedMessage, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "../directory-registry.ts";
+import { DirectoryLockError, layoutSecret, lockedMessage, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "../directory-registry.ts";
 import type { CfClient } from "./cf.ts";
 import { VERSION_OVERRIDE_HEADER } from "./preflight.ts";
 
@@ -24,7 +24,6 @@ export interface VersionDirectory {
   n: number | null;
   protocol: number | null;
   gen: number;
-  spread_s: number | null;
   born: boolean;
   instance: string | null;
 }
@@ -54,18 +53,18 @@ export function versionDirectoryReader(o: { worker: string; url: () => Promise<s
       if (body.version !== versionId) return { error: `answered as version ${String(body.version ?? "(unknown)")}` };
       const d = body.directory;
       // No `directory`: a runtime older than the bucketed catalog (no bucket support, the `global` layout).
-      if (!d) return { layout: "global", n: null, protocol: null, gen: 0, spread_s: null, born: false, instance: null };
-      return { layout: d.layout === "buckets" ? "buckets" : "global", n: d.n ?? null, protocol: typeof d.protocol === "number" ? d.protocol : null, gen: Number(d.gen ?? 0), spread_s: d.spread_s ?? null, born: d.born === true, instance: d.instance ?? null };
+      if (!d) return { layout: "global", n: null, protocol: null, gen: 0, born: false, instance: null };
+      return { layout: d.layout === "buckets" ? "buckets" : "global", n: d.n ?? null, protocol: typeof d.protocol === "number" ? d.protocol : null, gen: Number(d.gen ?? 0), born: d.born === true, instance: d.instance ?? null };
     } catch (e) {
       return { error: (e as Error).message };
     }
   };
 }
 
-/** Differences between a version's directory and the registry (Y4: layout, n, generation, spread_s, born, instance). */
+/** Differences between a version's directory and the registry (Y4: layout, n, generation, born, instance; an older runtime's `spread_s` is not compared). */
 export function directoryDrift(v: VersionDirectory, d: DirectoryEnv): string[] {
   const b = d.layout === "buckets";
-  const want = { layout: d.layout, n: b ? d.n : null, gen: b ? d.gen : 0, spread_s: b ? DIR_SPREAD_S : null, born: b && d.born, instance: d.instanceId ? instanceHash(d.instanceId) : null };
+  const want = { layout: d.layout, n: b ? d.n : null, gen: b ? d.gen : 0, born: b && d.born, instance: d.instanceId ? instanceHash(d.instanceId) : null };
   return (Object.keys(want) as Array<keyof typeof want>).filter((k) => v[k] !== want[k]).map((k) => `${k} ${JSON.stringify(v[k])} (registry: ${JSON.stringify(want[k])})`);
 }
 

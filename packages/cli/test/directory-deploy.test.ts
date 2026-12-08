@@ -71,7 +71,6 @@ function world() {
       n: layout?.n ?? null,
       protocol: protocolOf.has(pin) ? protocolOf.get(pin)! : 1,
       gen: layout ? gen : 0,
-      spread_s: layout?.spreadS ?? null,
       born: layout?.born ?? false,
       instance: id ? instanceHash(id) : null,
     };
@@ -210,10 +209,10 @@ describe("ember deploy against the registry", () => {
     w.bucketed({ born: 1, genMap: '{"all":[1,60]}', gen: 1, instance: "inst-1" });
     const r = await w.run(w.project);
     const sent = Object.fromEntries(w.lastUpload().filter((b) => b.type === "secret_text").map((b) => [b.name, b.text]));
-    expect(sent).toMatchObject({ EMBER_DIR_LAYOUT: "buckets:32:inc-1:86400:born", EMBER_DIR_GEN: '{"all":[1,60]}', EMBER_INSTANCE_ID: "inst-1" });
-    // The registry's fixed 24 h spread: the merged parser requires the field.
-    expect(parseDirLayout(sent.EMBER_DIR_LAYOUT)).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "inc-1", spreadS: 86400, born: true } });
-    expect(w.lines).toContain("  directory: re-sending EMBER_DIR_LAYOUT (buckets:32:inc-1:86400:born), EMBER_DIR_GEN, EMBER_INSTANCE_ID from the registry");
+    expect(sent).toMatchObject({ EMBER_DIR_LAYOUT: "buckets:32:inc-1:born", EMBER_DIR_GEN: '{"all":[1,60]}', EMBER_INSTANCE_ID: "inst-1" });
+    // No spread field since #218 R: the runtime's parser reads the three fields and `born`.
+    expect(parseDirLayout(sent.EMBER_DIR_LAYOUT)).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "inc-1", born: true } });
+    expect(w.lines).toContain("  directory: re-sending EMBER_DIR_LAYOUT (buckets:32:inc-1:born), EMBER_DIR_GEN, EMBER_INSTANCE_ID from the registry");
     expect(w.envRow()).toMatchObject({ dir_op: null, dir_op_at: null });
     // The post-deploy verification read the deployed version, pinned to it, and found it as the registry says.
     expect(w.caps).toEqual([r.versionId]);
@@ -226,7 +225,7 @@ describe("ember deploy against the registry", () => {
     const r = await w.run(repo({ ...(JSON.parse(readFileSync(w.project.configPath, "utf8")) as Partial<EmberConfigFile>), limits: { cpuMs: 60 } }, w.project.root));
     expect(r.plan.strategy).toBe("settings-change");
     const sent = Object.fromEntries(w.lastUpload().filter((b) => b.type === "secret_text").map((b) => [b.name, b.text]));
-    expect(sent).toMatchObject({ EMBER_DIR_LAYOUT: "buckets:32:inc-1:86400", EMBER_INSTANCE_ID: "inst-1" });
+    expect(sent).toMatchObject({ EMBER_DIR_LAYOUT: "buckets:32:inc-1", EMBER_INSTANCE_ID: "inst-1" });
     expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([]);
   });
 
@@ -245,7 +244,7 @@ describe("ember deploy against the registry", () => {
     late("late");
     await w.run(w.project);
     expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([
-      expect.stringMatching(/version late drifts from the registry: layout "global" \(registry: "buckets"\), n null \(registry: 32\), spread_s null \(registry: 86400\); the next `ember deploy` re-sends the directory secrets$/),
+      expect.stringMatching(/version late drifts from the registry: layout "global" \(registry: "buckets"\), n null \(registry: 32\); the next `ember deploy` re-sends the directory secrets$/),
     ]);
     w.lines.length = 0;
     w.hooks.length = 0;
@@ -387,12 +386,13 @@ describe("reserved names (§15 row 12)", () => {
 
 describe("the drift comparison (Y4)", () => {
   const reg = { layout: "buckets" as const, n: 32, incarnation: "inc", born: true, gen: 2, genMap: null, op: null, opAt: null, instanceId: "i" };
-  it("compares layout, n, generation, spread_s (the fixed 24 h), born and the instance hash", () => {
-    const same: VersionDirectory = { layout: "buckets", n: 32, protocol: 1, gen: 2, spread_s: 86400, born: true, instance: instanceHash("i") };
+  it("compares layout, n, generation, born and the instance hash (an older runtime's spread_s is not compared)", () => {
+    const same: VersionDirectory = { layout: "buckets", n: 32, protocol: 1, gen: 2, born: true, instance: instanceHash("i") };
     expect(directoryDrift(same, reg)).toEqual([]);
-    expect(directoryDrift({ ...same, spread_s: 3600, born: false }, reg)).toEqual(["spread_s 3600 (registry: 86400)", "born false (registry: true)"]);
+    expect(directoryDrift({ ...same, ...({ spread_s: 3600 } as object) } as VersionDirectory, reg)).toEqual([]);
+    expect(directoryDrift({ ...same, gen: 3, born: false }, reg)).toEqual(["gen 3 (registry: 2)", "born false (registry: true)"]);
     expect(directoryDrift({ ...same, instance: null }, reg)).toEqual([`instance null (registry: "${instanceHash("i")}")`]);
-    expect(directoryDrift({ ...same, layout: "global", n: null, gen: 0, spread_s: null, born: false }, { ...reg, layout: "global", n: null, born: false })).toEqual([]);
+    expect(directoryDrift({ ...same, layout: "global", n: null, gen: 0, born: false }, { ...reg, layout: "global", n: null, born: false })).toEqual([]);
   });
   it("reads a version's directory only as that version (fail closed otherwise)", async () => {
     const answer = (body: unknown) => (async () => Response.json(body)) as unknown as typeof fetch;
