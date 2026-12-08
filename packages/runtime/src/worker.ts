@@ -868,8 +868,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           }
           // The shard may hold this identity as revoked (`revokeSockets`): the action never starts with it.
           if (identity) {
-            const refused = await (stub(env, shard) as unknown as { checkIdentity(shard: string, identity: Identity): Promise<{ code: string; message: string } | null> }).checkIdentity(shard, identity);
-            if (refused) return error(401, refused.code, refused.message);
+            const refused = await (stub(env, shard) as unknown as { checkIdentity(shard: string, identity: Identity): Promise<{ code: string; message: string; revoked?: true } | null> }).checkIdentity(shard, identity);
+            // `revoked` (#217 b4) passes through: the client retries with a fresh token.
+            if (refused) return json({ ok: false, error: { code: refused.code, message: refused.message, ...(refused.revoked === true ? { revoked: true } : {}) } }, 401);
             reached(shard);
           }
           const out = await runner.run(fnName, ready.args, shard, identity ?? null, { prepared: true });
