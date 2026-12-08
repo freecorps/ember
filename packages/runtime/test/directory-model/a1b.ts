@@ -36,7 +36,7 @@
 // before m1)**, BB1 (no frame of a cut socket commits, whatever the gate state), the hub releasing a queued attempt only
 // after the attempt out was answered and keeping no slot across the shared socket's close, the 4c client's `attempt`
 // kept across `ready` after a 1013 close, and liveness (every mutation final). Every check reads a ghost the protocol's
-// own steps set; the seeded bugs (15, 25, 27, 28, 29, 30, 34) show each is wired.
+// own steps set; the seeded bugs (15, 25, 27, 28, 29, 30, 34, "4c-reset") show each is wired.
 //
 // Bounds (S, §12.1 Z8): ≤ 1 frame in flight per direction, `pending` ≤ 1 entry (the two-held-entries job: ≤ 2 entries
 // and ≤ 2 shard → client frames, BB6); F (`A1B_F_JOBS`, weekly): ≤ 2 frames per direction, ≤ 2 entries. Both: ≤ 2
@@ -76,7 +76,7 @@ export const A1B_F: A1bBounds = { up: 2, down: 2, pend: 2 };
  * after an eviction the socket is never closed: liveness); 34 (the drop of a cut socket's frames keyed on the gate state
  * instead of its cut marker: BB1, I14).
  */
-export type A1bBug = 15 | 25 | "25-noclose" | 27 | 28 | 29 | 30 | 34;
+export type A1bBug = 15 | 25 | "25-noclose" | 27 | 28 | 29 | 30 | 34 | "4c-reset";
 
 // Client mutation states.
 const N = 0; // not called yet
@@ -147,7 +147,6 @@ const V_I12 = 1;
 const V_BB1 = 2;
 const V_HUB = 4;
 const V_TWICE = 8;
-const V_ATT = 16;
 
 export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(), bounds: A1bBounds = A1B_S): Model<State> {
   const hub = sc.path === "hub";
@@ -295,7 +294,8 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
       add("client:ready", "client", "progress", (st) => {
         st.sock = OPEN;
         // v0.10.0 resets the backoff at every `ready`; 4c keeps it after a 1013 close (slice 4c).
-        if (!v4c || !st.sl) st.att = 0;
+        // Seeded bug "4c-reset": the 4c client resets it anyway (v0.10.0's rule).
+        if (!v4c || !st.sl || bugs.has("4c-reset")) st.att = 0;
       });
     }
     // A shard → client frame (the first in order).
@@ -394,7 +394,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
       add("gate:period's attempt failed", "gate", "fault", periodFailed);
     }
     if (s0.g === EVIC && !s0.wk) add("shard:wake (alarm)", "shard", "progress", (st) => bootScan(st, null));
-    if (s0.g === BACK && s0.f === 0 && s0.chk === 0 && (sc.path !== "hub" || true)) {
+    if (s0.g === BACK && s0.f === 0 && s0.chk === 0) {
       add("shard:evicted", "shard", "fault", (st) => {
         st.f = 1;
         st.g = EVIC;

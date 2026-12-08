@@ -850,10 +850,6 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
   });
 }
 
-/**
- * `GET`/`POST /shards/quarantine` (catalog §9.2, P1): the legacy copy's quarantine, paged (`?after=<rowId>&limit=`,
- * ≤ 1,000; `next`), with the 100 most recent drops; `{ drop: names | "all", caller? }` prunes (`caller` ≤ 200 chars).
- */
 /** `start` (§9.1 step 2): global:main's reservation, the root's fence, the lossy decision, adoption, root-first `copying`. */
 async function handleMigrationStart(request: Request, deps: AdminDeps): Promise<Response> {
   const usage = "body must be { start: true, n, incarnation, fence? }";
@@ -877,6 +873,10 @@ async function handleMigrationStart(request: Request, deps: AdminDeps): Promise<
   return deps.error(status, r.code, r.message);
 }
 
+/**
+ * `GET`/`POST /shards/quarantine` (catalog §9.2, P1): the legacy copy's quarantine, paged (`?after=<rowId>&limit=`,
+ * ≤ 1,000; `next`), with the 100 most recent drops; `{ drop: names | "all", caller? }` prunes (`caller` ≤ 200 chars).
+ */
 async function handleShardsQuarantine(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
   const gm = deps.stub(REPLICATED_SOURCE);
   if (request.method === "GET") {

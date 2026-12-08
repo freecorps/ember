@@ -75,7 +75,7 @@ import {
   type LocalSearch,
 } from "./ai-indexes.ts";
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
-import type { RpcBudget } from "./directory-merge.ts";
+import { withTimeout, type RpcBudget } from "./directory-merge.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -106,7 +106,7 @@ import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
 import { dirStub, isDirectoryId, rootStub, shardStub, singletonStub } from "./stubs.ts";
 import { LegacyCatalog, type ForwardAck, type LegacyStatus, type QuarantineDrop, type QuarantineEntry, type StartAnswer } from "./directory-legacy.ts";
-import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
+import { GATE_ATTEMPT_MS, RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { directoryRoleAtBoot, dirLayoutOf, DIR_TEST_FLAG, dirTest, isBucketNumber, legacyRank, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirLegacyAnswer, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
@@ -1807,11 +1807,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * Never registered, or not in the last day: registering again is how the catalog heals after a restore of
    * global:main (shards registered after its bookmark come back, and get their copy, within a day of activity). In the
-   * `buckets` layout the day counts from the last bucket ack (`dir_reg_at`), until the recovery slice replaces it (§5).
+   * `buckets` layout the day counts from the last ack, a bucket's (`dir_reg_at`) or a `global`-mode `global:main`'s
+   * (`catalog_registered`, during the flip), until the recovery slice replaces it (§5).
    */
   private registrationDue(): boolean {
-    const at = this.getMeta(DIR_TEST_FLAG && this.bucketLayout() ? "dir_reg_at" : "catalog_registered");
-    return at === null || Date.now() - Number(at) > CATALOG_REREGISTER_MS;
+    const keys = DIR_TEST_FLAG && this.bucketLayout() ? ["dir_reg_at", "catalog_registered"] : ["catalog_registered"];
+    const at = Math.max(...keys.map((k) => Number(this.getMeta(k) ?? -Infinity)));
+    return !Number.isFinite(at) || Date.now() - at > CATALOG_REREGISTER_MS;
   }
 
   /** Whether the deployed schema has a `.e2ee()` table (the catalog gate applies). */
@@ -1973,8 +1975,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       console.warn(`ember: shard catalog: bucket ${b} refused ${name} (${r.reason}): ${r.message}; ${REPLICATED_SOURCE} forwards it`);
     }
     const ack = await (singletonStub(this.env, "global", this.cfg.schema.manifest) as unknown as Shard).registerShard(name);
-    if (ack.dir) this.persistDirAck(ack.dir);
-    else this.setMeta("catalog_registered", String(Date.now()));
+    if (ack.dir) return this.persistDirAck(ack.dir);
+    this.setMeta("catalog_registered", String(Date.now()));
+    // A `global`-mode ack opens the gate only while `dir_legacy` is below `retired` (§5): otherwise it did not register.
+    if (this.gatedOnCatalog()) throw new Error(`${REPLICATED_SOURCE} answered in \`global\` mode, but ${name} knows the catalog is retired`);
   }
 
   /** A bucket's (or a forward's) ack (§4.2): the shard persists it, so the layout outlives the secret (§9.5). */
@@ -1997,7 +2001,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       setMeta: (k, v) => this.setMeta(k, v),
       deleteMeta: (k) => this.deleteMeta(k),
       transaction: (fn) => this.driver.transaction(fn),
-      attempt: () => this.registerOnce(this.shardName!),
+      // A hung RPC (the bucket waiting on the root, or `global:main`) is a failed attempt: held mutations still get
+      // their answer within the period (I12). A late ack is persisted as any ack, and the next run finds it.
+      attempt: () => withTimeout(this.registerOnce(this.shardName!), dirTest.attemptMs ?? GATE_ATTEMPT_MS, `${this.shardName}'s registration attempt`),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       now: () => Date.now(),
       random: () => Math.random(),

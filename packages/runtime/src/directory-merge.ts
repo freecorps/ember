@@ -141,7 +141,8 @@ export async function attempt<T>(name: string, call: () => Promise<T>, budget: R
   throw unavailable("directory", `${name} could not be read after ${MERGE_ATTEMPTS} attempts (${String((last as Error)?.message ?? last).slice(0, 300)}); retry`);
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number, name: string): Promise<T> {
+/** `p`, or a rejection naming `name` once `ms` passed (the timer cleared either way). */
+export function withTimeout<T>(p: Promise<T>, ms: number, name: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`${name} did not answer within ${ms} ms`)), ms);

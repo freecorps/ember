@@ -36,6 +36,8 @@ type Inner = {
   dirBootScan(): void;
   regGate: { inFlight: boolean; run(): Promise<{ ok: boolean }> };
   catalogKnown: boolean;
+  registerOnce(name: string): Promise<void>;
+  registrationDue(): boolean;
 };
 const inner = (i: Shard) => i as unknown as Inner;
 const meta = (name: string, k: string) => runInDurableObject(byName(name), (i: Shard) => inner(i).getMeta(k));
@@ -73,6 +75,7 @@ afterEach(() => {
   delete dirTest.failRegister;
   delete dirTest.registerAttempts;
   delete dirTest.failRestoreRecord;
+  delete dirTest.attemptMs;
 });
 
 describe("the gate table (catalog §5)", () => {
@@ -157,6 +160,24 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     expect(await bodies(name)).toEqual([]);
   });
 
+  it("an attempt that never answers fails at its deadline: the HTTP caller still gets 503, not a hang", async () => {
+    const name = fresh();
+    dirTest.attemptMs = 50;
+    let calls = 0;
+    // Before the shard knows its name, so no boot registration runs ahead of the hung one.
+    await runInDurableObject(byName(name), (i: Shard) => {
+      inner(i).registerOnce = () => {
+        calls++;
+        return new Promise<void>(() => {});
+      };
+    });
+    const res = await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: name });
+    expect(res.status).toBe(503);
+    expect(calls).toBe(3);
+    expect(await meta(name, "dir_reg_backoff")).toBe("1000");
+    expect(await bodies(name)).toEqual([]);
+  });
+
   it("an action whose mutation the gate refuses throws Unavailable: POST /api/action answers 400, not 503 (BB4)", async () => {
     const name = fresh();
     dirTest.failRegister = 100;
@@ -171,6 +192,22 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     const name = fresh();
     dirTest.failRegister = 3;
     expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: name })).status).toBe(503);
+    // The period's attempt finds its marker already persisted when it is sent.
+    await endPeriod(name);
+    const sent = await runInDurableObject(byName(name), async (i: Shard) => {
+      const until = inner(i).getMeta("dir_reg_until");
+      let marker: string | null = "not sent";
+      inner(i).registerOnce = async () => {
+        marker = inner(i).getMeta("dir_reg_attempt");
+        throw new Error("test: the bucket cannot be reached");
+      };
+      await inner(i).regGate.run();
+      delete (inner(i) as Partial<Inner>).registerOnce;
+      return { until, marker, after: inner(i).getMeta("dir_reg_attempt") };
+    });
+    expect(sent.until).toMatch(/^\d+$/);
+    expect(sent.marker).toBe(sent.until);
+    expect(sent.after).toBeNull(); // the failure recorded clears it
     // The instance dies with the period's attempt in flight: the marker is set, no outcome recorded.
     await runInDurableObject(byName(name), (i: Shard) => inner(i).setMeta("dir_reg_attempt", inner(i).getMeta("dir_reg_until")!));
     dirTest.failRegister = 0;
@@ -179,7 +216,7 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
       inner(i).dirBootScan();
       return { backoff: inner(i).getMeta("dir_reg_backoff"), attempt: inner(i).getMeta("dir_reg_attempt"), until: Number(inner(i).getMeta("dir_reg_until")) };
     });
-    expect(out).toMatchObject({ backoff: "2000", attempt: null });
+    expect(out).toMatchObject({ backoff: "4000", attempt: null });
     expect(out.until).toBeGreaterThan(Date.now());
     expect(dirTest.registerAttempts).toBe(0);
     expect(await meta(name, "dir_registered")).toBeNull();
@@ -408,6 +445,21 @@ describe("forward-or-refuse (catalog §4.2)", () => {
     expect(await meta(name, "dir_registered")).toBeNull();
     expect(await meta(name, "catalog_registered")).not.toBeNull();
     expect((await rows("global:main", "SELECT shard FROM _ember_shard_directory WHERE shard = ?", name)).length).toBe(1);
+    // That ack counts for the daily re-registration: no bucket or global:main call at every boot.
+    expect(await runInDurableObject(byName(name), (i: Shard) => inner(i).registrationDue())).toBe(false);
+  });
+
+  it("a `global`-mode ack does not open the gate once the shard knows the catalog is retired: the attempt fails", async () => {
+    dirTest.layout = `buckets:${N}:other-inc:60`;
+    const name = fresh("fwd");
+    await runInDurableObject(byName(name), (i: Shard) => {
+      inner(i).setShardName(name);
+      inner(i).setMeta("dir_legacy", "retired");
+    });
+    expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: name })).status).toBe(503);
+    expect(await meta(name, "catalog_registered")).not.toBeNull();
+    expect(await meta(name, "dir_reg_backoff")).toBe("1000");
+    expect(await bodies(name)).toEqual([]);
   });
 
   it("an RPC failure (not a refusal) is a failed attempt: no forward", async () => {

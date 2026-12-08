@@ -7,6 +7,8 @@
 
 /** The in-shard attempts' backoff (§5 step 1): 3 attempts, 50 then 200 ms apart. */
 export const GATE_ATTEMPT_DELAYS_MS = [50, 200] as const;
+/** One attempt's deadline: past it, the attempt counts as failed (the legacy source's per-attempt timeout, CR5). */
+export const GATE_ATTEMPT_MS = 30_000;
 /** The failure state's backoff (§5 step 2): 1 s, doubling after each further failure, up to 60 s. */
 export const GATE_BACKOFF_MIN_MS = 1_000;
 export const GATE_BACKOFF_MAX_MS = 60_000;

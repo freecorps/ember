@@ -34,6 +34,8 @@ describe("A1b seeded bugs (each must produce a counterexample within 30 s)", () 
     [30, /I14: m2 ran before m1|deadlock|livelock/],
     // BB1: the drop keyed on the gate state, not the cut marker.
     [34, /I14: m2 ran before m1|BB1/],
+    // Slice 4c (X-M1, AA1): the 4c client resets its reconnection attempt at `ready` after a 1013 close.
+    ["4c-reset", /4c: the reconnection attempt was reset across ready after a 1013 close/],
   ];
   test.each(BUGS)("bug %s", (bug, property) => {
     const t0 = performance.now();
