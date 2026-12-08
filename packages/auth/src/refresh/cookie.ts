@@ -141,7 +141,10 @@ const crypto$ = () => import("better-auth/crypto");
 export async function decodeSessionData(value: string, o: { strategy: "compact" | "jwe"; secret: string; version: string; now: number }): Promise<SessionData | null> {
   let data: SessionData | null;
   if (o.strategy === "jwe") {
-    data = asData(await (await crypto$()).symmetricDecodeJWT(value, o.secret, "better-auth-session").catch(() => null));
+    const d: unknown = await (await crypto$()).symmetricDecodeJWT(value, o.secret, "better-auth-session").catch(() => null);
+    // Its expiry on the Worker clock, as `getSession` compares `exp` (absent: not expired).
+    if (isObj(d) && typeof d.exp === "number" && d.exp * 1000 < o.now) return null;
+    data = asData(d);
   } else {
     const bytes = fromB64url(value);
     if (!bytes) return null;
@@ -158,12 +161,9 @@ export async function decodeSessionData(value: string, o: { strategy: "compact" 
     data = asData(outer.session);
   }
   if (!data || (data.version ?? "1") !== o.version) return null;
-  const exp = data.session.expiresAt;
-  if (exp !== undefined && exp !== null) {
-    const t = new Date(exp as string).getTime();
-    if (Number.isFinite(t) && t < o.now) return null;
-  }
-  return data;
+  // As `getSession` reads it: an embedded session whose `expiresAt` is not a date, or is past, is no cache.
+  const t = new Date(data.session.expiresAt as string).getTime();
+  return Number.isFinite(t) && t >= o.now ? data : null;
 }
 
 /**
