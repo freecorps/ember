@@ -99,6 +99,36 @@ describe("revoked refusals over the socket", () => {
     c.close();
   });
 
+  it("a socket closed while a mutation waits on the backoff: the next socket sends it again, applied once, settled once", async () => {
+    // Fresh token #2 is still refused (1 s backoff); the socket drops inside it; #3 gets through on the next socket.
+    let refuseUpTo = 0;
+    const server = messagesServer({ revoked: (t) => Number(t.split(":")[2]) <= refuseUpTo });
+    const tok = fetcher();
+    const c = makeClient(server, { auth: tok.f });
+    const values: unknown[] = [];
+    c.subscribe(me, {}, {}, (s) => void (s.value !== undefined && values.push(s.value)));
+    await until(() => values.includes("ana"));
+    refuseUpTo = 4_000_000_002;
+    server.revokeSockets(SHARD);
+    const sock = server.open(SHARD)[0]!;
+    await until(() => sock.sent.some((m) => (m as { t?: string }).t === "auth"));
+    await settled(new Promise((r) => setTimeout(r, 300)));
+    const outcomes: unknown[] = [];
+    const m = c.mutation(send, { channel: "a", body: "inside" }).then(
+      (v) => void outcomes.push(v),
+      (e: unknown) => void outcomes.push(e),
+    );
+    await until(() => sock.sent.some((x) => (x as { t?: string }).t === "mut"));
+    await settled(new Promise((r) => setTimeout(r, 100)));
+    server.dropAll(SHARD);
+    await settled(m, 10_000);
+    await settled(new Promise((r) => setTimeout(r, 2_000)));
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatch(/^messages_/);
+    expect(server.rows(SHARD, "messages").map((r) => r.body)).toEqual(["inside"]);
+    c.close();
+  });
+
   it("a fetcher that hands back the token just refused (it ignores `fresh`) is still retried along the backoff", async () => {
     let revoked: string | null = null;
     const server = messagesServer({ revoked: (t) => t === revoked });
@@ -354,6 +384,38 @@ describe("revoked refusals over HTTP", () => {
     expect(calls).toEqual([undefined, undefined, true]);
     // Two requests: the refused one and the fresh retry, never the plain token in between.
     expect(server.httpRequests.map((r) => r.authorization)).toEqual(["Bearer user:ana:4000000000", "Bearer user:ana:4000000009"]);
+    c.close();
+  });
+
+  it("calls refused after the revocation's fresh fetch answered share its token: one fresh fetch, not one per call", async () => {
+    const server = messagesServer({ revoked: (t) => t === "user:ana:4000000001" });
+    const tok = fetcher();
+    const gates: Array<() => void> = [];
+    let n = 0;
+    const c = new EmberClient({
+      url: "https://ember.test",
+      WebSocket: null,
+      // The first two answers (both refused) are held, then delivered one after the other.
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const res = await server.fetch(input, init);
+        if (++n <= 2) await new Promise<void>((r) => gates.push(r));
+        return res;
+      }) as typeof fetch,
+      connectivity: null,
+      heartbeat: false,
+      defaultShard: SHARD,
+      auth: tok.f,
+    });
+    const q1 = c.query(list, { channel: "a" });
+    await until(() => gates.length === 1);
+    const q2 = c.query(list, { channel: "b" });
+    await until(() => gates.length === 2);
+    gates[0]!();
+    expect(await settled(q1, 5_000)).toEqual([]);
+    gates[1]!();
+    expect(await settled(q2, 5_000)).toEqual([]);
+    expect(tok.calls).toEqual([undefined, true]);
+    expect(server.httpRequests.map((r) => r.authorization)).toEqual(["Bearer user:ana:4000000001", "Bearer user:ana:4000000001", "Bearer user:ana:4000000002", "Bearer user:ana:4000000002"]);
     c.close();
   });
 
