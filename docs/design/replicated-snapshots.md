@@ -1,6 +1,6 @@
 # Replicated tables as pulled snapshots (#220)
 
-> **Status:** accepted 2026-12-08 (D-61 on #250: Q2, Q5, Q6 and Q7 as recommended, §17); not implemented (revision 2). Part of epic #250 (Hyperscale 0: no singleton on the hot path). Until the slices in §13 land, contracts.md "Replicated tables" describes the code; each slice updates it for what it ships. Code is cited at `origin/main` 3f71e7aa. The protocol core is model-checked by [`docs/spikes/replicated-snapshots/model.ts`](../spikes/replicated-snapshots/model.ts) (§12); slice 1 moves it into `packages/runtime/test/replicated-model/` with a CI row. Owner decisions: §17. Follow-ups, each with its issue: §18.
+> **Status:** accepted 2026-12-08 (D-61 on #250: Q2, Q5, Q6 and Q7 as recommended, §17); slice 1 (the publisher, behind a test-only flag) implemented, slices 2–3 not yet (revision 2). Part of epic #250 (Hyperscale 0: no singleton on the hot path). Until the slices in §13 land, contracts.md "Replicated tables" describes the code; each slice updates it for what it ships. Code is cited at `origin/main` 3f71e7aa. The protocol core is model-checked by [`packages/runtime/test/replicated-model/model.ts`](../../packages/runtime/test/replicated-model/model.ts) (§12), moved there from `docs/spikes/replicated-snapshots/` by slice 1 with its CI rows. Slice 1 as built: Appendix C. Owner decisions: §17. Follow-ups, each with its issue: §18.
 >
 > **Revision 2** answers the independent review of revision 1 (3 blockers, 8 majors, 7 minors, 3 nits; the changes are listed in Appendix B), and applies four decisions taken on #250 since:
 > - **D-53:** an existing environment migrates with a short planned downtime, not a live cutover.
@@ -34,7 +34,7 @@
 | D-r14 | **A target restored behind is merely behind.** Its rows match its `(lineage, seq)`, so it pulls deltas or a snapshot like any lagging target (§8.3). |
 | D-r15 | **Rollout.** Slices 1–2 are inert outside tests, behind a test-only build flag like catalog W24. From slice 3 on, a **new** environment starts in the pull layout (`ember deploy` provisions the bucket). An **existing** one moves with `ember replicas migrate --env <e> --yes` (§11.3): PITR bookmark, a short pause of replicated writes, the first lineage published and verified (counts and `DocSetHash` per group), resumable, downtime measured and recorded. Afterwards `ember deploy` refuses a runtime below the layout, and the publisher's log-gap check (seeded bug 19) makes an out-of-CLI rollback lose nothing (B1). |
 | D-r16 | **Singleton guard (D16).** The pull path makes no RPC to `global:main`, `System` or `Auth`. In the pull layout, targets of replicated tables do not register with `global:main` at all (§14). |
-| D-r17 | **The model** lands with this note in `docs/spikes/replicated-snapshots/` (a docs-only PR). Slice 1 moves it to `packages/runtime/test/replicated-model/` with its CI row and keeps every seeded bug (§12). |
+| D-r17 | **The model** lands with this note in `docs/spikes/replicated-snapshots/` (a docs-only PR). Slice 1 moves it to `packages/runtime/test/replicated-model/` with its CI row and keeps every seeded bug (§12). *Done in slice 1: `job.ts` there splits it into CI jobs (Appendix C).* |
 | D-r18 | **`EMBER_REPLICAS` is internal.** It is stripped from `ctx.env` for app and component code, like the runtime's other internal bindings. One `put` of `head.json` would rewrite every target's replicated tables, so no dependency's action may hold it (m6). |
 
 ## 1. Today
@@ -536,10 +536,11 @@ Gone since revision 1:
 
 ## 12. Model check
 
-`docs/spikes/replicated-snapshots/model.ts` (≈ 820 lines; a filter that names nothing fails). Run it with:
+`packages/runtime/test/replicated-model/model.ts` (≈ 820 lines; a filter that names nothing fails). Run it with:
 
 ```
-node --experimental-transform-types --no-warnings docs/spikes/replicated-snapshots/model.ts [facet|bugN|maskedN] [ms]
+node --experimental-transform-types --no-warnings packages/runtime/test/replicated-model/model.ts [facet|bugN|maskedN] [ms]
+bun run --cwd packages/runtime test:model:replicated <job>|all   # CI's jobs (job.ts), each under 2 minutes
 ```
 
 The search is breadth-first and hash-compacted, like `packages/auth/test/refresh-model/check.ts`. It models the protocol, not the code. It checks the core of #220 and, under facets marked F1/F2, the follow-ups' designs, which constrain it.
@@ -816,3 +817,41 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
 | n2 `kinds` in the head | Said (§4.1). |
 | n3 a model consistency check thrown as a crash | The gap is now a design rule; a hole is an I2 `Violation`; the remaining throws are only for non-`Violation` errors. |
 | Review seed 201 (an announcement accepted without its lineage) | Bug 22, masked by m1's lineage in pushes, caught with bug 27 (seed 2227); the rule is stated (§7.1). |
+
+## Appendix C: slice 1 as built (#220)
+
+**What shipped.** `packages/runtime/src/replicated-publish.ts` (the publisher: groups, codec, head CAS, boot check and fence, log-gap check, snapshots, merging, ledger and GC, repair, the cap), wired into `shard.ts` for `global:main` only; `LimitExceeded` in `@freecorps/ember-server`'s and the client's error codes; the admin status `publish` (level 27, feature `replicas/publish`); the model in `packages/runtime/test/replicated-model/` with `job.ts` and its CI rows. Targets do not pull (slice 2); deploy, layout and migration are slice 3.
+
+**Inert outside tests.** The publisher runs only when the build defines `__EMBER_REPLICAS_TEST__` (`REPLICAS_TEST_FLAG`), as the catalog's `__EMBER_DIR_TEST__` (W24): only the runtime's `replicas` Vitest project defines it, and `scripts/build.ts` folds it to `false` in the runtime's `dist/` (`DIST_CONSTANTS`), so neither a published build nor an app bundler's `define` can turn it on. Without it `Shard.publisher` is `null` and every changed line is behind a `null` check: today's push path runs as before, `EMBER_REPLICAS` is never read, no `_ember_rep_*` table or `pub_*` meta row is created, the admin status has no `publish` and `capabilities` leaves the feature out (`test/replicated-publish-inert.test.ts`, run in the flag-off `runtime` project with the bucket bound). `examples/files-auth-jobs/test/replicated.test.ts` and `packages/flags` are unchanged and pass.
+
+**Departures and clarifications** (each decided where the note was silent or underspecified; none changes a protocol rule the model checks, except the first, which the model now follows):
+
+| Where | As built | Why |
+|---|---|---|
+| §4.3 step 4, the snapshot's version | A snapshot's `seq` (and its group's `seq` and `base`) is the group's last row's seq when it is known (the group is in this lineage's head and no gap is open), and the cut otherwise. | The note says "cut at the latest log seq" (§4.3) and "a group's version is its last row's seq" (D-r5). The two agree only when the last row is known; after a gap or in a new lineage it is not, and the cut is the only safe version. **The model was updated to match** (`publish()` in `model.ts`), and every facet, seeded bug and masked seed still passes (below). |
+| §4.2, the SHA-256 | Computed over the decoded NDJSON text, not the gzip bytes. | gzip output is not canonical across runtimes; the hash checks what the applier reads. |
+| §4.2, deltas | One object per delta (not chunked). | A delta is one debounced turn of writes, bounded by the cap; chunking is kept for snapshots (8 MiB or `CHUNK_MAX_ROWS` per chunk). |
+| §4.3, merging | Past 64 deltas the oldest `len − 32` merge into one. | The note gives the trigger (count), not the amount; this keeps a turn's merge bounded and leaves the recent tail intact. |
+| §4.3, size compaction | A snapshot by size keeps the replaced chain (the old deltas and this turn's) as `older` from the old base (`retainFrom` = the old base). A snapshot for repair, a gap or a new group drops `older`. | A target at a mark inside the old chain still catches up by deltas; after a repair or a gap the old chain is not trusted. |
+| §4.3, the ledger | Ledger rows are inserted (unreferenced) before the PUTs, so there is no "between PUT and ledger" window (§16): a crash after the insert leaves rows for objects that may not exist, which the next reconcile marks unreferenced and GC deletes after the grace. `_ember_rep_groups` keeps three more columns (`deltas`, `bytes`, `rows`) and is rewritten after each head PUT. | Same safety, one fewer crash window; the columns serve the admin status without reading R2. |
+| §5.1, the boot id | Regenerated at every boot check (not only per incarnation): a CAS failure re-runs the boot check, which takes a new id. | After a CAS failure another writer may exist; new keys mean no object written before it is ever overwritten. |
+| §4.1, `set` | `set` equals `g` (both are `replicatedVersion` of the group's tables). §4.3's "set hash changed" case is then "the group is not in the head". | One hash per group is enough while `g` already covers the tables' shapes, indexes and `to`. |
+| §5.3, a lost head | Logged with `console.error`, not reported through `onError`. | `onError` is the app's hook for its own errors; a lost head is the runtime's, and it repairs it (new lineage). |
+| D-r11, the cap | Counted by an in-memory per-table counter (rows and wire-JSON bytes), seeded by a scan inside the first commit's transaction and confirmed when the Shard's version reaches the commit (re-scanned after a rollback). Only a write that grows a group above it fails. In a group commit the failing item fails alone: the batch's items re-run one by one (`commitBatch` and `runMutationJobs`). | Group commit would otherwise fail every write of the batch for one item's growth. |
+| Slice 3's "push drain off" | While the publisher runs (test flag only), `global:main`'s push drain, `syncBroadcastTargets` and `nextBroadcastAt` are skipped; target registrations and `restoreFinish` are unchanged. | The log's GC rule (≤ head) and C1/C3 (no deliveries, no per-target rows) cannot hold with push also reading the log. Slice 3 still owns turning registrations off and the deletion of the old rows. |
+| §10.1, admin level | Level 27 is the publish status (26 went to the catalog's copy, #218 R); the feature is advertised only under the flag. | As `shards-migration-start`: a dashboard must never see a feature the Worker does not serve. |
+| §16, unit tests | Run on workerd (a Durable Object's SQLite in a test box, `FakeR2` with MD5 etags and CAS at landing), not `node:sqlite`. | The publisher reuses the runtime's broadcast tables and engine; workerd runs them as deployed. |
+
+**Tests** (§16 rows): `test/replicated-publish.test.ts` (unit, 17 tests: groups for `to` combinations, the codec round trip, group versions and their chains with another group's writes interleaved, ≤ groups + 1 PUTs, the boot check table case by case, the fence with a PUT held across a restore and the stamp (mutation-checked: removing the stamp makes it fail), a zombie landing before the boot check, a crash between intent and head, a lost ack, the log-gap check, the log GC after the boot check only, merging, size compaction, GC with grace, repair and a lost head, the cap at 20,000 rows); `test/replicated-publish-shard.test.ts` (the `replicas` project, flag on: a write published as a delta, C1/E1 at 5 and 50 targets, C3 at 5 and 500 targets, the cap through the commit queue, the admin status at level 27); `test/replicated-publish-inert.test.ts` (flag off). The workerd rows of §16 about targets (first load, switch, checks, gradual deploy, migration, guards) are slices 2 and 3.
+
+**Model** (`bun run --cwd packages/runtime test:model:replicated all`, one laptop run under the heavy lock): every facet complete with no violation, every seeded bug caught on an invariant it names, every masked seed complete with no violation.
+
+| Job | Cases | Time |
+|---|---|---|
+| `core` | facets restore, steady, loss, zombie, crossing, deploy, switch, fuzzy; bugs 1, 2, 4, 5, 6, 8, 9, 12, 13, 16, 18, 19, 20, 21, 23, 24, 25, 26, 1524; masked 15 | 67 s |
+| `push` | facet push (395,679 states); bugs 1727, 2227 | 50 s |
+| `push-restore` | facet pushRestore (565,535 states) | 63 s |
+| `push-lineage` | bug 27 | 43 s |
+| `masked-14`, `masked-17`, `masked-22` | one masked seed each | 39 s, 45 s, 41 s |
+
+Ten facets, 22 seeded bugs and four masked seeds: 36 cases, each in exactly one job (`job.ts` refuses to start otherwise). Each job is a CI row `test (replicated-model, <job>)` gated on its own paths (`REPLICATED_MODEL_PATHS` in `scripts/ci-changes.mjs`: the model, the runtime's `package.json`, `replicated-publish.ts`, `replicated.ts`, `shard.ts`, the server's `replica.ts`), required through `Check`, and a row of the weekly `model-check.yml`. A job over 2 minutes fails. `bun run check` and `check:changed` run `all`.
