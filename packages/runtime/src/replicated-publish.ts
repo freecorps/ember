@@ -401,6 +401,8 @@ export class Publisher {
   private readonly repair = new Set<string>();
   /** Groups above the cap: left out of the head until `retryAt` (m4). */
   private readonly oversize = new Map<string, { tables: string[]; rows: number; bytes: number | null; retryAt: number }>();
+  /** Ledger keys written since the last head (a turn that failed before its head PUT left them): the next reconcile's. */
+  private readonly unsettled = new Set<string>();
   private repairAt = 0;
   private dueAt: number | null = null;
   private gcAt: number | null | undefined = undefined;
@@ -525,6 +527,7 @@ export class Publisher {
         this.repair.clear();
         this.repairAt = 0; // the boot's object check (§5.3)
         this.db.transaction(() => this.reconcile(next, null));
+        this.unsettled.clear();
         return;
       }
     }
@@ -586,9 +589,10 @@ export class Publisher {
   /**
    * The ledger after a head was written: objects it does not name are unreferenced from now (§4.3 step 6), and the
    * groups' mirror follows it. After a fence (`prev` null) every live ledger row and group row is checked; after a
-   * publish only the keys the previous head named or the turn wrote, and the groups that changed.
+   * publish only the keys the previous head named or written since it (turns that failed before their head included),
+   * and the groups that changed.
    */
-  private reconcile(h: Head, prev: Head | null, written: readonly string[] = []): void {
+  private reconcile(h: Head, prev: Head | null, written: Iterable<string> = []): void {
     const keep = headKeys(h);
     const now = this.now();
     const candidates = prev ? [...headKeys(prev), ...written] : rows(this.db, `SELECT key FROM ${OBJECTS_TABLE} WHERE unref_at IS NULL`).map((r) => String(r.key));
@@ -721,7 +725,6 @@ export class Publisher {
     this.db.transaction(() => this.setMeta("pub_intent", String(cut)));
 
     // ---- asynchronous: write the objects one at a time (each joined, encoded, put, then dropped), merge, the head
-    const written: string[] = [];
     const write = async (o: { key: string; g: string; kind: "snap" | "delta"; from: number; to: number }, text: string): Promise<ObjectRef> => {
       const enc = await encodeObject(text);
       // The ledger row before the PUT: an object R2 holds is always in the ledger (GC finds it).
@@ -733,7 +736,7 @@ export class Publisher {
         ),
       );
       await this.bucket.put(o.key, enc.body);
-      written.push(o.key);
+      this.unsettled.add(o.key);
       out.puts++;
       return { key: o.key, bytes: enc.body.length, sha256: enc.sha256 };
     };
@@ -838,10 +841,11 @@ export class Publisher {
     for (const p of plans) if (p.snap) this.repair.delete(p.def.g);
     if (repairNext) this.schedule(this.now());
     this.db.transaction(() => {
-      this.reconcile(next, head, written);
+      this.reconcile(next, head, this.unsettled);
       // The log's GC (§4.3): up to the head just written, in this incarnation, after its boot check.
       this.db.exec(`DELETE FROM ${BROADCAST_LOG} WHERE seq <= ?`, next.seq);
     });
+    this.unsettled.clear();
   }
 
   /** The admin status's `publish` (§11.4 row 6): from the head this incarnation read or wrote, else the ledger's mirror. */

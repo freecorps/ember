@@ -468,6 +468,27 @@ describe("intent before every PUT (I-r2)", () => {
     });
   });
 
+  it("a turn that fails before its head PUT, in the same incarnation: its objects are unreferenced by the next head and collected", async () => {
+    await inBox(async (w) => {
+      let fail = false;
+      const p = new Publisher({ bucket: w.bucket, db: w.driver, manifest: () => schema.manifest, now: w.now, graceMs: 0, beforeHeadPut: async () => (fail ? Promise.reject(new Error("before the head")) : undefined) });
+      w.put("rates", { base: "A", rate: 1 });
+      await turn(p);
+      w.put("rates", { base: "B", rate: 2 });
+      fail = true;
+      await p.turn();
+      expect(p.lastError).toBe("before the head");
+      const stray = [...w.bucket.objects.keys()].filter((k) => k !== HEAD_KEY && !headKeys(w.bucket.head_()).has(k));
+      expect(stray).toHaveLength(3); // this turn's delta per group, never named
+      // The next turn writes other keys (a later cut); no boot check runs in between.
+      fail = false;
+      w.put("rates", { base: "C", rate: 3 });
+      expect(await turn(p)).toMatchObject({ published: true, collected: 3 }); // grace 0: collected in the same turn
+      for (const k of stray) expect(w.bucket.objects.has(k)).toBe(false);
+      expect(new Set(w.sql(`SELECT key FROM ${OBJECTS_TABLE}`).map((r) => String(r.key)))).toEqual(headKeys(w.bucket.head_()));
+    });
+  });
+
   it("a head PUT that landed but whose answer was lost: the check finds its own stamp and keeps the lineage (review m2)", async () => {
     await inBox(async (w) => {
       const p = w.publisher();
