@@ -182,7 +182,7 @@ async function walk(CFG: Config, seed: number, steps: number) {
   const m = await new Mirror().init();
   const handed: Promise<unknown>[] = [];
   const path = makePath(m.fake, m.clock, {
-    settings: { mode: "worker", feedMaxAgeMs: 4 * UNIT, reconfirmAfterMs: R * UNIT, jwtTtlS: 300, requireSignature: false, apiKeyHeaders: [], apiKeyCustomGetter: false },
+    settings: { mode: "worker", feedMaxAgeMs: 4 * UNIT, reconfirmAfterMs: R * UNIT, jwtTtlS: 300, requireSignature: false, apiKeyHeaders: [], apiKeyCustomGetter: false, feedRetentionMs: 3_600_000 },
     turnFraction: (sid) => TURN[Number(sid.slice(1).split("_")[0])]!,
     hold: { ms: 0, jitterMs: 0 },
   });

@@ -143,4 +143,15 @@ export function refreshOptionsOf(ember: { refresh?: unknown; jwtTtl?: unknown } 
   return { mode: o.mode as "do" | "worker", feedMaxAgeMs, reconfirmAfterMs, feedRetentionMs, claimsVersion: String(cv), claimsRollout, ignoreColumns };
 }
 
+/**
+ * The claims version the pages carry (`cv`, D-b10) with `session.cookieCache.version` folded in (b7): a string other
+ * than Better Auth's default `"1"` makes `cv` `<claimsVersion>:<version>`, so changing it sends every grant to the DO
+ * within the rollout, whose answers re-create `session_data` under the new version. The default, and a function (the
+ * Worker never re-issues then), leave `cv` as it was, so turning b7 on is no rollout.
+ */
+export function claimsVersionOf(claimsVersion: string, config: unknown): string {
+  const v = (config as { session?: { cookieCache?: { version?: unknown } } } | null)?.session?.cookieCache?.version;
+  return typeof v === "string" && v !== "1" ? `${claimsVersion}:${v}` : claimsVersion;
+}
+
 const REFRESH_KEYS = new Set(["mode", "feedMaxAge", "reconfirmAfter", "feedRetention", "claimsVersion", "claimsRollout", "ignoreColumns"]);

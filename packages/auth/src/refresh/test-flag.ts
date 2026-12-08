@@ -5,7 +5,7 @@
  * `auth.config.ts` can carry it, and only the repo's tests (from source) set it.
  */
 import type { FeedSettings } from "./feed.ts";
-import { refreshOptionsOf } from "./options.ts";
+import { claimsVersionOf, refreshOptionsOf } from "./options.ts";
 
 const INTERNAL_REFRESH = Symbol("ember.auth.internalRefreshForTests");
 
@@ -62,7 +62,7 @@ export function refreshSettingsOf(settings: object, config: unknown): ReturnType
   const r = refreshOptionsOf((config as { ember?: { refresh?: unknown; jwtTtl?: unknown } } | null)?.ember, "auth");
   if (r?.mode !== "worker") return null;
   const { claimsVersion, claimsRollout, reconfirmAfterMs, feedRetentionMs, ignoreColumns } = r;
-  return { claimsVersion, claimsRollout, reconfirmAfterMs, feedRetentionMs, ignoreColumns, now: Date.now };
+  return { claimsVersion: claimsVersionOf(claimsVersion, config), claimsRollout, reconfirmAfterMs, feedRetentionMs, ignoreColumns, now: Date.now };
 }
 
 const ROTATION_DELAY = Symbol("ember.auth.rotationDelayForTests");

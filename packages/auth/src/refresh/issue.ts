@@ -6,9 +6,9 @@
 import { symmetricDecodeJWT } from "better-auth/crypto";
 import type { CapturedSession } from "../options.ts";
 import { withoutRegisteredClaims } from "./claims.ts";
-import { hash16 } from "./grant.ts";
+import { parseCookies, sessionDataDigest, signedCookie, type SessionData } from "./cookie.ts";
 import type { SecretConfig } from "./keys.ts";
-import { bearerToken, GRANT_HEADER, REFRESH_HEADER, RESET_HEADER, signedBy, SKEW_MS, tryDecode } from "./wire.ts";
+import { bearerToken, GRANT_HEADER, REFRESH_HEADER, RESET_HEADER, SKEW_MS } from "./wire.ts";
 
 export { GRANT_HEADER, REFRESH_HEADER, RESET_HEADER, SKEW_MS };
 /** No grant when `p` exceeds this many bytes of JSON (§2.2 step 3). */
@@ -117,7 +117,7 @@ export async function cookieDigest(value: string | null, strategy: "compact" | "
     if (strategy === "jwe") data = (await symmetricDecodeJWT(decodeURIComponent(value), secret as never, "better-auth-session")) as typeof data;
     else data = (JSON.parse(new TextDecoder().decode(fromB64url(decodeURIComponent(value)))) as { session?: typeof data }).session ?? null;
     if (!data || typeof data.session !== "object" || typeof data.user !== "object") return undefined;
-    return await hash16(JSON.stringify([data.session, data.user, data.version ?? "1"]));
+    return await sessionDataDigest(data as SessionData);
   } catch {
     return undefined;
   }
@@ -138,12 +138,6 @@ export async function requestSessionToken(request: Request, o: { secret: string;
   const bearer = await bearerToken(request, o);
   // A bearer the plugin took replaced the session cookie, whether or not the session read then accepts it (b5-2).
   if (bearer !== "none") return bearer.token;
-  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
-    const i = part.indexOf("=");
-    if (i < 0 || part.slice(0, i).trim() !== o.cookieName) continue;
-    const v = tryDecode(part.slice(i + 1).trim());
-    const dot = v.lastIndexOf(".");
-    if (dot > 0 && (await signedBy(o.secret, v.slice(0, dot), v.slice(dot + 1)))) return v.slice(0, dot);
-  }
-  return null;
+  // As better-call's `getSignedCookie` reads it (b7): the first cookie of the exact name, a padded signature.
+  return signedCookie(parseCookies(request.headers.get("cookie") ?? ""), o.cookieName, o.secret);
 }

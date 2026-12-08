@@ -9,6 +9,7 @@ import { hash16, signGrant, type GrantPayload } from "../../src/refresh/grant.ts
 import type { AuthSigningKey } from "../../src/refresh/keys.ts";
 import { grantSubkeys, type GrantSubkeys } from "../../src/refresh/mint.ts";
 import { b64url, FILTER_BYTES, filterIndex, hashRowKey, PAGE_SIZE, pageOf, spillMacInput } from "../../src/refresh/wire.ts";
+import type { ColoCache } from "../../src/refresh/colo.ts";
 import { RefreshPath, type RefreshPathOptions, type RefreshStub } from "../../src/refresh/worker-path.ts";
 
 export const PROJECT = "acme";
@@ -152,12 +153,17 @@ export class FakeAuth implements RefreshStub {
     return out;
   }
 
-  async handle(_request: Request, _plan?: unknown, opts?: { refresh: boolean; prev?: string }): Promise<Response> {
+  /** Extra headers of `handle`'s answer (a grant in `x-ember-refresh`, a reset, cookies), per request. */
+  answerHeaders: ((request: Request) => Promise<HeadersInit>) | null = null;
+
+  async handle(request: Request, _plan?: unknown, opts?: { refresh: boolean; prev?: string }): Promise<Response> {
     this.calls.handle++;
     this.handled.push(opts ?? {});
     if (this.handleGate) await this.handleGate;
     if (this.handleHook) await this.handleHook();
-    return new Response(JSON.stringify({ token: "from-the-do" }), { status: 200, headers: { "content-type": "application/json" } });
+    const headers = new Headers({ "content-type": "application/json" });
+    for (const [k, v] of this.answerHeaders ? new Headers(await this.answerHeaders(request)) : []) headers.append(k, v);
+    return new Response(JSON.stringify({ token: "from-the-do" }), { status: 200, headers });
   }
 
   /** A grant as the DO issues it at its safe point now (§2.2), for `token`. */
@@ -205,7 +211,7 @@ export function makePath(fake: FakeAuth, clock: Clock, over: Partial<RefreshPath
   return new RefreshPath({
     project: PROJECT,
     basePath: "/api/auth",
-    settings: { mode: "worker", feedMaxAgeMs: A, reconfirmAfterMs: 86_400_000, jwtTtlS: 300, requireSignature: false, apiKeyHeaders: ["x-api-key"], apiKeyCustomGetter: false },
+    settings: { mode: "worker", feedMaxAgeMs: A, reconfirmAfterMs: 86_400_000, jwtTtlS: 300, requireSignature: false, apiKeyHeaders: ["x-api-key"], apiKeyCustomGetter: false, feedRetentionMs: 3_600_000 },
     issuer: () => ISSUER,
     secret: () => SECRET,
     stub: () => fake,
@@ -231,4 +237,53 @@ export async function refresh(path: RefreshPath, req: Request, ctx?: { waitUntil
   const minted = path.stats.refreshes > before.refreshes;
   const reason = (Object.keys(path.stats.refreshFallbacks) as Array<keyof typeof before.refreshFallbacks>).find((k) => path.stats.refreshFallbacks[k] > before.refreshFallbacks[k]) ?? null;
   return { minted, reason, grant, jwt: body.token, status: r.status };
+}
+
+/**
+ * `caches.default` over the test's clock: an entry lives for its `max-age`; `delayMs` makes every read and write take
+ * that long (a timer), `failing` makes them throw. `plant` writes an entry as another Worker on the zone could.
+ */
+export class FakeCache implements ColoCache {
+  readonly entries = new Map<string, { body: string; until: number }>();
+  readonly calls = { match: 0, hits: 0, put: 0, delete: 0 };
+  readonly puts: string[] = [];
+  delayMs = 0;
+  failing = false;
+  constructor(readonly clock: Clock) {}
+
+  async match(key: string): Promise<Response | undefined> {
+    this.calls.match++;
+    await this.#delay();
+    const e = this.entries.get(key);
+    if (!e || e.until <= this.clock.t) return undefined;
+    this.calls.hits++;
+    return new Response(e.body);
+  }
+
+  async put(key: string, r: Response): Promise<void> {
+    this.calls.put++;
+    this.puts.push(key);
+    await this.#delay();
+    const maxAge = Number(/max-age=(\d+)/.exec(r.headers.get("cache-control") ?? "")?.[1] ?? 0);
+    this.entries.set(key, { body: await r.text(), until: this.clock.t + maxAge * 1000 });
+  }
+
+  async delete(key: string): Promise<boolean> {
+    this.calls.delete++;
+    await this.#delay();
+    return this.entries.delete(key);
+  }
+
+  plant(key: string, body: string, ms = 3_600_000) {
+    this.entries.set(key, { body, until: this.clock.t + ms });
+  }
+
+  keys(kind: "feed" | "grant") {
+    return [...this.entries.keys()].filter((k) => k.includes(`/__ember/auth/${kind}/`));
+  }
+
+  async #delay() {
+    if (this.failing) throw new Error("cache down");
+    if (this.delayMs) await new Promise((r) => setTimeout(r, this.delayMs));
+  }
 }

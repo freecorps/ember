@@ -85,8 +85,50 @@ describe("static settings (§11 row 2)", () => {
       requireSignature: false,
       apiKeyHeaders: [],
       apiKeyCustomGetter: false,
+      feedRetentionMs: 3_600_000,
+      cookie: {},
+      cookieCache: { maxAge: 300, strategy: "compact", version: "1" },
     });
     expect(authStaticSettings(defineAuth({ plugins: [bearer({ requireSignature: true })], ember: { refresh: { mode: "worker" } } })).refresh?.requireSignature).toBe(true);
+  });
+
+  it("the cookie transport's settings (b7): Better Auth's cookie options as plain data, the cookie cache as resolved", () => {
+    const of = (o: Record<string, unknown>) => authStaticSettings(defineAuth({ ...o, ember: { refresh: { mode: "worker" }, ...(o.ember as object) } } as never)).refresh!;
+    expect(
+      of({
+        advanced: {
+          useSecureCookies: true,
+          crossSubDomainCookies: { enabled: true, domain: "example.com" },
+          defaultCookieAttributes: { sameSite: "none", partitioned: true },
+          cookies: { session_token: { name: "sid", attributes: { path: "/app" } }, session_data: { name: "sd" } },
+        },
+      }).cookie,
+    ).toEqual({
+      useSecureCookies: true,
+      crossSubDomain: { domain: "example.com" },
+      defaultAttributes: { sameSite: "none", partitioned: true },
+      cookies: { session_token: { name: "sid", attributes: { path: "/app" } }, session_data: { name: "sd" } },
+    });
+    // Cross-subdomain without a domain: the issuer's hostname, at run time. Disabled: no domain.
+    expect(of({ advanced: { crossSubDomainCookies: { enabled: true } } }).cookie).toEqual({ crossSubDomain: {} });
+    expect(of({ advanced: { crossSubDomainCookies: { enabled: false, domain: "x.com" } } }).cookie).toEqual({});
+    // An attribute the Worker cannot carry (an `expires` Date): no cookie settings, cookie requests are `no-token`.
+    expect(of({ advanced: { defaultCookieAttributes: { expires: new Date() } } }).cookie).toBeUndefined();
+    expect(of({ advanced: { cookies: { session_token: { attributes: { expires: new Date() } } } } }).cookie).toBeUndefined();
+    // The cookie cache: off, `maxAge` from the session config or `ember.cookieCacheMaxAge`, the strategy, the version.
+    expect(of({ session: { cookieCache: { enabled: false } } }).cookieCache).toBeUndefined();
+    expect(of({ session: { cookieCache: { enabled: true, maxAge: 60, strategy: "jwe", version: "7" } } }).cookieCache).toEqual({ maxAge: 60, strategy: "jwe", version: "7" });
+    expect(of({ ember: { cookieCacheMaxAge: 120 } }).cookieCache).toEqual({ maxAge: 120, strategy: "compact", version: "1" });
+    // A function version: the Worker cannot compute it, so it never re-issues (`version: null`).
+    expect(of({ session: { cookieCache: { enabled: true, version: () => "2" } } }).cookieCache).toEqual({ maxAge: 300, strategy: "compact", version: null });
+  });
+
+  it("cookieCache.version folds into cv (b7): a string other than the default is `<claimsVersion>:<version>`", () => {
+    const cv = (cookieCache?: Record<string, unknown>) => authRefreshOptions(defineAuth({ ...(cookieCache ? { session: { cookieCache } } : {}), ember: { refresh: { mode: "worker", claimsVersion: 3 } } } as never))!.claimsVersion;
+    expect(cv()).toBe("3");
+    expect(cv({ enabled: true, version: "1" })).toBe("3");
+    expect(cv({ enabled: true, version: () => "2" })).toBe("3");
+    expect(cv({ enabled: true, version: "2" })).toBe("3:2");
   });
 
   it("reads the api-key plugin's headers off its own session hook, every configuration that creates sessions; a custom getter turns the path off", () => {
