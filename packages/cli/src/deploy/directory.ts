@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { DIR_P_FLOOR } from "@freecorps/ember-server";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { DirectoryLockError, layoutSecret, lockedMessage, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "../directory-registry.ts";
+import { directoryIntent, type ResolvedDirectory } from "../config.ts";
 import type { CfClient } from "./cf.ts";
 import { VERSION_OVERRIDE_HEADER } from "./preflight.ts";
 
@@ -80,6 +81,10 @@ export interface DirectoryDeployOptions {
   gradual: boolean;
   readVersion: ReadVersionDirectory;
   log: (line: string) => void;
+  /** `ember shards directory migrate`'s deploy: it runs under that lock, held by `holder` (catalog §9.1 step 4). */
+  holder?: string;
+  /** ember.json's `directory` for this environment: a pending migration is printed, a contradiction refused (W7). */
+  want?: ResolvedDirectory;
 }
 
 /** What `deploy()` does for the directory. */
@@ -98,7 +103,10 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
   const d = await readDirectoryEnv(o.exec, o.project, o.env);
   // No row (`deploy()` claims it first, so only a row removed meanwhile): no directory state, nothing to re-send.
   if (!d) return { secrets: {}, verify: async () => {} };
-  if (d.op !== null) throw new DirectoryLockError(lockedMessage(o.project, o.env, d));
+  if (o.holder !== undefined && d.op !== o.holder) throw new DirectoryLockError(`${o.project}/${o.env}: the directory lock is no longer this migration's (${d.op ?? "free"}); nothing was uploaded`);
+  if (d.op !== null && d.op !== o.holder) throw new DirectoryLockError(lockedMessage(o.project, o.env, d));
+  const note = o.want ? directoryIntent(o.want, d, o.env, "Set ember.json's directory to match the environment (`ember shards directory status`).") : null;
+  if (note) o.log(`  ${note}`);
   if (d.layout !== "buckets") return { secrets: {}, verify: async () => {} };
   await checkBucketSupport(o);
   const layout = layoutSecret(d);

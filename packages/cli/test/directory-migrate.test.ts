@@ -1,0 +1,437 @@
+// `ember shards directory migrate` (#218 slice 4b2′, docs/design/catalog.md §9.1, §9.2, §9.5, §12 "Migrate and the
+// registry lock"): the orchestrator against a node:sqlite registry (its D1 clock the test's) and an in-memory runtime
+// that answers the admin endpoints as the runtime does (start, copy, verify, open, abort, the bookmark). A crash between
+// every pair of steps resumes from `dir_migrate`; a verify mismatch, a quarantine and a reset root refuse `open`;
+// `max(rowid)` moving re-copies the tail; `--abort` (resumable) and `--unlock`; the `flip:` loss; `--dry-run` writes
+// nothing; the restore refusal of `--allow-catalog-rollback`; ember.json's `directory` against the environment.
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it } from "vitest";
+import { DocSetHash } from "@freecorps/ember-server";
+import { directoryIntent, DirectoryLayoutError } from "../src/config.ts";
+import { migrateCommand, MigrateError, readMigrateRecord, SENTINEL_KEY, type MigrateDeps, type MigrateOptions, type MigrateRecord } from "../src/directory-migrate.ts";
+import { D1_NOW_MS, DIRECTORY_TABLES_DDL, DirectoryLock, migrateDirectoryRegistry, readDirectoryEnv, type RegistryExec } from "../src/directory-registry.ts";
+import { REGISTRY_DDL } from "../src/registry.ts";
+import { restoreCommand } from "../src/restore.ts";
+
+const P = "chat";
+const E = "prod";
+const INC_RE = /^i[0-9a-f]{20}$/;
+
+/** A shard name the catalog can hold (a stand-in for the runtime's `isValidShardName`). */
+const valid = (s: string) => /^[a-z][a-z0-9_]*:[^\s]+$/.test(s);
+
+/** The runtime as the admin endpoints show it, in memory. */
+function runtime(legacy: string[]) {
+  const rows = new Map<number, { shard: string; at: number }>();
+  let rowid = 0;
+  const write = (shard: string) => rows.set(++rowid, { shard, at: 1_000 + rowid });
+  for (const s of legacy) write(s);
+  const s = {
+    rows,
+    write,
+    rootRecord: null as { n: number; incarnation: string } | null,
+    state: null as "closed" | "open" | null,
+    dirDoId: "root-1",
+    buckets: new Map<string, number>(),
+    marker: false,
+    keep: false,
+    lossy: false,
+    /** The layout the deployed version carries (the secret). */
+    deployed: false,
+    held: 3,
+    calls: [] as string[],
+    /** Throws on the call whose label matches (once). */
+    failOn: null as string | null,
+  };
+  const hash = (items: Array<{ shard: string; at: number }>) => {
+    const h = new DocSetHash();
+    for (const r of items) h.add({ shard: r.shard, registeredAt: r.at });
+    return { count: h.count, sum: h.sum };
+  };
+  const maxRowid = () => Math.max(0, ...rows.keys());
+  const answer = (label: string, body: Record<string, unknown>, status = 200) => {
+    s.calls.push(label);
+    if (s.failOn === label) {
+      s.failOn = null;
+      throw new Error(`crash at ${label}`);
+    }
+    return Response.json(body, { status });
+  };
+  const fail = (label: string, code: string, status = 409) => answer(label, { ok: false, error: { code, message: code } }, status);
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    if (url.pathname === "/api/_ember/bookmark") return answer("bookmark", { ok: true, shard: body.shard, bookmark: { id: 1, at: 5, bookmark: "0000000a-0000000b-0000000c-0123456789abcdef", reason: `manual:${String(body.label)}` } });
+    if (url.pathname === "/api/_ember/shards/migration/verify") {
+      if (url.searchParams.get("side") === "legacy") {
+        const ok = [...rows.values()].filter((r) => valid(r.shard));
+        return answer("verify:legacy", { ok: true, ...hash(ok), next: null, maxRowid: maxRowid(), read: rows.size, invalid: [...rows.values()].filter((r) => !valid(r.shard)).map((r) => r.shard) });
+      }
+      if (!s.rootRecord) return fail("verify:buckets", "not_adopted");
+      return answer("verify:buckets", { ok: true, ...hash([...s.buckets].map(([shard, at]) => ({ shard, at }))), held: s.held, next: null, dirDoId: s.dirDoId, state: s.state });
+    }
+    if (url.pathname !== "/api/_ember/shards/migration") throw new Error(`unexpected ${url.pathname}`);
+    if (init?.method !== "POST") {
+      return answer("status", { ok: true, layout: s.rootRecord ? "buckets" : "global", n: s.rootRecord?.n ?? null, incarnation: s.rootRecord?.incarnation ?? null, root: "decided", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: s.state, keepLegacy: s.keep });
+    }
+    if (body.start) {
+      if (s.rootRecord && s.rootRecord.incarnation !== body.incarnation) return fail("start", "bad_request", 400);
+      if (!s.rootRecord) {
+        s.rootRecord = { n: Number(body.n), incarnation: String(body.incarnation) };
+        s.state = "closed";
+      }
+      return answer("start", { ok: true, lossy: s.lossy, record: { layout: "buckets", ...s.rootRecord } });
+    }
+    if (body.copy) {
+      const after = Number(body.after);
+      const batch = [...rows].filter(([id]) => id > after).slice(0, 4);
+      if (!batch.length) return answer("copy", { ok: true, next: null, copied: 0, quarantined: [] });
+      const q = [];
+      for (const [id, r] of batch) {
+        if (valid(r.shard)) s.buckets.set(r.shard, Math.min(s.buckets.get(r.shard) ?? Infinity, r.at));
+        else q.push({ shard: r.shard, rowId: id, registeredAt: r.at });
+      }
+      return answer("copy", { ok: true, next: { after: batch.at(-1)![0] }, copied: batch.length - q.length, quarantined: q });
+    }
+    if (body.open) {
+      if (!s.deployed) return fail("open", "not_deployed");
+      if (body.maxRowid !== maxRowid()) return fail("open", "rowid_moved");
+      s.state = "open";
+      s.marker = true;
+      if (body.keepLegacy) s.keep = true;
+      return answer("open", { ok: true, lossy: s.lossy, record: { layout: "buckets", ...s.rootRecord }, maxRowid: maxRowid() });
+    }
+    if (body.abort) {
+      if (s.state === "open") return fail("abort", "directory_open");
+      s.rootRecord = null;
+      s.state = null;
+      return answer("abort", { ok: true, aborted: true });
+    }
+    if (body.dropLegacy) {
+      s.keep = false;
+      return answer("dropLegacy", { ok: true });
+    }
+    throw new Error(`unexpected body ${JSON.stringify(body)}`);
+  }) as typeof fetch;
+  return { s, fetchImpl, hash };
+}
+
+/** A registry (node:sqlite, D1's clock the test's) holding one deployed environment with its bundle hash. */
+function registry() {
+  const db = new DatabaseSync(":memory:");
+  const clock = { ms: 1_800_000_000_000 };
+  const exec: RegistryExec = async (sql, ...params) => {
+    const q = sql.replaceAll(D1_NOW_MS, String(clock.ms));
+    const stmt = db.prepare(q);
+    return /^\s*(SELECT|INSERT|UPDATE|DELETE)/i.test(q) && /RETURNING|^\s*SELECT/i.test(q) ? (stmt.all(...(params as Array<string | number | null>)) as Array<Record<string, unknown>>) : (stmt.run(...(params as Array<string | number | null>)), []);
+  };
+  for (const q of [...REGISTRY_DDL, ...DIRECTORY_TABLES_DDL]) db.exec(q);
+  return { db, clock, exec };
+}
+
+async function setup(o: { legacy?: string[]; hash?: string | null; protocol?: number | null } = {}) {
+  const reg = registry();
+  await migrateDirectoryRegistry(reg.exec, { tables: false });
+  await reg.exec("INSERT INTO environments (project, env, worker, created_at, updated_at) VALUES (?, ?, ?, 0, 0)", P, E, "ember-chat-prod");
+  await reg.exec("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES (?, ?, 'org:a', 'org', 'a', 1)", P, E);
+  await reg.exec("INSERT INTO deployments (project, env, worker, version_id, at, bundle_hash) VALUES (?, ?, 'w', 'v1', 1, ?)", P, E, o.hash === undefined ? "h1" : o.hash);
+  const rt = runtime(o.legacy ?? ["org:a", "org:b", "user:x", "bad name:x", "user:y", "org:c"]);
+  const log: string[] = [];
+  const versions = { deployed: "v1" as string | null, latest: "v1" as string | null };
+  const deploys: Array<{ holder?: string; bundleHash?: string; version?: string }> = [];
+  const deps: MigrateDeps = {
+    exec: reg.exec,
+    project: P,
+    env: E,
+    admin: {
+      url: "https://ember-chat-prod.acme.workers.dev",
+      adminToken: "t",
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(init?.body ?? "").includes('"copy":true')) reg.clock.ms += 1_000;
+        return rt.fetchImpl(input, init);
+      }) as typeof fetch,
+    },
+    versions: async () => ({ ...versions }),
+    versionProtocol: async () => (o.protocol === undefined ? 1 : o.protocol),
+    bundleProtocol: () => 1,
+    deploySecret: async ({ holder, bundleHash }) => {
+      deploys.push({ holder, bundleHash });
+      const d = await readDirectoryEnv(reg.exec, P, E);
+      expect(d?.op).toBe(holder); // the deploy runs under the migration's lock
+      if (rt.s.failOn === "deploy") {
+        rt.s.failOn = null;
+        throw new Error("crash at deploy");
+      }
+      rt.s.deployed = true;
+      reg.clock.ms += 20_000; // the deploy's propagation
+      versions.deployed = versions.latest = `v${deploys.length + 1}`;
+      await reg.exec("INSERT INTO deployments (project, env, worker, version_id, at, bundle_hash) VALUES (?, ?, 'w', ?, 1, ?)", P, E, versions.deployed, bundleHash);
+    },
+    deployVersion: async (version) => {
+      deploys.push({ version });
+      rt.s.deployed = false;
+      versions.deployed = versions.latest = version;
+    },
+    plan: async () => "unknown",
+    schemaKinds: ["org", "user"],
+    log: (l) => log.push(l),
+  };
+  const run = (opts: Partial<MigrateOptions> = {}) => migrateCommand(deps, { n: 32, paidPlan: false, yes: true, ...opts });
+  const record = () => readMigrateRecord(reg.exec, P, E);
+  const env = () => readDirectoryEnv(reg.exec, P, E);
+  return { reg, rt, deps, log, run, record, env, deploys, versions };
+}
+
+const expectDone = async (w: Awaited<ReturnType<typeof setup>>) => {
+  const rec = (await w.record())!;
+  expect(rec).toMatchObject({ step: "done", n: 32, incarnation: expect.stringMatching(INC_RE), bookmark: expect.any(String), rootDoId: "root-1" });
+  expect(rec.openedAt! - rec.pausedAt!).toBe(rec.downtimeMs);
+  expect(rec.verified).toMatchObject({ count: 5 });
+  expect(rec.quarantined?.map((q) => q.shard)).toEqual(["bad name:x"]);
+  const d = (await w.env())!;
+  expect(d).toMatchObject({ layout: "buckets", n: 32, incarnation: rec.incarnation, op: null });
+  expect(w.rt.s).toMatchObject({ state: "open", marker: true });
+  const sentinels = await w.reg.exec("SELECT kind FROM shards WHERE project = ? AND env = ? AND key = ? ORDER BY kind", P, E, SENTINEL_KEY);
+  expect(sentinels.map((r) => r.kind)).toEqual(["org", "user"]);
+  return rec;
+};
+
+describe("migrate, start to finish (§9.1)", () => {
+  it("refuses without --yes and prints the consequences; nothing changes", async () => {
+    const w = await setup();
+    await expect(w.run({ yes: false })).rejects.toThrow(/re-run with --yes/);
+    expect(w.log.join("\n")).toMatch(/NO rollback to the global layout after open/);
+    expect(await w.record()).toBeNull();
+    expect(w.rt.s.calls).toEqual([]);
+  });
+
+  it("every step in order: bookmark, start (closed), registry and sentinels, the secret's deploy under the lock, copy, verify, open, the downtime; the lock released", async () => {
+    const w = await setup();
+    await expect(w.run()).rejects.toThrow(/cannot be held by the catalog[\s\S]*--accept-quarantined/);
+    expect(w.rt.s.state).toBe("closed"); // nothing opened while a name is quarantined
+    expect((await w.env())!.op).toMatch(/^migrate:/); // the lock stays held after a stop past `locked`
+    await w.run({ acceptQuarantined: true });
+    const rec = await expectDone(w);
+    // The pause runs from the deploy's return to open: here the copy's calls (1 s each on the test's D1 clock).
+    expect(rec.downtimeMs).toBe(1_000 * w.rt.s.calls.filter((c) => c === "copy").length);
+    expect(rec.held).toBe(3);
+    expect(w.deploys).toEqual([{ holder: expect.stringMatching(/^migrate:/), bundleHash: "h1" }]);
+    expect(w.rt.s.calls.filter((c) => c === "bookmark" || c === "start" || c === "open")).toEqual(["bookmark", "start", "open"]);
+    expect(rec.loss).toBeUndefined(); // not lossy
+    // A re-run is a no-op.
+    const calls = w.rt.s.calls.length;
+    await w.run({ acceptQuarantined: true });
+    expect(w.rt.s.calls.length).toBe(calls);
+    // --abort after open is refused (no rollback).
+    await expect(w.run({ abort: true })).rejects.toThrow(/no rollback to the global layout after open/);
+  });
+
+  it("a crash after each step resumes from dir_migrate to the same result, each step once where it must be", async () => {
+    for (const crash of ["bookmark", "start", "deploy", "copy", "verify:legacy", "verify:buckets", "open", "status"]) {
+      const w = await setup();
+      w.rt.s.failOn = crash;
+      const first = await w.run({ acceptQuarantined: true }).then(() => null, (e: unknown) => String(e));
+      if (crash !== "status") expect(first, crash).toMatch(/crash at/);
+      await w.run({ acceptQuarantined: true });
+      const rec = await expectDone(w);
+      expect(rec.bookmark, crash).toBeDefined();
+      expect(w.rt.s.calls.filter((c) => c === "bookmark").length, crash).toBeLessThanOrEqual(2);
+      expect(w.deploys.filter((d) => d.holder).length, crash).toBe(1 + (crash === "deploy" ? 1 : 0));
+    }
+  });
+
+  it("an old-code write after the copy: the verify sees max(rowid) move and copies the tail; a write after the verify: open's rowid_moved does", async () => {
+    const w = await setup({ legacy: ["org:a", "org:b"] });
+    let wrote = 0;
+    const real = w.rt.fetchImpl;
+    w.deps.admin.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = new URL(String(input));
+      // Once right after the copy finished (before the verify), once between the verify and open.
+      if (u.pathname.endsWith("/verify") && u.searchParams.get("side") === "legacy" && wrote === 0) w.rt.s.write(`org:late${++wrote}`);
+      if (init?.method === "POST" && String(init.body).includes('"open"') && wrote === 1) w.rt.s.write(`org:late${++wrote}`);
+      return real(input, init);
+    }) as typeof fetch;
+    await w.run();
+    const rec = (await w.record())!;
+    expect(rec).toMatchObject({ step: "done", verified: { count: 4 } });
+    expect([...w.rt.s.buckets.keys()].sort()).toEqual(["org:a", "org:b", "org:late1", "org:late2"]);
+  });
+
+  it("a verify mismatch refuses open; a reset root (another dir_do_id) refuses open; both leave the root closed", async () => {
+    const w = await setup({ legacy: ["org:a", "org:b"] });
+    const real = w.rt.fetchImpl;
+    let drop = true;
+    w.deps.admin.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (drop && new URL(String(input)).searchParams.get("side") === "buckets") w.rt.s.buckets.delete("org:a");
+      return real(input, init);
+    }) as typeof fetch;
+    await expect(w.run()).rejects.toThrow(/verify failed: the legacy table holds 2 row\(s\)[\s\S]*the buckets 1/);
+    expect(w.rt.s.state).toBe("closed");
+    drop = false;
+    w.rt.s.dirDoId = "root-2";
+    await expect(w.run()).rejects.toThrow(/identity changed since start/);
+    expect(w.rt.s.state).toBe("closed");
+  });
+
+  it("lossy: one `legacy` loss (cause flip:<incarnation>) recorded at open, once, and dir_loss_since raised", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.lossy = true;
+    await w.run();
+    const rec = (await w.record())!;
+    expect(rec.loss).toBe(1);
+    const losses = await w.reg.exec("SELECT loss, cause, kind, scope FROM dir_losses");
+    expect(losses).toEqual([{ loss: 1, cause: `flip:${rec.incarnation}`, kind: "legacy", scope: "all" }]);
+    expect((await w.reg.exec("SELECT dir_loss_since FROM environments"))[0]!.dir_loss_since).toBe(1);
+  });
+
+  it("--keep-legacy reaches open; --drop-legacy clears it later (only once open)", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    await expect(w.run({ dropLegacy: true })).rejects.toThrow(/not open/);
+    await w.run({ keepLegacy: true });
+    expect(w.rt.s.keep).toBe(true);
+    expect((await w.record())!.keepLegacy).toBe(true);
+    await w.run({ dropLegacy: true });
+    expect(w.rt.s.keep).toBe(false);
+  });
+});
+
+describe("preconditions and the lock (§9.1 step 1, §4.1)", () => {
+  it("no bundle hash recorded for the deployed version (K16): refused before the deploy; the root stays closed, the lock held", async () => {
+    const w = await setup({ hash: null });
+    await expect(w.run()).rejects.toThrow(/recorded no bundle hash for the deployed version v1/);
+    expect(w.deploys).toEqual([]);
+  });
+
+  it("a deployed version without bucket support, a gradual split, N > 32 without paidPlan: refused, nothing changed, the lock freed", async () => {
+    for (const [o, msg] of [
+      [{ protocol: null }, /has no bucket support/],
+      [{}, /N = 64 needs a Paid Workers plan/],
+    ] as const) {
+      const w = await setup(o);
+      await expect(w.run(msg.source.includes("64") ? { n: 64 } : {})).rejects.toThrow(msg);
+      expect(w.rt.s.calls.filter((c) => c !== "status")).toEqual([]);
+      expect((await w.env())!.op).toBeNull();
+    }
+    const w = await setup();
+    w.versions.deployed = null;
+    await expect(w.run()).rejects.toThrow(/no single version serves 100%/);
+    // N > 32 with paidPlan (the plan unknown) is taken.
+    const p = await setup({ legacy: ["org:a"] });
+    await p.run({ n: 64, paidPlan: true });
+    expect((await p.record())!.n).toBe(64);
+  });
+
+  it("another operation's lock refuses; --unlock prints the holder and needs --yes; a broken lock stops the run at its next write", async () => {
+    const w = await setup();
+    const other = await DirectoryLock.acquire(w.reg.exec, P, E, "reregister");
+    await expect(w.run()).rejects.toThrow(/reregister holds the directory lock/);
+    await expect(w.run({ unlock: true, yes: false })).rejects.toThrow(/--unlock breaks that lock/);
+    expect(w.log.join("\n")).toMatch(/held by reregister:/);
+    await w.run({ unlock: true });
+    expect((await w.env())!.op).toBeNull();
+    expect(await other.release()).toBe(false);
+    // A migration whose lock is broken meanwhile stops at its next record write.
+    const v = await setup({ legacy: ["org:a"] });
+    const real = v.rt.fetchImpl;
+    v.deps.admin.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (new URL(String(input)).pathname === "/api/_ember/bookmark") await v.reg.exec("UPDATE environments SET dir_op = 'reregister:x'");
+      return real(input, init);
+    }) as typeof fetch;
+    await expect(v.run()).rejects.toThrow(/the directory lock was broken meanwhile/);
+  });
+
+  it("a resumed run refuses once its bookmark nears the end of the PITR window, naming --abort", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.failOn = "copy";
+    await expect(w.run()).rejects.toThrow(/crash at copy/);
+    w.reg.clock.ms += 29 * 86_400_000 + 1;
+    await expect(w.run()).rejects.toThrow(/within a day of PITR's 30 days: run migrate --abort/);
+  });
+});
+
+describe("--abort (§9.1 Abort) and --dry-run", () => {
+  it("before open: the previous version deployed, the root's record dropped, the registry cleared, sentinels deleted, the lock released; a re-run reuses n and the incarnation", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.failOn = "copy";
+    await expect(w.run()).rejects.toThrow(/crash at copy/);
+    const inc = (await w.record())!.incarnation;
+    // A crashed abort (the root unreachable) resumes: the version is not deployed twice.
+    w.rt.s.failOn = "abort";
+    await expect(w.run({ abort: true })).rejects.toThrow(/crash at abort/);
+    expect((await w.record())!).toMatchObject({ step: "aborting", abortStep: 1 });
+    await w.run({ abort: true });
+    expect(w.deploys.filter((d) => d.version)).toEqual([{ version: "v1" }]);
+    expect(w.rt.s.rootRecord).toBeNull();
+    expect(await w.env()).toMatchObject({ layout: "global", n: null, incarnation: null, op: null });
+    expect(await w.reg.exec("SELECT 1 FROM shards WHERE key = ?", SENTINEL_KEY)).toEqual([]);
+    expect((await w.record())!).toMatchObject({ step: "aborted", incarnation: inc });
+    await w.run();
+    expect((await w.record())!).toMatchObject({ step: "done", incarnation: inc });
+  });
+
+  it("--dry-run reports rows, the names the catalog cannot hold and the preconditions, and writes nothing", async () => {
+    const w = await setup();
+    await w.run({ dryRun: true, yes: false });
+    expect(w.log.join("\n")).toMatch(/6 legacy catalog row\(s\); 1 name\(s\) the catalog cannot hold: "bad name:x"[\s\S]*every precondition holds[\s\S]*nothing was changed/);
+    expect(await w.record()).toBeNull();
+    expect((await w.env())!.op).toBeNull();
+    expect(w.rt.s.calls.every((c) => c === "verify:legacy" || c === "status")).toBe(true);
+  });
+});
+
+describe("ember restore --allow-catalog-rollback (§9.5)", () => {
+  const rows = [
+    { id: 1, at: 1_000, bookmark: "0000000a-0000000b-0000000c-0123456789abcdef", reason: "manual:before" },
+    { id: 2, at: 9_000, bookmark: "0000000a-0000000b-0000000d-0123456789abcdef", reason: "manual:after" },
+  ];
+  const target = () => {
+    const posted: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = new URL(String(input));
+      if (u.pathname === "/api/_ember/bookmarks") return Response.json({ ok: true, shard: "global:main", now: 10_000, retentionMs: 30 * 86_400_000, bookmarks: rows });
+      if (u.pathname === "/api/_ember/status") return Response.json({ ok: true, shards: [{ shard: "global:main", migrationError: null }] });
+      if (u.pathname === "/api/_ember/restore") {
+        posted.push(String(init?.body));
+        return Response.json({ ok: true, shard: "global:main", undo: "u", version: 1, schemaVersion: "s" });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+    return { posted, fetchImpl };
+  };
+  const restore = (t: ReturnType<typeof target>, o: Record<string, unknown>) =>
+    restoreCommand({ url: "https://w.example", adminToken: "t", fetch: t.fetchImpl, shard: "global:main", yes: true, now: () => 10_000, log: () => {}, catalogOpenedAt: async () => 5_000, ...o }).then(
+      () => null,
+      (e: unknown) => String(e),
+    );
+
+  it("global:main to before opened_at (or --discard-newer on it) is refused without the flag, and needs --yes with it", async () => {
+    const t = target();
+    expect(await restore(t, { to: rows[0]!.bookmark })).toMatch(/before the shard catalog moved to buckets[\s\S]*--allow-catalog-rollback --yes/);
+    expect(await restore(t, { to: rows[1]!.bookmark, discardNewer: true })).toMatch(/--discard-newer on global:main/);
+    expect(await restore(t, { to: rows[0]!.bookmark, allowCatalogRollback: true, yes: false, confirm: async () => true })).toMatch(/needs --yes/);
+    expect(t.posted).toEqual([]);
+  });
+
+  it("after opened_at, another shard, an environment that never moved: unchanged", async () => {
+    for (const o of [{ to: rows[1]!.bookmark }, { to: rows[0]!.bookmark, catalogOpenedAt: async () => null }]) {
+      const t = target();
+      const err = await restore(t, o);
+      expect(err ?? "", JSON.stringify(o)).not.toMatch(/catalog/);
+    }
+  });
+});
+
+describe("ember.json `directory` against the environment (W7, §2 N)", () => {
+  it("buckets asked of a global environment is a pending migration; a bucketed one refuses global or another N", () => {
+    expect(directoryIntent({ layout: "buckets", paidPlan: false }, { layout: "global", n: null }, "prod", "")).toMatch(/pending migration: run `ember shards directory migrate --env prod --yes`/);
+    expect(directoryIntent({ paidPlan: false }, { layout: "global", n: null }, "prod", "")).toBeNull();
+    expect(directoryIntent({ paidPlan: false }, { layout: "buckets", n: 32 }, "prod", "")).toBeNull();
+    expect(directoryIntent({ layout: "buckets", buckets: 32, paidPlan: false }, { layout: "buckets", n: 32 }, "prod", "")).toBeNull();
+    expect(() => directoryIntent({ layout: "global", paidPlan: false }, { layout: "buckets", n: 32 }, "prod", "")).toThrow(DirectoryLayoutError);
+    expect(() => directoryIntent({ buckets: 64, paidPlan: false }, { layout: "buckets", n: 32 }, "prod", "")).toThrow(/N is fixed once bucketed/);
+  });
+});
+
+// Keep the type import used (the record's shape is what `status --quarantine` reads).
+export type { MigrateRecord };
+void MigrateError;

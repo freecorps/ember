@@ -73,10 +73,17 @@ describe("ember shards directory status", () => {
 
 describe("`ember shards directory` options", () => {
   it("the removed quarantine flags are refused, by `shards directory` too", async () => {
-    for (const flag of ["--quarantine", "--quarantined", "--yes"]) {
+    for (const flag of ["--quarantined", "--yes"]) {
       await expect(main(["shards", "directory", "status", flag])).rejects.toThrow(`Unknown option '${flag}'`);
       await expect(main(["shards", flag, "directory", "status"])).rejects.toThrow(`Unknown option '${flag}'`);
       await expect(main(["shards", "ls", flag])).rejects.toThrow(`Unknown option '${flag}'`);
+    }
+    // Slice 4b2′ gives `status` its `--quarantine` back with the registry's list (catalog §9.2 H3): `ls` and
+    // `migrate` still refuse it, and `status` refuses `migrate`'s flags.
+    await expect(main(["shards", "ls", "--quarantine"])).rejects.toThrow("Unknown option '--quarantine'");
+    await expect(main(["shards", "directory", "migrate", "--quarantine"])).rejects.toThrow("Unknown option '--quarantine'");
+    for (const flag of ["--dry-run", "--abort", "--unlock", "--accept-quarantined", "--keep-legacy", "--drop-legacy"]) {
+      await expect(main(["shards", "directory", "status", flag])).rejects.toThrow(`Unknown option '${flag}'`);
     }
   });
 

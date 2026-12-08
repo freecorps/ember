@@ -69,6 +69,21 @@ export interface EnvironmentConfig {
   placement?: WorkerPlacement;
   /** Overrides the project's `queues` (merged key by key). */
   queues?: QueueSettings;
+  /** Overrides the project's `directory` (merged key by key). */
+  directory?: DirectorySettings;
+}
+
+/**
+ * The shard catalog's layout (ember.json `directory`, docs/design/catalog.md §2, §9.1, §15 row 19). On an existing
+ * `global` environment `layout: "buckets"` records intent only: `ember deploy` prints the pending migration and
+ * `ember shards directory migrate` performs it. `buckets` (N, a power of two in 16..4096, default 32) is honored only
+ * before the environment becomes bucketed; a different value afterwards is refused (`DirectoryLayoutError`).
+ * `paidPlan: true` confirms a Paid Workers plan, which N > 32 needs (W18).
+ */
+export interface DirectorySettings {
+  layout?: "global" | "buckets";
+  buckets?: number;
+  paidPlan?: boolean;
 }
 
 /**
@@ -159,6 +174,8 @@ export interface EmberConfigFile {
   placement?: WorkerPlacement;
   /** Job queue partitions (`partitions`), applied by `ember deploy`; environments may override them. */
   queues?: QueueSettings;
+  /** The shard catalog's layout (`layout`, `buckets`, `paidPlan`); environments may override it. */
+  directory?: DirectorySettings;
 }
 
 export interface Project {
@@ -286,9 +303,19 @@ export function validateConfig(raw: unknown, where = CONFIG_FILE): EmberConfigFi
     if (o.partitions !== undefined && (typeof o.partitions !== "number" || !Number.isInteger(o.partitions) || o.partitions < 1 || o.partitions > QUEUE_PARTITIONS_MAX))
       fail(`${at}.partitions must be an integer from 1 to ${QUEUE_PARTITIONS_MAX}`);
   };
+  const checkDirectory = (d: unknown, at: string) => {
+    if (d === undefined) return;
+    if (!d || typeof d !== "object" || Array.isArray(d)) fail(`${at} must be an object { layout?, buckets?, paidPlan? }`);
+    const o = d as Record<string, unknown>;
+    for (const k of Object.keys(o)) if (k !== "layout" && k !== "buckets" && k !== "paidPlan") fail(`${at}.${k} is unknown (layout, buckets, paidPlan)`);
+    if (o.layout !== undefined && o.layout !== "global" && o.layout !== "buckets") fail(`${at}.layout must be "global" or "buckets"`);
+    if (o.buckets !== undefined && !(typeof o.buckets === "number" && Number.isInteger(o.buckets) && o.buckets >= 16 && o.buckets <= 4096 && (o.buckets & (o.buckets - 1)) === 0)) fail(`${at}.buckets must be a power of two from 16 to 4096`);
+    if (o.paidPlan !== undefined && o.paidPlan !== true) fail(`${at}.paidPlan must be true or absent`);
+  };
   checkLimits(c.limits, `"limits"`);
   checkPlacement(c.placement, `"placement"`);
   checkQueues(c.queues, `"queues"`);
+  checkDirectory(c.directory, `"directory"`);
   for (const [name, e] of Object.entries(envs as object)) {
     if (!NAME.test(name)) fail(`environment "${name}" must match ${NAME}`);
     if (!e || typeof e !== "object") fail(`environment "${name}" must be an object`);
@@ -296,6 +323,7 @@ export function validateConfig(raw: unknown, where = CONFIG_FILE): EmberConfigFi
     checkLimits((e as EnvironmentConfig).limits, `environments.${name}.limits`);
     checkPlacement((e as EnvironmentConfig).placement, `environments.${name}.placement`);
     checkQueues((e as EnvironmentConfig).queues, `environments.${name}.queues`);
+    checkDirectory((e as EnvironmentConfig).directory, `environments.${name}.directory`);
   }
   const worker = workerName(c.project as string, Object.keys(envs as object).sort((a, b) => b.length - a.length)[0]!);
   if (worker.length > 63) fail(`project + environment names are too long for a Worker name (${worker})`);
@@ -419,6 +447,37 @@ export function workerSettings(project: Project, env: string): { limits?: Worker
 /** `queues.partitions` of an environment (the environment's value over the project's; default 1). */
 export function queuePartitions(project: Project, env: string): number {
   return envConfig(project, env)?.queues?.partitions ?? project.config.queues?.partitions ?? 1;
+}
+
+/** `ember.json` `directory` contradicts the environment's sticky layout record (catalog §2 "N", §15 row 26). */
+export class DirectoryLayoutError extends Error {
+  override name = "DirectoryLayoutError";
+}
+
+/** An environment's `directory` as ember.json asks it: the environment's keys over the top-level ones (W16). */
+export interface ResolvedDirectory {
+  /** Unset: not asked (an existing environment keeps its layout; a new one starts `global` until slice 8). */
+  layout?: "global" | "buckets";
+  /** Unset: not asked (32 when the environment becomes bucketed). */
+  buckets?: number;
+  paidPlan: boolean;
+}
+
+export function resolveDirectory(project: Project, env: string): ResolvedDirectory {
+  const d = { ...(project.config.directory ?? {}), ...(envConfig(project, env)?.directory ?? {}) };
+  return { ...(d.layout ? { layout: d.layout } : {}), ...(d.buckets !== undefined ? { buckets: d.buckets } : {}), paidPlan: d.paidPlan === true };
+}
+
+/**
+ * ember.json's `directory` against the layout an environment has (catalog §9.1 W7, §9.6 W16): `buckets` asked of a
+ * `global` environment is a pending migration (the line to print; never performed by a deploy), and a bucketed
+ * environment refuses `global` or another N (`DirectoryLayoutError`, naming the fix). Null: nothing to say.
+ */
+export function directoryIntent(want: ResolvedDirectory, have: { layout: "global" | "buckets"; n: number | null }, env: string, fix: string): string | null {
+  if (have.layout === "global") return want.layout === "buckets" ? `pending migration: run \`ember shards directory migrate --env ${env} --yes\` (ember.json asks the buckets layout; this environment is global)` : null;
+  if (want.layout === "global") throw new DirectoryLayoutError(`${env} is bucketed (N = ${have.n}) and ember.json asks the global layout: there is no way back to global. ${fix}`);
+  if (have.n !== null && want.buckets !== undefined && want.buckets !== have.n) throw new DirectoryLayoutError(`${env} is bucketed with N = ${have.n} and ember.json asks directory.buckets = ${want.buckets}: N is fixed once bucketed. ${fix}`);
+  return null;
 }
 
 /** Sets one top-level key of ember.json, keeping the user's key order and the rest of the file as parsed. */

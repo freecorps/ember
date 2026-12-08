@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
 import { buildWorker, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen } from "../codegen/index.ts";
-import { authSettings, queuePartitions, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
+import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
 import { CfClient, CloudflareApiError, resolveToken } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
@@ -133,6 +133,12 @@ export interface DeployOptions {
    * API), and each shard is then asked pinned to that version; otherwise the deploy stops (`E2eeCoverageError`).
    */
   e2eeGuardUrl?: string;
+  /**
+   * `ember shards directory migrate`'s deploy of the layout secret (catalog §9.1 step 4): it runs under the directory
+   * lock `holder` holds, refuses unless the bundle built here is `bundleHash` (the deployed version's, K16's fallback),
+   * and re-checks around its deploy call that its upload is the latest and then the deployed one (§4.1 rule 2).
+   */
+  directory?: { holder: string; bundleHash: string };
 }
 
 /**
@@ -220,6 +226,12 @@ export function workerForm(metadata: WorkerMetadata, code: string, map?: string,
 }
 
 /** The version an unsplit deployment serves (one GET); null when it cannot tell. */
+/** The Worker's most recently uploaded version (null when unreadable: a migration's re-check then refuses). */
+async function latestVersion(client: CfClient, worker: string): Promise<string | null> {
+  const r = await client.request<{ items?: Array<{ id: string }> }>("GET", `/workers/scripts/${worker}/versions?per_page=1`);
+  return r.success ? (r.result?.items?.[0]?.id ?? null) : null;
+}
+
 async function activeVersion(client: CfClient, worker: string): Promise<string | null> {
   const d = await client.request<{ deployments: Array<{ versions: Array<{ version_id: string; percentage: number }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
   const versions = d.success ? (d.result?.deployments?.[0]?.versions ?? []) : [];
@@ -737,10 +749,17 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         worker,
         bundleProtocol: build.directoryProtocol ?? null,
         gradual: opts.gradual !== undefined,
+        ...(opts.directory ? { holder: opts.directory.holder } : {}),
+        want: resolveDirectory(project, env.name),
         readVersion: versionDirectoryReader({ worker, adminToken, url: async () => opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain()), ...(opts.fetch ? { fetch: opts.fetch } : {}) }),
         log,
       });
       for (const [name, text] of Object.entries(dir.secrets)) metadata.bindings.push({ type: "secret_text", name, text });
+    }
+    if (opts.directory) {
+      if (!("exec" in registry)) throw new Error("internal: a directory migration's deploy needs the registry");
+      if (opts.gradual !== undefined) throw new Error("internal: a directory migration deploys to 100%");
+      if (build.sha256 !== opts.directory.bundleHash) throw new Error(`the bundle built here (${build.sha256.slice(0, 12)}) is not the deployed version's (${opts.directory.bundleHash.slice(0, 12)}); nothing was uploaded`);
     }
     for (const step of plan.steps) {
       switch (step.kind) {
@@ -769,9 +788,17 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         case "deploy": {
           if (!versionId) throw new Error("internal: no version to deploy");
           const versions = step.versions.map((v) => ({ ...v, version_id: v.version_id === NEW_VERSION ? versionId! : v.version_id }));
-          await client.call(step.method, step.path, { strategy: "percentage", versions, annotations: { "workers/message": message.slice(0, 100) } });
+          // A migration's stale-upload re-check (catalog §4.1 rule 2): another upload since this one aborts the deploy.
+          if (opts.directory && (await latestVersion(client, worker)) !== versionId) throw new Error(`another version was uploaded after ${versionId}: the migration's deploy stops before deploying it; re-run migrate`);
+          const body = { strategy: "percentage", versions, annotations: { "workers/message": message.slice(0, 100) } };
+          await client.call(step.method, step.path, body);
           log(`  deployed ${versions.map((v) => `${v.version_id.slice(0, 8)}@${v.percentage}%`).join(" + ")}`);
           live = true;
+          // ... and after it: its version must be the deployed one; once more, then stop and report.
+          if (opts.directory && (await activeVersion(client, worker)) !== versionId) {
+            await client.call(step.method, step.path, body);
+            if ((await activeVersion(client, worker)) !== versionId) throw new Error(`${versionId} is not the deployed version after deploying it twice (another deploy ran meanwhile): the migration stops; check \`ember shards directory status\` and re-run migrate`);
+          }
           break;
         }
         case "schedules":
@@ -876,7 +903,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           break;
         }
         case "registry":
-          await registry.recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy });
+          await registry.recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256 });
           if (ssoLink && "exec" in registry) {
             await (registry as unknown as SsoRegistry).exec(
               "INSERT INTO auth_links (project, env, identity_project, identity_url, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (project, env) DO UPDATE SET identity_project = excluded.identity_project, identity_url = excluded.identity_url",
@@ -893,7 +920,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     await verifyDir();
     if (live && !recorded) {
       await registry
-        .recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy })
+        .recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256 })
         .then(() => registry.databaseId && log(`  registry: recorded ${c.project}/${env.name} (the new version is live; a later step failed)`))
         .catch((err: unknown) => log(`  warning: the new version is live but the registry could not record it (${(err as Error).message}); the next deploy's schema rollback check will not know this schema`));
     }
