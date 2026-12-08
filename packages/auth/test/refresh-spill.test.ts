@@ -22,16 +22,24 @@ const count = async (stub: DurableObjectStub, table: string) => Number((await sq
 const floorOf = async (stub: DurableObjectStub) => Number((await sql<{ value: string }>(stub, `SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'feed_floor'`))[0]!.value);
 const pages = async (stub: FeedStub, from: number) => (await stub.invalidations({ from })) as AuthFeedPage[];
 const filter = async (stub: FeedStub, to: number) => (await stub.invalidations({ spill: to })) as AuthFeedSpill | null;
-/** `n` feed rows as the triggers write them, keys `<prefix><x>` (distinct unless `mod`), `at` given (default now). */
-const addRows = (stub: DurableObjectStub, n: number, o: { prefix?: string; at?: number; mod?: number } = {}) =>
+/**
+ * `n` feed rows as the triggers write them, keys `<prefix><x>` (distinct unless `mod`), `at` given (default now);
+ * `random`: keys `s:<32 random hex>`, as session ids are (no locality between neighbouring rows).
+ */
+const addRows = (stub: DurableObjectStub, n: number, o: { prefix?: string; at?: number; mod?: number; random?: boolean } = {}) =>
   sql(
     stub,
-    `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) INSERT INTO "${FEED_TABLE}" (k, at) SELECT ? || (x % CAST(? AS INTEGER)), ? FROM c`,
-    n,
-    o.prefix ?? `s:${rnd()}-`,
-    o.mod ?? 2 ** 40,
+    `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) INSERT INTO "${FEED_TABLE}" (k, at) SELECT ${o.random ? "'s:' || lower(hex(randomblob(16)))" : "? || (x % CAST(? AS INTEGER))"}, ? FROM c`,
+    ...(o.random ? [n] : [n, o.prefix ?? `s:${rnd()}-`, o.mod ?? 2 ** 40]),
     o.at ?? Date.now(),
   );
+/** The filter indexes a folded page recorded (`ix`, 3 bytes each). */
+const ixOf = async (stub: DurableObjectStub) =>
+  (await sql<{ ix: ArrayBuffer | null }>(stub, `SELECT ix FROM "${FOLDED_TABLE}" ORDER BY n`)).flatMap((r) => {
+    if (r.ix === null) return [null];
+    const u = new Uint8Array(r.ix);
+    return Array.from({ length: u.length / 3 }, (_, j) => (u[3 * j]! << 16) | (u[3 * j + 1]! << 8) | u[3 * j + 2]!);
+  });
 
 const fromB64url = (s: string) => Uint8Array.from(atob(s.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
 async function kfOf(stub: FeedStub) {
@@ -70,10 +78,11 @@ describe("folding (§3.3)", () => {
     await addRows(stub, 1);
     expect(await floorOf(stub)).toBe(PAGE_SIZE);
     expect(await sql(stub, `SELECT n FROM "${FOLDED_TABLE}"`)).toEqual([{ n: 0 }]);
-    const spilled = await sql<{ k: string; seq: number; b: number | null }>(stub, `SELECT k, seq, b FROM "${SPILL_TABLE}" ORDER BY seq`);
+    const spilled = await sql<{ k: string; seq: number }>(stub, `SELECT k, seq FROM "${SPILL_TABLE}" ORDER BY seq`);
     expect(spilled.map((r) => r.k).sort()).toEqual([0, 1, 2, 3, 4, 5, 6].map((i) => `u:fold-${i}`).sort());
     expect(spilled.map((r) => r.seq)).toEqual([4089, 4090, 4091, 4092, 4093, 4094, 4095]);
-    expect(spilled.every((r) => r.b === null)).toBe(true);
+    // The page's filter indexes are hashed at the next filter read, not in the writer's transaction.
+    expect(await ixOf(stub)).toEqual([null]);
     expect(Number((await sql<{ s: number }>(stub, `SELECT min(seq) AS s FROM "${FEED_TABLE}"`))[0]!.s)).toBe(PAGE_SIZE);
     expect(await count(stub, FEED_TABLE)).toBe(WINDOW_PAGES * PAGE_SIZE - PAGE_SIZE + 1);
 
@@ -82,7 +91,7 @@ describe("folding (§3.3)", () => {
     expect(await keys.page(p!)).toBe(true);
   });
 
-  it("the filter: one bit per folded key at its index, MAC-valid, pinned to (from, to); b filled at the read", async () => {
+  it("the filter: one bit per folded key at its index, MAC-valid, pinned to (from, to); the page's ix filled at the read", async () => {
     const stub = fresh();
     const keys = await kfOf(stub);
     expect(await filter(stub, 0)).toBeNull();
@@ -97,8 +106,7 @@ describe("folding (§3.3)", () => {
     expect(idx.every((i) => filterHas(bits, i))).toBe(true);
     expect(setBits(bits)).toBe(new Set(idx).size);
     expect(await keys.index("s:never-written")).toBeTypeOf("number");
-    const b = await sql<{ b: number }>(stub, `SELECT b FROM "${SPILL_TABLE}"`);
-    expect(new Set(b.map((r) => r.b))).toEqual(new Set(idx));
+    expect(new Set(await ixOf(stub))).toEqual(new Set(idx));
     // A tampered filter fails its MAC.
     expect(await keys.spill({ ...f, to: f.to + 1 })).toBe(false);
 
@@ -112,6 +120,38 @@ describe("folding (§3.3)", () => {
     // Asked with an older `to`, the DO answers its current filter: the Worker pins by (from, to), never by the question.
     expect((await filter(stub, PAGE_SIZE))!.to).toBe(2 * PAGE_SIZE);
     expect(setBits(fromB64url(g.bits))).toBeGreaterThan(setBits(bits));
+  });
+});
+
+describe("the filter after successive folds", () => {
+  it("is exactly the indexes of every key in the spill, keys folded again in later pages included (a row per page)", async () => {
+    const stub = fresh();
+    const keys = await kfOf(stub);
+    const expectExact = async () => {
+      const f = (await filter(stub, 0))!;
+      expect(await keys.spill(f)).toBe(true);
+      const spilled = await sql<{ k: string }>(stub, `SELECT DISTINCT k FROM "${SPILL_TABLE}"`);
+      const want = new Set(await Promise.all(spilled.map((r) => keys.index(r.k))));
+      const bits = fromB64url(f.bits);
+      expect([...want].every((i) => filterHas(bits, i))).toBe(true);
+      expect(setBits(bits)).toBe(want.size);
+      return f;
+    };
+    // Page 0: keys u:re-0..99 (and filler); the window fills, page 0 folds.
+    await addRows(stub, 100, { prefix: "u:re-" });
+    await addRows(stub, WINDOW_PAGES * PAGE_SIZE - 100);
+    const f1 = await expectExact();
+    expect(f1).toMatchObject({ from: 0, to: PAGE_SIZE });
+    // The same keys again in page 16, new keys after them, then enough rows to fold pages 1–16; a filter is cached between.
+    await addRows(stub, 100, { prefix: "u:re-" });
+    await addRows(stub, PAGE_SIZE, { prefix: "u:new-" });
+    await addRows(stub, 15 * PAGE_SIZE);
+    const f2 = await expectExact();
+    expect(f2.to).toBeGreaterThan(f1.to);
+    // A key folded from two pages has a row in each: deleting the older page (cap, prune) leaves the newer one's.
+    expect(Number((await sql<{ n: number }>(stub, `SELECT count(*) AS n FROM "${SPILL_TABLE}" WHERE k = 'u:re-1'`))[0]!.n)).toBe(2);
+    await addRows(stub, 3 * PAGE_SIZE);
+    await expectExact();
   });
 });
 
@@ -161,38 +201,45 @@ describe("the bounded prune (§3.3)", () => {
     expect(p!.spill).toEqual({ from, to: floor });
   });
 
-  it(`the worst case of one prune call: ${PRUNE_FOLDED_PER_CALL} folded pages out of ${SPILL_CAP_PAGES}, then the filter rebuilt, each within 100 ms`, { timeout: 300_000 }, async () => {
+  it(`the worst case of one prune call: ${PRUNE_FOLDED_PER_CALL} folded pages out of ${SPILL_CAP_PAGES} (random keys), then the filter rebuilt, each within 100 ms`, { timeout: 300_000 }, async () => {
     const stub = fresh();
     const total = (SPILL_CAP_PAGES + WINDOW_PAGES) * PAGE_SIZE;
     const old = Date.now() - 2 * 3600_000;
-    for (let done = 0; done < total; done += 16 * PAGE_SIZE) await addRows(stub, Math.min(16 * PAGE_SIZE, total - done), { at: old });
+    for (let done = 0; done < total; done += 16 * PAGE_SIZE) await addRows(stub, Math.min(16 * PAGE_SIZE, total - done), { at: old, random: true });
     expect(await count(stub, FOLDED_TABLE)).toBe(SPILL_CAP_PAGES);
-    // The first read fills every filter index (2²⁰ HMACs, once per fold in steady state) and the prune drops 16 pages.
+    expect(await count(stub, SPILL_TABLE)).toBe(2 ** 20);
+    // The first read fills every page's indexes (2²⁰ HMACs, once per fold in steady state) and the prune drops 16 pages.
     await filter(stub, 0);
+    expect(await count(stub, FOLDED_TABLE)).toBe(SPILL_CAP_PAGES - PRUNE_FOLDED_PER_CALL);
+    // The exact pages' row hashes (cached per wake) warmed by one read within the same minute: no prune runs.
+    await pages(stub, 0);
     expect(await count(stub, FOLDED_TABLE)).toBe(SPILL_CAP_PAGES - PRUNE_FOLDED_PER_CALL);
     const timed = async (fn: () => Promise<unknown>) => {
       const t0 = Date.now();
       await fn();
       return Date.now() - t0;
     };
-    let base = Infinity;
+    const SAMPLES = 5;
     const prune: number[] = [];
     const rebuild: number[] = [];
-    for (let i = 0; i < 3; i++) {
-      base = Math.min(base, await timed(() => sql(stub, "SELECT 1")));
+    for (let i = 0; i < SAMPLES; i++) {
+      const base = await timed(() => sql(stub, "SELECT 1"));
+      const [folded, rows] = [await count(stub, FOLDED_TABLE), await count(stub, SPILL_TABLE)];
       feedSwitch.offset += 61_000;
-      // One page read: the prune (16 folded pages, ≤ 65,536 spill rows by the seq index), no filter.
-      prune.push(await timed(() => pages(stub, 0)));
-      // The filter of the new range: a scan of ≤ 2²⁰ integers, no HMAC.
-      rebuild.push(await timed(() => filter(stub, 0)));
+      // One page read: the prune (16 folded pages, ≤ 65,536 spill rows, one `seq` range), no filter.
+      prune.push(Math.max(0, (await timed(() => pages(stub, 0))) - base));
+      // The deterministic bounds: exactly 16 folded pages and their rows (≤ 65,536) per call.
+      expect(await count(stub, FOLDED_TABLE)).toBe(folded - PRUNE_FOLDED_PER_CALL);
+      expect(rows - (await count(stub, SPILL_TABLE))).toBe(PRUNE_FOLDED_PER_CALL * PAGE_SIZE);
+      // The filter of the new range: the OR of ≤ 256 pages' indexes (≤ 2²⁰ keys), no HMAC but its MAC.
+      let f: AuthFeedSpill | null = null;
+      rebuild.push(Math.max(0, (await timed(async () => (f = await filter(stub, 0)))) - base));
+      expect(fromB64url(f!.bits).length).toBe(FILTER_BYTES);
     }
-    expect(await count(stub, FOLDED_TABLE)).toBe(SPILL_CAP_PAGES - 4 * PRUNE_FOLDED_PER_CALL);
-    const med = (xs: number[]) => Math.max(0, [...xs].sort((a, b) => a - b)[1]! - base);
-    console.log(`prune call: ${prune.join(", ")} ms; filter rebuild: ${rebuild.join(", ")} ms; round trip ${base} ms`);
-    // The work is what is bounded (asserted above: 16 folded pages per call). The time is measured against the 100 ms
-    // budget and reported (laptop medians in the PR); the assertion keeps 50 ms for a loaded shared runner (#314).
-    expect(med(prune)).toBeLessThanOrEqual(100 + 50);
-    expect(med(rebuild)).toBeLessThanOrEqual(100 + 50);
+    const med = (xs: number[]) => [...xs].sort((a, b) => a - b)[SAMPLES >> 1]!;
+    console.log(`prune call: ${prune.join(", ")} ms (median ${med(prune)}); filter rebuild: ${rebuild.join(", ")} ms (median ${med(rebuild)})`);
+    expect(med(prune)).toBeLessThanOrEqual(100);
+    expect(med(rebuild)).toBeLessThanOrEqual(100);
   });
 
   it("step 3's gate (the prune probe): a grant revoked in an aged exact page stays invalidated while folded pages remain, then feed-floor", async () => {
@@ -217,7 +264,7 @@ describe("the bounded prune (§3.3)", () => {
     expect((await sql(stub, `SELECT seq FROM "${FEED_TABLE}" WHERE k = 's:victim'`)).length).toBe(1);
     // Next call (a minute later): the last folded page leaves, and step 3 runs: the victim's aged page is deleted, the floor
     // passes the grant, and there is no spill range to cover it: `feed-floor`.
-    feedSwitch.offset = 61_000;
+    feedSwitch.offset += 61_000;
     const after = await pages(stub, 0);
     expect(await count(stub, FOLDED_TABLE)).toBe(0);
     expect(after[0]!.spill).toBeNull();

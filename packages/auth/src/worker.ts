@@ -89,7 +89,7 @@ import {
   type FeedPoint,
 } from "./refresh/feed.ts";
 import { grantSubkeys } from "./refresh/mint.ts";
-import { buildSpillFilter, type BuiltFilter } from "./refresh/spill.ts";
+import { buildSpillFilter } from "./refresh/spill.ts";
 import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
 import { answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
@@ -418,7 +418,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #prunedAt = -Infinity;
     #feedKey: { raw: string; kid: string; kf: CryptoKey; kg: CryptoKey } | null = null;
     /** The spill filter of `(ep, kid, from, to)`, built once per spill state (§3.3). */
-    #filter: { id: string; value: Promise<BuiltFilter | null> } | null = null;
+    #filter: { id: string; value: Promise<AuthFeedSpill | null> } | null = null;
 
     constructor(ctx: DurableObjectState, env: AuthEnv, opts?: { deferBoot?: boolean }) {
       super(ctx, env);
@@ -697,24 +697,22 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       });
     }
 
-    /** The spill filter (§3.3), built once per `(ep, kid, from, to)`, extended from the last one after folds; null when nothing is folded. */
+    /** The spill filter (§3.3), built once per `(ep, kid, from, to)`; null when nothing is folded. */
     async #spillFilter(point: FeedPoint): Promise<AuthFeedSpill | null> {
       if (!point.spill) return null;
       const { kid, kf } = await this.#feed();
       const idOf = (f: { ep: string; kid: string; from: number; to: number }) => `${f.ep} ${f.kid} ${f.from} ${f.to}`;
       const id = idOf({ ep: point.ep, kid, ...point.spill });
-      if (this.#filter?.id === id) return (await this.#filter.value)?.filter ?? null;
-      // Feed reads are serialized (`#feedRead`): the last build has settled by now.
-      const prev = this.#filter ? await this.#filter.value.catch(() => null) : null;
-      const value = buildSpillFilter({ sql: this.ctx.storage.sql, kf, kid, safe: this.#safe, now: this.#now(), transaction: (fn) => this.ctx.storage.transactionSync(fn), prev });
+      if (this.#filter?.id === id) return this.#filter.value;
+      const value = buildSpillFilter({ sql: this.ctx.storage.sql, kf, kid, safe: this.#safe, now: this.#now(), transaction: (fn) => this.ctx.storage.transactionSync(fn) });
       this.#filter = { id, value };
       const built = await value.catch((e: unknown) => {
         this.#filter = null;
         throw e;
       });
       // Built for the state it read, which a fold during its awaits may have moved past `id`: cached under its own range.
-      if (built && idOf(built.filter) !== id) this.#filter = { id: idOf(built.filter), value: Promise.resolve(built) };
-      return built?.filter ?? null;
+      if (built && idOf(built) !== id) this.#filter = { id: idOf(built), value: Promise.resolve(built) };
+      return built;
     }
 
     /**

@@ -1,31 +1,31 @@
 /**
  * The spill filter (docs/design/auth-refresh.md §3.3, slice b3): a 2²³-bit filter (1 MiB) over the keys folded out of
- * the exact window, `{ ep, kid, from, to, bits, mac }`, pinned by the pages' `spill` range. Each key's bit is its
- * filter index `b`, which the DO fills at the first read after the fold (one HMAC per key) and keeps in the spill row,
- * so a rebuild after any change is a scan of integers, no HMAC.
+ * the exact window, `{ ep, kid, from, to, bits, mac }`, pinned by the pages' `spill` range. Each folded page keeps the
+ * filter indexes of its keys (`ix`, 3 bytes each), hashed once at the first read after its fold (one HMAC per key), so
+ * the filter is the OR of at most 256 pages' indexes: no HMAC and no per-key row read after the fold.
  *
  * No Cloudflare API: the DO hands its `ctx.storage.sql` (Node tests: `node:sqlite`).
  */
 import type { SqlLike } from "../ddl.ts";
-import { hashRowKey, readFeedPoint, SPILL_TABLE, type AuthFeedSpill, type SafePoint } from "./feed.ts";
+import { FOLDED_TABLE, hashRowKey, PAGE_SIZE, readFeedPoint, SPILL_TABLE, type AuthFeedSpill, type SafePoint } from "./feed.ts";
 
 /** Bits of the filter index: 2²³ bits, 1 MiB. */
 export const FILTER_BITS = 23;
 export const FILTER_BYTES = 2 ** FILTER_BITS / 8;
-/** Keys hashed per batch while the indexes are filled. */
-const FILL_BATCH = 4096;
-/** Fill rounds before a read gives up (each round takes what folded meanwhile: 2²⁰ keys at most, 256 batches). */
-const FILL_ROUNDS = 320;
+/** Pages indexed per transaction while a read fills the folds since the last one. */
+const FILL_PAGES = 4;
+/** Fill rounds before a read gives up (each round takes what folded meanwhile: 256 pages at most). */
+const FILL_ROUNDS = 128;
 
 const q = (s: string) => `"${s.replaceAll('"', '""')}"`;
 const utf8 = new TextEncoder();
 
 /**
- * A key's filter index: the first 23 bits of its row hash `Kf(k)[0..12]` (big-endian), the same hash the pages carry,
- * so the Worker derives it from `Kf("s:" + sid)` and `Kf("u:" + sub)` with no other key.
+ * A key's filter index: the first 23 bits, big-endian, of its row hash `Kf(k)[0..12]` (the 24 bits of bytes 0–2 shifted
+ * right by one), the same hash the pages carry, so the Worker derives it from `Kf("s:" + sid)` and `Kf("u:" + sub)`.
  */
 export function filterIndex(h: Uint8Array): number {
-  return (h[0]! << 15) | (h[1]! << 7) | (h[2]! >> 1);
+  return ((h[0]! << 16) | (h[1]! << 8) | h[2]!) >>> 1;
 }
 
 /** Whether bit `i` is set in `bits` (bit `i` is `0x80 >> (i % 8)` of byte `i / 8`). */
@@ -38,40 +38,64 @@ export function spillMacInput(f: Omit<AuthFeedSpill, "mac">): Uint8Array<ArrayBu
   return utf8.encode(JSON.stringify(["ember/feed-spill/v1", f.ep, f.kid, f.from, f.to, f.bits])) as Uint8Array<ArrayBuffer>;
 }
 
-const b64url = (bytes: Uint8Array) => {
-  let s = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-};
+const ALPHABET = utf8.encode("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+const ascii = new TextDecoder();
+/** base64url without padding, written into one byte buffer (a 1 MiB filter: one allocation, no string concatenation). */
+export function b64urlBytes(bytes: Uint8Array): string {
+  const n = bytes.length;
+  const out = new Uint8Array(Math.ceil((n * 4) / 3));
+  let o = 0;
+  let i = 0;
+  for (; i + 2 < n; i += 3) {
+    const v = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+    out[o++] = ALPHABET[v >>> 18]!;
+    out[o++] = ALPHABET[(v >>> 12) & 63]!;
+    out[o++] = ALPHABET[(v >>> 6) & 63]!;
+    out[o++] = ALPHABET[v & 63]!;
+  }
+  if (i < n) {
+    const v = (bytes[i]! << 16) | ((bytes[i + 1] ?? 0) << 8);
+    out[o++] = ALPHABET[v >>> 18]!;
+    out[o++] = ALPHABET[(v >>> 12) & 63]!;
+    if (i + 1 < n) out[o++] = ALPHABET[(v >>> 6) & 63]!;
+  }
+  return ascii.decode(out.subarray(0, o));
+}
 
-/** Fills `b` for every spill row that lacks it (the keys of the folds since the last read). Answers the keys hashed. */
+/** Fills `ix` for every folded page that lacks it (the folds since the last read). Answers the pages indexed. */
 async function fillIndexes(sql: SqlLike, kf: CryptoKey, transaction: (fn: () => void) => void): Promise<number> {
-  let hashed = 0;
+  let filled = 0;
   for (let round = 0; round < FILL_ROUNDS; round++) {
-    const keys = sql.exec(`SELECT k FROM ${q(SPILL_TABLE)} WHERE b IS NULL LIMIT ?`, FILL_BATCH).toArray().map((r) => String(r.k));
-    if (!keys.length) return hashed;
-    const idx = await Promise.all(keys.map(async (k) => filterIndex(await hashRowKey(kf, k))));
-    // A row folded again meanwhile kept its `b` (null) and its key: the index is the key's, whatever its `seq`.
-    transaction(() => keys.forEach((k, i) => sql.exec(`UPDATE ${q(SPILL_TABLE)} SET b = ? WHERE k = ? AND b IS NULL`, idx[i]!, k)));
-    hashed += keys.length;
+    const pages = sql.exec(`SELECT n FROM ${q(FOLDED_TABLE)} WHERE ix IS NULL ORDER BY n LIMIT ?`, FILL_PAGES).toArray().map((r) => Number(r.n));
+    if (!pages.length) return filled;
+    const built = await Promise.all(
+      pages.map(async (n) => {
+        // A folded page never changes: its rows are what the fold wrote (the cap or the prune may delete it meanwhile).
+        const keys = sql.exec(`SELECT k FROM ${q(SPILL_TABLE)} WHERE seq >= ? AND seq < ?`, n * PAGE_SIZE, (n + 1) * PAGE_SIZE).toArray();
+        const ix = new Uint8Array(keys.length * 3);
+        await Promise.all(
+          keys.map(async (r, j) => {
+            const i = filterIndex(await hashRowKey(kf, String(r.k)));
+            ix[3 * j] = i >>> 16;
+            ix[3 * j + 1] = (i >>> 8) & 255;
+            ix[3 * j + 2] = i & 255;
+          }),
+        );
+        return [n, ix] as const;
+      }),
+    );
+    transaction(() => built.forEach(([n, ix]) => sql.exec(`UPDATE ${q(FOLDED_TABLE)} SET ix = ? WHERE n = ? AND ix IS NULL`, ix.buffer, n)));
+    filled += pages.length;
   }
   throw new Error("auth: the spill's filter indexes could not be filled");
 }
 
-/** A built filter with its bits, which the next build extends when only folds happened since (same `from`). */
-export interface BuiltFilter {
-  filter: AuthFeedSpill;
-  bits: Uint8Array;
-}
-
 /**
- * The current spill filter, or null when nothing is folded. The range and the bits are read in one synchronous step
- * after the indexes are filled; a fold between the two (writes run during the hashing awaits) leaves a row without its
- * index, and the read starts over. The bits come from one aggregate read of `b` (a scan of integers, no HMAC). With
- * `prev`, a filter of the same epoch, `kid` and `from` and an older `to`, only the keys folded since are read, through
- * the index on `seq`: keys leave the spill only below `from` (the cap, the prune), so `from` unchanged means none left.
- * The caller serializes it with the other feed reads and caches it by `(ep, kid, from, to)`, which every change to the
- * spill moves (a fold moves `to`, the cap and the prune move `from`).
+ * The current spill filter, or null when nothing is folded. The pages' indexes are filled first (the only HMACs);
+ * then, in one synchronous step, the range is read and every folded page's `ix` OR-ed into the bits. A fold between the
+ * two (writes run during the hashing awaits) leaves a page without its `ix`, and the read starts over. The caller
+ * serializes it with the other feed reads and caches it by `(ep, kid, from, to)`, which every change to the spill moves
+ * (a fold moves `to`, the cap and the prune move `from`).
  */
 export async function buildSpillFilter(o: {
   sql: SqlLike;
@@ -80,22 +104,27 @@ export async function buildSpillFilter(o: {
   safe: SafePoint;
   now: number;
   transaction: (fn: () => void) => void;
-  prev?: BuiltFilter | null;
-}): Promise<BuiltFilter | null> {
+}): Promise<AuthFeedSpill | null> {
   for (let attempt = 0; attempt < 8; attempt++) {
     await fillIndexes(o.sql, o.kf, o.transaction);
     const p = readFeedPoint(o.sql, o.safe, o.now);
     if (!p.spill) return null;
-    const pf = o.prev?.filter;
-    const extend = !!pf && pf.ep === p.ep && pf.kid === o.kid && pf.from === p.spill.from && pf.to <= p.spill.to;
-    const r = o.sql
-      .exec(`SELECT json_group_array(b) AS a, count(*) - count(b) AS missing FROM ${q(SPILL_TABLE)}${extend ? " WHERE seq >= ?" : ""}`, ...(extend ? [pf!.to] : []))
-      .toArray()[0]!;
-    if (Number(r.missing) > 0) continue;
-    const bits = extend ? o.prev!.bits.slice() : new Uint8Array(FILTER_BYTES);
-    for (const i of JSON.parse(String(r.a)) as number[]) bits[i >> 3] = bits[i >> 3]! | (0x80 >> (i & 7));
-    const f = { ep: p.ep, kid: o.kid, from: p.spill.from, to: p.spill.to, bits: b64url(bits) };
-    return { filter: { ...f, mac: b64url(new Uint8Array(await crypto.subtle.sign("HMAC", o.kf, spillMacInput(f)))) }, bits };
+    const bits = new Uint8Array(FILTER_BYTES);
+    let missing = false;
+    for (const r of o.sql.exec(`SELECT ix FROM ${q(FOLDED_TABLE)} WHERE n >= ?`, p.spill.from / PAGE_SIZE).toArray()) {
+      if (r.ix === null) {
+        missing = true;
+        break;
+      }
+      const ix = new Uint8Array(r.ix as ArrayBuffer);
+      for (let j = 0; j < ix.length; j += 3) {
+        const i = (ix[j]! << 16) | (ix[j + 1]! << 8) | ix[j + 2]!;
+        bits[i >> 3] = bits[i >> 3]! | (0x80 >> (i & 7));
+      }
+    }
+    if (missing) continue;
+    const f = { ep: p.ep, kid: o.kid, from: p.spill.from, to: p.spill.to, bits: b64urlBytes(bits) };
+    return { ...f, mac: b64urlBytes(new Uint8Array(await crypto.subtle.sign("HMAC", o.kf, spillMacInput(f)))) };
   }
   throw new Error("auth: the spill kept changing while its filter was read");
 }
