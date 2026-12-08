@@ -59,6 +59,32 @@ export interface ResolveOptions {
    * `customRules` entry and a catch-all `/**` skip such requests (the router still answers them, 404).
    */
   routable?: (request: Request) => boolean | Promise<boolean>;
+  /**
+   * Called by an after-hook of `/token` and `/get-session` with the session Better Auth answered with (the Auth DO's
+   * grant issuance, docs/design/auth-refresh.md §2.2 step 2): the slid one after a slide. The Auth DO scopes it to the
+   * request it handles: `wanted()` is false outside it, and the hook then does nothing.
+   */
+  captureSession?: SessionCapture;
+}
+
+export interface SessionCapture {
+  wanted(): boolean;
+  /** `request`: the hook context's (`ctx.request`), which a nested `auth.api` call made inside the request lacks. */
+  capture(c: CapturedSession, request: Request | undefined): void;
+}
+
+/** What the session plugin's after-hook captures for a grant (§2.2): the row Better Auth used, and how it slides. */
+export interface CapturedSession {
+  path: string;
+  session: { id: string; token: string; userId: string; expiresAt: number };
+  /** `dontRememberMe`, `disableSessionRefresh` or `deferSessionRefresh`: Better Auth never slides it on a GET. */
+  neverSlides: boolean;
+  /** Seconds (`session.expiresIn`, `session.updateAge`). */
+  expiresIn: number;
+  updateAge: number;
+  /** The cookie-cache cookie's name (`session_data`, with its secure prefix), and its strategy. */
+  sessionDataCookie: string;
+  cookieStrategy: "compact" | "jwe";
 }
 
 export { RATE_LIMIT_IP_HEADERS };
@@ -164,7 +190,7 @@ export function strictSessionRequest(request: Request, basePath: string): Reques
  *   revoked, the user banned or removed). These endpoints run in the Auth DO next to its SQLite, so the read is local.
  *   Over HTTP the Auth DO also puts the flag in the URL (`strictSessionRequest`), for the hooks that run before this.
  */
-function emberSessionPlugin(): BetterAuthPlugin {
+function emberSessionPlugin(capture?: SessionCapture): BetterAuthPlugin {
   return {
     id: "ember-session",
     hooks: {
@@ -174,6 +200,7 @@ function emberSessionPlugin(): BetterAuthPlugin {
           handler: createAuthMiddleware(async (ctx) => ({ context: { query: { ...ctx.query, disableCookieCache: true } } })),
         },
       ],
+      ...(capture ? { after: [{ matcher: (ctx: { path?: string }) => MINTS_JWT.has(ctx.path ?? ""), handler: createAuthMiddleware(async (ctx) => captureHook(ctx, capture)) }] } : {}),
     },
     endpoints: {
       [EMBER_SESSION_ENDPOINT]: createAuthEndpoint.serverOnly({ method: "GET", requireHeaders: true }, async (ctx) =>
@@ -181,6 +208,48 @@ function emberSessionPlugin(): BetterAuthPlugin {
       ),
     },
   } as BetterAuthPlugin;
+}
+
+type HookCtx = Parameters<Parameters<typeof createAuthMiddleware>[0]>[0];
+
+const sessionRow = (v: unknown): CapturedSession["session"] | null => {
+  const s = (v as { session?: Record<string, unknown> } | null | undefined)?.session;
+  if (!s || typeof s.id !== "string" || typeof s.token !== "string" || typeof s.userId !== "string") return null;
+  const exp = s.expiresAt instanceof Date ? s.expiresAt.getTime() : new Date(String(s.expiresAt)).getTime();
+  return Number.isFinite(exp) ? { id: s.id, token: s.token, userId: s.userId, expiresAt: exp } : null;
+};
+
+/**
+ * The session Better Auth answered with: on `/token`, `ctx.context.session` (`getSessionFromCtx` stores the slid one
+ * there); on `/get-session`, the answer itself, which holds the slid session where `ctx.context.session` keeps the row
+ * it read (`session.mjs`).
+ */
+async function captureHook(ctx: HookCtx, capture: SessionCapture): Promise<void> {
+  if (!capture.wanted()) return;
+  const c = ctx.context as unknown as {
+    session?: unknown;
+    returned?: unknown;
+    sessionConfig: { expiresIn: number; updateAge: number };
+    options: BetterAuthOptions;
+    authCookies: { sessionData: { name: string }; dontRememberToken: { name: string } };
+    secret: string;
+  };
+  const session = (ctx.path === "/get-session" ? sessionRow(c.returned) : null) ?? sessionRow(c.session);
+  if (!session) return;
+  const dontRememberMe = await ctx.getSignedCookie(c.authCookies.dontRememberToken.name, c.secret).catch(() => null);
+  const o = c.options.session as { disableSessionRefresh?: boolean; deferSessionRefresh?: boolean; cookieCache?: { strategy?: string } } | undefined;
+  capture.capture(
+    {
+    path: ctx.path ?? "",
+    session,
+    neverSlides: !!dontRememberMe || !!o?.disableSessionRefresh || !!o?.deferSessionRefresh,
+    expiresIn: c.sessionConfig.expiresIn,
+    updateAge: c.sessionConfig.updateAge,
+    sessionDataCookie: c.authCookies.sessionData.name,
+    cookieStrategy: o?.cookieCache?.strategy === "jwe" ? "jwe" : "compact",
+    },
+    ctx.request,
+  );
 }
 
 export function assertProjectName(project: string) {
@@ -244,7 +313,7 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
     }) as unknown as BetterAuthPlugin,
   );
   if (!plugins.some((p) => p.id === "bearer")) plugins.push(bearer() as unknown as BetterAuthPlugin);
-  plugins.push(emberSessionPlugin());
+  plugins.push(emberSessionPlugin(r.captureSession));
 
   const cookieCache = options.session?.cookieCache;
   const strategy = cookieCache?.strategy ?? "compact";

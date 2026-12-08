@@ -164,9 +164,8 @@ describe("mode authority (D-b8)", () => {
     const { c } = await signedUp(name);
     const ep = await epochOf(stub);
     const kid = (await stub.signingKey()).grant.kid;
-    // b3's spill tables, as a later release would leave them.
-    await sql(stub, `CREATE TABLE "_ember_auth_feed_spill" (k TEXT PRIMARY KEY, seq INTEGER, b INTEGER)`);
-    await sql(stub, `CREATE TABLE "_ember_auth_feed_folded" (n INTEGER PRIMARY KEY, max_at INTEGER)`);
+    // The spill tables (b3) are there with the feed.
+    expect((await feedObjects(stub)).map((o) => o.name)).toEqual(expect.arrayContaining(["_ember_auth_feed_spill", "_ember_auth_feed_folded"]));
     expect((await feedObjects(stub)).length).toBeGreaterThan(6);
 
     feedSwitch.on = false;

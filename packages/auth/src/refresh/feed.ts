@@ -2,8 +2,9 @@
  * The invalidation feed on the Auth DO (docs/design/auth-refresh.md §3, slice b2): the table and the triggers that write
  * it in the same transaction as every change a grant depends on (§3.1), the safe point (§3.2), the epoch and its real
  * gaps, who serves the mode (D-b8), the claims version record (§2.6, D-b10, D-b19, D-b21), pages and their MACs, the
- * in-memory index of hashed rows, and the exact-page prune that never deletes `page(head)` (§3.3, D-b16). The spill
- * (folding, the cap trigger, the filter) is slice b3's.
+ * in-memory index of hashed rows, and the exact-page prune that never deletes `page(head)` (§3.3, D-b16). Slice b3:
+ * the spill (§3.3): its tables, the fold trigger with its cap, folded pages, and the bounded prune (step 1 before b2's
+ * step 3); the filter is in `spill.ts`.
  *
  * No Cloudflare API: the DO hands its `ctx.storage.sql` (Node tests: `node:sqlite`).
  */
@@ -35,8 +36,25 @@ export const CLAIMS_VERSION_META = "claims_version";
 const TRIGGER_PREFIX = "_ember_feed_";
 /** `session(expiresAt)`, for the bounded live count of `claimsRollout: "auto"` (§2.6, D-b21). Created with the feed. */
 export const SESSION_EXPIRY_INDEX = "_ember_feed_session_expiresAt_idx";
-/** Slice b3's spill tables: a mode-off boot drops them with the feed already (D-b8). */
-const SPILL_TABLES = ["_ember_auth_feed_spill", "_ember_auth_feed_folded"];
+/**
+ * The spill (§3.3): per folded page, one row per key written in it, `seq` (the primary key: the table is its own index
+ * on `seq`) that key's newest write in the page. No index on `k`: the prune and the cap delete a range of `seq`, which
+ * costs a range of one B-tree, never a seek per random key; a key folded from several pages has a row in each.
+ */
+export const SPILL_TABLE = "_ember_auth_feed_spill";
+/**
+ * Folded pages still in the spill: page number, its newest row's `at`, and `ix`, the filter indexes of its keys (3 bytes
+ * each, big-endian), filled at the first filter read after the fold, with `kid`, the grant key whose `Kf` computed them:
+ * the filter is the OR of every page's `ix` under the current `kid` (a page filled under another is filled again).
+ */
+export const FOLDED_TABLE = "_ember_auth_feed_folded";
+const SPILL_TABLES = [SPILL_TABLE, FOLDED_TABLE];
+/** Exact pages the table keeps (§3.3): 16, 65,536 rows. */
+export const WINDOW_PAGES = 16;
+/** Folded pages the spill keeps at most (§3.3, the fold trigger's cap): 256, so never more than 2²⁰ keys. */
+export const SPILL_CAP_PAGES = 256;
+/** Folded pages one prune call removes at most (§3.3 step 1): ≤ 65,536 spill rows. */
+export const PRUNE_FOLDED_PER_CALL = 16;
 
 const q = (s: string) => `"${s.replaceAll('"', '""')}"`;
 const one = (sql: SqlLike, query: string, ...p: unknown[]) => sql.exec(query, ...p).toArray()[0];
@@ -82,7 +100,7 @@ export interface AuthFeedPage {
   at: number;
   /** First `seq` of the oldest exact page. */
   floor: number;
-  /** The spill's range; null until slice b3. */
+  /** The spill's range `[from, to)` (`to` = `floor`), or null when nothing is folded: the filter this page pins (§3.3). */
   spill: { from: number; to: number } | null;
   cv: string;
   cvAt: number;
@@ -184,6 +202,32 @@ export function feedDDL(options: BetterAuthOptions, ignore: FeedSettings["ignore
   if (uChanged.length) trigger("user_upd", "AFTER UPDATE", user.name, uChanged.join(" OR "), both("u:", uid));
   trigger("user_del", "AFTER DELETE", user.name, null, insert(`'u:' || OLD.${uid}`));
 
+  // The spill (§3.3): the fold trigger on the first row of a page past the window folds every older page into the spill
+  // (each key once per page, at its newest `seq` there), records the folded pages, deletes them and moves the floor;
+  // then the cap keeps the newest `SPILL_CAP_PAGES` folded pages and drops the spill rows below the oldest one (a `seq`
+  // range). In the same transaction as the write, so it runs in every release that has the table, whether it prunes or
+  // not. No CTE: SQLite allows none in a trigger.
+  create.push(
+    `CREATE TABLE IF NOT EXISTS ${q(SPILL_TABLE)} (seq INTEGER PRIMARY KEY, k TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS ${q(FOLDED_TABLE)} (n INTEGER PRIMARY KEY, max_at INTEGER NOT NULL, ix BLOB, kid TEXT)`,
+  );
+  const keep = `(NEW.seq / ${PAGE_SIZE} - ${WINDOW_PAGES - 1}) * ${PAGE_SIZE}`;
+  const floorNow = `(SELECT CAST("value" AS INTEGER) FROM ${META} WHERE "key" = '${FLOOR_META}')`;
+  trigger(
+    "fold",
+    "AFTER INSERT",
+    FEED_TABLE,
+    `NEW.seq / ${PAGE_SIZE} - ${WINDOW_PAGES - 1} > ${floorNow} / ${PAGE_SIZE}`,
+    [
+      `INSERT OR REPLACE INTO ${q(FOLDED_TABLE)} (n, max_at) SELECT seq / ${PAGE_SIZE}, max(at) FROM ${q(FEED_TABLE)} WHERE seq < ${keep} GROUP BY seq / ${PAGE_SIZE}`,
+      `INSERT INTO ${q(SPILL_TABLE)} (seq, k) SELECT max(seq), k FROM ${q(FEED_TABLE)} WHERE seq < ${keep} GROUP BY seq / ${PAGE_SIZE}, k`,
+      `DELETE FROM ${q(FEED_TABLE)} WHERE seq < ${keep}`,
+      `UPDATE ${META} SET "value" = CAST(${keep} AS TEXT) WHERE "key" = '${FLOOR_META}'`,
+      `DELETE FROM ${q(FOLDED_TABLE)} WHERE n < (SELECT min(n) FROM (SELECT n FROM ${q(FOLDED_TABLE)} ORDER BY n DESC LIMIT ${SPILL_CAP_PAGES}))`,
+      `DELETE FROM ${q(SPILL_TABLE)} WHERE seq < (SELECT min(n) FROM ${q(FOLDED_TABLE)}) * ${PAGE_SIZE}`,
+    ].join("; "),
+  );
+
   const jwks = t("jwks");
   if (jwks) {
     const kid = q(col(jwks, "id")!);
@@ -218,9 +262,16 @@ const tableExists = (sql: SqlLike, name: string) => !!one(sql, `SELECT 1 AS x FR
  * missing, or a coverage version different from `FEED_COVERAGE` (in either direction). A table `migrate()` rebuilds
  * later in the same boot drops its triggers without a gap: they are re-created before any event.
  */
+const spillShaped = (sql: SqlLike) =>
+  Number(one(sql, `SELECT count(*) AS n FROM pragma_table_info(?) WHERE name IN ('ix', 'kid')`, FOLDED_TABLE)?.n) === 2 &&
+  !one(sql, `SELECT 1 AS x FROM pragma_table_info(?) WHERE name = 'b'`, SPILL_TABLE);
+
 export function feedGap(sql: SqlLike, ddl: FeedDDL): boolean {
   if (!metaExists(sql) || readMeta(sql, EPOCH_META) === null || readMeta(sql, COVERAGE_META) !== String(FEED_COVERAGE)) return true;
   if (!tableExists(sql, FEED_TABLE)) return true;
+  // A spill table missing next to the feed (a partial restore, tampering, the b2 era), or of another shape (an earlier
+  // build under the test flag): pages would name a range its filter no longer covers.
+  if (!tableExists(sql, SPILL_TABLE) || !tableExists(sql, FOLDED_TABLE) || !spillShaped(sql)) return true;
   const have = feedTriggers(sql);
   return [...ddl.triggers.keys()].some((name) => !have.has(name));
 }
@@ -230,7 +281,8 @@ export function feedCurrent(sql: SqlLike, ddl: FeedDDL): boolean {
   const have = feedTriggers(sql);
   if (have.size !== ddl.triggers.size) return false;
   for (const [name, stmt] of ddl.triggers) if (have.get(name) !== stmt) return false;
-  return !!one(sql, `SELECT 1 AS x FROM sqlite_master WHERE type = 'index' AND name = ?`, SESSION_EXPIRY_INDEX);
+  // The fold trigger writes both spill tables: one missing would fail every feed write.
+  return sql.exec(`SELECT name FROM sqlite_master WHERE name IN (?, ?, ?)`, SESSION_EXPIRY_INDEX, SPILL_TABLE, FOLDED_TABLE).toArray().length === 3 && spillShaped(sql);
 }
 
 const b64url = (bytes: Uint8Array) => {
@@ -247,7 +299,8 @@ const b64url = (bytes: Uint8Array) => {
  */
 export function installFeed(sql: SqlLike, ddl: FeedDDL, gap: boolean): { epoch: string; created: boolean } {
   for (const name of feedTriggers(sql).keys()) sql.exec(`DROP TRIGGER IF EXISTS ${q(name)}`);
-  if (gap) sql.exec(`DROP TABLE IF EXISTS ${q(FEED_TABLE)}`);
+  // A new `seq` space: the spill of the old one goes with it.
+  if (gap) for (const t of [FEED_TABLE, ...SPILL_TABLES]) sql.exec(`DROP TABLE IF EXISTS ${q(t)}`);
   for (const stmt of ddl.create) sql.exec(stmt);
   for (const stmt of ddl.triggers.values()) sql.exec(stmt);
   let epoch = gap ? null : readMeta(sql, EPOCH_META);
@@ -409,7 +462,20 @@ export interface FeedPoint {
   head: number;
   at: number;
   floor: number;
+  /** The spill's range `[from, to)`, `to` = `floor`; null with no folded page (§3.3). */
+  spill: { from: number; to: number } | null;
   record: ClaimsVersionRecord;
+}
+
+/**
+ * The spill's range: from the first `seq` of the oldest folded page still kept to the floor (folded pages are always
+ * contiguous below the floor: a fold adds the pages just below the new floor, the cap and the prune drop the oldest).
+ * A folded page holds at least one row, so a page that had none (every row rolled back) leaves `from` above it: a grant
+ * there is `feed-floor`, never covered by keys that were not folded.
+ */
+export function readSpillRange(sql: SqlLike, floor: number): { from: number; to: number } | null {
+  const r = one(sql, `SELECT min(n) AS n FROM ${q(FOLDED_TABLE)}`);
+  return r?.n === null || r?.n === undefined ? null : { from: Number(r.n) * PAGE_SIZE, to: floor };
 }
 
 export function readFeedPoint(sql: SqlLike, safe: SafePoint, now: number): FeedPoint {
@@ -417,7 +483,15 @@ export function readFeedPoint(sql: SqlLike, safe: SafePoint, now: number): FeedP
   const ep = readMeta(sql, EPOCH_META);
   const record = readClaimsVersion(sql);
   if (ep === null || record === null) throw new Error("auth: the feed is not installed");
-  return { ep, head, at, floor: Number(readMeta(sql, FLOOR_META) ?? 0), record };
+  const floor = Number(readMeta(sql, FLOOR_META) ?? 0);
+  return { ep, head, at, floor, spill: readSpillRange(sql, floor), record };
+}
+
+/** Whether the floor, the spill's start and the epoch are still the point's (a fold or a prune since makes it stale). */
+export function pointCurrent(sql: SqlLike, p: FeedPoint): boolean {
+  const floor = Number(readMeta(sql, FLOOR_META) ?? 0);
+  const spill = readSpillRange(sql, floor);
+  return floor === p.floor && readMeta(sql, EPOCH_META) === p.ep && spill?.from === p.spill?.from && spill?.to === p.spill?.to;
 }
 
 const utf8 = new TextEncoder();
@@ -515,11 +589,13 @@ export class FeedPointStale extends Error {
  */
 export async function buildPages(o: { sql: SqlLike; index: FeedIndex; kf: CryptoKey; kid: string; point: FeedPoint; from: number; max?: number }): Promise<AuthFeedPage[]> {
   const { point: p } = o;
-  if (Number(readMeta(o.sql, FLOOR_META) ?? 0) !== p.floor || readMeta(o.sql, EPOCH_META) !== p.ep) throw new FeedPointStale();
   const last = pageOf(p.head);
   const first = Math.min(Math.max(o.from, pageOf(p.floor)), last);
   const out: AuthFeedPage[] = [];
   for (let n = first; n <= last && out.length < (o.max ?? MAX_PAGES); n++) {
+    // Checked right before each page's rows are read (`records` reads them before its first await): a fold or a prune
+    // between two pages (writes run during the hashing awaits) may have deleted this one, which would be signed empty.
+    if (!pointCurrent(o.sql, p)) throw new FeedPointStale();
     const recs = await o.index.records(o.sql, o.kf, `${p.ep} ${o.kid}`, n, p.head);
     const r = p.record;
     out.push(
@@ -531,7 +607,7 @@ export async function buildPages(o: { sql: SqlLike; index: FeedIndex; kf: Crypto
         head: p.head,
         at: p.at,
         floor: p.floor,
-        spill: null,
+        spill: p.spill,
         cv: r.cv,
         cvAt: r.cvAt,
         cvW: r.cvW,
@@ -546,28 +622,59 @@ export async function buildPages(o: { sql: SqlLike; index: FeedIndex; kf: Crypto
   return out;
 }
 
-/** Exact pages one prune call deletes at most (§3.3's per-call bound; b3 measures the worst case against 100 ms). */
+/**
+ * Exact pages one prune call deletes at most (§3.3 step 3's per-call bound). Since b3 the fold keeps
+ * `page(head) − page(floor) ≤ 15`, so this bound is implied by the window and never binds; kept for a window change.
+ */
 export const PRUNE_PAGES_PER_CALL = 16;
 
+/** What one prune call did: the floor after it, and whether the spill changed (its filter must be rebuilt). */
+export interface PruneResult {
+  floor: number;
+  spillChanged: boolean;
+}
+
 /**
- * The exact-page prune (§3.3 step 3; steps 1–2 are the spill's, slice b3, and no folded page exists before it): from the
- * floor up, each page below `page(head)` whose newest row is older than `retentionMs` is deleted whole, stopping at the
- * first page with a recent row and after `PRUNE_PAGES_PER_CALL` pages. Each page is read by its `seq` range (the primary
- * key), at most `PAGE_SIZE` rows, so a call reads and deletes at most `PRUNE_PAGES_PER_CALL · PAGE_SIZE` rows.
- * **`page(head)` is never deleted** (D-b16): the next row lands in it again. `floor` only moves up. The caller runs it
- * in one transaction. Answers the floor.
+ * The bounded prune (§3.3), in order; the caller runs it in one transaction:
+ * 1. folded pages whose newest row is older than `retentionMs` leave the spill, oldest first, stopping at the first
+ *    recent one and after `PRUNE_FOLDED_PER_CALL` pages: the spill rows below the oldest folded page left are deleted
+ *    (a range of the `seq` primary key: ≤ 65,536 rows, no per-key index to update), all of them when none is left. A
+ *    key also written in a newer page has a row there too, so `[spill.from, floor)` has no hole. Stopping at the first
+ *    recent page is exact while `max_at` grows with `n` (rows commit in `seq` order, D-b7's safe point); a page out of
+ *    order would only delay the older ones by at most `retentionMs`, never delete a recent one;
+ * 2. (the cap of `SPILL_CAP_PAGES` folded pages is the fold trigger's);
+ * 3. **only when no folded page remains**, exact pages below `page(head)` whose newest row is older than `retentionMs`
+ *    are deleted whole, from the floor up, stopping at the first page with a recent row and after
+ *    `PRUNE_PAGES_PER_CALL` pages. Step 3 moves the floor without folding: with folded pages left, it would stretch
+ *    `[spill.from, floor)` over keys that were never folded (seeded bug 32).
+ *
+ * Each exact page is read by its `seq` range (the primary key). **`page(head)` is never deleted** (D-b16): the next row
+ * lands in it again. `floor` only moves up.
  */
-export function pruneFeed(sql: SqlLike, o: { head: number; retentionMs: number; now: number }): number {
+export function pruneFeed(sql: SqlLike, o: { head: number; retentionMs: number; now: number }): PruneResult {
+  const cutoff = o.now - o.retentionMs;
+  let spillChanged = false;
+  const old = sql.exec(`SELECT n, max_at FROM ${q(FOLDED_TABLE)} ORDER BY n LIMIT ?`, PRUNE_FOLDED_PER_CALL + 1).toArray();
+  let gone = 0;
+  while (gone < Math.min(old.length, PRUNE_FOLDED_PER_CALL) && Number(old[gone]!.max_at) < cutoff) gone++;
+  if (gone > 0) {
+    spillChanged = true;
+    sql.exec(`DELETE FROM ${q(FOLDED_TABLE)} WHERE n <= ?`, Number(old[gone - 1]!.n));
+    const left = one(sql, `SELECT min(n) AS n FROM ${q(FOLDED_TABLE)}`)?.n;
+    if (left === null || left === undefined) sql.exec(`DELETE FROM ${q(SPILL_TABLE)}`);
+    else sql.exec(`DELETE FROM ${q(SPILL_TABLE)} WHERE seq < ?`, Number(left) * PAGE_SIZE);
+  }
   const floor = Number(readMeta(sql, FLOOR_META) ?? 0);
+  if (one(sql, `SELECT 1 AS x FROM ${q(FOLDED_TABLE)} LIMIT 1`)) return { floor, spillChanged };
   const stop = Math.min(pageOf(o.head), pageOf(floor) + PRUNE_PAGES_PER_CALL);
   let m = pageOf(floor);
   while (m < stop) {
     const newest = one(sql, `SELECT max(at) AS at FROM ${q(FEED_TABLE)} WHERE seq >= ? AND seq < ?`, m * PAGE_SIZE, (m + 1) * PAGE_SIZE);
-    if (newest?.at !== null && newest?.at !== undefined && Number(newest.at) >= o.now - o.retentionMs) break;
+    if (newest?.at !== null && newest?.at !== undefined && Number(newest.at) >= cutoff) break;
     m++;
   }
-  if (m * PAGE_SIZE <= floor) return floor;
+  if (m * PAGE_SIZE <= floor) return { floor, spillChanged };
   sql.exec(`DELETE FROM ${q(FEED_TABLE)} WHERE seq < ?`, m * PAGE_SIZE);
   writeMeta(sql, FLOOR_META, String(m * PAGE_SIZE));
-  return m * PAGE_SIZE;
+  return { floor: m * PAGE_SIZE, spillChanged };
 }
