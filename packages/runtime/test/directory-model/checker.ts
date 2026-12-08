@@ -61,7 +61,7 @@ export interface Model<S> {
 }
 
 export interface CheckOptions {
-  /** Hard cap on reachable states (catalog §12.1: ≤ 2.5·10⁶ at S bounds, ≤ 10⁸ at F). */
+  /** Hard cap on reachable states (catalog §12.1: ≤ 2.5·10⁶ at S bounds, C2's 4·10⁶ and D's 6·10⁶ excepted; ≤ 10⁸ at F). */
   budget: number;
   /** Sleep-set partial-order reduction (safety only; never used by the liveness pass). Default true. */
   por?: boolean;
@@ -545,7 +545,11 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
     livenessMs = performance.now() - t1;
   }
   sample();
-  return stats();
+  const done = stats();
+  // `outside` held at every state, so the product bounds them: more states than it is a vector that does not describe
+  // the state (a component missing from it, or a domain too small).
+  if (done.states > done.product) throw new Error(`${model.name}: ${done.states} states exceed the state vector's product ${done.product.toExponential(2)}`);
+  return done;
 }
 
 /**

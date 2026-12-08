@@ -6,7 +6,7 @@ import { ago, fmtTime } from "../format.ts";
 import { Badge, Dialog, JsonView, Loading, Mono, Problem, Table } from "../ui.tsx";
 import type { AuditEntry } from "./types.ts";
 
-const TONE = { ok: "ok", error: "bad", denied: "warn", started: "info" } as const;
+const TONE = { ok: "ok", error: "bad", denied: "warn", started: "info", unknown: "warn" } as const;
 
 export function Audit({ project, env }: { project?: string; env?: string }) {
   const [pages, setPages] = useState<AuditEntry[][]>([]);

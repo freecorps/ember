@@ -19,14 +19,15 @@ permissions:
 
 jobs:
   f:
-    name: model F (A1a row ${{ matrix.row }})
+    name: model F (${{ matrix.row }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        # A1A_F_JOBS in packages/runtime/test/directory-model/a1a.ts (measured numbers in that file's header).
-        row: [0, 1, 2, 3, 4, 5]
+        # A1A_F_JOBS in packages/runtime/test/directory-model/a1a.ts and D_F_JOBS in d.ts (measured numbers in each
+        # file's header).
+        row: ["a1a:0", "a1a:1", "a1a:2", "a1a:3", "a1a:4", "a1a:5", "d:0", "d:1", "d:2", "d:3", "d:4", "d:5", "d:6"]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -34,7 +35,7 @@ jobs:
       - run: bun run --cwd packages/runtime test:model:f ${{ matrix.row }} 80
 
   s:
-    name: model S (A1a, seeded bugs)
+    name: model S (A1a, D, seeded bugs)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

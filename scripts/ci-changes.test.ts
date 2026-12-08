@@ -32,12 +32,14 @@ describe("ci-changes", () => {
     for (const f of [
       "packages/runtime/test/directory-model/checker.ts",
       "packages/runtime/test/directory-model/a1a.ts",
+      "packages/runtime/test/directory-model/d.ts",
       "packages/runtime/vitest.model.config.ts",
       "packages/runtime/package.json",
       "packages/runtime/src/directory.ts",
       "packages/server/src/directory.ts",
       "packages/runtime/src/shard.ts",
       "packages/runtime/src/replicated.ts",
+      "packages/runtime/src/directory-legacy.ts",
     ]) {
       expect(detectChanges([f], workspaces).test_directory_model, f).toBe(true);
     }

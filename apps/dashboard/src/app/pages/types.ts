@@ -75,7 +75,7 @@ export interface AuditEntry {
   action: string;
   target: string | null;
   args: string | null;
-  outcome: "started" | "ok" | "error" | "denied";
+  outcome: "started" | "ok" | "error" | "denied" | "unknown";
   status: number | null;
   error: string | null;
   finished_at: number | null;

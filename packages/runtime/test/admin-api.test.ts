@@ -186,3 +186,33 @@ describe("GET /api/_ember/auth/status (#217)", () => {
     expect(await get({ verify: () => null, remote: { from: "https://origin.test" } })).toMatchObject({ status: 404, body: { error: { code: "no_local_auth", message: expect.stringMatching(/^auth is handled by https:\/\/origin\.test/) } } });
   });
 });
+
+describe("GET /api/_ember/shards/migration when global:main cannot be read (#218, Mira r756)", () => {
+  const url = new URL("http://ember/api/_ember/shards/migration");
+  it("answers 503 `unavailable` with the reason, and never reaches the root", async () => {
+    const asked: string[] = [];
+    const deps = {
+      config: {},
+      env: {},
+      stub: (name: string) => (
+        asked.push(name),
+        {
+          dirMigrationStatus: async () => {
+            throw new Error("global:main reset mid-call " + "x".repeat(400));
+          },
+        }
+      ),
+      json: (b: unknown, status = 200) => Response.json(b, { status }),
+      error: (status: number, code: string, message: string) => Response.json({ ok: false, error: { code, message } }, { status }),
+    } as unknown as AdminDeps;
+    const res = (await handleAdminApi(new Request(url), url, deps))!;
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { ok: boolean; error: { code: string; message: string } };
+    expect(body.ok).toBe(false);
+    expect(body.error.code).toBe("unavailable");
+    expect(body.error.message).toMatch(/^global:main could not be read: global:main reset mid-call x+; retry$/);
+    // The reason is cut to 300 characters.
+    expect(body.error.message.length).toBe("global:main could not be read: ".length + 300 + "; retry".length);
+    expect(asked).toEqual(["global:main"]);
+  });
+});
