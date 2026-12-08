@@ -1954,7 +1954,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * the target, until slice 5b's `announceTarget`), in the `buckets` layout: `"announce"` after a direct bucket ack of
    * a receiving kind (slice 2's dual write created the target; a forward through `global:main` still does), `"resync"`
    * after the shard's own restore. Cleared only once `global:main` accepted it; boot and the maintenance tick retry
-   * it. Never awaited by a gated write.
+   * it, and a failure arms that tick when nothing else did (an idle shard). Never awaited by a gated write.
    */
   private announcePending(name: string): Promise<void> {
     const pending = this.getMeta(BCAST_PENDING);
@@ -1969,6 +1969,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.setMeta("bcast_announced", "1");
       } catch (e) {
         console.error(`ember: shard catalog: ${name} could not ${pending === "resync" ? "ask" : "announce itself to"} ${REPLICATED_SOURCE}${pending === "resync" ? " for a fresh copy" : ""} (retried at boot and hourly)`, e);
+        // An idle shard's hourly tick stands down (no `next_maint`), and an idle shard may not boot again: the failure
+        // arms the tick itself, as a failed catalog report does, so the retry never waits on a write or a restart.
+        if (this.getMeta("next_maint") === null) {
+          this.setMeta("next_maint", String(Date.now() + HOUR));
+          this.maintArmed = true;
+          this.armAlarm();
+        }
       } finally {
         this.announcing = null;
       }
