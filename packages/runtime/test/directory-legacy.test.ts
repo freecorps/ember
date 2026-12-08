@@ -9,7 +9,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeAll, describe, expect, it, onTestFailed } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
-import { DIR_TEST_FLAG, dirTest, type DirBucket, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase } from "../src/directory.ts";
+import { DIR_TEST_FLAG, dirTest, legacyRank, type DirBucket, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase } from "../src/directory.ts";
 import { LegacyCatalog, type LegacyHost } from "../src/directory-legacy.ts";
 import { BROADCAST_DDL } from "../src/replicated.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
@@ -321,7 +321,7 @@ describe("the legacy copy (catalog §9.2)", () => {
       });
       expect(await gm().dirStart(START)).toMatchObject({ ok: false, code: "directory_unavailable" });
       expect(await root().dirRootStatus()).toMatchObject({ ok: true, legacy: "copying" });
-      expect(JSON.parse((await gmMeta("dir_root_pending"))!)).toEqual({ legacy: "copying" });
+      expect(JSON.parse((await gmMeta("dir_root_pending"))!)).toEqual({ legacy: "copying", fence: START.fence });
       await evictDurableObject(gm());
       await gm().dirMigrationStatus(); // boots it
       for (let n = 0; n < 100 && (await gmMeta("dir_legacy")) === null; n++) await new Promise((r) => setTimeout(r, 10));
@@ -388,7 +388,7 @@ describe("the legacy copy (catalog §9.2)", () => {
     expect(legacy.phase).toBe("global");
     expect(await legacy.start(START)).toEqual({ ok: true, legacy: "copying", lossy: false, record: REC });
     // Root-first: the proposal persisted before the send, the root's answer committed, the pending cleared.
-    expect(sent).toEqual([{ legacy: "copying", pending: JSON.stringify({ legacy: "copying" }) }]);
+    expect(sent).toEqual([{ legacy: "copying", pending: JSON.stringify({ legacy: "copying", fence: START.fence }) }]);
     expect(meta.get("dir_legacy")).toBe("copying");
     expect(meta.get("dir_record")).toBe(JSON.stringify(REC));
     expect(meta.has("dir_root_pending")).toBe(false);
@@ -396,6 +396,52 @@ describe("the legacy copy (catalog §9.2)", () => {
     // At `copying` it sends nothing to the root.
     expect(await legacy.start(START)).toEqual({ ok: true, legacy: "copying", lossy: false, record: REC });
     expect(sent).toHaveLength(1);
+  });
+
+  it("a pending `copying` keeps its start's fence: replayed after another holder raised the root's fence, it is refused, never merged unfenced", async () => {
+    const meta = new Map<string, string>();
+    const sent: Array<{ legacy: string | undefined; fence: number | undefined }> = [];
+    let rootLegacy: LegacyPhase = "global";
+    let maxFence = 0;
+    let lose = true;
+    const host: LegacyHost = {
+      db: { exec: () => ({ rows: [] }) as unknown as ReturnType<LegacyHost["db"]["exec"]>, transaction: <T>(f: () => T) => f() },
+      getMeta: (k) => meta.get(k) ?? null,
+      setMeta: (k, v) => void meta.set(k, v),
+      deleteMeta: (k) => void meta.delete(k),
+      databaseSize: () => 0,
+      // The root as DirRoot.legacy: a fence below max_fence is refused before anything is merged; an unfenced call merges.
+      dirLegacy: async (a) => {
+        sent.push({ legacy: a.legacy, fence: a.fence });
+        if (lose) throw new Error("the call was lost before the root merged it");
+        if (a.fence !== undefined && a.fence < maxFence) return { ok: false, code: "DirectoryFenced", reason: "fence", message: `fence ${a.fence} is below ${maxFence}` };
+        if (a.fence !== undefined) maxFence = Math.max(maxFence, a.fence);
+        if (legacyRank(a.legacy) > legacyRank(rootLegacy)) rootLegacy = a.legacy!;
+        return { ok: true, p: DIR_PROTOCOL, legacy: rootLegacy, legacyFrozenAt: null, record: REC, dirDoId: "root" };
+      },
+      bucket: () => {
+        throw new Error("no bucket call expected");
+      },
+      wake: () => {},
+      background: () => {},
+      rootStart: async () => ({ ok: true, restores: 0, restoresLost: false }),
+      adopt: async (a) => ({ ok: true, record: a.record }),
+      restoreBusy: () => false,
+      hasRegistry: true,
+      restoreTraces: () => false,
+    };
+    const legacy = new LegacyCatalog(host);
+    const start = { ...START, fence: 1 };
+    expect(await legacy.start(start)).toMatchObject({ ok: false, code: "directory_unavailable" });
+    expect(JSON.parse(meta.get("dir_root_pending")!)).toEqual({ legacy: "copying", fence: 1 });
+    // Another holder's fenced call raises the root's fence; then the alarm replays the pending proposal.
+    maxFence = 2;
+    lose = false;
+    await legacy.tick();
+    expect(sent.at(-1)).toEqual({ legacy: "copying", fence: 1 });
+    expect(rootLegacy).toBe("global");
+    expect(legacy.phase).toBe("global");
+    expect(meta.has("dir_root_pending")).toBe(false); // the root merged nothing
   });
 
   describe("`start`'s refusals and its lossy decision (§9.1), over an in-memory host", () => {

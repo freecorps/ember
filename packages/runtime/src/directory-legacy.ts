@@ -151,19 +151,23 @@ export class LegacyCatalog {
   /**
    * The proposal (`legacy`, the freeze) a root-first call sent that no commit of the root's answer has acked yet,
    * persisted before the send: the root may have merged it (a crash, a lost answer, or an older instance's call still
-   * on its way), so every later call carries it until one commits (V2, §9.2). Empty when nothing is pending.
+   * on its way), so every later call carries it until one commits (V2, §9.2). Empty when nothing is pending. A
+   * `legacy` raise keeps the fence of the call that proposed it (`start`'s `copying`, §4.1 rule 3): a replay carries
+   * it, so a root whose fence another holder raised meanwhile refuses the raise instead of taking it unfenced.
    */
-  private pending(): { legacy?: LegacyPhase; frozenAt?: number } {
+  private pending(): { legacy?: LegacyPhase; frozenAt?: number; fence?: number } {
     const v = this.host.getMeta("dir_root_pending");
     if (v === null) return {};
-    const p = ((): { legacy?: unknown; frozenAt?: unknown } | null => {
+    const p = ((): { legacy?: unknown; frozenAt?: unknown; fence?: unknown } | null => {
       try {
-        return JSON.parse(v) as { legacy?: unknown; frozenAt?: unknown } | null;
+        return JSON.parse(v) as { legacy?: unknown; frozenAt?: unknown; fence?: unknown } | null;
       } catch {
         return null;
       }
     })();
-    return { ...(legacyRank(p?.legacy) > 0 ? { legacy: p!.legacy as LegacyPhase } : {}), ...(Number.isSafeInteger(p?.frozenAt) ? { frozenAt: p!.frozenAt as number } : {}) };
+    const legacy = legacyRank(p?.legacy) > 0 ? { legacy: p!.legacy as LegacyPhase } : {};
+    const fence = legacy.legacy !== undefined && Number.isSafeInteger(p?.fence) && (p!.fence as number) >= 1 ? { fence: p!.fence as number } : {};
+    return { ...legacy, ...(Number.isSafeInteger(p?.frozenAt) ? { frozenAt: p!.frozenAt as number } : {}), ...fence };
   }
 
   /**
@@ -179,11 +183,18 @@ export class LegacyCatalog {
     const run = (this.inflight ?? Promise.resolve(true)).then(async () => {
       try {
         const pending = this.pending();
-        const legacy = legacyRank(pending.legacy) > legacyRank(proposal.legacy) ? pending.legacy : proposal.legacy;
+        const fromPending = legacyRank(pending.legacy) > legacyRank(proposal.legacy);
+        const legacy = fromPending ? pending.legacy : proposal.legacy;
+        // The fence of the raise sent: this call's, or the pending raise's own when the replay carries that one.
+        const sentFence = fromPending ? (pending.fence ?? fence) : fence;
+        const raise = legacyRank(legacy) > legacyRank(this.phase);
         const frozenAt = pending.frozenAt === undefined ? proposal.frozenAt : proposal.frozenAt === undefined ? pending.frozenAt : Math.min(pending.frozenAt, proposal.frozenAt);
-        if (legacy !== undefined || frozenAt !== undefined) this.host.setMeta("dir_root_pending", JSON.stringify({ ...(legacy !== undefined ? { legacy } : {}), ...(frozenAt !== undefined ? { frozenAt } : {}) }));
+        if (legacy !== undefined || frozenAt !== undefined) {
+          this.host.setMeta("dir_root_pending", JSON.stringify({ ...(legacy !== undefined ? { legacy } : {}), ...(frozenAt !== undefined ? { frozenAt } : {}), ...(legacy !== undefined && sentFence !== undefined ? { fence: sentFence } : {}) }));
+        }
         const frozen = this.frozenAt;
-        const ans = await this.host.dirLegacy({ p: DIR_PROTOCOL, legacy: legacyRank(legacy) > legacyRank(this.phase) ? legacy! : this.phase, ...(frozenAt !== undefined ? { frozenAt } : frozen !== null ? { frozenAt: frozen } : {}), ...(fence !== undefined ? { fence } : {}) });
+        const callFence = raise ? sentFence : fence;
+        const ans = await this.host.dirLegacy({ p: DIR_PROTOCOL, legacy: raise ? legacy! : this.phase, ...(frozenAt !== undefined ? { frozenAt } : frozen !== null ? { frozenAt: frozen } : {}), ...(callFence !== undefined ? { fence: callFence } : {}) });
         if (!ans.ok) {
           this.rootRefusal = ans;
           // A refusal (no layout adopted, another protocol): the root merged nothing, so nothing this call carried is pending.
