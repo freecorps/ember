@@ -1,19 +1,16 @@
 // The bucketed shard catalog's page merge (#218 slice 3, docs/design/catalog.md §6.1): a k-way merge of the occupied
-// buckets (plus, until retirement, `global:main`'s legacy table) into one page with today's rows, order and `next`
-// rule. Pure: the sources are functions, the clock and the sleep are passed in, so model E (a property test,
+// buckets into one page with today's rows, order and `next` rule. Pure: the sources are functions, the clock and the sleep are passed in, so model E (a property test,
 // test/directory-model/e.test.ts) runs it in Node and the runtime (directory-reader.ts) runs it over RPC.
 //
 // - Order: code points (SQLite `BINARY` over UTF-8, `compareCodePoints`). One kind, or kinds listed one at a time,
 //   use the `(kind, key)` tuple; `kinds=all` uses the full name `kind + ":" + key` (CR4: the tuple disagrees with it
 //   across buckets, `org2:z` < `org:a` by name).
-// - Duplicates (the dual read: a row in a bucket and in the legacy table) are merged on the full identity (kind AND
-//   key), keeping the earliest `registeredAt`, before `next` is decided.
+// - Duplicates (a row in two sources) are merged on the full identity (kind AND key), keeping the earliest
+//   `registeredAt`, before `next` is decided.
 // - Each call (first attempt, refill, retry) is a Durable Object RPC and spends one of the invocation's 1,000 (the
 //   platform's cap, measured in docs/spikes/remote/catalog-r18.md), and none is made that would leave fewer than 2
 //   unspent (DD3): the page then fails with `reason: "subrequests"` (the reason's name predates R18). Up to 3 attempts per
 //   call (backoff 50, 200 ms), then the page fails with `reason: "directory"`: never a partial page.
-// - A legacy call times out after 30 s per attempt, and a page that merges the legacy source fails once 5 minutes
-//   passed since its occupancy read was sent (CR5, DD11); a late reply is discarded, never merged.
 
 import { compareCodePoints, EmberError, type UnavailableData, type UnavailableReason } from "@freecorps/ember-server";
 
@@ -34,8 +31,6 @@ export interface SourcePage<R extends CatalogRow> {
 export interface MergeSource<R extends CatalogRow> {
   /** For messages: `bucket 3`, `global:main`. */
   name: string;
-  /** The legacy table: `m = L + 1`, the attempt timeout and the page deadline. */
-  legacy: boolean;
   /** A page after `after` (exclusive; null: from the start), at most `limit` rows. Throws on failure. */
   fetch(after: string | null, limit: number): Promise<SourcePage<R>>;
 }
@@ -70,20 +65,14 @@ export class RpcBudget {
   }
 }
 
-/** The reader's time limits (§6.1): retries' backoff, the legacy attempt timeout and the page deadline. */
+/** The reader's timing (§6.1): the retries' backoff. */
 export interface MergeTiming {
-  now(): number;
   sleep(ms: number): Promise<void>;
   backoffMs: readonly number[];
-  legacyAttemptMs: number;
-  /** Absolute time the page fails at when it merges the legacy source (its occupancy read's send + 5 min); null: none. */
-  deadline: number | null;
 }
 
 export const MERGE_ATTEMPTS = 3;
 export const MERGE_BACKOFF_MS: readonly number[] = [50, 200];
-export const LEGACY_ATTEMPT_MS = 30_000;
-export const LEGACY_PAGE_MS = 5 * 60_000;
 /** The most source calls in flight at once (§6.1). */
 export const MERGE_IN_FLIGHT = 32;
 
@@ -116,21 +105,16 @@ function unavailableOf(e: unknown): EmberError | null {
 }
 
 /**
- * One call with its retries (§6.1): each attempt takes one RPC of the budget first (none taken: `subrequests`), a legacy attempt
- * races its 30 s timeout, and on a page with a deadline (it merges the legacy source) no call starts and no reply is
- * used after it. After the last attempt: `directory`.
+ * One call with its retries (§6.1): each attempt takes one RPC of the budget first (none taken: `subrequests`). After
+ * the last attempt: `directory`.
  */
-export async function attempt<T>(name: string, call: () => Promise<T>, budget: RpcBudget, t: MergeTiming, legacy = false): Promise<T> {
+export async function attempt<T>(name: string, call: () => Promise<T>, budget: RpcBudget, t: MergeTiming): Promise<T> {
   let last: unknown;
   for (let i = 0; i < MERGE_ATTEMPTS; i++) {
     if (i > 0) await t.sleep(t.backoffMs[i - 1] ?? t.backoffMs.at(-1) ?? 0);
-    if (t.deadline !== null && t.now() >= t.deadline) throw unavailable("directory", `the shard catalog page passed its deadline reading ${name}; retry`);
     if (!budget.take()) throw unavailable("subrequests", `the shard catalog page needs more Durable Object calls than this invocation has left (${budget.spent} of ${budget.cap} spent, ${RPC_RESERVE} kept); list a smaller page or continue in another invocation`);
     try {
-      const out = await (legacy ? withTimeout(call(), t.legacyAttemptMs, name) : call());
-      // A reply after the page's deadline is never merged (CR5, DD11): the page fails.
-      if (t.deadline !== null && t.now() >= t.deadline) throw unavailable("directory", `${name} answered after the shard catalog page's deadline; retry`);
-      return out;
+      return await call();
     } catch (e) {
       if (e instanceof SourceRefused) throw unavailable(e.reason, e.message);
       const refused = unavailableOf(e);
@@ -157,9 +141,9 @@ export function orderOf(all: boolean): (a: CatalogRow, b: CatalogRow) => number 
   return all ? (a, b) => compareCodePoints(`${a.kind}:${a.key}`, `${b.kind}:${b.key}`) : (a, b) => compareCodePoints(a.kind, b.kind) || compareCodePoints(a.key, b.key);
 }
 
-/** A bucket's `m` (§6.1): `min(L + 1, ⌈λ + 3√λ⌉ + 1)` with `λ = L / k`; the legacy source takes `L + 1`. */
-export function sourceLimit(legacy: boolean, limit: number, k: number): number {
-  if (legacy || k <= 0) return limit + 1;
+/** A bucket's `m` (§6.1): `min(L + 1, ⌈λ + 3√λ⌉ + 1)` with `λ = L / k`. */
+export function sourceLimit(limit: number, k: number): number {
+  if (k <= 0) return limit + 1;
   const lambda = limit / k;
   return Math.min(limit + 1, Math.ceil(lambda + 3 * Math.sqrt(lambda)) + 1);
 }
@@ -187,9 +171,9 @@ export async function mergePage<R extends CatalogRow>(sources: readonly MergeSou
   const ord = o.test?.order ?? orderOf(o.all);
   const id = (a: CatalogRow, b: CatalogRow) => a.kind === b.kind && a.key === b.key;
   const cursorOf = (r: CatalogRow) => (o.all ? `${r.kind}:${r.key}` : r.key);
-  const k = sources.filter((s) => !s.legacy).length;
-  const m = (i: number) => o.test?.limit?.(i) ?? sourceLimit(sources[i]!.legacy, o.limit, k);
-  const fetch = (i: number, after: string | null) => attempt(sources[i]!.name, () => sources[i]!.fetch(after, m(i)), o.budget, o.timing, sources[i]!.legacy);
+  const k = sources.length;
+  const m = (i: number) => o.test?.limit?.(i) ?? sourceLimit(o.limit, k);
+  const fetch = (i: number, after: string | null) => attempt(sources[i]!.name, () => sources[i]!.fetch(after, m(i)), o.budget, o.timing);
 
   // First pages, at most 32 in flight; every slot takes its RPC from the budget before its call (attempt).
   const buf: R[][] = new Array(sources.length);
@@ -220,7 +204,7 @@ export async function mergePage<R extends CatalogRow>(sources: readonly MergeSou
     const last = out.at(-1);
     const dup = last !== undefined && id(r, last);
     // A distinct row after a full page decides `next`: the page ends here, before any refill, since no source's next
-    // row can change it (#318: the legacy source, fetched at m = L + 1, can drain on exactly this row).
+    // row can change it (#318: a source fetched at m = L + 1 can drain on exactly this row).
     if (!dup && out.length === o.limit) return { rows: out, next: cursorOf(last!) };
     if (!buf[s]!.length && more[s]) {
       // Refill from this source's own last row, never from the page's (§6.1).

@@ -75,14 +75,13 @@ export const MODEL_PATHS = [
   /^packages\/runtime\/test\/directory-model\//,
   /^packages\/runtime\/vitest\.model\.config\.ts$/,
   /^packages\/runtime\/package\.json$/,
-  // The protocol files A1a, A1b and D describe so far: the directory objects and the pure core (route, layout,
+  // The protocol files A1a and A1b describe so far: the directory objects and the pure core (route, layout,
   // protocol), the registration gate and `registerShard` (shard.ts, and the gate's rule in directory-gate.ts, slice
-  // 4a1), `global:main`'s legacy write with its `global`-mode ack (replicated.ts), D's legacy copy, mirror and freeze
-  // (directory-legacy.ts), and A1b's client side: the 1013 reconnection and resends (client.ts) and the `multiTab`
-  // hub's slots (multitab.ts).
+  // 4a1), `global:main`'s legacy write with its `global`-mode ack (replicated.ts), and A1b's client side: the 1013
+  // reconnection and resends (client.ts) and the `multiTab` hub's slots (multitab.ts). The copy (directory-legacy.ts)
+  // left with model D (#218 R).
   /^packages\/runtime\/src\/directory\.ts$/,
   /^packages\/runtime\/src\/directory-gate\.ts$/,
-  /^packages\/runtime\/src\/directory-legacy\.ts$/,
   /^packages\/client\/src\/client\.ts$/,
   /^packages\/client\/src\/multitab\.ts$/,
   /^packages\/server\/src\/directory\.ts$/,

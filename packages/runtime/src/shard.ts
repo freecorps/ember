@@ -86,6 +86,7 @@ import {
   identityKey,
   indexEnv,
   indexOverlay,
+  isValidShardName,
   type ActionJobMessage,
   type ActionQueue,
   type EmberConfig,
@@ -105,9 +106,9 @@ import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type F
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
 import { dirStub, isDirectoryId, rootStub, shardStub, singletonStub } from "./stubs.ts";
-import { LegacyCatalog, type ForwardAck, type LegacyStatus, type QuarantineDrop, type QuarantineEntry, type StartAnswer } from "./directory-legacy.ts";
+import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type StartAnswer } from "./directory-legacy.ts";
 import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
-import { directoryRoleAtBoot, dirLayoutOf, DIR_TEST_FLAG, dirTest, isBucketNumber, legacyRank, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirLegacyAnswer, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type LegacyDirectoryPage } from "./directory.ts";
+import { directoryRoleAtBoot, dirLayoutOf, DIR_TEST_FLAG, dirTest, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
@@ -928,15 +929,6 @@ function withoutDeliveries(text: string): string | null {
   return kept.length === parsed.length ? text : JSON.stringify(kept);
 }
 
-/** The catalog tests' hooks on the legacy reads (`DIR_TEST_FLAG` only): a delay, then injected failures. */
-async function legacyReadHooks(): Promise<void> {
-  if (dirTest.legacyDelayMs) await new Promise((r) => setTimeout(r, dirTest.legacyDelayMs));
-  if (dirTest.failLegacy) {
-    dirTest.failLegacy--;
-    throw new Error("injected legacy read failure (dirTest.failLegacy)");
-  }
-}
-
 export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalIndexRpc, RestoreRpc {
   private readonly cfg: EmberConfig;
   private readonly driver: DoSqlDriver;
@@ -1053,9 +1045,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly holders = new Map<WebSocket, "held" | "lost">();
   /** Sockets cut by a removal of their held entries (catalog §5, BB1): their later `mut` frames are dropped before `enqueue`. */
   private readonly cut = new WeakSet<WebSocket>();
-  /** `global:main`'s side of the catalog's migration (#218 slice 2, test flag only), and its copy's next alarm time. */
+  /** `global:main`'s side of the catalog's migration (#218 slice 2, test flag only): `start`, the copy and the status. */
   private legacyMemo: LegacyCatalog | undefined;
-  private dirCopyAt: number | null = null;
   /**
    * #203: a schema with `.e2ee()` tables commits no mutation on a shard before that shard is in `global:main`'s catalog
    * (`ember deploy --allow-e2ee-*` checks every shard of it: a shard with encrypted data must never be missed). The
@@ -1144,7 +1135,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       role,
       persisted,
       (a) => (rootStub(this.env) as unknown as Shard).dirOccupy(a),
-      (a) => (singletonStub(this.env, "global", this.cfg.schema.manifest) as unknown as Shard).legacyMirror(a),
     );
   }
 
@@ -1782,7 +1772,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private catalogBoot(): void {
     if (!this.shardName || this.refused) return;
     if (this.isReplicatedSource) {
-      if (DIR_TEST_FLAG) this.legacy.boot();
       if (!this.replicated.size) {
         // Turned off (or never on): forget the last version, so turning it on again resyncs every target.
         try {
@@ -1827,13 +1816,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * Mutations wait for the catalog (#203; catalog §5's table). Layout `global`: a named shard (not `global:main`) of a
    * `.e2ee()` schema that never registered (`catalog_registered`). Layout `buckets` (test flag): every named shard
-   * but `global:main`, until `dir_registered`, or `catalog_registered` while `dir_legacy` is not `retired`. Once
-   * registered, never again: the re-registration stays in the background.
+   * but `global:main`, until `dir_registered` or `catalog_registered` (a shard registered in the legacy table before
+   * the migration, whose row the migration copied). Once registered, never again: the re-registration stays in the
+   * background.
    */
   private gatedOnCatalog(): boolean {
     if (this.catalogKnown || !this.shardName || this.isReplicatedSource || this.refused || this.runtimeAhead) return false;
     if (DIR_TEST_FLAG && this.bucketLayout()) {
-      if (this.getMeta("dir_registered") === null && (this.getMeta("catalog_registered") === null || this.getMeta("dir_legacy") === "retired")) return true;
+      if (this.getMeta("dir_registered") === null && this.getMeta("catalog_registered") === null) return true;
       this.catalogKnown = true;
       return false;
     }
@@ -1952,7 +1942,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * The replica target's announcement owed to `global:main` (catalog §8; `global:main.registerShard`, which creates
    * the target, until slice 5b's `announceTarget`), in the `buckets` layout: `"announce"` after a direct bucket ack of
-   * a receiving kind (slice 2's dual write created the target; a forward through `global:main` still does), `"resync"`
+   * a receiving kind (a forward through `global:main` creates the target itself), `"resync"`
    * after the shard's own restore. Cleared only once `global:main` accepted it; boot and the maintenance tick retry
    * it, and a failure arms that tick when nothing else did (an idle shard). Never awaited by a gated write.
    */
@@ -1995,7 +1985,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * One pass of §4.2's path: `dirRegister` to the bucket the known layout names; on a refusal, `global:main`'s
-   * forward. Its ack is persisted (`dir_registered`, `dir_layout`, `dir_gen`, `dir_legacy`), or, from a `global:main`
+   * forward. Its ack is persisted (`dir_registered`, `dir_layout`, `dir_gen`), or, from a `global:main`
    * answering in `global` mode, `catalog_registered` (K1). Throws when it did not register.
    */
   private async registerOnce(name: string): Promise<void> {
@@ -2039,19 +2029,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     this.setMeta("catalog_registered", String(Date.now()));
     answered();
-    // A `global`-mode ack opens the gate only while `dir_legacy` is below `retired` (§5): otherwise it did not register.
-    if (this.gatedOnCatalog()) throw new Error(`${REPLICATED_SOURCE} answered in \`global\` mode, but ${name} knows the catalog is retired`);
   }
 
   /** A bucket's (or a forward's) ack (§4.2): the shard persists it, so the layout outlives the secret (§9.5). */
-  private persistDirAck(a: DirRegistered | ForwardAck): void {
+  private persistDirAck(a: ForwardAck): void {
     this.driver.transaction(() => {
       this.setMeta("dir_registered", String(a.registeredAt));
       this.setMeta("dir_layout", stringify({ layout: "buckets", n: a.layout.n, incarnation: a.layout.incarnation }));
       this.setMeta("dir_gen", String(a.gen));
       this.setMeta("dir_reg_at", String(Date.now()));
-      const had = this.getMeta("dir_legacy");
-      if (a.legacy && legacyRank(a.legacy) > legacyRank(had)) this.setMeta("dir_legacy", a.legacy);
     });
     this.dirLayoutMemo = undefined;
   }
@@ -2222,11 +2208,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private get legacy(): LegacyCatalog {
     return (this.legacyMemo ??= new LegacyCatalog({
       db: this.driver,
-      getMeta: (k) => this.getMeta(k),
-      setMeta: (k, v) => this.setMeta(k, v),
-      deleteMeta: (k) => this.deleteMeta(k),
-      databaseSize: () => this.ctx.storage.sql.databaseSize,
-      dirLegacy: (a) => (rootStub(this.env) as unknown as Shard).dirLegacy(a),
       rootStart: (a) => (rootStub(this.env) as unknown as Shard).dirStartCheck(a),
       adopt: (a) => (rootStub(this.env) as unknown as Shard).adopt(a),
       restoreBusy: () => this.restoreBusy(),
@@ -2236,18 +2217,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.driver.exec("SELECT 1 AS x FROM _ember_rt_meta WHERE k LIKE 'restore:%' LIMIT 1").rows.length > 0 ||
         this.driver.exec("SELECT 1 AS x FROM _ember_bookmarks WHERE reason LIKE 'undo:%' LIMIT 1").rows.length > 0,
       bucket: (b) => dirStub(this.env, b) as unknown as Shard,
-      wake: (at) => {
-        this.dirCopyAt = this.dirCopyAt === null ? at : Math.min(this.dirCopyAt, at);
-        this.armAlarm();
-      },
-      background: (p) => this.ctx.waitUntil(p),
     }));
   }
 
   /**
-   * RPC (to `global:main`): `shard` exists. `resync`: it lost its copy of the replicated tables (a restore). `dir`
-   * (slice 2, test flag): the shard registered in its bucket at `registeredAt` (the dual write, catalog §5). From
-   * `copying` on (test flag), the forward (§4.2): the answer's `dir` is the bucket's ack, which the shard persists.
+   * RPC (to `global:main`): `shard` exists. `resync`: it lost its copy of the replicated tables (a restore). In the
+   * `buckets` layout (test flag): `dir`, the announcement of a shard registered in its bucket at `registeredAt` (§8),
+   * creates its replica target only (the row is the bucket's); without `dir`, the forward (§4.2) of a shard that could
+   * not register in its bucket itself: the bucket's ack is the answer's `dir`, which the shard persists. `global:main`
+   * writes no legacy row in that layout: nothing reads the legacy table once the migration copied it (D-53).
    */
   async registerShard(shard: string, opts: { resync?: boolean; dir?: { registeredAt: number } } = {}): Promise<{ registered: boolean; snapshot: boolean; dir?: ForwardAck }> {
     this.setShardName(REPLICATED_SOURCE);
@@ -2256,53 +2234,50 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.assertCatalogHere();
     const resync = opts.resync ? { resync: true } : {};
     if (DIR_TEST_FLAG) dirTest.registerShardCalls?.push({ shard, opts });
-    const viaLegacy = DIR_TEST_FLAG ? await this.legacy.register(shard, opts.dir, () => registerInDirectory(this.driver, this.cfg.schema.manifest, shard, { ...resync, noRow: true })) : undefined;
-    const r = viaLegacy ?? registerInDirectory(this.driver, this.cfg.schema.manifest, shard, resync);
+    const layout = DIR_TEST_FLAG && isValidShardName(shard) && shard !== REPLICATED_SOURCE ? dirLayoutOf(this.env) : null;
+    let dir: ForwardAck | undefined;
+    if (layout && !opts.dir) {
+      const b = bucketOf(shard, layout.n);
+      const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: layout.n, incarnation: layout.incarnation, shard, forward: true });
+      if (!r.ok) throw new EmberError("Unavailable", `ember: ${REPLICATED_SOURCE} could not forward ${shard}'s registration to its bucket: ${r.code} (${r.reason}) ${r.message}; retry`, { reason: "directory" } satisfies UnavailableData);
+      dir = { registeredAt: r.registeredAt, gen: r.gen, layout: r.layout };
+    }
+    const r = registerInDirectory(this.driver, this.cfg.schema.manifest, shard, { ...resync, ...(layout || (DIR_TEST_FLAG && opts.dir) ? { noRow: true } : {}) });
     if (r.snapshot) {
       this.bcastNew = true;
       this.nextBcastAt = undefined;
       this.armAlarm();
     }
-    return r;
+    return dir ? { ...r, dir } : r;
   }
 
   /**
-   * RPC (to `global:main`): a page of the legacy catalog (`ctx.shards.list`), answered by caller (catalog §6.1). Without
-   * `p` (a reader that does not know `buckets`) it is today's answer, refused with `catalog-moved` after retirement.
-   * With `p` (a bucket-aware reader merging the legacy source) it also names `legacy`, and after retirement keeps
-   * returning the rows, each flagged `retired` (m6).
+   * RPC (to `global:main`): a page of the legacy catalog (`ctx.shards.list` in the `global` layout), refused with
+   * `catalog-moved` after retirement (W5).
    */
-  async shardDirectory(kind: string, opts: { cursor?: string | null; limit?: number; p?: number } = {}): Promise<LegacyDirectoryPage> {
+  async shardDirectory(kind: string, opts: { cursor?: string | null; limit?: number } = {}): Promise<LegacyDirectoryPage> {
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
-    const p = opts.p === undefined ? null : negotiateDirProtocol(opts.p);
-    if (p === null) this.assertCatalogHere();
+    this.assertCatalogHere();
     if (kind === "global") return { shards: [{ shard: REPLICATED_SOURCE, kind: "global", key: "main", registeredAt: 0 }], next: null };
-    if (DIR_TEST_FLAG) await legacyReadHooks();
-    const page = listDirectory(this.driver, kind, opts);
-    return p === null ? page : this.byCaller(page);
+    return listDirectory(this.driver, kind, opts);
   }
 
   /**
    * RPC (to `global:main`) `legacyPage` (catalog §6.1): the legacy catalog across every kind, by full shard name (the
-   * admin `kinds=all` stream). It always takes the caller's `p`: a reader without one is refused (`protocol`).
+   * admin `kinds=all` stream in the `global` layout). It takes the caller's `p`: a reader without one is refused
+   * (`protocol`); after retirement it is refused with `catalog-moved` (W5).
    */
   async legacyPage(o: { after?: string | null; limit?: number; p?: number } = {}): Promise<LegacyDirectoryPage> {
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
     if (negotiateDirProtocol(o.p) === null) throw new EmberError("Unavailable", `ember: legacyPage needs the caller's directory protocol (${DIR_PROTOCOL})`, { reason: "protocol" } satisfies UnavailableData);
-    if (DIR_TEST_FLAG) await legacyReadHooks();
+    this.assertCatalogHere();
     ensureBroadcastTables(this.driver);
     const limit = Math.max(1, Math.min(1000, Math.floor(o.limit ?? 100) || 1));
     const rows = this.driver.exec(`SELECT shard, kind, key, registered_at FROM ${DIRECTORY_TABLE} WHERE shard > ? ORDER BY shard LIMIT ?`, o.after ?? "", limit + 1).rows;
     const shards = rows.slice(0, limit).map((r) => ({ shard: String(r.shard), kind: String(r.kind), key: String(r.key), registeredAt: Number(r.registered_at) }));
-    return this.byCaller({ shards, next: rows.length > limit ? shards.at(-1)!.shard : null });
-  }
-
-  /** A legacy page for a bucket-aware caller: `legacy`, and after retirement each row flagged `retired` (m6). */
-  private byCaller(page: { shards: LegacyDirectoryPage["shards"]; next: string | null }): LegacyDirectoryPage {
-    if (!this.catalogMoved) return { ...page, legacy: this.legacy.phase };
-    return { shards: page.shards.map((r) => ({ ...r, retired: true })), next: page.next, legacy: "retired" };
+    return { shards, next: rows.length > limit ? shards.at(-1)!.shard : null };
   }
 
   /**
@@ -2382,8 +2357,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return d instanceof DirRoot ? d.occupancy(a) : d;
   }
 
-  /** Root RPC `adopt` (catalog §9.1): the sticky layout record, fenced. */
-  async adopt(a: { record: DirLayoutRecord; fence?: number }): Promise<DirAnswer<{ record: DirLayoutRecord; dirDoId: string; maxFence: number }>> {
+  /** Root RPC `adopt` (catalog §9.1): the sticky layout record. */
+  async adopt(a: { record: DirLayoutRecord }): Promise<DirAnswer<{ record: DirLayoutRecord; dirDoId: string }>> {
     const d = this.dirFor({ kind: "root" });
     return d instanceof DirRoot ? d.adopt(a) : d;
   }
@@ -2394,14 +2369,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return d instanceof DirRoot ? { ok: true, ...d.status() } : d;
   }
 
-  /** Root RPC `dirLegacy` (catalog §9.2, V2, DD7): `global:main`'s root-first commits of `legacy` and the freeze, fenced. */
-  async dirLegacy(a: { p: number; legacy?: LegacyPhase; frozenAt?: number; fence?: number }): Promise<DirLegacyAnswer> {
-    const d = this.dirFor({ kind: "root" });
-    return d instanceof DirRoot ? d.legacy(a) : d;
-  }
-
-  /** Root RPC (catalog §9.1 step 2): `start`'s fence check, before anything is recorded, and the restore records. */
-  async dirStartCheck(a: { p: number; fence?: number }): Promise<DirAnswer<{ p: number; restores: number; restoresLost: boolean; maxFence: number }>> {
+  /** Root RPC (catalog §9.1 step 2): the restore records `start`'s lossy decision reads. */
+  async dirStartCheck(a: { p: number }): Promise<DirAnswer<{ p: number; restores: number; restoresLost: boolean }>> {
     const d = this.dirFor({ kind: "root" });
     return d instanceof DirRoot ? d.startCheck(a) : d;
   }
@@ -2415,26 +2384,27 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return d instanceof DirRoot ? d.restorePrepared(a) : d;
   }
 
-  /** RPC (to `global:main`) `legacyMirror` (catalog §9.2, P7): a bucket's batch of registrations into the legacy table. */
-  async legacyMirror(a: LegacyMirrorArgs): Promise<LegacyMirrorAnswer> {
-    this.setShardName(REPLICATED_SOURCE);
-    this.assertNotAhead();
-    // While a restore of `global:main` is reserved or pending (F6): the bucket keeps its batch and backs off.
-    if (DIR_TEST_FLAG && this.restoreBusy()) throw new EmberError("Unavailable", `ember: a restore of ${REPLICATED_SOURCE} is in progress; retry`, { reason: "directory" } satisfies UnavailableData);
-    return this.legacy.mirror(a);
-  }
-
   /**
-   * RPC (admin `POST /shards/migration { start }`, to `global:main`; catalog §9.1 step 2): the flip's `start`. Refused
-   * without the test flag (inert until slice 6b's bucket-support marker).
+   * RPC (admin `POST /shards/migration { start }`, to `global:main`; catalog §9.1 step 2): the migration's `start`.
+   * Refused without the test flag (inert until slice 6b's bucket-support marker).
    */
-  async dirStart(a: { n: number; incarnation: string; fence?: number }): Promise<StartAnswer> {
+  async dirStart(a: { n: number; incarnation: string }): Promise<StartAnswer> {
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
     return this.legacy.start(a);
   }
 
-  /** RPC (admin `GET /shards/migration`, to `global:main`): its legacy phase, copy and quarantine count; writes nothing. */
+  /**
+   * RPC (admin `POST /shards/migration { copy }`, to `global:main`; catalog §9.2): one call of the CLI-driven copy of
+   * the legacy table into the buckets. Refused without the test flag.
+   */
+  async dirCopy(a: CopyArgs): Promise<CopyAnswer> {
+    this.setShardName(REPLICATED_SOURCE);
+    this.assertNotAhead();
+    return this.legacy.copy(a);
+  }
+
+  /** RPC (admin `GET /shards/migration`, to `global:main`): the legacy table's highest rowid; writes nothing. */
   async dirMigrationStatus(): Promise<LegacyStatus> {
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
@@ -2442,20 +2412,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * RPC (admin `/shards/quarantine`, to `global:main`): a page of the quarantine (`after`, `limit`) and the recent
-   * drops; `drop` removes entries first (P1). Synchronous: no other call runs between the drop and the listing.
-   */
-  async dirQuarantine(o: { drop?: string[] | "all"; caller?: string | null; after?: number; limit?: number } = {}): Promise<{ entries: QuarantineEntry[]; drops: QuarantineDrop[]; next: number | null; dropped: string[] }> {
-    this.setShardName(REPLICATED_SOURCE);
-    this.assertNotAhead();
-    const dropped = o.drop === undefined ? [] : this.legacy.drop(o.drop, "pruned", o.caller ?? null);
-    return { ...this.legacy.quarantine({ ...(o.after !== undefined ? { after: o.after } : {}), ...(o.limit !== undefined ? { limit: o.limit } : {}) }), dropped };
-  }
-
-  /**
-   * Every other entry point is an app request (catalog §2.1): on a directory object it is refused (an alarm runs
-   * only a bucket's legacy mirror, `DirBucket.alarm`); on a deferred boot it runs the app boot first, once. The check
-   * is one field read on the hot path.
+   * Every other entry point is an app request (catalog §2.1): on a directory object it is refused (an alarm does
+   * nothing there: no directory object arms one); on a deferred boot it runs the app boot first, once. The check is
+   * one field read on the hot path.
    */
   static guardAppEntryPoints(names: readonly string[]): void {
     const proto = Shard.prototype as unknown as Record<string, (...a: unknown[]) => unknown>;
@@ -2473,11 +2432,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** The app side of `notApp`: whether to run the entry point (false: an alarm on a directory object). */
   private async enterApp(name: string): Promise<boolean> {
     if (this.dir) {
-      // A bucket's alarm drains its legacy mirror (catalog §9.2); the root arms none in this slice.
-      if (name === "alarm") {
-        if (this.dir instanceof DirBucket) await this.dir.alarm();
-        return false;
-      }
+      // No directory object arms an alarm; one left by an earlier version (a bucket's legacy mirror) is dropped.
+      if (name === "alarm") return false;
       throw new EmberError<string>("DirectoryRole", `ember: an app request (${name}) reached the shard catalog's ${this.dir.role.kind === "root" ? "directory root" : `bucket ${this.dir.role.b}`}`);
     }
     this.appBooting ??= this.ctx.blockConcurrencyWhile(async () => {
@@ -3925,7 +3881,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (this.nextMaintAt !== null) candidates.push(this.nextMaintAt);
     if (this.backfillDue) candidates.push(now);
-    if (this.dirCopyAt !== null) candidates.push(Math.max(this.dirCopyAt, now));
     const gateAt = DIR_TEST_FLAG ? this.gateAlarmAt() : null;
     if (gateAt !== null) candidates.push(Math.max(gateAt, now));
     if (this.nextFilesAt === undefined) {
@@ -4468,10 +4423,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       await this.filesGc();
       if (this.hasExternal) await this.flushOutbox();
       if (this.replicated.size && this.isReplicatedSource) await this.drainReplicated();
-      if (this.dirCopyAt !== null && this.dirCopyAt <= Date.now()) {
-        this.dirCopyAt = null;
-        await this.legacy.tick();
-      }
       if (DIR_TEST_FLAG) await this.gateAlarm();
     } catch (e) {
       console.error("ember: alarm failed", e);
@@ -5698,7 +5649,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async restorePrepare(shard: string, bookmark: string, label: string, opts: { discardNewer?: boolean } = {}): Promise<RestorePrepared> {
     this.setShardName(shard);
     if (this.restoring) throw new Error(`restore_in_progress: a restore of ${shard} is already scheduled; it applies when the object restarts`);
-    if (DIR_TEST_FLAG && this.isReplicatedSource && this.legacy.starting) throw new Error("directory_busy: the catalog's migration is starting; retry once it is done");
     if (this.runtimeAhead && opts.discardNewer !== true) this.assertNotAheadForRestore("restore");
     // The reservation, before the first await (catalog §4.6, F6): a concurrent second prepare is refused at once.
     this.restoring = RESTORE_RESERVED;
@@ -5714,7 +5664,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
-  /** A restore of `global:main` is reserved or pending (F6): `start` is refused meanwhile, and `legacyMirror` answers `Unavailable`. */
+  /** A restore of `global:main` is reserved or pending (F6): `start` is refused meanwhile. */
   private restoreBusy(): boolean {
     return this.restoring !== null || this.getMeta("restore_pending") !== null;
   }
@@ -6204,14 +6154,12 @@ export const SHARD_ENTRY_POINTS = [
   "dirOccupancy",
   "adopt",
   "dirRootStatus",
-  "dirLegacy",
   "dirStartCheck",
   "restorePrepared",
   "registerShard",
-  "legacyMirror",
   "dirStart",
+  "dirCopy",
   "dirMigrationStatus",
-  "dirQuarantine",
   "shardDirectory",
   "legacyPage",
   "replicaResync",
@@ -6275,7 +6223,7 @@ export const SHARD_ENTRY_POINTS = [
 /** Meta key of the replica target's owed announcement (`announcePending`): `"announce"` or `"resync"`. */
 const BCAST_PENDING = "bcast_pending";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
-export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirOccupy", "dirOccupancy", "adopt", "dirRootStatus", "dirLegacy", "dirStartCheck", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
+export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirOccupy", "dirOccupancy", "adopt", "dirRootStatus", "dirStartCheck", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).
 Shard.guardAppEntryPoints(SHARD_ENTRY_POINTS.filter((n) => !(DIR_ENTRY_POINTS as readonly string[]).includes(n)));
 // Metrics off: no scope (nothing would read its counts).

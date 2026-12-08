@@ -148,7 +148,7 @@ jobs:
       - run: bun run --cwd packages/runtime test:workerd --shard=${{ matrix.shard }}/5
 
   # The shard catalog's model check (docs/design/catalog.md §12.1): Node, pure state machines, its own rows, one per
-  # job of packages/runtime/test/directory-model/job.ts (`a1` held under 2 minutes; `d` alone). Gated on its own paths
+  # job of packages/runtime/test/directory-model/job.ts (`a1` held under 2 minutes). Gated on its own paths
   # (the checker, the models, and the protocol files they describe); required through `Check` when it runs. The
   # F-bound jobs run weekly (model-check.yml).
   test_directory_model:
@@ -160,7 +160,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [a1, d]
+        job: [a1]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup

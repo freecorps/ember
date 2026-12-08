@@ -1,7 +1,7 @@
 // Model E, the merge (#218 slice 3a, docs/design/catalog.md §12.1 row E, §6.1, CR4, X-m6): a property test, not a
 // state machine. Each case draws a catalog (kinds with prefix pairs such as `k`/`k2`/`kk`, keys shared across kinds,
-// keys with `:` and characters on both sides of the surrogate range), spreads it over bucket sources plus a legacy
-// source (duplicates with different times, a row in two buckets), then reads one kind or `kinds=all` page by page
+// keys with `:` and characters on both sides of the surrogate range), spreads it over bucket sources (duplicates with
+// different times: a row in two buckets), then reads one kind or `kinds=all` page by page
 // through `mergePage` with small per-source pages (refills), transient failures and a subrequest cap. Each page must be
 // the oracle's (every distinct row after the cursor, in order, the earliest time, `next` iff a distinct row follows),
 // or fail with `Unavailable`: `directory` exactly when a call failed 3 times in a row, `subrequests` exactly when the
@@ -33,7 +33,7 @@ interface Case {
   kind: string;
   limit: number;
   /** Per source: its rows (sorted by the source itself on each call). */
-  sources: Array<{ legacy: boolean; rows: CatalogRow[] }>;
+  sources: Array<{ rows: CatalogRow[] }>;
   /** Per source call: whether the attempt fails (transient). */
   failRate: number;
   cap: number;
@@ -53,17 +53,12 @@ function draw(seed: number): Case {
     rows.set(`${kind}:${key}`, { shard: `${kind}:${key}`, kind, key, registeredAt: 100 + Math.floor(r() * 50) });
   }
   const k = 1 + Math.floor(r() * 5);
-  const withLegacy = r() < 0.7;
-  const sources: Case["sources"] = Array.from({ length: k }, () => ({ legacy: false, rows: [] }));
-  if (withLegacy) sources.push({ legacy: true, rows: [] });
+  const sources: Case["sources"] = Array.from({ length: k }, () => ({ rows: [] }));
   for (const row of rows.values()) {
     const home = Math.floor(r() * k);
-    const inBucket = !withLegacy || r() < 0.8;
-    if (inBucket) sources[home]!.rows.push(row);
+    sources[home]!.rows.push(row);
     // A duplicate in another bucket (a row in two places at once), with its own time.
     if (k > 1 && r() < 0.1) sources[(home + 1) % k]!.rows.push({ ...row, registeredAt: row.registeredAt + Math.floor(r() * 20) - 10 });
-    // The dual read: the legacy copy, sometimes with an earlier (or later) time; a legacy-only row when not in a bucket.
-    if (withLegacy && (!inBucket || r() < 0.6)) sources[k]!.rows.push({ ...row, registeredAt: row.registeredAt + Math.floor(r() * 20) - 10 });
   }
   const all = r() < 0.5;
   return {
@@ -113,7 +108,6 @@ async function check(c: Case, bug?: (a: CatalogRow, b: CatalogRow) => number): P
     let sourceCalls = 0;
     const sources: MergeSource<CatalogRow>[] = c.sources.map((s, i) => ({
       name: `source ${i}`,
-      legacy: s.legacy,
       fetch: async (from, limit) => {
         sourceCalls++;
         if (from !== cur) refills++;
@@ -129,8 +123,7 @@ async function check(c: Case, bug?: (a: CatalogRow, b: CatalogRow) => number): P
         return { rows: rows.slice(0, limit), more: rows.length > limit };
       },
     }));
-    let clock = 0;
-    const timing: MergeTiming = { now: () => clock, sleep: async (ms) => void (clock += ms), backoffMs: [50, 200], legacyAttemptMs: 1_000_000, deadline: null };
+    const timing: MergeTiming = { sleep: async () => {}, backoffMs: [50, 200] };
     const budget = new RpcBudget(c.cap);
     const test = { ...(c.m !== null ? { limit: () => c.m! } : {}), ...(bug ? { order: bug } : {}) };
     let got: { rows: CatalogRow[]; next: string | null };
@@ -230,8 +223,8 @@ describe("model E: the merge (catalog §12.1 row E)", () => {
       kind: "k",
       limit: 1,
       sources: [
-        { legacy: false, rows: [{ shard: "k:a", kind: "k", key: "a", registeredAt: 1 }] },
-        { legacy: false, rows: [{ shard: "k2:z", kind: "k2", key: "z", registeredAt: 1 }] },
+        { rows: [{ shard: "k:a", kind: "k", key: "a", registeredAt: 1 }] },
+        { rows: [{ shard: "k2:z", kind: "k2", key: "z", registeredAt: 1 }] },
       ],
       failRate: 0,
       cap: 1_000_000,
