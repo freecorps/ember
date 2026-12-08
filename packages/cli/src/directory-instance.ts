@@ -232,10 +232,14 @@ export async function deletePreviousRows(exec: RegistryExec, project: string, en
  * it since `destroy` checked keeps its state, and nothing is deleted (an error naming it).
  */
 export async function forgetEnvironment(exec: RegistryExec, project: string, env: string): Promise<number> {
-  const [reset] = await exec(`UPDATE environments SET ${RESET}, instance_id = NULL, instance_at = 0 WHERE project = ? AND env = ? AND dir_op IS NULL RETURNING 1 AS ok`, project, env);
-  if (!reset) {
+  // A lock released between the compare-and-set and the read: the reset is tried again before anything is deleted.
+  for (let attempt = 0; ; attempt++) {
+    const [reset] = await exec(`UPDATE environments SET ${RESET}, instance_id = NULL, instance_at = 0 WHERE project = ? AND env = ? AND dir_op IS NULL RETURNING 1 AS ok`, project, env);
+    if (reset) break;
     const d = await readDirectoryEnv(exec, project, env);
-    if (d?.op) throw new Error(lockedMessage(project, env, d));
+    if (!d) break;
+    if (d.op) throw new Error(lockedMessage(project, env, d));
+    if (attempt === 2) throw new Error(`${project}/${env}: the registry's directory state could not be reset (the directory lock kept changing)`);
   }
   const n = await deleteAllShardRows(exec, project, env);
   await exec("DELETE FROM shard_buckets WHERE project = ? AND env = ?", project, env);
@@ -306,9 +310,10 @@ export async function pruneCommand(deps: PruneDeps, o: { yes?: boolean }): Promi
     let confirmed = false;
     if (check.kind === "recreated" || check.kind === "foreign") {
       const id = await confirmRecreation(exec, project, env, d.instanceId);
-      // A Worker that carries another instance would read as `foreign` again with no namespace recorded: the operator
-      // confirmed it is this environment's, so its namespace is recorded, and the next deploy re-sends the instance.
-      if (check.kind === "foreign" && live.shardNs) await recordNamespace(exec, project, env, id, live.shardNs);
+      // A Worker that carries another instance would read as `foreign` at the next deploy with no namespace recorded: the
+      // operator confirmed it is this environment's, so its namespace is recorded and that deploy re-sends the instance
+      // (`drift`). A Worker without the secret is left to `undelivered`, which records it once delivered.
+      if (live.secrets.includes(INSTANCE_SECRET) && live.shardNs) await recordNamespace(exec, project, env, id, live.shardNs);
       confirmed = true;
       log(`${where}: confirmed the recreation of ${deps.worker}: the registry's directory state was reset and a new instance reserved (\`ember deploy --env ${env}\` delivers it)`);
     }

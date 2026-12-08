@@ -919,6 +919,50 @@ describe("review probes (#359 reviewer A, D-68)", () => {
     expect(notes(w.lines)).toEqual([]);
   });
 
+  it("prune on a recreated Worker that carries its own instance records its namespace: one prune, then the next deploy re-sends (Gitar on #359)", async () => {
+    const w = await deployed();
+    await w.deleteByHand();
+    // Another tool recreates it with a secret of its own, deployed, and the new Worker holds data.
+    w.cf.secretsOf(W).set("EMBER_INSTANCE_ID", "e".repeat(32));
+    await w.recreateByHand();
+    w.rt.migration = { layout: "global", root: "none", maxRowid: 2 };
+    await expect(w.run()).rejects.toThrow(/was recreated .* already holds data/);
+    expect(await pruneCommand(w.pruneDeps(), { yes: true })).toMatchObject({ confirmed: true });
+    const id = String(w.envRow().instance_id);
+    expect(w.envRow().shard_ns_id).toBe(w.shardNs());
+    w.lines.length = 0;
+    await w.run();
+    expect(notes(w.lines)).toEqual([expect.stringMatching(/^  warning: a deployed version of ember-chat-prod reports another EMBER_INSTANCE_ID/)]);
+    expect(w.lastSecrets().EMBER_INSTANCE_ID).toBe(id);
+    w.lines.length = 0;
+    await w.run();
+    expect(notes(w.lines)).toEqual([]);
+  });
+
+  it("destroy: a lock released between the reset's compare-and-set and its read is retried, never skipped (Gitar on #359)", async () => {
+    const w = await deployed();
+    w.report("org:a", T0 + 1);
+    w.sql("UPDATE environments SET dir_gen = 4");
+    let flipped = false;
+    // An operation holds the lock at the reset's first try and releases it before the read.
+    const opts = { env: "prod", yes: true, token: "t", accountId: "acc", fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+      const body = typeof init?.body === "string" ? init.body : "";
+      if (!flipped && /dir_op IS NULL RETURNING 1 AS ok/.test(body) && /instance_at = 0/.test(body)) {
+        flipped = true;
+        w.sql("UPDATE environments SET dir_op = 'migrate:x', dir_op_at = 1");
+        const r = await w.fetchImpl(input, init);
+        w.sql("UPDATE environments SET dir_op = NULL, dir_op_at = NULL");
+        return r;
+      }
+      return w.fetchImpl(input, init);
+    }) as typeof fetch, sleep: async () => {}, log: () => {} };
+    const r = await destroy(w.project, opts);
+    expect(flipped).toBe(true);
+    expect(r.warnings).toEqual([]);
+    expect(w.envRow()).toMatchObject({ dir_gen: 0, instance_id: null, instance_at: 0 });
+    expect(w.sql("SELECT COUNT(*) AS n FROM shards")[0]!.n).toBe(0);
+  });
+
   it("m3: an undelivered instance goes only to the registry's own directory (root recorded)", async () => {
     const w = await deployed();
     w.sql("UPDATE environments SET shard_ns_id = NULL, root_do_id = 'root-1'");
