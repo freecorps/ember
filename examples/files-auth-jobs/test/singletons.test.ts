@@ -8,11 +8,14 @@
 // The JWKS entry is measured on fresh verifiers (`emberAuth(...)` made in the test): a new Worker isolate starts with
 // one. The test's own isolate is not restarted (Durable Objects are evicted, the Worker's module state stays).
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { authStaticSettings } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
+import { emberAuthLazy } from "@freecorps/ember-auth/lazy";
 import { singletonCallsBetween, singletonTotals, type SingletonCounts } from "@freecorps/ember-runtime";
 import { selfFetch } from "@freecorps/ember-example-testing";
 import { describe, expect, it } from "vitest";
 import authConfig from "../ember/auth.config.ts";
+import { auth as workerAuth, lazyRefreshConfig } from "./worker.ts";
 
 type Calls = { counts: SingletonCounts; calls: string[] };
 const NONE: Calls = { counts: { global: 0, system: 0, auth: 0 }, calls: [] };
@@ -139,5 +142,92 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
     await evict(shard);
     expect(await singletonCalls(steady), "cold").toEqual(NONE);
     expect(await singletonCalls(steady), "warm again").toEqual(NONE);
+  });
+
+  describe("Worker refresh (ember.refresh mode \"worker\", #217 b5)", () => {
+    const PROJECT = "files-auth-jobs";
+    /** `/api/auth/*` through `a.fetch` (the Worker's auth handler), as a bearer client. */
+    const authFetch = async (a: { fetch(r: Request, e?: never, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<Response | null> }, path: string, o: { token?: string; grant?: string; body?: unknown; cookie?: string } = {}) => {
+      const headers: Record<string, string> = { origin: BASE };
+      if (o.body !== undefined) headers["content-type"] = "application/json";
+      if (o.token) headers.authorization = `Bearer ${o.token}`;
+      if (o.grant) headers["x-ember-grant"] = o.grant;
+      if (o.cookie) headers.cookie = o.cookie;
+      const request = new Request(`${BASE}/api/auth${path}`, { method: o.body === undefined ? "GET" : "POST", headers, ...(o.body !== undefined ? { body: JSON.stringify(o.body) } : {}) });
+      const res = (await a.fetch(request, env as never, { waitUntil: () => undefined }))!;
+      return { res, json: (await res.json().catch(() => null)) as Record<string, unknown> | null };
+    };
+    /** `/token` with the session token and a grant: the JWT and the next grant. */
+    const refresh = async (a: Parameters<typeof authFetch>[0], token: string, grant?: string) => {
+      const { res, json } = await authFetch(a, "/token", { token, ...(grant ? { grant } : {}) });
+      expect(res.status).toBe(200);
+      return { jwt: json!.token as string, grant: res.headers.get("set-auth-grant") };
+    };
+
+    it("cold isolate: one signingKey (its open page is the snapshot); warm: auth 0; the answers verify and route", async () => {
+      // `emberAuthLazy` with the static settings the CLI embeds (Better Auth never loads in this isolate), on its own
+      // Auth object: a Worker path no request has used yet.
+      const lazy = emberAuthLazy(async () => ({ default: lazyRefreshConfig }), { project: PROJECT, binding: "AUTH_LAZY", instance: `refresh-${Date.now()}-${n++}`, static: authStaticSettings(lazyRefreshConfig) });
+      const email = `refresh-${Date.now()}-${n++}@example.test`;
+      const up = await authFetch(lazy, "/sign-up/email", { body: { email, password: "correct horse battery staple", name: "Refresh" } });
+      expect(up.res.status).toBe(200);
+      const token = up.res.headers.get("set-auth-token")!;
+      // No grant yet: the DO path, which issues one.
+      const first = await refresh(lazy, token);
+      expect(first.grant).toMatch(/^eg1\./);
+      const cold = await singletonCalls(async () => refresh(lazy, token, first.grant!));
+      expect(cold, "cold isolate").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.signingKey"] });
+      expect(lazy.workerStats()).toMatchObject({ refreshes: 1, refreshFallbacks: { "no-grant": 1 } });
+      let jwt = "";
+      expect(
+        await singletonCalls(async () => {
+          for (let i = 0; i < 3; i++) jwt = (await refresh(lazy, token, first.grant!)).jwt;
+        }),
+        "warm",
+      ).toEqual(NONE);
+      expect(lazy.workerStats().refreshes).toBe(4);
+      expect(lazy.loaded(), "the lazy Worker never loaded Better Auth").toBe(false);
+      expect(await lazy.verify(jwt)).toMatchObject({ subject: expect.any(String) });
+    });
+
+    it("an isolate idle longer than A: one feed read (invalidations), then the Worker mints", async () => {
+      const ana = await signUp("Idle");
+      const { grant } = await refresh(workerAuth, ana.token);
+      await refresh(workerAuth, ana.token, grant!); // this isolate's key and snapshot
+      await sleep(2_100); // A = feedMaxAge = 2 s
+      const before = workerAuth.workerStats().refreshes;
+      expect(await singletonCalls(async () => refresh(workerAuth, ana.token, grant!)), "idle past A").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.invalidations"] });
+      expect(workerAuth.workerStats().refreshes).toBe(before + 1);
+    });
+
+    it("an old client without a grant takes the DO path; a bearer client that keeps a cookie jar the Worker's", async () => {
+      const up = await selfFetch(`${BASE}/api/auth/sign-up/email`, {
+        method: "POST",
+        headers: { origin: BASE, "content-type": "application/json" },
+        body: JSON.stringify({ email: `jar-${Date.now()}-${n++}@example.test`, password: "correct horse battery staple", name: "Jar" }),
+      });
+      const token = up.headers.get("set-auth-token")!;
+      const jar = up.headers.getSetCookie().map((c) => c.split(";")[0]!).join("; ");
+      expect(jar).toMatch(/session_token=/);
+      const old = async () => {
+        const r = await selfFetch(`${BASE}/api/auth/token`, { headers: { origin: BASE, authorization: `Bearer ${token}` } });
+        expect(r.status).toBe(200);
+      };
+      await old();
+      const before = workerAuth.workerStats();
+      expect(await singletonCalls(old), "old client: the DO path").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.handle"] });
+      expect(workerAuth.workerStats().refreshFallbacks["no-grant"]).toBe(before.refreshFallbacks["no-grant"] + 1);
+      const { grant } = await refresh(workerAuth, token);
+      const withJar = async () => {
+        const r = await selfFetch(`${BASE}/api/auth/token`, { headers: { origin: BASE, authorization: `Bearer ${token}`, cookie: jar, "x-ember-grant": grant! } });
+        expect(r.status).toBe(200);
+        expect(r.headers.getSetCookie()).toEqual([]);
+        expect(r.headers.get("set-auth-grant")).toMatch(/^eg1\./);
+      };
+      await withJar();
+      const minted = workerAuth.workerStats().refreshes;
+      expect(await singletonCalls(withJar), "bearer + cookie jar: the Worker path").toEqual(NONE);
+      expect(workerAuth.workerStats().refreshes).toBe(minted + 1);
+    });
   });
 });

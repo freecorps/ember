@@ -1,6 +1,6 @@
 // `GET /api/_ember/auth/status` and `keys/rotate`'s `wrappedUnder` (#217 slice b1, docs/design/auth-refresh.md §4.3)
 // against this app's real runtime and Auth DO on workerd: what `ember keys status` and `ember keys rotate
-// --auth-secret` read. This app runs with the auth secret's generation 0 only, and Worker-side refresh off (no grant key).
+// --auth-secret` read. This app runs with the auth secret's generation 0 only, and Worker-side refresh on (#217 b5).
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
@@ -27,8 +27,17 @@ describe("auth key status (admin)", () => {
 
     const status = await admin("auth/status");
     expect(status.status).toBe(200);
-    // No grant key: Worker-side refresh is off, so nothing generated one.
-    expect(await status.json()).toEqual({ ok: true, grantKey: "absent", wrappedUnder: 0 });
+    // Worker-side refresh is on (`ember.refresh` mode "worker", test/worker.ts): a grant key, and what `ember deploy`
+    // checks a claimsVersion bump against (#217 b5): the version record, the live sessions, the reconfirmation rate.
+    expect(await status.json()).toEqual({
+      ok: true,
+      grantKey: "ok",
+      wrappedUnder: 0,
+      claimsVersion: expect.objectContaining({ cv: "0", open: false, previousOpen: false }),
+      sessions: expect.any(Number),
+      reconfirmRate: expect.any(Number),
+      beyondSupportedScale: false,
+    });
   });
 
   it("keys/rotate with a rotation id: applied once, a retry answers the recorded rotation; keys are the Auth DO's set", async () => {
