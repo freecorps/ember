@@ -69,7 +69,8 @@ export interface ResolveOptions {
 
 export interface SessionCapture {
   wanted(): boolean;
-  capture(c: CapturedSession): void;
+  /** `request`: the hook context's (`ctx.request`), which a nested `auth.api` call made inside the request lacks. */
+  capture(c: CapturedSession, request: Request | undefined): void;
 }
 
 /** What the session plugin's after-hook captures for a grant (§2.2): the row Better Auth used, and how it slides. */
@@ -237,7 +238,8 @@ async function captureHook(ctx: HookCtx, capture: SessionCapture): Promise<void>
   if (!session) return;
   const dontRememberMe = await ctx.getSignedCookie(c.authCookies.dontRememberToken.name, c.secret).catch(() => null);
   const o = c.options.session as { disableSessionRefresh?: boolean; deferSessionRefresh?: boolean; cookieCache?: { strategy?: string } } | undefined;
-  capture.capture({
+  capture.capture(
+    {
     path: ctx.path ?? "",
     session,
     neverSlides: !!dontRememberMe || !!o?.disableSessionRefresh || !!o?.deferSessionRefresh,
@@ -245,7 +247,9 @@ async function captureHook(ctx: HookCtx, capture: SessionCapture): Promise<void>
     updateAge: c.sessionConfig.updateAge,
     sessionDataCookie: c.authCookies.sessionData.name,
     cookieStrategy: o?.cookieCache?.strategy === "jwe" ? "jwe" : "compact",
-  });
+    },
+    ctx.request,
+  );
 }
 
 export function assertProjectName(project: string) {

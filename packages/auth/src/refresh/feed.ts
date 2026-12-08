@@ -44,7 +44,8 @@ export const SESSION_EXPIRY_INDEX = "_ember_feed_session_expiresAt_idx";
 export const SPILL_TABLE = "_ember_auth_feed_spill";
 /**
  * Folded pages still in the spill: page number, its newest row's `at`, and `ix`, the filter indexes of its keys (3 bytes
- * each, big-endian), filled at the first filter read after the fold: the filter is the OR of every page's `ix`.
+ * each, big-endian), filled at the first filter read after the fold, with `kid`, the grant key whose `Kf` computed them:
+ * the filter is the OR of every page's `ix` under the current `kid` (a page filled under another is filled again).
  */
 export const FOLDED_TABLE = "_ember_auth_feed_folded";
 const SPILL_TABLES = [SPILL_TABLE, FOLDED_TABLE];
@@ -208,7 +209,7 @@ export function feedDDL(options: BetterAuthOptions, ignore: FeedSettings["ignore
   // not. No CTE: SQLite allows none in a trigger.
   create.push(
     `CREATE TABLE IF NOT EXISTS ${q(SPILL_TABLE)} (seq INTEGER PRIMARY KEY, k TEXT NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS ${q(FOLDED_TABLE)} (n INTEGER PRIMARY KEY, max_at INTEGER NOT NULL, ix BLOB)`,
+    `CREATE TABLE IF NOT EXISTS ${q(FOLDED_TABLE)} (n INTEGER PRIMARY KEY, max_at INTEGER NOT NULL, ix BLOB, kid TEXT)`,
   );
   const keep = `(NEW.seq / ${PAGE_SIZE} - ${WINDOW_PAGES - 1}) * ${PAGE_SIZE}`;
   const floorNow = `(SELECT CAST("value" AS INTEGER) FROM ${META} WHERE "key" = '${FLOOR_META}')`;
@@ -262,13 +263,15 @@ const tableExists = (sql: SqlLike, name: string) => !!one(sql, `SELECT 1 AS x FR
  * later in the same boot drops its triggers without a gap: they are re-created before any event.
  */
 const spillShaped = (sql: SqlLike) =>
-  !!one(sql, `SELECT 1 AS x FROM pragma_table_info(?) WHERE name = 'ix'`, FOLDED_TABLE) && !one(sql, `SELECT 1 AS x FROM pragma_table_info(?) WHERE name = 'b'`, SPILL_TABLE);
+  Number(one(sql, `SELECT count(*) AS n FROM pragma_table_info(?) WHERE name IN ('ix', 'kid')`, FOLDED_TABLE)?.n) === 2 &&
+  !one(sql, `SELECT 1 AS x FROM pragma_table_info(?) WHERE name = 'b'`, SPILL_TABLE);
 
 export function feedGap(sql: SqlLike, ddl: FeedDDL): boolean {
   if (!metaExists(sql) || readMeta(sql, EPOCH_META) === null || readMeta(sql, COVERAGE_META) !== String(FEED_COVERAGE)) return true;
   if (!tableExists(sql, FEED_TABLE)) return true;
-  // A spill of another shape (an earlier build under the test flag) cannot be read: its invalidations would be lost.
-  if (tableExists(sql, FOLDED_TABLE) && !spillShaped(sql)) return true;
+  // A spill table missing next to the feed (a partial restore, tampering, the b2 era), or of another shape (an earlier
+  // build under the test flag): pages would name a range its filter no longer covers.
+  if (!tableExists(sql, SPILL_TABLE) || !tableExists(sql, FOLDED_TABLE) || !spillShaped(sql)) return true;
   const have = feedTriggers(sql);
   return [...ddl.triggers.keys()].some((name) => !have.has(name));
 }
@@ -619,7 +622,10 @@ export async function buildPages(o: { sql: SqlLike; index: FeedIndex; kf: Crypto
   return out;
 }
 
-/** Exact pages one prune call deletes at most (§3.3 step 3's per-call bound). */
+/**
+ * Exact pages one prune call deletes at most (§3.3 step 3's per-call bound). Since b3 the fold keeps
+ * `page(head) − page(floor) ≤ 15`, so this bound is implied by the window and never binds; kept for a window change.
+ */
 export const PRUNE_PAGES_PER_CALL = 16;
 
 /** What one prune call did: the floor after it, and whether the spill changed (its filter must be rebuilt). */

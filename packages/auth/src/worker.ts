@@ -151,8 +151,9 @@ export interface EmberAuthSettings {
  * `AuthRpc.handle`'s third argument (docs/design/auth-refresh.md §2.2, #217 b3): the Worker in `worker` mode passes it
  * on every auth request (an older Worker never does). With it, and only while the Auth DO serves the mode, the answer
  * may carry the internal headers `x-ember-refresh` (a grant) and `x-ember-grant-reset`, and a JWT-minting answer runs
- * the final check. `refresh`: the Worker asks for a grant (`/token`; `false` elsewhere); `prev`: the grant the request
- * carried (§2.5's claims drift check).
+ * the final check. `refresh`: the Worker asks for a grant (`/token`; `false` elsewhere). It is advisory: a 200 of
+ * `/token` or of `/get-session` with `set-auth-jwt` carries a grant either way (§2.2 step 3), so a client that validates
+ * its session through `/get-session` gets one too. `prev`: the grant the request carried (§2.5's claims drift check).
  */
 export interface AuthHandleOptions {
   refresh: boolean;
@@ -387,7 +388,20 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
   const planStore = new AsyncLocalStorage<PasswordPlan | undefined>();
   /** The session a JWT-minting answer used (§2.2 step 2), captured by the session plugin's after-hook, per `handle` call. */
-  const captureStore = new AsyncLocalStorage<{ captured?: CapturedSession }>();
+  /**
+   * The session a JWT-minting answer used (§2.2): captured only from the hook run of the request `#handleRefresh` handed
+   * to Better Auth (`request`), never from a nested `auth.api` call made inside it (no `ctx.request`, or another one);
+   * two different sessions from that request (`conflict`) issue no grant.
+   */
+  type CaptureBox = { request: Request; captured?: CapturedSession; conflict?: boolean };
+  const captureStore = new AsyncLocalStorage<CaptureBox>();
+  const captureInto = (c: CapturedSession, request: Request | undefined) => {
+    const box = captureStore.getStore();
+    if (!box || request !== box.request) return;
+    const prev = box.captured;
+    if (prev && (prev.session.id !== c.session.id || prev.session.token !== c.session.token)) box.conflict = true;
+    box.captured = c;
+  };
   // `ember.fetchTimeoutMs`: Better Auth's init and every call into it run in this scope (`fetch-timeout.ts`).
   const fetchTimeoutMs = fetchTimeoutOf(config);
   const bounded = <T>(fn: () => T): T => withFetchTimeout(fetchTimeoutMs, fn);
@@ -483,7 +497,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         routable: (request) => this.#routable(request),
         // Only with the refresh on (the internal test flag until b5): the shipped build adds no hook.
         ...(internalRefreshSettings(settings)
-          ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: (c: CapturedSession) => void ((captureStore.getStore() ?? {}).captured = c) } }
+          ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: captureInto } }
           : {}),
       });
       jwksTable = jwksNames(this.options);
@@ -904,17 +918,22 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const path = new URL(request.url).pathname;
       const route = path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") : null;
       const mints = route === "/token" || route === "/get-session";
+      // §5.1: the request's own session, resolved before the endpoint runs (a sign-out deletes its row).
+      const ownToken = route !== "/token" ? await this.#ownToken(request) : null;
       let point: FeedPoint | null = null;
       try {
         point = this.#point();
       } catch (e) {
         console.error(`ember: auth refresh feed (handle) failed: ${e instanceof Error ? e.message : String(e)}`);
       }
+      // Read in the same synchronous step as `h0`: the identity whose rows `(h0, head]` is checked for.
+      const own = point && ownToken !== null ? this.#identityOf(ownToken) : null;
       const replay = mints ? request.clone() : null;
-      const box: { captured?: CapturedSession } = {};
-      let response = await bounded(() => captureStore.run(box, () => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath)))));
+      const handled = strictSessionRequest(request, basePath);
+      const box: CaptureBox = { request: handled };
+      let response = await bounded(() => captureStore.run(box, () => planStore.run(plan, () => this.auth.handler(handled))));
       if (request.method === "GET" && route === "/jwks") response = await this.#ordered(response);
-      const cap = mints && response.status === 200 ? box.captured : undefined;
+      const cap = mints && response.status === 200 && !box.conflict ? box.captured : undefined;
       let grant: string | null = null;
       if (cap && point && route) {
         try {
@@ -924,22 +943,26 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           console.error(`ember: auth refresh grant failed: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
-      const token = point && route !== "/token" ? await this.#ownToken(request) : null;
       // From here on, synchronous: no other event runs before the answer leaves (§2.2 step 6).
       const sql = this.ctx.storage.sql;
       const headers = new Headers(response.headers);
+      // Only this code sets the internal headers: one an app or plugin hook set never passes through.
+      headers.delete(REFRESH_HEADER);
+      headers.delete(RESET_HEADER);
       if (cap && point) {
         const t = this.#sessionTable();
         const live = !!t && sql.exec(`SELECT 1 AS x FROM ${qi(t.name)} WHERE ${qi(t.id)} = ? AND ${qi(t.token)} = ?`, cap.session.id, cap.session.token).toArray().length > 0;
-        if (!live && this.#wroteRow([`s:${cap.session.id}`], point.head)) {
-          // A session end committed after the session read: Better Auth's own no-session answer, none of this one's headers.
-          return this.#noSession(replay!);
+        // A session end committed after the session read, or rows after `h0` no longer kept (a prune or a new epoch
+        // during a long request: an `s:` row could be gone): Better Auth's answer now, none of this one's headers.
+        if (!live && (this.#wroteRow([`s:${cap.session.id}`], point.head) || !this.#keptSince(point))) {
+          void response.body?.cancel().catch(() => {});
+          return this.#rerun(replay!);
         }
         // Not a row of `session` (R8: the api-key plugin's synthetic session, any plugin's): no grant.
         if (live && grant) headers.set(REFRESH_HEADER, grant);
         if (route === "/token" && this.#wroteRow([`s:${cap.session.id}`, `u:${cap.session.userId}`], point.head)) this.#noteSelfInvalidation();
       }
-      if (point && token !== null && this.#ownRowWritten(token, point.head)) headers.set(RESET_HEADER, "1");
+      if (point && own && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) headers.set(RESET_HEADER, "1");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     }
 
@@ -964,16 +987,26 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       );
     }
 
-    /** §5.1: the request's own session wrote its `s:` or `u:` row during the answer. One SQL read for `(sid, sub)`. */
-    #ownRowWritten(token: string, h0: number): boolean {
-      if (feedHead(this.ctx.storage.sql) <= h0) return false;
-      const n = this.names();
-      if (!n) return false;
-      const { session: t } = n;
-      const tok = t.col("token");
-      if (!tok) return false;
+    /** §5.1: the `(sid, sub)` of the session row holding `token`, or null. One SQL read. */
+    #identityOf(token: string): { sid: string; sub: string } | null {
+      const t = this.names()?.session;
+      const tok = t?.col("token");
+      if (!t || !tok) return null;
       const row = this.ctx.storage.sql.exec(`SELECT ${qi(t.col("id")!)} AS sid, ${qi(t.col("userId")!)} AS sub FROM ${qi(t.name)} WHERE ${qi(tok)} = ? LIMIT 1`, token).toArray()[0];
-      return !!row && this.#wroteRow([`s:${String(row.sid)}`, `u:${String(row.sub)}`], h0);
+      return row ? { sid: String(row.sid), sub: String(row.sub) } : null;
+    }
+
+    /**
+     * Whether every feed row after `point.head` is still kept (in the exact pages or the spill) under the same epoch,
+     * so a missing `s:` row means none was written. A prune or a new epoch during a long request makes it false.
+     */
+    #keptSince(point: FeedPoint): boolean {
+      try {
+        const p = readFeedPoint(this.ctx.storage.sql, this.#safe, this.#now());
+        return p.ep === point.ep && (p.spill?.from ?? p.floor) <= point.head + 1;
+      } catch {
+        return false;
+      }
     }
 
     /** The session token Better Auth would use for this request (bearer first, then the session cookie). */
@@ -988,14 +1021,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /**
-     * The final check's answer (§2.2 step 6): the request again through Better Auth, now that its session is gone, so
-     * the answer is Better Auth's own no-session one (`/token`'s 401, `/get-session`'s `null` with the session cookies
-     * expired by `deleteSessionCookie`), and none of the first answer's headers (its `session_data`, a slid cookie).
+     * The final check's answer (§2.2 step 6): the request again through Better Auth, outside the capture, so the answer
+     * is Better Auth's as of now: for a session that ended, its own no-session one (`/token`'s 401, `/get-session`'s
+     * `null` with the session cookies expired by `deleteSessionCookie`); for a synthetic session whose history could not
+     * be read (rows pruned meanwhile), the same answer as the first. Never a grant, and none of the first answer's
+     * headers (its `session_data`, a slid cookie).
      */
-    async #noSession(replay: Request): Promise<Response> {
+    async #rerun(replay: Request): Promise<Response> {
       const r = await bounded(() => this.auth.handler(strictSessionRequest(replay, basePath)));
       const headers = new Headers(r.headers);
-      headers.delete("set-auth-jwt");
+      headers.delete(REFRESH_HEADER);
+      headers.delete(RESET_HEADER);
       return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
     }
 
@@ -1043,7 +1079,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /**
      * §2.5: `prev`, MAC-valid under the current grant key, for the same session row (`sid`, `th`), epoch and claims
-     * version, at or above the floor and with no `s:`/`u:` row of its own in `(prev.seq, h0]`, must carry the claims
+     * version, at or above the floor and with no `s:`/`u:` row of its own in `(prev.seq, head]` (the head when `p` is
+     * known, past `h0`: rows committed while the endpoint awaited explain a difference too), must carry the claims
      * just signed. A difference means `claims` read something the triggers do not cover, or its code changed without a
      * `claimsVersion` bump.
      */
@@ -1051,9 +1088,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const g = (await openGrant(prev, (kid) => (kid === keys.kid ? keys.kg : null)))?.payload;
       if (!g || g.sid !== cap.session.id || g.th !== th || g.ep !== point.ep || g.cv !== point.record.cv || g.seq < point.floor || g.seq > point.head) return;
       const sql = this.ctx.storage.sql;
+      // Rows up to the head now, not `h0`: `p` was computed after the session read, so a row committed while the
+      // endpoint awaited (another tab's org switch, an admin's role change) explains a difference too.
+      const head = feedHead(sql);
       const list = JSON.stringify([`s:${g.sid}`, `u:${g.sub}`]);
       const touched =
-        sql.exec(`SELECT 1 AS x FROM ${qi(FEED_TABLE)} WHERE seq > ? AND seq <= ? AND k IN (SELECT value FROM json_each(?)) LIMIT 1`, g.seq, point.head, list).toArray().length > 0 ||
+        sql.exec(`SELECT 1 AS x FROM ${qi(FEED_TABLE)} WHERE seq > ? AND seq <= ? AND k IN (SELECT value FROM json_each(?)) LIMIT 1`, g.seq, head, list).toArray().length > 0 ||
         sql.exec(`SELECT 1 AS x FROM ${qi(SPILL_TABLE)} WHERE seq > ? AND k IN (SELECT value FROM json_each(?)) LIMIT 1`, g.seq, list).toArray().length > 0;
       if (touched) return;
       const changed = driftedClaims(g.p, p);

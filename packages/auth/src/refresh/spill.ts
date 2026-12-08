@@ -1,8 +1,11 @@
 /**
  * The spill filter (docs/design/auth-refresh.md §3.3, slice b3): a 2²³-bit filter (1 MiB) over the keys folded out of
  * the exact window, `{ ep, kid, from, to, bits, mac }`, pinned by the pages' `spill` range. Each folded page keeps the
- * filter indexes of its keys (`ix`, 3 bytes each), hashed once at the first read after its fold (one HMAC per key), so
- * the filter is the OR of at most 256 pages' indexes: no HMAC and no per-key row read after the fold.
+ * filter indexes of its keys (`ix`, 3 bytes each) and the grant key that computed them (`kid`), hashed once at the
+ * first read after its fold (one HMAC per key), so the filter is the OR of at most 256 pages' indexes: no HMAC and no
+ * per-key row read after the fold. A page whose `ix` another grant key computed (`Kr` replaced, the epoch kept: a
+ * regenerated grant-key row, b4's emergency rotation) is hashed again first, so a filter is always one key's, the one
+ * its MAC names.
  *
  * No Cloudflare API: the DO hands its `ctx.storage.sql` (Node tests: `node:sqlite`).
  */
@@ -62,11 +65,14 @@ export function b64urlBytes(bytes: Uint8Array): string {
   return ascii.decode(out.subarray(0, o));
 }
 
-/** Fills `ix` for every folded page that lacks it (the folds since the last read). Answers the pages indexed. */
-async function fillIndexes(sql: SqlLike, kf: CryptoKey, transaction: (fn: () => void) => void): Promise<number> {
+/** Fills `ix` under `kid` for every folded page that lacks it or holds another key's. Answers the pages indexed. */
+async function fillIndexes(sql: SqlLike, kf: CryptoKey, kid: string, transaction: (fn: () => void) => void): Promise<number> {
   let filled = 0;
   for (let round = 0; round < FILL_ROUNDS; round++) {
-    const pages = sql.exec(`SELECT n FROM ${q(FOLDED_TABLE)} WHERE ix IS NULL ORDER BY n LIMIT ?`, FILL_PAGES).toArray().map((r) => Number(r.n));
+    const pages = sql
+      .exec(`SELECT n FROM ${q(FOLDED_TABLE)} WHERE ix IS NULL OR kid IS NOT ? ORDER BY n LIMIT ?`, kid, FILL_PAGES)
+      .toArray()
+      .map((r) => Number(r.n));
     if (!pages.length) return filled;
     const built = await Promise.all(
       pages.map(async (n) => {
@@ -84,7 +90,7 @@ async function fillIndexes(sql: SqlLike, kf: CryptoKey, transaction: (fn: () => 
         return [n, ix] as const;
       }),
     );
-    transaction(() => built.forEach(([n, ix]) => sql.exec(`UPDATE ${q(FOLDED_TABLE)} SET ix = ? WHERE n = ? AND ix IS NULL`, ix.buffer, n)));
+    transaction(() => built.forEach(([n, ix]) => sql.exec(`UPDATE ${q(FOLDED_TABLE)} SET ix = ?, kid = ? WHERE n = ?`, ix.buffer, kid, n)));
     filled += pages.length;
   }
   throw new Error("auth: the spill's filter indexes could not be filled");
@@ -93,7 +99,7 @@ async function fillIndexes(sql: SqlLike, kf: CryptoKey, transaction: (fn: () => 
 /**
  * The current spill filter, or null when nothing is folded. The pages' indexes are filled first (the only HMACs);
  * then, in one synchronous step, the range is read and every folded page's `ix` OR-ed into the bits. A fold between the
- * two (writes run during the hashing awaits) leaves a page without its `ix`, and the read starts over. The caller
+ * two (writes run during the hashing awaits) leaves a page without its `ix` under `kid`, and the read starts over. The caller
  * serializes it with the other feed reads and caches it by `(ep, kid, from, to)`, which every change to the spill moves
  * (a fold moves `to`, the cap and the prune move `from`).
  */
@@ -106,13 +112,13 @@ export async function buildSpillFilter(o: {
   transaction: (fn: () => void) => void;
 }): Promise<AuthFeedSpill | null> {
   for (let attempt = 0; attempt < 8; attempt++) {
-    await fillIndexes(o.sql, o.kf, o.transaction);
+    await fillIndexes(o.sql, o.kf, o.kid, o.transaction);
     const p = readFeedPoint(o.sql, o.safe, o.now);
     if (!p.spill) return null;
     const bits = new Uint8Array(FILTER_BYTES);
     let missing = false;
-    for (const r of o.sql.exec(`SELECT ix FROM ${q(FOLDED_TABLE)} WHERE n >= ?`, p.spill.from / PAGE_SIZE).toArray()) {
-      if (r.ix === null) {
+    for (const r of o.sql.exec(`SELECT ix, kid FROM ${q(FOLDED_TABLE)} WHERE n >= ?`, p.spill.from / PAGE_SIZE).toArray()) {
+      if (r.ix === null || r.kid !== o.kid) {
         missing = true;
         break;
       }
