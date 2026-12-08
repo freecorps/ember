@@ -52,6 +52,7 @@ import {
   missingKids,
   newestFirst,
   noteJwksRowid,
+  jwksRowidFloor,
   RefreshDisabled,
   rewrapKeys,
   rotateJwkRows,
@@ -499,6 +500,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           onCreate: (table, row) => {
             const n = jwksTable;
             if (n && table === n.table) noteJwksRowid(ctx.storage.sql, n, row[n.id]);
+          },
+          rowidFloor: (table) => {
+            const n = jwksTable;
+            return n && table === n.table ? jwksRowidFloor(ctx.storage.sql, n) : null;
           },
         }),
         password,
