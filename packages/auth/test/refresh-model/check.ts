@@ -1,7 +1,9 @@
 /**
  * Breadth-first search over the model's canonical states (docs/design/auth-refresh.md §8). States are deduplicated by a
- * 53-bit hash of their canonical JSON (hash compaction: a collision can only hide a state, never invent a violation);
- * parents are kept by hash so a violation comes back with its trace.
+ * 64-bit hash of their canonical JSON (hash compaction: a collision can only hide a state, never invent a violation).
+ * The chance that any two of n states collide is at most n² / 2⁶⁵: below 1e-7 for the largest facet (< 10⁶ states), so
+ * a complete search is exhaustive within its bounds with that probability. Parents are kept by hash so a violation
+ * comes back with its trace. A result that arrives after the deadline is reported as a timeout.
  */
 import { canon, initial, successors, Violation, type Config, type Inv, type St } from "./model.ts";
 
@@ -12,7 +14,8 @@ export interface Result {
   violation: { inv: Inv; msg: string; trace: string[] } | null;
 }
 
-function cyrb53(str: string): number {
+/** cyrb53's two 32-bit lanes, both kept: a 64-bit key. */
+function hash64(str: string): string {
   let h1 = 0xdeadbeef;
   let h2 = 0x41c6ce57;
   for (let i = 0; i < str.length; i++) {
@@ -22,38 +25,41 @@ function cyrb53(str: string): number {
   }
   h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+  return `${(h2 >>> 0).toString(36)}.${(h1 >>> 0).toString(36)}`;
 }
 
 export function explore(cfg: Config, o: { maxMs: number; maxStates?: number }): Result {
   const t0 = Date.now();
-  const parent = new Map<number, [number, string]>();
-  let frontier: Array<[number, St]> = [];
+  const parent = new Map<string, [string, string]>();
+  let frontier: Array<[string, St]> = [];
   for (const s of initial(cfg)) {
-    const h = cyrb53(canon(cfg, s));
+    const h = hash64(canon(cfg, s));
     if (!parent.has(h)) {
-      parent.set(h, [-1, "init"]);
+      parent.set(h, ["", "init"]);
       frontier.push([h, s]);
     }
   }
-  const trace = (h: number, last: string) => {
+  const trace = (h: string, last: string) => {
     const out = [last];
-    for (let x = parent.get(h); x && x[0] !== -1; x = parent.get(x[0])) out.push(x[1]);
+    for (let x = parent.get(h); x && x[0] !== ""; x = parent.get(x[0])) out.push(x[1]);
     return out.reverse();
   };
+  const late = () => Date.now() - t0 > o.maxMs;
+  const timeout = (): Result => ({ states: parent.size, ms: Date.now() - t0, complete: false, violation: null });
   while (frontier.length) {
-    const next: Array<[number, St]> = [];
+    const next: Array<[string, St]> = [];
     for (const [h, s] of frontier) {
-      if (Date.now() - t0 > o.maxMs || (o.maxStates && parent.size > o.maxStates)) return { states: parent.size, ms: Date.now() - t0, complete: false, violation: null };
+      if (late() || (o.maxStates && parent.size > o.maxStates)) return timeout();
       let succ;
       try {
         succ = successors(cfg, s);
       } catch (e) {
         if (!(e instanceof Violation)) throw e;
+        if (late()) return timeout();
         return { states: parent.size, ms: Date.now() - t0, complete: false, violation: { inv: e.inv, msg: e.message, trace: trace(h, (e as Violation & { label?: string }).label ?? "?") } };
       }
       for (const [label, n] of succ) {
-        const hn = cyrb53(canon(cfg, n));
+        const hn = hash64(canon(cfg, n));
         if (parent.has(hn)) continue;
         parent.set(hn, [h, label]);
         next.push([hn, n]);
@@ -61,5 +67,6 @@ export function explore(cfg: Config, o: { maxMs: number; maxStates?: number }): 
     }
     frontier = next;
   }
+  if (late()) return timeout();
   return { states: parent.size, ms: Date.now() - t0, complete: true, violation: null };
 }
