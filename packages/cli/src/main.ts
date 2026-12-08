@@ -18,7 +18,8 @@ import { DEFAULT_METRICS_DATASET } from "./deploy/plan.ts";
 import { addDomain } from "./domains.ts";
 import { streamLogs } from "./logs.ts";
 import { D1Registry, registryName } from "./registry.ts";
-import { deploy, deployExitCode } from "./deploy/index.ts";
+import { deploy, deployExitCode, fetchCurrentState } from "./deploy/index.ts";
+import { pruneCommand, secretsOnlyCommand, type LiveWorker } from "./directory-instance.ts";
 import { preflightDeploy } from "./deploy/preflight.ts";
 import { runtimeDirectoryProtocol, runtimeVersion } from "./build.ts";
 import { dev } from "./dev.ts";
@@ -114,7 +115,10 @@ Commands:
                                           Refuses while a shard catalog directory operation holds its lock. A
                                           bucketed catalog's environment gets its directory secrets re-sent from
                                           the registry and checked after; it refuses a runtime without bucket
-                                          support, and --gradual between versions unlike in bucket support
+                                          support, and --gradual between versions unlike in bucket support.
+                                          Reserves the Worker's EMBER_INSTANCE_ID secret at its first deploy, and
+                                          refuses a Worker recreated outside this CLI that already holds data, or
+                                          whose EMBER_INSTANCE_ID was removed by hand, naming the fix
   deploy --preview <branch> [--destroy] [options]
                                           Ephemeral environment preview-<slug> (Worker ember-<project>-preview-<slug>)
                                           derived from environments.preview: its vars and settings, its own Durable
@@ -123,7 +127,8 @@ Commands:
   destroy [--env name | --preview branch] --yes
                                           Delete ember-<project>-<env>: its dashboard link, the Worker and its Durable Object data, this
                                           env's Vectorize indexes / AI Search instances / indexing queue, the files
-                                          queue and (if empty) bucket
+                                          queue and (if empty) bucket; then the registry's shard catalog of the
+                                          env (its rows, directory and instance state; deploy history is kept)
   run <fn> ['<json args>'] [--shard kind:key] [--env name | --url URL] [--token T] [--query|--mutation|--action]
                                           Call a query, mutation or action over HTTP (dev by default)
   logs [--env name] [--fn module:fn] [--shard kind[:key]] [--errors] [--json]
@@ -145,6 +150,12 @@ Commands:
                           [--accept-quarantined] [--keep-legacy]
                                           Bucket the environment's shard catalog under a short planned pause of
                                           shard registrations (resumable; no rollback after it opens)
+  shards directory prune --previous-instance --env name --yes
+                                          Confirm a Worker recreated outside this CLI and delete the registry rows of
+                                          shards that last reported before the current Worker instance (audit_log)
+  shards directory reregister --secrets-only --env name --yes
+                                          Re-deploy the deployed version with the registry's directory secrets and
+                                          EMBER_INSTANCE_ID (one deploy to 100%: every Durable Object resets)
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
@@ -352,16 +363,23 @@ type DirectoryFlags = {
   "keep-legacy"?: boolean;
   "drop-legacy"?: boolean;
   quarantine?: boolean;
+  "previous-instance"?: boolean;
+  "secrets-only"?: boolean;
 };
 
 const DIRECTORY_USAGE =
   "usage: ember shards directory status [--env name | --url URL] [--json] [--quarantine]\n" +
-  "       ember shards directory migrate --env name [--yes] [--dry-run | --abort | --unlock | --drop-legacy] [--accept-quarantined] [--keep-legacy]";
+  "       ember shards directory migrate --env name [--yes] [--dry-run | --abort | --unlock | --drop-legacy] [--accept-quarantined] [--keep-legacy]\n" +
+  "       ember shards directory prune --previous-instance --env name --yes\n" +
+  "       ember shards directory reregister --secrets-only --env name --yes";
 
-/** `ember shards directory status | migrate` (#218, catalog §9.1, §9.2): the admin endpoints and the registry. */
+/**
+ * `ember shards directory status | migrate | prune | reregister` (#218, catalog §9.1, §9.2, §7.3, §4.3): the admin
+ * endpoints and the registry.
+ */
 async function shardsDirectory(project: Project, args: string[], values: DirectoryFlags): Promise<number> {
   const sub = args[0];
-  if (args.length !== 1 || (sub !== "status" && sub !== "migrate")) throw new Error(DIRECTORY_USAGE);
+  if (args.length !== 1 || (sub !== "status" && sub !== "migrate" && sub !== "prune" && sub !== "reregister")) throw new Error(DIRECTORY_USAGE);
   const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
   if (!adminToken) throw new Error("ember shards directory uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
   const registry = (env: string) => D1Registry.open(accountClient(project, undefined, env), registryName(values.registry), { create: false });
@@ -380,8 +398,55 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
     console.log(values.json ? JSON.stringify(s, null, 2) : formatDirectoryStatus(s));
     return 0;
   }
-  if (!values.env || values.url) throw new Error("migrate acts on a deployed environment through the registry: pass --env (not --url)");
+  if (!values.env || values.url) throw new Error(`${sub} acts on a deployed environment through the registry: pass --env (not --url)`);
   const env = resolveEnv(project, values.env).name;
+  if (sub === "prune") {
+    // Only `--previous-instance` exists (D-53 removed `--quarantined`).
+    if (!values["previous-instance"]) throw new Error("usage: ember shards directory prune --previous-instance --env name --yes");
+    const client = accountClient(project, undefined, env);
+    const reg = await registry(env);
+    const worker = workerName(project.config.project, env);
+    const url = resolveBaseUrl(project, { env });
+    await pruneCommand(
+      {
+        exec: (sql, ...p) => reg.exec(sql, ...p),
+        project: project.config.project,
+        env,
+        worker,
+        live: () => liveWorker(client, worker),
+        readVersion: versionDirectoryReader({ worker, adminToken, url: async () => url }),
+        migration: () => directoryStatus({ url, adminToken, headers: { "x-ember-env": env } }),
+        actor: async () => {
+          const u = await client.request<{ email?: string }>("GET", "/user");
+          return u.success && typeof u.result?.email === "string" ? u.result.email : null;
+        },
+        log: (l) => console.log(l),
+      },
+      values.yes ? { yes: true } : {},
+    );
+    return 0;
+  }
+  if (sub === "reregister") {
+    // The generation bump (`reregister [--bucket b]…`) is slice 6a′'s; this slice ships `--secrets-only` (§4.3).
+    if (!values["secrets-only"]) throw new Error("ember shards directory reregister: only --secrets-only exists yet (the generation bump comes with a later release)");
+    const client = accountClient(project, undefined, env);
+    const reg = await registry(env);
+    const worker = workerName(project.config.project, env);
+    await secretsOnlyCommand(
+      {
+        exec: (sql, ...p) => reg.exec(sql, ...p),
+        project: project.config.project,
+        env,
+        versions: () => workerVersions(client, worker),
+        deploySecrets: async ({ holder, bundleHash }) => {
+          await deploy(project, { env, adminToken, directory: { holder, bundleHash, secretsOnly: true }, ...(values.registry ? { registryName: values.registry } : {}) });
+        },
+        log: (l) => console.log(l),
+      },
+      values.yes ? { yes: true } : {},
+    );
+    return 0;
+  }
   const want = resolveDirectory(project, env);
   const client = accountClient(project, undefined, env);
   const reg = await registry(env);
@@ -424,6 +489,12 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
     },
   );
   return 0;
+}
+
+/** The Worker as the Cloudflare API lists it (the recreation check's inputs, catalog §7.3). */
+async function liveWorker(client: CfClient, worker: string): Promise<LiveWorker> {
+  const s = await fetchCurrentState(client, worker);
+  return { exists: s.exists, secrets: s.secrets ?? [], shardNs: s.shardNamespace ?? null, activeVersions: s.activeVersions };
 }
 
 /** The version at 100% (null: a gradual split or none) and the latest uploaded one (`migrate`'s preconditions). */
@@ -739,7 +810,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const sharedOptions = { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } } as const;
       const shardsOptions = { ...sharedOptions, kind: { type: "string" } } as const;
       const flag = { type: "boolean" } as const;
-      const directoryOptions = { ...sharedOptions, yes: flag, "dry-run": flag, abort: flag, unlock: flag, "accept-quarantined": flag, "keep-legacy": flag, "drop-legacy": flag, quarantine: flag } as const;
+      const directoryOptions = { ...sharedOptions, yes: flag, "dry-run": flag, abort: flag, unlock: flag, "accept-quarantined": flag, "keep-legacy": flag, "drop-legacy": flag, quarantine: flag, "previous-instance": flag, "secrets-only": flag } as const;
       const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: shardsOptions }).positionals[0] === "directory";
       const { values, positionals } = isDirectory
         ? parseArgs({ args: rest, allowPositionals: true, options: directoryOptions })
@@ -747,8 +818,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const [sub, shard] = positionals;
       if (sub === "directory") {
         // Each subcommand's own flags: `status` takes `--quarantine` only, `migrate` the rest (parseArgs' wording).
-        const own = positionals[1] === "status" ? ["quarantine"] : positionals[1] === "migrate" ? ["yes", "dry-run", "abort", "unlock", "accept-quarantined", "keep-legacy", "drop-legacy"] : [];
-        const other = Object.keys(values).find((k) => k in directoryOptions && !(k in sharedOptions) && !own.includes(k));
+        const own: Record<string, string[]> = { status: ["quarantine"], migrate: ["yes", "dry-run", "abort", "unlock", "accept-quarantined", "keep-legacy", "drop-legacy"], prune: ["yes", "previous-instance"], reregister: ["yes", "secrets-only"] };
+        const mine = own[positionals[1] ?? ""] ?? [];
+        const other = Object.keys(values).find((k) => k in directoryOptions && !(k in sharedOptions) && !mine.includes(k));
         if (other) throw new TypeError(`Unknown option '--${other}'`);
         // `--quarantine` reads the registry of an --env: a --url names no environment, so it is refused, never dropped.
         if ("quarantine" in values && values.quarantine && values.url) throw new Error("shards directory status --quarantine reads the registry of an environment: pass --env, not --url");
