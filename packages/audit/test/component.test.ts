@@ -326,7 +326,8 @@ describe("archive", () => {
     await t.mutation(unsafeRef<"mutation">("users:create"), { name: "b", email: "b@x.test" }, { shard: "org:b" });
     await t.mutation(unsafeRef<"mutation">("users:create"), { name: "g", email: "g@x.test" });
     await t.advance(2 * DAY);
-    expect(await internal("archive", { fanOut: true })).toMatchObject({ shards: 2, deleted: 1 });
+    // The cron's own shard first; the fan-out's pages run as continuations (fanout.test.ts).
+    expect(await internal("archive", { fanOut: true })).toMatchObject({ shards: 0, deleted: 1 });
     await t.finishScheduled();
     expect(await entries({}, "org:a")).toEqual([]);
     expect(await entries({}, "org:b")).toEqual([]);

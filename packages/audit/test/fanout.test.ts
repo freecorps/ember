@@ -1,0 +1,232 @@
+// The archive cron's resumable fan-out (#218 slice 3b, docs/design/catalog.md §9.6, W8, CR7, DD3, EE16): the page
+// size steps (pure), then the component over the real engine: own shard first, one page per continuation with the
+// cursor in a row, the attempt recorded before the page, halving only on a budget failure, growth within a run,
+// resumption from the stored cursor, every shard archived by each daily run, the weekly probe.
+import { anyComponents, defineApp, defineSchema, defineTable, defineTriggers, mutationGeneric, SYSTEM_AUTH, unsafeRef, v } from "@freecorps/ember-server";
+import { emberTest } from "@freecorps/ember-testing";
+import { describe, expect, test } from "vitest";
+import { audit, auditTriggers, type AuditInstallConfig } from "../src/index.ts";
+import { afterBudgetFailure, afterSuccess, FANOUT_MAX_PAGE, FANOUT_NO_BAD, FANOUT_WATCHDOG_MS, isBudgetError, probed, type PageSize } from "../src/fanout.ts";
+import { memoryBucket } from "./fakes.ts";
+
+const DAY = 86_400_000;
+
+describe("the page size (pure)", () => {
+  const start: PageSize = { page: FANOUT_MAX_PAGE, good: 0, bad: FANOUT_NO_BAD };
+  /** Full pages against a budget that fits `fits` shards, until `pages` succeeded in a row; the failures and the end state. */
+  const converge = (s: PageSize, fits: number, pages = 40) => {
+    let failures = 0;
+    const tried: number[] = [];
+    for (let ok = 0; ok < pages; ) {
+      tried.push(s.page);
+      if (s.page <= fits) {
+        s = afterSuccess(s);
+        ok++;
+      } else {
+        s = afterBudgetFailure(s);
+        failures++;
+        ok = 0;
+      }
+    }
+    return { s, failures, tried };
+  };
+
+  test("Free at N = 32 (L ≤ 14): 1000, 500, 250, 125, 62, 31 and 15 fail, 7 fits, 11, 13 and 14 fit, then none fails", () => {
+    const { s, failures, tried } = converge(start, 14);
+    expect(failures).toBe(7);
+    expect(tried.slice(0, 11)).toEqual([1000, 500, 250, 125, 62, 31, 15, 7, 11, 13, 14]);
+    expect(s).toEqual({ page: 14, good: 14, bad: 15 });
+  });
+
+  test("any budget from 1 to 1000: at most ⌈log₂ 1000⌉ = 10 failed pages, then the page is the budget", () => {
+    for (let fits = 1; fits <= 1000; fits++) {
+      const { s, failures } = converge(start, fits);
+      expect(failures).toBeLessThanOrEqual(10);
+      expect(s.page).toBe(fits);
+    }
+  });
+
+  test("the weekly probe costs at most ⌈log₂(30 − 14)⌉ = 4 failed pages at L = 14; a plan upgrade regrows within 7 probes", () => {
+    const settled = converge(start, 14).s;
+    const probe = converge(probed(settled), 14);
+    expect(probe.failures).toBeLessThanOrEqual(4);
+    expect(probe.s.page).toBe(14);
+    let s = settled;
+    let weeks = 0;
+    while (s.page < FANOUT_MAX_PAGE) {
+      s = converge(probed(s), 100_000).s;
+      weeks++;
+    }
+    expect(weeks).toBe(7);
+    expect(s).toEqual({ page: 1000, good: 1000, bad: FANOUT_NO_BAD });
+  });
+
+  test("a stale `good` (a plan downgrade) is dropped, and a page of 1 that runs out stays at 1", () => {
+    expect(afterBudgetFailure({ page: 14, good: 14, bad: 15 })).toEqual({ page: 7, good: 0, bad: 14 });
+    expect(afterBudgetFailure({ page: 1, good: 0, bad: 2 })).toEqual({ page: 1, good: 0, bad: 1 });
+  });
+
+  test("budget errors: the reader's `reason: \"subrequests\"` and the platform's message, not an outage", () => {
+    expect(isBudgetError(Object.assign(new Error("x"), { code: "Unavailable", data: { reason: "subrequests" } }))).toBe(true);
+    expect(isBudgetError(new Error("Too many subrequests."))).toBe(true);
+    expect(isBudgetError(Object.assign(new Error("x"), { code: "Unavailable", data: { reason: "directory" } }))).toBe(false);
+    expect(isBudgetError(new Error("boom"))).toBe(false);
+  });
+});
+
+const schema = defineSchema({ tables: { users: defineTable({ name: v.string() }) } });
+const triggers = defineTriggers({ ...auditTriggers(anyComponents.audit, { tables: { users: {} } }) });
+const modules = { users: { create: mutationGeneric({ args: { name: v.string() }, handler: (ctx: any, a: { name: string }) => ctx.db.insert("users", a) }) } };
+const SHARDS = Array.from({ length: 20 }, (_, i) => `org:s${String(i).padStart(2, "0")}`);
+
+type FanState = { kind: string; cursor: string | null; page: number; good: number; bad: number; attempt: number; trying: boolean; running: boolean; lap: number; probedAt: number; watchdog: boolean };
+
+function setup(config: AuditInstallConfig = { retainDays: 1, shardKinds: ["org"] }) {
+  const bucket = memoryBucket();
+  /** Archive runs scheduled per shard (the fan-out's scheduling calls). */
+  const runs = new Map<string, number>();
+  let onShardScheduled: ((shard: string) => void) | null = null;
+  const t = emberTest({
+    schema,
+    modules,
+    app: defineApp().use(audit, { config }),
+    triggers,
+    env: { EMBER_FILES: bucket },
+    onSchedule: (j) => {
+      if (j.fn !== "@audit/lib:archive" || Object.keys((j.args ?? {}) as object).length) return;
+      runs.set(j.shard, (runs.get(j.shard) ?? 0) + 1);
+      onShardScheduled?.(j.shard);
+    },
+  });
+  const internal = (name: string, args: unknown = {}) => (t as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, "global:main");
+  const state = () => t.engine("global:main").runQuery("@audit/lib:fanState", {}, SYSTEM_AUTH).value as FanState | null;
+  /** Direct engine calls: the harness does not queue their jobs (a page that dies right after its write-ahead). */
+  const direct = (name: string, args: unknown = {}) => t.engine("global:main").runMutation(`@audit/lib:${name}`, args, SYSTEM_AUTH).value;
+  const seed = async () => {
+    for (const s of [...SHARDS, "global:main"]) await t.mutation(unsafeRef<"mutation">("users:create"), { name: s }, { shard: s });
+  };
+  const leftIn = (shard: string) => t.engine(shard).runQuery("@audit/dashboard:stats", {}, SYSTEM_AUTH).value as unknown;
+  const cron = () => internal("archive", { fanOut: true });
+  const day = async () => {
+    runs.clear();
+    await seed();
+    await t.advance(2 * DAY);
+    const own = await cron();
+    await t.finishScheduled();
+    return own;
+  };
+  return { t, bucket, runs, internal, state, direct, cron, day, seed, leftIn, onScheduled: (f: ((shard: string) => void) | null) => (onShardScheduled = f) };
+}
+
+const allOnce = (runs: Map<string, number>) => SHARDS.every((s) => runs.get(s) === 1);
+
+describe("the fan-out over the real engine", () => {
+  test("the cron's shard is archived first; a listing that fails keeps the cursor and the size; the next run fans out to every shard once", async () => {
+    const f = setup();
+    await f.seed();
+    await f.t.advance(2 * DAY);
+    f.t.directory.failNext(1);
+    expect(await f.cron()).toMatchObject({ deleted: 1, shards: 0 });
+    await f.t.finishScheduled();
+    expect(f.state()).toMatchObject({ kind: "org", cursor: null, page: 1000, running: false, trying: false, attempt: 1, watchdog: false });
+    expect(f.runs.size).toBe(0);
+    await f.cron();
+    await f.t.finishScheduled();
+    expect(allOnce(f.runs)).toBe(true);
+    expect(f.runs.has("global:main")).toBe(false);
+    for (const s of SHARDS) expect(f.leftIn(s)).toMatchObject({ rows: 0 });
+    expect(f.state()).toMatchObject({ cursor: null, running: false, trying: false });
+  });
+
+  test("the reader's budget error halves the page and runs the next one at once; full pages grow it back; every shard scheduled once", async () => {
+    const f = setup();
+    await f.seed();
+    await f.t.advance(2 * DAY);
+    f.t.directory.failNext(7, "subrequests");
+    const before = f.t.now();
+    await f.cron();
+    await f.t.finishScheduled();
+    // No watchdog waited for: each failure was recorded by the end mutation.
+    expect(f.t.now() - before).toBeLessThan(FANOUT_WATCHDOG_MS);
+    // 1000 … 15 failed, 7 (full) → 11 (full) → the last 2 shards (short: the size is kept), 10 attempts.
+    expect(f.state()).toMatchObject({ page: 13, good: 11, bad: 15, attempt: 10, running: false, cursor: null, watchdog: false });
+    expect(allOnce(f.runs)).toBe(true);
+    for (const s of SHARDS) expect(f.leftIn(s)).toMatchObject({ rows: 0 });
+  });
+
+  test("an outage mid-kind keeps cursor and size; the next daily run resumes from the cursor and goes round, archiving every shard", async () => {
+    const f = setup();
+    await f.seed();
+    await f.t.advance(2 * DAY);
+    f.t.directory.failNext(7, "subrequests");
+    await f.cron();
+    await f.t.finishScheduled();
+    // Day 2: pages of 13; the second page's listing fails with `reason: "directory"`.
+    f.onScheduled((s) => {
+      if (s === "org:s12") f.t.directory.failNext(1);
+    });
+    await f.day();
+    f.onScheduled(null);
+    expect(f.state()).toMatchObject({ cursor: "s12", page: 14, good: 13, bad: 15, running: false, trying: false });
+    expect(SHARDS.slice(0, 13).every((s) => f.runs.get(s) === 1) && SHARDS.slice(13).every((s) => !f.runs.has(s))).toBe(true);
+    // Day 3: from s12's successor to the end, then round once more from the start.
+    await f.day();
+    expect(SHARDS.every((s) => (f.runs.get(s) ?? 0) >= 1)).toBe(true);
+    for (const s of SHARDS) expect(f.leftIn(s)).toMatchObject({ rows: 0 });
+    expect(f.state()).toMatchObject({ cursor: null, running: false, lap: 1 });
+    // Day 4: a run that starts at the beginning goes round once.
+    await f.day();
+    expect(allOnce(f.runs)).toBe(true);
+  });
+
+  test("an attempt found open (the page died after its write-ahead) is a budget failure; a late end of it changes nothing", async () => {
+    const f = setup();
+    await f.seed();
+    await f.t.advance(2 * DAY);
+    expect(f.direct("fanBegin")).toBe("started");
+    expect(f.direct("fanStart")).toMatchObject({ attempt: 1, page: 1000 });
+    expect(f.state()).toMatchObject({ trying: true, attempt: 1, watchdog: true });
+    // The watchdog continuation fires.
+    expect(await f.internal("archive", { page: true })).toEqual({ shards: 20 });
+    const after = f.state();
+    // 1000 ran out (bad 1000), so 500; its page listed 20 shards (short): the size is kept.
+    expect(after).toMatchObject({ page: 500, good: 0, bad: 1000, attempt: 2, trying: false, running: false });
+    expect(f.direct("fanEnd", { attempt: 1, outcome: "ok", next: "s05", full: true })).toBe(false);
+    expect(f.direct("fanEnd", { attempt: 2, outcome: "budget" })).toBe(false);
+    expect(f.state()).toEqual(after);
+  });
+
+  test("a second daily run while one is live starts no second chain", async () => {
+    const f = setup();
+    expect(f.direct("fanBegin")).toBe("started");
+    expect(f.direct("fanBegin")).toBe("running");
+    await f.t.advance(2 * 60 * 60_000);
+    // Silent for an hour: no live continuation, so the run starts again.
+    expect(f.direct("fanBegin")).toBe("started");
+  });
+
+  test("across runs the page is kept, `bad` doubles only once a week, and a probe regrows the page", async () => {
+    const f = setup();
+    await f.seed();
+    await f.t.advance(2 * DAY);
+    f.t.directory.failNext(7, "subrequests");
+    await f.cron();
+    await f.t.finishScheduled();
+    const created = f.state()!.probedAt;
+    expect(f.state()).toMatchObject({ page: 13, good: 11, bad: 15 });
+    // Day 2 (2 days later): pages of 13 and 7: one full page, good 13, page 14; no probe.
+    await f.day();
+    expect(f.state()).toMatchObject({ page: 14, good: 13, bad: 15, probedAt: created });
+    await f.day();
+    expect(f.state()).toMatchObject({ page: 14, good: 14, bad: 15, probedAt: created });
+    // A week after the row was made: `bad` doubles once, and the run's full page grows the next one.
+    await f.t.advance(DAY);
+    await f.day();
+    expect(f.state()!.probedAt).toBeGreaterThan(created);
+    expect(f.state()).toMatchObject({ page: 22, good: 14, bad: 30 });
+    expect(allOnce(f.runs)).toBe(true);
+    const probedAt = f.state()!.probedAt;
+    await f.day();
+    expect(f.state()).toMatchObject({ bad: 30, probedAt });
+  });
+});
