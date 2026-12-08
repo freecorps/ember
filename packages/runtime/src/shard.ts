@@ -2006,21 +2006,31 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // nothing runs the gate once the shard is not gated: it settles here what waits, and clears the failure state.
       attempt: () => {
         const sent = this.registerOnce(this.shardName!);
-        void sent.then(
-          () => {
-            if (!this.regGate.inFlight && !this.gatedOnCatalog()) {
-              this.regGate.clear();
-              this.gateSettled({ ok: true });
-            }
-          },
-          () => {},
-        );
+        void sent
+          .then(
+            () => {
+              if (!this.regGate.inFlight && !this.gatedOnCatalog()) {
+                this.regGate.clear();
+                this.gateSettled({ ok: true });
+              }
+            },
+            () => {},
+          )
+          .catch((e: unknown) => console.error(`ember: shard catalog gate of ${this.shardName}: settling a late ack`, e));
         return withTimeout(sent, dirTest.attemptMs ?? GATE_ATTEMPT_MS, `${this.shardName}'s registration attempt`);
       },
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       now: () => Date.now(),
       random: () => Math.random(),
-      settled: (o) => this.gateSettled(o),
+      // A run that failed after an earlier attempt's late ack registered the shard (its callback above skips while the
+      // run is in flight): what waited commits, as for a success.
+      settled: (o) => {
+        if (!o.ok && !this.gatedOnCatalog()) {
+          this.regGate.clear();
+          return this.gateSettled({ ok: true });
+        }
+        this.gateSettled(o);
+      },
     }));
   }
 

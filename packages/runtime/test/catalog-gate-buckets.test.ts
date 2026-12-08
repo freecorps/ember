@@ -209,6 +209,37 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     c.close();
   });
 
+  it("a run that fails after an earlier attempt's late ack registered the shard commits what waited", async () => {
+    const name = fresh();
+    dirTest.attemptMs = 1_000;
+    // Attempt 1 hangs past its deadline; attempt 2 releases it, waits for its ack to land, then fails, as does attempt 3.
+    type Late = { released?: boolean };
+    await runInDurableObject(byName(name), (i: Shard) => {
+      const real = inner(i).registerOnce.bind(inner(i));
+      const late = i as unknown as Late;
+      let calls = 0;
+      inner(i).registerOnce = async (n: string) => {
+        const k = ++calls;
+        if (k === 1) {
+          while (!late.released) await sleep(5);
+          return real(n);
+        }
+        if (k === 2) {
+          late.released = true;
+          while (inner(i).getMeta("dir_registered") === null) await sleep(5);
+        }
+        throw new Error("test: the bucket cannot be reached");
+      };
+    });
+    const c = await socket(name);
+    send(c, 1, "m1");
+    const r = await c.waitFor(is("mres", (m) => m.mid === 1));
+    expect((r as { ok: boolean }).ok).toBe(true);
+    expect(await bodies(name)).toEqual(["m1"]);
+    for (const k of ["dir_reg_backoff", "dir_reg_until", "dir_reg_due", "dir_reg_attempt"]) expect(await meta(name, k), k).toBeNull();
+    c.close();
+  });
+
   it("an action whose mutation the gate refuses throws Unavailable: POST /api/action answers 400, not 503 (BB4)", async () => {
     const name = fresh();
     dirTest.failRegister = 100;
