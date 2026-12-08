@@ -4,7 +4,7 @@
  * Q12 turned on or off is no rollout, a restart is nothing), and the body's seal (a fresh salt each time, `h`, the cap).
  */
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { migrate, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth } from "../../src/define.ts";
 import { resolveAuthOptions, type CapturedSession } from "../../src/options.ts";
@@ -224,6 +224,31 @@ describe("the claims-version record with bv (G11)", () => {
     expect(await r.text()).not.toContain("pro");
     // Past it, no grant with a body on the old names passes check 7 any more: the toggle takes no rollout.
     expect(run(R).record).toMatchObject({ cv: withBodyVersion("0", hs), cvW: null });
+  });
+});
+
+describe("the grant subkeys", () => {
+  it("Kb's raw bits and the grant key's are zeroed when an import throws", async () => {
+    const real = crypto.subtle.importKey.bind(crypto.subtle);
+    for (const failing of [1, 2]) {
+      const seen: Uint8Array[] = [];
+      let n = 0;
+      const spy = vi.spyOn(crypto.subtle, "importKey").mockImplementation(((format: string, data: Uint8Array, ...rest: unknown[]) => {
+        if (format === "raw") {
+          seen.push(data);
+          if (++n === failing) return Promise.reject(new Error("import failed"));
+        }
+        return (real as (...a: unknown[]) => Promise<CryptoKey>)(format, data, ...rest);
+      }) as never);
+      try {
+        await expect(grantSubkeys(b64url(crypto.getRandomValues(new Uint8Array(32))), "acme")).rejects.toThrow("import failed");
+      } finally {
+        spy.mockRestore();
+      }
+      // 1: the grant key itself; 2: Kb's bits.
+      expect(seen).toHaveLength(failing);
+      expect(seen.every((b) => b.length === 32 && b.every((x) => x === 0))).toBe(true);
+    }
   });
 });
 
