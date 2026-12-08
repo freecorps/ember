@@ -46,8 +46,11 @@ const JOBS: Record<string, Case[]> = {
 const id = (c: Case) => (c.kind === "facet" ? `facet ${c.name}` : c.kind === "bug" ? `bug ${c.n}` : `masked ${c.faults.join("+")}`);
 const all: string[] = [...Object.keys(FACETS).map((f) => `facet ${f}`), ...BUGS.map((b) => `bug ${b.n}`), ...MASKED.map((m) => `masked ${m.faults.join("+")}`)];
 const assigned = Object.values(JOBS).flat().map(id);
-const unassigned = all.filter((c) => !assigned.includes(c));
-const twice = assigned.filter((c, i) => assigned.indexOf(c) !== i || !all.includes(c));
+const count = new Map<string, number>();
+for (const c of assigned) count.set(c, (count.get(c) ?? 0) + 1);
+const known = new Set(all);
+const twice = [...count].filter(([c, n]) => n !== 1 || !known.has(c)).map(([c, n]) => (known.has(c) ? `${c} (${n} jobs)` : `${c} (unknown)`));
+const unassigned = all.filter((c) => !count.has(c));
 if (unassigned.length || twice.length) throw new Error(`every model case in exactly one job: unassigned ${unassigned.join(", ") || "none"}; duplicated or unknown ${twice.join(", ") || "none"}`);
 
 /** Runs one case; true when it passes. */

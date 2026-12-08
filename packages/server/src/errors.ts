@@ -267,6 +267,7 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "TooManyWrites",
   "TooManyDocumentsRead",
   "DocumentTooLarge",
+  "LimitExceeded",
   "IndexNotReady",
   "MigrationRefused",
   "ReadOnlyTable",

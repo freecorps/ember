@@ -612,6 +612,8 @@ describe("defineApp({ onError })", () => {
     expect(isReportableError({ code: "StorageError" })).toBe(true);
     expect(isReportableError({ code: "ValidationError" })).toBe(false);
     expect(isReportableError({ code: "Unauthenticated" })).toBe(false);
+    // The replicated tables' cap (#220) is a refusal: the write would cross a limit, nothing is written.
+    expect(isReportableError({ code: "LimitExceeded" })).toBe(false);
     expect(isReportableError({ code: "OutOfStock", kind: "app" })).toBe(false);
   });
 });

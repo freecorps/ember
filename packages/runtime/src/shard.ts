@@ -3519,7 +3519,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // A commit may append to the outbox (external indexes) or the broadcast log (`.replicated()`).
       this.nextOutboxAt = undefined;
       this.nextBcastAt = undefined;
-      // `.replicated()` tables: the source's log row commits with the write (replicated.ts).
+      // `.replicated()` tables: the source's log row commits with the write (replicated.ts). It logs one row per change to
+      // a replicated table, so `> 0` is exactly "this commit wrote one": the publisher's cap and turn need nothing else.
       if (this.replicated.size && this.isReplicatedSource && logReplicated(this.driver, this.replicated, changes, now) > 0) {
         this.bcastNew = true;
         this.nextBcastAt = undefined;
@@ -4092,10 +4093,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.ringPending = null;
       points = [];
       if (e instanceof BatchCut) return e.size > 1 ? this.runMutationJobs(jobs.slice(0, e.size)) : this.runMutationJob(jobs[0]!);
-      if (jobs.length > 1 && isCapError(e)) {
-        for (const job of jobs) this.runMutationJob(job);
-        return;
-      }
+      // The replicated cap: the head job alone; the rest stay pending and the next pass reads them again, with their
+      // current state and order, as after a `BatchCut`.
+      if (jobs.length > 1 && isCapError(e)) return this.runMutationJob(jobs[0]!);
       this.driver.transaction(() => {
         for (const job of jobs) this.failJob(job, errInfo(e, "internal"));
       });

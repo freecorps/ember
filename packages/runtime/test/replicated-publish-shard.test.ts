@@ -24,6 +24,13 @@ const functions = {
   t: {
     putRate: mutation({ args: { base: v.string() }, handler: (ctx: MutationCtx, a: { base: string }) => (ctx.db as unknown as Db).insert("rates", { base: a.base, rate: 1 }) }),
     note: mutation({ args: { body: v.string() }, handler: (ctx: MutationCtx, a: { body: string }) => (ctx.db as unknown as Db).insert("notes", { body: a.body }) }),
+    // Scheduled jobs due together run as one job batch (runMutationJobs).
+    later: mutation({
+      args: { bases: v.array(v.string()) },
+      handler: (ctx: MutationCtx, a: { bases: string[] }) => {
+        for (const base of a.bases) ctx.scheduler.runAfter(0, "t:putRate" as never, { base } as never);
+      },
+    }),
   },
 };
 const configOf = (tables: Record<string, ReturnType<typeof defineTable>>): EmberConfig => ({
@@ -74,17 +81,18 @@ const counters = () => runInDurableObject(gm(), (i: Shard) => {
  * with nothing due within a second. Miniflare fires the alarms itself, so the tests wait rather than run them.
  */
 async function settled(): Promise<void> {
-  for (let n = 0; n < 500; n++) {
-    const ok = await runInDurableObject(gm(), (i: Shard, s) => {
+  // Bounded by a count of polls (no wall-clock threshold); a failure says what it last saw.
+  let last: { publisher: boolean; running: boolean; nextAt: number | null; log: number } | null = null;
+  for (let n = 0; n < 600; n++) {
+    last = await runInDurableObject(gm(), (i: Shard, s) => {
       const p = (i as unknown as { publisherMemo?: { running: unknown; nextAt(): number | null } | null }).publisherMemo;
-      const at = p?.nextAt() ?? null;
       const log = Number(s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log").one().n);
-      return !!p && p.running === null && (at === null || at > Date.now() + 1_000) && log === 0;
+      return { publisher: !!p, running: p?.running != null, nextAt: p?.nextAt() ?? null, log };
     });
-    if (ok) return;
+    if (last.publisher && !last.running && (last.nextAt === null || last.nextAt > Date.now() + 1_000) && last.log === 0) return;
     await new Promise((r) => setTimeout(r, 10));
   }
-  throw new Error("the publisher never settled");
+  throw new Error(`the publisher never settled after 600 polls: ${JSON.stringify({ ...last, now: Date.now() })}`);
 }
 const sql = (q: string, ...p: SqlStorageValue[]) => runInDurableObject(gm(), (_i: Shard, s) => s.storage.sql.exec(q, ...p).toArray());
 
@@ -122,8 +130,7 @@ beforeEach(async () => {
   await fresh(v1);
 });
 afterAll(async () => {
-  delete replicasTest.debounceMs;
-  delete replicasTest.maxRows;
+  for (const k of Object.keys(replicasTest)) delete replicasTest[k as keyof typeof replicasTest];
   setEmberConfig(config);
   await evictDurableObject(named()).catch(() => undefined);
 });
@@ -213,6 +220,28 @@ describe("global:main publishes under the test flag", () => {
       expect(out[1]).toMatchObject({ ok: false, error: { code: "LimitExceeded" } });
       expect(await sql("SELECT COUNT(*) AS n FROM notes")).toEqual([{ n: 1 }]);
       expect(await sql("SELECT COUNT(*) AS n FROM rates")).toEqual([{ n: 2 }]);
+    } finally {
+      delete replicasTest.maxRows;
+      await restart(v1);
+    }
+  });
+
+  it("the cap in a job batch: the jobs within it commit, the one past it fails with LimitExceeded", async () => {
+    replicasTest.maxRows = 2;
+    try {
+      await restart(v1);
+      expect((await write("t:later", { bases: ["a", "b", "c"] })).ok).toBe(true);
+      let state: { rates: number; failed: string[] } = { rates: 0, failed: [] };
+      for (let n = 0; n < 600 && state.failed.length === 0; n++) {
+        await new Promise((r) => setTimeout(r, 10));
+        state = {
+          rates: Number((await sql("SELECT COUNT(*) AS n FROM rates"))[0]!.n),
+          failed: (await sql("SELECT last_error FROM _jobs WHERE last_error IS NOT NULL")).map((r) => String(r.last_error)),
+        };
+      }
+      expect(state.rates).toBe(2);
+      expect(state.failed).toHaveLength(1);
+      expect(state.failed[0]).toMatch(/^LimitExceeded: /);
     } finally {
       delete replicasTest.maxRows;
       await restart(v1);

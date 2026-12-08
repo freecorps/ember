@@ -51,7 +51,7 @@ const functions = {
 
 const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
 
-/** R2 as the publisher sees it: MD5 etags, `etagMatches` / `etagDoesNotMatch: "*"` evaluated when the PUT lands. */
+/** R2 as the publisher sees it: MD5 etags, `etagMatches` / `etagDoesNotMatch` (an etag or `"*"`) evaluated when the PUT lands. */
 class FakeR2 implements ReplicaBucket {
   readonly objects = new Map<string, { body: Uint8Array; etag: string }>();
   readonly ops = { put: 0, get: 0, head: 0, delete: 0 };
@@ -79,7 +79,7 @@ class FakeR2 implements ReplicaBucket {
       const cur = this.objects.get(key);
       const c = options?.onlyIf;
       if (c?.etagMatches !== undefined && cur?.etag !== c.etagMatches) return null;
-      if (c?.etagDoesNotMatch === "*" && cur) return null;
+      if (c?.etagDoesNotMatch !== undefined && cur && (c.etagDoesNotMatch === "*" || cur.etag === c.etagDoesNotMatch)) return null;
       const etag = hex(await crypto.subtle.digest("MD5", body));
       this.objects.set(key, { body, etag });
       return { etag };
