@@ -18,7 +18,7 @@ const ERROR: JsonSchema = {
  */
 const REGISTRATION_PENDING = {
   description: "The shard is not registered in the shard catalog yet (its bucket is unavailable): nothing was written, retry after Retry-After",
-  headers: { "Retry-After": { description: "Seconds until the next registration attempt (at least 1)", schema: { type: "integer", minimum: 1 } } },
+  headers: { "Retry-After": { description: "Seconds to wait before retrying (at least 1)", schema: { type: "integer", minimum: 1 } } },
   content: {
     "application/json": {
       schema: {
