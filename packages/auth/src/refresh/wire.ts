@@ -92,10 +92,25 @@ export function filterHas(bits: Uint8Array, i: number): boolean {
 
 const fromAnyB64 = (s: string): Uint8Array<ArrayBuffer> | null => fromB64url(s.replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_"));
 
-/** Whether `sig` (base64 or base64url, padded or not) is HMAC-SHA256(`secret`, `value`), as the bearer plugin checks it. */
-export async function signedBy(secret: string, value: string, sig: string): Promise<boolean> {
+/** `atob`'s bytes (standard base64 only), as better-call reads a signed cookie's signature; null when it throws. */
+const fromAtob = (s: string): Uint8Array<ArrayBuffer> | null => {
   try {
-    const bytes = fromAnyB64(sig);
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Whether `sig` is HMAC-SHA256(`secret`, `value`): read as the bearer plugin reads it (base64 or base64url, padded or
+ * not), or, with `cookie`, as better-call reads a signed cookie's (`atob`: standard base64 only).
+ */
+export async function signedBy(secret: string, value: string, sig: string, cookie = false): Promise<boolean> {
+  try {
+    const bytes = cookie ? fromAtob(sig) : fromAnyB64(sig);
     if (!bytes) return false;
     const key = await crypto.subtle.importKey("raw", utf8.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
     return await crypto.subtle.verify("HMAC", key, bytes, utf8.encode(value));
@@ -140,7 +155,7 @@ export async function bearerToken(request: Request, o: { secret: string; require
   const value = decoded.slice(0, dot);
   const sig = decoded.slice(dot + 1);
   if (dot < 1 || sig.length !== 44 || !sig.endsWith("=")) return { token: null };
-  return (await signedBy(o.secret, value, sig)) ? { token: value } : { token: null };
+  return (await signedBy(o.secret, value, sig, true)) ? { token: value } : { token: null };
 }
 
 /** Why a `/token` request took the DO path (§11 row 9). */
