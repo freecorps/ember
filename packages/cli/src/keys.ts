@@ -17,8 +17,8 @@
 //                  publishing them: tokens they signed stop verifying as verifiers refresh), replaces the grant key and
 //                  empties the refresh spill, and must answer `emergency: true` (an older one, or a lazy entry point
 //                  that drops the argument, does not: refused). EMBER_AUTH_JWKS is rewritten from the answer (a failure
-//                  to is an error that says how to finish: --resume), then /api/auth/jwks is polled until no deleted
-//                  kid is listed (a 404 before any set: unchecked, a warning) (docs/design/auth-refresh.md §4.3).
+//                  to is an error that says how to finish: --resume), then /api/auth/jwks is polled (advisory: a warning
+//                  if a deleted kid is still listed; a 404 before any set: unchecked) (docs/design/auth-refresh.md §4.3).
 //                  Never retried: a second run is another emergency rotation.
 //   --jwt --emergency --resume
 //                  finishes one that committed (EMBER_AUTH_JWKS not rewritten): no rotation; EMBER_AUTH_JWKS rewritten

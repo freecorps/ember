@@ -277,7 +277,7 @@ Commands:
                                           --emergency (an incident): delete the old JWT keys at once, replace the
                                           grant key, rewrite EMBER_AUTH_JWKS and check /api/auth/jwks;
                                           --emergency --resume: finish one that committed (no rotation: rewrite
-                                          EMBER_AUTH_JWKS from /api/auth/jwks and check it)
+                                          EMBER_AUTH_JWKS from the Auth DO's current keys, via the admin API)
   keys status [--env name]                The Auth DO's key material: grant key state, secret generation it is
                                           wrapped under (exits 1 when the grant key is unreadable)
   dashboard deploy [--name ember-dashboard] [--access --access-email you@x.com [--access-domain x.com]
