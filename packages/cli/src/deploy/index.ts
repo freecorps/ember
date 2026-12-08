@@ -1,6 +1,6 @@
 // `ember deploy [--env] [--gradual N] [--dry-run]`; `--preflight` is preflight.ts.
 
-import { wholeCatalog } from "../catalog.ts";
+import { registryShards } from "../catalog.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -577,8 +577,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         adminToken,
         schema: prepared.schema as unknown as { version: string },
         e2eeAllow: e2eeFlags,
-        // The whole catalog (catalog §6.2): global:main ∪ the registry's rows ∪ the runtime's `kinds=all` stream.
-        ...(reg ? { catalog: () => wholeCatalog({ exec: (sql, ...p) => reg.exec(sql, ...p), project: c.project, env: env.name, target: { url: base, adminToken, ...(opts.fetch ? { fetch: opts.fetch } : {}) } }) } : {}),
+        // The registry's rows (keyset pages, sentinels dropped, catalog §6.2); the guard adds global:main and the
+        // runtime's `kinds=all` stream itself, on the pinned version, warning (or failing closed) when it cannot be read.
+        ...(reg ? { catalog: () => registryShards((sql, ...p) => reg.exec(sql, ...p), c.project, env.name) } : {}),
         // With a flag, the plans must come from this Worker (the URL can be any `--url`): the capabilities call must
         // answer as one of the script's active versions (Cloudflare API) and each shard is asked on that version.
         ...(relaxing.length ? { bind: { worker, versions: current.activeVersions.map((v) => v.version_id) } } : {}),

@@ -116,7 +116,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
   const S2 = "2".repeat(64);
   type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending"; quarantined: number };
   /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-check`), `protocol` in capabilities. */
-  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; quarantine?: string[]; kindsAll?: boolean }) {
+  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; quarantine?: string[]; kindsAll?: boolean; listDown?: boolean }) {
     const seen: string[] = [];
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
@@ -131,6 +131,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
           features: ["preflight", "preflight/arm", "shards", "shards-migration", "shards-quarantine", ...(o.kindsAll === false ? [] : ["shards-kinds-all"]), ...(o.extra ?? [])],
           directory: { layout: o.status === "down" ? "global" : o.status.layout, protocol: o.protocol === undefined ? 1 : o.protocol },
         });
+      if (url.pathname === "/api/_ember/shards" && o.listDown) return json({ ok: false, error: { code: "directory_unavailable", message: "the shard catalog could not be read" } }, 503);
       if (url.pathname === "/api/_ember/shards") return json({ ok: true, shards: [{ shard: "org:a", kind: "org", key: "a", registeredAt: 1 }], next: null });
       if (url.pathname === "/api/_ember/shards/migration") {
         if (o.status === "down") return json({ ok: false, error: { code: "unavailable", message: "global:main could not be read" } }, 503);
@@ -185,5 +186,12 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     const down = await guarded({ status: "down" }).run();
     expect(down.complete).toBe(false);
     expect(down.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/shards\/migration could not be read/) }]);
+  });
+
+  it("a kinds=all listing that cannot be read is the guard's warning (never complete), not a failed deploy", async () => {
+    const g = guarded({ ...BUCKETS_OK, status: { layout: "global", root: "decided", quarantined: 0 }, listDown: true });
+    const r = await g.run();
+    expect(r.complete).toBe(false);
+    expect(g.lines.some((l) => l.includes("global:main's shard catalog could not be read") && l.includes("only the registry's shards are asked"))).toBe(true);
   });
 });
