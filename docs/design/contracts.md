@@ -367,7 +367,7 @@ Under the flag, the gate (§5):
 - **The attempts and the failure state (X-M1, D-23).** A gated shard makes 3 in-shard attempts (50 then 200 ms apart; an attempt not answered within 10 s counts as failed, catalog appendix 4a1-1, D-44). A held socket mutation is answered within 90 s of its hold, plus the alarm's latency, whatever the bucket does (row 28): a period is ≤ 80 s and its attempt ≤ 10 s (≈ 42 s in the first period); a socket-less caller waits ≤ 3 × 10 s + 250 ms for its `Unavailable`. An abandoned RPC may still be in flight during the next attempt (safe: the bucket's upsert is idempotent and the late ack is settled; still one RPC per attempt, so ≤ 67 in the first hour, appendix 4a1-9). If all fail, it enters the failure state, persisted in meta:
   - `dir_reg_backoff`: 1 s, doubling to 60 s.
   - `dir_reg_until`: now + min(backoff × (1 + random / 2), 80 s).
-  - `dir_reg_due`: an hourly idle retry with jitter.
+  - `dir_reg_due`: the idle retry, 60 to 75 minutes after the failure (an hour, plus up to a quarter of it in jitter).
 
   Inside a period no attempt is made, whatever the trigger: a mutation, the boot, a due job, an import batch, the idle alarm, a re-announce or the period's alarm. All share one attempt in flight (BB2). After the period ends, it makes one attempt. That attempt is recorded in `dir_reg_attempt` before it is sent, and a boot that finds it unanswered counts it as the period's failure without calling again.
 - **Answers.** Nothing is ever written for a refused or closed mutation:

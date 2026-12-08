@@ -13,8 +13,9 @@ const ERROR: JsonSchema = {
 
 /**
  * A mutation's 503 (docs/design/catalog.md §5 step 4, AA6): a new shard of a bucketed catalog whose registration is
- * pending. Nothing was written; retry after `Retry-After` seconds. An environment with the `global` catalog never
- * answers it (its gate failures stay 400).
+ * pending. Nothing was written; retry after `Retry-After` seconds: the rest of the backoff period, not the shard's own
+ * next attempt (with nothing held, that is the idle retry, 60 to 75 minutes after the failure). An environment with
+ * the `global` catalog never answers it (its gate failures stay 400).
  */
 const REGISTRATION_PENDING = {
   description: "The shard is not registered in the shard catalog yet (its bucket is unavailable): nothing was written, retry after Retry-After",

@@ -28,7 +28,7 @@ export const GATE_PERIOD_MAX_MS = GATE_HOLD_MAX_MS - GATE_ATTEMPT_MS;
 /** The failure state's backoff (§5 step 2): 1 s, doubling after each further failure, up to 60 s. */
 export const GATE_BACKOFF_MIN_MS = 1_000;
 export const GATE_BACKOFF_MAX_MS = 60_000;
-/** The idle retry after a failure (§5 "when the shard registers"): hourly, with jitter. */
+/** The idle retry after a failure (§5 "when the shard registers"): an hour, plus up to 15 minutes of jitter (`fail`). */
 export const GATE_IDLE_RETRY_MS = 3_600_000;
 
 /** Meta keys of the failure state (§5): persisted, so a hibernation eviction does not reset the backoff. */

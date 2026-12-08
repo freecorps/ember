@@ -324,7 +324,7 @@ So a runtime upgrade with no migration changes nothing (K2): no shard learns `bu
 **When the shard registers** (never on the request path, except a gated first commit):
 - **at boot**, in `waitUntil`: not registered → register; registered → compare generations (§4.3);
 - **in the hourly maintenance tick** (only while active) and at `dir_rereg_at`: the same check;
-- **after a failure**, in `buckets` mode: the shard sets `dir_reg_due` and its alarm retries hourly with jitter **while idle**, like `catalog_due` today (`shard.ts:3801-3807`), until it succeeds (F1); each retry obeys the failure state (step 2, BB2).
+- **after a failure**, in `buckets` mode: the shard sets `dir_reg_due` and its alarm retries hourly with jitter (60 to 75 minutes after each failure: an hour × (1 + random/4)) **while idle**, like `catalog_due` today (`shard.ts:3801-3807`), until it succeeds (F1); each retry obeys the failure state (step 2, BB2).
 
 Once the recovery slice lands (§13), the 24 h `CATALOG_REREGISTER_MS` path goes away whenever the shard knows `buckets`. `global` mode keeps today's behavior unchanged.
 
