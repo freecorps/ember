@@ -86,10 +86,9 @@ import {
   readFeedPoint,
   recordClaimsVersion,
   readClaimsVersion,
-  liveSessions,
+  boundedLiveSessions,
   openUntil,
   ReconfirmRate,
-  ROLLOUT_RATE,
   SUPPORTED_RECONFIRM_RATE,
   FEED_TABLE,
   SPILL_TABLE,
@@ -111,6 +110,9 @@ import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type
 import { listSessions, listUsers, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type UserQuery } from "./admin.ts";
 
 export type { AuthEnv };
+
+/** How long the status endpoint keeps its bounded live count (m3). */
+const LIVE_COUNT_TTL_MS = 5 * 60_000;
 
 /** Context handed to the profile-sync hook, inside the Auth DO. */
 export type UserChangeContext = { storage: DurableObjectStorage; env: AuthEnv };
@@ -454,6 +456,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #grantUnreadableLogged = false;
     /** D-b22: reconfirmation renewals over a rolling 10 minutes (loaded at boot), and its warning, once per wake. */
     readonly #reconfirm = new ReconfirmRate();
+    /** The status endpoint's last bounded live count (m3): at most one per `LIVE_COUNT_TTL_MS`. */
+    #liveCount: { at: number; n: number } | null = null;
     #scaleLogged = false;
     private applied: string[] = [];
     /**
@@ -940,12 +944,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // §11 row 10 (b5): the claims version and its rollouts, the bounded live count `"auto"` reads, the rate of D-b22.
       const now = this.#now();
       const record = readClaimsVersion(sql);
-      const limit = Math.max(1, Math.floor((ROLLOUT_RATE * r.reconfirmAfterMs) / 1000));
+      // The bounded count reads up to 150 · reconfirmAfter index entries (≈ 0.3 s at 12.96M, §2.6), inside the object:
+      // kept for 5 minutes, so the CLI's polls (`ember keys rotate --auth-secret` reads this up to 20 times) and
+      // dashboards do not stall renewals. A bump computes its own at boot (`recordClaimsVersion`).
+      if (!this.#liveCount || now - this.#liveCount.at >= LIVE_COUNT_TTL_MS) this.#liveCount = { at: now, n: boundedLiveSessions(sql, this.options, now, r.reconfirmAfterMs).n };
       const rate = this.#reconfirm.rate(now, sql);
       return {
         ...status,
         ...(record ? { claimsVersion: { ...record, open: now < openUntil(record.cvAt, record.cvW, r.reconfirmAfterMs), previousOpen: record.cv2 !== null && now < openUntil(record.cvAt1, record.cvW1, r.reconfirmAfterMs) } } : {}),
-        sessions: liveSessions(sql, this.options, now, limit),
+        sessions: this.#liveCount.n,
         reconfirmRate: rate,
         beyondSupportedScale: rate > SUPPORTED_RECONFIRM_RATE,
       };

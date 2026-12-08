@@ -19,6 +19,8 @@ import {
   PRUNE_FOLDED_PER_CALL,
   PRUNE_PAGES_PER_CALL,
   pruneFeed,
+  boundedLiveSessions,
+  ReconfirmRate,
   recordClaimsVersion,
   SafePoint,
   SPILL_TABLE,
@@ -163,6 +165,43 @@ describe("refresh/feed.ts", () => {
     expect(at("3", 50, 300)).toMatch(/rollout that replaced 0 is still open: grants still on 0 whose turn has not come renew at the Auth DO at once/);
     // Late enough: nothing.
     expect(at("4", 50, 10_000)).toBe("");
+  });
+
+  it("D-b22's reconfirmation rate survives a restart: the open window is saved at most 10 s behind", () => {
+    const { sql } = db();
+    const a = new ReconfirmRate();
+    // 3,000 renewals over 300 s of a 10-minute window (one every 100 ms).
+    for (let i = 0; i < 3_000; i++) a.note(sql, 1_000_000 + i * 100);
+    const now = 1_000_000 + 300_000;
+    const before = a.rate(now, sql);
+    expect(before).toBe(5);
+    // A restart (a deploy, an eviction): a new instance reads the saved window, at most 10 s of renewals behind.
+    const b = new ReconfirmRate();
+    const after = b.rate(now, sql);
+    expect(after).toBeGreaterThanOrEqual(before - (10_000 / 100) / 600);
+    expect(after).toBeLessThanOrEqual(before);
+    // Saved at most once per 10 s: 300 s of renewals inside one window (a fresh database: no saved window to roll),
+    // one save at 0, 10, …, 290 s.
+    const fresh = db().sql;
+    const writes: string[] = [];
+    const counting = { exec: (q: string, ...p: unknown[]) => (/^INSERT|^UPDATE|^REPLACE/i.test(q.trim()) && writes.push(q), fresh.exec(q, ...p)) };
+    const c = new ReconfirmRate();
+    for (let i = 0; i < 3_000; i++) c.note(counting, 2_000_000 + i * 100);
+    expect(writes.length).toBe(30);
+  });
+
+  it("the status endpoint's live count and a bump's W are one bounded count (150 · reconfirmAfter)", () => {
+    const { sql, options } = db();
+    const live = new Date(Date.now() + 86_400_000).toISOString();
+    sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES ('u', 'U', 'u@x', 0, ?, ?)`, live, live);
+    for (let i = 0; i < 5; i++) sql.exec(`INSERT INTO "session" ("id", "token", "userId", "expiresAt", "createdAt", "updatedAt") VALUES (?, ?, 'u', ?, ?, ?)`, `s${i}`, `t${i}`, live, live, live);
+    // reconfirmAfter 20 ms: a limit of 3 (150/s · 0.02 s), below the 5 live sessions.
+    expect(boundedLiveSessions(sql, options, Date.now(), 20)).toEqual({ n: 3, limit: 3 });
+    expect(boundedLiveSessions(sql, options, Date.now(), 86_400_000)).toEqual({ n: 5, limit: 12_960_000 });
+    // A bump with "auto" at the limit: no W (the count reached 150 · reconfirmAfter).
+    const s = (claimsVersion: string): FeedSettings => ({ claimsVersion, claimsRollout: "auto", reconfirmAfterMs: 20, feedRetentionMs: 3600_000, ignoreColumns: {} });
+    recordClaimsVersion(sql, options, s("0"), Date.now());
+    expect(recordClaimsVersion(sql, options, s("1"), Date.now()).record).toMatchObject({ cv: "1", cvW: null });
   });
 
   it("mode off: one read when nothing is there; otherwise every drop inside the one transaction", () => {

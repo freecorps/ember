@@ -394,6 +394,16 @@ export function liveSessions(sql: SqlLike, options: BetterAuthOptions, now: numb
   return Number(one(sql, `SELECT count(*) AS n FROM (SELECT 1 FROM ${q(s.name)} WHERE ${q(exp)} > ? LIMIT ?)`, new Date(now).toISOString(), limit)?.n ?? 0);
 }
 
+/**
+ * The live count `"auto"` and the status endpoint read (D-b21): at most `150 · reconfirmAfter` (seconds) index
+ * entries, at least 1 (a sub-second window still counts). The one formula both use: what the status reports is what
+ * a bump's W was computed from.
+ */
+export function boundedLiveSessions(sql: SqlLike, options: BetterAuthOptions, now: number, reconfirmAfterMs: number): { n: number; limit: number } {
+  const limit = Math.max(1, Math.floor((ROLLOUT_RATE * reconfirmAfterMs) / 1000));
+  return { n: liveSessions(sql, options, now, limit), limit };
+}
+
 export function readClaimsVersion(sql: SqlLike): ClaimsVersionRecord | null {
   const v = readMeta(sql, CLAIMS_VERSION_META);
   if (v === null) return null;
@@ -421,9 +431,7 @@ export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s:
   if (!old) {
     record = { cv: s.claimsVersion, cvAt: now, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null };
   } else {
-    // 150 · reconfirmAfter (seconds), at least 1: a sub-second window still counts.
-    const limit = Math.max(1, Math.floor((ROLLOUT_RATE * s.reconfirmAfterMs) / 1000));
-    const n = liveSessions(sql, options, now, limit);
+    const { n, limit } = boundedLiveSessions(sql, options, now, s.reconfirmAfterMs);
     const auto = n >= limit ? null : Math.ceil((n * 1000) / ROLLOUT_RATE);
     let w = auto;
     if (s.claimsRollout !== "auto") {
@@ -459,6 +467,7 @@ export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s:
 export const SUPPORTED_RECONFIRM_RATE = 240;
 const RECONFIRM_WINDOW_MS = 600_000;
 const RECONFIRM_META = "reconfirm_rate";
+const RECONFIRM_SAVE_MS = 10_000;
 
 /**
  * D-b22: the DO's reconfirmation renewals over a rolling 10 minutes: the current window's count and the last one's,
@@ -466,6 +475,7 @@ const RECONFIRM_META = "reconfirm_rate";
  */
 export class ReconfirmRate {
   #w: { start: number; count: number; last: number } | null = null;
+  #savedAt = -Infinity;
 
   #load(sql: SqlLike, now: number): { start: number; count: number; last: number } {
     if (this.#w) return this.#w;
@@ -491,6 +501,12 @@ export class ReconfirmRate {
     this.#load(sql, now);
     this.#roll(sql, now);
     this.#w!.count++;
+    // The open window too, at most once per 10 s: a restart (every deploy) or an eviction loses at most 10 s of
+    // counts, so the rate `ember deploy` reads right after a deploy still says when it is beyond the supported scale.
+    if (now - this.#savedAt >= RECONFIRM_SAVE_MS) {
+      writeMeta(sql, RECONFIRM_META, JSON.stringify(this.#w));
+      this.#savedAt = now;
+    }
     return this.rate(now, sql);
   }
 
