@@ -88,6 +88,12 @@ describe("Worker refresh against a real Auth DO (#217 b5)", () => {
     const stub = env.AUTH_FEED.get(env.AUTH_FEED.idFromName(name));
     await evictDurableObject(stub);
     await runInDurableObject(stub, () => undefined);
+    // Inside B after that boot, D-b8 allows exactly two answers: a Worker mint on a snapshot from before the boot, or
+    // the DO path once the Worker learnt the mode is off (no grant). Which one depends on the snapshot's age.
+    const early = await refresh(name, "feed-worker", session, grant);
+    if (early.minted) expect(early).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: true, reason: null });
+    else expect(early).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: null, minted: false, reason: "do-disabled" });
+    expect(await w.full.verify(early.jwt!)).toMatchObject({ subject: expect.any(String) });
     // B after that boot (within B the Worker may still mint on a snapshot from before it: D-b8 bounds it, no more).
     await sleep(B + 50);
     const minted = w.full.workerStats().refreshes;
