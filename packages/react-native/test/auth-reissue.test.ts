@@ -82,6 +82,19 @@ function server() {
         const token = newSession(userId);
         return json(200, { token, user }, { "set-auth-token": token });
       }
+      case "/multi-session/set-active": {
+        // Better Auth answers the chosen session and its user, and sets its cookie (so `set-auth-token`).
+        const other = sessions.get(body.sessionToken)!;
+        return json(200, { session: { token: body.sessionToken, userId: other }, user: { id: other } }, { "set-auth-token": body.sessionToken });
+      }
+      case "/fail-with-token": {
+        // A failure that still carries a new token and names the user (a proxy echoing headers): never adopted.
+        const token = newSession(userId!);
+        return json(500, { code: "INTERNAL", message: "boom", user }, { "set-auth-token": token });
+      }
+      case "/update-user":
+        // The caller's own write: an empty `set-auth-grant` (a reset).
+        return json(200, { status: true }, { "set-auth-grant": "" });
       case "/admin/impersonate-user": {
         const token = newSession(body.userId);
         return json(200, { session: { token }, user: { id: body.userId } }, { "set-auth-token": token });
@@ -110,6 +123,8 @@ function server() {
     calls,
     sessions,
     grants,
+    /** A second session of user `id`, as a multi-session device holds. */
+    sessionOf: (id: string) => newSession(id),
     signUp: (email: string, password: string) => {
       const id = `u${users.size + 1}`;
       users.set(email, { id, email, password });
@@ -341,6 +356,8 @@ describe("EmberAuthClient re-issue (#328)", () => {
 
   it("two requests across a re-issue: the first answer adopts the new token, the second (sent with the old one) changes nothing", async () => {
     const { s, st, auth, token, identity, setAuth } = await setup();
+    await auth.getSession(); // a same-value slide: the device knows its user
+    s.calls.length = 0;
     s.rekeyNext();
     s.hold("/get-session", "arrival");
     const first = auth.request("/get-session");
@@ -371,6 +388,8 @@ describe("EmberAuthClient re-issue (#328)", () => {
 
   it("requests sent before change-password and answered after it neither sign out nor undo the re-issue", async () => {
     const { s, st, auth, token, identity } = await setup({ mintEveryTime: true });
+    await auth.getSession();
+    s.calls.length = 0;
     // A validation and a mint in flight with the old token, answered after the change deleted its session.
     s.hold("/get-session", "release");
     s.hold("/token", "release");
@@ -417,8 +436,107 @@ describe("EmberAuthClient re-issue (#328)", () => {
       now: () => NOW,
       validateOnLoad: false,
     });
+    await auth.getSession();
     const { data } = await changePassword(auth);
     expect(await auth.getSessionToken()).toBe(data.token);
     expect(jwtSid(await auth.fetchToken())).toBe(data.token);
+  });
+
+  it("a failed answer carrying a new token adopts nothing", async () => {
+    const { s, st, auth, token, identity } = await setup();
+    await auth.getSession();
+    const jwt = await auth.fetchToken();
+    await expect(auth.request("/fail-with-token")).rejects.toMatchObject({ status: 500 });
+    expect(s.calls.at(-1)!.path).toBe("/fail-with-token");
+    expect(await auth.getSessionToken()).toBe(token);
+    expect(st.writes).toEqual([]);
+    expect(await auth.fetchToken()).toBe(jwt);
+    expect(identity).not.toHaveBeenCalled();
+  });
+
+  it("a switch to another user's session (multi-session set-active) is not a re-issue, and adopts nothing", async () => {
+    const { s, st, auth, token, identity, setAuth } = await setup();
+    await auth.getSession();
+    const jwt = await auth.fetchToken();
+    const bo = s.sessionOf("u2");
+    const r = await auth.request("/multi-session/set-active", { body: { sessionToken: bo } });
+    expect(r.headers.get("set-auth-token")).toBe(bo);
+    expect(await auth.getSessionToken()).toBe(token);
+    expect(st.writes).toEqual([]);
+    expect(auth.getState()).toEqual({ status: "signedIn", user: { id: "u1", email: "ada@x.dev" } });
+    expect(await auth.fetchToken()).toBe(jwt);
+    expect(identity).not.toHaveBeenCalled();
+    expect(setAuth).not.toHaveBeenCalled();
+  });
+
+  it("the same user's other session through set-active is a re-issue", async () => {
+    const { s, st, auth, identity } = await setup();
+    await auth.getSession();
+    const mine = s.sessionOf("u1");
+    await auth.request("/multi-session/set-active", { body: { sessionToken: mine } });
+    expect(await auth.getSessionToken()).toBe(mine);
+    expect(st.writes).toEqual([mine]);
+    expect(identity).not.toHaveBeenCalled();
+  });
+
+  it("adopts nothing while the device does not know its user yet (no validation answered, no JWT)", async () => {
+    const { s, st, auth, token, identity } = await setup();
+    expect(auth.getState()).toEqual({ status: "signedIn", user: null });
+    await changePassword(auth);
+    expect(s.calls.map((c) => c.path)).toEqual(["/change-password"]);
+    expect(await auth.getSessionToken()).toBe(token);
+    expect(st.writes).toEqual([]);
+    expect(identity).not.toHaveBeenCalled();
+  });
+
+  it("knows its user from the cached JWT: a re-issuing validation then sets the signed-in user", async () => {
+    const { s, auth, token, identity, states } = await setup();
+    expect(jwtSid(await auth.fetchToken())).toBe(token); // a JWT of u1, no `/get-session` yet
+    expect(auth.getState().user).toBeNull();
+    s.rekeyNext();
+    const session = await auth.getSession();
+    const reissued = (await auth.getSessionToken())!;
+    expect(reissued).not.toBe(token);
+    expect(session).toEqual({ user: { id: "u1", email: "ada@x.dev" }, session: { userId: "u1", token: reissued } });
+    expect(auth.getState()).toEqual({ status: "signedIn", user: { id: "u1", email: "ada@x.dev" } });
+    expect(states).toEqual(["signedIn"]);
+    expect(identity).not.toHaveBeenCalled();
+  });
+
+  it("does not keep a re-issuing answer's JWT minted before a reset that arrived while it was in flight", async () => {
+    const { s, auth, token } = await setup();
+    await auth.getSession();
+    s.rekeyNext();
+    s.hold("/get-session", "arrival");
+    const late = auth.request("/get-session");
+    await vi.waitFor(() => expect(s.calls).toHaveLength(2));
+    await auth.request("/update-user", { body: { name: "Ada L." } }); // the caller's write: a reset
+    s.release("/get-session");
+    const r = await late;
+    const reissued = r.headers.get("set-auth-token")!;
+    expect(reissued).not.toBe(token);
+    // Adopted, but its JWT predates the write: the next one is minted.
+    expect(await auth.getSessionToken()).toBe(reissued);
+    const jwt = await auth.fetchToken();
+    expect(jwt).not.toBe(r.headers.get("set-auth-jwt"));
+    expect(jwtSid(jwt)).toBe(reissued);
+    expect(s.calls.at(-1)).toEqual({ path: "/token", bearer: reissued, grant: undefined });
+  });
+
+  it("replaces a JWT that a request sent later with the old token cached first (it names the old session)", async () => {
+    const { s, auth, token } = await setup();
+    await auth.getSession();
+    s.hold("/change-password", "release");
+    const changing = changePassword(auth);
+    await vi.waitFor(() => expect(s.calls).toHaveLength(2));
+    // Sent after the change-password, with the old token, answered first: cached under a higher sequence number.
+    const old = await auth.fetchToken({ fresh: true });
+    expect(jwtSid(old)).toBe(token);
+    s.release("/change-password");
+    const { data } = await changing;
+    expect(await auth.getSessionToken()).toBe(data.token);
+    const jwt = await auth.fetchToken();
+    expect(jwtSid(jwt)).toBe(data.token);
+    expect(s.calls.at(-1)).toEqual({ path: "/token", bearer: data.token, grant: undefined });
   });
 });

@@ -27,9 +27,10 @@
  * `revokeOtherSessions` deletes every session of the user and answers a new one). The new token replaces the old one
  * with the answer's own `set-auth-jwt` (or none: the cached JWT names the old session), the held grant is dropped (it is
  * bound to the old token), and no identity listener fires: the user is the same, so sockets and queries are left
- * alone. Any other `set-auth-token` changes nothing: the same value (the bearer plugin sends it on every session slide),
- * or an answer for a session signed out or switched away while it was in flight. Answers that start a session (sign-in,
- * sign-up, impersonation) are never re-issues.
+ * alone. Only a 2xx that names the signed-in user (its `user.id`, its JWT's `sub`) re-issues: a switch to another
+ * user's session is not one. Any other `set-auth-token` changes nothing: the same value (the bearer plugin sends it on
+ * every session slide), or an answer for a session signed out or switched away while it was in flight. Answers that
+ * start a session (sign-in, sign-up, impersonation) are never re-issues.
  */
 import type { EmberClient } from "@freecorps/ember-client";
 import { base64ToBytes } from "@freecorps/ember-values";
@@ -317,12 +318,16 @@ export class EmberAuthClient {
     const current = sentSession !== null && sentSession === this.sessionToken && sentGen + (resetHere ? 1 : 0) === this.resetGen;
     const jwt = res.headers.get("set-auth-jwt");
     // A re-issue of the session still signed in (§15 row 23): checked and applied in this synchronous section, so no
-    // sign-out or other sign-in can come between the check and the adoption.
+    // sign-out or other sign-in can come between the check and the adoption. Only from a success that names the
+    // signed-in user: a switch to another user's session (multi-session `set-active`, a magic link opened while signed
+    // in) is not a re-issue, and is left alone as before.
     const issued = res.headers.get("set-auth-token");
-    const reissued = !!issued && !!sentSession && sentSession === this.sessionToken && issued !== sentSession && !NEW_SESSION_PATH.test(path);
+    const reissued =
+      res.ok && !!issued && !!sentSession && sentSession === this.sessionToken && issued !== sentSession && !NEW_SESSION_PATH.test(path) && this.namesSignedInUser(data, jwt);
     // A re-issuing answer's grant is not taken (its empty one, a reset, was applied above): the held one was bound to the
-    // old token, and the next `/token` or `/get-session` under the new one brings its own.
-    const stored = reissued ? this.reissue(issued, jwt, seq) : null;
+    // old token, and the next `/token` or `/get-session` under the new one brings its own. Its JWT is kept only if no
+    // reset came since it was sent (`current`): one minted before the caller's write carries the old claims.
+    const stored = reissued ? this.reissue(issued, current ? jwt : null, seq) : null;
     if (!reissued) {
       if (jwt && current) this.cacheJwt(jwt, seq);
       if (grant && res.ok && current && this.grants && (path === "/token" || path === "/get-session")) {
@@ -352,8 +357,10 @@ export class EmberAuthClient {
    */
   private reissue(token: string, jwt: string | null, seq: number): Promise<void> {
     this.sessionToken = token;
+    // Unconditionally, whatever `jwtApplied`: a JWT cached meanwhile came from a request sent with the old token (none
+    // can be sent with the new one before this), so it names the old session.
     this.jwt = jwt ? { token: jwt, exp: jwtExpMs(jwt) } : null;
-    this.jwtApplied = seq;
+    this.jwtApplied = Math.max(this.jwtApplied, seq);
     this.jwtInFlight = null;
     this.sessionInFlight = null;
     if (this.grant !== null) {
@@ -361,6 +368,19 @@ export class EmberAuthClient {
       void this.grants?.clear().catch(() => undefined);
     }
     return this.store.set(token).catch(() => undefined);
+  }
+
+  /**
+   * The answer names the signed-in user: its body's `user.id` and its JWT's `sub`, each when present and at least one
+   * present, equal the user the client knows (the state's, else the cached JWT's `sub`). Unknown on either side: no.
+   */
+  private namesSignedInUser(data: unknown, jwt: string | null): boolean {
+    const known = this.state.user?.id ?? (this.jwt ? jwtPayload(this.jwt.token)?.sub : undefined);
+    if (typeof known !== "string") return false;
+    const body = data && typeof data === "object" ? (data as { user?: { id?: unknown } | null }).user?.id : undefined;
+    const sub = jwt ? jwtPayload(jwt)?.sub : undefined;
+    if (body === undefined && sub === undefined) return false;
+    return (body === undefined || body === known) && (sub === undefined || sub === known);
   }
 
   /** Caches `token` unless a request sent after `seq` already cached its own (a fresh mint that overtook a plain one). */
@@ -435,14 +455,15 @@ export class EmberAuthClient {
   }
 
   private async fetchSession(token: string): Promise<{ user: AuthUser; session: Record<string, unknown> } | null> {
-    let r: { data: { user: AuthUser; session: Record<string, unknown> } | null };
+    let r: { data: { user: AuthUser; session: Record<string, unknown> } | null; headers: Headers };
     try {
       r = await this.request("/get-session");
     } catch (e) {
       if (e instanceof AuthError && e.status === 401 && token === this.sessionToken) await this.setSession(null, null);
       throw e;
     }
-    if (token !== this.sessionToken) return r.data;
+    // Another session meanwhile, unless it is the one this very answer re-issued (its user is the state's).
+    if (token !== this.sessionToken && (!this.sessionToken || r.headers.get("set-auth-token") !== this.sessionToken)) return r.data;
     if (!r.data?.user) {
       await this.setSession(null, null);
       return null;
