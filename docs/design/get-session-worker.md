@@ -1,6 +1,6 @@
 # `/get-session` served in the Worker (#217 Q12)
 
-> **Status:** accepted 2026-12-08 (D-67), revision 2. Design only, no code. Q12 of [`auth-sharding.md`](auth-sharding.md) §21: D-67 replaces D-46's "first", so Q12 is built in parallel with #217's c1, inside #250, as about one PR. It builds on the Worker refresh of [`auth-refresh.md`](auth-refresh.md) (slices b1–b6 merged; remote proof `docs/spikes/remote/auth-refresh.md`) and implements that note's follow-up "`/get-session` returning a grant and its `set-auth-jwt` from the Worker". Code is cited at `origin/main` 174f7b96. `BA:` is `better-auth@1.7.28/dist/`. `R:` is `auth-refresh.md`, `C:` is `auth-sharding.md`. Revision 2 answers review A and the bot threads (appendix).
+> **Status:** accepted 2026-12-08 (D-67), revision 2; built (appendix "Q12 as built"). Q12 of [`auth-sharding.md`](auth-sharding.md) §21: D-67 replaces D-46's "first", so Q12 is built in parallel with #217's c1, inside #250, as about one PR. It builds on the Worker refresh of [`auth-refresh.md`](auth-refresh.md) (slices b1–b6 merged; remote proof `docs/spikes/remote/auth-refresh.md`) and implements that note's follow-up "`/get-session` returning a grant and its `set-auth-jwt` from the Worker". Code is cited at `origin/main` 174f7b96. `BA:` is `better-auth@1.7.28/dist/`. `R:` is `auth-refresh.md`, `C:` is `auth-sharding.md`. Revision 2 answers review A and the bot threads (appendix).
 >
 > **Why a separate note.** `auth-refresh.md` is converged (D-b15: later rounds fix only reported defects) and has 1,000 lines of review history. Q12 adds one route, one grant field and one option over its machinery, and it is reviewed on its own. `auth-refresh.md` gains a pointer from its follow-up list; nothing in it is rewritten.
 
@@ -522,3 +522,46 @@ What follows, in this PR:
 | Mira, `eb1` vs `eg1` | a deliberate, distinct domain tag | §1.2 |
 | Mira, #287 | verified: commit a5841121 added `RATE_LIMIT_EXEMPT_PATHS` | §8 |
 | Mira, the knee formula | spelled out with L and L_n | §5.2 |
+
+## Appendix: Q12 as built
+
+One PR, as §7 planned (branch `feat/217-get-session-worker`). Where the note was silent, how the slice settled it, and where it departs. Each row is covered by a test, named in the last column.
+
+| ID | Point | Resolution | Test |
+|---|---|---|---|
+| q12-1 | What guarantees G3 for a shape the differential does not enumerate | The DO seals `b` only when the answer rebuilt from it equals, byte for byte, what Better Auth answered: the `/get-session` body, or `/token`'s captured session output (`grantBodyFor`, `refresh/issue.ts`). A `b` that would answer differently is left out, so the Worker says `no-body` and the DO answers. The guard costs one `JSON.stringify` per issuance | `get-session-units.test.ts` "the body's seal" |
+| q12-2 | Q12 turned off | The note covers turning it on (`cvW: null`). Turning it off, which drops the `~b` suffix, is also `cvW: null`: no Worker reads `b` then, so the old grants have nothing to roll out. The toggle rule is checked before the hide rule, so a toggle is never a herd, even when the stored visible names differ | `get-session-units.test.ts` "the claims-version record with bv" |
+| q12-3 | Where the visible names live | `_ember_auth_meta('body_visible')`, JSON `[session, sessionCc, user]`, written at boot when it changes, beside `claims_version` | same |
+| q12-4 | §2's "counted" for the reasons decided before the path | `getSessionFallbacks` has `/token`'s reasons plus `no-body`, `off`, `method` and `query` (`GET_SESSION_FALLBACK_REASONS`). The off reason is logged once per isolate with `why` | `get-session-worker-path.test.ts` (M3) |
+| q12-5 | A `/get-session` carrying the session cookie when the static settings have no `cookie` (an option that is not plain data, b6-1) | `no-body`: without the cookie names the Worker can create neither `session_data` nor the grant cookie | `get-session-worker-path.test.ts` |
+| q12-6 | G10 and b6-15's other cases | Only the "no `session_data`" case moved after check 4. A function `cookieCache.version` stays `cookie-cache` at check 1. A cookie `/token` with no grant at all is now `no-grant`, decided at check 2, where b6 said `cookie-cache-missing` | `refresh-cookie.test.ts`, `get-session-differential.test.ts` (G10) |
+| q12-7 | #358's helper | `disabledPathsOf` (`refresh/options.ts`) is the one normalization of `disabledPaths`, shared by the `/get-session` probe and `/token`'s; no second one | `get-session-units.test.ts` "the static probe" |
+| q12-8 | `bv`'s SHA-256 in synchronous code | `claimsVersionOf` runs where WebCrypto's async digest cannot (the options the DO and `authRefreshOptions` build synchronously). `@noble/hashes` (2.4.0, the version `@freecorps/ember-e2ee` pins) is a new dependency of `@freecorps/ember-auth` | `refresh-options.test.ts` (the golden `bv`) |
+| q12-9 | The claims of a grant by issuing route (§1.3) | With Better Auth 1.7.28, both routes' `claims` saw the session without its `returned: false` fields, so the difference §1.3 predicts was not observed. The differential compares the Worker's JWT with Better Auth's `/token` claims for a `/token`-issued grant and with `/get-session`'s for its own, so the contract item stands whichever way a later Better Auth goes | `get-session-differential.test.ts` "the claims are the issuing route's" |
+| q12-10 | A bare `?` | `URL.search` is `""` for it, and Better Auth reads no query: served, not `query` | `get-session-worker-path.test.ts` |
+| q12-11 | A `/get-session` 200 without a grant (the session ended, or the path answered by a DO with Q12 off) | The RN client and the examples drop the grant they hold, as on `/token` | `packages/react-native/test/auth-grant.test.ts`, the examples' web-auth tests |
+| q12-12 | Model size (§6, "Model") | One facet blew up (690k states, incomplete). Split in two: `get-session` (maxWrites 2, horizon 10, actions token, refresh, gs, signOut, userUpdate; 118,250 states, 19.6 s on the dev laptop) and `get-session-hide` (maxWrites 1, horizon 10, actions token, gs, hide; 16,494 states, 1.4 s). Slides bounded the grants enough to hide bug 41, so `updateAge` became a facet setting (30 ticks in the hide facet). Bug 38 is first caught as I3 in the bearer facets (its breaks list I17, I1 and I3) | `test/refresh-model`, CI job `get-session` |
+| q12-13 | `ember deploy`'s print | Every deploy in mode `"worker"`: `auth /get-session: served in the Worker` (with the hooks an opt-in skips), or `answered by the Auth DO, one call each (<why>)`, and, when on, the `ignoreColumns` that can be stale in its answer. The claims check says when a `cv` change is only Q12 turned on or off (no rollout warning) and flags an output change (a hidden field is not spread). `authRefreshOptions` answers `getSession` and `ignoreColumns` | `packages/cli/test/deploy-claims.test.ts` |
+| q12-14 | The colo grant on a `/get-session` DO answer (§3.3) | As b6-4 for `/token`: put when the request sent no grant | workerd e2e (scenario getSession) |
+| q12-15 | Grant size (§1.2's estimate ≈ 1.3–1.6 KB) | Measured with the default schema and a browser-less client: 1,051–1,095 bytes with `b`, every cache strategy | the local measure below |
+
+**Hot path, measured** (Node 24 on the dev laptop; `RefreshPath.send` over the fake DO for the Worker, and Better Auth's handler in process over `node:sqlite` with `?disableCookieCache=true`, the DO's own read without its RPC; median of 5 rounds of 1,000 after 200 warm-up requests; every Worker request served):
+
+| Cookie cache | Request | Worker `/get-session` | Worker `/token` | Better Auth `/get-session` | Grant |
+|---|---|---|---|---|---|
+| off | bearer | 256 µs | 159 µs | 450 µs | 1,059 B |
+| off | cookie | 230 µs | 142 µs | 382 µs | 1,051 B |
+| compact | bearer | 235 µs | 150 µs | 470 µs | 1,095 B |
+| compact | cookie | 269 µs | 223 µs | 464 µs | 1,095 B |
+| JWE | bearer | 248 µs | 155 µs | 554 µs | 1,093 B |
+| JWE | cookie | 314 µs | 341 µs | 490 µs | 1,091 B |
+
+A served `/get-session` costs ≈ 80–100 µs more than a served `/token`: one HKDF, the AES-GCM open, the inflate and the body's JSON. On a cookie request with the cache on, it also creates `session_data`, which `/token` only re-issues. It stays under Better Auth's own handler, before the Auth DO's RPC and its single-threaded queue.
+
+**Release note** (`@freecorps/ember-auth`, apps with `ember.refresh.mode: "worker"`):
+
+- `/get-session` is answered by the Worker when the client holds a grant, with no Auth DO call. This is on by default in mode `"worker"`, except for apps with `hooks.before`/`hooks.after`, which opt in with `ember.refresh.getSession: true`. `ember.refresh.getSession: false` keeps every `/get-session` at the Auth DO. `ember deploy` prints which applies and why.
+- **Freshness.** A session ended on another device keeps getting 200s from `/get-session` for up to B (11 s by default), as `/token` already does. Columns in `ember.refresh.ignoreColumns` can be stale in its answer for up to `reconfirmAfter` (24 h): list only columns nothing reads from `/get-session`, or accept that. A change to a field's `transform.output` or to a plugin's output code reaches answers within `reconfirmAfter`, or at once with a `claimsVersion` bump.
+- **Privacy.** The session and user rows travel encrypted inside the grant (`b`), in the grant cookie, RN grant stores and the colo cache, for the grant's lifetime. `ember.hiddenUserFields` are among them, as they are in Better Auth's own `/get-session` and `session_data`.
+- **Upgrading.** The claims version gains a `~b<bv>` suffix. Turning the feature on or off takes no rollout. An output-schema change rolls out like a `claimsVersion` bump, except that hiding or removing a field applies at once.
+- **Clients.** The RN `EmberAuthClient` sends its grant on `/get-session` too. `grantStore: asyncGrantStore()` keeps the grant across launches. AsyncStorage is unencrypted and included in backups, so read its JSDoc first. The examples' web clients keep the grant beside the session.
