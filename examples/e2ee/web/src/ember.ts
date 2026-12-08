@@ -14,10 +14,10 @@ export const e2ee = createE2ee();
 export const client = new EmberClient({
   url: window.location.origin,
   defaultShard: "global:main",
-  auth: () => auth.fetchToken(),
+  auth: (o) => auth.fetchToken(o),
   plugins: [e2ee.plugin],
 });
-auth.subscribe(() => client.setAuth(() => auth.fetchToken()));
+auth.subscribe(() => client.setAuth((o) => auth.fetchToken(o)));
 
 export const scrypt = workerScryptRunner(() => new Worker(new URL("./scrypt.worker.ts", import.meta.url), { type: "module" }));
 export const fts = () => memoryFtsWorker(new Worker(new URL("./search.worker.ts", import.meta.url), { type: "module" }));
