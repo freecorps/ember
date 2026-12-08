@@ -551,6 +551,18 @@ describe("completeness (§3.1)", () => {
     expect(await sql(stub, `SELECT 1 FROM "session" WHERE "id" = ?`, u.sb.id)).toEqual([]);
   });
 
+  it("jwks: a rotation writes k: for the key it retires, never for the new one; a privateKey re-wrap none; a delete kx:", async () => {
+    const { stub } = fresh();
+    const { kid } = await stub.signingKey();
+    const rotated = await added(stub, () => stub.rotateJwks());
+    expect(rotated).toEqual([`k:${kid}`]);
+    const { kid: next } = await stub.signingKey();
+    expect(next).not.toBe(kid);
+    expect(await added(stub, () => sql(stub, `UPDATE "jwks" SET "privateKey" = "privateKey" || '' WHERE "id" = ?`, next))).toEqual([]);
+    expect(await added(stub, () => sql(stub, `UPDATE "jwks" SET "privateKey" = 'x' || "privateKey" WHERE "id" = ?`, kid))).toEqual([]);
+    expect(await added(stub, () => sql(stub, `DELETE FROM "jwks" WHERE "id" = ?`, kid))).toEqual([`kx:${kid}`]);
+  });
+
   it("a rolled-back write leaves no row and no head move; a committed one commits its row with it", async () => {
     const { name: n2, stub: s2 } = fresh();
     const v = await user(n2);
