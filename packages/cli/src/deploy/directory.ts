@@ -1,0 +1,163 @@
+// `ember deploy` and the bucketed catalog's registry (#218 slice 4b1′, docs/design/catalog.md §4.1, §9.5; the
+// re-plan under D-53, §1.5).
+//
+// - Every deploy with a registry reads the environment's row first and refuses while a directory operation holds the
+//   directory lock (`dir_op`). It takes no lock itself.
+// - A deploy of a bucketed environment (`dir_layout = buckets`) re-sends `EMBER_DIR_LAYOUT`, `EMBER_DIR_GEN` and
+//   `EMBER_INSTANCE_ID` from the registry in its upload's bindings (V3), so a deploy repairs any drift a deploy by
+//   another tool left. It refuses a bundle without bucket support, and refuses `--gradual` when the versions differ in
+//   bucket support or their lowest common directory protocol is below `P_FLOOR` (W10), fail closed when a version's
+//   capabilities cannot be read. Once the deploy has made code live, the post-deploy verification compares every
+//   active version's `capabilities.directory` with the registry and warns on a drift (Y4); it runs even when a later
+//   step of the deploy failed.
+
+import { createHash } from "node:crypto";
+import { DIR_P_FLOOR } from "@freecorps/ember-server";
+import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
+import { DIR_SPREAD_S, DirectoryLockError, layoutSecret, lockedMessage, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "../directory-registry.ts";
+import type { CfClient } from "./cf.ts";
+import { VERSION_OVERRIDE_HEADER } from "./preflight.ts";
+
+/** The directory as one Worker version reports it (`GET /api/_ember/capabilities` `directory`, catalog §4.1). */
+export interface VersionDirectory {
+  layout: "global" | "buckets";
+  n: number | null;
+  protocol: number | null;
+  gen: number;
+  spread_s: number | null;
+  born: boolean;
+  instance: string | null;
+}
+
+/** A version's capabilities, pinned to it; null when it could not be read as that version (fail closed). */
+export type ReadVersionDirectory = (versionId: string) => Promise<VersionDirectory | { error: string }>;
+
+/** The capabilities' instance hash of an `EMBER_INSTANCE_ID` (runtime admin-api.ts `directoryCapabilities`). */
+export const instanceHash = (id: string) => createHash("sha256").update(`ember-instance:${id}`).digest("hex").slice(0, 32);
+
+/** Reads `capabilities.directory` pinned to `versionId` (`cloudflare-workers-version-overrides`). */
+export function versionDirectoryReader(o: { worker: string; url: () => Promise<string | null>; adminToken: string | undefined; fetch?: typeof fetch; timeoutMs?: number }): ReadVersionDirectory {
+  return async (versionId) => {
+    if (!o.adminToken) return { error: "no admin token (EMBER_ADMIN_TOKEN)" };
+    const base = await o.url().catch(() => null);
+    if (!base) return { error: "no deployment URL" };
+    try {
+      checkCredentialUrl(base);
+      const res = await (o.fetch ?? fetch)(apiUrl(base, "/api/_ember/capabilities"), {
+        headers: { authorization: `Bearer ${o.adminToken}`, [VERSION_OVERRIDE_HEADER]: `${o.worker}="${versionId}"` },
+        signal: AbortSignal.timeout(o.timeoutMs ?? 15_000),
+      });
+      const body = (await res.json().catch(() => null)) as { ok?: boolean; version?: unknown; directory?: Partial<VersionDirectory> } | null;
+      if (!res.ok || !body?.ok) return { error: `HTTP ${res.status}` };
+      if (body.version !== versionId) return { error: `answered as version ${String(body.version ?? "(unknown)")}` };
+      const d = body.directory;
+      // No `directory`: a runtime older than the bucketed catalog (no bucket support, the `global` layout).
+      if (!d) return { layout: "global", n: null, protocol: null, gen: 0, spread_s: null, born: false, instance: null };
+      return { layout: d.layout === "buckets" ? "buckets" : "global", n: d.n ?? null, protocol: typeof d.protocol === "number" ? d.protocol : null, gen: Number(d.gen ?? 0), spread_s: d.spread_s ?? null, born: d.born === true, instance: d.instance ?? null };
+    } catch (e) {
+      return { error: (e as Error).message };
+    }
+  };
+}
+
+/** Differences between a version's directory and the registry (Y4: layout, n, generation, spread_s, born, instance). */
+export function directoryDrift(v: VersionDirectory, d: DirectoryEnv): string[] {
+  const b = d.layout === "buckets";
+  const want = { layout: d.layout, n: b ? d.n : null, gen: b ? d.gen : 0, spread_s: b ? DIR_SPREAD_S : null, born: b && d.born, instance: d.instanceId ? instanceHash(d.instanceId) : null };
+  return (Object.keys(want) as Array<keyof typeof want>).filter((k) => v[k] !== want[k]).map((k) => `${k} ${JSON.stringify(v[k])} (registry: ${JSON.stringify(want[k])})`);
+}
+
+export interface DirectoryDeployOptions {
+  exec: RegistryExec;
+  client: CfClient;
+  project: string;
+  env: string;
+  worker: string;
+  /** The built bundle's directory protocol; null: no bucket support (a prebuilt bundle without the marker too). */
+  bundleProtocol: number | null;
+  /** `--gradual` (W10). */
+  gradual: boolean;
+  readVersion: ReadVersionDirectory;
+  log: (line: string) => void;
+}
+
+/** What `deploy()` does for the directory. */
+export interface DirectoryDeploy {
+  /** Secrets this upload carries (a bucketed environment's directory secrets, from the registry). */
+  readonly secrets: Record<string, string>;
+  /** The post-deploy verification (bucketed only), once code went live; it never throws, it warns. */
+  verify(): Promise<void>;
+}
+
+/**
+ * Before anything is uploaded: reads the registry row, refuses while the directory lock is held, and on a bucketed
+ * environment applies the bucket-support and `--gradual` refusals and returns the secrets to re-send.
+ */
+export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<DirectoryDeploy> {
+  const d = await readDirectoryEnv(o.exec, o.project, o.env);
+  if (!d) throw new Error(`internal: the registry has no environment ${o.project}/${o.env}`);
+  if (d.op !== null) throw new DirectoryLockError(lockedMessage(o.project, o.env, d));
+  if (d.layout !== "buckets") return { secrets: {}, verify: async () => {} };
+  await checkBucketSupport(o);
+  const layout = layoutSecret(d);
+  if (!layout) throw new Error(`${o.project}/${o.env}: the registry's bucketed layout is incomplete (dir_buckets or dir_incarnation is NULL); re-run the directory operation that left it so`);
+  const secrets: Record<string, string> = { EMBER_DIR_LAYOUT: layout };
+  if (d.genMap !== null) secrets.EMBER_DIR_GEN = d.genMap;
+  if (d.instanceId !== null) secrets.EMBER_INSTANCE_ID = d.instanceId;
+  o.log(`  directory: re-sending EMBER_DIR_LAYOUT (${layout})${d.genMap !== null ? ", EMBER_DIR_GEN" : ""}${d.instanceId !== null ? ", EMBER_INSTANCE_ID" : ""} from the registry`);
+  return {
+    secrets,
+    verify: () =>
+      verifyDirectory(o).then(
+        () => undefined,
+        (e: unknown) => o.log(`  warning: the post-deploy verification could not run (${(e as Error).message}); the deploy itself is done`),
+      ),
+  };
+}
+
+/** §9.5: a bundle without bucket support is refused on a bucketed environment; the W10 `--gradual` rule. */
+async function checkBucketSupport(o: DirectoryDeployOptions): Promise<void> {
+  if (o.bundleProtocol === null) throw new Error(`${o.project}/${o.env} is bucketed, and this bundle's @freecorps/ember-runtime has no bucket support. Upgrade it: a bucketed environment never runs a runtime without bucket support.`);
+  if (!o.gradual) return;
+  const active = await activeDeployment(o.client, o.worker).catch((e: unknown) => {
+    throw new Error(`--gradual on a bucketed environment: the active versions could not be read (${(e as Error).message}); deploy without --gradual, or retry`);
+  });
+  const protocols: Array<number | null> = [o.bundleProtocol];
+  for (const { version_id: v } of active) {
+    const r = await o.readVersion(v);
+    if ("error" in r) throw new Error(`--gradual on a bucketed environment: the capabilities of active version ${v} could not be read (${r.error}), so its bucket support is unknown; deploy without --gradual, or retry once it answers`);
+    protocols.push(r.protocol);
+  }
+  if (protocols.some((p) => p === null)) throw new Error("--gradual on a bucketed environment: the active and new versions differ in bucket support; deploy without --gradual (a Durable Object runs one version for the whole split)");
+  const common = Math.min(...(protocols as number[]));
+  if (common < DIR_P_FLOOR) throw new Error(`--gradual on a bucketed environment: the lowest common directory protocol, ${common}, is below ${DIR_P_FLOOR}; deploy without --gradual`);
+}
+
+/**
+ * The post-deploy verification (Y4): every active version's pinned `capabilities.directory` against the registry. A
+ * drift (a deploy by another tool, a secret deleted by hand) is a warning naming it; the next `ember deploy` re-sends
+ * the secrets. An unreadable version is a warning too.
+ */
+export async function verifyDirectory(o: Pick<DirectoryDeployOptions, "exec" | "client" | "project" | "env" | "worker" | "readVersion" | "log">): Promise<string[]> {
+  const d = await readDirectoryEnv(o.exec, o.project, o.env);
+  if (!d) return [];
+  const warnings: string[] = [];
+  for (const v of await activeDeployment(o.client, o.worker)) {
+    const r = await o.readVersion(v.version_id);
+    if ("error" in r) warnings.push(`version ${v.version_id}: its directory could not be read (${r.error}); it was not verified`);
+    else if (r.protocol === null && d.layout === "buckets") {
+      // A runtime without bucket support (another tool's deploy): no secret can repair it, only a deploy that replaces it.
+      warnings.push(`version ${v.version_id} has no bucket support (deployed by another tool); the next \`ember deploy\` replaces it`);
+    } else {
+      const drift = directoryDrift(r, d);
+      if (drift.length) warnings.push(`version ${v.version_id} drifts from the registry: ${drift.join(", ")}; the next \`ember deploy\` re-sends the directory secrets`);
+    }
+  }
+  for (const w of warnings) o.log(`  warning: post-deploy verification: ${w}`);
+  return warnings;
+}
+
+async function activeDeployment(client: CfClient, worker: string): Promise<Array<{ version_id: string; percentage: number }>> {
+  const d = await client.call<{ deployments?: Array<{ versions: Array<{ version_id: string; percentage: number }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
+  return d?.deployments?.[0]?.versions ?? [];
+}

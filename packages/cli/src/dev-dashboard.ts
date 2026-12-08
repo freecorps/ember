@@ -14,6 +14,7 @@ import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { pathToFileURL } from "node:url";
 import { DASHBOARD_HTML, dashboardFromSource, prebuiltDashboard } from "./dashboard.ts";
+import { migrateDirectoryRegistry } from "./directory-registry.ts";
 import { REGISTRY_DDL } from "./registry.ts";
 import { FROM_SOURCE } from "./source.ts";
 
@@ -75,6 +76,7 @@ export async function startDevDashboard(o: {
   const worker = `ember-${o.project}-local`;
   let db = o.registry;
   for (const ddl of REGISTRY_DDL) await db.prepare(ddl).run();
+  await migrateDirectoryRegistry(async (sql, ...p) => (await db.prepare(sql).bind(...p).all()).results as Array<Record<string, unknown>>);
 
   const sync = async (s: { schemaVersion: string | null }) => {
     const now = Date.now();

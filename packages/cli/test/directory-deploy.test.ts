@@ -1,0 +1,395 @@
+// #218 slice 4b1′ (docs/design/catalog.md §4.1, §7.4, §9.5; the re-plan under D-53, §1.5): the registry's directory
+// columns and their NULL audit, the directory lock (a compare-and-set on `dir_op IS NULL`, no expiry, no fence), and
+// `ember deploy` against the registry: every deploy refuses while the lock is held; a bucketed environment's deploy
+// re-sends the directory secrets from the registry and verifies the active versions once its code is live, even when
+// a later step failed; the reserved `vars`, the bucket-support refusal and `--gradual` (W10). Against the fake
+// Cloudflare account (versions and deployments as the API keeps them) and its node:sqlite D1, whose clock is the
+// test's.
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import { parseDirLayout } from "@freecorps/ember-server";
+import { projectFrom, validateConfig, type EmberConfigFile, type Project } from "../src/config.ts";
+import { deploy, type DeployOptions } from "../src/deploy/index.ts";
+import { directoryDrift, instanceHash, versionDirectoryReader, type VersionDirectory } from "../src/deploy/directory.ts";
+import { D1_NOW_MS, DIRECTORY_COLUMNS, DirectoryLock, DirectoryLockError, migrateDirectoryRegistry, readDirectoryEnv, type RegistryExec } from "../src/directory-registry.ts";
+import { D1Registry, REGISTRY_DDL } from "../src/registry.ts";
+import { fakeAccount } from "./fake-account.ts";
+import { TMP } from "./helpers.ts";
+
+const root = join(TMP, `directory-deploy-${process.pid}`);
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+let n = 0;
+function repo(extra: Partial<EmberConfigFile> = {}, dir = join(root, `p${n++}`)): Project {
+  mkdirSync(dir, { recursive: true });
+  const config = validateConfig({ project: "chat", compatibilityDate: "2026-10-01", environments: { prod: {} }, ...extra });
+  writeFileSync(join(dir, "ember.json"), JSON.stringify(config, null, 2));
+  return projectFrom(dir, config);
+}
+
+const CODE = "export default { fetch() { return new Response('ok') } }";
+const bundle = (directoryProtocol: number | null): NonNullable<DeployOptions["prebuilt"]> => ({
+  build: { code: CODE, entry: "entry.mjs", outFile: "index.js", bytes: CODE.length, sha256: "f".repeat(64), auth: null, directoryProtocol },
+  hasCrons: false,
+  schemaVersion: "a".repeat(64),
+});
+
+const W = "ember-chat-prod";
+const BASE = `https://${W}.acme.workers.dev`;
+
+/**
+ * The fake account with a D1 clock the test sets (`clock.ms`), and the Worker's capabilities endpoint answering per
+ * pinned version from the secrets that version was uploaded with (as the runtime reads them).
+ */
+function world() {
+  const clock = { ms: 1_800_000_000_000 };
+  const cf = fakeAccount({ namespaces: true, versions: true, d1Now: () => clock.ms });
+  /** Each version's `capabilities.directory.protocol` (default 1: bucket support). */
+  const protocolOf = new Map<string, number | null>();
+  const caps: string[] = [];
+  /** Called on every request before it is answered (a hook can land a "late" API step). */
+  const hooks: Array<(path: string, init?: RequestInit) => void> = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    for (const h of hooks) h(url.pathname, init);
+    if (url.origin !== BASE) return cf.fetchImpl(input, init);
+    const pin = /^ember-chat-prod="([^"]+)"$/.exec(new Headers(init?.headers).get("cloudflare-workers-version-overrides") ?? "")?.[1];
+    const bindings = (pin && (cf.versionsOf.get(W)?.get(pin) as Array<{ type: string; name: string; text?: string }> | undefined)) || null;
+    if (!pin || !bindings) return new Response("{}", { status: 503 });
+    caps.push(pin);
+    // A version without bucket support (protocol null): a runtime older than the catalog, no `directory` at all.
+    if (protocolOf.get(pin) === null) return Response.json({ ok: true, level: 25, features: [], version: pin });
+    const secret = (name: string) => bindings.find((b) => b.type === "secret_text" && b.name === name)?.text;
+    const p = parseDirLayout(secret("EMBER_DIR_LAYOUT"));
+    const layout = p && "layout" in p ? p.layout : null;
+    // EMBER_DIR_GEN as §4.3 writes it (`{"all":[g,W],…}`): the generation of `all`.
+    const gen = (JSON.parse(secret("EMBER_DIR_GEN") ?? "null") as { all?: [number, number] } | null)?.all?.[0] ?? 0;
+    const id = secret("EMBER_INSTANCE_ID");
+    const directory: VersionDirectory = {
+      layout: layout ? "buckets" : "global",
+      n: layout?.n ?? null,
+      protocol: protocolOf.has(pin) ? protocolOf.get(pin)! : 1,
+      gen: layout ? gen : 0,
+      spread_s: layout?.spreadS ?? null,
+      born: layout?.born ?? false,
+      instance: id ? instanceHash(id) : null,
+    };
+    return Response.json({ ok: true, level: 25, features: [], version: pin, directory });
+  }) as typeof fetch;
+  const db = () => [...cf.dbs.values()][0]!.db;
+  const sql = (q: string, ...p: Array<string | number | null>) => db().prepare(q).all(...p) as Array<Record<string, unknown>>;
+  const exec: RegistryExec = async (q, ...p) => sql(q, ...(p as Array<string | number | null>));
+  const sleeps: number[] = [];
+  const sleep = async (ms: number) => {
+    sleeps.push(ms);
+    clock.ms += ms;
+  };
+  const lines: string[] = [];
+  const run = (project: Project, extra: Partial<DeployOptions> = {}) =>
+    deploy(project, { env: "prod", token: "t", accountId: "acc", fetch: fetchImpl, sleep, adminToken: "admin", prebuilt: bundle(1), log: (l) => lines.push(l), ...extra });
+  const envRow = () => sql("SELECT * FROM environments WHERE project = 'chat' AND env = 'prod'")[0]!;
+  /** Makes the environment bucketed in the registry (as a migration leaves it). */
+  const bucketed = (o: { born?: number; genMap?: string | null; gen?: number; instance?: string | null } = {}) =>
+    sql(
+      "UPDATE environments SET dir_layout = 'buckets', dir_buckets = 32, dir_incarnation = 'inc-1', dir_born = ?, dir_gen = ?, dir_gen_map = ?, instance_id = ? WHERE project = 'chat' AND env = 'prod'",
+      o.born ?? 0, o.gen ?? 0, o.genMap ?? null, o.instance ?? null,
+    );
+  /** The bindings of the last upload. */
+  const lastUpload = () => cf.calls.findLast((c) => c.metadata)!.metadata.bindings as Array<{ type: string; name: string; text?: string }>;
+  const uploads = () => cf.calls.filter((c) => c.method === "POST" && c.path === `/workers/scripts/${W}/versions`).length;
+  const deploys = () => cf.calls.filter((c) => c.method === "POST" && c.path === `/workers/scripts/${W}/deployments`).length;
+  /** D1 statements sent, in order (the registry's REST calls). */
+  const statements = () => cf.calls.filter((c) => /\/d1\/database\/[^/]+\/query$/.test(c.path)).map((c) => String(c.json.sql));
+  return { cf, clock, fetchImpl, protocolOf, caps, hooks, sql, exec, sleep, sleeps, lines, run, envRow, bucketed, lastUpload, uploads, deploys, statements };
+}
+
+/** A world whose Worker exists (a first deploy, `global`) and whose registry row is ready. */
+async function deployed(extra: Partial<EmberConfigFile> = {}) {
+  const w = world();
+  const project = repo(extra);
+  await w.run(project);
+  w.lines.length = 0;
+  w.sleeps.length = 0;
+  return { ...w, project };
+}
+
+describe("the registry's directory columns (§7.4) and their NULL audit (m8)", () => {
+  it("an existing registry gains every column; existing rows read 0 for the NOT NULL DEFAULT 0 ones and NULL for the others", async () => {
+    const w = world();
+    // A registry an older CLI made, with an environment row in it.
+    const created = await w.cf.client.call<{ uuid: string }>("POST", "/d1/database", { name: "ember-registry" });
+    const old = [...w.cf.dbs.values()][0]!.db;
+    old.exec(REGISTRY_DDL.join(";\n"));
+    old.prepare("INSERT INTO environments (project, env, worker, created_at, updated_at) VALUES ('chat', 'prod', ?, 1, 1)").run(W);
+    old.prepare("INSERT INTO deployments (project, env, worker, at) VALUES ('chat', 'prod', ?, 1)").run(W);
+    expect(created.uuid).toBeTruthy();
+    // Read before the migration (a dry run opens it without DDL): every missing column is its NULL meaning.
+    const before = await readDirectoryEnv(w.exec, "chat", "prod");
+    expect(before).toEqual({ layout: "global", n: null, incarnation: null, born: false, gen: 0, genMap: null, op: null, opAt: null, instanceId: null });
+
+    await D1Registry.open(w.cf.client);
+    const env = w.envRow();
+    const dep = w.sql("SELECT * FROM deployments")[0]!;
+    for (const [table, column, decl] of DIRECTORY_COLUMNS) {
+      const v = (table === "environments" ? env : dep)[column];
+      expect(v, `${table}.${column}`).toBe(/NOT NULL DEFAULT 0/.test(decl) ? 0 : null);
+    }
+    // The NULL meanings are what the reader returns for that row.
+    expect(await readDirectoryEnv(w.exec, "chat", "prod")).toEqual(before);
+    // The NOT NULL ones refuse a NULL: counters compare and add without COALESCE.
+    expect(() => w.sql("UPDATE environments SET dir_gen = NULL")).toThrow(/NOT NULL/);
+    // The live-cutover columns of the earlier plan are not created (D-53: no lease, fence, spread or legacy phase).
+    for (const gone of ["dir_fence", "dir_op_expires", "dir_spread_s", "dir_legacy", "dir_flip_at"]) expect(env, gone).not.toHaveProperty(gone);
+    // The new tables, with their D1-stamped times.
+    expect(w.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('dir_losses', 'dir_deployments', 'shard_buckets') ORDER BY name").map((r) => r.name)).toEqual(["dir_deployments", "dir_losses", "shard_buckets"]);
+    expect(w.sql(`SELECT ${D1_NOW_MS} AS t`)[0]!.t).toBe(w.clock.ms);
+  });
+
+  it("is idempotent and costs one read once migrated; a column another CLI just added is tolerated", async () => {
+    const w = world();
+    await D1Registry.open(w.cf.client);
+    const from = w.statements().length;
+    await D1Registry.open(w.cf.client);
+    expect(w.statements().slice(from).filter((q) => /^ALTER/.test(q))).toEqual([]);
+    expect(w.statements().slice(from).filter((q) => /pragma_table_info/.test(q))).toHaveLength(1);
+    // The tables' DDL rides in the registry's own DDL batch: two statements per open in all.
+    expect(w.statements().slice(from)).toHaveLength(2);
+    // A racing CLI added `dir_op` between our read and our ALTER: "duplicate column name" is the same outcome.
+    const stale: RegistryExec = async (q, ...p) => (/pragma_table_info\('environments'\)/.test(q) ? (await w.exec(q, ...p)).filter((r) => r.name !== "dir_op") : w.exec(q, ...p));
+    expect(await migrateDirectoryRegistry(stale)).toEqual([]);
+  });
+});
+
+describe("the directory lock (re-plan §1.1 step 1)", () => {
+  async function registry() {
+    const w = world();
+    await D1Registry.open(w.cf.client);
+    w.sql("INSERT INTO environments (project, env, worker, created_at, updated_at) VALUES ('chat', 'prod', ?, 1, 1)", W);
+    return w;
+  }
+
+  it("a compare-and-set on dir_op IS NULL, D1-stamped; a second operation is refused, naming the holder; the release frees it", async () => {
+    const w = await registry();
+    const a = await DirectoryLock.acquire(w.exec, "chat", "prod", "migrate");
+    expect(a.holder).toMatch(/^migrate:[0-9a-f-]{36}$/);
+    expect(w.envRow()).toMatchObject({ dir_op: a.holder, dir_op_at: w.clock.ms });
+    await expect(DirectoryLock.acquire(w.exec, "chat", "prod", "reregister")).rejects.toThrow(new RegExp(`chat/prod: migrate holds the directory lock since ${new Date(w.clock.ms).toISOString()}`));
+    await expect(DirectoryLock.acquire(w.exec, "chat", "prod", "reregister")).rejects.toBeInstanceOf(DirectoryLockError);
+    expect(await a.release()).toBe(true);
+    expect(w.envRow()).toMatchObject({ dir_op: null, dir_op_at: null });
+    // A release whose lock was broken meanwhile (and taken by another operation) leaves the other's lock alone.
+    const b = await DirectoryLock.acquire(w.exec, "chat", "prod", "migrate");
+    w.sql("UPDATE environments SET dir_op = NULL, dir_op_at = NULL");
+    const c = await DirectoryLock.acquire(w.exec, "chat", "prod", "ack-loss");
+    expect(await b.release()).toBe(false);
+    expect(w.envRow()).toMatchObject({ dir_op: c.holder });
+  });
+
+  it("a lost answer (the UPDATE committed, its re-send matched nothing) adopts its own lock (review A6)", async () => {
+    const w = await registry();
+    // The client re-sends the statement after a lost answer: the first send commits, the re-send's answer is the one
+    // the CLI sees (no row, the lock being held by then).
+    const resend: RegistryExec = async (q, ...p) => {
+      if (/^UPDATE environments SET dir_op = \?, dir_op_at/.test(q)) await w.exec(q, ...p);
+      return w.exec(q, ...p);
+    };
+    const a = await DirectoryLock.acquire(resend, "chat", "prod", "migrate");
+    expect(w.envRow()).toMatchObject({ dir_op: a.holder });
+    expect(await a.release()).toBe(true);
+    // Another operation's lock is still refused: only this attempt's own value is adopted.
+    const b = await DirectoryLock.acquire(w.exec, "chat", "prod", "reregister");
+    await expect(DirectoryLock.acquire(resend, "chat", "prod", "migrate")).rejects.toThrow(/reregister holds the directory lock/);
+    expect(w.envRow()).toMatchObject({ dir_op: b.holder });
+  });
+});
+
+describe("ember deploy against the registry", () => {
+  it("a bucketed environment: re-sends the directory secrets from the registry, takes no lock, and verifies the active versions", async () => {
+    const w = await deployed();
+    w.bucketed({ born: 1, genMap: '{"all":[1,60]}', gen: 1, instance: "inst-1" });
+    const r = await w.run(w.project);
+    const sent = Object.fromEntries(w.lastUpload().filter((b) => b.type === "secret_text").map((b) => [b.name, b.text]));
+    expect(sent).toMatchObject({ EMBER_DIR_LAYOUT: "buckets:32:inc-1:86400:born", EMBER_DIR_GEN: '{"all":[1,60]}', EMBER_INSTANCE_ID: "inst-1" });
+    // The registry's fixed 24 h spread: the merged parser requires the field.
+    expect(parseDirLayout(sent.EMBER_DIR_LAYOUT)).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "inc-1", spreadS: 86400, born: true } });
+    expect(w.lines).toContain("  directory: re-sending EMBER_DIR_LAYOUT (buckets:32:inc-1:86400:born), EMBER_DIR_GEN, EMBER_INSTANCE_ID from the registry");
+    expect(w.envRow()).toMatchObject({ dir_op: null, dir_op_at: null });
+    // The post-deploy verification read the deployed version, pinned to it, and found it as the registry says.
+    expect(w.caps).toEqual([r.versionId]);
+    expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([]);
+  });
+
+  it("a Script PUT (settings change) carries the secrets too", async () => {
+    const w = await deployed({ limits: { cpuMs: 50 } });
+    w.bucketed({ instance: "inst-1" });
+    const r = await w.run(repo({ ...(JSON.parse(readFileSync(w.project.configPath, "utf8")) as Partial<EmberConfigFile>), limits: { cpuMs: 60 } }, w.project.root));
+    expect(r.plan.strategy).toBe("settings-change");
+    const sent = Object.fromEntries(w.lastUpload().filter((b) => b.type === "secret_text").map((b) => [b.name, b.text]));
+    expect(sent).toMatchObject({ EMBER_DIR_LAYOUT: "buckets:32:inc-1:86400", EMBER_INSTANCE_ID: "inst-1" });
+    expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([]);
+  });
+
+  it("a drift another tool leaves is reported by the verification; a version without bucket support is named as such", async () => {
+    const w = await deployed();
+    w.bucketed();
+    // Another tool deploys a version without the directory secrets right after this deploy's deploy call.
+    const late = (id: string, protocol?: null) =>
+      w.hooks.push((_p, init) => {
+        if (typeof init?.body === "string" && /INSERT INTO deployments/.test(init.body) && !w.cf.versionsOf.get(W)!.has(id)) {
+          w.cf.versionsOf.get(W)!.set(id, []);
+          if (protocol === null) w.protocolOf.set(id, null);
+          w.cf.deployNow(W, [{ version_id: id, percentage: 100 }]);
+        }
+      });
+    late("late");
+    await w.run(w.project);
+    expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([
+      expect.stringMatching(/version late drifts from the registry: layout "global" \(registry: "buckets"\), n null \(registry: 32\), spread_s null \(registry: 86400\); the next `ember deploy` re-sends the directory secrets$/),
+    ]);
+    w.lines.length = 0;
+    w.hooks.length = 0;
+    late("old", null);
+    await w.run(w.project);
+    expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([expect.stringMatching(/version old has no bucket support \(deployed by another tool\); the next `ember deploy` replaces it$/)]);
+  });
+
+  it("no drift: the verification is silent; an unreadable version is reported as not verified", async () => {
+    const w = await deployed();
+    w.bucketed();
+    await w.run(w.project);
+    expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([]);
+    w.lines.length = 0;
+    await w.run(w.project, { adminToken: undefined as unknown as string });
+    expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([expect.stringMatching(/could not be read \(no admin token/)]);
+  });
+
+  it("the verification runs when a later step fails, and a verification that cannot run has its own message (review A5)", async () => {
+    const w = await deployed();
+    w.bucketed();
+    // The registry record (after the deploy call) fails: the deploy fails, its code is live, the verification runs.
+    w.hooks.push((_p, init) => {
+      if (typeof init?.body === "string" && /INSERT INTO deployments/.test(init.body)) throw new TypeError("fetch failed");
+    });
+    const before = w.cf.deployments.get(W)!.versions[0]!.version_id;
+    await expect(w.run(w.project)).rejects.toThrow(/fetch failed/);
+    const live = w.cf.deployments.get(W)!.versions[0]!.version_id;
+    expect(live).not.toBe(before);
+    expect(w.caps).toEqual([live]);
+    // The verification's own read fails: a warning of its own, and the deploy succeeds.
+    w.hooks.length = 0;
+    let posted = false;
+    w.hooks.push((path, init) => {
+      if (init?.method === "POST" && path.endsWith(`/workers/scripts/${W}/deployments`)) posted = true;
+      else if (posted && (init?.method ?? "GET") === "GET" && path.endsWith(`/workers/scripts/${W}/deployments`)) throw new TypeError("fetch failed");
+    });
+    w.lines.length = 0;
+    await w.run(w.project);
+    expect(w.lines.filter((l) => /verification/.test(l))).toEqual([expect.stringMatching(/^ {2}warning: the post-deploy verification could not run \(.*fetch failed.*\); the deploy itself is done$/)]);
+  });
+
+  it("refuses while a directory operation holds the lock, before any upload, bucketed or global; deploys once it is released", async () => {
+    for (const layout of ["global", "buckets"]) {
+      const w = await deployed();
+      if (layout === "buckets") w.bucketed();
+      const lock = await DirectoryLock.acquire(w.exec, "chat", "prod", "migrate");
+      const uploads = w.uploads();
+      await expect(w.run(w.project)).rejects.toThrow(new RegExp(`chat/prod: migrate holds the directory lock since ${new Date(w.clock.ms).toISOString()}`));
+      expect(w.uploads()).toBe(uploads);
+      await lock.release();
+      await w.run(w.project);
+      expect(w.uploads()).toBe(uploads + 1);
+    }
+  });
+
+  it("refuses a bucketed environment whose registry layout is incomplete", async () => {
+    const w = await deployed();
+    w.bucketed();
+    w.sql("UPDATE environments SET dir_incarnation = NULL");
+    await expect(w.run(w.project)).rejects.toThrow(/the registry's bucketed layout is incomplete/);
+  });
+
+  it("a global environment: one read of the registry row, nothing re-sent, nothing verified", async () => {
+    const w = await deployed();
+    const from = w.statements().length;
+    await w.run(w.project);
+    expect(w.statements().slice(from).filter((q) => /^SELECT \* FROM environments WHERE/.test(q))).toHaveLength(1);
+    expect(w.statements().slice(from).filter((q) => /dir_op/.test(q))).toEqual([]);
+    expect(w.lastUpload().some((b) => b.name.startsWith("EMBER_DIR") || b.name === "EMBER_INSTANCE_ID")).toBe(false);
+    expect(w.caps).toEqual([]);
+  });
+
+  it("without a registry nothing is read (deploy({ registry: false }) is unchanged)", async () => {
+    const w = await deployed();
+    const from = w.statements().length;
+    await w.run(w.project, { registry: false });
+    expect(w.statements().slice(from)).toEqual([]);
+  });
+});
+
+describe("bucket support on a bucketed environment (§9.5, W10)", () => {
+  it("a bundle without bucket support is refused, before any upload", async () => {
+    const w = await deployed();
+    w.bucketed();
+    const uploads = w.uploads();
+    await expect(w.run(w.project, { prebuilt: bundle(null) })).rejects.toThrow(/chat\/prod is bucketed, and this bundle's @freecorps\/ember-runtime has no bucket support/);
+    await expect(w.run(w.project, { prebuilt: bundle(null), gradual: 10 })).rejects.toThrow(/has no bucket support/);
+    expect(w.uploads()).toBe(uploads);
+    // On a global environment it deploys as before.
+    const g = await deployed();
+    await g.run(g.project, { prebuilt: bundle(null) });
+  });
+
+  it("--gradual is refused only on a bucket-support difference or a common protocol below P_FLOOR, and fail closed", async () => {
+    const w = await deployed();
+    w.bucketed();
+    // Both bucket-aware, protocol 1: allowed.
+    await w.run(w.project, { gradual: 10 });
+    const split = w.cf.deployments.get(W)!.versions.map((v) => v.version_id);
+    expect(split).toHaveLength(2);
+    // An active version without bucket support: refused, nothing uploaded.
+    for (const v of split) w.protocolOf.set(v, null);
+    let uploads = w.uploads();
+    await expect(w.run(w.project, { gradual: 10 })).rejects.toThrow(/differ in bucket support/);
+    expect(w.uploads()).toBe(uploads);
+    // A common protocol below the floor.
+    for (const v of split) w.protocolOf.set(v, 0);
+    await expect(w.run(w.project, { gradual: 10 })).rejects.toThrow(/lowest common directory protocol, 0, is below 1/);
+    // Capabilities that cannot be read: refused (fail closed).
+    uploads = w.uploads();
+    await expect(w.run(w.project, { gradual: 10, adminToken: undefined as unknown as string })).rejects.toThrow(/could not be read \(no admin token/);
+    expect(w.uploads()).toBe(uploads);
+    // Without --gradual the same environment deploys (a full deploy needs no common protocol).
+    await w.run(w.project);
+  });
+});
+
+describe("reserved names (§15 row 12)", () => {
+  it("ember.json vars refuses EMBER_DIR* and EMBER_INSTANCE_ID before any Cloudflare call", async () => {
+    for (const name of ["EMBER_DIR_LAYOUT", "EMBER_DIR_GEN", "EMBER_DIRECTORY", "EMBER_INSTANCE_ID"]) {
+      const w = world();
+      const project = repo({ environments: { prod: { vars: { [name]: "x" } } } });
+      await expect(w.run(project)).rejects.toThrow(new RegExp(`ember.json vars: ${name} is a name the shard catalog reserves`));
+      expect(w.cf.calls).toEqual([]);
+    }
+    const w = world();
+    await w.run(repo({ environments: { prod: { vars: { EMBER_INSTANCE: "fine", MY_DIR: "fine" } } } }));
+  });
+});
+
+describe("the drift comparison (Y4)", () => {
+  const reg = { layout: "buckets" as const, n: 32, incarnation: "inc", born: true, gen: 2, genMap: null, op: null, opAt: null, instanceId: "i" };
+  it("compares layout, n, generation, spread_s (the fixed 24 h), born and the instance hash", () => {
+    const same: VersionDirectory = { layout: "buckets", n: 32, protocol: 1, gen: 2, spread_s: 86400, born: true, instance: instanceHash("i") };
+    expect(directoryDrift(same, reg)).toEqual([]);
+    expect(directoryDrift({ ...same, spread_s: 3600, born: false }, reg)).toEqual(["spread_s 3600 (registry: 86400)", "born false (registry: true)"]);
+    expect(directoryDrift({ ...same, instance: null }, reg)).toEqual([`instance null (registry: "${instanceHash("i")}")`]);
+    expect(directoryDrift({ ...same, layout: "global", n: null, gen: 0, spread_s: null, born: false }, { ...reg, layout: "global", n: null, born: false })).toEqual([]);
+  });
+  it("reads a version's directory only as that version (fail closed otherwise)", async () => {
+    const answer = (body: unknown) => (async () => Response.json(body)) as unknown as typeof fetch;
+    const read = (f: typeof fetch) => versionDirectoryReader({ worker: W, adminToken: "a", url: async () => BASE, fetch: f });
+    expect(await read(answer({ ok: true, version: "v9" }))("v1")).toEqual({ error: "answered as version v9" });
+    expect(await read(answer({ ok: true, version: "v1" }))("v1")).toMatchObject({ layout: "global", protocol: null });
+  });
+});
