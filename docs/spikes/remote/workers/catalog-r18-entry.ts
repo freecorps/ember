@@ -36,7 +36,7 @@ async function r18(req: Request, env: Env, url: URL): Promise<Response> {
   if (p === "layout") return json({ ok: true, layout });
   if (!layout) return json({ ok: false, error: "no layout (EMBER_DIR_LAYOUT unset, or the test flag is not compiled in)" }, 409);
   const record: DirLayoutRecord = { layout: "buckets", n: layout.n, incarnation: layout.incarnation };
-  if (p === "adopt") return json({ ok: true, answer: await stub(env, "_dir:root").adopt!({ record, fence: 1 }) });
+  if (p === "adopt") return json({ ok: true, answer: await stub(env, "_dir:root").adopt!({ record }) });
   if (p === "import") {
     const body = (await req.json()) as { b: number; rows: Array<{ shard: string; registeredAt: number }> };
     for (const r of body.rows) if (bucketOf(r.shard, layout.n) !== body.b) return json({ ok: false, error: `${r.shard} is not in bucket ${body.b}` }, 400);

@@ -16,7 +16,7 @@ import { config } from "./worker.ts";
 
 const N = 16;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "inc-targets" };
-const SECRET = `buckets:${N}:${REC.incarnation}:60`;
+const SECRET = `buckets:${N}:${REC.incarnation}`;
 
 const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
 const schema = defineSchema({

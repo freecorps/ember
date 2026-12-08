@@ -12,13 +12,6 @@ import { randomUUID } from "node:crypto";
 /** D1's clock in ms (catalog §4.1, W2), as every statement that stamps a new registry time writes it. */
 export const D1_NOW_MS = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
-/**
- * The legacy spread every bucketed runtime reads from `EMBER_DIR_LAYOUT` (24 h, the re-plan's fixed spread). The
- * registry no longer stores a spread; the secret still carries this field because the merged parser
- * (`parseDirLayout`) requires it.
- */
-export const DIR_SPREAD_S = 86_400;
-
 type Row = Record<string, unknown>;
 /** The registry's statement runner (`D1Registry.exec`). */
 export type RegistryExec = (sql: string, ...params: unknown[]) => Promise<Row[]>;
@@ -120,10 +113,13 @@ export async function readDirectoryEnv(exec: RegistryExec, project: string, env:
   };
 }
 
-/** `EMBER_DIR_LAYOUT` from the registry (§4.1): null when the record is incomplete. */
+/**
+ * `EMBER_DIR_LAYOUT` from the registry (§4.1), `buckets:<n>:<incarnation>[:born]`: null when the record is incomplete.
+ * No spread field since #218 slice R (the runtime's `parseDirLayout` still reads past one an older CLI wrote).
+ */
 export function layoutSecret(d: Pick<DirectoryEnv, "layout" | "n" | "incarnation" | "born">): string | null {
   if (d.layout !== "buckets" || d.n === null || d.incarnation === null) return null;
-  return `buckets:${d.n}:${d.incarnation}:${DIR_SPREAD_S}${d.born ? ":born" : ""}`;
+  return `buckets:${d.n}:${d.incarnation}${d.born ? ":born" : ""}`;
 }
 
 export class DirectoryLockError extends Error {

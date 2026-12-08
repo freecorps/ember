@@ -162,56 +162,69 @@ describe("parseDirLayout (EMBER_DIR_LAYOUT)", () => {
     expect(parseDirLayout("")).toBeNull();
   });
 
-  test("reads n, incarnation, spread_s and born", () => {
-    expect(parseDirLayout("buckets:32:inc-1:86400")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "inc-1", spreadS: 86400, born: false } });
-    expect(parseDirLayout("buckets:256:01J9:311040:born")).toEqual({ layout: { layout: "buckets", n: 256, incarnation: "01J9", spreadS: 311040, born: true } });
-    expect(parseDirLayout("buckets:32:dev:86400:born")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "dev", spreadS: 86400, born: true } });
+  test("reads n, incarnation and born", () => {
+    expect(parseDirLayout("buckets:32:inc-1")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "inc-1", born: false } });
+    expect(parseDirLayout("buckets:256:01J9:born")).toEqual({ layout: { layout: "buckets", n: 256, incarnation: "01J9", born: true } });
+    expect(parseDirLayout("buckets:32:dev:born")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "dev", born: true } });
   });
 
-  test("ignores unknown trailing fields, and any fifth field other than born", () => {
-    const base = { layout: "buckets", n: 64, incarnation: "i", spreadS: 86400 };
+  test("still reads a secret an older CLI wrote, with the spread in the fourth place (#218 R): the spread is ignored", () => {
+    expect(parseDirLayout("buckets:32:inc-1:86400")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "inc-1", born: false } });
+    expect(parseDirLayout("buckets:256:01J9:311040:born")).toEqual({ layout: { layout: "buckets", n: 256, incarnation: "01J9", born: true } });
+    expect(parseDirLayout("buckets:32:dev:86400:born")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "dev", born: true } });
+    expect(parseDirLayout("buckets:32:dev:1")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "dev", born: false } });
+  });
+
+  test("ignores unknown trailing fields, and any value other than born where born may stand", () => {
+    const base = { layout: "buckets", n: 64, incarnation: "i" };
+    expect(parseDirLayout("buckets:64:i:born:x=1:y")).toEqual({ layout: { ...base, born: true } });
     expect(parseDirLayout("buckets:64:i:86400:born:x=1:y")).toEqual({ layout: { ...base, born: true } });
+    expect(parseDirLayout("buckets:64:i:later")).toEqual({ layout: { ...base, born: false } });
     expect(parseDirLayout("buckets:64:i:86400:later")).toEqual({ layout: { ...base, born: false } });
+    expect(parseDirLayout("buckets:64:i::born")).toEqual({ layout: { ...base, born: false } });
     expect(parseDirLayout("buckets:64:i:86400::born")).toEqual({ layout: { ...base, born: false } });
+    // Not a spread an older CLI wrote (zero, signed, fractional, a leading zero): an unknown field, so not `born` either.
+    for (const odd of ["0", "-5", "1.5", "086400"]) expect(parseDirLayout(`buckets:64:i:${odd}:born`), odd).toEqual({ layout: { ...base, born: false } });
   });
 
-  test("property: any trailing fields after a valid prefix leave the record unchanged", () => {
+  test("property: any trailing fields after a valid prefix leave the record unchanged, with or without an old spread", () => {
     const r = rng(42);
     for (let i = 0; i < 2000; i++) {
       const n = 2 ** (4 + Math.floor(r() * 9));
       const inc = `i${Math.floor(r() * 1e9).toString(36)}`;
-      const spread = 1 + Math.floor(r() * 1e7);
+      const spread = r() < 0.5 ? [String(1 + Math.floor(r() * 1e7))] : [];
       const born = r() < 0.5;
       // Whitespace is refused anywhere (below), so the random trailing fields carry none.
       const extra = Array.from({ length: Math.floor(r() * 4) }, () => randomString(r, 8).replaceAll(":", ";").replace(/\s/g, "_"));
-      if (!born && extra[0] === "born") extra[0] = "x";
-      const raw = [`buckets:${n}:${inc}:${spread}`, ...(born ? ["born"] : []), ...extra].join(":");
-      expect(parseDirLayout(raw)).toEqual({ layout: { layout: "buckets", n, incarnation: inc, spreadS: spread, born } });
+      if (!born && (extra[0] === "born" || /^[1-9]\d{0,9}$/.test(extra[0] ?? ""))) extra[0] = "x";
+      const raw = [`buckets:${n}:${inc}`, ...spread, ...(born ? ["born"] : []), ...extra].join(":");
+      expect(parseDirLayout(raw)).toEqual({ layout: { layout: "buckets", n, incarnation: inc, born } });
     }
   });
 
   test("refuses a malformed secret instead of reading it as global", () => {
     for (const raw of [
       "buckets",
-      "buckets:32:inc",
+      "buckets:32",
+      "global:32:inc",
       "global:32:inc:86400",
-      "buckets:24:inc:86400", // not a power of two
+      "buckets:24:inc", // not a power of two
       "buckets:8:inc:86400", // below 16
-      "buckets:8192:inc:86400", // above 4096
+      "buckets:8192:inc", // above 4096
       "buckets:032x:inc:86400",
-      "buckets:32::86400", // empty incarnation
-      "buckets:32:in c:86400", // a space
-      "buckets:32:inc:0",
-      "buckets:32:inc:-5",
-      "buckets:32:inc:1.5",
-      `buckets:32:${"x".repeat(129)}:86400`,
+      "buckets:32:", // empty incarnation
+      "buckets:32::86400",
+      "buckets:32:in c", // a space
+      `buckets:32:${"x".repeat(129)}`,
       // Canonical decimals only (a hand-edited secret), and no whitespace in any field (#218 review).
+      "buckets:032:inc",
       "buckets:032:inc:86400",
-      "buckets:32:inc:086400",
+      "buckets:32:inc\n",
       "buckets:32:inc:86400\n",
+      "buckets:32:inc:born\n",
       "buckets:32:inc:86400:born\n",
-      "buckets:32:inc:86400:born:x y",
-      " buckets:32:inc:86400",
+      "buckets:32:inc:born:x y",
+      " buckets:32:inc",
       " ",
     ]) {
       expect(parseDirLayout(raw), raw).toHaveProperty("error");

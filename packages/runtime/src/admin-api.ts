@@ -15,14 +15,14 @@ import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirRootStatus, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
-import { CALLER_MAX, QUARANTINE_PAGE, type LegacyStatus, type QuarantineDrop, type QuarantineEntry, type StartAnswer } from "./directory-legacy.ts";
+import type { CopyAnswer, CopyArgs, LegacyStatus, StartAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 25;
+export const ADMIN_API_LEVEL = 26;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -124,10 +124,10 @@ export const ADMIN_FEATURES = [
   // level 21 (#217): `POST keys/rotate-once` with `{ rotationId }` (required), applied once down to the Auth DO, so a
   // retry mints nothing; an older runtime answers 404 there (`ember keys rotate` retries), never a second key
   "keys/rotate-once",
-  // level 22 (#218 slice 2): the bucketed catalog's migration status (`legacyFrozenAt` read from the directory root) and
-  // the legacy copy's quarantine (list, prune). A `global` environment answers `layout: "global"` and an empty list
+  // level 22 (#218 slice 2): the bucketed catalog's migration status. A `global` environment answers
+  // `layout: "global"`. Level 26 (#218 R) answers it without the legacy phase, the freeze and the copy's persisted
+  // state; `shards/quarantine` (level 22 to 25) is gone, since `global:main` keeps no quarantine
   "shards-migration",
-  "shards-quarantine",
   // level 23 (#218 slice 3): `GET shards?kinds=all`, every kind the catalog holds (dropped ones included) by full shard
   // name with the shard name as cursor; `capabilities` answers `directory` (advisory, read with no RPC)
   "shards-kinds-all",
@@ -137,9 +137,12 @@ export const ADMIN_FEATURES = [
   // `emergency_unconfirmed` when the auth package did not confirm it. `ember keys rotate --jwt --emergency` refuses a
   // runtime that does not list it
   "keys/rotate-emergency",
-  // level 25 (#218 slice 4a1): `POST shards/migration { start, n, incarnation, fence? }` (catalog §9.1 step 2).
-  // Advertised only where it is served: under the test flag until slice 6b sets the bucket-support marker
+  // level 25 (#218 slice 4a1): `POST shards/migration { start, n, incarnation }` (catalog §9.1 step 2; level 26 takes
+  // no fence). Advertised only where it is served: under the test flag until slice 6b sets the bucket-support marker
   "shards-migration-start",
+  // level 26 (#218 R): `POST shards/migration { copy, n, incarnation, after, end?, done? }`, one call of the CLI-driven
+  // copy of the legacy table into the buckets. Advertised only where it is served, as `shards-migration-start`
+  "shards-migration-copy",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -176,11 +179,12 @@ export type AdminFeature = (typeof ADMIN_FEATURES)[number];
  * The features `capabilities` lists. Without AsyncLocalStorage (an embedded Worker with neither `nodejs_als` nor
  * `nodejs_compat`) nothing is counted and doubles 10..12 read 0: leaving `metrics/singletons` out makes the dashboard
  * say "not reported" rather than show a 0 nobody measured. (Worker entry points wait for AsyncLocalStorage to settle
- * before the handler runs, worker.ts.) `shards-migration-start` is served only under the bucketed catalog's test flag
- * (catalog §13: no deployed Worker carries it before slice 6b), so a deployed runtime does not list it.
+ * before the handler runs, worker.ts.) `shards-migration-start` and `shards-migration-copy` are served only under the
+ * bucketed catalog's test flag (catalog §13: no deployed Worker carries it before slice 6b), so a deployed runtime
+ * does not list them.
  */
 export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
-  return ADMIN_FEATURES.filter((f) => (f !== "metrics/singletons" || singletonScopes) && (f !== "shards-migration-start" || DIR_TEST_FLAG));
+  return ADMIN_FEATURES.filter((f) => (f !== "metrics/singletons" || singletonScopes) && ((f !== "shards-migration-start" && f !== "shards-migration-copy") || DIR_TEST_FLAG));
 }
 
 export interface AdminCapabilities {
@@ -233,11 +237,11 @@ export interface AdminShardRpc {
   importMeta(shard: string): Promise<ImportOutcome<ImportMeta>>;
   importExport(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportExportPage>>;
   preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }, arm?: string): Promise<ShardPreflight>;
-  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
+  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number }): Promise<LegacyDirectoryPage>;
   legacyPage(o?: { after?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
   dirMigrationStatus(): Promise<LegacyStatus>;
-  dirStart(a: { n: number; incarnation: string; fence?: number }): Promise<StartAnswer>;
-  dirQuarantine(o?: { drop?: string[] | "all"; caller?: string | null; after?: number; limit?: number }): Promise<{ entries: QuarantineEntry[]; drops: QuarantineDrop[]; next: number | null; dropped: string[] }>;
+  dirStart(a: { n: number; incarnation: string }): Promise<StartAnswer>;
+  dirCopy(a: CopyArgs): Promise<CopyAnswer>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
   fileStuckCollect(shard: string, ids: string[], o: { graceMs: number }): Promise<FileResult<StuckCollectResult>>;
@@ -391,7 +395,6 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   }
   if (url.pathname === "/api/_ember/shards") return handleShards(request, url, deps);
   if (url.pathname === "/api/_ember/shards/migration") return handleShardsMigration(request, deps);
-  if (url.pathname === "/api/_ember/shards/quarantine") return handleShardsQuarantine(request, url, deps);
   if (url.pathname === "/api/_ember/schema") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     return deps.json({ ok: true, ...schemaSummary(deps.config.schema.manifest) });
@@ -800,7 +803,6 @@ export interface DirectoryCapabilities {
   /** The bundled directory protocol; null while this runtime does not support buckets (until slice 6b). */
   protocol: number | null;
   gen: number;
-  spread_s: number | null;
   born: boolean;
   /** A hash of `EMBER_INSTANCE_ID` (the value itself is never exposed), or null without one. */
   instance: string | null;
@@ -811,17 +813,17 @@ function directoryCapabilities(env: EmberEnv): DirectoryCapabilities {
   const raw = env as unknown as Record<string, unknown>;
   const gen = typeof raw.EMBER_DIR_GEN === "string" && /^(0|[1-9]\d{0,14})$/.test(raw.EMBER_DIR_GEN) ? Number(raw.EMBER_DIR_GEN) : 0;
   const instance = typeof raw.EMBER_INSTANCE_ID === "string" && raw.EMBER_INSTANCE_ID ? sha256Hex(`ember-instance:${raw.EMBER_INSTANCE_ID}`).slice(0, 32) : null;
-  return { layout: layout ? "buckets" : "global", n: layout?.n ?? null, protocol: DIR_TEST_FLAG ? DIR_PROTOCOL : null, gen: layout ? gen : 0, spread_s: layout?.spreadS ?? null, born: layout?.born ?? false, instance };
+  return { layout: layout ? "buckets" : "global", n: layout?.n ?? null, protocol: DIR_TEST_FLAG ? DIR_PROTOCOL : null, gen: layout ? gen : 0, born: layout?.born ?? false, instance };
 }
 
 /**
- * `GET /shards/migration` (catalog §15 row 33): the layout and `legacy` with `legacyFrozenAt` as the directory root
- * records them (DD7), `global:main`'s copy and quarantine count. A `global` environment answers `layout: "global"`
- * (its root-only fields advisory); a root that cannot be read makes them `unknown`, with a note (X-m1).
+ * `GET /shards/migration` (catalog §15 row 33): the layout as the directory root records it, and the legacy table's
+ * highest rowid in `global:main`. A `global` environment answers `layout: "global"` (its root-only fields advisory); a
+ * root that cannot be read makes `root` `unknown`, with a note (X-m1).
  */
 async function handleShardsMigration(request: Request, deps: AdminDeps): Promise<Response> {
-  // `POST { start, n, incarnation, fence? }` (catalog §9.1 step 2, slice 4a1): test flag only until slice 6b's marker.
-  if (request.method === "POST" && DIR_TEST_FLAG) return handleMigrationStart(request, deps);
+  // `POST { start | copy, … }` (catalog §9.1 step 2, §9.2): test flag only until slice 6b's marker.
+  if (request.method === "POST" && DIR_TEST_FLAG) return handleMigrationPost(request, deps);
   if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
   let gm: LegacyStatus;
   try {
@@ -836,76 +838,49 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
   } catch {
     // unknown, below
   }
-  const decided = root?.root === "decided" ? root : null;
-  const record = decided?.record ?? gm.record;
+  const record = root?.root === "decided" ? root.record : null;
   return deps.json({
     ok: true,
     layout: record ? "buckets" : "global",
     n: record?.n ?? null,
     incarnation: record?.incarnation ?? null,
     root: root ? root.root : "unknown",
-    dirDoId: decided?.dirDoId ?? null,
-    legacy: root ? (decided?.legacy ?? "global") : "unknown",
-    legacyFrozenAt: root ? (decided?.legacyFrozenAt ?? null) : "unknown",
-    globalMain: { legacy: gm.legacy, legacyFrozenAt: gm.legacyFrozenAt },
-    copy: gm.copy,
-    quarantined: gm.quarantined,
-    ...(root ? {} : { note: record ? "the directory root could not be read: legacy and the freeze are unknown; retry" : "the directory root could not be read (advisory in the global layout)" }),
+    dirDoId: root?.root === "decided" ? root.dirDoId : null,
+    maxRowid: gm.maxRowid,
+    ...(root ? {} : { note: "the directory root could not be read: the layout is unknown (advisory in the global layout); retry" }),
   });
 }
 
-/** `start` (§9.1 step 2): global:main's reservation, the root's fence, the lossy decision, adoption, root-first `copying`. */
-async function handleMigrationStart(request: Request, deps: AdminDeps): Promise<Response> {
-  const usage = "body must be { start: true, n, incarnation, fence? }";
-  const text = await readLimitedText(request, 4096);
-  type Body = { start?: unknown; n?: unknown; incarnation?: unknown; fence?: unknown };
-  let b: Body | null = null;
-  try {
-    b = text === null ? null : (parse(text) as Body | null);
-  } catch {
-    // b stays null
-  }
-  if (!b || b.start !== true || !Number.isSafeInteger(b.n) || typeof b.incarnation !== "string" || (b.fence !== undefined && !(Number.isSafeInteger(b.fence) && (b.fence as number) >= 1))) return deps.error(400, "bad_request", usage);
-  let r: StartAnswer;
-  try {
-    r = await deps.stub(REPLICATED_SOURCE).dirStart({ n: b.n as number, incarnation: b.incarnation, ...(b.fence !== undefined ? { fence: b.fence as number } : {}) });
-  } catch (e) {
-    return deps.error(503, "directory_unavailable", `global:main could not start the migration: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
-  }
-  if (r.ok) return deps.json({ ok: true, legacy: r.legacy, lossy: r.lossy, record: r.record });
-  const status = r.code === "bad_request" ? 400 : r.code === "directory_busy" || r.code === "directory_fenced" ? 409 : 503;
-  return deps.error(status, r.code, r.message);
-}
-
 /**
- * `GET`/`POST /shards/quarantine` (catalog §9.2, P1): the legacy copy's quarantine, paged (`?after=<rowId>&limit=`,
- * ≤ 1,000; `next`), with the 100 most recent drops; `{ drop: names | "all", caller? }` prunes (`caller` ≤ 200 chars).
+ * `POST /shards/migration`: `{ start: true, n, incarnation }` (§9.1 step 2: the lossy decision and the root's adoption)
+ * or `{ copy: true, n, incarnation, after, end?, done? }` (§9.2: one call of the CLI-driven copy).
  */
-async function handleShardsQuarantine(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
-  const gm = deps.stub(REPLICATED_SOURCE);
-  if (request.method === "GET") {
-    const num = (k: string) => (url.searchParams.has(k) ? Number(url.searchParams.get(k)) : undefined);
-    const after = num("after");
-    const limit = num("limit");
-    if ((after !== undefined && !(Number.isSafeInteger(after) && after >= 0)) || (limit !== undefined && !(Number.isSafeInteger(limit) && limit >= 1 && limit <= QUARANTINE_PAGE))) {
-      return deps.error(400, "bad_request", `after is a row id ≥ 0 and limit 1..${QUARANTINE_PAGE}`);
-    }
-    return deps.json({ ok: true, ...(await gm.dirQuarantine({ ...(after !== undefined ? { after } : {}), ...(limit !== undefined ? { limit } : {}) })) });
-  }
-  if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use GET or POST");
-  const usage = 'body must be { drop: ["<shard>", …] | "all", caller? }';
-  const text = await readLimitedText(request, 1024 * 1024);
-  type Body = { drop?: unknown; caller?: unknown };
+async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<Response> {
+  const usage = "body must be { start: true, n, incarnation } or { copy: true, n, incarnation, after, end?, done? }";
+  const text = await readLimitedText(request, 4096);
+  type Body = { start?: unknown; copy?: unknown; n?: unknown; incarnation?: unknown; after?: unknown; end?: unknown; done?: unknown };
   let b: Body | null = null;
   try {
     b = text === null ? null : (parse(text) as Body | null);
   } catch {
     // b stays null
   }
-  const drop = b?.drop;
-  if (!b || !(drop === "all" || (Array.isArray(drop) && drop.length <= 10_000 && drop.every((d) => typeof d === "string")))) return deps.error(400, "bad_request", usage);
-  if (b.caller !== undefined && typeof b.caller !== "string") return deps.error(400, "bad_request", usage);
-  return deps.json({ ok: true, ...(await gm.dirQuarantine({ drop: drop as string[] | "all", caller: typeof b.caller === "string" ? b.caller.slice(0, CALLER_MAX) : null })) });
+  const int = (v: unknown) => v === undefined || Number.isSafeInteger(v);
+  if (!b || (b.start === true) === (b.copy === true) || !Number.isSafeInteger(b.n) || typeof b.incarnation !== "string") return deps.error(400, "bad_request", usage);
+  if (b.copy === true && !(Number.isSafeInteger(b.after) && int(b.end) && int(b.done))) return deps.error(400, "bad_request", usage);
+  const gm = deps.stub(REPLICATED_SOURCE);
+  let r: StartAnswer | CopyAnswer;
+  try {
+    if (b.start === true) r = await gm.dirStart({ n: b.n as number, incarnation: b.incarnation });
+    else {
+      const a: CopyArgs = { n: b.n as number, incarnation: b.incarnation, after: b.after as number, ...(b.end !== undefined ? { end: b.end as number } : {}), ...(b.done !== undefined ? { done: b.done as number } : {}) };
+      r = await gm.dirCopy(a);
+    }
+  } catch (e) {
+    return deps.error(503, "directory_unavailable", `global:main could not ${b.start === true ? "start the migration" : "copy"}: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
+  }
+  if (!r.ok) return deps.error(r.code === "bad_request" ? 400 : r.code === "directory_busy" ? 409 : 503, r.code, r.message);
+  return deps.json(r);
 }
 
 /** The `no_local_auth` message: with remote auth it names where users, sessions and keys live. */

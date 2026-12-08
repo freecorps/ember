@@ -15,7 +15,7 @@ import { api, connect, hello, is, sleep, type Client } from "./helpers.ts";
 
 const N = 32;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "inc-gate" };
-const SECRET = `buckets:${N}:${REC.incarnation}:60`;
+const SECRET = `buckets:${N}:${REC.incarnation}`;
 
 const byName = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
 const root = () => byName("_dir:root");
@@ -94,7 +94,7 @@ describe("the gate table (catalog §5)", () => {
     expect(dirTest.registerAttempts ?? 0).toBe(0);
   });
 
-  it("a shard holding catalog_registered (registered before the flip) is not gated while dir_legacy is not retired", async () => {
+  it("a shard holding catalog_registered (registered before the flip) is not gated", async () => {
     const name = fresh();
     await runInDurableObject(byName(name), (i: Shard) => {
       inner(i).setMeta("catalog_registered", String(Date.now()));
@@ -103,14 +103,6 @@ describe("the gate table (catalog §5)", () => {
     dirTest.failRegister = 100;
     expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: name })).status).toBe(200);
     expect(dirTest.registerAttempts ?? 0).toBe(0);
-    // `retired`: that row may no longer be read; the gate applies again.
-    const other = fresh();
-    await runInDurableObject(byName(other), (i: Shard) => {
-      inner(i).setMeta("catalog_registered", String(Date.now()));
-      inner(i).setMeta("dir_legacy", "retired");
-    });
-    dirTest.failRegister = 3;
-    expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: other })).status).toBe(503);
   });
 
   it("global:main is never gated", async () => {
@@ -615,10 +607,26 @@ describe("one failure-state rule for every trigger (BB2), and the idle retry", (
 });
 
 describe("forward-or-refuse (catalog §4.2)", () => {
+  /**
+   * A shard that persisted another incarnation (§9.5) in an environment whose secret is gone: its bucket refuses the
+   * stale layout, and global:main, in `global`, answers today's ack. The layout is persisted before the name, whose
+   * arrival starts the first registration (in `global` it would register through global:main and skip the bucket).
+   */
+  async function stale(name: string): Promise<void> {
+    delete dirTest.layout;
+    await runInDurableObject(byName(name), (i: Shard) => {
+      inner(i).setMeta("dir_layout", JSON.stringify({ ...REC, incarnation: "other-inc" }));
+      (i as unknown as { dirLayoutMemo: unknown }).dirLayoutMemo = undefined;
+      inner(i).setShardName(name);
+    });
+  }
+
   it("a bucket refusal goes to global:main, which in `global` answers today's ack: catalog_registered opens the gate", async () => {
-    dirTest.layout = `buckets:${N}:other-inc:60`;
     const name = fresh("fwd");
+    dirTest.failRegister = 0; // counts the attempts: the shard goes through §4.2's path (its bucket, then the forward)
+    await stale(name);
     expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: name })).status).toBe(200);
+    expect(dirTest.registerAttempts).toBeGreaterThanOrEqual(1);
     expect(await meta(name, "dir_registered")).toBeNull();
     expect(await meta(name, "catalog_registered")).not.toBeNull();
     expect((await rows("global:main", "SELECT shard FROM _ember_shard_directory WHERE shard = ?", name)).length).toBe(1);
@@ -626,25 +634,11 @@ describe("forward-or-refuse (catalog §4.2)", () => {
     expect(await runInDurableObject(byName(name), (i: Shard) => inner(i).registrationDue())).toBe(false);
   });
 
-  it("a `global`-mode ack does not open the gate once the shard knows the catalog is retired: the attempt fails", async () => {
-    dirTest.layout = `buckets:${N}:other-inc:60`;
-    const name = fresh("fwd");
-    await runInDurableObject(byName(name), (i: Shard) => {
-      inner(i).setShardName(name);
-      inner(i).setMeta("dir_legacy", "retired");
-    });
-    expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: name })).status).toBe(503);
-    expect(await meta(name, "catalog_registered")).not.toBeNull();
-    expect(await meta(name, "dir_reg_backoff")).toBe("1000");
-    expect(await bodies(name)).toEqual([]);
-  });
-
   it("the alarm's retry answered by a `global`-mode ack carries the restore's owed resync in its one registerShard call (CodeRabbit r4839083199)", async () => {
-    dirTest.layout = `buckets:${N}:other-inc:60`;
     const name = fresh("fwd");
     // The restore's resync while the bucket cannot be reached: the gate refuses, the request stays owed.
     dirTest.failRegister = 100;
-    await runInDurableObject(byName(name), (i: Shard) => inner(i).setShardName(name));
+    await stale(name);
     await settled(name);
     await runInDurableObject(byName(name), (i: Shard) => inner(i).registerInCatalog(true));
     expect(await meta(name, "bcast_pending")).toBe("resync");
@@ -706,67 +700,31 @@ describe("restorePrepare of global:main: the root record (catalog §4.6, V10, V1
   });
 });
 
-describe("`start` and a restore of global:main exclude each other (catalog §4.6, §9.1, F6, F7)", () => {
-  type GmInner = { legacy: { starting: boolean }; restoring: string | null; setMeta(k: string, v: string): void; deleteMeta(k: string): void };
+describe("`start` waits for a restore of global:main (catalog §4.6, §9.1, F6, F7)", () => {
+  type GmInner = { setMeta(k: string, v: string): void; deleteMeta(k: string): void };
   const gmInner = (i: Shard) => i as unknown as GmInner;
-  const startReq = (body: Record<string, unknown>) =>
+  const startReq = () =>
     SELF.fetch("http://ember/api/_ember/shards/migration", {
       method: "POST",
       headers: { authorization: "Bearer admin-secret", "content-type": "application/json" },
-      body: JSON.stringify({ start: true, n: N, incarnation: REC.incarnation, ...body }),
+      body: JSON.stringify({ start: true, n: N, incarnation: REC.incarnation }),
     });
-  /** Runs `fn` with a restore of global:main pending (its marker), then clears it. */
-  async function whileRestorePending<T>(fn: () => Promise<T>): Promise<T> {
+
+  it("under the test flag, capabilities advertise `shards-migration-start` and `shards-migration-copy` (level 26)", async () => {
+    const res = await SELF.fetch("http://ember/api/_ember/capabilities", { headers: { authorization: "Bearer admin-secret" } });
+    expect(await res.json()).toMatchObject({ ok: true, level: 26, features: expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy"]) });
+  });
+
+  it("while a restore is pending: POST start is 409 directory_busy, and nothing is recorded on global:main", async () => {
     await runInDurableObject(gm(), (i: Shard) => gmInner(i).setMeta("restore_pending", "test-nonce"));
+    const before = await rows("global:main", "SELECT k, v FROM _ember_rt_meta ORDER BY k");
     try {
-      return await fn();
+      const res = await startReq();
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ ok: false, error: { code: "directory_busy" } });
+      expect(await rows("global:main", "SELECT k, v FROM _ember_rt_meta ORDER BY k")).toEqual(before);
     } finally {
       await runInDurableObject(gm(), (i: Shard) => gmInner(i).deleteMeta("restore_pending"));
-    }
-  }
-
-  it("under the test flag, capabilities advertise `shards-migration-start` (level 25)", async () => {
-    const res = await SELF.fetch("http://ember/api/_ember/capabilities", { headers: { authorization: "Bearer admin-secret" } });
-    expect(await res.json()).toMatchObject({ ok: true, level: 25, features: expect.arrayContaining(["shards-migration", "shards-migration-start"]) });
-  });
-
-  it("POST start with a fence below the root's: 409 directory_fenced, nothing recorded on global:main", async () => {
-    expect(await root().adopt({ record: REC, fence: 9_000 })).toMatchObject({ ok: true });
-    const res = await startReq({ fence: 10 });
-    expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ ok: false, error: { code: "directory_fenced" } });
-    expect(await meta("global:main", "dir_root_pending")).toBeNull();
-  });
-
-  it("while a restore is pending: POST start is 409 directory_busy, and legacyMirror answers Unavailable (the bucket backs off)", async () => {
-    await whileRestorePending(async () => {
-      const res = await startReq({ fence: 9_001 });
-      expect(res.status).toBe(409);
-      expect(await res.json()).toMatchObject({ ok: false, error: { code: "directory_busy" } });
-      const err = await gm()
-        .legacyMirror({ p: DIR_PROTOCOL, rows: [] })
-        .then(() => null, (e: unknown) => String(e));
-      expect(err).toMatch(/a restore of global:main is in progress/);
-    });
-  });
-
-  it("while `start` runs: restorePrepare is directory_busy (409 over HTTP), and nothing is reserved", async () => {
-    await runInDurableObject(gm(), (i: Shard) => void (gmInner(i).legacy.starting = true));
-    try {
-      const err = await gm()
-        .restorePrepare("global:main", "0000000a-0000000b-0000000c-0123456789abcdef", "t")
-        .then(() => null, (e: unknown) => String(e));
-      expect(err).toMatch(/directory_busy/);
-      const res = await SELF.fetch("http://ember/api/_ember/restore", {
-        method: "POST",
-        headers: { authorization: "Bearer admin-secret", "content-type": "application/json" },
-        body: JSON.stringify({ shard: "global:main", bookmark: "0000000a-0000000b-0000000c-0123456789abcdef" }),
-      });
-      expect(res.status).toBe(409);
-      expect(await res.json()).toMatchObject({ ok: false, error: { code: "directory_busy" } });
-      expect(await runInDurableObject(gm(), (i: Shard) => gmInner(i).restoring)).toBeNull();
-    } finally {
-      await runInDurableObject(gm(), (i: Shard) => void (gmInner(i).legacy.starting = false));
     }
   });
 });

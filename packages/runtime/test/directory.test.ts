@@ -1,7 +1,7 @@
 // The bucketed shard catalog's directory objects, slice 1 (#218, docs/design/catalog.md §2.1, §3, §4.5, §9.2 W5):
 // the roles (marker before any DDL, deferred boot, refusals both ways, an empty root answering "no root" without
 // writing), the bucket RPCs (dirRegister, dirImport, dirPage, dirGet, dirKinds: negotiation, layout and route checks,
-// tables and counters, single-flight dirOccupy), the root (adopt with its fence, dirOccupy refusing b >= n,
+// tables and counters, single-flight dirOccupy), the root (adopt, sticky and validated, dirOccupy refusing b >= n,
 // dirOccupancy), crash injection between their steps, and the `"<n>+catalog"` marker on global:main. No caller
 // reaches any of it in a `global` environment: the tests call the objects directly.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
@@ -45,7 +45,7 @@ async function rowsOf(stub: DurableObjectStub<Shard>, sql: string): Promise<Arra
 async function adopted(): Promise<void> {
   const s = await root().dirRootStatus();
   if (s.ok && s.root === "decided" && s.record) return;
-  const a = await root().adopt({ record: REC, fence: 1000 });
+  const a = await root().adopt({ record: REC });
   expect(a.ok).toBe(true);
 }
 
@@ -110,11 +110,10 @@ describe("directory roles (catalog §2.1)", () => {
     expect(await metaOf(bucket(b))).toEqual({ rt_schema: "dir", dir_role: "bucket:20" }); // no layout learned
     // Crash between the root's first transaction and adopt: decided, with its identity, and still no layout.
     await evictDurableObject(root());
-    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "decided", dirDoId: meta.dir_do_id, record: null, maxFence: 0, occupied: 0 });
-    // A fence-less adopt is accepted while max_fence = 0 (an environment no lease ever touched, §4.1 rule 3).
+    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "decided", dirDoId: meta.dir_do_id, record: null, occupied: 0 });
     const a = await root().adopt({ record: REC });
-    expect(a).toEqual({ ok: true, record: REC, dirDoId: meta.dir_do_id, maxFence: 0 });
-    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "decided", dirDoId: meta.dir_do_id, record: REC, maxFence: 0, occupied: 0 });
+    expect(a).toEqual({ ok: true, record: REC, dirDoId: meta.dir_do_id });
+    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "decided", dirDoId: meta.dir_do_id, record: REC, occupied: 0 });
     // The refused bucket now registers: the root occupies the pair and the bucket learns the layout and the root's id.
     expect(await bucket(b).dirRegister({ ...L, b, shard })).toMatchObject({ ok: true, layout: REC });
     expect(await metaOf(bucket(b))).toMatchObject({ dir_layout: JSON.stringify(REC), root_do_id: meta.dir_do_id });
@@ -153,7 +152,7 @@ describe("directory roles (catalog §2.1)", () => {
     expect(await bucket(b).dirGet({ b, shard: s1! })).toMatchObject({ ok: true });
     expect(await bucket(b).dirKinds(b)).toMatchObject({ ok: true });
     expect(await root().dirOccupancy({ p: DIR_PROTOCOL, record: REC, ns: "shards" })).toMatchObject({ ok: true });
-    expect(await root().adopt({ record: REC, fence: 1000 })).toMatchObject({ ok: true });
+    expect(await root().adopt({ record: REC })).toMatchObject({ ok: true });
     expect(await root().dirRootStatus()).toMatchObject({ ok: true });
     const statements = [...(await logOf(bucket(b))), ...(await logOf(root()))];
     expect(statements.length).toBeGreaterThan(10);
@@ -239,18 +238,16 @@ describe("directory roles (catalog §2.1)", () => {
 });
 
 describe("the root (catalog §4.5, §9.1)", () => {
-  it("adopt is sticky, validated and fenced: below max_fence or fence-less after a fence is refused, nothing recorded", async () => {
+  it("adopt is sticky and validated: the same record is idempotent, another one or a malformed one is refused, nothing recorded", async () => {
     await adopted();
-    expect(await root().adopt({ record: REC, fence: 2000 })).toMatchObject({ ok: true, record: REC, maxFence: 2000 });
-    expect(await root().adopt({ record: REC, fence: 1500 })).toMatchObject({ ok: false, code: "DirectoryFenced" });
-    expect(await root().adopt({ record: REC })).toMatchObject({ ok: false, code: "DirectoryFenced" });
-    expect(await root().adopt({ record: { ...REC, incarnation: "inc-2" }, fence: 2001 })).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "layout" });
-    expect(await root().adopt({ record: { ...REC, n: 64 }, fence: 2002 })).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "layout" });
-    // A refused fenced call still raised nothing; a valid record is checked before the fence is recorded.
-    expect(await root().adopt({ record: { ...REC, n: 24 }, fence: 9999 })).toMatchObject({ ok: false, reason: "layout" });
-    expect(await root().adopt({ record: REC, fence: 0 })).toMatchObject({ ok: false, code: "DirectoryFenced", reason: "fence" });
+    expect(await root().adopt({ record: REC })).toMatchObject({ ok: true, record: REC });
+    expect(await root().adopt({ record: { ...REC, incarnation: "inc-2" } })).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "layout" });
+    expect(await root().adopt({ record: { ...REC, n: 64 } })).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "layout" });
+    expect(await root().adopt({ record: { ...REC, n: 24 } })).toMatchObject({ ok: false, reason: "layout" });
+    expect(await root().adopt({ record: { ...REC, incarnation: "" } })).toMatchObject({ ok: false, reason: "layout" });
     const s = await root().dirRootStatus();
-    expect(s).toMatchObject({ ok: true, root: "decided", record: REC, maxFence: 2000 });
+    expect(s).toEqual({ ok: true, root: "decided", dirDoId: expect.any(String), record: REC, occupied: expect.any(Number) });
+    expect(await rowsOf(root(), "SELECT k FROM _ember_rt_meta WHERE k IN ('max_fence', 'legacy', 'legacy_frozen_at')")).toEqual([]);
   });
 
   it("dirOccupy refuses b >= n and a protocol below the floor; pairs are keyed by (namespace, group) (V7)", async () => {
@@ -328,8 +325,7 @@ describe("bucket RPCs (catalog §3, §5)", () => {
     const b = 11;
     const [s1, s2] = namesIn(b, "org", 2);
     const r1 = await bucket(b).dirRegister({ ...L, b, shard: s1!, gen: 0 });
-    // `legacy` is the root's phase as the bucket learned it from `dirOccupy` (slice 4a1; null before): `global` here.
-    expect(r1).toMatchObject({ ok: true, gen: 0, p: DIR_PROTOCOL, layout: REC, legacy: "global" });
+    expect(r1).toEqual({ ok: true, registeredAt: expect.any(Number), gen: 0, p: DIR_PROTOCOL, layout: REC });
     const at1 = (r1 as { registeredAt: number }).registeredAt;
     await new Promise((r) => setTimeout(r, 5));
     // A later registration keeps the first registeredAt (MIN) and raises gen (MAX).

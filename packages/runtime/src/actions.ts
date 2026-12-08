@@ -53,8 +53,8 @@ export interface ShardApi extends FileRpc, ExternalIndexRpc {
   cancelJob(shard: string, id: string): Promise<boolean>;
   getScheduled(shard: string, id: string): Promise<ScheduledFunction | null>;
   listScheduled(shard: string, o?: ListScheduledOptions): Promise<ScheduledFunction[]>;
-  /** `global:main` only: a page of the legacy shard catalog (replicated.ts), by caller (`p`, catalog §6.1). */
-  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
+  /** `global:main` only: a page of the legacy shard catalog (replicated.ts), the `global` layout's catalog. */
+  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number }): Promise<LegacyDirectoryPage>;
   /** `global:main` only: the legacy catalog across kinds, by full shard name (catalog §6.1). */
   legacyPage(o?: { after?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
 }

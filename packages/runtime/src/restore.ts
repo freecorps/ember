@@ -208,8 +208,7 @@ export async function handleRestoreRequest(
     const msg = (e as Error).message ?? String(e);
     if (/invalid bookmark/i.test(msg)) return fail(400, "bad_bookmark", msg);
     if (/restore_in_progress/.test(msg)) return fail(409, "restore_in_progress", msg);
-    // global:main (catalog §4.6, F6): the catalog's migration is starting, or the directory root did not record the restore.
-    if (/directory_busy/.test(msg)) return fail(409, "directory_busy", msg);
+    // global:main (catalog §4.6, F6): the directory root did not record the restore.
     if (/directory_unavailable/.test(msg)) return fail(503, "directory_unavailable", msg);
     if ((e as { code?: unknown } | null)?.code === "RuntimeSchemaTooNew") return fail(409, "RuntimeSchemaTooNew", msg);
     if (/point-in-time recovery/i.test(msg)) return fail(501, "pitr_unavailable", `${msg} (local workerd has no PITR; restore works on Cloudflare)`);

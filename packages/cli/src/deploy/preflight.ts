@@ -4,7 +4,7 @@
 // rolled back: nothing is written. Exit 1 when any shard would refuse the schema or could not be checked, or when the
 // schema is a rollback (schema-history.ts) without --allow-schema-rollback, as the deploy itself would stop.
 
-import { directoryStatus, quarantineOf } from "../directory.ts";
+import { directoryStatus } from "../directory.ts";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { checkSchemaHistory, schemaHistoryWarning, schemaRollbackLines, type DeployHistoryRow, type SchemaHistoryCheck } from "./schema-history.ts";
 
@@ -527,9 +527,9 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
  * The directory conditions of the guard's single rule (catalog §6.3), as unchecked entries (each makes the guard not
  * complete): `GET /shards/migration` unreadable after its retries; in the `buckets` layout, a root that did not answer
  * as decided, no occupancy cross-check (`shards-occupancy-check`, slice 6b: bucketed environments before it are
- * experimental) or a pinned version without bucket support; every quarantined legacy row. In the `global` layout the
- * root's fields are advisory (X-m1): an unreachable root is a note, never a gap. A runtime without the endpoint is in
- * the `global` layout with no root (W3).
+ * experimental) or a pinned version without bucket support. In the `global` layout the root's fields are advisory
+ * (X-m1): an unreachable root is a note, never a gap. A runtime without the endpoint is in the `global` layout with no
+ * root (W3).
  */
 async function catalogGaps(o: PreflightOptions, support: { features?: string[]; directory?: { protocol: number | null } }, pin: Record<string, string>, log: (l: string) => void): Promise<Array<{ shard: string; error: string }>> {
   if (!(support.features ?? []).includes("shards-migration")) return [];
@@ -549,13 +549,6 @@ async function catalogGaps(o: PreflightOptions, support: { features?: string[]; 
     if (s.root !== "decided") out.push({ shard: "*", error: `the directory root answered "${s.root}", not decided` });
     if (!(support.features ?? []).includes("shards-occupancy-check")) out.push({ shard: "*", error: "this runtime cannot cross-check the bucketed catalog's occupancy (shards-occupancy-check): a bucketed environment is not checked complete before it" });
     if (support.directory?.protocol == null) out.push({ shard: "*", error: "the pinned version reports no bucket support: it would read the legacy table alone" });
-  }
-  if (s.quarantined > 0) {
-    try {
-      for (const q of (await quarantineOf(t)).entries) out.push({ shard: q.shard, error: "quarantined by the legacy copy (`ember shards directory status --quarantine`)" });
-    } catch (e) {
-      out.push({ shard: "*", error: `${s.quarantined} quarantined legacy row(s) could not be listed (${(e as Error).message})` });
-    }
   }
   return out;
 }

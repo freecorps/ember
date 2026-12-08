@@ -104,7 +104,7 @@ export function registerShard(db: Db, m: Pick<SchemaManifest, "tables">, shard: 
   ensureBroadcastTables(db);
   return db.transaction(() => {
     const kind = shardKindOf(shard);
-    // `noRow` (the bucketed catalog's legacy side, directory-legacy.ts): the caller wrote the row itself, or skipped it.
+    // `noRow` (the bucketed catalog's forward and announce, shard.ts `registerShard`): the row is the bucket's.
     const registered = !opts.noRow && rows(db, `INSERT INTO ${DIRECTORY_TABLE} (shard, kind, key, registered_at) VALUES (?, ?, ?, ?) ON CONFLICT (shard) DO NOTHING RETURNING shard`, shard, kind, shard.slice(kind.length + 1), now).length > 0;
     let snapshot = false;
     if (kindReceivesReplicated(m, kind)) {
@@ -116,23 +116,6 @@ export function registerShard(db: Db, m: Pick<SchemaManifest, "tables">, shard: 
     }
     return { registered, snapshot };
   });
-}
-
-/**
- * The legacy row's `MIN` upsert (catalog §9.2, EE4): the legacy mirror's and a forward's write, which never raises a
- * time and writes nothing for an unchanged row. One statement: it inserted the row when the rowid it returns is above
- * `maxRowid`, the table's maximum before it, read once per transaction by the caller (`LegacyCatalog.write`); an update
- * keeps the row's rowid and a no-op returns nothing. Returns the rowid it inserted, or 0.
- */
-export function upsertLegacyRow(db: Db, shard: string, at: number, maxRowid: number): number {
-  const kind = shardKindOf(shard);
-  const r = rows(
-    db,
-    `INSERT INTO ${DIRECTORY_TABLE} (shard, kind, key, registered_at) VALUES (?, ?, ?, ?) ON CONFLICT (shard) DO UPDATE SET registered_at = excluded.registered_at WHERE excluded.registered_at < registered_at RETURNING rowid AS id`,
-    shard, kind, shard.slice(kind.length + 1), at,
-  );
-  const id = r.length ? Number(r[0]!.id) : 0;
-  return id > maxRowid ? id : 0;
 }
 
 /**

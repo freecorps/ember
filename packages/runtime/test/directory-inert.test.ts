@@ -1,7 +1,6 @@
 // The bucketed catalog's slice-2 paths without the test flag (#218, catalog §13, W24): the `runtime` project builds
 // without `__EMBER_DIR_TEST__`, as a deployed Worker does, so this file checks that every slice-2 path is inert there.
-// The layout (secret or `dirTest`) is ignored, no shard calls a bucket, `global:main` stays `global`, and its new RPCs
-// refuse. The flag-on behaviour is test/directory-legacy.test.ts (the `catalog` project).
+// The layout (secret or `dirTest`) is ignored, no shard calls a bucket, and `global:main`'s migration RPCs refuse. The flag-on behaviour is test/directory-legacy.test.ts (the `catalog` project).
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { action, bucketOf, DIR_PROTOCOL, query, unsafeRef, v, type ActionCtx } from "@freecorps/ember-server";
@@ -11,7 +10,7 @@ import { shardStub as runtimeShardStub } from "../src/stubs.ts";
 import { config } from "./worker.ts";
 
 const N = 32;
-const SECRET = `buckets:${N}:inc-inert:60`;
+const SECRET = `buckets:${N}:inc-inert`;
 
 const byName = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
 const gm = () => byName("global:main");
@@ -46,27 +45,35 @@ describe("the build without the test flag (the one that ships)", () => {
     // The bucket the name hashes to holds no row for it and queued nothing (its tables come from its name, slice 1).
     const b = byName(`_dir:${bucketOf(name, N)}`);
     expect(await rowsOf(b, "SELECT COUNT(*) AS n FROM _ember_dir_shards")).toEqual([{ n: 0 }]);
-    expect(await rowsOf(b, "SELECT name FROM sqlite_master WHERE name = '_ember_dir_mirror'")).toEqual([]);
     expect(await rowsOf(gm(), "SELECT k FROM _ember_rt_meta WHERE k LIKE 'dir_%'")).toEqual([]);
   });
 
-  it("global:main's slice-2 RPCs refuse and write nothing", async () => {
-    expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: "inert:mirrored", registeredAt: 1 }] })).toMatchObject({ ok: false, code: "Unavailable", reason: "protocol" });
-    expect(await rowsOf(gm(), "SELECT shard FROM _ember_shard_directory WHERE shard = 'inert:mirrored'")).toEqual([]);
-    expect(await gm().dirStart({ n: 32, incarnation: "inc", fence: 1 })).toMatchObject({ ok: false, code: "unavailable", message: expect.stringMatching(/not available in this runtime/) });
+  it("global:main's migration RPCs (start, the copy) refuse and write nothing", async () => {
+    await runInDurableObject(gm(), (_i: Shard, state) => {
+      state.storage.sql.exec("CREATE TABLE IF NOT EXISTS _ember_shard_directory (shard TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, registered_at INTEGER NOT NULL)");
+      state.storage.sql.exec("INSERT OR IGNORE INTO _ember_shard_directory (shard, kind, key, registered_at) VALUES ('inertc:a', 'inertc', 'a', 1)");
+    });
+    expect(await gm().dirStart({ n: 32, incarnation: "inc" })).toMatchObject({ ok: false, code: "unavailable", message: expect.stringMatching(/not available in this runtime/) });
+    expect(await gm().dirCopy({ n: 32, incarnation: "inc", after: 0 })).toMatchObject({ ok: false, code: "unavailable", message: expect.stringMatching(/not available in this runtime/) });
     expect(await rowsOf(gm(), "SELECT k FROM _ember_rt_meta WHERE k LIKE 'dir_%'")).toEqual([]);
+    const b = byName(`_dir:${bucketOf("inertc:a", 32)}`);
+    expect(await rowsOf(b, "SELECT COUNT(*) AS n FROM _ember_dir_shards WHERE kind = 'inertc'")).toEqual([{ n: 0 }]);
   });
 
-  it("the always-on admin endpoints answer a global layout and an empty quarantine", async () => {
+  it("the always-on admin endpoint answers a global layout; the quarantine endpoint is gone (#218 R)", async () => {
     const m = (await (await call("/api/_ember/shards/migration")).json()) as Record<string, unknown>;
-    expect(m).toMatchObject({ ok: true, layout: "global", legacy: "global", legacyFrozenAt: null, quarantined: 0 });
-    // `start` (slice 4a1, level 25) is not served without the flag: not advertised, and POST stays 405, with or without a body.
+    expect(m).toMatchObject({ ok: true, layout: "global", n: null, incarnation: null, maxRowid: expect.any(Number) });
+    for (const gone of ["legacy", "legacyFrozenAt", "globalMain", "copy", "quarantined"]) expect(m, gone).not.toHaveProperty(gone);
+    // `start` and the copy are not served without the flag: not advertised, and POST stays 405, with or without a body.
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
-    expect(caps.level).toBe(25);
+    expect(caps.level).toBe(26);
     expect(caps.features).not.toContain("shards-migration-start");
+    expect(caps.features).not.toContain("shards-migration-copy");
+    expect(caps.features).not.toContain("shards-quarantine");
     expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(405);
     expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, n: 32, incarnation: "inc" }) })).status).toBe(405);
-    expect(await (await call("/api/_ember/shards/quarantine")).json()).toEqual({ ok: true, entries: [], drops: [], next: null, dropped: [] });
+    expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ copy: true, n: 32, incarnation: "inc", after: 0 }) })).status).toBe(405);
+    expect((await call("/api/_ember/shards/quarantine")).status).toBe(404);
     expect(await rowsOf(gm(), "SELECT name FROM sqlite_master WHERE name LIKE '_ember_dir_%'")).toEqual([]);
   });
 });
@@ -113,7 +120,7 @@ describe("slice 3's readers without the test flag (catalog §13 rows 3a/3b, the 
     dirTest.layout = SECRET;
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { features: string[]; directory: Record<string, unknown> };
     expect(caps.features).toEqual(expect.arrayContaining(["shards-kinds-all", "capabilities-directory"]));
-    expect(caps.directory).toEqual({ layout: "global", n: null, protocol: null, gen: 0, spread_s: null, born: false, instance: null });
+    expect(caps.directory).toEqual({ layout: "global", n: null, protocol: null, gen: 0, born: false, instance: null });
   });
 
   it("GET /shards?kinds=all streams the legacy table by full shard name", async () => {
@@ -177,26 +184,19 @@ describe("slice 2's directory paths without the test flag (CodeRabbit r483216775
   const REC = { layout: "buckets" as const, n: N, incarnation: "inc-inert" };
   const root = () => byName("_dir:root");
 
-  it("a bucket's first registration queues nothing for the legacy mirror and arms no alarm", async () => {
-    expect(await root().adopt({ record: REC, fence: 1 })).toMatchObject({ ok: true });
+  it("a bucket's first registration arms no alarm", async () => {
+    expect(await root().adopt({ record: REC })).toMatchObject({ ok: true });
     const name = `inertq:${crypto.randomUUID().slice(0, 8)}`;
     const b = bucketOf(name, N);
     const bucket = byName(`_dir:${b}`);
     expect(await bucket.dirRegister({ p: DIR_PROTOCOL, n: N, incarnation: REC.incarnation, b, shard: name })).toMatchObject({ ok: true });
     expect(await rowsOf(bucket, "SELECT key FROM _ember_dir_shards WHERE kind = 'inertq'")).toHaveLength(1);
-    expect(await rowsOf(bucket, "SELECT name FROM sqlite_master WHERE name = '_ember_dir_mirror'")).toEqual([]);
-    expect(await rowsOf(bucket, "SELECT k FROM _ember_rt_meta WHERE k LIKE 'mirror%'")).toEqual([]);
     expect(await runInDurableObject(bucket, (_i: Shard, state) => state.storage.getAlarm())).toBeNull();
   });
 
-  it("the root refuses `dirLegacy`, a phase or a freeze, and persists neither", async () => {
-    expect(await root().adopt({ record: REC, fence: 1 })).toMatchObject({ ok: true });
-    expect(await root().dirLegacy({ p: DIR_PROTOCOL, legacy: "copying", frozenAt: 5 })).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "protocol" });
-    expect(await root().dirLegacy({ p: DIR_PROTOCOL })).toMatchObject({ ok: false, code: "DirectoryMismatch" });
-    const status = (await root().dirRootStatus()) as object;
-    expect(status).toMatchObject({ ok: true, root: "decided" });
-    expect(status).not.toHaveProperty("legacy");
-    expect(status).not.toHaveProperty("legacyFrozenAt");
-    expect(await rowsOf(root(), "SELECT k FROM _ember_rt_meta WHERE k IN ('legacy', 'legacy_frozen_at')")).toEqual([]);
+  it("the root refuses `start`'s check and answers its status without a migration phase", async () => {
+    expect(await root().adopt({ record: REC })).toMatchObject({ ok: true });
+    expect(await root().dirStartCheck({ p: DIR_PROTOCOL })).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "protocol" });
+    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "decided", dirDoId: expect.any(String), record: REC, occupied: expect.any(Number) });
   });
 });

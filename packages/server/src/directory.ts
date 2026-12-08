@@ -67,9 +67,8 @@ export interface DirLayoutRecord {
   incarnation: string;
 }
 
-/** The `EMBER_DIR_LAYOUT` secret, parsed: the record plus the legacy spread (§9.3) and `born` (§4.5). */
+/** The `EMBER_DIR_LAYOUT` secret, parsed: the record plus `born` (§4.5). */
 export interface DirLayout extends DirLayoutRecord {
-  spreadS: number;
   born: boolean;
 }
 
@@ -81,31 +80,35 @@ export function isDirIncarnation(s: unknown): s is string {
   return typeof s === "string" && INCARNATION.test(s);
 }
 
+/** A spread field (`<spread_s>`) as CLIs before #218 slice R wrote it: a positive integer in canonical decimal. */
+const OLD_SPREAD = /^[1-9]\d{0,9}$/;
+
 /**
- * Parses the `EMBER_DIR_LAYOUT` secret, `buckets:<n>:<incarnation>:<spread_s>[:born]` (catalog §4.1). null when the
- * secret is absent (`undefined`, `null` or empty: the `global` layout); `{ error }` when it is set but malformed (a
- * caller treats that as an unknown layout and forwards, never as `global`). Fields after the fourth are optional and
- * read only for the literal `born` in the fifth place; every further field, and any other fifth field, is ignored, so
- * a later release can append fields without breaking this parser. The CLI is the only writer, so the parser is strict
- * where a hand edit would otherwise be read two ways: numbers are canonical decimals (no leading zero), and whitespace
- * anywhere (a trailing newline from `echo … | wrangler secret put` included) makes the secret malformed.
+ * Parses the `EMBER_DIR_LAYOUT` secret, `buckets:<n>:<incarnation>[:born]` (catalog §4.1). null when the secret is
+ * absent (`undefined`, `null` or empty: the `global` layout); `{ error }` when it is set but malformed (a caller treats
+ * that as an unknown layout and forwards, never as `global`). A secret a CLI wrote before #218 slice R still parses:
+ * it carries a spread in the fourth place (`buckets:<n>:<incarnation>:<spread_s>[:born]`), which is read past and
+ * ignored. `born` is the literal in the fourth place, or in the fifth after such a spread; every further field, and any
+ * other value in those places, is ignored, so a later release can append fields without breaking this parser. The CLI
+ * is the only writer, so the parser is strict where a hand edit would otherwise be read two ways: `n` is a canonical
+ * decimal (no leading zero), and whitespace anywhere (a trailing newline from `echo … | wrangler secret put` included)
+ * makes the secret malformed.
  */
 export function parseDirLayout(raw: unknown): { layout: DirLayout } | { error: string } | null {
   if (raw === undefined || raw === null || raw === "") return null;
   if (typeof raw !== "string") return { error: "EMBER_DIR_LAYOUT is not a string" };
   if (/\s/.test(raw)) return { error: "EMBER_DIR_LAYOUT contains whitespace" };
   const f = raw.split(":");
-  if (f.length < 4) return { error: "EMBER_DIR_LAYOUT needs buckets:<n>:<incarnation>:<spread_s>" };
+  if (f.length < 3) return { error: "EMBER_DIR_LAYOUT needs buckets:<n>:<incarnation>" };
   if (f[0] !== "buckets") return { error: `EMBER_DIR_LAYOUT names an unknown layout "${f[0]}"` };
   const n = /^[1-9]\d{0,4}$/.test(f[1]!) ? Number(f[1]) : NaN;
   if (!isDirBuckets(n)) return { error: `EMBER_DIR_LAYOUT's n must be a power of two in ${DIR_MIN_BUCKETS}..${DIR_MAX_BUCKETS}, in canonical decimal` };
   if (!INCARNATION.test(f[2]!)) return { error: "EMBER_DIR_LAYOUT's incarnation must be 1..128 printable characters without ':'" };
-  const spreadS = /^[1-9]\d{0,9}$/.test(f[3]!) ? Number(f[3]) : NaN;
-  if (!(spreadS >= 1)) return { error: "EMBER_DIR_LAYOUT's spread_s must be a positive integer (seconds), in canonical decimal" };
-  return { layout: { layout: "buckets", n, incarnation: f[2]!, spreadS, born: f[4] === "born" } };
+  const flags = f[3] !== undefined && OLD_SPREAD.test(f[3]) ? f.slice(4) : f.slice(3);
+  return { layout: { layout: "buckets", n, incarnation: f[2]!, born: flags[0] === "born" } };
 }
 
-/** Whether two layout records name the same layout (N and incarnation; the spread and `born` are not part of it). */
+/** Whether two layout records name the same layout (N and incarnation; `born` is not part of it). */
 export function sameDirLayout(a: DirLayoutRecord, b: DirLayoutRecord): boolean {
   return a.layout === b.layout && a.n === b.n && a.incarnation === b.incarnation;
 }
