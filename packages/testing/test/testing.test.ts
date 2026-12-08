@@ -2,6 +2,7 @@ import { describe, expect, expectTypeOf, it } from "vitest";
 import { anyApi, fromAuth, defineErrors, defineSchema, defineTriggers, defineShard, defineTable, actionGeneric as action, mutationGeneric as mutation, queryGeneric as query, internalMutationGeneric as internalMutation, unsafeRef, v, type ApiFromModules } from "@freecorps/ember-server";
 import { emberTest, expectError } from "../src/index.ts";
 import { harnessCatalog } from "../src/catalog-layout.ts";
+import { harnessReplicas } from "../src/replicas-layout.ts";
 
 const schema = defineSchema({
   shards: { room: defineShard({ key: v.string() }), org: defineShard({ key: v.string() }) },
@@ -279,6 +280,29 @@ describe(".replicated() tables and ctx.shards", () => {
       { shard: "org:a", ok: true, value: 1 },
       { shard: "org:b", ok: true, value: 0 },
     ]);
+  });
+
+  it("the pull layout (#220, internal): a snapshot recorded in the pull row, then coalesced catch-ups", async () => {
+    harnessReplicas.layout = "pull";
+    try {
+      const t = emberTest({ schema: rschema, modules: { rates } });
+      expect(await t.query(rapi.rates.get, { base: "USD" }, { shard: "org:a" })).toEqual({ rate: null, state: "pending" });
+      const id = await t.mutation(rapi.rates.set, { base: "USD", rate: 5 });
+      expect(await t.syncReplicas()).toBe(1);
+      expect(await t.query(rapi.rates.get, { base: "USD" }, { shard: "org:a" })).toEqual({ rate: 5, state: "ready" });
+      // Three writes to one row since the mark: one op, the last value.
+      for (const rate of [6, 7, 8]) await t.run((ctx) => ctx.db.patch(id, { rate }));
+      expect(await t.syncReplicas()).toBe(1);
+      expect(await t.syncReplicas()).toBe(0);
+      expect(await t.query(rapi.rates.get, { base: "USD" }, { shard: "org:a" })).toEqual({ rate: 8, state: "ready" });
+      // A shard seen later starts from a snapshot cut at the current seq.
+      expect(await t.query(rapi.rates.get, { base: "USD" }, { shard: "org:b" })).toEqual({ rate: null, state: "pending" });
+      await t.syncReplicas();
+      expect(await t.query(rapi.rates.get, { base: "USD" }, { shard: "org:b" })).toEqual({ rate: 8, state: "ready" });
+      await expect(t.mutation(rapi.rates.forge, {}, { shard: "org:a" })).rejects.toMatchObject({ code: "ReadOnlyTable" });
+    } finally {
+      harnessReplicas.layout = "push";
+    }
   });
 
   it("the catalog (#218): code-point order, a cursor, deterministic registeredAt from the test clock, failNext", async () => {
