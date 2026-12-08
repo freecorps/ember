@@ -88,11 +88,14 @@ function world() {
   const run = (project: Project, extra: Partial<DeployOptions> = {}) =>
     deploy(project, { env: "prod", token: "t", accountId: "acc", fetch: fetchImpl, sleep, adminToken: "admin", prebuilt: bundle(1), log: (l) => lines.push(l), ...extra });
   const envRow = () => sql("SELECT * FROM environments WHERE project = 'chat' AND env = 'prod'")[0]!;
-  /** Makes the environment bucketed in the registry (as a migration leaves it). */
-  const bucketed = (o: { born?: number; genMap?: string | null; gen?: number; instance?: string | null } = {}) =>
+  /**
+   * Makes the environment bucketed in the registry (as a migration leaves it). The instance the first deploy reserved
+   * and delivered stays (#218 4b3: another value there is a secret changed by hand, which the recreation check refuses).
+   */
+  const bucketed = (o: { born?: number; genMap?: string | null; gen?: number } = {}) =>
     sql(
-      "UPDATE environments SET dir_layout = 'buckets', dir_buckets = 32, dir_incarnation = 'inc-1', dir_born = ?, dir_gen = ?, dir_gen_map = ?, instance_id = ? WHERE project = 'chat' AND env = 'prod'",
-      o.born ?? 0, o.gen ?? 0, o.genMap ?? null, o.instance ?? null,
+      "UPDATE environments SET dir_layout = 'buckets', dir_buckets = 32, dir_incarnation = 'inc-1', dir_born = ?, dir_gen = ?, dir_gen_map = ? WHERE project = 'chat' AND env = 'prod'",
+      o.born ?? 0, o.gen ?? 0, o.genMap ?? null,
     );
   /** The bindings of the last upload. */
   const lastUpload = () => cf.calls.findLast((c) => c.metadata)!.metadata.bindings as Array<{ type: string; name: string; text?: string }>;
@@ -125,7 +128,7 @@ describe("the registry's directory columns (§7.4) and their NULL audit (m8)", (
     expect(created.uuid).toBeTruthy();
     // Read before the migration (a dry run opens it without DDL): every missing column is its NULL meaning.
     const before = await readDirectoryEnv(w.exec, "chat", "prod");
-    expect(before).toEqual({ layout: "global", n: null, incarnation: null, born: false, gen: 0, genMap: null, op: null, opAt: null, instanceId: null });
+    expect(before).toEqual({ layout: "global", n: null, incarnation: null, born: false, gen: 0, genMap: null, op: null, opAt: null, instanceId: null, instanceAt: 0, rootDoId: null, shardNsId: null });
 
     await D1Registry.open(w.cf.client);
     const env = w.envRow();
@@ -206,26 +209,30 @@ describe("the directory lock (re-plan §1.1 step 1)", () => {
 describe("ember deploy against the registry", () => {
   it("a bucketed environment: re-sends the directory secrets from the registry, takes no lock, and verifies the active versions", async () => {
     const w = await deployed();
-    w.bucketed({ born: 1, genMap: '{"all":[1,60]}', gen: 1, instance: "inst-1" });
+    w.bucketed({ born: 1, genMap: '{"all":[1,60]}', gen: 1 });
+    const instance = String(w.envRow().instance_id);
+    const before = w.cf.deployments.get(W)!.versions[0]!.version_id;
     const r = await w.run(w.project);
     const sent = Object.fromEntries(w.lastUpload().filter((b) => b.type === "secret_text").map((b) => [b.name, b.text]));
-    expect(sent).toMatchObject({ EMBER_DIR_LAYOUT: "buckets:32:inc-1:born", EMBER_DIR_GEN: '{"all":[1,60]}', EMBER_INSTANCE_ID: "inst-1" });
+    expect(sent).toMatchObject({ EMBER_DIR_LAYOUT: "buckets:32:inc-1:born", EMBER_DIR_GEN: '{"all":[1,60]}', EMBER_INSTANCE_ID: instance });
     // No spread field since #218 R: the runtime's parser reads the three fields and `born`.
     expect(parseDirLayout(sent.EMBER_DIR_LAYOUT)).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "inc-1", born: true } });
     expect(w.lines).toContain("  directory: re-sending EMBER_DIR_LAYOUT (buckets:32:inc-1:born), EMBER_DIR_GEN, EMBER_INSTANCE_ID from the registry");
     expect(w.envRow()).toMatchObject({ dir_op: null, dir_op_at: null });
-    // The post-deploy verification read the deployed version, pinned to it, and found it as the registry says.
-    expect(w.caps).toEqual([r.versionId]);
+    // The recreation check read the version deployed before (#218 4b3), the post-deploy verification the new one,
+    // each pinned to it, and found them as the registry says.
+    expect(w.caps).toEqual([before, r.versionId]);
     expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([]);
   });
 
   it("a Script PUT (settings change) carries the secrets too", async () => {
     const w = await deployed({ limits: { cpuMs: 50 } });
-    w.bucketed({ instance: "inst-1" });
+    w.bucketed();
+    const instance = String(w.envRow().instance_id);
     const r = await w.run(repo({ ...(JSON.parse(readFileSync(w.project.configPath, "utf8")) as Partial<EmberConfigFile>), limits: { cpuMs: 60 } }, w.project.root));
     expect(r.plan.strategy).toBe("settings-change");
     const sent = Object.fromEntries(w.lastUpload().filter((b) => b.type === "secret_text").map((b) => [b.name, b.text]));
-    expect(sent).toMatchObject({ EMBER_DIR_LAYOUT: "buckets:32:inc-1", EMBER_INSTANCE_ID: "inst-1" });
+    expect(sent).toMatchObject({ EMBER_DIR_LAYOUT: "buckets:32:inc-1", EMBER_INSTANCE_ID: instance });
     expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([]);
   });
 
@@ -243,8 +250,10 @@ describe("ember deploy against the registry", () => {
       });
     late("late");
     await w.run(w.project);
+    // The late version carries no secret at all: its instance drifts too (the registry holds the delivered one, 4b3).
+    const hash = instanceHash(String(w.envRow().instance_id));
     expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([
-      expect.stringMatching(/version late drifts from the registry: layout "global" \(registry: "buckets"\), n null \(registry: 32\); the next `ember deploy` re-sends the directory secrets$/),
+      `  warning: post-deploy verification: version late drifts from the registry: layout "global" (registry: "buckets"), n null (registry: 32), instance null (registry: "${hash}"); the next \`ember deploy\` re-sends the directory secrets`,
     ]);
     w.lines.length = 0;
     w.hooks.length = 0;
@@ -274,7 +283,8 @@ describe("ember deploy against the registry", () => {
     await expect(w.run(w.project)).rejects.toThrow(/fetch failed/);
     const live = w.cf.deployments.get(W)!.versions[0]!.version_id;
     expect(live).not.toBe(before);
-    expect(w.caps).toEqual([live]);
+    // The recreation check's read of the version deployed before (#218 4b3), then the verification's.
+    expect(w.caps).toEqual([before, live]);
     // The verification's own read fails: a warning of its own, and the deploy succeeds.
     w.hooks.length = 0;
     let posted = false;
@@ -308,14 +318,18 @@ describe("ember deploy against the registry", () => {
     await expect(w.run(w.project)).rejects.toThrow(/the registry's bucketed layout is incomplete/);
   });
 
-  it("a global environment: one read of the registry row, nothing re-sent, nothing verified", async () => {
+  it("a global environment: one read of the registry row, nothing re-sent, nothing verified; the recreation check reads the deployed version", async () => {
     const w = await deployed();
+    const before = w.cf.deployments.get(W)!.versions[0]!.version_id;
     const from = w.statements().length;
     await w.run(w.project);
     expect(w.statements().slice(from).filter((q) => /^SELECT \* FROM environments WHERE/.test(q))).toHaveLength(1);
     expect(w.statements().slice(from).filter((q) => /dir_op/.test(q))).toEqual([]);
+    // The instance the first deploy delivered is kept by `keep_bindings`, never re-sent; nothing is written.
+    expect(w.statements().slice(from).filter((q) => /instance_id|shard_ns_id/.test(q))).toEqual([]);
     expect(w.lastUpload().some((b) => b.name.startsWith("EMBER_DIR") || b.name === "EMBER_INSTANCE_ID")).toBe(false);
-    expect(w.caps).toEqual([]);
+    // #218 4b3: one capabilities read, pinned to the version deployed before (the recreation check, §7.3).
+    expect(w.caps).toEqual([before]);
   });
 
   it("a registry row removed between the claim and the read is no directory state", async () => {
@@ -436,7 +450,7 @@ describe("reserved names (§15 row 12)", () => {
 });
 
 describe("the drift comparison (Y4)", () => {
-  const reg = { layout: "buckets" as const, n: 32, incarnation: "inc", born: true, gen: 2, genMap: null, op: null, opAt: null, instanceId: "i" };
+  const reg = { layout: "buckets" as const, n: 32, incarnation: "inc", born: true, gen: 2, genMap: null, op: null, opAt: null, instanceId: "i", instanceAt: 0, rootDoId: null, shardNsId: null };
   it("compares layout, n, generation, born and the instance hash (an older runtime's spread_s is not compared)", () => {
     const same: VersionDirectory = { layout: "buckets", n: 32, protocol: 1, gen: 2, born: true, instance: instanceHash("i") };
     expect(directoryDrift(same, reg)).toEqual([]);

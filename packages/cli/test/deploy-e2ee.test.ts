@@ -110,7 +110,9 @@ function setup(kind: Kind | null, caps: Caps = {}, prod: Record<string, unknown>
   const uploads = (from: number) => cf.calls.slice(from).filter((c) => c.method !== "GET" && c.path.startsWith("/workers/scripts/"));
   const catalog = async (...shards: string[]) => {
     const reg = await registry();
-    for (const s of shards) await reg.exec("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES (?, ?, ?, ?, ?, ?)", "chat", "prod", s, s.split(":")[0], s.split(":")[1], 1);
+    // Reported by the deployed Worker, so after its instance was reserved (`instance_at`, #218 4b3): a row reported
+    // before it belongs to a previous Worker and is hidden.
+    for (const s of shards) await reg.exec("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES (?, ?, ?, ?, ?, ?)", "chat", "prod", s, s.split(":")[0], s.split(":")[1], Date.now());
   };
   const allowVar = (from: number) =>
     uploads(from)
@@ -257,8 +259,10 @@ describe("ember deploy: the .e2ee() guard", () => {
     const from = t.cf.calls.length;
     await t.go(S2, { adminToken: "tok" }, false);
     expect(t.rt.asked).toEqual([]);
-    // ... nor the runtime's capabilities, nor the account's workers.dev subdomain: no call at all for the guard.
-    expect(t.rt.seen.capabilities).toBe(0);
+    // ... nor the runtime's capabilities, nor the account's workers.dev subdomain: no call at all for the guard. The one
+    // capabilities read is the recreation check's (#218 4b3), pinned to the deployed version, as on every deploy of an
+    // environment whose registry holds an instance.
+    expect(t.rt.seen.capabilities).toBe(1);
     const calls = t.cf.calls.slice(from);
     const firstUpload = calls.findIndex((c) => c.method === "PUT" && c.path.startsWith("/workers/scripts/"));
     expect(firstUpload).toBeGreaterThanOrEqual(0);

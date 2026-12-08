@@ -11,10 +11,11 @@
 //   active version's `capabilities.directory` with the registry and warns on a drift (Y4); it runs even when a later
 //   step of the deploy failed.
 
-import { createHash } from "node:crypto";
 import { DIR_P_FLOOR } from "@freecorps/ember-server";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { DirectoryLockError, layoutSecret, lockedMessage, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "../directory-registry.ts";
+import { checkInstance, confirmRecreation, INSTANCE_SECRET, instanceHash, recordNamespace, reserveInstance, type LiveWorker } from "../directory-instance.ts";
+import type { MigrationStatus } from "../directory.ts";
 import { directoryIntent, type ResolvedDirectory } from "../config.ts";
 import type { CfClient } from "./cf.ts";
 import { VERSION_OVERRIDE_HEADER } from "./preflight.ts";
@@ -27,13 +28,14 @@ export interface VersionDirectory {
   gen: number;
   born: boolean;
   instance: string | null;
+  /** The version's capabilities carry no `directory` (a runtime below `capabilities-directory`): the defaults above. */
+  absent?: true;
 }
 
 /** A version's capabilities, pinned to it; null when it could not be read as that version (fail closed). */
 export type ReadVersionDirectory = (versionId: string) => Promise<VersionDirectory | { error: string }>;
 
-/** The capabilities' instance hash of an `EMBER_INSTANCE_ID` (runtime admin-api.ts `directoryCapabilities`). */
-export const instanceHash = (id: string) => createHash("sha256").update(`ember-instance:${id}`).digest("hex").slice(0, 32);
+export { instanceHash };
 
 /** Reads `capabilities.directory` pinned to `versionId` (`cloudflare-workers-version-overrides`). */
 export function versionDirectoryReader(o: { worker: string; url: () => Promise<string | null>; adminToken: string | undefined; fetch?: typeof fetch; timeoutMs?: number }): ReadVersionDirectory {
@@ -54,7 +56,7 @@ export function versionDirectoryReader(o: { worker: string; url: () => Promise<s
       if (body.version !== versionId) return { error: `answered as version ${String(body.version ?? "(unknown)")}` };
       const d = body.directory;
       // No `directory`: a runtime older than the bucketed catalog (no bucket support, the `global` layout).
-      if (!d) return { layout: "global", n: null, protocol: null, gen: 0, born: false, instance: null };
+      if (!d) return { layout: "global", n: null, protocol: null, gen: 0, born: false, instance: null, absent: true };
       return { layout: d.layout === "buckets" ? "buckets" : "global", n: d.n ?? null, protocol: typeof d.protocol === "number" ? d.protocol : null, gen: Number(d.gen ?? 0), born: d.born === true, instance: d.instance ?? null };
     } catch (e) {
       return { error: (e as Error).message };
@@ -85,44 +87,133 @@ export interface DirectoryDeployOptions {
   holder?: string;
   /** ember.json's `directory` for this environment: a pending migration is printed, a contradiction refused (W7). */
   want?: ResolvedDirectory;
+  /**
+   * The Worker as `fetchCurrentState` read it: with it, the instance is reserved and the recreation check runs
+   * (catalog §7.3, slice 4b3). Absent: neither (a caller with no Worker state).
+   */
+  live?: LiveWorker;
+  /** `GET /shards/migration` of the deployed Worker (the recreation check's data flags; null on a 404). */
+  migration?: () => Promise<MigrationStatus | null>;
+  /** The `Shard` namespace id after the upload (a Worker this deploy creates is listed only then). */
+  shardNamespace?: () => Promise<string | null>;
+  /** `reregister --secrets-only` (§4.3): re-sends the instance and fails closed on anything the check cannot tell. */
+  secretsOnly?: boolean;
 }
 
 /** What `deploy()` does for the directory. */
 export interface DirectoryDeploy {
-  /** Secrets this upload carries (a bucketed environment's directory secrets, from the registry). */
+  /** Secrets this upload carries (the instance when it must reach the Worker; a bucketed environment's directory secrets). */
   readonly secrets: Record<string, string>;
-  /** The post-deploy verification (bucketed only), once code went live; it never throws, it warns. */
+  /** The post-deploy verification (bucketed, or `--secrets-only`), once code went live; it never throws, it warns. */
   verify(): Promise<void>;
+  /** After the deploy is recorded: the `Shard` namespace the instance went to, when the registry has none (m4). */
+  delivered(): Promise<void>;
 }
 
+/** A deploy the recreation check refuses (§7.3): nothing was uploaded, and the message names the fix. */
+export class RecreationError extends Error {
+  override name = "RecreationError";
+}
+
+const none: DirectoryDeploy = { secrets: {}, verify: async () => {}, delivered: async () => {} };
+
 /**
- * Before anything is uploaded: reads the registry row, refuses while the directory lock is held, and on a bucketed
- * environment applies the bucket-support and `--gradual` refusals and returns the secrets to re-send.
+ * Before anything is uploaded: reads the registry row, refuses while the directory lock is held, reserves the instance
+ * and runs the recreation check (which may reset the registry's state of a recreated Worker, or refuse), and on a
+ * bucketed environment applies the bucket-support and `--gradual` refusals and returns the secrets to re-send.
  */
 export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<DirectoryDeploy> {
-  const d = await readDirectoryEnv(o.exec, o.project, o.env);
+  let d = await readDirectoryEnv(o.exec, o.project, o.env);
   // No row (`deploy()` claims it first, so only a row removed meanwhile): no directory state, nothing to re-send.
-  if (!d) return { secrets: {}, verify: async () => {} };
+  if (!d) return none;
   if (o.holder !== undefined && d.op !== o.holder) throw new DirectoryLockError(`${o.project}/${o.env}: the directory lock is no longer this migration's (${d.op ?? "free"}); nothing was uploaded`);
   if (d.op !== null && d.op !== o.holder) throw new DirectoryLockError(lockedMessage(o.project, o.env, d));
+  const inst = o.live ? await instanceStep(o, d, o.live) : null;
+  if (inst?.reread) d = (await readDirectoryEnv(o.exec, o.project, o.env)) ?? d;
   const note = o.want ? directoryIntent(o.want, d, o.env, "Set ember.json's directory to match the environment (`ember shards directory status`).") : null;
   if (note) o.log(`  ${note}`);
-  if (d.layout !== "buckets") return { secrets: {}, verify: async () => {} };
+  const secrets: Record<string, string> = inst?.send ? { [INSTANCE_SECRET]: inst.send } : {};
+  const delivered = async () => {
+    if (!inst?.record) return;
+    const ns = o.live?.exists ? o.live.shardNs : await o.shardNamespace?.();
+    if (ns) await recordNamespace(o.exec, o.project, o.env, inst.record, ns);
+  };
+  const verify = () =>
+    verifyDirectory(o).then(
+      () => undefined,
+      (e: unknown) => o.log(`  warning: the post-deploy verification could not run (${(e as Error).message}); the deploy itself is done`),
+    );
+  if (d.layout !== "buckets") return { secrets, verify: o.secretsOnly ? verify : async () => {}, delivered };
   await checkBucketSupport(o);
   const layout = layoutSecret(d);
   if (!layout) throw new Error(`${o.project}/${o.env}: the registry's bucketed layout is incomplete (dir_buckets or dir_incarnation is NULL); re-run the directory operation that left it so`);
-  const secrets: Record<string, string> = { EMBER_DIR_LAYOUT: layout };
+  secrets.EMBER_DIR_LAYOUT = layout;
   if (d.genMap !== null) secrets.EMBER_DIR_GEN = d.genMap;
-  if (d.instanceId !== null) secrets.EMBER_INSTANCE_ID = d.instanceId;
+  if (d.instanceId !== null) secrets[INSTANCE_SECRET] = d.instanceId;
   o.log(`  directory: re-sending EMBER_DIR_LAYOUT (${layout})${d.genMap !== null ? ", EMBER_DIR_GEN" : ""}${d.instanceId !== null ? ", EMBER_INSTANCE_ID" : ""} from the registry`);
-  return {
-    secrets,
-    verify: () =>
-      verifyDirectory(o).then(
-        () => undefined,
-        (e: unknown) => o.log(`  warning: the post-deploy verification could not run (${(e as Error).message}); the deploy itself is done`),
-      ),
+  return { secrets, verify, delivered };
+}
+
+/**
+ * The instance and the recreation check of one deploy (§7.3). `send`: the instance this upload carries; `record`: the
+ * instance whose namespace is recorded once the deploy is done; `reread`: the registry row was reset.
+ */
+async function instanceStep(o: DirectoryDeployOptions, d: DirectoryEnv, live: LiveWorker): Promise<{ send?: string; record?: string; reread?: true }> {
+  const { exec, project, env, worker } = o;
+  const check = await checkInstance({ exec, project, env, d, live, readVersion: o.readVersion, migration: o.migration ?? (async () => null) });
+  const fix = {
+    secretsOnly: `\`ember shards directory reregister --secrets-only --env ${env} --yes\``,
+    prune: `\`ember shards directory prune --previous-instance --env ${env} --yes\``,
   };
+  switch (check.kind) {
+    case "reserve": {
+      const id = await reserveInstance(exec, project, env, { fresh: !live.exists });
+      o.log(`  instance: ${INSTANCE_SECRET} reserved in the registry and sent with this upload`);
+      return { send: id, record: id };
+    }
+    case "stale": {
+      if (o.secretsOnly) throw new RecreationError(`${worker} does not exist: \`ember deploy --env ${env}\` creates it; nothing was uploaded`);
+      const id = await confirmRecreation(exec, project, env, d.instanceId);
+      o.log(`  warning: the registry held the state of a previous ${worker} (deleted outside this CLI, or by an older one): its directory state was reset and a new instance reserved; shards it reported are hidden (${fix.prune} deletes their rows)`);
+      return { send: id, record: id, reread: true };
+    }
+    case "ok":
+      if (d.shardNsId === null && live.shardNs) await recordNamespace(exec, project, env, d.instanceId!, live.shardNs);
+      return o.secretsOnly ? { send: d.instanceId! } : {};
+    case "undelivered":
+      o.log(`  instance: sending ${INSTANCE_SECRET} from the registry (reserved, not yet on ${worker})`);
+      return { send: d.instanceId!, record: d.instanceId! };
+    case "unrecorded":
+      if (live.shardNs) await recordNamespace(exec, project, env, d.instanceId!, live.shardNs);
+      if (o.secretsOnly) throw new RecreationError(`${worker}'s ${INSTANCE_SECRET} differs from the registry's, which had no Shard namespace to tell whether the Worker was recreated; it is recorded now: re-run to repair it; nothing was uploaded`);
+      o.log(`  note: recreation check unresolved: ${worker}'s ${INSTANCE_SECRET} differs from the registry's, which had no Shard namespace yet (recorded now; the next deploy decides)`);
+      return {};
+    case "skip":
+      if (o.secretsOnly) throw new RecreationError(`cannot tell whether ${worker} was recreated (${check.reason}); nothing was uploaded`);
+      o.log(`  note: recreation check skipped: ${check.reason}`);
+      return {};
+    case "removed":
+      if (o.secretsOnly) return { send: d.instanceId! };
+      throw new RecreationError(
+        `${worker} has no ${INSTANCE_SECRET}, and its Shard namespace is the registry's: the secret was removed by hand (the Worker was not recreated). Nothing was uploaded. Restore it with ${fix.secretsOnly}.`,
+      );
+    case "drift":
+      // The same Worker (its namespace is the registry's) still holding the secret: a deployed version reports another
+      // instance. The registry's value goes up with this upload, as every other directory secret's drift is repaired.
+      if (!o.secretsOnly) o.log(`  warning: a deployed version of ${worker} reports another ${INSTANCE_SECRET} than the registry's (a rollback, another tool's deploy, or a value changed by hand); this upload re-sends the registry's`);
+      return { send: d.instanceId! };
+    case "recreated":
+      if (check.data || o.secretsOnly) {
+        throw new RecreationError(
+          `${worker} was recreated (its Shard namespace ${live.shardNs} is not the registry's ${d.shardNsId})${check.data ? " and the new Worker already holds data" : ""}. Nothing was uploaded. Run ${fix.prune}: it confirms the recreation (resetting the registry's directory state for the new Worker) and deletes the previous instance's registry rows; then deploy again.`,
+        );
+      }
+      {
+        const id = await confirmRecreation(exec, project, env, d.instanceId);
+        o.log(`  warning: ${worker} was recreated (a new, empty Worker): the registry's directory state was reset and a new instance reserved; shards the previous Worker reported are hidden (${fix.prune} deletes their rows)`);
+        return { send: id, record: id, reread: true };
+      }
+  }
 }
 
 /** §9.5: a bundle without bucket support is refused on a bucketed environment; the W10 `--gradual` rule. */
