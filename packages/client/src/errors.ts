@@ -30,13 +30,15 @@ export class EmberError<Code extends string = string, Data = unknown> extends Er
 export const isEmberError = (e: unknown): e is EmberError => e instanceof EmberError;
 
 /** A failed call on the wire. */
-export type WireErrorLike = { code?: string; message?: string; data?: unknown; kind?: string };
+export type WireErrorLike = { code?: string; message?: string; data?: unknown; kind?: string; revoked?: unknown };
 
 /** Builds the client error for a server failure. */
 export function errorFromWire(w: WireErrorLike | undefined, fallbackCode: string, outcome?: Outcome): EmberError {
   const code = typeof w?.code === "string" ? w.code : fallbackCode;
   const message = typeof w?.message === "string" ? w.message : code;
-  return new EmberError(code, message, w?.data, { kind: w?.kind === "app" ? "app" : "system", ...(outcome ? { outcome } : {}) });
+  // A refusal as revoked (#217 b4) shows as `data: { revoked: true }` (its `data` is otherwise empty).
+  const data = w?.data === undefined && w?.revoked === true ? { revoked: true } : w?.data;
+  return new EmberError(code, message, data, { kind: w?.kind === "app" ? "app" : "system", ...(outcome ? { outcome } : {}) });
 }
 
 /** The client error type of one application error. */

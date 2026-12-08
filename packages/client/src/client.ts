@@ -48,7 +48,13 @@ export interface WebSocketLike {
 }
 export type WebSocketConstructor = new (url: string) => WebSocketLike;
 
-export type AuthTokenFetcher = () => Promise<string | null | undefined> | string | null | undefined;
+/**
+ * The token source. `fresh` (#217 b4, docs/design/auth-refresh.md §5.1): the shard refused the last token as revoked
+ * (`revoked: true`), so a cached or Worker-refreshed JWT may predate the revocation; a fetcher that can should skip its
+ * cache and mint at the Auth DO (`EmberAuthClient.fetchToken`, `/token` with `x-ember-grant: none`). A fetcher that
+ * ignores it still works: the retries back off.
+ */
+export type AuthTokenFetcher = (opts?: { fresh?: boolean }) => Promise<string | null | undefined> | string | null | undefined;
 
 export interface EmberClientOptions {
   /** Deployment URL: `https://app.example.com` (or `wss://...`). Sockets go to `/ws`, one-shots to `/api/*`. */
@@ -493,6 +499,14 @@ interface Conn {
   authSeq: number;
   /** The token the current socket last sent (`hello` or `auth`; null: none): the same one is never sent again. */
   lastToken?: string | null | undefined;
+  /** Refusals as revoked in a row (`revokedDelay`), the last one's time and `authGen`. */
+  revoked?: { tries: number; at: number; gen: number } | undefined;
+  /** The next connection's `hello` carries a fresh token (a `hello` refused as revoked). */
+  freshNext?: boolean;
+  /** The fresh `auth` scheduled after an `auth` refused as revoked. */
+  revokedTimer?: ReturnType<typeof setTimeout> | null;
+  /** `reauth` in flight asks for a fresh token. */
+  reauthFresh?: boolean;
   /** HTTP first fetches started for the current connection attempt (`httpFirst`). */
   httpFirsts?: number;
   /** Subscriptions of this shard whose first value is still coming over HTTP (`httpFirst`). */
@@ -575,6 +589,18 @@ const UNSUBSCRIBE_GRACE_MAX = 64;
 const RECONNECT_SPREAD_MS = 250;
 /** Longest wait between refreshes that keep getting the same token back. */
 const REFRESH_BACKOFF_MAX_MS = 30_000;
+/**
+ * A socket refused as revoked retries with a fresh token at once, then after 1, 2, 4, 8, 16 and 32 s (63 s ≥ A at its
+ * maximum + S + 2 s, docs/design/auth-refresh.md §5.1), then gives up. A refusal more than this long after the last one
+ * starts the count again.
+ */
+const REVOKED_RETRIES = 6;
+const REVOKED_RESET_MS = 64_000;
+/**
+ * An HTTP call refused as revoked again after its fresh retry is sent once more this long after that refusal: S plus the
+ * 1 s granularity of `iat`, so the Auth DO's clock (at most S behind the shard's) has passed the revocation by 1 s.
+ */
+const REVOKED_HTTP_RETRY_MS = 2_000;
 /**
  * Feature "ack": settled mutations are acknowledged together, at most this long after the first (or with any other
  * frame going out, `ACK_MAX` waiting, a busy shard (`ACK_VERSION_SPAN`), the page hidden, or before the socket
@@ -796,6 +822,11 @@ export class EmberClient {
    */
   private queryBatch: boolean | undefined;
   private tokenInFlight: Promise<string | null> | null = null;
+  /** The fetch in flight asks for a fresh token: a plain one may join it, never the reverse. */
+  private tokenInFlightFresh = false;
+  /** Fetches started, and the newest one whose answer was applied: an older answer never overwrites a newer one. */
+  private tokenSeq = 0;
+  private tokenApplied = 0;
   private token: string | null = null;
   /** `token` is the current fetcher's answer (false until the first fetch after `setAuth` settles). */
   private tokenKnown = false;
@@ -1217,22 +1248,30 @@ export class EmberClient {
     this.setAuth(undefined);
   }
 
-  private fetchToken(): Promise<string | null> {
+  /**
+   * The fetcher's token, one fetch in flight at a time. `fresh` (a refusal as revoked) never joins a plain fetch in
+   * flight (it may answer a token from before the revocation); a plain fetch joins either.
+   */
+  private fetchToken(fresh = false): Promise<string | null> {
     if (!this.authFetcher) {
       // A request goes out anonymously: signing in later is an identity change.
       this.answeredAs ??= "anon";
       return Promise.resolve(null);
     }
-    if (this.tokenInFlight) return this.tokenInFlight;
+    if (this.tokenInFlight && (!fresh || this.tokenInFlightFresh)) return this.tokenInFlight;
     const gen = this.authGen;
     const fetcher = this.authFetcher;
+    const seq = ++this.tokenSeq;
     let p: Promise<string | null> | null = null;
     // A fetcher that throws synchronously settles `p` before it is stored: it must not stay in flight.
     let settled = false;
     p = (async () => {
       try {
-        const t = (await fetcher()) ?? null;
-        if (gen === this.authGen) {
+        // Called with no argument unless fresh: a fetcher written before the option sees what it always saw.
+        const t = (await (fresh ? fetcher({ fresh: true }) : fetcher())) ?? null;
+        // A fetch started later answered first (a fresh one overtaking a plain one): its token stays.
+        if (gen === this.authGen && seq > this.tokenApplied) {
+          this.tokenApplied = seq;
           const changed = !this.tokenKnown || this.token !== t;
           // A refresh was due (or overdue) and the fetcher had nothing newer: back off before asking again.
           if (changed) this.refreshMisses = 0;
@@ -1261,7 +1300,10 @@ export class EmberClient {
         if (this.tokenInFlight === p) this.tokenInFlight = null;
       }
     })();
-    if (!settled) this.tokenInFlight = p;
+    if (!settled) {
+      this.tokenInFlight = p;
+      this.tokenInFlightFresh = fresh;
+    }
     return p;
   }
 
@@ -1515,13 +1557,14 @@ export class EmberClient {
    * The server refused a frame because the token expired: fetch a fresh one and send `auth` (once per burst of
    * refusals). Frames sent after that `auth` run under the new identity, as the server handles frames in order.
    */
-  private reauth(conn: Conn): Promise<ReauthOutcome> {
-    if (conn.reauth) return conn.reauth;
+  private reauth(conn: Conn, fresh = false): Promise<ReauthOutcome> {
+    // A fresh one (a refusal as revoked) does not wait for a plain one in flight, which may bring a pre-revocation token.
+    if (conn.reauth && (!fresh || conn.reauthFresh)) return conn.reauth;
     const gen = conn.gen;
     const p: Promise<ReauthOutcome> = (async () => {
       let token: string | null;
       try {
-        token = await this.fetchToken();
+        token = await this.fetchToken(fresh);
       } catch (e) {
         this.report(new EmberError("auth_failed", `auth refresh failed: ${(e as Error).message}`), { shard: conn.shard });
         return gen === conn.gen ? "failed" : "gone";
@@ -1538,7 +1581,61 @@ export class EmberClient {
       if (conn.reauth === p) conn.reauth = null;
     });
     conn.reauth = p;
+    conn.reauthFresh = fresh;
     return p;
+  }
+
+  /**
+   * A ready socket refused as revoked (`authExpired`, a refused `auth`): one fresh `auth` at a time, at once or after the
+   * backoff (`revokedDelay`). False once the backoff gave up.
+   */
+  private retryRevoked(conn: Conn): boolean {
+    if (conn.revokedTimer || (conn.reauth && conn.reauthFresh)) return true;
+    const delay = this.revokedDelay(conn);
+    if (delay === null) return false;
+    if (delay === 0) {
+      void this.reauth(conn, true);
+      return true;
+    }
+    const gen = conn.gen;
+    conn.revokedTimer = setTimeout(() => {
+      conn.revokedTimer = null;
+      if (gen === conn.gen && !this.closed) void this.reauth(conn, true);
+    }, delay);
+    return true;
+  }
+
+  /** A `hello` refused as revoked: the socket starts over with a fresh token after the backoff. False once it gave up. */
+  private restartRevoked(conn: Conn): boolean {
+    const delay = this.revokedDelay(conn);
+    if (delay === null) return false;
+    this.dropSocket(conn);
+    conn.freshNext = true;
+    conn.state = "waiting";
+    this.clearTimer(conn, "retryTimer");
+    conn.retryTimer = setTimeout(() => {
+      conn.retryTimer = null;
+      if (this.needed(conn) && this.online && !this.closed) void this.connect(conn);
+      else {
+        conn.state = this.online ? "idle" : "offline";
+        this.emitState();
+      }
+    }, delay);
+    this.emitState();
+    return true;
+  }
+
+  /**
+   * #217 b4 (docs/design/auth-refresh.md §5.1): the delay before a socket refused as revoked retries with a fresh token,
+   * or null to stop: at once, then 1, 2, 4, 8, 16, 32 s while the refusals keep coming for the same identity (`authGen`).
+   */
+  private revokedDelay(conn: Conn): number | null {
+    const now = Date.now();
+    const last = conn.revoked;
+    const tries = last && last.gen === this.authGen && now - last.at <= REVOKED_RESET_MS ? last.tries : 0;
+    conn.revoked = { tries: tries + 1, at: now, gen: this.authGen };
+    if (tries > REVOKED_RETRIES) return null;
+    return tries === 0 ? 0 : 1000 * 2 ** (tries - 1);
   }
 
   // ---------------------------------------------------------------------------------------------- queries
@@ -2455,6 +2552,10 @@ export class EmberClient {
    * once, if the fetcher gave a different one for the same identity (the call ran nothing: the Worker refuses it before
    * the shard; as someone else it is not sent again). Returns the status, the parsed body, whose token it went with
    * (`ownerKey`) and the `authGen` it started under.
+   *
+   * A refusal marked `revoked: true` (#217 b4, docs/design/auth-refresh.md §5.1; a 401, or a query's or mutation's 400)
+   * is retried with a fresh token (`AuthTokenFetcher({ fresh: true })`), and once more, with another fresh token, 2 s
+   * after a second such refusal; then the caller sees `unauthenticated` with `revoked: true`.
    */
   private async post(kind: "query" | "mutation" | "action", payload: string, path: string = kind): Promise<HttpAnswer> {
     if (!this.fetchImpl) throw new EmberError("no_fetch", "no fetch implementation available");
@@ -2462,7 +2563,7 @@ export class EmberClient {
     let token = await this.httpToken();
     // Whoever the call runs as: a 401 is retried only for them (a renewed JWT), never as someone the fetcher now answers for.
     const idGen = this.identityGen;
-    for (let retried = false; ; retried = true) {
+    for (let tries = 0; ; tries++) {
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (token) headers.authorization = `Bearer ${token}`;
       let res: Response;
@@ -2478,10 +2579,20 @@ export class EmberClient {
       } catch {
         throw new EmberError("bad_response", `HTTP ${res.status}: response is not JSON`);
       }
-      if (!retried && token && res.status === 401 && (body as { error?: { code?: unknown } } | null)?.error?.code === "unauthenticated" && gen === this.authGen) {
-        // Single-flight: calls refused together share one renewal (`fetchToken` dedupes those in flight), and one refused
-        // after another call renewed it already sends that token, without asking the fetcher again.
-        const fresh = this.tokenKnown && this.token && this.token !== token ? this.token : await this.fetchToken().catch(() => null);
+      const refusal = (body as { error?: { code?: unknown; revoked?: unknown } } | null)?.error;
+      const unauthenticated = refusal?.code === "unauthenticated";
+      const revoked = unauthenticated && refusal?.revoked === true && (res.status === 401 || res.status === 400);
+      if (token && gen === this.authGen && (revoked ? tries < 2 : tries === 0 && unauthenticated && res.status === 401)) {
+        let fresh: string | null;
+        if (revoked && tries === 1) {
+          // Refused as revoked again: the Auth DO's clock may not have passed the revocation by a second yet.
+          await new Promise((r) => setTimeout(r, REVOKED_HTTP_RETRY_MS));
+          fresh = this.closed ? null : await this.fetchToken(true).catch(() => null);
+        } else {
+          // Single-flight: calls refused together share one renewal (`fetchToken` dedupes those in flight), and one
+          // refused after another call renewed it already sends that token, without asking the fetcher again.
+          fresh = this.tokenKnown && this.token && this.token !== token ? this.token : await this.fetchToken(revoked).catch(() => null);
+        }
         if (fresh && fresh !== token && gen === this.authGen && idGen === this.identityGen && sameOwner(token, fresh)) {
           token = fresh;
           continue;
@@ -2541,7 +2652,12 @@ export class EmberClient {
           const b = r.body as { ok?: unknown; results?: unknown; error?: unknown } | null;
           if (b?.ok === true && Array.isArray(b.results) && b.results.length === chunk.length) {
             const results = b.results as unknown[];
-            chunk.forEach((i, n) => i.resolve({ ...r, body: results[n] }));
+            chunk.forEach((i, n) => {
+              // Refused as revoked (#217 b4): sent again alone, where `post` retries it with a fresh token.
+              const e = results[n] as { ok?: unknown; error?: { revoked?: unknown } } | null;
+              if (e?.ok === false && e.error?.revoked === true && current(i)) return void this.post("query", queryEntry(i.fn, i.args, shard)).then(i.resolve, i.reject);
+              i.resolve({ ...r, body: results[n] });
+            });
             return;
           }
           if (r.status === 401 || r.status === 429 || r.status >= 500) {
@@ -2970,13 +3086,17 @@ export class EmberClient {
     if (pipeline) {
       // Pipelined: the socket opens (DNS, TLS, upgrade) while the client still loads its storage (offline adapter,
       // clientId, pending queue); `hello` waits for both the load (it carries the clientId) and the token.
-      tokenPromise = this.init.then(() => this.fetchToken());
+      const fresh = conn.freshNext === true;
+      conn.freshNext = false;
+      tokenPromise = this.init.then(() => this.fetchToken(fresh));
       // Handled below; never an unhandled rejection when this attempt is abandoned.
       tokenPromise.catch(() => undefined);
     } else {
       try {
         await this.init;
-        tokenPromise = this.fetchToken();
+        const fresh = conn.freshNext === true;
+        conn.freshNext = false;
+        tokenPromise = this.fetchToken(fresh);
         tokenPromise.catch(() => undefined);
         // Serial mode: the socket opens only once the token is known.
         await tokenPromise;
@@ -3144,6 +3264,8 @@ export class EmberClient {
     conn.authRefused = undefined; // the next socket subscribes everything again
     conn.batchPipelined = undefined;
     conn.lastToken = undefined;
+    if (conn.revokedTimer) clearTimeout(conn.revokedTimer);
+    conn.revokedTimer = null;
     conn.colo = undefined; // RUM: the next socket may land in another colo; samples wait for its `ready`
     conn.rumPingAt = undefined; // its pong never comes
     // Waiting acks stay: the next socket of the same identity sends them (`onReady`).
@@ -3188,7 +3310,7 @@ export class EmberClient {
     }
   }
 
-  private clearTimer(conn: Conn, k: "retryTimer" | "idleTimer" | "pingTimer" | "deadlineTimer"): void {
+  private clearTimer(conn: Conn, k: "retryTimer" | "idleTimer" | "pingTimer" | "deadlineTimer" | "revokedTimer"): void {
     const t = conn[k];
     if (t) clearTimeout(t);
     conn[k] = null;
@@ -3813,6 +3935,11 @@ export class EmberClient {
           sub.error = err;
           return this.recompute([sub]);
         }
+        if (m.code === "unauthenticated" && m.revoked === true) {
+          // #217 b4 (§5.1): refused as revoked (a token issued before a revocation): try again with a fresh token, with
+          // backoff. A `hello` starts the socket over (instead of running signed out); an `auth` is sent again.
+          if (conn.ready ? this.retryRevoked(conn) : this.restartRevoked(conn)) return;
+        }
         if (m.code === "unauthenticated" && !conn.ready) {
           // The shard refused the hello's token: this socket runs signed out. Values cached for that identity are not
           // shown (its access may have been revoked) and are forgotten.
@@ -3836,6 +3963,8 @@ export class EmberClient {
         return;
       }
       case "authExpired":
+        // `revoked` (#217 b4): a refresh may hand back a token from before the revocation: a fresh one, with backoff.
+        if (m.revoked === true && this.retryRevoked(conn)) return;
         void this.reauth(conn);
         return;
       case "colo":
