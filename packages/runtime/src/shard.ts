@@ -127,6 +127,7 @@ import {
   syncBroadcastTargets,
 } from "./replicated.ts";
 import { REPLICA_APPLY_FN } from "./replication.ts";
+import { Publisher, REPLICAS_TEST_FLAG, replicasTest } from "./replicated-publish.ts";
 import { reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
 import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
@@ -1035,6 +1036,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** The broadcast tables exist (created once per object instance). */
   private bcastReady = false;
   private bcastDraining: Promise<void> | null = null;
+  /** `global:main`'s publisher of the pull layout (replicated-publish.ts): undefined until the name is known. */
+  private publisherMemo: Publisher | null | undefined;
   /** The catalog registration (replicated.ts) of this object instance, once started. */
   private registering: Promise<void> | null = null;
   /** The replica target's announcement in flight (`announcePending`, catalog §8). */
@@ -1770,6 +1773,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
+   * The pull layout's publisher (#220 slice 1): only in `global:main`, with `.replicated()` tables and the
+   * `EMBER_REPLICAS` binding, and only under the test flag (a Vitest build constant): null in every deployed Worker,
+   * which keeps today's push path. While it exists the push drain does not run (the pull layout has no push, D-r1).
+   */
+  private get publisher(): Publisher | null {
+    if (this.publisherMemo !== undefined) return this.publisherMemo;
+    if (!REPLICAS_TEST_FLAG || !this.shardName) return null;
+    const bucket = this.replicated.size && this.isReplicatedSource ? (this.env as EmberEnv).EMBER_REPLICAS : undefined;
+    this.publisherMemo = bucket
+      ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, graceMs: replicasTest.graceMs, debounceMs: replicasTest.debounceMs, maxRows: replicasTest.maxRows, beforeHeadPut: async () => replicasTest.beforeHeadPut?.() })
+      : null;
+    return this.publisherMemo;
+  }
+
+  /**
    * Once the name is known: `global:main` checks its replication targets against the deployed schema; any other
    * shard registers in the catalog (once; the hourly maintenance retries a failed attempt).
    */
@@ -1783,6 +1801,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         } catch (e) {
           console.error("ember: replicated tables: target check failed", e);
         }
+        return;
+      }
+      const pub = this.publisher;
+      if (pub) {
+        // The pull layout (§8.1): no target row to resync; the boot check and a publish run in the alarm at once.
+        pub.ensureTables();
+        pub.schedule(Date.now());
+        this.armAlarm();
         return;
       }
       try {
@@ -2471,7 +2497,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
     if (!this.replicated.size) return { enabled: false, journal: 0, seq: 0, targets: [], next: null, outbox: { seq: 0, depth: 0, parked: 0, oldestAt: null }, maxAttempts: BROADCAST_MAX_ATTEMPTS };
-    return broadcastStatus(this.driver, shard ? { target: shard } : {});
+    const status = broadcastStatus(this.driver, shard ? { target: shard } : {});
+    const pub = this.publisher;
+    return pub ? { ...status, publish: pub.status() } : status;
   }
 
   /** `ember dev`: writes per replicated table in the last minute (the cost guard, replica.ts `replicatedWriteAdvice`). */
@@ -3491,10 +3519,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // A commit may append to the outbox (external indexes) or the broadcast log (`.replicated()`).
       this.nextOutboxAt = undefined;
       this.nextBcastAt = undefined;
-      // `.replicated()` tables: the source's log row commits with the write (replicated.ts).
+      // `.replicated()` tables: the source's log row commits with the write (replicated.ts). It logs one row per change to
+      // a replicated table, so `> 0` is exactly "this commit wrote one": the publisher's cap and turn need nothing else.
       if (this.replicated.size && this.isReplicatedSource && logReplicated(this.driver, this.replicated, changes, now) > 0) {
         this.bcastNew = true;
         this.nextBcastAt = undefined;
+        const pub = this.publisher;
+        if (pub) {
+          // The pull layout's cap (Q6): throws `LimitExceeded`, which rolls the commit back.
+          pub.cap.check(this.driver, this.cfg.schema.manifest, pub.groups(), changes);
+          pub.schedule();
+        }
         if (this.devPerf) this.replicatedAdvice(changes, now);
       }
       // One upsert per commit: the ring slot of version v replaces version v - ring (and carries the version, the
@@ -3631,6 +3666,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       } catch (e) {
         this.ringPending = null;
         this.maintNew = false;
+        if (toRun.length > 1 && isCapError(e)) {
+          // The replicated group's cap refused the batch's commit: each item alone, so only the one past it fails, with
+          // its dedup followers (they share its outcome, as in the batch); a dedup hit keeps the outcome it found.
+          const ran = new Set([...toRun, ...followers.map(([i]) => i)]);
+          for (const i of toRun) this.commitBatch([batch[i]!, ...followers.filter(([, f]) => f === i).map(([j]) => batch[j]!)]);
+          for (let i = 0; i < batch.length; i++) if (!ran.has(i)) batch[i]!.resolve(outcomes[i] ?? { ok: false, error: { code: "internal", message: "no outcome" } }, undefined);
+          return;
+        }
         const err = errInfo(e, "internal");
         for (const i of toRun) {
           outcomes[i] = { ok: false, error: err };
@@ -3902,7 +3945,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       if (this.nextOutboxAt !== null) candidates.push(Math.max(this.nextOutboxAt, now));
     }
-    if (this.replicated.size && this.isReplicatedSource && !this.bcastDraining) {
+    const pub = this.replicated.size && this.isReplicatedSource ? this.publisher : null;
+    if (pub) {
+      this.bcastNew = false;
+      const at = pub.nextAt();
+      if (at !== null) candidates.push(Math.max(at, now));
+    } else if (this.replicated.size && this.isReplicatedSource && !this.bcastDraining) {
       this.bcastNew = false;
       if (!this.bcastReady) {
         ensureBroadcastTables(this.driver);
@@ -4048,6 +4096,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.ringPending = null;
       points = [];
       if (e instanceof BatchCut) return e.size > 1 ? this.runMutationJobs(jobs.slice(0, e.size)) : this.runMutationJob(jobs[0]!);
+      // The replicated cap: the batch's first half alone (halved again while it fails, down to the one job past the cap);
+      // the rest stay pending and the next pass reads them again, with their current state and order, as after a
+      // `BatchCut`. Draining n jobs costs O(n) job runs wherever the one past the cap is.
+      if (jobs.length > 1 && isCapError(e)) {
+        const half = Math.ceil(jobs.length / 2);
+        return half > 1 ? this.runMutationJobs(jobs.slice(0, half)) : this.runMutationJob(jobs[0]!);
+      }
       this.driver.transaction(() => {
         for (const job of jobs) this.failJob(job, errInfo(e, "internal"));
       });
@@ -4428,7 +4483,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (maint !== null && Number(maint) <= Date.now()) await this.maintenance();
       await this.filesGc();
       if (this.hasExternal) await this.flushOutbox();
-      if (this.replicated.size && this.isReplicatedSource) await this.drainReplicated();
+      if (this.replicated.size && this.isReplicatedSource) {
+        const pub = this.publisher;
+        const at = pub?.nextAt();
+        if (!pub) await this.drainReplicated();
+        else if (at !== null && at !== undefined && at <= Date.now()) await pub.turn();
+      }
       if (DIR_TEST_FLAG) await this.gateAlarm();
     } catch (e) {
       console.error("ember: alarm failed", e);
@@ -6228,6 +6288,9 @@ export const SHARD_ENTRY_POINTS = [
 ] as const satisfies readonly (keyof Shard)[];
 /** Meta key of the replica target's owed announcement (`announcePending`): `"announce"` or `"resync"`. */
 const BCAST_PENDING = "bcast_pending";
+
+/** The pull layout's cap refused a commit (replicated-publish.ts `CapCounter`). */
+const isCapError = (e: unknown): boolean => e instanceof EmberError && e.code === "LimitExceeded";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
 export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirOccupy", "dirOccupancy", "adopt", "dirRootStatus", "dirStartCheck", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).

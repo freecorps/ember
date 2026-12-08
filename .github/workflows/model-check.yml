@@ -2,7 +2,9 @@
 # partial-order reduction, budget 10⁸ states each), one runner per job, plus the S-bound suite (every scenario, safety
 # and liveness, and the seeded bugs) in the same run. Not per pull request: ci.yml's `test (directory-model, <job>)`
 # rows run the S suite on the PRs that touch the model or the protocol files. Run it by hand from the Actions tab
-# (workflow_dispatch), for example before merging a change to the checker or to a model.
+# (workflow_dispatch), for example before merging a change to the checker or to a model. The replicated tables' model
+# (docs/design/replicated-snapshots.md §12, #220) runs every one of its jobs here too, so a drift in the runner's speed
+# shows even in a week without a PR touching it.
 name: model-check
 
 on:
@@ -42,3 +44,17 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - run: bun run --cwd packages/runtime test:model
+
+  replicated:
+    name: replicated model (${{ matrix.job }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # JOBS in packages/runtime/test/replicated-model/job.ts.
+        job: [core, push, push-restore, push-lineage, push-drain, masked-14, masked-17, masked-22]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: bun run --cwd packages/runtime test:model:replicated ${{ matrix.job }}

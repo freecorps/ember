@@ -99,10 +99,15 @@ async function buildCli(p: Pkg) {
 /**
  * Test-only build-time constants (a Vitest `define`), folded to their shipped value in a package's dist/ so no app
  * bundler `define` or global can turn them on in published code (#218: the bucketed catalog's slice-2 test flag,
- * catalog §13, W24). Each source expression must appear exactly once, and no reference may remain after the fold.
+ * catalog §13, W24; #220: the replicated tables' publisher, slice 1). Each source expression must appear exactly once,
+ * and no reference may remain after the fold.
  */
 export const DIST_CONSTANTS: Record<string, Array<{ file: string; from: string; to: string; name: string }>> = {
-  "@freecorps/ember-runtime": [{ file: "dist/directory.js", from: 'typeof __EMBER_DIR_TEST__ === "boolean" && __EMBER_DIR_TEST__', to: "false", name: "__EMBER_DIR_TEST__" }],
+  "@freecorps/ember-runtime": [
+    { file: "dist/directory.js", from: 'typeof __EMBER_DIR_TEST__ === "boolean" && __EMBER_DIR_TEST__', to: "false", name: "__EMBER_DIR_TEST__" },
+    // The replicated tables' publisher (#220 slice 1, replicated-snapshots.md Appendix C): inert until slice 3.
+    { file: "dist/replicated-publish.js", from: 'typeof __EMBER_REPLICAS_TEST__ === "boolean" && __EMBER_REPLICAS_TEST__', to: "false", name: "__EMBER_REPLICAS_TEST__" },
+  ],
 };
 
 export function foldDistConstants(p: Pkg) {
