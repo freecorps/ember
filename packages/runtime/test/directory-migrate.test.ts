@@ -428,4 +428,18 @@ describe("the root's registry sentinels (§7.3, K12)", () => {
     expect(out.next).toBeNull();
     expect(out.again).toBeNull();
   });
+
+  it("without the registry binding the owed sentinels are kept, and written by a later alarm that has it (#351)", async () => {
+    const out = await runInDurableObject(root(), async (i: Shard) => {
+      const dir = inner(i).dir as DirRoot;
+      dir.occupy({ p: DIR_PROTOCOL, b: 4, pairs: [["shards", "unboundkind"]], layout: { n: N, incarnation: REC.incarnation } });
+      const unbound = await dir.alarm({ db: undefined, project: "test", env: "test" });
+      const ok = sink();
+      const next = await dir.alarm(ok.s);
+      return { unbound, rows: ok.rows, next };
+    });
+    expect(out.unbound).toBeNull();
+    expect(out.rows).toContainEqual(["test", "test", `unboundkind:${SENTINEL_KEY}`, "unboundkind", SENTINEL_KEY]);
+    expect(out.next).toBeNull();
+  });
 });

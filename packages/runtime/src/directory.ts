@@ -729,20 +729,22 @@ export class DirRoot extends DirectoryObject {
   /**
    * The root's alarm (§4.5, §7.3, K12): writes the registry sentinel of each kind it saw occupied for the first time,
    * through `EMBER_REGISTRY`, off every ack path; a failure is retried (1 min doubling to 1 h). Without the binding
-   * there is nothing to write. Returns when the next attempt is due (null: nothing owed).
+   * nothing is written now and nothing is dropped: the owed sentinels wait for the next alarm that has it (a kind's
+   * first occupancy arms one). Returns when the next attempt is due (null: none scheduled).
    */
   async alarm(sink: SentinelSink): Promise<number | null> {
     // `sentinels_owed` (meta) says the table exists and holds rows: a root that never owed one reads nothing else.
     if (!this.persisted || this.meta("sentinels_owed") === null) return null;
     const owed = this.rows("SELECT kind, tries FROM _ember_dir_sentinels ORDER BY kind LIMIT 40");
     const done = () => this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'sentinels_owed'");
-    if (!owed.length || !sink.db) {
+    if (!owed.length) {
       this.storage.transactionSync(() => {
         this.storage.sql.exec("DELETE FROM _ember_dir_sentinels");
         done();
       });
       return null;
     }
+    if (!sink.db) return null;
     const db = sink.db;
     let retry = 0;
     const write = (async () => {

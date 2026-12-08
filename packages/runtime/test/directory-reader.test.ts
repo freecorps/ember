@@ -186,17 +186,20 @@ describe("the merge with the root (catalog §6.1)", () => {
   it("the Free CPU fallback: ≤ 200 rows a page and ≤ 16 per source; EMBER_WORKERS_PLAN=paid lifts both (#351, 4b2-1)", async () => {
     const kind = freshKind("plan");
     const rows = names(kind, 230, 5).map((shard, i) => ({ shard, registeredAt: 1000 + i })); // one bucket: refills of 16 on Free
-    await inBuckets(rows);
-    const page = async (e: object, budget: RpcBudget) => readCatalogPage(e as never, LAYOUT, gm() as unknown as LegacyReader, { kind }, { after: null, limit: 1000, budget });
-    const free = new RpcBudget(10_000);
-    expect((await page(env, free)).shards).toHaveLength(200);
-    for (const other of [{ ...env, EMBER_WORKERS_PLAN: "free" }, { ...env, EMBER_WORKERS_PLAN: "Paid" }]) expect((await page(other, new RpcBudget(10_000))).shards).toHaveLength(200);
-    const paid = new RpcBudget(10_000);
-    expect((await page({ ...env, EMBER_WORKERS_PLAN: "paid" }, paid)).shards).toEqual(expected(rows, false));
-    // Fewer source calls without the 16-row cap (no refills).
-    expect(paid.spent).toBeLessThan(free.spent);
-    // The file's later kinds=all reads would page through these rows: out again.
-    await runInDurableObject(bucket(5), (_i: Shard, state) => state.storage.sql.exec("DELETE FROM _ember_dir_shards WHERE kind = ?", kind));
+    try {
+      await inBuckets(rows);
+      const page = async (e: object, budget: RpcBudget) => readCatalogPage(e as never, LAYOUT, gm() as unknown as LegacyReader, { kind }, { after: null, limit: 1000, budget });
+      const free = new RpcBudget(10_000);
+      expect((await page(env, free)).shards).toHaveLength(200);
+      for (const other of [{ ...env, EMBER_WORKERS_PLAN: "free" }, { ...env, EMBER_WORKERS_PLAN: "Paid" }]) expect((await page(other, new RpcBudget(10_000))).shards).toHaveLength(200);
+      const paid = new RpcBudget(10_000);
+      expect((await page({ ...env, EMBER_WORKERS_PLAN: "paid" }, paid)).shards).toEqual(expected(rows, false));
+      // Fewer source calls without the 16-row cap (no refills).
+      expect(paid.spent).toBeLessThan(free.spent);
+    } finally {
+      // The file's later kinds=all reads would page through these rows: out again, even when an assertion failed.
+      await runInDurableObject(bucket(5), (_i: Shard, state) => state.storage.sql.exec("DELETE FROM _ember_dir_shards WHERE kind = ?", kind));
+    }
   });
 
 });
