@@ -34,7 +34,9 @@ import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import type { OrderedJwks } from "./refresh/keys.ts";
-import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, type AuthStaticSettings } from "./settings.ts";
+import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
+import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } from "./refresh/wire.ts";
+import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate } from "./turnstile.ts";
@@ -53,6 +55,8 @@ import type {
 
 export type { AuthStaticSettings };
 export type { AuthKeyStatus, AuthSigningKey, RotatedJwks } from "./refresh/keys.ts";
+export type { AuthDuration, RefreshSettings } from "./refresh/options.ts";
+export type { AuthRefreshStaticSettings } from "./settings.ts";
 
 export interface EmberAuthLazySettings extends EmberAuthSettings {
   /** From the CLI (`authStaticSettings(config)`); null or absent: the config is loaded to verify. */
@@ -65,7 +69,8 @@ export type AuthConfigModule = { default: unknown };
 export interface EmberAuthLazy {
   /** The `Auth` Durable Object class: loads Better Auth when the object starts. */
   Auth: new (ctx: DurableObjectState, env: AuthEnv) => DurableObject<AuthEnv> & AuthRpc;
-  fetch(request: Request, env?: AuthEnv): Promise<Response | null>;
+  /** See `EmberAuth.fetch` (`ctx`: background feed refreshes in `ember.refresh` mode `"worker"`). */
+  fetch(request: Request, env?: AuthEnv, ctx?: WaitUntil): Promise<Response | null>;
   verify(token: string, o?: VerifyOptions): Promise<Identity | null>;
   verifySensitive(token: string): Promise<Identity | null>;
   verifyRequest(request: Request, o?: VerifyOptions): Promise<Identity | null>;
@@ -82,6 +87,8 @@ export interface EmberAuthLazy {
   /** See `EmberAuth.jwks`. */
   jwks(env?: AuthEnv): Promise<OrderedJwks>;
   admin: EmberAuth["admin"];
+  /** This isolate's `/token` refresh counters (`EmberAuth.workerStats()`'s refresh part, shared with the loaded `emberAuth`). */
+  workerStats(): RefreshWorkerStats;
   /** The full `emberAuth` (loads Better Auth and the config). */
   load(): Promise<EmberAuth>;
   /** Whether `load()` has run in this isolate (tests, diagnostics). */
@@ -113,11 +120,13 @@ export function emberAuthLazy(
   let verifier: Verifier | null = null;
   let full: Promise<EmberAuth> | null = null;
   let isLoaded = false;
+  let loaded: EmberAuth | null = null;
   let gate: ReturnType<typeof turnstileGate> | null = null;
   const load = (): Promise<EmberAuth> =>
     (full ??= Promise.all([impl(), config()]).then(([m, c]) => {
       const auth = m.emberAuth(c.default as Parameters<typeof m.emberAuth>[0], rest);
       isLoaded = true;
+      loaded = auth;
       // The CLI read the same file at build: a difference means the config reads something at runtime that the
       // build did not see. The full path is the reference; say so loudly.
       if (known) {
@@ -139,6 +148,33 @@ export function emberAuthLazy(
     full = null;
     throw e;
   });
+
+  /**
+   * `ember.refresh` mode `"worker"`: the path `emberAuth` uses, the same instance once it loads (`sharedRefreshPath`),
+   * imported only when the static settings turn the mode on, so an app without it loads none of it.
+   */
+  let refresh: { s: AuthStaticSettings; path: Promise<RefreshPath> } | null = null;
+  let refreshStats: RefreshWorkerStats | null = null;
+  const pathOf = (s: AuthStaticSettings): Promise<RefreshPath> => {
+    if (refresh?.s === s) return refresh.path;
+    const r = s.refresh!;
+    const path = import("./refresh/worker-path.ts").then((m) => {
+      const p = m.sharedRefreshPath(
+        { binding: bindingName, instance },
+        { project: settings.project, basePath: s.basePath, settings: r, issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: s }), secret: (env) => secretOf(settings, env), stub: (env) => stubOf(env) },
+      );
+      refreshStats = p.stats;
+      return p;
+    });
+    refresh = { s, path };
+    return path;
+  };
+  /** The DO path for a request past the gate and the password plan: the refresh path in `worker` mode. */
+  const send = async (request: Request, env: AuthEnv, ctx: WaitUntil | undefined, plan?: Parameters<AuthRpc["handle"]>[1]): Promise<Response> => {
+    const s = active;
+    if (s?.refresh) return (await pathOf(s)).send(request, env, ctx, plan);
+    return withoutInternalHeaders(await stubOf(env).handle(request, plan));
+  };
 
   const getVerifier = async (): Promise<Verifier> => {
     if (!active) return (await loadOnce()).verifier();
@@ -229,9 +265,9 @@ export function emberAuthLazy(
 
   return {
     Auth,
-    async fetch(request, env = getEnv()) {
+    async fetch(request, env = getEnv(), ctx) {
       // Only `<basePath>/*` (and the oauth-provider's issuer metadata) needs Better Auth; every other path answers null.
-      if (!active || isLoaded) return (await loadOnce()).fetch(request, env);
+      if (!active || isLoaded) return (await loadOnce()).fetch(request, env, ctx);
       const path = new URL(request.url).pathname;
       if (!isAuthPath(path, active)) return null;
       const route = path.startsWith(active.basePath) ? path.slice(active.basePath.length) || "/" : path;
@@ -240,32 +276,32 @@ export function emberAuthLazy(
       const jwks = await jwksFromVerifier(request, route, getVerifier);
       if (jwks) return jwks;
       // A load during that await may have found a divergence (`active` is then null): the full path from here on.
-      if (!active) return (await loadOnce()).fetch(request, env);
+      if (!active) return (await loadOnce()).fetch(request, env, ctx);
       if (rulesFor?.s !== active) rulesFor = { s: active, rules: rulesOf(active) };
       const rules = rulesFor.rules;
       const passwordWork = needsPasswordPlan(request.method, route, rules);
-      if (!settings.turnstile && !passwordWork) return stubOf(env).handle(request);
+      if (!settings.turnstile && !passwordWork) return send(request, env, ctx);
       // Settings from an older CLI: the Worker's own work needs the config.
       const light = active.worker;
-      if (!light) return (await loadOnce()).fetch(request, env);
+      if (!light) return (await loadOnce()).fetch(request, env, ctx);
       if (settings.turnstile && !isJwksRequest(request, route)) {
         gate ??= turnstileGate(settings.turnstile, { basePath: active.basePath, ...(light.ipAddress ? { advanced: { ipAddress: light.ipAddress } } : {}) });
         const rejected = await gate(request, env);
         if (rejected) return rejected;
       }
-      if (!passwordWork) return stubOf(env).handle(request);
+      if (!passwordWork) return send(request, env, ctx);
       // The config's own password hooks: hashed with them (the token, if any, is spent: no second gate).
-      if (light.hasher !== "default") return (await loadOnce()).fetchGated(request, env);
+      if (light.hasher !== "default") return (await loadOnce()).fetchGated(request, env, ctx);
       const { defaultHasher, preparePasswordPlan } = await import("./password.ts");
       // A load during the gate (or that import) may have found a divergence (`active` is then null): the runtime
       // config's hasher, past the gate already (no second gate, the token is spent).
-      if (!active) return (await loadOnce()).fetchGated(request, env);
+      if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
       const stub = stubOf(env);
       const { request: forward, plan } = await preparePasswordPlan(request, route, defaultHasher, (by) => stub.credentialHash(by), rules);
       // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
       // hooks. `forward` still carries the body; past the gate already.
-      if (!active) return (await loadOnce()).fetchGated(forward, env);
-      return stub.handle(forward, plan);
+      if (!active) return (await loadOnce()).fetchGated(forward, env, ctx);
+      return send(forward, env, ctx, plan);
     },
     verify: async (token, o) => (await getVerifier()).verify(token, o),
     verifySensitive: async (token) => (await getVerifier()).verify(token, { sensitive: true }),
@@ -300,6 +336,12 @@ export function emberAuthLazy(
       users: (env, q) => stubOf(env).adminUsers(q),
       sessions: (env, userId) => stubOf(env).adminSessions(userId),
       revoke: (env, o) => stubOf(env).adminRevoke(o),
+    },
+    workerStats: (): RefreshWorkerStats => {
+      if (refreshStats) return structuredClone(refreshStats);
+      // The loaded `emberAuth` served every request (no static settings, or a divergence): its path, the same instance.
+      const { workerHashes: _h, workerVerifies: _v, ...r } = loaded?.workerStats() ?? { workerHashes: 0, workerVerifies: 0, ...emptyRefreshStats() };
+      return r;
     },
     load: loadOnce,
     loaded: () => isLoaded,

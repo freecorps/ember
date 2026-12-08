@@ -69,8 +69,11 @@ export interface EmberAuthHook {
    * Runs in the Worker (HTTP and WS upgrade) and in the Shard (`hello`/`auth`, sensitive mutations).
    */
   verify(token: string, opts?: EmberAuthVerifyOptions): Promise<Identity | null> | Identity | null;
-  /** Serves the auth routes (`/api/auth/*`); null/undefined for other paths. Tried before the 404. */
-  fetch?(request: Request, env: EmberEnv): Promise<Response | null | undefined> | Response | null | undefined;
+  /**
+   * Serves the auth routes (`/api/auth/*`); null/undefined for other paths. Tried before the 404. `ctx`: the request's,
+   * for work that outlives the answer (`ember.refresh`'s background feed refreshes).
+   */
+  fetch?(request: Request, env: EmberEnv, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<Response | null | undefined> | Response | null | undefined;
   /**
    * Key rotation (`ember keys rotate --jwt`, admin `POST /api/_ember/keys/rotate`): retire the current JWT signing
    * key(s) and mint a new one; returns the new public JWKS (old keys stay published for their grace period) and

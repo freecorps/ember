@@ -609,7 +609,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         url = unmount(url, basePath);
         // Auth goes to its hook untouched: rewriting the request would move its body (a sign-in POST) into the copy.
         if (url.pathname === "/api/auth" || url.pathname.startsWith("/api/auth/")) {
-          const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env) : null;
+          const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env, ctx) : null;
           return authResponse ?? error(404, "not_found", "not found");
         }
         // A WebSocket upgrade is left as it came (the `/ws` branch builds its own request for the shard): workerd
@@ -907,7 +907,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       }
 
       // Auth routes (`/api/auth/*` with @freecorps/ember-auth): the hook returns null for paths it does not own.
-      const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env) : null;
+      const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env, ctx) : null;
       if (authResponse) return authResponse;
 
       return error(404, "not_found", "not found");
