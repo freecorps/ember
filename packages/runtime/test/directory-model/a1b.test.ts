@@ -36,7 +36,7 @@ describe("A1b seeded bugs (each must produce a counterexample within 30 s)", () 
     [34, /I14: m2 ran before m1|BB1/],
     // Slice 4c (X-M1, AA1): the 4c client resets its reconnection attempt at `ready` after a 1013 close.
     ["4c-reset", /4c: the reconnection attempt was reset across ready after a 1013 close|4c: a slowed client's ready changed its reconnection attempt/],
-    // Slice 4c: a slowed client's `ready` lowers its attempt by one (CodeRabbit r4838031066).
+    // Slice 4c: a slowed client's `ready` lowers its attempt from 2 to 1 (CodeRabbit r4838031066, r4839136984).
     ["4c-dec", /4c: a slowed client's ready changed its reconnection attempt/],
     // Slice 4c: a client that ignores the 1013 close code; only the across-closes check sees it (re-check N2).
     ["4c-noslow", /^4c: the reconnection attempt was reset across ready after a 1013 close$/],
@@ -57,6 +57,9 @@ describe("A1b seeded bugs (each must produce a counterexample within 30 s)", () 
     }
     expect(found, `seeded bug ${bug} produced no counterexample: the model is too weak`).not.toBeNull();
     expect(found!.property).toMatch(property);
+    // "4c-dec" seeds only the 2 → 1 decrement (1 → 0 is a reset, "4c-reset"'s): its counterexample ends at a slowed
+    // client's `ready` from attempt 2 (CodeRabbit r4839136984).
+    if (bug === "4c-dec") expect(found!.trace.slice(-2).join("\n")).toMatch(/wait-ready att2 slowed[^\n]*\n {2}step {2}client:ready\n\s*client\{[^}]*\bopen att1 slowed/);
     console.log(`seeded bug ${bug}: ${found!.property} (${found!.trace.length - 1} steps, ${Math.round(performance.now() - t0)} ms)`);
   });
 

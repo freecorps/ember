@@ -94,8 +94,8 @@ export const A1B_F: A1bBounds = { up: 2, down: 2, pend: 2 };
  * mutation on a socket that held before the eviction runs first: I14); 30 (held mutations in memory only, no `hold`:
  * after an eviction the socket is never closed: liveness); 34 (the drop of a cut socket's frames keyed on the gate state
  * instead of its cut marker: BB1, I14); "4c-reset" (a 4c client that resets its reconnection attempt at `ready` after a
- * 1013 close: the 4c check) and "4c-dec" (one that lowers it by one there: the exact-attempt check, CodeRabbit
- * r4838031066); "4c-noslow" (one that ignores the 1013 close code, so the next `ready` resets the attempt with no
+ * 1013 close: the 4c check) and "4c-dec" (one that lowers it from 2 to 1 there: the exact-attempt check, CodeRabbit
+ * r4838031066, r4839136984); "4c-noslow" (one that ignores the 1013 close code, so the next `ready` resets the attempt with no
  * slowed flag to check: the across-closes check, `att` against the ghost count of 1013 closes); "hub-early" (a hub that forwards this tab's attempt while the left member's is still unanswered and
  * records it queued: the outstanding-attempt check, CodeRabbit r4838031050).
  */
@@ -340,9 +340,10 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
         st.sock = OPEN;
         const before = st.att;
         // v0.10.0 resets the backoff at every `ready`; 4c keeps it after a 1013 close (slice 4c).
-        // Seeded bug "4c-reset": the 4c client resets it anyway (v0.10.0's rule); "4c-dec" lowers it by one.
+        // Seeded bug "4c-reset": the 4c client resets it anyway (v0.10.0's rule); "4c-dec" lowers it from 2 to 1 only
+        // (from 1 it would reach 0, a reset "4c-reset" already seeds: CodeRabbit r4839136984).
         if (!v4c || !st.sl || bugs.has("4c-reset")) st.att = 0;
-        else if (bugs.has("4c-dec")) st.att = Math.max(0, st.att - 1);
+        else if (bugs.has("4c-dec") && st.att === 2) st.att = 1;
         // The exact attempt: a slowed 4c client's `ready` leaves it as it was.
         if (v4c && st.sl && st.att !== before) st.v |= V_4C;
       });
