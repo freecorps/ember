@@ -69,4 +69,44 @@ describe("A1b seeded bugs (each must produce a counterexample within 30 s)", () 
     const s = run(["client:send m1", "shard:recv m1@cur", "gate:period ends", "gate:period's attempt failed", "client:recv close 1013@cur", "client:connect", "client:ready"]);
     expect(s.att).toBe(1); // kept across ready; the seeded "4c-reset" row shows the search catches a reset
   });
+  test("hub: the left member's answer still in `down` keeps this tab's attempt queued; a send after it is valid (CodeRabbit r4839057786)", () => {
+    type St = ReturnType<ReturnType<typeof a1bModel>["initial"]>[number];
+    type M = ReturnType<typeof a1bModel>;
+    // The reloaded tab: the left member's m1 out on the shared socket (held while the in-shard attempts run), m2 not
+    // out. The hub path's app outcomes are fixed to success.
+    const pick = (model: M) => model.initial().find((s) => s.slot[0] === 1 && s.slot[1] === 0 && s.g === 1)!;
+    const step = (model: M, st: St, l: string) => model.steps(st).find((x) => x.label === l)?.next ?? (() => { throw new Error(`${l} not enabled in ${model.show(st)}`); })();
+    const m1Up = (st: St) => st.up.filter((u) => (u & 3) === 1).length;
+    const hubEarly = (model: M, st: St) => model.invariant(st)?.startsWith("AA1: the hub sent") === true;
+    for (const client of ["v0.10.0", "4c"] as const) {
+      const model = a1bModel({ client, path: "hub" });
+      expect(pick(model), client).toBeDefined();
+      // The shard registers and runs the left member's m1: its answer is in `down`, not yet at the hub.
+      const answered = step(model, pick(model), "gate:registered");
+      expect([answered.down.length, answered.ho[0], m1Up(answered)]).toEqual([1, 1, 0]);
+
+      // (a) This tab sends m1 while that answer is in `down`: the hub queues it (slot LQ), nothing goes out.
+      let st = step(model, answered, "client:send m1");
+      expect([st.slot[0], st.ho[0], m1Up(st), hubEarly(model, st)]).toEqual([3, 1, 0, false]);
+      // No step sends it before the hub has the answer.
+      for (const x of model.steps(st)) if (!x.label.startsWith("client:recv mres m1")) expect([x.label, m1Up(x.next), hubEarly(model, x.next)]).toEqual([x.label, 0, false]);
+      // The answer (a success) settles this tab's m1 from it, with no attempt of its own.
+      st = step(model, st, "client:recv mres m1 ok@cur");
+      expect([st.c[0], st.slot[0], st.ho[0], m1Up(st), st.v, model.invariant(st)]).toEqual([3, 0, 0, 0, 0, null]);
+
+      // (b) The answer reaches the hub first: this tab's send goes out, a valid send, and settles m1 from the dedup row.
+      st = step(model, answered, "client:recv mres m1 ok@cur");
+      expect([st.c[0], st.slot[0], st.ho[0]]).toEqual([1, 0, 0]);
+      st = step(model, st, "client:send m1");
+      expect([st.slot[0], st.ho[0], m1Up(st), st.v, model.invariant(st)]).toEqual([2, 1, 1, 0, null]);
+      st = step(model, st, "shard:recv m1@cur");
+      st = step(model, st, "client:recv mres m1 ok@cur");
+      expect([st.c[0], st.slot[0], st.ho[0], st.v, model.invariant(st)]).toEqual([3, 0, 0, 0, null]);
+
+      // (a) with the seeded "hub-early": the send while the answer is in `down` is the violation.
+      const bugged = a1bModel({ client, path: "hub" }, new Set(["hub-early"]));
+      const early = step(bugged, step(bugged, pick(bugged), "gate:registered"), "client:send m1");
+      expect([m1Up(early), hubEarly(bugged, early)]).toEqual([1, true]);
+    }
+  });
 });
