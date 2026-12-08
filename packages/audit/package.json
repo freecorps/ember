@@ -46,7 +46,7 @@
     "access": "public"
   },
   "scripts": {
-    "test": "vitest run && vitest run -c vitest.workerd.config.ts"
+    "test": "vitest run && vitest run -c vitest.workerd.config.ts --project audit && vitest run -c vitest.workerd.config.ts --project budget"
   },
   "dependencies": {
     "@freecorps/ember-server": "workspace:*",
