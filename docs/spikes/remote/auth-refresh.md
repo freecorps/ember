@@ -35,7 +35,7 @@ It takes the heavy lock (`/tmp/ember-heavy.lock`) for the run, deploys with the 
 - **Envelope:** ≤ 240,000 requests in all (asserted by the script before it starts), ≈ $0.10, `ember-bench-*` only,
   teardown verified by listing the account.
 
-`*.workers.dev` has no Cache API: this run measures the isolate tier only. The colo tier, the colo grant and the
+`*.workers.dev`'s Cache API stores nothing, and the Worker builds no colo tier there: this run measures the isolate tier only. The colo tier, the colo grant and the
 cookie transport are measured by the custom-domain proof drafted for
 [#283](https://github.com/freecorps/ember/issues/283) (the note's §12 draft).
 

@@ -19,7 +19,7 @@
 //                         every agent records per watched session its last 200 and first 401.
 //   destroy    as auth-r7.ts: `ember destroy`, the load generator deleted, the account listed for `ember-bench-*`.
 //   analytics  Cloudflare's numbers per step: Worker requests per second and CPU, Auth DO requests and CPU.
-// The envelope (§12): ≤ 240,000 requests, ≈ $0.10. `*.workers.dev` has no Cache API, so this proof measures the
+// The envelope (§12): ≤ 240,000 requests, ≈ $0.10. `*.workers.dev`'s Cache API stores nothing (the Worker builds no colo tier there), so this proof measures the
 // isolate tier; the colo tier and the colo grant are for the custom-domain proof of #283.
 // Only `ember-bench-*` resources; synthetic users only (`@example.com`); secrets never printed; output redacted.
 
