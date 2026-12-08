@@ -47,6 +47,9 @@ describe("defineAuth: ember.refresh", () => {
     // claimsRollout: "auto" or a whole number of milliseconds (b5-1); a fraction of one is refused.
     expect(bad({ mode: "worker", claimsRollout: "fast" })).toThrow(/claimsRollout/);
     expect(bad({ mode: "worker", claimsRollout: 0.0005 })).toThrow(/claimsRollout .* whole milliseconds/);
+    // A whole number of milliseconds written in seconds, whatever the float: 1.001 s is 1,001 ms.
+    expect(authRefreshOptions(defineAuth({ ember: { refresh: { mode: "worker", claimsRollout: 1.001 } } }))?.claimsRollout).toBe(1_001);
+    expect(authRefreshOptions(defineAuth({ ember: { refresh: { mode: "worker", claimsRollout: "1.001s" } } }))?.claimsRollout).toBe(1_001);
     expect(bad({ mode: "worker", claimsVersion: 1.5 })).toThrow(/claimsVersion must be a whole number/);
     expect(bad({ mode: "worker", claimsVersion: "2" })).toThrow(/claimsVersion/);
     expect(bad({ mode: "worker", ignoreColumns: { member: ["x"] } })).toThrow(/ignoreColumns has no table "member"/);

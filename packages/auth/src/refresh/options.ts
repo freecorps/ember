@@ -110,7 +110,9 @@ export function refreshOptionsOf(ember: { refresh?: unknown; jwtTtl?: unknown } 
   for (const k of Object.keys(o)) if (!REFRESH_KEYS.has(k)) bad(` has no option ${JSON.stringify(k)}`);
   if (o.mode !== "do" && o.mode !== "worker") bad('.mode must be "do" or "worker"');
   const ms = (k: string, dflt: string, min: number, max = Number.MAX_SAFE_INTEGER): number => {
-    const v = authDurationMs(o[k] ?? dflt);
+    const raw = authDurationMs(o[k] ?? dflt);
+    // A whole number of milliseconds up to float error: 1.001 s is 1,001 ms, though 1.001 × 1000 is 1000.9999999999999.
+    const v = raw !== null && Math.abs(raw - Math.round(raw)) < 1e-6 ? Math.round(raw) : raw;
     if (v === null || !Number.isSafeInteger(v) || v < min || v > max) {
       bad(`.${k} must be a duration (a string like "10s" or a number of seconds) of whole milliseconds${max < Number.MAX_SAFE_INTEGER ? ` from ${min / 1000} to ${max / 1000} s` : min > 0 ? ", above 0" : ""}`);
     }
