@@ -818,13 +818,15 @@ async function measurePoint(run: string, users: number) {
     // The step's definitions (runStep): `served` = ok / offered, so skipped and late requests count as unserved;
     // `errorRate` = failed / offered. (A step bound by its own agents has already thrown in runStep.)
     const row = { u, offeredPerSec: +(offered / 56).toFixed(1), okPerSec: +(ok / 56).toFixed(1), served: offered ? +(ok / offered).toFixed(3) : 0, errorRate: offered ? +(failed / offered).toFixed(4) : 0, skipRate: offered ? +(skipped / offered).toFixed(4) : 0, gsP50: p50, ops: out };
+    // The stop is decided and saved with the row, before the budget check: a hard stop there must not leave a saturating
+    // row without `rampStopped`, or a resume would skip that row's u and step past the saturation point.
+    const stop = row.errorRate > 0.01 ? "errors > 1 %" : row.served < 0.95 ? "served < 95 % of the offered load" : baseP50 && p50 && p50 > 5 * baseP50 ? "gs p50 > 5 × the first step's" : null;
     pt.ramp.push(row);
-    await stepBudget(users, `${P}-C${u}`, "ramp");
+    if (stop) pt.rampStopped = `u=${u}: ${stop}`;
     say(`${P} ramp u=${u}: offered ${row.offeredPerSec}/s, ok ${row.okPerSec}/s (${(row.served * 100).toFixed(1)} %), gs p50 ${p50} ms`);
     flush();
-    const stop = row.errorRate > 0.01 ? "errors > 1 %" : row.served < 0.95 ? "served < 95 % of the offered load" : baseP50 && p50 && p50 > 5 * baseP50 ? "gs p50 > 5 × the first step's" : null;
+    await stepBudget(users, `${P}-C${u}`, "ramp");
     if (stop) {
-      pt.rampStopped = `u=${u}: ${stop}`;
       say(`${P} ramp stopped at u=${u} (${stop})`);
       break;
     }
