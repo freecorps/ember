@@ -100,7 +100,15 @@ export interface EmberAuthHook {
    * `GET /api/_ember/auth/status` (`ember keys status`): the grant key's state and the generation the key material is
    * wrapped under (docs/design/auth-refresh.md §4.3).
    */
-  status?(env: EmberEnv): Promise<{ grantKey: "ok" | "unreadable" | "absent"; wrappedUnder: number | null }>;
+  status?(env: EmberEnv): Promise<{
+    grantKey: "ok" | "unreadable" | "absent";
+    wrappedUnder: number | null;
+    /** `ember.refresh` mode "worker" (#217 b5, §11 row 10): the claims version record, live sessions, D-b22's rate. */
+    claimsVersion?: Record<string, unknown>;
+    sessions?: number;
+    reconfirmRate?: number;
+    beyondSupportedScale?: boolean;
+  }>;
   /**
    * `GET /api/_ember/keys/rotate-emergency` (`ember keys rotate --jwt --emergency --resume`): the Auth DO's current
    * public JWKS, read from it, never from a cached copy (an isolate's, or a cache in front of `/api/auth/jwks`).

@@ -1251,7 +1251,14 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
     try {
       // Called on the hook (never detached): an implementation may read `this`.
       const s = await auth.status(deps.env);
-      return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder });
+      // Worker refresh's fields (#217 b5), what `ember deploy` checks a claimsVersion bump against; nothing else.
+      const refresh = {
+        ...(typeof s.claimsVersion === "object" && s.claimsVersion !== null ? { claimsVersion: s.claimsVersion } : {}),
+        ...(typeof s.sessions === "number" ? { sessions: s.sessions } : {}),
+        ...(typeof s.reconfirmRate === "number" ? { reconfirmRate: s.reconfirmRate } : {}),
+        ...(typeof s.beyondSupportedScale === "boolean" ? { beyondSupportedScale: s.beyondSupportedScale } : {}),
+      };
+      return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder, ...refresh });
     } catch (e) {
       return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
     }
