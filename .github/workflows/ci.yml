@@ -48,6 +48,8 @@ jobs:
       test_runtime: ${{ steps.detect.outputs.test_runtime }}
       # Its own paths (scripts/ci-changes.mjs MODEL_PATHS), not the runtime suites' gate.
       test_directory_model: ${{ steps.detect.outputs.test_directory_model }}
+      # Its own paths too (scripts/ci-changes.mjs REPLICATED_MODEL_PATHS).
+      test_replicated_model: ${{ steps.detect.outputs.test_replicated_model }}
       test_cli: ${{ steps.detect.outputs.test_cli }}
       test_auth: ${{ steps.detect.outputs.test_auth }}
       test_e2ee: ${{ steps.detect.outputs.test_e2ee }}
@@ -165,6 +167,26 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - run: bun run --cwd packages/runtime test:model:job ${{ matrix.job }}
+
+  # The replicated tables' model check (docs/design/replicated-snapshots.md §12, #220): Node, one state machine, its own
+  # rows, one per job of packages/runtime/test/replicated-model/job.ts (each held under 2 minutes, every facet, seeded
+  # bug and masked seed in exactly one). Gated on its own paths (the model and the publisher, push and applier files it
+  # describes); required through `Check` when it runs. The weekly model-check.yml runs every job too.
+  test_replicated_model:
+    name: test (replicated-model, ${{ matrix.job }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_replicated_model != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # JOBS in packages/runtime/test/replicated-model/job.ts.
+        job: [core, push, push-restore, push-lineage, masked-14, masked-17, masked-22]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: bun run --cwd packages/runtime test:model:replicated ${{ matrix.job }}
 
   test_cli:
     name: test (cli ${{ matrix.shard }}/3)
@@ -289,6 +311,7 @@ jobs:
         pack,
         test_runtime,
         test_directory_model,
+        test_replicated_model,
         test_cli,
         test_auth,
         test_e2ee,

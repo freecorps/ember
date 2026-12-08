@@ -89,6 +89,22 @@ export const MODEL_PATHS = [
   /^packages\/runtime\/src\/replicated\.ts$/,
 ];
 
+/**
+ * The replicated tables' model check (#220, docs/design/replicated-snapshots.md §12; `bun run --cwd packages/runtime
+ * test:model:replicated <job>`) on its own paths, as MODEL_PATHS: the model imports none of the runtime's code, so it
+ * runs when the model or its runner changes, or a file whose protocol it describes: the publisher
+ * (replicated-publish.ts), today's push path and the targets' applier (replicated.ts, the server's replica.ts), and
+ * shard.ts, which wires them.
+ */
+export const REPLICATED_MODEL_PATHS = [
+  /^packages\/runtime\/test\/replicated-model\//,
+  /^packages\/runtime\/package\.json$/,
+  /^packages\/runtime\/src\/replicated-publish\.ts$/,
+  /^packages\/runtime\/src\/replicated\.ts$/,
+  /^packages\/runtime\/src\/shard\.ts$/,
+  /^packages\/server\/src\/replica\.ts$/,
+];
+
 /** Workspaces that have dedicated CI jobs outside `rest`. */
 export const DEDICATED_TEST_PACKAGES = new Set([
   "@freecorps/ember-runtime",
@@ -166,6 +182,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     pack: true,
     test_runtime: true,
     test_directory_model: true,
+    test_replicated_model: true,
     test_cli: true,
     test_auth: true,
     test_e2ee: true,
@@ -189,6 +206,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       pack: false,
       test_runtime: false,
       test_directory_model: false,
+      test_replicated_model: false,
       test_cli: false,
       test_auth: false,
       test_e2ee: false,
@@ -226,6 +244,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       pack: packOnlyChanged,
       test_runtime: false,
       test_directory_model: false,
+      test_replicated_model: false,
       test_cli: false,
       test_auth: false,
       test_e2ee: false,
@@ -277,6 +296,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
 
   const browserAffected = BROWSER_PACKAGES.filter(has);
   const model = normalized.some((f) => MODEL_PATHS.some((re) => re.test(f)));
+  const replicatedModel = normalized.some((f) => REPLICATED_MODEL_PATHS.some((re) => re.test(f)));
   const restAffected = packages
     .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && tested.has(p.name))
     .map((p) => p.name);
@@ -288,6 +308,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     pack,
     test_runtime: has("@freecorps/ember-runtime"),
     test_directory_model: model,
+    test_replicated_model: replicatedModel,
     test_cli: has("@freecorps/ember-cli"),
     test_auth: has("@freecorps/ember-auth"),
     test_e2ee: has("@freecorps/ember-e2ee"),
@@ -343,6 +364,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     pack: String(result.pack),
     test_runtime: String(result.test_runtime),
     test_directory_model: String(result.test_directory_model),
+    test_replicated_model: String(result.test_replicated_model),
     test_cli: String(result.test_cli),
     test_auth: String(result.test_auth),
     test_e2ee: String(result.test_e2ee),
