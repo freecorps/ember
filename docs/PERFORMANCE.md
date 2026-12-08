@@ -63,8 +63,10 @@ DO rows read and written, jobs, and requests, measured in each PR's counter test
 - **Offline (#155):** a frame settling mutations between updates: 3 commits → 1; cold record compared by fingerprint without reading rows.
 - **Auth DO at 1M users (B1, #217/#283, remote, N = 1, slice (b) and the rate limiter on):**
   - Auth DO CPU per operation at 10k / 50k / 1M users: `/get-session` 2.81 / 2.86 / 3.14 ms; DO-path refresh 2.79 / 3.04 / 3.18; sign-in 2.74 / 3.10 / 3.67; sign-up 3.99 / 4.16 / 5.18; `sensitive` check 0.25 / 0.29 / 0.32; limiter `consume` 0.26 / 0.42 / 0.35.
-  - One Auth DO saturates at 0.71 / 0.69 / 0.61 CPU-s/s under Q2's mix.
-  - Q2's switch rule gives (i), B = 1.06 against C / 2 = 0.31 at f = 4 with Q12.
+  - 1M against 50k: `/get-session` +10 %, refresh +5 %, sign-in +19 %, **sign-up +25 %** (over the "within 20 %" the note expected: the sign-up cost measured on a small table understates it at 1M users; no consequence for Q2, D-64), `sensitive` check +11 % on the real path (the isolated `lookupSession` call +27 %, for information).
+  - "DO time" is measured as Auth DO CPU (billed, unsampled); `activeTime` reads ≈ 1 s/s whenever a request is in flight. One Auth DO saturates at 0.71 / 0.69 / 0.61 CPU-s/s under Q2's mix, so the DO never reaches 0.9 s/s of CPU.
+  - Q2's switch rule gives (i), B = 1.06 against C / 2 = 0.31 CPU-s/s at f = 4 with Q12 (D-64).
+  - Rows written: 12 per seeded user (15 with profile sync's journal triggers); a sign-in 9 and a sign-up 22, each plus ≈ 3 for its limiter bucket, deleted later; a limiter `consume` ≈ 5; `/get-session`, refresh and a `sensitive` check 0.
   - Cost: 12.7M rows written, ≈ $13.34.
   - Details in `spikes/remote/auth-b1.md`.
 

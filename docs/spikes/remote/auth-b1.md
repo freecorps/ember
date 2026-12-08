@@ -23,10 +23,14 @@ N = 1, with slice (b) and Better Auth's rate limiter on, it measures:
 - **One Auth DO saturates at 0.61–0.71 CPU-s/s** under the full mix: about 310–380 operations/s of Q2's mix. The rest
   of a saturated DO's second is time CPU does not count.
 - **1M against 50k** (Appendix B's rule):
-  - t_r is within 20 % (+5 %), and so is t_si (+19 %); **t_su is not (+25 %)**;
-  - t_gs (+10 %) and t_se on the real `sensitive` path (+11 %) rise less than 20 %, so the case for the 10M run is
-    not made. The `lookupSession` call alone rose 27 %, but its 1M samples spread over ±16 %;
+  - t_r is within 20 % (+5 %), and so is t_si (+19 %); **t_su is not (+25 %)**, which has no consequence under the
+    rule (D-64);
+  - t_gs (+10 %) and t_se on the real `sensitive` path (+11 %) rise less than 20 %, so **the 10M-user run is not
+    triggered** (D-64). The `lookupSession` call alone rose 27 %, a component microbenchmark reported for
+    information only;
   - C fell 12 %.
+- **Accepted as D-64 on #250**: verdict (i), and the six ill-defined points decided as in "Ill-defined points, as
+  decided".
 - **Cost: 12,718,841 rows written, ≈ $13.34** by Cloudflare's own counters, under the hard stop of 13M rows or
   $15. Each seeded user cost 12 rows, not the ≈ 9 of §18, so the ≈ 10M / $11 estimate was low by about a quarter.
   Teardown verified.
@@ -282,9 +286,9 @@ note's unit, R7's 390 refreshes/s ≈ 1 DO-s/s. k is the measured value over §1
 - At 10k the estimates hold (k = 0.99–1.54). At 1M every operation costs 1.4–2.0× the estimate.
 - Q2's margin needed the opposite for (ii): costs about 2.1× **lower** than estimated with Q12, 4.6× without. In the
   note's unit, B at 1M is 1.73 DO-s/s with Q12 (the note's 1.04 at k = 1) and 3.83 without (the note's 2.23).
-- The note's 2.9 ms for `/get-session` includes a `consume` that does not happen on `main` (see "Ill-defined"). The
-  measured `/get-session` is a grant-issuing session read, which costs what a refresh costs: 3.14 against 3.18 ms CPU
-  at 1M.
+- The note's 2.9 ms for `/get-session` includes a `consume` that does not happen on `main` (see "Ill-defined
+  points, as decided", 6). The measured `/get-session` is a grant-issuing session read, which costs what a refresh
+  costs: 3.14 against 3.18 ms CPU at 1M.
 
 ### Against R7
 
@@ -318,31 +322,44 @@ above R7's numbers.
 - **Mix.** The ramp's `sensitive` part was `lookupSession` alone, not the full JWT path, which costs the same at the
   DO (0.248 vs. 0.240 at 10k). The ramp had no `consume` for `/get-session`, as on `main`.
 
-## Ill-defined or changed in Appendix B and Q2
+## Ill-defined points, as decided (D-64)
 
-- **`/get-session` is not rate-limited on `main`.** §1 counts a `consume` for every `/api/auth/*` request,
-  `/get-session` included, and Q12 keeps it ("t_gs is the limiter's `consume` alone"). But #287 exempts
-  `/get-session`, `/token` and `/ok` by default (`RATE_LIMIT_EXEMPT_PATHS`). So the measured t_gs has no `consume`,
-  and Q12 as shipped would leave nothing per launch on the DO beyond its fallback. B1 counts the `consume` anyway, as
-  the note does: B at 1M with t_gs = 0 would be 0.90, still 2.9× over.
-- **"DO time" has no counter.** §1's 2.56 ms is wall time at R7's ceiling. Cloudflare reports per-object CPU
-  (billed, unsampled) and `activeTime`, which measures presence, not work. B1 measures CPU and C in CPU, so the rule
-  is unit-free. **"Until DO time passes 0.9 DO-s/s" cannot be reached in CPU**: the DO saturates at 0.61–0.71. B1's
-  ramp stops when the DO stops serving its load (< 95 %).
-- **t_si and t_su.** Appendix B does not say whether they include the session's first grant; §1's 7.9 ms does. B1
-  reports both, and both give (i).
-- **t_se.** "A `sensitive` check" is the Auth DO's `lookupSession` on the real JWT path. Measured alone it rose 27 %,
-  and on the real path 11 %. The 20 % trigger for the 10M run depends on which one is meant. B1 takes the real path,
-  so the 10M run is not triggered, but the margin to the trigger is thin.
-- **The pass/fail rule's failure branch.** t_su rose 25 % against 50k, over the 20 % Appendix B expects. Appendix B
-  gives no consequence for it: Q2's rule uses B1's numbers whatever their distance from 50k. It does mean the
-  envelope's sign-up cost understates the cost at scale.
-- **§18's rows.** ≈ 9 rows per seeded user is 12 measured: user, account and session rows with every index, the
-  session `expiresAt` index included. It is 15 with profile sync's journal triggers, which write and delete one
-  journal row per imported user. So B1's "seed ≈ 9M" was ≈ 11.4M at 1M, and B2 and B3's seeding estimates are low by
-  the same third. Traffic rows also differ: a sign-in writes 9 rows, a sign-up 22, and each leaves ≈ 3 more for the
-  limiter's deferred prune. A `consume` writes ≈ 5.
-- **The peak factor f** stays an assumption (RB5-9). The verdict does not depend on it: see "Robustness".
+B1 found six points that Appendix B and Q2 leave open. The manager accepted verdict (i) as D-64 on #250 and decided
+each point as below; the note records them in Appendix B, "B1 as run".
+
+1. **The 10M-user run is not triggered.** Appendix B triggers it only on t_gs or t_se rising over 20 % against 50k.
+   t_gs rose 10 %, and t_se 11 % on the real `sensitive` path (`se`: the JWT verified by an app shard, then the Auth
+   DO's `lookupSession` over RPC). **The real path is the measure that counts.** The isolated `lookupSession` call
+   (`lk`, +27 %, with its 1M samples spread over ±16 %) is a component microbenchmark, reported for information only.
+2. **t_su +25 % has no consequence.** It exceeds Appendix B's expected "within 20 %", but Q2's switch rule uses B1's
+   numbers whatever their distance from 50k, and under (i) sign-ups divide across auth shards. It is recorded as a
+   measured fact in `docs/PERFORMANCE.md`: the envelope's sign-up cost understates the cost at 1M users.
+3. **"DO time" is measured as CPU-s/s.** The platform has no counter for the time a DO is busy: `activeTime` reads
+   ≈ 1 s/s whenever a request is in flight, so it measures presence, not work. B1 measures each operation as the Auth
+   DO's billed CPU (`durableObjectsPeriodicGroups.cpuTime`, unsampled). **C is the saturation point in the same unit,
+   0.61–0.71 CPU-s/s** under the full mix (served < 95 % of the offered load). **B is in CPU-s/s too**, from the
+   per-operation CPU, and the rule compares it with C / 2 in CPU-s/s, so it does not depend on how CPU maps to wall
+   time. **Appendix B's "until DO time passes 0.9 DO-s/s" is not reachable as CPU**: a saturated DO spends ≈ 30–40 %
+   of its second on what CPU does not count (storage I/O, the input and output gates, the RPC transport). §1's
+   2.56 ms is wall time at R7's ceiling, so only the k factors, which convert CPU to the note's DO-s/s through the
+   measured C, depend on that mapping.
+4. **t_si and t_su include the session's first grant.** Appendix B does not say; §1's 7.9 ms does. The reading used
+   for the verdict adds one t_r to each (a client gets its first grant on its first `/token` or `/get-session`
+   after signing in or up): B = 1.06 at 1M. The bare reading, without it, gives B = 0.90. **Both give (i).**
+5. **Rows per seeded user: 12, or 15 with profile sync**, against §18's ≈ 9. Twelve is the user, account and session
+   rows with every index, the session `expiresAt` index included; profile sync's journal triggers add 3 (a journal
+   row written and deleted per imported user, with its index). B1's seeding at 1M was ≈ 11.4M rows, not ≈ 9M; §18's
+   arithmetic and B2's seeding are corrected with this figure. **The limiter's rows per operation**, measured: a
+   sign-in writes 9 rows and a sign-up 22, each plus ≈ 3 deferred (its `rateLimit` bucket and two index entries,
+   deleted later in bulk when another bucket's window restarts: `packages/auth/src/ddl.ts:133`), and one `consume`
+   writes ≈ 5. A `/get-session`, a `/token` and a `sensitive` check write none.
+6. **`/get-session` has no `consume` on `main`.** #287 exempts `/get-session`, `/token` and `/ok` from the limiter by
+   default (`RATE_LIMIT_EXEMPT_PATHS`, `packages/auth/src/options.ts`). §1 counts a `consume` for every
+   `/api/auth/*` request, and Q12 keeps it ("t_gs is the limiter's `consume` alone"). **B counts it anyway, as the
+   note does**: t_gs with Q12 = 0.353 ms, the measured `consume`. With t_gs = 0, B at 1M would be 0.90 against
+   0.31, still 2.9× over.
+
+The peak factor f stays an assumption (RB5-9). The verdict does not depend on it: see "Robustness".
 
 ## The run
 
