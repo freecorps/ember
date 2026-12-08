@@ -166,7 +166,13 @@ export function emberAuthLazy(
       refreshStats = p.stats;
       return p;
     });
-    refresh = { s, path };
+    const entry = { s, path };
+    refresh = entry;
+    // A failed import (or a throw in `sharedRefreshPath`) is not cached: that request fails, the next one tries again
+    // (every request past the gate goes through here in this mode, so a cached rejection would fail them all).
+    path.catch(() => {
+      if (refresh === entry) refresh = null;
+    });
     return path;
   };
   /** The DO path for a request past the gate and the password plan: the refresh path in `worker` mode. */
