@@ -65,7 +65,12 @@ if (r.status === "granted") {
   Concurrent `getSession()` calls share one `/get-session`, and a `fetchToken()` made meanwhile (the app start) waits
   for it and takes the JWT Better Auth sends in `set-auth-jwt` instead of calling `/token` too (only while the session
   the request was sent with is still the current one). Binding the same client and auth client twice (`createEmberClient`
-  plus `useEmberAuthToken`) calls `setAuth` once per change.
+  plus `useEmberAuthToken`) calls `setAuth` once per change. `request(path, init)` calls any Better Auth endpoint; a
+  2xx answer that re-issues the signed-in session (`change-password` with `revokeOtherSessions`: a new token in
+  `set-auth-token`, naming the same user) is adopted in place: the new token is stored, the held grant dropped, and no
+  identity change fires, so sockets and queries stay as they are. Another user's session, a same-value slide or a late
+  answer for a session signed out meanwhile changes nothing; a device that has not learned its user yet (no
+  `getSession()` or JWT since launch) keeps its token.
 - `useEmberAuthToken(authClient)`: `isLoading`, `isAuthenticated` and the auth state for React.
 - `registerForPush(options?)`: asks for permission, registers Android channels and notification categories, and returns
   `{ status: "granted", token, provider: "expo" | "apns" | "fcm", platform, environment?, publicKey? }`, `denied`
