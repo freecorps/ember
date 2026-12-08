@@ -39,6 +39,8 @@ function runtime(legacy: string[]) {
     /** The layout the deployed version carries (the secret). */
     deployed: false,
     held: 3,
+    /** Groups the buckets hold that the root's occupancy misses (verify's `unoccupied`). */
+    unoccupied: [] as string[],
     calls: [] as string[],
     /** Throws on the call whose label matches (once). */
     failOn: null as string | null,
@@ -68,11 +70,11 @@ function runtime(legacy: string[]) {
         return answer("verify:legacy", { ok: true, ...hash(ok), next: null, maxRowid: maxRowid(), read: rows.size, invalid: [...rows.values()].filter((r) => !valid(r.shard)).map((r) => r.shard) });
       }
       if (!s.rootRecord) return fail("verify:buckets", "not_adopted");
-      return answer("verify:buckets", { ok: true, ...hash([...s.buckets].map(([shard, at]) => ({ shard, at }))), held: s.held, next: null, dirDoId: s.dirDoId, state: s.state });
+      return answer("verify:buckets", { ok: true, ...hash([...s.buckets].map(([shard, at]) => ({ shard, at }))), held: s.held, unoccupied: s.unoccupied, next: null, dirDoId: s.dirDoId, state: s.state });
     }
     if (url.pathname !== "/api/_ember/shards/migration") throw new Error(`unexpected ${url.pathname}`);
     if (init?.method !== "POST") {
-      return answer("status", { ok: true, layout: s.rootRecord ? "buckets" : "global", n: s.rootRecord?.n ?? null, incarnation: s.rootRecord?.incarnation ?? null, root: "decided", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: s.state, keepLegacy: s.keep });
+      return answer("status", { ok: true, layout: s.rootRecord ? "buckets" : "global", n: s.rootRecord?.n ?? null, incarnation: s.rootRecord?.incarnation ?? null, root: "decided", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: s.state, keepLegacy: s.keep, moved: s.marker });
     }
     if (body.start) {
       if (s.rootRecord && s.rootRecord.incarnation !== body.incarnation) return fail("start", "bad_request", 400);
@@ -83,6 +85,8 @@ function runtime(legacy: string[]) {
       return answer("start", { ok: true, lossy: s.lossy, record: { layout: "buckets", ...s.rootRecord } });
     }
     if (body.copy) {
+      // A stale run's copy: the root holds another incarnation, or none (the buckets refuse its imports).
+      if (s.rootRecord?.incarnation !== body.incarnation) return fail("copy", "directory_unavailable", 503);
       const after = Number(body.after);
       const batch = [...rows].filter(([id]) => id > after).slice(0, 4);
       if (!batch.length) return answer("copy", { ok: true, next: null, copied: 0, quarantined: [] });
@@ -95,6 +99,7 @@ function runtime(legacy: string[]) {
     }
     if (body.open) {
       if (!s.deployed) return fail("open", "not_deployed");
+      if (body.incarnation !== s.rootRecord?.incarnation) return fail("open", "bad_request", 400);
       if (body.maxRowid !== maxRowid()) return fail("open", "rowid_moved");
       s.state = "open";
       s.marker = true;
@@ -102,10 +107,16 @@ function runtime(legacy: string[]) {
       return answer("open", { ok: true, lossy: s.lossy, record: { layout: "buckets", ...s.rootRecord }, maxRowid: maxRowid() });
     }
     if (body.abort) {
-      if (s.state === "open") return fail("abort", "directory_open");
+      if (s.marker || s.state === "open") return fail("abort", "directory_open");
+      if (s.rootRecord && s.rootRecord.incarnation !== body.incarnation) return fail("abort", "bad_request", 400);
       s.rootRecord = null;
       s.state = null;
-      return answer("abort", { ok: true, aborted: true });
+      // The buckets in pages of 16 (the runtime's are 32): everything the copy wrote.
+      const from = Number(body.from ?? 0);
+      const end = Math.min(Number(body.n), from + 16);
+      if (from === 0) s.buckets.clear();
+      s.calls.push(`abort:${from}`);
+      return answer("abort", { ok: true, next: end < Number(body.n) ? end : null });
     }
     if (body.dropLegacy) {
       s.keep = false;
@@ -268,6 +279,11 @@ describe("migrate, start to finish (§9.1)", () => {
     await expect(w.run()).rejects.toThrow(/verify failed: the legacy table holds 2 row\(s\)[\s\S]*the buckets 1/);
     expect(w.rt.s.state).toBe("closed");
     drop = false;
+    // A group the buckets hold that the root's occupancy misses (#351 m1): the reader would skip it.
+    w.rt.s.unoccupied = ["org@3"];
+    await expect(w.run()).rejects.toThrow(/occupancy misses 1 group\(s\) the buckets hold \(org@3\)/);
+    expect(w.rt.s.state).toBe("closed");
+    w.rt.s.unoccupied = [];
     w.rt.s.dirDoId = "root-2";
     await expect(w.run()).rejects.toThrow(/identity changed since start/);
     expect(w.rt.s.state).toBe("closed");
@@ -350,26 +366,59 @@ describe("preconditions and the lock (§9.1 step 1, §4.1)", () => {
 });
 
 describe("--abort (§9.1 Abort) and --dry-run", () => {
-  it("before open: the previous version deployed, the root's record dropped, the registry cleared, sentinels deleted, the lock released; a re-run reuses n and the incarnation", async () => {
-    const w = await setup({ legacy: ["org:a"] });
-    w.rt.s.failOn = "copy";
-    await expect(w.run()).rejects.toThrow(/crash at copy/);
+  it("before open: the previous version deployed, the root and every bucket wiped, the registry cleared, sentinels deleted, the lock released; a re-run starts fresh (#351 B1, M2)", async () => {
+    const w = await setup({ legacy: ["org:a", "org:b", "user:x"] });
+    w.rt.s.failOn = "verify:legacy"; // the copy is done, the run stops before open
+    await expect(w.run()).rejects.toThrow(/crash at verify:legacy/);
+    expect(w.rt.s.buckets.size).toBeGreaterThan(0);
     const inc = (await w.record())!.incarnation;
     // A crashed abort (the root unreachable) resumes: the version is not deployed twice.
     w.rt.s.failOn = "abort";
     await expect(w.run({ abort: true })).rejects.toThrow(/crash at abort/);
     expect((await w.record())!).toMatchObject({ step: "aborting", abortStep: 1 });
-    // The environment is mid-abort: its lock stays held (no deploy re-sends the layout meanwhile), and the log says how to resume.
+    // The environment is mid-abort: its lock stays held (no deploy re-sends the layout meanwhile), and the log says how to
+    // resume; a plain re-run says to finish the abort, never returns silently.
     expect((await w.env())!.op).not.toBeNull();
     expect(w.log.join("\n")).toMatch(/abort stopped at step 2 of 3; its lock stays held.*--abort --yes/);
+    await expect(w.run()).rejects.toThrow(/an abort is in progress \(step 2 of 3\): finish it with .*--abort --yes/);
+    w.rt.s.calls.length = 0;
     await w.run({ abort: true });
+    expect(w.rt.s.calls.filter((c) => c.startsWith("abort:"))).toEqual(["abort:0", "abort:16"]);
     expect(w.deploys.filter((d) => d.version)).toEqual([{ version: "v1" }]);
-    expect(w.rt.s.rootRecord).toBeNull();
+    expect(w.rt.s).toMatchObject({ rootRecord: null, state: null });
+    expect(w.rt.s.buckets.size).toBe(0);
     expect(await w.env()).toMatchObject({ layout: "global", n: null, incarnation: null, op: null });
     expect(await w.reg.exec("SELECT 1 FROM shards WHERE key = ?", SENTINEL_KEY)).toEqual([]);
     expect((await w.record())!).toMatchObject({ step: "aborted", incarnation: inc });
-    await w.run();
-    expect((await w.record())!).toMatchObject({ step: "done", incarnation: inc });
+    // M2: the legacy table changes after the abort (a restore of global:main): one row gone, one re-registered later.
+    const [gone] = [...w.rt.s.rows].find(([, r]) => r.shard === "org:b")!;
+    w.rt.s.rows.delete(gone);
+    w.rt.s.write("org:a"); // a later registeredAt in a new rowid (the fake keeps MIN on the bucket side)
+    w.rt.s.rows.delete([...w.rt.s.rows].find(([, r]) => r.shard === "org:a")![0]);
+    // A re-run starts fresh: ember.json's N (a different one), a new incarnation; the aborted run's copy is refused.
+    const rec = await w.run({ n: 64, paidPlan: true });
+    expect(rec).toMatchObject({ step: "done", n: 64, verified: { count: 2 } });
+    expect(rec!.incarnation).not.toBe(inc);
+    expect(await w.env()).toMatchObject({ layout: "buckets", n: 64, incarnation: rec!.incarnation });
+    const stale = await w.rt.fetchImpl("https://w/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ copy: true, n: 32, incarnation: inc, after: 0 }) });
+    expect(stale.status).toBe(503);
+  });
+
+  it("open applied but its answer lost: --abort deploys nothing and names migrate, which finishes the open (#351 M1)", async () => {
+    const w = await setup();
+    w.rt.s.failOn = "open"; // the fake applies open, then throws: the answer is lost
+    await expect(w.run({ acceptQuarantined: true })).rejects.toThrow(/crash at open/);
+    expect(w.rt.s).toMatchObject({ state: "open", marker: true });
+    expect((await w.record())!).toMatchObject({ step: "opening" });
+    await expect(w.run({ abort: true })).rejects.toThrow(/open was sent and may have run; run `ember shards directory migrate --env prod --yes` to finish it/);
+    expect(w.deploys.filter((d) => d.version)).toEqual([]);
+    // The plain re-run completes `open` idempotently (the runtime's reopen branch).
+    expect(await w.run({ acceptQuarantined: true })).toMatchObject({ step: "done" });
+    await expectDone(w);
+    // A record that lost `opening` (an older CLI) is caught by the runtime's state.
+    await w.reg.exec("UPDATE environments SET dir_migrate = json_set(json_remove(dir_migrate, '$.openedAt'), '$.step', 'verified') WHERE project = ? AND env = ?", P, E);
+    await expect(w.run({ abort: true })).rejects.toThrow(/the migration is open: there is no rollback/);
+    expect(w.deploys.filter((d) => d.version)).toEqual([]);
   });
 
   it("a run stopped before its bookmark never sent start: --abort asks nothing of the runtime, frees the lock", async () => {

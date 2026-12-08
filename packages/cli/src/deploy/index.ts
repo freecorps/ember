@@ -327,6 +327,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // `EMBER_E2EE_ALLOW` carries it: a shard the guard never asked does not apply the allowance.
   const e2eeArmToken = e2eeFlags.migration || e2eeFlags.downgrade ? randomBytes(16).toString("base64url") : undefined;
   // EMBER_E2EE_ALLOW is the deploy's own (`--allow-e2ee-*`, bound to this schema): never a var of ember.json.
+  if (env.config.vars && Object.hasOwn(env.config.vars, "EMBER_WORKERS_PLAN")) throw new Error("ember.json vars: EMBER_WORKERS_PLAN is set by ember deploy from ember.json's directory.paidPlan; remove it");
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_ALLOW_VAR)) throw new Error(`ember.json vars: ${E2EE_ALLOW_VAR} is set by ember deploy from --allow-e2ee-migration / --allow-e2ee-downgrade; remove it`);
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_SEEN_VAR)) throw new Error(`ember.json vars: ${E2EE_SEEN_VAR} is set by ember deploy (the app has used .e2ee()); remove it`);
   // EMBER_LOCAL_DEV marks `ember dev` (Better Auth's rate limiter off): never on a deployed Worker.
@@ -378,7 +379,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       // `--allow-e2ee-*`: bound to this schema version (the shards apply it only while migrating to it) and to the
       // shards the guard checked (#203: each recorded this deploy's arm token in its preflight).
       const allow = formatE2eeAllow(schemaVersion, e2eeFlags, e2eeArmToken);
-      const vars = { ...(version ? { EMBER_RUNTIME_VERSION: version } : {}), ...(env.config.vars ?? {}), ...(allow ? { [E2EE_ALLOW_VAR]: allow } : {}) };
+      // EMBER_WORKERS_PLAN (reserved, after ember.json's vars): the bucketed catalog's page caps (#351, 4b2-1).
+      const paid = resolveDirectory(project, env.name).paidPlan ? { EMBER_WORKERS_PLAN: "paid" } : {};
+      const vars = { ...(version ? { EMBER_RUNTIME_VERSION: version } : {}), ...(env.config.vars ?? {}), ...paid, ...(allow ? { [E2EE_ALLOW_VAR]: allow } : {}) };
       return Object.keys(vars).length ? { vars } : {};
     })(),
     ...(c.resources ? { resources: c.resources } : {}),

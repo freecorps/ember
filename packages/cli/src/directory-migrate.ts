@@ -29,7 +29,7 @@ export interface MigrateRecord {
   incarnation: string;
   /** The `dir_op` value of the run that holds the lock: a re-run finding it still held resumes as that holder. */
   holder?: string;
-  step: "locked" | "bookmarked" | "started" | "deployed" | "copied" | "verified" | "opened" | "done" | "aborting" | "aborted";
+  step: "locked" | "bookmarked" | "started" | "deployed" | "copied" | "verified" | "opening" | "opened" | "done" | "aborting" | "aborted";
   bookmark?: string;
   bookmarkAt?: number;
   /** The version deployed before the run (`--abort` deploys it again). */
@@ -102,8 +102,8 @@ const MOD = 1n << 128n;
 const addSum = (a: string, b: string) => ((BigInt(`0x${a}`) + BigInt(`0x${b}`)) % MOD).toString(16).padStart(32, "0");
 const ZERO = "0".repeat(32);
 
-type Status = { layout: string; n: number | null; incarnation: string | null; root: string; dirDoId: string | null; maxRowid: number; state?: string | null };
-type VerifyPage = { count: number; sum: string; next: number | null; maxRowid?: number; read?: number; invalid?: string[]; held?: number; dirDoId?: string; state?: string | null };
+type Status = { layout: string; n: number | null; incarnation: string | null; root: string; dirDoId: string | null; maxRowid: number; state?: string | null; moved?: boolean };
+type VerifyPage = { count: number; sum: string; next: number | null; maxRowid?: number; read?: number; invalid?: string[]; held?: number; unoccupied?: string[]; dirDoId?: string; state?: string | null };
 
 export async function readMigrateRecord(exec: RegistryExec, project: string, env: string): Promise<MigrateRecord | null> {
   const [r] = await exec("SELECT dir_migrate FROM environments WHERE project = ? AND env = ?", project, env);
@@ -143,12 +143,13 @@ export async function migrateCommand(deps: MigrateDeps, o: MigrateOptions): Prom
   if (!d) throw new MigrateError(`the registry has no environment ${where}: deploy it first`);
   let rec = await readMigrateRecord(exec, project, env);
   if (o.abort) return abort(deps, o, rec);
+  if (rec?.step === "aborting") throw new MigrateError(`${where}: an abort is in progress (step ${(rec.abortStep ?? 0) + 1} of 3): finish it with \`ember shards directory migrate --env ${env} --abort --yes\`, then migrate again`);
   if (rec?.step === "done" || (d.layout === "buckets" && (!rec || rec.step === "aborted"))) {
     log(`${where} is already bucketed${rec?.openedAt !== undefined ? ` (opened at ${iso(rec.openedAt)})` : ""}: nothing to do`);
     return rec;
   }
   const resuming = rec !== null && rec.step !== "aborted";
-  const n = resuming ? rec!.n : (rec?.n ?? o.n);
+  const n = resuming ? rec!.n : o.n;
   if (resuming && rec!.n !== o.n) log(`  note: resuming the recorded migration at N = ${rec!.n} (ember.json asks ${o.n}); abort it to change N`);
   if (!o.yes) {
     for (const l of migrateConsequences(env, n)) log(l);
@@ -157,8 +158,9 @@ export async function migrateCommand(deps: MigrateDeps, o: MigrateOptions): Prom
   const lock = await takeLock(deps, rec);
   try {
     const save = (patch: Partial<MigrateRecord>, stamp?: "bookmarkAt" | "pausedAt" | "openedAt") => saveRecord(deps, lock, (rec = { ...rec!, ...patch }), stamp).then((r) => (rec = r));
-    // An aborted run's n and incarnation are reused: its buckets' inert rows are overwritten idempotently (§9.1 "Abort").
-    if (!rec || rec.step === "aborted") rec = { n, incarnation: rec?.incarnation ?? `i${randomBytes(10).toString("hex")}`, step: "locked" };
+    // A completed abort left nothing behind (#351: the buckets wiped): a fresh run, with ember.json's N and a new
+    // incarnation, so the aborted run's stale requests are refused by the root and the buckets.
+    if (!rec || rec.step === "aborted") rec = { n, incarnation: `i${randomBytes(10).toString("hex")}`, step: "locked" };
     await save({ holder: lock.holder });
     // Preconditions, checked once the lock is held (§4.1 rule 1), until `start` changed something.
     if (rec.step === "locked" || rec.step === "bookmarked") await preconditions(deps, rec.n, o.paidPlan);
@@ -185,11 +187,11 @@ export async function migrateCommand(deps: MigrateDeps, o: MigrateOptions): Prom
       await deps.deploySecret({ holder: lock.holder, bundleHash: row.bundle_hash });
       await save({ step: "deployed" }, "pausedAt");
     }
-    for (let round = 0; rec.step === "deployed" || rec.step === "copied" || rec.step === "verified"; round++) {
+    for (let round = 0; rec.step === "deployed" || rec.step === "copied" || rec.step === "verified" || rec.step === "opening"; round++) {
       if (round >= MAX_ROUNDS) throw new MigrateError(`${where}: global:main's legacy table keeps growing during the migration (an older runtime still writes it); re-run once every instance runs the deployed version`);
       if (rec.step === "deployed") await copy(deps, rec, save);
       if (rec.step === "copied") await verify(deps, rec, o, save);
-      if (rec.step === "verified") await open(deps, lock, rec, o, save);
+      if (rec.step === "verified" || rec.step === "opening") await open(deps, lock, rec, o, save);
     }
     if (rec.step === "opened") {
       rec = await save({ step: "done" });
@@ -202,8 +204,9 @@ export async function migrateCommand(deps: MigrateDeps, o: MigrateOptions): Prom
       if (rec.quarantined?.length) log(`  ${rec.quarantined.length} quarantined name(s) stay in the registry: \`ember shards directory status --quarantine\``);
       if (!rec.keepLegacy) log("  global:main now deletes its legacy catalog table in batches");
       await deps.verifyDeploy?.();
+      return rec;
     }
-    return rec;
+    throw new MigrateError(`${where}: the migration record is at step ${rec.step}, which migrate cannot continue; see \`ember shards directory status\``);
   } catch (e) {
     // Nothing changed yet (preconditions, or the bookmark): the lock is freed. Later, it stays held (§9.1 "Abort").
     if (rec?.step === "locked") {
@@ -300,14 +303,14 @@ async function copy(deps: MigrateDeps, rec: MigrateRecord, save: (p: Partial<Mig
 }
 
 /** Sums every page of one side of `GET /shards/migration/verify`. */
-async function sumSide(admin: AdminTarget, side: "legacy" | "buckets"): Promise<{ count: number; sum: string; read: number; held: number; invalid: string[]; first: VerifyPage; last: VerifyPage }> {
+async function sumSide(admin: AdminTarget, side: "legacy" | "buckets"): Promise<{ count: number; sum: string; read: number; held: number; invalid: string[]; unoccupied: string[]; first: VerifyPage; last: VerifyPage }> {
   let at = 0;
-  let out = { count: 0, sum: ZERO, read: 0, held: 0, invalid: [] as string[] };
+  let out = { count: 0, sum: ZERO, read: 0, held: 0, invalid: [] as string[], unoccupied: [] as string[] };
   let first: VerifyPage | null = null;
   for (;;) {
     const p = await adminRequest<VerifyPage>(admin, "GET", `/api/_ember/shards/migration/verify?side=${side}&${side === "legacy" ? "after" : "from"}=${at}`);
     first ??= p;
-    out = { count: out.count + p.count, sum: addSum(out.sum, p.sum), read: out.read + (p.read ?? 0), held: out.held + (p.held ?? 0), invalid: [...out.invalid, ...(p.invalid ?? [])] };
+    out = { count: out.count + p.count, sum: addSum(out.sum, p.sum), read: out.read + (p.read ?? 0), held: out.held + (p.held ?? 0), invalid: [...out.invalid, ...(p.invalid ?? [])], unoccupied: [...out.unoccupied, ...(p.unoccupied ?? [])] };
     if (p.next === null) return { ...out, first, last: p };
     at = p.next;
   }
@@ -326,6 +329,7 @@ async function verify(deps: MigrateDeps, rec: MigrateRecord, o: MigrateOptions, 
   const buckets = await sumSide(deps.admin, "buckets");
   if (buckets.first.dirDoId !== rec.rootDoId) throw new MigrateError(`${where}: the directory root's identity changed since start (${String(buckets.first.dirDoId)}, recorded ${String(rec.rootDoId)}): its storage was reset and lost the closed state. Run migrate --abort --yes, then migrate again`);
   if (buckets.first.state !== "closed") throw new MigrateError(`${where}: the directory root is not closed (${String(buckets.first.state)}); run migrate --abort --yes, then migrate again`);
+  if (buckets.unoccupied.length) throw new MigrateError(`${where}: the directory root's occupancy misses ${buckets.unoccupied.length} group(s) the buckets hold (${buckets.unoccupied.slice(0, 10).join(", ")}): the reader would skip them after open. Nothing was opened; run migrate --abort --yes, then migrate again`);
   if (buckets.count !== legacy.count || buckets.sum !== legacy.sum) {
     throw new MigrateError(`${where}: verify failed: the legacy table holds ${legacy.count} row(s) (DocSetHash ${legacy.sum}), the buckets ${buckets.count} (DocSetHash ${buckets.sum}). Nothing was opened; re-run migrate (the copy is idempotent), or --abort`);
   }
@@ -339,9 +343,11 @@ async function verify(deps: MigrateDeps, rec: MigrateRecord, o: MigrateOptions, 
 
 /** Step 7: `open` (the W5 marker, the root `open`), then `opened_at`, the held count and the `flip:` loss when lossy. */
 async function open(deps: MigrateDeps, lock: DirectoryLock, rec: MigrateRecord, o: MigrateOptions, save: (p: Partial<MigrateRecord>, stamp?: "openedAt") => Promise<MigrateRecord>): Promise<void> {
+  // Recorded first: from here the runtime may have opened even if its answer is lost, so --abort refuses (#351 M1).
+  if (rec.step !== "opening") rec = await save({ step: "opening" });
   let r: { lossy: boolean };
   try {
-    r = await adminRequest<{ lossy: boolean }>(deps.admin, "POST", "/api/_ember/shards/migration", { open: true, maxRowid: rec.verified!.maxRowid, ...(o.keepLegacy ? { keepLegacy: true } : {}) });
+    r = await adminRequest<{ lossy: boolean }>(deps.admin, "POST", "/api/_ember/shards/migration", { open: true, incarnation: rec.incarnation, maxRowid: rec.verified!.maxRowid, ...(o.keepLegacy ? { keepLegacy: true } : {}) });
   } catch (e) {
     if (e instanceof AdminApiError && e.code === "rowid_moved") {
       deps.log("  global:main's legacy table grew after the verify: copying the tail and verifying again");
@@ -388,8 +394,16 @@ async function abort(deps: MigrateDeps, o: MigrateOptions, rec: MigrateRecord | 
     log(`${where}: no migration to abort`);
     return rec;
   }
-  if (rec.openedAt !== undefined || rec.step === "opened" || rec.step === "done") throw new MigrateError(`${where}: the migration is open: there is no rollback to the global layout after open (restore global:main from bookmark ${rec.bookmark ?? "-"} only with --allow-catalog-rollback)`);
-  if (!o.yes) throw new MigrateError(`--abort deploys the previously deployed version (${rec.previousVersion ?? "unknown"}) to 100% and returns ${where} to the global layout: pass --yes`);
+  const opened = `${where}: the migration is open: there is no rollback to the global layout after open (restore global:main from bookmark ${rec.bookmark ?? "-"} only with --allow-catalog-rollback)`;
+  if (rec.openedAt !== undefined || rec.step === "opened" || rec.step === "done") throw new MigrateError(opened);
+  // `open` may have run though its answer was lost (#351 M1): nothing is deployed before the runtime says it did not.
+  const finish = `; run \`ember shards directory migrate --env ${env} --yes\` to finish it`;
+  if (rec.step === "opening") throw new MigrateError(`${where}: the migration's open was sent and may have run${finish}`);
+  if (rec.step !== "locked") {
+    const s = await adminRequest<Status>(deps.admin, "GET", "/api/_ember/shards/migration");
+    if (s.moved === true || s.state === "open") throw new MigrateError(`${opened}${s.moved === true && rec.step !== "aborting" ? finish : ""}`);
+  }
+  if (!o.yes) throw new MigrateError(`--abort deploys the previously deployed version (${rec.previousVersion ?? "unknown"}) to 100%, wipes what the copy wrote, and returns ${where} to the global layout: pass --yes`);
   const lock = await takeLock(deps, rec);
   const save = (patch: Partial<MigrateRecord>) => saveRecord(deps, lock, (rec = { ...rec!, ...patch }));
   const was = rec.step;
@@ -405,9 +419,12 @@ async function abort(deps: MigrateDeps, o: MigrateOptions, rec: MigrateRecord | 
       }
       await save({ abortStep: 1 });
     }
-    // A run that stopped before its bookmark never sent `start`: the root holds nothing of it, so there is nothing to ask.
+    // The root's record, then every bucket's rows, 32 per call (#351 B1, M2). A run that stopped before its bookmark
+    // never sent `start`: the runtime holds nothing of it, so there is nothing to ask.
     if (rec.abortStep! < 2) {
-      if (was !== "locked") await adminRequest(deps.admin, "POST", "/api/_ember/shards/migration", { abort: true, incarnation: rec.incarnation });
+      for (let from: number | null = was === "locked" ? null : 0; from !== null; ) {
+        from = (await adminRequest<{ next: number | null }>(deps.admin, "POST", "/api/_ember/shards/migration", { abort: true, incarnation: rec.incarnation, n: rec.n, from })).next;
+      }
       await save({ abortStep: 2 });
     }
     if (rec.abortStep! < 3) {
@@ -421,7 +438,7 @@ async function abort(deps: MigrateDeps, o: MigrateOptions, rec: MigrateRecord | 
     log(`  the abort stopped at step ${(rec.abortStep ?? 0) + 1} of 3; its lock stays held so nothing deploys meanwhile. Re-run \`ember shards directory migrate --env ${env} --abort --yes\` to resume it.`);
     throw e;
   }
-  // The record keeps n and the incarnation: a re-run reuses them, so the buckets' inert rows are overwritten (§9.1).
+  // n and the incarnation stay for the record; a re-run starts fresh (the buckets are empty again).
   const out = await saveRecord(deps, lock, { n: rec.n, incarnation: rec.incarnation, step: "aborted", ...(rec.quarantined ? { quarantined: rec.quarantined } : {}) });
   await lock.release();
   log(`${where}: the migration was aborted; the environment is back in the global layout`);

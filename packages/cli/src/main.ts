@@ -869,16 +869,20 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values["discard-newer"] ? { discardNewer: true } : {}),
         ...(values["allow-catalog-rollback"] ? { allowCatalogRollback: true } : {}),
         catalogOpenedAt: async () => {
+          let rec: Awaited<ReturnType<typeof readMigrateRecord>>;
           try {
             const reg = await registry();
-            return (await readMigrateRecord((sql, ...p) => reg.exec(sql, ...p), project.config.project, env.name))?.openedAt ?? null;
+            rec = await readMigrateRecord((sql, ...p) => reg.exec(sql, ...p), project.config.project, env.name);
           } catch (e) {
             // No registry access: only a runtime that reports the global layout never moved its catalog. One that
             // predates the endpoint (404) cannot tell (it may be a rollback after the move): fail closed.
             const s = await directoryStatus({ url, adminToken }).catch(() => undefined);
             if (s && s.root !== "unknown" && s.layout === "global") return null;
-            throw e;
+            throw new Error(s === null ? "no registry access, and this runtime predates the migration endpoint: whether the shard catalog moved cannot be told" : (e as Error).message);
           }
+          // `open` sent, its answer not recorded (#351 M1): the move's time is unknown, so every bookmark may be before it.
+          if (rec?.step === "opening" && rec.openedAt === undefined) throw new Error("the migration's open was sent and may have run (finish it with `ember shards directory migrate --yes`)");
+          return rec?.openedAt ?? null;
         },
         ...(values.json ? { json: true } : {}),
         ...(values.concurrency ? { concurrency: Math.max(1, Number(values.concurrency) || 4) } : {}),
