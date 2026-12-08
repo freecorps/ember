@@ -245,6 +245,12 @@ export class EmberAuthClient {
 
   /** Calls any Better Auth endpoint (`path` under the base path) with the bearer session token. */
   async request<T = unknown>(path: string, init: { method?: string; body?: unknown; query?: Record<string, string>; fresh?: boolean } = {}): Promise<{ status: number; data: T; headers: Headers }> {
+    const { status, data, headers } = await this.exchange<T>(path, init);
+    return { status, data, headers };
+  }
+
+  /** `request`, plus `resetHere`: this answer carried the reset (an empty `set-auth-grant`) it applied. */
+  private async exchange<T>(path: string, init: { method?: string; body?: unknown; query?: Record<string, string>; fresh?: boolean }): Promise<{ status: number; data: T; headers: Headers; resetHere: boolean }> {
     await this.loaded;
     const method = init.method ?? (init.body === undefined ? "GET" : "POST");
     const headers: Record<string, string> = { accept: "application/json" };
@@ -280,8 +286,10 @@ export class EmberAuthClient {
     const grant = res.headers.get("set-auth-grant");
     // Empty, on any answer: the caller wrote its own rows. The grant and the cached JWT go (this answer's own JWT, below,
     // was minted after the write), and a `/token` sent before this is discarded (`mintJwt`).
-    if (grant === "" && sentSession && sentSession === this.sessionToken) this.dropGrant();
-    const current = sentSession !== null && sentSession === this.sessionToken && sentGen === this.resetGen;
+    const resetHere = grant === "" && !!sentSession && sentSession === this.sessionToken;
+    if (resetHere) this.dropGrant();
+    // Current: no reset since it was sent but its own (which it postdates).
+    const current = sentSession !== null && sentSession === this.sessionToken && sentGen + (resetHere ? 1 : 0) === this.resetGen;
     const jwt = res.headers.get("set-auth-jwt");
     if (jwt && current) this.jwt = { token: jwt, exp: jwtExpMs(jwt) };
     if (grant && res.ok && current && this.grants && (path === "/token" || path === "/get-session")) {
@@ -297,7 +305,7 @@ export class EmberAuthClient {
     if (!res.ok) {
       throw new AuthError(res.status, String(data?.code ?? `HTTP_${res.status}`), String(data?.message ?? res.statusText ?? "auth request failed"));
     }
-    return { status: res.status, data: data as T, headers: res.headers };
+    return { status: res.status, data: data as T, headers: res.headers, resetHere };
   }
 
   private dropGrant(): void {
@@ -421,13 +429,13 @@ export class EmberAuthClient {
     try {
       for (let tries = 0; ; tries++) {
         const gen = this.resetGen;
-        const r = await this.request<{ token?: string }>("/token", { fresh });
+        const r = await this.exchange<{ token?: string }>("/token", { fresh });
         const t = r.data?.token;
         if (!t) throw new AuthError(r.status, "NO_TOKEN", "auth: /token returned no token");
         if (session !== this.sessionToken) return t;
         // A reset arrived while it was in flight: its claims may predate the caller's write, so it is minted again; past
         // the budget it is answered but never cached (the next call mints).
-        if (gen !== this.resetGen) {
+        if (gen + (r.resetHere ? 1 : 0) !== this.resetGen) {
           if (tries < MAX_RESET_REMINTS) continue;
           return t;
         }

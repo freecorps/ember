@@ -16,7 +16,7 @@ interface Call {
  * A Better Auth with a refresh-mode Worker in front: `grants` on, `/token` and `/get-session` answer `set-auth-grant`
  * (`g<n>`); `/update-user` is the caller's own write (an empty `set-auth-grant`). `hold` parks the next `/token`.
  */
-function server(o: { grants: boolean; failWithGrant?: boolean; onToken?: (() => Promise<unknown>) | undefined }) {
+function server(o: { grants: boolean; failWithGrant?: boolean; onToken?: (() => Promise<unknown>) | undefined; resetJwt?: boolean; tokenResets?: boolean }) {
   const calls: Call[] = [];
   let n = 0;
   let held: { release: () => void } | null = null;
@@ -39,10 +39,11 @@ function server(o: { grants: boolean; failWithGrant?: boolean; onToken?: (() => 
           holdNext = false;
           await new Promise<void>((release) => (held = { release }));
         }
-        return json({ token }, grant());
+        return json({ token }, o.tokenResets ? { "set-auth-grant": "" } : grant());
       }
       case "/update-user":
-        return json({ status: true }, o.grants ? { "set-auth-grant": "" } : {});
+        // `resetJwt`: the answer also carries a JWT minted after the write (`set-auth-jwt`).
+        return json({ status: true }, o.grants ? { "set-auth-grant": "", ...(o.resetJwt ? { "set-auth-jwt": makeJwt("u1") } : {}) } : {});
       case "/sign-in/email":
         return json({ token: "sess-2", user: { id: "u2", email: "x@y.z" } }, { "set-auth-token": "sess-2" });
     }
@@ -141,6 +142,30 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     const b = await auth.fetchToken();
     expect(b).not.toBe(a); // the cache went with it
     expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", undefined]); // the next /token takes `no-grant` to the DO
+  });
+
+  it("keeps the reset answer's own set-auth-jwt (minted after the write): the next fetchToken mints nothing", async () => {
+    const s = server({ grants: true, resetJwt: true });
+    const auth = client(s);
+    await auth.ready();
+    await settle();
+    const a = await auth.fetchToken();
+    const r = await auth.request("/update-user", { body: { name: "n" } });
+    const own = r.headers.get("set-auth-jwt");
+    expect(own).toBeTruthy();
+    expect(await auth.fetchToken()).toBe(own);
+    expect(own).not.toBe(a);
+    expect(s.tokenCalls()).toHaveLength(1);
+  });
+
+  it("a /token answer that carries its own reset is kept and cached, not minted again", async () => {
+    const s = server({ grants: true, tokenResets: true });
+    const auth = client(s);
+    await auth.ready();
+    await settle();
+    const t = await auth.fetchToken();
+    expect(await auth.fetchToken()).toBe(t);
+    expect(s.tokenCalls()).toHaveLength(1);
   });
 
   it("discards a /token answer sent before a reset and mints again", async () => {
