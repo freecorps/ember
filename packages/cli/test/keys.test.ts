@@ -573,7 +573,7 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
   type Answer = Record<string, unknown>;
   const NEW = { kid: "new", kty: "OKP", crv: "Ed25519", x: "x".repeat(43) };
   /** A runtime with the feature (unless `features` says otherwise) whose /jwks keeps listing the deleted keys `stale` reads. */
-  function runtime(o: { features?: string[]; answer?: Answer | ((n: number) => Response); stale?: number; secret?: boolean; putFails?: boolean; listFails?: boolean; jwks404?: boolean; jwks404After?: number; cached?: boolean; doLater?: Array<Record<string, unknown>>; noRead?: boolean; secondReadFails?: "network" | 503 } = {}) {
+  function runtime(o: { features?: string[]; answer?: Answer | ((n: number) => Response); stale?: number; secret?: boolean; putFails?: boolean; listFails?: boolean; jwks404?: boolean; jwks404After?: number; cached?: boolean; doLater?: Array<Record<string, unknown>>; noRead?: boolean; secondReadFails?: "network" | 503; rotating?: boolean } = {}) {
     const calls: string[] = [];
     const puts: Record<string, string> = {};
     let jwksReads = 0;
@@ -602,6 +602,8 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
           return Response.json({ ok: false, error: { code: "unavailable", message: "try later" } }, { status: 503 });
         }
         if (doReads++ === 1 && o.doLater) doKeys = o.doLater;
+        // A rotation between every two reads: each read drops the keys the one before answered.
+        if (o.rotating && doReads > 1) doKeys = [{ kid: `r${doReads}` }];
         return Response.json({ ok: true, keys: doKeys, order: "newest-first" });
       }
       if (p === "/api/_ember/capabilities") return Response.json({ ok: true, level: 24, features: o.features ?? ["auth/status", "keys/rotate-once", "keys/rotate-emergency"] });
@@ -744,6 +746,14 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
     expect(rt.calls.filter((c) => c.startsWith("PUT"))).toHaveLength(2);
     expect(JSON.parse(rt.puts.EMBER_AUTH_JWKS!)).toEqual({ keys: [NEW] });
     expect(rt.logs.some((l) => /the Auth DO no longer has old1, old2: rewriting EMBER_AUTH_JWKS/.test(l))).toBe(true);
+  });
+
+  it("--resume against a DO that keeps dropping keys stops after 3 rewrites and says the secret was written", async () => {
+    const rt = runtime({ rotating: true });
+    const e = (await rt.run({ resume: true }).catch((x: unknown) => x)) as Error;
+    expect(rt.calls.filter((c) => c.startsWith("PUT"))).toHaveLength(4);
+    expect(e.message).toMatch(/EMBER_AUTH_JWKS was written, but the Auth DO keeps dropping keys it holds \(r4; rotations meanwhile\?\): run `ember keys rotate --jwt --emergency --resume` again once they stop/);
+    expect(e.message).not.toMatch(/nothing was/);
   });
 
   it("--resume whose check after the write fails says the secret was written but not verified, never that nothing changed (#323)", async () => {

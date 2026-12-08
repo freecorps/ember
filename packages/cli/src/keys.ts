@@ -537,7 +537,12 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, _slee
     const last = await read("after the rewrite", true);
     const gone = written.filter((k) => !last.keys.some((x) => String(x.kid) === k));
     if (!gone.length) break;
-    if (i === 3) throw new Error(`keys rotate --emergency --resume: the Auth DO keeps dropping keys EMBER_AUTH_JWKS holds (${gone.join(", ")}; rotations meanwhile?): run \`${RESUME}\` again once they stop`);
+    if (i === 3) {
+      throw new Error(
+        `keys rotate --emergency --resume: EMBER_AUTH_JWKS was written, but the Auth DO keeps dropping keys it holds (${gone.join(", ")}; rotations meanwhile?): ` +
+          `run \`${RESUME}\` again once they stop`,
+      );
+    }
     log(`  jwt: the Auth DO no longer has ${gone.join(", ")}: rewriting EMBER_AUTH_JWKS`);
     written = await write(last);
   }
