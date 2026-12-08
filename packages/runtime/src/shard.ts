@@ -279,7 +279,8 @@ export function runtimeSchemaAhead(stored: string | null): boolean {
 
 /**
  * The retirement marker `"<n>+catalog"` (docs/design/catalog.md §9.2, W5): `global:main`'s legacy catalog was retired
- * into the buckets. Accepted only on `global:main` (`shard`, its stored name) with `n` ≤ RUNTIME_SCHEMA: the runtime
+ * into the buckets. Nothing in this runtime writes it: slice 4b2′'s `open` will, once its migration has copied and
+ * verified the catalog. Accepted only on `global:main` (`shard`, its stored name) with `n` ≤ RUNTIME_SCHEMA: the runtime
  * schema to upgrade from is `n`, and the suffix is kept when the tables are upgraded. null anywhere else (no marker,
  * another shard, a newer `n`): the value is then read as today (a non-number refuses with `RuntimeSchemaTooNew`).
  */
@@ -1007,7 +1008,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private dirDeferred = false;
   private notApp = false;
   private appBooting: Promise<void> | null = null;
-  /** `global:main` carries the retirement marker `"<n>+catalog"` (W5): it refuses `shardDirectory` and `registerShard`. */
+  /**
+   * `global:main` carries the retirement marker `"<n>+catalog"` (W5; written only by 4b2′'s `open`): it refuses
+   * `shardDirectory`, `legacyPage` and `registerShard`.
+   */
   private catalogMoved = false;
   /** This object instance (a restart makes a new one): tells `restoreFinish` whether the object restarted. */
   private readonly instance = crypto.randomUUID();
@@ -2252,8 +2256,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * RPC (to `global:main`): a page of the legacy catalog (`ctx.shards.list` in the `global` layout), refused with
-   * `catalog-moved` after retirement (W5).
+   * RPC (to `global:main`): a page of the legacy catalog (`ctx.shards.list` in the `global` layout). The `catalog-moved`
+   * refusal (W5) is kept for slice 4b2′'s `open`, the one writer of the marker; nothing in this runtime sets it.
    */
   async shardDirectory(kind: string, opts: { cursor?: string | null; limit?: number } = {}): Promise<LegacyDirectoryPage> {
     this.setShardName(REPLICATED_SOURCE);
@@ -2266,7 +2270,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * RPC (to `global:main`) `legacyPage` (catalog §6.1): the legacy catalog across every kind, by full shard name (the
    * admin `kinds=all` stream in the `global` layout). It takes the caller's `p`: a reader without one is refused
-   * (`protocol`); after retirement it is refused with `catalog-moved` (W5).
+   * (`protocol`). Like `shardDirectory`, it keeps the `catalog-moved` refusal (W5) for slice 4b2′'s `open`, the one
+   * writer of the marker; nothing in this runtime sets it.
    */
   async legacyPage(o: { after?: string | null; limit?: number; p?: number } = {}): Promise<LegacyDirectoryPage> {
     this.setShardName(REPLICATED_SOURCE);
@@ -2281,8 +2286,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * W5 (docs/design/catalog.md §9.2): after retirement (`"<n>+catalog"`), `global:main`'s legacy table is a partial
-   * catalog, and this runtime has no bucket reader, so it refuses to serve it or to add to it. App traffic is served.
+   * W5 (docs/design/catalog.md §9.2): once slice 4b2′'s `open` writes the marker (`"<n>+catalog"`), `global:main`'s
+   * legacy table is a partial catalog that no longer grows, so a runtime refuses to serve it or to add to it. App traffic
+   * is served. Kept for that `open`; nothing in this runtime writes the marker.
    */
   private assertCatalogHere(): void {
     if (!this.catalogMoved) return;

@@ -81,7 +81,8 @@ export async function readCatalogPage(env: EmberEnv, layout: DirLayout | null, g
 
 /**
  * The legacy table alone (today's path): one kind through `shardDirectory`, every kind through `legacyPage` (which
- * takes the caller's protocol). A refusal of a retired catalog (`catalog-moved`, W5) is final, never retried.
+ * takes the caller's protocol). A refusal of a retired catalog (`catalog-moved`, W5, once 4b2′'s `open` writes the
+ * marker) is final, never retried.
  */
 async function legacyOnly(gm: LegacyReader, range: CatalogRange, o: { after: string | null; limit: number; budget: RpcBudget }): Promise<CatalogPage> {
   const page = await attempt(
