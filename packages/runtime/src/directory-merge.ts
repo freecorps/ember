@@ -136,7 +136,9 @@ function withTimeout<T>(p: Promise<T>, ms: number, name: string): Promise<T> {
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`${name} did not answer within ${ms} ms`)), ms);
   });
-  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+  return Promise.race([p, late]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
 }
 
 /** The merge's order: the full shard name under `kinds=all` (CR4), else the `(kind, key)` tuple. */
