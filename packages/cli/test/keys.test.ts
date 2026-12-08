@@ -573,7 +573,7 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
   type Answer = Record<string, unknown>;
   const NEW = { kid: "new", kty: "OKP", crv: "Ed25519", x: "x".repeat(43) };
   /** A runtime with the feature (unless `features` says otherwise) whose /jwks keeps listing the deleted keys `stale` reads. */
-  function runtime(o: { features?: string[]; answer?: Answer | ((n: number) => Response); stale?: number; secret?: boolean; putFails?: boolean; listFails?: boolean; jwks404?: boolean; jwks404After?: number; later?: Array<Record<string, unknown>> } = {}) {
+  function runtime(o: { features?: string[]; answer?: Answer | ((n: number) => Response); stale?: number; secret?: boolean; putFails?: boolean; listFails?: boolean; jwks404?: boolean; jwks404After?: number; cached?: boolean; doLater?: Array<Record<string, unknown>>; noRead?: boolean } = {}) {
     const calls: string[] = [];
     const puts: Record<string, string> = {};
     let jwksReads = 0;
@@ -587,20 +587,33 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
       },
     } as any;
     let posts = 0;
+    // The Auth DO's keys: the old ones until a rotation answers, then its keys (`doLater` after the first admin read).
+    let doKeys: Array<Record<string, unknown>> = [{ kid: "old1" }, { kid: "old2" }];
+    let doReads = 0;
+    const jwksHeaders: Array<string | null> = [];
     const fetchImpl = (async (u: URL | string, init?: RequestInit) => {
       const p = new URL(String(u)).pathname;
       calls.push(`${init?.method ?? "GET"} ${p}`);
+      if (p === "/api/_ember/keys/rotate-emergency" && (init?.method ?? "GET") === "GET") {
+        if (o.noRead) return Response.json({ ok: false, error: { code: "jwks_read_unsupported", message: "update it" } }, { status: 501 });
+        if (doReads++ === 1 && o.doLater) doKeys = o.doLater;
+        return Response.json({ ok: true, keys: doKeys, order: "newest-first" });
+      }
       if (p === "/api/_ember/capabilities") return Response.json({ ok: true, level: 24, features: o.features ?? ["auth/status", "keys/rotate-once", "keys/rotate-emergency"] });
       if (p === "/api/_ember/keys/rotate-emergency") {
         expect(JSON.parse(String(init?.body))).toEqual({ emergency: true });
         const a = o.answer ?? { ok: true, emergency: true, deletedKids: ["old1", "old2"], grantKid: "g2", kids: ["new"], keys: [NEW] };
-        return typeof a === "function" ? a(++posts) : Response.json(a);
+        // The DO committed whenever the answer is not a refusal before any change (a 500 after the delete included).
+        const res = typeof a === "function" ? a(++posts) : Response.json(a);
+        if (![400, 401, 403, 404, 405].includes(res.status) && !(res.status === 502 && typeof a === "function")) doKeys = [NEW];
+        return res;
       }
       if (p === "/api/auth/jwks" && (o.jwks404 || (o.jwks404After !== undefined && jwksReads >= o.jwks404After))) return new Response("Not Found", { status: 404 });
-      // `stale` reads list a deleted key, then the post-rotation set (`later` from then on, when given).
+      // `stale` reads list a deleted key, then the post-rotation set; `cached`: a cache in front keeps the old set.
       if (p === "/api/auth/jwks") {
-        const n = jwksReads++;
-        return Response.json({ keys: n < (o.stale ?? 1) ? [{ kid: "old1" }, NEW] : n > (o.stale ?? 1) && o.later ? o.later : [NEW] });
+        jwksHeaders.push(new Headers(init?.headers).get("cache-control"));
+        if (o.cached) return Response.json({ keys: [{ kid: "old1" }, { kid: "old2" }] }, { headers: { "cache-control": "public, max-age=300" } });
+        return Response.json({ keys: jwksReads++ < (o.stale ?? 1) ? [{ kid: "old1" }, NEW] : [NEW] });
       }
       return new Response("{}", { status: 404 });
     }) as typeof fetch;
@@ -608,7 +621,7 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
     const logs: string[] = [];
     const run = (extra: Partial<Parameters<typeof rotateKeys>[0]> = {}) =>
       rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds: ["jwt"], emergency: true, yes: true, fetch: fetchImpl, log: (l) => void logs.push(l), sleep: async (ms) => void sleeps.push(ms), ...extra });
-    return { run, calls, puts, sleeps, logs, o };
+    return { run, calls, puts, sleeps, logs, o, jwksHeaders };
   }
 
   it("deletes the keys, replaces the grant key, rewrites EMBER_AUTH_JWKS and waits until /api/auth/jwks drops them", async () => {
@@ -647,9 +660,13 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
   it("an answer that still lists a deleted kid, and a /jwks that never drops them, are refused", async () => {
     const listed = runtime({ answer: { ok: true, emergency: true, deletedKids: ["old1"], kids: ["old1", "new"], keys: [{ kid: "old1" }, NEW] } });
     await expect(listed.run()).rejects.toThrow(/still lists deleted kid\(s\) old1/);
+    // The public set is advisory (an isolate's copy, or a cache in between): a warning, never what is written.
     const stale = runtime({ stale: Infinity });
-    await expect(stale.run()).rejects.toThrow(/still lists old1/);
+    expect((await stale.run()).jwt).toMatchObject({ jwksSecret: true });
+    expect(JSON.parse(stale.puts.EMBER_AUTH_JWKS!)).toEqual({ keys: [NEW] });
     expect(stale.sleeps).toHaveLength(59);
+    expect(stale.logs.some((l) => /warning: .*still lists old1 .*a cache in between; EMBER_AUTH_JWKS was written from the Auth DO/.test(l))).toBe(true);
+    expect(new Set(stale.jwksHeaders)).toEqual(new Set(["no-cache"]));
     // EMBER_AUTH_JWKS not rewritten: the way out removes it, then redeploys (a deploy alone keeps an existing one), never
     // a second emergency rotation.
     const failedPut = runtime({ putFails: true });
@@ -673,8 +690,9 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
   it("a failure after the commit may have committed (the mint after the delete): says so and how to finish; a refusal before any change does not", async () => {
     const failed = runtime({ answer: () => Response.json({ ok: false, error: { code: "AuthError", message: "signJWT failed" } }, { status: 500 }) });
     const e = (await failed.run().catch((x: unknown) => x)) as Error;
-    expect(e.message).toMatch(/AuthError: signJWT failed; it may have committed. Check `ember keys status`/);
-    expect(e.message).toMatch(/if the old keys are gone, EMBER_AUTH_JWKS still holds them: run `ember keys rotate --jwt --emergency --resume`/);
+    // A read of the public set cannot tell whether it committed (a cache may show the old keys): no inference from it.
+    expect(e.message).toMatch(/signJWT failed; it may have committed: run `ember keys rotate --jwt --emergency --resume`/);
+    expect(e.message).not.toMatch(/nothing changed|still listed|can be run again/);
     expect(failed.puts).toEqual({});
     expect(failed.calls.filter((c) => c.startsWith("POST"))).toHaveLength(1);
     for (const status of [400, 401, 403, 404, 405]) {
@@ -683,44 +701,44 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
     }
     // A 502 is before any change only as the runtime's `emergency_unconfirmed`: a proxy's may come after the commit.
     const proxy = runtime({ answer: () => new Response("Bad Gateway", { status: 502 }) });
-    expect(((await proxy.run().catch((x: unknown) => x)) as Error).message).toMatch(/HTTP 502: ; it may have committed.*--resume/);
+    expect(((await proxy.run().catch((x: unknown) => x)) as Error).message).toMatch(/HTTP 502: ; it may have committed: run `ember keys rotate --jwt --emergency --resume`/);
   });
 
-  it("--resume finishes a rotation that committed but could not rewrite EMBER_AUTH_JWKS: no rotation call, the secret from the post-rotation /jwks, then checked", async () => {
-    const rt = runtime({ putFails: true });
+  it("--resume finishes a rotation that committed but could not rewrite EMBER_AUTH_JWKS: no rotation call, the secret from the Auth DO's keys, even with a cache serving the old /jwks", async () => {
+    // A cache between the CLI and the Worker keeps answering the pre-rotation set (`public, max-age=300`).
+    const rt = runtime({ putFails: true, cached: true });
     await expect(rt.run()).rejects.toThrow(/the rotation committed, but EMBER_AUTH_JWKS could not be rewritten.*--resume/);
     expect(rt.puts).toEqual({});
     rt.o.putFails = false;
     const before = rt.calls.length;
     const r = await rt.run({ resume: true, yes: false });
     const resumed = rt.calls.slice(before);
-    // Rotates nothing: no rotation endpoint at all.
-    expect(resumed.filter((c) => c.startsWith("POST") || c.includes("/keys/"))).toEqual([]);
-    // A first read (a copy from before the rotation lists old1), the wait, the read the secret is written from, the poll.
-    expect(resumed).toEqual(["GET /api/_ember/capabilities", "GET secret", "GET /api/auth/jwks", "GET /api/auth/jwks", "PUT secret EMBER_AUTH_JWKS", "GET /api/auth/jwks", "GET /api/auth/jwks"]);
-    expect(rt.sleeps).toEqual([75_000]);
+    // Rotates nothing, and never reads the public set: the keys come from the admin read, twice (write, then check).
+    expect(resumed).toEqual(["GET /api/_ember/capabilities", "GET secret", "GET /api/_ember/keys/rotate-emergency", "PUT secret EMBER_AUTH_JWKS", "GET /api/_ember/keys/rotate-emergency"]);
     expect(JSON.parse(rt.puts.EMBER_AUTH_JWKS!)).toEqual({ keys: [NEW] });
+    expect(rt.puts.EMBER_AUTH_JWKS).not.toMatch(/old1|old2/);
     expect(r.jwt).toEqual({ kids: ["new"], jwksSecret: true });
+    expect(rt.sleeps).toEqual([]);
   });
 
-  it("--resume against a runtime without keys/rotate-emergency is refused before any change", async () => {
+  it("--resume against a runtime without keys/rotate-emergency, or an auth package that cannot read its keys, is refused before any change", async () => {
     const rt = runtime({ features: ["auth/status", "keys/rotate-once"] });
     await expect(rt.run({ resume: true })).rejects.toThrow(/--emergency --resume: this runtime does not serve keys\/rotate-emergency.*nothing was changed/);
     expect(rt.calls).toEqual(["GET /api/_ember/capabilities"]);
     expect(rt.puts).toEqual({});
+    const older = runtime({ noRead: true });
+    await expect(older.run({ resume: true })).rejects.toThrow(/could not be read now \(jwks_read_unsupported: update it\); nothing was changed/);
+    expect(older.puts).toEqual({});
+    expect(older.calls.filter((c) => c.startsWith("POST") || c.includes("/api/auth/jwks"))).toEqual([]);
   });
 
-  it("--resume never leaves a key /jwks no longer lists in the secret, and refuses a /jwks it cannot read", async () => {
-    // The read after the wait still lists old1 (written), a later one does not: written again from that one.
-    const rt = runtime({ stale: 2, later: [NEW] });
+  it("--resume never leaves a key the Auth DO no longer has in the secret", async () => {
+    // A rotation between the read and the check: the second read drops old1, so the secret is written again from it.
+    const rt = runtime({ doLater: [NEW] });
     await rt.run({ resume: true });
     expect(rt.calls.filter((c) => c.startsWith("PUT"))).toHaveLength(2);
     expect(JSON.parse(rt.puts.EMBER_AUTH_JWKS!)).toEqual({ keys: [NEW] });
-    expect(rt.logs.some((l) => /no longer lists old1: rewriting EMBER_AUTH_JWKS/.test(l))).toBe(true);
-    const elsewhere = runtime({ jwks404: true });
-    await expect(elsewhere.run({ resume: true })).rejects.toThrow(/answered 404.*nothing was changed/);
-    expect(elsewhere.puts).toEqual({});
-    expect(elsewhere.calls.filter((c) => c.startsWith("POST"))).toEqual([]);
+    expect(rt.logs.some((l) => /the Auth DO no longer has old1, old2: rewriting EMBER_AUTH_JWKS/.test(l))).toBe(true);
   });
 
   it("an app whose /api/auth/jwks is elsewhere (404): the public set is reported unchecked, never as still listing the keys", async () => {
@@ -732,7 +750,9 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
     expect(rt.logs.some((x) => /answered 404 .*could not be checked/.test(x))).toBe(true);
     // A 404 after a read listed the set is a failed read, not "unchecked": the poll goes on.
     const later = runtime({ stale: 1, jwks404After: 1 });
-    await expect(later.run()).rejects.toThrow(/still lists old1 \(last read: HTTP 404\)/);
+    await later.run();
+    expect(later.sleeps).toHaveLength(59);
+    expect(later.logs.some((l) => /still lists old1 \(last read: HTTP 404\)/.test(l))).toBe(true);
   });
 
   it("the command: --emergency goes with --jwt alone, and keys status refuses it", async () => {
