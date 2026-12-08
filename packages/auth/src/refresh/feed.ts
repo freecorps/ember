@@ -118,12 +118,22 @@ export interface FeedDDL {
   triggers: Map<string, string>;
 }
 
-function names(t: TableSpec, wanted: readonly string[], what: string): Set<string> {
+/**
+ * Fields `ignoreColumns` refuses (§2.6, §11 row 1): what binds a grant to its row (`id`, `token`, `userId`), the expiry
+ * (check 5), and every column Ember's own claims read (`definePayload` in `options.ts`: `sid`, `email`, `name`,
+ * `emailVerified`, `org`), which an ignored write would leave stale up to `reconfirmAfter`.
+ */
+const NEVER_IGNORED: Record<string, readonly string[]> = {
+  session: ["id", "token", "userId", "expiresAt", "activeOrganizationId"],
+  user: ["id", "email", "name", "emailVerified"],
+};
+
+function names(t: TableSpec, wanted: readonly string[], what: "session" | "user"): Set<string> {
   const out = new Set<string>();
   for (const w of wanted) {
     const c = t.columns.find((x) => x.field === w || x.name === w);
     if (!c) throw new Error(`auth: refresh ignoreColumns.${what}: ${JSON.stringify(w)} is not a column of ${t.name}`);
-    if (["id", "token", "userId", "expiresAt"].includes(c.field)) throw new Error(`auth: refresh ignoreColumns.${what}: ${c.field} cannot be ignored`);
+    if (NEVER_IGNORED[what]!.includes(c.field)) throw new Error(`auth: refresh ignoreColumns.${what}: ${c.field} cannot be ignored (a grant or Ember's own claims depend on it)`);
     out.add(c.name);
   }
   return out;
@@ -141,6 +151,9 @@ export function feedDDL(options: BetterAuthOptions, ignore: FeedSettings["ignore
   const t = (key: string) => specs.find((s) => s.key === key);
   const col = (s: TableSpec, field: string) => s.columns.find((c) => c.field === field)?.name;
   const insert = (key: string) => `INSERT INTO ${q(FEED_TABLE)} (k, at) VALUES (${key}, ${SQL_NOW})`;
+  // An UPDATE writes the row's new id and, if the id itself changed (Better Auth never does), the old one too.
+  const both = (prefix: string, id: string) =>
+    `${insert(`'${prefix}' || NEW.${id}`)}; INSERT INTO ${q(FEED_TABLE)} (k, at) SELECT '${prefix}' || OLD.${id}, ${SQL_NOW} WHERE OLD.${id} IS NOT NEW.${id}`;
   const triggers = new Map<string, string>();
   const trigger = (name: string, when: string, table: string, cond: string | null, body: string) =>
     triggers.set(TRIGGER_PREFIX + name, `CREATE TRIGGER ${q(TRIGGER_PREFIX + name)} ${when} ON ${q(table)}${cond ? ` WHEN ${cond}` : ""} BEGIN ${body}; END`);
@@ -158,7 +171,7 @@ export function feedDDL(options: BetterAuthOptions, ignore: FeedSettings["ignore
   if (sUpdated) sSkip.add(sUpdated);
   const shortened = `julianday(NEW.${q(exp)}) < julianday(OLD.${q(exp)})`;
   trigger("session_del", "AFTER DELETE", session.name, null, insert(`'s:' || OLD.${sid}`));
-  trigger("session_upd", "AFTER UPDATE", session.name, [...changed(session, sSkip), shortened].join(" OR "), insert(`'s:' || NEW.${sid}`));
+  trigger("session_upd", "AFTER UPDATE", session.name, [...changed(session, sSkip), shortened].join(" OR "), both("s:", sid));
   create.push(`CREATE INDEX IF NOT EXISTS ${q(SESSION_EXPIRY_INDEX)} ON ${q(session.name)} (${q(exp)})`);
 
   const user = t("user");
@@ -168,7 +181,7 @@ export function feedDDL(options: BetterAuthOptions, ignore: FeedSettings["ignore
   if (uUpdated) uSkip.add(uUpdated);
   const uid = q(col(user, "id")!);
   const uChanged = changed(user, uSkip);
-  if (uChanged.length) trigger("user_upd", "AFTER UPDATE", user.name, uChanged.join(" OR "), insert(`'u:' || NEW.${uid}`));
+  if (uChanged.length) trigger("user_upd", "AFTER UPDATE", user.name, uChanged.join(" OR "), both("u:", uid));
   trigger("user_del", "AFTER DELETE", user.name, null, insert(`'u:' || OLD.${uid}`));
 
   const jwks = t("jwks");
@@ -253,16 +266,15 @@ export function installFeed(sql: SqlLike, ddl: FeedDDL, gap: boolean): { epoch: 
  * Answers whether it dropped anything.
  */
 export function dropFeed(sql: SqlLike, transaction: (fn: () => void) => void): boolean {
+  const meta = metaExists(sql);
   const found = sql
     .exec(
-      `SELECT type, name FROM sqlite_master WHERE (type = 'trigger' AND substr(name, 1, ?) = ?) OR name IN (SELECT value FROM json_each(?)) ` +
-        `UNION ALL SELECT 'meta', "key" FROM ${META} WHERE "key" IN (?, ?, ?)`,
+      `SELECT type, name FROM sqlite_master WHERE (type = 'trigger' AND substr(name, 1, ?) = ?) OR name IN (SELECT value FROM json_each(?))` +
+        (meta ? ` UNION ALL SELECT 'meta', "key" FROM ${META} WHERE "key" IN (?, ?, ?)` : ""),
       TRIGGER_PREFIX.length,
       TRIGGER_PREFIX,
       JSON.stringify([FEED_TABLE, SESSION_EXPIRY_INDEX, ...SPILL_TABLES]),
-      EPOCH_META,
-      COVERAGE_META,
-      FLOOR_META,
+      ...(meta ? [EPOCH_META, COVERAGE_META, FLOOR_META] : []),
     )
     .toArray();
   if (!found.length) return false;
@@ -270,7 +282,7 @@ export function dropFeed(sql: SqlLike, transaction: (fn: () => void) => void): b
     for (const r of found) if (r.type === "trigger") sql.exec(`DROP TRIGGER IF EXISTS ${q(String(r.name))}`);
     for (const t of [FEED_TABLE, ...SPILL_TABLES]) sql.exec(`DROP TABLE IF EXISTS ${q(t)}`);
     sql.exec(`DROP INDEX IF EXISTS ${q(SESSION_EXPIRY_INDEX)}`);
-    sql.exec(`DELETE FROM ${META} WHERE "key" IN (?, ?, ?)`, EPOCH_META, COVERAGE_META, FLOOR_META);
+    if (meta) sql.exec(`DELETE FROM ${META} WHERE "key" IN (?, ?, ?)`, EPOCH_META, COVERAGE_META, FLOOR_META);
   });
   return true;
 }
@@ -354,7 +366,8 @@ export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s:
   if (!old) {
     record = { cv: s.claimsVersion, cvAt: now, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null };
   } else {
-    const limit = ROLLOUT_RATE * Math.floor(s.reconfirmAfterMs / 1000);
+    // 150 · reconfirmAfter (seconds), at least 1: a sub-second window still counts.
+    const limit = Math.max(1, Math.floor((ROLLOUT_RATE * s.reconfirmAfterMs) / 1000));
     const n = liveSessions(sql, options, now, limit);
     const auto = n >= limit ? null : Math.ceil((n * 1000) / ROLLOUT_RATE);
     let w = auto;
@@ -367,10 +380,18 @@ export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s:
         );
       }
     }
-    if (old.cv1 !== null && now < openUntil(old.cvAt, old.cvW, s.reconfirmAfterMs)) {
+    // §2.6: this bump drops `old.cv2`; its grants whose turn in the rollout that replaced it (`cvAt1`, `cvW1`) has not
+    // come renew at the Auth DO at once. A bump during the open rollout of `old.cv` alone keeps every deadline (`old.cv1`
+    // becomes `cv2`, valid until the earlier of its turns): logged without that claim.
+    if (old.cv2 !== null && now < openUntil(old.cvAt1, old.cvW1, s.reconfirmAfterMs)) {
       warnings.push(
-        `ember: auth claimsVersion ${s.claimsVersion} while the rollout of ${old.cv} is still open: grants still on ${old.cv1} ` +
-          "whose turn has not come renew at the Auth DO at once",
+        `ember: auth claimsVersion ${s.claimsVersion} while the rollout that replaced ${old.cv2} is still open: grants still on ` +
+          `${old.cv2} whose turn has not come renew at the Auth DO at once`,
+      );
+    } else if (old.cv1 !== null && now < openUntil(old.cvAt, old.cvW, s.reconfirmAfterMs)) {
+      warnings.push(
+        `ember: auth claimsVersion ${s.claimsVersion} while the rollout of ${old.cv} is still open: grants on ${old.cv1} keep ` +
+          "their deadlines (the earlier of their turns in both rollouts)",
       );
     }
     record = { cv: s.claimsVersion, cvAt: now, cvW: w, cv1: old.cv, cvAt1: old.cvAt, cvW1: old.cvW, cv2: old.cv1 };
@@ -408,7 +429,19 @@ export function pageMacInput(p: Omit<AuthFeedPage, "mac">): Uint8Array<ArrayBuff
   ) as Uint8Array<ArrayBuffer>;
 }
 
+/** Integers or null only: `JSON.stringify` maps `NaN`/`±Infinity` to `null` and `-0` to `0`, which the MAC would not tell apart. */
+function assertSignable(p: Omit<AuthFeedPage, "mac">): void {
+  const nums: Array<[string, number | null]> = [["n", p.n], ["head", p.head], ["at", p.at], ["floor", p.floor], ["cvAt", p.cvAt], ["cvW", p.cvW], ["cvAt1", p.cvAt1], ["cvW1", p.cvW1]];
+  if (p.spill) nums.push(["spill.from", p.spill.from], ["spill.to", p.spill.to]);
+  for (const [k, v] of nums) if (v !== null && !(Number.isSafeInteger(v) && !Object.is(v, -0))) throw new Error(`auth: feed page ${k} is not a safe integer (${v})`);
+}
+
+/**
+ * The page's MAC under `Kf`. `Kf` also hashes the row keys (`Kf(k)`); the two uses are separated by their inputs (row
+ * keys start with `s:`, `u:`, `k:` or `kx:`, a MAC input with `["ember/feed-page/v1"`); b3's spill MAC takes its own tag.
+ */
 export async function signPage(kf: CryptoKey, p: Omit<AuthFeedPage, "mac">): Promise<AuthFeedPage> {
+  assertSignable(p);
   return { ...p, mac: b64url(new Uint8Array(await crypto.subtle.sign("HMAC", kf, pageMacInput(p)))) };
 }
 
@@ -450,6 +483,8 @@ export class FeedIndex {
       e = { upTo: until, recs };
       this.#pages.set(n, e);
     }
+    // A later answer may have loaded the page past this one's head (a point read before an await, `signingKey()`): the
+    // records above `head` are cut here, never served.
     let end = e.recs.length;
     while (end > 0 && start + ((e.recs[end - ROW_BYTES]! << 8) | e.recs[end - ROW_BYTES + 1]!) > head) end -= ROW_BYTES;
     return e.recs.subarray(0, end);
@@ -462,11 +497,25 @@ export class FeedIndex {
 }
 
 /**
+ * The point an answer was built for is older than a prune: its floor is no longer the stored one, so a page it names may
+ * have been deleted (and would come back empty and exact). The caller reads a new point and tries again.
+ */
+export class FeedPointStale extends Error {
+  constructor() {
+    super("auth: the feed was pruned after this answer's safe point");
+    this.name = "FeedPointStale";
+  }
+}
+
+/**
  * Pages `from` … up to `MAX_PAGES` or up to `page(head)` (§3.3), all under the same safe point `p`; `from` is clamped to
- * `[page(floor), page(head)]`, so every answer is exact and the last page of a short run contains the head.
+ * `[page(floor), page(head)]`, so every answer is exact and the last page of a short run contains the head. The caller
+ * runs it on the feed queue, after any prune; a point whose floor or epoch is no longer the stored one throws
+ * `FeedPointStale` (a page below the stored floor is gone, and would be signed empty).
  */
 export async function buildPages(o: { sql: SqlLike; index: FeedIndex; kf: CryptoKey; kid: string; point: FeedPoint; from: number; max?: number }): Promise<AuthFeedPage[]> {
   const { point: p } = o;
+  if (Number(readMeta(o.sql, FLOOR_META) ?? 0) !== p.floor || readMeta(o.sql, EPOCH_META) !== p.ep) throw new FeedPointStale();
   const last = pageOf(p.head);
   const first = Math.min(Math.max(o.from, pageOf(p.floor)), last);
   const out: AuthFeedPage[] = [];
@@ -497,16 +546,26 @@ export async function buildPages(o: { sql: SqlLike; index: FeedIndex; kf: Crypto
   return out;
 }
 
+/** Exact pages one prune call deletes at most (§3.3's per-call bound; b3 measures the worst case against 100 ms). */
+export const PRUNE_PAGES_PER_CALL = 16;
+
 /**
- * The exact-page prune (§3.3 step 3; steps 1–2 are the spill's, slice b3, and no folded page exists before it): the
- * pages below `page(head)` whose newest row is older than `retentionMs`, deleted whole, oldest first, stopping at the
- * first page that holds a recent row. **`page(head)` is never deleted** (D-b16): the next row lands in it again. `floor`
- * only moves up. The caller runs it in one transaction. Answers the floor.
+ * The exact-page prune (§3.3 step 3; steps 1–2 are the spill's, slice b3, and no folded page exists before it): from the
+ * floor up, each page below `page(head)` whose newest row is older than `retentionMs` is deleted whole, stopping at the
+ * first page with a recent row and after `PRUNE_PAGES_PER_CALL` pages. Each page is read by its `seq` range (the primary
+ * key), at most `PAGE_SIZE` rows, so a call reads and deletes at most `PRUNE_PAGES_PER_CALL · PAGE_SIZE` rows.
+ * **`page(head)` is never deleted** (D-b16): the next row lands in it again. `floor` only moves up. The caller runs it
+ * in one transaction. Answers the floor.
  */
 export function pruneFeed(sql: SqlLike, o: { head: number; retentionMs: number; now: number }): number {
   const floor = Number(readMeta(sql, FLOOR_META) ?? 0);
-  const recent = one(sql, `SELECT seq FROM ${q(FEED_TABLE)} WHERE seq >= ? AND at >= ? ORDER BY seq LIMIT 1`, floor, o.now - o.retentionMs);
-  const m = Math.min(pageOf(o.head), recent ? pageOf(Number(recent.seq)) : Infinity);
+  const stop = Math.min(pageOf(o.head), pageOf(floor) + PRUNE_PAGES_PER_CALL);
+  let m = pageOf(floor);
+  while (m < stop) {
+    const newest = one(sql, `SELECT max(at) AS at FROM ${q(FEED_TABLE)} WHERE seq >= ? AND seq < ?`, m * PAGE_SIZE, (m + 1) * PAGE_SIZE);
+    if (newest?.at !== null && newest?.at !== undefined && Number(newest.at) >= o.now - o.retentionMs) break;
+    m++;
+  }
   if (m * PAGE_SIZE <= floor) return floor;
   sql.exec(`DELETE FROM ${q(FEED_TABLE)} WHERE seq < ?`, m * PAGE_SIZE);
   writeMeta(sql, FLOOR_META, String(m * PAGE_SIZE));

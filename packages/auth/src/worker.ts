@@ -78,13 +78,13 @@ import {
   pageOf,
   PRUNE_EVERY_MS,
   pruneFeed,
+  FeedPointStale,
   readFeedPoint,
   recordClaimsVersion,
   SafePoint,
   type AuthFeedPage,
   type AuthFeedSpill,
   type FeedPoint,
-  type FeedSettings,
 } from "./refresh/feed.ts";
 import { grantSubkeys } from "./refresh/mint.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
@@ -170,10 +170,10 @@ export interface AuthRpc {
   signingKey(): Promise<AuthSigningKey>;
   /**
    * Internal (#217 b2): the invalidation feed's pages `from`, `from + 1`, … up to `MAX_PAGES` (8) or up to the head's page, under one
-   * safe point (docs/design/auth-refresh.md §3.3); `from` is clamped to the exact pages. `{ spill }` is slice b3's.
+   * safe point (docs/design/auth-refresh.md §3.3); `from` is clamped to the exact pages. Slice b3 widens it with `{ spill }`.
    * Throws `RefreshDisabled` unless this Auth DO serves the Worker-side refresh (D-b8).
    */
-  invalidations(q: { from: number } | { spill: number }): Promise<AuthFeedPage[] | AuthFeedSpill>;
+  invalidations(q: { from: number }): Promise<AuthFeedPage[]>;
   /** The grant key's state and the generation the key material is wrapped under (`GET /api/_ember/auth/status`). */
   authStatus(): Promise<AuthKeyStatus>;
   /**
@@ -382,7 +382,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * Worker-side refresh (#217): the settings this object booted with, off unless the internal test flag is set
      * (`refresh/test-flag.ts`; b5's option later), read at boot. `#serving`: the boot installed the feed (D-b8).
      */
-    #refresh: (FeedSettings & { now: () => number }) | null = null;
+    #refresh: ReturnType<typeof internalRefreshSettings> = null;
     #serving = false;
     readonly #safe = new SafePoint();
     readonly #index = new FeedIndex();
@@ -490,7 +490,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
       this.#refresh = internalRefreshSettings(settings);
-      // A real gap is read before `migrate()`, which may rebuild a table (and drop its triggers) without one (§3.2).
+      // A real gap is read before `migrate()` (what earlier boots left) and again after it (what it did itself, below).
       let gap = true;
       let ddl: ReturnType<typeof feedDDL> | null = null;
       if (this.#refresh) {
@@ -502,6 +502,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         }
       }
       await this.migrate();
+      // A table `migrate()` dropped (its `destructive` rebuild: DROP + CREATE, no copy) took its rows without a feed row
+      // and its triggers with it: a real gap too (b2, m2). Trigger bodies it made stale (an added column) are not one.
+      if (ddl && !gap) {
+        try {
+          gap = feedGap(this.ctx.storage.sql, ddl);
+        } catch (e) {
+          gap = true;
+          console.error(`ember: auth refresh feed (boot) failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
       // #298, before anything reads `jwks`: the keys no version ever published moved out (whenever another version
       // appended past the rows it reads); surplus live keys retired, the signing key moved to the lowest rowid (not under
       // `generateId: "serial"`, where the id is the rowid), a bounded batch of past-grace rows deleted.
@@ -542,7 +552,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * The feed at boot (§3.2, D-b8). Mode off: one read, and the drop when anything of the feed is left (the only part of
      * the feed that runs in the shipped build). Mode on: the feed (re)created in one transaction unless it is current, a
      * new epoch only on a real gap; the grant key generated at the first install; the claims version recorded. A
-     * failure is logged and leaves the mode unserved (every RPC refuses), never a failed boot.
+     * failure is logged, drops what is left of the feed as a mode-off boot would (D-b8), and leaves the mode unserved
+     * (every RPC refuses), never a failed boot.
      */
     async #bootFeed(ddl: ReturnType<typeof feedDDL> | null, gap: boolean): Promise<void> {
       const sql = this.ctx.storage.sql;
@@ -554,7 +565,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           dropFeed(sql, tx);
           return;
         }
-        if (!ddl) return;
+        if (!ddl) throw new Error("the feed's triggers could not be derived from the auth options");
         if (gap || !feedCurrent(sql, ddl)) tx(() => installFeed(sql, ddl, gap));
         if (!readGrantKey(sql)) storeGrantKey(sql, (await newGrantKey(secretConfigOf(this.options))).row);
         let warnings: string[] = [];
@@ -563,6 +574,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         this.#serving = true;
       } catch (e) {
         console.error(`ember: auth refresh feed (boot) failed: ${e instanceof Error ? e.message : String(e)}`);
+        // D-b8: a mode the boot could not install is off. Its epoch and triggers go with it, so the next boot that
+        // installs the feed starts a new epoch (every write meanwhile has no feed row) instead of resuming a stale one.
+        try {
+          dropFeed(sql, tx);
+        } catch (d) {
+          console.error(`ember: auth refresh feed (drop) failed: ${d instanceof Error ? d.message : String(d)}`);
+        }
       }
     }
 
@@ -604,7 +622,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return buildPages({ sql: this.ctx.storage.sql, index: this.#index, kf, kid, point, from, ...(max === undefined ? {} : { max }) });
     }
 
-    async invalidations(q: { from: number } | { spill: number }): Promise<AuthFeedPage[] | AuthFeedSpill> {
+    async invalidations(q: { from: number }): Promise<AuthFeedPage[]> {
       return bounded(() => this.#invalidations(q));
     }
 
@@ -617,12 +635,19 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.#feedRead(async () => {
         // The prune (§3.3), at most once a minute, before this answer's safe point.
         if (this.#now() - this.#prunedAt >= PRUNE_EVERY_MS) {
-          this.#prunedAt = this.#now();
+          const now = this.#now();
           const sql = this.ctx.storage.sql;
-          const head = this.#point().head;
-          let floor = 0;
-          this.ctx.storage.transactionSync(() => (floor = pruneFeed(sql, { head, retentionMs: r.feedRetentionMs, now: this.#now() })));
-          this.#index.dropBelow(pageOf(floor));
+          try {
+            const head = this.#point().head;
+            let floor = 0;
+            this.ctx.storage.transactionSync(() => (floor = pruneFeed(sql, { head, retentionMs: r.feedRetentionMs, now })));
+            // Only a prune that ran counts as this minute's: a failed one is retried by the next call.
+            this.#prunedAt = now;
+            this.#index.dropBelow(pageOf(floor));
+          } catch (e) {
+            // Housekeeping: its failure (rolled back) is logged and costs this answer nothing.
+            console.error(`ember: auth refresh feed (prune) failed: ${e instanceof Error ? e.message : String(e)}`);
+          }
         }
         return this.#pages(this.#point(), from);
       });
@@ -729,20 +754,42 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async #signingKey(): Promise<AuthSigningKey> {
-      if (!this.#refresh || !this.#serving) throw new RefreshDisabled();
-      // The open page's safe point is read before the key (§4.1): it becomes the key's `(seq, at)`.
-      const point = this.#point();
-      try {
-        // None live: Better Auth's own path mints one (`resolveSigningKey`), under the newest generation. The grant key
-        // is generated lazily at the first call (slice b1; from b2 with the feed): random, wrapped at rest (D-b6).
-        this.#keyMemo = await loadSigningKey({ ...(await this.#keyContext()), mint: () => this.auth.api.signJWT!({ body: { payload: { sub: "ember:signing-key" } } }), memo: this.#keyMemo });
-      } catch (e) {
-        if (e instanceof GrantKeyUnreadable) this.#noteGrantUnreadable();
-        throw e;
+      const r = this.#refresh;
+      if (!r || !this.#serving) throw new RefreshDisabled();
+      const noPage = (e: unknown) => console.error(`ember: auth refresh feed (signingKey) failed: ${e instanceof Error ? e.message : String(e)}`);
+      for (let attempt = 0; ; attempt++) {
+        // The open page's safe point is read before the key (§4.1): it becomes the key's `(seq, at)`. A feed that
+        // cannot be read costs the page, never the key: without one the Worker cannot use the key (it has no
+        // `(seq, at)`) and takes the DO path (§3.6), as with a pre-feed Auth DO.
+        let point: FeedPoint | null = null;
+        try {
+          point = this.#point();
+        } catch (e) {
+          noPage(e);
+        }
+        try {
+          // None live: Better Auth's own path mints one (`resolveSigningKey`), under the newest generation. The grant
+          // key is generated by the boot that installs the feed (b2-1; `loadSigningKey` still creates one if it is gone).
+          this.#keyMemo = await loadSigningKey({ ...(await this.#keyContext()), mint: () => this.auth.api.signJWT!({ body: { payload: { sub: "ember:signing-key" } } }), memo: this.#keyMemo });
+        } catch (e) {
+          if (e instanceof GrantKeyUnreadable) this.#noteGrantUnreadable();
+          throw e;
+        }
+        const answer = this.#keyMemo.answer;
+        if (!point) return answer;
+        const at = point;
+        await r.beforeKeyPage?.();
+        try {
+          // On the feed queue, after any prune queued meanwhile: a prune that moved the floor past this point (its
+          // page may be gone, and would be signed empty) makes the point stale, and the call starts over (b2, B1).
+          const [page] = await this.#feedRead(() => this.#pages(at, pageOf(at.head), 1));
+          return page ? { ...answer, page } : answer;
+        } catch (e) {
+          if (e instanceof FeedPointStale && attempt < 2) continue;
+          noPage(e);
+          return answer;
+        }
       }
-      const answer = this.#keyMemo.answer;
-      const [page] = await this.#feedRead(() => this.#pages(point, pageOf(point.head), 1));
-      return page ? { ...answer, page } : answer;
     }
 
     /** Reports only: an unreadable grant key is counted where something is refused (`grantKeyUnreadable`). */

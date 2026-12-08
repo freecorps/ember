@@ -22,6 +22,8 @@ export interface InternalRefreshForTests {
   ignoreColumns?: { user?: string[]; session?: string[] };
   /** The feed's clock (prune and safe point times); default `Date.now`. */
   now?: () => number;
+  /** Awaited in `signingKey()` between the key and its page (a test interleaves a prune there: b2, B1). */
+  beforeKeyPage?: () => Promise<void> | void;
 }
 
 /** `settings` with the flag on (tests only), optionally with feed settings. */
@@ -34,23 +36,19 @@ const flagOf = (settings: object): InternalRefreshForTests | null => {
   return typeof v === "object" && v !== null ? (v as InternalRefreshForTests) : null;
 };
 
-/** Whether the settings `emberAuth` was given carry the flag (own property, copied by `emberAuthLazy`'s rest), read now. */
-export function internalRefreshOn(settings: object): boolean {
-  const f = flagOf(settings);
-  return f !== null && f.on !== false;
-}
-
 /** The feed settings the flag carries, with b5's defaults (`claimsVersion` 0, `"auto"`, 24 h, 1 h), read now; null when off. */
-export function internalRefreshSettings(settings: object): (FeedSettings & { now: () => number }) | null {
+export function internalRefreshSettings(settings: object): (FeedSettings & { now: () => number; beforeKeyPage?: () => Promise<void> | void }) | null {
   const f = flagOf(settings);
   if (f === null || f.on === false) return null;
   return {
-    claimsVersion: String(f.claimsVersion ?? 0),
+    // An empty version is no version: "0", b5's default (an empty `cv` would never compare as a bump).
+    claimsVersion: String(f.claimsVersion ?? 0) || "0",
     claimsRollout: f.claimsRollout ?? "auto",
     reconfirmAfterMs: f.reconfirmAfterMs ?? 24 * 3600_000,
     feedRetentionMs: f.feedRetentionMs ?? 3600_000,
     ignoreColumns: f.ignoreColumns ?? {},
     now: f.now ?? Date.now,
+    ...(f.beforeKeyPage ? { beforeKeyPage: f.beforeKeyPage } : {}),
   };
 }
 
