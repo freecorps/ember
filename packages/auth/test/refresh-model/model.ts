@@ -843,7 +843,10 @@ function mustServe(cfg: Config, s: St, i: number, g: Grant): boolean {
 type Next = [string, St];
 const clone = (s: St): St => structuredClone(s);
 
-/** Issue order: a grant's `at` (the DO time it was established at), then `seq`, then the rest (a total order). */
+/**
+ * By `at` (the DO time the grant's snapshot was established at), then `seq`, then the rest (a total order). Not issue
+ * order: a Worker-derived grant carries its snapshot's `at`, which can be older than a grant the DO issued earlier.
+ */
 const byAge = (a: Grant, b: Grant) => a.at - b.at || a.seq - b.seq || (JSON.stringify(a) < JSON.stringify(b) ? -1 : JSON.stringify(a) > JSON.stringify(b) ? 1 : 0);
 /**
  * Adds `g` to `list` (a set: no duplicate), then caps `g`'s session at `maxGrants` (≥ 2): over it, the second oldest

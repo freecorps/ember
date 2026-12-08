@@ -73,7 +73,8 @@ export const ASSEMBLY: Facet[] = [
 export const COMBINATIONS: Facet[] = [
   // The same with two sessions (one's transaction open while the other's grants refresh), on a shorter clock.
   { ...base, name: "interleave-2s", sessions: 2, maxWrites: 2, horizon: 4, actions: [...worker, "interleave", "crash", "signOut", "signIn"] },
-  // Long clocks: past reconfirmAfter (R = 24, check 6) and K = 16 (a key older than K, refetched in the background).
+  // Long clocks: past reconfirmAfter (R = 24, check 6). K is not modeled: a key fetch may happen at any time, which
+  // includes the background refetch at K.
   { ...base, name: "long", maxWrites: 1, horizon: 28, deltas: [3, 9, 17], actions: [...worker, "fetch", "signOut", "userUpdate"] },
   // DO renewals that write no row or a session row (a slide, an org switch, a shortened expiry): stability (I13).
   { ...base, name: "renewals", maxWrites: 2, horizon: 8, actions: [...worker, "org", "slide", "shorten"], i13: true },

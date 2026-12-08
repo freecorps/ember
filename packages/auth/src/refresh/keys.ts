@@ -19,7 +19,9 @@ import type { AuthFeedPage } from "./feed.ts";
 export interface AuthSigningKey {
   /**
    * The open feed page (§4.1), whose safe point `(head, at)` was read before the key and is the key's `(seq, at)`: a
-   * snapshot by itself (R9). Read anew for every answer; absent from a pre-feed Auth DO.
+   * snapshot by itself (R9). Read anew for every answer. Absent from a pre-feed Auth DO, when the feed cannot be read,
+   * and after three safe points a prune overtook: then the key carries no `(seq, at)`, and the Worker treats the answer
+   * like a pre-feed DO's (the DO path) and adopts no snapshot from it.
    */
   page?: AuthFeedPage;
   /** The JWT key's id (`kid` of the tokens it signs). */
