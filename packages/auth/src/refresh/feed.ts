@@ -10,6 +10,7 @@
  */
 import type { BetterAuthOptions } from "better-auth";
 import { tableSpecs, type SqlLike, type TableSpec } from "../ddl.ts";
+import { hiddenSince, type VisibleNames } from "./body-version.ts";
 import { b64url, hashRowKey, MAX_PAGES, PAGE_SIZE, pageMacInput, pageOf, ROW_BYTES } from "./wire.ts";
 
 // The wire format lives in `wire.ts` (the Worker reads it without the DDL); re-exported for the DO side and its tests.
@@ -30,6 +31,8 @@ export const EPOCH_META = "feed_epoch";
 export const COVERAGE_META = "feed_cov";
 export const FLOOR_META = "feed_floor";
 export const CLAIMS_VERSION_META = "claims_version";
+/** The names `/get-session` shows, per output, as of the recorded claims version (get-session-worker.md §1.2, G11). */
+const BODY_VISIBLE_META = "body_visible";
 /** Feed triggers share this prefix; the boot drops any of them it does not create (a column list changed, a model gone). */
 const TRIGGER_PREFIX = "_ember_feed_";
 /** `session(expiresAt)`, for the bounded live count of `claimsRollout: "auto"` (§2.6, D-b21). Created with the feed. */
@@ -415,16 +418,36 @@ export function readClaimsVersion(sql: SqlLike): ClaimsVersionRecord | null {
   }
 }
 
+/** The visible names recorded beside the claims version (`recordClaimsVersion`), or null. */
+function readVisible(sql: SqlLike): VisibleNames | null {
+  try {
+    const v = JSON.parse(readMeta(sql, BODY_VISIBLE_META) ?? "null") as unknown;
+    return Array.isArray(v) && v.length === 3 && v.every((l) => Array.isArray(l) && l.every((n) => typeof n === "string")) ? (v as VisibleNames) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** A rollout is open for `min(W, reconfirmAfter)` after its start (§2.6). */
 export const openUntil = (at: number | null, w: number | null, reconfirmAfterMs: number) => (at === null ? -Infinity : at + Math.min(w ?? Infinity, reconfirmAfterMs));
+
+/** `cv` without the output schema's version (`~b<bv>`, get-session-worker.md G11). */
+const withoutBodyVersion = (cv: string) => cv.replace(/~b[A-Za-z0-9_-]*$/, "");
 
 /**
  * Records the configured claims version at boot (§2.6): unchanged, nothing; absent, the first record; otherwise a bump,
  * with W from the bounded live count for `"auto"` (`n / 150 s⁻¹`; null when the count reaches `150 · reconfirmAfter`).
  * The caller runs it in one transaction. Answers the record and what to log.
+ *
+ * `visible` (get-session-worker.md §1.2, G11): the names `/get-session` shows per output when the Worker serves it, kept
+ * beside the record. A bump that makes a name visible before invisible now (a field hidden or removed) takes W = 0: a
+ * privacy change is not spread. One that only adds or drops the `~b<bv>` suffix (Q12 turned on, or off) takes no turns
+ * (W null): old grants renew at their reconfirmation, as before.
  */
-export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s: FeedSettings, now: number): { record: ClaimsVersionRecord; warnings: string[] } {
+export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s: FeedSettings, now: number, visible: VisibleNames | null = null): { record: ClaimsVersionRecord; warnings: string[] } {
   const old = readClaimsVersion(sql);
+  const before = readVisible(sql);
+  if (visible && JSON.stringify(before) !== JSON.stringify(visible)) writeMeta(sql, BODY_VISIBLE_META, JSON.stringify(visible));
   if (old?.cv === s.claimsVersion) return { record: old, warnings: [] };
   const warnings: string[] = [];
   let record: ClaimsVersionRecord;
@@ -433,8 +456,17 @@ export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s:
   } else {
     const { n, limit } = boundedLiveSessions(sql, options, now, s.reconfirmAfterMs);
     const auto = n >= limit ? null : Math.ceil((n * 1000) / ROLLOUT_RATE);
+    const hidden = before && visible ? hiddenSince(before, visible) : [];
+    const toggled = withoutBodyVersion(old.cv) === withoutBodyVersion(s.claimsVersion) && (old.cv.includes("~b") !== s.claimsVersion.includes("~b"));
     let w = auto;
-    if (s.claimsRollout !== "auto") {
+    if (hidden.length) {
+      w = 0;
+      warnings.push(
+        `ember: auth /get-session's output no longer shows ${hidden.join(", ")}: every grant on claims version ${old.cv} (up to ${n}${n >= limit ? "+" : ""} live sessions) ` +
+          "renews at the Auth DO on its next request, at once, not spread (docs/design/get-session-worker.md G11); ship such a change off-peak",
+      );
+    } else if (toggled) w = null;
+    else if (s.claimsRollout !== "auto") {
       w = s.claimsRollout;
       if (auto === null || w < auto) {
         warnings.push(

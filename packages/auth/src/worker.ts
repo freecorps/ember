@@ -69,7 +69,9 @@ import {
   type SigningKeyMemo,
 } from "./refresh/keys.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
-import { refreshSettingsOf, rotationDelayForTests } from "./refresh/test-flag.ts";
+import { refreshOnOf, refreshSettingsOf, rotationDelayForTests } from "./refresh/test-flag.ts";
+import { outputSchemaOf, visibleNamesOf } from "./refresh/body-version.ts";
+import { MAX_GRANT_COOKIE } from "./refresh/cookie.ts";
 import {
   buildPages,
   dropFeed,
@@ -103,7 +105,8 @@ import { buildSpillFilter } from "./refresh/spill.ts";
 import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
 import { DRIFT_HEADER, kcOf, withoutInternalHeaders } from "./refresh/wire.ts";
 import { emptyRefreshStats, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
-import { answerIdentity, answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
+import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, setSessionData, SKEW_MS, slideOf } from "./refresh/issue.ts";
+import { sessionDataDigest } from "./refresh/cookie.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
 import { apiShard, AUTH_MISROUTED, AUTH_NOT_ROUTABLE, importPlaceKey, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf, type PlaceKey } from "./routing.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
@@ -508,7 +511,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Feed reads run one at a time (the in-memory index), and so does the prune between them. */
     #feedChain: Promise<unknown> = Promise.resolve();
     #prunedAt = -Infinity;
-    #feedKey: { raw: string; kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey } | null = null;
+    #feedKey: { raw: string; kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey; kb: CryptoKey } | null = null;
+    /** Q12 (get-session-worker.md §1.2): the session fields `/get-session`'s body drops, while grants carry a body. */
+    #body: { hidden: ReadonlySet<string> } | null = null;
     /** The spill filter of `(ep, kid, from, to)`, built once per spill state (§3.3). */
     #filter: { id: string; value: Promise<AuthFeedSpill | null> } | null = null;
     /** Auth shards (§2.1): this object's index among the N, from its name (null: none of them); undefined at N = 1. */
@@ -583,9 +588,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
         routable: (request) => this.#routable(request),
         // Only with the refresh on: an app without `ember.refresh` adds no hook.
-        ...(refreshSettingsOf(settings, config)
-          ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: captureInto } }
-          : {}),
+        ...(refreshOnOf(settings, config) ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: captureInto } } : {}),
         ...(placement ? { shards: placement } : {}),
       });
       jwksTable = jwksNames(this.options);
@@ -624,7 +627,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
-      this.#refresh = refreshSettingsOf(settings, config);
+      this.#refresh = refreshSettingsOf(settings, config, this.options);
+      this.#body = this.#refresh?.getSession ? { hidden: new Set(outputSchemaOf(this.options)[2]) } : null;
       // §2.6: `/token` hooks run only on DO renewals. Under `ember dev` only: Better Auth runs `hooks.before`/`after` on
       // every path, so most apps with hooks never act on `/token`, and a production log would only be noise.
       const hooks = (config as { hooks?: { before?: unknown; after?: unknown } }).hooks;
@@ -711,7 +715,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (gap || !feedCurrent(sql, ddl)) tx(() => installFeed(sql, ddl, gap));
         if (!readGrantKey(sql)) storeGrantKey(sql, (await newGrantKey(secretConfigOf(this.options))).row);
         let warnings: string[] = [];
-        tx(() => (warnings = recordClaimsVersion(sql, this.options, r, r.now()).warnings));
+        const visible = r.getSession ? visibleNamesOf(outputSchemaOf(this.options)) : null;
+        tx(() => (warnings = recordClaimsVersion(sql, this.options, r, r.now(), visible).warnings));
         for (const w of warnings) console.warn(w);
         this.#serving = true;
       } catch (e) {
@@ -738,7 +743,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /** `Kf` of the current grant key (§2.1), derived once per stored key. */
-    async #feed(): Promise<{ kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey }> {
+    async #feed(): Promise<{ kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey; kb: CryptoKey }> {
       const raw = readGrantKey(this.ctx.storage.sql)?.raw;
       if (this.#feedKey && this.#feedKey.raw === raw) return this.#feedKey;
       const { sql, c } = await this.#keyContext();
@@ -751,7 +756,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
       if (!g) throw new Error("auth: no grant key");
       const sub = await grantSubkeys(g.key, settings.project);
-      this.#feedKey = { raw: g.raw, kid: g.kid, kf: sub.feed, kg: sub.grant, kc: sub.cache };
+      this.#feedKey = { raw: g.raw, kid: g.kid, kf: sub.feed, kg: sub.grant, kc: sub.cache, kb: sub.body };
       return this.#feedKey;
     }
 
@@ -1337,7 +1342,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async #grantFor(request: Request, response: Response, route: string, cap: CapturedSession, point: FeedPoint, prev: string | undefined, out: { drift: boolean }): Promise<string | null> {
       const jwt = await answerJwt(route, response);
       if (!jwt) return null;
-      let keys: { kid: string; kg: CryptoKey };
+      let keys: { kid: string; kg: CryptoKey; kb: CryptoKey };
       try {
         keys = await this.#feed();
       } catch (e) {
@@ -1362,7 +1367,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (!pFits(jwt.p)) return null;
       const fresh = request.headers.get(GRANT_HEADER) === "none";
       const secret = ((await this.auth.$context) as { secretConfig: SecretConfig }).secretConfig;
-      const cd = await cookieDigest(setCookieValue(response.headers.getSetCookie(), cap.sessionDataCookie), cap.cookieStrategy, secret);
+      const content = await setSessionData(setCookieValue(response.headers.getSetCookie(), cap.sessionDataCookie), cap.cookieStrategy, secret);
+      const cd = content ? await sessionDataDigest(content) : undefined;
       const payload: GrantPayload = {
         v: 1,
         sid: cap.session.id,
@@ -1379,7 +1385,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         conf: point.at,
         p: jwt.p,
       };
-      return signGrant(keys.kg, keys.kid, payload);
+      const plain = await signGrant(keys.kg, keys.kid, payload);
+      const expected = this.#body ? (route === "/get-session" ? await response.clone().text() : JSON.stringify(cap.out)) : null;
+      const b = this.#body && expected !== null ? await grantBodyFor({ cap, content, hidden: this.#body.hidden, expected, th, kb: keys.kb }) : null;
+      if (!b) return plain;
+      // A body never costs the grant its cookie (get-session-worker.md §1.2): left out past 3,800 bytes.
+      const withBody = await signGrant(keys.kg, keys.kid, { ...payload, b: b.sealed, bk: b.k });
+      return withBody.length <= MAX_GRANT_COOKIE ? withBody : plain;
     }
 
     /**
