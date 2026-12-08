@@ -14,7 +14,7 @@ import type { BetterAuthOptions } from "better-auth";
 import { installFetchTimeout } from "./fetch-timeout.ts";
 import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
 import type { ReservedClaim } from "./refresh/claims.ts";
-import { refreshOptionsOf, type RefreshSettings } from "./refresh/options.ts";
+import { claimsVersionOf, refreshOptionsOf, type RefreshSettings } from "./refresh/options.ts";
 
 // Before auth.config.ts builds its clients (it imports defineAuth first): one that captures `globalThis.fetch` when
 // built, like the Stripe SDK's `createFetchHttpClient()`, then gets the bounded fetch (`ember.fetchTimeoutMs`).
@@ -160,6 +160,9 @@ function defineAuthValue<const O extends DefineAuthInput>(options: O): EmberAuth
     }
   }
   assertEmberExtras((options as { ember?: unknown }).ember);
+  // In mode "worker", a `session.cookieCache.version` Better Auth would read as "1" is refused (it folds into `cv`).
+  const refresh = refreshOptionsOf((options as { ember?: { refresh?: unknown; jwtTtl?: unknown } }).ember, "defineAuth");
+  if (refresh?.mode === "worker") claimsVersionOf(refresh.claimsVersion, options, "defineAuth");
   const pluginIds = new Set<string>();
   for (const p of options.plugins ?? []) {
     if (pluginIds.has(p.id)) throw new Error(`defineAuth: plugin "${p.id}" is listed twice`);

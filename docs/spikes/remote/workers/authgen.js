@@ -13,6 +13,11 @@
 //   mint      { sessions: [{token, ip}] }           GET /api/auth/token once per session → JWTs (not timed)
 //   token     { sessions, ips, durationMs, maxRequests }     GET /api/auth/token in a loop (JWT refresh)
 //   sensitive { creds: [{jwt, shard}], fn, durationMs, maxRequests }  POST /api/mutation of a `sensitive` mutation
+//   grants    { sessions: [{token, ip}] }           GET /api/auth/token once per session → its grant (`set-auth-grant`)
+//   refresh   { sessions: [{token, ip, grant}], ips, durationMs, maxRequests, watch? }
+//             GET /api/auth/token in a loop sending `x-ember-grant` (the Worker refresh, #217 b8), keeping each
+//             session's newest grant; for the sessions in `watch` (indexes), the time of the last 200 and the first 401
+//   signOut   { sessions: [{token, ip}], at }       POST /api/auth/sign-out per session at `at`; the time of each answer
 // `ip` goes in the `x-bench-ip` header, which the bench project's auth config names as Better Auth's client-IP header:
 // each synthetic user (and each refresh, from a pool of addresses) is its own client for Better Auth's per-IP rate
 // limit, as real clients are. Addresses are from 198.18.0.0/15 (RFC 2544, benchmarking).
@@ -191,6 +196,91 @@ async function runSensitive(target, task) {
   return { ...s.out(), issued, capped: issued >= task.maxRequests, startedAt, endedAt: Date.now() };
 }
 
+async function runGrants(target, task) {
+  const grants = [];
+  const errors = {};
+  for (const x of task.sessions) {
+    try {
+      const r = await fetch(`${target}/api/auth/token`, { headers: { authorization: `Bearer ${x.token}`, "x-bench-ip": x.ip } });
+      await r.arrayBuffer();
+      const g = r.status === 200 ? r.headers.get("set-auth-grant") : null;
+      grants.push(g || null);
+      if (!g) errors[`${r.status} ${g === null ? "no set-auth-grant" : "empty set-auth-grant"}`] = (errors[`${r.status} ${g === null ? "no set-auth-grant" : "empty set-auth-grant"}`] ?? 0) + 1;
+    } catch (e) {
+      grants.push(null);
+      errors[String(e).slice(0, 160)] = (errors[String(e).slice(0, 160)] ?? 0) + 1;
+    }
+  }
+  return { grants, errors };
+}
+
+// The Worker refresh: the token loop of runToken, with each session's grant sent and replaced by the answer's.
+// A 401 is expected only for a watched (signed-out) session; any other is an error.
+async function runRefresh(target, task) {
+  const s = stats();
+  const startedAt = Date.now();
+  const end = startedAt + task.durationMs;
+  const grants = task.sessions.map((x) => x.grant ?? null);
+  const watch = new Map((task.watch ?? []).map((i) => [i, { lastOk: null, firstUnauthorized: null, okAfterUnauthorized: 0, unauthorized: 0 }]));
+  let grantsDropped = 0;
+  let i = task.offset ?? 0;
+  let issued = 0;
+  while (Date.now() < end && issued < task.maxRequests) {
+    const k = i % task.sessions.length;
+    const x = task.sessions[k];
+    const ip = task.ips[(i * 7919) % task.ips.length];
+    i++;
+    issued++;
+    const t = Date.now();
+    try {
+      const headers = { authorization: `Bearer ${x.token}`, "x-bench-ip": ip };
+      if (grants[k]) headers["x-ember-grant"] = grants[k];
+      const r = await fetch(`${target}/api/auth/token`, { headers });
+      const done = Date.now();
+      const w = watch.get(k);
+      const g = r.headers.get("set-auth-grant");
+      if (g) grants[k] = g;
+      else if (g === "") {
+        // An empty `set-auth-grant`: drop the grant (§5.1).
+        grants[k] = null;
+        grantsDropped++;
+      }
+      if (r.status === 200) {
+        const b = await r.json();
+        if (typeof b.token === "string" && b.token.split(".").length === 3) s.okAt(done - t);
+        else s.fail("200 without a JWT");
+        if (w) {
+          w.lastOk = done;
+          if (w.firstUnauthorized !== null) w.okAfterUnauthorized++;
+        }
+      } else if (r.status === 401 && w) {
+        await r.arrayBuffer();
+        w.unauthorized++;
+        if (w.firstUnauthorized === null) w.firstUnauthorized = t;
+      } else s.fail(await errKey(r));
+    } catch (e) {
+      s.fail(String(e).slice(0, 160));
+    }
+  }
+  return { ...s.out(), issued, capped: issued >= task.maxRequests, startedAt, endedAt: Date.now(), grantsDropped, watch: Object.fromEntries(watch) };
+}
+
+async function runSignOut(target, task) {
+  await untilStart(task.at);
+  const out = [];
+  for (const x of task.sessions) {
+    const t = Date.now();
+    try {
+      const r = await fetch(`${target}/api/auth/sign-out`, { method: "POST", headers: { authorization: `Bearer ${x.token}`, "x-bench-ip": x.ip, origin: target, "content-type": "application/json" }, body: "{}" });
+      await r.arrayBuffer();
+      out.push({ status: r.status, sentAt: t, answeredAt: Date.now() });
+    } catch (e) {
+      out.push({ status: 0, error: String(e).slice(0, 160), sentAt: t, answeredAt: Date.now() });
+    }
+  }
+  return { signOuts: out };
+}
+
 async function colo() {
   try {
     const t = await (await fetch("https://cloudflare.com/cdn-cgi/trace")).text();
@@ -211,6 +301,9 @@ export class Agent extends DurableObject {
       mint: runMint,
       token: runToken,
       sensitive: runSensitive,
+      grants: runGrants,
+      refresh: runRefresh,
+      signOut: runSignOut,
     };
     try {
       if (!runners[task.kind]) throw new Error(`unknown task kind ${JSON.stringify(task.kind)}`);

@@ -56,7 +56,7 @@ describe("check 1: the token", () => {
 });
 
 function makePathSettings() {
-  return { mode: "worker" as const, feedMaxAgeMs: A, reconfirmAfterMs: 86_400_000, jwtTtlS: 300, requireSignature: false, apiKeyHeaders: ["x-api-key"], apiKeyCustomGetter: false };
+  return { mode: "worker" as const, feedMaxAgeMs: A, reconfirmAfterMs: 86_400_000, jwtTtlS: 300, requireSignature: false, apiKeyHeaders: ["x-api-key"], apiKeyCustomGetter: false, feedRetentionMs: 3_600_000 };
 }
 
 describe("checks 2–6", () => {
@@ -522,13 +522,13 @@ describe("transport and counters", () => {
   it("DO answers: x-ember-refresh becomes set-auth-grant, a reset empties it, the drift header is counted; all three stripped", async () => {
     const path = makePath(fake, clock);
     const r = (h: Record<string, string>) => path.answer(new Response("{}", { headers: h }));
-    const a = r({ "x-ember-refresh": "eg1.g", "x-ember-claims-drift": "1", "set-auth-grant": "planted" });
+    const a = await r({ "x-ember-refresh": "eg1.g", "x-ember-claims-drift": "1", "set-auth-grant": "planted" });
     expect(a.headers.get("set-auth-grant")).toBe("eg1.g");
     expect(a.headers.has("x-ember-refresh") || a.headers.has("x-ember-claims-drift")).toBe(false);
-    const b = r({ "x-ember-refresh": "eg1.g", "x-ember-grant-reset": "1" });
+    const b = await r({ "x-ember-refresh": "eg1.g", "x-ember-grant-reset": "1" });
     expect(b.headers.get("set-auth-grant")).toBe("");
     expect(b.headers.has("x-ember-grant-reset")).toBe(false);
-    expect(r({ "set-auth-grant": "planted" }).headers.has("set-auth-grant")).toBe(false);
+    expect((await r({ "set-auth-grant": "planted" })).headers.has("set-auth-grant")).toBe(false);
     expect(path.stats.claimsDrift).toBe(1);
   });
 

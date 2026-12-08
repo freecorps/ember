@@ -47,6 +47,14 @@ export const b64url = (bytes: Uint8Array): string => {
   return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 };
 
+/** `Kc(token)` (§2.4): the colo grant's key, which neither reveals nor confirms a token. */
+export async function kcOf(kc: CryptoKey, token: string): Promise<string> {
+  return b64url(new Uint8Array(await crypto.subtle.sign("HMAC", kc, utf8.encode(token))));
+}
+
+/** `x-ember-grant-reset`'s value when it names the caller's colo grant (`Kc(token)`, 43 characters); `"1"` from an older DO. */
+export const resetKcOf = (v: string | null): string | null => (v && /^[A-Za-z0-9_-]{43}$/.test(v) ? v : null);
+
 /** base64url (no padding) to bytes, or null when it is not base64url. */
 export function fromB64url(s: string): Uint8Array<ArrayBuffer> | null {
   if (!/^[A-Za-z0-9_-]*$/.test(s)) return null;
