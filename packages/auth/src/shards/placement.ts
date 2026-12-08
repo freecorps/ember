@@ -1,0 +1,95 @@
+/**
+ * Placement on N Auth shards (docs/design/auth-sharding.md §2.2–§2.3, #217 c1): the bucket of every row Better Auth
+ * creates, the tagged id generator that reads it, and the tagged session id and token. Installed only under the
+ * `testShards` flag with N > 1 (`flag.ts`); at N = 1 none of this exists (§2.2).
+ *
+ * Better Auth calls the id generator as `fn({ model })` only (`@better-auth/core` `db/adapter/get-id-field.mjs`), so
+ * the adapter sets the row's bucket in an `AsyncLocalStorage` scope around each create (`aroundCreate`) and the
+ * generator reads it. A call outside such a scope (§2.2's table: a synthetic user never stored) takes a random bucket
+ * of this shard.
+ */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { bucketOfTag, keepHighBits, place, randomBucketOf, taggedRandom, type PlaceKey } from "../routing.ts";
+
+/** What the Auth DO's options install at N > 1 (`ResolveOptions.shards`). */
+export interface ShardHooks {
+  /** `advanced.database.generateId`: a tagged id in the bucket the adapter's create scope set. */
+  generateId(o: { model: string }): string;
+  /** Run by the adapter around each create: sets the row's bucket for `generateId`. */
+  aroundCreate<R>(model: string, data: Record<string, unknown>, run: () => Promise<R>): Promise<R>;
+  /** The session create hook (§2.2): a new session's id and token, both in its user's bucket. */
+  sessionIds(userId: unknown): { id: string; token: string };
+  /** The magic-link plugin's `generateToken` (§2.2): a token tagged with this shard. */
+  magicLinkToken(): string;
+}
+
+/** Models whose rows are placed by the user's bucket (§2.3, §4.1's placement field `userId`). */
+const BY_USER = new Set(["session", "account", "twoFactor", "passkey", "walletAddress"]);
+/** Models placed by their organization's bucket (`organizationId`). */
+const BY_ORG = new Set(["member", "invitation", "team", "organizationRole"]);
+/** Models placed by `referenceId` (a user or an organization id, tagged either way). */
+const BY_REFERENCE = new Set(["apikey", "subscription"]);
+/** Models that stay on the shard that creates them, in its own bucket (§2.3: `jwks`, `verification`). */
+const LOCAL = new Set(["jwks", "verification"]);
+
+const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
+
+/**
+ * The placement of N shards, as shard `self` (null: this object is none of the N, and nothing may be created here).
+ * `placeKey`: `K_place` (the caller imports it once).
+ */
+export function createPlacement(o: { n: number; self: number | null; placeKey: () => Promise<PlaceKey> }): ShardHooks {
+  const { n } = o;
+  // One scope per create, around the factory's create only: what `generateId` reads is that row's bucket.
+  const scope = new AsyncLocalStorage<number>();
+  const self = (): number => {
+    if (o.self === null) throw new Error("auth: this Auth DO is not one of the Auth shards (its name is not the instance's): it creates nothing");
+    return o.self;
+  };
+  /** The bucket of a row whose owner is `value` (§2.2): its tag's, or bucket 0 (shard 0 at every N) for a legacy id. */
+  const ofOwner = (value: unknown): number => bucketOfTag(value) ?? 0;
+  /** A key-placed bucket on this shard, with the key's high bits (§2.3: `(v_k − v_k mod N) + X`). */
+  const keyed = async (key: string): Promise<number> => keepHighBits(await place(await o.placeKey(), key), self(), n);
+
+  /** §2.3: the row's bucket. */
+  async function bucketOf(model: string, data: Record<string, unknown>): Promise<number> {
+    if (model === "user") {
+      // An anonymous user: a random bucket of the shard the request was sent to.
+      if (data.isAnonymous === true) return randomBucketOf(self(), n);
+      // The flow's first unique key: the phone number of a phone sign-up (its email is a generated one), else the email.
+      const phone = str(data.phoneNumber);
+      if (phone) return keyed("phone:" + phone);
+      const email = str(data.email);
+      return email ? keyed("email:" + email.toLowerCase()) : randomBucketOf(self(), n);
+    }
+    if (model === "organization") {
+      // `(v_slug − v_slug mod N) + H`: the creator's home is the shard that runs `/organization/create` (§3.2).
+      const slug = str(data.slug);
+      return slug ? keyed("slug:" + slug) : randomBucketOf(self(), n);
+    }
+    if (model === "rateLimit") return place(await o.placeKey(), "rl:" + String(data.key ?? ""));
+    if (LOCAL.has(model)) return self();
+    if (BY_USER.has(model)) return ofOwner(data.userId);
+    if (BY_ORG.has(model)) return ofOwner(data.organizationId);
+    if (model === "teamMember") return ofOwner(data.teamId);
+    if (BY_REFERENCE.has(model)) return ofOwner(data.referenceId);
+    if (model === "ssoProvider") return ofOwner(data.organizationId ?? data.userId);
+    // Another plugin's model: the owner rule's fields in order (§2.3), else this shard.
+    const owner = data.organizationId ?? data.referenceId ?? data.userId;
+    return owner !== undefined && owner !== null ? ofOwner(owner) : randomBucketOf(self(), n);
+  }
+
+  return {
+    generateId() {
+      return taggedRandom(scope.getStore() ?? randomBucketOf(self(), n));
+    },
+    async aroundCreate(model, data, run) {
+      return scope.run(await bucketOf(model, data), run);
+    },
+    sessionIds(userId) {
+      const v = ofOwner(userId);
+      return { id: taggedRandom(v), token: taggedRandom(v) };
+    },
+    magicLinkToken: () => taggedRandom(self()),
+  };
+}

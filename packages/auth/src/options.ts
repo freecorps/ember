@@ -7,11 +7,12 @@
  */
 import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import { createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
-import { bearer, jwt } from "better-auth/plugins";
+import { bearer, jwt, magicLink } from "better-auth/plugins";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
 import { withoutReservedClaims } from "./refresh/claims.ts";
+import type { ShardHooks } from "./shards/placement.ts";
 
 import { DEFAULT_BASE_PATH, jwtIssuer } from "./settings.ts";
 
@@ -65,6 +66,12 @@ export interface ResolveOptions {
    * request it handles: `wanted()` is false outside it, and the hook then does nothing.
    */
   captureSession?: SessionCapture;
+  /**
+   * N > 1 Auth shards (#217 c1, docs/design/auth-sharding.md §2.2; only under the internal `testShards` flag until c6):
+   * tagged ids from Ember's generator, session ids and tokens in their user's bucket, tagged magic-link tokens. Absent
+   * (N = 1): none of it, and the options are exactly today's.
+   */
+  shards?: ShardHooks;
 }
 
 export interface SessionCapture {
@@ -367,5 +374,44 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   if (r.password) {
     out.emailAndPassword = { ...options.emailAndPassword, enabled: options.emailAndPassword?.enabled ?? false, password: r.password };
   }
-  return out;
+  return r.shards ? withShardHooks(out, r.shards) : out;
+}
+
+type SessionCreateBefore = NonNullable<NonNullable<NonNullable<NonNullable<BetterAuthOptions["databaseHooks"]>["session"]>["create"]>["before"]>;
+
+/**
+ * The options at N > 1 (§2.2): Ember's tagged `generateId` (an app's own generator, or the deprecated
+ * `advanced.generateId` that Better Auth's context would prefer, is refused: D-c10), the session create hook run after
+ * the app's own, so a session's id and token are always in its user's bucket, and the magic-link plugin rebuilt with
+ * a tagged `generateToken`.
+ */
+function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthOptions {
+  const advanced = out.advanced as (BetterAuthOptions["advanced"] & { generateId?: unknown }) | undefined;
+  if (advanced?.generateId !== undefined || advanced?.database?.generateId !== undefined) {
+    throw new Error("auth: Auth shards draw tagged ids (docs/design/auth-sharding.md D-c10): remove advanced.database.generateId (and advanced.generateId) from auth.config.ts");
+  }
+  const app = out.databaseHooks?.session?.create?.before;
+  const before: SessionCreateBefore = async (session, ctx) => {
+    let data: Record<string, unknown> = session;
+    if (app) {
+      const r: unknown = await app(session, ctx);
+      if (r === false) return false;
+      if (typeof r === "object" && r !== null && "data" in r) data = { ...data, ...(r as { data: Record<string, unknown> }).data };
+    }
+    return { data: { ...data, ...shards.sessionIds(data.userId) } as typeof session };
+  };
+  const plugins = (out.plugins ?? []).map((p) => {
+    if (p.id !== "magic-link") return p;
+    const o = (p as unknown as { options?: Parameters<typeof magicLink>[0] }).options;
+    if (!o) throw new Error("auth: the magic-link plugin's options could not be read: Auth shards cannot tag its tokens");
+    // An app's own token generator: open point of #217 c1 (docs/design/auth-sharding.md, "c1 as built").
+    if (o.generateToken) throw new Error("auth: Auth shards tag magic-link tokens; a custom magicLink({ generateToken }) is not supported yet");
+    return magicLink({ ...o, generateToken: () => shards.magicLinkToken() }) as unknown as BetterAuthPlugin;
+  });
+  return {
+    ...out,
+    plugins,
+    advanced: { ...out.advanced, database: { ...out.advanced?.database, generateId: ({ model }) => shards.generateId({ model }) } },
+    databaseHooks: { ...out.databaseHooks, session: { ...out.databaseHooks?.session, create: { ...out.databaseHooks?.session?.create, before } } },
+  };
 }

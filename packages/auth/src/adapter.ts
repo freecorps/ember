@@ -66,6 +66,11 @@ export type DOSqliteAdapterConfig = {
    * an emergency rotation emptied `jwks` never takes a deleted kid (#217).
    */
   rowidFloor?: (table: string) => number | null;
+  /**
+   * Runs each create of every adapter the factory makes (base and per transaction) inside `run`, before the factory
+   * draws the row's id: the Auth DO's placement scope at N > 1 (`shards/placement.ts`, #217 c1). Absent: no wrapper.
+   */
+  aroundCreate?: <R>(model: string, data: Record<string, unknown>, run: () => Promise<R>) => Promise<R>;
 };
 
 /**
@@ -398,7 +403,15 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         };
       },
     });
-    return (o) => wholeTableReads(factory(o), o);
+    return (o) => {
+      const adapter = wholeTableReads(factory(o), o);
+      const around = config.aroundCreate;
+      if (!around) return adapter;
+      const create = adapter.create.bind(adapter);
+      type Create = DBAdapter<BetterAuthOptions>["create"];
+      adapter.create = ((args: Parameters<Create>[0]) => around(args.model, args.data as Record<string, unknown>, () => create(args))) as Create;
+      return adapter;
+    };
   };
 
   const creator = build(executor, false);
