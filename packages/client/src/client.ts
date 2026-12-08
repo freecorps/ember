@@ -835,6 +835,8 @@ export class EmberClient {
   /** Fetches started, and the newest one whose answer was applied: an older answer never overwrites a newer one. */
   private tokenSeq = 0;
   private tokenApplied = 0;
+  /** The `tokenSeq` of the last fresh fetch whose answer was applied (0: none): what a revoked HTTP call may share. */
+  private freshApplied = 0;
   private token: string | null = null;
   /** `token` is the current fetcher's answer (false until the first fetch after `setAuth` settles). */
   private tokenKnown = false;
@@ -1282,6 +1284,7 @@ export class EmberClient {
         // A fetch started later answered first (a fresh one overtaking a plain one): its token stays.
         if (gen === this.authGen && seq > this.tokenApplied) {
           this.tokenApplied = seq;
+          if (fresh) this.freshApplied = seq;
           const changed = !this.tokenKnown || this.token !== t;
           // A refresh was due (or overdue) and the fetcher had nothing newer: back off before asking again.
           if (changed) this.refreshMisses = 0;
@@ -2638,6 +2641,8 @@ export class EmberClient {
     for (let tries = 0; ; tries++) {
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (token) headers.authorization = `Bearer ${token}`;
+      // A fresh fetch started after this send (`tokenSeq` above this) answers past the refusal this send may get.
+      const sentAt = this.tokenSeq;
       let res: Response;
       try {
         res = await this.fetchImpl(`${this.httpBase}/api/${path}`, { method: "POST", headers, body: payload });
@@ -2662,8 +2667,10 @@ export class EmberClient {
           fresh = this.closed ? null : await this.fetchToken(true).catch(() => null);
         } else if (revoked) {
           // Fresh every time: a token another call renewed meanwhile may be a plain one, from before the revocation
-          // (fresh fetches in flight are shared all the same).
-          fresh = await this.fetchToken(true).catch(() => null);
+          // (fresh fetches in flight are shared all the same). One exception: the current token is the answer of a
+          // fresh fetch started after this call was sent (calls refused after it settled share it, not one fetch each).
+          const sharedFresh = this.tokenKnown && this.freshApplied > sentAt && this.tokenApplied === this.freshApplied && this.token && this.token !== token ? this.token : null;
+          fresh = sharedFresh ?? (await this.fetchToken(true).catch(() => null));
           if (fresh === token && gen === this.authGen) {
             // The fetcher had nothing newer yet: the delayed fresh fetch still comes (the last try).
             await this.revokedWait();
