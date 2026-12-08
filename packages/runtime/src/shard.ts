@@ -1886,7 +1886,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async catalogReadyForJobs(): Promise<boolean> {
     if (!this.gatedOnCatalog()) return true;
     try {
-      if (DIR_TEST_FLAG && this.bucketLayout()) return (await this.regGate.run()).ok;
+      // Registered is what counts, not the run's own outcome: a run that failed after a late ack registered.
+      if (DIR_TEST_FLAG && this.bucketLayout()) {
+        await this.regGate.run();
+        return !this.gatedOnCatalog();
+      }
       await this.registerInCatalog(false);
     } catch (e) {
       console.error(`ember: shard catalog gate of ${this.shardName}`, e);
@@ -2065,6 +2069,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       now: () => Date.now(),
       random: () => Math.random(),
+      registered: () => !this.gatedOnCatalog(),
       // A run that failed after an earlier attempt's late ack registered the shard (its callback above skips while the
       // run is in flight): what waited commits, as for a success.
       settled: (o) => {

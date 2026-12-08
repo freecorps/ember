@@ -279,6 +279,46 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     expect(await runInDurableObject(byName(name), (i: Shard) => inner(i).pending.length)).toBe(0);
   });
 
+  it("a run that throws (a meta write) after a late ack registered the shard still settles: what waited commits (I12)", async () => {
+    const name = fresh();
+    dirTest.attemptMs = 1_000;
+    // Attempt 1 hangs past its deadline; attempt 2 releases it and waits for its ack to land; attempts 2 and 3 fail, and
+    // recording the failure state then throws: the run rejects with no outcome while the shard is registered.
+    type Late = { released?: boolean };
+    await runInDurableObject(byName(name), (i: Shard) => {
+      const s = inner(i);
+      const real = s.registerOnce.bind(s);
+      const setMeta = s.setMeta.bind(s);
+      const late = i as unknown as Late;
+      let calls = 0;
+      s.registerOnce = async (n: string) => {
+        const k = ++calls;
+        if (k === 1) {
+          while (!late.released) await sleep(5);
+          return real(n);
+        }
+        if (k === 2) {
+          late.released = true;
+          while (s.getMeta("dir_registered") === null) await sleep(5);
+        }
+        throw new Error("test: the bucket cannot be reached");
+      };
+      s.setMeta = (k: string, v: string) => {
+        if (k === "dir_reg_backoff") throw new Error("test: the meta write failed");
+        setMeta(k, v);
+      };
+    });
+    const c = await socket(name);
+    send(c, 1, "m1");
+    const r = await c.waitFor(is("mres", (m) => m.mid === 1));
+    expect((r as { ok: boolean }).ok).toBe(true);
+    expect(await bodies(name)).toEqual(["m1"]);
+    expect(await runInDurableObject(byName(name), (i: Shard) => inner(i).pending.length)).toBe(0);
+    const holds = await runInDurableObject(byName(name), (_i: Shard, s) => s.getWebSockets().map((w) => (w.deserializeAttachment() as { hold?: number }).hold));
+    expect(holds).toEqual([undefined]);
+    c.close();
+  });
+
   it("a restored replica target's fresh copy stays owed while registration fails, and is asked for once it succeeds", async () => {
     const name = fresh();
     // The bucket cannot be reached: the boot's registration fails (the failure state starts).

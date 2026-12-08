@@ -4,6 +4,14 @@
 // alarm) goes through `run`, which shares one attempt in flight (BB2). What the outcome means for the mutations the
 // shard holds (hold, 1013 close, `Unavailable`) is the host's (`settled`). Pure logic over the host's meta: no
 // Cloudflare API, so the model and the runtime read the same rule.
+//
+// Each attempt has a deadline (`GATE_ATTEMPT_MS`, 30 s; slice 4a1's departure 4a1-1). Past it the attempt counts as
+// failed, and its RPC is abandoned, not cancelled: it may still be in flight during the next attempt, so a shard can
+// have more than one `dirRegister` out at once. That is safe, since the bucket's registration is an idempotent
+// `MIN`/`MAX` upsert and a late ack registers the shard (the host settles what waited). The count bound holds: one RPC
+// per attempt, and a deadline only delays the next one, so §5's ≤ 67 bucket RPCs in the first hour stand. The deadline lengthens two waits, and
+// only when the bucket hangs (a refusal or an RPC error answers at once): a socket-less caller waits ≤ 3 × 30 s +
+// 250 ms for its `Unavailable`, and a held mutation is answered within one period plus 30 s plus the alarm's latency.
 
 /** The in-shard attempts' backoff (§5 step 1): 3 attempts, 50 then 200 ms apart. */
 export const GATE_ATTEMPT_DELAYS_MS = [50, 200] as const;
@@ -37,6 +45,8 @@ export interface GateHost {
   random(): number;
   /** Once per run, before `run` resolves: the shard answers or holds what waited (§5 steps 2 to 4). */
   settled(o: GateOutcome): void;
+  /** Whether the shard is registered now, on any path (an earlier attempt's late ack included). */
+  registered(): boolean;
 }
 
 export class RegistrationGate {
@@ -90,9 +100,20 @@ export class RegistrationGate {
         return o;
       })
       .catch((e: unknown) => {
-        // A host failure (meta write) is not an outcome: nothing is settled, the next trigger runs again.
         this.flight = null;
-        throw e;
+        // A host failure (a meta write) is not an outcome: nothing is settled, the next trigger runs again. Unless an
+        // earlier attempt's late ack registered the shard meanwhile: its own settlement skipped while this run was in
+        // flight and no trigger runs the gate of a registered shard, so what waited is settled here, as a success (I12).
+        if (!this.host.registered()) throw e;
+        console.error("ember: shard catalog: the registration run failed after a late ack registered the shard", e);
+        try {
+          this.clear();
+        } catch (c) {
+          console.error("ember: shard catalog: clearing the failure state after a late ack", c); // not read once registered
+        }
+        const ok: GateOutcome = { ok: true };
+        this.host.settled(ok);
+        return ok;
       });
     this.flight = run;
     return run;
