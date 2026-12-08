@@ -31,7 +31,7 @@ export {
   codegenOptions,
   RESERVED_AUTH_TABLES,
 } from "./codegen.ts";
-export type { AuthFieldDescriptor, AuthFieldType, AuthReplicaSpec, AuthReplicaTable, AuthTableDescriptor, ManifestOptions, ReplicaFieldSpec } from "./codegen.ts";
+export type { AuthFieldDescriptor, AuthFieldType, AuthRefreshDeployOptions, AuthReplicaSpec, AuthReplicaTable, AuthTableDescriptor, ManifestOptions, ReplicaFieldSpec } from "./codegen.ts";
 export {
   AuthMigrationError,
   migrate,
@@ -51,6 +51,7 @@ export {
 export type { ColumnSpec, MigrateOptions, SqlLike, TableSpec } from "./ddl.ts";
 export { authStaticSettings } from "./settings.ts";
 export type { AuthRefreshStaticSettings, AuthStaticSettings } from "./settings.ts";
+export type { GetSessionStatic } from "./refresh/get-session-static.ts";
 export type { AuthDuration, RefreshSettings } from "./refresh/options.ts";
 export { assertPasswordRules, CREDENTIAL_KEYS, PASSWORD_RULES } from "./password.ts";
 export type { CredentialKey, CredentialLookup, PasswordPlan, PasswordRule } from "./password.ts";

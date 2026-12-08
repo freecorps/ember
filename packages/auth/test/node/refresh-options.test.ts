@@ -190,7 +190,12 @@ describe("static settings (§11 row 2)", () => {
 
   it("authRefreshOptions: what ember deploy compares with the deployed Auth DO", () => {
     expect(authRefreshOptions(defineAuth({}))).toBeNull();
-    expect(authRefreshOptions(defineAuth({ ember: { refresh: { mode: "worker", claimsVersion: 2, claimsRollout: "1h" } } }))).toEqual({ claimsVersion: "2~bYoA6oIjsKXZB3fcuH2kjvQ", claimsRollout: 3_600_000 });
-    expect(authRefreshOptions(defineAuth({ ember: { refresh: { mode: "worker", claimsVersion: 2, claimsRollout: "1h", getSession: false } } }))).toEqual({ claimsVersion: "2", claimsRollout: 3_600_000 });
+    expect(authRefreshOptions(defineAuth({ ember: { refresh: { mode: "worker", claimsVersion: 2, claimsRollout: "1h" } } }))).toEqual({ claimsVersion: "2~bYoA6oIjsKXZB3fcuH2kjvQ", claimsRollout: 3_600_000, getSession: { on: true }, ignoreColumns: {} });
+    expect(authRefreshOptions(defineAuth({ ember: { refresh: { mode: "worker", claimsVersion: 2, claimsRollout: "1h", getSession: false } } }))).toEqual({
+      claimsVersion: "2",
+      claimsRollout: 3_600_000,
+      getSession: { on: false, why: "ember.refresh.getSession is false" },
+      ignoreColumns: {},
+    });
   });
 });

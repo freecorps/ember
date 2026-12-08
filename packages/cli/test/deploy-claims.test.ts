@@ -6,7 +6,7 @@ import { authRefreshOptions, defineAuth } from "@freecorps/ember-auth";
 import { afterAll, describe, expect, it } from "vitest";
 import type { AuthMode } from "../src/build.ts";
 import { loadProject } from "../src/config.ts";
-import { claimsVersionWarnings } from "../src/deploy/claims.ts";
+import { claimsVersionWarnings, getSessionLines, type RefreshDeployOptions } from "../src/deploy/claims.ts";
 import { deploy, type DeployOptions } from "../src/deploy/index.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { TMP } from "./helpers.ts";
@@ -45,12 +45,49 @@ describe("claimsVersionWarnings", () => {
   it("a changed session.cookieCache.version is a bump (#217 b7): the folded cv the DO reports against the one authRefreshOptions answers", async () => {
     const refresh = (version?: string) => authRefreshOptions(defineAuth({ session: { cookieCache: { enabled: true, ...(version ? { version } : {}) } }, ember: { refresh: { mode: "worker", claimsVersion: 3 } } } as never))!;
     const body = (cv: string) => ({ ok: true, claimsVersion: record({ cv }), sessions: 15_000, reconfirmRate: 0, beyondSupportedScale: false });
-    expect(refresh("2")).toEqual({ claimsVersion: "3:2", claimsRollout: "auto" });
+    // Q12 on by default (get-session-worker.md G11): the output schema's version folded in as `~b<bv>`.
+    const b = refresh().claimsVersion.slice(1);
+    expect(b).toMatch(/^~b[A-Za-z0-9_-]{22}$/);
+    expect(refresh("2")).toEqual({ claimsVersion: `3:2${b}`, claimsRollout: "auto", getSession: { on: true }, ignoreColumns: {} });
     // Deployed under the default version ("3"), deploying version "2" with a short rollout: warned as a bump.
-    expect((await warn(body("3"), { ...refresh("2"), claimsRollout: 1_000 })).w).toEqual([expect.stringMatching(/claimsVersion 3 → 3:2 with claimsRollout 1000 ms: 15000 live sessions/)]);
+    expect((await warn(body(`3${b}`), { ...refresh("2"), claimsRollout: 1_000 })).w).toEqual([expect.stringMatching(new RegExp(`claimsVersion 3${b} → 3:2${b} with claimsRollout 1000 ms: 15000 live sessions`))]);
     // The same version again, or the default against the default: no bump, nothing to say.
-    expect((await warn(body("3:2"), { ...refresh("2"), claimsRollout: 1_000 })).w).toEqual([]);
-    expect((await warn(body("3"), { ...refresh(), claimsRollout: 1_000 })).w).toEqual([]);
+    expect((await warn(body(`3:2${b}`), { ...refresh("2"), claimsRollout: 1_000 })).w).toEqual([]);
+    expect((await warn(body(`3${b}`), { ...refresh(), claimsRollout: 1_000 })).w).toEqual([]);
+  });
+
+  it("Q12 turned on or off (only the ~b suffix): no rollout, so no rollout warning; an output change is flagged", async () => {
+    const body = (cv: string) => ({ ok: true, claimsVersion: record({ cv }), sessions: 15_000, reconfirmRate: 0, beyondSupportedScale: false });
+    const on = { claimsVersion: "3~bAAAA", claimsRollout: 1_000 };
+    expect((await warn(body("3"), on)).w).toEqual(["auth claimsVersion 3 → 3~bAAAA: /get-session served in the Worker turned on, no rollout (grants renew at their reconfirmation)"]);
+    expect((await warn(body("3~bAAAA"), { claimsVersion: "3", claimsRollout: 1_000 })).w).toEqual([expect.stringMatching(/turned off, no rollout/)]);
+    // A third version still drops the oldest: said for a toggle too.
+    expect((await warn({ ...body("3"), claimsVersion: record({ cv: "3", previousOpen: true }) }, on)).w).toEqual([expect.stringMatching(/turned on/), expect.stringMatching(/while the rollout before 3 is still open/)]);
+    // The output schema changed (bv): a bump as any other, plus G11's note that a hidden field is not spread.
+    expect((await warn(body("3~bAAAA"), { claimsVersion: "3~bBBBB", claimsRollout: 1_000 })).w).toEqual([
+      expect.stringMatching(/3~bAAAA → 3~bBBBB: \/get-session's output changed; if it hides a field, every grant renews at the Auth DO at once/),
+      expect.stringMatching(/with claimsRollout 1000 ms: 15000 live sessions/),
+    ]);
+    // A changed base with the suffix on both sides is a plain bump.
+    expect((await warn(body("3~bAAAA"), { claimsVersion: "4~bAAAA", claimsRollout: "auto" })).w).toEqual([]);
+  });
+
+  it("getSessionLines: on, off with why, the hooks an opt-in skips, the ignored columns (get-session-worker.md G8, §4)", () => {
+    const opts = (config: Record<string, unknown>, refresh: Record<string, unknown> = {}) => authRefreshOptions(defineAuth({ ...config, ember: { refresh: { mode: "worker", ...refresh } } } as never))!;
+    expect(getSessionLines(opts({}))).toEqual(["auth /get-session: served in the Worker"]);
+    expect(getSessionLines(opts({}, { getSession: false }))).toEqual(["auth /get-session: answered by the Auth DO, one call each (ember.refresh.getSession is false)"]);
+    const hooks = { hooks: { before: async () => {}, after: async () => {} } };
+    expect(getSessionLines(opts(hooks))).toEqual([expect.stringMatching(/^auth \/get-session: answered by the Auth DO, one call each \(the app's hooks\.before and hooks\.after .* set ember\.refresh\.getSession: true/)]);
+    expect(getSessionLines(opts(hooks, { getSession: true }))).toEqual([
+      "auth /get-session: served in the Worker; the app's hooks.before and hooks.after run only on the Auth DO's answers of /get-session (ember.refresh.getSession: true)",
+    ]);
+    expect(getSessionLines(opts({ user: { additionalFields: { plan: { type: "string", required: false } } } }, { ignoreColumns: { user: ["plan"], session: ["ipAddress"] } }))).toEqual([
+      "auth /get-session: served in the Worker",
+      "auth /get-session: ignoreColumns user.plan, session.ipAddress can be stale in its answer up to reconfirmAfter (docs/design/get-session-worker.md §3.2)",
+    ]);
+    // Off: the ignored columns do not reach /get-session's answer through the Worker; an older auth package: nothing.
+    expect(getSessionLines({ ...opts({}, { getSession: false, ignoreColumns: { session: ["ipAddress"] } }) })).toHaveLength(1);
+    expect(getSessionLines({ claimsVersion: "1", claimsRollout: "auto" })).toEqual([]);
   });
 
   it("a bump while the rollout before it is open; D-b22's scale whatever the version", async () => {
@@ -94,7 +131,7 @@ const CODE = "export default {}";
 let n = 0;
 
 /** A project deployed once (so the Worker exists), then deployed with `build`'s claims version against a fake status. */
-async function deployed(build: { auth: AuthMode; authRefresh?: { claimsVersion: string; claimsRollout: number | "auto" } | null; authRefreshMissing?: "auth-package" | "not-evaluated"; authRefreshNotes?: string[] }) {
+async function deployed(build: { auth: AuthMode; authRefresh?: RefreshDeployOptions | null; authRefreshMissing?: "auth-package" | "not-evaluated"; authRefreshNotes?: string[] }) {
   const cf = fakeAccount();
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
@@ -149,6 +186,13 @@ describe("ember deploy: the claims version check", () => {
     await t.go({ adminToken: "t0ken", e2eeGuardUrl: "http://app.example.com" });
     expect(t.asked).toEqual([]);
     expect(t.lines).toContainEqual(expect.stringMatching(/^ {2}warning: auth claimsVersion not checked \(.*Refusing to send the admin token over plain http/));
+  });
+
+  it("every deploy in mode worker prints /get-session's state, checked or not (get-session-worker.md G8)", async () => {
+    const t = await deployed({ auth: null, authRefresh: { claimsVersion: "1", claimsRollout: "auto", getSession: { on: false, why: "session.deferSessionRefresh moves slides to POST /get-session" } } });
+    await t.go({});
+    expect(t.lines.filter((l) => l.includes("/get-session"))).toEqual(["  auth /get-session: answered by the Auth DO, one call each (session.deferSessionRefresh moves slides to POST /get-session)"]);
+    expect(t.lines).toContainEqual("  warning: auth claimsVersion not checked (no EMBER_ADMIN_TOKEN)");
   });
 
   it("mode off: no call; a local-auth build that does not carry the options says the check did not run, and what to do", async () => {
