@@ -160,8 +160,16 @@ describe("revokeSockets", () => {
     // HTTP: the query's and mutation's refusal (400) and the action's (401) carry it; a bad token's 401 does not.
     for (const kind of ["query", "mutation"] as const) {
       const r = await api(kind, { fn: kind === "query" ? "messages:list" : "messages:send", args: { channel: "c", ...(kind === "mutation" ? { body: "x" } : {}) }, shard }, old);
+      expect(r.status).toBe(400);
       expect(r.body).toMatchObject({ ok: false, error: { code: "unauthenticated", revoked: true } });
     }
+    // The refused mutation never ran; sent again with a token from after the revocation (the client's fresh retry), it
+    // runs once.
+    const fresh = sess("ana", "s2");
+    const bodies = async () => ((await api("query", { fn: "messages:list", args: { channel: "c" }, shard }, fresh)).body.value as Array<{ body: string }>).map((m) => m.body);
+    expect(await bodies()).toEqual([]);
+    expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard }, fresh)).status).toBe(200);
+    expect(await bodies()).toEqual(["x"]);
     const action = await SELF.fetch("http://ember/api/action", {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${old}` },
