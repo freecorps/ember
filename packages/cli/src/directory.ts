@@ -174,7 +174,7 @@ export async function pruneQuarantined(t: AdminTarget, names: string[] | "all", 
     await finish(refused ? "error" : "unknown", e instanceof AdminApiError ? e.status : 0, message).catch(() => undefined);
     // The operator sees what the audit row says (whether the batch may have been dropped, how to check), not the bare
     // error, which stays reachable as `cause` (#310).
-    throw new Error(`ember shards directory prune: ${context}${String((e as Error).message)} (audit_log #${auditId})`, { cause: e });
+    throw new Error(`ember shards directory prune: ${head} (audit_log #${auditId})`, { cause: e });
   }
   try {
     await finish("ok", 200, null);

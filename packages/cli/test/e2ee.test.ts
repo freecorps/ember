@@ -459,6 +459,7 @@ describe("ember e2ee", () => {
     expect(lines.some((l) => l.startsWith("  audit archives (R2): not scrubbed: global:main's shard catalog lists 1 shard(s) the registry did not (dropped:x)"))).toBe(true);
     kindsAll = false;
     runtimeCatalog = ["org:a", "org:b"];
+    listed.length = 0;
 
     // A page that is not done without a cursor is an error on its shard, never read as the end of the purge.
     const r4 = runner();

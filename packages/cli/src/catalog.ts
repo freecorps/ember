@@ -28,7 +28,7 @@ async function instanceAt(exec: Exec, project: string, env: string): Promise<num
     return Number(row?.instance_at ?? 0) || 0;
   } catch (e) {
     if (/no such (column|table)/i.test(String((e as Error)?.message ?? e))) return 0;
-    throw e;
+    throw new Error(`the registry's environments.instance_at could not be read (${String((e as Error)?.message ?? e)})`, { cause: e });
   }
 }
 
@@ -45,6 +45,7 @@ export async function registryShards(exec: Exec, project: string, env: string, o
     for (const r of rows) if (isShardName(String(r.shard))) out.push(String(r.shard));
     if (rows.length < size) return out;
     const last = String(rows.at(-1)!.shard);
+    // SQLite's BINARY collation is UTF-8 byte order, which is code-point order (compareCodePoints), not JS `<` (UTF-16).
     if (compareCodePoints(last, after) <= 0) throw new Error("the registry's shard list did not advance");
     after = last;
   }
@@ -66,9 +67,10 @@ export async function runtimeFeatures(t: AdminTarget): Promise<string[]> {
 }
 
 /**
- * The whole catalog of an environment (§6.2): `global:main` first, then the union of the registry's rows and the
- * runtime's `kinds=all` stream (when it has the feature), without duplicates, in shard order. Throws when a source
- * cannot be read: an `--all` command never acts on a partial list.
+ * The whole catalog of an environment (§6.2): `global:main` first, always (whether or not a source lists it: every
+ * environment has it), then the union of the registry's rows and the runtime's `kinds=all` stream (when it has the
+ * feature), without duplicates, in shard order. Throws when a source cannot be read: an `--all` command never acts on a
+ * partial list.
  */
 export async function wholeCatalog(o: { exec: Exec; project: string; env: string; target: AdminTarget; pageSize?: number }): Promise<string[]> {
   const [d1, features] = await Promise.all([registryShards(o.exec, o.project, o.env, o.pageSize ? { pageSize: o.pageSize } : {}), runtimeFeatures(o.target)]);

@@ -509,8 +509,9 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
     }
   }
   // The single rule's directory conditions (catalog §6.3), in both layouts.
-  const gaps = o.directory && !o.shards?.length && directoryRead ? await catalogGaps(o, support, pin, log) : [];
-  const outcomes = await pool(shards, o.concurrency ?? 8, (s) => askShard({ ...o, headers: pin }, s));
+  // Independent reads: the directory conditions run while the shards are asked.
+  const gapsRead = o.directory && !o.shards?.length && directoryRead ? catalogGaps(o, support, pin, log) : Promise.resolve([]);
+  const [gaps, outcomes] = await Promise.all([gapsRead, pool(shards, o.concurrency ?? 8, (s) => askShard({ ...o, headers: pin }, s))]);
   const refusals = e2eeRefusals(outcomes);
   const unchecked = [
     ...gaps,
@@ -532,7 +533,8 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
  */
 async function catalogGaps(o: PreflightOptions, support: { features?: string[]; directory?: { protocol: number | null } }, pin: Record<string, string>, log: (l: string) => void): Promise<Array<{ shard: string; error: string }>> {
   if (!(support.features ?? []).includes("shards-migration")) return [];
-  const t = { url: o.url, adminToken: o.adminToken, headers: pin, ...(o.fetch ? { fetch: o.fetch } : {}), ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}) };
+  // The guard's own deadline per request, not the admin client's longer default.
+  const t = { url: o.url, adminToken: o.adminToken, headers: pin, timeoutMs: o.timeoutMs ?? PREFLIGHT_TIMEOUT_MS, ...(o.fetch ? { fetch: o.fetch } : {}) };
   let s: Awaited<ReturnType<typeof directoryStatus>>;
   try {
     s = await directoryStatus(t, o.sleep ? { sleep: o.sleep } : {});

@@ -53,11 +53,17 @@ describe("the registry's rows (D1)", () => {
     for (const s of [...valid, "nocolon", "bad name:x", "1digit:x"]) await report("prod", s);
     await report("staging", "org:staging-only");
     const got = await registryShards(exec, "chat", "prod", { pageSize: 2 });
-    expect(got.sort(compareCodePoints)).toEqual([...valid].sort(compareCodePoints));
+    // The query's own order, unsorted: SQLite BINARY (UTF-8 bytes) is code-point order, so `org:～` (U+FF5E) comes
+    // before `org:😀` (U+1F600) although JS `<` (UTF-16) puts it after; the keyset advances across both.
+    expect(got).toEqual([...valid].sort(compareCodePoints));
+    expect(got.indexOf("org:～")).toBeLessThan(got.indexOf("org:\u{1F600}"));
+    expect("org:～" < "org:\u{1F600}").toBe(false);
     const pages = queries.filter((q) => q.startsWith("SELECT shard FROM shards"));
     // 9 rows at 2 per page: 5 pages, each keyset-bounded and limited.
     expect(pages).toHaveLength(5);
     for (const q of pages) expect(q).toMatch(/shard > \? .*ORDER BY shard LIMIT \?$/);
+    // One row per page: every boundary, including the two whose orders disagree, is a keyset step.
+    expect(await registryShards(exec, "chat", "prod", { pageSize: 1 })).toEqual(got);
     expect(isShardName("nocolon")).toBe(false);
     expect(isShardName("org:a")).toBe(true);
   });

@@ -582,9 +582,15 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
   const notPurged = outs.filter((x) => !done.includes(x)).map((x) => x.shard);
   if (notPurged.length) return incomplete(`${notPurged.join(", ")} not purged (no job); run again once every shard's encrypt is done`);
   let catalog: string[];
+  const t = { url: o.url, adminToken: o.adminToken, ...(o.fetch ? { fetch: o.fetch } : {}) };
+  let features: string[];
   try {
-    const t = { url: o.url, adminToken: o.adminToken, ...(o.fetch ? { fetch: o.fetch } : {}) };
-    catalog = await directoryShards({ ...t, kindsAll: (await runtimeFeatures(t)).includes(KINDS_ALL_FEATURE) });
+    features = await runtimeFeatures(t);
+  } catch (e) {
+    return incomplete(`the runtime's capabilities could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
+  }
+  try {
+    catalog = await directoryShards({ ...t, kindsAll: features.includes(KINDS_ALL_FEATURE) });
   } catch (e) {
     return incomplete(`global:main's shard catalog could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
   }

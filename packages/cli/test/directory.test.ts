@@ -179,6 +179,9 @@ describe("ember shards directory prune --quarantined", () => {
     expect(await rows()).toEqual([expect.objectContaining({ outcome: "unknown", status: 503 })]);
     expect(e.message).toMatch(/^ember shards directory prune: batch 1 of 1 \(2 rows\) may have been dropped: .*; 0 rows confirmed dropped before it; `ember shards directory status --quarantine` shows what remains; .*global:main is down/);
     expect(e.message).toMatch(/ \(audit_log #\d+\)$/);
+    // The thrown text is the audit row's own, bounded the same way (the row adds only the name preview).
+    const [row] = await rows();
+    expect(String(row!.error).startsWith(e.message.replace(/^ember shards directory prune: /, "").replace(/ \(audit_log #\d+\)$/, ""))).toBe(true);
     expect(e.cause).toBeInstanceOf(Error);
     expect((e.cause as { status?: number }).status).toBe(503);
     expect(String((e.cause as Error).message)).toMatch(/global:main is down/);
