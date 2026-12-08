@@ -508,6 +508,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       });
       const list = async (kind: string, o: { cursor?: string | null; limit?: number } = {}) => {
         const limit = o.limit ?? 100;
+        // The runtime's bounds (actions.ts `ctx.shards.list`).
+        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw errorFromWire({ code: "ValidationError", message: "ctx.shards.list: limit must be an integer in 1..1000" });
+        return listPage(kind, o.cursor ?? null, limit);
+      };
+      const listPage = async (kind: string, cursor: string | null, limit: number) => {
         if (kind !== "global" && failReads > 0) {
           failReads--;
           throw errorFromWire({ code: "Unavailable", message: `ember: the shard catalog could not be read (t.directory.failNext); retry`, data: { reason: failReason } });
@@ -520,14 +525,15 @@ export function emberTest(options: EmberTestOptions): EmberTest {
                 .filter((s) => shardKindOf(s) === kind)
                 .map((s) => ({ shard: s, kind, key: s.slice(kind.length + 1), registeredAt: touched.get(s) ?? now() }))
                 .sort((a, b) => compareCodePoints(a.key, b.key))
-                .filter((x) => compareCodePoints(x.key, o.cursor ?? "") > 0);
+                .filter((x) => compareCodePoints(x.key, cursor ?? "") > 0);
         const page = all.slice(0, limit);
-        return { shards: page, next: all.length > limit ? page[page.length - 1]!.key : null };
+        const last = page.at(-1);
+        return { shards: page, next: all.length > limit && last ? last.key : null };
       };
       const fanOut = async (kind: string, ref: AnyFunctionReference, args: unknown, o: { concurrency?: number; limit?: number } = {}) => {
         const f = fns.get(getFunctionName(ref));
         if (!f || (f.type !== "query" && f.type !== "mutation")) throw new Error(`ctx.shards.fanOut runs a query or a mutation: ${getFunctionName(ref)}`);
-        let targets = (await list(kind, { limit: Number.MAX_SAFE_INTEGER })).shards.map((x) => x.shard);
+        let targets = (await listPage(kind, null, Number.MAX_SAFE_INTEGER)).shards.map((x) => x.shard);
         if (o.limit !== undefined) targets = targets.slice(0, o.limit);
         const out = [];
         for (const s of targets) {

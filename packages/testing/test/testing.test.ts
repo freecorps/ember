@@ -283,7 +283,7 @@ describe(".replicated() tables and ctx.shards", () => {
   it("the catalog (#218): code-point order, a cursor, deterministic registeredAt from the test clock, failNext", async () => {
     const page = action({
       args: { kind: v.string(), cursor: v.optional(v.union(v.string(), v.null())), limit: v.optional(v.number()) },
-      handler: async (ctx, a) => ctx.shards.list(a.kind, { cursor: a.cursor ?? null, ...(a.limit ? { limit: a.limit } : {}) }),
+      handler: async (ctx, a) => ctx.shards.list(a.kind, { cursor: a.cursor ?? null, ...(a.limit !== undefined ? { limit: a.limit } : {}) }),
     });
     const fan = action({ args: {}, handler: async (ctx) => ctx.shards.fanOut("org", unsafeRef<"query">("rates:count"), {}) });
     const cat = { page, fan };
@@ -328,6 +328,8 @@ describe(".replicated() tables and ctx.shards", () => {
     t.directory.failNext(1, "subrequests");
     await expect(t.action(capi.cat.page, { kind: "org" })).rejects.toMatchObject({ code: "Unavailable", data: { reason: "subrequests" } });
     expect(() => t.directory.failNext(-1)).toThrow(/non-negative/);
+    // The runtime's limit bounds: a ValidationError, never a TypeError from an empty page.
+    for (const limit of [0, 1001, 1.5]) await expect(t.action(capi.cat.page, { kind: "org", limit })).rejects.toMatchObject({ code: "ValidationError" });
   });
 
   it("many mutations at the same frozen timestamp never collide on generated _id", async () => {
