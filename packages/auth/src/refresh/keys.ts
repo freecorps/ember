@@ -13,9 +13,17 @@ import type { BetterAuthOptions } from "better-auth";
 import type { JSONWebKeySet } from "jose";
 import { tableSpecs, type SqlLike } from "../ddl.ts";
 import { jwtTtlSeconds } from "../settings.ts";
+import type { AuthFeedPage } from "./feed.ts";
 
 /** What `Auth.signingKey()` answers (§4.1; `page`, the open feed page, from slice b2). Internal. */
 export interface AuthSigningKey {
+  /**
+   * The open feed page (§4.1), whose safe point `(head, at)` was read before the key and is the key's `(seq, at)`: a
+   * snapshot by itself (R9). Read anew for every answer. Absent from a pre-feed Auth DO, when the feed cannot be read,
+   * and after three safe points a prune overtook: then the key carries no `(seq, at)`, and the Worker treats the answer
+   * like a pre-feed DO's (the DO path) and adopts no snapshot from it.
+   */
+  page?: AuthFeedPage;
   /** The JWT key's id (`kid` of the tokens it signs). */
   kid: string;
   alg: string;
@@ -144,6 +152,15 @@ async function unwrapGrant(c: SecretConfig, g: GrantRow): Promise<{ key: string;
     if (key !== null) return { key, from };
   }
   return null;
+}
+
+/** The grant key, unwrapped (`key`, else `prev`); null when none is stored; `GrantKeyUnreadable` when no bound generation unwraps it. */
+export async function readableGrantKey(sql: SqlLike, c: SecretConfig): Promise<{ kid: string; key: string; raw: string } | null> {
+  const g = readGrantKey(sql);
+  if (!g) return null;
+  const read = await unwrapGrant(c, g);
+  if (!read) throw new GrantKeyUnreadable();
+  return { kid: g.kid, key: read.key, raw: g.raw };
 }
 
 /** The private JWK inside a `jwks.privateKey` value when a bound generation unwraps it, else null. */

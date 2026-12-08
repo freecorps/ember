@@ -49,7 +49,8 @@ export default defineConfig({
     projects: [
       {
         extends: true,
-        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" } })],
+        // `EMBER_FEED_COUNT_ROWS=12960000`: the feed's live count at its full limit (refresh-live-count.test.ts).
+        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "" } } })],
         test: { name: "auth", include: ["test/*.test.ts"] },
       },
       {

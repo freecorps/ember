@@ -13,8 +13,10 @@ declare namespace Cloudflare {
     AUTH_REFRESH_LAZY: DurableObjectNamespace;
     AUTH_REFRESH_R1: DurableObjectNamespace;
     AUTH_PUBLIC_FLAG: DurableObjectNamespace;
+    AUTH_FEED: DurableObjectNamespace;
     EMBER_AUTH_SECRET: string;
     EMBER_AUTH_URL: string;
     AUTH_TEST_BLOCKED: string;
+    EMBER_FEED_COUNT_ROWS: string;
   }
 }

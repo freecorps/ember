@@ -4,16 +4,52 @@
  * module, which is no entry point of the package (`package.json` `exports`): no published option type, `ember.json` or
  * `auth.config.ts` can carry it, and only the repo's tests (from source) set it.
  */
+import type { FeedSettings } from "./feed.ts";
+
 const INTERNAL_REFRESH = Symbol("ember.auth.internalRefreshForTests");
 
-/** `settings` with the flag on (tests only). */
-export function withInternalRefreshForTests<T extends object>(settings: T): T {
-  return { ...settings, [INTERNAL_REFRESH]: true };
+/**
+ * What the flag may carry until b5's `ember.refresh` (slice b2's feed): each read at every boot, so a test can change it
+ * between two boots of the same object (getters allowed). `on: false` boots with the mode off (D-b8).
+ */
+export interface InternalRefreshForTests {
+  on?: boolean;
+  claimsVersion?: string | number;
+  /** ms, or `"auto"`. */
+  claimsRollout?: number | "auto";
+  reconfirmAfterMs?: number;
+  feedRetentionMs?: number;
+  ignoreColumns?: { user?: string[]; session?: string[] };
+  /** The feed's clock (prune and safe point times); default `Date.now`. */
+  now?: () => number;
+  /** Awaited in `signingKey()` between the key and its page (a test interleaves a prune there: b2, B1). */
+  beforeKeyPage?: () => Promise<void> | void;
 }
 
-/** Whether the settings `emberAuth` was given carry the flag (own property, copied by `emberAuthLazy`'s rest). */
-export function internalRefreshOn(settings: object): boolean {
-  return (settings as { [INTERNAL_REFRESH]?: unknown })[INTERNAL_REFRESH] === true;
+/** `settings` with the flag on (tests only), optionally with feed settings. */
+export function withInternalRefreshForTests<T extends object>(settings: T, feed: InternalRefreshForTests = {}): T {
+  return { ...settings, [INTERNAL_REFRESH]: feed };
+}
+
+const flagOf = (settings: object): InternalRefreshForTests | null => {
+  const v = (settings as { [INTERNAL_REFRESH]?: unknown })[INTERNAL_REFRESH];
+  return typeof v === "object" && v !== null ? (v as InternalRefreshForTests) : null;
+};
+
+/** The feed settings the flag carries, with b5's defaults (`claimsVersion` 0, `"auto"`, 24 h, 1 h), read now; null when off. */
+export function internalRefreshSettings(settings: object): (FeedSettings & { now: () => number; beforeKeyPage?: () => Promise<void> | void }) | null {
+  const f = flagOf(settings);
+  if (f === null || f.on === false) return null;
+  return {
+    // An empty version is no version: "0", b5's default (an empty `cv` would never compare as a bump).
+    claimsVersion: String(f.claimsVersion ?? 0) || "0",
+    claimsRollout: f.claimsRollout ?? "auto",
+    reconfirmAfterMs: f.reconfirmAfterMs ?? 24 * 3600_000,
+    feedRetentionMs: f.feedRetentionMs ?? 3600_000,
+    ignoreColumns: f.ignoreColumns ?? {},
+    now: f.now ?? Date.now,
+    ...(f.beforeKeyPage ? { beforeKeyPage: f.beforeKeyPage } : {}),
+  };
 }
 
 const ROTATION_DELAY = Symbol("ember.auth.rotationDelayForTests");

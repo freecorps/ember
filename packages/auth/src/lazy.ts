@@ -195,6 +195,9 @@ export function emberAuthLazy(
     signingKey(...args: Parameters<AuthRpc["signingKey"]>) {
       return this.inner.signingKey(...args);
     }
+    invalidations(...args: Parameters<AuthRpc["invalidations"]>) {
+      return this.inner.invalidations(...args);
+    }
     authStatus(...args: Parameters<AuthRpc["authStatus"]>) {
       return this.inner.authStatus(...args);
     }

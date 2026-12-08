@@ -73,6 +73,11 @@ if (plan.test_directory_model) {
   results.push(runStep("test:model (@freecorps/ember-runtime, directory model)", "bun", ["run", "--cwd", "packages/runtime", "test:model"]));
 }
 
+// The auth refresh model check (CI's `test (auth model)` row) runs with the auth package's suites, never in `bun run test`.
+if (plan.test_auth) {
+  results.push(runStep("test:model (@freecorps/ember-auth, refresh model)", "bun", ["run", "--cwd", "packages/auth", "test:model"]));
+}
+
 console.log("\ncheck:changed summary:");
 for (const r of results) {
   console.log(`  ${r.ok ? "ok  " : "FAIL"}  ${r.seconds.toFixed(1).padStart(5)}s  ${r.label}`);
