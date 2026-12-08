@@ -422,6 +422,20 @@ describe("the registration gate (catalog §5, §9.6): t.directory.failRegistrati
     expect(await t.query(napi.notes.list, {}, { shard: "org:c" })).toEqual(["one", "two"]);
   });
 
+  it("buckets: a clock moved past the period by finishScheduled releases the held mutation before a later one commits (#322 review A, R1)", async () => {
+    const t = buckets({ schema: plain, modules: { notes } });
+    await t.run((ctx) => ctx.scheduler.runAfter(5_000, unsafeRef<"mutation">("notes:add"), { body: "z" }), { shard: "org:z" });
+    t.directory.failRegistration(1);
+    const order: string[] = [];
+    const one = t.mutation(napi.notes.add, { body: "one" }, { shard: "org:f" }).then(() => void order.push("one"));
+    await new Promise((r) => setTimeout(r, 0));
+    await t.finishScheduled(); // runs org:z's job 5 s ahead: the clock passes org:f's 1 s period
+    await t.mutation(napi.notes.add, { body: "two" }, { shard: "org:f" }).then(() => void order.push("two"));
+    await one;
+    expect(order).toEqual(["one", "two"]);
+    expect(await t.query(napi.notes.list, {}, { shard: "org:f" })).toEqual(["one", "two"]);
+  });
+
   it("buckets, outside clock: runScheduled releases what a period that the clock carried past held (CodeRabbit r4838031110)", async () => {
     let clock = 1_000_000;
     const t = buckets({ schema: plain, modules: { notes }, clock: () => clock });
