@@ -37,4 +37,23 @@ describe("FakeEmberServer: held mutations (catalog §5)", () => {
       await client.close();
     }
   });
+  it("a duplicate frame held behind its first copy runs once: the release answers it from the dedup cache (CodeRabbit r4839029945)", async () => {
+    const server = messagesServer({ mutations: { "dup:send": (db) => db.insert("dup", { n: 1 }) } });
+    server.holdMutations(SHARD);
+    const client = makeClient(server);
+    try {
+      const p = client.mutation(unsafeRef<"mutation">("dup:send"), {});
+      await until(() => server.heldMutations(SHARD) === 1);
+      const ws = server.open(SHARD)[0]!;
+      const frame = ws.sent.find((m) => typeof m === "object" && m.t === "mut")!;
+      server.receive(ws, JSON.stringify(frame)); // the same frame again (same identity, client and mid)
+      expect(server.heldMutations(SHARD)).toBe(2);
+      server.releaseMutations(SHARD);
+      await p;
+      expect(server.executions).toBe(1);
+      expect(server.rows(SHARD, "dup")).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
+  });
 });

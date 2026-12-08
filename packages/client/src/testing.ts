@@ -382,11 +382,18 @@ export class FakeEmberServer {
     return socks.size;
   }
 
-  /** The shard registered: its held mutations run in arrival order, and nothing is held any more. */
+  /** The shard registered: its held mutations run in arrival order (a duplicate of one already run answers from the dedup cache), and nothing is held any more. */
   releaseMutations(shard: string): void {
     const q = this.holding.get(shard) ?? [];
     this.holding.delete(shard);
-    for (const h of q) if (h.ws.readyState === 1) this.runMut(this.shard(shard), h.ws, h.msg, h.identity, h.key);
+    const state = this.shard(shard);
+    for (const h of q) {
+      if (h.ws.readyState !== 1) continue;
+      // A duplicate frame held behind its first copy answers from the first copy's result, as on arrival (`mut`).
+      const hit = state.dedup.get(h.key);
+      if (hit) this.send(h.ws, { ...hit, mid: h.msg.mid });
+      else this.runMut(state, h.ws, h.msg, h.identity, h.key);
+    }
   }
 
   /** Open sockets of a shard. */
