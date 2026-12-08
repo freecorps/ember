@@ -217,12 +217,12 @@ export class FakeSocket implements WebSocketLike {
     queueMicrotask(() => this.onclose?.({ code, reason }));
   }
 
-  /** Server-side close (network drop, eviction). */
-  drop(code = 1006): void {
+  /** Server-side close (network drop, eviction; a 1013 of a shard holding mutations). */
+  drop(code = 1006, reason = "dropped"): void {
     if (this.readyState >= 2) return;
     this.readyState = 3;
     this.server.detach(this);
-    queueMicrotask(() => this.onclose?.({ code, reason: "dropped" }));
+    queueMicrotask(() => this.onclose?.({ code, reason }));
   }
 
   /** @internal */
@@ -249,6 +249,12 @@ export class FakeSocket implements WebSocketLike {
 }
 
 export class FakeEmberServer {
+  /**
+   * Shards whose mutations are held, as a runtime holds them while the shard's registration in the bucketed catalog
+   * fails (catalog §5): no `mres`, nothing run. Only `holdMutations` turns it on (existing tests are unchanged).
+   */
+  /** Held mutations per shard, each with the identity and dedup key of its frame's arrival (the runtime's `Pending.ctx` and `dedup`). */
+  private readonly holding = new Map<string, Array<{ ws: FakeSocket; msg: Extract<ClientMessage, { t: "mut" }>; identity: FakeIdentity | null; key: string }>>();
   readonly queries: Record<string, FakeQuery>;
   readonly mutations: Record<string, FakeMutation>;
   readonly sockets = new Set<FakeSocket>();
@@ -354,6 +360,42 @@ export class FakeEmberServer {
     return [...(this.shard(shard).tables.get(table)?.values() ?? [])];
   }
 
+  /** From now on, `shard`'s socket mutations are held: no `mres` until `releaseMutations` or `closeHolding`. */
+  holdMutations(shard: string): void {
+    if (!this.holding.has(shard)) this.holding.set(shard, []);
+  }
+
+  /** The held mutations of `shard`, in arrival order (frames still waiting). */
+  heldMutations(shard: string): number {
+    return this.holding.get(shard)?.length ?? 0;
+  }
+
+  /**
+   * The end of a failed period (catalog §5 step 3): every socket holding a mutation of `shard` closes with 1013
+   * (`ember: registration pending`) and its held mutations are dropped, nothing run. Mutations stay held after it.
+   */
+  closeHolding(shard: string): number {
+    const q = this.holding.get(shard) ?? [];
+    const socks = new Set(q.map((h) => h.ws));
+    if (this.holding.has(shard)) this.holding.set(shard, []);
+    for (const ws of socks) ws.drop(1013, "ember: registration pending");
+    return socks.size;
+  }
+
+  /** The shard registered: its held mutations run in arrival order (a duplicate of one already run answers from the dedup cache), and nothing is held any more. */
+  releaseMutations(shard: string): void {
+    const q = this.holding.get(shard) ?? [];
+    this.holding.delete(shard);
+    const state = this.shard(shard);
+    for (const h of q) {
+      if (h.ws.readyState !== 1) continue;
+      // A duplicate frame held behind its first copy answers from the first copy's result, as on arrival (`mut`).
+      const hit = state.dedup.get(h.key);
+      if (hit) this.send(h.ws, { ...hit, mid: h.msg.mid });
+      else this.runMut(state, h.ws, h.msg, h.identity, h.key);
+    }
+  }
+
   /** Open sockets of a shard. */
   open(shard?: string): FakeSocket[] {
     return [...this.sockets].filter((s) => s.readyState === 1 && (shard === undefined || s.shard === shard));
@@ -428,6 +470,9 @@ export class FakeEmberServer {
   detach(ws: FakeSocket): void {
     this.sockets.delete(ws);
     ws.subs.clear();
+    // A closed socket loses its held mutations (the runtime's `webSocketClose`, catalog §5 step 3).
+    const held = this.holding.get(ws.shard);
+    if (held) this.holding.set(ws.shard, held.filter((h) => h.ws !== ws));
     for (const name of [...ws.chans.keys()]) this.chanLeave(ws, name);
   }
 
@@ -630,17 +675,8 @@ export class FakeEmberServer {
       case "unsub":
         ws.subs.delete(JSON.stringify(msg.qid));
         return;
-      case "mut": {
-        const key = `${identityKey(ws.identity)}\n${ws.clientId ?? ""}\n${JSON.stringify(msg.mid)}`;
-        const hit = shard.dedup.get(key);
-        if (hit) return this.send(ws, { ...hit, mid: msg.mid });
-        const out = this.runMutation(shard, msg.fn, msg.args, ws.identity, { ws, mid: msg.mid });
-        const mres: Extract<ServerMessage, { t: "mres" }> = out.ok
-          ? { t: "mres", mid: msg.mid, ok: true, value: out.value, version: out.version }
-          : { t: "mres", mid: msg.mid, ok: false, error: out.error };
-        shard.dedup.set(key, mres);
-        return this.send(ws, mres);
-      }
+      case "mut":
+        return this.mut(shard, ws, msg);
       case "auth": {
         // `token: null` = sign out: the socket continues anonymously.
         let id: FakeIdentity | null = null;
@@ -662,6 +698,25 @@ export class FakeEmberServer {
       case "pub":
         return this.chanFrame(ws, msg);
     }
+  }
+
+  private mut(shard: ShardState, ws: FakeSocket, msg: Extract<ClientMessage, { t: "mut" }>): void {
+    const key = `${identityKey(ws.identity)}\n${ws.clientId ?? ""}\n${JSON.stringify(msg.mid)}`;
+    const hit = shard.dedup.get(key);
+    if (hit) return this.send(ws, { ...hit, mid: msg.mid });
+    const held = this.holding.get(ws.shard);
+    if (held) return void held.push({ ws, msg, identity: ws.identity, key });
+    this.runMut(shard, ws, msg, ws.identity, key);
+  }
+
+  /** Runs a mutation frame as the identity it arrived with, recording its `mres` under that arrival's dedup key. */
+  private runMut(shard: ShardState, ws: FakeSocket, msg: Extract<ClientMessage, { t: "mut" }>, identity: FakeIdentity | null, key: string): void {
+    const out = this.runMutation(shard, msg.fn, msg.args, identity, { ws, mid: msg.mid });
+    const mres: Extract<ServerMessage, { t: "mres" }> = out.ok
+      ? { t: "mres", mid: msg.mid, ok: true, value: out.value, version: out.version }
+      : { t: "mres", mid: msg.mid, ok: false, error: out.error };
+    shard.dedup.set(key, mres);
+    this.send(ws, mres);
   }
 
   private expired(identity: FakeIdentity | null): boolean {

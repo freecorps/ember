@@ -836,10 +836,11 @@ interface Shared {
 }
 
 /**
- * The attempts of one mid. The shard answers each `mut` it gets with one `mres`, but not in the order they came (a
- * `sensitive` attempt awaits its session check while a later one may be refused or committed first), so only one is
- * out at a time: its `mres` is that attempt's answer. Later ones (a client resends a mid on its next socket, or on the
- * same one after an `auth_expired` refusal) wait here, oldest first, and go out once the one out is answered.
+ * The attempts of one mid. The shard answers each `mut` it gets with one `mres`, which names the mid, not the attempt,
+ * so only one is out at a time: its `mres` is that attempt's answer. (Order is not the reason: the shard handles one
+ * socket's frames in the order they came, so on the shared socket a later frame is never answered before a `sensitive`
+ * one awaiting its session check.) Later ones (a client resends a mid on its next socket, or on the same one after an
+ * `auth_expired` refusal) wait here, oldest first, and go out once the one out is answered.
  */
 interface MidSlot {
   /** Who sent the attempt out (null: that member left; its answer goes to no socket that is gone). */

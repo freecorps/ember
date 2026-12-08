@@ -11,6 +11,37 @@ const ERROR: JsonSchema = {
   required: ["code", "message"],
 };
 
+/**
+ * A mutation's 503 (docs/design/catalog.md §5 step 4, AA6): a new shard of a bucketed catalog whose registration is
+ * pending. Nothing was written; retry after `Retry-After` seconds: the rest of the backoff period, not the shard's own
+ * next attempt (with nothing held, that is the idle retry, 60 to 75 minutes after the failure). An environment with
+ * the `global` catalog never answers it (its gate failures stay 400).
+ */
+const REGISTRATION_PENDING = {
+  description: "The shard is not registered in the shard catalog yet (its bucket is unavailable): nothing was written, retry after Retry-After",
+  headers: { "Retry-After": { description: "Seconds to wait before retrying (at least 1)", schema: { type: "integer", minimum: 1 } } },
+  content: {
+    "application/json": {
+      schema: {
+        type: "object",
+        properties: {
+          ok: { const: false },
+          error: {
+            type: "object",
+            properties: {
+              code: { const: "Unavailable" },
+              message: { type: "string" },
+              data: { type: "object", properties: { reason: { const: "registration" }, retryAfterMs: { type: "integer", minimum: 0 } }, required: ["reason", "retryAfterMs"] },
+            },
+            required: ["code", "message", "data"],
+          },
+        },
+        required: ["ok", "error"],
+      },
+    },
+  },
+};
+
 export function openApi(manifest: EmberManifest, info: { title: string; version?: string; url?: string }): Record<string, unknown> {
   const schemas: Record<string, JsonSchema> = { EmberError: ERROR };
   for (const e of manifest.errors ?? []) {
@@ -73,6 +104,7 @@ export function openApi(manifest: EmberManifest, info: { title: string; version?
           "200": { description: "The result", content: { "application/json": { schema: okSchema } } },
           "400": { description: "Refused (validation, application error)", content: { "application/json": { schema: refused } } },
           "401": { description: "Invalid token" },
+          ...(f.type === "mutation" ? { "503": REGISTRATION_PENDING } : {}),
         },
       },
     };

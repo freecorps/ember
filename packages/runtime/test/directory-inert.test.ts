@@ -53,14 +53,19 @@ describe("the build without the test flag (the one that ships)", () => {
   it("global:main's slice-2 RPCs refuse and write nothing", async () => {
     expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: "inert:mirrored", registeredAt: 1 }] })).toMatchObject({ ok: false, code: "Unavailable", reason: "protocol" });
     expect(await rowsOf(gm(), "SELECT shard FROM _ember_shard_directory WHERE shard = 'inert:mirrored'")).toEqual([]);
-    const refused = await gm().dirLegacyStart().then(() => null, (e: unknown) => e);
-    expect(String(refused)).toMatch(/not available in this runtime/);
+    expect(await gm().dirStart({ n: 32, incarnation: "inc", fence: 1 })).toMatchObject({ ok: false, code: "unavailable", message: expect.stringMatching(/not available in this runtime/) });
     expect(await rowsOf(gm(), "SELECT k FROM _ember_rt_meta WHERE k LIKE 'dir_%'")).toEqual([]);
   });
 
   it("the always-on admin endpoints answer a global layout and an empty quarantine", async () => {
     const m = (await (await call("/api/_ember/shards/migration")).json()) as Record<string, unknown>;
     expect(m).toMatchObject({ ok: true, layout: "global", legacy: "global", legacyFrozenAt: null, quarantined: 0 });
+    // `start` (slice 4a1, level 25) is not served without the flag: not advertised, and POST stays 405, with or without a body.
+    const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
+    expect(caps.level).toBe(25);
+    expect(caps.features).not.toContain("shards-migration-start");
+    expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(405);
+    expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, n: 32, incarnation: "inc" }) })).status).toBe(405);
     expect(await (await call("/api/_ember/shards/quarantine")).json()).toEqual({ ok: true, entries: [], drops: [], next: null, dropped: [] });
     expect(await rowsOf(gm(), "SELECT name FROM sqlite_master WHERE name LIKE '_ember_dir_%'")).toEqual([]);
   });
@@ -125,6 +130,44 @@ describe("slice 3's readers without the test flag (catalog §13 rows 3a/3b, the 
     // A kind-by-kind cursor handed to this mode, and a shard name handed to the kind-by-kind mode, are refused.
     expect((await call("/api/_ember/shards?kinds=all&cursor=0.k3")).status).toBe(400);
     expect((await call(`/api/_ember/shards?cursor=${encodeURIComponent(names[0]!)}`)).status).toBe(400);
+  });
+});
+
+describe("a restore of global:main in the build that ships (catalog §4.6, V10, V13; slice 4a1's always-on item 2)", () => {
+  const root = () => byName("_dir:root");
+  const restore = () =>
+    SELF.fetch("http://ember/api/_ember/restore", {
+      method: "POST",
+      headers: { authorization: "Bearer admin-secret", "content-type": "application/json" },
+      body: JSON.stringify({ shard: "global:main", bookmark: "0000000a-0000000b-0000000c-0123456789abcdef" }),
+    });
+  const recorded = async () => {
+    const t = await rowsOf(root(), "SELECT name FROM sqlite_master WHERE name = '_ember_dir_restores'");
+    return t.length ? Number((await rowsOf(root(), "SELECT COUNT(*) AS n FROM _ember_dir_restores"))[0]!.n) : 0;
+  };
+
+  it("the root records the restore and raises bcast_floor before anything is scheduled", async () => {
+    const before = await recorded();
+    // Local workerd has no PITR: the scheduling itself fails afterwards (501); the root's record stays.
+    expect((await restore()).status).toBe(501);
+    expect(await recorded()).toBe(before + 1);
+    expect((await rowsOf(root(), "SELECT v FROM _ember_rt_meta WHERE k = 'bcast_floor'"))[0]?.v).toBe("1");
+    expect((await rowsOf(gm(), "SELECT v FROM _ember_rt_meta WHERE k = 'restore_pending'"))[0]).toBeUndefined();
+  });
+
+  it("an unreachable root refuses it: 503 directory_unavailable after 3 attempts, nothing scheduled", async () => {
+    const before = await recorded();
+    // The root's `restorePrepared` shadowed on its instance: every RPC to it throws, as for an unreachable root.
+    await runInDurableObject(root(), (i: Shard) => void Object.defineProperty(i, "restorePrepared", { value: undefined, configurable: true }));
+    try {
+      const res = await restore();
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ ok: false, error: { code: "directory_unavailable" } });
+    } finally {
+      await runInDurableObject(root(), (i: Shard) => void delete (i as unknown as { restorePrepared?: unknown }).restorePrepared);
+    }
+    expect(await recorded()).toBe(before);
+    expect((await rowsOf(gm(), "SELECT v FROM _ember_rt_meta WHERE k = 'restore_pending'"))[0]).toBeUndefined();
   });
 });
 

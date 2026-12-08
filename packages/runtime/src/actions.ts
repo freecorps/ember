@@ -27,6 +27,7 @@ import {
   type ShardHandle,
   type ListScheduledOptions,
   type ScheduledFunction,
+  type WireData,
   type WireError,
   type FanOutResult,
   type ShardsApi,
@@ -138,7 +139,17 @@ export function actionDispatch(config: EmberConfig, fn: string): { dispatch?: "s
   return { ...(f.dispatch ? { dispatch: f.dispatch } : {}), ...(f.leaseMs ? { leaseMs: f.leaseMs } : {}) };
 }
 
-const errInfo = (e: unknown): WireError => errorInfo(e, "Error");
+/**
+ * The wire form of what an action threw. An `Unavailable` a callee answered (`ctx.runMutation` on a shard the catalog
+ * gate refuses, catalog §5 step 4, X-M3) keeps its `data` (`{ reason, retryAfterMs? }`, §15 row 25), so an action that
+ * does not catch it fails `POST /api/action` with 400 `Unavailable` and `reason: "registration"` (§10, BB4). The data
+ * came off the wire. Other errors a callee answered keep today's form (code and message).
+ */
+const errInfo = (e: unknown): WireError => {
+  const w = errorInfo(e, "Error");
+  if (e instanceof ActionCallError && e.kind !== "app" && e.code === "Unavailable" && e.data !== undefined && w.data === undefined) w.data = e.data as WireData;
+  return w;
+};
 
 export interface RunActionOptions {
   /** Allow internal actions (scheduler, other actions). Clients: false. */

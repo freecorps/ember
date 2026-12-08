@@ -40,6 +40,10 @@ describe("ci-changes", () => {
       "packages/runtime/src/shard.ts",
       "packages/runtime/src/replicated.ts",
       "packages/runtime/src/directory-legacy.ts",
+      "packages/runtime/src/directory-gate.ts",
+      "packages/runtime/test/directory-model/a1b.ts",
+      "packages/client/src/client.ts",
+      "packages/client/src/multitab.ts",
     ]) {
       expect(detectChanges([f], workspaces).test_directory_model, f).toBe(true);
     }

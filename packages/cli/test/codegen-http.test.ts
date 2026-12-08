@@ -117,6 +117,11 @@ describe("codegen: typed HTTP routes, OpenAPI, AI guide", () => {
     expect(doc.openapi).toBe("3.1.0");
     expect(doc.paths["/api/mutation/messages:send"].post.requestBody.content["application/json"].schema).toMatchObject({ type: "object", required: ["channel", "author", "body"] });
     expect(doc.paths["/api/mutation/messages:send"].post.responses["400"].content["application/json"].schema.properties.error.oneOf[0]).toEqual({ $ref: "#/components/schemas/MessageTooLong" });
+    // Every mutation documents the bucketed catalog's registration gate (catalog §5, AA6): 503 with Retry-After; no query.
+    const pending = doc.paths["/api/mutation/messages:send"].post.responses["503"];
+    expect(pending.headers["Retry-After"].schema).toEqual({ type: "integer", minimum: 1 });
+    expect(pending.content["application/json"].schema.properties.error.properties).toMatchObject({ code: { const: "Unavailable" }, data: { properties: { reason: { const: "registration" } } } });
+    expect(doc.paths["/api/query/messages:list"].post.responses["503"]).toBeUndefined();
     const get = doc.paths["/channels/{channel}/messages"].get;
     expect(get.parameters).toEqual([
       { name: "channel", in: "path", required: true, schema: { type: "string" } },

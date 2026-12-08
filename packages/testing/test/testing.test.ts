@@ -1,6 +1,7 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { anyApi, fromAuth, defineErrors, defineSchema, defineTriggers, defineShard, defineTable, actionGeneric as action, mutationGeneric as mutation, queryGeneric as query, internalMutationGeneric as internalMutation, unsafeRef, v, type ApiFromModules } from "@freecorps/ember-server";
 import { emberTest, expectError } from "../src/index.ts";
+import { harnessCatalog } from "../src/catalog-layout.ts";
 
 const schema = defineSchema({
   shards: { room: defineShard({ key: v.string() }), org: defineShard({ key: v.string() }) },
@@ -340,5 +341,155 @@ describe(".replicated() tables and ctx.shards", () => {
       ids.add(id);
     }
     expect(ids.size).toBe(2_500);
+  });
+});
+
+describe("the registration gate (catalog §5, §9.6): t.directory.failRegistration", () => {
+  const shards = { org: defineShard({ key: v.string() }) };
+  const tables = { notes: defineTable({ body: v.string() }) };
+  const notes = {
+    add: mutation({ args: { body: v.string() }, handler: (ctx, { body }) => ctx.db.insert("notes", { body }) }),
+    list: query({ args: {}, handler: (ctx) => ctx.db.query("notes").collect().map((n) => n.body) }),
+    viaAction: action({ args: { body: v.string() }, handler: async (ctx, { body }) => ctx.runMutation(unsafeRef<"mutation">("notes:add"), { body }) }),
+    job: query({ args: { id: v.string() }, handler: (ctx, { id }) => ctx.scheduler.get(id) }),
+    addLater: mutation({ args: { body: v.string() }, handler: (ctx, { body }) => ctx.scheduler.runAfter(0, unsafeRef<"mutation">("notes:add"), { body }) }),
+  };
+  const napi = anyApi as unknown as ApiFromModules<{ notes: typeof notes }>;
+  const plain = defineSchema({ shards, tables });
+  /** A harness of the bucketed layout (the internal module: not a public option, catalog §15 row 42). */
+  const buckets = (o: Parameters<typeof emberTest>[0]) => {
+    harnessCatalog.layout = "buckets";
+    try {
+      return emberTest(o);
+    } finally {
+      harnessCatalog.layout = "global";
+    }
+  };
+  const sealed = defineSchema({
+    shards,
+    tables: { ...tables, vault: defineTable({ orgId: v.string(), body: v.string() }).e2ee({ mode: "optional", scope: { kind: "org", field: "orgId" }, exclude: ["orgId"] }) },
+  });
+
+  it("buckets: a client's mutation is held, then committed in call order once a period's attempt succeeds; an action caller gets Unavailable", async () => {
+    const t = buckets({ schema: plain, modules: { notes } });
+    t.directory.failRegistration(2);
+    const done: string[] = [];
+    const p1 = t.mutation(napi.notes.add, { body: "one" }, { shard: "org:a" }).then(() => void done.push("one"));
+    const p2 = t.mutation(napi.notes.add, { body: "two" }, { shard: "org:a" }).then(() => void done.push("two"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(done).toEqual([]);
+    // Inside the period (1 s): an action's ctx.runMutation is refused at once, with the remaining period.
+    await expect(t.action(napi.notes.viaAction, { body: "x" }, { shard: "org:a" })).rejects.toMatchObject({ code: "Unavailable", data: { reason: "registration", retryAfterMs: 1000 } });
+    // global:main is never gated.
+    await t.mutation(napi.notes.add, { body: "gm" });
+    // The period's attempt fails (the second failure): still held, the next period is 2 s.
+    await t.advance(1000);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(done).toEqual([]);
+    await t.advance(1999);
+    expect(done).toEqual([]);
+    await t.advance(1);
+    await Promise.all([p1, p2]);
+    expect(done).toEqual(["one", "two"]);
+    expect(await t.query(napi.notes.list, {}, { shard: "org:a" })).toEqual(["one", "two"]);
+    // Registered: never gated again.
+    t.directory.failRegistration(5);
+    await t.mutation(napi.notes.add, { body: "three" }, { shard: "org:a" });
+    expect(() => t.directory.failRegistration(-1)).toThrow(/non-negative/);
+  });
+
+  it("buckets: a scheduled mutation the gate refuses waits 30 s (no attempt counted), then runs", async () => {
+    const t = buckets({ schema: plain, modules: { notes } });
+    const id = await t.run((ctx) => ctx.scheduler.runAfter(0, unsafeRef<"mutation">("notes:add"), { body: "job" }), { shard: "org:b" });
+    t.directory.failRegistration(1);
+    await t.advance(0);
+    expect(t.scheduled().map((j) => [j.id, j.runAt - t.now()])).toEqual([[id, 30_000]]);
+    await t.advance(30_000);
+    expect(await t.query(napi.notes.list, {}, { shard: "org:b" })).toEqual(["job"]);
+    // The deferral is no attempt: one, the run that succeeded (CodeRabbit r4838031098).
+    expect(await t.query(napi.notes.job, { id }, { shard: "org:b" })).toMatchObject({ state: { kind: "success" }, attempts: 1 });
+  });
+
+  it("buckets: a later mutation of a holding shard commits after the held ones, even once the period is over (CodeRabbit r4838031080)", async () => {
+    let clock = 1_000_000;
+    const t = buckets({ schema: plain, modules: { notes }, clock: () => clock });
+    t.directory.failRegistration(1);
+    const one = t.mutation(napi.notes.add, { body: "one" }, { shard: "org:c" });
+    await new Promise((r) => setTimeout(r, 0));
+    clock += 1_000; // the period is over; nothing has released it yet
+    await t.mutation(napi.notes.add, { body: "two" }, { shard: "org:c" });
+    await one;
+    expect(await t.query(napi.notes.list, {}, { shard: "org:c" })).toEqual(["one", "two"]);
+  });
+
+  it("buckets: a clock moved past the period by finishScheduled releases the held mutation before a later one commits (#322 review A, R1)", async () => {
+    const t = buckets({ schema: plain, modules: { notes } });
+    await t.run((ctx) => ctx.scheduler.runAfter(5_000, unsafeRef<"mutation">("notes:add"), { body: "z" }), { shard: "org:z" });
+    t.directory.failRegistration(1);
+    const order: string[] = [];
+    const one = t.mutation(napi.notes.add, { body: "one" }, { shard: "org:f" }).then(() => void order.push("one"));
+    await new Promise((r) => setTimeout(r, 0));
+    await t.finishScheduled(); // runs org:z's job 5 s ahead: the clock passes org:f's 1 s period
+    await t.mutation(napi.notes.add, { body: "two" }, { shard: "org:f" }).then(() => void order.push("two"));
+    await one;
+    expect(order).toEqual(["one", "two"]);
+    expect(await t.query(napi.notes.list, {}, { shard: "org:f" })).toEqual(["one", "two"]);
+  });
+
+  it("buckets, outside clock: runScheduled releases what a period that the clock carried past held (CodeRabbit r4838031110)", async () => {
+    let clock = 1_000_000;
+    const t = buckets({ schema: plain, modules: { notes }, clock: () => clock });
+    t.directory.failRegistration(1);
+    let done = false;
+    const one = t.mutation(napi.notes.add, { body: "one" }, { shard: "org:d" }).then(() => void (done = true));
+    clock += 999;
+    expect(await t.runScheduled("none")).toBe(false);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(done).toBe(false);
+    clock += 1;
+    await t.runScheduled("none");
+    await one;
+    expect(await t.query(napi.notes.list, {}, { shard: "org:d" })).toEqual(["one"]);
+  });
+
+  it("buckets: `await using` ends with a mutation still held: it rejects as closed instead of waiting on a period nothing ends (CodeRabbit review 6238166411)", async () => {
+    const t = buckets({ schema: plain, modules: { notes } });
+    t.directory.failRegistration(1);
+    const held = t.mutation(napi.notes.add, { body: "held" }, { shard: "org:g" });
+    const outcome = held.then(() => "committed", (e: Error) => e.message);
+    const disposed = t[Symbol.asyncDispose]().then(() => "disposed");
+    expect(await Promise.race([disposed, new Promise((r) => setTimeout(() => r("still waiting"), 200))])).toBe("disposed");
+    expect(await outcome).toMatch(/harness is closed/);
+  });
+
+  it("buckets: a released mutation counts in its own call's usage, and the jobs it schedules run in the same advance (CodeRabbit r4838031087, r4838031110)", async () => {
+    const t = buckets({ schema: plain, modules: { notes } });
+    t.directory.failRegistration(1);
+    const p = t.mutation(napi.notes.add, { body: "held" }, { shard: "org:e" });
+    const q = t.mutation(napi.notes.addLater, { body: "later" }, { shard: "org:e" });
+    await t.advance(1_000);
+    await p;
+    await q;
+    expect(t.lastStats()?.rowsWritten).toBeGreaterThan(0);
+    expect(await t.query(napi.notes.list, {}, { shard: "org:e" })).toEqual(["held", "later"]);
+    expect(t.scheduled()).toEqual([]);
+  });
+
+  it("global (default): only a .e2ee() schema's shards are gated, and a failed registration is final (Z12)", async () => {
+    const t = emberTest({ schema: sealed, modules: { notes } });
+    t.directory.failRegistration(1);
+    const e = await t.mutation(napi.notes.add, { body: "lost" }, { shard: "org:a" }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(e).toMatchObject({ code: "Unavailable" });
+    expect((e as { data?: unknown }).data).toBeUndefined();
+    await t.mutation(napi.notes.add, { body: "kept" }, { shard: "org:a" });
+    expect(await t.query(napi.notes.list, {}, { shard: "org:a" })).toEqual(["kept"]);
+    // A schema without `.e2ee()` tables is not gated in `global`: the failures are not consumed.
+    const u = emberTest({ schema: plain, modules: { notes } });
+    u.directory.failRegistration(1);
+    await u.mutation(napi.notes.add, { body: "free" }, { shard: "org:a" });
+    expect(await u.query(napi.notes.list, {}, { shard: "org:a" })).toEqual(["free"]);
   });
 });

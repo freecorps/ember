@@ -889,9 +889,16 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const out: MutationOutcome =
           kind === "query"
             ? await s.query(shard, fnName, args, identity ?? null, false, { caller: true, ...(resumeOf(body.resume) ?? {}), ...(body.warm === true ? { warm: true } : {}) })
-            : await s.mutation(shard, fnName, args, identity ?? null, false, { caller: true });
+            : await s.mutation(shard, fnName, args, identity ?? null, false, { caller: true, gate: true });
         recordCall(env, kind, fnName, shard, out, performance.now() - t0);
-        const { metrics: _m, ...reply } = out;
+        // `gate` (catalog §5 step 4, BB4): the `buckets` layout's registration gate refused it; asked for only here, and
+        // stripped here like `metrics`. 503 + `Retry-After` (the remaining period, whole seconds, at least 1).
+        const { metrics: _m, gate, ...reply } = out;
+        if (gate) {
+          const res = json(reply, 503);
+          res.headers.set("retry-after", String(Math.max(1, Math.ceil(gate.retryAfterMs / 1000))));
+          return res;
+        }
         return json(reply, out.ok ? 200 : 400);
       }
 

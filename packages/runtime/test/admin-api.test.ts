@@ -17,15 +17,17 @@ describe("GET /api/_ember/capabilities", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { ok: boolean; level: number; features: string[]; system: boolean };
     expect(body).toMatchObject({ ok: true, level: ADMIN_API_LEVEL, system: true });
-    expect(body.features).toEqual([...ADMIN_FEATURES]);
+    // Every feature but `start`, which is served only under the bucketed catalog's test flag (slice 4a1).
+    expect(body.features).toEqual(ADMIN_FEATURES.filter((f) => f !== "shards-migration-start"));
     // The test Worker's EMBER_VERSION (vitest.config.ts).
     expect((body as { version?: unknown }).version).toBe("test-version-1");
     expect((await call("/api/_ember/capabilities", { method: "POST", body: "{}" })).status).toBe(405);
   });
 
   it("leaves metrics/singletons out when the Worker has no AsyncLocalStorage (nothing counted: never a 0 nobody measured)", () => {
-    expect(advertisedFeatures(true)).toEqual([...ADMIN_FEATURES]);
-    expect(advertisedFeatures(false)).toEqual(ADMIN_FEATURES.filter((f) => f !== "metrics/singletons"));
+    const served = ADMIN_FEATURES.filter((f) => f !== "shards-migration-start");
+    expect(advertisedFeatures(true)).toEqual(served);
+    expect(advertisedFeatures(false)).toEqual(served.filter((f) => f !== "metrics/singletons"));
   });
 
   it("says which Worker version answered (EMBER_VERSION), for callers that pin their next requests to it", async () => {

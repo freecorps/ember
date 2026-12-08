@@ -15,14 +15,14 @@ import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirRootStatus, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
-import { CALLER_MAX, QUARANTINE_PAGE, type LegacyStatus, type QuarantineDrop, type QuarantineEntry } from "./directory-legacy.ts";
+import { CALLER_MAX, QUARANTINE_PAGE, type LegacyStatus, type QuarantineDrop, type QuarantineEntry, type StartAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 24;
+export const ADMIN_API_LEVEL = 25;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -137,6 +137,9 @@ export const ADMIN_FEATURES = [
   // `emergency_unconfirmed` when the auth package did not confirm it. `ember keys rotate --jwt --emergency` refuses a
   // runtime that does not list it
   "keys/rotate-emergency",
+  // level 25 (#218 slice 4a1): `POST shards/migration { start, n, incarnation, fence? }` (catalog §9.1 step 2).
+  // Advertised only where it is served: under the test flag until slice 6b sets the bucket-support marker
+  "shards-migration-start",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -173,10 +176,11 @@ export type AdminFeature = (typeof ADMIN_FEATURES)[number];
  * The features `capabilities` lists. Without AsyncLocalStorage (an embedded Worker with neither `nodejs_als` nor
  * `nodejs_compat`) nothing is counted and doubles 10..12 read 0: leaving `metrics/singletons` out makes the dashboard
  * say "not reported" rather than show a 0 nobody measured. (Worker entry points wait for AsyncLocalStorage to settle
- * before the handler runs, worker.ts.)
+ * before the handler runs, worker.ts.) `shards-migration-start` is served only under the bucketed catalog's test flag
+ * (catalog §13: no deployed Worker carries it before slice 6b), so a deployed runtime does not list it.
  */
 export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
-  return ADMIN_FEATURES.filter((f) => f !== "metrics/singletons" || singletonScopes);
+  return ADMIN_FEATURES.filter((f) => (f !== "metrics/singletons" || singletonScopes) && (f !== "shards-migration-start" || DIR_TEST_FLAG));
 }
 
 export interface AdminCapabilities {
@@ -232,6 +236,7 @@ export interface AdminShardRpc {
   shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
   legacyPage(o?: { after?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
   dirMigrationStatus(): Promise<LegacyStatus>;
+  dirStart(a: { n: number; incarnation: string; fence?: number }): Promise<StartAnswer>;
   dirQuarantine(o?: { drop?: string[] | "all"; caller?: string | null; after?: number; limit?: number }): Promise<{ entries: QuarantineEntry[]; drops: QuarantineDrop[]; next: number | null; dropped: string[] }>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
@@ -815,6 +820,8 @@ function directoryCapabilities(env: EmberEnv): DirectoryCapabilities {
  * (its root-only fields advisory); a root that cannot be read makes them `unknown`, with a note (X-m1).
  */
 async function handleShardsMigration(request: Request, deps: AdminDeps): Promise<Response> {
+  // `POST { start, n, incarnation, fence? }` (catalog §9.1 step 2, slice 4a1): test flag only until slice 6b's marker.
+  if (request.method === "POST" && DIR_TEST_FLAG) return handleMigrationStart(request, deps);
   if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
   let gm: LegacyStatus;
   try {
@@ -845,6 +852,29 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
     quarantined: gm.quarantined,
     ...(root ? {} : { note: record ? "the directory root could not be read: legacy and the freeze are unknown; retry" : "the directory root could not be read (advisory in the global layout)" }),
   });
+}
+
+/** `start` (§9.1 step 2): global:main's reservation, the root's fence, the lossy decision, adoption, root-first `copying`. */
+async function handleMigrationStart(request: Request, deps: AdminDeps): Promise<Response> {
+  const usage = "body must be { start: true, n, incarnation, fence? }";
+  const text = await readLimitedText(request, 4096);
+  type Body = { start?: unknown; n?: unknown; incarnation?: unknown; fence?: unknown };
+  let b: Body | null = null;
+  try {
+    b = text === null ? null : (parse(text) as Body | null);
+  } catch {
+    // b stays null
+  }
+  if (!b || b.start !== true || !Number.isSafeInteger(b.n) || typeof b.incarnation !== "string" || (b.fence !== undefined && !(Number.isSafeInteger(b.fence) && (b.fence as number) >= 1))) return deps.error(400, "bad_request", usage);
+  let r: StartAnswer;
+  try {
+    r = await deps.stub(REPLICATED_SOURCE).dirStart({ n: b.n as number, incarnation: b.incarnation, ...(b.fence !== undefined ? { fence: b.fence as number } : {}) });
+  } catch (e) {
+    return deps.error(503, "directory_unavailable", `global:main could not start the migration: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
+  }
+  if (r.ok) return deps.json({ ok: true, legacy: r.legacy, lossy: r.lossy, record: r.record });
+  const status = r.code === "bad_request" ? 400 : r.code === "directory_busy" || r.code === "directory_fenced" ? 409 : 503;
+  return deps.error(status, r.code, r.message);
 }
 
 /**

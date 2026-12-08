@@ -1,6 +1,17 @@
 // Sub-model A1a (docs/design/catalog.md §12.1): registration, the gate and the server-side backoff (§4.2, §5), the
 // server side with one client mutation per shard. Slice 1 checks it with the crash fault; slice 4a1 adds the
-// hibernation-eviction jobs (the socket's `hold` field and the boot scan, Z7, AA2, BB3), so `hold` is not modeled here.
+// hibernation-eviction jobs (the fault kind is a scenario dimension, Z7).
+//
+// Eviction (4a1, Z7, AA2, BB3). A hibernation eviction needs an idle shard: no registration in flight (the in-shard
+// retries' timers and an RPC keep it in memory), so the step is enabled only then. It clears memory, never storage: the
+// held entry is lost, but its socket stays open and carries `hold` (the attachment), and the persisted backoff stays.
+// The mutation is then "lost" (`l`), the wake pending (`W`). **The wake is its own step**, enabled by the alarm armed
+// at ≤ `dir_reg_until` (or by any incoming call): the boot scan cuts every socket carrying `hold`, keeps it as a lost
+// holder until the period's end when the period still runs, and closes it with 1013 at once otherwise. A lost holder is
+// closed by the period's outcome: a failure closes it as it closes what is held, a success closes it at once (its
+// mutation is gone from `pending`; the client resends and the registered shard commits). Seeded bug 30 records held
+// mutations only in memory (no `hold`): the eviction leaves a socket nobody closes (`o`), which liveness catches; bug 35
+// closes the `hold` sockets at the boot at once, which the BB3 check catches.
 //
 // Actors: shards S0..S(k-1) (same kind, bucket b0; symmetric, so states are canonical under their permutation), b0, b1
 // (it only receives misrouted calls, I3: a shard whose secret names another layout routes there and is refused), the
@@ -75,6 +86,12 @@
 //     3    ours / old / none            246,712      1,004,792     1.4 s   741,345        48       103 MB
 //     4    other / new / none         2,401,782     10,610,374    16.1 s   657,564        69       429 MB
 //     5    other / old / rollback     7,799,176     47,534,100    65.9 s   720,821        45       732 MB
+//   Slice 4a1 (same machine; the crash rows above unchanged): the 10 eviction S jobs reach 100 to 21,245 states (the
+//   largest other/new/rollback, 0.17 s); the S suite with all 20 jobs and the seeded bugs takes ≈ 10 s, bugs 30 and 35
+//   ≈ 3 s each. The eviction F rows (fault: eviction):
+//     6    absent / new / none            3,337          9,924     0.1 s   266,373        1041      69 MB
+//     7    ours / old / none             59,860        186,996     0.4 s   695,707        71        81 MB
+//     8    other / old / rollback     1,966,986     10,418,293    14.2 s   741,402        44       290 MB
 //   No row is reduced. Before D-28, row 2 passed 10⁸ states unreduced (876 s, 6.6 GB RSS); D-28's `global` gate (one
 //   call, no in-shard retries) removes more states than the `global:main` instance adds. Peak RSS is the process's;
 //   the V8 heap stays ≤ 70 MB.
@@ -90,7 +107,7 @@ export interface A1aScenario {
   secret: Secret;
   globalMain: "new" | "old";
   version: "none" | "rollback";
-  fault: "crash";
+  fault: "crash" | "eviction";
 }
 export interface A1aBounds {
   shards: 1 | 2;
@@ -104,16 +121,21 @@ export const A1A_F: A1aBounds = { shards: 2, maxBackoff: 2 };
  * active); "16-crash", its crash variant (D-23: the period's attempt kept in memory only, so a crash forgets it and the
  * boot calls again in the same period); and, as extra A1a variants of B2's two (slice 1 has no B2), 1 (the gate limited
  * to `.e2ee()` schemas) and 2 (a gate failure answered with a final result). "bb3" (the third in-shard failure closes
- * held sockets at once) and "i12" (a failed period leaves what it held held) show the BB3 and I12 checks are wired;
- * bug 35 proper (a boot closing `hold` sockets at once) needs eviction and comes with 4a1. "gm-fwd" matches a forward's
+ * held sockets at once) and "i12" (a failed period leaves what it held held) show the BB3 and I12 checks are wired.
+ * 4a1's eviction jobs add 30 (held mutations recorded in memory only, no `hold`: liveness) and 35 (a boot closing the
+ * `hold` sockets at once instead of at the period's end: BB3). "gm-fwd" matches a forward's
  * answer to `global:main`'s waiter by (shard, instance) only, so the answer to a crashed `global:main` instance's call
  * settles the new instance's forward of a retry (what the model itself did before D-28, CodeRabbit's slice-1 finding).
  */
-export type A1aBug = 1 | 2 | 16 | "16-crash" | "bb3" | "i12" | "gm-fwd";
+export type A1aBug = 1 | 2 | 16 | "16-crash" | "bb3" | "i12" | "gm-fwd" | 30 | 35;
 
-/** A mutation: pending (its frame on the way), held, resent (closed with 1013, the resend on the way), committed, rejected. */
-type Mut = "p" | "h" | "r" | "c" | "x";
-const MUTS: readonly Mut[] = ["p", "h", "r", "c", "x"];
+/**
+ * A mutation: pending (its frame on the way), held, resent (closed with 1013, the resend on the way), committed,
+ * rejected; lost (its held entry cleared by an eviction, its socket open and carrying `hold`); orphaned (seeded bug 30:
+ * lost with no `hold`, so no boot scan finds the socket).
+ */
+type Mut = "p" | "h" | "r" | "c" | "x" | "l" | "o";
+const MUTS: readonly Mut[] = ["p", "h", "r", "c", "x", "l", "o"];
 /** Targets: b0, b1, `global:main`. */
 const T_B0 = 0;
 const T_B1 = 1;
@@ -140,6 +162,8 @@ interface Shard {
    */
   e: number;
   m: Mut;
+  /** Evicted with a socket carrying `hold`: the wake (alarm, or any incoming call) is pending. */
+  W: number;
   // Ghosts (the checks' bookkeeping).
   /** Bucket calls started in the current period (a crash does not reset it; a new period does). */
   a: number;
@@ -207,7 +231,7 @@ interface State {
   M: number[];
 }
 
-const cloneShard = (s: Shard): Shard => ({ L: s.L, R: s.R, B: s.B, E: s.E, A: s.A, g: s.g, e: s.e, m: s.m, a: s.a, n: s.n, h: s.h, q: s.q, z: s.z, X: s.X });
+const cloneShard = (s: Shard): Shard => ({ L: s.L, R: s.R, B: s.B, E: s.E, A: s.A, g: s.g, e: s.e, m: s.m, W: s.W, a: s.a, n: s.n, h: s.h, q: s.q, z: s.z, X: s.X });
 const clone = (s: State): State => ({ v: s.v, f: s.f, e2: s.e2, ra: s.ra, S: s.S.map(cloneShard), b0: { rows: s.b0.rows, k: s.b0.k, o: s.b0.o, w: [...s.b0.w] }, gm: { leg: s.gm.leg, i: s.gm.i, q: [...s.gm.q], y: s.gm.y }, M: [...s.M] });
 const removeOne = (a: number[], x: number) => a.splice(a.indexOf(x), 1);
 const byNumber = (x: number, y: number) => x - y;
@@ -248,7 +272,9 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
     const sh = st.S[i]!;
     sh.e++;
     sh.g = 0;
-    if (sh.m === "h") sh.m = "r"; // a crash closes the socket: the client resends after reconnecting
+    sh.W = 0;
+    // A crash closes the socket (a lost or orphaned one too): the client resends after reconnecting.
+    if (sh.m === "h" || sh.m === "l" || sh.m === "o") sh.m = "r";
     // The boot (D-23): a recorded period attempt with no answer is that period's failure, recorded with the next period.
     if (sh.A) {
       sh.A = 0;
@@ -291,7 +317,8 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
       send(st, i, sh.e, t);
       return;
     }
-    if (k === 0 && sh.m === "h" && !bugs.has("i12")) closeHeld(sh); // 1013 at the period's end; the client resends
+    // 1013 at the period's end, to what is held and to a lost holder alike; the client resends.
+    if (k === 0 && (sh.m === "h" || sh.m === "l") && !bugs.has("i12")) closeHeld(sh);
     if (k === 3 && sh.m === "h") {
       if (bugs.has(2)) reject(st, sh);
       else if (bugs.has("bb3")) closeHeld(sh);
@@ -313,6 +340,12 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
     if (sh.m === "h") {
       sh.m = "c";
       sh.n = 1;
+    }
+    // A lost holder is closed at once: its entry is gone, the client resends, the registered shard commits it.
+    // Its pending wake has nothing left to close (as `crashShard` clears it).
+    if (sh.m === "l") {
+      sh.m = "r";
+      sh.W = 0;
     }
   }
 
@@ -355,7 +388,8 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
       // and only if its attempt is not recorded yet (D-23). An older instance's calls may still be in flight (the race the
       // instance epoch exists for).
       const mayCall = !failing(s0, sh) || (sh.E === 1 && sh.A === 0) || (bugs.has(16) && sh.A === 0);
-      if (sh.g === 0 && sh.R === 0 && mayCall) {
+      // An evicted shard runs nothing until its wake (a trigger would wake it first: the wake step).
+      if (sh.g === 0 && sh.R === 0 && sh.W === 0 && mayCall) {
         const t = route(s0, sh);
         add(`${A}:attempt`, A, [A, TARGET[t]!], "progress", (st) => {
           const x = st.S[i]!;
@@ -373,11 +407,36 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
         add(`${A}:clock`, A, [], "progress", (st) => {
           const x = st.S[i]!;
           x.E = 1;
-          if (x.m === "h") x.h++;
+          if (x.m === "h" || x.m === "l") x.h++;
+        });
+      }
+      // The wake after an eviction (AA2): the boot scan cuts the socket carrying `hold`; it is closed at the period's
+      // end (a lost holder), or at once when the period already ended (BB3).
+      if (sh.W === 1) {
+        add(`${A}:wake`, A, [A], "progress", (st) => {
+          const x = st.S[i]!;
+          x.W = 0;
+          if (bugs.has(35) || !(failing(st, x) && x.E === 0)) closeHeld(x);
+        });
+      }
+      // A hibernation eviction (the job's one fault): only an idle shard, no registration in flight (Z7). A held mutation
+      // with no registration in flight exists only inside a period: the gate's run starts in the turn that holds it.
+      if (s0.f === 0 && sc.fault === "eviction" && sh.g === 0 && callsOf(s0, i, sh.e) === 0 && (sh.m !== "h" || failing(s0, sh))) {
+        add(`${A}:evict`, A, [A, "faults"], "fault", (st) => {
+          st.f = 1;
+          const x = st.S[i]!;
+          x.e++;
+          if (x.m === "h") {
+            if (bugs.has(30)) x.m = "o";
+            else {
+              x.m = "l";
+              x.W = 1;
+            }
+          }
         });
       }
       // A crash (the job's one fault).
-      if (s0.f === 0) {
+      if (s0.f === 0 && sc.fault === "crash") {
         add(`${A}:crash`, A, [A, "faults"], "fault", (st) => {
           st.f = 1;
           crashShard(st, i);
@@ -489,7 +548,7 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
     }
 
     if (!s0.ra) add("root:adopt", "root", ["rt"], "progress", (st) => (st.ra = 1));
-    if (s0.f === 0) {
+    if (s0.f === 0 && sc.fault === "crash") {
       add("b0:crash", "b0", ["b0", "rt", "gm", ...shardChans, "faults"], "fault", (st) => ((st.f = 1), crashB0(st)));
       add("gm:crash", "gm", ["gm", ...shardChans, "faults"], "fault", (st) => ((st.f = 1), crashGm(st)));
     }
@@ -506,7 +565,7 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
 
   // ---------------------------------------------------------------------------------------------- the encoding
 
-  const SHARD_BYTES = 3;
+  const SHARD_BYTES = 4;
   /** The state as bytes with shard indices renamed by `perm` (old index → new index). */
   function encode(s: State, perm: readonly number[]): Uint8Array {
     const nw = s.b0.w.length;
@@ -522,6 +581,7 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
       out[at++] = sh.L | (sh.R << 1) | (sh.E << 3) | (sh.A << 4) | (sh.e << 5) | (sh.n << 7);
       out[at++] = sh.B | (MUTS.indexOf(sh.m) << 2) | (sh.q << 5) | (sh.z << 6) | (sh.X << 7);
       out[at++] = Math.min(sh.a, 3) | (Math.min(sh.h, 3) << 2) | (sh.g << 4);
+      out[at++] = sh.W;
     }
     const list = (xs: number[], shift: number) => {
       out[at++] = xs.length;
@@ -542,9 +602,9 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
     let at = 2;
     const S: Shard[] = [];
     for (let j = 0; j < K; j++) {
-      const [x, y, z] = [b[at]!, b[at + 1]!, b[at + 2]!];
+      const [x, y, z, w] = [b[at]!, b[at + 1]!, b[at + 2]!, b[at + 3]!];
       at += SHARD_BYTES;
-      S.push({ L: x & 1, R: (x >>> 1) & 3, E: (x >>> 3) & 1, A: (x >>> 4) & 1, e: (x >>> 5) & 3, n: (x >>> 7) & 1, B: y & 3, m: MUTS[(y >>> 2) & 7]!, q: (y >>> 5) & 1, z: (y >>> 6) & 1, X: (y >>> 7) & 1, a: z & 3, h: (z >>> 2) & 3, g: z >>> 4 });
+      S.push({ L: x & 1, R: (x >>> 1) & 3, E: (x >>> 3) & 1, A: (x >>> 4) & 1, e: (x >>> 5) & 3, n: (x >>> 7) & 1, B: y & 3, m: MUTS[(y >>> 2) & 7]!, q: (y >>> 5) & 1, z: (y >>> 6) & 1, X: (y >>> 7) & 1, a: z & 3, h: (z >>> 2) & 3, g: z >>> 4, W: w });
     }
     const list = () => {
       const n = b[at++]!;
@@ -572,8 +632,12 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
   // ---------------------------------------------------------------------------------------------- the vector
 
   const mb = bounds.maxBackoff + 1;
-  /** One shard's persisted and in-memory fields: L 2 × R 4 × B × E 2 × A 2 × in flight 13 × epoch 3 × mutation 5. */
-  const local = 2 * 4 * mb * 2 * 2 * 13 * 3 * 5;
+  /**
+   * One shard's persisted and in-memory fields: L 2 × R 4 × B × E 2 × A 2 × in flight 13 × epoch 3 × mutation 6 (the
+   * five of slice 1 and "lost", 4a1; "orphaned" exists only under seeded bug 30) × wake pending 2. §12.1 counts the
+   * lost mutation with its wake as one more local state (131); the wake bit is kept apart here, an upper bound.
+   */
+  const local = 2 * 4 * mb * 2 * 2 * 13 * 3 * 6 * 2;
   /** Ghosts a, n, h ∈ 0..1 (more is a violation, which ends the run); q, z, X are 0 in every state kept. */
   const ghosts = 2 * 2 * 2;
   /**
@@ -600,7 +664,7 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
       const out: State[] = [];
       for (const e2 of [0, 1])
         for (const ra of [0, 1]) {
-          const sh: Shard = { L: 0, R: 0, B: 0, E: 0, A: 0, g: 0, e: 0, m: "p", a: 0, n: 0, h: 0, q: 0, z: 0, X: 0 };
+          const sh: Shard = { L: 0, R: 0, B: 0, E: 0, A: 0, g: 0, e: 0, m: "p", W: 0, a: 0, n: 0, h: 0, q: 0, z: 0, X: 0 };
           out.push({ v: 0, f: 0, e2, ra, S: Array.from({ length: K }, () => ({ ...sh })), b0: { rows: 0, k: 0, o: 0, w: [] }, gm: { leg: 0, i: 0, q: [], y: 0 }, M: [] });
         }
       return out;
@@ -618,7 +682,7 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
     },
     decode,
     show(s) {
-      const sh = s.S.map((x, i) => `S${i}{L${x.L} R${x.R} B${x.B} E${x.E} A${x.A} g${x.g ? `${kOf(x.g)}${TARGET[tOf(x.g)]}` : "-"} e${x.e} m:${x.m} a${x.a} n${x.n} h${x.h}${x.q ? " q" : ""}${x.z ? " z" : ""}${x.X ? " X" : ""}}`);
+      const sh = s.S.map((x, i) => `S${i}{L${x.L} R${x.R} B${x.B} E${x.E} A${x.A} g${x.g ? `${kOf(x.g)}${TARGET[tOf(x.g)]}` : "-"} e${x.e} m:${x.m}${x.W ? " W" : ""} a${x.a} n${x.n} h${x.h}${x.q ? " q" : ""}${x.z ? " z" : ""}${x.X ? " X" : ""}}`);
       const w = s.b0.w.map((x) => `${wShard(x)}e${wEpoch(x)}${wFwd(x) ? `f@gm${wFwd(x) - 1}` : ""}`);
       const q = s.gm.q.map((x) => `${qShard(x)}e${qEpoch(x)}`);
       return `${secret(s)} v${s.v} f${s.f} e2${s.e2} ra${s.ra} ${sh.join(" ")} b0{rows${s.b0.rows} k${s.b0.k} o${s.b0.o} w[${w}]} gm{leg${s.gm.leg} i${s.gm.i} q[${q}]${s.gm.y ? " y" : ""}} M[${s.M.map(label).join(" ")}]`;
@@ -664,17 +728,23 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
   };
 }
 
-/** The S jobs (catalog §12.1): every scenario, crash fault; secret absent × rollback is not a scenario (10 jobs). */
+/**
+ * The S jobs (catalog §12.1): every scenario; secret absent × rollback is not a scenario (10), × the fault kind, crash
+ * or eviction (4a1, Z7): 20 jobs.
+ */
 export function a1aSJobs(): A1aScenario[] {
   const out: A1aScenario[] = [];
-  for (const secret of ["absent", "ours", "other"] as const)
-    for (const globalMain of ["new", "old"] as const)
-      for (const version of ["none", "rollback"] as const) if (!(secret === "absent" && version === "rollback")) out.push({ secret, globalMain, version, fault: "crash" });
+  for (const fault of ["crash", "eviction"] as const)
+    for (const secret of ["absent", "ours", "other"] as const)
+      for (const globalMain of ["new", "old"] as const)
+        for (const version of ["none", "rollback"] as const) if (!(secret === "absent" && version === "rollback")) out.push({ secret, globalMain, version, fault });
   return out;
 }
 
 /**
- * The F jobs: the scenario dimensions covered pairwise (6 rows; slice 4a1 adds the eviction rows), each with its bounds.
+ * The F jobs: the scenario dimensions covered pairwise, each with its bounds. Rows 0 to 5 are slice 1's, with the crash
+ * fault; slice 4a1 makes the fault kind a dimension (Z7) and adds rows 6 to 8 with the eviction, which cover every
+ * level of the secret, both releases of `global:main` and both versions with it (so every pair with the fault appears).
  * None is reduced (D-26): row 2, the largest, passed 10⁸ states before D-28 and now fits.
  */
 export const A1A_F_JOBS: ReadonlyArray<{ scenario: A1aScenario; bounds: A1aBounds }> = [
@@ -684,4 +754,7 @@ export const A1A_F_JOBS: ReadonlyArray<{ scenario: A1aScenario; bounds: A1aBound
   { scenario: { secret: "ours", globalMain: "old", version: "none", fault: "crash" }, bounds: A1A_F },
   { scenario: { secret: "other", globalMain: "new", version: "none", fault: "crash" }, bounds: A1A_F },
   { scenario: { secret: "other", globalMain: "old", version: "rollback", fault: "crash" }, bounds: A1A_F },
+  { scenario: { secret: "absent", globalMain: "new", version: "none", fault: "eviction" }, bounds: A1A_F },
+  { scenario: { secret: "ours", globalMain: "old", version: "none", fault: "eviction" }, bounds: A1A_F },
+  { scenario: { secret: "other", globalMain: "old", version: "rollback", fault: "eviction" }, bounds: A1A_F },
 ];

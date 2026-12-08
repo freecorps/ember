@@ -1,7 +1,8 @@
 // FakeEmberServer (`@freecorps/ember-client/testing`) itself.
 import { describe, expect, it } from "vitest";
+import { unsafeRef } from "../src/index.ts";
 import { FakeEmberServer } from "../src/testing.ts";
-import { SHARD } from "./helpers.ts";
+import { makeClient, messagesServer, SHARD, until } from "./helpers.ts";
 
 describe("FakeEmberServer", () => {
   it("a generated id skips one taken by an explicit `_id` (CodeRabbit, PR 5)", () => {
@@ -14,5 +15,45 @@ describe("FakeEmberServer", () => {
     // An unused explicit id is kept as given.
     s.mutateDirect(SHARD, "t:insert", { doc: { _id: "messages_9", body: "nine" } });
     expect(s.rows(SHARD, "messages").find((r) => r.body === "nine")!._id).toBe("messages_9");
+  });
+});
+
+describe("FakeEmberServer: held mutations (catalog §5)", () => {
+  it("a held mutation runs as the identity it arrived with, after the socket re-authenticated (CodeRabbit r4838030960)", async () => {
+    const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub })).replace(/=+$/, "")}.sig`;
+    const verify = (t: string) => ({ subject: (JSON.parse(atob(t.split(".")[1]!)) as { sub: string }).sub });
+    const server = messagesServer({ verify, mutations: { "who:send": (db, _args, ctx) => db.insert("who", { sub: ctx.identity?.subject ?? null }) } });
+    server.holdMutations(SHARD);
+    const client = makeClient(server, { auth: () => jwt("alice") });
+    try {
+      const p = client.mutation(unsafeRef<"mutation">("who:send"), {});
+      await until(() => server.heldMutations(SHARD) === 1);
+      client.setAuth(() => jwt("bob"));
+      await until(() => server.open(SHARD)[0]?.identity?.subject === "bob");
+      server.releaseMutations(SHARD);
+      await p;
+      expect(server.rows(SHARD, "who").map((r) => r.sub)).toEqual(["alice"]);
+    } finally {
+      await client.close();
+    }
+  });
+  it("a duplicate frame held behind its first copy runs once: the release answers it from the dedup cache (CodeRabbit r4839029945)", async () => {
+    const server = messagesServer({ mutations: { "dup:send": (db) => db.insert("dup", { n: 1 }) } });
+    server.holdMutations(SHARD);
+    const client = makeClient(server);
+    try {
+      const p = client.mutation(unsafeRef<"mutation">("dup:send"), {});
+      await until(() => server.heldMutations(SHARD) === 1);
+      const ws = server.open(SHARD)[0]!;
+      const frame = ws.sent.find((m) => typeof m === "object" && m.t === "mut")!;
+      server.receive(ws, JSON.stringify(frame)); // the same frame again (same identity, client and mid)
+      expect(server.heldMutations(SHARD)).toBe(2);
+      server.releaseMutations(SHARD);
+      await p;
+      expect(server.executions).toBe(1);
+      expect(server.rows(SHARD, "dup")).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
   });
 });

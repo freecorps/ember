@@ -1,5 +1,6 @@
 // The bucketed shard catalog, slice 2 (#218, docs/design/catalog.md §5, §9.2, §13): under the test flag (the
-// `catalog` project's `define`, vitest.config.ts; test/directory-inert.test.ts checks the build without it) the dual write (bucket, then global:main, the gate needing both), global:main's legacy
+// `catalog` project's `define`, vitest.config.ts; test/directory-inert.test.ts checks the build without it) the
+// registration with a layout (the bucket alone since slice 4a1; slice 2's dual write still served), global:main's legacy
 // copy (rowid cursor, ≤ 32 RPCs per invocation, quarantine, `malformed`, eviction between its awaits), the mirror
 // (forwards queued too, `applied`/`retired`/`frozen`/`Unavailable`, the EE4 upsert, the freeze recorded root-first and
 // read back, crash between the mirror's awaits), the forward's synchronous legacy write, and the admin endpoints,
@@ -8,7 +9,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeAll, describe, expect, it, onTestFailed } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
-import { DIR_TEST_FLAG, dirTest, type DirBucket, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase } from "../src/directory.ts";
+import { DIR_TEST_FLAG, dirTest, legacyRank, type DirBucket, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase } from "../src/directory.ts";
 import { LegacyCatalog, type LegacyHost } from "../src/directory-legacy.ts";
 import { BROADCAST_DDL } from "../src/replicated.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
@@ -18,6 +19,8 @@ const N = 32;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "inc-2" };
 const SECRET = `buckets:${N}:${REC.incarnation}:60`;
 const L = { p: DIR_PROTOCOL, n: N, incarnation: REC.incarnation };
+/** `start`'s arguments (admin `POST /shards/migration`), with the fence the fixture's adoption raised. */
+const START = { n: N, incarnation: REC.incarnation, fence: 2000 };
 
 const byName = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
 const bucket = (b: number) => byName(`_dir:${b}`);
@@ -34,7 +37,6 @@ type Inner = {
   catalogMoved: boolean;
   registerInCatalog(resync: boolean): Promise<void>;
   setShardName(name: string): void;
-  registerInBucket(name: string): Promise<unknown>;
   getMeta(k: string): string | null;
   setMeta(k: string, v: string): void;
   deleteMeta(k: string): void;
@@ -57,12 +59,15 @@ const bucketRow = async (shard: string) => {
 };
 const gmMeta = (k: string) => runInDurableObject(gm(), (i: Shard) => inner(i).getMeta(k));
 
-/** Registers the app shard `name` (its boot's background registration replaced by this awaited one). */
+/**
+ * Registers the app shard `name` (its boot's background registration replaced by this awaited one): the time it
+ * registered, from a bucket's ack (`dir_registered`, also a forward's from slice 4a1) or a `global` one.
+ */
 async function register(name: string): Promise<string | null> {
   return runInDurableObject(byName(name), async (i: Shard) => {
     inner(i).setShardName(name);
     await inner(i).registerInCatalog(false);
-    return inner(i).getMeta("catalog_registered");
+    return inner(i).getMeta("dir_registered") ?? inner(i).getMeta("catalog_registered");
   });
 }
 
@@ -104,7 +109,7 @@ async function adopted(): Promise<void> {
 async function copied(): Promise<void> {
   await adopted();
   if ((await gmMeta("dir_legacy")) !== "copied") {
-    await gm().dirLegacyStart();
+    expect(await gm().dirStart(START)).toMatchObject({ ok: true });
     for (let n = 0; n < 100 && (await gmMeta("dir_legacy")) !== "copied"; n++) await runDurableObjectAlarm(gm());
   }
   expect(await gmMeta("dir_legacy")).toBe("copied");
@@ -161,7 +166,8 @@ describe("a global environment (no layout): the always-on items only", () => {
     expect(await getJson("/api/_ember/shards/quarantine", { method: "POST", body: JSON.stringify({ drop: "all", caller: "test" }) })).toEqual({ ok: true, entries: [], drops: [], next: null, dropped: [] });
     expect((await call("/api/_ember/shards/quarantine?limit=0")).status).toBe(400);
     expect((await call("/api/_ember/shards/quarantine", { method: "POST", body: JSON.stringify({ drop: 3 }) })).status).toBe(400);
-    expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(405);
+    // Under the flag a POST is slice 4a1's `start`, which needs its body (the shipped build answers 405: directory-inert.test.ts).
+    expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(400);
     // Reading wrote nothing: no quarantine table in global:main, and the root is still "none".
     expect(await rowsOf(gm(), "SELECT name FROM sqlite_master WHERE name LIKE '_ember_dir_%'")).toEqual([]);
     expect(await root().dirRootStatus()).toEqual({ ok: true, root: "none" });
@@ -190,35 +196,35 @@ describe("the dual write and the gate (catalog §5)", () => {
     expect(m).toMatchObject({ layout: "buckets", n: N, incarnation: REC.incarnation, root: "decided", legacy: "global" });
   });
 
-  it("with the layout: the bucket first, then global:main with the bucket's time; the gate opens only after both", async () => {
+  it("with the layout: the bucket alone (slice 4a1 ends the dual write); its ack opens the gate and persists dir_layout", async () => {
     dirTest.layout = SECRET;
     const [name] = names("dual", 1);
+    // global:main refuses everything: the registration never needs it.
     await runInDurableObject(gm(), (g: Shard) => void (inner(g).catalogMoved = true));
     await runInDurableObject(byName(name!), async (i: Shard) => {
       const s = inner(i);
-      s.hasE2eeTablesMemo = true;
       s.setShardName(name!);
-      // global:main refuses (a stand-in for any failure after the bucket's commit): the bucket row exists, the gate stays shut.
       await s.registerInCatalog(false);
-      expect(s.getMeta("catalog_registered")).toBeNull();
       expect(s.getMeta("dir_registered")).not.toBeNull();
+      expect(s.getMeta("catalog_registered")).toBeNull();
+      expect(JSON.parse(s.getMeta("dir_layout")!)).toEqual(REC);
+      expect(s.getMeta("dir_legacy")).toBe("global");
     });
     const row = await bucketRow(name!);
     expect(row).toMatchObject({ shard: name, origin: "shard", malformed: false });
-    expect(await legacyRow(name!)).toBeNull();
-    // A mutation waits for the catalog: it is refused while global:main refuses.
+    expect(await legacyRow(name!)).toBeNull(); // the mirror brings it (§9.2)
+    // The persisted layout outlives the secret (§9.5): a mutation commits with no layout configured.
+    delete dirTest.layout;
     const res = await SELF.fetch("http://ember/api/mutation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "messages:send", args: { channel: "c", body: "x" }, shard: name }) });
-    expect(await res.text()).toMatch(/Unavailable|not in global:main's shard catalog/);
-    // global:main back: the next registration writes its legacy row with the bucket's time (the bucket is not called again).
+    expect(res.status).toBe(200);
     await runInDurableObject(gm(), (g: Shard) => void (inner(g).catalogMoved = false));
-    expect(await register(name!)).not.toBeNull();
+    // A dual write from slice-2 code (a split deploy) is still served: the legacy row with the bucket's time.
+    expect(await gm().registerShard(name!, { dir: { registeredAt: row!.registeredAt } })).toMatchObject({ registered: true });
     expect(await legacyRow(name!)).toBe(row!.registeredAt);
     // The dual write is gated in `global` too (EE15): global:main read the root's freeze before writing.
     expect(await runInDurableObject(gm(), (g: Shard) => legacyOf(g).freezeRead)).toBe(true);
     // `registered` is whether the legacy row was inserted (A9): a repeat inserts nothing.
     expect(await gm().registerShard(name!, { dir: { registeredAt: row!.registeredAt } })).toMatchObject({ registered: false });
-    const [fresh] = names("dual", 1);
-    expect(await gm().registerShard(fresh!, { dir: { registeredAt: 5 } })).toMatchObject({ registered: true });
     // The bucket queued the row for the mirror (every inserted origin=shard row, §9.2).
     expect((await rowsOf(bucket(bucketOf(name!, N)), "SELECT kind, key FROM _ember_dir_mirror WHERE kind = 'dual'")).length).toBe(1);
   });
@@ -313,9 +319,9 @@ describe("the legacy copy (catalog §9.2)", () => {
           throw new Error("global:main died before its commit");
         };
       });
-      expect(await gm().dirLegacyStart()).toEqual({ ok: false, legacy: "global" });
+      expect(await gm().dirStart(START)).toMatchObject({ ok: false, code: "directory_unavailable" });
       expect(await root().dirRootStatus()).toMatchObject({ ok: true, legacy: "copying" });
-      expect(JSON.parse((await gmMeta("dir_root_pending"))!)).toEqual({ legacy: "copying" });
+      expect(JSON.parse((await gmMeta("dir_root_pending"))!)).toEqual({ legacy: "copying", fence: START.fence });
       await evictDurableObject(gm());
       await gm().dirMigrationStatus(); // boots it
       for (let n = 0; n < 100 && (await gmMeta("dir_legacy")) === null; n++) await new Promise((r) => setTimeout(r, 10));
@@ -372,19 +378,193 @@ describe("the legacy copy (catalog §9.2)", () => {
       },
       wake: (at) => void woken.push(at),
       background: () => {},
+      rootStart: async () => ({ ok: true, restores: 0, restoresLost: false }),
+      adopt: async (a) => ({ ok: true, record: a.record }),
+      restoreBusy: () => false,
+      hasRegistry: true,
+      restoreTraces: () => false,
     };
     const legacy = new LegacyCatalog(host);
     expect(legacy.phase).toBe("global");
-    expect(await legacy.start()).toEqual({ ok: true, legacy: "copying" });
+    expect(await legacy.start(START)).toEqual({ ok: true, legacy: "copying", lossy: false, record: REC });
     // Root-first: the proposal persisted before the send, the root's answer committed, the pending cleared.
-    expect(sent).toEqual([{ legacy: "copying", pending: JSON.stringify({ legacy: "copying" }) }]);
+    expect(sent).toEqual([{ legacy: "copying", pending: JSON.stringify({ legacy: "copying", fence: START.fence }) }]);
     expect(meta.get("dir_legacy")).toBe("copying");
     expect(meta.get("dir_record")).toBe(JSON.stringify(REC));
     expect(meta.has("dir_root_pending")).toBe(false);
     expect(woken.length).toBeGreaterThan(0);
     // At `copying` it sends nothing to the root.
-    expect(await legacy.start()).toEqual({ ok: true, legacy: "copying" });
+    expect(await legacy.start(START)).toEqual({ ok: true, legacy: "copying", lossy: false, record: REC });
     expect(sent).toHaveLength(1);
+  });
+
+  /** `global:main`'s legacy side over a root modelled on DirRoot.legacy; `lose`: "before" or "after" the root merges. */
+  function fencedRoot() {
+    const meta = new Map<string, string>();
+    const sent: Array<{ legacy: string | undefined; fence: number | undefined }> = [];
+    const root = { legacy: "global" as LegacyPhase, maxFence: 0, lose: "before" as "before" | "after" | null, refuseUnfenced: false };
+    const host: LegacyHost = {
+      db: { exec: () => ({ rows: [] }) as unknown as ReturnType<LegacyHost["db"]["exec"]>, transaction: <T>(f: () => T) => f() },
+      getMeta: (k) => meta.get(k) ?? null,
+      setMeta: (k, v) => void meta.set(k, v),
+      deleteMeta: (k) => void meta.delete(k),
+      databaseSize: () => 0,
+      // The root as DirRoot.legacy: a fence below max_fence is refused before anything is merged; an unfenced call merges.
+      dirLegacy: async (a) => {
+        sent.push({ legacy: a.legacy, fence: a.fence });
+        if (root.lose === "before") throw new Error("the call was lost before the root merged it");
+        if (a.fence !== undefined && a.fence < root.maxFence) return { ok: false, code: "DirectoryFenced", reason: "fence", message: `fence ${a.fence} is below ${root.maxFence}` };
+        if (a.fence === undefined && root.refuseUnfenced) return { ok: false, code: "DirectoryMismatch", reason: "protocol", message: "the root refuses the read back" };
+        if (a.fence !== undefined) root.maxFence = Math.max(root.maxFence, a.fence);
+        if (legacyRank(a.legacy) > legacyRank(root.legacy)) root.legacy = a.legacy!;
+        if (root.lose === "after") throw new Error("the root merged the call; its answer was lost");
+        return { ok: true, p: DIR_PROTOCOL, legacy: root.legacy, legacyFrozenAt: null, record: REC, dirDoId: "root" };
+      },
+      bucket: () => {
+        throw new Error("no bucket call expected");
+      },
+      wake: () => {},
+      background: () => {},
+      rootStart: async () => ({ ok: true, restores: 0, restoresLost: false }),
+      adopt: async (a) => ({ ok: true, record: a.record }),
+      restoreBusy: () => false,
+      hasRegistry: true,
+      restoreTraces: () => false,
+    };
+    return { meta, sent, root, legacy: new LegacyCatalog(host) };
+  }
+
+  it("a pending `copying` keeps its start's fence: replayed after another holder raised the root's fence, it is refused, never merged unfenced", async () => {
+    const { meta, sent, root, legacy } = fencedRoot();
+    expect(await legacy.start({ ...START, fence: 1 })).toMatchObject({ ok: false, code: "directory_unavailable" });
+    expect(JSON.parse(meta.get("dir_root_pending")!)).toEqual({ legacy: "copying", fence: 1 });
+    // Another holder's fenced call raises the root's fence; then the alarm replays the pending proposal.
+    root.maxFence = 2;
+    root.lose = null;
+    await legacy.tick();
+    // The replay carries fence 1 and is refused; the read back (unfenced, no raise) finds the root never merged it.
+    expect(sent.slice(-2)).toEqual([
+      { legacy: "copying", fence: 1 },
+      { legacy: "global", fence: undefined },
+    ]);
+    expect(root.legacy).toBe("global");
+    expect(legacy.phase).toBe("global");
+    expect(meta.has("dir_root_pending")).toBe(false);
+  });
+
+  it("a fenced replay refused after an earlier call was merged: the read back brings global:main up to the root (A7)", async () => {
+    const { meta, root, legacy } = fencedRoot();
+    // `start` (fence 1): the root merges `copying`, the answer is lost.
+    root.lose = "after";
+    expect(await legacy.start({ ...START, fence: 1 })).toMatchObject({ ok: false, code: "directory_unavailable" });
+    expect(root.legacy).toBe("copying");
+    expect(JSON.parse(meta.get("dir_root_pending")!)).toEqual({ legacy: "copying", fence: 1 });
+    // Another holder raises the fence to 2 (and fails before its own root-first call); the alarm replays fence 1.
+    root.maxFence = 2;
+    root.lose = null;
+    await legacy.tick();
+    // Refused for its fence, the replay's read back commits the root's `copying`: nothing is left ahead of global:main.
+    expect(legacy.phase).toBe("copying");
+    expect(meta.has("dir_root_pending")).toBe(false);
+  });
+
+  it("a fenced replay whose read back is refused keeps the pending raise: the root may have merged it (A7, CodeRabbit r4839392099)", async () => {
+    const { meta, sent, root, legacy } = fencedRoot();
+    // `start` (fence 1): the root merges `copying`, the answer is lost.
+    root.lose = "after";
+    expect(await legacy.start({ ...START, fence: 1 })).toMatchObject({ ok: false, code: "directory_unavailable" });
+    expect(root.legacy).toBe("copying");
+    // Another holder raises the fence; the alarm replays fence 1, refused, and the read back is refused too.
+    root.maxFence = 2;
+    root.lose = null;
+    root.refuseUnfenced = true;
+    await legacy.tick();
+    expect(sent.slice(-2)).toEqual([
+      { legacy: "copying", fence: 1 },
+      { legacy: "global", fence: undefined },
+    ]);
+    // Nothing was learned: global:main stays below a root that holds `copying`, so the raise stays pending.
+    expect(legacy.phase).toBe("global");
+    expect(JSON.parse(meta.get("dir_root_pending")!)).toEqual({ legacy: "copying", fence: 1 });
+    // Once the root answers the read back, the next replay brings global:main up to it.
+    root.refuseUnfenced = false;
+    await legacy.tick();
+    expect(legacy.phase).toBe("copying");
+    expect(meta.has("dir_root_pending")).toBe(false);
+  });
+
+  describe("`start`'s refusals and its lossy decision (§9.1), over an in-memory host", () => {
+    /** A host whose calls are recorded; `o` overrides the root's answers, the restore state and the traces. */
+    const startHost = (o: Partial<Pick<LegacyHost, "rootStart" | "adopt" | "restoreBusy" | "hasRegistry" | "restoreTraces">> = {}) => {
+      const meta = new Map<string, string>();
+      const calls: string[] = [];
+      const host: LegacyHost = {
+        db: { exec: () => ({ rows: [] }) as unknown as ReturnType<LegacyHost["db"]["exec"]>, transaction: <T>(f: () => T) => f() },
+        getMeta: (k) => meta.get(k) ?? null,
+        setMeta: (k, v) => void meta.set(k, v),
+        deleteMeta: (k) => void meta.delete(k),
+        databaseSize: () => 0,
+        dirLegacy: async () => (calls.push("dirLegacy"), { ok: true, p: DIR_PROTOCOL, legacy: "copying", legacyFrozenAt: null, record: REC, dirDoId: "root" }),
+        bucket: () => {
+          throw new Error("no bucket call expected");
+        },
+        wake: () => void calls.push("wake"),
+        background: () => {},
+        rootStart: async (a) => (calls.push(`rootStart${a.fence ? `@${a.fence}` : ""}`), o.rootStart ? o.rootStart(a) : { ok: true, restores: 0, restoresLost: false }),
+        adopt: async (a) => (calls.push("adopt"), o.adopt ? o.adopt(a) : { ok: true, record: a.record }),
+        restoreBusy: o.restoreBusy ?? (() => false),
+        hasRegistry: o.hasRegistry ?? true,
+        restoreTraces: o.restoreTraces ?? (() => false),
+      };
+      return { legacy: new LegacyCatalog(host), meta, calls };
+    };
+
+    it("a fenced root refuses before anything is recorded (n4): no adoption, no proposal, no wake", async () => {
+      const { legacy, meta, calls } = startHost({ rootStart: async () => ({ ok: false, code: "DirectoryFenced", reason: "fence", message: "a newer fence holds the root" }) });
+      expect(await legacy.start(START)).toMatchObject({ ok: false, code: "directory_fenced" });
+      expect(calls).toEqual(["rootStart@2000"]);
+      expect([...meta.keys()]).toEqual([]);
+      expect(legacy.phase).toBe("global");
+    });
+
+    it("an adoption the root refuses records nothing: a layout mismatch is bad_request, a fence directory_fenced", async () => {
+      for (const [r, code] of [
+        [{ ok: false, code: "DirectoryMismatch", reason: "layout", message: "another record" }, "bad_request"],
+        [{ ok: false, code: "DirectoryFenced", reason: "fence", message: "stale fence" }, "directory_fenced"],
+        [{ ok: false, code: "DirectoryRole", reason: "role", message: "not a root" }, "directory_unavailable"],
+      ] as const) {
+        const { legacy, meta, calls } = startHost({ adopt: async () => r });
+        expect(await legacy.start(START)).toMatchObject({ ok: false, code });
+        expect(calls).toEqual(["rootStart@2000", "adopt"]);
+        expect([...meta.keys()]).toEqual([]);
+      }
+    });
+
+    it("busy while a restore of global:main is in progress, and while another start runs; bad arguments are bad_request", async () => {
+      expect(await startHost({ restoreBusy: () => true }).legacy.start(START)).toMatchObject({ ok: false, code: "directory_busy" });
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => (release = r));
+      const { legacy, calls } = startHost({ rootStart: async () => (await gate, { ok: true, restores: 0, restoresLost: false }) });
+      const first = legacy.start(START);
+      expect(await legacy.start(START)).toMatchObject({ ok: false, code: "directory_busy" });
+      release();
+      expect(await first).toMatchObject({ ok: true, legacy: "copying" });
+      expect(calls.filter((c) => c.startsWith("rootStart"))).toHaveLength(1);
+      // Once it is done, a start goes through again (at `copying`: nothing sent to the root).
+      expect(await legacy.start(START)).toMatchObject({ ok: true, legacy: "copying" });
+      for (const bad of [{ n: 3, incarnation: REC.incarnation }, { n: N, incarnation: "" }, { n: N, incarnation: REC.incarnation, fence: 0 }, { n: N, incarnation: REC.incarnation, fence: 1.5 }]) {
+        expect(await startHost().legacy.start(bad)).toMatchObject({ ok: false, code: "bad_request" });
+      }
+    });
+
+    it("lossy when any evidence of a lost registration exists: no registry, the root's restore count or its loss, or a restore trace here", async () => {
+      const lossyOf = async (o: Parameters<typeof startHost>[0]) => ((await startHost(o).legacy.start(START)) as { lossy?: boolean }).lossy;
+      expect(await lossyOf({})).toBe(false);
+      expect(await lossyOf({ hasRegistry: false })).toBe(true);
+      expect(await lossyOf({ rootStart: async () => ({ ok: true, restores: 1, restoresLost: false }) })).toBe(true);
+      expect(await lossyOf({ rootStart: async () => ({ ok: true, restores: 0, restoresLost: true }) })).toBe(true);
+      expect(await lossyOf({ restoreTraces: () => true })).toBe(true);
+    });
   });
 
   it("the tail copy at boot (F15): a row old code wrote after the cursor comes in", async () => {
@@ -1137,7 +1317,7 @@ describe("global:main's write checks run in the write's own synchronous section 
    * with a scripted root: nothing here touches this file's root or global:main, so each test runs alone.
    */
   async function scratch<T>(
-    o: { phase: LegacyPhase; rootLegacy: LegacyPhase; sizeFromRows?: boolean },
+    o: { phase: LegacyPhase; rootLegacy: LegacyPhase; sizeFromRows?: boolean; busy?: () => boolean },
     fn: (c: { legacy: LegacyCatalog; release: () => void; reads: () => number; rows: () => string[]; settle: () => Promise<void> }) => Promise<T>,
   ): Promise<T> {
     return runInDurableObject(byName(`scratch:${crypto.randomUUID().slice(0, 8)}`), async (i: Shard, state) => {
@@ -1170,6 +1350,11 @@ describe("global:main's write checks run in the write's own synchronous section 
         },
         wake: () => {},
         background: (p) => void bg.push(p),
+        rootStart: async () => ({ ok: true, restores: 0, restoresLost: false }),
+        adopt: async (a) => ({ ok: true, record: a.record }),
+        restoreBusy: o.busy ?? (() => false),
+        hasRegistry: true,
+        restoreTraces: () => false,
       };
       const settle = async () => {
         for (let n = 0; n < 5; n++) await Promise.all(bg.splice(0));
@@ -1180,6 +1365,26 @@ describe("global:main's write checks run in the write's own synchronous section 
   const PHASES: LegacyPhase[] = ["global", "copying", "copied", "retired"];
   const legacyRankOf = (p: LegacyPhase | undefined) => (p === undefined ? -1 : PHASES.indexOf(p));
   const targets = () => ({ registered: true, snapshot: false });
+
+  it("a restore of global:main reserved while a mirror batch awaits the freeze read: the batch is refused and writes nothing (CodeRabbit r4838031011)", async () => {
+    let busy = false;
+    const seen = await scratch({ phase: "copied", rootLegacy: "copied", busy: () => busy }, async ({ legacy, release, rows }) => {
+      // The batch passed `legacyMirror`'s entry check and waits on this boot's freeze read; the restore reserves now.
+      const ans = legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "rst:1", registeredAt: 1 }] });
+      busy = true;
+      release();
+      const during = await ans;
+      const rowsDuring = rows().length;
+      // Once the restore is done the bucket's retry writes it.
+      busy = false;
+      const after = await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "rst:1", registeredAt: 1 }] });
+      return { during, rowsDuring, after, rows: rows() };
+    });
+    expect(seen.during).toMatchObject({ ok: false, code: "Unavailable", reason: "directory" });
+    expect(seen.rowsDuring).toBe(0);
+    expect(seen.after).toMatchObject({ ok: true, state: "applied" });
+    expect(seen.rows).toEqual(["rst:1"]);
+  });
 
   it("a mirror batch whose freeze read commits `retired` is answered `retired` and writes nothing", async () => {
     const seen = await scratch({ phase: "copied", rootLegacy: "retired" }, async ({ legacy, release, rows }) => {
