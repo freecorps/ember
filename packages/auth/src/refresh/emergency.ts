@@ -25,10 +25,22 @@ export type RotatedKeys = {
  */
 export function confirmEmergency(r: RotatedJwks): RotatedKeys {
   if (r?.emergency !== true || !Array.isArray(r.deletedKids)) {
-    throw new Error(
+    throw new EmergencyUnconfirmed(
       "auth: the emergency rotation was not confirmed: the Auth DO answered without emergency: true (an older @freecorps/ember-auth, or an entry point that dropped the argument), " +
         "so at most a plain rotation ran and the old keys are still published; update @freecorps/ember-auth, redeploy and run `ember keys rotate --jwt --emergency` again",
     );
   }
   return { ...(r as unknown as RotatedKeys), embeddedJwksStale: true };
+}
+
+/**
+ * The error `confirmEmergency` throws: `code` is what the runtime's `keys/rotate-emergency` endpoint matches (a 502
+ * `emergency_unconfirmed`), never its message.
+ */
+class EmergencyUnconfirmed extends Error {
+  readonly code = "emergency_unconfirmed";
+  constructor(message: string) {
+    super(message);
+    this.name = "EmergencyUnconfirmed";
+  }
 }

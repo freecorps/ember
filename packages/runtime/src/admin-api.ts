@@ -906,7 +906,8 @@ async function rotateEmergencyEndpoint(request: Request, deps: AdminDeps): Promi
     // Called on the hook (never detached): an implementation may read `this`.
     r = await auth.rotateKeys(deps.env, { emergency: true });
   } catch (e) {
-    if (/emergency rotation was not confirmed/.test((e as Error).message ?? "")) return unconfirmed("the Auth DO answered without emergency: true");
+    // `@freecorps/ember-auth`'s `EmergencyUnconfirmed` (its `code`, never its message).
+    if ((e as { code?: unknown }).code === "emergency_unconfirmed") return unconfirmed("the Auth DO answered without emergency: true");
     return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
   }
   if (r.emergency !== true || !Array.isArray(r.deletedKids)) return unconfirmed("this @freecorps/ember-auth ignores the option");

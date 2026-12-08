@@ -49,6 +49,8 @@ describe("rotateJwks({ emergency: true }) (§4.3)", () => {
   it("deletes every key (kx: rows), replaces the grant key, empties the spill, mints one key; answers emergency: true", async () => {
     const w = await world();
     expect(w.kids.length).toBeGreaterThanOrEqual(2);
+    const floor = Number((await sql<{ value: string }>(w.stub, `SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'feed_floor'`))[0]!.value);
+    expect(floor).toBe(PAGE_SIZE);
     const r = await w.stub.rotateJwks({ emergency: true });
     expect(r.emergency).toBe(true);
     expect([...r.deletedKids!].sort()).toEqual([...w.kids].sort());
@@ -66,6 +68,12 @@ describe("rotateJwks({ emergency: true }) (§4.3)", () => {
     expect(kx).toEqual(expect.arrayContaining(w.kids));
     expect(await count(w.stub, SPILL_TABLE)).toBe(0);
     expect(await count(w.stub, FOLDED_TABLE)).toBe(0);
+    // With no folded page the feed announces no spill range (pages and the filter alike); the floor stays where the exact
+    // rows start, so a grant below it is `feed-floor`, never covered by an empty filter.
+    const pages = (await w.stub.invalidations({ from: 0 })) as Array<{ floor: number; spill: unknown }>;
+    expect(pages.length).toBeGreaterThan(0);
+    expect(pages.every((p) => p.spill === null && p.floor === floor)).toBe(true);
+    expect(await w.stub.invalidations({ spill: floor })).toBeNull();
     // /jwks no longer lists them.
     expect((await w.stub.getJwks()).keys.map((k) => k.kid)).toEqual(now);
   });
@@ -136,6 +144,6 @@ describe("EmberAuth.rotateKeys(env, { emergency: true })", () => {
     const name = `emergency-lazy-${rnd()}`;
     const ok = await refreshLazy.rotateKeys(lazyEnv(name, false), { emergency: true });
     expect(ok).toMatchObject({ emergency: true, embeddedJwksStale: true });
-    await expect(refreshLazy.rotateKeys(lazyEnv(name, true), { emergency: true })).rejects.toThrow(/emergency rotation was not confirmed/);
+    await expect(refreshLazy.rotateKeys(lazyEnv(name, true), { emergency: true })).rejects.toMatchObject({ code: "emergency_unconfirmed", message: expect.stringMatching(/emergency rotation was not confirmed/) });
   });
 });

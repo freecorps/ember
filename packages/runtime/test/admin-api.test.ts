@@ -231,7 +231,8 @@ describe("POST /api/_ember/keys/rotate-emergency (#217 b4)", () => {
   it("an answer without `emergency: true` (an older auth package) or an unconfirmed Auth DO is a 502, never a silent plain rotation", async () => {
     const older = { verify: () => null, rotateKeys: async () => ({ keys }) };
     expect(await post(older)).toMatchObject({ status: 502, body: { error: { code: "emergency_unconfirmed" } } });
-    const unconfirmed = { verify: () => null, rotateKeys: async () => Promise.reject(new Error("auth: the emergency rotation was not confirmed: the Auth DO answered without emergency: true")) };
+    // Matched by the error's code, whatever its message says.
+    const unconfirmed = { verify: () => null, rotateKeys: async () => Promise.reject(Object.assign(new Error("reworded in a later release"), { code: "emergency_unconfirmed" })) };
     expect(await post(unconfirmed)).toMatchObject({ status: 502, body: { error: { code: "emergency_unconfirmed" } } });
     const failing = { verify: () => null, rotateKeys: async () => Promise.reject(new Error("boom")) };
     expect(await post(failing)).toEqual({ status: 500, body: { ok: false, error: { code: "AuthError", message: "boom" } } });
