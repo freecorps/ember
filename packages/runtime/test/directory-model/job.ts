@@ -10,7 +10,8 @@
 // on a laptop, and the whole file ≈ 190 s.
 import { spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** #311's ceiling for one model job (docs/design/auth-refresh.md §8): 2 minutes. */
@@ -21,7 +22,7 @@ const JOBS: Record<string, { files: string[]; limitMs: number | null }> = {
   d: { files: ["d.test.ts"], limitMs: null },
 };
 
-const proc = (globalThis as unknown as { process: { argv: string[]; exitCode?: number } }).process;
+const proc = (globalThis as unknown as { process: { argv: string[]; execPath: string; exitCode?: number } }).process;
 const here = dirname(fileURLToPath(import.meta.url));
 const assigned = Object.values(JOBS).flatMap((j) => j.files);
 const files = readdirSync(here).filter((f) => f.endsWith(".test.ts"));
@@ -33,7 +34,11 @@ const name = proc.argv[2] ?? "";
 const job = JOBS[name];
 if (!job) throw new Error(`job must be one of ${Object.keys(JOBS).join(", ")}, not ${JSON.stringify(name)}`);
 const t0 = performance.now();
-const run = spawnSync("vitest", ["run", "-c", "vitest.model.config.ts", ...job.files.map((f) => `test/directory-model/${f}`)], { stdio: "inherit" });
+// This package's own vitest, run by the node running this script: no `vitest` on PATH needed (Mira r4839015261).
+const require = createRequire(import.meta.url);
+const vitestPkg = require.resolve("vitest/package.json");
+const vitestBin = join(dirname(vitestPkg), (require(vitestPkg) as { bin: { vitest: string } }).bin.vitest);
+const run = spawnSync(proc.execPath, [vitestBin, "run", "-c", "vitest.model.config.ts", ...job.files.map((f) => `test/directory-model/${f}`)], { stdio: "inherit" });
 const ms = Math.round(performance.now() - t0);
 if (run.error) throw run.error;
 console.log(`model job ${name}: ${ms} ms${job.limitMs === null ? "" : ` (limit ${job.limitMs} ms)`}`);
