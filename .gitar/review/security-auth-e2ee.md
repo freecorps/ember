@@ -1,6 +1,6 @@
 # Security, Auth, and E2EE Review Rules
 
-Apply this checklist whenever a PR touches `packages/auth/`, `packages/e2ee/`, `packages/cli/src/deploy/`, `packages/runtime/src/admin*`, or any component E2EE entry point (`packages/*/src/e2ee*`, `packages/push/src/sender*`).
+Apply this checklist whenever a PR touches `packages/auth/`, `packages/e2ee/`, `packages/cli/src/{deploy/,restore*,e2ee*}`, `packages/runtime/src/admin*`, or any component E2EE entry point (`packages/*/src/e2ee*`, `packages/push/src/sender*`).
 
 ## Auth and Credentials (`packages/auth/`, `packages/runtime/`, `packages/cli/`)
 
