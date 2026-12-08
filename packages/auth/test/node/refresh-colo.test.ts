@@ -96,25 +96,38 @@ describe("colo feed tier (§3.4)", () => {
   });
 
   it("a fold: the matching filter is fetched before the new snapshot is adopted, from the colo when another isolate put it", async () => {
+    // Three sessions with grants from `seq` 3, below the floor once page 0 folds, so only the filter decides them:
+    // s1 never written, s2 revoked in page 0 (folded at once), s3 revoked in page 1 (folded by the second fold).
+    const [T2, T3] = ["tok2-0123456789abcdefghijklmnopqrst", "tok3-0123456789abcdefghijklmnopqrst"];
+    const g = await fake.grant(TOKEN, { seq: 3 });
+    const g2 = await fake.grant(T2, { seq: 3, sid: "s2", sub: "u2" });
+    const g3 = await fake.grant(T3, { seq: 3, sid: "s3", sub: "u3" });
     fake.advance(PAGE_SIZE + 5);
     fake.floor = PAGE_SIZE;
-    fake.spill = { from: 0, keys: [] };
-    const g = await fake.grant(TOKEN, { seq: 3 }); // below the floor, in the spill range
+    fake.spill = { from: 0, keys: ["s:s2"] };
     const [a, b] = [isolate(), isolate()];
-    expect((await refresh(a, tokenRequest({ grant: g }))).minted).toBe(true);
-    expect((await refresh(b, tokenRequest({ grant: g }))).minted).toBe(true);
+    const reasons = async (p: ReturnType<typeof isolate>) => [
+      (await refresh(p, tokenRequest({ grant: g }))).reason,
+      (await refresh(p, tokenRequest({ token: T2, grant: g2 }))).reason,
+      (await refresh(p, tokenRequest({ token: T3, grant: g3 }))).reason,
+    ];
+    // The filter holds s2: its grant is refused, the others minted; `b` reads the filter `a` put.
+    expect(await reasons(a)).toEqual([null, "spilled", null]);
+    expect(await reasons(b)).toEqual([null, "spilled", null]);
     expect({ spill: fake.calls.spill, b: b.stats.feedReads }).toEqual({ spill: 1, b: { do: 0, colo: 1 } });
-    // Page 1 folds: the floor and the spill move.
+    // Page 1 folds with s3's revocation in it: the floor and the spill move, and the new filter holds s3.
     fake.advance(PAGE_SIZE);
     fake.floor = 2 * PAGE_SIZE;
+    fake.spill = { from: 0, keys: ["s:s2", "s:s3"] };
     clock.t += A / 2 + 1_000;
-    expect((await refresh(a, tokenRequest({ grant: g }))).minted).toBe(true);
+    expect(await reasons(a)).toEqual([null, "spilled", "spilled"]);
     expect(a.filter).toMatchObject({ from: 0, to: 2 * PAGE_SIZE });
     expect(fake.calls.spill).toBe(2);
-    // `b` adopts `a`'s copy with the new spill and the filter `a` put: no DO read of either.
+    // `b` adopts `a`'s copy with the new spill and the filter `a` put, with no DO read of either: s3's grant is
+    // refused, which only the new filter can tell (`b`'s old filter does not hold s3).
     clock.t += 500;
     const reads = doReads();
-    expect((await refresh(b, tokenRequest({ grant: g }))).minted).toBe(true);
+    expect(await reasons(b)).toEqual([null, "spilled", "spilled"]);
     expect(doReads()).toBe(reads);
     expect(b.filter).toMatchObject({ from: 0, to: 2 * PAGE_SIZE });
   });
@@ -150,6 +163,9 @@ describe("colo grant (§2.4)", () => {
     expect(cache.keys("grant")).toEqual([await GRANT_KEY(TOKEN)]);
     const r = await refresh(b, tokenRequest());
     expect(r).toMatchObject({ minted: true, reason: null });
+    // `b` minted from the colo grant itself (a JWT under the DO's key, not the DO's answer): the one DO call is `a`'s.
+    expect(r.jwt).not.toBe("from-the-do");
+    expect((await fake.verify(r.jwt)).payload.sub).toBe("u1");
     expect(fake.calls.handle).toBe(1);
     // A fresh colo grant is not put again on every refresh.
     expect(cache.puts.filter((k) => k.includes("/grant/"))).toHaveLength(1);

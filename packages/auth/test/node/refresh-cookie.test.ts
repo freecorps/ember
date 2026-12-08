@@ -102,22 +102,33 @@ describe("Better Auth's cookie rules, replicated (differentials)", () => {
   it("signedCookie is better-call's getSignedCookie (null where it answers false)", async () => {
     const value = "tok0123456789abcdefghijklmnopqrstu";
     const sig = (await bcSerializeCookieSigned(value)).sig;
+    // A value with dots of its own: the signature starts after the last one, for both.
+    const dotted = "tok.with.dots";
+    const dsig = (await bcSerializeCookieSigned(dotted)).sig;
     const cases = [
       `${value}.${sig}`,
+      // Unpadded (43 characters, the `=` dropped), and padded but one character short: both refused by both.
       `${value}.${sig.slice(0, -1)}`,
+      `${value}.${sig.slice(0, -2)}=`,
       `${value}.${"A".repeat(43)}=`,
       `.${sig}`,
       `${value}`,
       `${value}.${sig}.x`,
       `x.${value}.${sig}`,
       `${value}.${encodeURIComponent(sig)}`,
+      `${dotted}.${dsig}`,
+      `${dotted}.${dsig.slice(0, -1)}`,
     ];
+    expect(sig).toMatch(/^[A-Za-z0-9+/]{43}=$/); // what serializeSignedCookie writes: 44 characters, padded
     for (const c of cases) {
       const header = `n=${c}; n=other`;
       const ctx = await createInternalContext({ headers: new Headers({ cookie: header }) } as never, { options: {}, path: "/" } as never);
       const theirs = await ctx.getSignedCookie("n", SECRET);
       expect(await signedCookie(parseCookies(header), "n", SECRET), c).toBe(theirs || null);
     }
+    // The cases that verify do verify (the differential is not all nulls).
+    expect(await signedCookie(parseCookies(`n=${value}.${sig}`), "n", SECRET)).toBe(value);
+    expect(await signedCookie(parseCookies(`n=${dotted}.${dsig}`), "n", SECRET)).toBe(dotted);
   });
 
   it("chunkSetCookies is Better Auth's session store chunk(): sizes, names, the request's own chunks expired", () => {
@@ -398,5 +409,25 @@ describe("the Worker's cookie transport (b7)", () => {
     // The DO's pages now carry `0:2` (claimsVersion 0, cookieCache.version "2"), past the rollout.
     fake.cv = { ...fake.cv, cv: "0:2", cvAt: clock.t - 1, cvW: 0 };
     expect(await refresh(pathOf(undefined), req(header(jar)))).toMatchObject({ minted: false, reason: "claims-version" });
+  });
+
+  it("a deploy that changes cookieCache.version, inside its rollout: bearer grants wait their turn, cookie requests renew at once (cookie-cache)", async () => {
+    // Sessions and grants under version "1" (cv "0"); then the deploy: the DO's pages carry `0:2` with a rollout open
+    // (an hour, this grant's turn at its middle), and the Worker's static settings read session_data under "2".
+    const ba = await realAuth();
+    const a = await ba.session("a@example.com");
+    const g = await fake.grant(a.token, { cd: a.cd });
+    fake.cv = { cv: "0:2", cvAt: clock.t - 1, cvW: 3_600_000, cv1: "0", cvAt1: 0, cvW1: 0, cv2: null };
+    const path = pathOf({ maxAge: 300, strategy: "compact", version: "2" });
+    // A bearer request: its grant's turn has not come, so the Worker serves it; the old session_data it carries does
+    // not decode under "2" and is left alone (never re-issued, never a fallback), as for any cd mismatch.
+    const bearer = await path.send(req(header(new Map(a.jar)), { bearer: a.token, grant: g }), {}, undefined, undefined);
+    expect({ status: bearer.status, cookies: bearer.headers.getSetCookie(), refreshes: path.stats.refreshes }).toEqual({ status: 200, cookies: [], refreshes: 1 });
+    // A cookie request: Better Auth's own reader refuses a session_data of another version, and so does the Worker,
+    // so it takes the DO path at its next refresh whatever its turn, the DO answer re-creating it under "2".
+    const jar = new Map(a.jar);
+    jar.set(GRANT, encodeURIComponent(g));
+    expect(await refresh(path, req(header(jar)))).toMatchObject({ minted: false, reason: "cookie-cache" });
+    expect(await ba.readCache(header(jar))).not.toBeNull(); // still valid under "1": the refusal is the version alone
   });
 });

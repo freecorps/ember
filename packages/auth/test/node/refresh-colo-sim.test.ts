@@ -14,13 +14,13 @@ import { FakeAuth, FakeCache, makePath, T0, type Clock } from "./refresh-fake-do
 const A = 10_000;
 const subtle = crypto.subtle as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
 const METHODS = ["sign", "verify", "digest", "importKey", "deriveKey", "deriveBits", "exportKey", "encrypt", "decrypt"];
-const originals = new Map<string, (...a: unknown[]) => Promise<unknown>>();
+// The real methods, read once at import: a wrapper is never mistaken for one, whatever ran before.
+const originals = new Map(METHODS.map((m) => [m, subtle[m]!] as const));
 let pending = 0;
 
 beforeEach(() => {
   for (const m of METHODS) {
-    const orig = subtle[m]!;
-    originals.set(m, orig);
+    const orig = originals.get(m)!;
     subtle[m] = (...a: unknown[]) => {
       pending++;
       return orig.apply(crypto.subtle, a).finally(() => pending--);
@@ -96,7 +96,8 @@ async function simulate(o: Sim) {
   fake.signingKey = slow(key);
   const tokens = Array.from({ length: o.sessions }, (_, i) => `tok-${String(i).padStart(4, "0")}-abcdefghijklmnopqrstuvwxyz`);
   fake.answerHeaders = async (req) => {
-    const i = tokens.indexOf(req.headers.get("authorization")!.slice(7));
+    const i = tokens.indexOf(req.headers.get("authorization")?.slice(7) ?? "");
+    if (i < 0) throw new Error(`sim: a DO request without a known bearer (${req.url})`);
     await sleep(o.doMs);
     return { "x-ember-refresh": await fake.grant(tokens[i]!, { sid: `s${i}`, sub: `u${i}` }) };
   };
