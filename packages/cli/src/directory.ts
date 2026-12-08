@@ -7,8 +7,11 @@ export interface MigrationStatus {
   layout: "global" | "buckets";
   n: number | null;
   incarnation: string | null;
-  /** The directory root: `none` (never created), `decided`, or `unknown` (it could not be read). */
-  root: "none" | "decided" | "unknown";
+  /**
+   * The directory root: `none` (never created), `decided`, or `unknown` (it could not be read). Another value (a later
+   * runtime's state) is kept as answered: the #203 guard treats anything but `decided` as not decided.
+   */
+  root: string;
   dirDoId: string | null;
   /**
    * The highest rowid of `global:main`'s legacy catalog table (0 without the table); from a runtime below admin API
@@ -18,8 +21,28 @@ export interface MigrationStatus {
   note?: string;
 }
 
-/** The endpoint's answer: level 26's, or an older runtime's (its `copy` carries `maxRowid`; its other fields are dropped). */
-type Answer = Omit<MigrationStatus, "maxRowid"> & { maxRowid?: unknown; copy?: { maxRowid?: unknown } };
+/** The endpoint's answer, unchecked: level 26's, or an older runtime's (its `copy` carries `maxRowid`; its other fields are dropped). */
+type Answer = { [K in keyof MigrationStatus]?: unknown } & { copy?: { maxRowid?: unknown } | null };
+
+const isCount = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+const isText = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
+/**
+ * The answer as a {@link MigrationStatus}, or an error naming the field that does not fit: a status that cannot be
+ * read is never reported as one (the #203 guard counts it as a gap).
+ */
+function migrationStatusOf(raw: Answer): MigrationStatus {
+  const bad = (field: string): never => {
+    throw new Error(`GET /api/_ember/shards/migration answered an unexpected ${field}: ${JSON.stringify((raw as Record<string, unknown>)[field] ?? null).slice(0, 100)}`);
+  };
+  const layout = raw.layout === "global" || raw.layout === "buckets" ? raw.layout : bad("layout");
+  const root = isText(raw.root) ? raw.root : bad("root");
+  const n = raw.n === null || raw.n === undefined ? null : isCount(raw.n) ? raw.n : bad("n");
+  const incarnation = raw.incarnation === null || raw.incarnation === undefined ? null : isText(raw.incarnation) ? raw.incarnation : bad("incarnation");
+  const dirDoId = raw.dirDoId === null || raw.dirDoId === undefined ? null : isText(raw.dirDoId) ? raw.dirDoId : bad("dirDoId");
+  const maxRowid = isCount(raw.maxRowid) ? raw.maxRowid : isCount(raw.copy?.maxRowid) ? raw.copy.maxRowid : null;
+  return { layout, n, incarnation, root, dirDoId, maxRowid, ...(isText(raw.note) ? { note: raw.note } : {}) };
+}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -36,8 +59,7 @@ export async function directoryStatus(t: AdminTarget, o: { sleep?: (ms: number) 
       if (e instanceof AdminApiError && e.status === 404) return null;
       throw e;
     }
-    const maxRowid = typeof raw.maxRowid === "number" ? raw.maxRowid : typeof raw.copy?.maxRowid === "number" ? raw.copy.maxRowid : null;
-    const s: MigrationStatus = { layout: raw.layout, n: raw.n, incarnation: raw.incarnation, root: raw.root, dirDoId: raw.dirDoId, maxRowid, ...(raw.note ? { note: raw.note } : {}) };
+    const s = migrationStatusOf(raw);
     if (s.root !== "unknown" || wait < 0) return s;
     await (o.sleep ?? sleep)(wait);
   }

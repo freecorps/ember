@@ -45,6 +45,12 @@ describe("ember shards directory status", () => {
     expect(formatDirectoryStatus(s)).toMatch(/legacy\s+unknown/);
   });
 
+  it("an answer that does not fit the status is an error, never a status", async () => {
+    for (const bad of [{ ...GLOBAL, layout: "sharded" }, { ...GLOBAL, root: "" }, { ...GLOBAL, n: -1 }, { ...GLOBAL, incarnation: 7 }, { ...GLOBAL, dirDoId: {} }, { maxRowid: 0 }]) {
+      await expect(directoryStatus(fakeWorker({ status: [bad] }).target), JSON.stringify(bad)).rejects.toThrow(/answered an unexpected (layout|root|n|incarnation|dirDoId)/);
+    }
+  });
+
   it("an unknown root is asked again (0.5, 2, 5 s) before it is reported", async () => {
     const unknown = { ...BUCKETS, root: "unknown" as const, note: "the directory root could not be read" };
     const waits: number[] = [];
