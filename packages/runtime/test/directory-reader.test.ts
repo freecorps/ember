@@ -219,6 +219,19 @@ describe("timeouts, retries and the subrequest budget (catalog §6.1)", () => {
     expect(await reason(read({ kind }, null, 10, new SubrequestBudget(100), null))).toMatchObject({ code: "Unavailable", reason: "directory" });
   });
 
+  it("a reader without the layout refuses a retired catalog under kinds=all instead of returning its partial legacy rows", async () => {
+    // A version split: this runtime has no layout while global:main has retired its table into the buckets. Every
+    // `kinds=all` page sends `p`, so the answer names its phase (rows flagged `retired`, the rest only in buckets).
+    const sent: unknown[] = [];
+    const retired: LegacyReader = {
+      shardDirectory: async () => ({ shards: [], next: null }),
+      legacyPage: async (o) => (sent.push(o), { shards: [{ shard: "org:a", kind: "org", key: "a", registeredAt: 1, retired: true }], next: null, legacy: "retired" }),
+    };
+    const page = readCatalogPage(env as never, null, retired, { all: true }, { after: null, limit: 10, budget: new SubrequestBudget(10_000) });
+    await expect(page).rejects.toMatchObject({ code: "Unavailable", data: { reason: "directory" } });
+    expect(sent).toEqual([{ after: null, limit: 10, p: DIR_PROTOCOL }]);
+  });
+
   it("global:main answers by caller: `legacy` only with `p`; legacyPage refuses a caller without it", async () => {
     const kind = await three();
     const today = await gm().shardDirectory(kind, { limit: 10 });

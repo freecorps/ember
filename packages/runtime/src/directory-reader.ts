@@ -124,7 +124,9 @@ export async function readCatalogPage(env: EmberEnv, layout: DirLayout | null, g
 async function legacyOnly(gm: LegacyReader, range: CatalogRange, o: { after: string | null; limit: number; budget: SubrequestBudget }, p: number | undefined): Promise<CatalogPage> {
   // The 30 s attempt timeout only for a bucket-aware reader (§13 slice 3a, always-on item 7): today's path is unchanged.
   const page = await attempt("global:main", () => legacyFetch(gm, range, p)(o.after, o.limit), o.budget, timing(null), p !== undefined);
-  if (p !== undefined && legacyRank(page.legacy) >= legacyRank("retired")) {
+  // Any answer that names its phase (a reader with `p`, and every `kinds=all` page, which always sends one): a retired
+  // catalog is refused, never returned as a complete page (CodeRabbit r4834972398).
+  if (legacyRank(page.legacy) >= legacyRank("retired")) {
     throw unavailable("directory", "the shard catalog was retired into the buckets, and the directory root cannot serve this reader (a version split with older code); retry once every version reads the buckets");
   }
   // `global:main`'s own `next`, as is (K1): the admin listing's forward-progress check reads it.

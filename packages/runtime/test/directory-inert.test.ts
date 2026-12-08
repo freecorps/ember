@@ -112,10 +112,15 @@ describe("slice 3's readers without the test flag (catalog §13 rows 3a/3b, the 
   });
 
   it("GET /shards?kinds=all streams the legacy table by full shard name", async () => {
+    // Its own rows, so the test also runs alone (CodeRabbit r4834972411).
+    const kind = `inerta${crypto.randomUUID().replace(/-/g, "").slice(0, 6)}`;
+    await runInDurableObject(gm(), async (g: Shard) => {
+      for (const s of [`${kind}:b`, `${kind}:a`]) await g.registerShard(s);
+    });
     const body = (await (await call("/api/_ember/shards?kinds=all&limit=1000")).json()) as { ok: boolean; shards: Array<{ shard: string }>; next: string | null };
     expect(body.ok).toBe(true);
     const names = body.shards.map((r) => r.shard);
-    expect(names.length).toBeGreaterThan(0);
+    expect(names.filter((n) => n.startsWith(`${kind}:`))).toEqual([`${kind}:a`, `${kind}:b`]);
     expect([...names].sort()).toEqual(names);
     // A kind-by-kind cursor handed to this mode, and a shard name handed to the kind-by-kind mode, are refused.
     expect((await call("/api/_ember/shards?kinds=all&cursor=0.k3")).status).toBe(400);
