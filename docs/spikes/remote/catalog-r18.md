@@ -267,3 +267,26 @@ The script then listed the account's resources (before → after):
 R18's other items (the Free daily quotas, secrets across rollbacks and gradual splits, `keep_bindings`, version
 modules, deployments history, `ctx.id.name` across compatibility dates, lone surrogates, `created_on` and namespace
 ids, D1 reads from a DO, `unixepoch('subsec')`, read replication, a bucket's hibernation) were not part of this run.
+
+## After the run: D-41
+
+The manager's decision D-41 (on #250) brought the code and the note in line with these results in the same PR (#312),
+without redesigning. The note's Appendix A "R18" lists the changes; in short:
+
+- **The reader's budget is the DO RPC cap.** It is the constant `DO_RPC_CAP` = 1,000. The `EMBER_SUBREQUESTS` var this
+  run left unset is removed, and `SubrequestBudget` is renamed `RpcBudget`. The probe Worker
+  (`workers/catalog-r18-entry.ts`) is kept as it ran, apart from that import.
+- **The runtime counts every RPC an invocation makes,** including the queue consumer's claim and settle. A shard-run
+  action's calls to its own shard aren't RPCs and aren't counted.
+- **The tests lower the cap with a stand-in** that throws the platform's error past it, since Miniflare enforces none.
+- **The audit fan-out's continuations name the attempt they follow.** A job whose settle the cap refused runs again
+  after its lease and now starts nothing.
+- **The repository's exhausted-budget test runs the real fan-out through the real queue consumer**
+  (`packages/audit/test/workerd/budget.workerd.test.ts`) and settles at the cap less the page's fixed calls.
+- **The "962 = 1,000 − 38" arithmetic above is not exact.** The page of 963 ran out although its claim, write-ahead,
+  34 listing calls, 963 scheduling calls and end make exactly 1,000. A queue batch is one invocation and shares the
+  cap with its other jobs (here, the scheduled shards' own archive jobs). The likeliest explanation is that one such
+  job shared the batch. So the note states 962 as measured, not derived.
+- **The cap also bounds `fanOut`:** about 1,000 targets per invocation, which predates #218 (#316). It bounds a page
+  too: at N ≥ 1024 a kind occupying more than about 996 buckets cannot be listed in one invocation, which the note
+  leaves open in §16 Q2.
