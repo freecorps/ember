@@ -23,6 +23,14 @@ import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, replicatedDeploy
 /** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
 export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
 import { E2eeCoverageError, e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
+import { claimsVersionWarnings, type RefreshDeployOptions } from "./claims.ts";
+
+/** `authRefreshOptions` of the project's ember/auth.config.ts (an older @freecorps/ember-auth has none). */
+async function refreshDeployOptions(cfg: unknown): Promise<RefreshDeployOptions | null> {
+  if (cfg === undefined || cfg === null) return null;
+  const mod = await import("@freecorps/ember-auth");
+  return "authRefreshOptions" in mod && typeof mod.authRefreshOptions === "function" ? mod.authRefreshOptions(cfg as Parameters<typeof mod.authRefreshOptions>[0]) : null;
+}
 import { checkCredentialUrl } from "../secure-url.ts";
 
 export * from "./plan.ts";
@@ -284,8 +292,11 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   }
 
   let prepared = opts.prebuilt;
+  // `ember.refresh` mode "worker": the claims version to compare with the deployed Auth DO's (below).
+  let refreshOpts: RefreshDeployOptions | null = null;
   if (!prepared) {
     const gen = await codegen(project);
+    refreshOpts = await refreshDeployOptions(gen.loaded?.authConfig);
     for (const w of gen.warnings) log(`warning: ${w}`);
     const build = await buildWorker(project, { outDir: join(project.stateDir, "build", env.name), env: env.name, loaded: gen.loaded, minify: true });
     prepared = { build, hasCrons: gen.manifest.crons.length > 0, crons: gen.manifest.crons, schemaVersion: gen.manifest.schema.version, schema: gen.manifest.schema as unknown as SchemaManifestLike, env: gen.manifest.env ?? [] };
@@ -612,6 +623,12 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       }
       if (!e2eeReport.tooOld && accepted > 0) log(`  e2ee: ${accepted} shard(s) accept the .e2ee() changes${e2eeFlags.migration || e2eeFlags.downgrade ? ` (${[e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean).join(" ")})` : ""}`);
     }
+  }
+  // §2.6, D-b22: a changed claimsVersion, read against the deployed Auth DO before anything is uploaded (warnings only).
+  if (refreshOpts && current.exists) {
+    const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
+    if (!adminToken || !base) log(`  warning: auth claimsVersion not checked (${!adminToken ? "no EMBER_ADMIN_TOKEN" : "no deployment URL: pass --url"})`);
+    else for (const w of await claimsVersionWarnings({ url: base, adminToken, refresh: refreshOpts, ...(opts.fetch ? { fetch: opts.fetch } : {}) })) log(`  ${w}`);
   }
   // The allowance is never built for an upload the guard did not fully check (CodeRabbit advisory a, round 7): a
   // schema-less prebuilt input (nothing to plan), a first deploy (no Worker to ask), or any path above that did not
