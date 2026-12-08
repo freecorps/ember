@@ -4,7 +4,7 @@
 // mid-step.
 //
 //   bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-refresh.ts [phase...]
-//     dry | run | analytics | destroy        (default: run, then destroy, then analytics)
+//     dry | run | revocation | analytics | destroy   (default: run, revocation, then destroy, then analytics)
 //
 // What it does, on the account `ember deploy` resolves (as auth-r7.ts):
 //   dry        writes the project and runs `ember deploy --dry-run` (codegen + bundle, no Cloudflare write).
@@ -62,9 +62,15 @@ const REVOKED = 10;
 const B_MS = 11_000; // A + S at the defaults (feedMaxAge 10 s, S = 1 s)
 const COOKIE_C = 50;
 const MEASURED_STEPS = STEPS.length + 1; // the bearer steps and the cookie step
+// The revocation step (phase `revocation`): its own users, a rate low enough that the step's cap never ends it, and
+// the sign-out early enough that B and a margin fit in the step. At c = 50 the cap ends the refresh step ≈ 3.6 s after
+// its sign-out, before B: a 200 within B is seen there, a 401 is not.
+const REVOCATION_USERS = 50;
+const REVOCATION_C = 10;
+const REVOCATION_SIGN_OUT_MS = 5_000;
 const IP_POOL = 1000;
 const ENVELOPE = 240_000;
-if (USERS > 1000 || MEASURED_STEPS > 4 || COOKIE_C > 100 || Math.max(...STEPS) > 100 || STEP_MS > 20_000 || MAX_REQUESTS_PER_STEP * MEASURED_STEPS + 4 * USERS + 1_300 > ENVELOPE) throw new Error("outside the envelope");
+if (USERS > 1000 || MEASURED_STEPS > 4 || COOKIE_C > 100 || Math.max(...STEPS) > 100 || STEP_MS > 20_000 || MAX_REQUESTS_PER_STEP * (MEASURED_STEPS + 1) + 4 * (USERS + REVOCATION_USERS) + 2 * 1_300 > ENVELOPE || REVOCATION_SIGN_OUT_MS + B_MS + 2_000 > STEP_MS) throw new Error("outside the envelope");
 
 const assertBench = (name: string) => {
   if (!/^ember-bench-[a-z0-9-]+$/.test(name)) throw new Error(`refusing a resource not named ember-bench-*: ${name}`);
@@ -268,7 +274,7 @@ async function runTasks(label: string, tasks: any[]) {
   });
   if (r.status !== 200) throw new Error(`${label}: loadgen ${r.status} ${(await r.text()).slice(0, 300)}`);
   const body = (await r.json()) as { results: any[]; coordinator: string };
-  const failed = body.results.filter((x) => x.failed);
+  const failed = body.results.filter((x) => typeof x.failed === "string");
   if (failed.length) say(`${label}: ${failed.length} agent(s) failed:`, failed.slice(0, 2).map((f) => String(f.failed).slice(0, 300)));
   return { results: body.results, coordinator: body.coordinator };
 }
@@ -349,32 +355,32 @@ async function smoke(run: string) {
   flush();
 }
 
-async function setup(users: User[]): Promise<Session[]> {
+async function setup(users: User[], prefix = "setup"): Promise<Session[]> {
   const parts = Array.from({ length: SETUP_CONCURRENCY }, (_, a) => users.filter((_, i) => i % SETUP_CONCURRENCY === a));
   let startAt = nextMinuteStart();
   await sleep(Math.max(0, startAt - 6_000 - Date.now()));
-  const up = summarize("setup-sign-up", SETUP_CONCURRENCY, startAt, await runTasks("setup-sign-up", parts.map((p) => ({ kind: "signUp", users: p, startAt }))));
+  const up = summarize(`${prefix}-sign-up`, SETUP_CONCURRENCY, startAt, await runTasks(`${prefix}-sign-up`, parts.map((p) => ({ kind: "signUp", users: p, startAt }))));
   startAt = nextMinuteStart();
   await sleep(Math.max(0, startAt - 6_000 - Date.now()));
-  const inOut = await runTasks("setup-sign-in", parts.map((p) => ({ kind: "signIn", users: p, keepTokens: true, startAt })));
+  const inOut = await runTasks(`${prefix}-sign-in`, parts.map((p) => ({ kind: "signIn", users: p, keepTokens: true, startAt })));
   const tokens = new Map<string, { token: string; cookies: string | null }>();
   for (const x of inOut.results) for (const t of x.tokens ?? []) if (t.token) tokens.set(t.email, { token: t.token, cookies: t.cookies || null });
   for (const x of inOut.results) delete x.tokens;
-  const signIn = summarize("setup-sign-in", SETUP_CONCURRENCY, startAt, inOut);
+  const signIn = summarize(`${prefix}-sign-in`, SETUP_CONCURRENCY, startAt, inOut);
   const live = users.map((u) => ({ token: tokens.get(u.email)?.token ?? null, cookies: tokens.get(u.email)?.cookies ?? null, ip: u.ip })).filter((s): s is { token: string; cookies: string | null; ip: string } => !!s.token);
   // The first grant of each session: one DO-path /token each, the 200 renewals the proof expects before steady state.
   startAt = nextMinuteStart();
   await sleep(Math.max(0, startAt - 6_000 - Date.now()));
   const gparts = Array.from({ length: SETUP_CONCURRENCY }, (_, a) => live.map((s, i) => ({ s, i })).filter((x) => x.i % SETUP_CONCURRENCY === a));
-  const g = await runTasks("setup-grants", gparts.map((p) => ({ kind: "grants", sessions: p.map((x) => ({ token: x.s.token, ip: x.s.ip })) })));
+  const g = await runTasks(`${prefix}-grants`, gparts.map((p) => ({ kind: "grants", sessions: p.map((x) => ({ token: x.s.token, ip: x.s.ip })), startAt })));
   const sessions: Session[] = live.map((s) => ({ ...s, grant: null }));
   g.results.forEach((r, a) => (r.grants ?? []).forEach((grant: string | null, k: number) => (sessions[gparts[a]![k]!.i]!.grant = grant)));
   const errs = g.results.flatMap((r) => Object.entries(r.errors ?? {}));
   const withGrant = sessions.filter((s) => s.grant).length;
   const withCookies = sessions.filter((s) => s.cookies?.includes(".session_token=")).length;
-  say(`setup: ${live.length} sessions, ${withGrant} with a grant, ${withCookies} with a session cookie`, errs.length ? errs : "");
-  save({ windows: [...(state().windows ?? []).filter((w) => w.label !== "setup-grants"), { label: "setup-grants", start: startAt, end: Date.now(), minute: new Date(startAt).toISOString().slice(0, 16) }] });
-  ev.setup = { signUp: up, signIn, sessions: live.length, withGrant, withCookies, grantErrors: Object.fromEntries(errs) };
+  say(`${prefix}: ${live.length} sessions, ${withGrant} with a grant, ${withCookies} with a session cookie`, errs.length ? errs : "");
+  save({ windows: [...(state().windows ?? []).filter((w) => w.label !== `${prefix}-grants`), { label: `${prefix}-grants`, start: startAt, end: Date.now(), minute: new Date(startAt).toISOString().slice(0, 16) }] });
+  ev[prefix] = { signUp: up, signIn, sessions: live.length, withGrant, withCookies, grantErrors: Object.fromEntries(errs) };
   flush();
   return sessions;
 }
@@ -432,7 +438,8 @@ async function runPhase() {
       s.revocation = revocation(signOuts, out.results);
       const late = s.revocation.filter((r: any) => r.lastOkAfterSignOutMs !== null && r.lastOkAfterSignOutMs > B_MS);
       const after = s.revocation.reduce((a: number, r: any) => a + r.okAfterUnauthorized, 0);
-      say(`${label} revocation:`, s.revocation, late.length || after ? `FAIL: ${late.length} session(s) with a 200 past B, ${after} 200(s) after a 401` : `ok: every last 200 ≤ ${B_MS} ms after the sign-out, none after a 401`);
+      const unseen = s.revocation.filter((r: any) => r.firstUnauthorizedAfterSignOutMs === null).length;
+      say(`${label} revocation:`, s.revocation, late.length || after ? `FAIL: ${late.length} session(s) with a 200 past B, ${after} 200(s) after a 401` : unseen ? `not shown: ${unseen} session(s) saw no 401 before the step ended (see the revocation phase)` : `ok: every last 200 ≤ ${B_MS} ms after the sign-out, none after a 401`);
     }
     steps.push(s);
     for (const r of out.results) delete r.watch;
@@ -464,6 +471,50 @@ async function runPhase() {
   }
   save({ session: { ...state().session!, end: Date.now() } });
   flush();
+}
+
+async function revocationPhase() {
+  const run = randomBytes(3).toString("hex");
+  save({ session: { start: state().session?.start ?? Date.now(), end: state().session?.end } });
+  if (!ev.inventoryBeforeRun) {
+    refresh();
+    ev.inventoryBeforeRun = await inventory();
+    say("inventory before the run:", ev.inventoryBeforeRun);
+  }
+  say(`revocation: ≤ ${MAX_REQUESTS_PER_STEP} refreshes (cap) + ≈ ${4 * REVOCATION_USERS + 1_300} setup and smoke requests`);
+  await deployLoadgen();
+  await doDeploy();
+  await smoke(`${run}r`);
+  const users: User[] = Array.from({ length: REVOCATION_USERS }, (_, i) => ({ email: `bench-${run}-r${i}@example.com`, password: randomBytes(18).toString("base64url"), name: `bench r${i}`, ip: ipOf(512 + i) }));
+  const sessions = await setup(users, "revocation-setup");
+  if (sessions.filter((s) => s.grant).length < REVOCATION_USERS * 0.9) throw new Error("too few sessions with a grant for the revocation step");
+  const c = REVOCATION_C;
+  const startAt = nextMinuteStart();
+  const label = `revocation-c${c}`;
+  say(`${label}: start ${new Date(startAt).toISOString()}, sign-out of sessions 0–${REVOKED - 1} at +${REVOCATION_SIGN_OUT_MS} ms`);
+  await sleep(Math.max(0, startAt - 6_000 - Date.now()));
+  const tasks: any[] = Array.from({ length: c }, (_, a) => ({ kind: "refresh", sessions: sessions.map(({ token, ip, grant }) => ({ token, ip, grant })), ips: ipPool, offset: Math.floor((a * sessions.length) / c), durationMs: STEP_MS, maxRequests: Math.ceil(MAX_REQUESTS_PER_STEP / c), startAt, watch: Array.from({ length: REVOKED }, (_, k) => k) }));
+  tasks.push({ kind: "signOut", sessions: sessions.slice(0, REVOKED).map((s) => ({ token: s.token, ip: s.ip })), at: startAt + REVOCATION_SIGN_OUT_MS });
+  const out = await runTasks(label, tasks);
+  const signOuts = out.results.pop()?.signOuts ?? [];
+  const s: any = summarize(label, c, startAt, out);
+  s.grantsDropped = out.results.reduce((a, r) => a + (r.grantsDropped ?? 0), 0);
+  s.revocation = revocation(signOuts, out.results);
+  // The window must outlast every sign-out's answer by B and a margin: else the step proves nothing about B.
+  const ends = out.results.map((r) => r.endedAt).filter((t): t is number => typeof t === "number");
+  const lastAnswer = Math.max(...signOuts.map((o: any) => o.answeredAt));
+  s.windowAfterLastSignOutMs = ends.length ? Math.min(...ends) - lastAnswer : null;
+  const late = s.revocation.filter((r: any) => r.lastOkAfterSignOutMs !== null && r.lastOkAfterSignOutMs > B_MS);
+  const unseen = s.revocation.filter((r: any) => r.firstUnauthorizedAfterSignOutMs === null || r.firstUnauthorizedAfterSignOutMs > B_MS);
+  const after = s.revocation.reduce((a: number, r: any) => a + r.okAfterUnauthorized, 0);
+  const short = s.windowAfterLastSignOutMs === null || s.windowAfterLastSignOutMs < B_MS + 2_000 || signOuts.some((o: any) => o.status !== 200);
+  s.verdict = short ? "invalid" : late.length || unseen.length || after ? "fail" : "pass";
+  say(`${label} revocation:`, s.revocation, `window after the last sign-out ${s.windowAfterLastSignOutMs} ms;`, s.verdict === "pass" ? `pass: every last 200 ≤ ${B_MS} ms after its sign-out, a 401 within B for every session, no 200 after a 401` : s.verdict === "invalid" ? "INVALID: the window or a sign-out does not allow a verdict" : `FAIL: ${late.length} with a 200 past B, ${unseen.length} without a 401 within B, ${after} 200(s) after a 401`);
+  for (const r of out.results) delete r.watch;
+  ev.revocation = s;
+  save({ session: { ...state().session!, end: Date.now() } });
+  flush();
+  if (s.verdict !== "pass") throw new Error(`revocation step: ${s.verdict}`);
 }
 
 // ------------------------------------------------------------------ Cloudflare's own numbers
@@ -606,7 +657,8 @@ async function destroyPhase() {
 // ------------------------------------------------------------------ main
 
 const phases = process.argv.slice(2);
-const order = phases.length ? phases : ["run", "destroy", "analytics"];
+const order = phases.length ? phases : ["run", "revocation", "destroy", "analytics"];
+const writes = order.includes("run") || order.includes("revocation");
 say(`auth refresh proof ${order.join(" ")} on account "${accountName}", Worker ${WORKER}, load generator ${LOADGEN}`);
 if (order.includes("dry")) {
   writeProject();
@@ -614,15 +666,16 @@ if (order.includes("dry")) {
   say("dry run ok", { versionId: r.versionId ?? null });
   process.exit(0);
 }
-const release = order.includes("run") ? await heavyLock() : () => {};
+const release = writes ? await heavyLock() : () => {};
 let failure: unknown = null;
 try {
   if (order.includes("run")) await runPhase();
+  if (order.includes("revocation")) await revocationPhase();
 } catch (e) {
   failure = e;
   say(`FAILED: ${(e as Error).stack ?? e}`);
 } finally {
-  if (order.includes("run") || order.includes("destroy")) {
+  if (writes || order.includes("destroy")) {
     try {
       const left = await destroyPhase();
       if (left.length) failure ??= new Error("teardown incomplete");
@@ -636,7 +689,7 @@ try {
 try {
   if (order.includes("analytics")) {
     // GraphQL analytics lag the events by a minute or two.
-    if (order.includes("run")) await sleep(120_000);
+    if (writes) await sleep(120_000);
     await analyticsPhase();
   }
 } finally {
