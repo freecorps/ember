@@ -95,7 +95,7 @@ import {
 import { grantSubkeys } from "./refresh/mint.ts";
 import { buildSpillFilter } from "./refresh/spill.ts";
 import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
-import { answerIdentity, answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
+import { answerIdentity, answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -335,6 +335,13 @@ export interface EmberAuth {
 
 /** A 200 of `route` that carries a JWT: `/token`, or `/get-session` with Better Auth's `set-auth-jwt`. */
 const mintsJwt = (route: string, response: Response) => route === "/token" || (route === "/get-session" && response.headers.has("set-auth-jwt"));
+/** An answer without the internal headers only `#handleRefresh` sets (one a hook set never passes through). */
+const withoutInternalHeaders = (r: Response): Response => {
+  const headers = new Headers(r.headers);
+  headers.delete(REFRESH_HEADER);
+  headers.delete(RESET_HEADER);
+  return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
+};
 
 /**
  * Whether the journal triggers in the database are exactly the ones `ddl` creates (same SQL text) and none it drops is
@@ -998,7 +1005,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         for (const { c, synthetic } of caps) {
           if (!synthetic && !this.#live(c)) {
             void response.body?.cancel().catch(() => {});
-            return this.#rerun(replay!, route);
+            return this.#rerun(replay!, route, point);
           }
         }
         if (cap && grant && this.#live(cap)) headers.set(REFRESH_HEADER, grant);
@@ -1012,7 +1019,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const ended = minted ? this.#wroteRow([`s:${minted.sid}`, `u:${minted.sub}`], point.head) : this.#identityRowSince(point.head);
         if (ended || !this.#keptSince(point)) {
           void response.body?.cancel().catch(() => {});
-          return this.#rerun(replay!, route);
+          return this.#rerun(replay!, route, point);
         }
       }
       if (point && own && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) headers.set(RESET_HEADER, "1");
@@ -1108,29 +1115,59 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * `null` with the session cookies expired by `deleteSessionCookie`); for a synthetic session whose history was no
      * longer kept when it was captured, Better Auth's answer again (its hooks, and a plugin's usage count, run twice).
      * Never a grant, and none of the first answer's headers (its `session_data`, a slid cookie).
-     * The rerun is checked once more, never run again: a JWT it mints for a session or user whose `s:`/`u:` row committed
-     * during it (a second sign-out race) never leaves; the answer is then a 503 `auth_retry` with no JWT, no cookie and
-     * no grant, and the caller's next request gets Better Auth's answer.
+     *
+     * The rerun's own minting answer is checked once more, synchronously (Better Auth reads the session, then signs: a
+     * sign-out between the two would let its JWT leave). When the `s:<sid>`/`u:<sub>` rows of the session and user its JWT
+     * names committed during it (or history is not kept, or no point was read), the session row decides (D-42, b3's
+     * `#live` criterion), and no new status is ever answered (D-b13):
+     * - the row is there (a harmless race: another tab slid the session, the user's profile changed): the rerun's answer;
+     * - the session was never a row (synthetic: an api-key session) and wrote no `s:` row since `first` with history kept:
+     *   the rerun's answer too;
+     * - otherwise it ended: Better Auth's own no-session answer (`#noSession`).
      */
-    async #rerun(replay: Request, route: string | null): Promise<Response> {
+    async #rerun(replay: Request, route: string | null, first: FeedPoint): Promise<Response> {
       let point: FeedPoint | null = null;
       try {
         point = this.#point();
       } catch {
-        // No safe point: a minting answer below cannot be checked, so it is refused.
+        // No safe point: a minting answer below cannot be checked by its rows, so its session row decides.
       }
+      const again = replay.clone();
       const r = await bounded(() => this.auth.handler(strictSessionRequest(replay, basePath)));
       const mints = !!route && r.status === 200 && mintsJwt(route, r);
       const id = mints && route ? await answerIdentity(route, r) : null;
       // Synchronous from here: no other event runs before the answer leaves.
       if (mints && (!point || (id ? this.#wroteRow([`s:${id.sid}`, `u:${id.sub}`], point.head) : this.#identityRowSince(point.head)) || !this.#keptSince(point))) {
-        void r.body?.cancel().catch(() => {});
-        return Response.json({ code: "auth_retry", message: "the session changed during the request; send it again" }, { status: 503, headers: { "cache-control": "no-store", "retry-after": "0" } });
+        const stands = !!id && (this.#sessionRow(id.sid) || (!this.#wroteRow([`s:${id.sid}`], first.head) && this.#keptSince(first)));
+        if (!stands) {
+          void r.body?.cancel().catch(() => {});
+          return this.#noSession(again, route!);
+        }
       }
-      const headers = new Headers(r.headers);
-      headers.delete(REFRESH_HEADER);
-      headers.delete(RESET_HEADER);
-      return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
+      return withoutInternalHeaders(r);
+    }
+
+    /**
+     * Better Auth's no-session answer for a request whose session ended during it (D-42): the request once more, the
+     * last run. The session its JWT named is no row and a deleted session never comes back, so Better Auth answers it as
+     * it answers any request without a session (`/token`'s 401, `/get-session`'s `null` with the session cookies
+     * expired). Should that run mint all the same, its answer never leaves: the no-session answer is built instead
+     * (`noSessionAnswer`), without the cookie expiry.
+     */
+    async #noSession(replay: Request, route: string): Promise<Response> {
+      const r = await bounded(() => this.auth.handler(strictSessionRequest(replay, basePath)));
+      if (r.status === 200 && mintsJwt(route, r)) {
+        void r.body?.cancel().catch(() => {});
+        console.error(`ember: auth ${route} minted again for a session that ended during the request; answering Better Auth's no-session answer instead`);
+        return noSessionAnswer(route);
+      }
+      return withoutInternalHeaders(r);
+    }
+
+    /** Whether `sid` is a row of `session` now. */
+    #sessionRow(sid: string): boolean {
+      const t = this.#sessionTable();
+      return !!t && this.ctx.storage.sql.exec(`SELECT 1 AS x FROM ${qi(t.name)} WHERE ${qi(t.id)} = ? LIMIT 1`, sid).toArray().length > 0;
     }
 
     /**

@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FEED_TABLE } from "../src/refresh/feed.ts";
 import { symmetricDecodeJWT } from "better-auth/crypto";
 import { hash16, openGrant, type GrantPayload } from "../src/refresh/grant.ts";
-import { REFRESH_HEADER, RESET_HEADER, setCookieValue } from "../src/refresh/issue.ts";
+import { noSessionAnswer, REFRESH_HEADER, RESET_HEADER, setCookieValue } from "../src/refresh/issue.ts";
 import { grantSubkeys } from "../src/refresh/mint.ts";
 import type { AuthRpc, AuthStats } from "../src/worker.ts";
 import { takeMail } from "./auth.config.ts";
@@ -666,32 +666,107 @@ describe("#320: no capture on a minting 200 (a plugin's onRequest replaced the R
     expect(rows.map((x) => Number(x.requestCount))).toEqual([1]);
   });
 
-  it("the rerun is checked once more: a sign-out during it never lets its JWT leave (503 auth_retry, no JWT, no cookie, no grant), and it never runs a third time", async () => {
-    feedSwitch.variant = "replacer";
-    const w = await world();
+  /** The first run held in claims, the user's own profile write during it (the rerun), the rerun held in claims. */
+  const rerunHeld = async (w: World, path: string) => {
     const first = holdClaims();
-    const pending = handle(w, "/api/auth/token");
+    const pending = handle(w, path);
     await first.inside();
-    // The user's own row during the first run (a profile write): the rerun.
     const second = holdClaims();
     const other = new FeedClient(w.name);
     other.jar = new Map(w.c.jar);
     expect((await other.req("/api/auth/update-user", { body: { name: "Renamed" } })).status).toBe(200);
     first.release();
-    // The rerun reaches claims; the session signs out while it waits.
     await second.inside();
+    return { pending, other, release: () => second.release() };
+  };
+  const cookieNames = (h: Headers) => h.getSetCookie().map((c) => c.split("=")[0]).sort();
+
+  it("D-42: a sign-out during the rerun never lets its JWT leave: Better Auth's own no-session answer (/token's 401), no status of its own, no grant, one more run at most", async () => {
+    feedSwitch.variant = "replacer";
+    const w = await world();
+    const { pending, other, release } = await rerunHeld(w, "/api/auth/token");
     expect((await other.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
     const calls = feedSwitch.claimsCalls;
-    second.release();
+    release();
     const r = await pending;
-    expect(r.status, r.text).toBe(503);
-    expect(r.json).toMatchObject({ code: "auth_retry" });
+    // Better Auth's own answer to the same request now (the session is gone): same status, body and cookies.
+    const own = await handle(w, "/api/auth/token", { opts: null });
+    expect(own.status).toBe(401);
+    expect(r.status, r.text).toBe(own.status);
+    expect(r.json).toEqual(own.json);
+    expect(r.headers.get("content-type")).toBe(own.headers.get("content-type"));
+    expect(cookieNames(r.headers)).toEqual(cookieNames(own.headers));
     expect(r.headers.get("set-auth-jwt")).toBeNull();
-    expect(r.headers.getSetCookie()).toEqual([]);
     expect(r.headers.get(REFRESH_HEADER)).toBeNull();
-    // No third run (no claims call after the release).
+    // The last run found no session: claims never ran again.
     expect(feedSwitch.claimsCalls).toBe(calls);
-    // The next request gets Better Auth's own answer.
-    expect((await handle(w, "/api/auth/token")).status).toBe(401);
+  });
+
+  it("D-42: /get-session signed out during its rerun answers Better Auth's null with the session cookies expired, and no JWT", async () => {
+    feedSwitch.variant = "replacer";
+    const w = await world();
+    const cookie = w.c.cookieHeader();
+    const { pending, other, release } = await rerunHeld(w, "/api/auth/get-session");
+    expect((await other.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
+    release();
+    const r = await pending;
+    const own = await handle(w, "/api/auth/get-session", { opts: null, headers: { cookie } });
+    expect(r.status, r.text).toBe(200);
+    expect(r.json).toBeNull();
+    expect(own.json).toBeNull();
+    expect(r.headers.get("set-auth-jwt")).toBeNull();
+    expect(r.headers.get(REFRESH_HEADER)).toBeNull();
+    expect(cookieNames(r.headers)).toEqual(cookieNames(own.headers));
+    expect(cookieNames(r.headers).length).toBeGreaterThan(0);
+  });
+
+  it("D-42: a harmless write during the rerun (the user's own profile, the session still a row): the rerun's answer, its JWT, no grant, no third run", async () => {
+    feedSwitch.variant = "replacer";
+    const w = await world();
+    const { pending, other, release } = await rerunHeld(w, "/api/auth/token");
+    expect((await other.req("/api/auth/update-user", { body: { name: "Renamed again" } })).status).toBe(200);
+    const calls = feedSwitch.claimsCalls;
+    release();
+    const r = await pending;
+    expect(r.status, r.text).toBe(200);
+    const token = (r.json as { token?: string }).token!;
+    expect(JSON.parse(atob(token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/")))).toMatchObject({ sid: w.session.id, sub: w.session.userId });
+    expect(r.headers.get(REFRESH_HEADER)).toBeNull();
+    expect(feedSwitch.claimsCalls).toBe(calls);
+  });
+
+  it("M1: an app claim named sid is dropped (Ember owns it), so a sign-out during the request still never lets its JWT leave", async () => {
+    feedSwitch.variant = "replacer";
+    feedSwitch.claimsSid = "tenant-session-1";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const w = await world();
+    const quiet = await handle(w, "/api/auth/token");
+    const token = (quiet.json as { token: string }).token;
+    expect(JSON.parse(atob(token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))).sid).toBe(w.session.id);
+    const hold = holdClaims();
+    const pending = handle(w, "/api/auth/token");
+    await hold.inside();
+    const other = new FeedClient(w.name);
+    other.jar = new Map(w.c.jar);
+    expect((await other.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
+    hold.release();
+    const r = await pending;
+    expect(r.status, r.text).toBe(401);
+    expect(r.headers.get("set-auth-jwt")).toBeNull();
+    expect((r.json as { token?: string } | null)?.token).toBeUndefined();
+    warn.mockRestore();
+  });
+
+  it("noSessionAnswer, the last run's fallback, is Better Auth's own no-session answer (status, body, content type)", async () => {
+    const w = await world();
+    const cookie = w.c.cookieHeader();
+    expect((await w.c.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
+    for (const route of ["/token", "/get-session"]) {
+      const own = await handle(w, `/api/auth${route}`, { opts: null, headers: { cookie } });
+      const built = noSessionAnswer(route);
+      expect(built.status, route).toBe(own.status);
+      expect(await built.json(), route).toEqual(own.json);
+      expect(built.headers.get("content-type"), route).toBe(own.headers.get("content-type"));
+    }
   });
 });

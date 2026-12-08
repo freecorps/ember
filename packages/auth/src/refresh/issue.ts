@@ -75,6 +75,16 @@ export async function answerIdentity(path: string, response: Response): Promise<
   return payload && typeof payload.sid === "string" && typeof payload.sub === "string" ? { sid: payload.sid, sub: payload.sub } : null;
 }
 
+/**
+ * Better Auth's answer to `route` for a request without a session (D-42), built: `/token`'s 401 (its
+ * `sessionMiddleware`'s `UNAUTHORIZED`), `/get-session`'s `null`. Only the fallback of a last run that minted all the
+ * same: it expires no cookie (Better Auth's own answer does, the caller's next request then). A differential test holds
+ * it equal to Better Auth's.
+ */
+export function noSessionAnswer(route: string): Response {
+  return route === "/token" ? Response.json({ message: "Unauthorized", code: "UNAUTHORIZED" }, { status: 401 }) : Response.json(null);
+}
+
 /** Whether `p` fits in a grant (§2.2 step 3). */
 export const pFits = (p: Record<string, unknown>) => utf8.encode(JSON.stringify(p)).length <= MAX_P_BYTES;
 

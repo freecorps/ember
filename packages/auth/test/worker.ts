@@ -100,6 +100,8 @@ export const feedSwitch = {
   claimsCalls: 0,
   /** b3: `ember.claims` also reads `user.image` (a claim on a column `ignoreColumns` leaves out: the drift check). */
   claimsImage: false,
+  /** b4: `ember.claims` also returns this `sid` (an app claim of a name Ember owns: dropped). */
+  claimsSid: undefined as string | undefined,
   /** b3, variant `nested`: the cookie header an app after-hook on `/token` reads another session with (`auth.api`-style dispatch). */
   nestedCookie: undefined as string | undefined,
   /** b3, variant `nested`: the after-hook's dispatch forwards `ctx.request` (the outer request) with `nestedCookie`'s credentials. */
@@ -147,7 +149,11 @@ const feedConfig = defineAuth((e) => {
       claims: async (s) => {
         feedSwitch.claimsCalls++;
         await feedSwitch.claimsHold?.();
-        return { ...(await claims(s)), ...(feedSwitch.claimsImage ? { img: (s.user as { image?: string | null }).image ?? null } : {}) };
+        return {
+          ...(await claims(s)),
+          ...(feedSwitch.claimsImage ? { img: (s.user as { image?: string | null }).image ?? null } : {}),
+          ...(feedSwitch.claimsSid !== undefined ? { sid: feedSwitch.claimsSid } : {}),
+        };
       },
     },
   };
