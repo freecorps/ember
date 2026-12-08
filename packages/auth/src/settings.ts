@@ -283,7 +283,8 @@ export function staticSettingsOfResolved(config: {
   const ipAddress = ipAddressOf(config.advanced?.ipAddress);
   const rules = config.ember?.passwordRules;
   const refresh = refreshStaticOf(config as Parameters<typeof refreshStaticOf>[0]);
-  const disabledPaths = [...new Set(disabledPathsOf(config))];
+  // Sorted: a reordered list is the same set (`sameStaticSettings` compares the arrays).
+  const disabledPaths = [...new Set(disabledPathsOf(config))].sort();
   return {
     basePath: config.basePath ?? DEFAULT_BASE_PATH,
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),

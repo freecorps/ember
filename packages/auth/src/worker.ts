@@ -1756,7 +1756,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     // #358: a path Better Auth's `disabledPaths` lists goes to the Auth DO as is, where Better Auth answers its own 404
     // before anything else runs: no JWKS from the Worker's cache, no captcha, no password work (`/token` has no Worker
     // refresh path at all then: `refreshStaticOf`).
-    if (isDisabledAuthPath(url.pathname, staticSettings)) return refreshPath ? refreshPath.send(request, env, ctx, undefined) : withoutInternalHeaders(await stubOf(env).handle(request));
+    if (isDisabledAuthPath(url.pathname, staticSettings)) return withoutInternalHeaders(await stubOf(env).handle(request));
     const route = url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) || "/" : url.pathname;
     // The JWKS from the verifier's cache (rotation drops it), without a round trip to the DO. Public keys are never
     // behind the captcha (an endpoint list like "/**" would otherwise break every verifier), also when the cache

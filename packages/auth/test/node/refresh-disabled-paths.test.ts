@@ -113,6 +113,8 @@ describe("static settings", () => {
     expect(of([]).disabledPaths).toBeUndefined();
     expect(of(["/jwks", "/jwks"]).disabledPaths).toEqual(["/jwks"]);
     expect(sameStaticSettings(of(["/jwks"]), of(["/jwks"]))).toBe(true);
+    expect(of(["/token", "/jwks"]).disabledPaths).toEqual(["/jwks", "/token"]);
+    expect(sameStaticSettings(of(["/token", "/jwks"]), of(["/jwks", "/token"]))).toBe(true);
     expect(sameStaticSettings(of(undefined), of([]))).toBe(true);
     expect(sameStaticSettings(of(["/jwks"]), of(undefined))).toBe(false);
     expect(sameStaticSettings(of(["/token"]), of(undefined))).toBe(false);
