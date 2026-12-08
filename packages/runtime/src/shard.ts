@@ -3667,8 +3667,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.ringPending = null;
         this.maintNew = false;
         if (toRun.length > 1 && isCapError(e)) {
-          // The replicated group's cap refused the batch's commit: each item alone, so only the one past it fails.
-          for (const p of batch) this.commitBatch([p]);
+          // The replicated group's cap refused the batch's commit: each item alone, so only the one past it fails, with
+          // its dedup followers (they share its outcome, as in the batch); a dedup hit keeps the outcome it found.
+          const ran = new Set([...toRun, ...followers.map(([i]) => i)]);
+          for (const i of toRun) this.commitBatch([batch[i]!, ...followers.filter(([, f]) => f === i).map(([j]) => batch[j]!)]);
+          for (let i = 0; i < batch.length; i++) if (!ran.has(i)) batch[i]!.resolve(outcomes[i] ?? { ok: false, error: { code: "internal", message: "no outcome" } }, undefined);
           return;
         }
         const err = errInfo(e, "internal");
@@ -4093,9 +4096,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.ringPending = null;
       points = [];
       if (e instanceof BatchCut) return e.size > 1 ? this.runMutationJobs(jobs.slice(0, e.size)) : this.runMutationJob(jobs[0]!);
-      // The replicated cap: the head job alone; the rest stay pending and the next pass reads them again, with their
-      // current state and order, as after a `BatchCut`.
-      if (jobs.length > 1 && isCapError(e)) return this.runMutationJob(jobs[0]!);
+      // The replicated cap: the batch's first half alone (halved again while it fails, down to the one job past the cap);
+      // the rest stay pending and the next pass reads them again, with their current state and order, as after a
+      // `BatchCut`. Draining n jobs costs O(n) job runs wherever the one past the cap is.
+      if (jobs.length > 1 && isCapError(e)) {
+        const half = Math.ceil(jobs.length / 2);
+        return half > 1 ? this.runMutationJobs(jobs.slice(0, half)) : this.runMutationJob(jobs[0]!);
+      }
       this.driver.transaction(() => {
         for (const job of jobs) this.failJob(job, errInfo(e, "internal"));
       });
