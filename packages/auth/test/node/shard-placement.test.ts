@@ -140,6 +140,19 @@ describe("generators (§2.2)", () => {
     expect(bucketOfTag(p.generateId({ model: "session" }))! % 8).toBe(3);
   });
 
+  it("a rate-limit row: place(\"rl:\" + key)'s high bits on this shard, which is place itself on its own shard (D-c9)", async () => {
+    const k = await importPlaceKey(KEY);
+    const v = await place(k, "rl:1.2.3.4/sign-in/email");
+    for (const self of [0, 5, v % 8]) {
+      const p = createPlacement({ n: 8, self, placeKey: async () => k });
+      const id = await p.aroundCreate("rateLimit", { key: "1.2.3.4/sign-in/email" }, async () => p.generateId({ model: "rateLimit" }));
+      expect(bucketOfTag(id)).toBe(keepHighBits(v, self, 8));
+      expect(bucketOfTag(id)! % 8).toBe(self);
+    }
+    const home = createPlacement({ n: 8, self: v % 8, placeKey: async () => k });
+    expect(bucketOfTag(await home.aroundCreate("rateLimit", { key: "1.2.3.4/sign-in/email" }, async () => home.generateId({ model: "rateLimit" })))).toBe(v);
+  });
+
   it("an object that is none of the N shards creates nothing", async () => {
     const p = createPlacement({ n: 4, self: null, placeKey: () => importPlaceKey(KEY) });
     expect(() => p.generateId({ model: "user" })).toThrow(/not one of the Auth shards/);

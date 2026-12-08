@@ -1508,7 +1508,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async #lookupSession(q: SessionQuery): Promise<SessionInfo | null> {
-      const refused = this.#misrouted(this.#shard === undefined ? null : lookupShard(q), "lookupSession");
+      const refused = this.#misrouted(lookupShard(q), "lookupSession");
       if (refused) throw refused;
       if ("sessionId" in q) {
         const n = this.names();

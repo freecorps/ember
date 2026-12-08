@@ -2077,5 +2077,6 @@ c1 ships §17's row under the internal `testShards` flag (`packages/auth/src/sha
 | c1-8 | §3: routing by every route key. | c1 routes by the caller's credential (the session tag, or a suffixed API key) and sends every other request to shard 0. `AUTH_ROUTES` is the skeleton c4 completes. | §17: the full table, redirects, cookies and the probe are c4's. |
 | c1-9 | — | Under the flag at N > 1, `ember.refresh` mode `"worker"` is refused at construction. A JWT minted on shard k > 0 verifies in the Worker only once c4 adds the tagged-`kid` fetch and the JWKS union; c1's tests verify session tokens. | Per-shard keys, feeds and admission are c4's (§7). |
 | c1-10 | D-c17: `ember.locationHint` (c6). | The flag carries `locationHint` until c6. | — |
+| c1-11 | §2.3: rateLimit at `place("rl:" + key)` (D-c9). | `(v − v mod N) + X` with v = `place("rl:" + key)`: the high bits kept on the executing shard X, which is `place` itself once c4 routes `consume` to `place mod N`. | Until c4 a rate-limit row is written where the request runs; its tag still names the shard that holds it (Mira on #361). |
 
 **Size.** 637 non-test lines added and 27 removed in `packages/auth/src`, against §17's ≈ 990 (the API-key wrap and its re-export are not in it). `scripts/bench-hot-path.ts` imports nothing from `packages/auth`, so it was not re-run.

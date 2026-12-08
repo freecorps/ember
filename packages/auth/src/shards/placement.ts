@@ -67,7 +67,9 @@ export function createPlacement(o: { n: number; self: number | null; placeKey: (
       const slug = str(data.slug);
       return slug ? keyed("slug:" + slug) : randomBucketOf(self(), n);
     }
-    if (model === "rateLimit") return place(await o.placeKey(), "rl:" + String(data.key ?? ""));
+    // `place("rl:" + key)` (§2.3, D-c9), on this shard: once c4 routes `consume` to `place mod N`, this is `place`
+    // itself; until then the row's tag still names the shard that holds it.
+    if (model === "rateLimit") return keyed("rl:" + String(data.key ?? ""));
     if (LOCAL.has(model)) return self();
     if (BY_USER.has(model)) return ofOwner(data.userId);
     if (BY_ORG.has(model)) return ofOwner(data.organizationId);
