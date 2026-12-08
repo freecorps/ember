@@ -320,7 +320,9 @@ Always on:
 - **CLI whole-catalog loads** (`restore --all`, `migrations --all`, `e2ee migrate|status|pause|resume|cancel --all`, `export --all`, `deploy --preflight`, the #203 guard, `--purge-audit`'s catalog check) read `global:main` ∪ the registry's D1 rows ∪ the `kinds=all` stream, in `packages/cli/src/catalog.ts`.
   - D1 is read in keyset pages of 10,000 on its primary key. Only rows reported since `environments.instance_at` are kept (0 when unset, or when the column does not exist). Sentinels (invalid shard names) are dropped.
   - Against a runtime without `shards-kinds-all` the runtime adds nothing.
-  - A source that cannot be read fails the command.
+  - A source that cannot be read fails the command, with two exceptions:
+    - An unarmed deploy's #203 guard warns and goes on with the registry's shards when the runtime's catalog cannot be read. With an `--allow-e2ee-*` allowance (armed), it fails closed instead.
+    - `restore --all --discard-newer` is a recovery after a runtime rollback, where `global:main` may be runtime-ahead and refuse the catalog read. It goes on with the registry's rows and a warning. The registry itself must still be readable.
   - `ember shards ls` keeps its D1 read (it takes no admin token; see the PR).
 - **The #203 guard's single rule** (§6.3, `catalogGaps` in `packages/cli/src/deploy/preflight.ts`) reads `GET /shards/migration`.
   - In the `global` layout the root's fields are advisory: an unreachable root is a note.

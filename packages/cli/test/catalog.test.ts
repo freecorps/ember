@@ -115,6 +115,23 @@ describe("wholeCatalog", () => {
     const broken = { ...caps.target, fetch: (async () => new Response("bad gateway", { status: 502 })) as typeof fetch };
     await expect(wholeCatalog({ exec, project: "chat", env: "prod", target: broken })).rejects.toThrow(/capabilities answered HTTP 502/);
   });
+
+  it("recovery (`restore --all --discard-newer`): a runtime-ahead global:main that refuses the catalog read leaves the registry's list, with a warning (CodeRabbit r4834972394)", async () => {
+    const { exec, report } = await registry();
+    for (const s of ["org:a", "org:b"]) await report("prod", s);
+    // global:main restarted on newer runtime tables refuses every catalog RPC: the admin read answers 503.
+    const rt = runtime({ features: ["shards", "shards-kinds-all"], down: true });
+    const warnings: string[] = [];
+    expect(await wholeCatalog({ exec, project: "chat", env: "prod", target: rt.target, runtimeFallback: (w) => warnings.push(w) })).toEqual(["global:main", "org:a", "org:b"]);
+    expect(warnings).toEqual([expect.stringMatching(/^the runtime's shard catalog could not be read \(.*\); only the registry's shards are listed$/)]);
+    // The capabilities read failing is the same case; the registry failing is never excused.
+    const broken = { ...rt.target, fetch: (async () => new Response("bad gateway", { status: 502 })) as typeof fetch };
+    expect(await wholeCatalog({ exec, project: "chat", env: "prod", target: broken, runtimeFallback: (w) => warnings.push(w) })).toEqual(["global:main", "org:a", "org:b"]);
+    const noRegistry = async () => {
+      throw new Error("D1 is down");
+    };
+    await expect(wholeCatalog({ exec: noRegistry, project: "chat", env: "prod", target: rt.target, runtimeFallback: () => undefined })).rejects.toThrow(/D1 is down/);
+  });
 });
 
 describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => {

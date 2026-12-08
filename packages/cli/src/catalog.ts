@@ -70,11 +70,24 @@ export async function runtimeFeatures(t: AdminTarget): Promise<string[]> {
  * The whole catalog of an environment (§6.2): `global:main` first, always (whether or not a source lists it: every
  * environment has it), then the union of the registry's rows and the runtime's `kinds=all` stream (when it has the
  * feature), without duplicates, in shard order. Throws when a source cannot be read: an `--all` command never acts on a
- * partial list.
+ * partial list. `runtimeFallback` (recovery only: `restore --all --discard-newer`, whose shards may be runtime-ahead
+ * after a rollback, so `global:main` refuses the catalog read): a runtime that cannot be read is reported to it and the
+ * load goes on with the registry's rows, today's list; the registry must still be readable.
  */
-export async function wholeCatalog(o: { exec: Exec; project: string; env: string; target: AdminTarget; pageSize?: number }): Promise<string[]> {
-  const [d1, features] = await Promise.all([registryShards(o.exec, o.project, o.env, o.pageSize ? { pageSize: o.pageSize } : {}), runtimeFeatures(o.target)]);
-  const dir = features.includes(KINDS_ALL_FEATURE) ? await directoryShards({ ...o.target, kindsAll: true }) : [];
+export async function wholeCatalog(o: { exec: Exec; project: string; env: string; target: AdminTarget; pageSize?: number; runtimeFallback?: (why: string) => void }): Promise<string[]> {
+  const runtime = async (): Promise<string[]> => {
+    const features = await runtimeFeatures(o.target);
+    return features.includes(KINDS_ALL_FEATURE) ? directoryShards({ ...o.target, kindsAll: true }) : [];
+  };
+  const [d1, dir] = await Promise.all([
+    registryShards(o.exec, o.project, o.env, o.pageSize ? { pageSize: o.pageSize } : {}),
+    o.runtimeFallback
+      ? runtime().catch((e: unknown) => {
+          o.runtimeFallback!(`the runtime's shard catalog could not be read (${String((e as Error)?.message ?? e)}); only the registry's shards are listed`);
+          return [];
+        })
+      : runtime(),
+  ]);
   const rest = [...new Set([...d1, ...dir])].filter((s) => s !== "global:main" && isShardName(s)).sort(compareCodePoints);
   return ["global:main", ...rest];
 }

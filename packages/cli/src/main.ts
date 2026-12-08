@@ -785,7 +785,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.concurrency ? { concurrency: Math.max(1, Number(values.concurrency) || 4) } : {}),
         catalog: async () => {
           const reg = await registry();
-          return wholeCatalog({ exec: (sql, ...p) => reg.exec(sql, ...p), project: project.config.project, env: env.name, target: { url, adminToken } });
+          // Recovery after a runtime rollback: global:main may be runtime-ahead and refuse the catalog read, so
+          // --discard-newer goes on with the registry's rows (CodeRabbit r4834972394); every other --all fails closed.
+          const runtimeFallback = values["discard-newer"] ? (why: string) => console.error(`  warning: ${why}`) : undefined;
+          return wholeCatalog({ exec: (sql, ...p) => reg.exec(sql, ...p), project: project.config.project, env: env.name, target: { url, adminToken }, ...(runtimeFallback ? { runtimeFallback } : {}) });
         },
         deployTime: async (prefix) => {
           const [row] = await (await registry()).exec(
