@@ -172,14 +172,21 @@ describe("colo coalescing (§3.4)", () => {
   // simulation published a DO answer at once and modelled no in-flight joiners; here both are real, so the shares
   // may be higher, as §5 says (measured, seed 11: 0.1 / 2.3 / 9.0 / 19.9 / 43.1 / 88.9 % wait; recorded in the
   // note's b6 appendix). The DO path stays first grants only.
+  // `waits`: §5's table. `viaDo`: the share of waits that read the DO, as measured at seed 11 (the appendix's numbers).
   const TABLE: Record<number, { waits: number; viaDo: number }> = {
-    3_000: { waits: 0.001, viaDo: 0 },
+    3_000: { waits: 0.001, viaDo: 0.33 },
     6_000: { waits: 0.023, viaDo: 0.03 },
-    10_000: { waits: 0.088, viaDo: 0.01 },
+    10_000: { waits: 0.088, viaDo: 0.06 },
     15_000: { waits: 0.174, viaDo: 0.03 },
     30_000: { waits: 0.386, viaDo: 0.04 },
-    270_000: { waits: 0.906, viaDo: 0.2 },
+    270_000: { waits: 0.906, viaDo: 0.25 },
   };
+  /**
+   * The share of waits allowed against §5's row: 25 % above it (plus half a point, for the 0.1 % row), capped at 5
+   * points above it: a regression shows in every row (the 3 s row at 0.6 %, not 10 %), and the higher shares the
+   * in-flight joiners bring (§5) still pass.
+   */
+  const waitBound = (row: number) => Math.min(row * 1.25 + 0.005, row + 0.05);
   for (const [interval, row] of Object.entries(TABLE)) {
     it(`share of waits at a ${Number(interval) / 1000} s refresh interval, against §5's table (${(row.waits * 100).toFixed(1)} %)`, async () => {
       const intervalMs = Number(interval);
@@ -198,9 +205,9 @@ describe("colo coalescing (§3.4)", () => {
       );
       // No wait is longer than the two tiers' bound (§3.6), and the shares stay near the table's.
       expect(Math.max(0, ...waited.map((r) => r.done - r.at))).toBeLessThanOrEqual(500);
-      expect(share).toBeLessThanOrEqual(row.waits + 0.1);
-      // The DO-read share, where there are enough waits to speak of one.
-      if (waited.length >= 100) expect(viaDo.length / waited.length).toBeLessThanOrEqual(row.viaDo + 0.1);
+      expect(share).toBeLessThanOrEqual(waitBound(row.waits));
+      // The DO-read share, where there are enough waits to speak of one: within 3 points of the measured one.
+      if (waited.length >= 100) expect(viaDo.length / waited.length).toBeLessThanOrEqual(row.viaDo + 0.03);
     }, 120_000);
   }
 });
