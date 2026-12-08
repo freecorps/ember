@@ -87,11 +87,12 @@ describe("a bucketed environment", () => {
     expect(await json(await losses({ record: { loss: 1, ...FLIP, at: 1_000 } }))).toEqual({ status: 200, body: { ok: true, loss: 1, since: 1, acked: 0 } });
     // Re-sent (a crashed CLI's retry): the same answer, nothing allocated twice.
     expect(await json(await losses({ record: { loss: 1, ...FLIP, at: 1_000 } }))).toEqual({ status: 200, body: { ok: true, loss: 1, since: 1, acked: 0 } });
-    for (const path of ["/api/_ember/shards?kinds=all", "/api/_ember/shards?kind=org"]) {
+    // Both modes: `kinds=all`, and kind by kind (this app's schema has no app kind: the root is still asked once).
+    for (const path of ["/api/_ember/shards?kinds=all", "/api/_ember/shards"]) {
       expect(await json(await call(path)), path).toMatchObject({ status: 503, body: { ok: false, error: { code: "directory_lossy" } } });
     }
     expect(await json(await call("/api/_ember/shards?kinds=all&lossy=ok"))).toEqual({ status: 200, body: { ok: true, shards: [{ shard, kind: "org", key: shard.slice(4), registeredAt: 7 }], next: null, lossy: true } });
-    expect((await json(await call("/api/_ember/shards?kind=org&lossy=ok"))).body).toMatchObject({ ok: true, shards: [{ shard }], lossy: true });
+    expect(await json(await call("/api/_ember/shards?lossy=ok"))).toEqual({ status: 200, body: { ok: true, shards: [], next: null, lossy: true } });
     expect((await migration()).losses).toEqual({ since: 1, acked: 0, rows: [{ loss: 1, cause: FLIP.cause, kind: "legacy", scope: "all", gen: null, at: 1_000, deployedAt: null, ackFast: false }] });
   });
 

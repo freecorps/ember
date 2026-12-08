@@ -781,7 +781,8 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > SHARDS_PAGE_MAX) return deps.error(400, "bad_request", `limit must be 1..${SHARDS_PAGE_MAX}`);
   const cursor = url.searchParams.get("cursor");
   const lossyOk = url.searchParams.get("lossy");
-  if (lossyOk !== null && lossyOk !== "ok") return deps.error(400, "bad_request", "lossy takes only `ok`");
+  // Flag-gated with the feature: the build that ships ignores the parameter as it ignores any unknown one.
+  if (DIR_TEST_FLAG && lossyOk !== null && lossyOk !== "ok") return deps.error(400, "bad_request", "lossy takes only `ok`");
   const budget = invocationBudget();
   const layout = dirLayoutOf(deps.env);
   // Only a reader that knows `buckets` asks the root for loss facts (catalog §4.4): the `global` layout has none.
@@ -827,6 +828,11 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
         at++;
         inner = null;
       }
+    }
+    // A schema without app kinds reads no page: the root is still asked once, so an empty answer never looks complete.
+    if (!kinds.length && layout) {
+      await read({ all: true }, null, 1);
+      if (lossy && lossyOk === null) return lossyRefusal();
     }
     return deps.json({ ok: true, shards, next: at < kinds.length ? `${at}.${inner ?? ""}` : null, ...mark() });
   } catch (e) {
