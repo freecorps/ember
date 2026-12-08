@@ -2,8 +2,9 @@
  * #217 slice b2: the cost of `"auto"`'s bounded live count (docs/design/auth-refresh.md §2.6, D-b21), in workerd over
  * the Auth DO's own SQLite: `count(*)` over `session(expiresAt)` with `LIMIT 150 · reconfirmAfter`, every row live, so
  * the count reads its whole limit (the worst case). Measured on the dev laptop: 12.96M entries (150 · 24 h) in 271–288 ms,
- * 1.296M in 27 ms (≈ 45M entries/s; the note's first estimate, ≈ 0.2 s, came from `node:sqlite`). Budget: 350 ms per
- * 12.96M entries, scaled, plus 50 ms for the round trip and a shared runner.
+ * 1.296M in 27 ms (≈ 45M entries/s; the note's first estimate, ≈ 0.2 s, came from `node:sqlite`). Each run is timed
+ * outside the object (time does not advance inside a synchronous DO step) less the fastest empty round trip; budget:
+ * 350 ms per 12.96M entries, scaled, plus 50 ms for a shared runner. It also logs the index build over the same table.
  *
  * The suite runs it at 1/10 of the limit (1.296M rows); the full limit runs with `EMBER_FEED_COUNT_ROWS=12960000`
  * (about 1.5 GB of SQLite, ≈ 100 s to load: once, by hand, under the heavy lock).
@@ -58,16 +59,26 @@ describe("the bounded live count (D-b21)", () => {
       const n = await runInDurableObject(stub, fn);
       return { n, ms: Date.now() - t0 };
     };
-    const runs: number[] = [];
+    const raw: number[] = [];
     let base = Infinity;
     for (let i = 0; i < 3; i++) {
       base = Math.min(base, (await timed(() => 0)).ms);
       const r = await timed((o, state) => liveSessions(state.storage.sql, optionsOf(o), now, ROWS));
       expect(r.n).toBe(ROWS);
-      runs.push(r.ms);
+      raw.push(r.ms);
     }
+    const runs = raw.map((ms) => Math.max(0, ms - base));
     const median = [...runs].sort((a, b) => a - b)[1]!;
     console.log(`live count: ${ROWS} entries, runs ${runs.join(", ")} ms (median ${median}), round trip ${base} ms, budget ${Math.round(BUDGET_MS)} ms`);
     expect(median).toBeLessThanOrEqual(BUDGET_MS);
+
+    // The index build an install pays over an existing table (the first install, every off → on), logged (review n4).
+    const build = await timed((_o, state) => {
+      const ddl = String(state.storage.sql.exec(`SELECT sql FROM sqlite_master WHERE name = ?`, SESSION_EXPIRY_INDEX).one().sql);
+      state.storage.sql.exec(`DROP INDEX "${SESSION_EXPIRY_INDEX}"`);
+      state.storage.sql.exec(ddl);
+      return 0;
+    });
+    console.log(`index build: ${ROWS} sessions in ${Math.max(0, build.ms - base)} ms`);
   });
 });

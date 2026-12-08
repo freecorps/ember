@@ -26,6 +26,10 @@ describe("the flag off: the shipped build", () => {
     expect((await c.req("/api/auth/sign-up/email", { body: { email, password: "correct horse battery staple", name: "Off" } })).status).toBe(200);
     expect((await c.req("/api/auth/update-user", { body: { name: "Off 2" } })).status).toBe(200);
     expect((await c.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
+    // The Client's default route is `auth` (binding `AUTH`, object "auth"): the user is there, so the checks below read
+    // the object written to. `AUTH_NOSYNC` (another config, same build) only boots.
+    const written = env.AUTH.get(env.AUTH.idFromName("auth"));
+    expect(await runInDurableObject(written, (_i, state) => state.storage.sql.exec(`SELECT 1 FROM "user" WHERE email = ?`, email).toArray())).toHaveLength(1);
     for (const ns of [env.AUTH, env.AUTH_NOSYNC]) {
       const stub = ns.get(ns.idFromName("auth"));
       expect(await objects(stub)).toEqual([]);

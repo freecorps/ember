@@ -1,7 +1,7 @@
 /**
  * #217 slice b2 in workerd, on a real Auth DO (docs/design/auth-refresh.md §3, §9 row b2): the epoch (kept on an
- * unchanged boot, a new session column, a table rebuilt inside boot, a journal trigger change; new on a real gap,
- * coverage rollbacks included); mode authority (D-b8); pages (composition, truncation at `MAX_PAGES`, MACs, the safe point),
+ * unchanged boot, a new session column, a journal trigger change; new on a real gap, coverage rollbacks and
+ * `migrate()`'s destructive rebuild included); mode authority (D-b8), a failed mode-on boot included; pages (composition, truncation at `MAX_PAGES`, MACs, the safe point),
  * `cv`…`cv2` after one, two and three bumps, `"auto"` W from the bounded live count; `signingKey()`'s open page; the
  * head page (D-b16); the serialization probe (D-b7) as a regression test; mixed versions.
  */
@@ -87,7 +87,7 @@ const addRows = (stub: DurableObjectStub, n: number, at?: number) =>
 afterEach(() => Object.assign(feedSwitch, feedDefaults));
 
 describe("the epoch (§3.2): kept unless a boot finds a real gap", () => {
-  it("kept on an unchanged boot, a new session column, a table rebuilt inside boot and a journal trigger change", async () => {
+  it("kept on an unchanged boot, a new session column and a journal trigger change", async () => {
     const { name, stub } = fresh();
     const { c } = await signedUp(name);
     const ep = await epochOf(stub);
@@ -103,14 +103,7 @@ describe("the epoch (§3.2): kept unless a boot finds a real gap", () => {
     const trig = await sql<{ sql: string }>(stub, `SELECT sql FROM sqlite_master WHERE name = '_ember_feed_session_upd'`);
     expect(trig[0]!.sql).toContain(`"deviceLabel"`);
 
-    // A table rebuilt by migrate() inside the boot (its triggers dropped after the gap check): re-created, same epoch.
-    feedSwitch.rebuild = true;
-    await reboot(stub);
-    expect(await epochOf(stub)).toBe(ep);
-    expect((await feedObjects(stub)).map((o) => o.name)).toContain("_ember_feed_session_del");
-
     // A journal trigger change (separate `triggersCurrent`): the boot drops a stray user journal trigger, epoch kept.
-    feedSwitch.rebuild = false;
     await sql(stub, `CREATE TRIGGER "_ember_user_journal_update" AFTER UPDATE ON "user" BEGIN SELECT 1; END`);
     await reboot(stub);
     expect(await sql(stub, `SELECT name FROM sqlite_master WHERE name = '_ember_user_journal_update'`)).toEqual([]);
@@ -118,6 +111,26 @@ describe("the epoch (§3.2): kept unless a boot finds a real gap", () => {
     // The triggers still write: a sign-out writes its row.
     expect((await c.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
     expect((await rows(stub)).at(-1)!.k).toMatch(/^s:/);
+  });
+
+  it("a new epoch when migrate() rebuilds session destructively (DROP + CREATE: its rows go with no feed row)", async () => {
+    const { name, stub } = fresh();
+    const { c, session } = await signedUp(name);
+    expect((await c.req("/api/auth/update-user", { body: { name: "Before" } })).status).toBe(200);
+    const ep = await epochOf(stub);
+    const before = await head(stub);
+    // A required session column with no default on a non-empty table: production's `migrate({ destructive: true })`.
+    feedSwitch.rebuild = true;
+    await reboot(stub);
+    expect(await sql(stub, `SELECT id FROM "session" WHERE id = ?`, session.id)).toEqual([]);
+    const next = await epochOf(stub);
+    expect(next).not.toBeNull();
+    expect(next).not.toBe(ep);
+    // The deleted session left no feed row: a grant on it must not verify, which only the new epoch ensures.
+    expect(await head(stub)).toBe(0);
+    expect(before).toBeGreaterThan(0);
+    expect((await feedObjects(stub)).map((o) => o.name)).toContain("_ember_feed_session_del");
+    expect((await pages(stub, 0))[0]).toMatchObject({ ep: next, head: 0, floor: 0 });
   });
 
   for (const [what, gap] of [
@@ -177,6 +190,23 @@ describe("mode authority (D-b8)", () => {
     expect(next).not.toBe(ep);
     expect((await stub.signingKey()).grant.kid).toBe(kid);
     expect((await pages(stub, 0))[0]).toMatchObject({ ep: next, kid });
+  });
+
+  it("a mode-on boot that cannot install the feed drops it as a mode-off boot would; the next good boot is a new epoch", async () => {
+    const { stub } = fresh();
+    await addRows(stub, 3);
+    const ep = await epochOf(stub);
+    // A column a grant depends on cannot be ignored: deriving the triggers fails, so the boot cannot install the feed.
+    feedSwitch.ignoreColumns = { session: ["token"] };
+    await reboot(stub);
+    expect(await feedObjects(stub)).toEqual([]);
+    expect(await epochOf(stub)).toBeNull();
+    await refuses(stub, (a) => a.invalidations({ from: 0 }), /^RefreshDisabled/);
+    feedSwitch.ignoreColumns = {};
+    await reboot(stub);
+    const next = await epochOf(stub);
+    expect(next).not.toBeNull();
+    expect(next).not.toBe(ep);
   });
 });
 
@@ -293,6 +323,46 @@ describe("pages (§3.3)", () => {
   });
 });
 
+describe("signingKey() and the prune (b2, B1)", () => {
+  it("a prune between the safe point and the page: the point is stale and the call starts over, never an empty page below the floor", async () => {
+    const { stub } = fresh();
+    await stub.signingKey();
+    // The last seq of page 0 holds a revocation older than feedRetention.
+    const old = Date.now() - 2 * 3600_000;
+    await addRows(stub, 1, old);
+    await sql(stub, `UPDATE sqlite_sequence SET seq = ? WHERE name = ?`, PAGE_SIZE - 2, FEED_TABLE);
+    await addRows(stub, 1, old);
+    expect(await head(stub)).toBe(PAGE_SIZE - 1);
+    // Between the key and its page: one write opens page 1, then an answer prunes page 0 (all of it older). Both run in
+    // the object (the hook is awaited inside its `signingKey()`), as another event would.
+    const { k, pruned } = await runInDurableObject(stub, async (outer, state) => {
+      const inner = (outer as unknown as { inner: AuthRpc }).inner;
+      let pruned: AuthFeedPage[] = [];
+      feedSwitch.beforeKeyPage = async () => {
+        feedSwitch.beforeKeyPage = undefined;
+        state.storage.sql.exec(`INSERT INTO "${FEED_TABLE}" (k, at) VALUES ('s:bulk-new', ?)`, Date.now());
+        pruned = (await inner.invalidations({ from: 0 })) as AuthFeedPage[];
+      };
+      return { k: await inner.signingKey(), pruned };
+    });
+    expect(pruned[0]!.floor).toBe(PAGE_SIZE);
+    // Before the fix: page 0, head PAGE_SIZE - 1, floor 0, no rows, closed, a valid MAC.
+    expect(k.page).toMatchObject({ n: 1, head: PAGE_SIZE, floor: PAGE_SIZE });
+    expect(decode(k.page!).map((r) => r.seq)).toEqual([PAGE_SIZE]);
+  });
+
+  it("a feed that cannot be read costs the page, never the key", async () => {
+    const { stub } = fresh();
+    const a = await stub.signingKey();
+    expect(a.page).toBeDefined();
+    await sql(stub, `DELETE FROM "_ember_auth_meta" WHERE "key" = 'feed_epoch'`);
+    const b = await stub.signingKey();
+    expect(b.page).toBeUndefined();
+    expect(b.grant).toEqual(a.grant);
+    expect(b.kid).toBe(a.kid);
+  });
+});
+
 describe("the head page (D-b16)", () => {
   it("a quiet hour, a prune, one write: a grant from before a revocation inside page(head) still finds the row", async () => {
     const { name, stub } = fresh();
@@ -374,9 +444,13 @@ describe("mixed versions", () => {
     const { stub } = fresh();
     const k = await stub.signingKey();
     expect(Object.keys(k).sort()).toEqual(["alg", "grant", "jwk", "kid", "page"]);
-    // A pre-feed Auth DO (here: a Durable Object without the method) answers the RPC with an error: the fallback.
-    const box = env.SQLBOX.get(env.SQLBOX.idFromName(`old-${rnd()}`)) as unknown as AuthRpc;
-    await expect(Promise.resolve().then(() => box.invalidations({ from: 0 }))).rejects.toThrow();
+    // A pre-feed Auth DO (here: a Durable Object without the method) has no such RPC: the Worker's call rejects (the
+    // fallback). Asserted on the object, as `refuses` does: a rejected RPC is also reported as an uncaught error.
+    const box = env.SQLBOX.get(env.SQLBOX.idFromName(`old-${rnd()}`));
+    await runInDurableObject(box, (i) => {
+      expect((i as unknown as Partial<AuthRpc>).invalidations).toBeUndefined();
+      expect((i as unknown as Partial<AuthRpc>).signingKey).toBeUndefined();
+    });
   });
 
   it("a pre-feed release in between: one that kept the triggers leaves the epoch and the rows; one that rebuilt a table is a gap", async () => {
