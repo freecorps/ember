@@ -35,7 +35,11 @@ describe("A1b seeded bugs (each must produce a counterexample within 30 s)", () 
     // BB1: the drop keyed on the gate state, not the cut marker.
     [34, /I14: m2 ran before m1|BB1/],
     // Slice 4c (X-M1, AA1): the 4c client resets its reconnection attempt at `ready` after a 1013 close.
-    ["4c-reset", /4c: the reconnection attempt was reset across ready after a 1013 close/],
+    ["4c-reset", /4c: the reconnection attempt was reset across ready after a 1013 close|4c: a slowed client's ready changed its reconnection attempt/],
+    // Slice 4c: a slowed client's `ready` lowers its attempt by one (CodeRabbit r4838031066).
+    ["4c-dec", /4c: a slowed client's ready changed its reconnection attempt/],
+    // AA1: the hub forwards this tab's attempt while the left member's is unanswered (CodeRabbit r4838031050).
+    ["hub-early", /AA1: the hub sent an attempt while one of the same mid was unanswered/],
   ];
   test.each(BUGS)("bug %s", (bug, property) => {
     const t0 = performance.now();

@@ -33,10 +33,11 @@
 //
 // Checks. I12 (a held mutation is answered within one period: no entry survives a failed period), I13 (every `mres` is
 // final: a mutation with a final answer is never pending again, and settles once), **I14 (call order: m2 never runs
-// before m1)**, BB1 (no frame of a cut socket commits, whatever the gate state), the hub releasing a queued attempt only
-// after the attempt out was answered and keeping no slot across the shared socket's close, the 4c client's `attempt`
-// kept across `ready` after a 1013 close, and liveness (every mutation final). Every check reads a ghost the protocol's
-// own steps set; the seeded bugs (15, 25, 27, 28, 29, 30, 34, "4c-reset") show each is wired.
+// before m1)**, BB1 (no frame of a cut socket commits, whatever the gate state), the hub sending an attempt only once
+// the one out for that mid was answered (a ghost per mid) and keeping no slot across the shared socket's close, the 4c
+// client's `attempt` unchanged by every `ready` while it is slowed (the exact value, not only "not reset"), and
+// liveness (every mutation final). Every check reads a ghost the protocol's own steps set; the seeded bugs (15, 25, 27,
+// 28, 29, 30, 34, "4c-reset", "4c-dec", "hub-early") show each is wired.
 //
 // Bounds (S, §12.1 Z8): ≤ 1 frame in flight per direction, `pending` ≤ 1 entry (the two-held-entries job: ≤ 2 entries
 // and ≤ 2 shard → client frames, BB6); F (`A1B_F_JOBS`, weekly): ≤ 2 frames per direction, ≤ 2 entries. Both: ≤ 2
@@ -44,8 +45,11 @@
 // left), one fault. A step whose successor leaves these bounds is not taken: the bounds are a stated
 // under-approximation, as every S bound is.
 //
+// The shard takes the first frame of either socket: in order per socket, in any order across the two (two connections;
+// the runtime serializes messages per socket).
+//
 // Measured (slice 4a1; Apple M3, Node 24): the 7 S jobs reach 766 to 4,724 states (≤ 0.07 s each, safety and
-// liveness), each seeded bug is found in ≤ 90 ms; the 6 F rows reach 921 to 5,956 states (≈ 0.1 s each). The model is
+// liveness), each seeded bug is found in ≤ 90 ms; the 6 F rows reach 1,131 to 7,864 states (≈ 0.1 s each). The model is
 // small by design: one client, two mutations, one shard, against §12.1's estimate of ≈ 10⁶ states for A1b.
 
 import type { Model, Step } from "./checker.ts";
@@ -75,9 +79,11 @@ export const A1B_F: A1bBounds = { up: 2, down: 2, pend: 2 };
  * mutation on a socket that held before the eviction runs first: I14); 30 (held mutations in memory only, no `hold`:
  * after an eviction the socket is never closed: liveness); 34 (the drop of a cut socket's frames keyed on the gate state
  * instead of its cut marker: BB1, I14); "4c-reset" (a 4c client that resets its reconnection attempt at `ready` after a
- * 1013 close: the 4c check).
+ * 1013 close: the 4c check) and "4c-dec" (one that lowers it by one there: the exact-attempt check, CodeRabbit
+ * r4838031066); "hub-early" (a hub that forwards this tab's attempt while the left member's is still unanswered and
+ * records it queued: the outstanding-attempt check, CodeRabbit r4838031050).
  */
-export type A1bBug = 15 | 25 | "25-noclose" | 27 | 28 | 29 | 30 | 34 | "4c-reset";
+export type A1bBug = 15 | 25 | "25-noclose" | 27 | 28 | 29 | 30 | 34 | "4c-reset" | "4c-dec" | "hub-early";
 
 // Client mutation states.
 const N = 0; // not called yet
@@ -136,18 +142,21 @@ interface State {
   f: number; // the job's one fault used
   // Ghosts.
   first: number; // the mutation that ran first (0 none yet)
-  v: number; // sticky violations: 1 I12, 2 BB1, 4 hub slot kept, 8 settled twice
+  ho: number[]; // ghost, hub path: per mid, an attempt the hub sent (or the left member's) still unanswered
+  v: number; // sticky violations: 1 I12, 2 BB1, 4 hub slot kept, 8 settled twice, 16 4c attempt changed at a slowed ready, 32 hub sent over an unanswered attempt
 }
 
 const clone = (s: State): State => ({
   c: [...s.c], o: [...s.o], sock: s.sock, att: s.att, sl: s.sl, k: s.k, slot: [...s.slot], fin: [...s.fin],
   up: [...s.up], down: [...s.down], wc: s.wc, g: s.g, wk: s.wk, pend: [...s.pend], d: [...s.d], open: [...s.open],
-  cut: [...s.cut], hold: [...s.hold], chk: s.chk, f: s.f, first: s.first, v: s.v,
+  cut: [...s.cut], hold: [...s.hold], chk: s.chk, f: s.f, first: s.first, ho: [...s.ho], v: s.v,
 });
 const V_I12 = 1;
 const V_BB1 = 2;
 const V_HUB = 4;
 const V_TWICE = 8;
+const V_4C = 16;
+const V_HUB_EARLY = 32;
 
 export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(), bounds: A1bBounds = A1B_S): Model<State> {
   const hub = sc.path === "hub";
@@ -216,6 +225,12 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
     }
     if (st.pend.length) st.v |= V_I12;
   }
+  /** The hub puts an attempt of `mid` on the shared socket: never while one of that mid is still unanswered. */
+  function hubSend(st: State, mid: number): void {
+    if (st.ho[mid - 1]) st.v |= V_HUB_EARLY;
+    st.ho[mid - 1] = 1;
+    st.up.push(mid);
+  }
   /** The client's final answer for `mid` (index 1/2). */
   function settle(st: State, mid: number, err: boolean): void {
     const i = mid - 1;
@@ -239,6 +254,8 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
     }
     if (hub) {
       // The hub drops every member (each slot's queue empties) and clears its slots (multitab.ts `end`).
+      // The shared socket's attempts are gone with it: nothing is outstanding on the next one.
+      st.ho = [0, 0];
       if (!bugs.has(27)) st.slot = [SL_NONE, SL_NONE];
       else
         for (const i of [0, 1]) {
@@ -267,10 +284,15 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
         const mid = i + 1;
         add(`client:send m${mid}`, "client", "progress", (st) => {
           st.c[i] = SENT;
-          if (!hub || st.slot[i] === SL_NONE) {
-            st.up.push(mid);
-            if (hub) st.slot[i] = SL_T;
-          } else st.slot[i] = st.slot[i] === SL_L ? SL_LQ : SL_TQ;
+          if (!hub) st.up.push(mid);
+          else if (st.slot[i] === SL_NONE) {
+            hubSend(st, mid);
+            st.slot[i] = SL_T;
+          } else {
+            // Seeded bug "hub-early": the left member's attempt still out, this tab's goes out anyway.
+            if (bugs.has("hub-early") && st.slot[i] === SL_L) hubSend(st, mid);
+            st.slot[i] = st.slot[i] === SL_L ? SL_LQ : SL_TQ;
+          }
         });
       }
       if (v4c && s0.sl) add("client:steady (open 60 s)", "client", "progress", (st) => ((st.sl = 0), (st.att = 0), (st.k = 0)));
@@ -297,9 +319,13 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
     if (s0.sock === READY_WAIT) {
       add("client:ready", "client", "progress", (st) => {
         st.sock = OPEN;
+        const before = st.att;
         // v0.10.0 resets the backoff at every `ready`; 4c keeps it after a 1013 close (slice 4c).
-        // Seeded bug "4c-reset": the 4c client resets it anyway (v0.10.0's rule).
+        // Seeded bug "4c-reset": the 4c client resets it anyway (v0.10.0's rule); "4c-dec" lowers it by one.
         if (!v4c || !st.sl || bugs.has("4c-reset")) st.att = 0;
+        else if (bugs.has("4c-dec")) st.att = Math.max(0, st.att - 1);
+        // The exact attempt: a slowed 4c client's `ready` leaves it as it was.
+        if (v4c && st.sl && st.att !== before) st.v |= V_4C;
       });
     }
     // A shard → client frame (the first in order).
@@ -316,6 +342,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
         const mid = kind <= 2 ? 1 : 2;
         const err = kind % 2 === 0;
         const i = mid - 1;
+        if (hub) st.ho[i] = 0; // the answer to the attempt out on the shared socket
         if (!hub) {
           if (st.c[i] === SENT) settle(st, mid, err);
           return;
@@ -332,7 +359,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
             st.slot[i] = SL_NONE;
           } else {
             st.slot[i] = SL_T;
-            st.up.push(mid);
+            hubSend(st, mid);
           }
         }
       });
@@ -352,13 +379,15 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
 
     // ---- the shard
     const busy = (s: number) => s0.chk === 1 + s; // the socket's chain waits on a session check
-    if (s0.up.length) {
-      const u = s0.up[0]!;
-      const s = u >>> 2;
-      const mid = u & 3;
+    // The first frame of each socket: in order per socket, in any order across sockets (two connections; the runtime
+    // serializes messages per socket, shard.ts), CodeRabbit r4838031059.
+    for (const s of [0, 1]) {
+      const j = s0.up.findIndex((u) => u >>> 2 === s);
+      if (j < 0) continue;
+      const mid = s0.up[j]! & 3;
       if (!busy(s)) {
         add(`shard:recv m${mid}@${s ? "old" : "cur"}`, "shard", "progress", (st) => {
-          st.up.shift();
+          st.up.splice(j, 1);
           if (!st.open[s]) return;
           if (st.g === EVIC && !st.wk) bootScan(st, s); // the frame wakes the shard: the boot scan runs first
           if (sc.path === "sensitive" && mid === 2) st.chk = 1 + s;
@@ -420,7 +449,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
     out[2] = s.k | (s.slot[0]! << 2) | (s.slot[1]! << 5);
     out[3] = s.g | (s.chk << 3) | (s.wc << 5);
     out[4] = s.d[0]! | (s.d[1]! << 2) | (s.cut[0]! << 4) | (s.cut[1]! << 5) | (s.hold[0]! << 6) | (s.hold[1]! << 7);
-    out[5] = s.open[0]! | (s.open[1]! << 1) | (s.first << 2) | (s.fin[0]! << 4) | (s.fin[1]! << 5);
+    out[5] = s.open[0]! | (s.open[1]! << 1) | (s.first << 2) | (s.fin[0]! << 4) | (s.fin[1]! << 5) | (s.ho[0]! << 6) | (s.ho[1]! << 7);
     out[6] = s.v;
     let at = 7;
     for (const list of [s.up, s.down, s.pend]) {
@@ -446,7 +475,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
       k: b[2]! & 3, slot: [(b[2]! >>> 2) & 7, b[2]! >>> 5],
       g: b[3]! & 7, chk: (b[3]! >>> 3) & 3, wc: (b[3]! >>> 5) & 3,
       d: [b[4]! & 3, (b[4]! >>> 2) & 3], cut: [(b[4]! >>> 4) & 1, (b[4]! >>> 5) & 1], hold: [(b[4]! >>> 6) & 1, b[4]! >>> 7],
-      open: [b[5]! & 1, (b[5]! >>> 1) & 1], first: (b[5]! >>> 2) & 3, fin: [(b[5]! >>> 4) & 1, (b[5]! >>> 5) & 1],
+      open: [b[5]! & 1, (b[5]! >>> 1) & 1], first: (b[5]! >>> 2) & 3, fin: [(b[5]! >>> 4) & 1, (b[5]! >>> 5) & 1], ho: [(b[5]! >>> 6) & 1, b[5]! >>> 7],
       v: b[6]!, up, down, pend,
     };
   }
@@ -465,7 +494,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
             const base: State = {
               c: [Q, m2], o: [...o], sock: OPEN, att: 0, sl: 0, k: 0, slot: [SL_NONE, SL_NONE], fin: [0, 0],
               up: [], down: [], wc: 0, g, wk: 0, pend: [], d: [0, 0], open: [1, 0], cut: [0, 0], hold: [0, 0], chk: 0, f: 0,
-              first: 0, v: 0,
+              first: 0, ho: [0, 0], v: 0,
             };
             if (!hub) {
               out.push(base);
@@ -479,11 +508,13 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
                 st.c = [Q, Q];
                 if (l1) {
                   st.slot[0] = SL_L;
+                  st.ho[0] = 1;
                   st.pend.push(1);
                   if (g !== FAIL) st.hold[0] = 1;
                 }
                 if (l2) {
                   st.slot[1] = SL_L;
+                  st.ho[1] = 1;
                   st.up.push(2);
                   // The left member sent m1 first: with m1 not out, it already ran, its answer lost with the member.
                   if (!l1) {
@@ -509,6 +540,8 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
       if (s.v & V_BB1) return "BB1: a frame of a cut socket ran";
       if (s.v & V_HUB) return "AA1: the hub kept a slot or a queued attempt across the shared socket's close";
       if (s.v & V_TWICE) return "I13: a mutation settled twice";
+      if (s.v & V_4C) return "4c: a slowed client's ready changed its reconnection attempt";
+      if (s.v & V_HUB_EARLY) return "AA1: the hub sent an attempt while one of the same mid was unanswered";
       for (const i of [0, 1]) if (s.fin[i] && (s.c[i] === Q || s.c[i] === SENT)) return `I13: m${i + 1} is pending again after its final mres`;
       if (v4c && s.sock === DOWN && s.att < s.k - 1) return "4c: the reconnection attempt was reset across ready after a 1013 close";
       return null;
@@ -522,6 +555,7 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
       ["client: 2 mutations (5 states each; m1 called) × outcomes 4 × socket 3 × attempt 3 × slowed 2 × 1013 count 3", 5 * 5 * 4 * 3 * 3 * 2 * 3],
       ["hub slots (5 per mid)", hub ? 25 : 1],
       ["final-answer ghosts", 4],
+      ["hub outstanding-attempt ghosts", hub ? 4 : 1],
       ["frames client → shard (sequences over 4)", Array.from({ length: MAX_UP + 1 }, (_, k) => 4 ** k).reduce((a, b) => a + b, 0)],
       ["frames shard → client (sequences over 12)", Array.from({ length: MAX_DOWN + 1 }, (_, k) => 12 ** k).reduce((a, b) => a + b, 0)],
       ["webSocketClose in flight (none / cur / old)", 3],
