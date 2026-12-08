@@ -72,6 +72,7 @@ import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refres
 import { refreshOnOf, refreshSettingsOf, rotationDelayForTests } from "./refresh/test-flag.ts";
 import { outputSchemaOf, visibleNamesOf } from "./refresh/body-version.ts";
 import { MAX_GRANT_COOKIE } from "./refresh/cookie.ts";
+import { getSessionDisabledReason } from "./refresh/get-session-static.ts";
 import {
   buildPages,
   dropFeed,
@@ -629,6 +630,21 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async boot(): Promise<void> {
       this.#refresh = refreshSettingsOf(settings, config, this.options);
       this.#body = this.#refresh?.getSession ? { hidden: new Set(outputSchemaOf(this.options)[2]) } : null;
+      // get-session-worker.md G5 with #358's rule: Better Auth's resolved `disabledPaths` (a plugin's `init` adds to the
+      // config's, which is all the static probe reads). Listed, or not an array: no grant body, so a Worker that still
+      // serves `/get-session` finds none (`no-body`) and the request reaches Better Auth's 404, one paced call.
+      if (this.#body) {
+        let why: string | null;
+        try {
+          why = getSessionDisabledReason(((await this.auth.$context) as { options: BetterAuthOptions }).options.disabledPaths);
+        } catch (e) {
+          why = `Better Auth's options could not be read (${e instanceof Error ? e.message : String(e)})`;
+        }
+        if (why) {
+          this.#body = null;
+          console.warn(`ember: auth refresh mode "worker": the Auth DO issues no /get-session body (${why}): every /get-session takes the Auth DO`);
+        }
+      }
       // §2.6: `/token` hooks run only on DO renewals. Under `ember dev` only: Better Auth runs `hooks.before`/`after` on
       // every path, so most apps with hooks never act on `/token`, and a production log would only be noise.
       const hooks = (config as { hooks?: { before?: unknown; after?: unknown } }).hooks;

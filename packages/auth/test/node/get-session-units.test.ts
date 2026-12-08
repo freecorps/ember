@@ -11,7 +11,7 @@ import { resolveAuthOptions, type CapturedSession } from "../../src/options.ts";
 import { bodyOf, openBody, sealBody, sessionAnswerOf, type GrantBody } from "../../src/refresh/body.ts";
 import { bodyVersionOf, hiddenSince, outputSchemaOf, visibleNamesOf, withBodyVersion } from "../../src/refresh/body-version.ts";
 import { recordClaimsVersion, type FeedSettings } from "../../src/refresh/feed.ts";
-import { getSessionStaticOf, wildcardMatches } from "../../src/refresh/get-session-static.ts";
+import { getSessionDisabledReason, getSessionStaticOf, wildcardMatches } from "../../src/refresh/get-session-static.ts";
 import { grantBodyFor } from "../../src/refresh/issue.ts";
 import { grantSubkeys } from "../../src/refresh/mint.ts";
 import { b64url } from "../../src/refresh/wire.ts";
@@ -81,7 +81,9 @@ describe("the static probe (§1.5, G5, G8)", () => {
     expect(getSessionStaticOf({})).toEqual({ on: true });
     expect(getSessionStaticOf({ ember: { refresh: { getSession: false } }, disabledPaths: ["/get-session"] }).why).toBe("ember.refresh.getSession is false");
     expect(getSessionStaticOf({ disabledPaths: ["/get-session"], plugins: [{ id: "x", onResponse: () => 1 }] }).why).toMatch(/disabledPaths/);
-    expect(getSessionStaticOf({ disabledPaths: "nope" as never })).toEqual({ on: true });
+    // #358's rule (review m1 on #360): anything but an array is matched by substring in Better Auth: off, never guessed.
+    expect(getSessionStaticOf({ disabledPaths: "nope" as never })).toEqual({ on: false, why: expect.stringMatching(/not an array/) });
+    expect(getSessionStaticOf({ disabledPaths: ["/token", 3] as never })).toEqual({ on: true });
     expect(on({ session: { deferSessionRefresh: true } })).toBe(false);
     expect(on({ account: { storeAccountCookie: true } })).toBe(false);
     expect(on({ session: { cookieCache: { enabled: true, version: () => "2" } } })).toBe(false);
@@ -92,6 +94,16 @@ describe("the static probe (§1.5, G5, G8)", () => {
     expect(getSessionStaticOf({ hooks: { after: h.after }, ember: { refresh: { getSession: true } } })).toEqual({ on: true, hooks: ["hooks.after"] });
     // An opt-in does not override any other reason.
     expect(getSessionStaticOf({ hooks: h, session: { deferSessionRefresh: true }, ember: { refresh: { getSession: true } } }).on).toBe(false);
+  });
+
+  it("getSessionDisabledReason: what the static probe reads and what the Auth DO reads at boot (#358's rule, per route)", () => {
+    expect(getSessionDisabledReason(undefined)).toBeNull();
+    expect(getSessionDisabledReason(null)).toBeNull();
+    expect(getSessionDisabledReason([])).toBeNull();
+    expect(getSessionDisabledReason(["/token", "/get-session/"])).toBeNull(); // Better Auth compares entries verbatim
+    expect(getSessionDisabledReason(["/token", "/get-session"])).toMatch(/lists "\/get-session"/);
+    expect(getSessionDisabledReason("/get-session")).toMatch(/not an array/);
+    expect(getSessionDisabledReason({})).toMatch(/not an array/);
   });
 
   it("wildcardMatches is Better Auth's wildcardMatch (differential over patterns and paths)", async () => {
