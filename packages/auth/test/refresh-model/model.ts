@@ -27,6 +27,8 @@ const BIG = 1000;
 /** `frac(Kc("cv:" + sid))` per session slot. */
 const TURN: readonly number[] = [0.25, 0.75];
 const page = (s: number) => Math.floor(s / PS);
+/** A shortened expiry (§3.1's trigger case): c + B + 1, so a mint at c + B still sees the session live. */
+const shortenedExp = (t: number) => t + B + 1;
 
 export type Inv = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I7" | "I8" | "I9" | "I12" | "I13" | "I14" | "I15" | "I16";
 export type Act =
@@ -74,6 +76,10 @@ export interface Config {
   maxGrants?: number;
   /** Check I13 (stability) on fault-free traces. */
   i13?: boolean;
+  /** No Worker refresh while a transaction is open (bug 3's seed: its grant is refreshed only after the crash). */
+  quietTx?: boolean;
+  /** `Kr` is created only after this many completed secret rotations (bug 26's seed). */
+  krAfter?: number;
 }
 export type Boot = "recreate" | "off" | "on" | "preKeep" | "preRebuild" | "cov";
 
@@ -166,7 +172,9 @@ type PageResp = {
 };
 type FilterResp = { kind: "f"; ep: number; kr: number; from: number; to: number; keys: string[]; mac: number };
 type KeyResp = { kind: "k"; kid: number; ep: number; kr: number; seq: number; at: number; page: PageResp };
-type Resp = PageResp | FilterResp | KeyResp | { kind: "off" };
+/** `signingKey()` between its two steps (b2, B1): the safe point read, the page not yet built (the key load awaits). */
+type KeyPoint = { kind: "kp"; kid: number; ep: number; kr: number; seq: number; at: number; floor: number };
+type Resp = PageResp | FilterResp | KeyResp | KeyPoint | { kind: "off" };
 interface Snap {
   ep: number;
   kr: number;
@@ -317,10 +325,32 @@ function filterResp(d: DOS): FilterResp | null {
   if (!d.sp) return null;
   return { kind: "f", ep: d.ep, kr: d.kr, from: d.sp.from, to: d.floor, keys: d.sp.keys.map((k) => k[0]).sort(), mac: 1 };
 }
+const liveKid = (d: DOS) => Math.max(...d.keys.filter((k) => k[1] < 0).map((k) => k[0]));
 function keyResp(cfg: Config, d: DOS, t: number): KeyResp {
-  const live = d.keys.filter((k) => k[1] < 0).map((k) => k[0]);
   const sp = safePoint(cfg, d, t);
-  return { kind: "k", kid: Math.max(...live), ep: d.ep, kr: d.kr, seq: sp.h, at: sp.at, page: pageResp(cfg, d, t, page(sp.h)) };
+  return { kind: "k", kid: liveKid(d), ep: d.ep, kr: d.kr, seq: sp.h, at: sp.at, page: pageResp(cfg, d, t, page(sp.h)) };
+}
+/** `signingKey()`'s first step: the safe point (with the floor it was read under), then the key. */
+function keyPoint(cfg: Config, d: DOS, t: number): KeyPoint {
+  const sp = safePoint(cfg, d, t);
+  return { kind: "kp", kid: liveKid(d), ep: d.ep, kr: d.kr, seq: sp.h, at: sp.at, floor: d.floor };
+}
+/**
+ * Its second step, on the feed queue after whatever ran meanwhile (a prune): a point whose floor or epoch moved is
+ * stale and the call starts over, reading a new point (b2, B1). Bug 36: the page built from the stale point, as the
+ * first b2 code did: `page(head)` below the new floor, its rows pruned, signed closed and empty.
+ */
+function keyFinish(cfg: Config, d: DOS, t: number, kp: KeyPoint): Resp {
+  if (!serving(d)) return { kind: "off" };
+  if (has(cfg, 36)) {
+    const n = Math.max(page(kp.floor), page(kp.seq));
+    const rows = d.rows.filter((r) => r.c && page(r.s) === n && r.s <= kp.seq).map((r): [number, string] => [r.s, r.k]);
+    const pg: PageResp = { kind: "p", ep: kp.ep, kr: kp.kr, n, closed: kp.seq >= (n + 1) * PS - 1 ? 1 : 0, head: kp.seq, at: kp.at, floor: kp.floor, sp: d.sp ? [d.sp.from, kp.floor] : null, cv: d.cv, rows, mac: 1 };
+    return { kind: "k", kid: kp.kid, ep: kp.ep, kr: kp.kr, seq: kp.seq, at: kp.at, page: pg };
+  }
+  if (d.floor !== kp.floor || d.ep !== kp.ep) return keyResp(cfg, d, t);
+  const pg = pageResp(cfg, d, t, page(kp.seq));
+  return { kind: "k", kid: kp.kid, ep: kp.ep, kr: kp.kr, seq: kp.seq, at: kp.at, page: { ...pg, head: kp.seq, at: kp.at, n: page(kp.seq), closed: kp.seq >= (page(kp.seq) + 1) * PS - 1 ? 1 : 0, rows: pg.rows.filter((r) => r[0] <= kp.seq) } };
 }
 
 /** A feed row through the triggers (none when they are gone), with the fold trigger on a page's first row. */
@@ -427,7 +457,7 @@ function applyOp(cfg: Config, s: St, op: OpKind | "shorten" | "slide" | "noise" 
       break;
     case "shorten":
       if (!has(cfg, 11)) row(`s:${d.ss[slot]!.id}`);
-      changeSess(s, slot, (x) => ({ ...x, exp: s.t + B + 1, ver: x.ver + 1 }));
+      changeSess(s, slot, (x) => ({ ...x, exp: shortenedExp(s.t), ver: x.ver + 1 }));
       break;
     case "slide":
       d.ss[slot] = { ...d.ss[slot]!, exp: BIG + s.t };
@@ -459,7 +489,8 @@ function applyOp(cfg: Config, s: St, op: OpKind | "shorten" | "slide" | "noise" 
       if (op === "emergency") {
         for (const k of d.keys) {
           row(`kx:${k[0]}`);
-          s.g.kEnds.push([k[0], s.t]);
+          // A key retired earlier (or just above) already has its end; one the faulty emergency did not retire ends here.
+          if (!s.g.kEnds.some((e) => e[0] === k[0])) s.g.kEnds.push([k[0], s.t]);
         }
         d.keys = [];
         // Seeded fault 34: the emergency rotation keeps the grant key (and so the spill, whose bits are under its `Kf`).
@@ -493,10 +524,13 @@ function crash(s: St) {
 function boot(cfg: Config, s: St, kind: Boot) {
   const d = s.d;
   crash(s);
-  const gap = (newEp: boolean) => {
+  /** `ended`: the old regime already ended (a mode-off boot dropped its epoch): one new epoch, no second end. */
+  const gap = (newEp: boolean, ended = false) => {
     if (newEp) {
-      s.g.regEnds.push([d.ep, s.t]);
-      s.g.reg++;
+      if (!ended) {
+        s.g.regEnds.push([d.ep, s.t]);
+        s.g.reg++;
+      }
       d.ep++;
       d.rows = [];
       d.head = 0;
@@ -545,9 +579,10 @@ function boot(cfg: Config, s: St, kind: Boot) {
     case "on":
       if (d.mode === 1) return;
       // A real gap: the epoch gone (mode off) or a trigger missing (a rebuild by a pre-feed release).
+      // After a mode-off boot (D-b8: the epoch dropped, its regime ended there) the boot finds no epoch: one new one.
       if (d.ep < 0) {
         d.ep = -d.ep;
-        gap(true);
+        gap(true, true);
       } else gap(!d.trig && !has(cfg, 12));
       break;
     case "cov":
@@ -574,8 +609,9 @@ const ivOf = (h: Array<[number, number]> | undefined, v: number): Array<[number,
 function versionOk(cv: Cv, gcv: number, tau: number, slot: number): boolean {
   if (gcv === cv.v && tau >= cv.at) return true;
   if (cv.v1 !== null && gcv === cv.v1 && tau <= cv.at) return true;
-  if (cv.v1 !== null && gcv === cv.v1) return tau <= turn(cv.at, cv.w, slot);
-  if (cv.v2 !== null && gcv === cv.v2) return tau <= cv.at1 || (tau <= turn(cv.at1, cv.w1, slot) && (tau < cv.at || tau <= turn(cv.at, cv.w, slot)));
+  // An older version is valid only before its turn (§2.3 check 7: `now < turn`).
+  if (cv.v1 !== null && gcv === cv.v1) return tau < turn(cv.at, cv.w, slot);
+  if (cv.v2 !== null && gcv === cv.v2) return tau <= cv.at1 || (tau < turn(cv.at1, cv.w1, slot) && (tau < cv.at || tau < turn(cv.at, cv.w, slot)));
   return false;
 }
 /** I1, I2, I3, I4 for a token minted at DO time `t` from `b` (the session and user state it was established from). */
@@ -609,7 +645,8 @@ function adopt(cfg: Config, s: St, i: number, r: Resp, now: number) {
     if (has(cfg, 14) && iso.P) iso.P.at = now;
     return;
   }
-  if ("mac" in r && !r.mac && !has(cfg, 9)) return;
+  if (r.kind === "kp") return;
+  if ("mac" in r && !r.mac && !has(cfg, 37)) return;
   if (r.kind === "f") {
     if (iso.P && r.ep === iso.P.ep && r.kr === iso.P.kr) iso.filt = { from: r.from, to: r.to, keys: r.keys };
     return;
@@ -806,23 +843,25 @@ function mustServe(cfg: Config, s: St, i: number, g: Grant): boolean {
 type Next = [string, St];
 const clone = (s: St): St => structuredClone(s);
 
-function keepGrant(cfg: Config, s: St, g: Grant) {
-  const same = s.gs.filter((x) => x.sid === g.sid);
-  if (same.some((x) => JSON.stringify(x) === JSON.stringify(g))) return;
-  s.gs.push(g);
+/** Issue order: a grant's `at` (the DO time it was established at), then `seq`, then the rest (a total order). */
+const byAge = (a: Grant, b: Grant) => a.at - b.at || a.seq - b.seq || (JSON.stringify(a) < JSON.stringify(b) ? -1 : JSON.stringify(a) > JSON.stringify(b) ? 1 : 0);
+/**
+ * Adds `g` to `list` (a set: no duplicate), then caps `g`'s session at `maxGrants` (≥ 2): over it, the second oldest
+ * goes, so the oldest and the newest stay. The order is the grants' own (`byAge`), never the array's, so the canonical
+ * form (grants sorted) loses nothing the cap reads.
+ */
+function capGrants(cfg: Config, list: Grant[], g: Grant) {
+  const j = JSON.stringify(g);
+  if (list.some((x) => JSON.stringify(x) === j)) return;
+  list.push(g);
   const max = cfg.maxGrants ?? 3;
-  const mine = s.gs.filter((x) => x.sid === g.sid);
-  if (mine.length > max) s.gs.splice(s.gs.indexOf(mine[1]!), 1);
+  if (max < 2) throw new Error("maxGrants keeps the oldest and the newest grant: at least 2");
+  const mine = list.filter((x) => x.sid === g.sid).sort(byAge);
+  if (mine.length > max) list.splice(list.indexOf(mine[1]!), 1);
 }
-
-/** An answer held by the output gate until the open transaction commits: the same cap per session as `keepGrant`. */
-function holdGrant(cfg: Config, s: St, g: Grant) {
-  const held = s.d.held;
-  if (held.some((x) => JSON.stringify(x) === JSON.stringify(g))) return;
-  held.push(g);
-  const mine = held.filter((x) => x.sid === g.sid);
-  if (mine.length > (cfg.maxGrants ?? 3)) held.splice(held.indexOf(mine[0]!), 1);
-}
+const keepGrant = (cfg: Config, s: St, g: Grant) => capGrants(cfg, s.gs, g);
+/** An answer held by the output gate until the open transaction commits: the same rule. */
+const holdGrant = (cfg: Config, s: St, g: Grant) => capGrants(cfg, s.d.held, g);
 
 function doGrant(s: St, slot: number, sid: string, h0: number, at0: number, b: Basis, fresh: boolean): Grant {
   const d = s.d;
@@ -873,7 +912,9 @@ function i16(s: St) {
   if (d.floor < s.g.floors) throw new Violation("I16", `floor moved back from ${s.g.floors} to ${d.floor}`);
   s.g.floors = d.floor;
   const present = new Set(d.rows.map((r) => r.s));
-  for (const [seq, k] of s.g.log) if (seq >= d.floor && seq <= d.head && !present.has(seq)) throw new Violation("I16", `row ${k} (seq ${seq}) gone from the exact pages [${d.floor}, ${d.head}]`);
+  // Every committed row of the exact pages, from the start of `page(floor)` (a floor inside a page is itself the fault).
+  const lo = page(d.floor) * PS;
+  for (const [seq, k] of s.g.log) if (seq >= lo && seq <= d.head && !present.has(seq)) throw new Violation("I16", `row ${k} (seq ${seq}) gone from the exact pages [${lo}, ${d.head}]`);
 }
 
 export function successors(cfg: Config, s0: St): Next[] {
@@ -922,7 +963,7 @@ export function successors(cfg: Config, s0: St): Next[] {
     if (sess) {
       if (on(cfg, "signOut")) write(`signOut(${slot})`, (s) => applyOp(cfg, s, "signOut", slot));
       if (on(cfg, "org")) write(`org(${slot})`, (s) => applyOp(cfg, s, "org", slot));
-      if (on(cfg, "shorten") && sess.exp > s0.t + B + 1) write(`shorten(${slot})`, (s) => applyOp(cfg, s, "shorten", slot));
+      if (on(cfg, "shorten") && sess.exp > shortenedExp(s0.t)) write(`shorten(${slot})`, (s) => applyOp(cfg, s, "shorten", slot));
       if (on(cfg, "slide")) write(`slide(${slot})`, (s) => applyOp(cfg, s, "slide", slot));
     } else if (on(cfg, "signIn")) write(`signIn(${slot})`, (s) => applyOp(cfg, s, "signIn", slot));
   }
@@ -1022,7 +1063,7 @@ export function successors(cfg: Config, s0: St): Next[] {
   }
 
   // Worker refreshes.
-  if (on(cfg, "refresh")) {
+  if (on(cfg, "refresh") && !(cfg.quietTx && d0.tx)) {
     for (let i = 0; i < s0.iso.length; i++) {
       for (let gi = 0; gi < s0.gs.length; gi++) {
         step(`refresh(iso${i}, ${grantLabel(s0.gs[gi]!)})`, (s) => {
@@ -1042,10 +1083,21 @@ export function successors(cfg: Config, s0: St): Next[] {
         step(`retry(iso${i}, ${grantLabel(g0)})`, (s) => {
           // A `revoked` refusal retried: with `fresh` (bug 21: without), to the Worker path first.
           const fresh = !has(cfg, 21);
-          const o = workerRefresh(cfg, s, i, s.gs[gi]!, fresh);
-          const iat = o.minted ? o.iat : Math.floor(s.t / U);
+          const g = s.gs[gi]!;
+          const o = workerRefresh(cfg, s, i, g, fresh);
+          let iat: number;
+          if (o.minted) {
+            iat = o.iat;
+            keepGrant(cfg, s, o.grant);
+          } else {
+            // The fallback is the modeled DO path itself (its safe point, session read and final check), never a stand-in.
+            const sp = safePoint(cfg, s.d, s.t);
+            const tk: Tok = { slot: g.slot, sid: g.sid, fresh: fresh ? 1 : 0, h0: sp.h, at0: sp.at, ph: 1, b: null };
+            if (!sessionRead(s, tk)) throw new Violation("I14", `the retry of a live session's revoked token got no token from the DO path`);
+            tokenEnd(cfg, s, tk);
+            iat = tk.b!.jiat;
+          }
           if (iat * U <= s.g.rev) throw new Violation("I14", `the retry's token (iat ${iat}) is refused again by the revocation at ${s.g.rev}`);
-          if (o.minted) keepGrant(cfg, s, o.grant);
         });
       }
     }
@@ -1066,19 +1118,26 @@ export function successors(cfg: Config, s0: St): Next[] {
             if (on(cfg, "async")) s.iso[i]!.q.push(structuredClone(x));
             else {
               adopt(cfg, s, i, structuredClone(x), now);
-              if (on(cfg, "colo") && x.kind !== "off" && x.kind !== "k") putColo(s, x);
+              if (on(cfg, "colo") && x.kind !== "off" && x.kind !== "k" && x.kind !== "kp") putColo(s, x);
             }
           });
-        req(`fetchKey(iso${i})`, () => keyResp(cfg, d0, s0.t));
+        // With `async`, `signingKey()` runs as its two steps (`keyPage` below builds the page later); else in one.
+        req(`fetchKey(iso${i})`, () => (on(cfg, "async") ? keyPoint(cfg, d0, s0.t) : keyResp(cfg, d0, s0.t)));
         for (let n = page(d0.floor); n < page(sp.h); n++) req(`fetchPage(iso${i}, ${n})`, () => pageResp(cfg, d0, s0.t, n));
         if (d0.sp) req(`fetchFilter(iso${i})`, () => filterResp(d0));
       }
       for (let j = 0; j < iso.q.length; j++) {
-        step(`deliver(iso${i}, ${j})`, (s) => {
-          const r = s.iso[i]!.q.splice(j, 1)[0]!;
-          adopt(cfg, s, i, r, now);
-          if (on(cfg, "colo") && r.kind !== "off" && r.kind !== "k") putColo(s, r);
-        });
+        if (iso.q[j]!.kind === "kp")
+          step(`keyPage(iso${i}, ${j})`, (s) => {
+            const q = s.iso[i]!.q;
+            q[j] = keyFinish(cfg, s.d, s.t, q[j] as KeyPoint);
+          });
+        else
+          step(`deliver(iso${i}, ${j})`, (s) => {
+            const r = s.iso[i]!.q.splice(j, 1)[0]!;
+            adopt(cfg, s, i, r, now);
+            if (on(cfg, "colo") && r.kind !== "off" && r.kind !== "k" && r.kind !== "kp") putColo(s, r);
+          });
         if (on(cfg, "rpcFail"))
           step(`rpcFail(iso${i}, ${j})`, (s) => {
             s.iso[i]!.q.splice(j, 1);
@@ -1138,7 +1197,7 @@ function secretSteps(cfg: Config, s0: St): Next[] {
     if (x.kr && !x.gens.includes(x.kr.w) && !x.gens.includes(x.kr.prev)) throw Object.assign(new Violation("I15", `Kr wrapped under ${x.kr.w} (prev ${x.kr.prev}), bound ${x.gens.join(",")}`), { label });
     out.push([label, s]);
   };
-  if (!x0.kr) step("createKr", (x) => void (x.kr = { w: Math.max(...x.gens), prev: Math.max(...x.gens) }));
+  if (!x0.kr && x0.rot >= (cfg.krAfter ?? 0)) step("createKr", (x) => void (x.kr = { w: Math.max(...x.gens), prev: Math.max(...x.gens) }));
   if (x0.ph === 0 && x0.rot < MAX_ROTATIONS)
     step("cli:add", (x) => {
       x.n = Math.max(...x.gens) + 1;

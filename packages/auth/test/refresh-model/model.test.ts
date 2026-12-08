@@ -1,11 +1,11 @@
 /**
- * The model check of docs/design/auth-refresh.md §8 (#217 slice b2): both jobs, each facet an exhaustive search within
+ * The model check of docs/design/auth-refresh.md §8 (#217 slice b2): the three jobs, each facet an exhaustive search within
  * its bounds that must find no violation; every seeded bug must produce a counterexample of one of its invariants
  * within 30 s, or the run fails; the masked seeds (one layer of a defence in depth removed) must find nothing.
  */
 import { describe, expect, it } from "vitest";
 import { explore } from "./check.ts";
-import { ASSEMBLY, BUGS, configOf, facetOf, MASKED, PROTOCOL } from "./facets.ts";
+import { ASSEMBLY, BUGS, COMBINATIONS, configOf, facetOf, MASKED, PROTOCOL } from "./facets.ts";
 
 /** Per facet: the search must complete well within it (a facet that grows past it has outgrown its bounds). */
 const FACET_MS = 60_000;
@@ -17,6 +17,7 @@ const BUG_MS = 30_000;
 for (const [job, facets] of [
   ["protocol", PROTOCOL],
   ["assembly", ASSEMBLY],
+  ["combinations", COMBINATIONS],
 ] as const) {
   describe(`${job} job`, () => {
     let total = 0;
@@ -24,6 +25,7 @@ for (const [job, facets] of [
       it(`${f.name}: complete, no violation`, () => {
         const r = explore(configOf(f), { maxMs: FACET_MS });
         total += r.ms;
+        console.log(`model ${job}/${f.name}: ${r.states} states, ${r.ms} ms`);
         expect(r.violation && `${r.violation.inv} ${r.violation.msg}\n  ${r.violation.trace.join("\n  ")}`).toBeNull();
         expect(r.complete, `${f.name}: ${r.states} states in ${r.ms} ms, incomplete`).toBe(true);
       });
