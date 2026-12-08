@@ -285,7 +285,7 @@ export class Puller {
     const left = this.waitMs - (Date.now() - run.startedReal);
     if (left <= 0) return null;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    return Promise.race([run.p, new Promise<void>((r) => (timer = setTimeout(r, left)))]).finally(() => clearTimeout(timer));
+    return Promise.race([run.p, new Promise<void>((r) => (timer = setTimeout(r, left)))]).finally(() => timer !== undefined && clearTimeout(timer));
   }
 
   /** Runs a check now, or joins the one running (an alarm's: no wait bound). */
