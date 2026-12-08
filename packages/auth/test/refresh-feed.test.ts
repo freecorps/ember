@@ -1,13 +1,13 @@
 /**
  * #217 slice b2 in workerd, on a real Auth DO (docs/design/auth-refresh.md §3, §9 row b2): the epoch (kept on an
  * unchanged boot, a new session column, a table rebuilt inside boot, a journal trigger change; new on a real gap,
- * coverage rollbacks included); mode authority (D-b8); pages (composition, truncation at 8, MACs, the safe point),
+ * coverage rollbacks included); mode authority (D-b8); pages (composition, truncation at `MAX_PAGES`, MACs, the safe point),
  * `cv`…`cv2` after one, two and three bumps, `"auto"` W from the bounded live count; `signingKey()`'s open page; the
  * head page (D-b16); the serialization probe (D-b7) as a regression test; mixed versions.
  */
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { FEED_TABLE, pageMacInput, PAGE_SIZE, ROW_BYTES, type AuthFeedPage } from "../src/refresh/feed.ts";
+import { FEED_TABLE, MAX_PAGES, pageMacInput, PAGE_SIZE, ROW_BYTES, type AuthFeedPage } from "../src/refresh/feed.ts";
 import { grantSubkeys } from "../src/refresh/mint.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { takeMail } from "./auth.config.ts";
@@ -181,14 +181,14 @@ describe("mode authority (D-b8)", () => {
 });
 
 describe("pages (§3.3)", () => {
-  it("composition and truncation at 8 pages: one safe point, closed pages exact, the last page holds the head, MACs under Kf", async () => {
+  it("composition and truncation at MAX_PAGES pages: one safe point, closed pages exact, the last page holds the head, MACs under Kf", async () => {
     const { stub } = fresh();
     const { h, verify } = await kfOf(stub);
-    await addRows(stub, 9 * PAGE_SIZE + 9);
+    await addRows(stub, (MAX_PAGES + 1) * PAGE_SIZE + 9);
     const top = await head(stub);
-    expect(top).toBe(9 * PAGE_SIZE + 9);
+    expect(top).toBe((MAX_PAGES + 1) * PAGE_SIZE + 9);
     const first = await pages(stub, 0);
-    expect(first.map((p) => p.n)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(first.map((p) => p.n)).toEqual([...Array(MAX_PAGES).keys()]);
     for (const p of first) {
       expect(p).toMatchObject({ head: top, closed: true, floor: 0, spill: null, cv: "0", cv1: null, cv2: null });
       expect(p.at).toBe(first[0]!.at);
@@ -199,19 +199,19 @@ describe("pages (§3.3)", () => {
     expect(r0).toHaveLength(PAGE_SIZE - 1);
     expect(r0[0]).toEqual({ seq: 1, h: await h("s:bulk-1") });
     expect(r0.at(-1)).toEqual({ seq: PAGE_SIZE - 1, h: await h(`s:bulk-${PAGE_SIZE - 1}`) });
-    expect(decode(first[7]!)).toHaveLength(PAGE_SIZE);
-    // The rest: page 8 closed, page 9 open and holding the head.
-    const rest = await pages(stub, 8);
+    expect(decode(first[MAX_PAGES - 1]!)).toHaveLength(PAGE_SIZE);
+    // The rest: page MAX_PAGES closed, the next one open and holding the head.
+    const rest = await pages(stub, MAX_PAGES);
     expect(rest.map((p) => [p.n, p.closed])).toEqual([
-      [8, true],
-      [9, false],
+      [MAX_PAGES, true],
+      [MAX_PAGES + 1, false],
     ]);
     expect(decode(rest[1]!).at(-1)!.seq).toBe(top);
     // A tampered field fails the MAC.
     expect(await verify({ ...rest[1]!, head: top + 1 })).toBe(false);
     expect(await verify({ ...rest[1]!, rows: rest[0]!.rows })).toBe(false);
     // `from` past the head answers the head's page; below the floor, from the floor.
-    expect((await pages(stub, 99)).map((p) => p.n)).toEqual([9]);
+    expect((await pages(stub, 99)).map((p) => p.n)).toEqual([MAX_PAGES + 1]);
     // A page that ends exactly at the head is closed, and is the head's page.
     const { stub: s2 } = fresh();
     await addRows(s2, PAGE_SIZE - 1);

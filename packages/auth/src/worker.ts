@@ -169,7 +169,7 @@ export interface AuthRpc {
    */
   signingKey(): Promise<AuthSigningKey>;
   /**
-   * Internal (#217 b2): the invalidation feed's pages `from`, `from + 1`, … up to 8 or up to the head's page, under one
+   * Internal (#217 b2): the invalidation feed's pages `from`, `from + 1`, … up to `MAX_PAGES` (8) or up to the head's page, under one
    * safe point (docs/design/auth-refresh.md §3.3); `from` is clamped to the exact pages. `{ spill }` is slice b3's.
    * Throws `RefreshDisabled` unless this Auth DO serves the Worker-side refresh (D-b8).
    */
