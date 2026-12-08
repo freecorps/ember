@@ -1,0 +1,191 @@
+/**
+ * Q12's pieces (docs/design/get-session-worker.md §1.2, §1.5, G11): the static probe (`getSessionStaticOf`) and its
+ * wildcard against Better Auth's own, the body version `bv` and the claims-version record it feeds (a hide is W = 0,
+ * Q12 turned on or off is no rollout, a restart is nothing), and the body's seal (a fresh salt each time, `h`, the cap).
+ */
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it } from "vitest";
+import { migrate, type SqlLike } from "../../src/ddl.ts";
+import { defineAuth } from "../../src/define.ts";
+import { resolveAuthOptions, type CapturedSession } from "../../src/options.ts";
+import { bodyOf, openBody, sealBody, sessionAnswerOf, type GrantBody } from "../../src/refresh/body.ts";
+import { bodyVersionOf, hiddenSince, outputSchemaOf, visibleNamesOf, withBodyVersion } from "../../src/refresh/body-version.ts";
+import { recordClaimsVersion, type FeedSettings } from "../../src/refresh/feed.ts";
+import { getSessionStaticOf, wildcardMatches } from "../../src/refresh/get-session-static.ts";
+import { grantBodyFor } from "../../src/refresh/issue.ts";
+import { grantSubkeys } from "../../src/refresh/mint.ts";
+import { b64url } from "../../src/refresh/wire.ts";
+
+const options = (config: Record<string, unknown> = {}) => resolveAuthOptions(defineAuth({ emailAndPassword: { enabled: true }, ...config } as never), { project: "acme", secret: "s".repeat(40), baseURL: "https://app.example", local: true });
+
+describe("the static probe (§1.5, G5, G8)", () => {
+  const on = (config: Record<string, unknown>) => getSessionStaticOf(config as never).on;
+
+  it("plugin endpoints, hooks, middlewares, onRequest/onResponse", () => {
+    expect(on({ plugins: [{ id: "x", endpoints: { getSession: {} } }] })).toBe(false);
+    expect(on({ plugins: [{ id: "x", endpoints: { mine: { path: "/get-session" } } }] })).toBe(false);
+    expect(on({ plugins: [{ id: "x", endpoints: { mine: { path: "/other" } } }] })).toBe(true);
+    // Hook matchers: probed with { path, method }; anything else they read, or a throw, counts as matching.
+    expect(on({ plugins: [{ id: "x", hooks: { after: [{ matcher: (c: { path: string }) => c.path === "/sign-in/email" }] } }] })).toBe(true);
+    expect(on({ plugins: [{ id: "x", hooks: { before: [{ matcher: (c: { path: string }) => c.path.startsWith("/get-") }] } }] })).toBe(false);
+    expect(on({ plugins: [{ id: "x", hooks: { after: [{ matcher: (c: { headers: unknown }) => !c.headers }] } }] })).toBe(false);
+    expect(on({ plugins: [{ id: "x", hooks: { after: [{ matcher: () => { throw new Error("no"); } }] } }] })).toBe(false);
+    expect(on({ plugins: [{ id: "x", hooks: { after: [{ matcher: "not a function" }] } }] })).toBe(false);
+    // Audited ones (§1.5's table) are not probed.
+    expect(on({ plugins: [{ id: "jwt", hooks: { after: [{ matcher: () => true }] } }, { id: "bearer", hooks: { before: [{ matcher: () => true }], after: [{ matcher: () => true }] } }] })).toBe(true);
+    expect(on({ plugins: [{ id: "api-key", hooks: { before: [{ matcher: () => true }], after: [{ matcher: () => true }] } }] })).toBe(false);
+    // Router middlewares, rou3 semantics.
+    for (const [path, matches] of [
+      ["/**", true],
+      ["/get-session", true],
+      ["/*", true],
+      ["/:any", true],
+      ["/get-session/**", true],
+      ["/sign-up/*", false],
+      ["/get-session/x", false],
+      ["/organization/**", false],
+    ] as const) {
+      expect(on({ plugins: [{ id: "x", middlewares: [{ path }] }] }), path).toBe(!matches);
+    }
+    expect(on({ plugins: [{ id: "expo", onRequest: () => undefined }] })).toBe(true);
+    expect(on({ plugins: [{ id: "passkey", onRequest: () => undefined }] })).toBe(false);
+    expect(on({ plugins: [{ id: "expo", onResponse: () => undefined }] })).toBe(false);
+  });
+
+  it("captcha: resolved from its endpoints as the plugin resolves them", () => {
+    const c = (endpoints?: unknown) => on({ plugins: [{ id: "captcha", onRequest: () => undefined, options: endpoints === undefined ? {} : { endpoints } }] });
+    expect(c()).toBe(true);
+    expect(c([])).toBe(true);
+    expect(c(["/sign-up/email"])).toBe(true);
+    expect(c(["/get-session"])).toBe(false);
+    expect(c(["/*"])).toBe(false);
+    expect(c(["/get-*"])).toBe(false);
+    expect(c(["/**"])).toBe(false);
+    expect(c(["/sign-*/**"])).toBe(true);
+    expect(c([42])).toBe(false);
+  });
+
+  it("the limiter: the first customRules key that matches decides; false exempts; disabled never applies", () => {
+    const r = (rateLimit: unknown) => on({ rateLimit });
+    expect(r(undefined)).toBe(true);
+    expect(r({ customRules: { "/sign-in/*": { window: 1, max: 1 } } })).toBe(true);
+    expect(r({ customRules: { "/get-session": { window: 1, max: 1 } } })).toBe(false);
+    expect(r({ customRules: { "/get-session": false } })).toBe(true);
+    expect(r({ customRules: { "/get-*": false, "/get-session": { window: 1, max: 1 } } })).toBe(true);
+    expect(r({ customRules: { "/**": { window: 1, max: 1 } } })).toBe(false);
+    expect(r({ customRules: { "/get-session": () => ({ window: 1, max: 1 }) } })).toBe(false);
+    expect(r({ enabled: false, customRules: { "/get-session": { window: 1, max: 1 } } })).toBe(true);
+  });
+
+  it("the order of reasons, the session options, and the app hooks (G8)", () => {
+    expect(getSessionStaticOf({})).toEqual({ on: true });
+    expect(getSessionStaticOf({ ember: { refresh: { getSession: false } }, disabledPaths: ["/get-session"] }).why).toBe("ember.refresh.getSession is false");
+    expect(getSessionStaticOf({ disabledPaths: ["/get-session"], plugins: [{ id: "x", onResponse: () => 1 }] }).why).toMatch(/disabledPaths/);
+    expect(getSessionStaticOf({ disabledPaths: "nope" as never })).toEqual({ on: true });
+    expect(on({ session: { deferSessionRefresh: true } })).toBe(false);
+    expect(on({ account: { storeAccountCookie: true } })).toBe(false);
+    expect(on({ session: { cookieCache: { enabled: true, version: () => "2" } } })).toBe(false);
+    expect(on({ session: { cookieCache: { enabled: false, version: () => "2" } } })).toBe(true);
+    expect(on({ session: { cookieCache: { enabled: true, version: "2" } } })).toBe(true);
+    const h = { before: () => 1, after: () => 1 };
+    expect(getSessionStaticOf({ hooks: h })).toEqual({ on: false, why: expect.stringMatching(/hooks\.before and hooks\.after run on every path.*getSession: true/), hooks: ["hooks.before", "hooks.after"] });
+    expect(getSessionStaticOf({ hooks: { after: h.after }, ember: { refresh: { getSession: true } } })).toEqual({ on: true, hooks: ["hooks.after"] });
+    // An opt-in does not override any other reason.
+    expect(getSessionStaticOf({ hooks: h, session: { deferSessionRefresh: true }, ember: { refresh: { getSession: true } } }).on).toBe(false);
+  });
+
+  it("wildcardMatches is Better Auth's wildcardMatch (differential over patterns and paths)", async () => {
+    const { wildcardMatch } = (await import(new URL("./utils/wildcard.mjs", import.meta.resolve("better-auth")).href)) as { wildcardMatch: (p: string) => (s: string) => boolean };
+    const patterns = ["/get-session", "/get-*", "/*", "/**", "/**/session", "/get-?ession", "/*/get-session", "/get-session/**", "**", "*", "/get\\-session", "/get\\*", "/a/**/b", "/**/get-*", "get-session", "/get-session/", "/sign-*/**"];
+    const paths = ["/get-session", "/get-session/", "/get-sessions", "/a/get-session", "/get-session/x", "/sign-in/email", "/a/b", "/a/x/y/b", "/get*", "get-session", "/"];
+    for (const p of patterns) for (const s of paths) expect(wildcardMatches(p, s), `${p} ~ ${s}`).toBe(wildcardMatch(p)(s));
+  });
+});
+
+describe("the body version bv (§1.2, G11)", () => {
+  it("a golden value for the default schema; a new visible field, a hidden one and a removed one each change it", () => {
+    const base = outputSchemaOf(options());
+    expect(bodyVersionOf(base)).toBe("YoA6oIjsKXZB3fcuH2kjvQ");
+    expect(withBodyVersion("3", base)).toBe("3~bYoA6oIjsKXZB3fcuH2kjvQ");
+    const visible = outputSchemaOf(options({ user: { additionalFields: { plan: { type: "string", required: false } } } }));
+    const hidden = outputSchemaOf(options({ user: { additionalFields: { plan: { type: "string", required: false, returned: false } } } }));
+    const all = new Set([bodyVersionOf(base), bodyVersionOf(visible), bodyVersionOf(hidden)]);
+    expect(all.size).toBe(3);
+    // A field hidden or removed: hiddenSince names it; added: nothing.
+    expect(hiddenSince(visibleNamesOf(visible), visibleNamesOf(hidden))).toEqual(["user.plan"]);
+    expect(hiddenSince(visibleNamesOf(visible), visibleNamesOf(base))).toEqual(["user.plan"]);
+    expect(hiddenSince(visibleNamesOf(base), visibleNamesOf(visible))).toEqual([]);
+    // A plugin's returned: false session field is visible in session_data, not in the answer (h).
+    const plugin = outputSchemaOf(options({ plugins: [{ id: "p", schema: { session: { fields: { secret: { type: "string", required: false, returned: false } } } } }] }));
+    expect(plugin[2]).toContain("secret");
+    expect(plugin[3]).not.toContain("secret");
+  });
+});
+
+function feedDb() {
+  const d = new DatabaseSync(":memory:");
+  const sql: SqlLike = {
+    exec(q, ...params) {
+      const st = d.prepare(q);
+      const rows = st.columns().length ? (st.all(...(params as never[])) as Record<string, unknown>[]) : (st.run(...(params as never[])), []);
+      return { toArray: () => rows };
+    },
+  };
+  return sql;
+}
+
+describe("the claims-version record with bv (G11)", () => {
+  const settings = (claimsVersion: string): FeedSettings => ({ claimsVersion, claimsRollout: "auto", reconfirmAfterMs: 86_400_000, feedRetentionMs: 3_600_000, ignoreColumns: {} });
+
+  it("Q12 turned on, then off: no rollout (W null); a restart: nothing; a field hidden: W = 0, named in the warning", () => {
+    const visibleOpts = options({ user: { additionalFields: { plan: { type: "string", required: false } } } });
+    const hiddenOpts = options({ user: { additionalFields: { plan: { type: "string", required: false, returned: false } } } });
+    const sql = feedDb();
+    migrate(sql, visibleOpts);
+    sql.exec(`CREATE TABLE "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
+    const [vs, hs] = [outputSchemaOf(visibleOpts), outputSchemaOf(hiddenOpts)];
+    const rec = (cv: string, visible: ReturnType<typeof visibleNamesOf> | null, now: number) => recordClaimsVersion(sql, visibleOpts, settings(cv), now, visible);
+    expect(rec("0", null, 0).record).toMatchObject({ cv: "0", cvW: 0 });
+    // On: a pre-Q12 cv gets the suffix, with no rollout.
+    expect(rec(withBodyVersion("0", vs), visibleNamesOf(vs), 1).record).toMatchObject({ cv: withBodyVersion("0", vs), cvW: null, cv1: "0" });
+    // A restart: unchanged, no warning.
+    expect(rec(withBodyVersion("0", vs), visibleNamesOf(vs), 2)).toMatchObject({ record: { cvAt: 1 }, warnings: [] });
+    // A field hidden: W = 0 and a warning that names it.
+    const hid = rec(withBodyVersion("0", hs), visibleNamesOf(hs), 3);
+    expect(hid.record).toMatchObject({ cv: withBodyVersion("0", hs), cvW: 0 });
+    expect(hid.warnings.join("\n")).toMatch(/no longer shows user\.plan.*at once, not spread/);
+    // Off: the suffix dropped, no rollout.
+    expect(rec("0", null, 4).record).toMatchObject({ cv: "0", cvW: null });
+    // A claims bump with the suffix: the ordinary rollout ("auto": 0 live sessions, W 0).
+    expect(rec(withBodyVersion("1", hs), visibleNamesOf(hs), 5).record).toMatchObject({ cv: withBodyVersion("1", hs), cvW: 0 });
+  });
+});
+
+describe("the body's seal (§1.2)", () => {
+  const ISO = "2027-01-01T00:00:00.000Z";
+  const session = { expiresAt: ISO, token: "tok", createdAt: ISO, updatedAt: ISO, ipAddress: "", userAgent: "", userId: "u1", id: "s1", plugin: "x" };
+  const user = { name: "A", email: "a@example.com", emailVerified: false, image: null, createdAt: ISO, updatedAt: ISO, id: "u1" };
+
+  it("two bodies of the same rows differ (a fresh salt); each opens only for its (sid, th)", async () => {
+    const { body: kb } = await grantSubkeys(b64url(crypto.getRandomValues(new Uint8Array(32))), "acme");
+    const cap = { session: { id: "s1", token: "tok", userId: "u1", expiresAt: 0 }, out: { session, user } } as unknown as CapturedSession;
+    const expected = JSON.stringify({ session, user });
+    const [a, b] = [await grantBodyFor({ cap, content: null, hidden: new Set(), expected, th: "th", kb }), await grantBodyFor({ cap, content: null, hidden: new Set(), expected, th: "th", kb })];
+    expect(a!.sealed).not.toBe(b!.sealed);
+    expect(await openBody(kb, { sid: "s1", th: "th" }, a!.sealed)).toEqual(await openBody(kb, { sid: "s1", th: "th" }, b!.sealed));
+    expect(await openBody(kb, { sid: "s1", th: "other" }, a!.sealed)).toBeNull();
+    expect(await openBody(kb, { sid: "s2", th: "th" }, a!.sealed)).toBeNull();
+    // A body that does not reproduce the answer is not issued (the DO's guard).
+    expect(await grantBodyFor({ cap, content: null, hidden: new Set(), expected: "{}", th: "th", kb })).toBeNull();
+  });
+
+  it("cc: h names the hidden fields present; the answer drops them; the token is blanked in b, restored in the answer", async () => {
+    const body = bodyOf({ content: { session, user, updatedAt: 1, version: "1" }, hidden: new Set(["plugin", "absent"]) })!;
+    expect(body).toEqual({ k: "cc", s: { ...session, token: "" }, u: user, h: ["plugin"], v: "1" } satisfies GrantBody);
+    const { plugin: _p, ...shown } = session;
+    expect(sessionAnswerOf(body, "tok")).toBe(JSON.stringify({ session: shown, user }));
+    const { body: kb } = await grantSubkeys(b64url(crypto.getRandomValues(new Uint8Array(32))), "acme");
+    expect(await openBody(kb, { sid: "s1", th: "t" }, await sealBody(kb, { sid: "s1", th: "t" }, body))).toEqual(body);
+    expect(await openBody(kb, { sid: "s1", th: "t" }, "not base64url!")).toBeNull();
+  });
+});
