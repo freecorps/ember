@@ -393,25 +393,33 @@ async function abort(deps: MigrateDeps, o: MigrateOptions, rec: MigrateRecord | 
   const lock = await takeLock(deps, rec);
   const save = (patch: Partial<MigrateRecord>) => saveRecord(deps, lock, (rec = { ...rec!, ...patch }));
   const was = rec.step;
-  await save({ step: "aborting", holder: lock.holder });
-  const stepped = rec.abortStep ?? 0;
-  if (stepped < 1) {
-    // Only once the layout secret may have been deployed (step 4 started) is there a version to undo.
-    if (was === "started" || rec.pausedAt !== undefined) {
-      if (!rec.previousVersion) throw new MigrateError(`${where}: the version deployed before the migration is unknown; deploy it by hand, then --abort again`);
-      await deps.deployVersion(rec.previousVersion);
-      log(`  deployed ${rec.previousVersion} again (no layout secret)`);
+  try {
+    await save({ step: "aborting", holder: lock.holder });
+    const stepped = rec.abortStep ?? 0;
+    if (stepped < 1) {
+      // Only once the layout secret may have been deployed (step 4 started) is there a version to undo.
+      if (was === "started" || rec.pausedAt !== undefined) {
+        if (!rec.previousVersion) throw new MigrateError(`${where}: the version deployed before the migration is unknown; deploy it by hand, then --abort again`);
+        await deps.deployVersion(rec.previousVersion);
+        log(`  deployed ${rec.previousVersion} again (no layout secret)`);
+      }
+      await save({ abortStep: 1 });
     }
-    await save({ abortStep: 1 });
-  }
-  if (rec.abortStep! < 2) {
-    await adminRequest(deps.admin, "POST", "/api/_ember/shards/migration", { abort: true, incarnation: rec.incarnation });
-    await save({ abortStep: 2 });
-  }
-  if (rec.abortStep! < 3) {
-    await exec("UPDATE environments SET dir_layout = NULL, dir_buckets = NULL, dir_incarnation = NULL, root_do_id = NULL WHERE project = ? AND env = ? AND dir_op = ?", project, env, lock.holder);
-    await exec("DELETE FROM shards WHERE project = ? AND env = ? AND key = ?", project, env, SENTINEL_KEY);
-    await save({ abortStep: 3 });
+    // A run that stopped before its bookmark never sent `start`: the root holds nothing of it, so there is nothing to ask.
+    if (rec.abortStep! < 2) {
+      if (was !== "locked") await adminRequest(deps.admin, "POST", "/api/_ember/shards/migration", { abort: true, incarnation: rec.incarnation });
+      await save({ abortStep: 2 });
+    }
+    if (rec.abortStep! < 3) {
+      await exec("UPDATE environments SET dir_layout = NULL, dir_buckets = NULL, dir_incarnation = NULL, root_do_id = NULL WHERE project = ? AND env = ? AND dir_op = ?", project, env, lock.holder);
+      await exec("DELETE FROM shards WHERE project = ? AND env = ? AND key = ?", project, env, SENTINEL_KEY);
+      await save({ abortStep: 3 });
+    }
+  } catch (e) {
+    // The environment is mid-migration (a layout secret or the root's `closed` record may be live): the lock stays held,
+    // so no deploy re-sends the layout meanwhile, and a re-run of --abort resumes at the step that failed.
+    log(`  the abort stopped at step ${(rec.abortStep ?? 0) + 1} of 3; its lock stays held so nothing deploys meanwhile. Re-run \`ember shards directory migrate --env ${env} --abort --yes\` to resume it.`);
+    throw e;
   }
   // The record keeps n and the incarnation: a re-run reuses them, so the buckets' inert rows are overwritten (§9.1).
   const out = await saveRecord(deps, lock, { n: rec.n, incarnation: rec.incarnation, step: "aborted", ...(rec.quarantined ? { quarantined: rec.quarantined } : {}) });

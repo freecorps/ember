@@ -873,9 +873,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
             const reg = await registry();
             return (await readMigrateRecord((sql, ...p) => reg.exec(sql, ...p), project.config.project, env.name))?.openedAt ?? null;
           } catch (e) {
-            // No registry access: a runtime that reports the global layout (or predates it) never moved its catalog.
+            // No registry access: only a runtime that reports the global layout never moved its catalog. One that
+            // predates the endpoint (404) cannot tell (it may be a rollback after the move): fail closed.
             const s = await directoryStatus({ url, adminToken }).catch(() => undefined);
-            if (s === null || (s && s.root !== "unknown" && s.layout === "global")) return null;
+            if (s && s.root !== "unknown" && s.layout === "global") return null;
             throw e;
           }
         },

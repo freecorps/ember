@@ -359,6 +359,9 @@ describe("--abort (§9.1 Abort) and --dry-run", () => {
     w.rt.s.failOn = "abort";
     await expect(w.run({ abort: true })).rejects.toThrow(/crash at abort/);
     expect((await w.record())!).toMatchObject({ step: "aborting", abortStep: 1 });
+    // The environment is mid-abort: its lock stays held (no deploy re-sends the layout meanwhile), and the log says how to resume.
+    expect((await w.env())!.op).not.toBeNull();
+    expect(w.log.join("\n")).toMatch(/abort stopped at step 2 of 3; its lock stays held.*--abort --yes/);
     await w.run({ abort: true });
     expect(w.deploys.filter((d) => d.version)).toEqual([{ version: "v1" }]);
     expect(w.rt.s.rootRecord).toBeNull();
@@ -367,6 +370,19 @@ describe("--abort (§9.1 Abort) and --dry-run", () => {
     expect((await w.record())!).toMatchObject({ step: "aborted", incarnation: inc });
     await w.run();
     expect((await w.record())!).toMatchObject({ step: "done", incarnation: inc });
+  });
+
+  it("a run stopped before its bookmark never sent start: --abort asks nothing of the runtime, frees the lock", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.failOn = "bookmark";
+    await expect(w.run()).rejects.toThrow(/crash at bookmark/);
+    expect((await w.record())!).toMatchObject({ step: "locked" });
+    w.rt.s.calls.length = 0;
+    await w.run({ abort: true });
+    expect(w.rt.s.calls).toEqual([]);
+    expect(w.deploys).toEqual([]);
+    expect((await w.record())!).toMatchObject({ step: "aborted" });
+    expect((await w.env())!.op).toBeNull();
   });
 
   it("--dry-run reports rows, the names the catalog cannot hold and the preconditions, and writes nothing", async () => {

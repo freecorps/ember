@@ -46,8 +46,8 @@ describe("ember shards directory status", () => {
   });
 
   it("an answer that does not fit the status is an error, never a status", async () => {
-    for (const bad of [{ ...GLOBAL, layout: "sharded" }, { ...GLOBAL, root: "" }, { ...GLOBAL, n: -1 }, { ...GLOBAL, incarnation: 7 }, { ...GLOBAL, dirDoId: {} }, { maxRowid: 0 }]) {
-      await expect(directoryStatus(fakeWorker({ status: [bad] }).target), JSON.stringify(bad)).rejects.toThrow(/answered an unexpected (layout|root|n|incarnation|dirDoId)/);
+    for (const bad of [{ ...GLOBAL, layout: "sharded" }, { ...GLOBAL, root: "" }, { ...GLOBAL, n: -1 }, { ...GLOBAL, incarnation: 7 }, { ...GLOBAL, dirDoId: {} }, { maxRowid: 0 }, { ...GLOBAL, state: "paused" }, { ...GLOBAL, state: 1 }]) {
+      await expect(directoryStatus(fakeWorker({ status: [bad] }).target), JSON.stringify(bad)).rejects.toThrow(/answered an unexpected (layout|root|n|incarnation|dirDoId|state)/);
     }
   });
 
