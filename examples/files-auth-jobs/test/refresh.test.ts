@@ -65,14 +65,23 @@ describe("Worker refresh and revocation (#217 b5)", () => {
     const first = await token(session);
     expect(first).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: false, reason: "no-grant" });
     const grant = first.grant!;
-    expect(await token(session, grant)).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: true, reason: null });
+    const worker1 = await token(session, grant);
+    expect(worker1).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: true, reason: null });
     const { sid } = claimsOf(first.jwt!);
+    // A token the Worker minted is accepted by the shard until the revocation below.
+    expect((await query(shard, worker1.jwt!)).body.ok).toBe(true);
 
     const out = await selfFetch(`${BASE}/api/auth/sign-out`, { method: "POST", headers: { origin: BASE, authorization: `Bearer ${session}`, "content-type": "application/json" }, body: "{}" });
     expect(out.status).toBe(200);
     const signedOutAt = Date.now();
     // The app's session-end hook (Better Auth `databaseHooks.session.delete.after`), after the Auth DO's write.
     await worker.revokeSockets(env as never, shard, { claim: "sid", value: sid });
+    // Every run: the shard refuses a Worker-minted token whose iat is before the revocation, the branch a token the
+    // Worker mints inside the window takes (its iat is backdated to a snapshot from before the sign-out, so it is also
+    // before the revocation). Its sid and iat say why.
+    expect(claimsOf(worker1.jwt!).sid).toBe(sid);
+    expect(claimsOf(worker1.jwt!).iat * 1000).toBeLessThan(signedOutAt);
+    expect(await query(shard, worker1.jwt!)).toEqual({ status: 400, body: { ok: false, error: expect.objectContaining({ code: "unauthenticated", revoked: true }) } });
 
     // Inside the window the Worker may still decide on its snapshot from before the sign-out (younger than A): it
     // mints, backdated to that snapshot minus S, so every shard that recorded the revocation refuses the token. A
