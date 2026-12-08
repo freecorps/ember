@@ -269,15 +269,6 @@ const GEN_META = "purgeGen";
 const purgeGenOf = (ctx: QCtx | MCtx): number => ctx.db.query("purges").first()?.gen ?? 0;
 
 /**
- * One batch: claim (or resume) → write the object unless it is already there → delete its rows.
- *
- * #207: a purge (`redactTable`, then `scrubArchives`) can run between the read of the rows and the `put`: the purge's
- * scrub finds no object yet, and the `put` would then publish the rows as they were before it. So the object names
- * the purge generation its rows were read under, and `commit` deletes the rows only under that same generation;
- * otherwise the rows (redacted now) are read again and written over the same key. An object found by a resumed run is
- * kept only when it names the current generation.
- */
-/**
  * One fan-out page (catalog §9.6): the write-ahead mutation, the listing with the learned size, one scheduling call per
  * listed shard, then the end mutation with the outcome. A failure the end cannot record (the platform's budget ran out
  * for good) is left to the watchdog. Returns the shards scheduled, and the failure it recorded.
@@ -309,6 +300,15 @@ async function fanPage(ctx: ActCtx): Promise<{ shards: number; failed?: string }
   return { shards: scheduled };
 }
 
+/**
+ * One batch: claim (or resume) → write the object unless it is already there → delete its rows.
+ *
+ * #207: a purge (`redactTable`, then `scrubArchives`) can run between the read of the rows and the `put`: the purge's
+ * scrub finds no object yet, and the `put` would then publish the rows as they were before it. So the object names
+ * the purge generation its rows were read under, and `commit` deletes the rows only under that same generation;
+ * otherwise the rows (redacted now) are read again and written over the same key. An object found by a resumed run is
+ * kept only when it names the current generation.
+ */
 async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
   const cfg = ctx.component.config;
   const cutoff = ctx.now - retainDaysOf(cfg) * DAY;
@@ -766,8 +766,13 @@ export const functions = {
       handler: (ctx) => {
         const row = ctx.db.query("fanout").first();
         if (!row?.running) return null;
-        const size: PageSize = row.trying ? afterBudgetFailure(row) : row;
         if (row.watchdog) ctx.scheduler.cancel(row.watchdog);
+        // A page of 1 that ran out is a real outage (§9.6): the kind waits for the next daily run.
+        if (row.trying && row.page <= 1) {
+          ctx.db.patch(row._id, { ...afterBudgetFailure(row), trying: false, watchdog: null, running: false, at: ctx.now });
+          return null;
+        }
+        const size: PageSize = row.trying ? afterBudgetFailure(row) : row;
         const watchdog = ctx.scheduler.runAfter(FANOUT_WATCHDOG_MS, archiveRef, { page: true });
         const attempt = row.attempt + 1;
         ctx.db.patch(row._id, { page: size.page, good: size.good, bad: size.bad, trying: true, attempt, watchdog, at: ctx.now });
@@ -801,7 +806,8 @@ export const functions = {
           else if (i >= 0 && i + 1 < kinds.length) pos = { ...pos, kind: kinds[i + 1]!, cursor: null };
           else pos = { kind: kinds[0] ?? row.kind, cursor: null, lap: row.lap - 1 };
         }
-        const running = pos.lap > 0;
+        // A page of 1 that ran out waits for the next daily run (§9.6), as an outage does.
+        const running = pos.lap > 0 && !(a.outcome === "budget" && row.page <= 1);
         ctx.db.patch(row._id, { ...base, page: size.page, good: size.good, bad: size.bad, kind: pos.kind, cursor: pos.cursor, lap: Math.max(1, pos.lap), running });
         if (running) ctx.scheduler.runAfter(0, archiveRef, { page: true });
         return true;

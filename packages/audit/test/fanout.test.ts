@@ -196,6 +196,26 @@ describe("the fan-out over the real engine", () => {
     expect(f.state()).toEqual(after);
   });
 
+  test("a page of 1 that runs out (recorded, or found open) waits for the next daily run instead of retrying", async () => {
+    const f = setup();
+    await f.seed();
+    await f.t.advance(2 * DAY);
+    // 1000, 500, 250, 125, 62, 31, 15, 7, 3 and 1 run out.
+    f.t.directory.failNext(10, "subrequests");
+    await f.cron();
+    expect(await f.t.finishScheduled()).toBeLessThan(20);
+    expect(f.state()).toMatchObject({ page: 1, good: 0, bad: 1, attempt: 10, running: false, trying: false, watchdog: false });
+    expect(f.runs.size).toBe(0);
+    // An attempt of size 1 found open (it died) stops the run the same way.
+    expect(f.direct("fanBegin")).toBe("started");
+    expect(f.direct("fanStart")).toMatchObject({ attempt: 11, page: 1 });
+    expect(await f.internal("archive", { page: true })).toEqual({ shards: 0 });
+    expect(f.state()).toMatchObject({ page: 1, running: false, trying: false, watchdog: false });
+    // The next daily run fans out again, in pages of 1, and archives every shard.
+    await f.day();
+    expect(allOnce(f.runs)).toBe(true);
+  });
+
   test("a second daily run while one is live starts no second chain", async () => {
     const f = setup();
     expect(f.direct("fanBegin")).toBe("started");
