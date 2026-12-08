@@ -82,7 +82,7 @@ const CODE = "export default {}";
 let n = 0;
 
 /** A project deployed once (so the Worker exists), then deployed with `build`'s claims version against a fake status. */
-async function deployed(build: { auth: AuthMode; authRefresh?: { claimsVersion: string; claimsRollout: number | "auto" } | null }) {
+async function deployed(build: { auth: AuthMode; authRefresh?: { claimsVersion: string; claimsRollout: number | "auto" } | null; authRefreshMissing?: "auth-package" | "not-evaluated" }) {
   const cf = fakeAccount();
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
@@ -129,14 +129,21 @@ describe("ember deploy: the claims version check", () => {
     expect(t.lines).toContainEqual(expect.stringMatching(/^ {2}warning: auth claimsVersion not checked \(.*Refusing to send the admin token over plain http/));
   });
 
-  it("mode off: no call; a local-auth build that does not carry the options says the check did not run", async () => {
+  it("mode off: no call; a local-auth build that does not carry the options says the check did not run, and what to do", async () => {
     const off = await deployed({ auth: null, authRefresh: null });
     await off.go({ adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" });
     expect(off.asked).toEqual([]);
     expect(off.lines.filter((l) => l.includes("claimsVersion"))).toEqual([]);
-    const unknown = await deployed({ auth: { kind: "local", project: "app", syncShard: "global:main" } });
-    await unknown.go({ adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" }).catch(() => undefined);
-    expect(unknown.asked).toEqual([]);
-    expect(unknown.lines).toContain("  warning: auth claimsVersion not checked (the build does not carry ember/auth.config.ts's refresh options: build it with codegen's project)");
+    const local = { kind: "local", project: "app", syncShard: "global:main" } as const;
+    for (const [missing, why] of [
+      [undefined, "the build carries no refresh options: rebuild it with this CLI's buildWorker"],
+      ["auth-package", "the project's @freecorps/ember-auth has no authRefreshOptions: upgrade it to the CLI's version"],
+      ["not-evaluated", "the build did not evaluate ember/auth.config.ts: pass codegen's `loaded` to buildWorker"],
+    ] as const) {
+      const unknown = await deployed({ auth: local, ...(missing ? { authRefreshMissing: missing } : {}) });
+      await unknown.go({ adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" }).catch(() => undefined);
+      expect(unknown.asked).toEqual([]);
+      expect(unknown.lines.filter((l) => l.includes("claimsVersion"))).toEqual([`  warning: auth claimsVersion not checked (${why})`]);
+    }
   });
 });

@@ -618,7 +618,14 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // `ember.refresh` mode "worker": the claims version the build carries (a `--prebuilt` one too).
   const refreshOpts = build.authRefresh;
   if (refreshOpts === undefined && build.auth?.kind === "local" && current.exists) {
-    log("  warning: auth claimsVersion not checked (the build does not carry ember/auth.config.ts's refresh options: build it with codegen's project)");
+    // What to do about it depends on why the build has none (a build from an older CLI says neither).
+    const why =
+      build.authRefreshMissing === "auth-package"
+        ? "the project's @freecorps/ember-auth has no authRefreshOptions: upgrade it to the CLI's version"
+        : build.authRefreshMissing === "not-evaluated"
+          ? "the build did not evaluate ember/auth.config.ts: pass codegen's `loaded` to buildWorker"
+          : "the build carries no refresh options: rebuild it with this CLI's buildWorker";
+    log(`  warning: auth claimsVersion not checked (${why})`);
   } else if (refreshOpts && current.exists) {
     const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
     if (!adminToken || !base) log(`  warning: auth claimsVersion not checked (${!adminToken ? "no EMBER_ADMIN_TOKEN" : "no deployment URL: pass --url"})`);

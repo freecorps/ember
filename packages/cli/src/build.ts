@@ -543,6 +543,11 @@ export interface WorkerBuild {
    * evaluate ember/auth.config.ts (an eager build without codegen's project) or the auth package is too old.
    */
   authRefresh?: RefreshDeployOptions | null;
+  /**
+   * Why a local-auth build has no `authRefresh`, for `ember deploy`'s "not checked" line to name the remedy: the auth
+   * package predates `authRefreshOptions`, or the build was made without codegen's evaluated project (`loaded`).
+   */
+  authRefreshMissing?: "auth-package" | "not-evaluated";
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
 }
@@ -648,6 +653,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
   if (auth?.kind === "local" && loaded) auth = { ...auth, profileSync: hasProfileSync(loaded.modules) };
   const local = auth?.kind === "local" && lazy ? await localAuthStatic(project, files, auth, loaded) : null;
   const authRefresh = auth?.kind === "local" && loaded ? await refreshDeployOptions(loaded.authConfig) : undefined;
+  const authRefreshMissing = auth?.kind !== "local" || authRefresh !== undefined ? undefined : loaded ? "auth-package" : "not-evaluated";
   // From `outDir`: esbuild resolves the entry's `@freecorps/ember-auth/remote` import from there, so both see one copy.
   const authStatic = auth?.kind === "remote" ? (authHasRemote(outDir) ? null : "eager") : auth?.kind !== "local" ? null : local ? local.settings : "eager";
   const runtime = runtimeHasWorkerEntry(project.dir) ? RUNTIME_WORKER_ENTRY : "@freecorps/ember-runtime";
@@ -707,6 +713,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     sha256: hash.digest("hex"),
     auth,
     ...(authRefresh !== undefined ? { authRefresh } : {}),
+    ...(authRefreshMissing ? { authRefreshMissing } : {}),
     metafile: result.metafile,
   };
 }
