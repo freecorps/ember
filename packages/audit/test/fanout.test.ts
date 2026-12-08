@@ -216,6 +216,20 @@ describe("the fan-out over the real engine", () => {
     expect(allOnce(f.runs)).toBe(true);
   });
 
+  test("a page whose kind the config no longer lists (a deploy mid-run) restarts the run from the first kind, once round", async () => {
+    const f = setup();
+    await f.seed();
+    expect(f.direct("fanBegin")).toBe("started");
+    expect(f.direct("fanStart")).toMatchObject({ attempt: 1, kind: "org" });
+    // Stage the row a deploy that dropped its kind leaves behind (emberTest cannot change the config mid-run).
+    const db = (f.t.engine("global:main") as unknown as { driver: { exec(q: string, ...p: unknown[]): unknown } }).driver;
+    db.exec(`UPDATE "audit$fanout" SET kind = ?`, "team");
+    expect(f.state()).toMatchObject({ kind: "team", lap: 1 });
+    expect(f.direct("fanEnd", { attempt: 1, outcome: "ok", next: "s05", full: true })).toBe(true);
+    // Not the dropped kind's cursor: the first listed kind from its start, going round once.
+    expect(f.state()).toMatchObject({ kind: "org", cursor: null, lap: 1, running: true, trying: false });
+  });
+
   test("a second daily run while one is live starts no second chain", async () => {
     const f = setup();
     expect(f.direct("fanBegin")).toBe("started");

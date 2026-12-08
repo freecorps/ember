@@ -291,9 +291,11 @@ async function fanPage(ctx: ActCtx): Promise<{ shards: number; failed?: string }
   } catch (e) {
     // Recorded, the failure is handled (the next page, or the next daily run); unrecorded (the platform's budget ran
     // out for good), it is rethrown and the watchdog finds the attempt open (§9.6 step 1).
-    await ctx.runMutation(fanEndRef, { attempt: w.attempt, outcome: isBudgetError(e) ? "budget" : "other" }).catch(() => {
+    try {
+      await ctx.runMutation(fanEndRef, { attempt: w.attempt, outcome: isBudgetError(e) ? "budget" : "other" });
+    } catch {
       throw e;
-    });
+    }
     return { shards: scheduled, failed: String((e as Error)?.message ?? e).slice(0, 300) };
   }
   await ctx.runMutation(fanEndRef, { attempt: w.attempt, outcome: "ok", next, full });
@@ -730,13 +732,15 @@ export const functions = {
         if (row.running && ctx.now - row.at < FANOUT_STALE_MS) return "running";
         const known = kinds.includes(row.kind);
         const atStart = known && row.kind === kinds[0] && row.cursor === null;
-        const size: PageSize = ctx.now - row.probedAt >= FANOUT_PROBE_MS ? probed(row) : row;
+        // The weekly probe (EE16): `probedAt` moves only on the run that doubles `bad`.
+        const probe = ctx.now - row.probedAt >= FANOUT_PROBE_MS;
+        const size: PageSize = probe ? probed(row) : row;
         ctx.db.patch(row._id, {
           ...(known ? {} : { kind: kinds[0]!, cursor: null }),
           page: size.page,
           good: size.good,
           bad: size.bad,
-          ...(size !== row ? { probedAt: ctx.now } : {}),
+          ...(probe ? { probedAt: ctx.now } : {}),
           running: true,
           lap: known && !atStart ? 2 : 1,
           at: ctx.now,
@@ -802,7 +806,9 @@ export const functions = {
         if (a.outcome === "ok") {
           const kinds = ctx.component.config?.shardKinds ?? [];
           const i = kinds.indexOf(row.kind);
-          if (a.next) pos = { ...pos, cursor: a.next };
+          // A kind the config no longer lists (a deploy mid-run): this run starts over from the first kind, once round.
+          if (i < 0) pos = { kind: kinds[0] ?? row.kind, cursor: null, lap: 1 };
+          else if (a.next) pos = { ...pos, cursor: a.next };
           else if (i >= 0 && i + 1 < kinds.length) pos = { ...pos, kind: kinds[i + 1]!, cursor: null };
           else pos = { kind: kinds[0] ?? row.kind, cursor: null, lap: row.lap - 1 };
         }
