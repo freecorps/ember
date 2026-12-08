@@ -55,6 +55,8 @@ export const dirTest: {
   failRestoreRecord?: number | undefined;
   /** A registration attempt's deadline in place of `GATE_ATTEMPT_MS` (a hung RPC, §5). */
   attemptMs?: number | undefined;
+  /** When set, `global:main.registerShard` records each call it receives (its shard and options). */
+  registerShardCalls?: Array<{ shard: string; opts: { resync?: boolean; dir?: { registeredAt: number } } }> | undefined;
 } = {};
 
 /** A page of `global:main`'s legacy catalog (`shardDirectory`, `legacyPage`); `legacy` and `retired` only for a caller with `p` (§6.1). */

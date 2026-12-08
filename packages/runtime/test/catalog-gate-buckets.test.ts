@@ -74,6 +74,7 @@ afterEach(() => {
   delete dirTest.registerAttempts;
   delete dirTest.failRestoreRecord;
   delete dirTest.attemptMs;
+  delete dirTest.registerShardCalls;
 });
 
 describe("the gate table (catalog §5)", () => {
@@ -636,6 +637,31 @@ describe("forward-or-refuse (catalog §4.2)", () => {
     expect(await meta(name, "catalog_registered")).not.toBeNull();
     expect(await meta(name, "dir_reg_backoff")).toBe("1000");
     expect(await bodies(name)).toEqual([]);
+  });
+
+  it("the alarm's retry answered by a `global`-mode ack carries the restore's owed resync in its one registerShard call (CodeRabbit r4839083199)", async () => {
+    dirTest.layout = `buckets:${N}:other-inc:60`;
+    const name = fresh("fwd");
+    // The restore's resync while the bucket cannot be reached: the gate refuses, the request stays owed.
+    dirTest.failRegister = 100;
+    await runInDurableObject(byName(name), (i: Shard) => inner(i).setShardName(name));
+    await settled(name);
+    await runInDurableObject(byName(name), (i: Shard) => inner(i).registerInCatalog(true));
+    expect(await meta(name, "bcast_pending")).toBe("resync");
+    // The alarm's idle retry: the bucket refuses the stale layout, global:main (in `global`) answers today's ack.
+    dirTest.failRegister = 0;
+    dirTest.registerShardCalls = [];
+    await runInDurableObject(byName(name), (i: Shard) => {
+      inner(i).setMeta("dir_reg_due", String(Date.now() - 1));
+      inner(i).setMeta("dir_reg_until", String(Date.now() - 1));
+    });
+    await runDurableObjectAlarm(byName(name));
+    expect(await meta(name, "catalog_registered")).not.toBeNull();
+    expect(await meta(name, "dir_registered")).toBeNull();
+    await sleep(50); // nothing more goes out in the background
+    expect(dirTest.registerShardCalls).toEqual([{ shard: name, opts: { resync: true } }]);
+    expect(await meta(name, "bcast_pending")).toBeNull();
+    expect(await meta(name, "bcast_announced")).toBe("1");
   });
 
   it("an RPC failure (not a refusal) is a failed attempt: no forward", async () => {

@@ -2021,16 +2021,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (r.code !== "DirectoryMismatch") throw new Error(`bucket ${b} refused ${name}: ${r.code} (${r.reason}) ${r.message}`);
       console.warn(`ember: shard catalog: bucket ${b} refused ${name} (${r.reason}): ${r.message}; ${REPLICATED_SOURCE} forwards it`);
     }
-    const ack = await (singletonStub(this.env, "global", this.cfg.schema.manifest) as unknown as Shard).registerShard(name);
-    if (ack.dir) {
-      // The forward created the target in the same call (§8).
-      this.persistDirAck(ack.dir);
+    // The replica target's owed request rides on this call: either answer (a forward's, or a `global`-mode ack) creates
+    // the target, or asks for a fresh copy for a restore's `resync`, in the same call (§8).
+    const owed = this.getMeta(BCAST_PENDING);
+    const ack = await (singletonStub(this.env, "global", this.cfg.schema.manifest) as unknown as Shard).registerShard(name, owed === "resync" ? { resync: true } : {});
+    // A restore that asked for a fresh copy meanwhile keeps its request, sent in the background.
+    const answered = () => {
+      if (owed !== null && this.getMeta(BCAST_PENDING) === owed) this.deleteMeta(BCAST_PENDING);
       if (this.getMeta(BCAST_PENDING) === "announce") this.deleteMeta(BCAST_PENDING);
       this.setMeta("bcast_announced", "1");
       if (this.getMeta(BCAST_PENDING) !== null) this.ctx.waitUntil(this.announcePending(name));
+    };
+    if (ack.dir) {
+      this.persistDirAck(ack.dir);
+      answered();
       return;
     }
     this.setMeta("catalog_registered", String(Date.now()));
+    answered();
     // A `global`-mode ack opens the gate only while `dir_legacy` is below `retired` (§5): otherwise it did not register.
     if (this.gatedOnCatalog()) throw new Error(`${REPLICATED_SOURCE} answered in \`global\` mode, but ${name} knows the catalog is retired`);
   }
@@ -2247,6 +2255,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.assertNotAhead();
     this.assertCatalogHere();
     const resync = opts.resync ? { resync: true } : {};
+    if (DIR_TEST_FLAG) dirTest.registerShardCalls?.push({ shard, opts });
     const viaLegacy = DIR_TEST_FLAG ? await this.legacy.register(shard, opts.dir, () => registerInDirectory(this.driver, this.cfg.schema.manifest, shard, { ...resync, noRow: true })) : undefined;
     const r = viaLegacy ?? registerInDirectory(this.driver, this.cfg.schema.manifest, shard, resync);
     if (r.snapshot) {
