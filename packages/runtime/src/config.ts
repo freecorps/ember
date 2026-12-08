@@ -77,8 +77,16 @@ export interface EmberAuthHook {
    * `wrappedUnder`, the auth secret generation the key material is now wrapped under (absent from older auth packages):
    * `ember keys rotate --auth-secret` deletes older generations only once it names the new one. `rotationId` (one per
    * CLI run) makes it idempotent: an id already applied answers the recorded answer (`replayed`) and mints nothing.
+   *
+   * `emergency` (`POST /api/_ember/keys/rotate-emergency`, docs/design/auth-refresh.md §4.3): also deletes the retired
+   * keys, replaces the grant key and empties the refresh spill; the answer confirms it (`emergency: true`, `deletedKids`,
+   * `grantKid`; `embeddedJwksStale`: the Worker's `EMBER_AUTH_JWKS` still lists them). An older auth package ignores
+   * the option (a plain rotation) and answers without `emergency`: the endpoint and the CLI fail on that.
    */
-  rotateKeys?(env: EmberEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
+  rotateKeys?(
+    env: EmberEnv,
+    o?: { rotationId?: string; emergency?: boolean },
+  ): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first"; emergency?: true; deletedKids?: string[]; grantKid?: string; embeddedJwksStale?: true }>;
   /**
    * `POST /api/_ember/keys/rotate-once` (`ember keys rotate`): `rotateKeys` with its rotation id required and applied
    * once, through an Auth DO method an older auth package lacks (so nothing is minted by a handler that would ignore the
@@ -90,6 +98,11 @@ export interface EmberAuthHook {
    * wrapped under (docs/design/auth-refresh.md §4.3).
    */
   status?(env: EmberEnv): Promise<{ grantKey: "ok" | "unreadable" | "absent"; wrappedUnder: number | null }>;
+  /**
+   * `GET /api/_ember/keys/rotate-emergency` (`ember keys rotate --jwt --emergency --resume`): the Auth DO's current
+   * public JWKS, read from it, never from a cached copy (an isolate's, or a cache in front of `/api/auth/jwks`).
+   */
+  jwks?(env: EmberEnv): Promise<{ keys: Array<Record<string, unknown>>; order?: "newest-first" }>;
   /**
    * Remote auth (`remoteAuth`: SSO, or the backend an app is moving from, PLAN §22 L14): where users, sessions and
    * signing keys live. The admin endpoints answer `no_local_auth` naming it, and the dashboard shows that.

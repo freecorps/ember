@@ -53,9 +53,11 @@ export {
   EmberAuthClient,
   bindEmberAuth,
   createEmberAuthClient,
+  memoryGrantStore,
   type AuthState,
   type AuthUser,
   type EmberAuthClientOptions,
+  type GrantStore,
 } from "./auth.ts";
 export { useEmberAuthToken, type UseEmberAuthTokenResult } from "./hooks.ts";
 export { pushEnvironment, registerForPush, type AndroidChannel, type NotificationCategory, type RegisterForPushOptions, type RegisterForPushResult } from "./push.ts";

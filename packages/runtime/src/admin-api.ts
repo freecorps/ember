@@ -22,7 +22,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 23;
+export const ADMIN_API_LEVEL = 24;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -132,6 +132,11 @@ export const ADMIN_FEATURES = [
   // name with the shard name as cursor; `capabilities` answers `directory` (advisory, read with no RPC)
   "shards-kinds-all",
   "capabilities-directory",
+  // level 24 (#217 b4): `POST keys/rotate-emergency` with `{ emergency: true }`: the JWT keys deleted (not only
+  // retired), the grant key replaced and the refresh spill emptied (docs/design/auth-refresh.md §4.3); answers 502
+  // `emergency_unconfirmed` when the auth package did not confirm it. `ember keys rotate --jwt --emergency` refuses a
+  // runtime that does not list it
+  "keys/rotate-emergency",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -874,6 +879,73 @@ async function handleShardsQuarantine(request: Request, url: URL, deps: AdminDep
 }
 
 /** The `no_local_auth` message: with remote auth it names where users, sessions and keys live. */
+/**
+ * `POST keys/rotate-emergency` (`ember keys rotate --jwt --emergency`, #217 b4, docs/design/auth-refresh.md §4.3): the
+ * body is `{ emergency: true }` and nothing else. Never degrades silently to a plain rotation: an answer without
+ * `emergency: true` (an older auth package ignores the option; a newer one throws when its Auth DO did not confirm) is
+ * a 502, which tells the operator the old keys may still be published.
+ */
+async function rotateEmergencyEndpoint(request: Request, deps: AdminDeps): Promise<Response> {
+  if (request.method === "GET") return currentJwksEndpoint(deps);
+  if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST (GET: the Auth DO's current keys)");
+  const auth = deps.config.auth;
+  if (!auth?.rotateKeys || auth.remote) return deps.error(404, "no_local_auth", noLocalAuth(deps.config, "nothing to rotate"));
+  const text = await readLimitedText(request, 1024);
+  let body: unknown = null;
+  try {
+    body = text === null ? null : JSON.parse(text);
+  } catch {
+    body = null;
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body) || (body as { emergency?: unknown }).emergency !== true || Object.keys(body).length !== 1) {
+    return deps.error(400, "bad_request", "the body must be { emergency: true }");
+  }
+  const unconfirmed = (why: string) =>
+    deps.error(502, "emergency_unconfirmed", `the emergency rotation was not confirmed (${why}): at most a plain rotation ran and the old keys may still be published; update @freecorps/ember-auth and redeploy`);
+  let r: Awaited<ReturnType<NonNullable<EmberConfig["auth"]>["rotateKeys"] & {}>>;
+  try {
+    // Called on the hook (never detached): an implementation may read `this`.
+    r = await auth.rotateKeys(deps.env, { emergency: true });
+  } catch (e) {
+    // `@freecorps/ember-auth`'s `EmergencyUnconfirmed` (its `code`, never its message).
+    if ((e as { code?: unknown }).code === "emergency_unconfirmed") return unconfirmed("the Auth DO answered without emergency: true");
+    return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
+  }
+  if (r.emergency !== true || !Array.isArray(r.deletedKids)) return unconfirmed("this @freecorps/ember-auth ignores the option");
+  return deps.json({
+    ok: true,
+    emergency: true,
+    deletedKids: r.deletedKids,
+    ...(typeof r.grantKid === "string" ? { grantKid: r.grantKid } : {}),
+    kids: r.keys.map((k) => k.kid),
+    keys: r.keys,
+    ...(typeof r.wrappedUnder === "number" ? { wrappedUnder: r.wrappedUnder } : {}),
+    ...(r.order === "newest-first" ? { order: "newest-first" } : {}),
+  });
+}
+
+/**
+ * `GET /api/_ember/keys/rotate-emergency` (same feature, `keys/rotate-emergency`): the Auth DO's current public JWKS
+ * (`EmberAuthHook.jwks`), the source `ember keys rotate --jwt --emergency --resume` rewrites `EMBER_AUTH_JWKS` from.
+ * Authenticated and `no-store`: never the public `/api/auth/jwks`, which an isolate answers from its copy and a cache
+ * in front may keep for its `max-age`.
+ */
+async function currentJwksEndpoint(deps: AdminDeps): Promise<Response> {
+  const auth = deps.config.auth;
+  if (!auth || auth.remote || (!auth.rotateKeys && !auth.jwks)) return deps.error(404, "no_local_auth", noLocalAuth(deps.config, "no keys here"));
+  if (!auth.jwks) return deps.error(501, "jwks_read_unsupported", "this @freecorps/ember-auth cannot read the Auth DO's current keys: update it and redeploy");
+  let set: Awaited<ReturnType<NonNullable<EmberConfig["auth"]>["jwks"] & {}>>;
+  try {
+    // Called on the hook (never detached): an implementation may read `this`.
+    set = await auth.jwks(deps.env);
+  } catch (e) {
+    return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
+  }
+  const res = deps.json({ ok: true, keys: set.keys, ...(set.order === "newest-first" ? { order: "newest-first" } : {}) });
+  res.headers.set("cache-control", "no-store");
+  return res;
+}
+
 export function noLocalAuth(config: EmberConfig, what: string): string {
   const from = config.auth?.remote?.from;
   return from
@@ -1165,6 +1237,7 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
     return deps.json({ ok: true, vars: names });
   }
   if (p === "/api/_ember/replicas" || p === "/api/_ember/replicas/resync") return replicasEndpoint(request, url, deps);
+  if (p === "/api/_ember/keys/rotate-emergency") return rotateEmergencyEndpoint(request, deps);
   if (!p.startsWith("/api/_ember/auth/")) return null;
   if (p === "/api/_ember/auth/revoke-sockets") return revokeSocketsEndpoint(request, deps);
   if (p === "/api/_ember/auth/status") {

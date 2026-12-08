@@ -57,6 +57,12 @@ export interface FakeServerOptions {
   mutations?: Record<string, FakeMutation>;
   /** token -> identity (null = invalid). Default: token "user:<subject>" or "user:<subject>:<exp>". */
   verify?: (token: string) => FakeIdentity | null;
+  /**
+   * Tokens refused as revoked (`revokeSockets` on the runtime, auth-refresh.md §5.1): a `hello`/`auth` with one is
+   * refused with `revoked: true`, and so is an HTTP call (400 for a query or mutation, 401 for an action, each entry
+   * of a batch). Default: none.
+   */
+  revoked?: (token: string) => boolean;
   /** Strict decoder for client frames (e.g. the runtime's `decodeClientMessage`); throws on bad frames. */
   decodeClientMessage?: (raw: string) => ClientMessage;
   /** Change-log length kept for resume. Default 256. */
@@ -284,7 +290,15 @@ export class FakeEmberServer {
     const json = (b: unknown, status = 200) => new Response(stringify(b), { status, headers: { "content-type": "application/json" } });
     let identity: FakeIdentity | null = null;
     if (authorization?.startsWith("Bearer ")) {
-      identity = this.verify(authorization.slice(7));
+      const token = authorization.slice(7);
+      if (this.opts.revoked?.(token)) {
+        // As the runtime (#217 b4-1): a query's or mutation's refusal is a 400, an action's a 401, and a batch refuses
+        // each entry in a 200.
+        const refusal = { ok: false, error: { code: "unauthenticated", message: "access revoked: sign in again", revoked: true } };
+        if (url.pathname === "/api/query/batch" && this.opts.queryBatch) return json({ ok: true, results: (body as unknown as { queries: unknown[] }).queries.map(() => refusal) });
+        return json(refusal, url.pathname.startsWith("/api/action") ? 401 : 400);
+      }
+      identity = this.verify(token);
       if (!identity) return json({ ok: false, error: { code: "unauthenticated", message: "invalid token" } }, 401);
     }
     if (url.pathname === "/api/query/batch" && this.opts.queryBatch) {
@@ -368,6 +382,14 @@ export class FakeEmberServer {
     for (const s of this.open(shard)) {
       if (s.identity) s.identity = { ...s.identity, exp: 0 };
       if (notify) this.send(s, { t: "authExpired" });
+    }
+  }
+
+  /** As the runtime's `revokeSockets`: every socket (optionally of one shard) gets `authExpired` with `revoked: true`. */
+  revokeSockets(shard?: string): void {
+    for (const s of this.open(shard)) {
+      if (s.identity) s.identity = { ...s.identity, exp: 0 };
+      this.send(s, { t: "authExpired", revoked: true });
     }
   }
 
@@ -560,7 +582,7 @@ export class FakeEmberServer {
         if (ws.hello) return this.send(ws, { t: "err", code: "duplicate_hello", message: "hello already received" });
         if (msg.token !== undefined) {
           const id = this.verifyFresh(msg.token);
-          if (!id) this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token" });
+          if (!id) this.send(ws, this.refusal(msg.token));
           else ws.identity = id;
         }
         ws.clientId = msg.clientId;
@@ -624,7 +646,7 @@ export class FakeEmberServer {
         let id: FakeIdentity | null = null;
         if (msg.token !== null) {
           id = this.verifyFresh(msg.token);
-          if (!id) return this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token" });
+          if (!id) return this.send(ws, this.refusal(msg.token));
         }
         ws.identity = id;
         // Identity changed: every subscription of this socket is re-evaluated (new snap, or err for failing ones).
@@ -646,8 +668,15 @@ export class FakeEmberServer {
     return identity?.exp !== undefined && identity.exp * 1000 <= this.now();
   }
 
-  /** A verified, unexpired identity, or null. */
+  private refusal(token: string): ServerMessage {
+    return this.opts.revoked?.(token)
+      ? { t: "err", code: "unauthenticated", message: "access revoked: sign in again", revoked: true }
+      : { t: "err", code: "unauthenticated", message: "invalid token" };
+  }
+
+  /** A verified, unexpired identity, not revoked, or null. */
   private verifyFresh(token: string): FakeIdentity | null {
+    if (this.opts.revoked?.(token)) return null;
     const id = this.verify(token);
     return id && !this.expired(id) ? id : null;
   }
@@ -775,6 +804,9 @@ export class FakeEmberServer {
    */
   private publish(shard: ShardState, writes: Set<string>, origin?: { ws: FakeSocket; mid: Id }): void {
     for (const ws of this.open(shard.name)) {
+      // As the runtime (`deliverOne`): a socket whose token expired or was revoked gets nothing until its `auth`, which
+      // evaluates every subscription again.
+      if (this.expired(ws.identity)) continue;
       const changes: PatchChange[] = [];
       for (const sub of ws.subs.values()) {
         if (sub.reads && ![...sub.reads].some((t) => writes.has(t))) continue;

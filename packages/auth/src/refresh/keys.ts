@@ -55,7 +55,19 @@ export interface AuthKeyStatus {
  * Absent from an older Auth DO, whose keys come in table order: oldest first in a table no version with #298 touched,
  * the signing key first in one it did (`moveFirst`), so the CLI keeps both ends of such a set.
  */
-export type RotatedJwks = JSONWebKeySet & { wrappedUnder?: number; replayed?: true; order?: "newest-first" };
+export type RotatedJwks = JSONWebKeySet & {
+  wrappedUnder?: number;
+  replayed?: true;
+  order?: "newest-first";
+  /**
+   * `rotateJwks({ emergency: true })` (§4.3): the confirmation that the emergency rotation ran (an answer without it, from
+   * an older Auth DO or a lazy entry point that dropped the argument, is a failure), the kids it deleted and the new
+   * grant key's `kid` (absent when there was no grant key to replace).
+   */
+  emergency?: true;
+  deletedKids?: string[];
+  grantKid?: string;
+};
 
 /**
  * The Auth DO does not serve the Worker-side refresh (§3.2, D-b8): the Worker falls back to the DO path. The message
@@ -396,6 +408,12 @@ export function jwksReadLimit(options: BetterAuthOptions): number | null {
  */
 export const JWKS_ROWID_META = "jwks_rowid";
 /**
+ * `_ember_auth_meta` key, under `generateId: "serial"` only: the highest `jwks` rowid (the kid) an emergency rotation
+ * deleted (#217 b4). SQLite hands an emptied table's next row rowid 1 again, so Ember's adapter inserts a `jwks` key
+ * above it (`jwksRowidFloor`, the `rowidFloor` hook): a deleted kid never names a new key.
+ */
+export const JWKS_ID_FLOOR_META = "jwks_id_floor";
+/**
  * `_ember_auth_meta` key: the lowest `jwks` rowid every version that may run next has seen (#298). A key Ember's adapter
  * inserts below it (at the table's lowest rowid) lowers it when no row is above the mark (no other version has run
  * since every row was accounted for, so any that runs next sees the key; a Durable Object runs one version at a time),
@@ -576,6 +594,8 @@ const setMeta = (sql: SqlLike, key: string, v: number) => {
   if (readMeta(sql, key) !== v) sql.exec(`INSERT OR REPLACE INTO ${META} ("key", "value") VALUES (?, ?)`, key, String(v));
 };
 const maxRowid = (sql: SqlLike, n: JwksNames) => Number(one(sql, `SELECT MAX(rowid) AS r FROM ${qi(n.table)}`)?.r ?? 0);
+/** The rowid a new serial `jwks` key must go above (`JWKS_ID_FLOOR_META`); `null` for text ids or before any emergency. */
+export const jwksRowidFloor = (sql: SqlLike, n: JwksNames | null): number | null => (n?.idIsRowid ? readMeta(sql, JWKS_ID_FLOOR_META) : null);
 /**
  * At the end of a boot pass that completed (recovery included): every row is accounted for, so the mark is the table's
  * highest rowid (0 when empty) and the front its lowest (1 when empty). Each written only when it changes.
@@ -900,6 +920,57 @@ export async function rotateJwkRows(o: { sql: SqlLike; n: JwksNames; graceMs: nu
   await o.mint();
   settleJwks({ sql: o.sql, n, transaction: o.transaction });
   return r;
+}
+
+/**
+ * §4.3's emergency rotation: in one transaction, every live key retired (`k:` rows) and then every key row deleted
+ * (`kx:` rows: `/jwks` stops publishing them, isolates drop them at once), the grant key replaced by `grant` when one
+ * is stored (written without `prev`, so neither the retired `Kr` nor its envelope stays at rest; b1-13), and `extra`
+ * (the Auth DO empties the spill there: its rows and its folded pages together, or neither; b3-12); then one JWT signed
+ * through Better Auth (`mint`), which mints the new key since none is live, and the table settled. Answers the kids it
+ * deleted and the new grant `kid` when it replaced one.
+ */
+export async function emergencyJwkRows(o: {
+  sql: SqlLike;
+  n: JwksNames;
+  grant: { row: string; kid: string };
+  transaction: (fn: () => void) => void;
+  mint: () => Promise<unknown>;
+  extra?: () => void;
+  now?: number;
+}): Promise<{ deletedKids: string[]; grantKid?: string }> {
+  const n = withExpiry(o.n);
+  if (!n) throw new Error("auth: the jwks table has no expiresAt column");
+  let deletedKids: string[] = [];
+  let replaced = false;
+  o.transaction(() => {
+    retire(o.sql, n, iso(o.now ?? Date.now()), []);
+    deletedKids = allKids(o.sql, n);
+    // Serial ids: the table emptied would hand the mint rowid 1 again, a deleted kid; the adapter inserts above this.
+    if (n.idIsRowid) {
+      const max = maxRowid(o.sql, n);
+      if (max > (readMeta(o.sql, JWKS_ID_FLOOR_META) ?? 0)) setMeta(o.sql, JWKS_ID_FLOOR_META, max);
+    }
+    o.sql.exec(`DELETE FROM ${qi(n.table)}`);
+    lowerMark(o.sql, n);
+    // Any stored row, an unreadable one included (D-b12: the emergency rotation is its recovery).
+    replaced = one(o.sql, `SELECT 1 AS x FROM ${META} WHERE "key" = ?`, GRANT_KEYS_META) !== undefined;
+    if (replaced) o.sql.exec(`INSERT OR REPLACE INTO ${META} ("key", "value") VALUES (?, ?)`, GRANT_KEYS_META, o.grant.row);
+    o.extra?.();
+  });
+  await o.mint();
+  settleJwks({ sql: o.sql, n, transaction: o.transaction });
+  // Never confirmed with a deleted kid in the table (a `generateId` that repeats one, an adapter without the floor):
+  // isolates would take the new key for the deleted one, and the CLI would see the kid still listed.
+  const deleted = new Set(deletedKids);
+  const reused = allKids(o.sql, n).filter((k) => deleted.has(k));
+  // Committed: the old keys are gone. The caller must not read "nothing changed" into the failure (review N2).
+  if (reused.length) {
+    throw new Error(
+      `auth: the emergency rotation committed (every old key deleted), but its new key took a deleted kid (${reused.join(", ")}): an id generator that repeats ids (auth generateId); not confirmed. Make ids unique, redeploy, then run the emergency rotation again`,
+    );
+  }
+  return replaced ? { deletedKids, grantKid: o.grant.kid } : { deletedKids };
 }
 
 /**

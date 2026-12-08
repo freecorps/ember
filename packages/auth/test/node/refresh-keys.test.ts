@@ -26,6 +26,9 @@ import {
   generationOf,
   GrantKeyUnreadable,
   drainJwks,
+  emergencyJwkRows,
+  JWKS_ID_FLOOR_META,
+  jwksRowidFloor,
   JWKS_BATCH,
   JWKS_ROWID_META,
   JWKS_SIGNED_META,
@@ -163,6 +166,8 @@ function authDO(o: {
   findManyLimit?: number;
   /** A version before #298 on this database: no mark kept for the keys it mints (`noteJwksRowid`). */
   legacy?: boolean;
+  /** An adapter without the serial floor (`jwksRowidFloor`, #217): what the emergency's own check must catch. */
+  noFloor?: boolean;
 }) {
   const store = o.db ?? sqlite();
   const database = { ...(o.serial ? { generateId: "serial" as const } : {}), ...(o.findManyLimit !== undefined ? { defaultFindManyLimit: o.findManyLimit } : {}) };
@@ -177,7 +182,9 @@ function authDO(o: {
   const onCreate = (table: string, row: Record<string, unknown>) => {
     if (!o.legacy && names && table === names.table) noteJwksRowid(store.sql, names, row[names.id]);
   };
-  const options = resolveAuthOptions(config, { project: "acme", ...o.secrets, baseURL: ORIGIN, local: true, database: doSqliteAdapter(o.transactions ? store.transactional : store.executor, { onCreate }) });
+  // As the Auth DO: a serial key goes above the kids an emergency rotation deleted.
+  const rowidFloor = (table: string) => (!o.noFloor && names && table === names.table ? jwksRowidFloor(store.sql, names) : null);
+  const options = resolveAuthOptions(config, { project: "acme", ...o.secrets, baseURL: ORIGIN, local: true, database: doSqliteAdapter(o.transactions ? store.transactional : store.executor, { onCreate, rowidFloor }) });
   if (!o.db) {
     migrate(store.sql, options);
     store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
@@ -228,7 +235,7 @@ const NAMES = ["Ana", "Bo", "Zoë Ñandú", "李雷", "O'Brien \"Q\"", "x".repea
 const CLAIM_FUNCTIONS: Array<{ name: string; fn: Claims | undefined }> = [
   { name: "none", fn: undefined },
   { name: "role and nested", fn: (s) => ({ role: s.user.email.startsWith("a") ? "admin" : "member", meta: { tier: 2, tags: ["a", "é"] } }) },
-  { name: "every registered name", fn: (s) => ({ iss: "evil", sub: "someone-else", aud: "x", exp: 9_999_999_999, nbf: 1, iat: 1, jti: "j", kept: s.session.id.length }) },
+  { name: "every registered name", fn: (s) => ({ iss: "evil", sub: "someone-else", aud: "x", exp: 9_999_999_999, nbf: 1, iat: 1, jti: "j", sid: "another-session", kept: s.session.id.length }) },
   { name: "overrides a built-in", fn: (s) => ({ email: s.user.email.toUpperCase(), emailVerified: "maybe", n: null }) },
   { name: "org copy", fn: (s) => ({ orgCopy: (s.session.activeOrganizationId as string | null | undefined) ?? "none" }) },
 ];
@@ -289,6 +296,9 @@ describe("Worker minter = Better Auth's getJwtToken (differential, random sessio
         expect(payload).not.toHaveProperty("nbf");
         expect(payload).not.toHaveProperty("jti");
         expect(w).not.toHaveProperty("nbf");
+        // `sid` is Ember's (the session's id), whatever `claims` returns.
+        expect(typeof payload.sid).toBe("string");
+        expect(payload.sid).not.toBe("another-session");
         // Both verify against the JWKS Better Auth publishes.
         const set = createLocalJWKSet(await d.jwks());
         await expect(jwtVerify(doToken, set, { issuer, audience: issuer })).resolves.toBeTruthy();
@@ -917,6 +927,42 @@ describe("#298: more than 100 jwks rows", () => {
     const skid = decodeProtectedHeader(await s.token(sb)).kid;
     expect(ids(s).at(-1)).toBe(skid);
     expect(mark(s)).toBe(String(maxRowid(s)));
+  });
+
+  it("emergency rotation under serial ids (#217 b4): the new key never takes a deleted kid, twice over; an adapter without the floor is refused, never confirmed", async () => {
+    const s = authDO({ secrets: rotated(1), serial: true });
+    expect(pass(s)).toEqual({ retired: 0, pruned: 0, drained: 0 });
+    const sb = await s.signUp("serial-emergency@example.com", "Serial");
+    for (let i = 0; i < 3; i++) await s.rotate();
+    const emergency = () => emergencyJwkRows({ sql: s.store.sql, n: s.n!, grant: { row: "{}", kid: "g" }, transaction: s.store.transactionSync, mint: s.signJWT });
+    const deleted = new Set<string>();
+    for (let round = 0; round < 2; round++) {
+      const before = ids(s);
+      const r = await emergency();
+      expect([...r.deletedKids].sort()).toEqual([...before].sort());
+      for (const k of r.deletedKids) deleted.add(k);
+      const now = ids(s);
+      expect(now).toHaveLength(1);
+      expect(deleted.has(now[0]!)).toBe(false);
+      expect(Number(now[0])).toBe(Math.max(...[...deleted].map(Number)) + 1);
+      expect(s.store.sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, JWKS_ID_FLOOR_META).toArray()[0]?.value).toBe(String(Number(now[0]) - 1));
+      // It signs, and the next plain rotation appends above it.
+      expect(decodeProtectedHeader(await s.token(sb)).kid).toBe(now[0]);
+      expect(mark(s)).toBe(now[0]);
+    }
+    await s.rotate();
+    expect(ids(s).every((k) => !deleted.has(k))).toBe(true);
+
+    // Text ids: no floor kept (Better Auth's random ids).
+    const t = authDO({ secrets: rotated(1) });
+    await t.rotate();
+    await emergencyJwkRows({ sql: t.store.sql, n: t.n!, grant: { row: "{}", kid: "g" }, transaction: t.store.transactionSync, mint: t.signJWT });
+    expect(jwksRowidFloor(t.store.sql, t.n)).toBeNull();
+
+    // Without the floor SQLite hands rowid 1 again: the rotation throws instead of confirming.
+    const u = authDO({ secrets: rotated(1), serial: true, noFloor: true });
+    for (let i = 0; i < 2; i++) await u.rotate();
+    await expect(emergencyJwkRows({ sql: u.store.sql, n: u.n!, grant: { row: "{}", kid: "g" }, transaction: u.store.transactionSync, mint: u.signJWT })).rejects.toThrow(/committed \(every old key deleted\), but its new key took a deleted kid \(1\)/);
   });
 
   it("a table left by the truncated reads (rotations, then one key per signature): the first boot keeps the signing key and the keys /jwks published, deletes the rest; a rollback signs with the kept key", async () => {

@@ -2988,7 +2988,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!this.expiredNotified.has(sid)) {
       this.expiredNotified.add(sid);
       const ws = this.sockets.get(sid);
-      if (ws) this.send(ws, { t: "authExpired" });
+      if (ws) this.send(ws, this.authExpiredFrame(att.identity));
     }
     return true;
   }
@@ -4488,7 +4488,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // An expired (or revoked) token never runs anything anonymously: the frame is refused until the client sends `auth`.
     if ((msg.t === "sub" || msg.t === "mut" || msg.t === "q") && (isExpired(att.identity) || this.isRevoked(att.identity))) {
       const error = { code: "auth_expired", message: "the token expired; send {t:\"auth\"} with a fresh one" };
-      this.send(ws, { t: "authExpired" });
+      this.send(ws, this.authExpiredFrame(att.identity));
       if (msg.t === "mut") this.send(ws, { t: "mres", mid: msg.mid, ok: false, error });
       else if (msg.t === "q") this.send(ws, { t: "qres", qid: msg.qid, ok: false, error });
       else this.send(ws, { t: "err", ...error, qid: msg.qid });
@@ -4511,8 +4511,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
         let verified: Identity | null = null;
         if (msg.token !== undefined) {
-          verified = await this.verify(msg.token);
-          if (!verified) this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token" });
+          const v = await this.verifyToken(msg.token);
+          verified = v.identity;
+          if (!verified) this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
         }
         // Read after the await: a revocation may have marked this socket meanwhile, and must not be written over.
         const current = ws.deserializeAttachment() as Attachment;
@@ -4610,9 +4611,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // `token: null` = sign out: the socket continues anonymously.
         let identity: Identity | null = null;
         if (msg.token !== null) {
-          identity = await this.verify(msg.token);
+          const v = await this.verifyToken(msg.token);
+          identity = v.identity;
           if (!identity) {
-            this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token" });
+            this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
             return;
           }
         }
@@ -4672,16 +4674,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** The auth hook's background work (the JWKS refresh after its TTL) outlives the event that started it. */
   private readonly waitUntil = (p: Promise<unknown>): void => this.ctx.waitUntil(p);
 
-  /** A verified, unexpired identity, or null. */
-  private async verify(token: string): Promise<Identity | null> {
+  /**
+   * A verified, unexpired, unrevoked identity, or null; `revoked` when a remembered revocation (`revokeSockets`) refused
+   * it (#217 b4: the refusal says so, and the client asks for a fresh token).
+   */
+  private async verifyToken(token: string): Promise<{ identity: Identity | null; revoked: boolean }> {
     const hook = this.cfg.auth;
-    if (!hook) return null;
+    if (!hook) return { identity: null, revoked: false };
     try {
       const identity = (await hook.verify(token, { waitUntil: this.waitUntil })) ?? null;
-      return isExpired(identity) || this.isRevoked(identity) ? null : identity;
+      if (isExpired(identity)) return { identity: null, revoked: false };
+      if (this.isRevoked(identity)) return { identity: null, revoked: true };
+      return { identity, revoked: false };
     } catch {
-      return null;
+      return { identity: null, revoked: false };
     }
+  }
+
+  /** `authExpired`, marked `revoked` when a remembered revocation, not only the token's expiry, refuses `identity`. */
+  private authExpiredFrame(identity: Identity | null): ServerMessage {
+    return this.isRevoked(identity) ? { t: "authExpired", revoked: true } : { t: "authExpired" };
   }
 
   /** Clients may only call public functions of the right type (internal ones are for the scheduler and crons). */
@@ -5092,7 +5104,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const expired: Attachment = { ...rest, identity: { ...att.identity, exp: 0 } };
       this.saveAttachment(ws, expired);
       this.expiredNotified.add(att.sid);
-      this.send(ws, { t: "authExpired" });
+      this.send(ws, { t: "authExpired", revoked: true });
     }
     return { sockets: reached };
   }
@@ -5126,7 +5138,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** For the Worker before it runs an action as `identity`: the refusal when this shard holds it as revoked. */
-  async checkIdentity(shard: string, identity: Identity): Promise<{ code: string; message: string } | null> {
+  async checkIdentity(shard: string, identity: Identity): Promise<{ code: string; message: string; revoked?: true } | null> {
     this.setShardName(shard);
     // A refused shard runs nothing, and an action on it would run the new code against it: refused before it starts.
     // (RuntimeSchemaTooNew: `_ember_revoked` belongs to a newer runtime, so the revocation cannot be checked either.)
@@ -5135,8 +5147,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** The refusal for a revoked identity on an RPC call (HTTP and actions pass identities the Worker verified). */
-  private checkRevoked(identity: Identity | null): { code: string; message: string } | null {
-    return this.isRevoked(identity) ? { code: "unauthenticated", message: "access revoked: sign in again" } : null;
+  private checkRevoked(identity: Identity | null): { code: string; message: string; revoked?: true } | null {
+    // `revoked` (#217 b4): the client retries with a fresh token rather than a refresh that may predate the revocation.
+    return this.isRevoked(identity) ? { code: "unauthenticated", message: "access revoked: sign in again", revoked: true } : null;
   }
 
   /** `id`: the job id, or null when its dedup key / id is already taken. */

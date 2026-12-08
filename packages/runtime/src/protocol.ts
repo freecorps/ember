@@ -85,8 +85,13 @@ export type ServerMessage =
   | { t: "mres"; mid: Id; ok: true; value: unknown; version: number }
   | { t: "mres"; mid: Id; ok: false; error: WireError }
   /** `ch` (feature "ephemeral"): a refused `pub`, or an update of a channel the socket stays in (`ref`: the frame's). */
-  | { t: "err"; code: string; message: string; data?: unknown; kind?: "app"; qid?: Id; ch?: string; ref?: number }
-  | { t: "authExpired" }
+  /** `revoked` (#217 b4): a `hello` or `auth` token refused by a revocation (`revokeSockets`), not as invalid. */
+  | { t: "err"; code: string; message: string; data?: unknown; kind?: "app"; qid?: Id; ch?: string; ref?: number; revoked?: true }
+  /**
+   * `revoked` (#217 b4): a revocation (`revokeSockets`), not the token's expiry, caused it: a client asks its fetcher for
+   * a fresh token (`AuthTokenFetcher({ fresh: true })`), since a refresh may hand back one issued before the revocation.
+   */
+  | { t: "authExpired"; revoked?: true }
   /** Feature "ephemeral": the answer to `join` (every member, the socket's own `self` included). */
   | { t: "joined"; ch: string; self: string; members: ChannelMember[]; ref?: number }
   /** Feature "ephemeral": members that joined (or changed state or user) and members that left. */

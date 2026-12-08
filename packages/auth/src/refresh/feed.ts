@@ -340,6 +340,16 @@ export function dropFeed(sql: SqlLike, transaction: (fn: () => void) => void): b
   return true;
 }
 
+/**
+ * §4.3's emergency rotation empties the spill as a whole: its rows and its folded pages (whose `ix` are under the
+ * retired `Kf`), in the caller's transaction, so neither is ever emptied without the other. A spill left as folded
+ * pages without rows would announce `spill: { from, to }` over an empty filter. No-op when the feed is not installed.
+ */
+export function emptySpill(sql: SqlLike): void {
+  const tables = sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)`, SPILL_TABLE, FOLDED_TABLE).toArray();
+  for (const r of tables) sql.exec(`DELETE FROM ${q(String(r.name))}`);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Safe point (§3.2, D-b7)
 

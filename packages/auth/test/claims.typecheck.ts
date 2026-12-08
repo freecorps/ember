@@ -60,6 +60,8 @@ assert<Equal<Rec["sid"], string>>();
 assert<Equal<Rec["anything"], unknown>>();
 
 // Registered JWT names returned by `ember.claims` are dropped (definePayload drops them at runtime too, #217).
-const registered = defineAuth({ ember: { claims: () => ({ iss: "x", sub: "y", aud: "z", exp: 1, nbf: 1, iat: 1, jti: "j", tier: "gold" as string }) } });
+// So is `sid`, which Ember owns (#217 b4): the session's id stays a string.
+const registered = defineAuth({ ember: { claims: () => ({ iss: "x", sub: "y", aud: "z", exp: 1, nbf: 1, iat: 1, jti: "j", sid: 2, tier: "gold" as string }) } });
 assert<Equal<keyof ClaimsOf<typeof registered>, keyof Session | "tier">>();
 assert<Equal<ClaimsOf<typeof registered>["tier"], string | undefined>>();
+assert<Equal<ClaimsOf<typeof registered>["sid"], string>>();

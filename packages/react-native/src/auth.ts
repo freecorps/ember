@@ -14,6 +14,13 @@
  * `fetchToken()` while one is in flight waits for it — Better Auth's jwt plugin answers `get-session` with a fresh JWT
  * in `set-auth-jwt`, so the app start (validate the stored session, then the socket asks for a token) is one request
  * instead of two. Without that header, `/token` is called as before.
+ *
+ * Grants (auth-refresh.md §2.4, §5.1): a server running Worker refresh answers `/token` and `/get-session` with a
+ * grant in `set-auth-grant`; it is kept (`grantStore`, in memory by default) and sent back on `/token` as
+ * `x-ember-grant`, so the Worker mints without the Auth DO. An empty `set-auth-grant` (on any answer: the caller's own
+ * write) drops the grant and the cached JWT, and a `/token` answer sent before it is discarded. `fetchToken({ fresh:
+ * true })` (what `EmberClient` asks after a `revoked` refusal) skips the cache and sends `x-ember-grant: none`, once
+ * a grant was received. Against a server that sends no grant none of this runs.
  */
 import type { EmberClient } from "@freecorps/ember-client";
 import { base64ToBytes } from "@freecorps/ember-values";
@@ -52,7 +59,38 @@ export interface EmberAuthClientOptions {
   /** Validate the stored session (`get-session`) right after loading it. Default true. */
   validateOnLoad?: boolean;
   now?: () => number;
+  /**
+   * Where the grant `set-auth-grant` brings is kept. Default: memory (the launch's `/get-session` brings one). A grant
+   * is not a credential, so it needs no SecureStore. `false`: never keep or send one.
+   */
+  grantStore?: GrantStore | false;
+  /**
+   * When `x-ember-grant` is sent: `"same-origin"` (default) on native and when the page's origin is the deployment's
+   * (Expo web), `"always"` (a cross-origin app whose CORS allows `x-ember-grant` and exposes `set-auth-grant`), or
+   * `"never"`. On the web a network or CORS failure with the header is retried once without it, which then stops.
+   */
+  grantHeader?: "same-origin" | "always" | "never";
 }
+
+/** Where `EmberAuthClient` keeps its grant (auth-refresh.md §2.4). */
+export interface GrantStore {
+  get(): Promise<string | null>;
+  set(grant: string): Promise<void>;
+  clear(): Promise<void>;
+}
+
+/** The default `GrantStore`: the grant lives as long as the process. */
+export function memoryGrantStore(): GrantStore {
+  let g: string | null = null;
+  return {
+    get: async () => g,
+    set: async (grant) => void (g = grant),
+    clear: async () => void (g = null),
+  };
+}
+
+/** How many `/token` answers a run of resets may discard before `fetchToken` takes the last one as is. */
+const MAX_RESET_REMINTS = 3;
 
 export class AuthError extends Error {
   constructor(
@@ -103,7 +141,22 @@ export class EmberAuthClient {
   private readonly now: () => number;
   private sessionToken: string | null = null;
   private jwt: { token: string; exp: number | null } | null = null;
+  /** Requests numbered as sent, and the number of the one whose JWT is cached: an older answer never replaces a newer one. */
+  private jwtSeq = 0;
+  private jwtApplied = 0;
   private jwtInFlight: Promise<string | null> | null = null;
+  /** The mint `jwtInFlight` is, when it is a `fresh` one (a plain call may join it; a fresh call joins only it). */
+  private jwtInFlightFresh = false;
+  private readonly grants: GrantStore | null;
+  private grant: string | null = null;
+  /** A grant came from this server once: only then is `x-ember-grant: none` sent (§5.1's gate). */
+  private grantSeen = false;
+  /** Bumped by every reset (`set-auth-grant` empty): a `/token` answer sent under an older one is discarded. */
+  private resetGen = 0;
+  /** `x-ember-grant` is not sent (the option, or after a failure on the web). */
+  private grantHeaderOff: boolean;
+  /** The header's failure fallback runs (web only: native fetch has no CORS, and an offline phone must keep its grant). */
+  private readonly grantHeaderFallback: boolean;
   /** The `/get-session` in flight, and the session token it was sent with. */
   private sessionInFlight: { token: string; p: Promise<{ user: AuthUser; session: Record<string, unknown> } | null> } | null = null;
   private state: AuthState = { status: "loading", user: null };
@@ -119,6 +172,12 @@ export class EmberAuthClient {
     const f = opts.fetch ?? globalThis.fetch;
     this.fetchImpl = (input, init) => f(input, init);
     this.now = opts.now ?? Date.now;
+    this.grants = opts.grantStore === false ? null : (opts.grantStore ?? memoryGrantStore());
+    const page = (globalThis as { location?: { origin?: unknown } }).location?.origin;
+    const web = typeof page === "string" && page !== "null";
+    const mode = opts.grantHeader ?? "same-origin";
+    this.grantHeaderOff = !this.grants || mode === "never" || (mode === "same-origin" && web && page !== new URL(url).origin);
+    this.grantHeaderFallback = web;
     this.loaded = this.load();
   }
 
@@ -130,6 +189,10 @@ export class EmberAuthClient {
       t = null;
     }
     this.sessionToken = t;
+    if (t && this.grants) {
+      this.grant = await this.grants.get().catch(() => null);
+      if (this.grant) this.grantSeen = true;
+    }
     this.setState(t ? { status: "signedIn", user: null } : { status: "signedOut", user: null });
     // In flight before `ready()` resolves: a `fetchToken()` made meanwhile waits for it (and its `set-auth-jwt`).
     if (t && this.opts.validateOnLoad !== false) void this.sharedSession(t).catch(() => undefined);
@@ -168,6 +231,11 @@ export class EmberAuthClient {
     this.jwt = null;
     this.jwtInFlight = null;
     this.sessionInFlight = null;
+    // A grant belongs to its session.
+    if (changed && this.grant !== null) {
+      this.grant = null;
+      void this.grants?.clear().catch(() => undefined);
+    }
     if (token) await this.store.set(token);
     else await this.store.clear().catch(() => undefined);
     // Still this session (no sign-out or other sign-in while the store wrote) and no JWT fetched for it meanwhile.
@@ -179,8 +247,15 @@ export class EmberAuthClient {
   // ------------------------------------------------------------------------------------------- http
 
   /** Calls any Better Auth endpoint (`path` under the base path) with the bearer session token. */
-  async request<T = unknown>(path: string, init: { method?: string; body?: unknown; query?: Record<string, string> } = {}): Promise<{ status: number; data: T; headers: Headers }> {
+  async request<T = unknown>(path: string, init: { method?: string; body?: unknown; query?: Record<string, string>; fresh?: boolean } = {}): Promise<{ status: number; data: T; headers: Headers }> {
+    const { status, data, headers } = await this.exchange<T>(path, init);
+    return { status, data, headers };
+  }
+
+  /** `request`, plus `resetHere`: this answer carried the reset (an empty `set-auth-grant`) it applied. */
+  private async exchange<T>(path: string, init: { method?: string; body?: unknown; query?: Record<string, string>; fresh?: boolean }): Promise<{ status: number; data: T; headers: Headers; resetHere: boolean; seq: number }> {
     await this.loaded;
+    const seq = ++this.jwtSeq;
     const method = init.method ?? (init.body === undefined ? "GET" : "POST");
     const headers: Record<string, string> = { accept: "application/json" };
     if (init.body !== undefined) headers["content-type"] = "application/json";
@@ -189,11 +264,22 @@ export class EmberAuthClient {
     const qs = init.query ? "?" + new URLSearchParams(init.query).toString() : "";
     // The session this request runs as: a JWT in its answer is that session's, never the one signed in meanwhile.
     const sentSession = this.sessionToken;
-    const res = await this.fetchImpl(this.base + path + qs, {
-      method,
-      headers,
-      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-    });
+    // And the reset it was sent under: a grant or JWT in an answer sent before a reset predates the write.
+    const sentGen = this.resetGen;
+    // The grant goes on `/token` only; `fresh` sends `none` (the DO path), once this server sent a grant.
+    const grantValue = path !== "/token" || this.grantHeaderOff ? null : init.fresh ? (this.grantSeen ? "none" : null) : this.grant;
+    if (grantValue) headers["x-ember-grant"] = grantValue;
+    const send = () => this.fetchImpl(this.base + path + qs, { method, headers, ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) });
+    let res: Response;
+    try {
+      res = await send();
+    } catch (e) {
+      // A CORS refusal looks like a network failure: once without the header, which then stays off.
+      if (!grantValue || !this.grantHeaderFallback) throw e;
+      this.grantHeaderOff = true;
+      delete headers["x-ember-grant"];
+      res = await send();
+    }
     const text = await res.text();
     let data: any = null;
     try {
@@ -201,12 +287,47 @@ export class EmberAuthClient {
     } catch {
       data = text;
     }
+    const grant = res.headers.get("set-auth-grant");
+    // Empty, on any answer: the caller wrote its own rows. The grant and the cached JWT go (this answer's own JWT, below,
+    // was minted after the write), and a `/token` sent before this is discarded (`mintJwt`).
+    const resetHere = grant === "" && !!sentSession && sentSession === this.sessionToken;
+    if (resetHere) this.dropGrant();
+    // Current: no reset since it was sent but its own (which it postdates).
+    const current = sentSession !== null && sentSession === this.sessionToken && sentGen + (resetHere ? 1 : 0) === this.resetGen;
     const jwt = res.headers.get("set-auth-jwt");
-    if (jwt && sentSession && sentSession === this.sessionToken) this.jwt = { token: jwt, exp: jwtExpMs(jwt) };
+    if (jwt && current) this.cacheJwt(jwt, seq);
+    if (grant && res.ok && current && this.grants && (path === "/token" || path === "/get-session")) {
+      this.grant = grant;
+      this.grantSeen = true;
+      void this.grants.set(grant).catch(() => undefined);
+    } else if (grant === null && res.ok && current && path === "/token" && this.grant !== null) {
+      // A `/token` 200 that issued none (the mode off, a rollback, a claims payload too large for one): the held grant
+      // is not this session's latest, so it is not sent again.
+      this.grant = null;
+      void this.grants?.clear().catch(() => undefined);
+    }
     if (!res.ok) {
       throw new AuthError(res.status, String(data?.code ?? `HTTP_${res.status}`), String(data?.message ?? res.statusText ?? "auth request failed"));
     }
-    return { status: res.status, data: data as T, headers: res.headers };
+    return { status: res.status, data: data as T, headers: res.headers, resetHere, seq };
+  }
+
+  /** Caches `token` unless a request sent after `seq` already cached its own (a fresh mint that overtook a plain one). */
+  private cacheJwt(token: string, seq: number): boolean {
+    if (seq < this.jwtApplied) return false;
+    this.jwtApplied = seq;
+    this.jwt = { token, exp: jwtExpMs(token) };
+    return true;
+  }
+
+  private dropGrant(): void {
+    this.resetGen++;
+    // A mint in flight stays: it sees the new generation and mints again, so whoever waits on it gets the new claims.
+    this.jwt = null;
+    if (this.grant !== null) {
+      this.grant = null;
+      void this.grants?.clear().catch(() => undefined);
+    }
   }
 
   private async establish(r: { data: any; headers: Headers }): Promise<AuthUser | null> {
@@ -287,38 +408,53 @@ export class EmberAuthClient {
 
   /**
    * A short-lived JWT for Ember (`new EmberClient({ auth: authClient.fetchToken })`), or null when signed out.
-   * Concurrent calls share one request.
+   * Concurrent calls share one request. `{ fresh: true }` (what `EmberClient` asks after a `revoked` refusal) skips the
+   * cache and a plain mint in flight, and makes the Auth DO mint it (`x-ember-grant: none`, once a grant was received).
    */
-  fetchToken = async (): Promise<string | null> => {
+  fetchToken = async (opts?: { fresh?: boolean }): Promise<string | null> => {
     await this.loaded;
     if (!this.sessionToken) return null;
+    const wantFresh = opts?.fresh === true;
     const margin = this.opts.jwtRefreshMarginMs ?? 30_000;
-    const fresh = () => (this.jwt && (this.jwt.exp === null ? false : this.jwt.exp - margin > this.now()) ? this.jwt.token : null);
-    if (fresh()) return fresh();
-    if (this.jwtInFlight) return this.jwtInFlight;
+    const cached = () => (!wantFresh && this.jwt && (this.jwt.exp === null ? false : this.jwt.exp - margin > this.now()) ? this.jwt.token : null);
+    const joinable = () => (this.jwtInFlight && (!wantFresh || this.jwtInFlightFresh) ? this.jwtInFlight : null);
+    if (cached()) return cached();
+    if (joinable()) return joinable();
     // A `/get-session` in flight may bring one (`set-auth-jwt`): wait for it rather than asking `/token` too.
     const pending = this.sessionInFlight;
-    if (pending && pending.token === this.sessionToken) {
+    if (!wantFresh && pending && pending.token === this.sessionToken) {
       await pending.p.catch(() => undefined);
       if (!this.sessionToken) return null;
-      if (fresh()) return fresh();
-      if (this.jwtInFlight) return this.jwtInFlight;
+      if (cached()) return cached();
+      if (joinable()) return joinable();
     }
     const session = this.sessionToken;
-    const p: Promise<string | null> = this.mintJwt(session).finally(() => {
+    const p: Promise<string | null> = this.mintJwt(session, wantFresh).finally(() => {
       if (this.jwtInFlight === p) this.jwtInFlight = null;
     });
     this.jwtInFlight = p;
+    this.jwtInFlightFresh = wantFresh;
     return p;
   };
 
-  private async mintJwt(session: string): Promise<string | null> {
+  private async mintJwt(session: string, fresh: boolean): Promise<string | null> {
     try {
-      const r = await this.request<{ token?: string }>("/token");
-      const t = r.data?.token;
-      if (!t) throw new AuthError(r.status, "NO_TOKEN", "auth: /token returned no token");
-      if (session === this.sessionToken) this.jwt = { token: t, exp: jwtExpMs(t) };
-      return t;
+      for (let tries = 0; ; tries++) {
+        const gen = this.resetGen;
+        const r = await this.exchange<{ token?: string }>("/token", { fresh });
+        const t = r.data?.token;
+        if (!t) throw new AuthError(r.status, "NO_TOKEN", "auth: /token returned no token");
+        if (session !== this.sessionToken) return t;
+        // A reset arrived while it was in flight: its claims may predate the caller's write, so it is minted again; past
+        // the budget it is answered but never cached (the next call mints).
+        if (gen + (r.resetHere ? 1 : 0) !== this.resetGen) {
+          if (tries < MAX_RESET_REMINTS) continue;
+          return t;
+        }
+        // Overtaken: the newer JWT is the answer (never one minted before a revocation the newer one followed).
+        if (!this.cacheJwt(t, r.seq) && this.jwt) return this.jwt.token;
+        return t;
+      }
     } catch (e) {
       if (e instanceof AuthError && e.status === 401 && session === this.sessionToken) {
         await this.setSession(null, null);

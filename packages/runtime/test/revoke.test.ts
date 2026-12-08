@@ -136,4 +136,49 @@ describe("revokeSockets", () => {
     }
     c.close();
   });
+  it("#217 b4: every refusal caused by a revocation says `revoked: true`; expiry and a bad token do not", async () => {
+    const shard = "revoke:marked";
+    const old = sess("ana", "s1");
+    const c = await subscribed(shard, old);
+    // Plain expiry (a frame sent after it): `authExpired` without `revoked`.
+    const soon = await subscribed(shard, "soon:ana:300");
+    await sleep(350);
+    soon.send({ t: "sub", qid: 9, fn: "messages:list", args: { channel: "e" } });
+    expect(await soon.waitFor(is("authExpired"))).toEqual({ t: "authExpired" });
+    await revoker(shard).revokeSockets(shard, { claim: "sid", value: "s1" });
+    expect(await c.waitFor(is("authExpired"))).toEqual({ t: "authExpired", revoked: true });
+    // A refused `auth` frame and a refused `hello`.
+    c.send({ t: "auth", token: old });
+    expect(await c.waitFor(is("err", (m) => m.code === "unauthenticated"))).toMatchObject({ revoked: true });
+    const h = await connect(shard);
+    await hello(h, crypto.randomUUID(), old);
+    expect(await h.waitFor(is("err", (m) => m.code === "unauthenticated"))).toMatchObject({ revoked: true });
+    const bad = await connect(shard);
+    await hello(bad, crypto.randomUUID(), "expired:ana");
+    const refused = await bad.waitFor(is("err", (m) => m.code === "unauthenticated"));
+    expect((refused as { revoked?: unknown }).revoked).toBeUndefined();
+    // HTTP: the query's and mutation's refusal (400) and the action's (401) carry it; a bad token's 401 does not.
+    for (const kind of ["query", "mutation"] as const) {
+      const r = await api(kind, { fn: kind === "query" ? "messages:list" : "messages:send", args: { channel: "c", ...(kind === "mutation" ? { body: "x" } : {}) }, shard }, old);
+      expect(r.status).toBe(400);
+      expect(r.body).toMatchObject({ ok: false, error: { code: "unauthenticated", revoked: true } });
+    }
+    // The refused mutation never ran; sent again with a token from after the revocation (the client's fresh retry), it
+    // runs once.
+    const fresh = sess("ana", "s2");
+    const bodies = async () => ((await api("query", { fn: "messages:list", args: { channel: "c" }, shard }, fresh)).body.value as Array<{ body: string }>).map((m) => m.body);
+    expect(await bodies()).toEqual([]);
+    expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard }, fresh)).status).toBe(200);
+    expect(await bodies()).toEqual(["x"]);
+    const action = await SELF.fetch("http://ember/api/action", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${old}` },
+      body: JSON.stringify({ fn: "actions:ping", args: {}, shard }),
+    });
+    expect(action.status).toBe(401);
+    expect(await action.json()).toMatchObject({ ok: false, error: { code: "unauthenticated", revoked: true } });
+    const invalid = await api("query", { fn: "messages:list", args: { channel: "c" }, shard }, "expired:ana");
+    expect((invalid.body as { error?: { revoked?: unknown } }).error?.revoked).toBeUndefined();
+    for (const x of [c, soon, h, bad]) x.close();
+  });
 });

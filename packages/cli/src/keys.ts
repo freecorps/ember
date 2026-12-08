@@ -11,6 +11,19 @@
 //                  DO's answer. No sign-out. Every call of a run carries one rotation id, which the Auth DO applies
 //                  once, so a retry mints nothing; it goes to keys/rotate-once, which only that handler serves (an
 //                  older runtime answers 404 and mints nothing). A run mints at most one key.
+//   --jwt --emergency --yes
+//                  an incident (a key or the grant key exposed): POST /api/_ember/keys/rotate-emergency (admin feature
+//                  keys/rotate-emergency, checked first). The Auth DO deletes every JWT key (/api/auth/jwks stops
+//                  publishing them: tokens they signed stop verifying as verifiers refresh), replaces the grant key and
+//                  empties the refresh spill, and must answer `emergency: true` (an older one, or a lazy entry point
+//                  that drops the argument, does not: refused). EMBER_AUTH_JWKS is rewritten from the answer (a failure
+//                  to is an error that says how to finish: --resume), then /api/auth/jwks is polled (advisory: a warning
+//                  if a deleted kid is still listed; a 404 before any set: unchecked) (docs/design/auth-refresh.md §4.3).
+//                  Never retried: a second run is another emergency rotation.
+//   --jwt --emergency --resume
+//                  finishes one that committed (EMBER_AUTH_JWKS not rewritten): no rotation; EMBER_AUTH_JWKS rewritten
+//                  from the Auth DO's current keys (GET /api/_ember/keys/rotate-emergency: authenticated, no-store; never
+//                  the public /api/auth/jwks, which a cache may hold), then read again to check it.
 //   --files        new EMBER_STORAGE_SECRET generation (proxy-mode download URLs). No downtime.
 //   --auth-secret  new EMBER_AUTH_SECRET generation + a JWT key minted under it. Signs everybody out of cookie
 //                  sessions (they are signed with the old secret); generation 0 stays bound as Better Auth's legacy
@@ -40,6 +53,10 @@ export interface RotateOptions {
   adminToken: string;
   kinds: RotateKind[];
   yes?: boolean;
+  /** With `--jwt` only: the emergency rotation (`rotateEmergency`). */
+  emergency?: boolean;
+  /** With `emergency`: finish one that committed, rotating nothing (`resumeEmergency`). */
+  resume?: boolean;
   fetch?: typeof fetch;
   log?: (line: string) => void;
   sleep?: (ms: number) => Promise<void>;
@@ -76,7 +93,7 @@ async function putSecret(client: CfClient, worker: string, name: string, text: s
 }
 
 export interface RotateResult {
-  jwt?: { kids: string[]; jwksSecret: boolean; wrappedUnder?: number };
+  jwt?: { kids: string[]; jwksSecret: boolean; wrappedUnder?: number; emergency?: { deletedKids: string[]; grantKid?: string } };
   files?: { added: string; removed: string[] };
   authSecret?: { added: string; removed: string[] };
 }
@@ -87,6 +104,10 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   const f = o.fetch ?? fetch;
   const out: RotateResult = {};
   const kinds = new Set(o.kinds.length ? o.kinds : (["jwt"] as RotateKind[]));
+  if (o.emergency) {
+    if (kinds.size !== 1 || !kinds.has("jwt")) throw new Error("--emergency goes with --jwt alone (not --files or --auth-secret)");
+    return { jwt: await rotateEmergency(o, log, sleep, f) };
+  }
   if (kinds.has("auth-secret") && !o.yes) {
     throw new Error("--auth-secret signs every user out of cookie sessions (they are signed with the old secret); pass --yes to proceed");
   }
@@ -277,6 +298,235 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     }
   }
   return out;
+}
+
+/** The admin endpoint `--jwt --emergency` calls; the runtime lists it among its features (`capabilities`). */
+const EMERGENCY_FEATURE = "keys/rotate-emergency";
+/**
+ * Refusals of the emergency endpoint that come before any change (the token, the route, the body). Its 502
+ * `emergency_unconfirmed` (an unconfirmed DO) does too; another 502 (a proxy in front of the Worker) may come after.
+ */
+const BEFORE_ANY_CHANGE = new Set([400, 401, 403, 404, 405]);
+/** The command that finishes a committed emergency rotation without rotating again (`resumeEmergency`). */
+const RESUME = "ember keys rotate --jwt --emergency --resume";
+/**
+ * How to finish once the rotation committed but `EMBER_AUTH_JWKS` may still hold the deleted keys. Neither a deploy
+ * (it writes the secret only when the Worker has none) nor `ember env rm` (it refuses every `EMBER_*` name) does it.
+ */
+const resumeHint = (_url: string) =>
+  `run \`${RESUME}\` (with the same --env): it rotates nothing, and rewrites EMBER_AUTH_JWKS from the Auth DO's current keys (read through the admin API, never a cached /api/auth/jwks)`;
+
+/** `capabilities` lists `keys/rotate-emergency`, or the refusal (nothing changed). */
+async function checkEmergencyFeature(o: RotateOptions, f: typeof fetch, what: string): Promise<void> {
+  let features: unknown;
+  try {
+    const r = await f(apiUrl(o.url, "/api/_ember/capabilities"), { headers: { authorization: `Bearer ${o.adminToken}` } });
+    const body = (await r.json().catch(() => null)) as { ok?: unknown; features?: unknown; error?: { code?: string; message?: string } } | null;
+    if (!r.ok || !body?.ok) throw new Error(`${body?.error?.code ?? `HTTP ${r.status}`}${body?.error?.message ? `: ${body.error.message}` : ""}`);
+    features = body.features;
+  } catch (e) {
+    throw new Error(`keys rotate ${what}: the runtime's capabilities could not be read (${(e as Error).message}); nothing was changed`);
+  }
+  if (!Array.isArray(features) || !features.includes(EMERGENCY_FEATURE)) {
+    throw new Error(`keys rotate ${what}: this runtime does not serve ${EMERGENCY_FEATURE} (an older @freecorps/ember-runtime): update it and redeploy; nothing was changed`);
+  }
+}
+
+type JwksRead = { keys: Array<Record<string, unknown>>; order?: unknown } | { missing: true } | { failure: string };
+
+/**
+ * One read of the public `/api/auth/jwks`: its keys, `missing` on a 404, or why it could not be read. Advisory only (the
+ * isolates' convergence): an isolate answers it from its copy, and a cache in front may keep it for its `max-age`, so
+ * nothing is ever written from it. `no-cache` asks such a cache to revalidate.
+ */
+async function readPublicJwks(url: string, f: typeof fetch): Promise<JwksRead> {
+  try {
+    const jr = await f(apiUrl(url, "/api/auth/jwks"), { headers: { "cache-control": "no-cache" } });
+    if (jr.status === 404) return { missing: true };
+    const set = (await jr.json().catch(() => null)) as { keys?: unknown; order?: unknown } | null;
+    if (!jr.ok || !Array.isArray(set?.keys)) return { failure: `HTTP ${jr.status}` };
+    return { keys: set.keys as Array<Record<string, unknown>>, ...(set.order !== undefined ? { order: set.order } : {}) };
+  } catch (e) {
+    return { failure: (e as Error).message };
+  }
+}
+
+/**
+ * `/api/auth/jwks` polled until it lists none of `deleted`, up to 60 reads 1.5 s apart (every isolate's copy is at most
+ * 60 s old): advisory, a warning when it still lists one (an isolate not yet refreshed, or a cache in between), never
+ * the source of what is written. A 404 before any read gave a set (an app whose auth `basePath` or `jwks.jwksPath` is
+ * not the default) leaves it unchecked, with a warning; a 404 after one did is a failed read like any other.
+ */
+async function pollJwks(url: string, deleted: string[], log: (l: string) => void, sleep: (ms: number) => Promise<void>, f: typeof fetch, _what: string): Promise<{ unchecked: boolean; listed?: string[] }> {
+  let listed: string[] = deleted;
+  let failure = "";
+  let seen = false;
+  for (let i = 0; i < 60 && listed.length; i++) {
+    if (i > 0) await sleep(1500);
+    const read = await readPublicJwks(url, f);
+    if ("missing" in read && !seen) {
+      log(`  warning: ${url}/api/auth/jwks answered 404 (a custom auth basePath or jwksPath?): the public set could not be checked; check the app's own JWKS URL no longer lists ${deleted.join(", ")}`);
+      return { unchecked: true };
+    }
+    if (!("keys" in read)) {
+      failure = "missing" in read ? "HTTP 404" : read.failure;
+      continue;
+    }
+    seen = true;
+    const now = read.keys.map((k) => String(k.kid));
+    listed = deleted.filter((k) => now.includes(k));
+    failure = "";
+  }
+  if (listed.length) {
+    log(
+      `  warning: ${url}/api/auth/jwks still lists ${listed.join(", ")}${failure ? ` (last read: ${failure})` : ""} (an isolate not yet refreshed, or a cache in between; EMBER_AUTH_JWKS was written from the Auth DO, not from it): check it again, and redeploy if it persists`,
+    );
+    return { unchecked: false, listed };
+  }
+  if (deleted.length) log(`  jwt: ${url}/api/auth/jwks no longer lists the deleted keys.`);
+  return { unchecked: false };
+}
+
+/**
+ * `ember keys rotate --jwt --emergency --yes` (docs/design/auth-refresh.md §4.3). In order: refused without `--yes`;
+ * refused, nothing changed, against a runtime whose `capabilities` do not list `keys/rotate-emergency`; one call to
+ * the endpoint, never retried; success only when the answer confirms it (`emergency: true` and `deletedKids`, none of
+ * them still in its keys); `EMBER_AUTH_JWKS` rewritten from the answer's keys (every new isolate trusts that set for
+ * 15 min), and when it cannot be, an error naming `--resume`; then `/api/auth/jwks` polled until it lists no deleted
+ * kid (`pollJwks`).
+ */
+async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep: (ms: number) => Promise<void>, f: typeof fetch): Promise<NonNullable<RotateResult["jwt"]>> {
+  if (o.resume) return resumeEmergency(o, log, sleep, f);
+  if (!o.yes) {
+    throw new Error(
+      "--emergency deletes every JWT signing key (tokens they signed stop verifying, every signed-in client renews at the Auth DO once) and replaces the grant key: an incident step; pass --yes to proceed",
+    );
+  }
+  checkCredentialUrl(o.url);
+  await checkEmergencyFeature(o, f, "--emergency");
+  const auth = { authorization: `Bearer ${o.adminToken}` };
+  type Answer = { ok?: boolean; emergency?: unknown; deletedKids?: unknown; grantKid?: unknown; kids?: unknown; keys?: unknown; order?: unknown; error?: { code?: string; message?: string } };
+  let r: Response;
+  let body: Answer;
+  try {
+    r = await f(apiUrl(o.url, "/api/_ember/keys/rotate-emergency"), { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ emergency: true }) });
+    body = (await r.json().catch(() => ({}))) as Answer;
+  } catch (e) {
+    throw new Error(`keys rotate --emergency: the rotation did not answer (${(e as Error).message}); it may have committed: ${resumeHint(o.url)}, and lists their kids`);
+  }
+  if (!r.ok || !body.ok) {
+    const why = `${body.error?.code ?? `HTTP ${r.status}`}: ${body.error?.message ?? ""}`;
+    if (BEFORE_ANY_CHANGE.has(r.status) || (r.status === 502 && body.error?.code === "emergency_unconfirmed")) throw new Error(`keys rotate --emergency: ${why}`);
+    // Another failure may come after the commit (the mint after the delete, say): the old keys may be gone already.
+    // No read of the public set can tell: a cached one would show the old keys after a commit.
+    throw new Error(`keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o.url)}, and lists their kids`);
+  }
+  const deleted = Array.isArray(body.deletedKids) && body.deletedKids.every((k) => typeof k === "string") ? (body.deletedKids as string[]) : null;
+  if (body.emergency !== true || !deleted) {
+    throw new Error("keys rotate --emergency: the answer does not confirm the emergency rotation (an older Auth DO, or an entry point that dropped the argument): at most a plain rotation ran and the old keys may still be published; update @freecorps/ember-auth and redeploy");
+  }
+  const keys = Array.isArray(body.keys) ? (body.keys as Array<Record<string, unknown>>) : [];
+  const kids = keys.map((k) => String(k.kid));
+  const kept = deleted.filter((k) => kids.includes(k));
+  if (kept.length) throw new Error(`keys rotate --emergency: the answer still lists deleted kid(s) ${kept.join(", ")}: not confirmed`);
+  const grantKid = typeof body.grantKid === "string" ? body.grantKid : undefined;
+  log(`  jwt: emergency rotation: deleted ${deleted.length} key(s) (${deleted.join(", ") || "none"}); new signing key ${kids.join(", ")}${grantKid ? `; grant key replaced (${grantKid})` : ""}`);
+  let jwksSecret = false;
+  // Never "run it again" past this point: that is a second emergency rotation (the key just minted deleted, the grant key
+  // replaced again). `--resume` finishes it.
+  const committed = (why: string) => new Error(`keys rotate --emergency: the rotation committed, but ${why}: ${resumeHint(o.url)}; do not run the emergency rotation again`);
+  let names: string[];
+  try {
+    names = await secretNames(o.client, o.worker);
+  } catch (e) {
+    throw committed(`the Worker's secrets could not be listed (${(e as Error).message}), so EMBER_AUTH_JWKS (if it has one) still holds the deleted keys`);
+  }
+  if (names.includes("EMBER_AUTH_JWKS")) {
+    // Every new isolate trusts this set for 15 min: a deleted key in it keeps verifying there until it is rewritten.
+    const fit = keys.length ? embeddedJwks({ keys, order: body.order }) : null;
+    if (!fit?.text) throw committed("EMBER_AUTH_JWKS could not be rewritten from its answer (no key fits)");
+    try {
+      await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", fit.text);
+    } catch (e) {
+      throw committed(`EMBER_AUTH_JWKS could not be rewritten (${(e as Error).message})`);
+    }
+    jwksSecret = true;
+    log(`  jwt: EMBER_AUTH_JWKS rewritten from the Auth DO (${fit.kept} key${fit.kept === 1 ? "" : "s"})`);
+  }
+  // The public set: every isolate answers it from a copy at most 60 s old (`publicJwks`), the new version's from the
+  // rewritten secret.
+  await pollJwks(o.url, deleted, log, sleep, f, "--emergency");
+  log(`  jwt: Satellites that embed this JWKS (SSO) need a redeploy; every client's next refresh renews at the Auth DO once`);
+  return { kids, jwksSecret, emergency: { deletedKids: deleted, ...(grantKid ? { grantKid } : {}) } };
+}
+
+/**
+ * `ember keys rotate --jwt --emergency --resume`: finishes an emergency rotation that committed but could not rewrite
+ * `EMBER_AUTH_JWKS` (a failed secret write or listing, a lost answer). It rotates nothing: no call to the rotation
+ * endpoints. Refused, nothing changed, against a runtime without `keys/rotate-emergency`. The Auth DO is the source of
+ * truth after the commit, so the keys come from it, through the authenticated, `no-store` admin read
+ * `GET /api/_ember/keys/rotate-emergency` (`EmberAuthHook.jwks`), never from the public `/api/auth/jwks` (an isolate's
+ * copy, and `Cache-Control: public, max-age=300`: a cache in between could hand back the leaked keys). After the write,
+ * a second read must still hold every key written, or the secret is written again from it (a rotation meanwhile), at
+ * most 3 times.
+ */
+async function resumeEmergency(o: RotateOptions, log: (l: string) => void, _sleep: (ms: number) => Promise<void>, f: typeof fetch): Promise<NonNullable<RotateResult["jwt"]>> {
+  checkCredentialUrl(o.url);
+  await checkEmergencyFeature(o, f, "--emergency --resume");
+  const read = async (when: string) => {
+    let r: Response;
+    let body: { ok?: unknown; keys?: unknown; order?: unknown; error?: { code?: string; message?: string } } | null;
+    try {
+      r = await f(apiUrl(o.url, "/api/_ember/keys/rotate-emergency"), { headers: { authorization: `Bearer ${o.adminToken}`, "cache-control": "no-cache" } });
+      body = (await r.json().catch(() => null)) as typeof body;
+    } catch (e) {
+      throw new Error(`keys rotate --emergency --resume: the Auth DO's keys could not be read ${when} (${(e as Error).message}); nothing was changed`);
+    }
+    if (!r.ok || body?.ok !== true || !Array.isArray(body.keys)) {
+      throw new Error(`keys rotate --emergency --resume: the Auth DO's keys could not be read ${when} (${body?.error?.code ?? `HTTP ${r.status}`}${body?.error?.message ? `: ${body.error.message}` : ""}); nothing was changed`);
+    }
+    const keys = body.keys as Array<Record<string, unknown>>;
+    if (!keys.length) throw new Error(`keys rotate --emergency --resume: the Auth DO lists no key ${when}; nothing was changed`);
+    return { keys, ...(body.order !== undefined ? { order: body.order } : {}) };
+  };
+  let names: string[];
+  try {
+    names = await secretNames(o.client, o.worker);
+  } catch (e) {
+    throw new Error(`keys rotate --emergency --resume: the Worker's secrets could not be listed (${(e as Error).message}); nothing was changed`);
+  }
+  const set = await read("now");
+  const kids = set.keys.map((k) => String(k.kid));
+  log(`  jwt: the Auth DO's current keys: ${kids.join(", ")}`);
+  if (!names.includes("EMBER_AUTH_JWKS")) {
+    log(`  jwt: the Worker has no EMBER_AUTH_JWKS: nothing to rewrite (new isolates verify through the Auth DO)`);
+    return { kids, jwksSecret: false };
+  }
+  const write = async (from: { keys: Array<Record<string, unknown>>; order?: unknown }) => {
+    const fit = embeddedJwks({ keys: from.keys, order: from.order });
+    if (!fit.text) throw new Error(`keys rotate --emergency --resume: no key of the Auth DO's set fits in EMBER_AUTH_JWKS; nothing was written`);
+    const held = ((JSON.parse(fit.text) as { keys: Array<{ kid?: unknown }> }).keys ?? []).map((k) => String(k.kid));
+    try {
+      await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", fit.text);
+    } catch (e) {
+      throw new Error(`keys rotate --emergency --resume: EMBER_AUTH_JWKS could not be rewritten (${(e as Error).message}): run \`${RESUME}\` again (it rotates nothing)`);
+    }
+    log(`  jwt: EMBER_AUTH_JWKS rewritten from the Auth DO (${fit.kept} key${fit.kept === 1 ? "" : "s"}: ${held.join(", ")})`);
+    return held;
+  };
+  let written = await write(set);
+  // The secret never holds a key the Auth DO no longer has: a later read that drops one (a rotation meanwhile) is
+  // written instead, up to 3 times.
+  for (let i = 0; ; i++) {
+    const last = await read("after the rewrite");
+    const gone = written.filter((k) => !last.keys.some((x) => String(x.kid) === k));
+    if (!gone.length) break;
+    if (i === 3) throw new Error(`keys rotate --emergency --resume: the Auth DO keeps dropping keys EMBER_AUTH_JWKS holds (${gone.join(", ")}; rotations meanwhile?): run \`${RESUME}\` again once they stop`);
+    log(`  jwt: the Auth DO no longer has ${gone.join(", ")}: rewriting EMBER_AUTH_JWKS`);
+    written = await write(last);
+  }
+  log(`  jwt: a token a deleted key signed stops verifying in an isolate once it refreshes its key set (up to jwks.ttlMs, 15 min by default); Satellites that embed this JWKS (SSO) need a redeploy`);
+  return { kids, jwksSecret: true };
 }
 
 /**

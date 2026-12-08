@@ -5,6 +5,12 @@
 //   2. calls to /api/auth/* send it as `Authorization: Bearer <session token>`;
 //   3. GET /api/auth/token swaps it for a short JWT (5 minutes), which is what `EmberClient` sends to the Worker.
 // A 401 from /token means the session ended (signed out elsewhere, expired): we forget it. Any other failure throws.
+//
+// With Worker refresh (auth-refresh.md §2.4, §5.1), /token and /get-session also answer a grant in `set-auth-grant`:
+// we send it back on /token as `x-ember-grant`, so the Worker mints the JWT without the Auth DO. An empty
+// `set-auth-grant` (our own write: /update-user, /organization/set-active...) drops the grant and the cached JWT, and a
+// /token answer sent before it is discarded. `fetchToken({ fresh: true })`, which `EmberClient` asks after a `revoked`
+// refusal, skips the cache and sends `x-ember-grant: none` (the Auth DO mints it), once a grant was received.
 
 type Storage = { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
 
@@ -25,27 +31,49 @@ export function createAuth(opts: AuthOptions) {
   const listeners = new Set<() => void>();
   let session = opts.storage.getItem(KEY);
   let jwt: { token: string; expiresAt: number } | null = null;
+  let grant: string | null = null;
+  /** A grant came from this server once: only then does `fresh` send `none`. */
+  let grantSeen = false;
+  /** Bumped by every reset (an empty `set-auth-grant`). */
+  let resets = 0;
+  /** `/token` calls numbered as sent, and the number of the one whose JWT is cached (an older one never replaces it). */
+  let mints = 0;
+  let cached = 0;
 
   const set = (token: string | null) => {
     const changed = token !== session;
     session = token;
     jwt = null;
+    if (changed) grant = null; // a grant belongs to its session
     if (token) opts.storage.setItem(KEY, token);
     else opts.storage.removeItem(KEY);
     if (changed) for (const l of [...listeners]) l();
   };
 
-  async function call(path: string, body?: unknown) {
+  async function call(path: string, body?: unknown, grantHeader?: string | null) {
+    const sent = { session, resets };
     const res = await doFetch(`${opts.baseUrl}/api/auth${path}`, {
       method: body === undefined ? "GET" : "POST",
       headers: {
         ...(body === undefined ? {} : { "content-type": "application/json" }),
         ...(session ? { authorization: `Bearer ${session}` } : {}),
         ...(opts.origin ? { origin: opts.origin } : {}),
+        ...(grantHeader ? { "x-ember-grant": grantHeader } : {}),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const data = (await res.json().catch(() => null)) as { message?: string; token?: string; user?: { id: string } } | null;
+    const g = res.headers.get("set-auth-grant");
+    if (g === "" && sent.session === session) {
+      resets++;
+      grant = null;
+      jwt = null;
+    } else if (g && res.ok && (path === "/token" || path === "/get-session") && sent.session === session && sent.resets === resets) {
+      grant = g;
+      grantSeen = true;
+    } else if (g === null && res.ok && path === "/token" && sent.session === session && sent.resets === resets) {
+      grant = null; // a /token that issued none: the held grant is not the latest
+    }
     if (!res.ok) throw Object.assign(new Error(data?.message ?? `Request failed (${res.status})`), { status: res.status });
     return { data, token: res.headers.get("set-auth-token") };
   }
@@ -78,17 +106,31 @@ export function createAuth(opts: AuthOptions) {
      * server answered 401: the session ended). Any other failure (network, 5xx) throws: the client keeps the token it
      * has and tries again, and the identity does not change (null would read as a sign-out and lock the E2EE keys).
      */
-    async fetchToken(): Promise<string | null> {
+    async fetchToken(o?: { fresh?: boolean }): Promise<string | null> {
       if (!session) return null;
-      if (jwt && jwt.expiresAt - REFRESH_MARGIN_MS > Date.now()) return jwt.token;
+      if (!o?.fresh && jwt && jwt.expiresAt - REFRESH_MARGIN_MS > Date.now()) return jwt.token;
       const used = session;
       try {
-        const { data } = await call("/token");
-        const token = data?.token;
-        if (!token) return null;
-        const exp = (JSON.parse(atob(token.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))) as { exp: number }).exp;
-        if (used === session) jwt = { token, expiresAt: exp * 1000 };
-        return token;
+        for (let tries = 0; ; tries++) {
+          const before = resets;
+          const mine = ++mints;
+          const { data } = await call("/token", undefined, o?.fresh ? (grantSeen ? "none" : null) : grant);
+          const token = data?.token;
+          if (!token) return null;
+          // A reset arrived while it was in flight: its claims may predate our write, so it is minted again; past the
+          // budget it is answered but never cached (the next call mints).
+          if (before !== resets) {
+            if (tries < 3) continue;
+            return token;
+          }
+          const exp = (JSON.parse(atob(token.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))) as { exp: number }).exp;
+          if (used !== session) return token;
+          // A fresh mint sent later already answered: its JWT stays, and is the answer.
+          if (mine < cached && jwt) return jwt.token;
+          cached = mine;
+          jwt = { token, expiresAt: exp * 1000 };
+          return token;
+        }
       } catch (e) {
         if ((e as { status?: number }).status !== 401) throw e;
         if (used === session) set(null);

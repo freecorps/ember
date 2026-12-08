@@ -35,6 +35,7 @@ import {
 import {
   allKids,
   drainJwks,
+  emergencyJwkRows,
   GrantKeyUnreadable,
   jwksBootWarnings,
   jwksGraceMs,
@@ -51,6 +52,7 @@ import {
   missingKids,
   newestFirst,
   noteJwksRowid,
+  jwksRowidFloor,
   RefreshDisabled,
   rewrapKeys,
   rotateJwkRows,
@@ -65,10 +67,12 @@ import {
   type SecretConfig,
   type SigningKeyMemo,
 } from "./refresh/keys.ts";
+import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import { internalRefreshSettings, rotationDelayForTests } from "./refresh/test-flag.ts";
 import {
   buildPages,
   dropFeed,
+  emptySpill,
   feedCurrent,
   feedDDL,
   feedGap,
@@ -91,7 +95,7 @@ import {
 import { grantSubkeys } from "./refresh/mint.ts";
 import { buildSpillFilter } from "./refresh/spill.ts";
 import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
-import { answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
+import { answerIdentity, answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -174,8 +178,11 @@ export interface AuthRpc {
    * secret generation when it is older; answers the public JWKS and `wrappedUnder` (D-b12, `AuthKeyStatus`).
    * `rotationId` (`ember keys rotate`, one per run) makes it idempotent: an id already applied answers the recorded
    * answer (`replayed`) and mints nothing, so a retry never mints a second key (docs/design/auth-refresh.md §4.3).
+   * `emergency` (no rotation id): also deletes every retired key (`/jwks` stops publishing them), replaces the grant key
+   * and empties the spill, and answers `emergency: true` with `deletedKids` and `grantKid`; an answer without
+   * `emergency: true` (an older Auth DO) is a failure for the caller.
    */
-  rotateJwks(o?: { rotationId?: string }): Promise<RotatedJwks>;
+  rotateJwks(o?: { rotationId?: string; emergency?: boolean }): Promise<RotatedJwks>;
   /**
    * `rotateJwks({ rotationId })` with the id required: the method `keys/rotate-once` calls. An Auth DO of an older auth
    * package has no such method, so the call fails before anything is minted instead of rotating without the id.
@@ -304,11 +311,13 @@ export interface EmberAuth {
    * the secret generation the key material is wrapped under (the CLI's confirmation before it deletes older ones).
    * `rotationId`: idempotent per id (`AuthRpc.rotateJwks`); `replayed` when the id was already applied.
    */
-  rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean }): Promise<RotatedKeys>;
   /** `POST /api/_ember/keys/rotate-once`: `rotateKeys` with the id required, through `AuthRpc.rotateJwksOnce`. */
-  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
+  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<RotatedKeys>;
   /** `GET /api/_ember/auth/status`: the grant key's state and `wrappedUnder`. */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
+  /** `GET /api/_ember/keys/rotate-emergency`: the Auth DO's current public JWKS, read from it (`AuthRpc.getJwks`). */
+  jwks(env?: AuthEnv): Promise<OrderedJwks>;
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
   admin: {
     users(env: AuthEnv, q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
@@ -325,6 +334,16 @@ export interface EmberAuth {
    */
   fetchGated(request: Request, env?: AuthEnv): Promise<Response | null>;
 }
+
+/** A 200 of `route` that carries a JWT: `/token`, or `/get-session` with Better Auth's `set-auth-jwt`. */
+const mintsJwt = (route: string, response: Response) => route === "/token" || (route === "/get-session" && response.headers.has("set-auth-jwt"));
+/** An answer without the internal headers only `#handleRefresh` sets (one a hook set never passes through). */
+const withoutInternalHeaders = (r: Response): Response => {
+  const headers = new Headers(r.headers);
+  headers.delete(REFRESH_HEADER);
+  headers.delete(RESET_HEADER);
+  return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
+};
 
 /**
  * Whether the journal triggers in the database are exactly the ones `ddl` creates (same SQL text) and none it drops is
@@ -493,6 +512,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           onCreate: (table, row) => {
             const n = jwksTable;
             if (n && table === n.table) noteJwksRowid(ctx.storage.sql, n, row[n.id]);
+          },
+          rowidFloor: (table) => {
+            const n = jwksTable;
+            return n && table === n.table ? jwksRowidFloor(ctx.storage.sql, n) : null;
           },
         }),
         password,
@@ -740,12 +763,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * keep verifying) and the keys past that grace period are deleted (#298), then one JWT is signed, which mints the
      * new key (encrypted with the current secret).
      */
-    async rotateJwks(o: { rotationId?: string } = {}): Promise<RotatedJwks> {
+    async rotateJwks(o: { rotationId?: string; emergency?: boolean } = {}): Promise<RotatedJwks> {
       const id = typeof o?.rotationId === "string" ? o.rotationId : undefined;
+      const emergency = o?.emergency === true;
+      // An emergency rotation is never replayed: a retry runs another one (a second herd), never a silent no-op.
+      if (emergency && id !== undefined) throw new TypeError("rotateJwks: an emergency rotation takes no rotation id");
       // One rotation at a time per object: a retry with the same id (its first call's answer lost) waits for that call,
       // still in flight, then finds its key and mints nothing. Load-bearing as soon as a rotation yields to other events
       // (an async adapter, a `fetch`); `withRotationDelayForTests` makes it yield in the tests.
-      const run = this.#rotations.then(() => bounded(() => this.#rotateJwks(id)));
+      const run = this.#rotations.then(() => bounded(() => this.#rotateJwks(id, emergency)));
       this.#rotations = run.catch(() => undefined);
       return run;
     }
@@ -758,13 +784,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.rotateJwks({ rotationId });
     }
 
-    async #rotateJwks(rotationId: string | undefined): Promise<RotatedJwks> {
+    async #rotateJwks(rotationId: string | undefined, emergency: boolean): Promise<RotatedJwks> {
       const ctx = await this.auth.$context;
       const sql = this.ctx.storage.sql;
       const n = jwksNames(this.options);
       const graceMs = jwksGraceMs(this.options);
       const c = ctx.secretConfig as SecretConfig;
-      return rotateOnce({
+      let urgent: { deletedKids: string[]; grantKid?: string } | null = null;
+      const answer = await rotateOnce({
         sql,
         rotationId,
         kids: () => (n ? allKids(sql, n) : []),
@@ -773,13 +800,22 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         rotate: async () => {
           if (rotationDelay) await new Promise((r) => setTimeout(r, rotationDelay));
           if (!n) throw new Error("auth: no jwks table");
+          const mint = () => this.auth.api.signJWT!({ body: { payload: { sub: "ember:key-rotation" } } });
+          if (emergency) {
+            // §4.3: the key rows, the grant key and the spill (rows and folded pages) in one transaction. The new grant
+            // key is wrapped first (async), under the newest generation.
+            const grant = await newGrantKey(c);
+            urgent = await emergencyJwkRows({ sql, n, grant, transaction: (fn) => this.ctx.storage.transactionSync(fn), mint, extra: () => emptySpill(sql) });
+            console.warn(`ember: auth emergency key rotation: deleted ${urgent.deletedKids.length} JWT key(s)${urgent.grantKid ? ", replaced the grant key" : ""}, emptied the refresh spill (docs/design/auth-refresh.md §4.3)`);
+            return;
+          }
           // SQL, not `ctx.adapter.findMany` (#298): every live key, however many rows the table holds.
           await rotateJwkRows({
             sql,
             n,
             graceMs,
             transaction: (fn) => this.ctx.storage.transactionSync(fn),
-            mint: () => this.auth.api.signJWT!({ body: { payload: { sub: "ember:key-rotation" } } }),
+            mint,
           });
         },
         answer: async () => {
@@ -798,6 +834,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           return wrappedUnder === null ? ordered : { ...ordered, wrappedUnder };
         },
       });
+      const done = urgent as { deletedKids: string[]; grantKid?: string } | null;
+      return done ? { ...answer, emergency: true, ...done } : answer;
     }
 
     /**
@@ -952,6 +990,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           console.error(`ember: auth refresh grant failed: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
+      // #320: a JWT-minting 200 with no session captured (a plugin's `onRequest` replaced the `Request`): the session and
+      // user its JWT names, read before the synchronous step.
+      const uncaptured = !!point && !!route && caps.length === 0 && response.status === 200 && mintsJwt(route, response);
+      const minted = uncaptured && route ? await answerIdentity(route, response) : null;
       // From here on, synchronous: no other event runs before the answer leaves (§2.2 step 6).
       const sql = this.ctx.storage.sql;
       const headers = new Headers(response.headers);
@@ -965,14 +1007,37 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         for (const { c, synthetic } of caps) {
           if (!synthetic && !this.#live(c)) {
             void response.body?.cancel().catch(() => {});
-            return this.#rerun(replay!);
+            return this.#rerun(replay!, route, point);
           }
         }
         if (cap && grant && this.#live(cap)) headers.set(REFRESH_HEADER, grant);
         if (cap && route === "/token" && this.#wroteRow([`s:${cap.session.id}`, `u:${cap.session.userId}`], point.head)) this.#noteSelfInvalidation();
       }
+      // #320: with no session captured, the final check looks for the `s:`/`u:` rows of the session and user the JWT names
+      // (any such row when it names none) committed after `h0`, or rows since `h0` no longer all kept: then it is Better
+      // Auth's answer again, as of now, so a sign-out during the request never lets its JWT leave. Another user's rows do
+      // not rerun it (an api-key session's plugin would count its usage twice).
+      if (uncaptured && point) {
+        const ended = minted ? this.#wroteRow([`s:${minted.sid}`, `u:${minted.sub}`], point.head) : this.#identityRowSince(point.head);
+        if (ended || !this.#keptSince(point)) {
+          void response.body?.cancel().catch(() => {});
+          return this.#rerun(replay!, route, point);
+        }
+      }
       if (point && own && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) headers.set(RESET_HEADER, "1");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    }
+
+    /** #320: whether any `s:` or `u:` feed row (exact, or folded into the spill since) committed in `(after, head]`. */
+    #identityRowSince(after: number): boolean {
+      const sql = this.ctx.storage.sql;
+      const head = feedHead(sql);
+      if (head <= after) return false;
+      const like = `(substr(k, 1, 2) = 's:' OR substr(k, 1, 2) = 'u:')`;
+      return (
+        sql.exec(`SELECT 1 AS x FROM ${qi(FEED_TABLE)} WHERE seq > ? AND seq <= ? AND ${like} LIMIT 1`, after, head).toArray().length > 0 ||
+        sql.exec(`SELECT 1 AS x FROM ${qi(SPILL_TABLE)} WHERE seq > ? AND seq <= ? AND ${like} LIMIT 1`, after, head).toArray().length > 0
+      );
     }
 
     /** The physical session table and the columns the row check reads. */
@@ -1052,13 +1117,59 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * `null` with the session cookies expired by `deleteSessionCookie`); for a synthetic session whose history was no
      * longer kept when it was captured, Better Auth's answer again (its hooks, and a plugin's usage count, run twice).
      * Never a grant, and none of the first answer's headers (its `session_data`, a slid cookie).
+     *
+     * The rerun's own minting answer is checked once more, synchronously (Better Auth reads the session, then signs: a
+     * sign-out between the two would let its JWT leave). When the `s:<sid>`/`u:<sub>` rows of the session and user its JWT
+     * names committed during it (or history is not kept, or no point was read), the session row decides (D-42, b3's
+     * `#live` criterion), and no new status is ever answered (D-b13):
+     * - the row is there (a harmless race: another tab slid the session, the user's profile changed): the rerun's answer;
+     * - the session was never a row (synthetic: an api-key session) and wrote no `s:` row since `first` with history kept:
+     *   the rerun's answer too;
+     * - otherwise it ended: Better Auth's own no-session answer (`#noSession`).
      */
-    async #rerun(replay: Request): Promise<Response> {
+    async #rerun(replay: Request, route: string | null, first: FeedPoint): Promise<Response> {
+      let point: FeedPoint | null = null;
+      try {
+        point = this.#point();
+      } catch {
+        // No safe point: a minting answer below cannot be checked by its rows, so its session row decides.
+      }
+      const again = replay.clone();
       const r = await bounded(() => this.auth.handler(strictSessionRequest(replay, basePath)));
-      const headers = new Headers(r.headers);
-      headers.delete(REFRESH_HEADER);
-      headers.delete(RESET_HEADER);
-      return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
+      const mints = !!route && r.status === 200 && mintsJwt(route, r);
+      const id = mints && route ? await answerIdentity(route, r) : null;
+      // Synchronous from here: no other event runs before the answer leaves.
+      if (mints && (!point || (id ? this.#wroteRow([`s:${id.sid}`, `u:${id.sub}`], point.head) : this.#identityRowSince(point.head)) || !this.#keptSince(point))) {
+        const stands = !!id && (this.#sessionRow(id.sid) || (!this.#wroteRow([`s:${id.sid}`], first.head) && this.#keptSince(first)));
+        if (!stands) {
+          void r.body?.cancel().catch(() => {});
+          return this.#noSession(again, route!);
+        }
+      }
+      return withoutInternalHeaders(r);
+    }
+
+    /**
+     * Better Auth's no-session answer for a request whose session ended during it (D-42): the request once more, the
+     * last run. The session its JWT named is no row and a deleted session never comes back, so Better Auth answers it as
+     * it answers any request without a session (`/token`'s 401, `/get-session`'s `null` with the session cookies
+     * expired). Should that run mint all the same, its answer never leaves: the no-session answer is built instead
+     * (`noSessionAnswer`), without the cookie expiry.
+     */
+    async #noSession(replay: Request, route: string): Promise<Response> {
+      const r = await bounded(() => this.auth.handler(strictSessionRequest(replay, basePath)));
+      if (r.status === 200 && mintsJwt(route, r)) {
+        void r.body?.cancel().catch(() => {});
+        console.error(`ember: auth ${route} minted again for a session that ended during the request; answering Better Auth's no-session answer instead`);
+        return noSessionAnswer(route);
+      }
+      return withoutInternalHeaders(r);
+    }
+
+    /** Whether `sid` is a row of `session` now. */
+    #sessionRow(sid: string): boolean {
+      const t = this.#sessionTable();
+      return !!t && this.ctx.storage.sql.exec(`SELECT 1 AS x FROM ${qi(t.name)} WHERE ${qi(t.id)} = ? LIMIT 1`, sid).toArray().length > 0;
     }
 
     /**
@@ -1137,14 +1248,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /**
      * A `/token` 200 with no session captured from the request handed to Better Auth: a plugin's `onRequest` replaced
-     * the `Request` (Better Auth's router hands the hooks that one), so neither a grant nor the final check applies.
-     * Logged once per wake.
+     * the `Request` (Better Auth's router hands the hooks that one), so no grant, and no final check on a session; the
+     * answer is rerun instead when any `s:`/`u:` row committed during it (#320). Logged once per wake.
      */
     #noteNoCapture(): void {
       if (this.#noCaptureLogged) return;
       this.#noCaptureLogged = true;
       console.warn(
-        "ember: auth a /token answer used no session the refresh capture saw (a plugin's onRequest replaced the request?): no grant, and no final check on it " +
+        "ember: auth a /token answer used no session the refresh capture saw (a plugin's onRequest replaced the request?): no grant, and it is rerun whenever a session or user row changed during it " +
           "(docs/design/auth-refresh.md §2.2)",
       );
     }
@@ -1514,19 +1625,30 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     stub: (env: AuthEnv = getEnv()) => rawStubOf(env),
     /** `AuthRpc.api`: a server-side call into Better Auth, from the Worker's own code. */
     api: (endpoint: string, input?: AuthApiInput, env: AuthEnv = getEnv()) => stubOf(env).api(endpoint, input),
-    /** `EmberAuthHook.rotateKeys`: new JWT signing key; the Worker's verifier drops its cached keys. */
-    rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string } = {}) => {
+    /**
+     * `EmberAuthHook.rotateKeys`: new JWT signing key; the Worker's verifier drops its cached keys. `emergency` (§4.3):
+     * the answer must confirm it (`confirmEmergency`), and says `embeddedJwksStale`: this cannot rewrite the Worker's
+     * `EMBER_AUTH_JWKS`, so run `ember keys rotate --jwt --emergency` (which does) or redeploy.
+     */
+    rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string; emergency?: boolean } = {}): Promise<RotatedKeys> => {
+      checkRotateOptions(o);
+      if (o.emergency === true) {
+        const r = await stubOf(env).rotateJwks({ emergency: true });
+        verifier = null;
+        return confirmEmergency(r);
+      }
       const jwks = await stubOf(env).rotateJwks(o.rotationId === undefined ? {} : { rotationId: o.rotationId });
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" };
+      return jwks as unknown as RotatedKeys;
     },
     /** `EmberAuthHook.rotateKeysOnce`: `rotateKeys` with the id required, applied once (`AuthRpc.rotateJwksOnce`). */
     rotateKeysOnce: async (env: AuthEnv, rotationId: string) => {
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" };
+      return jwks as unknown as RotatedKeys;
     },
     status: (env: AuthEnv = getEnv()) => stubOf(env).authStatus(),
+    jwks: (env: AuthEnv = getEnv()) => stubOf(env).getJwks(),
     verifier: getVerifier,
     workerStats: () => ({ ...workerStats }),
     staticSettings,

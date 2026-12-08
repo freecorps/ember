@@ -32,6 +32,8 @@
  */
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import type { AuthEnv } from "./define.ts";
+import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
+import type { OrderedJwks } from "./refresh/keys.ts";
 import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, type AuthStaticSettings } from "./settings.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
@@ -72,10 +74,13 @@ export interface EmberAuthLazy {
   /** The Auth DO's real stub, uncounted (see `EmberAuth.stub`). */
   stub(env?: AuthEnv): AuthRpc;
   api(endpoint: string, input?: AuthApiInput, env?: AuthEnv): Promise<AuthApiResult>;
-  rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
-  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
+  /** See `EmberAuth.rotateKeys` (`emergency`: confirmed by the Auth DO's answer, `embeddedJwksStale`). */
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean }): Promise<RotatedKeys>;
+  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<RotatedKeys>;
   /** `GET /api/_ember/auth/status` (see `EmberAuth.status`). */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
+  /** See `EmberAuth.jwks`. */
+  jwks(env?: AuthEnv): Promise<OrderedJwks>;
   admin: EmberAuth["admin"];
   /** The full `emberAuth` (loads Better Auth and the config). */
   load(): Promise<EmberAuth>;
@@ -273,16 +278,24 @@ export function emberAuthLazy(
       if (!active) return (await loadOnce()).rotateKeysOnce(env, rotationId);
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" };
+      return jwks as unknown as RotatedKeys;
     },
     async rotateKeys(env = getEnv(), o = {}) {
+      checkRotateOptions(o);
       // Without static settings the full verifier is the one in use: let it drop its cached keys itself.
       if (!active) return (await loadOnce()).rotateKeys(env, o);
+      // §4.3: the emergency reaches the Auth DO, and its answer must confirm it (never a plain rotation read as one).
+      if (o.emergency === true) {
+        const r = await stubOf(env).rotateJwks({ emergency: true });
+        verifier = null;
+        return confirmEmergency(r);
+      }
       const jwks = await stubOf(env).rotateJwks(o.rotationId === undefined ? {} : { rotationId: o.rotationId });
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" };
+      return jwks as unknown as RotatedKeys;
     },
     status: (env = getEnv()) => stubOf(env).authStatus(),
+    jwks: (env = getEnv()) => stubOf(env).getJwks(),
     admin: {
       users: (env, q) => stubOf(env).adminUsers(q),
       sessions: (env, userId) => stubOf(env).adminSessions(userId),

@@ -53,12 +53,36 @@ export function jwtPayload(jwt: unknown): Record<string, unknown> | null {
  * (`{ token }`), `/get-session`'s `set-auth-jwt`. Null when the answer carries none.
  */
 export async function answerJwt(path: string, response: Response): Promise<{ p: Record<string, unknown>; iat: number } | null> {
-  let jwt: unknown = null;
-  if (path === "/get-session") jwt = response.headers.get("set-auth-jwt");
-  else if ((response.headers.get("content-type") ?? "").includes("application/json")) jwt = ((await response.clone().json().catch(() => null)) as { token?: unknown } | null)?.token;
-  const payload = jwtPayload(jwt);
+  const payload = jwtPayload(await answerToken(path, response));
   if (!payload || typeof payload.iat !== "number") return null;
   return { p: withoutRegisteredClaims(payload).claims, iat: payload.iat };
+}
+
+/** The JWT a minting answer carries: `/get-session`'s `set-auth-jwt`, else the JSON body's `token`. */
+async function answerToken(path: string, response: Response): Promise<unknown> {
+  if (path === "/get-session") return response.headers.get("set-auth-jwt");
+  if ((response.headers.get("content-type") ?? "").includes("application/json")) return ((await response.clone().json().catch(() => null)) as { token?: unknown } | null)?.token;
+  return null;
+}
+
+/**
+ * The `sid` and `sub` of the JWT a minting answer carries, read unverified (the DO just signed it), or null (#320): the
+ * session and user whose `s:`/`u:` rows the final check looks for when nothing was captured. `sid` is the claim
+ * revocation matches too (`revokeSockets({ claim: "sid" })`).
+ */
+export async function answerIdentity(path: string, response: Response): Promise<{ sid: string; sub: string } | null> {
+  const payload = jwtPayload(await answerToken(path, response));
+  return payload && typeof payload.sid === "string" && typeof payload.sub === "string" ? { sid: payload.sid, sub: payload.sub } : null;
+}
+
+/**
+ * Better Auth's answer to `route` for a request without a session (D-42), built: `/token`'s 401 (its
+ * `sessionMiddleware`'s `UNAUTHORIZED`), `/get-session`'s `null`. Only the fallback of a last run that minted all the
+ * same: it expires no cookie (Better Auth's own answer does, the caller's next request then). A differential test holds
+ * it equal to Better Auth's.
+ */
+export function noSessionAnswer(route: string): Response {
+  return route === "/token" ? Response.json({ message: "Unauthorized", code: "UNAUTHORIZED" }, { status: 401 }) : Response.json(null);
 }
 
 /** Whether `p` fits in a grant (§2.2 step 3). */

@@ -55,5 +55,6 @@ export { HIDDEN_FIELDS, hiddenFieldsOf } from "./hidden.ts";
 export type { Identity } from "./types.ts";
 /** #217: the Auth DO's key handoff (`AuthRpc.signingKey`, internal until b5), `GET /api/_ember/auth/status`, `rotateJwks`. */
 export type { AuthKeyStatus, AuthSigningKey, RotatedJwks } from "./refresh/keys.ts";
+export type { RotatedKeys } from "./refresh/emergency.ts";
 
 export { toAdminSession, toAdminUser, type AdminSession, type AdminUser, type UserQuery } from "./admin.ts";
