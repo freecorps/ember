@@ -40,6 +40,11 @@ export const PROTOCOL: Facet[] = [
   { ...base, name: "forge", sessions: 2, maxWrites: 0, horizon: 2, actions: [...worker, "fetch", "forge", "poison", "colo"] },
   // `--auth-secret` rotations by the CLI, `Kr` created before or after the first (I15).
   { ...base, name: "secrets", maxWrites: 0, horizon: 0, actions: ["secrets"] },
+  // Q12 (docs/design/get-session-worker.md §7): Worker `/get-session` answers from `b` beside `/token`'s refreshes, with
+  // user writes, a sign-out and DO answers that slide once due (I17).
+  { ...base, name: "get-session", maxWrites: 2, horizon: 10, actions: [...worker, "gs", "signOut", "userUpdate"] },
+  // A boot whose output config hides a name (G11: W = 0); `updateAge` past the horizon, so no slide bounds the grants.
+  { ...base, name: "get-session-hide", maxWrites: 1, horizon: 10, updateAge: 30, actions: ["token", "gs", "hide"] },
 ];
 
 export const ASSEMBLY: Facet[] = [
@@ -125,6 +130,8 @@ const JOB_LAYOUT: Array<[string, string[]]> = [
   ["sequences", ["interleave", "long", "spill-keys"]],
   // 48.0 + 2.6 + 6.0 = 56.6: more than one actor (two sessions, two isolates, the shared colo cache)
   ["actors", ["interleave-2s", "two-isolates-folds", "colo"]],
+  // 19.6 + 1.4 = 21.0 on the dev laptop (not yet measured on CI): Q12's body bound (I17)
+  ["get-session", ["get-session", "get-session-hide"]],
 ];
 const FACETS = [...PROTOCOL, ...ASSEMBLY, ...COMBINATIONS];
 export const JOBS: Array<[string, Facet[]]> = JOB_LAYOUT.map(([job, names]) => [job, names.map((n) => facetOf(n))]);
@@ -193,6 +200,10 @@ export const BUGS: SeededBug[] = [
   { n: 32, what: "prune step 3 run while folded pages remain", facet: "prune-gate", breaks: ["I8", "I1"] },
   { n: 33, what: "a grant two claims versions behind accepted after its turn in the earlier rollout", facet: "claims", breaks: ["I2"] },
   { n: 36, what: "signingKey()'s page built from a safe point a prune overtook (the first b2 code, B1): page(head) below the new floor, empty, closed, MAC-valid", facet: "key-prune", breaks: ["I1", "I3", "I8"] },
+  { n: 38, what: "the Worker answers /get-session without check 8 (a body after a user write)", facet: "get-session", breaks: ["I17", "I1", "I3"] },
+  { n: 39, what: "b not replaced on a DO renewal (the old rows after a write the renewal saw)", facet: "get-session", breaks: ["I17"] },
+  { n: 40, what: "a due slide served (the DO's expiresAt moves past the body's)", facet: "get-session", breaks: ["I17"] },
+  { n: 41, what: "a hide recorded with a rollout's W instead of 0 (a hidden name served after the DO's boot)", facet: "get-session-hide", breaks: ["I17"] },
 ];
 
 export const MASKED: MaskedSeed[] = [
