@@ -248,7 +248,14 @@ describe("ember deploy: the .e2ee() guard asks a real shard", () => {
     const next = JSON.parse(JSON.stringify(schema.manifest)) as { version: string; tables: Record<string, { e2ee?: { mode: string } }> };
     next.tables.vault!.e2ee!.mode = "optional";
     next.version = "d".repeat(64);
-    const fetch = ((input: RequestInfo | URL, init?: RequestInit) => SELF.fetch(input, init)) as typeof globalThis.fetch;
+    // The CLI's admin calls refuse redirects (`redirect: "error"`, Node and Bun); workerd's fetch does not implement
+    // that value, so this stand-in asks for "manual" and refuses a 3xx itself, as the CLI's runtime would.
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const refuse = init?.redirect === "error";
+      const res = await SELF.fetch(input, refuse ? { ...init, redirect: "manual" } : init);
+      if (refuse && res.status >= 300 && res.status < 400) throw new TypeError(`redirect refused (HTTP ${res.status})`);
+      return res;
+    }) as typeof globalThis.fetch;
     const o = { url: BASE, adminToken: "admin-secret", schema: next, shards: [SHARD], fetch, log: () => {} };
     const report = await e2eeDeployGuard(o);
     expect(report.unchecked).toEqual([]);
