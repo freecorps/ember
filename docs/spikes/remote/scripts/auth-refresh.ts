@@ -476,11 +476,16 @@ async function runPhase() {
 async function revocationPhase() {
   const run = randomBytes(3).toString("hex");
   save({ session: { start: state().session?.start ?? Date.now(), end: state().session?.end } });
-  if (!ev.inventoryBeforeRun) {
-    refresh();
-    ev.inventoryBeforeRun = await inventory();
-    say("inventory before the run:", ev.inventoryBeforeRun);
+  // A fresh listing, always: the evidence file may hold an earlier invocation's. Run on its own, the phase refuses an
+  // account with any ember-bench-* resource, as the run phase does; after the run phase, its resources are expected.
+  refresh();
+  const before = await inventory();
+  say("inventory before the revocation phase:", before);
+  if (!order.includes("run")) {
+    if (Object.values(before.emberBench).flat().length) throw new Error("ember-bench-* resources already on the account; refusing to start");
+    ev.inventoryBeforeRevocation = before;
   }
+  flush();
   say(`revocation: ≤ ${MAX_REQUESTS_PER_STEP} refreshes (cap) + ≈ ${4 * REVOCATION_USERS + 1_300} setup and smoke requests`);
   await deployLoadgen();
   await doDeploy();

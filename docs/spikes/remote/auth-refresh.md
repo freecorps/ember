@@ -91,7 +91,7 @@ Latencies are wall-clock ms at the agents. The other columns:
 | bearer c = 50 | 40,000 (all 200) | 3,444/s | 12,652/s | 4 / 12 / 20 ms | 0.57 / 5.0 ms | 61 (0.15 %) |
 | bearer c = 100 | 40,000 (38,000 200 + 2,000 401) | 3,060/s | 8,252/s | 5 / 10 / 17 ms | 0.67 / 5.2 ms | 2,160: 2,000 the 401s + 160 |
 | cookie c = 50 | 40,000 (all 200) | 3,996/s | 10,749/s | 5 / 11 / 17 ms | 0.78 / 4.8 ms | 252: 190 first grants + 62 |
-| revocation c = 10 | 23,239 (Cloudflare's count) | 1,040/s | 2,197/s | 5 / 9 / 14 ms | 0.77 / 5.4 ms | 2,278 (401s, as at c = 100) |
+| revocation c = 10 | 23,097 (20,827 200 + 2,270 401 on the signed-out sessions; Cloudflare counts 23,239) | 1,040/s | 2,197/s | 5 / 9 / 14 ms | 0.77 / 5.4 ms | 2,278 (401s, as at c = 100) |
 
 ### Throughput
 
@@ -110,7 +110,12 @@ Steady state needs ≈ 1.2–1.5 Auth DO calls per 1,000 refreshes:
 
 - 48 and 61 DO calls served 40,000 refreshes each, at c = 20 and c = 50;
 - no grant was dropped (`grantsDropped` 0);
-- the 200 first grants were issued in the setup, in their own window.
+- the 200 first grants were issued in the setup, before the steps' windows.
+
+The run's setup cannot show them in Cloudflare's numbers: its grants task had no start time, so the agents sent the
+grants before the window the script recorded. The JSON's `setup-grants` window ends before it starts, and comes back
+empty. The script now starts the grants task at its window. The revocation phase ran with that fix: its 50 first
+grants show as 47 Worker requests and 47 subrequests (`revocation-setup-grants`; Cloudflare's count is sampled).
 
 This matches the expected feed reads and keys, ≪ 1 %. Cloudflare's GraphQL returned no Durable Object rows for this
 run's namespaces after the teardown, not even the load generator's, so the DO calls are counted from the Worker side.
