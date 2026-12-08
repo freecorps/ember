@@ -66,7 +66,7 @@ describe("the build without the test flag (the one that ships)", () => {
     for (const gone of ["legacy", "legacyFrozenAt", "globalMain", "copy", "quarantined"]) expect(m, gone).not.toHaveProperty(gone);
     // `start` and the copy are not served without the flag: not advertised, and POST stays 405, with or without a body.
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
-    expect(caps.level).toBe(27);
+    expect(caps.level).toBe(28);
     expect(caps.features).not.toContain("shards-migrate");
     expect(caps.features).not.toContain("shards-migration-start");
     expect(caps.features).not.toContain("shards-migration-copy");
@@ -75,7 +75,7 @@ describe("the build without the test flag (the one that ships)", () => {
     expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, n: 32, incarnation: "inc" }) })).status).toBe(405);
     expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ copy: true, n: 32, incarnation: "inc", after: 0 }) })).status).toBe(405);
     expect((await call("/api/_ember/shards/quarantine")).status).toBe(404);
-    // Level 27 (slice 4b2′): `open`, `abort`, `dropLegacy` and the verify are not served without the flag either.
+    // Level 28 (slice 4b2′): `open`, `abort`, `dropLegacy` and the verify are not served without the flag either.
     for (const body of [{ open: true, incarnation: "inc", maxRowid: 0 }, { abort: true, incarnation: "inc", n: 32 }, { dropLegacy: true }]) {
       expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify(body) })).status, JSON.stringify(body)).toBe(405);
     }
