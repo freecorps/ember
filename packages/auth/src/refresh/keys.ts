@@ -55,7 +55,19 @@ export interface AuthKeyStatus {
  * Absent from an older Auth DO, whose keys come in table order: oldest first in a table no version with #298 touched,
  * the signing key first in one it did (`moveFirst`), so the CLI keeps both ends of such a set.
  */
-export type RotatedJwks = JSONWebKeySet & { wrappedUnder?: number; replayed?: true; order?: "newest-first" };
+export type RotatedJwks = JSONWebKeySet & {
+  wrappedUnder?: number;
+  replayed?: true;
+  order?: "newest-first";
+  /**
+   * `rotateJwks({ emergency: true })` (§4.3): the confirmation that the emergency rotation ran (an answer without it, from
+   * an older Auth DO or a lazy entry point that dropped the argument, is a failure), the kids it deleted and the new
+   * grant key's `kid` (absent when there was no grant key to replace).
+   */
+  emergency?: true;
+  deletedKids?: string[];
+  grantKid?: string;
+};
 
 /**
  * The Auth DO does not serve the Worker-side refresh (§3.2, D-b8): the Worker falls back to the DO path. The message
@@ -900,6 +912,42 @@ export async function rotateJwkRows(o: { sql: SqlLike; n: JwksNames; graceMs: nu
   await o.mint();
   settleJwks({ sql: o.sql, n, transaction: o.transaction });
   return r;
+}
+
+/**
+ * §4.3's emergency rotation: in one transaction, every live key retired (`k:` rows) and then every key row deleted
+ * (`kx:` rows: `/jwks` stops publishing them, isolates drop them at once), the grant key replaced by `grant` when one
+ * is stored (written without `prev`, so neither the retired `Kr` nor its envelope stays at rest; b1-13), and `extra`
+ * (the Auth DO empties the spill there: its rows and its folded pages together, or neither; b3-12); then one JWT signed
+ * through Better Auth (`mint`), which mints the new key since none is live, and the table settled. Answers the kids it
+ * deleted and the new grant `kid` when it replaced one.
+ */
+export async function emergencyJwkRows(o: {
+  sql: SqlLike;
+  n: JwksNames;
+  grant: { row: string; kid: string };
+  transaction: (fn: () => void) => void;
+  mint: () => Promise<unknown>;
+  extra?: () => void;
+  now?: number;
+}): Promise<{ deletedKids: string[]; grantKid?: string }> {
+  const n = withExpiry(o.n);
+  if (!n) throw new Error("auth: the jwks table has no expiresAt column");
+  let deletedKids: string[] = [];
+  let replaced = false;
+  o.transaction(() => {
+    retire(o.sql, n, iso(o.now ?? Date.now()), []);
+    deletedKids = allKids(o.sql, n);
+    o.sql.exec(`DELETE FROM ${qi(n.table)}`);
+    lowerMark(o.sql, n);
+    // Any stored row, an unreadable one included (D-b12: the emergency rotation is its recovery).
+    replaced = one(o.sql, `SELECT 1 AS x FROM ${META} WHERE "key" = ?`, GRANT_KEYS_META) !== undefined;
+    if (replaced) o.sql.exec(`INSERT OR REPLACE INTO ${META} ("key", "value") VALUES (?, ?)`, GRANT_KEYS_META, o.grant.row);
+    o.extra?.();
+  });
+  await o.mint();
+  settleJwks({ sql: o.sql, n, transaction: o.transaction });
+  return replaced ? { deletedKids, grantKid: o.grant.kid } : { deletedKids };
 }
 
 /**
