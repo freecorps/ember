@@ -221,17 +221,20 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
       const up = await authFetch(lazy, "/sign-up/email", { body: { email, password: "correct horse battery staple", name: "Refresh" } });
       expect(up.res.status).toBe(200);
       const token = up.res.headers.get("set-auth-token")!;
-      // No grant yet: the DO path, which issues one.
-      const first = await refresh(lazy, token);
-      expect(first.grant).toMatch(/^eg1\./);
-      const cold = await singletonCalls(async () => refresh(lazy, token, first.grant!));
-      expect(cold, "cold isolate").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.signingKey"] });
+      // No grant yet: the cold isolate fetches the key first (a colo grant is looked up under Kc(token), #217 b6),
+      // finds none, and takes the DO path, which issues one (and puts it in the colo cache).
+      let first: { jwt: string; grant: string | null } | null = null;
+      const cold = await singletonCalls(async () => (first = await refresh(lazy, token)));
+      expect(cold, "cold isolate, no grant").toEqual({ counts: { global: 0, system: 0, auth: 2 }, calls: ["auth.signingKey", "auth.handle"] });
+      const grant = first!.grant!;
+      expect(grant).toMatch(/^eg1\./);
+      expect(await singletonCalls(async () => refresh(lazy, token, grant)), "warm, the grant").toEqual(NONE);
       // The lazy form reports the refresh counters only: one DO-path refresh (no grant), one Worker mint.
       expect(lazy.workerStats()).toEqual(refreshStats({ refreshes: 1, fallbacks: { "no-grant": 1 } }));
       let jwt = "";
       expect(
         await singletonCalls(async () => {
-          for (let i = 0; i < 3; i++) jwt = (await refresh(lazy, token, first.grant!)).jwt;
+          for (let i = 0; i < 3; i++) jwt = (await refresh(lazy, token, grant)).jwt;
         }),
         "warm",
       ).toEqual(NONE);
@@ -259,34 +262,89 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
       }
     });
 
-    it("an old client without a grant takes the DO path; a bearer client that keeps a cookie jar the Worker's", async () => {
-      const up = await selfFetch(`${BASE}/api/auth/sign-up/email`, {
-        method: "POST",
-        headers: { origin: BASE, "content-type": "application/json" },
-        body: JSON.stringify({ email: `jar-${Date.now()}-${n++}@example.test`, password: "correct horse battery staple", name: "Jar" }),
-      });
-      const token = up.headers.get("set-auth-token")!;
-      const jar = up.headers.getSetCookie().map((c) => c.split(";")[0]!).join("; ");
+    it("an old client without a grant: the DO path once, then the colo grant; a bearer client that keeps a cookie jar the Worker's", async () => {
+      // Its own Auth object and Worker path (A = 60 s): no feed refresh a clock decided falls inside a measure.
+      const lazy = emberAuthLazy(async () => ({ default: lazyRefreshConfig }), { project: PROJECT, binding: "AUTH_LAZY", instance: `jar-${Date.now()}-${n++}`, static: authStaticSettings(lazyRefreshConfig) });
+      const up = await authFetch(lazy, "/sign-up/email", { body: { email: `jar-${Date.now()}-${n++}@example.test`, password: "correct horse battery staple", name: "Jar" } });
+      const token = up.res.headers.get("set-auth-token")!;
+      const jar = up.res.headers.getSetCookie().map((c) => c.split(";")[0]!).join("; ");
       expect(jar).toMatch(/session_token=/);
       const old = async () => {
-        const r = await selfFetch(`${BASE}/api/auth/token`, { headers: { origin: BASE, authorization: `Bearer ${token}` } });
-        expect(r.status).toBe(200);
+        const { res } = await authFetch(lazy, "/token", { token });
+        expect(res.status).toBe(200);
       };
-      await old();
-      const before = workerAuth.workerStats();
-      expect(await singletonCalls(old), "old client: the DO path").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.handle"] });
-      expect(delta(before, workerAuth.workerStats())).toEqual({ ...NO_VERIFY, ...refreshStats({ fallbacks: { "no-grant": 1 } }) });
-      const { grant } = await refresh(workerAuth, token);
+      // Its first /token takes the DO path (no grant anywhere; a cold isolate's key first, for the colo lookup), whose
+      // grant the Worker puts in the colo cache under Kc(token) (#217 b6): from then on the Worker serves it from there.
+      expect(await singletonCalls(old), "old client: the DO path").toEqual({ counts: { global: 0, system: 0, auth: 2 }, calls: ["auth.signingKey", "auth.handle"] });
+      expect(lazy.workerStats()).toEqual(refreshStats({ fallbacks: { "no-grant": 1 } }));
+      expect(await singletonCalls(old), "old client: the colo grant").toEqual(NONE);
+      expect(lazy.workerStats()).toEqual(refreshStats({ refreshes: 1, fallbacks: { "no-grant": 1 } }));
+      const { grant } = await refresh(lazy, token);
       const withJar = async () => {
-        const r = await selfFetch(`${BASE}/api/auth/token`, { headers: { origin: BASE, authorization: `Bearer ${token}`, cookie: jar, "x-ember-grant": grant! } });
-        expect(r.status).toBe(200);
-        expect(r.headers.getSetCookie()).toEqual([]);
-        expect(r.headers.get("set-auth-grant")).toMatch(/^eg1\./);
+        const { res } = await authFetch(lazy, "/token", { token, cookie: jar, grant: grant! });
+        expect(res.status).toBe(200);
+        // The `session_data` it carries matches the grant's `cd`: re-issued (#217 b7); no grant cookie for a bearer.
+        expect(res.headers.getSetCookie().map((c) => c.slice(0, c.indexOf("=")))).toEqual([`${PROJECT}.session_data`]);
+        expect(res.headers.get("set-auth-grant")).toMatch(/^eg1\./);
       };
-      await withJar();
-      const minted = workerAuth.workerStats();
       expect(await singletonCalls(withJar), "bearer + cookie jar: the Worker path").toEqual(NONE);
-      expect(delta(minted, workerAuth.workerStats())).toEqual({ ...NO_VERIFY, ...refreshStats({ refreshes: 1 }) });
+      expect(lazy.workerStats()).toEqual(refreshStats({ refreshes: 3, fallbacks: { "no-grant": 1 } }));
+    });
+
+    it("a cookie client (#217 b7): the DO path once, then the Worker with the grant cookie and session_data re-issued; a jar without it is served from the colo grant; sign-out clears it", async () => {
+      // Its own Auth object (`emberAuthLazy` with the static settings the CLI embeds), whose Worker path is cold.
+      const a = emberAuthLazy(async () => ({ default: lazyRefreshConfig }), { project: PROJECT, binding: "AUTH_LAZY", instance: `cookie-${Date.now()}-${n++}`, static: authStaticSettings(lazyRefreshConfig) });
+      const [TOKEN, DATA, GRANT] = ["session_token", "session_data", "session_grant"].map((k) => `${PROJECT}.${k}`) as [string, string, string];
+      let jar = new Map<string, string>();
+      /** The jar after an answer's `Set-Cookie`s (an empty value or `Max-Age=0` removes the cookie): what it set, by name. */
+      const take = (res: Response) => {
+        const set = res.headers.getSetCookie();
+        for (const c of set) {
+          const [k, v] = [c.slice(0, c.indexOf("=")), c.slice(c.indexOf("=") + 1, c.indexOf(";") < 0 ? undefined : c.indexOf(";"))];
+          if (v === "" || /max-age=0(;|$)/i.test(c)) jar.delete(k);
+          else jar.set(k, v);
+        }
+        return set.map((c) => c.slice(0, c.indexOf("="))).sort();
+      };
+      const cookie = () => [...jar].map(([k, v]) => `${k}=${v}`).join("; ");
+      let set: string[] = [];
+      let jwt = "";
+      const get = (x: typeof a) => async () => {
+        const { res, json } = await authFetch(x, "/token", { cookie: cookie() });
+        expect(res.status).toBe(200);
+        set = take(res);
+        jwt = json!.token as string;
+      };
+      const up = await authFetch(a, "/sign-up/email", { body: { email: `cookie-${Date.now()}-${n++}@example.test`, password: "correct horse battery staple", name: "Cookie" } });
+      expect(take(up.res)).toEqual([DATA, TOKEN]);
+      // Cold, no grant: the key (for the colo lookup), then the DO path; its grant comes back as the grant cookie.
+      expect(await singletonCalls(get(a)), "cold, no grant").toEqual({ counts: { global: 0, system: 0, auth: 2 }, calls: ["auth.signingKey", "auth.handle"] });
+      expect(set).toEqual([DATA, GRANT]);
+      expect(a.workerStats()).toEqual(refreshStats({ fallbacks: { "no-grant": 1 } }));
+      // Warm: the Worker mints from the grant cookie, sets the next one and re-issues `session_data`.
+      for (let i = 0; i < 3; i++) {
+        const before = jar.get(DATA);
+        expect(await singletonCalls(get(a)), `warm ${i}`).toEqual(NONE);
+        expect(set).toEqual([DATA, GRANT]);
+        expect(jar.get(DATA)).not.toBe(before);
+      }
+      expect(a.workerStats()).toEqual(refreshStats({ refreshes: 3, fallbacks: { "no-grant": 1 } }));
+      expect(await a.verify(jwt)).toMatchObject({ subject: expect.any(String) });
+      // The re-issued cache is the one the Worker's verifier reads: a cookie-authenticated request, no DO call.
+      const viaCookie = async () => expect(await a.verifyRequestDetailed(new Request(`${BASE}/api/query`, { headers: { cookie: cookie() } }))).toMatchObject({ via: "cookie-cache" });
+      expect(await singletonCalls(viaCookie), "cookie-authenticated request").toEqual(NONE);
+      // A jar that dropped the grant cookie: the colo grant the DO answer put. No DO call (several isolates sharing
+      // one colo entry: refresh-colo.test.ts, with a fake cache; this test's isolate is one).
+      jar.delete(GRANT);
+      expect(await singletonCalls(get(a)), "no grant cookie: the colo grant").toEqual(NONE);
+      expect(set).toEqual([DATA, GRANT]);
+      expect(a.workerStats()).toEqual(refreshStats({ refreshes: 4, fallbacks: { "no-grant": 1 } }));
+      // Sign-out expires the session cookie, and the grant cookie with it.
+      const out = await authFetch(a, "/sign-out", { body: {}, cookie: cookie() });
+      expect(out.res.status).toBe(200);
+      take(out.res);
+      expect([...jar.keys()].filter((k) => k === TOKEN || k === GRANT)).toEqual([]);
+      expect(a.loaded(), "the lazy Worker never loaded Better Auth").toBe(false);
     });
   });
 });
