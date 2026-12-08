@@ -96,6 +96,8 @@ export const feedSwitch = {
   variant: undefined as Variant | undefined,
   /** b3: awaited inside `ember.claims` (a sign-out committing while `claims` awaits: the final check). */
   claimsHold: undefined as (() => Promise<void>) | undefined,
+  /** Calls of `ember.claims` (a rerun calls it again). */
+  claimsCalls: 0,
   /** b3: `ember.claims` also reads `user.image` (a claim on a column `ignoreColumns` leaves out: the drift check). */
   claimsImage: false,
   /** b3, variant `nested`: the cookie header an app after-hook on `/token` reads another session with (`auth.api`-style dispatch). */
@@ -143,6 +145,7 @@ const feedConfig = defineAuth((e) => {
     ember: {
       ...c.ember,
       claims: async (s) => {
+        feedSwitch.claimsCalls++;
         await feedSwitch.claimsHold?.();
         return { ...(await claims(s)), ...(feedSwitch.claimsImage ? { img: (s.user as { image?: string | null }).image ?? null } : {}) };
       },
@@ -186,12 +189,14 @@ const requiredConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
   return { ...c, session: { ...c.session, additionalFields: { deviceLabel: { type: "string", required: true } } } };
 });
-type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested" | "replacer";
+type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested" | "replacer" | "apikeyReplacer";
 /** #320: a plugin whose `onRequest` replaces the `Request` (better-call hands the hooks the new one: nothing is captured). */
-const replacerConfig = defineAuth((e) => {
-  const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
-  return { ...c, plugins: [...(c.plugins ?? []), { id: "replace-request", onRequest: async (request: Request) => ({ request: new Request(request) }) }] };
-});
+const replacing = (base: ReturnType<typeof defineAuth>) =>
+  defineAuth((e) => {
+    const c = resolveAuthConfig(base, e as Record<string, unknown>);
+    return { ...c, plugins: [...(c.plugins ?? []), { id: "replace-request", onRequest: async (request: Request) => ({ request: new Request(request) }) }] };
+  });
+const replacerConfig = replacing(feedConfig);
 /** An app after-hook that, on `/token`, reads another session through Better Auth's hook pipeline (as `auth.api.getSession` does). */
 const nestedConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
@@ -224,6 +229,8 @@ const VARIANT_CONFIGS: Record<Variant, ReturnType<typeof defineAuth>> = {
   jwe: sessionVariant({ cookieCache: { enabled: true, strategy: "jwe" } }),
   nested: nestedConfig,
   replacer: replacerConfig,
+  /** #320 with api keys: the replacing plugin next to the api-key plugin. */
+  apikeyReplacer: replacing(apiKeyConfig),
 };
 const feedFactories = new Map<string, EmberAuth>();
 /** The `emberAuth` serving the feed object `name` (its Worker side: `fetch` routes to that object). */

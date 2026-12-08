@@ -596,6 +596,18 @@ describe("the claims drift check reads rows past h0 (review round 1)", () => {
 });
 
 describe("#320: no capture on a minting 200 (a plugin's onRequest replaced the Request)", () => {
+  /** Another user, signed up before the request. */
+  const strangerOf = async (w: World) => {
+    const stranger = new FeedClient(w.name);
+    expect((await stranger.req("/api/auth/sign-up/email", { body: { email: `s-${rnd()}@example.com`, password: "correct horse battery staple", name: "S" } })).status).toBe(200);
+    return stranger;
+  };
+  /** Its `u:` row (a profile write), then its `s:` row (a sign-out). */
+  const strangerWrites = async (stranger: FeedClient) => {
+    expect((await stranger.req("/api/auth/update-user", { body: { name: "S2" } })).status).toBe(200);
+    expect((await stranger.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
+  };
+
   it("a sign-out committed while claims awaits: the request runs again, Better Auth's 401, no JWT and no grant", async () => {
     feedSwitch.variant = "replacer";
     const w = await world();
@@ -618,17 +630,68 @@ describe("#320: no capture on a minting 200 (a plugin's onRequest replaced the R
     expect(r.headers.get(REFRESH_HEADER)).toBeNull();
   });
 
-  it("another user signing up during the request (its own s: and u: rows): the rerun still answers the JWT", async () => {
+  it("another user's s: and u: rows during the request (a profile write, a sign-out): the answer stands, not run again", async () => {
     feedSwitch.variant = "replacer";
     const w = await world();
+    const stranger = await strangerOf(w);
     const hold = holdClaims();
     const pending = handle(w, "/api/auth/token");
     await hold.inside();
-    const stranger = new FeedClient(w.name);
-    expect((await stranger.req("/api/auth/sign-up/email", { body: { email: `s-${rnd()}@example.com`, password: "correct horse battery staple", name: "S" } })).status).toBe(200);
+    await strangerWrites(stranger);
+    const calls = feedSwitch.claimsCalls;
     hold.release();
     const r = await pending;
     expect(r.status).toBe(200);
     expect((r.json as { token?: string }).token).toBeTruthy();
+    // Keyed on the JWT's own sid/sub: another user's rows never rerun it (no claims call after the release).
+    expect(feedSwitch.claimsCalls).toBe(calls);
+  });
+
+  it("an api-key session (synthetic): a stranger's rows during the request do not rerun it, so the key's usage counts once", async () => {
+    feedSwitch.variant = "apikeyReplacer";
+    const w = await world();
+    const key = ((await w.c.req("/api/auth/api-key/create", { body: { name: "k" } })).json as { key: string }).key;
+    const stranger = await strangerOf(w);
+    const hold = holdClaims();
+    const pending = handle(w, "/api/auth/token", { headers: { "x-api-key": key, cookie: "" } });
+    await hold.inside();
+    await strangerWrites(stranger);
+    const calls = feedSwitch.claimsCalls;
+    hold.release();
+    const r = await pending;
+    expect(r.status, r.text).toBe(200);
+    expect((r.json as { token?: string }).token).toBeTruthy();
+    expect(feedSwitch.claimsCalls).toBe(calls);
+    const rows = await sql<{ requestCount: number }>(w.stub, `SELECT "requestCount" FROM "apikey"`);
+    expect(rows.map((x) => Number(x.requestCount))).toEqual([1]);
+  });
+
+  it("the rerun is checked once more: a sign-out during it never lets its JWT leave (503 auth_retry, no JWT, no cookie, no grant), and it never runs a third time", async () => {
+    feedSwitch.variant = "replacer";
+    const w = await world();
+    const first = holdClaims();
+    const pending = handle(w, "/api/auth/token");
+    await first.inside();
+    // The user's own row during the first run (a profile write): the rerun.
+    const second = holdClaims();
+    const other = new FeedClient(w.name);
+    other.jar = new Map(w.c.jar);
+    expect((await other.req("/api/auth/update-user", { body: { name: "Renamed" } })).status).toBe(200);
+    first.release();
+    // The rerun reaches claims; the session signs out while it waits.
+    await second.inside();
+    expect((await other.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
+    const calls = feedSwitch.claimsCalls;
+    second.release();
+    const r = await pending;
+    expect(r.status, r.text).toBe(503);
+    expect(r.json).toMatchObject({ code: "auth_retry" });
+    expect(r.headers.get("set-auth-jwt")).toBeNull();
+    expect(r.headers.getSetCookie()).toEqual([]);
+    expect(r.headers.get(REFRESH_HEADER)).toBeNull();
+    // No third run (no claims call after the release).
+    expect(feedSwitch.claimsCalls).toBe(calls);
+    // The next request gets Better Auth's own answer.
+    expect((await handle(w, "/api/auth/token")).status).toBe(401);
   });
 });

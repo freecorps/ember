@@ -95,7 +95,7 @@ import {
 import { grantSubkeys } from "./refresh/mint.ts";
 import { buildSpillFilter } from "./refresh/spill.ts";
 import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
-import { answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
+import { answerIdentity, answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -332,6 +332,9 @@ export interface EmberAuth {
    */
   fetchGated(request: Request, env?: AuthEnv): Promise<Response | null>;
 }
+
+/** A 200 of `route` that carries a JWT: `/token`, or `/get-session` with Better Auth's `set-auth-jwt`. */
+const mintsJwt = (route: string, response: Response) => route === "/token" || (route === "/get-session" && response.headers.has("set-auth-jwt"));
 
 /**
  * Whether the journal triggers in the database are exactly the ones `ddl` creates (same SQL text) and none it drops is
@@ -978,6 +981,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           console.error(`ember: auth refresh grant failed: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
+      // #320: a JWT-minting 200 with no session captured (a plugin's `onRequest` replaced the `Request`): the session and
+      // user its JWT names, read before the synchronous step.
+      const uncaptured = !!point && !!route && caps.length === 0 && response.status === 200 && mintsJwt(route, response);
+      const minted = uncaptured && route ? await answerIdentity(route, response) : null;
       // From here on, synchronous: no other event runs before the answer leaves (§2.2 step 6).
       const sql = this.ctx.storage.sql;
       const headers = new Headers(response.headers);
@@ -991,19 +998,21 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         for (const { c, synthetic } of caps) {
           if (!synthetic && !this.#live(c)) {
             void response.body?.cancel().catch(() => {});
-            return this.#rerun(replay!);
+            return this.#rerun(replay!, route);
           }
         }
         if (cap && grant && this.#live(cap)) headers.set(REFRESH_HEADER, grant);
         if (cap && route === "/token" && this.#wroteRow([`s:${cap.session.id}`, `u:${cap.session.userId}`], point.head)) this.#noteSelfInvalidation();
       }
-      // #320: a JWT-minting 200 with no session captured (a plugin's `onRequest` replaced the `Request`) has no session
-      // to check, so it is Better Auth's answer again, as of now, whenever any `s:` or `u:` row committed after `h0`
-      // (or the rows since `h0` are no longer all kept): a sign-out during the request then never lets its JWT leave.
-      if (point && route && caps.length === 0 && response.status === 200 && (route === "/token" || (route === "/get-session" && response.headers.has("set-auth-jwt")))) {
-        if (this.#identityRowSince(point.head) || !this.#keptSince(point)) {
+      // #320: with no session captured, the final check looks for the `s:`/`u:` rows of the session and user the JWT names
+      // (any such row when it names none) committed after `h0`, or rows since `h0` no longer all kept: then it is Better
+      // Auth's answer again, as of now, so a sign-out during the request never lets its JWT leave. Another user's rows do
+      // not rerun it (an api-key session's plugin would count its usage twice).
+      if (uncaptured && point) {
+        const ended = minted ? this.#wroteRow([`s:${minted.sid}`, `u:${minted.sub}`], point.head) : this.#identityRowSince(point.head);
+        if (ended || !this.#keptSince(point)) {
           void response.body?.cancel().catch(() => {});
-          return this.#rerun(replay!);
+          return this.#rerun(replay!, route);
         }
       }
       if (point && own && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) headers.set(RESET_HEADER, "1");
@@ -1099,9 +1108,25 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * `null` with the session cookies expired by `deleteSessionCookie`); for a synthetic session whose history was no
      * longer kept when it was captured, Better Auth's answer again (its hooks, and a plugin's usage count, run twice).
      * Never a grant, and none of the first answer's headers (its `session_data`, a slid cookie).
+     * The rerun is checked once more, never run again: a JWT it mints for a session or user whose `s:`/`u:` row committed
+     * during it (a second sign-out race) never leaves; the answer is then a 503 `auth_retry` with no JWT, no cookie and
+     * no grant, and the caller's next request gets Better Auth's answer.
      */
-    async #rerun(replay: Request): Promise<Response> {
+    async #rerun(replay: Request, route: string | null): Promise<Response> {
+      let point: FeedPoint | null = null;
+      try {
+        point = this.#point();
+      } catch {
+        // No safe point: a minting answer below cannot be checked, so it is refused.
+      }
       const r = await bounded(() => this.auth.handler(strictSessionRequest(replay, basePath)));
+      const mints = !!route && r.status === 200 && mintsJwt(route, r);
+      const id = mints && route ? await answerIdentity(route, r) : null;
+      // Synchronous from here: no other event runs before the answer leaves.
+      if (mints && (!point || (id ? this.#wroteRow([`s:${id.sid}`, `u:${id.sub}`], point.head) : this.#identityRowSince(point.head)) || !this.#keptSince(point))) {
+        void r.body?.cancel().catch(() => {});
+        return Response.json({ code: "auth_retry", message: "the session changed during the request; send it again" }, { status: 503, headers: { "cache-control": "no-store", "retry-after": "0" } });
+      }
       const headers = new Headers(r.headers);
       headers.delete(REFRESH_HEADER);
       headers.delete(RESET_HEADER);
