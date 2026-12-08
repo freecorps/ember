@@ -26,11 +26,20 @@ const hmacKey = (secret: string) => {
   if (!k) keys.set(secret, (k = crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])));
   return k;
 };
-/** The same derivation as `workers/authgen-b1.js` and `scripts/auth-b1.ts`: 32 alphanumerics from HMAC-SHA256(key, label). */
+/**
+ * The same derivation as `workers/authgen-b1.js` and `scripts/auth-b1.ts`: 32 alphanumerics from HMAC-SHA256(key,
+ * label), then HMAC(key, label#1), …, taking only bytes below 248 (4 × 62), so every character is uniform.
+ */
 async function derive(secret: string, label: string): Promise<string> {
-  const b = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(label)));
   let s = "";
-  for (let i = 0; i < 32; i++) s += ALPHA[b[i]! % 62];
+  for (let c = 0; s.length < 32; c++) {
+    const b = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(c ? `${label}#${c}` : label)));
+    for (const x of b) {
+      if (x >= 248) continue;
+      s += ALPHA[x % 62];
+      if (s.length === 32) break;
+    }
+  }
   return s;
 }
 

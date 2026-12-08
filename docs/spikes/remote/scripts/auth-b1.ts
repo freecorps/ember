@@ -146,7 +146,7 @@ const flush = () => {
 };
 // Not committed: namespace ids, step windows and the run id, for the analytics phase (also after teardown).
 type Window = { label: string; point: number; op: string; start: number; end: number; ramp?: number };
-type State = { namespaces?: Record<string, string>; windows?: Window[]; session?: { start: number; end?: number }; run?: string; seeded?: number };
+type State = { namespaces?: Record<string, string>; windows?: Window[]; session?: { start: number; end?: number }; run?: string; seeded?: number; profileSync?: boolean };
 const state = (): State => (existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : {});
 const save = (s: Partial<State>) => {
   mkdirSync(join(STATE, ".."), { recursive: true });
@@ -238,6 +238,7 @@ function writeProject() {
  */
 async function withHeavyLock<T>(fn: () => Promise<T>): Promise<T> {
   const dir = "/tmp/ember-heavy.lock";
+  let warnedNoPid = false;
   for (;;) {
     try {
       mkdirSync(dir);
@@ -245,7 +246,13 @@ async function withHeavyLock<T>(fn: () => Promise<T>): Promise<T> {
       break;
     } catch {
       const pid = Number(existsSync(`${dir}/pid`) ? readFileSync(`${dir}/pid`, "utf8").trim() : "");
+      // No pid file is not proof of a stale lock: its holder may be between its mkdir and its pid write, or a tool that
+      // writes none. Only a lock whose pid is dead is removed; one without a pid waits for its holder (or an operator).
       let alive = !pid;
+      if (!pid && !warnedNoPid) {
+        warnedNoPid = true;
+        say(`the heavy lock ${dir} has no pid file: not removing a lock this process did not create; waiting`);
+      }
       if (pid) {
         try {
           process.kill(pid, 0);
@@ -265,6 +272,8 @@ async function withHeavyLock<T>(fn: () => Promise<T>): Promise<T> {
 
 async function doDeploy(sync = true) {
   profileSync = sync;
+  // Persisted, so a resume knows which build is deployed (the in-memory flag starts at true in every process).
+  save({ profileSync: sync });
   (ev.deploys ??= []).push({ at: new Date().toISOString(), profileSync: sync });
   refresh(true);
   writeProject();
@@ -324,10 +333,16 @@ async function deployLoadgen() {
 // ------------------------------------------------------------------ derived credentials (same as the shim and agents)
 
 const ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+/** 32 alphanumerics from HMAC-SHA256(seedKey, label), then label#1, …, bytes below 248 only (uniform over 62). */
 const derive = (label: string) => {
-  const b = createHmac("sha256", seedKey).update(label).digest();
   let s = "";
-  for (let i = 0; i < 32; i++) s += ALPHA[b[i]! % 62];
+  for (let c = 0; s.length < 32; c++) {
+    for (const x of createHmac("sha256", seedKey).update(c ? `${label}#${c}` : label).digest()) {
+      if (x >= 248) continue;
+      s += ALPHA[x % 62];
+      if (s.length === 32) break;
+    }
+  }
   return s;
 };
 
@@ -373,13 +388,25 @@ function pctOf(h: Hist, p: number): number | null {
 }
 
 type OpTask = { kind: string; rate: number; [k: string]: unknown };
-type StepOut = { label: string; op: string; offered: number; ok: number; failed: number; skipped: number; grants: number; errorRate: number; opsPerSec: number; p50: number | null; p95: number | null; p99: number | null; errors: Record<string, number>; okByMinute: Record<string, number>; agentColos: string[]; startedAt: string; endedAt: string; agents: number; rate: number; failedAgents: number };
+type StepOut = { label: string; op: string; offered: number; ok: number; failed: number; skipped: number; lagged: number; late: number; maxLagMs: number; grants: number; errorRate: number; skipRate: number; lagRate: number; opsPerSec: number; seeds: number[]; p50: number | null; p95: number | null; p99: number | null; errors: Record<string, number>; okByMinute: Record<string, number>; agentColos: string[]; startedAt: string; endedAt: string; agents: number; rate: number; failedAgents: number };
 
-/** Splits `rate` over agents of at most `perAgent`/s each. */
+/**
+ * Splits `rate` over agents of at most `perAgent`/s each. The shares may be fractional (46.4/s over 4 agents: 11.6/s
+ * each): an agent sends request k at startAt + k * 1000 / rate, so its offered count is rate * duration exactly, and
+ * the shares sum to `rate`. Rounding them would change the offered load.
+ */
 const split = (rate: number, perAgent: number) => {
   const n = Math.max(1, Math.ceil(rate / perAgent));
   return Array.from({ length: n }, () => rate / n);
 };
+/** Per process: sign-up emails stay unique across restarts, which reset the agent names. */
+const PROCESS_NONCE = randomBytes(3).toString("hex");
+/** A fresh 32-bit seed per task (never 0), so no two agents, in this process or another, draw the same users. */
+const newSeed = () => randomBytes(4).readUInt32LE() || 1;
+/** The end of the last step armed, plus the agents' drain: a failure waits for it before tearing down or exiting. */
+let armedUntil = 0;
+/** At most this share of a step's ticks sent late by the agent itself: past it, the step measured the agents. */
+const MAX_LAG_RATE = 0.01;
 
 const PER_AGENT: Record<string, number> = { getSession: 12, refresh: 12, lookup: 15, sensitive: 15, ok: 12, signIn: 4, signUp: 3 };
 let agentSeq = 0;
@@ -395,16 +422,18 @@ async function runStep(label: string, point: number, ops: Record<string, OpTask>
     for (const [j, r] of rates.entries()) {
       const agent = `a${agentSeq++ % 400}`;
       (byOp[op] ??= []).push(agent);
-      // Sign-up emails are `bench-<run>-<prefix>-<k>`: one prefix per agent, or two agents of a step would collide.
-      const prefix = typeof t.prefix === "string" ? { prefix: `${t.prefix}-${agent}` } : {};
+      // Sign-up emails are `bench-<run>-<prefix>-<k>`: one prefix per agent and process, or two agents of a step, or a
+      // re-run after a restart (agent names start again at a0), would collide.
+      const prefix = typeof t.prefix === "string" ? { prefix: `${t.prefix}-${PROCESS_NONCE}-${agent}` } : {};
       // Each agent gets its own share of the credentials, at most 1200 (≈ 1 MB, under a DO storage value's 2 MB): all of
       // them to every agent made one oversized request (413).
       const creds = Array.isArray(t.creds) && t.creds.length >= rates.length ? { creds: t.creds.filter((_, i) => i % rates.length === j).slice(0, 1200) } : {};
-      tasks.push({ ...t, ...prefix, ...creds, rate: r, agent, step: label, startAt, durationMs, seed: (agentSeq * 2654435761) >>> 0, ipBase: (ipSlot++ * 7919 + agentSeq * 4099) % 131072 });
+      tasks.push({ ...t, ...prefix, ...creds, rate: r, agent, step: label, startAt, durationMs, seed: newSeed(), ipBase: (ipSlot++ * 7919 + agentSeq * 4099) % 131072 });
     }
   }
   const armed = await lg("/start", { target: url, hint: "enam", tasks });
   const bad = armed.results.filter((x) => !x?.armed);
+  armedUntil = Math.max(armedUntil, startAt + durationMs + 5_000);
   if (bad.length) throw new Error(`${label}: ${bad.length} agent(s) not armed: ${JSON.stringify(bad[0]).slice(0, 300)}`);
   const windows = [...(state().windows ?? [])].filter((w) => w.label !== label);
   windows.push({ label, point, op: Object.keys(ops).join("+"), start: startAt, end: startAt + durationMs, ...(ramp !== undefined ? { ramp } : {}) });
@@ -418,8 +447,12 @@ async function runStep(label: string, point: number, ops: Record<string, OpTask>
       if (rs.every((x) => x !== null)) break;
       await sleep(5_000);
     }
-    const done = rs.filter((x) => x && !x.failedAgent);
-    const failedAgents = rs.filter((x) => !x || x.failedAgent);
+    // A step is every agent's or nothing: a missing or failed agent would shrink `offered` and `ok` silently.
+    const missing = rs.filter((x) => x === null).length;
+    if (missing) throw new Error(`${label} ${op}: ${missing} of ${agents.length} agent(s) never reported`);
+    const done = rs.filter((x) => !x.failedAgent);
+    const failedAgents = rs.filter((x) => x.failedAgent);
+    if (failedAgents.length) throw new Error(`${label} ${op}: ${failedAgents.length} agent(s) failed: ${String(failedAgents[0].failedAgent).slice(0, 300)}`);
     const ok = done.reduce((a, x) => a + x.ok, 0);
     const failed = done.reduce((a, x) => a + x.failed, 0);
     const offered = done.reduce((a, x) => a + x.offered, 0);
@@ -430,6 +463,8 @@ async function runStep(label: string, point: number, ops: Record<string, OpTask>
     for (const x of done) for (const [m, n] of Object.entries((x.okByMinute ?? {}) as Record<string, number>)) okByMinute[m] = (okByMinute[m] ?? 0) + n;
     const hist = mergeHist(done.map((x) => x.hist));
     const end = Math.max(startAt + 1, ...done.map((x) => x.endedAt ?? 0));
+    const skipped = done.reduce((a, x) => a + x.skipped, 0);
+    const lagged = done.reduce((a, x) => a + (x.lagged ?? 0), 0);
     const s: StepOut = {
       label: `${label}:${op}`,
       op,
@@ -438,10 +473,20 @@ async function runStep(label: string, point: number, ops: Record<string, OpTask>
       offered,
       ok,
       failed,
-      skipped: done.reduce((a, x) => a + x.skipped, 0),
+      skipped,
+      lagged,
+      late: done.reduce((a, x) => a + (x.late ?? 0), 0),
+      maxLagMs: Math.max(0, ...done.map((x) => x.maxLagMs ?? 0)),
       grants: done.reduce((a, x) => a + (x.grants ?? 0), 0),
-      errorRate: offered ? +((failed + done.reduce((a, x) => a + x.skipped, 0)) / offered).toFixed(4) : 0,
-      opsPerSec: +(ok / (durationMs / 1000)).toFixed(1),
+      // One definition everywhere: errors are failed requests; skipped ones (the target too slow for the agent's
+      // in-flight cap) and late ones are unserved, so `ok / offered` (the ramp's `served`) counts them; `lagged` ticks
+      // are the agent's own delay, kept apart so a step bound by its agents is not read as the target's saturation.
+      errorRate: offered ? +(failed / offered).toFixed(4) : 0,
+      skipRate: offered ? +(skipped / offered).toFixed(4) : 0,
+      lagRate: offered ? +(lagged / offered).toFixed(4) : 0,
+      // Over the agents' measured window, from the step's start to the last agent's end.
+      opsPerSec: +(ok / (Math.max(1, end - startAt) / 1000)).toFixed(1),
+      seeds: done.map((x) => x.seed),
       p50: pctOf(hist, 50),
       p95: pctOf(hist, 95),
       p99: pctOf(hist, 99),
@@ -450,10 +495,11 @@ async function runStep(label: string, point: number, ops: Record<string, OpTask>
       agentColos: [...new Set(done.map((x) => x.colo))].sort(),
       startedAt: new Date(startAt).toISOString(),
       endedAt: new Date(end).toISOString(),
-      failedAgents: failedAgents.length,
+      failedAgents: 0,
     };
     out[op] = s;
-    say(`${label} ${op}: ${ok} ok / ${failed} failed / ${s.skipped} skipped of ${offered} offered at ${ops[op]!.rate}/s, p50 ${s.p50} p95 ${s.p95} p99 ${s.p99} ms${s.grants ? `, ${s.grants} grants` : ""}, colos ${s.agentColos.join(",")}`, Object.keys(errors).length ? errors : "");
+    say(`${label} ${op}: ${ok} ok / ${failed} failed / ${s.skipped} skipped / ${s.late} late / ${s.lagged} lagged of ${offered} offered at ${ops[op]!.rate}/s, p50 ${s.p50} p95 ${s.p95} p99 ${s.p99} ms${s.grants ? `, ${s.grants} grants` : ""}, colos ${s.agentColos.join(",")}`, Object.keys(errors).length ? errors : "");
+    if (s.lagRate > MAX_LAG_RATE) throw new Error(`${label} ${op}: ${lagged} of ${offered} ticks sent over 50 ms late by the agents themselves: the step measured the load generator, add agents (lower PER_AGENT)`);
   }
   return out;
 }
@@ -462,6 +508,10 @@ async function mint(label: string, ids: number[]): Promise<string[]> {
   const t0 = Date.now();
   const parts = Array.from({ length: 50 }, (_, a) => ids.filter((_, i) => i % 50 === a));
   const out = await lg("/start", { target: url, hint: "enam", tasks: parts.map((p, a) => ({ kind: "mint", key: seedKey, ids: p, agent: `m${a}`, step: label })) });
+  // `mint` runs inline in the agent: `/start` answers with every agent's JWTs (one entry per id, null on failure).
+  // Anything else (an armed-only answer, a failed agent) means the JWTs are not in this answer.
+  const badMint = out.results.findIndex((r, a) => r?.kind !== "mint" || !Array.isArray(r.jwts) || r.jwts.length !== parts[a]!.length);
+  if (badMint >= 0) throw new Error(`${label}: agent m${badMint} answered without its JWTs: ${JSON.stringify(out.results[badMint]).slice(0, 300)}`);
   const jwts = out.results.flatMap((r) => (r.jwts ?? []).filter((j: unknown): j is string => typeof j === "string"));
   const errs = out.results.flatMap((r) => Object.entries(r.errors ?? {}));
   say(`${label}: minted ${jwts.length} / ${ids.length} JWTs`, errs.length ? errs.slice(0, 3) : "");
@@ -704,7 +754,8 @@ async function measurePoint(run: string, users: number) {
   const P = pointName(users);
   // A resumed point keeps the steps it already measured (and its idle minute), and runs the rest.
   const prev = ev.points?.[P];
-  const pt: Ev = (ev.points ??= {})[P] = { users, steps: { ...(prev?.steps ?? {}) } };
+  // A resumed point keeps its ramp rows too, and a finished ramp (rampStopped) is not run again.
+  const pt: Ev = (ev.points ??= {})[P] = { users, steps: { ...(prev?.steps ?? {}) }, ramp: [...(prev?.ramp ?? [])], ...(prev?.rampStopped ? { rampStopped: prev.rampStopped } : {}) };
   if (prev?.steps && Object.keys(prev.steps).length) say(`${P}: resuming after ${Object.keys(prev.steps).join(", ")}`);
   // An idle minute: the DO's own background (alarms, prunes) with no load.
   // (Skipped on a resume only when its minute has passed: a window saved just before a restart may still be ahead.)
@@ -746,9 +797,9 @@ async function measurePoint(run: string, users: number) {
   // C: the full mix at Q2's proportions, one minute per step, until the DO stops keeping up: served < 95 % or errors
   // over 1 %. Latency is a guard only (5 × the first step's p50): the first pass stopped at 2 ×, which the colo mix
   // alone can reach (p50 33.5 → 65.5 ms at 0.34 CPU-s/s), a latency knee rather than the DO's capacity.
-  pt.ramp = [];
-  let baseP50: number | null = null;
-  for (const u of RAMP_U) {
+  let baseP50: number | null = pt.ramp[0]?.gsP50 ?? null;
+  for (const u of pt.rampStopped ? [] : RAMP_U) {
+    if (pt.ramp.some((r: { u: number }) => r.u === u)) continue;
     const ops = {
       gs: { ...tasks0.gs, rate: +(MIX.gs * u).toFixed(1) },
       si: { ...tasks0.si, rate: +(MIX.si * u).toFixed(1) },
@@ -761,9 +812,12 @@ async function measurePoint(run: string, users: number) {
     const offered = all.reduce((a, s) => a + s.offered, 0);
     const ok = all.reduce((a, s) => a + s.ok, 0);
     const failed = all.reduce((a, s) => a + s.failed, 0);
+    const skipped = all.reduce((a, s) => a + s.skipped, 0);
     const p50 = out.gs?.p50 ?? null;
     baseP50 ??= p50;
-    const row = { u, offeredPerSec: +(offered / 56).toFixed(1), okPerSec: +(ok / 56).toFixed(1), served: offered ? +(ok / offered).toFixed(3) : 0, errorRate: offered ? +(failed / offered).toFixed(4) : 0, gsP50: p50, ops: out };
+    // The step's definitions (runStep): `served` = ok / offered, so skipped and late requests count as unserved;
+    // `errorRate` = failed / offered. (A step bound by its own agents has already thrown in runStep.)
+    const row = { u, offeredPerSec: +(offered / 56).toFixed(1), okPerSec: +(ok / 56).toFixed(1), served: offered ? +(ok / offered).toFixed(3) : 0, errorRate: offered ? +(failed / offered).toFixed(4) : 0, skipRate: offered ? +(skipped / offered).toFixed(4) : 0, gsP50: p50, ops: out };
     pt.ramp.push(row);
     await stepBudget(users, `${P}-C${u}`, "ramp");
     say(`${P} ramp u=${u}: offered ${row.offeredPerSec}/s, ok ${row.okPerSec}/s (${(row.served * 100).toFixed(1)} %), gs p50 ${p50} ms`);
@@ -845,6 +899,7 @@ async function runPhase(resume: boolean, redeploy: boolean) {
     await saveNamespaces();
     await smoke(run);
   } else {
+    profileSync = state().profileSync ?? true;
     say(`resume run ${run} at ${state().seeded} seeded users${redeploy ? ", redeploying both Workers" : ""}`);
     (ev.resumes ??= []).push({ at: new Date().toISOString(), seeded: state().seeded, redeploy });
     if (redeploy) {
@@ -871,6 +926,8 @@ async function runPhase(resume: boolean, redeploy: boolean) {
       if (!profileSync) await doDeploy(true);
       await budget(`after seeding to ${users}`, trafficAhead(users));
     }
+    // The measured steps run with profile sync on, whatever a stopped process left deployed (the seeding build).
+    if (state().profileSync === false) await doDeploy(true);
     await verifySample(run, users);
     await measurePoint(run, users);
     await sleep(150_000);
@@ -960,9 +1017,11 @@ async function destroyPhase() {
   say("inventory before destroy (ember-bench-*):", before.emberBench);
   const lines: string[] = [];
   let result: unknown = null;
-  if (existsSync(join(ROOT, "ember.json"))) {
+  let destroyed = !existsSync(join(ROOT, "ember.json"));
+  if (!destroyed) {
     try {
       result = await destroy(loadProject(ROOT), { env: ENV, yes: true, token, registryName: REGISTRY, log: (l) => (lines.push(redact(l)), say(`  destroy ${l}`)) });
+      destroyed = true;
     } catch (e) {
       say(`ember destroy failed (${(e as Error).message}); deleting by name`);
     }
@@ -983,7 +1042,9 @@ async function destroyPhase() {
   say("inventory after destroy:", after);
   say(left.length ? `TEARDOWN INCOMPLETE: ${left.join(", ")}` : "teardown verified: no ember-bench-* Worker, queue, R2 bucket, D1 database, KV namespace or DO namespace remains");
   flush();
-  if (!left.length) rmSync(ROOT, { recursive: true, force: true });
+  // The local project (ember.json and its state) stays when `ember destroy` failed, so it can be run again.
+  if (!left.length && destroyed) rmSync(ROOT, { recursive: true, force: true });
+  else if (!left.length) say(`kept ${ROOT}: \`ember destroy\` failed, so its state is kept for another \`destroy\``);
   return left;
 }
 
@@ -1004,15 +1065,29 @@ try {
   if (running) await runPhase(order.includes("resume"), order.includes("redeploy"));
 } catch (e) {
   failure = e;
+  // Where the run stopped: the point's measured steps are already in the evidence (flushed after each one).
+  const at = Object.entries((ev.points ?? {}) as Record<string, Ev>).find(([, p]) => !p.done);
+  const where = { at: new Date().toISOString(), seeded: state().seeded ?? 0, point: at?.[0] ?? null, stepsDone: at ? Object.keys(at[1].steps ?? {}) : [], rampRows: at?.[1].ramp?.length ?? 0 };
   if (e instanceof BudgetStop) {
-    ev.budgetStop = { reason: e.message, at: new Date().toISOString() };
-    say(`HARD STOP: ${e.message}`);
-  } else say(`FAILED: ${(e as Error).stack ?? e}`);
+    ev.budgetStop = { reason: e.message, ...where };
+    say(`HARD STOP: ${e.message}`, where);
+  } else {
+    ev.failure = { reason: String((e as Error).message ?? e).slice(0, 500), ...where };
+    say(`FAILED: ${(e as Error).stack ?? e}`);
+  }
+  // Agents already armed keep sending until their step ends: wait for them, so nothing is still loading the target
+  // when it is torn down or left for `resume`.
+  if (armedUntil > Date.now()) {
+    say(`waiting ${Math.ceil((armedUntil - Date.now()) / 1000)} s for the armed step's agents to finish`);
+    await sleep(armedUntil - Date.now());
+  }
   flush();
 }
-// Any other failure leaves the deployment up for `resume` (or `destroy`): the seeded rows are the run's main cost.
-const tearDown = order.includes("destroy") || (running && (!failure || failure instanceof BudgetStop));
-if (running && failure && !tearDown) say("left up: fix, then `resume [redeploy]`, or `destroy`");
+// Every failure, the hard stop included, leaves the deployment up unless `destroy` was asked for (the default
+// `run destroy` asks for it): the seeded rows are the run's main cost, so a raised cap or a fix can `resume`, and
+// `analytics destroy` reads the counters and tears down. A run that finished tears down.
+const tearDown = order.includes("destroy") || (running && !failure);
+if (running && failure && !tearDown) say(failure instanceof BudgetStop ? "left up after the hard stop: `analytics destroy`, or raise the cap and `resume`" : "left up: fix, then `resume [redeploy]`, or `analytics destroy`");
 if (running && tearDown) {
   // Counters lag a minute or two: the analytics are read before the teardown (the namespace is still live).
   try {
@@ -1022,6 +1097,8 @@ if (running && tearDown) {
     say(`analytics FAILED: ${(e as Error).message}`);
   }
 }
+// `analytics destroy` (or `analytics` alone): the counters are read while the namespaces are still live.
+if (order.includes("analytics") && !running) await analyticsPhase();
 if (tearDown) {
   try {
     const left = await destroyPhase();
@@ -1031,6 +1108,6 @@ if (tearDown) {
     failure ??= e;
   }
 }
-if (order.includes("analytics") && !running) await analyticsPhase();
 flush();
-if (failure && !(failure instanceof BudgetStop)) process.exit(1);
+// Any failure, the hard stop included, exits non-zero: the run is incomplete either way.
+if (failure) process.exit(failure instanceof BudgetStop ? 2 : 1);
