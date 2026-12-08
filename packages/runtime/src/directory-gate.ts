@@ -5,18 +5,26 @@
 // shard holds (hold, 1013 close, `Unavailable`) is the host's (`settled`). Pure logic over the host's meta: no
 // Cloudflare API, so the model and the runtime read the same rule.
 //
-// Each attempt has a deadline (`GATE_ATTEMPT_MS`, 30 s; slice 4a1's departure 4a1-1). Past it the attempt counts as
-// failed, and its RPC is abandoned, not cancelled: it may still be in flight during the next attempt, so a shard can
-// have more than one `dirRegister` out at once. That is safe, since the bucket's registration is an idempotent
-// `MIN`/`MAX` upsert and a late ack registers the shard (the host settles what waited). The count bound holds: one RPC
-// per attempt, and a deadline only delays the next one, so §5's ≤ 67 bucket RPCs in the first hour stand. The deadline lengthens two waits, and
-// only when the bucket hangs (a refusal or an RPC error answers at once): a socket-less caller waits ≤ 3 × 30 s +
-// 250 ms for its `Unavailable`, and a held mutation is answered within one period plus 30 s plus the alarm's latency.
+// Row 28's bound (§15, D-44): a held socket mutation is answered (committed, or its socket closed with 1013) within
+// 90 s plus the alarm's latency, even while the bucket hangs. Each attempt has a deadline (`GATE_ATTEMPT_MS`, 10 s,
+// DD8's bound for one root round trip) and a period is capped at `GATE_PERIOD_MAX_MS` (80 s), so a period plus its
+// attempt is ≤ 90 s; the first period (3 in-shard attempts, ≤ 1.5 s, its attempt) is ≤ 42 s, and a socket-less
+// caller waits ≤ 3 × 10 s + 250 ms for its `Unavailable`. The cap only shortens jittered periods at the 60 s backoff
+// (to ≤ 1.33 × the backoff, still ≥ it), so the shortest periods, which set the count bounds (≤ 67 bucket RPCs and ≤ 64
+// period ends in the first hour, ≤ 60 each later hour, §5), are unchanged; `directory-gate.test.ts` checks all of them
+// on simulated time. Past its deadline an attempt counts as failed, and its RPC is abandoned, not cancelled: it may
+// still be in flight during the next attempt, so a shard can have more than one `dirRegister` out at once. That is safe:
+// the bucket's registration is an idempotent `MIN`/`MAX` upsert, and a late ack registers the shard (the host settles
+// what waited).
 
 /** The in-shard attempts' backoff (§5 step 1): 3 attempts, 50 then 200 ms apart. */
 export const GATE_ATTEMPT_DELAYS_MS = [50, 200] as const;
-/** One attempt's deadline: past it, the attempt counts as failed (the legacy source's per-attempt timeout, CR5). */
-export const GATE_ATTEMPT_MS = 30_000;
+/** Row 28's bound on a held socket mutation (§15): ≤ 90 s from its hold to its answer, plus the alarm's latency. */
+export const GATE_HOLD_MAX_MS = 90_000;
+/** One attempt's deadline (D-44: DD8's 10 s): past it, the attempt counts as failed. */
+export const GATE_ATTEMPT_MS = 10_000;
+/** A period's cap (D-44): with its attempt's deadline, a period never holds a mutation past `GATE_HOLD_MAX_MS`. */
+export const GATE_PERIOD_MAX_MS = GATE_HOLD_MAX_MS - GATE_ATTEMPT_MS;
 /** The failure state's backoff (§5 step 2): 1 s, doubling after each further failure, up to 60 s. */
 export const GATE_BACKOFF_MIN_MS = 1_000;
 export const GATE_BACKOFF_MAX_MS = 60_000;
@@ -40,6 +48,8 @@ export interface GateHost {
   transaction(fn: () => void): void;
   /** One pass of §4.2's path (the bucket, or the forward): resolves once registered and persisted, throws otherwise. */
   attempt(): Promise<void>;
+  /** `p`, or a rejection once `ms` elapsed (the attempt's deadline; `p` is abandoned, not cancelled). */
+  timeout(p: Promise<void>, ms: number): Promise<void>;
   sleep(ms: number): Promise<void>;
   now(): number;
   random(): number;
@@ -126,7 +136,7 @@ export class RegistrationGate {
       // The period's one attempt, recorded before it is sent (D-23): a crash meanwhile is counted at the next boot.
       this.host.setMeta(GATE_META.attempt, String(st.until));
       try {
-        await this.host.attempt();
+        await this.host.timeout(this.host.attempt(), GATE_ATTEMPT_MS);
       } catch (e) {
         console.error("ember: shard catalog: the period's registration attempt failed", e);
         return { ok: false, kind: "failed", until: this.fail(st.backoff) };
@@ -136,7 +146,7 @@ export class RegistrationGate {
     }
     for (let i = 0; ; i++) {
       try {
-        await this.host.attempt();
+        await this.host.timeout(this.host.attempt(), GATE_ATTEMPT_MS);
         this.clear();
         return { ok: true };
       } catch (e) {
@@ -153,7 +163,8 @@ export class RegistrationGate {
   private fail(prev: number): number {
     const now = this.host.now();
     const backoff = prev > 0 ? Math.min(prev * 2, GATE_BACKOFF_MAX_MS) : GATE_BACKOFF_MIN_MS;
-    const until = now + Math.ceil(backoff * (1 + this.host.random() / 2));
+    // The jitter only lengthens a period (Y7), and the cap keeps a period plus its attempt within row 28's 90 s (D-44).
+    const until = now + Math.min(Math.ceil(backoff * (1 + this.host.random() / 2)), GATE_PERIOD_MAX_MS);
     const due = now + Math.ceil(GATE_IDLE_RETRY_MS * (1 + this.host.random() / 4));
     this.host.transaction(() => {
       this.host.setMeta(GATE_META.backoff, String(backoff));

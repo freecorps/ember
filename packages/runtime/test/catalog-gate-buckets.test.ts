@@ -541,10 +541,28 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
       expect(inner(i).cut.has(ws!)).toBe(true);
       expect([...inner(i).holders.values()]).toEqual(["lost"]);
     });
+    // The period's attempt hangs (the bucket never answers): the lost socket is closed at the period's end, before the
+    // attempt answers, since nothing of it can commit (BB3, row 28's 90 s, D-44).
+    dirTest.attemptMs = 2_000;
+    type Hang = { hung?: boolean };
+    await runInDurableObject(byName(name), (i: Shard) => {
+      inner(i).registerOnce = () => {
+        (i as unknown as Hang).hung = true;
+        return new Promise<void>(() => {});
+      };
+    });
     const gone = closed(c);
     await endPeriod(name);
-    await runDurableObjectAlarm(byName(name));
+    const alarm = runDurableObjectAlarm(byName(name));
+    for (let n = 0; !(await runInDurableObject(byName(name), (i: Shard) => (i as unknown as Hang).hung)); n++) {
+      if (n > 300) throw new Error("the period's attempt never started");
+      await sleep(5);
+    }
+    // While that attempt is still out, the lost socket is already closed and no longer held.
+    const during = await runInDurableObject(byName(name), (i: Shard) => ({ inFlight: inner(i).regGate.inFlight, holders: inner(i).holders.size }));
+    expect(during).toEqual({ inFlight: true, holders: 0 });
     expect((await gone).code).toBe(1013);
+    await alarm;
     expect(await bodies(name)).toEqual([]);
 
     // A boot that finds the shard registered (a crash between clearing the state and clearing `hold`): closed at once.

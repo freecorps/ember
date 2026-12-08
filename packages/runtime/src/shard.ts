@@ -106,7 +106,7 @@ import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
 import { dirStub, isDirectoryId, rootStub, shardStub, singletonStub } from "./stubs.ts";
 import { LegacyCatalog, type ForwardAck, type LegacyStatus, type QuarantineDrop, type QuarantineEntry, type StartAnswer } from "./directory-legacy.ts";
-import { GATE_ATTEMPT_MS, RegistrationGate, type GateOutcome } from "./directory-gate.ts";
+import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { directoryRoleAtBoot, dirLayoutOf, DIR_TEST_FLAG, dirTest, isBucketNumber, legacyRank, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirLegacyAnswer, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
@@ -2064,8 +2064,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             () => {},
           )
           .catch((e: unknown) => console.error(`ember: shard catalog gate of ${this.shardName}: settling a late ack`, e));
-        return withTimeout(sent, dirTest.attemptMs ?? GATE_ATTEMPT_MS, `${this.shardName}'s registration attempt`);
+        return sent;
       },
+      timeout: (p, ms) => withTimeout(p, dirTest.attemptMs ?? ms, `${this.shardName}'s registration attempt`),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       now: () => Date.now(),
       random: () => Math.random(),
@@ -2186,6 +2187,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const now = Date.now();
     const due = this.regGate.due();
     const atPeriodEnd = st !== null && now >= st.until && (this.holders.size > 0 || this.pending.length > 0);
+    // The boot scan's cut sockets have nothing left to commit: closed at the period's end, before its attempt answers
+    // (BB3; with the attempt's deadline, row 28's 90 s, D-44).
+    if (atPeriodEnd) for (const [ws, how] of [...this.holders]) if (how === "lost") this.closeHolder(ws);
     if (atPeriodEnd || (due !== null && now >= due && (st === null || now >= st.until))) await this.regGate.run();
   }
 
