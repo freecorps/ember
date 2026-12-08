@@ -16,6 +16,7 @@ import { waitForShards, type WaitOptions } from "./wait.ts";
 import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredPartitionQueues, drainingValue, isPartitionReserved, prunePartitionQueues, QUEUE_PARTITIONS_VAR, readDeploymentGate, scanPartitionQueues, versionReader, wirePartitionQueues, type LiveBindings, type PartitionState, type PartitionSpec, type PruneResult } from "./partitions.ts";
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
+import { openDirectoryDeploy, versionDirectoryReader, type DirectoryDeploy } from "./directory.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
 import { parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
 import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, replicatedDeployNotes, type TableManifest } from "@freecorps/ember-server";
@@ -133,6 +134,13 @@ export interface DeployOptions {
    */
   e2eeGuardUrl?: string;
 }
+
+/**
+ * `ember.json` `vars` names the bucketed catalog reserves (catalog §4.1, §15 row 12): `EMBER_DIR*` and
+ * `EMBER_INSTANCE_ID` are secrets the CLI writes from the registry, and a plain var with a secret's name
+ * deletes the secret.
+ */
+export const isDirectoryReserved = (name: string) => name.startsWith("EMBER_DIR") || name === "EMBER_INSTANCE_ID";
 
 /** A var of `defineApp({ env })`, as the manifest lists it. */
 export type DeclaredEnv = { name: string; optional: boolean };
@@ -313,6 +321,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   if (env.config.vars && Object.hasOwn(env.config.vars, LOCAL_DEV_VAR)) throw new Error(`ember.json vars: ${LOCAL_DEV_VAR} marks the Worker \`ember dev\` runs (it turns Better Auth's rate limiter off); remove it`);
   if (env.config.vars && Object.hasOwn(env.config.vars, QUEUE_PARTITIONS_VAR)) throw new Error(`ember.json vars: ${QUEUE_PARTITIONS_VAR} is set by ember deploy from "queues.partitions"; remove it`);
   // EMBER_ACTIONS_<i> / EMBER_INDEXING_<i> / EMBER_QUEUE_DRAINING: the queue partitions' bindings, before any Cloudflare call.
+  const dirVars = Object.keys(env.config.vars ?? {}).filter(isDirectoryReserved);
+  if (dirVars.length) throw new Error(`ember.json vars: ${dirVars.join(", ")} ${dirVars.length === 1 ? "is a name" : "are names"} the shard catalog reserves (the EMBER_DIR prefix and EMBER_INSTANCE_ID are reserved for the secrets ember deploy writes; a var with a secret's name deletes the secret); rename or remove ${dirVars.length === 1 ? "it" : "them"}`);
   const partVars = Object.keys(env.config.vars ?? {}).filter(isPartitionReserved);
   if (partVars.length) throw new Error(`ember.json vars: ${partVars.join(", ")} ${partVars.length === 1 ? "is a name" : "are names"} ember deploy reserves for the queue partitions ("queues.partitions"); rename or remove ${partVars.length === 1 ? "it" : "them"}`);
   const schemaHasE2ee = Object.values(((prepared.schema as { tables?: Record<string, { e2ee?: unknown }> } | undefined)?.tables ?? {})).some((t) => !!t.e2ee);
@@ -711,7 +721,27 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // schema rollback check (schema-history.ts) compares against what the shards really ran.
   let live = false;
   let recorded = false;
+  // The bucketed catalog (deploy/directory.ts): the registry row read (and the directory lock checked) before any
+  // step runs, a bucketed environment's secrets added to the upload, and the post-deploy verification once code is
+  // live, whatever a later step did.
+  let dir: DirectoryDeploy | null = null;
+  const verifyDir = () => (live ? dir?.verify() : undefined);
   try {
+    if ("exec" in registry) {
+      const reg = registry as unknown as SsoRegistry;
+      dir = await openDirectoryDeploy({
+        exec: (sql, ...p) => reg.exec(sql, ...p),
+        client,
+        project: c.project,
+        env: env.name,
+        worker,
+        bundleProtocol: build.directoryProtocol ?? null,
+        gradual: opts.gradual !== undefined,
+        readVersion: versionDirectoryReader({ worker, adminToken, url: async () => opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain()), ...(opts.fetch ? { fetch: opts.fetch } : {}) }),
+        log,
+      });
+      for (const [name, text] of Object.entries(dir.secrets)) metadata.bindings.push({ type: "secret_text", name, text });
+    }
     for (const step of plan.steps) {
       switch (step.kind) {
         case "upload-script": {
@@ -858,7 +888,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           break;
       }
     }
+    await verifyDir();
   } catch (e) {
+    await verifyDir();
     if (live && !recorded) {
       await registry
         .recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy })

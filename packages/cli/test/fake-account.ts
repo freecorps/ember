@@ -11,7 +11,7 @@ const fail = (status: number, code: number, message: string) => new Response(JSO
  * Fake Cloudflare account: D1 REST API backed by node:sqlite, a Workers API good enough for `deploy`, zones,
  * custom domains and routes. Every call is recorded.
  */
-export function fakeAccount(o: { namespaces?: boolean; versions?: boolean } = {}) {
+export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now?: () => number } = {}) {
   /** With `namespaces`: the DO classes each Script PUT provisioned (`exports`), listed like the API does. */
   const provisioned = new Map<string, string[]>();
   const dbs = new Map<string, { name: string; db: DatabaseSync }>();
@@ -72,7 +72,10 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean } = {}
     if (method === "GET" && path === "/d1/database") return ok([...dbs].filter(([, d]) => d.name === url.searchParams.get("name")).map(([uuid, d]) => ({ uuid, name: d.name })));
     if (method === "POST" && path === "/d1/database") {
       const uuid = `db-${dbs.size + 1}`;
-      dbs.set(uuid, { name: call.json.name, db: new DatabaseSync(":memory:") });
+      const db = new DatabaseSync(":memory:");
+      // `d1Now`: D1's clock (ms) is the test's, so D1-stamped times (`unixepoch('subsec')`) are known to the test.
+      if (o.d1Now) db.function("unixepoch", { varargs: true, deterministic: false }, () => o.d1Now!() / 1000);
+      dbs.set(uuid, { name: call.json.name, db });
       return ok({ uuid, name: call.json.name });
     }
     const q = path.match(/^\/d1\/database\/([^/]+)\/query$/);
@@ -100,6 +103,8 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean } = {}
         const h = history.get(name!);
         return ok({ deployments: o.versions && h?.length ? h.map((d, i) => ({ id: `d-${name}-${h.length - i}`, created_on: new Date(d.created_on).toISOString(), strategy: "percentage", versions: d.versions })) : [{ versions: [{ version_id: "v0", percentage: 100 }] }] });
       }
+      // With `versions`: the uploaded versions, newest first (`number` ascends with each upload).
+      if (o.versions && method === "GET" && rest === "/versions") return ok({ items: [...(versionsOf.get(name!)?.keys() ?? [])].map((id) => ({ id, number: Number(id.slice(1)) })).reverse() });
       const ver = rest.match(/^\/versions\/([^/]+)$/);
       if (o.versions && method === "GET" && ver) {
         const b = versionsOf.get(name!)?.get(ver[1]!);

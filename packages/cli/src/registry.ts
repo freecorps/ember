@@ -13,6 +13,7 @@ import { DASHBOARD_DDL } from "@freecorps/ember-dashboard/audit";
 import type { Project } from "./config.ts";
 import { CloudflareApiError, type CfClient } from "./deploy/cf.ts";
 import type { DeployHistoryRow } from "./deploy/schema-history.ts";
+import { DIRECTORY_TABLES_DDL, migrateDirectoryRegistry } from "./directory-registry.ts";
 
 export const DEFAULT_REGISTRY_NAME = "ember-registry";
 
@@ -102,7 +103,11 @@ export class D1Registry implements ProjectRegistry {
     }
     const reg = new D1Registry(client, name, id, created, opts.now ?? Date.now);
     // `ddl: false`: read-only callers (a dry run) write nothing, not even CREATE TABLE IF NOT EXISTS.
-    if (opts.ddl !== false) await reg.exec(REGISTRY_DDL.join(";\n"));
+    if (opts.ddl !== false) {
+      // The bucketed catalog's tables (catalog §7.4) go in the same batch; its columns follow: one read once migrated.
+      await reg.exec([...REGISTRY_DDL, ...DIRECTORY_TABLES_DDL].join(";\n"));
+      await migrateDirectoryRegistry((sql, ...p) => reg.exec(sql, ...p), { tables: false });
+    }
     return reg;
   }
 

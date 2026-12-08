@@ -30,14 +30,26 @@ export function runtimeVersion(projectDir: string, cliRoot: string = CLI_ROOT): 
   return typeof j?.version === "string" ? j.version : null;
 }
 
+/**
+ * The directory protocol of the `@freecorps/ember-runtime` the bundle gets (catalog §9.1, the build marker): its
+ * package.json `"ember": { "directoryProtocol": n }`, which the first runtime with bucket support sets (slice 6b).
+ * Null: no bucket support (an older runtime, or none found).
+ */
+export function runtimeDirectoryProtocol(projectDir: string, cliRoot: string = CLI_ROOT): number | null {
+  const p = packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.directoryProtocol;
+  return Number.isSafeInteger(p) && (p as number) > 0 ? (p as number) : null;
+}
+
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown } };
+
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
-function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): { name?: string; version?: string; exports?: Record<string, unknown> } | null {
+function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {
   for (const start of [projectDir, cliRoot]) {
     for (let d = resolve(start); ; d = dirname(d)) {
       const pkg = join(d, "node_modules", ...name.split("/"), "package.json");
       if (existsSync(pkg)) {
         try {
-          const j = JSON.parse(readFileSync(pkg, "utf8")) as { name?: string; version?: string; exports?: Record<string, unknown> };
+          const j = JSON.parse(readFileSync(pkg, "utf8")) as PackageJson;
           if (j.name === name) return j;
         } catch {
           // unreadable: keep looking
@@ -548,6 +560,8 @@ export interface WorkerBuild {
    * package predates `authRefreshOptions`, or the build was made without codegen's evaluated project (`loaded`).
    */
   authRefreshMissing?: "auth-package" | "not-evaluated";
+  /** The bundled runtime's directory protocol (`runtimeDirectoryProtocol`); null or absent: no bucket support. */
+  directoryProtocol?: number | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
 }
@@ -714,6 +728,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     auth,
     ...(authRefresh !== undefined ? { authRefresh } : {}),
     ...(authRefreshMissing ? { authRefreshMissing } : {}),
+    directoryProtocol: runtimeDirectoryProtocol(project.dir),
     metafile: result.metafile,
   };
 }
