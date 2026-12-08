@@ -8,7 +8,7 @@ const workspaces = readWorkspaces();
 
 describe("ci-changes", () => {
   test("docs and markdown-only PRs skip all heavy jobs", () => {
-    const r = detectChanges(["docs/PLAN.md", "README.md", "examples/e2ee/README.md", "AGENTS.md"], workspaces);
+    const r = detectChanges(["docs/PLAN.md", "README.md", "examples/e2ee/README.md", "AGENTS.md", ".gitar/review/core-invariants.md", ".gitar/rules/pr-hygiene.md"], workspaces);
     expect(r.all).toBe(false);
     expect(r.types).toBe(false);
     expect(r.pack).toBe(false);

@@ -13,7 +13,7 @@ const INERT = [
   /^docs\//,
   /^[^/]+\.md$/,
   /^(apps|examples)\/[^/]+\/README\.md$/,
-  /^\.(vscode|cursor|agents|devcontainer)\//,
+  /^\.(vscode|cursor|agents|devcontainer|gitar)\//,
   /^\.github\/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE)\//,
   /^\.github\/workflows\/pr-size\.yml$/,
 ];
