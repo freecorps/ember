@@ -36,6 +36,7 @@ import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import type { EmberManifest } from "./codegen/index.ts";
 import type { Project } from "./config.ts";
 import { directoryShards } from "./deploy/preflight.ts";
+import { KINDS_ALL_FEATURE, runtimeFeatures } from "./catalog.ts";
 import { manifestOf, pool } from "./migrations.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 
@@ -582,7 +583,8 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
   if (notPurged.length) return incomplete(`${notPurged.join(", ")} not purged (no job); run again once every shard's encrypt is done`);
   let catalog: string[];
   try {
-    catalog = await directoryShards({ url: o.url, adminToken: o.adminToken, ...(o.fetch ? { fetch: o.fetch } : {}) });
+    const t = { url: o.url, adminToken: o.adminToken, ...(o.fetch ? { fetch: o.fetch } : {}) };
+    catalog = await directoryShards({ ...t, kindsAll: (await runtimeFeatures(t)).includes(KINDS_ALL_FEATURE) });
   } catch (e) {
     return incomplete(`global:main's shard catalog could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
   }

@@ -1,0 +1,189 @@
+// Whole-catalog loads (#218 slice 3b, docs/design/catalog.md §6.2): `global:main` ∪ the registry's D1 rows (keyset
+// pages on the primary key, sentinels dropped, `environments.instance_at` honoured) ∪ the runtime's `kinds=all`
+// stream, in both layouts; against a runtime without `shards-kinds-all`, D1 alone. The registry is the fake account's
+// real SQLite (the CLI's D1), the runtime a fake admin API answering as the runtime does.
+import { describe, expect, it } from "vitest";
+import { compareCodePoints } from "@freecorps/ember-server";
+import { isShardName, registryShards, runtimeFeatures, wholeCatalog } from "../src/catalog.ts";
+import { e2eeDeployGuard } from "../src/deploy/preflight.ts";
+import { D1Registry } from "../src/registry.ts";
+import { fakeAccount } from "./fake-account.ts";
+
+async function registry() {
+  const cf = fakeAccount();
+  const reg = await D1Registry.open(cf.client, "ember-registry");
+  const queries: string[] = [];
+  const exec = (sql: string, ...p: unknown[]) => {
+    queries.push(sql);
+    return reg.exec(sql, ...p);
+  };
+  const report = async (env: string, shard: string, reportedAt = 1_800_000_000_000) => {
+    const colon = shard.indexOf(":");
+    await reg.exec("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES (?, ?, ?, ?, ?, ?)", "chat", env, shard, colon < 0 ? shard : shard.slice(0, colon), shard.slice(colon + 1), reportedAt);
+  };
+  return { reg, exec, queries, report };
+}
+
+/** A runtime's admin API: capabilities with `features`, and `GET /shards?kinds=all` paged `page` rows at a time. */
+function runtime(o: { features: string[]; layout?: "global" | "buckets"; shards?: string[]; page?: number; down?: boolean }) {
+  const seen: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    seen.push(`${url.pathname}${url.search}`);
+    const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
+    if (url.pathname === "/api/_ember/capabilities") return json({ ok: true, level: 23, features: o.features, directory: { layout: o.layout ?? "global" } });
+    if (url.pathname === "/api/_ember/shards") {
+      if (o.down) return json({ ok: false, error: { code: "directory_unavailable", message: "the shard catalog could not be read" } }, 503);
+      if (url.searchParams.get("kinds") !== "all") return json({ ok: false, error: { code: "bad_request", message: "kind" } }, 400);
+      const all = [...(o.shards ?? [])].sort(compareCodePoints);
+      const cursor = url.searchParams.get("cursor");
+      const rest = all.filter((s) => cursor === null || compareCodePoints(s, cursor) > 0);
+      const page = rest.slice(0, o.page ?? 2);
+      return json({ ok: true, shards: page.map((shard) => ({ shard, kind: shard.split(":")[0], key: shard.slice(shard.indexOf(":") + 1), registeredAt: 1 })), next: rest.length > page.length ? page.at(-1)! : null });
+    }
+    return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
+  }) as typeof fetch;
+  return { target: { url: "https://app.example.workers.dev", adminToken: "tok", fetch: fetchImpl }, seen };
+}
+
+describe("the registry's rows (D1)", () => {
+  it("keyset pages on the primary key, never one query; sentinels dropped; other environments left out", async () => {
+    const { exec, queries, report } = await registry();
+    const valid = ["org:a", "org:b", "org2:z", "org:\u{1F600}", "org:～", "room:1"];
+    for (const s of [...valid, "nocolon", "bad name:x", "1digit:x"]) await report("prod", s);
+    await report("staging", "org:staging-only");
+    const got = await registryShards(exec, "chat", "prod", { pageSize: 2 });
+    expect(got.sort(compareCodePoints)).toEqual([...valid].sort(compareCodePoints));
+    const pages = queries.filter((q) => q.startsWith("SELECT shard FROM shards"));
+    // 9 rows at 2 per page: 5 pages, each keyset-bounded and limited.
+    expect(pages).toHaveLength(5);
+    for (const q of pages) expect(q).toMatch(/shard > \? .*ORDER BY shard LIMIT \?$/);
+    expect(isShardName("nocolon")).toBe(false);
+    expect(isShardName("org:a")).toBe(true);
+  });
+
+  it("keeps only rows reported since the environment's Worker instance (`instance_at`); a registry without the column reads them all", async () => {
+    const { reg, exec, report } = await registry();
+    await reg.exec("INSERT INTO environments (project, env, worker, created_at, updated_at) VALUES ('chat', 'prod', 'chat-prod', 1, 1)");
+    await report("prod", "org:old", 1_000);
+    await report("prod", "org:new", 5_000);
+    expect(await registryShards(exec, "chat", "prod")).toEqual(["org:new", "org:old"]);
+    await reg.exec("ALTER TABLE environments ADD COLUMN instance_at INTEGER NOT NULL DEFAULT 0");
+    expect(await registryShards(exec, "chat", "prod")).toEqual(["org:new", "org:old"]);
+    await reg.exec("UPDATE environments SET instance_at = 4000 WHERE project = 'chat' AND env = 'prod'");
+    expect(await registryShards(exec, "chat", "prod")).toEqual(["org:new"]);
+  });
+});
+
+describe("wholeCatalog", () => {
+  for (const layout of ["global", "buckets"] as const) {
+    it(`${layout} layout: global:main first, then the union of D1 and kinds=all by full name, each shard once`, async () => {
+      const { exec, report } = await registry();
+      for (const s of ["org:a", "org:c", "bad name:x", "global:main"]) await report("prod", s);
+      // The runtime holds a kind dropped from the schema (`legacykind`), a shard D1 never saw, a kind-prefix pair.
+      const rt = runtime({ features: ["shards", "shards-kinds-all"], layout, shards: ["global:main", "org:a", "org:b", "org2:z", "legacykind:1"] });
+      const got = await wholeCatalog({ exec, project: "chat", env: "prod", target: rt.target, pageSize: 2 });
+      expect(got).toEqual(["global:main", "legacykind:1", "org2:z", "org:a", "org:b", "org:c"]);
+      // The stream was walked by its cursor, with kinds=all on every page.
+      expect(rt.seen.filter((p) => p.startsWith("/api/_ember/shards"))).toEqual(["/api/_ember/shards?kinds=all", "/api/_ember/shards?kinds=all&cursor=legacykind%3A1", "/api/_ember/shards?kinds=all&cursor=org%3Aa"]);
+    });
+  }
+
+  it("a runtime without shards-kinds-all adds nothing: D1 alone, with global:main", async () => {
+    const { exec, report } = await registry();
+    await report("prod", "org:a");
+    const rt = runtime({ features: ["shards"], shards: ["org:zzz"] });
+    expect(await wholeCatalog({ exec, project: "chat", env: "prod", target: rt.target })).toEqual(["global:main", "org:a"]);
+    expect(rt.seen.some((p) => p.startsWith("/api/_ember/shards"))).toBe(false);
+    // A runtime that predates the capabilities endpoint: no features at all.
+    const old = runtime({ features: [] });
+    expect(await runtimeFeatures({ ...old.target, fetch: (async () => new Response("nope", { status: 404 })) as typeof fetch })).toEqual([]);
+  });
+
+  it("a listing that fails fails the load: an --all command never acts on a partial list", async () => {
+    const { exec, report } = await registry();
+    await report("prod", "org:a");
+    const rt = runtime({ features: ["shards", "shards-kinds-all"], down: true });
+    await expect(wholeCatalog({ exec, project: "chat", env: "prod", target: rt.target })).rejects.toThrow(/could not be read|503/);
+    const caps = runtime({ features: [] });
+    const broken = { ...caps.target, fetch: (async () => new Response("bad gateway", { status: 502 })) as typeof fetch };
+    await expect(wholeCatalog({ exec, project: "chat", env: "prod", target: broken })).rejects.toThrow(/capabilities answered HTTP 502/);
+  });
+});
+
+describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => {
+  const S1 = "1".repeat(64);
+  const S2 = "2".repeat(64);
+  type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending"; quarantined: number };
+  /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-check`), `protocol` in capabilities. */
+  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; quarantine?: string[]; kindsAll?: boolean }) {
+    const seen: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      seen.push(`${url.pathname}${url.search}`);
+      const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
+      if (url.pathname === "/api/_ember/capabilities")
+        return json({
+          ok: true,
+          level: 23,
+          version: "v0",
+          e2eePlannerVersion: 1,
+          features: ["preflight", "preflight/arm", "shards", "shards-migration", "shards-quarantine", ...(o.kindsAll === false ? [] : ["shards-kinds-all"]), ...(o.extra ?? [])],
+          directory: { layout: o.status === "down" ? "global" : o.status.layout, protocol: o.protocol === undefined ? 1 : o.protocol },
+        });
+      if (url.pathname === "/api/_ember/shards") return json({ ok: true, shards: [{ shard: "org:a", kind: "org", key: "a", registeredAt: 1 }], next: null });
+      if (url.pathname === "/api/_ember/shards/migration") {
+        if (o.status === "down") return json({ ok: false, error: { code: "unavailable", message: "global:main could not be read" } }, 503);
+        return json({ ok: true, n: null, incarnation: null, dirDoId: null, legacy: "global", legacyFrozenAt: null, globalMain: { legacy: "global", legacyFrozenAt: null }, copy: { cursor: 0, maxRowid: 0, batchEnd: null }, ...o.status });
+      }
+      if (url.pathname === "/api/_ember/shards/quarantine") return json({ ok: true, entries: (o.quarantine ?? []).map((shard, i) => ({ shard, rowId: i + 1, registeredAt: 1, at: 2 })), drops: [], next: null, dropped: [] });
+      if (url.pathname === "/api/_ember/preflight") {
+        const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string } };
+        return json({ ok: true, value: { shard: body.shard, schemaVersion: S1, refused: null, runtime: null, deployedVersion: S1, result: { status: "ok", fromVersion: S1, toVersion: body.schema.version, changed: true, steps: [], staged: [], conversions: [] } } });
+      }
+      return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
+    }) as typeof fetch;
+    const lines: string[] = [];
+    const run = () => e2eeDeployGuard({ url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: fetchImpl, log: (l) => lines.push(l), catalog: async () => ["org:a"], directory: true, sleep: async () => {} });
+    return { run, seen, lines };
+  }
+  const BUCKETS_OK = { status: { layout: "buckets", root: "decided", quarantined: 0 } as Status, extra: ["shards-occupancy-check"] };
+
+  it("global layout: the root's fields are advisory (an unreachable root is a note); the stream is read with kinds=all", async () => {
+    const g = guarded({ status: { layout: "global", root: "unknown", quarantined: 0 } });
+    const r = await g.run();
+    expect(r).toMatchObject({ unchecked: [], complete: true });
+    expect(g.lines).toContain("  note: e2ee deploy guard: directory root unreachable: restore records not checked");
+    expect(g.seen).toContain("/api/_ember/shards?kinds=all");
+    const old = guarded({ status: { layout: "global", root: "none", quarantined: 0 }, kindsAll: false });
+    expect((await old.run()).complete).toBe(true);
+    expect(old.seen).toContain("/api/_ember/shards");
+    expect(old.seen.some((p) => p.includes("kinds=all"))).toBe(false);
+  });
+
+  it("buckets layout: complete only with a decided root, the occupancy cross-check (slice 6b) and pinned bucket support", async () => {
+    expect((await guarded(BUCKETS_OK).run())).toMatchObject({ unchecked: [], complete: true });
+    const noCheck = await guarded({ ...BUCKETS_OK, extra: [] }).run();
+    expect(noCheck.complete).toBe(false);
+    expect(noCheck.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/shards-occupancy-check/) }]);
+    for (const root of ["unknown", "pending", "none"] as const) {
+      const r = await guarded({ ...BUCKETS_OK, status: { ...BUCKETS_OK.status, root } }).run();
+      expect(r.complete).toBe(false);
+      expect(r.unchecked).toEqual([{ shard: "*", error: `the directory root answered "${root}", not decided` }]);
+    }
+    const noSupport = await guarded({ ...BUCKETS_OK, protocol: null }).run();
+    expect(noSupport.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/reports no bucket support/) }]);
+  });
+
+  it("quarantined rows count as unchecked in either layout; an unreadable /shards/migration is never complete", async () => {
+    for (const layout of ["global", "buckets"] as const) {
+      const q = guarded({ ...BUCKETS_OK, status: { layout, root: "decided", quarantined: 2 }, quarantine: ["nocolon", "bad name:x"] });
+      const r = await q.run();
+      expect(r.complete).toBe(false);
+      expect(r.unchecked.map((u) => u.shard)).toEqual(["nocolon", "bad name:x"]);
+    }
+    const down = await guarded({ status: "down" }).run();
+    expect(down.complete).toBe(false);
+    expect(down.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/shards\/migration could not be read/) }]);
+  });
+});

@@ -316,8 +316,13 @@ describe("ember e2ee", () => {
     const purges: Array<{ shard: string; args: Record<string, unknown> }> = [];
     /** What global:main's own shard catalog (`GET /api/_ember/shards`) lists; null: it answers HTTP 500. */
     let runtimeCatalog: string[] | null = ["org:a", "org:b"];
+    /** Whether the runtime has `shards-kinds-all` (#218 slice 3: the catalog read across every kind). */
+    let kindsAll = false;
+    const listed: string[] = [];
     const fetchImpl = (async (input: string, init?: RequestInit) => {
+      if (String(input).includes("/api/_ember/capabilities")) return new Response(JSON.stringify({ ok: true, level: kindsAll ? 23 : 22, features: kindsAll ? ["shards", "shards-kinds-all"] : ["shards"] }), { status: 200 });
       if (String(input).includes("/api/_ember/shards")) {
+        listed.push(String(input));
         return runtimeCatalog ? new Response(JSON.stringify({ ok: true, shards: runtimeCatalog.map((shard) => ({ shard })), next: null }), { status: 200 }) : new Response(JSON.stringify({ ok: false, error: { message: "down" } }), { status: 500 });
       }
       const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
@@ -439,6 +444,20 @@ describe("ember e2ee", () => {
     }
     // A --shard run skips the archives by design: not an error.
     expect(one[0]!.error).toBeUndefined();
+    runtimeCatalog = ["org:a", "org:b"];
+    expect(listed.length).toBeGreaterThan(0);
+    expect(listed.some((u) => u.includes("kinds=all"))).toBe(false);
+    // A runtime with `shards-kinds-all` is read across kinds (#218 slice 3b): a shard of a kind dropped from the schema
+    // that the registry never listed also keeps the archives from being scrubbed.
+    kindsAll = true;
+    runtimeCatalog = ["dropped:x", "org:a", "org:b"];
+    listed.length = 0;
+    lines.length = 0;
+    await e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+    expect(listed.length).toBeGreaterThan(0);
+    expect(listed.every((u) => u.includes("kinds=all"))).toBe(true);
+    expect(lines.some((l) => l.startsWith("  audit archives (R2): not scrubbed: global:main's shard catalog lists 1 shard(s) the registry did not (dropped:x)"))).toBe(true);
+    kindsAll = false;
     runtimeCatalog = ["org:a", "org:b"];
 
     // A page that is not done without a cursor is an error on its shard, never read as the end of the purge.
