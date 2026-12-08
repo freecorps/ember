@@ -53,6 +53,7 @@ export {
   EmberAuthClient,
   bindEmberAuth,
   createEmberAuthClient,
+  asyncGrantStore,
   memoryGrantStore,
   type AuthState,
   type AuthUser,

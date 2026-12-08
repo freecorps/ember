@@ -16,8 +16,9 @@
  * instead of two. Without that header, `/token` is called as before.
  *
  * Grants (auth-refresh.md §2.4, §5.1): a server running Worker refresh answers `/token` and `/get-session` with a
- * grant in `set-auth-grant`; it is kept (`grantStore`, in memory by default) and sent back on `/token` as
- * `x-ember-grant`, so the Worker mints without the Auth DO. An empty `set-auth-grant` (on any answer: the caller's own
+ * grant in `set-auth-grant`; it is kept (`grantStore`, in memory by default; `asyncGrantStore()` keeps it across
+ * launches) and sent back on `/token` and `/get-session` as `x-ember-grant`, so the Worker answers both without the
+ * Auth DO (get-session-worker.md G9). An empty `set-auth-grant` (on any answer: the caller's own
  * write) drops the grant and the cached JWT, and a `/token` answer sent before it is discarded. `fetchToken({ fresh:
  * true })` (what `EmberClient` asks after a `revoked` refusal) skips the cache and sends `x-ember-grant: none`, once
  * a grant was received. Against a server that sends no grant none of this runs.
@@ -34,6 +35,7 @@
  */
 import type { EmberClient } from "@freecorps/ember-client";
 import { base64ToBytes } from "@freecorps/ember-values";
+import { loadAsyncStorage, type AsyncStorageLike } from "./modules.ts";
 import { defaultTokenStore, type TokenStore } from "./storage.ts";
 
 export interface AuthUser {
@@ -71,7 +73,8 @@ export interface EmberAuthClientOptions {
   now?: () => number;
   /**
    * Where the grant `set-auth-grant` brings is kept. Default: memory (the launch's `/get-session` brings one). A grant
-   * is not a credential, so it needs no SecureStore. `false`: never keep or send one.
+   * is not a credential, so it needs no SecureStore. `asyncGrantStore()` keeps it across launches, so a cold launch's
+   * `/get-session` is served by the Worker too (read its privacy note). `false`: never keep or send one.
    */
   grantStore?: GrantStore | false;
   /**
@@ -87,6 +90,32 @@ export interface GrantStore {
   get(): Promise<string | null>;
   set(grant: string): Promise<void>;
   clear(): Promise<void>;
+}
+
+/**
+ * A `GrantStore` in AsyncStorage (`@react-native-async-storage/async-storage`, or any store with its three methods), so
+ * the grant survives an app restart and a cold launch's `/get-session` and `/token` are answered by the Worker, not the
+ * Auth DO (docs/design/get-session-worker.md G9). Opt-in, for this privacy cost:
+ *
+ * - A grant is not a credential: without the session token (in SecureStore) the Worker refuses it, and its session
+ *   body `b` is encrypted under a key only the server holds.
+ * - It does hold, readable, the JWT claims (`p`: email, name, and whatever `ember.claims` returns, such as roles or
+ *   tenant ids), the session and user ids, and the session's timing. Nothing of that is at rest with the default
+ *   memory store.
+ * - AsyncStorage is not encrypted, and it is in device backups by default: Android Auto Backup (exclude the
+ *   `RKStorage` database, or the store's file, in `android:fullBackupContent` / `dataExtractionRules`) and iOS backups.
+ *
+ * Why not SecureStore: Expo documents that values over 2,048 bytes may be refused, and a grant with its body is
+ * 1.3-3.8 KB.
+ */
+export function asyncGrantStore(asyncStorage?: AsyncStorageLike | null, key = "ember.grant"): GrantStore {
+  const store = asyncStorage === undefined ? loadAsyncStorage() : asyncStorage;
+  if (!store) throw new Error("asyncGrantStore: install @react-native-async-storage/async-storage or pass a store");
+  return {
+    get: async () => (await store.getItem(key)) ?? null,
+    set: (grant) => store.setItem(key, grant),
+    clear: () => store.removeItem(key),
+  };
 }
 
 /** The default `GrantStore`: the grant lives as long as the process. */
@@ -288,8 +317,8 @@ export class EmberAuthClient {
     const sentSession = this.sessionToken;
     // And the reset it was sent under: a grant or JWT in an answer sent before a reset predates the write.
     const sentGen = this.resetGen;
-    // The grant goes on `/token` only; `fresh` sends `none` (the DO path), once this server sent a grant.
-    const grantValue = path !== "/token" || this.grantHeaderOff ? null : init.fresh ? (this.grantSeen ? "none" : null) : this.grant;
+    // The grant goes on `/token` and `/get-session` (G9); `fresh` sends `none` (the DO path), once this server sent a grant.
+    const grantValue = (path !== "/token" && path !== "/get-session") || this.grantHeaderOff ? null : init.fresh ? (this.grantSeen ? "none" : null) : this.grant;
     if (grantValue) headers["x-ember-grant"] = grantValue;
     const send = () => this.fetchImpl(this.base + path + qs, { method, headers, ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) });
     let res: Response;
@@ -334,9 +363,9 @@ export class EmberAuthClient {
         this.grant = grant;
         this.grantSeen = true;
         void this.grants.set(grant).catch(() => undefined);
-      } else if (grant === null && res.ok && current && path === "/token" && this.grant !== null) {
-        // A `/token` 200 that issued none (the mode off, a rollback, a claims payload too large for one): the held grant
-        // is not this session's latest, so it is not sent again.
+      } else if (grant === null && res.ok && current && (path === "/token" || path === "/get-session") && this.grant !== null) {
+        // A `/token` or `/get-session` 200 that issued none (the mode off, a rollback, a claims payload too large for
+        // one, no session): the held grant is not this session's latest, so it is not sent again.
         this.grant = null;
         void this.grants?.clear().catch(() => undefined);
       }
