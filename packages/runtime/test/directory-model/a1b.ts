@@ -40,17 +40,31 @@
 // 28, 29, 30, 34, "4c-reset", "4c-dec", "hub-early") show each is wired.
 //
 // Bounds (S, §12.1 Z8): ≤ 1 frame in flight per direction, `pending` ≤ 1 entry (the two-held-entries job: ≤ 2 entries
-// and ≤ 2 shard → client frames, BB6); F (`A1B_F_JOBS`, weekly): ≤ 2 frames per direction, ≤ 2 entries. Both: ≤ 2
-// sockets (a reconnect waits until the socket before the current one has drained: no frame, close or entry of it
-// left), one fault. A step whose successor leaves these bounds is not taken: the bounds are a stated
-// under-approximation, as every S bound is.
+// and ≤ 2 shard → client frames, BB6); F (`A1B_F_JOBS`, weekly): ≤ 2 frames per direction, ≤ 2 entries. Both: one
+// fault. Under-approximations beyond §12.1's bounds, each sound given the F rows (2 entries, 2 frames):
+// 1. ≤ 2 sockets: a reconnect waits until the socket before the current one has drained (`drained`: no frame, close
+//    or entry of it left).
+// 2. Silent pruning: a step whose successor leaves a bound is not taken, progress steps and the period's failure
+//    included (`add`). So at S a failed period never closes a socket while an `mres` is in flight to the client, and
+//    m2 never reaches `enqueue` while m1 is held (`pending` ≤ 1 blocks the shard's receive and the session check),
+//    except in the two-held-entries job.
+// 3. The 1013 close discards the client → shard frames in flight on that socket (`close1013`, as §12.1 allows): on the
+//    direct path the cut's drop is exercised only after a boot-scan cut, never after a 1013 close (the `sensitive`
+//    chain covers that one).
+// Two over-approximations add behaviors the runtime lacks, so they hide nothing: the hub's initial states where the
+// left member already ran m1 keep the gate failing (`initial`), though a `buckets` gate never closes again once
+// registered; and `enqueue` answers a dedup hit whatever the gate, where the runtime queues it while gated and reads
+// dedup at commit.
 //
 // The shard takes the first frame of either socket: in order per socket, in any order across the two (two connections;
 // the runtime serializes messages per socket).
 //
 // Measured (slice 4a1; Apple M3, Node 24): the 7 S jobs reach 766 to 4,724 states (≤ 0.07 s each, safety and
-// liveness), each seeded bug is found in ≤ 90 ms; the 6 F rows reach 1,131 to 7,864 states (≈ 0.1 s each). The model is
-// small by design: one client, two mutations, one shard, against §12.1's estimate of ≈ 10⁶ states for A1b.
+// liveness), each seeded bug is found in ≤ 90 ms; the 6 F rows reach 1,131 to 7,864 states (≈ 0.1 s each). §12.1's
+// state-vector product (≈ 10⁷ per F job) counts every component independently; with one client sending in call order,
+// the dedup rows, `pending`, the frame contents and `first` are functions of the two mutations' states, so most
+// combinations are unreachable. The F rows double the channels and `pending` and still reach < 10⁴ states: the
+// reachable set is small, not cut off.
 
 import type { Model, Step } from "./checker.ts";
 
@@ -180,6 +194,8 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
     const drop = bugs.has(34) ? st.cut[s] === 1 && st.g !== REG : bugs.has(28) && checked ? false : st.cut[s] === 1;
     // Nothing else stops it: a frame whose socket the client closed meanwhile still runs (its answer reaches no one).
     if (drop) return;
+    // A dedup hit is answered whatever the gate, where the runtime queues it while gated and reads dedup at commit: an
+    // over-approximation (the header).
     if (st.d[mid - 1] !== 0 || st.g === REG) return run(st, mid, s);
     st.pend.push((s << 2) | mid);
     // Inside a period the socket carries `hold` (bug 30: in memory only, never in the attachment).
@@ -517,6 +533,8 @@ export function a1bModel(sc: A1bScenario, bugs: ReadonlySet<A1bBug> = new Set(),
                   st.ho[1] = 1;
                   st.up.push(2);
                   // The left member sent m1 first: with m1 not out, it already ran, its answer lost with the member.
+                  // With the gate still failing this state is unreachable (a `buckets` gate never closes again once
+                  // registered): a deliberate over-approximation, which only adds behaviors (the header).
                   if (!l1) {
                     st.d[0] = 1;
                     st.first = 1;
