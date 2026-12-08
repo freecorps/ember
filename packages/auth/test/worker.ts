@@ -1,7 +1,7 @@
 import { DurableObject, env } from "cloudflare:workers";
 import { emberAuth, type AuthDurableObject, type AuthRpc, type EmberAuth, type EmberAuthSettings } from "../src/worker.ts";
 import type { InternalRefreshForTests } from "../src/refresh/test-flag.ts";
-import { emberAuthLazy } from "../src/lazy.ts";
+import { emberAuthLazy, type EmberAuthLazy } from "../src/lazy.ts";
 import { withInternalRefreshForTests, withRotationDelayForTests } from "../src/refresh/test-flag.ts";
 import { defineAuth, resolveAuthConfig, type EmberAuthConfig } from "../src/define.ts";
 import { authStaticSettings, staticSettingsOfResolved } from "../src/settings.ts";
@@ -249,6 +249,30 @@ export function feedAuthOf(name: string, variant: Variant = variantOf()): EmberA
   }
   return a;
 }
+/**
+ * b5: `worker`-mode Workers (`ember.refresh`, `feedMaxAge` 2 s) in front of the feed object `name` (requests with
+ * `x-auth: feed-worker` or `feed-worker-lazy` and `x-feed-name`), full and lazy (the CLI's static settings: Better
+ * Auth never loads). Their static settings say "worker" whatever the object's mode, which `feedSwitch` decides at each
+ * boot: a DO booted with the mode off under a Worker still in the mode (D-b8: a gradual deploy, a rollback).
+ */
+const workerFeedConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>) as EmberAuthConfig;
+  return { ...c, ember: { ...c.ember, refresh: { mode: "worker" as const, feedMaxAge: "2s" } } };
+});
+const feedWorkers = new Map<string, { full: EmberAuth; lazy: EmberAuthLazy }>();
+export function feedWorkerOf(name: string): { full: EmberAuth; lazy: EmberAuthLazy } {
+  let w = feedWorkers.get(name);
+  if (!w) {
+    const base = { project: "acme", binding: "AUTH_FEED", instance: name, strictHashing: true };
+    const known = staticSettingsOfResolved(resolveAuthConfig(workerFeedConfig, env as unknown as Record<string, unknown>));
+    w = {
+      full: emberAuth(workerFeedConfig, withInternalRefreshForTests(base, feedFlag)),
+      lazy: emberAuthLazy(async () => ({ default: workerFeedConfig }), withInternalRefreshForTests({ ...base, static: known }, feedFlag)),
+    };
+    feedWorkers.set(name, w);
+  }
+  return w;
+}
 type Inner = AuthDurableObject & { boot(): Promise<void> };
 type InnerClass = new (ctx: DurableObjectState, env: Record<string, unknown>, o: { deferBoot: true }) => Inner;
 const VARIANTS = Object.keys(VARIANT_CONFIGS) as Variant[];
@@ -347,9 +371,13 @@ export class SqlBox extends DurableObject {
 }
 
 export default {
-  async fetch(request: Request) {
+  async fetch(request: Request, _env: unknown, ctx: ExecutionContext) {
     const which = request.headers.get("x-auth");
     if (which === "feed") return (await feedAuthOf(request.headers.get("x-feed-name") ?? "auth").fetch(request)) ?? new Response("not found", { status: 404 });
+    if (which === "feed-worker" || which === "feed-worker-lazy") {
+      const w = feedWorkerOf(request.headers.get("x-feed-name") ?? "auth");
+      return (await (which === "feed-worker" ? w.full : w.lazy).fetch(request, undefined, ctx)) ?? new Response("not found", { status: 404 });
+    }
     const a =
       which === "pw" ? pwAuth
       : which === "pw-lazy" ? pwLazy
