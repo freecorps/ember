@@ -269,17 +269,23 @@ export class RefreshPath {
     if (!(g.exp > now + S)) return fb("expired");
     if (g.slide !== 0 && !(g.slide > now + S)) return fb("slide-due");
     if (now - g.conf > s.reconfirmAfterMs) return fb("reconfirm");
+    const hashes = [await hashRowKey(feed.kf, `s:${g.sid}`), await hashRowKey(feed.kf, `u:${g.sub}`)];
     // 7. The snapshot: within A, else wait for the isolate's refresh (D-b20); past A/2 + j, refresh in the background.
-    if (!this.P || now - this.P.at > this.#A || g.ep !== this.P.ep) {
+    // The request decides on the snapshot it has; one a background refresh adopts meanwhile serves the next (§3.4).
+    // No await between reading P and its coverage: the page copies are P's (a newer snapshot drops rows below its floor).
+    let P = this.P;
+    if (!P || now - P.at > this.#A || g.ep !== P.ep) {
       await this.#ensure(() => !!this.P && this.#now() - this.P.at <= this.#A && g.ep === this.P.ep, this.#feedFlight, () => this.#refreshFeed(env), deadline);
-    } else if (now - this.P.at > this.#threshold) {
+      P = this.P;
+    } else if (now - P.at > this.#threshold) {
       // In the background with `ctx.waitUntil`, inline otherwise (§3.4).
       if (ctx) this.#background(this.#feedFlight, () => this.#refreshFeed(env), ctx);
-      else await this.#ensure(() => false, this.#feedFlight, () => this.#refreshFeed(env), Date.now() + TIER_WAIT_MS);
+      else {
+        await this.#ensure(() => false, this.#feedFlight, () => this.#refreshFeed(env), Date.now() + TIER_WAIT_MS);
+        P = this.P;
+      }
     }
     if (this.#disabled()) return fb("do-disabled");
-    const hashes = [await hashRowKey(feed.kf, `s:${g.sid}`), await hashRowKey(feed.kf, `u:${g.sub}`)];
-    let P = this.P;
     let cov: Coverage = "clean";
     if (P && P.ep === g.ep && P.kid === opened.kid && g.seq <= P.head) {
       cov = this.#cover(P, g.seq, hashes);
@@ -305,7 +311,8 @@ export class RefreshPath {
     const iat = Math.floor((E.at - S) / 1000);
     if (iat < g.iat) return fb("iat-behind");
     // 10. Key.
-    let k = this.#keyCheck(P, now);
+    // The key against the newest snapshot (a background refresh may have adopted one since): it sees every `k:` row P does.
+    let k = this.#keyCheck(this.P ?? P, now);
     if (k.refetch) this.#background(this.#keyFlight, () => this.#fetchKey(env), ctx);
     if (!k.key) {
       await this.#ensure(() => !!this.P && this.#keyCheck(this.P, this.#now()).key !== null, this.#keyFlight, () => this.#fetchKey(env), deadline);
@@ -418,10 +425,21 @@ export class RefreshPath {
     }
   }
 
-  /** What a grant at `seq` needs and P lacks: closed copies (one ranged read), then the filter P pins. */
+  /**
+   * What a grant at `seq` needs and P lacks: closed copies (one ranged read), then the filter P pins. When the DO no
+   * longer has them (folded or pruned since P), a newer snapshot first, then what it needs (§2.3 check 7).
+   */
   async #fill(env: Record<string, unknown>, seq: number): Promise<void> {
     const P = this.P;
     if (!P) return this.#refreshFeed(env);
+    await this.#fillFor(env, P, seq);
+    if (this.P === P && seq <= P.head && this.#cover(P, seq, []) === "missing") {
+      await this.#fetchPages(env, pageOf(P.head), Infinity);
+      if (this.P && this.P !== P) await this.#fillFor(env, this.P, seq);
+    }
+  }
+
+  async #fillFor(env: Record<string, unknown>, P: Snapshot, seq: number): Promise<void> {
     const top = pageOf(P.head);
     for (let n = pageOf(Math.max(seq, P.floor)); n <= top; n++) {
       const c = this.pages.get(n);
@@ -430,11 +448,11 @@ export class RefreshPath {
         break;
       }
     }
-    const want = this.P?.spill;
-    if (seq < (this.P?.floor ?? 0) && want && (this.filter?.from !== want.from || this.filter?.to !== want.to)) {
+    const want = P.spill;
+    if (seq < P.floor && want && (this.filter?.from !== want.from || this.filter?.to !== want.to)) {
       const f = await this.#call(() => this.#o.stub(env).invalidations({ spill: want.to }));
       this.stats.feedReads.do++;
-      if (f && !Array.isArray(f) && this.feed && f.kid === this.feed.kid && f.ep === this.P?.ep) {
+      if (f && !Array.isArray(f) && this.feed && f.kid === this.feed.kid && f.ep === P.ep) {
         const { mac, ...rest } = f;
         const bits = fromB64url(f.bits);
         const sig = fromB64url(mac);
