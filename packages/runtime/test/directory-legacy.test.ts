@@ -1268,7 +1268,7 @@ describe("global:main's write checks run in the write's own synchronous section 
    * with a scripted root: nothing here touches this file's root or global:main, so each test runs alone.
    */
   async function scratch<T>(
-    o: { phase: LegacyPhase; rootLegacy: LegacyPhase; sizeFromRows?: boolean },
+    o: { phase: LegacyPhase; rootLegacy: LegacyPhase; sizeFromRows?: boolean; busy?: () => boolean },
     fn: (c: { legacy: LegacyCatalog; release: () => void; reads: () => number; rows: () => string[]; settle: () => Promise<void> }) => Promise<T>,
   ): Promise<T> {
     return runInDurableObject(byName(`scratch:${crypto.randomUUID().slice(0, 8)}`), async (i: Shard, state) => {
@@ -1303,7 +1303,7 @@ describe("global:main's write checks run in the write's own synchronous section 
         background: (p) => void bg.push(p),
         rootStart: async () => ({ ok: true, restores: 0, restoresLost: false }),
         adopt: async (a) => ({ ok: true, record: a.record }),
-        restoreBusy: () => false,
+        restoreBusy: o.busy ?? (() => false),
         hasRegistry: true,
         restoreTraces: () => false,
       };
@@ -1316,6 +1316,26 @@ describe("global:main's write checks run in the write's own synchronous section 
   const PHASES: LegacyPhase[] = ["global", "copying", "copied", "retired"];
   const legacyRankOf = (p: LegacyPhase | undefined) => (p === undefined ? -1 : PHASES.indexOf(p));
   const targets = () => ({ registered: true, snapshot: false });
+
+  it("a restore of global:main reserved while a mirror batch awaits the freeze read: the batch is refused and writes nothing (CodeRabbit r4838031011)", async () => {
+    let busy = false;
+    const seen = await scratch({ phase: "copied", rootLegacy: "copied", busy: () => busy }, async ({ legacy, release, rows }) => {
+      // The batch passed `legacyMirror`'s entry check and waits on this boot's freeze read; the restore reserves now.
+      const ans = legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "rst:1", registeredAt: 1 }] });
+      busy = true;
+      release();
+      const during = await ans;
+      const rowsDuring = rows().length;
+      // Once the restore is done the bucket's retry writes it.
+      busy = false;
+      const after = await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "rst:1", registeredAt: 1 }] });
+      return { during, rowsDuring, after, rows: rows() };
+    });
+    expect(seen.during).toMatchObject({ ok: false, code: "Unavailable", reason: "directory" });
+    expect(seen.rowsDuring).toBe(0);
+    expect(seen.after).toMatchObject({ ok: true, state: "applied" });
+    expect(seen.rows).toEqual(["rst:1"]);
+  });
 
   it("a mirror batch whose freeze read commits `retired` is answered `retired` and writes nothing", async () => {
     const seen = await scratch({ phase: "copied", rootLegacy: "retired" }, async ({ legacy, release, rows }) => {

@@ -307,6 +307,9 @@ export class LegacyCatalog {
     // smaller page count after deletes would pass the cap check), so nothing is written until the repair commits it
     // (the next batch then gets `frozen`) (CodeRabbit r4833585821).
     if (this.pending().frozenAt !== undefined) return unavailable("global:main's legacy freeze is not yet committed; retry");
+    // A restore of `global:main` reserved during the freeze read above (F6): its rollback would undo this write, so the
+    // batch stays with the bucket, as `legacyMirror` answers at entry (CodeRabbit r4838031011).
+    if (this.host.restoreBusy()) return unavailable("a restore of global:main is in progress; retry");
     if (this.overCap()) return unavailable("global:main is recording the legacy freeze in the directory root; retry");
     return apply();
   }
