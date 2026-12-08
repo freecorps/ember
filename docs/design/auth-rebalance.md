@@ -2,7 +2,7 @@
 
 Status: **Deferred: not approved for implementation** (owner, 2026-12-08, D-49 on #250); follow-up issue #TBD. Not part of epic #250. It is to be built when a real app needs to move existing users off shard 0; `ember auth shards enable` already spreads new users over N shards ([`auth-sharding.md`](auth-sharding.md) §11.2).
 
-This note holds the rebalance, slice c8 in two PRs (c8a, the move; c8b, clients, keys and the command), as revision 6 of [`auth-sharding.md`](auth-sharding.md) specified it (PR #300, head 60a8f024 before its rebase). The text was moved, not rewritten, when that note was accepted without it. It keeps revision 6's section numbers (§11.3, §11.3.1–§11.3.9, and §17, §18, Appendix B and Q13 for the moved rows), so the references in auth-sharding.md's Appendix A resolve here. Every other section number in this note points into auth-sharding.md.
+This note holds the rebalance, slice c8 in two PRs (c8a, the move; c8b, clients, keys and the command), as revision 6 of [`auth-sharding.md`](auth-sharding.md) specified it (commit 25d263f0 on PR #300's branch). The text was moved, not rewritten, when that note was accepted without it. It keeps revision 6's section numbers (§11.3, §11.3.1–§11.3.9, and §17, §18, Appendix B and Q13 for the moved rows), so the references in auth-sharding.md's Appendix A resolve here. Every other section number in this note points into auth-sharding.md.
 
 ## What it depends on in auth-sharding.md
 
@@ -633,6 +633,12 @@ Slice: —.
 Slice: c7a.
 
 > 17. **(b)'s feed triggers have no move guard, and (b)'s isolate index holds ≈ 375 KB per page.** c7 adds the guard behind the feed's `triggersCurrent`, with no new epoch, and c4 the compact index. Neither changes (b)'s wire format, so b2 needs no version field (§7.2, RB4-5, A4-10).
+
+### §21 Q7: the public surface the rebalance adds
+
+Slice: c8b. Revision 6's Q7 listed these among the public API: `ember auth shards rebalance`; token re-issue with aliases, and the `sessionRekeyed` event; `AUTH_BUSY` for API-key requests while their user is frozen (A4-8); and, in the ordering contract of session events, "in home commit order across moves; `sessionRekeyed` after every event about `oldId` and before every event about `newId`". Its row:
+
+> | Q7 | **Public API beyond #217** (§15):<br>• `ember.shards` and `ember.locationHint`;<br>• `AUTH_BUSY` and the five 500 codes;<br>• the three cookies (`auth_home` long-lived);<br>• `EMBER_AUTH_PLACE_KEY`;<br>• the CLI commands `ember auth shards status`, `ember auth shards enable` and `ember auth shards rebalance` (CodeRabbit r4830239367);<br>• per-shard status, rotation and users fields;<br>• the replica source family (`auth`, `auth:<k>`);<br>• token re-issue with aliases, and the `sessionRekeyed` event;<br>• the RN client's `request()` adopting `set-auth-token` only for the session still signed in, as a re-issue that keeps the answer's JWT (row 23, A5-3);<br>• `*.before` hooks re-running, and send callbacks deferred to the committing run;<br>• the app-side `uver` check;<br>• **API-key requests answer `AUTH_BUSY` while their user is frozen**, since verifying a key writes to it (A4-8);<br>• **the ordering contract of session events** (§10.1, §15 row 21): per user, in home commit order across moves; `sessionRekeyed` after every event about `oldId` and before every event about `newId`; no order across users; at most once per subscriber, by `(userId, sev)`; never parked; **a `sessionsResync` in place of events lost to a restore of the app shard or to a gap that outlives 10 minutes** (A5-1, RB5-2); `userGone` last;<br>• profile sync applied newest `uver` first (A5-5);<br>• `sessionResyncs`, `stuckSessionEvents`, `stuckProfileSync` and `ember auth events skip --kind` (§5.2). | Accept. Keep `ember.authRoutes` out of v1. | Each is needed to run, migrate or observe N > 1. The escape hatch for unaudited plugins can wait for a user who needs one. |
 
 ## 17. Slices c8a and c8b (moved from auth-sharding.md §17)
 
