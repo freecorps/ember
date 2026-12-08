@@ -192,9 +192,10 @@ The note is not redesigned here; these are the measured facts the design rests o
    - **The reader's `SubrequestBudget` defaults to 10,000** (`subrequestCap` without `EMBER_SUBREQUESTS`), above the
      real 1,000. A `ctx.shards` page that meets the cap gets the platform's refusal, which `attempt()` retries (refused
      again) and then reports as `reason: "directory"`, not `subrequests`.
-   - **`isBudgetError` (audit `fanout.ts`) matches `/too many subrequests/i`**, not the DO cap's "Too many API
-     requests". The fan-out still classified every exhaustion as a budget failure, but only because the end mutation
-     could not be recorded: the open attempt counts as one.
+   - **`isBudgetError` (audit `fanout.ts`) matched only `/too many subrequests/i`**, not the DO cap's "Too many API
+     requests". The fan-out still classified every exhaustion as a budget failure during this run, but only because
+     the end mutation could not be recorded: the open attempt counts as one. Fixed in the same PR after this run:
+     `isBudgetError` now matches both messages.
    - **§6.1's "≈ 17 shards per `fanOut` on Free"** assumed 50 DO calls on Free. Free's own caps were not measured here.
 2. **One 34-call page costs 10.4 ms of CPU at the median, 12.5 ms at p90** (§14 row "CPU time of one page"). That is
    above the Free plan's 10 ms, so §2's fallback (smaller `m`, a page cap) is what Free needs.
