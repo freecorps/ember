@@ -198,7 +198,13 @@ const requiredConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
   return { ...c, session: { ...c.session, additionalFields: { deviceLabel: { type: "string", required: true } } } };
 });
-type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested" | "replacer" | "apikeyReplacer";
+/**
+ * #358: Better Auth's `disabledPaths` with `/token` and `/jwks`, as an app that turns them off after grants were issued
+ * (`noToken` variant of the feed object; the same list on `feedWorkerOf(name, true)`).
+ */
+export const DISABLED_PATHS = ["/token", "/jwks"];
+const disabledConfig = defineAuth((e) => ({ ...resolveAuthConfig(feedConfig, e as Record<string, unknown>), disabledPaths: DISABLED_PATHS }));
+type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested" | "replacer" | "apikeyReplacer" | "noToken";
 /** #320: a plugin whose `onRequest` replaces the `Request` (better-call hands the hooks the new one: nothing is captured). */
 const replacing = (base: ReturnType<typeof defineAuth>) =>
   defineAuth((e) => {
@@ -240,6 +246,7 @@ const VARIANT_CONFIGS: Record<Variant, ReturnType<typeof defineAuth>> = {
   replacer: replacerConfig,
   /** #320 with api keys: the replacing plugin next to the api-key plugin. */
   apikeyReplacer: replacing(apiKeyConfig),
+  noToken: disabledConfig,
 };
 const feedFactories = new Map<string, EmberAuth>();
 /** The `emberAuth` serving the feed object `name` (its Worker side: `fetch` routes to that object). */
@@ -262,17 +269,21 @@ const workerFeedConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>) as EmberAuthConfig;
   return { ...c, ember: { ...c.ember, refresh: { mode: "worker" as const, feedMaxAge: "2s" } } };
 });
+const disabledWorkerFeedConfig = defineAuth((e) => ({ ...resolveAuthConfig(workerFeedConfig, e as Record<string, unknown>), disabledPaths: DISABLED_PATHS }));
 const feedWorkers = new Map<string, { full: EmberAuth; lazy: EmberAuthLazy }>();
-export function feedWorkerOf(name: string): { full: EmberAuth; lazy: EmberAuthLazy } {
-  let w = feedWorkers.get(name);
+/** `disabled`: the Workers of a config whose `disabledPaths` lists `/token` and `/jwks` (#358). */
+export function feedWorkerOf(name: string, disabled = false): { full: EmberAuth; lazy: EmberAuthLazy } {
+  const key = `${name}:${disabled}`;
+  let w = feedWorkers.get(key);
   if (!w) {
+    const cfg = disabled ? disabledWorkerFeedConfig : workerFeedConfig;
     const base = { project: "acme", binding: "AUTH_FEED", instance: name, strictHashing: true };
-    const known = staticSettingsOfResolved(resolveAuthConfig(workerFeedConfig, env as unknown as Record<string, unknown>));
+    const known = staticSettingsOfResolved(resolveAuthConfig(cfg, env as unknown as Record<string, unknown>));
     w = {
-      full: emberAuth(workerFeedConfig, withInternalRefreshForTests(base, feedFlag)),
-      lazy: emberAuthLazy(async () => ({ default: workerFeedConfig }), withInternalRefreshForTests({ ...base, static: known }, feedFlag)),
+      full: emberAuth(cfg, withInternalRefreshForTests(base, feedFlag)),
+      lazy: emberAuthLazy(async () => ({ default: cfg }), withInternalRefreshForTests({ ...base, static: known }, feedFlag)),
     };
-    feedWorkers.set(name, w);
+    feedWorkers.set(key, w);
   }
   return w;
 }
