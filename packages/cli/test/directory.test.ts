@@ -85,6 +85,17 @@ describe("`ember shards directory` options", () => {
     for (const flag of ["--dry-run", "--abort", "--unlock", "--accept-quarantined", "--keep-legacy", "--drop-legacy"]) {
       await expect(main(["shards", "directory", "status", flag])).rejects.toThrow(`Unknown option '${flag}'`);
     }
+    // Each subcommand takes its own flags past that check: parseArgs leaves an absent flag out of `values` (no
+    // `default` is declared), so `migrate` is not refused for a `--quarantine` it was not given, nor `status` for `--yes`.
+    for (const args of [
+      ["shards", "directory", "status", "--env", "prod"],
+      ["shards", "directory", "status", "--quarantine"],
+      ["shards", "directory", "migrate", "--env", "prod", "--yes"],
+      ["shards", "directory", "migrate", "--abort", "--yes", "--keep-legacy"],
+    ]) {
+      const e = await main(args).then(() => null, (x: unknown) => x);
+      expect(String(e), args.join(" ")).not.toMatch(/Unknown option/);
+    }
   });
 
   it("`--kind` is refused by `shards directory`, which scopes nothing by kind, and still taken by `shards ls` (CodeRabbit r4833492316)", async () => {
