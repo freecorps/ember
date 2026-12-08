@@ -139,9 +139,9 @@ describe("wholeCatalog", () => {
 describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => {
   const S1 = "1".repeat(64);
   const S2 = "2".repeat(64);
-  type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending"; quarantined: number };
+  type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending" };
   /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-check`), `protocol` in capabilities. */
-  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; quarantine?: string[]; kindsAll?: boolean; listDown?: boolean }) {
+  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean }) {
     const seen: string[] = [];
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
@@ -153,16 +153,15 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
           level: 23,
           version: "v0",
           e2eePlannerVersion: 1,
-          features: ["preflight", "preflight/arm", "shards", "shards-migration", "shards-quarantine", ...(o.kindsAll === false ? [] : ["shards-kinds-all"]), ...(o.extra ?? [])],
+          features: ["preflight", "preflight/arm", "shards", "shards-migration", ...(o.kindsAll === false ? [] : ["shards-kinds-all"]), ...(o.extra ?? [])],
           directory: { layout: o.status === "down" ? "global" : o.status.layout, protocol: o.protocol === undefined ? 1 : o.protocol },
         });
       if (url.pathname === "/api/_ember/shards" && o.listDown) return json({ ok: false, error: { code: "directory_unavailable", message: "the shard catalog could not be read" } }, 503);
       if (url.pathname === "/api/_ember/shards") return json({ ok: true, shards: [{ shard: "org:a", kind: "org", key: "a", registeredAt: 1 }], next: null });
       if (url.pathname === "/api/_ember/shards/migration") {
         if (o.status === "down") return json({ ok: false, error: { code: "unavailable", message: "global:main could not be read" } }, 503);
-        return json({ ok: true, n: null, incarnation: null, dirDoId: null, legacy: "global", legacyFrozenAt: null, globalMain: { legacy: "global", legacyFrozenAt: null }, copy: { cursor: 0, maxRowid: 0, batchEnd: null }, ...o.status });
+        return json({ ok: true, n: null, incarnation: null, dirDoId: null, maxRowid: 0, ...o.status });
       }
-      if (url.pathname === "/api/_ember/shards/quarantine") return json({ ok: true, entries: (o.quarantine ?? []).map((shard, i) => ({ shard, rowId: i + 1, registeredAt: 1, at: 2 })), drops: [], next: null, dropped: [] });
       if (url.pathname === "/api/_ember/preflight") {
         const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string } };
         return json({ ok: true, value: { shard: body.shard, schemaVersion: S1, refused: null, runtime: null, deployedVersion: S1, result: { status: "ok", fromVersion: S1, toVersion: body.schema.version, changed: true, steps: [], staged: [], conversions: [] } } });
@@ -173,15 +172,15 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     const run = () => e2eeDeployGuard({ url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: fetchImpl, log: (l) => lines.push(l), catalog: async () => ["org:a"], directory: true, sleep: async () => {} });
     return { run, seen, lines };
   }
-  const BUCKETS_OK = { status: { layout: "buckets", root: "decided", quarantined: 0 } as Status, extra: ["shards-occupancy-check"] };
+  const BUCKETS_OK = { status: { layout: "buckets", root: "decided" } as Status, extra: ["shards-occupancy-check"] };
 
   it("global layout: the root's fields are advisory (an unreachable root is a note); the stream is read with kinds=all", async () => {
-    const g = guarded({ status: { layout: "global", root: "unknown", quarantined: 0 } });
+    const g = guarded({ status: { layout: "global", root: "unknown" } });
     const r = await g.run();
     expect(r).toMatchObject({ unchecked: [], complete: true });
     expect(g.lines).toContain("  note: e2ee deploy guard: directory root unreachable: restore records not checked");
     expect(g.seen).toContain("/api/_ember/shards?kinds=all");
-    const old = guarded({ status: { layout: "global", root: "none", quarantined: 0 }, kindsAll: false });
+    const old = guarded({ status: { layout: "global", root: "none" }, kindsAll: false });
     expect((await old.run()).complete).toBe(true);
     expect(old.seen).toContain("/api/_ember/shards");
     expect(old.seen.some((p) => p.includes("kinds=all"))).toBe(false);
@@ -201,20 +200,14 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     expect(noSupport.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/reports no bucket support/) }]);
   });
 
-  it("quarantined rows count as unchecked in either layout; an unreadable /shards/migration is never complete", async () => {
-    for (const layout of ["global", "buckets"] as const) {
-      const q = guarded({ ...BUCKETS_OK, status: { layout, root: "decided", quarantined: 2 }, quarantine: ["nocolon", "bad name:x"] });
-      const r = await q.run();
-      expect(r.complete).toBe(false);
-      expect(r.unchecked.map((u) => u.shard)).toEqual(["nocolon", "bad name:x"]);
-    }
+  it("an unreadable /shards/migration is never complete", async () => {
     const down = await guarded({ status: "down" }).run();
     expect(down.complete).toBe(false);
     expect(down.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/shards\/migration could not be read/) }]);
   });
 
   it("a kinds=all listing that cannot be read is the guard's warning (never complete), not a failed deploy", async () => {
-    const g = guarded({ ...BUCKETS_OK, status: { layout: "global", root: "decided", quarantined: 0 }, listDown: true });
+    const g = guarded({ ...BUCKETS_OK, status: { layout: "global", root: "decided" }, listDown: true });
     const r = await g.run();
     expect(r.complete).toBe(false);
     expect(g.lines.some((l) => l.includes("global:main's shard catalog could not be read") && l.includes("only the registry's shards are asked"))).toBe(true);

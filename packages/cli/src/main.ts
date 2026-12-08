@@ -34,7 +34,7 @@ import { keysStatus, rotateKeys, type RotateKind } from "./keys.ts";
 import { filesOrphans, parseDuration } from "./files.ts";
 import { destroy } from "./destroy.ts";
 import { catalogShards, CatalogUnavailableError, formatShardList, formatShardReport, inspectShard, type CatalogShard } from "./shards.ts";
-import { directoryStatus, formatDirectoryStatus, pruneQuarantined, quarantineOf } from "./directory.ts";
+import { directoryStatus, formatDirectoryStatus } from "./directory.ts";
 import { checkEnvArgs, DEV_VARS_FILE, envGet, envList, envRm, envSet, loadDevVars, readSecretValue, type EnvTarget } from "./env.ts";
 
 const HELP = `ember <command> [options]
@@ -135,11 +135,9 @@ Commands:
                                           One shard, live (admin endpoints): size, schema and commit version,
                                           tables with row counts, open jobs, subscriptions, files, outbox. Without
                                           --env/--url: the running \`ember dev\`
-  shards directory status [--env name | --url URL] [--quarantine] [--json]
-                                          The bucketed shard catalog's migration (layout, legacy phase, the freeze,
-                                          copy progress, quarantine count; read-only)
-  shards directory prune --quarantined <name…|all> [--env name] --yes
-                                          Drops legacy rows the copy quarantined (recorded in the registry's audit_log)
+  shards directory status [--env name | --url URL] [--json]
+                                          The bucketed shard catalog's layout (the directory root's record, the
+                                          legacy catalog's extent; read-only)
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
@@ -330,35 +328,14 @@ function accountClient(project: Project | null, account?: string, env?: string):
   return new CfClient({ accountId, token: resolveToken() });
 }
 
-/** `ember shards directory status|prune` (#218, catalog §9.2): the admin endpoints, and the registry for the audit row. */
-async function shardsDirectory(project: Project, args: string[], values: { env?: string; url?: string; "admin-token"?: string; json?: boolean; registry?: string; quarantine?: boolean; quarantined?: boolean; yes?: boolean }): Promise<number> {
-  const usage = "usage: ember shards directory status [--env name | --url URL] [--quarantine] [--json] | ember shards directory prune --quarantined <name…|all> [--env name] --yes";
-  const [cmd, ...names] = args;
+/** `ember shards directory status` (#218, catalog §9.2): the admin endpoint. */
+async function shardsDirectory(project: Project, args: string[], values: { env?: string; url?: string; "admin-token"?: string; json?: boolean }): Promise<number> {
+  if (args.length !== 1 || args[0] !== "status") throw new Error("usage: ember shards directory status [--env name | --url URL] [--json]");
   const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
   if (!adminToken) throw new Error("ember shards directory uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
-  if (cmd === "status" && !names.length) {
-    const target = { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) }), adminToken };
-    const s = await directoryStatus(target);
-    const q = values.quarantine && s ? await quarantineOf(target) : undefined;
-    console.log(values.json ? JSON.stringify(q ? { ...s, quarantine: q } : s, null, 2) : formatDirectoryStatus(s, q));
-    return 0;
-  }
-  if (cmd !== "prune" || !values.quarantined || !names.length || (names.includes("all") && names.length > 1)) throw new Error(usage);
-  if (values.url) throw new Error("ember shards directory prune records the drop in the account registry's audit_log: name the environment with --env (or none for the default), not --url");
-  const env = resolveEnv(project, values.env);
-  if (!values.yes) throw new Error(`ember shards directory prune drops ${names[0] === "all" ? "every quarantined row" : `${names.length} quarantined row(s)`} of ${env.name}: pass --yes`);
-  // The default environment (§15 row 5), its deployed URL: the audit row names the environment the drop went to.
-  const target = { url: resolveBaseUrl(project, { env: env.name }), adminToken };
-  const client = accountClient(project, undefined, env.name);
-  const reg = await D1Registry.open(client, registryName(values.registry), { create: false });
-  const actor = await client.call<{ email?: string }>("GET", "/user").then((u) => u.email || "cli", () => "cli");
-  const r = await pruneQuarantined(target, names[0] === "all" ? "all" : names, { exec: (sql, ...p) => reg.exec(sql, ...p), actor, project: project.config.project, env: env.name });
-  for (const m of r.missing) console.error(`not quarantined: ${JSON.stringify(m)}`);
-  console.log(r.dropped.length ? `dropped ${r.dropped.length} quarantined row(s) (audit_log #${r.auditId})` : r.auditId === null ? "nothing to drop (nothing recorded)" : `dropped nothing: the quarantine no longer held them (audit_log #${r.auditId})`);
-  if (r.auditWarning) {
-    console.error(`warning: ${r.auditWarning}`);
-    return 1;
-  }
+  const target = { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) }), adminToken };
+  const s = await directoryStatus(target);
+  console.log(values.json ? JSON.stringify(s, null, 2) : formatDirectoryStatus(s));
   return 0;
 }
 
@@ -662,15 +639,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
     case "shards": {
-      // `--quarantine`, `--quarantined` and `--yes` belong to `shards directory …` only: any other subcommand refuses
-      // them as unknown options (the subcommand is read first, leniently, so the flags may come before it). `--kind`
-      // belongs to `shards ls` only: no directory command scopes by kind, so it refuses `--kind` rather than ignore it.
+      // `--kind` belongs to `shards ls` only: no directory command scopes by kind, so it refuses `--kind` rather than
+      // ignore it (the subcommand is read first, leniently, so the flags may come before it).
       const sharedOptions = { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } } as const;
       const shardsOptions = { ...sharedOptions, kind: { type: "string" } } as const;
-      const directoryOptions = { ...sharedOptions, quarantine: { type: "boolean" }, quarantined: { type: "boolean" }, yes: { type: "boolean" } } as const;
-      const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: { ...shardsOptions, ...directoryOptions } }).positionals[0] === "directory";
+      const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: shardsOptions }).positionals[0] === "directory";
       const { values, positionals } = isDirectory
-        ? parseArgs({ args: rest, allowPositionals: true, options: directoryOptions })
+        ? parseArgs({ args: rest, allowPositionals: true, options: sharedOptions })
         : parseArgs({ args: rest, allowPositionals: true, options: shardsOptions });
       const [sub, shard] = positionals;
       const project = loadProject();
@@ -682,7 +657,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         try {
           shards = await catalogShards(() => D1Registry.open(accountClient(project, undefined, env.name), registryName(values.registry), { create: false, ddl: false }), project.config.project, env.name, {
             registry: registryName(values.registry),
-            ...("kind" in values && values.kind ? { kind: values.kind } : {}),
+            ...("kind" in values && typeof values.kind === "string" && values.kind ? { kind: values.kind } : {}),
           });
         } catch (e) {
           if (!(e instanceof CatalogUnavailableError)) throw e;
