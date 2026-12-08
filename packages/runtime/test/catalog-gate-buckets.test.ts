@@ -712,7 +712,7 @@ describe("`start` waits for a restore of global:main (catalog §4.6, §9.1, F6, 
 
   it("under the test flag, capabilities advertise `shards-migration-start` and `shards-migration-copy` (level 26)", async () => {
     const res = await SELF.fetch("http://ember/api/_ember/capabilities", { headers: { authorization: "Bearer admin-secret" } });
-    expect(await res.json()).toMatchObject({ ok: true, level: 26, features: expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy"]) });
+    expect(await res.json()).toMatchObject({ ok: true, level: 27, features: expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy"]) });
   });
 
   it("while a restore is pending: POST start is 409 directory_busy, and nothing is recorded on global:main", async () => {

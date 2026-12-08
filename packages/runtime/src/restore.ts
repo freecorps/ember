@@ -210,6 +210,8 @@ export async function handleRestoreRequest(
     if (/restore_in_progress/.test(msg)) return fail(409, "restore_in_progress", msg);
     // global:main (catalog §4.6, F6): the directory root did not record the restore.
     if (/directory_unavailable/.test(msg)) return fail(503, "directory_unavailable", msg);
+    // global:main while `ember shards directory migrate` runs (the root says `closed`, catalog §4.6): finish or abort it.
+    if (/directory_busy/.test(msg)) return fail(409, "directory_busy", msg);
     if ((e as { code?: unknown } | null)?.code === "RuntimeSchemaTooNew") return fail(409, "RuntimeSchemaTooNew", msg);
     if (/point-in-time recovery/i.test(msg)) return fail(501, "pitr_unavailable", `${msg} (local workerd has no PITR; restore works on Cloudflare)`);
     return fail(500, "restore_failed", msg);

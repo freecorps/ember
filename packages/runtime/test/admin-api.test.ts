@@ -17,15 +17,16 @@ describe("GET /api/_ember/capabilities", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { ok: boolean; level: number; features: string[]; system: boolean };
     expect(body).toMatchObject({ ok: true, level: ADMIN_API_LEVEL, system: true });
-    // Every feature but `start` and the copy, served only under the bucketed catalog's test flag (slices 4a1, R).
-    expect(body.features).toEqual(ADMIN_FEATURES.filter((f) => f !== "shards-migration-start" && f !== "shards-migration-copy"));
+    // Every feature but `start`, the copy and the rest of `migrate`, served only under the bucketed catalog's test flag
+    // (slices 4a1, R, 4b2′).
+    expect(body.features).toEqual(ADMIN_FEATURES.filter((f) => f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate"));
     // The test Worker's EMBER_VERSION (vitest.config.ts).
     expect((body as { version?: unknown }).version).toBe("test-version-1");
     expect((await call("/api/_ember/capabilities", { method: "POST", body: "{}" })).status).toBe(405);
   });
 
   it("leaves metrics/singletons out when the Worker has no AsyncLocalStorage (nothing counted: never a 0 nobody measured)", () => {
-    const served = ADMIN_FEATURES.filter((f) => f !== "shards-migration-start" && f !== "shards-migration-copy");
+    const served = ADMIN_FEATURES.filter((f) => f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate");
     expect(advertisedFeatures(true)).toEqual(served);
     expect(advertisedFeatures(false)).toEqual(served.filter((f) => f !== "metrics/singletons"));
   });

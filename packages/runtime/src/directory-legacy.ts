@@ -4,24 +4,42 @@
 // `global:main` keeps no migration state (no phase, no cursor, no quarantine), so a restore of it cannot bring one back;
 // the CLI drives the copy and keeps its cursor and the names the copy cannot hold.
 //
-// Everything here runs only under the slice-2 test flag (`DIR_TEST_FLAG`): without it `start` and the copy refuse.
+// `open` (§9.1 step 7: the lossy decision again, the W5 marker), `abort`, the verify's legacy side and the batched
+// deletion after `open` (§9.2) are slice 4b2′'s.
+//
+// Everything here runs only under the slice-2 test flag (`DIR_TEST_FLAG`): without it every migration call refuses.
 // Pure SQL over the host's driver, plus the RPCs the host passes in: no Cloudflare API, so the Shard owns the stubs
 // (counted, PLAN D16).
 
-import { bucketOf, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, type DirLayoutRecord, type SqlDriver } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, wellFormed, type DirLayout, type DirLayoutRecord, type SqlDriver } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
 import { DIR_IMPORT_MAX, DIR_TEST_FLAG, dirTest, type DirAnswer, type DirImportArgs, type DirRefusal } from "./directory.ts";
 import { DIRECTORY_TABLE } from "./replicated.ts";
 
 const COPY_BATCH = 25_600;
 const COPY_RPCS = 32;
+/** Legacy rows hashed per verify call (§9.1 step 6), and deleted per alarm turn after `open` (§9.2). */
+export const VERIFY_BATCH = 20_000;
+export const DELETE_BATCH = 10_000;
 
 /** What `global:main` lends this module: its driver and the directory RPCs (its counted stubs). */
 export interface LegacyHost {
   db: Pick<SqlDriver, "exec">;
   /** `start`'s root call (§9.1 step 2): the restore records the lossy decision reads. */
   rootStart(a: { p: number }): Promise<DirAnswer<{ restores: number; restoresLost: boolean }>>;
-  adopt(a: { record: DirLayoutRecord }): Promise<DirAnswer<{ record: DirLayoutRecord }>>;
+  adopt(a: { record: DirLayoutRecord; closed?: boolean }): Promise<DirAnswer<{ record: DirLayoutRecord }>>;
+  /** `open`'s root call (§9.1 step 7): the record moves to `open`. */
+  rootOpen(a: { incarnation: string }): Promise<DirAnswer<{ record: DirLayoutRecord }>>;
+  /** `--abort`'s root call (§9.1 "Abort" step 2): the `closed` record is dropped. */
+  rootAbort(a: { incarnation: string }): Promise<DirAnswer<{ aborted: true }>>;
+  /** The layout secret this Worker version carries (`open` needs it deployed). */
+  layout(): DirLayout | null;
+  /** Writes the W5 marker (and `keep_legacy`) in `global:main`'s meta (§9.2); idempotent. */
+  writeMarker(keepLegacy: boolean): void;
+  /** Whether the marker is written, and `keep_legacy` (`--keep-legacy`) is set. */
+  marker(): { moved: boolean; keepLegacy: boolean };
+  /** Clears `keep_legacy` (`--drop-legacy`) and arms the deletion. */
+  dropKeep(): void;
   /** A restore of `global:main` is reserved or pending (F6): `start` is refused meanwhile. */
   restoreBusy(): boolean;
   /** The lossy decision's local evidence (F7): `EMBER_REGISTRY` bound, and `global:main`'s own restore traces. */
@@ -43,7 +61,21 @@ export interface QuarantinedRow {
 export interface LegacyStatus {
   /** The legacy table's highest rowid (0 without the table). */
   maxRowid: number;
+  /** The W5 marker is written (`open` ran here, §9.2): the environment is bucketed even with the root unreadable. */
+  moved: boolean;
+  /** `open` carried `keepLegacy`: the legacy table is kept until `--drop-legacy`. */
+  keepLegacy: boolean;
 }
+
+/** `open`'s answer (§9.1 step 7): the lossy decision taken again, and the layout opened. */
+export type OpenAnswer =
+  | { ok: true; lossy: boolean; record: DirLayoutRecord; maxRowid: number }
+  | { ok: false; code: "unavailable" | "bad_request" | "directory_busy" | "directory_unavailable" | "rowid_moved" | "not_deployed"; message: string };
+
+/** One page of the verify's legacy side (§9.1 step 6): `next` is the rowid to continue after (null: done). */
+export type VerifyAnswer =
+  | { ok: true; count: number; sum: string; next: number | null; maxRowid: number; read: number; invalid: string[] }
+  | { ok: false; code: "unavailable" | "bad_request"; message: string };
 
 /**
  * Where a copy call starts (§9.2): after rowid `after`; with `end`, inside the batch `(after, end]` that an earlier call
@@ -126,7 +158,7 @@ export class LegacyCatalog {
     if (!checked.ok) return refused(checked);
     if (this.host.restoreBusy()) return busy;
     const lossy = !this.host.hasRegistry || checked.restores > 0 || checked.restoresLost || this.host.restoreTraces();
-    const adopted = await this.host.adopt({ record });
+    const adopted = await this.host.adopt({ record, closed: true });
     if (!adopted.ok) return refused(adopted);
     if (this.host.restoreBusy()) return busy;
     return { ok: true, lossy, record: adopted.record };
@@ -187,6 +219,90 @@ export class LegacyCatalog {
 
   /** `global:main`'s half of `/shards/migration`: no write, and no read of a table that does not exist. */
   status(): LegacyStatus {
-    return { maxRowid: this.maxRowid() };
+    return { maxRowid: this.maxRowid(), ...this.host.marker() };
+  }
+
+  /**
+   * `POST /shards/migration { open, maxRowid, keepLegacy? }` (§9.1 step 7), the only irreversible step. It takes the
+   * lossy decision again, as `start` did (#348 M1: a restore of `global:main` anywhere between `start` and `open` is
+   * seen, from the root's durable restore records), refuses while a restore is reserved or pending, refuses unless the
+   * layout secret is deployed here and the legacy table's `max(rowid)` is still the one the CLI verified (the CLI then
+   * copies the tail and verifies again); then the root moves to `open` and the W5 marker is written. Idempotent.
+   */
+  async open(a: { maxRowid: number; keepLegacy?: boolean }): Promise<OpenAnswer> {
+    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
+    if (!isRowid(a?.maxRowid) || (a.keepLegacy !== undefined && typeof a.keepLegacy !== "boolean")) return { ok: false, code: "bad_request", message: "open takes maxRowid (the verified max rowid) and an optional keepLegacy" };
+    const layout = this.host.layout();
+    if (!layout) return { ok: false, code: "not_deployed", message: "ember: this Worker version carries no EMBER_DIR_LAYOUT: deploy the layout secret (migrate's step 4) before open" };
+    const busy: OpenAnswer = { ok: false, code: "directory_busy", message: "ember: a restore of global:main is in progress; retry once it is done" };
+    if (this.host.restoreBusy()) return busy;
+    const refused = (r: DirRefusal): OpenAnswer => ({ ok: false, code: r.reason === "layout" ? "bad_request" : "directory_unavailable", message: `${r.code} (${r.reason}): ${r.message}` });
+    const checked = await this.host.rootStart({ p: DIR_PROTOCOL });
+    if (!checked.ok) return refused(checked);
+    if (this.host.restoreBusy()) return busy;
+    const lossy = !this.host.hasRegistry || checked.restores > 0 || checked.restoresLost || this.host.restoreTraces();
+    // A re-sent `open` (the CLI crashed after it) finds the marker: idempotent, even once the alarm deleted rows.
+    const reopen = this.host.marker().moved;
+    const now = reopen ? a.maxRowid : this.maxRowid();
+    if (now !== a.maxRowid) return { ok: false, code: "rowid_moved", message: `ember: the legacy table's max rowid is ${now}, not the verified ${a.maxRowid}: copy the tail and verify again` };
+    const opened = await this.host.rootOpen({ incarnation: layout.incarnation });
+    if (!opened.ok) return refused(opened);
+    if (this.host.restoreBusy()) return busy;
+    this.host.writeMarker(a.keepLegacy === true);
+    return { ok: true, lossy, record: opened.record, maxRowid: now };
+  }
+
+  /** `POST /shards/migration { abort, incarnation }` (§9.1 "Abort" step 2): the root drops its `closed` record. */
+  async abort(a: { incarnation: string }): Promise<{ ok: true } | { ok: false; code: "unavailable" | "bad_request" | "directory_unavailable" | "directory_open"; message: string }> {
+    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
+    if (!isDirIncarnation(a?.incarnation)) return { ok: false, code: "bad_request", message: "abort takes the migration's incarnation" };
+    if (this.host.marker().moved) return { ok: false, code: "directory_open", message: "ember: the migration is open: there is no rollback to the global layout after open" };
+    const r = await this.host.rootAbort({ incarnation: a.incarnation });
+    if (!r.ok) return { ok: false, code: r.reason === "open" ? "directory_open" : r.reason === "layout" ? "bad_request" : "directory_unavailable", message: `${r.code} (${r.reason}): ${r.message}` };
+    return { ok: true };
+  }
+
+  /** `POST /shards/migration { dropLegacy }` (§9.2, `migrate --drop-legacy`): the batched deletion starts. */
+  dropLegacy(): { ok: true } | { ok: false; code: "unavailable" | "bad_request"; message: string } {
+    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
+    if (!this.host.marker().moved) return { ok: false, code: "bad_request", message: "ember: the migration is not open here: there is no legacy table to drop yet" };
+    this.host.dropKeep();
+    return { ok: true };
+  }
+
+  /**
+   * `GET /shards/migration/verify` (§9.1 step 6), the legacy side, one page by rowid: `DocSetHash` over
+   * `{ shard: toWellFormed(name), registeredAt }` of every row whose name the catalog can hold (quarantined names are
+   * skipped, as the copy skipped them). Read-only.
+   */
+  verify(a: { after: number }): VerifyAnswer {
+    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
+    if (!isRowid(a?.after)) return { ok: false, code: "bad_request", message: "verify takes after (a rowid)" };
+    const maxRowid = this.maxRowid();
+    const h = new DocSetHash();
+    if (!maxRowid) return { ok: true, count: 0, sum: h.sum, next: null, maxRowid, read: 0, invalid: [] };
+    let last = a.after;
+    let rows = 0;
+    const invalid: string[] = [];
+    for (const r of this.host.db.exec(`SELECT rowid AS id, CAST(shard AS BLOB) AS raw, registered_at FROM ${DIRECTORY_TABLE} WHERE rowid > ? ORDER BY rowid LIMIT ?`, a.after, VERIFY_BATCH).rows) {
+      const shard = storedName(r.raw);
+      last = Number(r.id);
+      rows++;
+      if (isValidShardName(shard)) h.add({ shard: wellFormed(shard), registeredAt: Number(r.registered_at) });
+      else invalid.push(shard);
+    }
+    return { ok: true, count: h.count, sum: h.sum, next: rows === VERIFY_BATCH ? last : null, maxRowid, read: rows, invalid };
+  }
+
+  /**
+   * One turn of the legacy table's deletion (§9.2): once the marker is written and `keep_legacy` is not set, ≤ 10,000
+   * rows by rowid. Returns whether rows remain (the alarm runs it again at once). Only space reclamation: nothing in a
+   * bucketed environment reads the table.
+   */
+  deleteBatch(): boolean {
+    const m = this.host.marker();
+    if (!m.moved || m.keepLegacy || !this.hasTable(DIRECTORY_TABLE)) return false;
+    this.host.db.exec(`DELETE FROM ${DIRECTORY_TABLE} WHERE rowid IN (SELECT rowid FROM ${DIRECTORY_TABLE} ORDER BY rowid LIMIT ?)`, dirTest.deleteBatch ?? DELETE_BATCH);
+    return this.host.db.exec(`SELECT 1 AS x FROM ${DIRECTORY_TABLE} LIMIT 1`).rows.length > 0;
   }
 }

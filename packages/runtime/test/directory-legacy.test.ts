@@ -125,7 +125,8 @@ describe("a global environment (no layout): the always-on items only", () => {
   it("GET /shards/migration answers layout global, writes nothing; the quarantine endpoint is gone", async () => {
     expect(DIR_TEST_FLAG).toBe(true); // the define reached the modules the Worker and the DOs run
     const m = await getJson("/api/_ember/shards/migration");
-    expect(m).toEqual({ ok: true, layout: "global", n: null, incarnation: null, root: "none", dirDoId: null, maxRowid: expect.any(Number) });
+    // Level 27 (slice 4b2′) adds the migration state and the legacy table's keep flag (under the flag only).
+    expect(m).toEqual({ ok: true, layout: "global", n: null, incarnation: null, root: "none", dirDoId: null, maxRowid: expect.any(Number), state: null, keepLegacy: false });
     expect((await call("/api/_ember/shards/quarantine")).status).toBe(404);
     // Under the flag a POST is `start` or the copy, which needs its body (the shipped build answers 405: directory-inert.test.ts).
     expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(400);
@@ -276,6 +277,20 @@ describe("`start` (§9.1 step 2)", () => {
         restoreBusy: o.restoreBusy ?? (() => false),
         hasRegistry: o.hasRegistry ?? true,
         restoreTraces: o.restoreTraces ?? (() => false),
+        rootOpen: async () => {
+          throw new Error("no open expected");
+        },
+        rootAbort: async () => {
+          throw new Error("no abort expected");
+        },
+        layout: () => null,
+        writeMarker: () => {
+          throw new Error("no marker expected");
+        },
+        marker: () => ({ moved: false, keepLegacy: false }),
+        dropKeep: () => {
+          throw new Error("no drop expected");
+        },
       };
       return { legacy: new LegacyCatalog(host), calls };
     };
