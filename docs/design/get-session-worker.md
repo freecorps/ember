@@ -1,6 +1,6 @@
 # `/get-session` served in the Worker (#217 Q12)
 
-> **Status:** proposal, revision 2, for review. Design only, no code. Q12 of [`auth-sharding.md`](auth-sharding.md) §21 ("Yes, first", D-46): it lands before #217's c1. It builds on the Worker refresh of [`auth-refresh.md`](auth-refresh.md) (slices b1–b6 merged; remote proof `docs/spikes/remote/auth-refresh.md`) and implements that note's follow-up "`/get-session` returning a grant and its `set-auth-jwt` from the Worker". Code is cited at `origin/main` 174f7b96. `BA:` is `better-auth@1.7.28/dist/`. `R:` is `auth-refresh.md`, `C:` is `auth-sharding.md`. Revision 2 answers review A and the bot threads (appendix).
+> **Status:** accepted 2026-12-08 (D-67), revision 2. Design only, no code. Q12 of [`auth-sharding.md`](auth-sharding.md) §21: D-67 replaces D-46's "first", so Q12 is built in parallel with #217's c1, inside #250, as about one PR. It builds on the Worker refresh of [`auth-refresh.md`](auth-refresh.md) (slices b1–b6 merged; remote proof `docs/spikes/remote/auth-refresh.md`) and implements that note's follow-up "`/get-session` returning a grant and its `set-auth-jwt` from the Worker". Code is cited at `origin/main` 174f7b96. `BA:` is `better-auth@1.7.28/dist/`. `R:` is `auth-refresh.md`, `C:` is `auth-sharding.md`. Revision 2 answers review A and the bot threads (appendix).
 >
 > **Why a separate note.** `auth-refresh.md` is converged (D-b15: later rounds fix only reported defects) and has 1,000 lines of review history. Q12 adds one route, one grant field and one option over its machinery, and it is reviewed on its own. `auth-refresh.md` gains a pointer from its follow-up list; nothing in it is rewritten.
 
@@ -10,7 +10,7 @@
 
 ## 0. Decisions this note makes
 
-G = get-session. OQ1 (§8) is with the owner. The design below assumes its recommended answer and says where the other answer changes it.
+G = get-session. The owner decided OQ1 and OQ3 and approved G8's and G9's defaults (D-67, §8).
 
 | # | Decision |
 |---|---|
@@ -19,10 +19,10 @@ G = get-session. OQ1 (§8) is with the owner. The design below assumes its recom
 | G3 | **The answer matches Better Auth's non-sliding answer**: the same JSON body, byte for byte, and the same headers (`cache-control`, `pragma`, `set-auth-jwt` and its `access-control-expose-headers`, `session_data` created fresh), plus the grant's own transport. A differential test against Better Auth holds every shape (§1.3, §6). |
 | G4 | **No slide in the Worker.** A grant whose `slide` is due goes to the DO (`slide-due`), which slides as Better Auth does. A session is never served past the slide its grant records. That time is computed under the session config in force when the grant was issued. A deploy that slides sooner applies to each grant at its next DO renewal (§1.4). |
 | G5 | **The Worker path is off for `/get-session`** (every `/get-session` one plain `handle` call, as today, logged once and printed by `ember deploy`) when the app's config can change the answer in a way the Worker cannot reproduce (§1.5). The conditions: `/get-session` in `disabledPaths`; `customSession` or any endpoint override; any plugin `before`/`after` hook matching `/get-session`, or any plugin `onRequest`/`onResponse`, outside an audited list; a plugin router middleware whose path matches `/get-session`; `deferSessionRefresh`; `account.storeAccountCookie`; a function `cookieCache.version`; Better Auth's rate limiter applying to `/get-session`; the app's own `hooks` unless the app opts in (G8). The `disabledPaths` gap exists for `/token` in merged code too; it is #358, fixed on its own. |
-| G6 | **No limiter call** (pending OQ1). `/get-session` has been exempt from Better Auth's limiter since #287, so "no `consume`" is "no behaviour change". The Worker path is used only while that exemption applies (G5) and adds none. A Worker-served `/get-session` writes nothing in the DO, so it continues during `enable`'s pause (C: §11.2 step 3, H6/U1). |
+| G6 | **No limiter call** (D-67, OQ1). `/get-session` has been exempt from Better Auth's limiter since #287, so "no `consume`" is "no behaviour change". The Worker path is used only while that exemption applies (G5) and adds none. A Worker-served `/get-session` writes nothing in the DO, so it continues during `enable`'s pause (C: §11.2 step 3, H6/U1). |
 | G7 | **Revocation and claims bounds are the refresh's.** The decision is the same function as `/token`'s, on the same effective point E. So a session that ended at DO time `c` gets no Worker 200 after `c + B` (B = A + S = 11 s by default). The JWT in `set-auth-jwt` follows R: §5's `iat` rule (§3). |
-| G8 | **On by default within `"worker"` mode, except for apps with their own hooks.** `ember.refresh.getSession?: boolean`, with three values: **unset** means on, unless the app configures `hooks.before` or `hooks.after`, in which case it is off; **`true`** turns it on even with hooks, and is the app's statement that its hooks need not run on `/get-session` answers the Worker serves; **`false`** turns it off. `ember deploy` prints which applies and why. With hooks, it names the hooks that will not run (§1.5, §4). |
-| G9 | **Clients send the grant on `/get-session` too.** The RN client and the examples send `x-ember-grant` on `/get-session` as on `/token`. The RN client keeps its in-memory grant store by default and gains an opt-in `asyncGrantStore()`, whose privacy cost §4 states. This is revisited once cold-launch rates are measured (§5.2). |
+| G8 | **On by default within `"worker"` mode, except for apps with their own hooks** (approved, D-67). `ember.refresh.getSession?: boolean`, with three values: **unset** means on, unless the app configures `hooks.before` or `hooks.after`, in which case it is off; **`true`** turns it on even with hooks, and is the app's statement that its hooks need not run on `/get-session` answers the Worker serves; **`false`** turns it off. `ember deploy` prints which applies and why. With hooks, it names the hooks that will not run (§1.5, §4). |
+| G9 | **Clients send the grant on `/get-session` too.** The memory default is approved (D-67). The RN client and the examples send `x-ember-grant` on `/get-session` as on `/token`. The RN client keeps its in-memory grant store by default and gains an opt-in `asyncGrantStore()`, whose privacy cost §4 states. This is revisited once cold-launch rates are measured (§5.2). |
 | G10 | **`/token`'s `cookie-cache-missing` is served from `b` as well.** A cookie request whose `session_data` lapsed (the tab slept more than 300 s) gets it created from the grant's `b` instead of a DO call. This changes b6-15's rule. It uses the code G3 adds and can be dropped from the slice on its own (§1.6). |
 | G11 | **An output-schema change rolls out like a `claimsVersion` bump.** The DO folds the output schema's hash `bv` into `cv` (D-b10), as b7 folds `cookieCache.version`. A routine change (a field added, or shown again) then renews each session at its turn, adding at most 150 renewals/s (D-b19), and the Worker serves the old shape until that turn. **A change that hides or removes a field applies at once** (`cvW = 0`): it is a privacy change, and D-b9's spreading yields to it. Turning Q12 on is no rollout (§1.2, §5.3). |
 
@@ -171,7 +171,7 @@ The static settings carry `getSession: { on: boolean; why?: string; hooks?: stri
 | `session.deferSessionRefresh` | GETs answer `needsRefresh`, and slides move to `POST` | `session.mjs:37-39,190-199` |
 | `account.storeAccountCookie` | `setCookieCache` re-sets `account_data`, which the Worker cannot (b6: re-set only by DO answers). Better Auth turns it on only without a database | `BA:cookies/index.mjs:116-126`, `BA:context/create-context.mjs:55` |
 | A function `cookieCache.version` (cookie cache on) | the version of the `session_data` to set is computed per session (b6-21) | `BA:cookies/index.mjs:80-88` |
-| The rate limiter applies to `/get-session` | a `consume` is a DO write per request (G6, OQ1). The probe resolves Better Auth's first-match `customRules` on the app's raw rules, and treats a function rule as applying | `BA:api/rate-limiter/index.mjs:237-290` |
+| The rate limiter applies to `/get-session` | a `consume` is a DO write per request (G6, D-67). The probe resolves Better Auth's first-match `customRules` on the app's raw rules, and treats a function rule as applying | `BA:api/rate-limiter/index.mjs:237-290` |
 
 `cookieCache.strategy: "jwt"` needs no row: Ember refuses it in `"worker"` mode (`options.ts:319-321`).
 
@@ -409,9 +409,9 @@ The knee is where B(f) = C:
 - **Browsers** with focus and cross-tab refetches have L ≫ 1, and gain the most.
 - **RN** gains only from refetches in a running app while the memory store is the default. Its cold launches stay at the DO: with c cold launches a day, L_n = c − 1, and Q12's knee for those clients is today's knee at L = c. A persistent store makes L_n = 0; that is the measurement G9 waits for.
 
-With a `consume` on each served `/get-session` (OQ1's other option, 0.353 ms each), the Q12 column grows by (L − 1) · 116 · 0.000353 = (L − 1) · 0.041: the knee is 1.11 at L = 2 and 0.96 at L = 4.
+A `consume` on each served `/get-session` (OQ1's rejected option, 0.353 ms each) would have grown the Q12 column by (L − 1) · 116 · 0.000353 = (L − 1) · 0.041: a knee of 1.11 at L = 2 and 0.96 at L = 4.
 
-**For `auth-sharding.md`.** C §1's lever table, Q2's "with Q12" variant and D-64's B = 1.06 use the same unscaled base. D-64's verdict (i) does not change: with renewals scaled by f, Q12's B is 0.52 at f = 1 and 2.0 at f = 4, against C / 2 = 0.307. Revision 1's "Q12 raises the knee ≈ 3.9×" is withdrawn and should not be repeated. The slice corrects those rows (§7).
+**For `auth-sharding.md`.** C §1's lever table, Q2's "with Q12" variant and D-64's B = 1.06 use the same unscaled base. D-64's verdict (i) does not change: with renewals scaled by f, Q12's B is 0.52 at f = 1 and 2.0 at f = 4, against C / 2 = 0.307. Revision 1's "Q12 raises the knee ≈ 3.9×" is withdrawn and should not be repeated. This PR corrects C §1's lever rows and Q12's row to say so, and drops the `consume` (D-67); Q2's formula and D-64's B are kept as B1's recorded decision rule.
 
 ### 5.3 Herds
 
@@ -459,26 +459,34 @@ No new RPC and no new method on `AuthRpc`:
 | Option `ember.refresh.getSession`, `assertEmberExtras`, counters (`getSessions`, `getSessionFallbacks` in `workerStats`), fallback reasons | 80 |
 | RN client: the grant on `/get-session`; `asyncGrantStore()` with its privacy documentation | 90 |
 | Examples: the grant on `/get-session`, kept beside the session token | 50 |
-| contracts.md "Auth" (§3.1's freshness and `session_data` window, §1.2's and §3.2's contract items, the hooks opt-in), the release note, `auth-refresh.md`'s follow-up pointer, `auth-sharding.md` §1/Q2/D-64/§11.2/Q12 after OQ1 and §5.2 | docs |
+| contracts.md "Auth" (§3.1's freshness and `session_data` window, §1.2's and §3.2's contract items, the hooks opt-in), the release note, `auth-refresh.md`'s follow-up pointer (`auth-sharding.md`'s corrections for D-67 land with this note) | docs |
 
 Split only if review asks. RN and examples (≈ 140) can go first on their own: a grant sent on `/get-session` is ignored by today's server. #358 (`disabledPaths` on `/token`) lands on its own, before or after.
 
-## 8. Owner question
+## 8. Owner decisions (D-67)
 
-**OQ1. The limiter on `/get-session`: a premise correction.** D-46 and Q12 (C: §21) word Q12 as "keeping the limiter's `consume`", and C: §1 counts one per launch (RC11: "dropping it would change behaviour"). The premise comes from C §1's limiter row, which counts `consume` for "every `/api/auth/*` request Better Auth's limiter covers, `/get-session` included (#285/#287)" (`docs/design/auth-sharding.md:65`). #287 is exactly the change that exempted it:
+The owner answered on #250, 2026-12-08, and the manager recorded it as D-67.
+
+**OQ1. The limiter on `/get-session`: (a), no `consume`.** A Worker-served `/get-session` makes no limiter `consume`. It keeps the exemption #287 introduced, makes zero Auth DO writes, and keeps working during `enable`'s write pause (G6).
+
+The question was a premise correction. D-46 and Q12 (C: §21) worded Q12 as "keeping the limiter's `consume`", and C: §1 counted one per launch (RC11: "dropping it would change behaviour"). The premise came from C §1's limiter row, which counted `consume` for "every `/api/auth/*` request Better Auth's limiter covers, `/get-session` included (#285/#287)". #287 is exactly the change that exempted it:
 
 - Ember exempts `/get-session`, `/token` and `/ok` by default (`RATE_LIMIT_EXEMPT_PATHS`, `packages/auth/src/options.ts:100-106`), appended after the app's own rules (`options.ts:116-118`). Commit a5841121, "fix(auth): enforce Better Auth rate limits in deployed apps (#285) (#287)", added that list (review round 1's R1).
 - Better Auth takes the first `customRules` key that matches, and `false` skips the limiter (`BA:api/rate-limiter/index.mjs:262-277`).
 - B1 found the same: "`/get-session` has no `consume` on `main`", and counted one anyway (C: Appendix B, "B1 as run", point 6).
 
-So there is no `consume` to keep. RC11's intent, no behaviour change, is exactly "no `consume`".
+So there was no `consume` to keep, and RC11's intent, no behaviour change, is exactly "no `consume`". An app that limits `/get-session` keeps the DO path and its `consume`, and `ember deploy` prints that Q12 is off for it (G5).
 
-- **Recommendation** (pending the owner's answer): keep today's behaviour, which is no `consume`. The Worker path is used only while the exemption applies (G5, G6). An app that limits `/get-session` keeps the DO path and its `consume`, and `ember deploy` prints that Q12 is off for it.
-- **Consequences:**
-  - no `consume` term in Q12's cost (§5.2);
-  - H6/U1 are settled: a Worker-served `/get-session` continues during `enable`'s pause (§2);
-  - C: §1's limiter row, its Q12 lever row and its "The limiter stays" paragraph, Q2's "t_gs the limiter's `consume` alone once Q12 is in", and §11.2 step 3's last sentence are corrected in the slice.
-- **The other answer:** add a `consume` to the Worker path. That is a behaviour change: `/get-session` becomes rate limited for the first time since #287, at a DO write per served `/get-session` (≈ 5 rows, 0.353 ms, B1). It lowers the knee at L = 4 from 1.20 to 0.96 (§5.2). It is also a DO call on the hot path, which would make `/get-session` stop during the pause.
+What follows, in this PR:
+- no `consume` term in Q12's cost (§5.2);
+- H6/U1 settled: a Worker-served `/get-session` continues during `enable`'s pause (§2);
+- `auth-sharding.md` corrected: §1's limiter and `/get-session` rows, its Q12 lever rows and its "The limiter stays" paragraph; Q2's "t_gs the limiter's `consume` alone once Q12 is in"; §11.2 step 3; §13's limiter row; Q12's row; H6/U1; D-67 in §21.
+
+**OQ3. The order of Q12 and c1: (a), in parallel.** c1 starts now, and Q12 is built in parallel inside #250, as about one PR (§7). It no longer gates #217(c). §5.2's revised knee is the reason: at one launch per session per day Q12's gain on the N = 1 knee is ≈ 0, so it is not a precondition for c1. `auth-sharding.md` §17's "Order", D-c13, Q1 and Q12 say so.
+
+**Defaults approved** with D-67:
+- **The RN grant store** stays in memory, with `asyncGrantStore()` as the opt-in persistent store (G9, §4).
+- **App hooks:** the Worker path is off for an app with Better Auth `hooks`, unless it sets `getSession: true` (G8, §1.5).
 
 ## 9. Follow-ups, not in this slice
 
