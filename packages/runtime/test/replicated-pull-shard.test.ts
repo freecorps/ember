@@ -1,0 +1,398 @@
+// Targets pull `.replicated()` tables (#220 slice 2, docs/design/replicated-snapshots.md §6, §15, §16 "workerd"), under
+// the replicated tables' test flag (the `replicas` project of vitest.config.ts) with Miniflare's R2 as `EMBER_REPLICAS`:
+// `global:main` publishes (slice 1) and target shards check the head on their requests and on the live-subscription
+// alarm (D-55), then apply deltas or switch to a snapshot through the applier. The pull's clock (`staleness`, `headTtl`,
+// the backoff) is a fake one (`replicasTest.pullNow`), so every freshness bound below is exact, never a wall-clock
+// threshold. The protocol's restores and losses over a fake R2: replicated-pull.test.ts.
+import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { action, defineSchema, defineShard, defineTable, mutation, query, v, type ActionCtx, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
+import { setEmberConfig } from "../src/config.ts";
+import { encodeObject, HEAD_KEY, REPLICAS_TEST_FLAG, replicasTest, type Head, type ReplicaBucket } from "../src/replicated-publish.ts";
+import { HEAD_TTL_MS, resetPullHeads, STALENESS_MS, type Puller } from "../src/replicated-pull.ts";
+import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
+import { appWithoutScreens } from "./components-app.ts";
+import { connect, hello, is, sleep } from "./helpers.ts";
+import { config } from "./worker.ts";
+
+const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
+type Doc = Record<string, unknown> & { _id: string };
+type Db = {
+  insert(table: string, doc: Record<string, unknown>): string;
+  patch(id: string, doc: Record<string, unknown>): void;
+  delete(id: string): void;
+  query(table: string): { collect(): Doc[] };
+  replicaStatus(table: string): ReplicaStatus;
+};
+const db = (ctx: QueryCtx | MutationCtx) => ctx.db as unknown as Db;
+const byBase = (ctx: MutationCtx, base: string) => db(ctx).query("rates").collect().find((r) => r.base === base);
+const cfg: EmberConfig = {
+  ...base,
+  app: appWithoutScreens,
+  schema: defineSchema({
+    shards: { team: defineShard({ key: v.string() }) },
+    tables: { rates: defineTable({ base: v.string(), rate: v.number() }).replicated(), notes: defineTable({ body: v.string() }) },
+  }),
+  functions: {
+    t: {
+      setRate: mutation({
+        args: { base: v.string(), rate: v.number() },
+        handler: (ctx: MutationCtx, a: { base: string; rate: number }) => {
+          const cur = byBase(ctx, a.base);
+          if (cur) db(ctx).patch(cur._id, { rate: a.rate });
+          else db(ctx).insert("rates", a);
+        },
+      }),
+      delRate: mutation({ args: { base: v.string() }, handler: (ctx: MutationCtx, a: { base: string }) => db(ctx).delete(byBase(ctx, a.base)!._id) }),
+      rates: query({ handler: (ctx: QueryCtx) => db(ctx).query("rates").collect().map((r) => `${String(r.base)}=${String(r.rate)}`).sort() }),
+      status: query({ handler: (ctx: QueryCtx) => db(ctx).replicaStatus("rates") }),
+      view: query({ handler: (ctx: QueryCtx) => ({ n: db(ctx).query("rates").collect().length, state: db(ctx).replicaStatus("rates").state }) }),
+      notes: query({ handler: (ctx: QueryCtx) => db(ctx).query("notes").collect().length }),
+      env: action({ handler: async (ctx: ActionCtx) => Object.keys(ctx.env as Record<string, unknown>).filter((k) => k.startsWith("EMBER_")).sort() }),
+    },
+  },
+};
+
+let worker: ReturnType<typeof createEmberWorker>;
+const gm = () => env.SHARD.get(env.SHARD.idFromName("global:main"));
+const stub = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
+let n = 0;
+const target = () => `team:pull-${Date.now()}-${n++}`;
+
+/**
+ * The pull's fake clock, frozen and moved only by the tests. It starts a day ahead of real time, so an alarm armed from
+ * it (D-55) never fires by itself: a test runs it (`runDurableObjectAlarm`).
+ */
+let fake = Date.now() + 86_400_000;
+const advance = (ms: number) => void (fake += ms);
+const clock = () => fake;
+
+/** The bucket targets read, wrapped: head GETs counted, and `failGets` makes every GET throw (an R2 outage). */
+const r2 = { headGets: 0, objectGets: 0, failGets: false };
+const wrap = (b: ReplicaBucket): ReplicaBucket => ({
+  get: async (key) => {
+    if (key === HEAD_KEY) r2.headGets++;
+    else r2.objectGets++;
+    if (r2.failGets) throw new Error("r2: 503 service unavailable");
+    return b.get(key);
+  },
+  head: (key) => b.head(key),
+  put: (key, value, o) => b.put(key, value, o),
+  delete: (keys) => b.delete(keys),
+});
+
+async function write(fn: string, args: unknown): Promise<void> {
+  expect(await gm().mutation("global:main", fn, args, null)).toMatchObject({ ok: true });
+}
+/** Waits until global:main has published everything (its log is collected only up to a published head). */
+async function published(): Promise<Head> {
+  for (let i = 0; i < 600; i++) {
+    const s = await runInDurableObject(gm(), (inst: Shard, st) => {
+      const p = (inst as unknown as { publisherMemo?: { running: unknown; nextAt(): number | null } | null }).publisherMemo;
+      const hasLog = st.storage.sql.exec("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = '_ember_bcast_log'").one().n === 1;
+      const log = hasLog ? Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log").one().n) : 0;
+      return { ok: !!p && p.running == null && (p.nextAt() === null || p.nextAt()! > Date.now() + 1_000) && log === 0 };
+    });
+    if (s.ok) {
+      const o = await env.EMBER_REPLICAS.get(HEAD_KEY);
+      if (o) return JSON.parse(await o.text()) as Head;
+    }
+    await sleep(10);
+  }
+  throw new Error("global:main never settled");
+}
+const groupSeq = (h: Head) => Object.values(h.groups)[0]!.seq;
+const q = async <T>(shard: string, fn: string): Promise<T> => {
+  const out = (await stub(shard).query(shard, fn, {}, null)) as { ok: boolean; value?: T };
+  expect(out.ok).toBe(true);
+  return out.value as T;
+};
+const puller = (shard: string) =>
+  runInDurableObject(stub(shard), (i: Shard) => {
+    const p = (i as unknown as { pullerMemo?: Puller | null }).pullerMemo;
+    return p ? { checkedAt: p.checkedAt, stats: { ...p.stats }, dueAt: p.dueAt() } : null;
+  });
+/** Until the target has no check running (a background check finished). */
+async function idle(shard: string): Promise<void> {
+  for (let i = 0; i < 600; i++) {
+    if (await runInDurableObject(stub(shard), (inst: Shard) => !(inst as unknown as { pullerMemo: { running: unknown } }).pullerMemo.running)) return;
+    await sleep(10);
+  }
+  throw new Error("the pull never finished");
+}
+
+beforeAll(async () => {
+  worker = createEmberWorker(cfg);
+  replicasTest.debounceMs = 0;
+  replicasTest.pullNow = clock;
+  replicasTest.pullBucket = wrap;
+  replicasTest.waitMs = 10_000; // a request waits for its check (deterministic); the background case lowers it
+  await evictDurableObject(gm()).catch(() => undefined);
+  let page: R2Objects | null = null;
+  do {
+    page = await env.EMBER_REPLICAS.list(page?.truncated ? { cursor: page.cursor } : {});
+    if (page.objects.length) await env.EMBER_REPLICAS.delete(page.objects.map((o) => o.key));
+  } while (page.truncated);
+  await write("t:setRate", { base: "EUR", rate: 1 });
+  await published();
+});
+beforeEach(() => {
+  resetPullHeads();
+  Object.assign(r2, { headGets: 0, objectGets: 0, failGets: false });
+  replicasTest.waitMs = 10_000;
+  delete replicasTest.beforePullApply;
+  // Past every memo of an earlier test.
+  advance(STALENESS_MS + HEAD_TTL_MS);
+});
+afterAll(async () => {
+  for (const k of Object.keys(replicasTest)) delete replicasTest[k as keyof typeof replicasTest];
+  resetPullHeads();
+  setEmberConfig(config);
+});
+
+describe("targets pull under the test flag", () => {
+  it("has the flag on", () => {
+    expect(REPLICAS_TEST_FLAG).toBe(true);
+  });
+
+  it("first load: the first request waits for its check and sees the copy, `ready` at the group's version", async () => {
+    const h = await published();
+    const t = target();
+    expect(await q(t, "t:rates")).toEqual(["EUR=1"]);
+    const st = await q<ReplicaStatus>(t, "t:status");
+    expect(st).toMatchObject({ state: "ready", seq: groupSeq(h) });
+    // The pull row names the lineage and the group, in the mark's transaction.
+    const rows = await runInDurableObject(stub(t), (_i: Shard, s) => s.storage.sql.exec(`SELECT source, seq, snapshot FROM _ember_replicas ORDER BY source`).toArray());
+    expect(rows).toEqual([
+      { source: "global:main", seq: groupSeq(h), snapshot: null },
+      { source: "global:main#pull", seq: groupSeq(h), snapshot: expect.any(String) },
+    ]);
+    expect(JSON.parse(String(rows[1]!.snapshot))).toMatchObject({ tl: h.tl, g: Object.keys(h.groups)[0] });
+    expect((await puller(t))!.stats).toMatchObject({ checks: 1, switches: 1 });
+  });
+
+  it("C2 (request): a write is seen by the first request at or after the last check + staleness, and not before", async () => {
+    const t = target();
+    await q(t, "t:rates");
+    const { checkedAt } = (await puller(t))!;
+    await write("t:setRate", { base: "USD", rate: 2 });
+    const h = await published();
+    // Within staleness: no check, the copy as it was.
+    fake = checkedAt! + STALENESS_MS - 1;
+    expect(await q(t, "t:rates")).toEqual(["EUR=1"]);
+    expect((await puller(t))!.stats.checks).toBe(1);
+    // At last check + staleness: a check, the head read from R2 (the memo is older than headTtl), the delta applied.
+    fake = checkedAt! + STALENESS_MS;
+    expect(await q(t, "t:rates")).toEqual(["EUR=1", "USD=2"]);
+    expect(await q<ReplicaStatus>(t, "t:status")).toMatchObject({ state: "ready", seq: groupSeq(h) });
+    expect((await puller(t))!.stats).toMatchObject({ checks: 2, switches: 1 });
+  });
+
+  it("C2 (headTtl): a check reads the isolate's memo while it is younger than headTtl, R2 from then on", async () => {
+    const a = target();
+    const b = target();
+    await q(a, "t:rates"); // reads R2 at `checkedAt`: the isolate's memo
+    const { checkedAt } = (await puller(a))!;
+    expect(r2.headGets).toBe(1);
+    await write("t:setRate", { base: "GBP", rate: 3 });
+    await published();
+    fake = checkedAt! + HEAD_TTL_MS - 1;
+    expect(await q<string[]>(b, "t:rates")).not.toContain("GBP=3"); // b's first check: the memo, the head before the write
+    expect(r2.headGets).toBe(1);
+    const c = target();
+    fake = checkedAt! + HEAD_TTL_MS;
+    expect(await q<string[]>(c, "t:rates")).toContain("GBP=3");
+    expect(r2.headGets).toBe(2);
+  });
+
+  it("coalesced catch-up (D-r10): a row changed five times while idle is written once, in one applier call", async () => {
+    const t = target();
+    await q(t, "t:rates");
+    const before = (await puller(t))!.stats;
+    for (let i = 1; i <= 5; i++) await write("t:setRate", { base: "CHF", rate: i });
+    await write("t:setRate", { base: "JPY", rate: 9 });
+    await write("t:delRate", { base: "JPY" });
+    const h = await published();
+    advance(STALENESS_MS);
+    expect(await q<string[]>(t, "t:rates")).toContain("CHF=5");
+    const after = (await puller(t))!.stats;
+    // CHF's last op and JPY's delete: two rows applied, whatever the number of writes.
+    expect(after.applied - before.applied).toBe(2);
+    expect(after.switches).toBe(before.switches);
+    expect((await q<ReplicaStatus>(t, "t:status")).seq).toBe(groupSeq(h));
+  });
+
+  it("waitMs exceeded: the request runs on its copy (`pending`), the pull completes in the background", async () => {
+    replicasTest.waitMs = 20;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const t = target();
+    replicasTest.beforePullApply = async (shard) => {
+      if (shard === t) await held;
+    };
+    expect(await q<ReplicaStatus>(t, "t:status")).toEqual({ state: "pending", seq: 0, updatedAt: null });
+    expect(await q<string[]>(t, "t:rates")).toEqual([]);
+    release();
+    await idle(t);
+    expect((await q<ReplicaStatus>(t, "t:status")).state).toBe("ready");
+    expect((await puller(t))!.stats).toMatchObject({ checks: 1, switches: 1 });
+  });
+
+  it("a switch observed by concurrent queries is never partial: each sees no copy or the whole snapshot", async () => {
+    for (let i = 0; i < 40; i++) await write("t:setRate", { base: `P${i}`, rate: i });
+    await published();
+    const total = (await q<string[]>(target(), "t:rates")).length;
+    expect(total).toBeGreaterThanOrEqual(41);
+    replicasTest.waitMs = 0;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const t = target();
+    replicasTest.beforePullApply = async (shard) => {
+      if (shard === t) await held;
+    };
+    const views: Array<Promise<{ n: number; state: string }>> = [];
+    for (let i = 0; i < 10; i++) views.push(q(t, "t:view"));
+    await Promise.all(views.slice());
+    release();
+    for (let i = 0; i < 30; i++) views.push(q(t, "t:view"));
+    await idle(t);
+    views.push(q(t, "t:view"));
+    const seen = await Promise.all(views);
+    for (const v of seen) expect([{ n: 0, state: "pending" }, { n: total, state: "ready" }]).toContainEqual(v);
+    expect(seen[0]).toEqual({ n: 0, state: "pending" });
+    expect(seen.at(-1)).toEqual({ n: total, state: "ready" });
+  });
+
+  it("M3: a delta landing between the fetch and the apply drops the snapshot; the mark never moves back", async () => {
+    const h = await published();
+    const g = Object.keys(h.groups)[0]!;
+    const t = target();
+    const at = groupSeq(h);
+    replicasTest.beforePullApply = async (shard) => {
+      if (shard !== t) return;
+      // A second delivery path moves the mark past the fetched snapshot (the applier, in its own transaction).
+      const id = await runInDurableObject(gm(), (_i: Shard, s) => String(s.storage.sql.exec("SELECT _id FROM rates LIMIT 1").one()._id));
+      const out = await stub(t).mutation(t, "_ember:replicaApply", { source: "global:main", pull: { tl: h.tl, g, snapshot: { seq: at + 1, rows: [{ table: "rates", id, doc: { _id: id, base: "LATE", rate: 7 } }] }, prev: at + 1, rows: [] } }, null, true);
+      expect(out).toMatchObject({ ok: true });
+    };
+    await q(t, "t:rates");
+    await idle(t);
+    expect(await q<string[]>(t, "t:rates")).toEqual(["LATE=7"]);
+    expect((await q<ReplicaStatus>(t, "t:status")).seq).toBe(at + 1);
+  });
+
+  it("M8: a refused row in a switch aborts it whole; the copy is kept and the pull backs off", async () => {
+    const t = target();
+    await q(t, "t:rates");
+    const before = await q<string[]>(t, "t:rates");
+    const beforeStatus = await q<ReplicaStatus>(t, "t:status");
+    // A head of a new lineage whose snapshot carries a good row and one the target refuses (not an id of `rates`).
+    const orig = (await env.EMBER_REPLICAS.get(HEAD_KEY))!;
+    const origText = await orig.text();
+    const h = JSON.parse(origText) as Head;
+    const [g, e] = Object.entries(h.groups)[0]!;
+    const id = await runInDurableObject(gm(), (_i: Shard, s) => String(s.storage.sql.exec("SELECT _id FROM rates LIMIT 1").one()._id));
+    const text = [`{"t":"rates","id":${JSON.stringify(id)},"op":"upsert","doc":{"_id":${JSON.stringify(id)},"base":"GOOD","rate":0}}`, `{"t":"rates","id":"notAnId","op":"upsert","doc":{"base":"BAD","rate":0}}`].join("\n");
+    const enc = await encodeObject(text);
+    await env.EMBER_REPLICAS.put("rep/v1/test/bad.ndjson.gz", enc.body);
+    const bad: Head = { ...h, tl: [h.tl[0] + 1, "bad"], groups: { [g]: { ...e, seq: 1, base: 1, retainFrom: 1, older: [], deltas: [], snap: { seq: 1, rows: 2, chunks: [{ key: "rep/v1/test/bad.ndjson.gz", bytes: enc.body.length, sha256: enc.sha256 }] } } } };
+    await env.EMBER_REPLICAS.put(HEAD_KEY, JSON.stringify(bad));
+    try {
+      advance(STALENESS_MS);
+      expect(await q<string[]>(t, "t:rates")).toEqual(before);
+      expect(await q<ReplicaStatus>(t, "t:status")).toEqual(beforeStatus);
+      const p = (await puller(t))!;
+      expect(p.stats.failures).toBe(1);
+      // The next check after the backoff's first step (1 s), not at the next request.
+      expect(p.dueAt).toBe(clock() + 1_000);
+      expect(await q<string[]>(t, "t:rates")).toEqual(before);
+      expect((await puller(t))!.stats.checks).toBe(p.stats.checks);
+    } finally {
+      // The same bytes again: the same etag, so global:main's next CAS still holds.
+      await env.EMBER_REPLICAS.put(HEAD_KEY, origText);
+      await env.EMBER_REPLICAS.delete("rep/v1/test/bad.ndjson.gz");
+    }
+  });
+
+  it("a failing R2: one head GET per isolate per backoff step, whatever the requests and targets (gotcha 10)", async () => {
+    const ts = [target(), target(), target()];
+    r2.failGets = true;
+    for (let i = 0; i < 4; i++) for (const t of ts) expect(await q<string[]>(t, "t:rates")).toEqual([]);
+    // Three targets each began one check (their first); the isolate read R2 once, the others met its backoff.
+    expect(r2.headGets).toBe(1);
+    for (const t of ts) expect((await puller(t))!.stats).toMatchObject({ checks: 1, failures: 1 });
+    // Before the targets' backoff (1 s): no check. At it: each checks again, the isolate reads R2 once more.
+    advance(999);
+    for (const t of ts) await q(t, "t:rates");
+    expect(r2.headGets).toBe(1);
+    advance(1);
+    for (const t of ts) await q(t, "t:rates");
+    expect(r2.headGets).toBe(2);
+    for (const t of ts) expect((await puller(t))!.stats).toMatchObject({ checks: 2, failures: 2 });
+    // R2 back: after the second step (2 s), every target loads its copy with one more head GET.
+    r2.failGets = false;
+    advance(2_000);
+    for (const t of ts) expect(await q<string[]>(t, "t:rates")).not.toEqual([]);
+    expect(r2.headGets).toBe(3);
+  });
+
+  it("C4: 100 targets in one isolate read the head once within headTtl, staggered or as one burst", async () => {
+    const staggered = Array.from({ length: 50 }, target);
+    for (const t of staggered) await q(t, "t:status");
+    expect(r2.headGets).toBe(1);
+    resetPullHeads();
+    r2.headGets = 0;
+    advance(HEAD_TTL_MS);
+    const burst = Array.from({ length: 50 }, target);
+    await Promise.all(burst.map((t) => q(t, "t:status")));
+    expect(r2.headGets).toBe(1);
+    for (const t of [...staggered, ...burst]) expect((await q<ReplicaStatus>(t, "t:status")).state).toBe("ready");
+  });
+
+  it("D-55: a live subscription to a replicated table arms the alarm at the last check + staleness; its close disarms it", async () => {
+    const t = target();
+    const c = await connect(t);
+    await hello(c);
+    c.send({ t: "sub", qid: 1, fn: "t:rates", args: {} });
+    await c.waitFor(is("snap", (m) => m.qid === 1));
+    const armed = async () =>
+      runInDurableObject(stub(t), async (i: Shard, s) => {
+        const self = i as unknown as { pullerMemo: Puller; pullLive(p: Puller): boolean };
+        const live = self.pullLive(self.pullerMemo);
+        return { live, pullAt: self.pullerMemo.alarmAt(live), checkedAt: self.pullerMemo.checkedAt, alarm: await s.storage.getAlarm() };
+      });
+    const a = await armed();
+    expect(a.live).toBe(true);
+    expect(a.pullAt).toBe(a.checkedAt! + STALENESS_MS);
+    // The shard's alarm is the earliest of its candidates, the pull's among them.
+    expect(a.alarm).not.toBeNull();
+    expect(a.alarm!).toBeLessThanOrEqual(a.pullAt!);
+    // A write while the shard serves nothing else: the alarm's check brings it to the subscriber.
+    await write("t:setRate", { base: "SEK", rate: 4 });
+    await published();
+    advance(STALENESS_MS);
+    await runDurableObjectAlarm(stub(t));
+    await idle(t);
+    await c.waitFor(is("patch", () => true));
+    expect(await q<string[]>(t, "t:rates")).toContain("SEK=4");
+    c.send({ t: "unsub", qid: 1 });
+    c.send({ t: "sub", qid: 2, fn: "t:notes", args: {} });
+    await c.waitFor(is("snap", (m) => m.qid === 2));
+    // A subscription to other tables only arms nothing.
+    const b = await armed();
+    expect(b.live).toBe(false);
+    expect(b.pullAt).toBeNull();
+    expect(b.alarm).not.toBe(b.checkedAt! + STALENESS_MS);
+    c.close();
+  });
+
+  it("EMBER_REPLICAS is absent from ctx.env (D-r18)", async () => {
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(new Request("http://ember/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "t:env", args: {}, shard: target() }) }), env as never, ctx);
+    await waitOnExecutionContext(ctx);
+    const out = (await res.json()) as { ok: boolean; value: string[] };
+    expect(out.ok).toBe(true);
+    expect(out.value).toContain("EMBER_FILES");
+    expect(out.value).not.toContain("EMBER_REPLICAS");
+  });
+});

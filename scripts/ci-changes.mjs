@@ -100,6 +100,7 @@ export const REPLICATED_MODEL_PATHS = [
   /^packages\/runtime\/test\/replicated-model\//,
   /^packages\/runtime\/package\.json$/,
   /^packages\/runtime\/src\/replicated-publish\.ts$/,
+  /^packages\/runtime\/src\/replicated-pull\.ts$/,
   /^packages\/runtime\/src\/replicated\.ts$/,
   /^packages\/runtime\/src\/shard\.ts$/,
   /^packages\/server\/src\/replica\.ts$/,

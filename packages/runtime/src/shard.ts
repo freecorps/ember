@@ -5,6 +5,7 @@ import {
   createMatchIndex,
   errorInfo,
   kindReceivesReplicated,
+  replicatedGroupOf,
   replicatedTargets,
   replicatedWriteAdvice,
   REPLICATED_SOURCE,
@@ -128,6 +129,7 @@ import {
 } from "./replicated.ts";
 import { REPLICA_APPLY_FN } from "./replication.ts";
 import { Publisher, REPLICAS_TEST_FLAG, replicasTest } from "./replicated-publish.ts";
+import { headSourceFor, Puller } from "./replicated-pull.ts";
 import { reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
 import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
@@ -791,6 +793,8 @@ interface Pending {
   scope?: SingletonCounts;
   /** `encoded`: `stringify(o)` when the commit already encoded it (dedup row / ring entry), so a reply reuses it. */
   resolve: (o: MutationOutcome, encoded?: string) => void;
+  /** A pull's apply (replicated-pull.ts): its failures reach `onError` once per object instance, from the puller. */
+  quiet?: true;
 }
 
 const qidKey = (qid: Id) => JSON.stringify(qid);
@@ -1038,6 +1042,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private bcastDraining: Promise<void> | null = null;
   /** `global:main`'s publisher of the pull layout (replicated-publish.ts): undefined until the name is known. */
   private publisherMemo: Publisher | null | undefined;
+  /** A target's puller of the pull layout (replicated-pull.ts): undefined until the name is known. */
+  private pullerMemo: Puller | null | undefined;
+  /** Query functions a live subscription ran with a replicated read (`pull_fns` meta): a dormant one counts (D-55). */
+  private pullFnsMemo: Set<string> | undefined;
   /** The catalog registration (replicated.ts) of this object instance, once started. */
   private registering: Promise<void> | null = null;
   /** The replica target's announcement in flight (`announcePending`, catalog §8). */
@@ -1806,6 +1814,75 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, graceMs: replicasTest.graceMs, debounceMs: replicasTest.debounceMs, maxRows: replicasTest.maxRows, beforeHeadPut: async () => replicasTest.beforeHeadPut?.() })
       : null;
     return this.publisherMemo;
+  }
+
+  /**
+   * A target's puller (#220 slice 2): only in a shard whose kind receives a `.replicated()` table (never
+   * `global:main`), with the `EMBER_REPLICAS` binding, and only under the test flag: null in every deployed Worker,
+   * whose targets keep today's push.
+   */
+  private get puller(): Puller | null {
+    if (this.pullerMemo !== undefined) return this.pullerMemo;
+    if (!REPLICAS_TEST_FLAG || !this.shardName) return null;
+    const bucket = (this.env as EmberEnv).EMBER_REPLICAS;
+    const group = bucket && !this.isReplicatedSource ? replicatedGroupOf(this.cfg.schema.manifest, shardKindOf(this.shardName)) : null;
+    const t = replicasTest;
+    this.pullerMemo =
+      bucket && group
+        ? new Puller({
+            heads: () => headSourceFor(bucket, t.pullBucket),
+            db: this.driver,
+            group,
+            apply: (pull) => new Promise((resolve) => this.enqueue({ fn: REPLICA_APPLY_FN, args: { source: REPLICATED_SOURCE, pull }, ctx: callerCtx(null, false), resolve, at: Date.now(), quiet: true })),
+            keepAlive: (p) => this.ctx.waitUntil(p),
+            settled: () => this.armAlarm(),
+            report: (e, applier) => {
+              console.error("ember: replicated tables: a pull failed (keeping the copy, retrying with backoff)", e);
+              if (applier) this.reportError("mutation", REPLICA_APPLY_FN, { code: "PullFailed", message: e instanceof Error ? e.message : String(e) });
+            },
+            now: t.pullNow ? () => t.pullNow!() : undefined,
+            staleness: t.staleness,
+            headTtl: t.headTtl,
+            waitMs: t.waitMs,
+            beforeApply: t.beforePullApply ? () => t.beforePullApply!(this.shardName ?? "") : undefined,
+          })
+        : null;
+    return this.pullerMemo;
+  }
+
+  /** A request's entry (§6.1): what it waits for before it runs (a pull check, up to `waitMs`), or null. */
+  private pullGate(): Promise<void> | null {
+    return REPLICAS_TEST_FLAG ? (this.puller?.enter() ?? null) : null;
+  }
+
+  /**
+   * D-55: a live subscription reads a `.replicated()` table this shard receives. Exact for the subscriptions that ran
+   * (their read sets); a dormant one (restored by a wake, not run yet) counts when its function ever ran such a read here.
+   */
+  private pullLive(p: Puller): boolean {
+    const tables = p.tables;
+    for (const e of this.queries.values()) {
+      if (!e.subs.size || !e.readSet?.some((r) => tables.includes(r.table))) continue;
+      const fns = this.pullFns();
+      if (!fns.has(e.fn)) {
+        fns.add(e.fn);
+        this.setMeta("pull_fns", JSON.stringify([...fns]));
+      }
+      return true;
+    }
+    if (this.dormant.size) {
+      const fns = this.pullFns();
+      if (fns.size) for (const d of this.dormant.values()) if (fns.has(d.fn)) return true;
+    }
+    return false;
+  }
+
+  private pullFns(): Set<string> {
+    if (!this.pullFnsMemo) {
+      const v = this.getMeta("pull_fns");
+      this.pullFnsMemo = new Set(v === null ? [] : (JSON.parse(v) as string[]));
+    }
+    return this.pullFnsMemo;
   }
 
   /**
@@ -3801,7 +3878,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const m = perItem[j];
       const it = batch[i]!;
       if (!m) return;
-      if (m.error) this.reportError("mutation", it.fn, m.error);
+      if (m.error && !it.quiet) this.reportError("mutation", it.fn, m.error);
       if (it.caller) {
         const o = outcomes[i];
         encoded[i] = undefined;
@@ -4073,6 +4150,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.alarmStats.alarmBcastReads++;
       }
       if (this.nextBcastAt !== null) candidates.push(Math.max(this.nextBcastAt, now));
+    }
+    const pl = REPLICAS_TEST_FLAG ? this.pullerMemo : null;
+    if (pl) {
+      const at = pl.alarmAt(this.pullLive(pl));
+      if (at !== null) candidates.push(Math.max(at, now));
     }
     if (!candidates.length) {
       if (this.lastArmed !== null) {
@@ -4553,6 +4635,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         else this.armAlarm(Date.now() + REFUSED_ALARM_MS);
         return;
       }
+      // An app alarm is a request (§6.1): a due pull check runs first (up to `waitMs`). The live-subscription alarm's own
+      // check is this one too (D-55).
+      const pulling = this.pullGate();
+      if (pulling) await pulling;
       // A crash mid-dispatch can leave action jobs 'running'; give them back to the queue.
       // (`run_at` of a running job is its start + RUNNING_RECOVERY_MS: an index range, not a scan of `updated_at`.)
       // Dormant subscriptions run first only when one is given back (an alarm turn that writes nothing leaves them).
@@ -4858,6 +4944,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return new Response("expected websocket", { status: 426 });
     }
     this.setShardName(request.headers.get("x-ember-shard"));
+    // A new socket begins a due pull check; its first messages wait for it (§6.1).
+    this.pullGate();
     const idHeader = request.headers.get("x-ember-identity");
     const identity = idHeader ? (JSON.parse(idHeader) as Identity) : null;
     // The Worker verified the token, but this shard was told its session ended (`revokeSockets`).
@@ -4933,7 +5021,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.eph.touch(att.sid);
     // Serialize handling per socket: `hello` may await token verification.
     const prev = this.chains.get(att.sid) ?? Promise.resolve();
-    const next = prev.then(() => this.handleMessage(ws, data)).catch((e) => {
+    const pulling = this.pullGate();
+    const next = (pulling ? Promise.all([prev, pulling]) : prev).then(() => this.handleMessage(ws, data)).catch((e) => {
       this.send(ws, { t: "err", code: "internal", message: errInfo(e, "internal").message });
     });
     this.chains.set(att.sid, next);
@@ -5053,9 +5142,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       case "sub":
         this.warmDormant(Infinity, att.sid);
         this.subscribe(ws, att, msg);
+        if (REPLICAS_TEST_FLAG && this.pullerMemo) this.armAlarm();
         return;
       case "unsub":
         if (this.detach(att.sid, msg.qid)) this.unpersistSub(ws, att, qidKey(msg.qid));
+        if (REPLICAS_TEST_FLAG && this.pullerMemo) this.armAlarm();
         return;
       case "ack":
         this.acknowledge(ws, att, msg.mids);
@@ -5430,6 +5521,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const att = ws.deserializeAttachment() as Attachment | null;
     if (DIR_TEST_FLAG && att?.sid) this.dropHeld(ws, att.sid);
     if (att?.sid) this.dropSocket(att.sid);
+    // D-55: the last live subscription to replicated data gone, the pull alarm goes with it.
+    if (REPLICAS_TEST_FLAG && this.pullerMemo) this.armAlarm();
     this.outbox.delete(ws);
     this.unflushed.delete(ws);
     this.zsending.delete(ws);
@@ -5474,6 +5567,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean } = {},
   ): Promise<MutationOutcome> {
     this.setShardName(shard);
+    const pulling = this.pullGate();
+    if (pulling) await pulling;
     return this.queryNow(fn, args, identity, internal, opts);
   }
 
@@ -5485,6 +5580,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   async queryBatch(shard: string, items: QueryBatchItem[], identity: Identity | null): Promise<MutationOutcome[]> {
     this.setShardName(shard);
+    const pulling = this.pullGate();
+    if (pulling) await pulling;
     if (!Array.isArray(items) || items.length > MAX_QUERY_BATCH) throw Object.assign(new Error(`at most ${MAX_QUERY_BATCH} queries per batch`), { code: "InvalidArgument" });
     return items.map((q) => this.queryNow(q.fn, q.args, identity, false, { caller: true, ...(q.resume ? { resume: q.resume } : {}), ...(q.warm === true ? { warm: true } : {}) }));
   }
@@ -5544,6 +5641,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     opts: MutationCallOptions = {},
   ): Promise<MutationOutcome> {
     this.setShardName(shard);
+    const pulling = this.pullGate();
+    if (pulling) await pulling;
     const denied = this.checkCallable(fn, "mutation", internal) ?? this.checkRevoked(identity);
     if (denied) return { ok: false, error: denied };
     const dedup = opts.dedupKey ? { dedup: { identity: identityKey(identity), clientId: "\u0000rpc", mid: opts.dedupKey, okOnly: true } } : {};

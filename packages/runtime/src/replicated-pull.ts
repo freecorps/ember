@@ -1,0 +1,412 @@
+// `.replicated()` tables pulled by their targets (#220 slice 2, docs/design/replicated-snapshots.md §6): the target's
+// side of the pull layout. Inert outside tests: the Shard builds a `Puller` only under `REPLICAS_TEST_FLAG` (the same
+// Vitest build-time constant as the publisher), with the `EMBER_REPLICAS` binding, in a shard whose kind receives a
+// replicated table (never `global:main`).
+//
+// - **When** (§6.1, D-r7, D-55): the first request after the object starts, then at most once per `staleness`, on a
+//   request (RPC, WebSocket message, app alarm); and from an alarm while a live subscription reads a replicated table.
+//   One check at a time (single-flight); a request waits for it up to `waitMs` after it began, then runs on its copy.
+// - **The head** (D-r8): per isolate, a memo by the time of its R2 read with a single-flight, behind the Cache API
+//   layer (`HeadCacheLayer`, by read time too); failing R2 reads are paced per isolate (gotcha 10).
+// - **The decision** (§6.2, `decide`), then the fetch with SHA-256 checks, then one applier call per catch-up (the
+//   switch and the deltas past it, coalesced, D-r9/D-r10), re-validated inside its transaction (`ReplicaPull`).
+// - **Failures** (§6.5): the copy is kept; the next check comes after `min(staleness, backoff)`, backoff 1 s → 60 s.
+
+import { coalesceReplicaRows, readReplicaPull, REPLICATED_SOURCE, type ReplicaApplyResult, type ReplicaPull, type ReplicaRow, type ReplicaSnapshotRow, type ReplicatedGroup, type SqlDriver } from "@freecorps/ember-server";
+import { decodeObjectSized, HEAD_KEY, parseHead, type DeltaRef, type Head, type HeadGroup, type Lineage, type ObjectLine, type ObjectRef, type ReplicaBucket } from "./replicated-publish.ts";
+
+/** A check at most once per this, on a request or the live-subscription alarm (§6.1; 25 s keeps §6.7's 2 s of slack). */
+export const STALENESS_MS = 25_000;
+/** A head is never older than this plus its read's latency, whichever layer served it (D-r8). */
+export const HEAD_TTL_MS = 3_000;
+/** How long a request waits for the check it triggered or joined, from the check's start (D-r7). */
+export const WAIT_MS = 250;
+export const PULL_BACKOFF_MIN_MS = 1_000;
+export const PULL_BACKOFF_MAX_MS = 60_000;
+/** One applier call holds at most this many decoded bytes of deltas (plus the snapshot, which the cap bounds, §6.3). */
+export const ATOMIC_BYTES = 32 * 1024 * 1024;
+
+const backoff = (failures: number) => Math.min(PULL_BACKOFF_MAX_MS, PULL_BACKOFF_MIN_MS * 2 ** Math.max(0, failures - 1));
+const sameTl = (a: Lineage, b: Lineage) => a[0] === b[0] && a[1] === b[1];
+
+// ------------------------------------------------------------------------------------------------ the head
+
+/**
+ * The Cache API layer (D-r8): per colo, the head by the time of its R2 read and the immutable objects by key. An
+ * optimisation, never needed for correctness (I-r4).
+ */
+export interface HeadCacheLayer {
+  /** The cached head (`text` null: R2 had none) and the time of the R2 read behind it; null: no entry. */
+  getHead(): Promise<{ text: string | null; readAt: number } | null>;
+  /** Stores the head read from R2 at `readAt`, expiring at `readAt + ttlMs`. */
+  putHead(text: string | null, readAt: number, ttlMs: number): Promise<void>;
+  getObject(key: string): Promise<ArrayBuffer | null>;
+  putObject(key: string, body: ArrayBuffer): Promise<void>;
+}
+
+export interface HeadRead {
+  head: Head | null;
+  /** When the R2 read behind it started: the head is no older than that. */
+  readAt: number;
+  /** Read from R2 by this isolate (by this call or one it joined), not served by the Cache API. */
+  uncached: boolean;
+}
+
+/** The head as one isolate sees it: the memo, its single-flight, and the pacing of a failing R2 (gotcha 10). */
+export class HeadSource {
+  private memo: { head: Head | null; readAt: number; r2: boolean } | null = null;
+  private inflight: Promise<HeadRead> | null = null;
+  private failures = 0;
+  private retryAt = 0;
+  private lastError: unknown = null;
+  /** R2 GETs of the head this isolate made (C4's counter). */
+  gets = 0;
+
+  constructor(
+    readonly bucket: ReplicaBucket,
+    readonly cache: HeadCacheLayer | null = null,
+  ) {}
+
+  /**
+   * A head no older than `ttl`: the memo, then the cache layer, then R2. With `since`, a head this isolate read from R2
+   * at or after `since` (an uncached read: R2 is authoritative for lineages, §6.2).
+   */
+  async read(now: () => number, ttl: number, since: number | null = null): Promise<HeadRead> {
+    for (;;) {
+      const m = this.memo;
+      if (m && (since === null ? now() - m.readAt < ttl : m.r2 && m.readAt >= since)) return { head: m.head, readAt: m.readAt, uncached: m.r2 };
+      if (this.inflight) {
+        const r = await this.inflight;
+        if (since === null ? now() - r.readAt < ttl : r.readAt >= since) return r;
+        continue;
+      }
+      if (since === null && this.cache) {
+        const c = await this.cache.getHead().catch(() => null);
+        if (c && now() - c.readAt < ttl) {
+          const head = c.text === null ? null : parseHead(c.text);
+          if (!this.memo || this.memo.readAt < c.readAt) this.memo = { head, readAt: c.readAt, r2: false };
+          return { head, readAt: c.readAt, uncached: false };
+        }
+        if (this.inflight) continue;
+      }
+      // A failing R2 is read again at most once per backoff, by one of this isolate's targets.
+      if (now() < this.retryAt) throw this.lastError;
+      const p = this.fromR2(now);
+      this.inflight = p;
+      try {
+        return await p;
+      } finally {
+        if (this.inflight === p) this.inflight = null;
+      }
+    }
+  }
+
+  private async fromR2(now: () => number): Promise<HeadRead> {
+    const readAt = now();
+    this.gets++;
+    let text: string | null;
+    try {
+      const o = await this.bucket.get(HEAD_KEY);
+      text = o ? await o.text() : null;
+    } catch (e) {
+      this.failures++;
+      this.lastError = e;
+      this.retryAt = readAt + backoff(this.failures);
+      throw e;
+    }
+    const head = text === null ? null : parseHead(text);
+    this.failures = 0;
+    if (!this.memo || this.memo.readAt <= readAt) this.memo = { head, readAt, r2: true };
+    if (this.cache) await this.cache.putHead(text, readAt, HEAD_TTL_MS).catch(() => undefined);
+    return { head, readAt, uncached: true };
+  }
+
+  /** An immutable object: the cache layer, then R2 (null: missing). */
+  async object(ref: ObjectRef): Promise<ArrayBuffer | null> {
+    const hit = this.cache ? await this.cache.getObject(ref.key).catch(() => null) : null;
+    if (hit) return hit;
+    const o = await this.bucket.get(ref.key);
+    if (!o) return null;
+    const body = await o.arrayBuffer();
+    if (this.cache) await this.cache.putObject(ref.key, body).catch(() => undefined);
+    return body;
+  }
+}
+
+let isolateHeads: { binding: object; source: HeadSource } | null = null;
+
+/** The isolate's head source for its `EMBER_REPLICAS` binding (one per Worker, so one per isolate). */
+export function headSourceFor(binding: ReplicaBucket, wrap?: (b: ReplicaBucket) => ReplicaBucket, cache: HeadCacheLayer | null = null): HeadSource {
+  if (isolateHeads?.binding !== binding) isolateHeads = { binding, source: new HeadSource(wrap ? wrap(binding) : binding, cache) };
+  return isolateHeads.source;
+}
+
+/** @internal Tests: forget the isolate's head source (its memo, counters and wrapped bucket). */
+export function resetPullHeads(): void {
+  isolateHeads = null;
+}
+
+// ------------------------------------------------------------------------------------------------ the decision
+
+/** What a target holds: the lineage and group of its copy and its mark (`readReplicaPull`), or null (no copy). */
+export type Held = { tl: Lineage; g: string; seq: number };
+
+export type PullPlan =
+  /** Nothing to do: no head, no entry for this group (the publisher runs another version, §8.1), current, or stale. */
+  | { kind: "wait" | "current" }
+  /** A head of this lineage below the mark: stale (`split`: read uncached, which only a split history explains, §5.1). */
+  | { kind: "stale"; split: boolean }
+  /** A cached head of a lower `gen`: re-read the head uncached once, then act on what R2 says. */
+  | { kind: "reread" }
+  | { kind: "apply"; tl: Lineage; g: string; snapshot: HeadGroup["snap"] | null; deltas: DeltaRef[]; from: number; to: number };
+
+/** The deltas of `e` that chain from `from` up to its version, or null (a hole: `from` is below what is retained). */
+function chainFrom(e: HeadGroup, from: number): DeltaRef[] | null {
+  if (from < e.retainFrom) return null;
+  const out: DeltaRef[] = [];
+  let cur = from;
+  for (const d of from >= e.base ? e.deltas : [...e.older, ...e.deltas]) {
+    if (d.to <= cur) continue;
+    if (d.from > cur) return null;
+    out.push(d);
+    cur = d.to;
+  }
+  return cur >= e.seq ? out : null;
+}
+
+/** The decision table of §6.2 for the group `g` this target's manifest computes. */
+export function decide(read: HeadRead, held: Held | null, g: string): PullPlan {
+  const h = read.head;
+  const e = h?.groups[g];
+  if (!h || !e) return { kind: "wait" };
+  const own = !!held && sameTl(held.tl, h.tl);
+  // R2 is authoritative for lineages; a cache is not: a cached head of a lower gen is stale, an uncached one is adopted.
+  if (held && !own && !read.uncached && h.tl[0] < held.tl[0]) return { kind: "reread" };
+  if (own && held.g === g) {
+    if (held.seq === e.seq) return { kind: "current" };
+    // Heads never move back within a lineage (I-r3): ahead means a later delivery, not a reason to act.
+    if (held.seq > e.seq) return { kind: "stale", split: read.uncached };
+    const deltas = chainFrom(e, held.seq);
+    if (deltas) return { kind: "apply", tl: h.tl, g, snapshot: null, deltas, from: held.seq, to: e.seq };
+  }
+  const deltas = chainFrom(e, e.snap.seq) ?? [];
+  return { kind: "apply", tl: h.tl, g, snapshot: e.snap, deltas, from: e.snap.seq, to: e.seq };
+}
+
+// ------------------------------------------------------------------------------------------------ the puller
+
+export type PullApplyOutcome = { ok: true; value?: unknown } | { ok: false; error: { code: string; message?: string } };
+
+export interface PullerOptions {
+  /** The isolate's head source, looked up at each check (tests replace it). */
+  heads: () => HeadSource;
+  db: Pick<SqlDriver, "exec">;
+  /** The group this shard's manifest computes for its kind. */
+  group: ReplicatedGroup;
+  /** One `_ember:replicaApply` call through the shard's commit queue (in-process). */
+  apply: (pull: ReplicaPull) => Promise<PullApplyOutcome>;
+  /** Keeps a check the request no longer waits for alive (`ctx.waitUntil`). */
+  keepAlive: (p: Promise<unknown>) => void;
+  /** A check ended: the shard re-arms its alarm (D-55's follows the last check). */
+  settled?: (() => void) | undefined;
+  /** A failure, once per object instance (§6.5: "log once per boot"). */
+  report: (e: unknown, applier: boolean) => void;
+  now?: (() => number) | undefined;
+  staleness?: number | undefined;
+  headTtl?: number | undefined;
+  waitMs?: number | undefined;
+  beforeApply?: (() => Promise<void>) | undefined;
+}
+
+/** What the checks of this object instance did (tests count them). */
+export interface PullStats {
+  checks: number;
+  current: number;
+  applied: number;
+  switches: number;
+  failures: number;
+  /** Uncached heads of this target's lineage below its mark (§5.1's split detector). */
+  splits: number;
+}
+
+class MissingObject extends Error {}
+
+/** A target's puller (one per object instance). */
+export class Puller {
+  private readonly o: PullerOptions;
+  private readonly now: () => number;
+  private readonly staleness: number;
+  private readonly headTtl: number;
+  private readonly waitMs: number;
+  /** When the last check completed (null: none since the object started, so the next request begins one). */
+  checkedAt: number | null = null;
+  private failures = 0;
+  private retryAt = 0;
+  /** The next check reads the head from R2 (after a missing or corrupt object, §6.5). */
+  private uncachedNext = false;
+  private running: { p: Promise<void>; startedReal: number } | null = null;
+  private reported = false;
+  readonly stats: PullStats = { checks: 0, current: 0, applied: 0, switches: 0, failures: 0, splits: 0 };
+
+  constructor(o: PullerOptions) {
+    this.o = o;
+    this.now = o.now ?? Date.now;
+    this.staleness = o.staleness ?? STALENESS_MS;
+    this.headTtl = o.headTtl ?? HEAD_TTL_MS;
+    this.waitMs = o.waitMs ?? WAIT_MS;
+  }
+
+  /** The tables of this shard's group (a live subscription reading one keeps the alarm, D-55). */
+  get tables(): readonly string[] {
+    return this.o.group.tables;
+  }
+
+  /** When the next check is due: at once before the first, after `staleness`, or after a failure's backoff. */
+  dueAt(): number {
+    if (this.failures) return this.retryAt;
+    return this.checkedAt === null ? Number.NEGATIVE_INFINITY : this.checkedAt + this.staleness;
+  }
+
+  /** The live-subscription alarm's time (D-55), with at least one such subscription; null without one. */
+  alarmAt(live: boolean): number | null {
+    // While a check runs, its end re-arms (`settled`).
+    if (!live || this.running) return null;
+    const at = this.dueAt();
+    return Number.isFinite(at) ? at : this.now();
+  }
+
+  /**
+   * A request's entry (§6.1): begins a check when one is due, and returns what the request waits for (the check, up to
+   * `waitMs` after it began), or null when there is nothing to wait for.
+   */
+  enter(): Promise<void> | null {
+    if (!this.running && this.now() < this.dueAt()) return null;
+    const run = this.running ?? this.start();
+    const left = this.waitMs - (Date.now() - run.startedReal);
+    if (left <= 0) return null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([run.p, new Promise<void>((r) => (timer = setTimeout(r, left)))]).finally(() => clearTimeout(timer));
+  }
+
+  /** Runs a check now, or joins the one running (an alarm's: no wait bound). */
+  check(): Promise<void> {
+    return (this.running ?? this.start()).p;
+  }
+
+  private start(): { p: Promise<void>; startedReal: number } {
+    const run = {
+      p: this.runCheck().finally(() => {
+        if (this.running === run) this.running = null;
+        this.o.settled?.();
+      }),
+      startedReal: Date.now(),
+    };
+    this.running = run;
+    this.o.keepAlive(run.p);
+    return run;
+  }
+
+  private held(): Held | null {
+    return readReplicaPull((sql, ...p) => this.o.db.exec(sql, ...p).rows as Array<Record<string, unknown>>, REPLICATED_SOURCE);
+  }
+
+  private async runCheck(): Promise<void> {
+    const t0 = this.now();
+    this.stats.checks++;
+    try {
+      const heads = this.o.heads();
+      let read = await heads.read(this.now, this.headTtl, this.uncachedNext ? t0 : null);
+      let plan = decide(read, this.held(), this.o.group.g);
+      if (plan.kind === "reread") {
+        read = await heads.read(this.now, this.headTtl, t0);
+        plan = decide(read, this.held(), this.o.group.g);
+      }
+      this.uncachedNext = false;
+      if (plan.kind === "stale" && plan.split) {
+        this.stats.splits++;
+        console.error("ember: replicated tables: R2's head of this shard's lineage is below its copy (a split history of global:main?)");
+      }
+      if (plan.kind === "current") this.stats.current++;
+      // A plan the copy changed under (§6.4's re-validation) is not a failure: the next request checks again.
+      this.checkedAt = plan.kind === "apply" && !(await this.catchUp(heads, plan)) ? null : t0;
+      this.failures = 0;
+    } catch (e) {
+      this.failures++;
+      this.stats.failures++;
+      this.retryAt = this.now() + Math.min(this.staleness, backoff(this.failures));
+      if (e instanceof MissingObject) this.uncachedNext = true;
+      if (!this.reported) {
+        this.reported = true;
+        this.o.report(e, e instanceof ApplierError);
+      }
+    }
+  }
+
+  /**
+   * Fetches and applies a plan: one applier call per `ATOMIC_BYTES` of deltas, the snapshot in the first (§6.3, §6.4).
+   * False: the applier found the plan stale (nothing more applied).
+   */
+  private async catchUp(heads: HeadSource, plan: Extract<PullPlan, { kind: "apply" }>): Promise<boolean> {
+    const fetch = async (ref: ObjectRef): Promise<{ lines: ObjectLine[]; bytes: number }> => {
+      const body = await heads.object(ref);
+      if (!body) throw new MissingObject(`replicated tables: ${ref.key} is missing from R2`);
+      try {
+        return await decodeObjectSized(body, ref.sha256);
+      } catch (e) {
+        throw new MissingObject(`replicated tables: ${ref.key} is unreadable (${e instanceof Error ? e.message : String(e)})`);
+      }
+    };
+    let snapshot: ReplicaPull["snapshot"];
+    let bytes = 0;
+    if (plan.snapshot) {
+      const rows: ReplicaSnapshotRow[] = [];
+      for (const c of plan.snapshot.chunks) {
+        const o = await fetch(c);
+        bytes += o.bytes;
+        for (const l of o.lines) rows.push({ table: l.t, id: l.id, doc: l.doc ?? {} });
+      }
+      snapshot = { seq: plan.snapshot.seq, rows };
+    }
+    let prev = plan.from;
+    let buf: ReplicaRow[] = [];
+    let last = prev;
+    const flush = async () => {
+      if (!snapshot && !buf.length) return;
+      await this.o.beforeApply?.();
+      const pull: ReplicaPull = { tl: plan.tl, g: plan.g, ...(snapshot ? { snapshot } : {}), prev, rows: coalesceReplicaRows(buf, prev) };
+      const out = await this.o.apply(pull);
+      if (!out.ok) throw new ApplierError(out.error);
+      const r = out.value as ReplicaApplyResult;
+      if (r.stale) throw new StalePlan();
+      if (snapshot) this.stats.switches++;
+      this.stats.applied += r.applied;
+      snapshot = undefined;
+      buf = [];
+      bytes = 0;
+      prev = last;
+    };
+    try {
+      for (const d of plan.deltas) {
+        const o = await fetch(d);
+        if ((buf.length || snapshot) && bytes + o.bytes > ATOMIC_BYTES) await flush();
+        bytes += o.bytes;
+        for (const l of o.lines) buf.push({ seq: l.s ?? d.to, table: l.t, id: l.id, op: l.op, ...(l.doc ? { doc: l.doc } : {}) });
+        last = d.to;
+      }
+      await flush();
+      return true;
+    } catch (e) {
+      if (e instanceof StalePlan) return false;
+      throw e;
+    }
+  }
+}
+
+class StalePlan extends Error {}
+
+/** The applier refused the call (a malformed row, a document the schema refuses): it rolled back entirely (§6.5). */
+export class ApplierError extends Error {
+  constructor(readonly error: { code: string; message?: string }) {
+    super(`replicated tables: the pull's apply failed: ${error.code}: ${error.message ?? ""}`);
+  }
+}

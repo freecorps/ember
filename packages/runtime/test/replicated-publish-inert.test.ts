@@ -70,6 +70,9 @@ describe("without the test flag (the build that ships)", () => {
       if (copied !== 1) await sleep(10);
     }
     expect(copied).toBe(1);
+    // The target pulls nothing (#220 slice 2): no puller, and its only replica row is push's mark (no pull row).
+    const tgt = await runInDurableObject(byName("team:inert"), (i: Shard, s) => ({ puller: (i as unknown as { pullerMemo?: unknown }).pullerMemo ?? null, rows: s.storage.sql.exec("SELECT source FROM _ember_replicas ORDER BY source").toArray() }));
+    expect(tgt).toEqual({ puller: null, rows: [{ source: "global:main" }] });
     expect((await env.EMBER_REPLICAS.list()).objects).toEqual([]);
     const tables = await runInDurableObject(byName("global:main"), (_i: Shard, s) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE name LIKE '_ember_rep_%'").toArray());
     expect(tables).toEqual([]);
