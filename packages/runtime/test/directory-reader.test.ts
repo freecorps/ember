@@ -9,7 +9,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { action, bucketOf, compareCodePoints, DIR_PROTOCOL, parseDirLayout, query, unsafeRef, v, type ActionCtx, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirTest } from "../src/directory.ts";
 import { LEGACY_ATTEMPT_MS, LEGACY_PAGE_MS, MERGE_BACKOFF_MS, SubrequestBudget, type CatalogRow } from "../src/directory-merge.ts";
-import { readCatalogPage, readerLimits, type CatalogRange, type LegacyReader } from "../src/directory-reader.ts";
+import { readCatalogPage, readerLimits, subrequestCap, type CatalogRange, type LegacyReader } from "../src/directory-reader.ts";
 import { ActionRunner, type EmberConfig, type Shard, type ShardApi } from "../src/index.ts";
 import { BROADCAST_DDL } from "../src/replicated.ts";
 import { shardStub as runtimeShardStub } from "../src/stubs.ts";
@@ -229,6 +229,13 @@ describe("timeouts, retries and the subrequest budget (catalog §6.1)", () => {
     const page = await gm().legacyPage({ limit: 1, p: DIR_PROTOCOL });
     expect(page.shards).toHaveLength(1);
     expect(page).toMatchObject({ legacy: "global", next: page.shards[0]!.shard });
+  });
+
+  it("the cap is the EMBER_SUBREQUESTS var when it is a positive integer, else the Paid default", () => {
+    expect(subrequestCap({})).toBe(10_000);
+    expect(subrequestCap({ EMBER_SUBREQUESTS: "50" })).toBe(50);
+    expect(subrequestCap({ EMBER_SUBREQUESTS: 100_000 })).toBe(100_000);
+    for (const bad of ["0", "-5", "1e3", "12x", "", 1.5, 0]) expect(subrequestCap({ EMBER_SUBREQUESTS: bad })).toBe(10_000);
   });
 
   it("spends one subrequest per call and keeps 2 unspent: the call that would take them fails the page with reason subrequests", async () => {

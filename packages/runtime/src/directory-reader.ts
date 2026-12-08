@@ -32,6 +32,17 @@ export const readerLimits: { subrequests: number; legacyAttemptMs: number; legac
   backoffMs: MERGE_BACKOFF_MS,
 };
 
+/**
+ * The invocation's subrequest cap the reader budgets against (catalog §6.1, X-m6): the `EMBER_SUBREQUESTS` var when it
+ * is a positive integer (set it to the Worker's `limits.subrequests` on a Paid plan that raised it, or to 50 on Free),
+ * else {@link readerLimits}' default (10,000, the Paid default). The platform reports no budget, so this is declared.
+ */
+export function subrequestCap(env: object): number {
+  const raw = (env as { EMBER_SUBREQUESTS?: unknown }).EMBER_SUBREQUESTS;
+  const n = typeof raw === "string" && /^[1-9]\d{0,8}$/.test(raw) ? Number(raw) : typeof raw === "number" && Number.isInteger(raw) && raw > 0 ? raw : null;
+  return n ?? readerLimits.subrequests;
+}
+
 /** One kind (`ctx.shards.list`, one kind of the admin listing), or every kind by full shard name (`kinds=all`). */
 export type CatalogRange = { kind: string } | { all: true };
 
@@ -54,13 +65,13 @@ const message = (e: unknown) => String((e as Error)?.message ?? e);
 const missingMethod = (e: unknown) => /does not (implement|have)|is not a function|no such method|not implemented/i.test(message(e));
 
 /** `global:main`'s legacy pages; a refusal of a retired catalog is final (`catalog-moved`), never retried. */
-function legacyFetch(gm: LegacyReader, range: CatalogRange, p: number | undefined): (after: string | null, limit: number) => Promise<SourcePage<CatalogRow> & { legacy?: string }> {
+function legacyFetch(gm: LegacyReader, range: CatalogRange, p: number | undefined): (after: string | null, limit: number) => Promise<SourcePage<CatalogRow> & { next: string | null; legacy?: string }> {
   return async (after, limit) => {
     try {
       const page = "all" in range ? await gm.legacyPage({ after, limit, p: p ?? DIR_PROTOCOL }) : await gm.shardDirectory(range.kind, { cursor: after, limit, ...(p !== undefined ? { p } : {}) });
-      return { rows: page.shards, more: page.next !== null, ...(page.legacy ? { legacy: page.legacy } : {}) };
+      return { rows: page.shards, more: page.next !== null, next: page.next, ...(page.legacy ? { legacy: page.legacy } : {}) };
     } catch (e) {
-      if (/shard catalog was retired/.test(message(e))) throw new SourceRefused("catalog-moved", message(e));
+      if (/shard catalog was retired/.test(message(e))) throw new SourceRefused("catalog-moved", message(e).replace(/^ember: /, ""));
       throw e;
     }
   };
@@ -116,7 +127,6 @@ async function legacyOnly(gm: LegacyReader, range: CatalogRange, o: { after: str
   if (p !== undefined && legacyRank(page.legacy) >= legacyRank("retired")) {
     throw unavailable("directory", "the shard catalog was retired into the buckets, and the directory root cannot serve this reader (a version split with older code); retry once every version reads the buckets");
   }
-  const rows = page.rows.map(plain);
-  const cursor = (r: CatalogRow) => ("all" in range ? r.shard : r.key);
-  return { shards: rows, next: page.more && rows.length ? cursor(rows.at(-1)!) : null };
+  // `global:main`'s own `next`, as is (K1): the admin listing's forward-progress check reads it.
+  return { shards: page.rows.map(plain), next: page.next };
 }

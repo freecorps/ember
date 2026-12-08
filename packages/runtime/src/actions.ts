@@ -42,7 +42,7 @@ import type { JobInput, MutationOutcome } from "./shard.ts";
 import { stringify } from "./wire.ts";
 import { dirLayoutOf, type LegacyDirectoryPage } from "./directory.ts";
 import { SubrequestBudget } from "./directory-merge.ts";
-import { readCatalogPage, readerLimits } from "./directory-reader.ts";
+import { readCatalogPage, subrequestCap } from "./directory-reader.ts";
 
 /** What an action needs from a shard: the Shard DO's RPC surface (a stub, or the DO itself). */
 export interface ShardApi extends FileRpc, ExternalIndexRpc {
@@ -180,7 +180,7 @@ export function lazyBrowser(env: Record<string, unknown>, importBrowser: () => P
 
 export class ActionRunner {
   /** This invocation's subrequests (catalog §6.1): every shard call below spends one, and the catalog reader its own. */
-  private readonly budget = new SubrequestBudget(readerLimits.subrequests);
+  private readonly budget: SubrequestBudget;
   private readonly shardApi: (shard: string) => ShardApi;
 
   constructor(
@@ -189,6 +189,7 @@ export class ActionRunner {
     /** Uncounted: the catalog reader spends the budget per call itself. */
     private readonly rawApi: (shard: string) => ShardApi,
   ) {
+    this.budget = new SubrequestBudget(subrequestCap(env));
     this.shardApi = (shard) => counted(rawApi(shard), this.budget);
   }
 

@@ -93,7 +93,17 @@ export class SourceRefused extends Error {
   }
 }
 
-const isUnavailable = (e: unknown): e is EmberError => e instanceof EmberError && e.code === "Unavailable";
+/**
+ * An `Unavailable` thrown here, or by a source over Durable Object RPC (workerd rebuilds a plain Error named
+ * `EmberError` with `code`, `data` and `remote: true`): a refusal, never retried. Returned as an `EmberError`.
+ */
+function unavailableOf(e: unknown): EmberError | null {
+  if (e instanceof EmberError) return e.code === "Unavailable" ? e : null;
+  const x = e as { name?: unknown; code?: unknown; remote?: unknown; data?: { reason?: unknown } | null; message?: unknown } | null;
+  if (x?.name !== "EmberError" || x.remote !== true || x.code !== "Unavailable") return null;
+  const reason = x.data?.reason;
+  return new EmberError("Unavailable", String(x.message), { reason: (typeof reason === "string" ? reason : "directory") as UnavailableReason } satisfies UnavailableData);
+}
 
 /**
  * One call with its retries (§6.1): each attempt takes a subrequest first (none taken: `subrequests`), a legacy attempt
@@ -112,7 +122,9 @@ export async function attempt<T>(name: string, call: () => Promise<T>, budget: S
       if (t.deadline !== null && t.now() >= t.deadline) throw unavailable("directory", `${name} answered after the shard catalog page's deadline; retry`);
       return out;
     } catch (e) {
-      if (isUnavailable(e) || e instanceof SourceRefused) throw e instanceof SourceRefused ? unavailable(e.reason, e.message) : e;
+      if (e instanceof SourceRefused) throw unavailable(e.reason, e.message);
+      const refused = unavailableOf(e);
+      if (refused) throw refused;
       last = e;
     }
   }
