@@ -46,6 +46,15 @@ export interface CatalogPage {
   next: string | null;
 }
 
+/**
+ * The Free CPU fallback (catalog §2, W18, D-41): R18 measured one page at N = 32 at 10.4 ms of CPU (p90 12.5 ms), above
+ * Free's 10 ms, so on a Free or unknown plan a page is at most 200 rows and each source is asked for at most 16. The
+ * output and cursors are the merge's (more refills, same rows). No Worker learns a Paid plan yet (R18: the plan cannot be
+ * read with the CLI's token), so every bucketed page takes it; `buckets` pages only.
+ */
+export const FREE_PAGE_MAX = 200;
+export const FREE_SOURCE_MAX = 16;
+
 const timing = (): MergeTiming => ({ sleep: (ms) => new Promise((r) => setTimeout(r, ms)), backoffMs: readerLimits.backoffMs });
 
 const plain = (r: CatalogRow): CatalogRow => ({ shard: r.shard, kind: r.kind, key: r.key, registeredAt: r.registeredAt });
@@ -75,7 +84,7 @@ export async function readCatalogPage(env: EmberEnv, layout: DirLayout | null, g
       return { rows: r.rows, more: r.more };
     },
   }));
-  const page = await mergePage(sources, { limit: o.limit, after: o.after, all: "all" in range, budget: o.budget, timing: timing() });
+  const page = await mergePage(sources, { limit: Math.min(o.limit, FREE_PAGE_MAX), sourceMax: FREE_SOURCE_MAX, after: o.after, all: "all" in range, budget: o.budget, timing: timing() });
   return { shards: page.rows.map(plain), next: page.next };
 }
 
