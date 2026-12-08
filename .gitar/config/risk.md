@@ -10,7 +10,7 @@ Mark the PR High risk if any runtime, storage, security, or compatibility bounda
 - **Distributed state, transactions, and wire protocol:** `packages/runtime/src/` (Shard/Auth/System DOs, transactions, group commit, subscriptions, WS protocol, directory/catalog, cross-shard replication, snapshots, PITR restore, singleton stubs/allowlist).
 - **Auth security:** `packages/auth/src/` (JWT mint/verify/refresh, JWKS, sessions, revocation, Better Auth plugins, auth sharding, auth replicas).
 - **End-to-end encryption:** `packages/e2ee/src/` and E2EE integration entry points in official components (`packages/*/src/e2ee*`, `packages/push/src/sender*`).
-- **Deploy guards and data migrations:** `packages/cli/src/deploy/` (preflight, E2EE guards, credential URL checks, partition/queue changes), `packages/cli/src/restore*`, `packages/cli/src/migrate/`, `packages/cli/src/e2ee*`.
+- **Deploy guards and data migrations:** `packages/cli/src/deploy/` (preflight, E2EE guards, partition/queue changes), `packages/cli/src/secure-url.ts` (`checkCredentialUrl`), `packages/cli/src/restore*`, `packages/cli/src/migrations.ts` (cross-shard data migrations), `packages/cli/src/e2ee*`.
 - **Weakening enforcement:** any change that relaxes or skips a test assertion, adds an unexplained allowlist entry (`packages/runtime/test/singleton-allowlist.ts`, `scripts/any-allowlist.json`), disables a CI job, or loosens a security/deploy check.
 
 ## Medium risk

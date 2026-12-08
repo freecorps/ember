@@ -11,7 +11,7 @@ Act as an adversarial reviewer trying to break the change. Trace each of the fiv
 
 ## 1. Crash and Partial-Failure Traces
 
-For every multi-step state transition (SQLite write + R2/Queue/Alarm/DO RPC, CLI deploy/restore/migrate/e2ee steps, auth rotation):
+For every multi-step state transition (SQLite write + R2/Queue/Alarm/DO RPC, CLI deploy/restore/migrations/e2ee steps, auth rotation):
 - Pick the boundary between step N and step N+1 and assume the process crashes, times out, or throws there.
 - Trace what a retry, reconnect, alarm fire, or operator `--resume` does next.
 - Flag any path that causes silent data loss, duplicate side effects, stuck in-progress state with no recovery, or an acknowledgment returned before durable commit.
