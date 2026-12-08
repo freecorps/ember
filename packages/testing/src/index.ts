@@ -238,7 +238,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const registered = new Set<string>();
   let failRegs = 0;
   const failing = new Map<string, { backoff: number; until: number }>();
-  const held = new Map<string, Array<{ run: () => unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void }>>();
+  /** Held client mutations per shard, in call order, each with the usage collector of the call that sent it. */
+  const held = new Map<string, Array<{ run: () => unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void; usage: Collector | undefined }>>();
   /** One registration run (the in-shard attempts, or a period's attempt): true once registered. */
   const registerRun = (shard: string): boolean => {
     if (failRegs > 0) {
@@ -268,33 +269,66 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       : errorFromWire({ code: "Unavailable", message: `ember: ${shard} is not registered in the shard catalog yet; nothing was written, retry`, data: { reason: "registration", retryAfterMs: wait } });
   /** A scheduled mutation the gate refused (it waits `CATALOG_JOB_RETRY_MS`, 30 s, as in the runtime). */
   class Deferred extends Error {}
-  /** Runs `run` through the gate as `caller` sees it: a client's mutation is held (`buckets`), the others refused. */
+  const hold = <T>(shard: string, run: () => T): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const q = held.get(shard) ?? [];
+      q.push({ run, resolve: resolve as (v: unknown) => void, reject, usage: usageScope.getStore() });
+      held.set(shard, q);
+    });
+  /**
+   * What `shard` holds, released once its period is over and that period's one attempt registers it (never a second
+   * registration for the same flush): the held mutations commit in call order, each counted in its own call's usage.
+   * True when nothing is held any more.
+   */
+  const release = (shard: string): boolean => {
+    const q = held.get(shard);
+    if (!q) return true;
+    if (!registered.has(shard)) {
+      const f = failing.get(shard);
+      if (f && now() < f.until) return false;
+      if (!registerRun(shard)) return false;
+    }
+    held.delete(shard);
+    for (const h of q) {
+      try {
+        h.resolve(h.usage ? usageScope.run(h.usage, h.run) : h.run());
+      } catch (e) {
+        h.reject(e);
+      }
+    }
+    return true;
+  };
+  /**
+   * Runs `run` through the gate as `caller` sees it: a client's mutation is held (`buckets`), the others refused. A
+   * shard that holds mutations releases them first (call order): a later client mutation queues behind them, and any
+   * other caller runs only once they are released.
+   */
   const gated = <T>(shard: string, caller: "client" | "rpc" | "job", run: () => T): T | Promise<T> => {
+    if (held.has(shard)) {
+      if (caller === "client") {
+        const p = hold(shard, run);
+        release(shard);
+        return p;
+      }
+      if (release(shard)) return run();
+      if (caller === "job") throw new Deferred();
+      throw gateError(shard, Math.max(0, (failing.get(shard)?.until ?? now()) - now()));
+    }
     const ok = admit(shard);
     if (ok === true) return run();
     if (caller === "job") throw new Deferred();
     if (caller === "rpc" || layout === "global") throw gateError(shard, ok);
-    return new Promise<T>((resolve, reject) => {
-      const q = held.get(shard) ?? [];
-      q.push({ run, resolve: resolve as (v: unknown) => void, reject });
-      held.set(shard, q);
-    });
+    return hold(shard, run);
   };
-  /** The end of each holding shard's period (`advance`): one attempt; a success commits what it held, in order. */
+  /** The end of each holding shard's period: one attempt each; a success commits what it held, in order. */
   const gateTick = () => {
-    for (const [shard, q] of [...held]) {
-      const f = failing.get(shard);
-      if (f && now() < f.until) continue;
-      if (!registerRun(shard)) continue;
-      held.delete(shard);
-      for (const h of q) {
-        try {
-          h.resolve(h.run());
-        } catch (e) {
-          h.reject(e);
-        }
-      }
-    }
+    for (const shard of [...held.keys()]) release(shard);
+  };
+  /** The earliest end of a holding shard's period, or Infinity. */
+  const nextGateAt = (): number => {
+    let t = Infinity;
+    for (const shard of held.keys()) t = Math.min(t, failing.get(shard)?.until ?? now());
+    return t;
   };
   const composed = options.app ? composeApp({ schema: options.schema, functions: options.modules, app: options.app, http: options.http ?? null }) : null;
   /**
@@ -672,6 +706,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         if (e instanceof Deferred) {
           // Not run (no attempt counted): back in the queue 30 s later, as the runtime defers due mutation jobs.
           setState(j.id, { kind: "pending" });
+          const h = history.get(j.id);
+          if (h) history.set(j.id, { ...h, attempts: Math.max(0, h.attempts - 1) });
           jobs.push({ ...j, runAt: now() + 30_000 });
           jobs.sort((a, b) => a.runAt - b.runAt);
           return;
@@ -773,14 +809,25 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         const until = own + ms;
         syncReplicated();
         let n = 0;
-        while (jobs.length && jobs[0]!.runAt <= until) {
+        // Jobs and the ends of the gate's periods, in time order (a period's end first at a tie): the mutations a
+        // period's attempt releases run before a job due at that moment, and the jobs they schedule run in this call.
+        for (;;) {
+          const gateAt = nextGateAt();
+          const jobAt = jobs.length ? jobs[0]!.runAt : Infinity;
+          if (Math.min(gateAt, jobAt) > until) break;
+          if (gateAt <= jobAt) {
+            reach(gateAt);
+            gateTick();
+            await Promise.resolve();
+            syncReplicated();
+            continue;
+          }
           await runJob(jobs[0]!);
           // As finishScheduled: the next job (and the test, after) reads `.replicated()` tables as delivered so far.
           syncReplicated();
           n++;
         }
         reach(until);
-        gateTick();
         // The shards' file GC runs on their alarm: files stored and never referenced go after the grace period.
         for (const [shard, d] of drivers) collectFiles(d, shard, bucket, now());
         return n;
@@ -798,6 +845,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       },
       syncReplicas: async () => syncReplicated(),
       async runScheduled(id) {
+        // An outside clock (convexTest) moves time without `advance`: a period it carried past releases here.
+        gateTick();
         const j = jobs.find((x) => x.id === id);
         if (!j) return false;
         await runJob(j);

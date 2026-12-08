@@ -351,6 +351,8 @@ describe("the registration gate (catalog §5, §9.6): t.directory.failRegistrati
     add: mutation({ args: { body: v.string() }, handler: (ctx, { body }) => ctx.db.insert("notes", { body }) }),
     list: query({ args: {}, handler: (ctx) => ctx.db.query("notes").collect().map((n) => n.body) }),
     viaAction: action({ args: { body: v.string() }, handler: async (ctx, { body }) => ctx.runMutation(unsafeRef<"mutation">("notes:add"), { body }) }),
+    job: query({ args: { id: v.string() }, handler: (ctx, { id }) => ctx.scheduler.get(id) }),
+    addLater: mutation({ args: { body: v.string() }, handler: (ctx, { body }) => ctx.scheduler.runAfter(0, unsafeRef<"mutation">("notes:add"), { body }) }),
   };
   const napi = anyApi as unknown as ApiFromModules<{ notes: typeof notes }>;
   const plain = defineSchema({ shards, tables });
@@ -404,6 +406,49 @@ describe("the registration gate (catalog §5, §9.6): t.directory.failRegistrati
     expect(t.scheduled().map((j) => [j.id, j.runAt - t.now()])).toEqual([[id, 30_000]]);
     await t.advance(30_000);
     expect(await t.query(napi.notes.list, {}, { shard: "org:b" })).toEqual(["job"]);
+    // The deferral is no attempt: one, the run that succeeded (CodeRabbit r4838031098).
+    expect(await t.query(napi.notes.job, { id }, { shard: "org:b" })).toMatchObject({ state: { kind: "success" }, attempts: 1 });
+  });
+
+  it("buckets: a later mutation of a holding shard commits after the held ones, even once the period is over (CodeRabbit r4838031080)", async () => {
+    let clock = 1_000_000;
+    const t = buckets({ schema: plain, modules: { notes }, clock: () => clock });
+    t.directory.failRegistration(1);
+    const one = t.mutation(napi.notes.add, { body: "one" }, { shard: "org:c" });
+    await new Promise((r) => setTimeout(r, 0));
+    clock += 1_000; // the period is over; nothing has released it yet
+    await t.mutation(napi.notes.add, { body: "two" }, { shard: "org:c" });
+    await one;
+    expect(await t.query(napi.notes.list, {}, { shard: "org:c" })).toEqual(["one", "two"]);
+  });
+
+  it("buckets, outside clock: runScheduled releases what a period that the clock carried past held (CodeRabbit r4838031110)", async () => {
+    let clock = 1_000_000;
+    const t = buckets({ schema: plain, modules: { notes }, clock: () => clock });
+    t.directory.failRegistration(1);
+    let done = false;
+    const one = t.mutation(napi.notes.add, { body: "one" }, { shard: "org:d" }).then(() => void (done = true));
+    clock += 999;
+    expect(await t.runScheduled("none")).toBe(false);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(done).toBe(false);
+    clock += 1;
+    await t.runScheduled("none");
+    await one;
+    expect(await t.query(napi.notes.list, {}, { shard: "org:d" })).toEqual(["one"]);
+  });
+
+  it("buckets: a released mutation counts in its own call's usage, and the jobs it schedules run in the same advance (CodeRabbit r4838031087, r4838031110)", async () => {
+    const t = buckets({ schema: plain, modules: { notes } });
+    t.directory.failRegistration(1);
+    const p = t.mutation(napi.notes.add, { body: "held" }, { shard: "org:e" });
+    const q = t.mutation(napi.notes.addLater, { body: "later" }, { shard: "org:e" });
+    await t.advance(1_000);
+    await p;
+    await q;
+    expect(t.lastStats()?.rowsWritten).toBeGreaterThan(0);
+    expect(await t.query(napi.notes.list, {}, { shard: "org:e" })).toEqual(["held", "later"]);
+    expect(t.scheduled()).toEqual([]);
   });
 
   it("global (default): only a .e2ee() schema's shards are gated, and a failed registration is final (Z12)", async () => {
