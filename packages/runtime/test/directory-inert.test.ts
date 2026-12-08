@@ -4,9 +4,11 @@
 // refuse. The flag-on behaviour is test/directory-legacy.test.ts (the `catalog` project).
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { bucketOf, DIR_PROTOCOL } from "@freecorps/ember-server";
+import { action, bucketOf, DIR_PROTOCOL, query, unsafeRef, v, type ActionCtx } from "@freecorps/ember-server";
 import { DIR_TEST_FLAG, dirLayoutOf, dirTest } from "../src/directory.ts";
-import type { Shard } from "../src/shard.ts";
+import { ActionRunner, type EmberConfig, type Shard, type ShardApi } from "../src/index.ts";
+import { shardStub as runtimeShardStub } from "../src/stubs.ts";
+import { config } from "./worker.ts";
 
 const N = 32;
 const SECRET = `buckets:${N}:inc-inert:60`;
@@ -61,6 +63,55 @@ describe("the build without the test flag (the one that ships)", () => {
     expect(m).toMatchObject({ ok: true, layout: "global", legacy: "global", legacyFrozenAt: null, quarantined: 0 });
     expect(await (await call("/api/_ember/shards/quarantine")).json()).toEqual({ ok: true, entries: [], drops: [], next: null, dropped: [] });
     expect(await rowsOf(gm(), "SELECT name FROM sqlite_master WHERE name LIKE '_ember_dir_%'")).toEqual([]);
+  });
+});
+
+describe("slice 3's readers without the test flag (catalog §13 rows 3a/3b, the always-on items)", () => {
+  it("ctx.shards reads today's legacy table with today's RPC; list(\"global\") makes no call; fanOut passes the remaining limit", async () => {
+    dirTest.layout = SECRET;
+    const kind = `inertr${crypto.randomUUID().replace(/-/g, "").slice(0, 6)}`;
+    const shards = Array.from({ length: 6 }, (_, i) => `${kind}:k${i}`);
+    await runInDurableObject(gm(), async (g: Shard) => {
+      for (const s of shards) await g.registerShard(s);
+    });
+    const calls: Array<{ shard: string; method: string; args: unknown[] }> = [];
+    const page = action({ args: { kind: v.string(), limit: v.optional(v.number()) }, handler: async (ctx: ActionCtx, a: { kind: string; limit?: number }) => ctx.shards.list(a.kind, a.limit ? { limit: a.limit } : {}) });
+    const fan = action({ args: { kind: v.string(), limit: v.number() }, handler: async (ctx: ActionCtx, a: { kind: string; limit: number }) => (await ctx.shards.fanOut(a.kind, unsafeRef<"query">("inert:noop"), {}, { limit: a.limit })).map((r) => r.shard) });
+    const noop = query({ args: {}, handler: () => null });
+    const cfg: EmberConfig = { ...config, functions: { ...(config.functions as Record<string, unknown>), inert: { page, fan, noop } } };
+    const runner = new ActionRunner(cfg, env as never, (s) => {
+      const stub = runtimeShardStub(env as never, cfg.schema.manifest, s) as unknown as ShardApi;
+      return new Proxy(stub, {
+        get(t, prop) {
+          const f = Reflect.get(t, prop) as unknown;
+          return typeof f === "function" ? (...a: unknown[]) => (calls.push({ shard: s, method: String(prop), args: a }), Reflect.apply(f as (...x: unknown[]) => unknown, t, a)) : f;
+        },
+      });
+    });
+    const out = await runner.run("inert:page", { kind, limit: 4 }, "inert:x", null, { internal: true });
+    expect(out).toMatchObject({ ok: true, value: { shards: shards.slice(0, 4).map((shard) => ({ shard })), next: "k3" } });
+    // Today's RPC and arguments: no `p`, nothing else called (no root, no bucket).
+    expect(calls).toEqual([{ shard: "global:main", method: "shardDirectory", args: [kind, { cursor: null, limit: 4 }] }]);
+    calls.length = 0;
+    expect(await runner.run("inert:page", { kind: "global" }, "inert:x", null, { internal: true })).toMatchObject({ ok: true, value: { shards: [{ shard: "global:main" }], next: null } });
+    expect(calls).toEqual([]);
+    expect(await runner.run("inert:fan", { kind, limit: 2 }, "inert:x", null, { internal: true })).toMatchObject({ ok: true, value: shards.slice(0, 2) });
+    expect(calls.filter((c) => c.method === "shardDirectory").map((c) => c.args[1])).toEqual([{ cursor: null, limit: 2 }]);
+  });
+
+  it("capabilities.directory: layout global, no protocol, no instance without the secret", async () => {
+    dirTest.layout = SECRET;
+    const caps = (await (await call("/api/_ember/capabilities")).json()) as { features: string[]; directory: Record<string, unknown> };
+    expect(caps.features).toEqual(expect.arrayContaining(["shards-kinds-all", "capabilities-directory"]));
+    expect(caps.directory).toEqual({ layout: "global", n: null, protocol: null, gen: 0, spread_s: null, born: false, instance: null });
+  });
+
+  it("GET /shards?kinds=all streams the legacy table by full shard name", async () => {
+    const body = (await (await call("/api/_ember/shards?kinds=all&limit=1000")).json()) as { ok: boolean; shards: Array<{ shard: string }>; next: string | null };
+    expect(body.ok).toBe(true);
+    const names = body.shards.map((r) => r.shard);
+    expect(names.length).toBeGreaterThan(0);
+    expect([...names].sort()).toEqual(names);
   });
 });
 

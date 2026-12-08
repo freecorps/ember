@@ -34,6 +34,12 @@ import {
 import { isValidShardName } from "./config.ts";
 import { parse, stringify } from "./wire.ts";
 
+/**
+ * `global:main`'s legacy shard catalog table.
+ * @deprecated Since the bucketed catalog's readers (#218 slice 3, docs/design/catalog.md §15 row 50): a bucketed
+ * environment's catalog is the buckets plus this table until retirement, so read it through `ctx.shards` or
+ * `GET /api/_ember/shards`. The table's semantics are unchanged; removed in a later major.
+ */
 export const DIRECTORY_TABLE = "_ember_shard_directory";
 export const BROADCAST_LOG = "_ember_bcast_log";
 export const BROADCAST_TARGETS = "_ember_bcast_targets";
@@ -250,7 +256,12 @@ export function broadcastStatus(db: Db, o: { target?: string; limit?: number; ma
   };
 }
 
-/** A page of the catalog: shards of `kind` in key order after `cursor`. */
+/**
+ * A page of `global:main`'s legacy catalog table: shards of `kind` in key order after `cursor`.
+ * @deprecated Since the bucketed catalog's readers (#218 slice 3, catalog §15 row 50): it reads the legacy table only,
+ * which is not the whole catalog of a bucketed environment; use `ctx.shards.list` or `GET /api/_ember/shards`.
+ * Semantics unchanged; removed in a later major.
+ */
 export function listDirectory(db: Db, kind: string, o: { cursor?: string | null; limit?: number } = {}): { shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }>; next: string | null } {
   ensureBroadcastTables(db);
   const limit = Math.max(1, Math.min(1000, Math.floor(o.limit ?? 100)));

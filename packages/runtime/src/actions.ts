@@ -29,7 +29,6 @@ import {
   type ScheduledFunction,
   type WireError,
   type FanOutResult,
-  type ShardEntry,
   type ShardsApi,
 } from "@freecorps/ember-server";
 import { validate, withDefaults } from "@freecorps/ember-values";
@@ -41,6 +40,9 @@ import { reportFunctionError } from "./on-error.ts";
 import type { aiSearch, ExternalIndexRpc, SearchDeps, vectorSearch } from "./ai-indexes.ts";
 import type { JobInput, MutationOutcome } from "./shard.ts";
 import { stringify } from "./wire.ts";
+import { dirLayoutOf, type LegacyDirectoryPage } from "./directory.ts";
+import { SubrequestBudget } from "./directory-merge.ts";
+import { readCatalogPage, readerLimits } from "./directory-reader.ts";
 
 /** What an action needs from a shard: the Shard DO's RPC surface (a stub, or the DO itself). */
 export interface ShardApi extends FileRpc, ExternalIndexRpc {
@@ -50,8 +52,28 @@ export interface ShardApi extends FileRpc, ExternalIndexRpc {
   cancelJob(shard: string, id: string): Promise<boolean>;
   getScheduled(shard: string, id: string): Promise<ScheduledFunction | null>;
   listScheduled(shard: string, o?: ListScheduledOptions): Promise<ScheduledFunction[]>;
-  /** `global:main` only: a page of the shard catalog (replicated.ts). */
-  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number }): Promise<{ shards: ShardEntry[]; next: string | null }>;
+  /** `global:main` only: a page of the legacy shard catalog (replicated.ts), by caller (`p`, catalog §6.1). */
+  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
+  /** `global:main` only: the legacy catalog across kinds, by full shard name (catalog §6.1). */
+  legacyPage(o?: { after?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
+}
+
+/**
+ * Counts every call made through `api` against the invocation's subrequest budget (catalog §6.1, X-m6): each one is an
+ * RPC to a Durable Object, which the design budgets as a subrequest.
+ */
+function counted(api: ShardApi, budget: SubrequestBudget): ShardApi {
+  return new Proxy(api, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop) as unknown;
+      if (typeof v !== "function") return v;
+      return (...args: unknown[]) => {
+        budget.spent++;
+        // Reflect.apply, never `v.apply`: on an RPC stub's method, `apply` is a remote property like any other.
+        return Reflect.apply(v as (...a: unknown[]) => unknown, target, args);
+      };
+    },
+  });
 }
 
 /** `ctx.shards.fanOut`: default and highest concurrency. */
@@ -157,11 +179,18 @@ export function lazyBrowser(env: Record<string, unknown>, importBrowser: () => P
 }
 
 export class ActionRunner {
+  /** This invocation's subrequests (catalog §6.1): every shard call below spends one, and the catalog reader its own. */
+  private readonly budget = new SubrequestBudget(readerLimits.subrequests);
+  private readonly shardApi: (shard: string) => ShardApi;
+
   constructor(
     private readonly config: EmberConfig,
     private readonly env: EmberEnv,
-    private readonly shardApi: (shard: string) => ShardApi,
-  ) {}
+    /** Uncounted: the catalog reader spends the budget per call itself. */
+    private readonly rawApi: (shard: string) => ShardApi,
+  ) {
+    this.shardApi = (shard) => counted(rawApi(shard), this.budget);
+  }
 
   /** Visibility/type check, same rules as queries and mutations (contracts.md). */
   check(fn: string, internal: boolean): { code: string; message: string } | null {
@@ -365,13 +394,20 @@ export class ActionRunner {
     } as unknown as ActionCtx;
   }
 
-  /** `ctx.shards` (PLAN §22 L5): the catalog `global:main` keeps, and a bounded fan-out over it. */
+  /**
+   * `ctx.shards` (PLAN §22 L5): the shard catalog and a bounded fan-out over it. A page reads `global:main`'s legacy
+   * table, or, for a reader that knows the `buckets` layout, the merge of the occupied buckets (catalog §6.1). It is
+   * retried within the invocation's subrequest budget, then throws `Unavailable` (`reason: "directory"` or
+   * `"subrequests"`). `list("global")` is answered here, with no RPC.
+   */
   private shards(identity: Identity | null, scope: Scope, system: boolean): ShardsApi {
     const list: ShardsApi["list"] = async (kind, o = {}) => {
       if (typeof kind !== "string" || !/^[A-Za-z][A-Za-z0-9_]*$/.test(kind)) throw new ActionCallError("ValidationError", `ctx.shards.list: invalid shard kind ${JSON.stringify(kind)}`);
       const limit = o.limit ?? 100;
       if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new ActionCallError("ValidationError", "ctx.shards.list: limit must be an integer in 1..1000");
-      return this.shardApi(REPLICATED_SOURCE).shardDirectory(kind, { cursor: o.cursor ?? null, limit });
+      if (kind === "global") return { shards: [{ shard: REPLICATED_SOURCE, kind: "global", key: "main", registeredAt: 0 }], next: null };
+      // A failed page throws the reader's `Unavailable` as is: its `data.reason` reaches the caller (errorInfo).
+      return readCatalogPage(this.env, dirLayoutOf(this.env), this.rawApi(REPLICATED_SOURCE), { kind }, { after: o.cursor ?? null, limit, budget: this.budget });
     };
     return {
       list,
@@ -384,7 +420,8 @@ export class ActionRunner {
         const type = this.typeOf(scope, ref);
         const targets: string[] = [];
         for (let cursor: string | null = null; ; ) {
-          const page = await list(kind, { cursor, limit: 1000 });
+          // The remaining limit, not always 1000 (catalog §6.1): a smaller page reads fewer rows from each source.
+          const page = await list(kind, { cursor, limit: o.limit === undefined ? 1000 : Math.min(1000, o.limit - targets.length) });
           for (const s of page.shards) if (o.limit === undefined || targets.length < o.limit) targets.push(s.shard);
           cursor = page.next;
           if (!cursor || (o.limit !== undefined && targets.length >= o.limit)) break;
