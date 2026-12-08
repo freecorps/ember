@@ -86,6 +86,12 @@
 //     3    ours / old / none            246,712      1,004,792     1.4 s   741,345        48       103 MB
 //     4    other / new / none         2,401,782     10,610,374    16.1 s   657,564        69       429 MB
 //     5    other / old / rollback     7,799,176     47,534,100    65.9 s   720,821        45       732 MB
+//   Slice 4a1 (same machine; the crash rows above unchanged): the 10 eviction S jobs reach 100 to 21,245 states (the
+//   largest other/new/rollback, 0.17 s); the S suite with all 20 jobs and the seeded bugs takes ≈ 10 s, bugs 30 and 35
+//   ≈ 3 s each. The eviction F rows (fault: eviction):
+//     6    absent / new / none            3,337          9,924     0.1 s   266,373        1041      69 MB
+//     7    ours / old / none             59,860        186,996     0.4 s   695,707        71        81 MB
+//     8    other / old / rollback     1,966,986     10,418,293    14.2 s   741,402        44       290 MB
 //   No row is reduced. Before D-28, row 2 passed 10⁸ states unreduced (876 s, 6.6 GB RSS); D-28's `global` gate (one
 //   call, no in-shard retries) removes more states than the `global:main` instance adds. Peak RSS is the process's;
 //   the V8 heap stays ≤ 70 MB.
@@ -732,16 +738,19 @@ export function a1aSJobs(): A1aScenario[] {
 }
 
 /**
- * The F jobs: the scenario dimensions covered pairwise (6 rows), each with its bounds. Slice 4a1 makes the fault kind
- * a dimension (Z7) without adding rows: rows 0, 3 and 5 take the eviction, and the 6 rows still cover every pair of the
- * 3-level secret and the three 2-level dimensions (secret × fault, code × fault and version × fault each appear). None
- * is reduced (D-26): row 2, the largest, passed 10⁸ states before D-28 and now fits.
+ * The F jobs: the scenario dimensions covered pairwise, each with its bounds. Rows 0 to 5 are slice 1's, with the crash
+ * fault; slice 4a1 makes the fault kind a dimension (Z7) and adds rows 6 to 8 with the eviction, which cover every
+ * level of the secret, both releases of `global:main` and both versions with it (so every pair with the fault appears).
+ * None is reduced (D-26): row 2, the largest, passed 10⁸ states before D-28 and now fits.
  */
 export const A1A_F_JOBS: ReadonlyArray<{ scenario: A1aScenario; bounds: A1aBounds }> = [
-  { scenario: { secret: "absent", globalMain: "new", version: "none", fault: "eviction" }, bounds: A1A_F },
+  { scenario: { secret: "absent", globalMain: "new", version: "none", fault: "crash" }, bounds: A1A_F },
   { scenario: { secret: "absent", globalMain: "old", version: "none", fault: "crash" }, bounds: A1A_F },
   { scenario: { secret: "ours", globalMain: "new", version: "rollback", fault: "crash" }, bounds: A1A_F },
-  { scenario: { secret: "ours", globalMain: "old", version: "none", fault: "eviction" }, bounds: A1A_F },
+  { scenario: { secret: "ours", globalMain: "old", version: "none", fault: "crash" }, bounds: A1A_F },
   { scenario: { secret: "other", globalMain: "new", version: "none", fault: "crash" }, bounds: A1A_F },
+  { scenario: { secret: "other", globalMain: "old", version: "rollback", fault: "crash" }, bounds: A1A_F },
+  { scenario: { secret: "absent", globalMain: "new", version: "none", fault: "eviction" }, bounds: A1A_F },
+  { scenario: { secret: "ours", globalMain: "old", version: "none", fault: "eviction" }, bounds: A1A_F },
   { scenario: { secret: "other", globalMain: "old", version: "rollback", fault: "eviction" }, bounds: A1A_F },
 ];

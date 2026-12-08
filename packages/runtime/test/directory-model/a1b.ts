@@ -39,9 +39,14 @@
 // own steps set; the seeded bugs (15, 25, 27, 28, 29, 30, 34) show each is wired.
 //
 // Bounds (S, §12.1 Z8): ≤ 1 frame in flight per direction, `pending` ≤ 1 entry (the two-held-entries job: ≤ 2 entries
-// and ≤ 2 shard → client frames, BB6); F (`A1B_F_JOBS`, weekly): ≤ 2 frames per direction, ≤ 2 entries. Both: ≤ 2 sockets (a reconnect waits until the socket before the current one has
-// drained: no frame, close or entry of it left), one fault. A step whose successor leaves these bounds is not taken:
-// the bounds are a stated under-approximation, as every S bound is.
+// and ≤ 2 shard → client frames, BB6); F (`A1B_F_JOBS`, weekly): ≤ 2 frames per direction, ≤ 2 entries. Both: ≤ 2
+// sockets (a reconnect waits until the socket before the current one has drained: no frame, close or entry of it
+// left), one fault. A step whose successor leaves these bounds is not taken: the bounds are a stated
+// under-approximation, as every S bound is.
+//
+// Measured (slice 4a1; Apple M3, Node 24): the 7 S jobs reach 766 to 4,724 states (≤ 0.07 s each, safety and
+// liveness), each seeded bug is found in ≤ 90 ms; the 6 F rows reach 921 to 5,956 states (≈ 0.1 s each). The model is
+// small by design: one client, two mutations, one shard, against §12.1's estimate of ≈ 10⁶ states for A1b.
 
 import type { Model, Step } from "./checker.ts";
 
