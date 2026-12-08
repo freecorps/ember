@@ -170,9 +170,15 @@ describe("parseDirLayout (EMBER_DIR_LAYOUT)", () => {
 
   test("still reads a secret an older CLI wrote, with the spread in the fourth place (#218 R): the spread is ignored", () => {
     expect(parseDirLayout("buckets:32:inc-1:86400")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "inc-1", born: false } });
-    expect(parseDirLayout("buckets:256:01J9:311040:born")).toEqual({ layout: { layout: "buckets", n: 256, incarnation: "01J9", born: true } });
+    expect(parseDirLayout("buckets:256:01J9:86400:born")).toEqual({ layout: { layout: "buckets", n: 256, incarnation: "01J9", born: true } });
     expect(parseDirLayout("buckets:32:dev:86400:born")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "dev", born: true } });
+  });
+
+  test("reads only 86400 as an old spread: any other number in the fourth place is a field of its own (#348 N3)", () => {
+    // Every CLI that wrote a spread wrote DIR_SPREAD_S = 86400; a later release's numeric field there is not swallowed.
+    expect(parseDirLayout("buckets:256:01J9:311040:born")).toEqual({ layout: { layout: "buckets", n: 256, incarnation: "01J9", born: false } });
     expect(parseDirLayout("buckets:32:dev:1")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "dev", born: false } });
+    expect(parseDirLayout("buckets:32:dev:7:born")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "dev", born: false } });
   });
 
   test("ignores unknown trailing fields, and any value other than born where born may stand", () => {
@@ -192,11 +198,11 @@ describe("parseDirLayout (EMBER_DIR_LAYOUT)", () => {
     for (let i = 0; i < 2000; i++) {
       const n = 2 ** (4 + Math.floor(r() * 9));
       const inc = `i${Math.floor(r() * 1e9).toString(36)}`;
-      const spread = r() < 0.5 ? [String(1 + Math.floor(r() * 1e7))] : [];
+      const spread = r() < 0.5 ? ["86400"] : [];
       const born = r() < 0.5;
       // Whitespace is refused anywhere (below), so the random trailing fields carry none.
       const extra = Array.from({ length: Math.floor(r() * 4) }, () => randomString(r, 8).replaceAll(":", ";").replace(/\s/g, "_"));
-      if (!born && (extra[0] === "born" || /^[1-9]\d{0,9}$/.test(extra[0] ?? ""))) extra[0] = "x";
+      if (!born && (extra[0] === "born" || extra[0] === "86400")) extra[0] = "x";
       const raw = [`buckets:${n}:${inc}`, ...spread, ...(born ? ["born"] : []), ...extra].join(":");
       expect(parseDirLayout(raw)).toEqual({ layout: { layout: "buckets", n, incarnation: inc, born } });
     }

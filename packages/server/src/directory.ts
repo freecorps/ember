@@ -80,15 +80,19 @@ export function isDirIncarnation(s: unknown): s is string {
   return typeof s === "string" && INCARNATION.test(s);
 }
 
-/** A spread field (`<spread_s>`) as CLIs before #218 slice R wrote it: a positive integer in canonical decimal. */
-const OLD_SPREAD = /^[1-9]\d{0,9}$/;
+/**
+ * The spread field (`<spread_s>`) as CLIs before #218 slice R wrote it: always the literal `86400` (their
+ * `DIR_SPREAD_S`, which D-53 fixed at 24 h; `ember dev`'s binding writes the same). Only that exact value is read as an
+ * old spread, so a numeric field a later release puts in the fourth place is not swallowed as one (#348 N3).
+ */
+const OLD_SPREAD = "86400";
 
 /**
  * Parses the `EMBER_DIR_LAYOUT` secret, `buckets:<n>:<incarnation>[:born]` (catalog §4.1). null when the secret is
  * absent (`undefined`, `null` or empty: the `global` layout); `{ error }` when it is set but malformed (a caller treats
  * that as an unknown layout and forwards, never as `global`). A secret a CLI wrote before #218 slice R still parses:
- * it carries a spread in the fourth place (`buckets:<n>:<incarnation>:<spread_s>[:born]`), which is read past and
- * ignored. `born` is the literal in the fourth place, or in the fifth after such a spread; every further field, and any
+ * it carries the spread `86400` in the fourth place (`buckets:<n>:<incarnation>:86400[:born]`), which is read past
+ * and ignored; any other value there is a field of its own. `born` is the literal in the fourth place, or in the fifth after such a spread; every further field, and any
  * other value in those places, is ignored, so a later release can append fields without breaking this parser. The CLI
  * is the only writer, so the parser is strict where a hand edit would otherwise be read two ways: `n` is a canonical
  * decimal (no leading zero), and whitespace anywhere (a trailing newline from `echo … | wrangler secret put` included)
@@ -104,7 +108,7 @@ export function parseDirLayout(raw: unknown): { layout: DirLayout } | { error: s
   const n = /^[1-9]\d{0,4}$/.test(f[1]!) ? Number(f[1]) : NaN;
   if (!isDirBuckets(n)) return { error: `EMBER_DIR_LAYOUT's n must be a power of two in ${DIR_MIN_BUCKETS}..${DIR_MAX_BUCKETS}, in canonical decimal` };
   if (!INCARNATION.test(f[2]!)) return { error: "EMBER_DIR_LAYOUT's incarnation must be 1..128 printable characters without ':'" };
-  const flags = f[3] !== undefined && OLD_SPREAD.test(f[3]) ? f.slice(4) : f.slice(3);
+  const flags = f[3] === OLD_SPREAD ? f.slice(4) : f.slice(3);
   return { layout: { layout: "buckets", n, incarnation: f[2]!, born: flags[0] === "born" } };
 }
 
