@@ -176,6 +176,46 @@ export function replicatedVersion(m: Pick<SchemaManifest, "tables">): string {
   return sha256Hex(canonicalJson(toJSONValue(tables)));
 }
 
+/** A set group of `.replicated()` tables (docs/design/replicated-snapshots.md D-r5). */
+export interface ReplicatedGroup {
+  /** The group's tables' manifests, hashed (`replicatedVersion` restricted to them). */
+  g: string;
+  /** Kinds that receive exactly these tables; `"*"` stands for every kind no `to` names. */
+  kinds: string[];
+  tables: string[];
+}
+
+/**
+ * The set groups of a manifest (D-r5): every kind a `to` names, plus `"*"` for the kinds no `to` names (they receive
+ * the tables without `to`). Kinds whose tables are the same share a group; a kind that receives nothing has none.
+ */
+export function replicatedGroups(m: Pick<SchemaManifest, "tables">): ReplicatedGroup[] {
+  const all = replicatedTablesOf(m);
+  const kinds = new Set<string>();
+  for (const t of all) for (const k of m.tables[t]!.replicated?.to ?? []) kinds.add(k);
+  const byTables = new Map<string, ReplicatedGroup>();
+  for (const kind of [...[...kinds].sort(), "*"]) {
+    const tables = all.filter((t) => {
+      const to = m.tables[t]!.replicated?.to;
+      return kind === "*" ? !to : !to || to.includes(kind);
+    });
+    if (!tables.length) continue;
+    const id = tables.join("\0");
+    const known = byTables.get(id);
+    if (known) known.kinds.push(kind);
+    else byTables.set(id, { g: replicatedVersion({ tables: Object.fromEntries(tables.map((t) => [t, m.tables[t]!])) }), kinds: [kind], tables });
+  }
+  return [...byTables.values()];
+}
+
+/** The group shards of `kind` receive (null: none, or `global`, the source). */
+export function replicatedGroupOf(m: Pick<SchemaManifest, "tables">, kind: string): ReplicatedGroup | null {
+  if (kind === REPLICATED_SOURCE.split(":")[0]) return null;
+  const groups = replicatedGroups(m);
+  // A kind named in a `to` has its own group; any other receives the tables without `to` (the "*" group), if any.
+  return groups.find((x) => x.kinds.includes(kind)) ?? groups.find((x) => x.kinds.includes("*")) ?? null;
+}
+
 /** Every row of the `.replicated()` tables shards of `kind` receive, as a resync sends them (oldest first). */
 export function replicatedSnapshot(exec: (sql: string, ...params: Array<string | number | null>) => Array<Record<string, unknown>>, m: Pick<SchemaManifest, "tables">, kind: string): ReplicaSnapshotRow[] {
   const out: ReplicaSnapshotRow[] = [];
@@ -237,6 +277,25 @@ export type ReplicaRow = { seq: number; table: string; id: string | number; op: 
 /** One row of a resync (the row as the source holds it now). */
 export type ReplicaSnapshotRow = { table: string; id: string | number; doc: Record<string, unknown> };
 
+/** A lineage of `global:main`'s published log (docs/design/replicated-snapshots.md D-r2): `[gen, nonce]`. */
+export type ReplicaLineage = [number, string];
+
+/**
+ * A target's pull of `.replicated()` tables (docs/design/replicated-snapshots.md §6.3–§6.4), applied in one transaction:
+ * a switch (`snapshot`, the existing single-page resync) and then the deltas past it, or the deltas past the mark alone.
+ */
+export type ReplicaPull = {
+  /** The lineage and the set group of what is applied (the head's `tl`, the group's `g`). */
+  tl: ReplicaLineage;
+  g: string;
+  /** Every row of the group at `seq`. Dropped when the target already holds this lineage and group at or past `seq` (M3). */
+  snapshot?: { seq: number; rows: ReplicaSnapshotRow[] };
+  /** Where `rows` chain from: the snapshot's seq, or the mark the pull read. */
+  prev: number;
+  /** Coalesced deltas (`coalesceReplicaRows`): one op per row, with its own seq, ascending. */
+  rows: ReplicaRow[];
+};
+
 export type ReplicaApplyArgs =
   /** Deltas in seq order. `prev`: the last seq the source delivered to this shard before these (0 = none). */
   | { source: string; prev: number; rows: ReplicaRow[] }
@@ -244,9 +303,45 @@ export type ReplicaApplyArgs =
    * A page of a resync (`id` names it). `first` clears what an interrupted one left; `end` (with `cut`, the source's
    * last seq when it read the rows) deletes the rows no page carried and sets the high-water mark to `cut`.
    */
-  | { source: string; snapshot: { id: string; first?: boolean; rows: ReplicaSnapshotRow[]; end?: { cut: number } } };
+  | { source: string; snapshot: { id: string; first?: boolean; rows: ReplicaSnapshotRow[]; end?: { cut: number } } }
+  /** A pull (runtime only, never sent by RPC): re-validated against the mark and the pull row inside the transaction. */
+  | { source: string; pull: ReplicaPull };
 
-export type ReplicaApplyResult = { seq: number; applied: number; skipped: number; resync?: true };
+/** `stale`: a pull whose plan no longer fits what the target holds (another lineage or group now): nothing applied. */
+export type ReplicaApplyResult = { seq: number; applied: number; skipped: number; resync?: true; stale?: true };
+
+/**
+ * The pull row's source key (`global:main#pull`): its `snapshot` column holds `{ tl, g, at }` as JSON, written in the
+ * same transaction as the mark. `readReplicaStatus` reads only the source's own row, so `replicaStatus` is unchanged.
+ */
+export const pullSourceOf = (source: string): string => `${source}#pull`;
+
+/** What a target holds of a pulled source: the lineage and group of its copy and its mark, or null (load a snapshot). */
+export function readReplicaPull(exec: RawExec, source: string): { tl: ReplicaLineage; g: string; seq: number } | null {
+  const rows = missingTableIsEmpty(() => exec(`SELECT "source", "seq", "snapshot" FROM "${REPLICA_STATE_TABLE}" WHERE "source" IN (?, ?)`, source, pullSourceOf(source)));
+  const mark = rows?.find((r) => r.source === source);
+  const pull = rows?.find((r) => r.source !== source);
+  // A resync in progress (push's paged one) or no mark: nothing usable is held.
+  if (!mark || (mark.snapshot !== null && mark.snapshot !== undefined) || typeof pull?.snapshot !== "string") return null;
+  const p = JSON.parse(pull.snapshot) as { tl?: unknown; g?: unknown };
+  if (!Array.isArray(p.tl) || typeof p.g !== "string") return null;
+  return { tl: p.tl as ReplicaLineage, g: p.g, seq: Number(mark.seq) };
+}
+
+/**
+ * Coalesced catch-up (note D-r10): the rows after `after`, keeping the last op per `(table, id)` with its own seq,
+ * ascending. A row changed 50 times while the shard was idle is written once.
+ */
+export function coalesceReplicaRows(rows: Iterable<ReplicaRow>, after: number): ReplicaRow[] {
+  const last = new Map<string, ReplicaRow>();
+  for (const r of rows) {
+    if (r.seq <= after) continue;
+    const k = `${r.table}\0${idKey(r.id)}`;
+    last.delete(k);
+    last.set(k, r);
+  }
+  return [...last.values()].sort((a, b) => a.seq - b.seq);
+}
 
 /** The internal SQL of the applier (system tables only). */
 type RawExec = (sql: string, ...params: Array<string | number | null>) => Array<Record<string, unknown>>;
@@ -353,8 +448,8 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
     );
   };
 
-  if ("snapshot" in args && args.snapshot !== undefined) {
-    const s = args.snapshot;
+  /** A resync page (or the whole resync in one page). */
+  const resync = (s: Extract<ReplicaApplyArgs, { snapshot: unknown }>["snapshot"]): ReplicaApplyResult => {
     if (!s || typeof s.id !== "string" || !Array.isArray(s.rows)) throw new EmberError("ValidationError", "replicaApply: snapshot needs { id, rows }");
     // The whole resync in one page (`first` and `end`: a source with at most a page of rows): the page itself says
     // which rows the source has, so nothing is kept in `_ember_replicas_seen` between pages. A multi-page resync
@@ -422,7 +517,52 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
     if (!Number.isSafeInteger(cut) || cut < 0) throw new EmberError("ValidationError", "replicaApply: snapshot.end.cut must be a seq");
     setState(cut, null);
     return { seq: cut, applied: s.rows.length + removed, skipped: 0 };
+  };
+
+  if ("pull" in args && args.pull !== undefined) {
+    const p = args.pull;
+    if (!p || !Array.isArray(p.tl) || typeof p.g !== "string" || typeof p.prev !== "number" || !Array.isArray(p.rows)) throw new EmberError("ValidationError", "replicaApply: pull needs { tl, g, prev, rows }");
+    const held = readReplicaPull(exec, source);
+    const same = !!held && held.tl[0] === p.tl[0] && held.tl[1] === p.tl[1] && held.g === p.g;
+    let seq = held?.seq ?? hwm ?? 0;
+    let switched = false;
+    let applied = 0;
+    // The switch, re-validated here (M3, I-r4): a snapshot of the lineage and group this shard holds, at or below its
+    // mark, is dropped, and only the deltas past the mark apply. Otherwise one single-page resync: a refused row aborts
+    // the whole switch with this transaction (M8).
+    if (p.snapshot && !(same && seq >= p.snapshot.seq)) {
+      if (!Array.isArray(p.snapshot.rows)) throw new EmberError("ValidationError", "replicaApply: pull.snapshot needs { seq, rows }");
+      applied = resync({ id: `pull-${p.tl[0]}-${p.g}-${p.snapshot.seq}`, first: true, rows: p.snapshot.rows, end: { cut: p.snapshot.seq } }).applied;
+      seq = p.snapshot.seq;
+      switched = true;
+    } else if (!same || seq < p.prev) {
+      // A stale plan (the copy changed lineage or group, or moved back, since the pull read it): the next check starts over.
+      return { seq, applied: 0, skipped: p.rows.length, stale: true };
+    }
+    let skipped = 0;
+    for (const r of p.rows) {
+      if (r.seq <= seq) {
+        skipped++;
+        continue;
+      }
+      if (r.op === "delete") remove(r.table, r.id);
+      else if (r.op === "upsert") upsert(r.table, r.id, r.doc);
+      else throw new EmberError("ValidationError", `replicaApply: unknown op ${JSON.stringify(r.op)}`);
+      seq = r.seq;
+      applied++;
+    }
+    if (switched || applied > 0) {
+      setState(seq, null);
+      // The pull row moves with the mark: a target never holds rows of one lineage under the record of another.
+      exec(
+        `INSERT INTO "${REPLICA_STATE_TABLE}" ("source", "seq", "at", "snapshot") VALUES (?, ?, ?, ?) ON CONFLICT ("source") DO UPDATE SET "seq" = excluded."seq", "at" = excluded."at", "snapshot" = excluded."snapshot"`,
+        pullSourceOf(source), seq, ctx.now as number, JSON.stringify({ tl: p.tl, g: p.g, at: ctx.now as number }),
+      );
+    }
+    return { seq, applied, skipped };
   }
+
+  if ("snapshot" in args && args.snapshot !== undefined) return resync(args.snapshot);
 
   const { prev, rows } = args as Extract<ReplicaApplyArgs, { rows: ReplicaRow[] }>;
   if (!Array.isArray(rows) || typeof prev !== "number") throw new EmberError("ValidationError", "replicaApply: deltas need { prev, rows }");
@@ -452,7 +592,7 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
  */
 export function replicaApplyFunction(manifest: () => SchemaManifest) {
   const fn = internalMutationGeneric({
-    args: { source: v.string(), prev: v.optional(v.number()), rows: v.optional(v.array(v.any())), snapshot: v.optional(v.any()) },
+    args: { source: v.string(), prev: v.optional(v.number()), rows: v.optional(v.array(v.any())), snapshot: v.optional(v.any()), pull: v.optional(v.any()) },
     handler: (ctx, args) => applyArgs(ctx as unknown as Record<string | symbol, unknown>, args as unknown as ReplicaApplyArgs, manifest()),
   });
   APPLIERS.add(fn);
