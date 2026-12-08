@@ -206,7 +206,8 @@ describe("the registration with a layout and the gate (catalog §4.2, §5)", () 
     expect(await bucketRow(name!)).toBeNull();
     expect(await legacyRow(name!)).toBeNull();
     // The forward's own refusal, through the real object: Unavailable (`directory`), nothing written.
-    await expect(gm().registerShard(name!)).rejects.toThrow(/could not forward/);
+    // Settled with `.then`, not `expect().rejects`: a property read on the RPC promise pipelines a call that rejects too.
+    expect(await gm().registerShard(name!).then(() => null, (e: unknown) => String(e))).toMatch(/could not forward/);
     expect(await legacyRow(name!)).toBeNull();
   });
 
@@ -447,7 +448,7 @@ describe("the legacy copy (catalog §9.2), driven call by call", () => {
       }
     };
     try {
-      await expect(gm().dirCopy({ ...START, after: from })).rejects.toThrow(/unreachable mid-batch/);
+      expect(await gm().dirCopy({ ...START, after: from }).then(() => null, (e: unknown) => String(e))).toMatch(/unreachable mid-batch/);
       // The first group is in its bucket already; the rest is not.
       expect(await bucketRow(rows.find((r) => bucketOf(r, N) === buckets[0])!)).toMatchObject({ origin: "legacy" });
       expect(await bucketRow(rows.find((r) => bucketOf(r, N) === second)!)).toBeNull();
