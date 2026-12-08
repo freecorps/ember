@@ -194,24 +194,27 @@ export class LegacyCatalog {
         }
         const frozen = this.frozenAt;
         const callFence = raise ? sentFence : fence;
-        const ans = await this.host.dirLegacy({ p: DIR_PROTOCOL, legacy: raise ? legacy! : this.phase, ...(frozenAt !== undefined ? { frozenAt } : frozen !== null ? { frozenAt: frozen } : {}), ...(callFence !== undefined ? { fence: callFence } : {}) });
+        const freezeArg = frozenAt !== undefined ? { frozenAt } : frozen !== null ? { frozenAt: frozen } : {};
+        let ans = await this.host.dirLegacy({ p: DIR_PROTOCOL, legacy: raise ? legacy! : this.phase, ...freezeArg, ...(callFence !== undefined ? { fence: callFence } : {}) });
+        if (!ans.ok && ans.code === "DirectoryFenced" && fromPending && raise) {
+          // The replay of a fenced pending raise is refused for its fence, but an earlier call carrying it may have been
+          // merged before its answer was lost (A7: the root must never stay ahead with nothing pending here). Read the
+          // root back, unfenced and with no raise (the root's `legacy` accepts it), and commit what it answers.
+          this.rootRefusal = ans;
+          const back = await this.host.dirLegacy({ p: DIR_PROTOCOL, legacy: this.phase, ...freezeArg });
+          if (back.ok) {
+            this.commitRootAnswer(back);
+            throw new Error(`${ans.code} (${ans.reason}): ${ans.message}; the root's state was read back`);
+          }
+          ans = back;
+        }
         if (!ans.ok) {
           this.rootRefusal = ans;
           // A refusal (no layout adopted, another protocol): the root merged nothing, so nothing this call carried is pending.
           this.host.deleteMeta("dir_root_pending");
           throw new Error(`${ans.code} (${ans.reason}): ${ans.message}`);
         }
-        const before = legacyRank(this.phase);
-        this.host.db.transaction(() => {
-          if (legacyRank(ans.legacy) > legacyRank(this.phase)) this.host.setMeta("dir_legacy", ans.legacy);
-          const f = this.frozenAt;
-          if (ans.legacyFrozenAt !== null && (f === null || ans.legacyFrozenAt < f)) this.host.setMeta("dir_frozen_at", String(ans.legacyFrozenAt));
-          if (this.host.getMeta("dir_record") === null) this.host.setMeta("dir_record", JSON.stringify(ans.record));
-          this.host.deleteMeta("dir_root_pending");
-        });
-        this.freezeRead = true;
-        // A phase committed or read back (a crash between the root's ack and the commit, V2): the copy runs, or checks it is done.
-        if (legacyRank(this.phase) > before) this.host.wake(Date.now());
+        this.commitRootAnswer(ans);
         return true;
       } catch (e) {
         console.error("ember: shard catalog: the directory root did not ack global:main's legacy state", e);
@@ -225,6 +228,21 @@ export class LegacyCatalog {
       if (this.inflight === run) this.inflight = null;
     });
     return run;
+  }
+
+  /** Commits the root's ack of a root-first call (its phase and freeze, the record) and clears what was pending. */
+  private commitRootAnswer(ans: Extract<Awaited<ReturnType<LegacyHost["dirLegacy"]>>, { ok: true }>): void {
+    const before = legacyRank(this.phase);
+    this.host.db.transaction(() => {
+      if (legacyRank(ans.legacy) > legacyRank(this.phase)) this.host.setMeta("dir_legacy", ans.legacy);
+      const f = this.frozenAt;
+      if (ans.legacyFrozenAt !== null && (f === null || ans.legacyFrozenAt < f)) this.host.setMeta("dir_frozen_at", String(ans.legacyFrozenAt));
+      if (this.host.getMeta("dir_record") === null) this.host.setMeta("dir_record", JSON.stringify(ans.record));
+      this.host.deleteMeta("dir_root_pending");
+    });
+    this.freezeRead = true;
+    // A phase committed or read back (a crash between the root's ack and the commit, V2): the copy runs, or checks it is done.
+    if (legacyRank(this.phase) > before) this.host.wake(Date.now());
   }
 
   /** The root's last refusal of a root-first call (`start` tells a fenced ack from an unreachable root). */
