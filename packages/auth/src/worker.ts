@@ -1013,7 +1013,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const like = `(substr(k, 1, 2) = 's:' OR substr(k, 1, 2) = 'u:')`;
       return (
         sql.exec(`SELECT 1 AS x FROM ${qi(FEED_TABLE)} WHERE seq > ? AND seq <= ? AND ${like} LIMIT 1`, after, head).toArray().length > 0 ||
-        sql.exec(`SELECT 1 AS x FROM ${qi(SPILL_TABLE)} WHERE seq > ? AND ${like} LIMIT 1`, after).toArray().length > 0
+        sql.exec(`SELECT 1 AS x FROM ${qi(SPILL_TABLE)} WHERE seq > ? AND seq <= ? AND ${like} LIMIT 1`, after, head).toArray().length > 0
       );
     }
 
