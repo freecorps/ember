@@ -11,6 +11,7 @@ import { constants as vmConstants, runInThisContext } from "node:vm";
 import { cronList } from "@freecorps/ember-server";
 import * as esbuild from "esbuild";
 import type { AuthStaticSettings } from "@freecorps/ember-auth";
+import type { RefreshDeployOptions } from "./deploy/claims.ts";
 import { authSettings, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
 import { discover, ident, type ProjectFiles } from "./modules.ts";
 import { CLI_ROOT, SOURCE_CONDITIONS } from "./source.ts";
@@ -536,6 +537,12 @@ export interface WorkerBuild {
   sha256: string;
   /** How the bundled Worker authenticates (decides the `Auth` DO class and its secrets at deploy). */
   auth: AuthMode;
+  /**
+   * Local auth's `ember.refresh` claims version and rollout (`authRefreshOptions`), what `ember deploy` compares with
+   * the deployed Auth DO's, a `--prebuilt` deploy too: null when the mode is off; absent when the build did not
+   * evaluate ember/auth.config.ts (an eager build without codegen's project) or the auth package is too old.
+   */
+  authRefresh?: RefreshDeployOptions | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
 }
@@ -640,6 +647,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
   const loaded = auth?.kind === "local" ? (opts.loaded ?? (lazy ? await loadProjectCode(project, files) : undefined)) : opts.loaded;
   if (auth?.kind === "local" && loaded) auth = { ...auth, profileSync: hasProfileSync(loaded.modules) };
   const local = auth?.kind === "local" && lazy ? await localAuthStatic(project, files, auth, loaded) : null;
+  const authRefresh = auth?.kind === "local" && loaded ? await refreshDeployOptions(loaded.authConfig) : undefined;
   // From `outDir`: esbuild resolves the entry's `@freecorps/ember-auth/remote` import from there, so both see one copy.
   const authStatic = auth?.kind === "remote" ? (authHasRemote(outDir) ? null : "eager") : auth?.kind !== "local" ? null : local ? local.settings : "eager";
   const runtime = runtimeHasWorkerEntry(project.dir) ? RUNTIME_WORKER_ENTRY : "@freecorps/ember-runtime";
@@ -698,6 +706,14 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     bytes,
     sha256: hash.digest("hex"),
     auth,
+    ...(authRefresh !== undefined ? { authRefresh } : {}),
     metafile: result.metafile,
   };
+}
+
+/** `authRefreshOptions` of an evaluated ember/auth.config.ts; undefined from an auth package without it. */
+async function refreshDeployOptions(cfg: unknown): Promise<RefreshDeployOptions | null | undefined> {
+  const mod = await import("@freecorps/ember-auth");
+  if (!("authRefreshOptions" in mod) || typeof mod.authRefreshOptions !== "function") return undefined;
+  return cfg === undefined || cfg === null ? null : mod.authRefreshOptions(cfg as Parameters<typeof mod.authRefreshOptions>[0]);
 }

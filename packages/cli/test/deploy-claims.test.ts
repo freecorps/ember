@@ -1,7 +1,14 @@
 // `ember deploy`'s claims version check (#217 b5, docs/design/auth-refresh.md §2.6, D-b22): the deployed Auth DO's
 // status against the config being deployed, warnings only.
-import { describe, expect, it } from "vitest";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import type { AuthMode } from "../src/build.ts";
+import { loadProject } from "../src/config.ts";
 import { claimsVersionWarnings } from "../src/deploy/claims.ts";
+import { deploy, type DeployOptions } from "../src/deploy/index.ts";
+import { fakeAccount } from "./fake-account.ts";
+import { TMP } from "./helpers.ts";
 
 const URL_ = "https://app.example.workers.dev";
 const record = (o: Record<string, unknown> = {}) => ({ cv: "1", cvAt: 0, cvW: 0, cv1: "0", cvAt1: 0, cvW1: 0, cv2: null, open: false, previousOpen: false, ...o });
@@ -37,6 +44,8 @@ describe("claimsVersionWarnings", () => {
   it("a bump while the rollout before it is open; D-b22's scale whatever the version", async () => {
     const open = { ok: true, claimsVersion: record({ previousOpen: true }), sessions: 10, reconfirmRate: 0, beyondSupportedScale: false };
     expect((await warn(open, { claimsVersion: "2", claimsRollout: "auto" })).w).toEqual([expect.stringMatching(/while the rollout before 1 is still open/)]);
+    // The same open rollout with the version unchanged: no bump, no third version, nothing to say.
+    expect((await warn(open, { claimsVersion: "1", claimsRollout: "auto" })).w).toEqual([]);
     const busy = { ok: true, claimsVersion: record(), sessions: 10, reconfirmRate: 312.46, beyondSupportedScale: true };
     expect((await warn(busy, { claimsVersion: "1", claimsRollout: "auto" })).w).toEqual([expect.stringMatching(/reconfirmation renewals at 312\.5\/s, beyond the supported scale .* raise ember\.refresh\.reconfirmAfter/)]);
   });
@@ -50,5 +59,84 @@ describe("claimsVersionWarnings", () => {
     expect(await claimsVersionWarnings({ url: URL_, adminToken: "t", refresh: { claimsVersion: "3", claimsRollout: 0 }, fetch: failing })).toEqual([
       "warning: auth claimsVersion not checked (GET /api/_ember/auth/status failed: connection refused)",
     ]);
+  });
+
+  it("the admin token goes only where checkCredentialUrl allows (CWE-319): plain http to another host is never asked", async () => {
+    const { f, seen } = answering({ ok: true, claimsVersion: record(), sessions: 1, reconfirmRate: 0, beyondSupportedScale: false });
+    const refresh = { claimsVersion: "1", claimsRollout: "auto" as const };
+    expect(await claimsVersionWarnings({ url: "http://app.example.com", adminToken: "t0ken", refresh, fetch: f })).toEqual([
+      expect.stringMatching(/^warning: auth claimsVersion not checked \(GET \/api\/_ember\/auth\/status failed: Refusing to send the admin token over plain http to http:\/\/app\.example\.com/),
+    ]);
+    expect(await claimsVersionWarnings({ url: "ftp://app.example.com", adminToken: "t0ken", refresh, fetch: f })).toEqual([expect.stringMatching(/not checked .*Refusing to send the admin token/)]);
+    expect(seen).toEqual([]);
+    // Loopback (`ember dev`) and https are asked.
+    expect(await claimsVersionWarnings({ url: "http://127.0.0.1:8787", adminToken: "t0ken", refresh, fetch: f })).toEqual([]);
+    expect(seen.map((x) => x.url)).toEqual(["http://127.0.0.1:8787/api/_ember/auth/status"]);
+  });
+});
+
+const root = join(TMP, `deploy-claims-${process.pid}`);
+mkdirSync(root, { recursive: true });
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+const CODE = "export default {}";
+let n = 0;
+
+/** A project deployed once (so the Worker exists), then deployed with `build`'s claims version against a fake status. */
+async function deployed(build: { auth: AuthMode; authRefresh?: { claimsVersion: string; claimsRollout: number | "auto" } | null }) {
+  const cf = fakeAccount();
+  const dir = join(root, `p${n++}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "app", account: "acc", compatibilityDate: "2026-10-01", environments: { prod: {} } }, null, 2));
+  const project = loadProject(dir);
+  const asked: Array<{ url: string; auth: string | null }> = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/_ember/auth/status") {
+      asked.push({ url: url.href, auth: new Headers(init?.headers).get("authorization") });
+      return new Response(JSON.stringify({ ok: true, grantKey: "ok", wrappedUnder: 0, claimsVersion: record(), sessions: 15_000, reconfirmRate: 0, beyondSupportedScale: false }), { headers: { "content-type": "application/json" } });
+    }
+    // A local-auth deploy reads the new Worker's JWKS (a no-op `sleep` would turn its retry loop into a spin).
+    if (url.pathname === "/api/auth/jwks") return new Response(JSON.stringify({ keys: [{ kid: "k1", kty: "OKP", crv: "Ed25519", x: "AAAA" }] }), { status: 200 });
+    return cf.fetchImpl(input, init);
+  }) as typeof fetch;
+  const lines: string[] = [];
+  const prebuilt: NonNullable<DeployOptions["prebuilt"]> = {
+    build: { code: CODE, entry: "e", outFile: "index.js", bytes: CODE.length, sha256: "f".repeat(64), ...build },
+    hasCrons: false,
+    schemaVersion: "1".repeat(64),
+  };
+  const go = (extra: Partial<DeployOptions> = {}) => {
+    lines.length = 0;
+    return deploy(project, { env: "prod", token: "t", fetch: fetchImpl, prebuilt, registry: false, log: (l) => lines.push(l), sleep: async () => {}, ...extra });
+  };
+  await go();
+  asked.length = 0;
+  return { go, lines, asked };
+}
+
+describe("ember deploy: the claims version check", () => {
+  it("a --prebuilt deploy is checked too: the build carries ember/auth.config.ts's refresh options", async () => {
+    const t = await deployed({ auth: null, authRefresh: { claimsVersion: "2", claimsRollout: 1_000 } });
+    await t.go({ adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" });
+    expect(t.asked).toEqual([{ url: "https://app.example.com/api/_ember/auth/status", auth: "Bearer t0ken" }]);
+    expect(t.lines).toContainEqual(expect.stringMatching(/^ {2}warning: auth claimsVersion 1 → 2 with claimsRollout 1000 ms: 15000 live sessions/));
+  });
+
+  it("the deploy URL through checkCredentialUrl: --url http://<another host> never gets the admin token", async () => {
+    const t = await deployed({ auth: null, authRefresh: { claimsVersion: "2", claimsRollout: 1_000 } });
+    await t.go({ adminToken: "t0ken", e2eeGuardUrl: "http://app.example.com" });
+    expect(t.asked).toEqual([]);
+    expect(t.lines).toContainEqual(expect.stringMatching(/^ {2}warning: auth claimsVersion not checked \(.*Refusing to send the admin token over plain http/));
+  });
+
+  it("mode off: no call; a local-auth build that does not carry the options says the check did not run", async () => {
+    const off = await deployed({ auth: null, authRefresh: null });
+    await off.go({ adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" });
+    expect(off.asked).toEqual([]);
+    expect(off.lines.filter((l) => l.includes("claimsVersion"))).toEqual([]);
+    const unknown = await deployed({ auth: { kind: "local", project: "app", syncShard: "global:main" } });
+    await unknown.go({ adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" }).catch(() => undefined);
+    expect(unknown.asked).toEqual([]);
+    expect(unknown.lines).toContain("  warning: auth claimsVersion not checked (the build does not carry ember/auth.config.ts's refresh options: build it with codegen's project)");
   });
 });
