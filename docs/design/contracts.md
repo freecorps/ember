@@ -402,6 +402,34 @@ The client (slice 4c, always on):
 - `packages/client/test/reconnect-1013.test.ts` (simulated time), and the 1013 cases of `test/multitab.test.ts`.
 - Models A1a (with its eviction jobs) and A1b, in `packages/runtime/test/directory-model/`.
 
+### Bucketed shard catalog: the registry and deploys under the directory (#218, slice 4b1′; `docs/design/catalog.md` §4.1, §7.4, §9.5, as reduced by the re-plan under D-53, §1.5)
+
+**The registry (always on).** Opening the registry (`D1Registry.open`, and the local one of `ember dev --dashboard`) adds §7.4's tables (`dir_losses`, `dir_deployments`, `shard_buckets`) and every missing directory column with `ALTER TABLE … ADD COLUMN`, each `NOT NULL DEFAULT 0` where §7.4 says so (`DIRECTORY_COLUMNS` in `packages/cli/src/directory-registry.ts`).
+- In `D1Registry.open` the tables ride in the registry's own DDL batch, and one `pragma_table_info` read covers both tables, so a migrated registry costs one read per open. An `ADD COLUMN` that loses a race with another CLI ("duplicate column name") is the same outcome.
+- The columns: `dir_layout`, `dir_buckets`, `dir_incarnation`, `dir_born`, `dir_gen`, `dir_gen_map`, `dir_loss_since`, `dir_loss_acked`, `dir_pending_default` (slice 8's fallback), `dir_op`, `dir_op_at`, `dir_migrate` (JSON, written by the migration step), `instance_id`, `instance_at`, `root_do_id`, `shard_ns_id`, `worker_created_at`, and `deployments.bundle_hash`. There is no lease, fence, spread or legacy-phase column (D-53).
+- A NULL a column can still hold has one stated meaning, applied on read, and a column an older registry lacks reads as that meaning (m8). Times are D1-stamped (`D1_NOW_MS = CAST(unixepoch('subsec') * 1000 AS INTEGER)`), never the CLI's clock.
+
+**The directory lock (`DirectoryLock`).**
+- **Acquire:** `UPDATE environments SET dir_op = '<operation>:<nonce>', dir_op_at = D1_NOW_MS WHERE … AND dir_op IS NULL`. It has no expiry and no fence, and the runtime never reads it.
+- **Lost answer:** when the `UPDATE` returns no row, the attempt reads the row. A `dir_op` equal to its own value means the statement committed and only its answer was lost, so the attempt adopts the lock. Anything else is refused, naming the holding operation and `dir_op_at`.
+- **Release:** `dir_op = NULL, dir_op_at = NULL WHERE dir_op = <its value>`. A lock broken meanwhile is left alone.
+- The directory operations that take it (`migrate`, `reregister`, `ack-loss`) and its `--unlock` land with their slices.
+
+**Deploys (`openDirectoryDeploy`, `packages/cli/src/deploy/directory.ts`; with a registry only).**
+- **Every environment.** One read of the registry row before any step. While `dir_op` is set, the deploy refuses before any upload. It takes no lock itself.
+- **Bucketed environments** (`dir_layout = buckets`):
+  - **Secrets (V3).** The upload's bindings carry `EMBER_DIR_LAYOUT` (`buckets:<n>:<incarnation>:86400[:born]`), `EMBER_DIR_GEN` (`dir_gen_map`, when set) and `EMBER_INSTANCE_ID`, all from the registry, on a version upload and on a Script PUT alike. The spread field is the fixed 24 h, which the merged `parseDirLayout` requires. A row whose layout is incomplete (`dir_buckets` or `dir_incarnation` NULL) is refused.
+  - **Bundle (§9.5).** A bundle without bucket support (the runtime package's `ember.directoryProtocol`, which slice 6b sets) is refused. No flag allows it.
+  - **`--gradual` (W10).** Refused when the active and new versions differ in bucket support, or when their lowest common directory protocol is below `DIR_P_FLOOR`. It fails closed when a version's capabilities cannot be read.
+  - **Post-deploy verification (Y4).** Once the deploy has made code live, and also when a later step of the deploy failed, the deploy reads each active version's `capabilities` (pinned with `cloudflare-workers-version-overrides`). It compares layout, n, generation, `spread_s`, `born` and the instance hash with the registry.
+    - A difference is a warning, and the next `ember deploy` re-sends the secrets.
+    - A version without bucket support, deployed by another tool, is named as such.
+    - An unreadable version is a warning.
+    - A verification that cannot run warns with its own message. It never fails the deploy.
+- **Reserved vars (always on, release-noted).** `ember.json` `vars` may not use `EMBER_DIR*` or `EMBER_INSTANCE_ID`: the deploy refuses them by name before any Cloudflare call, since a var with a secret's name would delete the secret.
+
+**Tests:** `packages/cli/test/directory-deploy.test.ts` (fake D1 with a settable D1 clock, fake Cloudflare API with versions and deployments, a capabilities endpoint per pinned version).
+
 ## Function contract (`@freecorps/ember-server` ⇄ `@freecorps/ember-cli` ⇄ `@freecorps/ember-client`) — docs/design/dx.md
 - `RegisteredFunction` gains `errors?` (factories from `defineErrors`, including middlewares'), `declaresErrors?: true` (the function has its own `errors:`), and `shard?: { kind, fromArg?, fromClaim? }` (`fromClaim`: `shard: { org: fromAuth("org") }`, key comes from a claim on the verified identity).
 - Manifest (`ember codegen`): per function `errors?: string[]` (declared ∪ inferred), `errorsDeclared?: true`, `shard?`; at top level `errors?: [{ code, data: Shape | null, message? }]` and `env?: [{ name, optional }]`.

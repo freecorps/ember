@@ -70,6 +70,8 @@ describe("the registry's rows (D1)", () => {
 
   it("keeps only rows reported since the environment's Worker instance (`instance_at`); a registry without the column reads them all", async () => {
     const { reg, exec, report } = await registry();
+    // A registry that predates the column: opening one adds it since slice 4b1a (§7.4's ALTER on open), so drop it.
+    await reg.exec("ALTER TABLE environments DROP COLUMN instance_at");
     await reg.exec("INSERT INTO environments (project, env, worker, created_at, updated_at) VALUES ('chat', 'prod', 'chat-prod', 1, 1)");
     await report("prod", "org:old", 1_000);
     await report("prod", "org:new", 5_000);
