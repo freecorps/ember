@@ -609,20 +609,24 @@ describe("one failure-state rule for every trigger (BB2), and the idle retry", (
 describe("forward-or-refuse (catalog §4.2)", () => {
   /**
    * A shard that persisted another incarnation (§9.5) in an environment whose secret is gone: its bucket refuses the
-   * stale layout, and global:main, in `global`, answers today's ack.
+   * stale layout, and global:main, in `global`, answers today's ack. The layout is persisted before the name, whose
+   * arrival starts the first registration (in `global` it would register through global:main and skip the bucket).
    */
   async function stale(name: string): Promise<void> {
-    await runInDurableObject(byName(name), (i: Shard) => {
-      inner(i).setShardName(name);
-      inner(i).setMeta("dir_layout", JSON.stringify({ ...REC, incarnation: "other-inc" }));
-    });
     delete dirTest.layout;
+    await runInDurableObject(byName(name), (i: Shard) => {
+      inner(i).setMeta("dir_layout", JSON.stringify({ ...REC, incarnation: "other-inc" }));
+      (i as unknown as { dirLayoutMemo: unknown }).dirLayoutMemo = undefined;
+      inner(i).setShardName(name);
+    });
   }
 
   it("a bucket refusal goes to global:main, which in `global` answers today's ack: catalog_registered opens the gate", async () => {
     const name = fresh("fwd");
+    dirTest.failRegister = 0; // counts the attempts: the shard goes through §4.2's path (its bucket, then the forward)
     await stale(name);
     expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: name })).status).toBe(200);
+    expect(dirTest.registerAttempts).toBeGreaterThanOrEqual(1);
     expect(await meta(name, "dir_registered")).toBeNull();
     expect(await meta(name, "catalog_registered")).not.toBeNull();
     expect((await rows("global:main", "SELECT shard FROM _ember_shard_directory WHERE shard = ?", name)).length).toBe(1);
@@ -632,9 +636,9 @@ describe("forward-or-refuse (catalog §4.2)", () => {
 
   it("the alarm's retry answered by a `global`-mode ack carries the restore's owed resync in its one registerShard call (CodeRabbit r4839083199)", async () => {
     const name = fresh("fwd");
-    await stale(name);
     // The restore's resync while the bucket cannot be reached: the gate refuses, the request stays owed.
     dirTest.failRegister = 100;
+    await stale(name);
     await settled(name);
     await runInDurableObject(byName(name), (i: Shard) => inner(i).registerInCatalog(true));
     expect(await meta(name, "bcast_pending")).toBe("resync");
