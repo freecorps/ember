@@ -1621,7 +1621,7 @@ new Audit(components.audit).log(ctx, { action: "invoice.sent", target: id, data:
     - **The page** lists `ctx.shards.list(kind, { cursor, limit: page })` and schedules `lib:archive` on each listed shard.
     - **The end.** `lib:fanEnd`, guarded by the attempt, records the outcome and cancels the watchdog:
       - success: advances the cursor, then the next kind;
-      - a budget failure (the reader's `Unavailable` with `reason: "subrequests"`, or the platform's "too many subrequests"): shrinks the page and runs the next one at once;
+      - a budget failure (the reader's `Unavailable` with `reason: "subrequests"`, or one of the platform's per-invocation caps, "too many subrequests" for fetches and "too many API requests" for Durable Object RPCs, measured in docs/spikes/remote/catalog-r18.md): shrinks the page and runs the next one at once;
       - any other failure (`reason: "directory"`): keeps the cursor and the size, and leaves the kind to the next daily run.
     - **A page of 1 that runs out** (recorded, or found open) is an outage: the run stops and the kind waits for the next daily run.
     - **The page size** starts at 1,000. It halves on a budget failure, or takes the midpoint when a fitting size is known. A full page that succeeds binary-searches it back up, so at most 10 pages fail in any run. A kind's short last page leaves the size unchanged. Runs keep the size, and once a week `bad` doubles to probe for more room.

@@ -68,7 +68,9 @@ describe("the page size (pure)", () => {
 
   test("budget errors: the reader's `reason: \"subrequests\"` and the platform's message, not an outage", () => {
     expect(isBudgetError(Object.assign(new Error("x"), { code: "Unavailable", data: { reason: "subrequests" } }))).toBe(true);
-    expect(isBudgetError(new Error("Too many subrequests."))).toBe(true);
+    // The platform's two per-invocation caps, as Cloudflare words them (R18, docs/spikes/remote/catalog-r18.md).
+    expect(isBudgetError(new Error("Too many subrequests by single Worker invocation. To configure this limit, refer to https://developers.cloudflare.com/workers/wrangler/configuration/#limits"))).toBe(true);
+    expect(isBudgetError(new Error("Too many API requests by single Worker invocation. To configure this limit, refer to https://developers.cloudflare.com/workers/wrangler/configuration/#limits"))).toBe(true);
     expect(isBudgetError(Object.assign(new Error("x"), { code: "Unavailable", data: { reason: "directory" } }))).toBe(false);
     expect(isBudgetError(new Error("boom"))).toBe(false);
   });

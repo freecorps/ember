@@ -41,9 +41,14 @@ export function afterSuccess(s: PageSize): PageSize {
 /** The weekly probe (EE16): `bad` doubles, capped at {@link FANOUT_NO_BAD}. */
 export const probed = (s: PageSize): PageSize => ({ ...s, bad: Math.min(FANOUT_NO_BAD, Math.max(s.bad * 2, s.good + 1)) });
 
-/** Whether `e` is a budget failure: the reader's `Unavailable` with `reason: "subrequests"`, or the platform's error. */
+/**
+ * Whether `e` is a budget failure: the reader's `Unavailable` with `reason: "subrequests"`, or one of the platform's
+ * per-invocation caps. Measured on Cloudflare (docs/spikes/remote/catalog-r18.md): the fetch limit throws "Too many
+ * subrequests by single Worker invocation", and the separate Durable Object RPC cap (1,000 on Paid) throws "Too many API
+ * requests by single Worker invocation".
+ */
 export function isBudgetError(e: unknown): boolean {
   const x = e as { code?: unknown; data?: { reason?: unknown } | null; message?: unknown } | null;
   if (x?.code === "Unavailable" && x.data?.reason === "subrequests") return true;
-  return /too many subrequests/i.test(String(x?.message ?? e));
+  return /too many (subrequests|api requests)/i.test(String(x?.message ?? e));
 }
