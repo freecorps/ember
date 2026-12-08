@@ -208,7 +208,12 @@ export function tokenRequest(o: { token?: string | null; grant?: string | null; 
 }
 
 export function makePath(fake: FakeAuth, clock: Clock, over: Partial<RefreshPathOptions> = {}): RefreshPath {
-  return new RefreshPath({
+  return new RefreshPath(pathOptions(fake, clock, over));
+}
+
+/** The options `makePath` builds a path from. */
+export function pathOptions(fake: FakeAuth, clock: Clock, over: Partial<RefreshPathOptions> = {}): RefreshPathOptions {
+  return {
     project: PROJECT,
     basePath: "/api/auth",
     settings: { mode: "worker", feedMaxAgeMs: A, reconfirmAfterMs: 86_400_000, jwtTtlS: 300, requireSignature: false, apiKeyHeaders: ["x-api-key"], apiKeyCustomGetter: false, feedRetentionMs: 3_600_000 },
@@ -219,7 +224,7 @@ export function makePath(fake: FakeAuth, clock: Clock, over: Partial<RefreshPath
     random: () => 0,
     turnFraction: () => 0.5,
     ...over,
-  });
+  };
 }
 
 /** `waitUntil` that keeps what it is handed, for a test to settle. */

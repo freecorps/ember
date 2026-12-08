@@ -15,6 +15,7 @@ import { symmetricDecodeJWT } from "better-auth/crypto";
 import { hash16, openGrant, type GrantPayload } from "../src/refresh/grant.ts";
 import { noSessionAnswer, REFRESH_HEADER, RESET_HEADER, setCookieValue } from "../src/refresh/issue.ts";
 import { grantSubkeys } from "../src/refresh/mint.ts";
+import { kcOf } from "../src/refresh/wire.ts";
 import type { AuthRpc, AuthStats } from "../src/worker.ts";
 import { takeMail } from "./auth.config.ts";
 import { Client, ORIGIN, rnd } from "./helpers.ts";
@@ -50,8 +51,10 @@ async function world(o: { rememberMe?: boolean } = {}) {
     expect((await c.req("/api/auth/sign-in/email", { body: { email, password, rememberMe: false } })).status).toBe(200);
   }
   const s = (await c.req("/api/auth/get-session")).json as { session: { id: string; token: string; userId: string; expiresAt: string } };
-  const kg = (await grantSubkeys((await stub.signingKey()).grant.key, "acme")).grant;
-  return { name, stub, c, email, password, session: s.session, kg };
+  const sub = await grantSubkeys((await stub.signingKey()).grant.key, "acme");
+  // What `x-ember-grant-reset` carries for this session (b6-22): its colo grant's key, `Kc(token)`.
+  const kc = await kcOf(sub.cache, s.session.token);
+  return { name, stub, c, email, password, session: s.session, kg: sub.grant, kc };
 }
 type World = Awaited<ReturnType<typeof world>>;
 
@@ -323,14 +326,14 @@ describe("x-ember-grant-reset (§5.1)", () => {
     const w = await world();
     const own = await handle(w, "/api/auth/update-user", { opts: { refresh: false }, body: { name: "New" } });
     expect(own.status).toBe(200);
-    expect(own.headers.get(RESET_HEADER)).toBe("1");
+    expect(own.headers.get(RESET_HEADER)).toBe(w.kc);
     const org = await w.c.req("/api/auth/organization/create", { body: { name: "O", slug: `o-${rnd()}` } });
     expect(org.status, org.text).toBe(200);
     // Each organization/create makes the new one active: back to the first writes the session row.
     expect((await w.c.req("/api/auth/organization/create", { body: { name: "P", slug: `p-${rnd()}` } })).status).toBe(200);
     const active = await handle(w, "/api/auth/organization/set-active", { opts: { refresh: false }, body: { organizationId: (org.json as { id: string }).id } });
     expect(active.status, active.text).toBe(200);
-    expect(active.headers.get(RESET_HEADER)).toBe("1");
+    expect(active.headers.get(RESET_HEADER)).toBe(w.kc);
     // A read writes nothing.
     expect((await handle(w, "/api/auth/list-sessions", { opts: { refresh: false } })).headers.get(RESET_HEADER)).toBeNull();
 
@@ -340,7 +343,7 @@ describe("x-ember-grant-reset (§5.1)", () => {
     const mail = takeMail("verify", w.email);
     const verify = await handle(w, `/api/auth/verify-email?token=${mail.token}`, { opts: { refresh: false } });
     expect(verify.status, verify.text).toBeLessThan(400);
-    expect(verify.headers.get(RESET_HEADER)).toBe("1");
+    expect(verify.headers.get(RESET_HEADER)).toBe(w.kc);
 
     // A second session of the same user revokes the first: the caller's own rows are untouched.
     const second = new FeedClient(w.name);
@@ -484,7 +487,7 @@ describe("x-ember-grant-reset: identity kept from before the endpoint (review ro
     const w = await world();
     const r = await handle(w, "/api/auth/sign-out", { opts: { refresh: false }, body: {} });
     expect(r.status, r.text).toBe(200);
-    expect(r.headers.get(RESET_HEADER)).toBe("1");
+    expect(r.headers.get(RESET_HEADER)).toBe(w.kc);
   });
 
   it("a bearer request (no cookie) that writes its own user carries the reset; another user's bearer write does not reset this one", async () => {
@@ -492,7 +495,7 @@ describe("x-ember-grant-reset: identity kept from before the endpoint (review ro
     const signed = decodeURIComponent(w.c.jar.get("acme.session_token")!);
     const r = await handle(w, "/api/auth/update-user", { opts: { refresh: false }, headers: { authorization: `Bearer ${signed}`, cookie: "" }, body: { name: "Bearer" } });
     expect(r.status, r.text).toBe(200);
-    expect(r.headers.get(RESET_HEADER)).toBe("1");
+    expect(r.headers.get(RESET_HEADER)).toBe(w.kc);
     // An inbound header of that name (a hook, a client) never passes through on an answer without a reset.
     const read = await handle(w, "/api/auth/list-sessions", { opts: { refresh: false }, headers: { authorization: `Bearer ${signed}`, cookie: "" } });
     expect(read.headers.get(RESET_HEADER)).toBeNull();

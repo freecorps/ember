@@ -69,7 +69,8 @@ export class ColoTier {
     return bounded(() => this.#cache.put(key, new Response(body, { headers: { "content-type": "application/json", "cache-control": `public, max-age=${maxAge}` } })), undefined);
   }
 
-  delete(key: string): Promise<void> {
-    return bounded(async () => void (await this.#cache.delete(key)), undefined);
+  /** Deletes `key`; false when the cache threw or did not answer within the bound (the entry may remain). */
+  delete(key: string): Promise<boolean> {
+    return bounded(async () => (await this.#cache.delete(key), true), false);
   }
 }

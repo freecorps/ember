@@ -368,8 +368,30 @@ describe("the Worker's cookie transport (b7)", () => {
     expect(theirs.status).toBe(200);
     expect(theirs.headers.getSetCookie().some((c) => c.startsWith(ba.names.sessionData.name))).toBe(false);
     jar.set(GRANT, encodeURIComponent(await fake.grant(a.token, { cd: a.cd })));
-    const r = await pathOf(undefined).send(req(header(jar)), {}, undefined, undefined);
+    const path = pathOf(undefined);
+    const r = await path.send(req(header(jar)), {}, undefined, undefined);
     expect(r.headers.getSetCookie().map((c) => c.split("=")[0])).toEqual([GRANT]);
+    // The grant cookie lives as long as Better Auth's own session cookie for such a session: the browser session (no
+    // Max-Age), never on disk past it, since the grant carries the user's claims (b6-16).
+    const attrs = (c: string) => c.split(";").slice(1).map((x) => x.trim().split("=")[0]!.toLowerCase());
+    const sessionCookie = a.set.find((c) => c.startsWith(`${ba.names.sessionToken.name}=`))!;
+    expect(attrs(sessionCookie)).not.toContain("max-age");
+    expect(attrs(sessionCookie)).not.toContain("expires");
+    const grantCookie = r.headers.getSetCookie()[0]!;
+    expect(attrs(grantCookie)).toEqual(["path", "httponly", "secure", "samesite"]);
+    // The same for a DO answer to such a request (here `/get-session` with a grant), and for a sign-in that sets
+    // dont_remember; a remembered session's grant cookie keeps its Max-Age.
+    fake.answerHeaders = async () => ({ "x-ember-refresh": await fake.grant(a.token, { cd: a.cd }) });
+    const viaDo = await path.send(new Request(`${ISSUER}/api/auth/get-session`, { headers: { cookie: header(jar) } }), {}, undefined, undefined);
+    expect(attrs(viaDo.headers.getSetCookie().find((c) => c.startsWith(`${GRANT}=`))!)).toEqual(["path", "httponly", "secure", "samesite"]);
+    const remembered = new Map(jar);
+    remembered.delete(ba.names.dontRememberToken.name);
+    const kept = await path.send(new Request(`${ISSUER}/api/auth/get-session`, { headers: { cookie: header(remembered) } }), {}, undefined, undefined);
+    expect(attrs(kept.headers.getSetCookie().find((c) => c.startsWith(`${GRANT}=`))!)).toContain("max-age");
+    const dr = a.set.find((c) => c.startsWith(`${ba.names.dontRememberToken.name}=`))!;
+    fake.answerHeaders = async () => [["x-ember-refresh", await fake.grant(a.token, { cd: a.cd })], ["set-cookie", dr]];
+    const signIn = await path.send(new Request(`${ISSUER}/api/auth/get-session`, { headers: { cookie: header(remembered) } }), {}, undefined, undefined);
+    expect(attrs(signIn.headers.getSetCookie().find((c) => c.startsWith(`${GRANT}=`))!)).toEqual(["path", "httponly", "secure", "samesite"]);
   });
 
   it("the grant cookie goes when the answer expires the session cookie, and on a reset; a grant cookie past 3,800 bytes is not set", async () => {

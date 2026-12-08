@@ -8,7 +8,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { openGrant } from "../../src/refresh/grant.ts";
 import { b64url, PAGE_SIZE } from "../../src/refresh/wire.ts";
-import { A, FakeAuth, FakeCache, ISSUER, makePath, PROJECT, refresh, T0, TOKEN, tokenRequest, type Clock } from "./refresh-fake-do.ts";
+import { sharedRefreshPath } from "../../src/refresh/worker-path.ts";
+import { A, FakeAuth, FakeCache, ISSUER, makePath, pathOptions, PROJECT, refresh, T0, TOKEN, tokenRequest, type Clock } from "./refresh-fake-do.ts";
 
 let clock: Clock;
 let fake: FakeAuth;
@@ -132,6 +133,30 @@ describe("colo feed tier (§3.4)", () => {
     expect(b.filter).toMatchObject({ from: 0, to: 2 * PAGE_SIZE });
   });
 
+  for (const mode of ["throws", "times out"] as const) {
+    it(`a cache that ${mode} is a miss: against a failing DO, page reads and key fetches stay paced (b6-9)`, async () => {
+      const a = isolate();
+      const g = await fake.grant(TOKEN);
+      await refresh(a, tokenRequest({ grant: g }));
+      if (mode === "throws") cache.failing = true;
+      else cache.delayMs = 300; // past the 250 ms bound
+      fake.invalidations = async () => {
+        fake.calls.invalidations++;
+        throw new Error("overloaded");
+      };
+      const k0 = fake.calls.signingKey;
+      const steps = mode === "throws" ? 40 : 12;
+      for (let i = 0; i < steps; i++) {
+        clock.t += 500;
+        await refresh(a, tokenRequest({ grant: g }));
+        await refresh(a, tokenRequest());
+      }
+      const bound = 1 + Math.ceil((steps * 500) / (A / 2));
+      expect(fake.calls.invalidations).toBeLessThanOrEqual(bound);
+      expect(fake.calls.signingKey - k0).toBeLessThanOrEqual(bound);
+    }, 60_000);
+  }
+
   it("against a failing DO and an empty colo, no unpaced DO read: one page read per A/2, then the snapshot's age decides", async () => {
     const a = isolate();
     const g = await fake.grant(TOKEN);
@@ -197,6 +222,58 @@ describe("colo grant (§2.4)", () => {
     expect(cache.keys("grant")).toEqual([]);
     fake.answerHeaders = null;
     expect((await refresh(b, tokenRequest())).reason).toBe("no-grant");
+  });
+
+  it("a reset answered by a cold isolate (no grant key) deletes the colo grant the DO names; the next /token takes no-grant (§5.1, b6-22)", async () => {
+    const [a, b] = [isolate(), isolate()];
+    expect((await refresh(a, tokenRequest())).reason).toBe("no-grant");
+    expect(cache.keys("grant")).toHaveLength(1);
+    // The client's own write (/organization/set-active) commits; `b`, which never fetched a key, answers its reset.
+    fake.write("u:u1");
+    fake.answerHeaders = async () => ({ "x-ember-grant-reset": await kc(TOKEN) });
+    const keys = fake.calls.signingKey;
+    const r = await b.send(new Request(`${ISSUER}/api/auth/organization/set-active`, { method: "POST", headers: { authorization: `Bearer ${TOKEN}` } }), {}, undefined, undefined);
+    expect({ grant: r.headers.get("set-auth-grant"), reset: r.headers.has("x-ember-grant-reset"), keys: fake.calls.signingKey - keys }).toEqual({ grant: "", reset: false, keys: 0 });
+    expect(cache.keys("grant")).toEqual([]);
+    fake.answerHeaders = null;
+    expect((await refresh(a, tokenRequest())).reason).toBe("no-grant");
+  });
+
+  it("a reset whose delete fails: this isolate refuses the colo grant until the snapshot must cover the write; another stays within B", async () => {
+    const [a, b] = [isolate(), isolate()];
+    expect((await refresh(a, tokenRequest())).reason).toBe("no-grant");
+    // `b` holds a snapshot from before the write.
+    expect((await refresh(b, tokenRequest())).minted).toBe(true);
+    fake.write("u:u1");
+    fake.answerHeaders = async () => ({ "x-ember-grant-reset": await kc(TOKEN) });
+    cache.failing = true;
+    const r = await a.send(new Request(`${ISSUER}/api/auth/organization/set-active`, { method: "POST", headers: { authorization: `Bearer ${TOKEN}` } }), {}, undefined, undefined);
+    cache.failing = false;
+    fake.answerHeaders = null;
+    expect(r.headers.get("set-auth-grant")).toBe("");
+    expect(cache.keys("grant")).toHaveLength(1);
+    // `a` refuses the entry it could not delete; `b`, whose snapshot predates the write, still mints from it (the
+    // residual: B, as for any other client of the write, b6-22).
+    expect((await refresh(a, tokenRequest())).reason).toBe("no-grant");
+    expect((await refresh(b, tokenRequest())).minted).toBe(true);
+    // Once each snapshot must hold the write (A + S), the colo grant, older than its row, is invalidated everywhere.
+    clock.t += A + 1_000 + 1;
+    expect((await refresh(a, tokenRequest())).reason).toBe("invalidated");
+    expect((await refresh(b, tokenRequest())).reason).toBe("invalidated");
+  });
+
+  it("the colo keys name the binding: two Auth namespaces with one instance name never share an entry (sharedRefreshPath)", async () => {
+    const one = sharedRefreshPath({ binding: "AUTH", instance: "main" }, pathOptions(fake, clock, { cache: () => cache }));
+    const two = sharedRefreshPath({ binding: "AUTH_EU", instance: "main" }, pathOptions(fake, clock, { cache: () => cache }));
+    await refresh(one, tokenRequest());
+    await refresh(two, tokenRequest());
+    expect(cache.keys("grant").map((k) => decodeURIComponent(k.split("/grant/")[1]!.split("/")[0]!))).toEqual([`${PROJECT}/AUTH/main`, `${PROJECT}/AUTH_EU/main`]);
+  });
+
+  it("served on *.workers.dev (a Cache API that stores nothing): no colo tier, so no key wait for a request without a grant", async () => {
+    const a = isolate();
+    const r = await refresh(a, new Request("https://app.acme.workers.dev/api/auth/token", { headers: { authorization: `Bearer ${TOKEN}` } }));
+    expect({ reason: r.reason, keys: fake.calls.signingKey, gets: cache.calls.match, puts: cache.puts.length }).toEqual({ reason: "no-grant", keys: 0, gets: 0, puts: 0 });
   });
 
   it("poisoning: a forged entry is ignored (no-grant), another session's authentic grant under my key is token-mismatch", async () => {
