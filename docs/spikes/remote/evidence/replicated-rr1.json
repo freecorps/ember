@@ -1,4 +1,5 @@
 {
+  "annotation": "The baseline: D-r8 exactly as written, `Expires` truncated to the second. Its `verdict.line` ('C4 per colo: not met') is right for that form: 3 of 30 colo-rounds paid a GET 2.1-2.3 s after the fill. The PR's 'met' is the variant run's (replicated-rr1-expires-up.json, `Expires` rounded up). Its bursts were serialized (2.1 s start spread) and its isolates step took 8.8 s, so `isolates.memoOnlyR2Gets` (620 on 444 isolates) includes isolates that read again after their memo expired; `isolates.colos` counts only the reads within one headTtl of the first.",
   "meta": {
     "run": "rr1-b02464",
     "mode": "cloudflare",
@@ -5549,6 +5550,7 @@
       "byObject": true,
       "getObjectTotal": 1165,
       "putObjectTotal": 26,
+      "perKeyPrefixStripped": "rr1/rr1-b02464/",
       "perKey": [
         { "key": "custom/burst/0/head.json", "worker": 7, "r2": 7 },
         { "key": "custom/burst/1/head.json", "worker": 13, "r2": 13 },

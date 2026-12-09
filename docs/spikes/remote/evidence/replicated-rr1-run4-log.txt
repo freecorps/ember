@@ -55,3 +55,4 @@
 [2026-12-08T20:42:28.070Z] analytics: waiting 2 minutes for R2 and DO analytics to land
 [2026-12-08T20:44:29.274Z] analytics: {"window":{"start":"2026-12-08T20:33:03.654Z","end":"2026-12-08T20:43:28.048Z"},"workerCountedGets":1116,"r2":{"error":"graphql: [{\"code\":10000,\"message\":\"Authentication error\"}]"},"durableObjects":{"error":"graphql: [{\"code\":10000,\"message\":\"Authentication error\"}]"}}
 [2026-12-08T20:44:29.283Z] exit 1
+[annotation, added after the run] The line above is wrong: the verify step before it failed (401), so nothing was verified. That bug (a failed step printed as verified) is fixed: see replicated-rr1.md, Attempts, item 4. The recovery teardown (replicated-rr1-run4-recovery-teardown-log.txt) did verify the account empty.

@@ -1,4 +1,5 @@
 {
+  "annotation": "Run 2's script judged the cache across DOs of all colos and did not split GETs at each colo's fill, so the verdict it printed (`verdict.lineAsPrinted`) was wrong: see replicated-rr1.md, Attempts, item 2. `verdict.line` is re-derived after the run from this file's own data with the later rules (the putter's colo only; reads served by the Cache API). The staggered half of C4 cannot be recomputed here: these perDo rows have no read times. Its bursts were serialized (one invocation, about six calls open at once), so `burstMaxR2PerIsolate` describes a fast stagger. The raw per-read data stands.",
   "meta": {
     "run": "rr1-c58a08",
     "mode": "cloudflare",
@@ -5419,8 +5420,15 @@
     "dnsBefore": { "records": 72, "hostnames": 42, "sha256OfSortedHostnames": "d754d481dbff48d9fe89d144f87dd89629196767d10b0757a631690efa872513" }
   },
   "verdict": {
-    "line": "Cache API in DOs: no on custom domain, no on workers.dev; C4 per colo: not met; slice 2 uses the isolate memo and single-flight only, with the Worker-entry fallback F11 (#347).",
-    "c4": { "customStaggeredPerColo": false, "customBurstPerIsolate": true, "workersDevStaggeredPerColo": false, "workersDevBurstPerIsolate": true }
+    "line": "Cache API in DOs: yes on custom domain, yes on workers.dev; C4 per colo: not recomputable from this file (re-derived after the run, see annotation)",
+    "lineAsPrinted": "Cache API in DOs: no on custom domain, no on workers.dev; C4 per colo: not met; slice 2 uses the isolate memo and single-flight only, with the Worker-entry fallback F11 (#347).",
+    "rederived": {
+      "cacheServedReads": { "custom": "776 of 1000", "workersDev": "790 of 1000" },
+      "probeSameColoHits": { "custom": "2 of 2 (MIA), 0 of 3 in other colos", "workersDev": "2 of 2 (MIA), 0 of 3 in other colos" },
+      "c4StaggeredPerColo": "not recomputable: perDo rows here carry no start/end times, so GETs cannot be split at each colo's fill",
+      "burstMaxR2PerIsolate": 1
+    },
+    "c4": { "customStaggeredPerColo": null, "customBurstPerIsolate": true, "workersDevStaggeredPerColo": null, "workersDevBurstPerIsolate": true }
   },
   "analytics": {
     "window": { "start": "2026-12-08T20:06:56.264Z", "end": "2026-12-08T20:16:25.542Z" },
@@ -5430,6 +5438,7 @@
       "byObject": true,
       "getObjectTotal": 1226,
       "putObjectTotal": 29,
+      "perKeyPrefixStripped": "rr1/rr1-c58a08/",
       "perKey": [
         { "key": "custom/burst/0/head.json", "worker": 10, "r2": 10 },
         { "key": "custom/burst/1/head.json", "worker": 14, "r2": 14 },

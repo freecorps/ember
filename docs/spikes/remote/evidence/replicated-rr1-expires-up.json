@@ -5557,6 +5557,7 @@
       "byObject": true,
       "getObjectTotal": 1795,
       "putObjectTotal": 27,
+      "perKeyPrefixStripped": "rr1/rr1-9922bd/",
       "perKey": [
         { "key": "custom/burst/0/head.json", "worker": 88, "r2": 84 },
         { "key": "custom/burst/1/head.json", "worker": 88, "r2": 91 },
