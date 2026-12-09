@@ -249,6 +249,7 @@ const hideInternal: ProxyHandler<AuthEnv> = {
 /** The options for `env`: the value form as is, the function form called with it. */
 export function resolveAuthConfig(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, env: AuthEnv): EmberAuthConfig | BetterAuthOptions {
   if (!(isEmberAuthConfig(config) && "factory" in config && typeof config.factory === "function")) return config as EmberAuthConfig | BetterAuthOptions;
-  // A live view: the factory's hooks see every binding but the runtime's internal ones.
-  return config.factory((env as Record<string, unknown>).EMBER_REPLICAS === undefined ? env : new Proxy(env, hideInternal));
+  // Always a live view (never `env` itself): the factory's hooks see every binding but the runtime's internal ones,
+  // even one bound after this call.
+  return config.factory(new Proxy(env, hideInternal));
 }

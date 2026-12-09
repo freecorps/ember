@@ -273,11 +273,11 @@ const hideInternal: ProxyHandler<Record<string, unknown>> = {
 
 /**
  * The env app and component code sees (`ctx.env`, `onError`'s): the runtime's internal bindings left out. One `put` of
- * `EMBER_REPLICAS`' head would rewrite every target's replicated tables, so no action may hold it (D-r18, m6). A live
- * view over `env` (memoized per object), so a binding set or changed on it later is seen, and the internal one never.
+ * `EMBER_REPLICAS`' head would rewrite every target's replicated tables, so no action may hold it (D-r18, m6). Always a
+ * live view over `env` (memoized per object), never `env` itself: a binding set or changed on it later is seen, and the
+ * internal one never, even one bound after the view was handed out.
  */
 export function appEnv(env: Record<string, unknown>): Record<string, unknown> {
-  if (env.EMBER_REPLICAS === undefined) return env;
   let out = appEnvs.get(env);
   if (!out) appEnvs.set(env, (out = new Proxy(env, hideInternal)));
   return out;

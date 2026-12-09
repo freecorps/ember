@@ -331,9 +331,12 @@ describe("defineAuth's factory env (D-r18, review A7)", () => {
     expect({ ...saw! }).toEqual({ A: 1 });
     env.B = 2;
     expect(saw!.B).toBe(2);
-    // Without the binding, the env itself.
-    const plain = { A: 1 };
+    // Without the binding yet: still a view, and a binding added later never shows through it.
+    const plain: Record<string, unknown> = { A: 1 };
     resolveAuthConfig(factory, plain as never);
-    expect(saw).toBe(plain);
+    expect(saw).not.toBe(plain);
+    plain.EMBER_REPLICAS = {};
+    expect(saw!.EMBER_REPLICAS).toBeUndefined();
+    expect({ ...saw! }).toEqual({ A: 1 });
   });
 });

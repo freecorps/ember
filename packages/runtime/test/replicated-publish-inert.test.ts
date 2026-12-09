@@ -55,8 +55,18 @@ afterAll(() => setEmberConfig(config));
 
 describe("appEnv (D-r18): the env app code sees", () => {
   it("never shows EMBER_REPLICAS, and stays a live view of the env it covers", () => {
+    // An env without the binding yet: still a view (memoized), and a binding added later never shows through it.
     const plain: Record<string, unknown> = { A: 1 };
-    expect(appEnv(plain)).toBe(plain);
+    const early = appEnv(plain);
+    expect(early).not.toBe(plain);
+    expect(appEnv(plain)).toBe(early);
+    expect({ ...early }).toEqual({ A: 1 });
+    plain.EMBER_REPLICAS = { late: true };
+    plain.C = 3;
+    expect(early.EMBER_REPLICAS).toBeUndefined();
+    expect("EMBER_REPLICAS" in early).toBe(false);
+    expect(Object.keys(early)).toEqual(["A", "C"]);
+    expect(appEnv(plain).EMBER_REPLICAS).toBeUndefined();
     const bound: Record<string, unknown> = { A: 1, EMBER_REPLICAS: {} };
     const seen = appEnv(bound);
     expect(seen.EMBER_REPLICAS).toBeUndefined();
