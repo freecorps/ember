@@ -43,7 +43,16 @@ const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v 
  * The placement of N shards, as shard `self` (null: this object is none of the N, and nothing may be created here).
  * `placeKey`: `K_place` (the caller imports it once).
  */
-export function createPlacement(o: { n: number; self: number | null; placeKey: () => Promise<PlaceKey> }): ShardHooks {
+export function createPlacement(o: {
+  n: number;
+  self: number | null;
+  placeKey: () => Promise<PlaceKey>;
+  /**
+   * The re-run's pinned ids (#217 c3b, §4.2, RB3-11): the id of the n-th `model` drawn in a run of a transaction, the
+   * same on every run of it (the router's `pin`). Absent: every id is drawn afresh.
+   */
+  pin?: (model: string, v: number, draw: () => string) => string;
+}): ShardHooks {
   const { n } = o;
   // One scope per create, around the factory's create only: what `generateId` reads is that row's bucket.
   const scope = new AsyncLocalStorage<number>();
@@ -55,6 +64,13 @@ export function createPlacement(o: { n: number; self: number | null; placeKey: (
   const ofOwner = (value: unknown): number => bucketOfTag(value) ?? 0;
   /** A key-placed bucket on this shard, with the key's high bits (§2.3: `(v_k − v_k mod N) + X`). */
   const keyed = async (key: string): Promise<number> => keepHighBits(await place(await o.placeKey(), key), self(), n);
+  /**
+   * A tagged id in bucket `v`, pinned per (request, transaction, model, ordinal) inside a transaction (§4.2). `pin`'s
+   * contract: it calls `draw` lazily, only when it holds no id for the key (or the held one names another bucket), and
+   * at most once per call; a `pin` that drew eagerly would hand every run a fresh id and break RB3-11 (`shard-rerun`
+   * test "pinned ids").
+   */
+  const drawn = (model: string, v: number): string => (o.pin ? o.pin(model, v, () => taggedRandom(v)) : taggedRandom(v));
 
   /** §2.3: the row's bucket. */
   async function bucketOf(model: string, data: Record<string, unknown>): Promise<number> {
@@ -98,14 +114,14 @@ export function createPlacement(o: { n: number; self: number | null; placeKey: (
   function withId(model: string, data: Record<string, unknown>, v: number): Record<string, unknown> {
     const id = data.id;
     if (id === undefined || id === null || model === "verification" || bucketOfTag(id) === v) return data;
-    if (model === "invitation") return { ...data, id: taggedRandom(v) };
+    if (model === "invitation") return { ...data, id: drawn("invitation", v) };
     if (bucketOfTag(id) === undefined && self() === 0) return data;
     throw new Error(`auth: a ${model} row created with its own id on Auth shards: only Ember draws ids there (the row's bucket is ${v}, #217 c1)`);
   }
 
   return {
-    generateId() {
-      return taggedRandom(scope.getStore() ?? randomBucketOf(self(), n));
+    generateId({ model }) {
+      return drawn(model, scope.getStore() ?? randomBucketOf(self(), n));
     },
     async aroundCreate(model, data, run) {
       const v = await bucketOf(model, data);
@@ -113,7 +129,7 @@ export function createPlacement(o: { n: number; self: number | null; placeKey: (
     },
     sessionIds(userId) {
       const v = ofOwner(userId);
-      return { id: taggedRandom(v), token: taggedRandom(v) };
+      return { id: drawn("session", v), token: drawn("session.token", v) };
     },
     magicLinkToken: () => taggedRandom(self()),
     apiKeySuffix: (owner) => apiKeySuffix(owner === undefined || owner === null ? randomBucketOf(self(), n) : ofOwner(owner)),

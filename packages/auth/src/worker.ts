@@ -116,6 +116,8 @@ import { createPlacement } from "./shards/placement.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
+import { deferSends } from "./shards/sends.ts";
+import { watchAccountCreateHooks } from "./shards/write-first.ts";
 import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -547,7 +549,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     constructor(ctx: DurableObjectState, env: AuthEnv, opts?: { deferBoot?: boolean }) {
       super(ctx, env);
       this.#shard = layout ? authShardIndexOf(env, bindingName, instance, ctx.id, layout.n) : undefined;
-      const placement = layout ? createPlacement({ n: layout.n, self: this.#shard ?? null, placeKey: () => placeKeyOf(layout.placeKey) }) : null;
+      // The re-run's pinned ids (#217 c3b): read through the router, created below.
+      const placement = layout
+        ? createPlacement({ n: layout.n, self: this.#shard ?? null, placeKey: () => placeKeyOf(layout.placeKey), pin: (model, v, draw) => (this.#adapterRouter ? this.#adapterRouter.pin(model, v, draw) : draw()) })
+        : null;
       // While the feed is served, the outermost transaction records its safe point (§3.2) as it opens, and drops it
       // once it has committed or rolled back.
       const transaction: SqlExecutor["transaction"] = (fn) => {
@@ -586,6 +591,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync.
       const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), c));
       const self = this.#shard;
+      let writeFirst: () => boolean = () => false;
       // Auth shards (#217 c3a): the adapter's router, and hook locality (§4.2): the profile sync runs on the user's home
       // only, which runs it as it applies a write another shard routed there.
       const router =
@@ -599,6 +605,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               remote: (k, op) => authStub<AuthRpc>(env, bindingName, instance, at(k)).remote(op),
               reserve: (wanted, fn) => this.#dir().withKeys(wanted, fn),
               reserved: (kind, key) => this.#dir().reserved(kind, key),
+              scoped: (fn) => this.#dir().scoped(fn),
+              // D-77: an account create hook (the app's, or one a plugin's `init` returns) could change the row written
+              // first after Better Auth checked it. Off until the options are watched below (fail-closed).
+              writeFirst: () => writeFirst(),
+              ...(layout.observeTransactions ? { onTransaction: (t: { flow: string | undefined; runs: number; committed: boolean }) => layout.observeTransactions!(self, t) } : {}),
               ...(sync
                 ? {
                     profileSync: {
@@ -661,7 +672,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           specs: tableSpecs(this.options),
           arm: (t) => this.#armAt(t),
           genericDuplicates: !!email?.requireEmailVerification || email?.autoSignIn === false,
+          // The re-run (#217 c3b): a key a transaction writes without a grant is its need; no RPC inside a transaction.
+          ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
         });
+      }
+      // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
+      // options themselves, before `betterAuth()` reads them, so its context holds the wrappers from the start (a throw
+      // here fails the construction: never unwrapped senders at N > 1).
+      if (router) {
+        deferSends(this.options);
+        writeFirst = watchAccountCreateHooks(this.options);
       }
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
       this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
@@ -730,7 +750,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * it answers 500 with its code, whatever Better Auth made of it (a `catch` that swallowed it, a fallback join that
      * logged it). At N = 1, `fn` as is.
      */
-    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error) => R, routed: { apiKeyShard?: number } = {}): Promise<R> {
+    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error) => R, routed: { apiKeyShard?: number; flow?: string } = {}): Promise<R> {
       if (!this.#adapterRouter) return fn();
       const out = await this.#adapterRouter.inRequest(fn, routed);
       if (out.failure) {
@@ -1302,7 +1322,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return this.#routed(
           () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts)),
           (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
-          keyShardOf(request.headers),
+          // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
+          { ...keyShardOf(request.headers), flow: `${request.method} ${path}` },
         );
       }
       return this.#serve(request, plan, opts);
@@ -1884,7 +1905,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         this.#routed(
           () => this.#api(endpoint, input),
           (f) => ({ ok: false, error: { status: 500, code: f.name, message: f.message } }),
-          keyShardOf(new Headers(input.headers ?? []), input.body),
+          // Built only on an Auth shard: `#routed` reads it only there (review A8 on #376).
+          this.#adapterRouter ? { ...keyShardOf(new Headers(input.headers ?? []), input.body), flow: `api ${endpoint}` } : {},
         ),
       );
     }

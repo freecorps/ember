@@ -7,18 +7,18 @@
  *   OIDC: sso 1.7.28 refuses a `defaultSSO` OIDC provider bound to an organization at its callback, since the start
  *   leaves `organizationId` out of the provider's fingerprint, and a registered provider's row lives on O, which the
  *   callback's transaction reads: c3b.)
- * - IdP-initiated SAML for an existing user homed on another shard is refused cleanly (nothing commits, the 500 names
- *   c3b): its transaction would read the user's shard, which c3b's re-run serves (the full test moves to c3b, D-76).
+ * - IdP-initiated SAML for an existing user homed on another shard: refused cleanly in c3a, it signs in with c3b's
+ *   re-run (D-76): its transaction's reads of H are needs, and the account link is written first on H (D-77).
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sso } from "@better-auth/sso";
 import { organization } from "better-auth/plugins";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { shardOf } from "../../src/routing.ts";
 import { IDP } from "../plugins/fakes.ts";
-import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
+import { cluster, ORIGIN, pluginsConfig, type Cluster, type RouterOptions } from "./directory-harness.ts";
 
 const PASSWORD = "password-1234";
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -63,12 +63,13 @@ class Browser {
 }
 
 /** Two shards with the sso plugin, and the `defaultSSO` list its plugin holds (this cluster's own). */
-async function ssoCluster() {
+async function ssoCluster(extra: Parameters<typeof pluginsConfig>[0] = {}, router: RouterOptions = {}) {
   const providers: Array<Record<string, unknown>> = [];
   const config = pluginsConfig({
     plugins: [organization({ async sendInvitationEmail() {} }), sso({ defaultSSO: providers as never, saml: { allowIdpInitiated: true } })],
+    ...extra,
   });
-  return { c: await cluster(2, { config, router: {}, withReferences: false }), providers };
+  return { c: await cluster(2, { config, router, withReferences: false }), providers };
 }
 
 /** A `defaultSSO` SAML provider (bound to `organizationId` when given) and the fake IdP that signs its responses. */
@@ -129,22 +130,76 @@ describe("SSO on two Auth shards", () => {
     expect(c.shards[H]!.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, email)).toEqual(users);
   });
 
-  it("IdP-initiated SAML for an existing user homed on another shard is refused cleanly until c3b: nothing commits", async () => {
+  it("the same sign-in whatever the directory shards of its email and account keys (X or H): the write-first re-run reaches its site, no AuthWriteFirstKept (review A3 on #376)", async () => {
+    const H = 1;
+    const X = 0;
+    const seen: Record<string, unknown> = {};
+    for (const [dEmail, dAccount] of [[H, H], [H, X], [X, H], [X, X]] as const) {
+      const { c, providers } = await ssoCluster({}, { countRuns: true });
+      let email = "";
+      for (let i = 0; i < 512 && !email; i++) {
+        const e = `saml-d${dEmail}${dAccount}-${i}@corp.test`;
+        if ((await c.dirOf("email", e)) === dEmail && (await c.dirOf("account", `corp-saml\u001f${e}`)) === dAccount) email = e;
+      }
+      if (!email) throw new Error("shard-router-sso: no email among 512 with these directory shards (check KEY and N)");
+      const existing = await c.call(H, "signUpEmail", { body: { email, password: PASSWORD, name: "Existing" } });
+      const { idp: idpEntity, sp, acs } = await samlParties(providers, "corp-saml");
+      providers[providers.length - 1]!.domainVerified = true;
+      c.shards[H]!.store.sql.exec(`UPDATE "user" SET "emailVerified" = 1 WHERE "id" = ?`, existing.user.id);
+      const errors: string[] = [];
+      const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void errors.push(a.map(String).join(" ")));
+      const at = c.transactions.length;
+      const response = await idpEntity.createLoginResponse(sp, { extract: { request: { id: "" } } } as never, "post", { email });
+      const done = await new Browser(c, X).req(acs, { form: { SAMLResponse: response.context } });
+      spy.mockRestore();
+      expect(done.status, done.text).toBe(302);
+      expect(c.shards[H]!.store.peek(`SELECT 1 FROM "account" WHERE "userId" = ? AND "providerId" = 'corp-saml'`, existing.user.id)).toHaveLength(1);
+      seen[`D(email)=${dEmail === X ? "X" : "H"}, D(account)=${dAccount === X ? "X" : "H"}`] = { runs: c.transactions.slice(at).map((t) => t.runs), kept: errors.filter((e) => e.includes("AuthWriteFirstKept")) };
+    }
+    // At most 5 runs (§4.2's table): with D(account) = X the owner's lookup is answered here ("none", kept for the
+    // re-runs), one need fewer. Before the fix, D(account) = X took 7 runs and left the write-first site.
+    expect(seen).toEqual({
+      "D(email)=H, D(account)=H": { runs: [5], kept: [] },
+      "D(email)=H, D(account)=X": { runs: [4], kept: [] },
+      "D(email)=X, D(account)=H": { runs: [5], kept: [] },
+      "D(email)=X, D(account)=X": { runs: [4], kept: [] },
+    });
+  });
+
+  it("IdP-initiated SAML for an existing user homed on another shard signs in (#217 c3b): the account linked on H, written first (D-77), the session on H, a second sign-in finds them", async () => {
     const { c, providers } = await ssoCluster();
     const H = 1;
     const X = 0;
     const email = "saml-existing@corp.test";
     const existing = await c.call(H, "signUpEmail", { body: { email, password: PASSWORD, name: "Existing" } });
     const { idp: idpEntity, sp, acs } = await samlParties(providers, "corp-saml");
-    // IdP-initiated: no AuthnRequest, so no InResponseTo.
-    const response = await idpEntity.createLoginResponse(sp, { extract: { request: { id: "" } } } as never, "post", { email });
-    const tables = ["user", "account", "session"];
-    const count = (s: number) => tables.map((t) => c.shards[s]!.store.peek(`SELECT COUNT(*) AS n FROM "${t}"`)[0]!.n);
-    const before = [count(X), count(H)];
-    const done = await new Browser(c, X).req(acs, { form: { SAMLResponse: response.context } });
-    expect(done.status, done.text).toBe(500);
-    expect(done.json).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("#217 c3b") });
-    expect([count(X), count(H)]).toEqual(before);
+    // Better Auth links an SSO identity to an existing user only from a trusted provider (a verified domain matching the
+    // email) and to a verified local email (`requireLocalEmailVerified`); `account_not_linked` otherwise.
+    providers[providers.length - 1]!.domainVerified = true;
+    c.shards[H]!.store.sql.exec(`UPDATE "user" SET "emailVerified" = 1 WHERE "id" = ?`, existing.user.id);
+    const signIn = async () => {
+      // IdP-initiated: no AuthnRequest, so no InResponseTo.
+      const response = await idpEntity.createLoginResponse(sp, { extract: { request: { id: "" } } } as never, "post", { email });
+      return new Browser(c, X).req(acs, { form: { SAMLResponse: response.context } });
+    };
+    const at = c.log.length;
+    const done = await signIn();
+    expect(done.status, done.text).toBe(302);
+    // The user stays the one on H; its SAML account and its session are on H, the account's key bound there.
     expect(c.shards[H]!.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, email)).toEqual([{ id: existing.user.id }]);
+    const accounts = c.shards[H]!.store.peek(`SELECT "id", "providerId" FROM "account" WHERE "userId" = ? ORDER BY "providerId"`, existing.user.id) as Array<{ id: string; providerId: string }>;
+    expect(accounts.map((a) => a.providerId)).toEqual(["corp-saml", "credential"]);
+    const saml = accounts.find((a) => a.providerId === "corp-saml")!;
+    expect(c.shards[H]!.store.peek(`SELECT "owner" FROM "_ember_auth_bindings" WHERE "kind" = 'account'`)).toContainEqual({ owner: saml.id });
+    expect(c.shards[H]!.store.peek(`SELECT 1 FROM "session" WHERE "userId" = ?`, existing.user.id).length).toBeGreaterThanOrEqual(2);
+    for (const t of ["user", "account", "session"]) expect(c.shards[X]!.store.peek(`SELECT COUNT(*) AS n FROM "${t}"`)[0]!.n).toBe(0);
+    // No call sent from inside a transaction, and one account create on H.
+    expect(c.inTx).toEqual([]);
+    const creates = c.log.slice(at).filter((l) => l.op === "remote" && l.to === H && (l.arg as { op: string; args: { model: string } }).op === "create" && (l.arg as { args: { model: string } }).args.model === "account");
+    expect(creates).toHaveLength(1);
+    // A second sign-in finds the linked account: no new account, one more session.
+    const again = await signIn();
+    expect(again.status, again.text).toBe(302);
+    expect(c.shards[H]!.store.peek(`SELECT "id" FROM "account" WHERE "userId" = ? AND "providerId" = 'corp-saml'`, existing.user.id)).toEqual([{ id: saml.id }]);
   });
 });

@@ -12,7 +12,7 @@ export const KINDS = {
   "serial-id":
     "the suite's `generateId: 'serial'`, which Auth shards refuse (D-c10): a directory key needs its row id before the insert (refused), and a row created without an id stays on the shard that ran the create while a numeric id routes to shard 0",
   "transaction-read":
-    "c3b: a remote key in a transaction. A sign-up without Ember's placement reads its email inside its transaction, and the suite's emails are drawn with their directory shard off the executing shard (`idOffExec`): a read of another shard, which c3b's re-run serves; refused every run (D-c6)",
+    "a remote key in a transaction. A sign-up without Ember's placement reads its email inside its transaction, and the suite's emails are drawn with their directory shard off the executing shard (`idOffExec`): a read of another shard, which c3b's re-run serves; past it, the user (an untagged id, homed on shard 0) is created from the executing shard inside the transaction with its email, a remote key write D-77 refuses (only an account link is written first); refused every run. With ids placed as Ember places them all six pass through the re-run (`adapter-suite-rerun.test.ts`)",
 } as const;
 
 export const DISABLED_BY_KIND: Record<string, Record<string, keyof typeof KINDS>> = {

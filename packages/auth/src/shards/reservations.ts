@@ -46,6 +46,13 @@ export interface DirectoryHost {
   arm(at: number): Promise<void>;
   /** Email sign-up hides duplicates (`requireEmailVerification` or `autoSignIn: false`): an email conflict is a 403. */
   genericDuplicates: boolean;
+  /**
+   * The re-run (#217 c3b, §4.2): inside a transaction, a key written without the request's grant is recorded as a need
+   * (the router's `needReservation`) and the answer is the signal to throw; null outside a transaction. Absent: refused.
+   */
+  need?(kind: string, key: string, owner: string): Error | null;
+  /** Whether a transaction of this shard is open in this context: no reserve or query is sent inside one (D-c4). */
+  inTransaction?(): boolean;
 }
 
 /** §4.2: a remote call has a 2 s deadline. §5.2 step 5: two retries with a new id, after 200 and 800 ms. */
@@ -85,8 +92,13 @@ const CONFLICTS: Record<string, readonly [APIError["status"], string, string]> =
 };
 
 /**
- * The keys a route names in its body, reserved before Better Auth runs (§4.2 "pre-reservation"; c2-1: these three
- * routes in c2, the rest with c3b): normalized as Better Auth stores them.
+ * The keys a route names in its body, reserved before Better Auth runs (§4.2 "pre-reservation"): normalized as Better
+ * Auth stores them. Only routes whose rows the executing shard commits: a key pre-reserved here and written by another
+ * shard would conflict with this shard's own pending entry (§4.2, RB3-3). Sign-up, the admin's create-user and
+ * organization create since c2; with the re-run (#217 c3b) a username set by `/update-user`, on the session's own home.
+ * Not the keys of flows that may only read them: a pre-reserved key's lookups are answered by this shard (#217 c3a-3),
+ * so `/phone-number/verify` would miss a user homed elsewhere that it should sign in, and a `/change-email` that only
+ * sends a link would miss the email's holder. Any other key a request writes is reserved by the re-run, from its need.
  */
 export function bodyKeys(route: string, body: unknown, usernameNormalization?: false | ((u: string) => string)): Array<{ kind: string; key: string }> {
   if (typeof body !== "object" || body === null) return [];
@@ -97,7 +109,7 @@ export function bodyKeys(route: string, body: unknown, usernameNormalization?: f
     const email = str(b.email);
     if (email) out.push({ kind: "email", key: email.toLowerCase() });
   }
-  const username = route === "/sign-up/email" ? str(b.username) : undefined;
+  const username = route === "/sign-up/email" || route === "/update-user" ? str(b.username) : undefined;
   if (username) out.push({ kind: "username", key: usernameNormalization === false ? username : usernameNormalization ? usernameNormalization(username) : username.toLowerCase() });
   const slug = route === "/organization/create" ? str(b.slug) : undefined;
   if (slug) out.push({ kind: "slug", key: slug });
@@ -127,6 +139,10 @@ export function createDirectory(h: DirectoryHost) {
   const col = (field: string) => user?.columns.find((c) => c.field === field)?.name;
   const anonCol = col("isAnonymous");
   const dirOf = async (kind: string, key: string) => (await place(await h.placeKey(), `${kind}:${key}`)) % h.n;
+  /** §4.2: no RPC starts while a transaction of this shard is open (D-c4); one that does is a bug, refused. */
+  const noTx = (what: string) => {
+    if (h.inTransaction?.()) throw notRoutable(`${what} started inside a transaction on Auth shard ${self}: no cross-shard call runs inside one (D-c4, §4.2)`);
+  };
 
   const conflict = (kind: string): APIError => {
     const [status, code, message] = CONFLICTS[kind] ?? ["UNPROCESSABLE_ENTITY", "KEY_ALREADY_EXISTS", `This ${kind} is already taken`];
@@ -136,6 +152,7 @@ export function createDirectory(h: DirectoryHost) {
 
   /** Re-sends the same reserve (same id, same `sentAt`) until it is answered or the deadline passes. */
   async function send(dir: number, m: ReserveMsg): Promise<ReserveAnswer | "unavailable"> {
+    noTx(`a reserve of a ${m.kind} to Auth shard ${dir}`);
     const end = h.now() + DEADLINE_MS;
     for (;;) {
       try {
@@ -191,8 +208,11 @@ export function createDirectory(h: DirectoryHost) {
   }
 
   /** The holder's answer (local when this shard is the holder). */
-  const ask = (home: number, m: { kind: string; key: string; r: string }): Promise<QueryAnswer> =>
-    home === self ? Promise.resolve(h.tx(() => answerQuery(sql, keys, m, h.now()))) : within(h.stub(home).queryKey(m), DEADLINE_MS);
+  const ask = (home: number, m: { kind: string; key: string; r: string }): Promise<QueryAnswer> => {
+    if (home === self) return Promise.resolve(h.tx(() => answerQuery(sql, keys, m, h.now())));
+    noTx(`a query of a ${m.kind} to Auth shard ${home}`);
+    return within(h.stub(home).queryKey(m), DEADLINE_MS);
+  };
 
   return {
     keys,
@@ -200,7 +220,7 @@ export function createDirectory(h: DirectoryHost) {
      * Runs `fn` (one request) in a reservation scope: the remote keys of `wanted` are reserved first, outside any
      * transaction; when `fn` ends, by an answer or a throw, every grant no commit used is fenced and cancelled.
      */
-    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string }>, fn: () => Promise<R>): Promise<R> {
+    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>): Promise<R> {
       const s: Scope = { sent: new Map(), got: new Map(), disputes: [], pending: new Set(), queued: queueSeq() };
       try {
         // A few workers over the list: each reserve's deadline starts when it is sent, not when the request began. Every
@@ -231,7 +251,7 @@ export function createDirectory(h: DirectoryHost) {
      * commit used, as for the body's keys); with no request scope (a write another shard routed here), in a scope of its
      * own (`inRequest`).
      */
-    async withKeys<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner: string }>, fn: () => Promise<R>): Promise<R> {
+    async withKeys<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>): Promise<R> {
       const s = scope.getStore();
       if (!s) return this.inRequest(wanted, fn);
       for (const w of wanted) {
@@ -240,7 +260,7 @@ export function createDirectory(h: DirectoryHost) {
         const dir = await dirOf(w.kind, w.key);
         if (dir === self) continue;
         s.pending.add(k);
-        await reserveKey(s, w.kind, w.key, w.owner, dir);
+        await reserveKey(s, w.kind, w.key, w.owner ?? null, dir);
       }
       return fn();
     },
@@ -249,6 +269,13 @@ export function createDirectory(h: DirectoryHost) {
      * step decides it from that outcome (a grant binds, a conflict refuses as a duplicate, anything else AUTH_BUSY), so
      * the router answers the request's lookup of it from this shard (#217 c3a). A reserve still in flight is not one.
      */
+    /**
+     * Runs `fn` in the running request's reservation scope, or in one of its own (#217 c3b): the grants a transaction's
+     * needs reserve must outlive each need, up to the run that commits (a rollback for a re-run is not an abort, RB4).
+     */
+    scoped<R>(fn: () => Promise<R>): Promise<R> {
+      return scope.getStore() ? fn() : this.inRequest([], fn);
+    },
     reserved(kind: string, key: string): boolean {
       return scope.getStore()?.got.has(kk(kind, key)) ?? false;
     },
@@ -301,7 +328,11 @@ export function createDirectory(h: DirectoryHost) {
           await reserveKey(s, spec.kind, key, owner, dir);
         }
         const g = s?.got.get(k);
-        if (!g) throw notRoutable(`a ${spec.kind} set on Auth shard ${self} needs its reservation at shard ${dir} before the transaction (#217 c3b)`);
+        if (!g) {
+          // Inside a transaction: the reservation is a need, satisfied outside it before the re-run (§4.2, #217 c3b).
+          const rerun = s && o?.inTransaction ? h.need?.(spec.kind, key, owner) : null;
+          throw rerun ?? notRoutable(`a ${spec.kind} set on Auth shard ${self} needs its reservation at shard ${dir} before the transaction`);
+        }
         if (g.answer === "conflict") throw conflict(spec.kind);
         if (g.answer !== "grant") throw authBusy(`the ${spec.kind} could not be reserved (${g.answer})`);
         steps.push(() => {
