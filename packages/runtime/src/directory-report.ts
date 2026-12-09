@@ -52,6 +52,8 @@ export const REPORT_SIZE_EVERY_MS = 86_400_000;
 /** Rule 2a's retry: the gate's backoff (§5), 1 s doubling to 60 s, lengthened by up to 50% jitter. */
 export const REFENCE_BACKOFF_MIN_MS = 1_000;
 export const REFENCE_BACKOFF_MAX_MS = 60_000;
+/** Rule 2a's retry after a refusal that will not end by itself (a `DirectoryMismatch`, review A m1). */
+export const REFENCE_REFUSED_MS = 3_600_000;
 
 export interface ReportHost {
   getMeta(k: string): string | null;
@@ -90,14 +92,18 @@ export class ShardReports {
     return this.host.getMeta(REPORT_META.due) === null ? null : (pairOf(this.host.getMeta(REPORT_META.from)) ?? { epoch: 0, seq: 0 });
   }
 
-  /** Sets the flag (rule 4): `dir_report_due_from` = the current pair, in one meta write; sendable from `at` (or sooner). */
-  markDue(at: number): void {
+  /**
+   * Sets the flag (rule 4): `dir_report_due_from` = the current pair, in one meta write; sendable from `at` (or sooner).
+   * `also`: further writes of the same event, in the same transaction.
+   */
+  markDue(at: number, also?: () => void): void {
     const cur = this.dueAt();
     const from = pairText(this.pair());
     this.host.transaction(() => {
       this.host.setMeta(REPORT_META.due, "1");
       this.host.setMeta(REPORT_META.from, from);
       this.host.setMeta(REPORT_META.at, String(cur === null ? at : Math.min(cur, at)));
+      also?.();
     });
   }
 
@@ -123,7 +129,9 @@ export class ShardReports {
    * carried, remembered by the answer that clears the flag (the size tick compares with it).
    */
   answer(a: DirReportAnswer, now: number, size: number): ReportOutcome {
-    if ("unknown" in a) return "register";
+    // Rule 2: a reserved shard registers nothing again from an answer (its registration would carry no report, and the
+    // flag stays for the alarm once the reservation ends).
+    if ("unknown" in a) return this.host.reserved() ? "kept" : "register";
     if (a.applied) {
       const from = this.dueFrom();
       // FF1: only an answer for a report produced after the flag was set clears it.
@@ -163,8 +171,8 @@ export class ShardReports {
     const was = Math.max(Number(this.host.getMeta(REPORT_META.size) ?? "0"), REPORT_SIZE_FLOOR);
     const is = Math.max(size, REPORT_SIZE_FLOOR);
     if (is < 2 * was && is > was / 4) return false;
-    this.markDue(now);
-    this.host.setMeta(REPORT_META.sizeAt, String(now));
+    // The day's mark with the flag, in one transaction: a crash between them cannot fire the tick twice in a day.
+    this.markDue(now, () => this.host.setMeta(REPORT_META.sizeAt, String(now)));
     return true;
   }
 
@@ -183,10 +191,13 @@ export class ShardReports {
     return Number(this.host.getMeta(REPORT_META.until) ?? "0");
   }
 
-  /** A failed fence: the gate's schedule (1 s doubling to 60 s, lengthened by up to 50% jitter), persisted. */
-  refenceFailed(now: number, random: number): number {
+  /**
+   * A failed fence: the gate's schedule (1 s doubling to 60 s, lengthened by up to 50% jitter), persisted; `lasting`
+   * (a refusal that will not end by itself): an hour, so an idle restored shard does not wake every minute.
+   */
+  refenceFailed(now: number, random: number, lasting = false): number {
     const prev = Number(this.host.getMeta(REPORT_META.backoff) ?? "0");
-    const backoff = prev > 0 ? Math.min(prev * 2, REFENCE_BACKOFF_MAX_MS) : REFENCE_BACKOFF_MIN_MS;
+    const backoff = lasting ? REFENCE_REFUSED_MS : prev > 0 ? Math.min(prev * 2, REFENCE_BACKOFF_MAX_MS) : REFENCE_BACKOFF_MIN_MS;
     const until = now + Math.ceil(backoff * (1 + random / 2));
     this.host.transaction(() => {
       this.host.setMeta(REPORT_META.backoff, String(backoff));
@@ -196,9 +207,11 @@ export class ShardReports {
   }
 
   /**
-   * The fence's answer `(new epoch, 0)`, handled like a refusal (rule 3): adopted when above the shard's pair. The debt
-   * is cleared only outside a reservation (II2: an answer reaching a later `restorePrepare`'s reservation changes nothing
-   * and the alarm retries once it ends). True when the shard adopted it (a report is then due at once).
+   * The fence's answer `(new epoch, 0)`, adopted when above the shard's pair (rule 3's test). It always is in practice:
+   * the bucket is the only issuer of epochs and a fence raises the row's above any pair it answered before. The debt is
+   * paid by the fence's success, adopted or not (an answer not above means the shard already holds a newer epoch, so its
+   * reports are fenced), but only outside a reservation (II2: an answer reaching a later `restorePrepare`'s reservation
+   * changes nothing and the alarm retries once it ends). True when the shard adopted it (a report is then due at once).
    */
   fenced(a: ReportPair, now: number): boolean {
     if (this.host.reserved()) return false;

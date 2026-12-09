@@ -51,6 +51,10 @@ export const dirTest: {
   registerAttempts?: number | undefined;
   /** The next `failRestoreRecord` `restorePrepared` calls fail (a root that cannot be reached, §4.6). */
   failRestoreRecord?: number | undefined;
+  /** The next `hangFence` report fences a shard sends never answer (a hung bucket, review A m5). */
+  hangFence?: number | undefined;
+  /** A pre-restore fence attempt's deadline in place of `FENCE_ATTEMPT_MS`. */
+  fenceAttemptMs?: number | undefined;
   /** A registration attempt's deadline in place of `GATE_ATTEMPT_MS` (a hung RPC, §5). */
   attemptMs?: number | undefined;
   /** The legacy table's deletion batch in place of `DELETE_BATCH` (§9.2). */
@@ -70,6 +74,10 @@ export const dirTest: {
   registryTimeoutMs?: number | undefined;
   /** The next `failFence` `dirReportFence` calls a shard makes fail before their RPC (slice 7a′1: an unreachable bucket). */
   failFence?: number | undefined;
+  /** The next `failReport` `dirReport` calls a shard makes fail before their RPC (slice 7a′1). */
+  failReport?: number | undefined;
+  /** Runs once a shard's `dirReport` answered, before the shard handles it (slice 7a′1: a race driven step by step). */
+  reportAnswered?: ((shard: string) => Promise<void> | void) | undefined;
 } = {};
 
 /** The directory's clock (slice 6a′): `dirTest.now` under the test flag, else `Date.now()`. */
@@ -345,6 +353,11 @@ const AGG_RETRY_MS = 5 * 60_000;
 /** A `shard_buckets.stats` blob (catalog §7.1, DD11): the bucket's counters, by kind, and its per-schema counts. */
 export interface DirBucketStats {
   v: 1;
+  /**
+   * The bucket's snapshot counter (`agg_seq`, persisted, never reset, a wipe included): the upsert replaces a row only
+   * with a higher one, so a write that lands late never overwrites a newer blob (review A m3).
+   */
+  seq: number;
   /** The insert-only totals over the bucket's kinds (`ember shards directory reregister`'s W reads `shards`, 6a-10). */
   shards: number;
   bytes: number;
@@ -702,7 +715,7 @@ export class DirBucket extends DirectoryObject {
    * that holds `closed` asks the root again at most once per second (an empty `dirOccupy`), so `open` reaches it at the
    * next registration after it. Null: registrations are open.
    */
-  private async closedRefusal(acks: readonly Occupied[], a: DirLayoutArgs): Promise<DirRefusal | null> {
+  private async closedRefusal(acks: readonly Occupied[], a: DirLayoutArgs, count = true): Promise<DirRefusal | null> {
     let closed = acks.some((x) => x.state === "closed");
     if (closed) this.storage.transactionSync(() => this.noteState("closed"));
     else if (!acks.length && this.meta("dir_state") === "closed") {
@@ -718,12 +731,15 @@ export class DirBucket extends DirectoryObject {
         }
       }
     }
-    return closed ? this.held() : null;
+    return closed ? this.held(count) : null;
   }
 
-  /** A registration refused while closed, counted (`dir_held`). */
-  private held(): DirRefusal {
-    this.storage.transactionSync(() => this.setMeta("dir_held", String(Number(this.meta("dir_held") ?? "0") + 1)));
+  /**
+   * A call refused while closed. A registration is counted (`dir_held`: what `migrate` reports as the registrations held
+   * during the pause, §9.1 step 8); a report fence is not (review A m7: rule 2a repairs it after the pause).
+   */
+  private held(count = true): DirRefusal {
+    if (count) this.storage.transactionSync(() => this.setMeta("dir_held", String(Number(this.meta("dir_held") ?? "0") + 1)));
     return refuse("DirectoryClosed", "closed", `bucket ${this.b}: the shard catalog is migrating (registrations are paused until \`ember shards directory migrate\` opens them); retry`);
   }
 
@@ -740,7 +756,7 @@ export class DirBucket extends DirectoryObject {
     const wiped = Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_shards")[0]?.n ?? 0);
     this.storage.transactionSync(() => {
       for (const t of ["_ember_dir_shards", "_ember_dir_schemas", "_ember_dir_stats", "_ember_dir_schema_counts", "_ember_dir_gen_counts", "_ember_dir_origin_counts", "_ember_dir_kinds"]) this.storage.sql.exec(`DELETE FROM ${t}`);
-      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'root_do_id', 'dir_held', 'agg_due')");
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'root_do_id', 'dir_held', 'agg_due', 'agg_dirty')");
     });
     this.occupying.clear();
     this.closedAt = 0;
@@ -890,10 +906,10 @@ export class DirBucket extends DirectoryObject {
     this.admitted("fence");
     const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
     const kind = a.shard.slice(0, a.shard.indexOf(":"));
-    if (this.meta("dir_state") === "closed" && Date.now() - this.closedAt < DIR_CLOSED_REASK_MS) return this.held();
+    if (this.meta("dir_state") === "closed" && Date.now() - this.closedAt < DIR_CLOSED_REASK_MS) return this.held(false);
     const acks = await this.occupyAll(a, [kind]);
     if (!Array.isArray(acks)) return acks;
-    const closed = await this.closedRefusal(acks, a);
+    const closed = await this.closedRefusal(acks, a, false);
     if (closed) return closed;
     const now = dirNow();
     const epoch = this.storage.transactionSync(() => {
@@ -948,8 +964,12 @@ export class DirBucket extends DirectoryObject {
 
   // ---------------------------------------------------------------- the aggregates' D1 path (§7.1)
 
-  /** A counter changed (inside its transaction): the `shard_buckets` row is due within `AGG_DELAY_MS`, once. */
+  /**
+   * A counter changed (inside its transaction): the `shard_buckets` row is due within `AGG_DELAY_MS`, once, and the
+   * change is noted (`agg_dirty`) for a write in flight, whose success then sets the next one (review A M2).
+   */
   private markAggregates(now: number): void {
+    if (this.meta("agg_dirty") === null) this.setMeta("agg_dirty", "1");
     if (this.meta("agg_due") !== null) return;
     const at = now + AGG_DELAY_MS;
     this.setMeta("agg_due", String(at));
@@ -971,7 +991,7 @@ export class DirBucket extends DirectoryObject {
 
   /** The `shard_buckets.stats` blob (§7.1, DD11): the per-kind counters and the per-schema counts. */
   stats(): DirBucketStats {
-    const out: DirBucketStats = { v: 1, shards: 0, bytes: 0, kinds: {}, schemas: {} };
+    const out: DirBucketStats = { v: 1, seq: Number(this.meta("agg_seq") ?? "0"), shards: 0, bytes: 0, kinds: {}, schemas: {} };
     for (const r of this.rows("SELECT kind, shards, bytes, newest FROM _ember_dir_stats ORDER BY kind")) {
       const k = { shards: Number(r.shards), bytes: Number(r.bytes), newest: r.newest === null ? null : Number(r.newest) };
       out.kinds[String(r.kind)] = k;
@@ -987,21 +1007,33 @@ export class DirBucket extends DirectoryObject {
   /**
    * The bucket's alarm duty (§7.1): once `agg_due` passed, one upsert of `shard_buckets(project, env, incarnation,
    * bucket, stats, at)` through `EMBER_REGISTRY` (`at` stamped by D1, W2), creating the table when it is missing (§7.4),
-   * so ≤ 1 row per bucket per hour, none while nothing changes. `agg_due` is taken before the write: a change during it
-   * sets the next one. A failure retries after `AGG_RETRY_MS`; without the binding or a layout there is no reader, and
-   * nothing is owed. Returns when the duty is next due (null: nothing owed).
+   * so ≤ 1 row per bucket per hour, none while nothing changes. The duty is kept until the write succeeds (review A
+   * M2): the snapshot moves `agg_due` to the retry time and clears `agg_dirty`, so a reset during the write leaves it
+   * owed (the boot re-arms it), and a change during the write is seen after it. Each snapshot takes the next `agg_seq`,
+   * and the upsert replaces only a lower one (m3). Without the binding or a layout there is no reader, and nothing is
+   * owed. Returns when the duty is next due (null: nothing owed).
    */
   async flushAggregates(sink: SentinelSink, now: number): Promise<number | null> {
     const due = this.aggDue();
     if (due === null || due > now) return due;
     const rec = this.record();
-    const stats = JSON.stringify(this.stats());
-    this.storage.transactionSync(() => this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'agg_due'"));
-    if (!sink.db || !rec) return null;
+    if (!sink.db || !rec) {
+      this.storage.transactionSync(() => this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('agg_due', 'agg_dirty')"));
+      return null;
+    }
+    let stats = "";
+    this.storage.transactionSync(() => {
+      this.setMeta("agg_seq", String(Number(this.meta("agg_seq") ?? "0") + 1));
+      stats = JSON.stringify(this.stats());
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'agg_dirty'");
+      this.setMeta("agg_due", String(now + AGG_RETRY_MS));
+    });
     const db = sink.db;
     const upsert = () =>
       db
-        .prepare(`INSERT INTO shard_buckets (project, env, incarnation, bucket, stats, at) VALUES (?, ?, ?, ?, ?, ${D1_NOW_MS}) ON CONFLICT (project, env, incarnation, bucket) DO UPDATE SET stats = excluded.stats, at = excluded.at`)
+        .prepare(
+          `INSERT INTO shard_buckets (project, env, incarnation, bucket, stats, at) VALUES (?, ?, ?, ?, ?, ${D1_NOW_MS}) ON CONFLICT (project, env, incarnation, bucket) DO UPDATE SET stats = excluded.stats, at = excluded.at WHERE COALESCE(json_extract(excluded.stats, '$.seq'), 0) > COALESCE(json_extract(shard_buckets.stats, '$.seq'), 0)`,
+        )
         .bind(sink.project, sink.env, rec.incarnation, this.b, stats)
         .run();
     try {
@@ -1012,13 +1044,18 @@ export class DirBucket extends DirectoryObject {
         await db.prepare(SHARD_BUCKETS_DDL).bind().run();
         await upsert();
       }
-      return this.aggDue();
     } catch (e) {
+      // Still owed, at the retry time the snapshot set.
       console.error(`ember: bucket ${this.b} could not write its aggregates to the registry (retrying)`, e);
-      const again = Math.min(this.aggDue() ?? Infinity, dirNow() + AGG_RETRY_MS);
-      this.storage.transactionSync(() => this.setMeta("agg_due", String(again)));
-      return again;
+      return this.aggDue();
     }
+    // Written: owed again only for a change made since the snapshot, an hour after this write.
+    const done = dirNow();
+    this.storage.transactionSync(() => {
+      if (this.meta("agg_dirty") !== null) this.setMeta("agg_due", String(done + AGG_DELAY_MS));
+      else this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'agg_due'");
+    });
+    return this.aggDue();
   }
 
   /** `dirImport` (the legacy copy, §9.2): rows with their `registeredAt`, `origin = legacy`, in one transaction. */
