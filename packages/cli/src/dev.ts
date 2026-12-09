@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { buildWorker, createWorkerBuildContext, type WorkerBuild } from "./build.ts";
 import { codegen } from "./codegen/index.ts";
 import { TypeOracle } from "./codegen/returnTypes.ts";
-import { CONFIG_FILE, loadProject, resolveDirectory, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
+import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
+import { devDirectory, devDirectoryMismatch, type DevDirectory } from "./dev-directory.ts";
 import { DEV_VARS_FILE, loadDevVars } from "./env.ts";
 import { planRemote, remoteEnv, remoteFingerprint, startRemote, type RemoteSession } from "./remote.ts";
 import type { SchemaManifestLike } from "./deploy/ai.ts";
@@ -120,11 +121,32 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   // `--dashboard`: a session token opens the runtime's admin endpoints to the local dashboard, and a local D1 is the
   // registry (the runtime fills its shard catalog; the dashboard keeps its audit log there).
   const dashToken = opts.dashboard ? devDashboardToken() : null;
+  // The shard catalog's layout of the local state (W16, Z2, AA4, D-86), decided before Miniflare creates the state
+  // directory. A session token reads the layout back from the runtime after start (the dashboard's, else one of its own).
+  let dirLayout: DevDirectory;
+  try {
+    dirLayout = devDirectory(project, { persist: opts.persist ?? true });
+  } catch (e) {
+    await remote?.dispose();
+    await buildContext.dispose();
+    throw e;
+  }
+  const sessionToken = dashToken ?? devDashboardToken();
+  const directory = dirLayout.layout === "buckets" ? { directory: dirLayout.binding } : {};
   // The session's own values win over `.dev.vars`.
-  const sessionVars = (vars: Record<string, string>) => ({ ...vars, EMBER_DEV_PERF: "1", ...(dashToken ? { EMBER_ADMIN_TOKEN_DASHBOARD: dashToken } : {}) });
+  const sessionVars = (vars: Record<string, string>) => ({ ...vars, EMBER_DEV_PERF: "1", EMBER_ADMIN_TOKEN_DASHBOARD: sessionToken });
   let local: Awaited<ReturnType<typeof startLocal>>;
   try {
-    local = await startLocal(project, first, { ...(opts.port !== undefined ? { port: opts.port } : { port: 8787 }), persist: opts.persist ?? true, vars: sessionVars(dv.vars), ...(remote ? { remote: remote.bindings } : {}), ...(components ? { components } : {}), ...(dashToken ? { registry: true } : {}) });
+    local = await startLocal(project, first, { ...(opts.port !== undefined ? { port: opts.port } : { port: 8787 }), persist: opts.persist ?? true, vars: sessionVars(dv.vars), ...(remote ? { remote: remote.bindings } : {}), ...(components ? { components } : {}), ...(dashToken ? { registry: true } : {}), ...directory });
+    const status = await local.mf
+      .dispatchFetch(new URL("/api/_ember/shards/migration", local.url), { headers: { authorization: `Bearer ${sessionToken}` } })
+      .then(async (r) => (r.ok ? ((await r.json()) as Parameters<typeof devDirectoryMismatch>[2]) : null))
+      .catch(() => null);
+    const refused = devDirectoryMismatch(project, dirLayout, status);
+    if (refused) {
+      await local.mf.dispose();
+      throw new DirectoryLayoutError(refused);
+    }
   } catch (e) {
     await remote?.dispose();
     await buildContext.dispose();
@@ -137,9 +159,8 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   const removeMarker = () => rmSync(devFile(project), { force: true });
   process.once("exit", removeMarker);
   log(`ember dev: ${url.href}  (state in ${join(project.stateDir, "state")})`);
-  // W16 (catalog §9.6): `environments.local.directory`, else the top-level one. The bundled runtime runs `global` until
-  // it supports buckets (slice 6b′), so a `buckets` request is a pending migration of the local state for now.
-  if (resolveDirectory(project, "local").layout === "buckets") log("note: ember.json asks the buckets layout for the shard catalog; the local state stays global until the runtime supports it (pending migration)");
+  if (dirLayout.layout === "buckets") log(`shard catalog: buckets (N = ${dirLayout.n}${dirLayout.born ? ", born" : ""}${dirLayout.created ? ", a new state" : ""})`);
+  else if (dirLayout.notice) log(dirLayout.notice);
   let dashboard: DevDashboard | null = null;
   if (opts.dashboard && dashToken) {
     try {
@@ -157,7 +178,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   // `current` is the running build and `project` the config it was built from: `.dev.vars` reloads apply both.
   let current = first;
   const apply = async (p: Project, build: WorkerBuild, vars: Record<string, string>, comps: LocalOptions["components"]) => {
-    await local.mf.setOptions(miniflareOptions(p, build, { port: Number(url.port), persist: opts.persist ?? true, vars: sessionVars(vars), ...(remote ? { remote: remote.bindings } : {}), ...(comps ? { components: comps } : {}), ...(dashToken ? { registry: true } : {}) }));
+    await local.mf.setOptions(miniflareOptions(p, build, { port: Number(url.port), persist: opts.persist ?? true, vars: sessionVars(vars), ...(remote ? { remote: remote.bindings } : {}), ...(comps ? { components: comps } : {}), ...(dashToken ? { registry: true } : {}), ...directory }));
     current = build;
     // setOptions() invalidates what getD1Database() returned: the local dashboard gets the new handle.
     if (dashboard) dashboard.setRegistry((await local.mf.getD1Database("EMBER_REGISTRY")) as unknown as DevRegistry);
