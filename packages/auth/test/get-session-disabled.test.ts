@@ -104,6 +104,13 @@ describe("/get-session disabled by a plugin's init (#217 Q12, #358)", () => {
     feedSwitch.variant = "gsDisabledByInit";
     await reboot(name);
     expect(await cvOf(name)).toBe(cvOn!.replace(/~b[\w-]{22}$/, ""));
+    // The next deploy with the plugin (Gitar on #364): the same boot decision, so the record does not change, and the
+    // status says why, which `ember deploy` prints instead of "turned on".
+    const offRecord = (await stubOf(name).authStatus()).claimsVersion;
+    await reboot(name);
+    const status = await stubOf(name).authStatus();
+    expect(status.claimsVersion).toEqual(offRecord);
+    expect(status.getSession).toEqual({ on: false, why: expect.stringMatching(/disabledPaths|output schema/) });
     await pastA();
     const own = await call(name, "feed", "/get-session", { session });
     const ownBody = await own.text();
@@ -120,8 +127,9 @@ describe("/get-session disabled by a plugin's init (#217 Q12, #358)", () => {
     // The plugin removed within reconfirmAfter: Q12 on again, a new epoch, W = 0, so the old grant is not current.
     feedSwitch.variant = "base";
     await reboot(name);
-    const status = (await stubOf(name).authStatus()).claimsVersion;
-    expect(status).toMatchObject({ cv: `${cvOn}.1`, cvW: 0, cv2: cvOn });
+    const reOn = await stubOf(name).authStatus();
+    expect(reOn.claimsVersion).toMatchObject({ cv: `${cvOn}.1`, cvW: 0, cv2: cvOn });
+    expect(reOn.getSession).toEqual({ on: true });
     await pastA();
     const again = w.full.workerStats();
     const back = await call(name, "feed-worker", "/get-session", { session, grant });

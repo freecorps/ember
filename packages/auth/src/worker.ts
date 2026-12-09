@@ -515,6 +515,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #feedKey: { raw: string; kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey; kb: CryptoKey } | null = null;
     /** Q12 (get-session-worker.md §1.2): the session fields `/get-session`'s body drops, while grants carry a body. */
     #body: { hidden: ReadonlySet<string> } | null = null;
+    /** Why this DO's boot turned Q12 off although the static settings ask for it (`authStatus().getSession.why`). */
+    #getSessionOff: string | null = null;
     /** The spill filter of `(ep, kid, from, to)`, built once per spill state (§3.3). */
     #filter: { id: string; value: Promise<AuthFeedSpill | null> } | null = null;
     /** Auth shards (§2.1): this object's index among the N, from its name (null: none of them); undefined at N = 1. */
@@ -634,6 +636,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // config's, which is all the static probe reads) disable `/get-session` or change its output. Then Q12 is off at
       // this DO: no grant body, and the claims version loses its `~b<bv>` suffix, under which no Worker serves a body,
       // not even an older grant's (review A of #364, B2). Such a request reaches Better Auth's 404, one paced call.
+      this.#getSessionOff = null;
       if (this.#body && this.#refresh) {
         let why: string | null;
         try {
@@ -641,6 +644,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         } catch (e) {
           why = `Better Auth's options could not be read (${e instanceof Error ? e.message : String(e)})`;
         }
+        this.#getSessionOff = why;
         if (why) {
           this.#body = null;
           this.#refresh = { ...this.#refresh, getSession: false, claimsVersion: withoutBodyVersion(this.#refresh.claimsVersion) };
@@ -1023,6 +1027,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         sessions: this.#liveCount.n,
         reconfirmRate: rate,
         beyondSupportedScale: rate > SUPPORTED_RECONFIRM_RATE,
+        getSession: r.getSession ? { on: true } : { on: false, ...(this.#getSessionOff ? { why: this.#getSessionOff } : {}) },
       };
     }
 

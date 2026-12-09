@@ -56,6 +56,12 @@ export interface AuthKeyStatus {
   /** Reconfirmation renewals per second over the last 10 minutes, and whether that is above 240/s (D-b22). */
   reconfirmRate?: number;
   beyondSupportedScale?: boolean;
+  /**
+   * #217 Q12: whether this Auth DO issues grant bodies (`/get-session` served in the Worker), and why not when its boot
+   * turned it off although the static settings ask for it (Better Auth's resolved options: a plugin's `init`). `ember
+   * deploy` compares against this, not the config's `~b` suffix (get-session-worker.md, Q12 as built, q12-16).
+   */
+  getSession?: { on: boolean; why?: string };
 }
 
 /**

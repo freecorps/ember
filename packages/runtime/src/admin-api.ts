@@ -1423,6 +1423,10 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
         ...(typeof s.sessions === "number" ? { sessions: s.sessions } : {}),
         ...(typeof s.reconfirmRate === "number" ? { reconfirmRate: s.reconfirmRate } : {}),
         ...(typeof s.beyondSupportedScale === "boolean" ? { beyondSupportedScale: s.beyondSupportedScale } : {}),
+        // #217 Q12: the DO's effective `/get-session` state, which its boot may turn off (a plugin's `init`).
+        ...(typeof s.getSession === "object" && s.getSession !== null && typeof s.getSession.on === "boolean"
+          ? { getSession: { on: s.getSession.on, ...(typeof s.getSession.why === "string" ? { why: s.getSession.why } : {}) } }
+          : {}),
       };
       return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder, ...refresh });
     } catch (e) {

@@ -22,7 +22,7 @@ const answering = (body: unknown, status = 200) => {
   }) as typeof fetch;
   return { f, seen };
 };
-const warn = (body: unknown, refresh: { claimsVersion: string; claimsRollout: number | "auto" }, status = 200) => {
+const warn = (body: unknown, refresh: RefreshDeployOptions, status = 200) => {
   const { f, seen } = answering(body, status);
   return claimsVersionWarnings({ url: URL_, adminToken: "t0ken", refresh, fetch: f }).then((w) => ({ w, seen }));
 };
@@ -79,6 +79,23 @@ describe("claimsVersionWarnings", () => {
     expect((await warn(body(`3~b${A}.2`), { claimsVersion: `3~b${A}`, claimsRollout: 1_000 })).w).toEqual([]);
     // A changed base with the suffix on both sides is a plain bump.
     expect((await warn(body(`3~b${A}`), { claimsVersion: `4~b${A}`, claimsRollout: "auto" })).w).toEqual([]);
+  });
+
+  it("Q12 requested, but the Auth DO's boot turns it off (a plugin's init, Gitar on #364): two deploys in a row change no claims version and print the reason, not \"turned on\"", async () => {
+    const A = "A".repeat(22);
+    const why = "a plugin's init changes /get-session's output schema";
+    // The DO records its claims version without the suffix at every boot; the build still folds `~b` in.
+    const off = (cv: string) => ({ ok: true, claimsVersion: record({ cv }), sessions: 15_000, reconfirmRate: 0, beyondSupportedScale: false, getSession: { on: false, why } });
+    const config = { claimsVersion: `3~b${A}`, claimsRollout: 1_000, getSession: { on: true } };
+    const line = `auth /get-session: Q12 requested; the Auth DO turns it off: ${why}. Every /get-session takes the Auth DO, one call each; if this deploy removes the cause, the Auth DO turns it on at its boot (docs/design/get-session-worker.md, Q12 as built, q12-16)`;
+    for (const deploy of [1, 2]) expect((await warn(off("3"), config)).w, `deploy ${deploy}`).toEqual([line]);
+    // A real bump meanwhile is compared without the suffix too: a plain bump, never a toggle.
+    expect((await warn(off("3"), { ...config, claimsVersion: `4~b${A}` })).w).toEqual([line, expect.stringMatching(/claimsVersion 3 → 4 with claimsRollout 1000 ms: 15000 live sessions/)]);
+    // The DO serves it (on): nothing to say. An older DO that reports no state: as before, the config's version.
+    expect((await warn({ ...off(`3~b${A}`), getSession: { on: true } }, config)).w).toEqual([]);
+    expect((await warn({ ...off("3"), getSession: undefined }, config)).w).toEqual([expect.stringMatching(/turned on, no rollout/)]);
+    // Q12 off in the config itself (the static probe saw it): the config's own version, no DO line.
+    expect((await warn(off("3"), { claimsVersion: "3", claimsRollout: 1_000, getSession: { on: false, why: "x" } })).w).toEqual([]);
   });
 
   it("getSessionLines: on, off with why, the hooks an opt-in skips, the ignored columns (get-session-worker.md G8, §4)", () => {
