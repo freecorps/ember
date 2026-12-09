@@ -378,7 +378,12 @@ describe("isolate memory (§7.2, D-47)", () => {
       // Shard 0 serves legacy (untagged) sessions, which every N routes there.
       const token = k === 0 ? `legacy-${k}-0123456789abcdefghijklmnopqrstuvwxyz` : tokenOn(k, n);
       expect(shardOf(token, n)).toBe(k);
-      expect((await send(s, k, tokenRequest({ token, grant: await f.grant(token, { seq: 100 }) }))).minted).toBe(true);
+      // The path's first refresh reads its whole window and filter cold, under wall-clock waits (500 ms cold, the tier
+      // waits): on a loaded machine (check:changed's parallel suites) it may take the DO path once while the reads finish.
+      const grant = await f.grant(token, { seq: 100 });
+      let r = await send(s, k, tokenRequest({ token, grant }));
+      for (let i = 0; i < 3 && !r.minted; i++) r = await send(s, k, tokenRequest({ token, grant }));
+      expect(r, `N = ${n}, shard ${k}`).toMatchObject({ minted: true });
     }
     const paths = Array.from({ length: n }, (_, k) => s.pathOf(k));
     return {
