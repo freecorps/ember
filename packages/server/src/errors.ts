@@ -69,7 +69,12 @@ export type UnavailableReason =
   /** The caller and the directory disagree on the layout or the protocol (the internal `DirectoryMismatch`). */
   | "protocol"
   /** `global:main`'s legacy catalog was retired (`"<n>+catalog"`) and this runtime cannot read the buckets. */
-  | "catalog-moved";
+  | "catalog-moved"
+  /**
+   * `ember replicas migrate`'s pause (#220, replicated-snapshots.md §11.3 step 3): a commit in `global:main` that writes a
+   * `.replicated()` table is refused until the step resumes (`retryAfterMs`); other writes and every read continue.
+   */
+  | "maintenance";
 
 /** The `data` of an `Unavailable` error raised by the runtime. */
 export interface UnavailableData {

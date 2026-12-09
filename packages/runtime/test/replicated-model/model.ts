@@ -682,7 +682,7 @@ export interface Result {
 }
 
 /** cyrb53's two lanes: a 64-bit key per canonical state (hash compaction, as packages/auth/test/refresh-model). */
-function hash64(str: string): string {
+export function hash64(str: string): string {
   let h1 = 0xdeadbeef;
   let h2 = 0x41c6ce57;
   for (let i = 0; i < str.length; i++) {

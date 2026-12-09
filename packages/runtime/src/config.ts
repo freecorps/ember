@@ -135,9 +135,11 @@ export interface EmberAuthHook {
 /** A replication source as the admin endpoints reach it (the `Auth` class wrapped by `authOutbox().wrap`). */
 export interface ReplicationSourceRpc {
   /** Resync one target shard from the source's current rows, or every target (`null`). */
-  replicaResync(shard: string | null): Promise<{ ok: true; targets: number } | { ok: false; error: string }>;
+  replicaResync(shard: string | null): Promise<{ ok: true; targets: number | null } | { ok: false; error: string }>;
   /** Backlog and per-target state (`shard`: just that one). */
   replicaStatus(shard?: string): Promise<unknown>;
+  /** `global:main` only (#220 slice 3): `ember replicas migrate`'s steps (`Shard.replicaMigration`). */
+  replicaMigration?(op: { status: true } | { pause: true } | { resume: true; lineage?: [number, string] } | { abort: true } | { verify: true }): Promise<{ ok: true; [k: string]: unknown } | { ok: false; code: string; message: string }>;
 }
 
 /**
@@ -257,15 +259,21 @@ export interface EmberEnv {
   EMBER_FILES?: R2Bucket;
   /**
    * The replicated tables' bucket of the pull layout (#220, docs/design/replicated-snapshots.md D-r4). Read only by
-   * `global:main`'s publisher and the targets' pulls, and only under the test flag until slice 3: a deployed Worker
-   * ignores it. Never in app or component code's `ctx.env` (`appEnv`, D-r18).
+   * `global:main`'s publisher and the targets' pulls, and only with `EMBER_REPLICAS_LAYOUT`. Never in app or component
+   * code's `ctx.env` (`appEnv`, D-r18).
    */
   EMBER_REPLICAS?: R2Bucket;
+  /**
+   * The replicated layout `ember deploy` sends with the bucket (#220 slice 3, D-73): `"pull"` (a pull-layout
+   * environment: `global:main` commits the layout at boot) or `"migrating"` (`ember replicas migrate`'s deploy: the
+   * publisher runs beside push until the migration commits). Any other value, or none: today's push.
+   */
+  EMBER_REPLICAS_LAYOUT?: string;
   [k: string]: unknown;
 }
 
 const appEnvs = new WeakMap<object, Record<string, unknown>>();
-const INTERNAL_BINDINGS: ReadonlySet<PropertyKey> = new Set(["EMBER_REPLICAS"]);
+const INTERNAL_BINDINGS: ReadonlySet<PropertyKey> = new Set(["EMBER_REPLICAS", "EMBER_REPLICAS_LAYOUT"]);
 const hideInternal: ProxyHandler<Record<string, unknown>> = {
   get: (t, k, r) => (INTERNAL_BINDINGS.has(k) ? undefined : Reflect.get(t, k, r)),
   has: (t, k) => !INTERNAL_BINDINGS.has(k) && Reflect.has(t, k),
@@ -274,7 +282,8 @@ const hideInternal: ProxyHandler<Record<string, unknown>> = {
 };
 
 /**
- * The env app and component code sees (`ctx.env`, `onError`'s): the runtime's internal bindings left out. One `put` of
+ * The env app and component code sees (`ctx.env`, `onError`'s): the runtime's internal bindings (`EMBER_REPLICAS`, and
+ * since #220 slice 3 `EMBER_REPLICAS_LAYOUT`, D-73) left out. One `put` of
  * `EMBER_REPLICAS`' head would rewrite every target's replicated tables, so no action may hold it (D-r18, m6). Always a
  * live view over `env` (memoized per object), never `env` itself: a binding set or changed on it later is seen, and the
  * internal one never, even one bound after the view was handed out.
@@ -283,6 +292,12 @@ export function appEnv(env: Record<string, unknown>): Record<string, unknown> {
   let out = appEnvs.get(env);
   if (!out) appEnvs.set(env, (out = new Proxy(env, hideInternal)));
   return out;
+}
+
+/** `EMBER_REPLICAS_LAYOUT` read (D-73): `"pull"`, `"migrating"`, or null (push). */
+export function replicasLayoutOf(env: object): "pull" | "migrating" | null {
+  const v = (env as { EMBER_REPLICAS_LAYOUT?: unknown }).EMBER_REPLICAS_LAYOUT;
+  return v === "pull" || v === "migrating" ? v : null;
 }
 
 let current: EmberConfig | null = null;

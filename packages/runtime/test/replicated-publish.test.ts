@@ -332,6 +332,7 @@ describe("intent before every PUT (I-r2)", () => {
     await inBox(async (w) => {
       let fail = false;
       const p = new Publisher({ bucket: w.bucket, db: w.driver, manifest: () => schema.manifest, now: w.now, graceMs: 0, beforeHeadPut: async () => (fail ? Promise.reject(new Error("before the head")) : undefined) });
+      p.commitLayout();
       w.put("rates", { base: "A", rate: 1 });
       await turn(p);
       w.put("rates", { base: "B", rate: 2 });
@@ -675,6 +676,8 @@ describe("a snapshot turn's memory (review M2)", () => {
       // A new lineage: every group needs a snapshot. Groups in order: org (rates, plans), user (rates, perks), * (rates).
       const t1: TurnResult = await turn(p);
       expect(t1).toMatchObject({ snapshots: 2, deferred: 1, tableReads: 2 });
+      // The migration's verify (§11.3 step 5) waits for the deferred group's snapshot, not a mismatch (review A-m1).
+      expect(await p.verify()).toEqual({ ready: false, reason: `group ${gOf("user")}'s snapshot is pending (a later turn writes it)`, lineage: w.bucket.head_().tl });
       expect(t1.heldBytes).toBe(weight(w, "rates") + weight(w, "plans"));
       expect(Object.keys(w.bucket.head_().groups).sort()).toEqual([gOf("org"), gOf("room")].sort());
       // Due at once; a restart (a new incarnation) resumes where the last turn stopped, holding no more than one turn.
@@ -712,6 +715,10 @@ describe("a group above the cap after a deploy (review m4)", () => {
       expect(t).toMatchObject({ snapshots: 2, tableReads: 2 }); // rates and perks; `plans` is counted, never read
       expect(Object.keys(w.bucket.head_().groups).sort()).toEqual([gOf("user"), gOf("room")].sort());
       expect(p.status().oversize).toEqual([{ g: gOf("org"), tables: ["rates", "plans"], rows: 3, bytes: null, maxRows: 2, maxBytes: GROUP_MAX_BYTES }]);
+      // The verify reports it (r2 null, no match) instead of waiting for a snapshot no turn writes (review A-m1).
+      const ver = await p.verify();
+      expect(ver).toMatchObject({ ready: true, match: false });
+      expect(ver.ready && ver.groups.find((g) => g.g === gOf("org"))).toMatchObject({ r2: null, match: false });
       // Back under the cap: picked up at the hourly check, not before.
       w.run("w:del", { id: String(w.sql(`SELECT _id FROM plans LIMIT 1`)[0]!._id) });
       await turn(p);

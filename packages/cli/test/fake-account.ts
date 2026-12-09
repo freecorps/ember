@@ -25,6 +25,8 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
   const workers = new Set<string>();
   const settings = new Map<string, any>();
   const state = { failSettings: false, failDeployments: 0 };
+  /** R2 buckets by name (`ember deploy`'s replicas bucket); `r2.disabled`: R2 not enabled on the account (creation fails). */
+  const r2 = { buckets: new Set<string>(), disabled: false };
   /**
    * With `versions`: every upload is a version (`GET .../versions/{id}` → `resources.bindings`), a Script PUT also
    * deploys it at 100%, `POST .../deployments` sets the active deployment (its `created_on` from `clock`, Cloudflare's
@@ -233,9 +235,17 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
         return ok({});
       }
     }
-    // No R2 bucket (destroy's files cleanup): the notification delete is a no-op, the bucket is not there.
+    // R2 buckets: only the ones a test or a deploy created exist (destroy's files cleanup finds none).
     if (method === "DELETE" && path.startsWith("/event_notifications/r2/")) return ok(null);
-    if (method === "DELETE" && path.startsWith("/r2/buckets/")) return fail(404, 10006, "The specified bucket does not exist.");
+    const B = path.match(/^\/r2\/buckets\/([^/]+)$/);
+    if (B && method === "GET") return r2.buckets.has(B[1]!) ? ok({ name: B[1] }) : fail(404, 10006, "The specified bucket does not exist.");
+    if (B && method === "DELETE") return r2.buckets.delete(B[1]!) ? ok(null) : fail(404, 10006, "The specified bucket does not exist.");
+    if (method === "POST" && path === "/r2/buckets") {
+      if (r2.disabled) return fail(403, 10042, "Please enable R2 through the Cloudflare Dashboard.");
+      if (r2.buckets.has(call.json.name)) return fail(409, 10004, "The bucket you tried to create already exists, and you own it.");
+      r2.buckets.add(call.json.name);
+      return ok({ name: call.json.name });
+    }
     // Nothing else provisioned (destroy looks for these).
     if (method === "GET" && (path.startsWith("/vectorize/") || path.startsWith("/ai-search/") || path.startsWith("/autorag/"))) return ok([]);
     if (method === "GET" && path === "/access/organizations") return access.team ? ok({ auth_domain: access.team }) : fail(404, 12130, "no organization");
@@ -250,7 +260,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
   }) as typeof fetch;
   const client = new CfClient({ accountId: "acc", token: "t", fetch: fetchImpl, sleep: async () => {} });
   return {
-    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState, versionsOf, versionSecrets, deployments, history, deployNow, addVersion, clock, nsIds,
+    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState, versionsOf, versionSecrets, deployments, history, deployNow, addVersion, clock, nsIds, r2,
     get failSettings() { return state.failSettings; },
     set failSettings(v: boolean) { state.failSettings = v; },
     get failDeployments() { return state.failDeployments; },

@@ -629,10 +629,16 @@ export function replicatedTargets(m: Pick<SchemaManifest, "tables">, shardsByKin
   });
 }
 
-/** What `ember deploy` prints about the replicated tables (`warning`: very many targets). */
-export function replicatedDeployNotes(m: Pick<SchemaManifest, "tables">, shardsByKind: Record<string, number>): Array<{ warning: boolean; text: string }> {
+/**
+ * What `ember deploy` prints about the replicated tables (`warning`: very many targets). `layout` `"pull"` (#220 slice 3,
+ * replicated-snapshots.md §11.4 row 7): a write costs one debounced publish to R2, whatever the targets.
+ */
+export function replicatedDeployNotes(m: Pick<SchemaManifest, "tables">, shardsByKind: Record<string, number>, layout: "push" | "pull" = "push"): Array<{ warning: boolean; text: string }> {
   return replicatedTargets(m, shardsByKind).map(({ table, to, targets }) => {
     const where = to ? `the ${to.map((k) => `"${k}"`).join(", ")} shards` : "every shard";
+    if (layout === "pull") {
+      return { warning: false, text: `${table} is .replicated() to ${where} (pull layout): each write costs one publish in ${REPLICATED_SOURCE}, whatever the number of target shards (${targets} in the catalog); targets see it within 33 s` };
+    }
     const many = targets >= REPLICATED_MANY_TARGETS;
     return {
       warning: many,

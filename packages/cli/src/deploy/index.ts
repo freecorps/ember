@@ -29,6 +29,7 @@ export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
 import { E2eeCoverageError, e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
 import { claimsVersionWarnings, getSessionLines } from "./claims.ts";
 import { checkCredentialUrl } from "../secure-url.ts";
+import { decideReplicasLayout, ensureReplicasBucket, isReplicasReserved, readMigrationStep, readPreviousReplicated, readReplicasLayout, readReplicasPause, readReplicasStatus, replicasBucketName, ReplicasFloorError, type ReplicasDecision } from "./replicas.ts";
 
 export * from "./plan.ts";
 export { waitForShards, MigrationRefusedError, type WaitOptions, type ShardStatus } from "./wait.ts";
@@ -59,6 +60,7 @@ export * from "./schema-history.ts";
 export * from "./files.ts";
 export * from "./ai.ts";
 export * from "./partitions.ts";
+export * from "./replicas.ts";
 
 export { D1Registry, noopRegistry, RegistryConflictError, type ProjectRegistry } from "../registry.ts";
 
@@ -144,6 +146,12 @@ export interface DeployOptions {
    * the registry's instance in any layout.
    */
   directory?: { holder: string; bundleHash: string; secretsOnly?: true };
+  /**
+   * `ember replicas migrate`'s deploys (replicas-migrate.ts, §11.3): under the same registry lock (`dir_op`, operation
+   * `replicas-migrate`) held by `holder`, of the deployed version's bundle (`bundleHash`), with the layout `migrating`
+   * (step 4: the binding, the publisher beside push) or none (`--abort`: back to push).
+   */
+  replicas?: { holder: string; bundleHash: string; layout: "migrating" | null };
 }
 
 /**
@@ -198,6 +206,8 @@ export interface DeployResult {
    * consumers added, and the removed partitions deleted or kept (still draining).
    */
   queues?: { partitions: number; created: string[]; consumers: string[]; deleted: string[]; kept: PruneResult["kept"] };
+  /** `.replicated()` tables (D-73): the layout this deploy sent (null: push) and why, and the bucket when bound. */
+  replicas?: { layout: "pull" | "migrating" | null; reason: string; note?: string; bucket?: string; created?: boolean };
 }
 
 /** `ember deploy`'s exit code: 1 for a dry run that found a schema rollback without --allow-schema-rollback. */
@@ -357,6 +367,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   if (dirVars.length) throw new Error(`ember.json vars: ${dirVars.join(", ")} ${dirVars.length === 1 ? "is a name" : "are names"} the shard catalog reserves (the EMBER_DIR prefix and EMBER_INSTANCE_ID are reserved for the secrets ember deploy writes; a var with a secret's name deletes the secret); rename or remove ${dirVars.length === 1 ? "it" : "them"}`);
   const partVars = Object.keys(env.config.vars ?? {}).filter(isPartitionReserved);
   if (partVars.length) throw new Error(`ember.json vars: ${partVars.join(", ")} ${partVars.length === 1 ? "is a name" : "are names"} ember deploy reserves for the queue partitions ("queues.partitions"); rename or remove ${partVars.length === 1 ? "it" : "them"}`);
+  const repVars = Object.keys(env.config.vars ?? {}).filter(isReplicasReserved);
+  if (repVars.length) throw new Error(`ember.json vars: ${repVars.join(", ")} ${repVars.length === 1 ? "is a name" : "are names"} ember deploy sets for .replicated() tables' pull layout (the bucket and the layout); remove ${repVars.length === 1 ? "it" : "them"}`);
+  if (opts.directory && opts.replicas) throw new Error("internal: a deploy runs for one locked operation at most");
   const schemaHasE2ee = Object.values(((prepared.schema as { tables?: Record<string, { e2ee?: unknown }> } | undefined)?.tables ?? {})).some((t) => !!t.e2ee);
   const localAuth = build.auth?.kind === "local";
   const authCfg = authSettings(project, env.name);
@@ -512,6 +525,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     return schemaCheck(registry, worker);
   };
 
+  const schemaTables = ((prepared.schema as { tables?: Record<string, TableManifest> } | undefined)?.tables ?? {}) as Record<string, TableManifest>;
+  const schemaReplicated = Object.values(schemaTables).some((t) => t.replicated);
+
   if (opts.dryRun) {
     // No API calls: the plan assumes the Worker does not exist yet (the real run fetches the current state).
     const none: CurrentState = { exists: false, provisionedClasses: [], activeVersions: [], secrets: [] };
@@ -522,6 +538,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     printPlan(plan, build, log, true);
     const notVars = missingEnv(prepared.env ?? [], Object.keys(metaInput.vars ?? {}));
     if (notVars.length) log(`  env: ${notVars.join(", ")} (defineApp({ env })) not in ember.json vars; a real deploy checks the Worker's secrets for ${notVars.length === 1 ? "it" : "them"}`);
+    // `.replicated()` tables: the layout, its bucket and the floor need global:main's status and R2, which a dry run does
+    // not touch: the real deploy decides them (and refuses there, before uploading, when the floor says so).
+    if (schemaReplicated) log("  replicas: the layout is decided by the real deploy (it reads the registry and global:main, and creates the R2 bucket)");
     const schemaHistory = await dryRunSchemaHistory();
     reportSchemaHistory(schemaHistory, true);
     return { plan, versionId: null, url: null, dryRun: true, ...(schemaHistory ? { schemaHistory } : {}) };
@@ -550,20 +569,6 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     }
   }
 
-  // `.replicated()` tables (PLAN §22 L5): each write costs one delivery per target shard; say how many the catalog has.
-  const schemaTables = ((prepared.schema as { tables?: Record<string, TableManifest> } | undefined)?.tables ?? {}) as Record<string, TableManifest>;
-  if (Object.values(schemaTables).some((t) => t.replicated)) {
-    let byKind: Record<string, number> = {};
-    if ("exec" in registry) {
-      try {
-        const rows = await (registry as unknown as SsoRegistry).exec("SELECT kind, COUNT(*) AS n FROM shards WHERE project = ? AND env = ? GROUP BY kind", c.project, env.name);
-        byKind = Object.fromEntries(rows.map((r) => [String(r.kind), Number(r.n)]));
-      } catch {
-        // the catalog is advisory here
-      }
-    }
-    for (const n of replicatedDeployNotes({ tables: schemaTables }, byKind)) log(`  ${n.warning ? "warning" : "note"}: ${n.text}`);
-  }
 
   const current = await fetchCurrentState(client, worker, managesSettings ? { settings: true } : {});
   // `ember env`: a name is a secret (on the Worker) or a var (ember.json), never both.
@@ -730,11 +735,68 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     if (!authUrl) throw new Error(`auth: no public URL for ${worker} (no workers.dev subdomain): set "auth": { "url": ... } in ember.json`);
     authUrl = authUrl.replace(/\/+$/, "");
   }
+  // `.replicated()` tables (D-73, §11): the layout this deploy sends, decided before anything is created or uploaded
+  // (the floor refuses here); then the bucket, and the cost notes (PLAN §22 L5) for the layout it runs.
+  const repReg = "exec" in registry ? (registry as unknown as SsoRegistry) : null;
+  const rexec = repReg ? (sql: string, ...p: unknown[]) => repReg.exec(sql, ...p) : null;
+  let replicas: ReplicasDecision & { bucket?: string; created?: boolean } = { layout: null, reason: "no .replicated() tables" };
+  if (schemaReplicated || opts.replicas || rexec) {
+    const registryLayout = rexec ? await readReplicasLayout(rexec, c.project, env.name) : null;
+    if (schemaReplicated || opts.replicas || registryLayout) {
+      const previous = rexec ? await readPreviousReplicated(rexec, c.project, env.name, current.exists) : current.exists ? null : false;
+      // An `ember replicas migrate` on record (its own deploys aside): unfinished (its lock broken with --unlock), its
+      // `rep_layout` (written before the resume, review A-M2) cannot tell whether the resume committed, so only
+      // global:main's answer decides; ended, a pause a restore brought back is reported (review A-m6).
+      const migration = rexec && !opts.replicas ? await readMigrationStep(rexec, c.project, env.name) : null;
+      const unfinished = migration !== null && migration !== "done" && migration !== "aborted" ? migration : null;
+      // global:main's status on an existing Worker unless the registry records the committed layout (with no migration
+      // left unfinished) or that no deploy had replicated tables: it reports a commit the registry missed (the floor)
+      // and tells an older CLI's deploys.
+      const readStatus = current.exists && (unfinished !== null || (registryLayout !== "pull" && (previous !== false || !rexec)));
+      const statusUrl = (readStatus || migration !== null) && adminToken ? (opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain())) : null;
+      const status = readStatus && statusUrl && adminToken ? await readReplicasStatus({ url: statusUrl, adminToken, env: env.name, ...(opts.fetch ? { fetch: opts.fetch } : {}) }) : null;
+      if (unfinished) {
+        if (status?.layout !== "pull") throw new ReplicasFloorError(`${env.name}: ember replicas migrate did not finish (step ${unfinished}) and global:main ${status ? `reports the ${status.layout ?? "push"} layout` : "could not be read"}: finish it with \`ember replicas migrate --env ${env.name} --yes\` or undo it with \`--abort --yes\` before deploying; nothing was uploaded`);
+        log(`  warning: ember replicas migrate did not record its end (step ${unfinished}), and global:main reports the pull layout committed: this deploy keeps pull; run \`ember replicas migrate --env ${env.name} --yes\` to record it (it clears the pause if one is left)`);
+      } else if (migration !== null && statusUrl && adminToken) {
+        const paused = await readReplicasPause({ url: statusUrl, adminToken, env: env.name, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
+        if (paused) log(`  warning: replicated writes in ${env.name} are paused (since ${new Date(paused.at).toISOString()}, ${paused.refused} commit attempt(s) refused) although ember replicas migrate ${migration === "done" ? "finished" : "was aborted"} (a restore of global:main into its window?): ${migration === "done" ? "global:main clears it at boot when R2's marked head is of the lineage the migration verified; otherwise verify, then resume: POST /api/_ember/replicas/migration/verify, then POST /api/_ember/replicas/migration { resume: true }" : `clear it with \`ember replicas migrate --env ${env.name} --abort --yes\``}`);
+      }
+      replicas = decideReplicasLayout({ schemaReplicated, registryLayout, runtimeSupports: (build.replicasLayout ?? 0) >= 1, ...(opts.replicas ? { migrate: { layout: opts.replicas.layout } } : {}), previous, status, workerExists: current.exists }, env.name);
+      if (replicas.layout) {
+        const bucket = replicasBucketName(c.project, env.name);
+        const got = await ensureReplicasBucket(client, bucket);
+        if (typeof got === "object") {
+          // A new environment without R2 stays on push (D-73 Q3); a committed layout or migrate's deploy cannot.
+          if (replicas.fresh) {
+            log(`  warning: R2 is not available to this token (${got.unavailable}): .replicated() tables stay on push; enable R2 and run \`ember replicas migrate --env ${env.name} --yes\``);
+            replicas = { layout: null, reason: "push (no R2)" };
+          } else throw new Error(`the R2 bucket ${bucket} (.replicated() tables, ${replicas.reason}) could not be created: ${got.unavailable}; nothing was uploaded`);
+        } else {
+          replicas = { ...replicas, bucket, created: got === "created" };
+          log(`  replicas: ${replicas.layout} layout (${replicas.reason}); bucket ${bucket}${got === "created" ? " (created)" : ""}`);
+        }
+      }
+      if (replicas.note) log(`  note: ${replicas.note}`);
+    }
+  }
+  if (schemaReplicated) {
+    let byKind: Record<string, number> = {};
+    if (repReg) {
+      try {
+        const rows = await repReg.exec("SELECT kind, COUNT(*) AS n FROM shards WHERE project = ? AND env = ? GROUP BY kind", c.project, env.name);
+        byKind = Object.fromEntries(rows.map((r) => [String(r.kind), Number(r.n)]));
+      } catch {
+        // the catalog is advisory here
+      }
+    }
+    for (const n of replicatedDeployNotes({ tables: schemaTables }, byKind, replicas.layout === "pull" ? "pull" : "push")) log(`  ${n.warning ? "warning" : "note"}: ${n.text}`);
+  }
   const { input: authed, generated } = withAuth(metaInput, current, authUrl ?? "");
   if (filesOn && !workersDev) workersDev = await subdomain();
   const { input, credentials: filesCreds } = await withFiles(authed, current, workersDev, client);
   const authJwks = localAuth && !(current.secrets ?? []).includes("EMBER_AUTH_JWKS");
-  const { metadata, createdClasses } = buildMetadata({ ...input, ...draining, provisionedClasses: current.provisionedClasses });
+  const { metadata, createdClasses } = buildMetadata({ ...input, ...draining, ...(replicas.layout ? { replicas: replicas.layout } : {}), provisionedClasses: current.provisionedClasses });
   const plan = planDeploy({ worker, current, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
   // Whether the deploy leaves the new version sharing traffic (a gradual split), not merely whether `--gradual` was
   // passed: `planDeploy` deploys at 100% when it ignores the flag (a first deploy, an exports change, `--gradual 100`).
@@ -774,6 +836,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // step runs, a bucketed environment's secrets added to the upload, and the post-deploy verification once code is
   // live, whatever a later step did.
   let dir: DirectoryDeploy | null = null;
+  // A migration's deploy (the directory's or the replicated tables'): the lock it runs under and the bundle it ships.
+  const locked = opts.directory ?? opts.replicas;
   const verifyDir = () => (live ? dir?.verify() : undefined);
   try {
     if ("exec" in registry) {
@@ -795,7 +859,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         worker,
         bundleProtocol: build.directoryProtocol ?? null,
         gradual: opts.gradual !== undefined,
-        ...(opts.directory ? { holder: opts.directory.holder } : {}),
+        ...(locked ? { holder: locked.holder } : {}),
         want: resolveDirectory(project, env.name),
         readVersion: versionDirectoryReader({ worker, adminToken, url: dirUrl, ...(opts.fetch ? { fetch: opts.fetch } : {}) }),
         // The recreation check (catalog §7.3, slice 4b3): the Worker as read above; its data flags only when needed.
@@ -815,10 +879,10 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       });
       for (const [name, text] of Object.entries(dir.secrets)) metadata.bindings.push({ type: "secret_text", name, text });
     }
-    if (opts.directory) {
-      if (!("exec" in registry)) throw new Error("internal: a directory migration's deploy needs the registry");
-      if (opts.gradual !== undefined) throw new Error("internal: a directory migration deploys to 100%");
-      if (build.sha256 !== opts.directory.bundleHash) throw new Error(`the bundle built here (${build.sha256.slice(0, 12)}) is not the deployed version's (${opts.directory.bundleHash.slice(0, 12)}); nothing was uploaded`);
+    if (locked) {
+      if (!("exec" in registry)) throw new Error("internal: a migration's deploy needs the registry");
+      if (opts.gradual !== undefined) throw new Error("internal: a migration deploys to 100%");
+      if (build.sha256 !== locked.bundleHash) throw new Error(`the bundle built here (${build.sha256.slice(0, 12)}) is not the deployed version's (${locked.bundleHash.slice(0, 12)}); nothing was uploaded`);
     }
     for (const step of plan.steps) {
       switch (step.kind) {
@@ -856,7 +920,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
             if (latest === null) throw new Error(`cannot read the Worker's latest version to check ${versionId} is still the latest upload: ${before}`);
             if (latest !== versionId) throw new Error(`another version was uploaded after ${versionId}: ${before}`);
           };
-          if (opts.directory) await stillLatest(false);
+          if (locked) await stillLatest(false);
           const body = { strategy: "percentage", versions, annotations: { "workers/message": message.slice(0, 100) } };
           await client.call(step.method, step.path, body);
           log(`  deployed ${versions.map((v) => `${v.version_id.slice(0, 8)}@${v.percentage}%`).join(" + ")}`);
@@ -865,15 +929,16 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           // another tool deployed meanwhile is never overwritten), then stop and report. Null (an unreadable list, or a
           // split another deploy made) is sent again too: re-deploying the same version is harmless, and it undoes a
           // split. Still null after it: its own message, never "another deploy ran".
-          if (opts.directory) {
+          if (locked) {
             let active = await activeVersion(client, worker);
             if (active !== versionId) {
               await stillLatest(true);
               await client.call(step.method, step.path, body);
               active = await activeVersion(client, worker);
             }
-            if (active === null) throw new Error(`cannot tell which single version is deployed after deploying ${versionId} twice (the deployments list is unreadable or split): the migration stops; check \`ember shards directory status\` and re-run migrate`);
-            if (active !== versionId) throw new Error(`${versionId} is not the deployed version after deploying it twice (another deploy ran meanwhile): the migration stops; check \`ember shards directory status\` and re-run migrate`);
+            const statusCmd = opts.replicas ? `ember replicas migrate --env ${env.name} --dry-run` : "ember shards directory status";
+            if (active === null) throw new Error(`cannot tell which single version is deployed after deploying ${versionId} twice (the deployments list is unreadable or split): the migration stops; check \`${statusCmd}\` and re-run migrate`);
+            if (active !== versionId) throw new Error(`${versionId} is not the deployed version after deploying it twice (another deploy ran meanwhile): the migration stops; check \`${statusCmd}\` and re-run migrate`);
           }
           break;
         }
@@ -979,7 +1044,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           break;
         }
         case "registry":
-          await registry.recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256 });
+          await registry.recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256, replicated: schemaReplicated, ...(replicas.layout === "pull" ? { replicasLayout: "pull" as const } : {}) });
           if (ssoLink && "exec" in registry) {
             await (registry as unknown as SsoRegistry).exec(
               "INSERT INTO auth_links (project, env, identity_project, identity_url, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (project, env) DO UPDATE SET identity_project = excluded.identity_project, identity_url = excluded.identity_url",
@@ -1000,7 +1065,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     await verifyDir();
     if (live && !recorded) {
       await registry
-        .recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256 })
+        .recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256, replicated: schemaReplicated, ...(replicas.layout === "pull" ? { replicasLayout: "pull" as const } : {}) })
         .then(() => registry.databaseId && log(`  registry: recorded ${c.project}/${env.name} (the new version is live; a later step failed)`))
         // The live version's `dir_deployments` row too (review A on #365, m4): it anchors a loss's holding period.
         .then(() => dir?.recorded(versionId, { split: splitDeploy() }))
@@ -1026,9 +1091,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
     };
     const shards = await waitForShards(w);
-    return { plan, versionId, url, dryRun: false, shards, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}) };
+    return { plan, versionId, url, dryRun: false, shards, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
   }
-  return { plan, versionId, url, dryRun: false, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}) };
+  return { plan, versionId, url, dryRun: false, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
 }
 
 

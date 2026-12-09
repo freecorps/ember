@@ -1,0 +1,57 @@
+{
+  "tag": "replicated-rr2-fake",
+  "mode": "fake",
+  "params": {
+    "TARGETS": 40,
+    "SUBS": 4,
+    "WRITES": 3,
+    "WRITE_GAP_MS": 40000,
+    "ACTIVE_MS": 5000,
+    "NOISE_MS": 1000,
+    "POLL_CHUNK": 20
+  },
+  "startedAt": "2026-12-09T09:23:40.524Z",
+  "budget": {
+    "driveMs": 240000,
+    "polls": 96,
+    "failedReads": 49,
+    "used": {
+      "driveMs": 120967,
+      "polls": 48,
+      "failedReads": 0
+    },
+    "stopped": null
+  },
+  "c1": {
+    "rowsWrittenPerWrite": {
+      "beforeTargets": 9,
+      "after": 9,
+      "equal": true
+    },
+    "pushTargets": 0,
+    "layout": "pull",
+    "lineageDigest": "508a2c464174c2c1944691949ea2f273acda26a6165fc104045eae29d9e4522d"
+  },
+  "c2": {
+    "pairs": 120,
+    "seen": 120,
+    "missed": 0,
+    "failedReads": 0,
+    "p50": 20127,
+    "p99": 25194,
+    "max": 25194,
+    "withinBound": 120,
+    "subscribers": {
+      "pairs": 12,
+      "seen": 12,
+      "missed": 0,
+      "p50": 20095,
+      "p99": 25192,
+      "max": 25192
+    },
+    "noiseWrites": 119
+  },
+  "ok": true,
+  "endedAt": "2026-12-09T09:25:46.868Z",
+  "logDigest": "3f250eeae3ec016f12e5e8190c9266eed60d5a05a5467b57293d7c8d9fe4494d"
+}

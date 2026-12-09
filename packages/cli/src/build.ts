@@ -40,7 +40,17 @@ export function runtimeDirectoryProtocol(projectDir: string, cliRoot: string = C
   return Number.isSafeInteger(p) && (p as number) > 0 ? (p as number) : null;
 }
 
-type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown } };
+/**
+ * The replicated tables' layout version of the `@freecorps/ember-runtime` the bundle gets (#220 slice 3, the layout
+ * floor of docs/design/replicated-snapshots.md §11.2): its package.json `"ember": { "replicasLayout": n }`, set from
+ * the first runtime with the pull layout on. Null: no pull support (an older runtime, or none found).
+ */
+export function runtimeReplicasLayout(projectDir: string, cliRoot: string = CLI_ROOT): number | null {
+  const p = packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.replicasLayout;
+  return Number.isSafeInteger(p) && (p as number) > 0 ? (p as number) : null;
+}
+
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown } };
 
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
 function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {
@@ -567,6 +577,8 @@ export interface WorkerBuild {
   authRefreshNotes?: string[];
   /** The bundled runtime's directory protocol (`runtimeDirectoryProtocol`); null or absent: no bucket support. */
   directoryProtocol?: number | null;
+  /** The bundled runtime's replicated tables' layout version (`runtimeReplicasLayout`); null or absent: push only. */
+  replicasLayout?: number | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
 }
@@ -736,6 +748,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     ...(authRefreshMissing ? { authRefreshMissing } : {}),
     ...(authRefreshNotes.length ? { authRefreshNotes } : {}),
     directoryProtocol: runtimeDirectoryProtocol(project.dir),
+    replicasLayout: runtimeReplicasLayout(project.dir),
     metafile: result.metafile,
   };
 }

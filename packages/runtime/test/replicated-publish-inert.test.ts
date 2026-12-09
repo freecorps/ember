@@ -2,7 +2,9 @@
 // the `runtime` project builds without `__EMBER_REPLICAS_TEST__`, as a deployed Worker does, and binds `EMBER_REPLICAS`
 // (wrangler.test.jsonc). `global:main` with `.replicated()` tables must then run today's push path only: nothing is
 // written to the bucket, no publisher table exists, the push drain delivers to a target, the admin status has no
-// `publish` and capabilities do not list `replicas/publish`. The flag-on behaviour: replicated-publish-shard.test.ts.
+// `publish`. Since #220 slice 3 the layout decides, not the flag: a binding without `EMBER_REPLICAS_LAYOUT` (an
+// environment `ember replicas migrate` has not moved) is this push path; the capabilities list `replicas/publish`
+// (level 31) since the shipped build serves it where the layout is. The flag-on behaviour: replicated-publish-shard.test.ts.
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defineSchema, defineShard, defineTable, mutation, query, v, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
@@ -120,11 +122,11 @@ describe("without the test flag (the build that ships)", () => {
     expect(meta).toEqual([]);
   });
 
-  it("the admin status has no `publish`, and capabilities do not list `replicas/publish`", async () => {
+  it("the admin status has no `publish` without the layout (capabilities list `replicas/publish` since level 31)", async () => {
     const status = (await call("/api/_ember/replicas?source=global:main")) as { ok: boolean; sources: Record<string, Record<string, unknown>> };
     expect(status.ok).toBe(true);
     expect(status.sources["global:main"]).not.toHaveProperty("publish");
     const caps = (await call("/api/_ember/capabilities")) as { features: string[] };
-    expect(caps.features).not.toContain("replicas/publish");
+    expect(caps.features).toContain("replicas/publish");
   });
 });

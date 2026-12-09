@@ -49,6 +49,10 @@ export const DIRECTORY_COLUMNS: ReadonlyArray<readonly [table: "environments" | 
   ["environments", "shard_ns_id", "TEXT", "not recorded yet: unknown, never different"],
   ["environments", "worker_created_at", "INTEGER", "not read (warning only)"],
   ["deployments", "bundle_hash", "TEXT", "not recorded (an upload by another tool)"],
+  // `.replicated()` tables' layout (#220 slice 3, deploy/replicas.ts, replicas-migrate.ts; D-73).
+  ["environments", "rep_layout", "TEXT", "push: the environment never committed the pull layout"],
+  ["environments", "rep_migrate", "TEXT", "never migrated (JSON: ember replicas migrate's steps, bookmark, pause, verify)"],
+  ["deployments", "replicated", "INTEGER", "not recorded (an older CLI): unknown whether the deploy had .replicated() tables"],
 ];
 
 /**

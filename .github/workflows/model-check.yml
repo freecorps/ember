@@ -55,7 +55,7 @@ jobs:
       fail-fast: false
       matrix:
         # JOBS in packages/runtime/test/replicated-model/job.ts.
-        job: [core, push, push-restore, push-lineage, push-drain, masked-14, masked-17, masked-22]
+        job: [core, push, push-restore, push-lineage, push-drain, masked-14, masked-17, masked-22, migrate]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup

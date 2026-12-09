@@ -6,6 +6,7 @@ import {
   errorInfo,
   kindReceivesReplicated,
   replicatedGroupOf,
+  replicatedGroups,
   replicatedTargets,
   replicatedWriteAdvice,
   REPLICATED_SOURCE,
@@ -88,6 +89,7 @@ import {
   indexEnv,
   indexOverlay,
   isValidShardName,
+  replicasLayoutOf,
   type ActionJobMessage,
   type ActionQueue,
   type EmberConfig,
@@ -116,6 +118,7 @@ import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
   BROADCAST_MAX_ATTEMPTS,
+  currentSeq,
   drainBroadcast,
   ensureBroadcastTables,
   listDirectory,
@@ -129,7 +132,7 @@ import {
   syncBroadcastTargets,
 } from "./replicated.ts";
 import { REPLICA_APPLY_FN } from "./replication.ts";
-import { Publisher, REPLICAS_TEST_FLAG, replicasTest } from "./replicated-publish.ts";
+import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
@@ -147,6 +150,8 @@ function deployVersionId(env: EmberEnv): string | null {
 }
 
 const HOUR = 3_600_000;
+/** The pull layout deletes the old push targets in pages of this many rows, one per alarm turn (§7.2). */
+const PUSH_ROWS_PAGE = 10_000;
 /**
  * A refused shard (`refused`: a refused migration, or `RuntimeSchemaTooNew`) re-arms the alarm that woke it at least
  * this far ahead, without running anything (see `alarm`): once a fixed deploy serves the shard, the next turn runs.
@@ -1055,6 +1060,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private publisherMemo: Publisher | null | undefined;
   /** A target's puller of the pull layout (replicated-pull.ts): undefined until the name is known. */
   private pullerMemo: Puller | null | undefined;
+  /** In the pull layout, whether `_ember_bcast_targets` still holds push rows to delete in pages (undefined: unknown). */
+  private pushRowsLeft: boolean | undefined;
   /** Query functions a live subscription ran with a replicated read (`pull_fns` meta): a dormant one counts (D-55). */
   private pullFnsMemo: Set<string> | undefined;
   /** The catalog registration (replicated.ts) of this object instance, once started. */
@@ -1832,31 +1839,54 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * The pull layout's publisher (#220 slice 1): only in `global:main`, with `.replicated()` tables and the
-   * `EMBER_REPLICAS` binding, and only under the test flag (a Vitest build constant): null in every deployed Worker,
-   * which keeps today's push path. While it exists the push drain does not run (the pull layout has no push, D-r1).
+   * The pull layout's publisher (#220 slices 1 and 3, D-73): only in `global:main`, with `.replicated()` tables, the
+   * `EMBER_REPLICAS` binding and `EMBER_REPLICAS_LAYOUT` (or the layout already committed). Null otherwise: today's push.
+   * Before the layout is committed (`ember replicas migrate`'s steps 4–5) it runs beside push; once committed, push is off.
    */
   private get publisher(): Publisher | null {
     if (this.publisherMemo !== undefined) return this.publisherMemo;
-    if (!REPLICAS_TEST_FLAG || !this.shardName) return null;
-    const bucket = this.replicated.size && this.isReplicatedSource ? (this.env as EmberEnv).EMBER_REPLICAS : undefined;
-    this.publisherMemo = bucket
-      ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, graceMs: replicasTest.graceMs, debounceMs: replicasTest.debounceMs, maxRows: replicasTest.maxRows, beforeHeadPut: async () => replicasTest.beforeHeadPut?.() })
-      : null;
+    if (!this.shardName || !this.replicated.size || !this.isReplicatedSource) return null;
+    const bucket = (this.env as EmberEnv).EMBER_REPLICAS;
+    const t = REPLICAS_TEST_FLAG ? replicasTest : {};
+    this.publisherMemo =
+      bucket && (this.replicasLayout !== null || layoutCommitted(this.driver))
+        ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, graceMs: t.graceMs, debounceMs: t.debounceMs, maxRows: t.maxRows, beforeHeadPut: t.beforeHeadPut ? async () => t.beforeHeadPut?.() : undefined, pushRowsLeft: () => (this.pushRowsLeft ??= this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0) })
+        : null;
+    // The floor broken (§11.2): a committed layout deployed without the bucket publishes nothing, and push's targets are
+    // gone. `ember deploy` refuses this; a Worker uploaded by other means says so on every boot of global:main.
+    if (!bucket && layoutCommitted(this.driver)) console.error("ember: replicated tables: global:main committed the pull layout, but this Worker has no EMBER_REPLICAS binding: replicated writes reach no shard; deploy with `ember deploy` (the layout floor, docs/design/replicated-snapshots.md §11.2)");
     return this.publisherMemo;
   }
 
+  /** `EMBER_REPLICAS_LAYOUT` (D-73); the `replicas` test project's build defaults it to `"pull"` (`replicasTest.layout`). */
+  private get replicasLayout(): "pull" | "migrating" | null {
+    return replicasLayoutOf(this.env) ?? (REPLICAS_TEST_FLAG ? (replicasTest.layout === undefined ? "pull" : replicasTest.layout) : null);
+  }
+
   /**
-   * A target's puller (#220 slice 2): only in a shard whose kind receives a `.replicated()` table (never
-   * `global:main`), with the `EMBER_REPLICAS` binding, and only under the test flag: null in every deployed Worker,
-   * whose targets keep today's push.
+   * A target that needs nothing from push (D-73): deployed with the layout (`pull`), or holding a pull copy (only a marked
+   * head, hence a committed layout, gives one). Mid-migration (`migrating`) without a copy, push still delivers to it.
+   */
+  private get targetPullsOnly(): boolean {
+    const p = this.puller;
+    return p !== null && (this.replicasLayout === "pull" || p.held() !== null);
+  }
+
+  /** `global:main` in the committed pull layout (D-73): push is off, registrations create no target. */
+  private get pullLayout(): boolean {
+    return this.publisher?.committed ?? false;
+  }
+
+  /**
+   * A target's puller (#220 slices 2 and 3): only in a shard whose kind receives a `.replicated()` table (never
+   * `global:main`), with the `EMBER_REPLICAS` binding and `EMBER_REPLICAS_LAYOUT`. It acts only on marked heads (D-73).
    */
   private get puller(): Puller | null {
     if (this.pullerMemo !== undefined) return this.pullerMemo;
-    if (!REPLICAS_TEST_FLAG || !this.shardName) return null;
+    if (!this.shardName || !this.replicated.size || this.isReplicatedSource) return null;
     const bucket = (this.env as EmberEnv).EMBER_REPLICAS;
-    const group = bucket && !this.isReplicatedSource ? replicatedGroupOf(this.cfg.schema.manifest, shardKindOf(this.shardName)) : null;
-    const t = replicasTest;
+    const group = bucket && this.replicasLayout !== null ? replicatedGroupOf(this.cfg.schema.manifest, shardKindOf(this.shardName)) : null;
+    const t = REPLICAS_TEST_FLAG ? replicasTest : {};
     this.pullerMemo =
       bucket && group
         ? new Puller({
@@ -1884,12 +1914,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private replicasCache(): HeadCacheLayer | null {
     const edge = (globalThis as { caches?: { default?: Cache } }).caches?.default;
     const layer = edge ? cacheApiLayer(edge, replicasCacheScope(this.env as EmberEnv)) : null;
-    return replicasTest.pullCache ? replicasTest.pullCache(layer) : layer;
+    return REPLICAS_TEST_FLAG && replicasTest.pullCache ? replicasTest.pullCache(layer) : layer;
   }
 
   /** A request's entry (§6.1): what it waits for before it runs (a pull check, up to `waitMs`), or null. */
   private pullGate(): Promise<void> | null {
-    return REPLICAS_TEST_FLAG ? (this.puller?.enter() ?? null) : null;
+    return this.puller?.enter() ?? null;
   }
 
   /**
@@ -1943,11 +1973,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       const pub = this.publisher;
       if (pub) {
-        // The pull layout (§8.1): no target row to resync; the boot check and a publish run in the alarm at once.
+        // The pull layout (§8.1): no target row to resync; the boot check and a publish run in the alarm at once. A new
+        // environment's deploy says `pull`: committed here (D-73). Before a commit, push keeps its own boot work.
         pub.ensureTables();
+        if (this.replicasLayout === "pull" && !pub.committed) pub.commitLayout();
         pub.schedule(Date.now());
         this.armAlarm();
-        return;
+        if (pub.committed) return;
       }
       try {
         if (syncBroadcastTargets(this.driver, this.cfg.schema.manifest) > 0 || nextBroadcastAt(this.driver) !== null) {
@@ -2147,7 +2179,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private announcePending(name: string): Promise<void> {
     const pending = this.getMeta(BCAST_PENDING);
-    if (pending === null || this.gatedOnCatalog()) return Promise.resolve();
+    // The pull layout (D-73): a target that pulls announces nothing; the owed request stays, sent if push comes back
+    // (an aborted `ember replicas migrate` removes the layout).
+    if (pending === null || this.gatedOnCatalog() || this.targetPullsOnly) return Promise.resolve();
     return (this.announcing ??= (async () => {
       try {
         const registeredAt = Number(this.getMeta("dir_registered"));
@@ -2490,7 +2524,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (!r.ok) throw new EmberError("Unavailable", `ember: ${REPLICATED_SOURCE} could not forward ${shard}'s registration to its bucket: ${r.code} (${r.reason}) ${r.message}; retry`, { reason: r.code === "DirectoryClosed" ? "registration" : "directory" } satisfies UnavailableData);
       dir = { registeredAt: r.registeredAt, gen: r.gen, layout: r.layout };
     }
-    const r = registerInDirectory(this.driver, this.cfg.schema.manifest, shard, { ...resync, ...(noRow ? { noRow: true } : {}) });
+    // The pull layout (D-73): the catalog's row only, no replica target (targets pull).
+    const r = registerInDirectory(this.driver, this.cfg.schema.manifest, shard, { ...resync, ...(noRow ? { noRow: true } : {}), ...(this.pullLayout ? { noTarget: true } : {}) });
     if (r.snapshot) {
       this.bcastNew = true;
       this.nextBcastAt = undefined;
@@ -2808,11 +2843,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return true;
   }
 
-  /** RPC (admin `POST /api/_ember/replicas/resync`, source `global:main`): resync one target, or all (`null`). */
-  async replicaResync(shard: string | null): Promise<{ ok: true; targets: number } | { ok: false; error: string }> {
+  /**
+   * RPC (admin `POST /api/_ember/replicas/resync`, source `global:main`): resync one target, or all (`null`). In the pull
+   * layout (§8.4) `{ all }` snapshots every group at the next publish (`targets: null`: not enumerable) and `{ shard }`
+   * is not supported (F6).
+   */
+  async replicaResync(shard: string | null): Promise<{ ok: true; targets: number | null } | { ok: false; error: string }> {
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
     if (!this.replicated.size) return { ok: false, error: "the schema has no .replicated() tables" };
+    const pub = this.publisher;
+    if (pub?.committed) {
+      if (shard !== null) return { ok: false, error: "NotSupported: in the pull layout targets are not enumerable; resync { all: true } republishes every group, and each target switches at its next check" };
+      pub.resyncAll();
+      this.armAlarm();
+      return { ok: true, targets: null };
+    }
     let targets: number;
     if (shard === null) targets = resyncAllTargets(this.driver, this.cfg.schema.manifest);
     else if (resyncTarget(this.driver, this.cfg.schema.manifest, shard)) targets = 1;
@@ -2823,6 +2869,144 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return { ok: true, targets };
   }
 
+  /**
+   * `ember replicas migrate`'s pause (§11.3 step 3): inside a commit that logged a replicated change, refuse it while
+   * `rep_paused` is set. The refusal is counted after the rollback (`refused`: commit attempts, a batch's retry included).
+   */
+  private refuseIfPaused(): void {
+    if (this.pauseMaybe === false) return;
+    this.pauseMaybe = this.driver.exec("SELECT 1 FROM _ember_bcast_meta WHERE k = 'rep_paused'").rows.length > 0;
+    if (!this.pauseMaybe) return;
+    queueMicrotask(() => {
+      try {
+        const p = readPause(this.driver);
+        if (p) writePause(this.driver, { ...p, refused: p.refused + 1 });
+      } catch (e) {
+        console.error("ember: replicated tables: the pause's refusal count was not written", e);
+      }
+    });
+    const retryAfterMs = (REPLICAS_TEST_FLAG ? replicasTest.pauseRetryMs : undefined) ?? PAUSE_RETRY_MS;
+    throw new EmberError("Unavailable", "ember: replicated tables are paused for `ember replicas migrate` (a short planned pause): nothing was written, retry", { reason: "maintenance", retryAfterMs } satisfies UnavailableData);
+  }
+
+  /**
+   * Whether `rep_paused` may be set (A-n1): undefined until read, true once the migration's pause wrote it, false once
+   * a commit read it absent. Only this isolate sets the pause (`replicaMigration`), and a restore restarts the object,
+   * so a `false` is never stale; a `true` the publisher's boot check cleared costs one read, which corrects it.
+   */
+  private pauseMaybe: boolean | undefined;
+
+  /**
+   * A scheduled or cron mutation job whose replicated write the pause refused (A-M1): nothing ran, so it goes back to
+   * `pending` uncharged (`attempts` unchanged, as `deferMutationJobs`), due when the refusal said to retry.
+   */
+  private deferPausedJob(job: Record<string, unknown>, e: EmberError): void {
+    const now = Date.now();
+    const wait = (e.data as UnavailableData | undefined)?.retryAfterMs ?? PAUSE_RETRY_MS;
+    this.driver.exec("UPDATE _jobs SET state = 'pending', run_at = ?, last_error = ?, updated_at = ? WHERE id = ?", now + wait, `${e.code}: ${e.message}`, now, job.id as number);
+    this.jobChanged(job.job_id as string | null);
+  }
+
+  /** The pull layout's paged deletion of the push targets (§11.3 step 6, §7.2's pages of 10,000), one page per alarm. */
+  private dropPushRows(): void {
+    if (this.pushRowsLeft === false) return;
+    this.driver.exec(`DELETE FROM _ember_bcast_targets WHERE rowid IN (SELECT rowid FROM _ember_bcast_targets LIMIT ${PUSH_ROWS_PAGE})`);
+    this.pushRowsLeft = this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0;
+  }
+
+  /**
+   * RPC (admin `/api/_ember/replicas/migration`, §11.3, D-73): `status`; `pause` (durable, idempotent); `resume` (commit
+   * the layout, wait for a marked head in R2, then clear the pause; `lineage`: refused when the head's is another,
+   * since the verify was of that one); `abort` (clear the pause, before a commit only); `verify` (step 5).
+   */
+  async replicaMigration(op: { status: true } | { pause: true } | { resume: true; lineage?: [number, string] } | { abort: true } | { verify: true }): Promise<{ ok: true; [k: string]: unknown } | { ok: false; code: string; message: string }> {
+    this.setShardName(REPLICATED_SOURCE);
+    this.assertNotAhead();
+    if (!this.replicated.size) return { ok: false, code: "no_replicated_tables", message: "the schema has no .replicated() tables" };
+    ensureBroadcastTables(this.driver);
+    const pub = this.publisher;
+    // The boot check first (D-73): after a restore to before the commit, a marked head in R2 re-commits the layout, so
+    // neither the status the CLI reads before an abort nor the abort itself sees "migrating" in its place.
+    if (pub && !pub.isBooted) await pub.turn();
+    const layout = pub?.committed ? "pull" : pub ? "migrating" : "push";
+    const fail = (code: string, message: string) => ({ ok: false as const, code, message });
+    // A boot check that could not read R2 leaves the layout unknown (a marked head may be there): only status answers (A-m2).
+    const booted = !pub || pub.isBooted;
+    if (!booted && !("status" in op)) return fail("not_booted", `global:main's boot check has not completed (${pub?.lastError ?? "R2 not read"}): the layout is unknown, retry`);
+    if ("status" in op) {
+      const m = this.cfg.schema.manifest;
+      const sizes = replicatedTableSizes(this.driver, m);
+      const groups = replicatedGroups(m).map((g) => ({ g: g.g, kinds: g.kinds, tables: g.tables, rows: g.tables.reduce((n, t) => n + sizes[t]!.rows, 0), bytes: g.tables.reduce((n, t) => n + sizes[t]!.bytes, 0) }));
+      const targets = Number(this.driver.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").rows[0]?.n ?? 0);
+      return { ok: true, layout, booted, bound: !!(this.env as EmberEnv).EMBER_REPLICAS, paused: readPause(this.driver), verified: readVerified(this.driver), lineage: pub?.head?.tl ?? null, headSeq: pub?.head?.seq ?? null, seq: currentSeq(this.driver), targets, tables: sizes, groups, maxRows: pub?.cap.maxRows ?? GROUP_MAX_ROWS, maxBytes: GROUP_MAX_BYTES };
+    }
+    if ("pause" in op) {
+      if (layout === "pull") return fail("layout_committed", "the pull layout is committed: there is nothing to migrate");
+      const prev = readPause(this.driver);
+      const p = prev ?? { at: Date.now(), refused: 0 };
+      // A fresh pause drops the verified lineage of an earlier, aborted run (writes went on since it); a pause again
+      // while paused keeps it, as it keeps the pause's own time.
+      this.driver.transaction(() => {
+        writePause(this.driver, p);
+        if (!prev) writeVerified(this.driver, null);
+      });
+      this.pauseMaybe = true;
+      return { ok: true, paused: p };
+    }
+    if ("abort" in op) {
+      if (layout === "pull") return fail("layout_committed", "the pull layout is committed: a migration cannot be aborted after its commit (D-56)");
+      const p = readPause(this.driver);
+      this.driver.transaction(() => {
+        writePause(this.driver, null);
+        writeVerified(this.driver, null); // the run ended: its verify does not carry over to the next one
+      });
+      return { ok: true, paused: p, resumedAt: Date.now() };
+    }
+    if (!pub) return fail("not_bound", "global:main runs no publisher: deploy with EMBER_REPLICAS bound (ember replicas migrate's step 4) first");
+    if ("verify" in op) {
+      let v = await pub.verify();
+      if (!v.ready) {
+        await pub.turn();
+        v = await pub.verify();
+      }
+      // The lineage a resume (or the boot, after a restore) may clear the pause on (Gitar on #370).
+      if (v.ready && v.match) writeVerified(this.driver, v.lineage);
+      this.armAlarm();
+      return { ok: true, layout, ...v };
+    }
+    // The verified lineage is the one the last matching verify of this pause recorded (`rep_verified`: a fresh pause and
+    // the abort delete it). The CLI's `lineage` only asserts it, never stands in for it: a CLI that crashed between a
+    // pause again and saving its step resumes with the old run's lineage, and no verify covers the writes since (Gitar
+    // on #370). None, or another one: refused, before the commit and after it alike.
+    const rec = readVerified(this.driver);
+    const want = op.lineage ?? rec;
+    const unverified = (got: typeof rec) => fail("not_verified", got && want ? `the lineage to resume ${JSON.stringify(want)} is not the verified ${JSON.stringify(got)}: run POST /api/_ember/replicas/migration/verify again` : "no verified lineage is recorded for this pause: run POST /api/_ember/replicas/migration/verify first");
+    if (!rec || !want || !sameTl(rec, want)) return unverified(rec);
+    // The verify covers the rows only while replicated writes stay paused: a restore of global:main to before the pause
+    // drops it, and writes since are in no verify. Refused before the commit: pause again, verify again, then resume.
+    if (!pub.committed && !readPause(this.driver)) return fail("not_paused", "replicated writes are not paused (a restore of global:main to before the pause?): pause again, verify again, then resume");
+    const lineageMoved = (head: typeof pub.head) => !(head && head.tl[0] === want[0] && head.tl[1] === want[1]);
+    // After the commit the pause stays too: only a resume of a verified lineage clears it, and verify is answered in the
+    // committed layout as before it (pause and abort are refused there), so the CLI verifies again and resumes (Mira).
+    const moved = (head: typeof pub.head) => fail("lineage_changed", `the head's lineage is ${head ? JSON.stringify(head.tl) : "unknown"}, not the verified ${JSON.stringify(want)}${pub.committed ? " (the layout is committed: the pause stays until a resume of a verified lineage)" : ""}: verify again`);
+    if (lineageMoved(pub.head)) return moved(pub.head);
+    // D-73's order: the verified lineage recorded (by the verify, checked above), the commit, then a marked head in R2,
+    // then the pause cleared.
+    if (!pub.committed) pub.commitLayout();
+    // Two turns at most: one the alarm began before the commit (`turn()` joins it) may still write an unmarked head.
+    for (let k = 0; k < 2 && pub.head?.layout !== "pull"; k++) await pub.turn();
+    this.armAlarm();
+    if (pub.head?.layout !== "pull") return fail("not_published", `the layout is committed but no marked head is in R2 yet (${pub.lastError ?? "the turn did not publish"}): retry resume`);
+    // A turn of the wait may have started a new lineage (a loss found, §5.3): the verify was of the old one (A-m3).
+    if (lineageMoved(pub.head)) return moved(pub.head);
+    // A verify the wait let in may have recorded another lineage: the pause is cleared only on the one recorded.
+    const now = readVerified(this.driver);
+    if (!sameTl(now, want)) return unverified(now);
+    const p: RepPause | null = readPause(this.driver);
+    writePause(this.driver, null);
+    return { ok: true, layout: "pull", paused: p, resumedAt: Date.now(), lineage: pub.head.tl };
+  }
+
   /** RPC (admin `GET /api/_ember/replicas`, source `global:main`): the log and the targets. */
   async replicaStatus(shard?: string): Promise<unknown> {
     this.setShardName(REPLICATED_SOURCE);
@@ -2830,7 +3014,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!this.replicated.size) return { enabled: false, journal: 0, seq: 0, targets: [], next: null, outbox: { seq: 0, depth: 0, parked: 0, oldestAt: null }, maxAttempts: BROADCAST_MAX_ATTEMPTS };
     const status = broadcastStatus(this.driver, shard ? { target: shard } : {});
     const pub = this.publisher;
-    return pub ? { ...status, publish: pub.status() } : status;
+    // The pull layout keeps no target (§11.4 row 6): push rows still being deleted are not targets any more.
+    return pub ? { ...status, ...(pub.committed ? { targets: [] } : {}), publish: pub.status() } : status;
   }
 
   /** `ember dev`: writes per replicated table in the last minute (the cost guard, replica.ts `replicatedWriteAdvice`). */
@@ -2859,6 +3044,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const manifest = this.cfg.schema.manifest;
         await drainBroadcast(this.driver, manifest, {
           deliver: async (target, args) => {
+            if (REPLICAS_TEST_FLAG && replicasTest.pushRpcs !== undefined) replicasTest.pushRpcs++;
             const stub = shardStub(this.env, manifest, target) as unknown as Shard;
             const out = await stub.mutation(target, REPLICA_APPLY_FN, args, null, true);
             if (!out.ok) throw new Error(`${out.error.code}: ${out.error.message}`);
@@ -3438,7 +3624,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!this.runtimeAhead && hadRows) this.driver.exec("DELETE FROM _ember_subs WHERE sock = ?", sid);
     // D-55: the last live subscription to replicated data gone (closed, broken or cut by the server), the pull alarm
     // goes with it (review A6).
-    if (REPLICAS_TEST_FLAG && this.pullerMemo) this.armAlarm();
+    if (this.pullerMemo) this.armAlarm();
   }
 
   /**
@@ -3856,6 +4042,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // `.replicated()` tables: the source's log row commits with the write (replicated.ts). It logs one row per change to
       // a replicated table, so `> 0` is exactly "this commit wrote one": the publisher's cap and turn need nothing else.
       if (this.replicated.size && this.isReplicatedSource && logReplicated(this.driver, this.replicated, changes, now) > 0) {
+        // `ember replicas migrate`'s pause (§11.3 step 3): throws `Unavailable`, which rolls the commit back.
+        this.refuseIfPaused();
         this.bcastNew = true;
         this.nextBcastAt = undefined;
         const pub = this.publisher;
@@ -3864,7 +4052,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           pub.cap.check(this.driver, this.cfg.schema.manifest, pub.groups(), changes);
           pub.schedule();
         }
-        if (this.devPerf) this.replicatedAdvice(changes, now);
+        if (this.devPerf && !pub?.committed) this.replicatedAdvice(changes, now);
       }
       // One upsert per commit: the ring slot of version v replaces version v - ring (and carries the version, the
       // socket mutations' outcomes and the pending acks).
@@ -4001,8 +4189,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.ringPending = null;
         this.maintNew = false;
         if (toRun.length > 1 && isCapError(e)) {
-          // The replicated group's cap refused the batch's commit: each item alone, so only the one past it fails, with
-          // its dedup followers (they share its outcome, as in the batch); a dedup hit keeps the outcome it found.
+          // The replicated group's cap (or the migration's pause) refused the batch's commit: each item alone, so only the
+          // one past the cap (the replicated writes, under the pause) fails, with its dedup followers (they share its
+          // outcome, as in the batch); a dedup hit keeps the outcome it found.
           const ran = new Set([...toRun, ...followers.map(([i]) => i)]);
           for (const i of toRun) this.commitBatch([batch[i]!, ...followers.filter(([, f]) => f === i).map(([j]) => batch[j]!)]);
           for (let i = 0; i < batch.length; i++) if (!ran.has(i)) batch[i]!.resolve(outcomes[i] ?? { ok: false, error: { code: "internal", message: "no outcome" } }, undefined);
@@ -4288,7 +4477,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.bcastNew = false;
       const at = pub.nextAt();
       if (at !== null) candidates.push(Math.max(at, now));
-    } else if (this.replicated.size && this.isReplicatedSource && !this.bcastDraining) {
+      if (pub.committed && (this.pushRowsLeft ??= this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0)) candidates.push(now);
+    }
+    // Push: no publisher, or one whose layout is not committed yet, once it booted (it fenced R2 first, §5.1).
+    if (this.replicated.size && this.isReplicatedSource && (!pub || (!pub.committed && pub.isBooted)) && !this.bcastDraining) {
       this.bcastNew = false;
       if (!this.bcastReady) {
         ensureBroadcastTables(this.driver);
@@ -4300,7 +4492,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       if (this.nextBcastAt !== null) candidates.push(Math.max(this.nextBcastAt, now));
     }
-    const pl = REPLICAS_TEST_FLAG ? this.pullerMemo : null;
+    const pl = this.pullerMemo;
     if (pl) {
       const at = pl.alarmAt(this.pullLive(pl));
       if (at !== null) candidates.push(Math.max(at, now));
@@ -4447,7 +4639,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         return half > 1 ? this.runMutationJobs(jobs.slice(0, half)) : this.runMutationJob(jobs[0]!);
       }
       this.driver.transaction(() => {
-        for (const job of jobs) this.failJob(job, errInfo(e, "internal"));
+        for (const job of jobs) isPauseError(e) ? this.deferPausedJob(job, e) : this.failJob(job, errInfo(e, "internal"));
       });
     }
     if (points.length) this.emitAfterCommit("job", points);
@@ -4485,7 +4677,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       });
     } catch (e) {
       this.ringPending = null;
-      this.driver.transaction(() => this.failJob(job, errInfo(e, "internal")));
+      this.driver.transaction(() => (isPauseError(e) ? this.deferPausedJob(job, e) : this.failJob(job, errInfo(e, "internal"))));
     }
     if (jobPoint) this.emitAfterCommit("job", [jobPoint]);
     if (committed) this.applyRing();
@@ -4833,8 +5025,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (this.replicated.size && this.isReplicatedSource) {
         const pub = this.publisher;
         const at = pub?.nextAt();
-        if (!pub) await this.drainReplicated();
-        else if (at !== null && at !== undefined && at <= Date.now()) await pub.turn();
+        if (pub && at !== null && at !== undefined && at <= Date.now()) await pub.turn();
+        if (!pub || (!pub.committed && pub.isBooted)) await this.drainReplicated();
+        if (pub?.committed) this.dropPushRows();
       }
       if (DIR_TEST_FLAG) await this.gateAlarm();
       // A registered shard's re-registration at its `dir_rereg_at` (catalog §4.3), even while idle.
@@ -5293,11 +5486,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       case "sub":
         this.warmDormant(Infinity, att.sid);
         this.subscribe(ws, att, msg);
-        if (REPLICAS_TEST_FLAG && this.pullerMemo) this.armAlarm();
+        if (this.pullerMemo) this.armAlarm();
         return;
       case "unsub":
         if (this.detach(att.sid, msg.qid)) this.unpersistSub(ws, att, qidKey(msg.qid));
-        if (REPLICAS_TEST_FLAG && this.pullerMemo) this.armAlarm();
+        if (this.pullerMemo) this.armAlarm();
         return;
       case "ack":
         this.acknowledge(ws, att, msg.mids);
@@ -6224,6 +6417,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    *      re-arm the alarm and kick the outbox (jobs, GC and outbox rows came back with the data);
    *   3. `restore:` bookmark row and outcome `done`, together.
    */
+  /**
+   * `.replicated()` tables after a restore: a restored global:main resends everything (its log went back in time); a
+   * restored target asks for a fresh copy (its marks went back). In the pull layout (D-73, §5.4, §8.3) neither: the boot
+   * check decides the lineage, and a target restored behind is merely behind: one deployed with the layout (`pull`) or
+   * holding a pull copy pulls its catch-up, with no RPC; one mid-migration without a pull copy (`migrating`: push still
+   * delivers until the commit) asks push as before.
+   */
+  private replicatedAfterRestore(): void {
+    if (!this.replicated.size) return;
+    if (this.isReplicatedSource) {
+      if (!this.pullLayout) resyncAllTargets(this.driver, this.cfg.schema.manifest);
+    } else if (this.shardName && kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(this.shardName)) && !this.targetPullsOnly) {
+      this.ctx.waitUntil(this.registerInCatalog(true));
+    }
+  }
+
   async restoreFinish(shard: string, info: RestoreFinishInfo): Promise<{ version: number; epoch: string; schemaVersion: string | null }> {
     this.setShardName(shard);
     const kv = await this.aheadMarker();
@@ -6301,12 +6510,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (att?.sid) this.dropSocket(att.sid);
       this.closeNow(ws, 1012, "ember restore");
     }
-    // `.replicated()` tables: a restored global:main resends everything (its log went back in time); a restored target
-    // asks for a fresh copy (its marks went back).
-    if (this.replicated.size) {
-      if (this.isReplicatedSource) resyncAllTargets(this.driver, this.cfg.schema.manifest);
-      else if (this.shardName && kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(this.shardName))) this.ctx.waitUntil(this.registerInCatalog(true));
-    }
+    this.replicatedAfterRestore();
     this.lastArmed = undefined;
     this.resetAlarmCache();
     this.armAlarm();
@@ -6608,6 +6812,7 @@ export const SHARD_ENTRY_POINTS = [
   "legacyPage",
   "replicaResync",
   "replicaStatus",
+  "replicaMigration",
   "getScheduled",
   "listScheduled",
   "claimActionJob",
@@ -6667,8 +6872,13 @@ export const SHARD_ENTRY_POINTS = [
 /** Meta key of the replica target's owed announcement (`announcePending`): `"announce"` or `"resync"`. */
 const BCAST_PENDING = "bcast_pending";
 
-/** The pull layout's cap refused a commit (replicated-publish.ts `CapCounter`). */
-const isCapError = (e: unknown): boolean => e instanceof EmberError && e.code === "LimitExceeded";
+/**
+ * A commit refused for its replicated rows alone: the pull layout's cap (replicated-publish.ts `CapCounter`) or
+ * `ember replicas migrate`'s pause (`refuseIfPaused`). A batch then runs each item alone, so the others commit.
+ */
+const isCapError = (e: unknown): boolean => e instanceof EmberError && (e.code === "LimitExceeded" || isPauseError(e));
+/** `ember replicas migrate`'s pause refused the commit (`refuseIfPaused`): nothing ran, a job waits uncharged (A-M1). */
+const isPauseError = (e: unknown): e is EmberError => e instanceof EmberError && e.code === "Unavailable" && (e.data as UnavailableData | undefined)?.reason === "maintenance";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
 export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).

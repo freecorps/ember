@@ -1,6 +1,6 @@
 // `.replicated()` tables published to R2 (#220 slice 1, docs/design/replicated-snapshots.md §4–§5): `global:main`'s
-// side of the pull layout. Inert outside tests: the Shard builds a `Publisher` only under `REPLICAS_TEST_FLAG`, a Vitest
-// build-time constant (never a Worker var or secret), and only with the `EMBER_REPLICAS` binding (note D-r15, §13).
+// side of the pull layout. The Shard builds a `Publisher` in `global:main` with the `EMBER_REPLICAS` binding and
+// `EMBER_REPLICAS_LAYOUT` (or a committed layout), which `ember deploy` and `ember replicas migrate` send (#220 slice 3).
 //
 // - **Groups** (D-r5): kinds that receive exactly the same tables share a group `g`, the hash of those tables'
 //   manifests. A group's version is the seq of its last row; its deltas chain from that version.
@@ -13,8 +13,13 @@
 //   repair, gap, deltas past half the snapshot), merging past 64 deltas, the head, the ledger, the log's GC, the
 //   objects' GC after a grace.
 // - **The cap** (D-r11, Q6): a commit that would grow a group past 20,000 rows or 32 MiB fails with `LimitExceeded`.
+// - **The layout marker** (#220 slice 3, D-73): `pub_layout` in the meta, committed by `ember replicas migrate`'s
+//   resume or, for a new environment, by `EMBER_REPLICAS_LAYOUT=pull`. Heads carry `layout: "pull"` from then on and
+//   targets act only on a marked head; a marked head read at boot commits it again (R2 is the witness a restore of
+//   `global:main` cannot roll back). Before the commit (the migration's steps 4–5) the publisher runs beside today's
+//   push and never collects the log, so an abort leaves push every row it still owes.
 
-import { EmberError, replicatedGroups, replicatedSnapshot, replicatedTablesOf, type ReplicatedGroup as GroupDef, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
+import { DocSetHash, EmberError, replicatedGroups, replicatedSnapshot, replicatedTablesOf, type ReplicatedGroup as GroupDef, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
 import { BROADCAST_LOG, currentSeq, ensureBroadcastTables } from "./replicated.ts";
 import { parse, stringify } from "./wire.ts";
 import type { HeadCacheLayer } from "./replicated-pull.ts";
@@ -22,12 +27,14 @@ import type { HeadCacheLayer } from "./replicated-pull.ts";
 declare const __EMBER_REPLICAS_TEST__: boolean | undefined;
 
 /**
- * The slice-1/2 test flag (note D-r15, §13): a Vitest build-time constant (`define` in this package's vitest.config.ts),
- * never a Worker var or secret, so no deployed Worker carries it. Off, no Shard publishes, whatever its bindings.
+ * The replicated tables' test flag (note D-r15, §13): a Vitest build-time constant (`define` in this package's
+ * vitest.config.ts), never a Worker var or secret, so no deployed Worker carries it. Since slice 3 the layout decides
+ * whether a Shard publishes or pulls; the flag only lets the `replicas` project's tests reach `replicasTest`'s knobs
+ * (and defaults their layout to `"pull"`).
  */
 export const REPLICAS_TEST_FLAG: boolean = typeof __EMBER_REPLICAS_TEST__ === "boolean" && __EMBER_REPLICAS_TEST__;
 
-/** @internal Tests only, read only under `REPLICAS_TEST_FLAG`: knobs a test lowers to reach them. */
+/** @internal Tests only, read only under `REPLICAS_TEST_FLAG` (folded to `false` in `dist/`): knobs a test lowers to reach them. */
 export const replicasTest: {
   /** The objects' GC grace in place of `GC_GRACE_MS`. */
   graceMs?: number | undefined;
@@ -49,6 +56,15 @@ export const replicasTest: {
   pullCache?: ((layer: HeadCacheLayer | null) => HeadCacheLayer | null) | undefined;
   /** Targets: called between a pull's fetch and its apply, with the shard's name (M3: a test lands a delta there). */
   beforePullApply?: ((shard: string) => Promise<void>) | undefined;
+  /**
+   * In place of `EMBER_REPLICAS_LAYOUT` when the env has none (D-73): the `replicas` project defaults to `"pull"`; a
+   * test sets `"migrating"` or `null` (today's push) to walk `ember replicas migrate`'s steps.
+   */
+  layout?: "pull" | "migrating" | null | undefined;
+  /** The pause's `retryAfterMs` in place of `PAUSE_RETRY_MS` (a deferred job comes back within a test). */
+  pauseRetryMs?: number | undefined;
+  /** `global:main`'s push deliveries (the drain's RPC to a target), counted when set to a number (C1: 0 in the pull layout). */
+  pushRpcs?: number | undefined;
 } = {};
 
 export const PUBLISH_PREFIX = "rep/v1/";
@@ -120,6 +136,23 @@ export interface HeadGroup {
   retainFrom: number;
   older: DeltaRef[];
 }
+/**
+ * The deltas of `e` that chain from `from` up to its version, or null (a hole: `from` is below what is retained).
+ * A target's switch (replicated-pull.ts) and `verify` read a group through it, so the two never replay different chains.
+ */
+export function chainFrom(e: HeadGroup, from: number): DeltaRef[] | null {
+  if (from < e.retainFrom) return null;
+  const out: DeltaRef[] = [];
+  let cur = from;
+  for (const d of from >= e.base ? e.deltas : [...e.older, ...e.deltas]) {
+    if (d.to <= cur) continue;
+    if (d.from > cur) return null;
+    out.push(d);
+    cur = d.to;
+  }
+  return cur >= e.seq ? out : null;
+}
+
 export interface Head {
   v: 1;
   tl: Lineage;
@@ -128,10 +161,12 @@ export interface Head {
   at: number;
   /** Boot id and counter, fresh in every head PUT (D-r3). */
   put: string;
+  /** The layout marker (D-73): present once `pub_layout` is committed. Targets act only on a head that carries it. */
+  layout?: "pull";
   groups: Record<string, HeadGroup>;
 }
 
-const sameTl = (a: Lineage | null, b: Lineage | null) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
+export const sameTl = (a: Lineage | null, b: Lineage | null) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
 const named = (g: HeadGroup): string[] => [...g.snap.chunks.map((c) => c.key), ...g.deltas.map((d) => d.key), ...g.older.map((d) => d.key)];
 /** Every key a head names. */
 export const headKeys = (h: Head): Set<string> => new Set(Object.values(h.groups).flatMap(named));
@@ -151,6 +186,20 @@ export { replicatedGroups };
 function tableRows(db: Db, m: Manifest, t: string) {
   // A table without `to` is received by "*", one with `to` by its first kind.
   return replicatedSnapshot((sql, ...p) => rows(db, sql, ...p), { tables: { [t]: m.tables[t]! } }, m.tables[t]!.replicated?.to?.[0] ?? "*");
+}
+
+/** Rows and bytes (UTF-8 of the wire JSON) of every replicated table: the migration's cap precondition (§11.3 step 1). */
+export function replicatedTableSizes(db: Db, m: Manifest): Record<string, { rows: number; bytes: number }> {
+  const out: Record<string, { rows: number; bytes: number }> = {};
+  for (const t of replicatedTablesOf(m)) {
+    const s = { rows: 0, bytes: 0 };
+    for (const r of tableRows(db, m, t)) {
+      s.rows++;
+      s.bytes += utf8Length(stringify(r.doc));
+    }
+    out[t] = s;
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------------------------------------ codec
@@ -241,6 +290,47 @@ export interface ReplicaBucket {
   delete(keys: string | string[]): Promise<void>;
 }
 
+// ------------------------------------------------------------------------------------------------ the pause
+
+/** `rep_paused` (§11.3 step 3): set by `ember replicas migrate`, durable; `refused` counts the writes it refused. */
+export type RepPause = { at: number; refused: number };
+/** What the refusal tells a client to wait: the pause lasts one deploy (≈ 15–35 s, §11.3). */
+export const PAUSE_RETRY_MS = 30_000;
+
+export function readPause(db: Db): RepPause | null {
+  ensureBroadcastTables(db);
+  const r = rows(db, `SELECT v FROM ${META} WHERE k = 'rep_paused'`)[0];
+  return r ? (JSON.parse(String(r.v)) as RepPause) : null;
+}
+export function writePause(db: Db, p: RepPause | null): void {
+  ensureBroadcastTables(db);
+  if (p) db.exec(`INSERT INTO ${META} (k, v) VALUES ('rep_paused', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, JSON.stringify(p));
+  else db.exec(`DELETE FROM ${META} WHERE k = 'rep_paused'`);
+}
+/**
+ * `rep_verified` (Gitar on #370): the lineage the migration last verified, written by a verify that matched and by the
+ * resume before its commit. Only a marked head of this lineage clears the pause at boot (D-73), so writes resume on a
+ * verified lineage only. Kept after the resume: a restore into the pause after the verify brings both back together.
+ * Deleted by a fresh pause and by the abort, so a verify from an earlier, aborted run is never resumed on (no writes
+ * since it were verified).
+ */
+export function readVerified(db: Db): Lineage | null {
+  ensureBroadcastTables(db);
+  const r = rows(db, `SELECT v FROM ${META} WHERE k = 'rep_verified'`)[0];
+  return r ? (JSON.parse(String(r.v)) as Lineage) : null;
+}
+/** `null` deletes it: a fresh pause and the abort do (a verify belongs to the pause it ran in). */
+export function writeVerified(db: Db, tl: Lineage | null): void {
+  ensureBroadcastTables(db);
+  if (tl) db.exec(`INSERT INTO ${META} (k, v) VALUES ('rep_verified', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, JSON.stringify(tl));
+  else db.exec(`DELETE FROM ${META} WHERE k = 'rep_verified'`);
+}
+/** Whether `pub_layout` is committed (the pull layout, D-73). */
+export function layoutCommitted(db: Db): boolean {
+  ensureBroadcastTables(db);
+  return rows(db, `SELECT 1 AS x FROM ${META} WHERE k = 'pub_layout'`).length > 0;
+}
+
 // ------------------------------------------------------------------------------------------------ the cap
 
 /**
@@ -322,7 +412,8 @@ export class CapCounter {
 // ------------------------------------------------------------------------------------------------ the publisher
 
 export interface PublishStatus {
-  layout: "pull";
+  /** `"migrating"`: bound, `pub_layout` not committed yet (`ember replicas migrate` steps 4–5); `"pull"` once it is. */
+  layout: "pull" | "migrating";
   lineage: Lineage | null;
   /** The head's seq; null until this incarnation has read or written the head. */
   seq: number | null;
@@ -338,6 +429,17 @@ export interface PublishStatus {
   lastError: string | null;
 }
 
+/** One group of `POST /replicas/migration/verify` (§11.3 step 5): R2's objects against the tables at the head's seq. */
+export interface VerifyGroup {
+  g: string;
+  tables: string[];
+  source: { rows: number; hash: string };
+  /** Null: the group is not in the head (above the cap; one whose snapshot waits for a later turn makes the verify not ready). */
+  r2: { rows: number; hash: string } | null;
+  match: boolean;
+}
+export type VerifyResult = { ready: false; reason: string; lineage: Lineage | null } | { ready: true; lineage: Lineage; seq: number; match: boolean; groups: VerifyGroup[] };
+
 export interface PublisherOptions {
   bucket: ReplicaBucket;
   db: Db;
@@ -350,6 +452,11 @@ export interface PublisherOptions {
   turnBytes?: number | undefined;
   /** Between the objects' PUTs and the head's: tests only. */
   beforeHeadPut?: (() => Promise<void>) | undefined;
+  /**
+   * Whether push rows remain (`_ember_bcast_targets`, deleted in pages after the commit): the log is not collected
+   * while any does (A-M3), so a push that comes back before they are gone still finds every row it owes.
+   */
+  pushRowsLeft?: (() => boolean) | undefined;
 }
 
 /** What a turn did (tests count it: ≤ groups touched + 1 class A operations without snapshots or merges). */
@@ -404,6 +511,8 @@ export class Publisher {
   lastError: string | null = null;
   readonly cap: CapCounter;
   private groupsMemo: { m: Manifest; groups: GroupDef[] } | null = null;
+  private committedMemo: boolean | undefined;
+  private readonly pushRowsLeft: () => boolean;
 
   constructor(o: PublisherOptions) {
     this.bucket = o.bucket;
@@ -414,6 +523,7 @@ export class Publisher {
     this.debounceMs = o.debounceMs ?? PUBLISH_DEBOUNCE_MS;
     this.turnBytes = o.turnBytes ?? SNAPSHOT_TURN_BYTES;
     this.beforeHeadPut = o.beforeHeadPut;
+    this.pushRowsLeft = o.pushRowsLeft ?? (() => false);
     this.cap = new CapCounter(o.maxRows);
   }
 
@@ -460,6 +570,35 @@ export class Publisher {
     return Number(this.meta("pub_intent") ?? 0);
   }
 
+  /** `pub_layout` is committed: heads carry the marker, the log is collected, push is off (D-73). */
+  get committed(): boolean {
+    return (this.committedMemo ??= layoutCommitted(this.db));
+  }
+
+  /**
+   * Commits the pull layout (D-73): `pub_layout`, and the migration's pause cleared in the same transaction when `unpause`
+   * (a marked head found at boot: the migration that set it ended). The next head carries the marker.
+   */
+  commitLayout(o: { unpause?: boolean } = {}): void {
+    this.db.transaction(() => {
+      this.setMeta("pub_layout", "pull");
+      if (o.unpause) writePause(this.db, null);
+    });
+    this.committedMemo = true;
+    this.schedule(this.now());
+  }
+
+  /** The view's head, once this incarnation has read or written it. */
+  get head(): Head | null {
+    return this.view?.head ?? null;
+  }
+
+  /** Admin `{ all: true }` in the pull layout (§8.4): a snapshot of every group at the next turn, in the same lineage. */
+  resyncAll(): void {
+    for (const g of this.groups()) this.repair.add(g.g);
+    this.schedule(this.now());
+  }
+
   /** The log, the meta and the publisher's tables (at `global:main`'s boot: its first commit logs). */
   ensureTables(): void {
     ensureBroadcastTables(this.db);
@@ -490,6 +629,15 @@ export class Publisher {
     for (let attempt = 0; attempt < FENCE_ATTEMPTS; attempt++) {
       const obj = await this.bucket.get(HEAD_KEY);
       const head = obj ? parseHead(await obj.text()) : null;
+      // D-73: a marked head proves the layout was committed (by any incarnation): a restore to before the commit takes
+      // it back, so it is committed again here. The migration's pause is cleared only when that head is of the lineage
+      // the migration verified (`rep_verified`, Gitar on #370): after a lineage that moved during resume's wait, or a
+      // restore to before the verify, the pause stays for a verify and a resume (the status shows it, `ember deploy`
+      // warns), so writes never resume on a lineage nobody verified.
+      if (head?.layout === "pull") {
+        const unpause = !!readPause(this.db) && sameTl(readVerified(this.db), head.tl);
+        if (!this.committed || unpause) this.commitLayout({ unpause });
+      }
       const tl = this.lineage();
       // After a CAS failure in this incarnation, compare with the intent of the last successful fence (§5.1).
       const intent = this.fenceIntent ?? this.intent();
@@ -499,7 +647,7 @@ export class Publisher {
       let next: Head;
       let keep: number;
       if (head && sameTl(head.tl, tl) && (head.seq <= intent || own)) {
-        next = { ...head, put: this.stamp() };
+        next = { ...head, put: this.stamp(), ...(this.committed ? { layout: "pull" as const } : {}) };
         keep = Math.max(intent, head.seq);
       } else {
         if (!head && tl) console.error("ember: replicated tables: head.json is missing from R2: starting a new lineage, every target reloads a snapshot");
@@ -509,7 +657,7 @@ export class Publisher {
           this.setMeta("pub_tl", JSON.stringify(fresh));
           this.setMeta("pub_intent", "0");
         });
-        next = { v: 1, tl: fresh, seq: 0, at: this.now(), put: this.stamp(), groups: {} };
+        next = { v: 1, tl: fresh, seq: 0, at: this.now(), put: this.stamp(), ...(this.committed ? { layout: "pull" as const } : {}), groups: {} };
         keep = 0;
       }
       if (await this.putHead(next, obj ? obj.etag : null)) {
@@ -712,7 +860,8 @@ export class Publisher {
     for (const g of this.oversize.keys()) if (!groups.some((x) => x.g === g)) this.oversize.delete(g);
     if (out.deferred) this.schedule(now);
     const changed = plans.some((p) => p.snap || p.delta) || Object.keys(head.groups).some((g) => !plans.some((p) => p.def.g === g));
-    if (cut === head.seq && !changed) return;
+    // A layout committed since the head was written: one head PUT carries the marker (resume waits for it, D-73).
+    if (cut === head.seq && !changed && (head.layout === "pull" || !this.committed)) return;
     // I-r2: the intent is committed before any PUT, with a value no larger than the log's seq now.
     this.db.transaction(() => this.setMeta("pub_intent", String(cut)));
 
@@ -811,7 +960,7 @@ export class Publisher {
     }
 
     // ---- the head, under CAS
-    const next: Head = { v: 1, tl, seq: cut, at: now, put: this.stamp(), groups: groupsOut };
+    const next: Head = { v: 1, tl, seq: cut, at: now, put: this.stamp(), ...(this.committed ? { layout: "pull" as const } : {}), groups: groupsOut };
     await this.beforeHeadPut?.();
     let ok: boolean;
     try {
@@ -834,10 +983,59 @@ export class Publisher {
     if (repairNext) this.schedule(this.now());
     this.db.transaction(() => {
       this.reconcile(next, head, this.unsettled);
-      // The log's GC (§4.3): up to the head just written, in this incarnation, after its boot check.
-      this.db.exec(`DELETE FROM ${BROADCAST_LOG} WHERE seq <= ?`, next.seq);
+      // The log's GC (§4.3): up to the head just written, in this incarnation, after its boot check, and only once the
+      // layout is committed (D-73) and no push row remains (A-M3): before it, push still reads the log, an abort hands
+      // it back to push whole, and a push deployed again over rows not yet deleted delivers from where each stopped.
+      if (this.committed && !this.pushRowsLeft()) this.db.exec(`DELETE FROM ${BROADCAST_LOG} WHERE seq <= ?`, next.seq);
     });
     this.unsettled.clear();
+  }
+
+  /**
+   * §11.3 step 5: each group's objects re-read from R2 (snapshot, then its deltas) against the tables now, both as
+   * `{ rows, DocSetHash }` of `{ t, doc }`. Ready only once the head names the log's last seq: with replicated writes
+   * paused, the tables are then the state at `head.seq`.
+   */
+  async verify(): Promise<VerifyResult> {
+    const h = this.view?.head;
+    if (!this.booted || !h) return { ready: false, reason: "the publisher has not booted yet (its first turn runs in the alarm)", lineage: this.lineage() };
+    const cut = currentSeq(this.db);
+    if (h.seq !== cut) return { ready: false, reason: `the head is at seq ${h.seq}, the log at ${cut}: a publish is pending`, lineage: h.tl };
+    const m = this.manifest();
+    const groups: VerifyGroup[] = [];
+    for (const def of this.groups()) {
+      const src = new DocSetHash();
+      for (const t of def.tables) for (const r of tableRows(this.db, m, t)) src.add({ t, doc: r.doc });
+      const source = { rows: src.count, hash: src.sum };
+      const e = h.groups[def.g];
+      if (!e) {
+        // Not oversize: its snapshot waits for a later turn (`turnBytes`), so the verify waits with it (A-m1).
+        if (!this.oversize.has(def.g)) return { ready: false, reason: `group ${def.g}'s snapshot is pending (a later turn writes it)`, lineage: h.tl };
+        groups.push({ g: def.g, tables: def.tables, source, r2: null, match: false });
+        continue;
+      }
+      // What a target's switch applies: the snapshot, then the chain from its seq (replicated-pull.ts `decide`).
+      const chain = chainFrom(e, e.snap.seq);
+      if (!chain) {
+        groups.push({ g: def.g, tables: def.tables, source, r2: null, match: false });
+        continue;
+      }
+      const docs = new Map<string, ObjectLine>();
+      for (const ref of [...e.snap.chunks, ...chain]) {
+        const obj = await this.bucket.get(ref.key);
+        if (!obj) throw new Error(`replicated tables: ${ref.key}, named by the head, is missing from R2`);
+        for (const l of await decodeObject(await obj.arrayBuffer(), ref.sha256)) {
+          const k = `${l.t}\0${l.id}`;
+          if (l.op === "delete") docs.delete(k);
+          else docs.set(k, l);
+        }
+      }
+      const r2h = new DocSetHash();
+      for (const l of docs.values()) r2h.add({ t: l.t, doc: l.doc ?? {} });
+      const r2 = { rows: r2h.count, hash: r2h.sum };
+      groups.push({ g: def.g, tables: def.tables, source, r2, match: r2.rows === source.rows && r2.hash === source.hash });
+    }
+    return { ready: true, lineage: h.tl, seq: h.seq, match: groups.every((x) => x.match), groups };
   }
 
   /** The admin status's `publish` (§11.4 row 6): from the head this incarnation read or wrote, else the ledger's mirror. */
@@ -848,7 +1046,7 @@ export class Publisher {
     const h = this.view?.head;
     if (h) {
       return {
-        layout: "pull",
+        layout: this.committed ? "pull" : "migrating",
         lineage: h.tl,
         seq: h.seq,
         intent: this.intent(),
@@ -860,7 +1058,7 @@ export class Publisher {
     }
     const gs = rows(this.db, `SELECT * FROM ${GROUPS_TABLE} ORDER BY g`);
     return {
-      layout: "pull",
+      layout: this.committed ? "pull" : "migrating",
       lineage: this.lineage(),
       seq: null,
       intent: this.intent(),
