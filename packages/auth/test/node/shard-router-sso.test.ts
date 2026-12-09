@@ -11,6 +11,8 @@
  *   c3b): its transaction would read the user's shard, which c3b's re-run serves (the full test moves to c3b, D-76).
  */
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { sso } from "@better-auth/sso";
 import { organization } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
@@ -19,8 +21,9 @@ import { IDP } from "../plugins/fakes.ts";
 import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
 
 const PASSWORD = "password-1234";
-const SAML_CERT = readFileSync(new URL("../plugins/fixtures/saml-idp.crt", import.meta.url), "utf8");
-const SAML_KEY = readFileSync(new URL("../plugins/fixtures/saml-idp.key", import.meta.url), "utf8");
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SAML_CERT = readFileSync(join(HERE, "../plugins/fixtures/saml-idp.crt"), "utf8");
+const SAML_KEY = readFileSync(join(HERE, "../plugins/fixtures/saml-idp.key"), "utf8");
 const SAML_IDP = `${IDP}/saml`;
 const SAML_ENTRY = `${IDP}/saml/sso`;
 

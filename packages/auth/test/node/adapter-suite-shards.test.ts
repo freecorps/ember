@@ -71,7 +71,7 @@ function build(options: BetterAuthOptions) {
       sql: node.store.sql,
       keys: () => dir.keys,
       remote: async (to, m: RemoteOp) => structuredClone(await nodes[to]!.router!.serve(structuredClone(m))),
-      reserve: (wanted, fn) => dir.inRequest(wanted, fn),
+      reserve: (wanted, fn) => dir.withKeys(wanted, fn),
       reserved: (kind, key) => dir.reserved(kind, key),
     });
     node.dir = dir;

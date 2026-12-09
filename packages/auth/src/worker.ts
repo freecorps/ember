@@ -592,7 +592,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               sql: ctx.storage.sql,
               keys: () => this.#dir().keys,
               remote: (k, op) => authStub<AuthRpc>(env, bindingName, instance, at(k)).remote(op),
-              reserve: (wanted, fn) => this.#dir().inRequest(wanted, fn),
+              reserve: (wanted, fn) => this.#dir().withKeys(wanted, fn),
               reserved: (kind, key) => this.#dir().reserved(kind, key),
               ...(sync
                 ? {

@@ -216,6 +216,25 @@ export function createDirectory(h: DirectoryHost) {
       }
     },
     /**
+     * Runs `fn` (one write, outside any transaction) with `wanted` reserved by this shard, the one that commits the row
+     * (§4.2, RB3-3; #217 c3a): in the running request's scope, the keys it has not reserved yet (its end fences what no
+     * commit used, as for the body's keys); with no request scope (a write another shard routed here), in a scope of its
+     * own (`inRequest`).
+     */
+    async withKeys<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner: string }>, fn: () => Promise<R>): Promise<R> {
+      const s = scope.getStore();
+      if (!s) return this.inRequest(wanted, fn);
+      for (const w of wanted) {
+        const k = kk(w.kind, w.key);
+        if (s.got.has(k) || s.pending.has(k)) continue;
+        const dir = await dirOf(w.kind, w.key);
+        if (dir === self) continue;
+        s.pending.add(k);
+        await reserveKey(s, w.kind, w.key, w.owner, dir);
+      }
+      return fn();
+    },
+    /**
      * Whether the running request reserved this key (§4.2's pre-reservation, any outcome): its uniqueness is decided for
      * the request, by the grant (no other home holds it) or the refusal, which the write's binding step enforces. The
      * router answers the request's lookup of it from this shard (#217 c3a).

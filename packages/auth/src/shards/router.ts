@@ -222,7 +222,10 @@ export interface RouterHost {
    * shard, the one that will commit it (§4.2's pre-reservation decided its uniqueness for the request).
    */
   reserved?(kind: string, key: string): boolean;
-  /** Runs `fn` with these keys reserved by this shard, as the committing home (§4.2, RB3-3): the directory's `inRequest`. */
+  /**
+   * Runs `fn` (one write outside any transaction) with these keys reserved by this shard, the one that commits the row
+   * (§4.2, RB3-3): the directory's `withKeys` (in the request's reservation scope, or one of its own).
+   */
   reserve<R>(wanted: Array<{ kind: string; key: string; owner: string }>, fn: () => Promise<R>): Promise<R>;
   /**
    * Hook locality (§4.2): a remote write to a `user` row runs Ember's profile-sync hook here, on the user's home, with
@@ -322,9 +325,19 @@ export function createRouter(h: RouterHost) {
     return a.value;
   }
 
+  /**
+   * A write here: outside a transaction, the keys it sets are reserved first by this shard, the committing one (§4.2,
+   * RB3-3); inside one, the binding step finds the request's pre-reservation, or refuses (c2-1: c3b reserves those).
+   */
+  async function here(op: AdapterOp, args: OpArgs, local: InnerAdapter, inTx: boolean): Promise<unknown> {
+    if (inTx || (op !== "create" && op !== "update")) return local[op](args);
+    const wanted = await keysFor(op, args, local);
+    return wanted.length ? h.reserve(wanted, () => local[op](args)) : local[op](args);
+  }
+
   /** `op` on shard `shard`: here, deferred (a write inside a transaction), or remote. */
   async function on(shard: number, op: RemoteOp, local: InnerAdapter, inTx: boolean): Promise<unknown> {
-    if (shard === self) return local[op.op](op.args);
+    if (shard === self) return here(op.op, op.args, local, inTx);
     if (!inTx) return value(shard, op);
     const t = tx.getStore();
     if (DEFERRABLE.has(op.op) && t) {
@@ -340,7 +353,7 @@ export function createRouter(h: RouterHost) {
     const target = classifyOp(n, op, args, names, h.keys());
     switch (target.t) {
       case "local":
-        return local[op](args);
+        return here(op, args, local, inTx);
       case "refused":
         throw refuse(target.why);
       case "shard":
@@ -352,9 +365,9 @@ export function createRouter(h: RouterHost) {
         // A key the request reserved before Better Auth ran (sign-up's email, an organization's slug): a grant means no
         // other home holds it, a refusal is enforced by the write's binding step (c2's duplicate answers), so this
         // shard's rows answer (sign-up looks the email up inside its transaction). D-76: no read cache, no remote call.
-        if (h.reserved?.(target.kind, target.key)) return local[op](args);
+        if (h.reserved?.(target.kind, target.key)) return here(op, args, local, inTx);
         const r = await resolveDirectory(target.kind, target.key);
-        if (r === "here") return local[op](args);
+        if (r === "here") return here(op, args, local, inTx);
         if (r === "none") return emptyAnswer(op);
         if (inTx) throw refuse(`a ${target.kind} lookup on another Auth shard inside a transaction needs the re-run (#217 c3b)`);
         if ("home" in r) return value(r.home, { op, args, home: true });
@@ -410,6 +423,16 @@ export function createRouter(h: RouterHost) {
     return out;
   }
 
+  /** The keys a create or an update sets (an update reads its row only when it names a key column). */
+  async function keysFor(op: AdapterOp, args: OpArgs, inner: InnerAdapter): Promise<Array<{ kind: string; key: string; owner: string }>> {
+    if (op === "create") return keysOf(args.model, args.data ?? {});
+    const update = (args.update as Record<string, unknown> | undefined) ?? {};
+    const columns = new Set(h.keys().filter((k) => k.table === args.model).flatMap((k) => k.columns));
+    if (op !== "update" || !Object.keys(update).some((c) => columns.has(c))) return [];
+    const prev = (await inner.findOne({ model: args.model, modelKey: args.modelKey, where: args.where })) as Record<string, unknown> | null;
+    return prev ? keysOf(args.model, { ...prev, ...update }, prev) : [];
+  }
+
   /** Runs a remote operation here (`Auth.remote`), after checking that it routes here (§4.2: refuses a confused caller). */
   async function serveOp(m: RemoteOp): Promise<{ value: unknown } | { home: number }> {
     if (!base) throw new Error("auth: the router has no adapter yet (Better Auth's options did not resolve)");
@@ -432,19 +455,13 @@ export function createRouter(h: RouterHost) {
     if (READS.has(op)) return { value: await inner[op](args) };
     // A write runs in a reservation scope of its own: the keys it sets are reserved by this shard, the one that commits
     // the row (§4.2, RB3-3), and a release its commit queues is armed when the scope ends.
-    let wanted: Array<{ kind: string; key: string; owner: string }> = [];
-    if (op === "create") wanted = keysOf(args.model, args.data ?? {});
-    let prev: Record<string, unknown> | null = null;
-    if (op === "update") {
-      prev = ((await inner.findOne({ model: args.model, modelKey: args.modelKey, where: args.where })) as Record<string, unknown> | null) ?? null;
-      if (prev) wanted = keysOf(args.model, { ...prev, ...((args.update as Record<string, unknown>) ?? {}) }, prev);
-    }
+    const wanted = await keysFor(op, args, inner);
     const sync = (args.modelKey ?? args.model) === "user" && (op === "create" || op === "update" || op === "delete") ? h.profileSync : undefined;
     const idCol = physicalOf(names, args.modelKey ?? args.model, "id");
     let userId: string | null = op === "create" ? String(args.data?.[idCol] ?? "") || null : null;
     let before: Record<string, unknown> | null = null;
     if (sync && op !== "create") {
-      const row = prev ?? ((await inner.findOne({ model: args.model, modelKey: args.modelKey, where: args.where })) as Record<string, unknown> | null);
+      const row = (await inner.findOne({ model: args.model, modelKey: args.modelKey, where: args.where })) as Record<string, unknown> | null;
       userId = row ? String(row[idCol]) : null;
       if (op === "delete" && userId) before = await sync.read(userId);
     }
