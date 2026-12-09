@@ -139,8 +139,8 @@ Durable Objects never write storage: 0 rows written in every run.
 | match from DOs in other colos (ORD, EWR) | 0/9 | 0/9 |
 | C4 rounds: reads served by the Cache API from another isolate | 808 of 1,000 | 788 of 1,000 |
 
-Run 2, the failed run 4 and the variant run saw the same: 6 of 6 DOs in the putter's colo hit (EWR in run 4, MIA in
-the variant), on both hosts, and 0 elsewhere. The cache is **per colo** and works whichever hostname the Worker was called on;
+Run 2 (2 of 2 in MIA), the failed run 4 (6 of 6 in EWR) and the variant run (6 of 6 in MIA) saw the same, on both
+hosts: every DO in the putter's colo hit, and none elsewhere. The cache is **per colo** and works whichever hostname the Worker was called on;
 the fixed-host run shows the entries are also kept apart per hostname ("Slice 2's key"). A DO's cache is not the
 Worker entry's either: the
 entry ran in VCP, the DOs in the US, and neither saw the other's entry. That is the colo difference again, not a
@@ -224,11 +224,13 @@ served past it.
 1,000 more DOs (`iso-*`) were pinged, left idle 180 s, then read one fresh head with the Cache API off.
 
 - **Isolates per DO.** 1,000 DOs sat on 444–498 isolates: about two DOs per isolate (median 1–2, max 5–15). The
-  idle did not consolidate them: after 180 s, 2–6 fewer isolates, and only 115–204 of them the same isolates as
-  before. A DO's isolate is not stable across an idle.
+  idle did not consolidate them: after 180 s, 2–6 fewer isolates, and only 159–204 of them the same isolates as
+  before (115 in the failed run 4). A DO's isolate is not stable across an idle.
 - **Memo-only cost.** The variant's activation took 2.42 s (fanned out from the laptop, as its bursts), so every
   read fell within one `headTtl`: **496 GETs for 1,000 reads, 1 per isolate**, never more. The baseline's activation
-  was serialized over 8.8 s, so its isolates re-read after their memo expired: 620 GETs on 444 isolates.
+  was serialized over 8.8 s, so its isolates re-read after their memo expired: 620 GETs on 444 isolates (280 isolates
+  read once, 152 twice, 12 three times: `isolates.r2GetsPerIsolate`). Its per-colo block (`isolates.colos`, 267 GETs)
+  counts only the 398 reads within one `headTtl` of the first read, so it does not sum to 620.
 - **Colos.** The isolates spread over three or four colos per run (the variant: MIA 201, EWR 174, IAD 72, ORD 49).
 
 | | Run 2 | Baseline | Variant |
@@ -301,6 +303,11 @@ For slice 2:
   | Run 2 | 1,228 | 1,226 | 3 of 27, by ±2 |
   | Baseline | 1,164 | 1,165 | 4 of 27, by ±1–2 |
   | Variant | 1,795 | 1,795 | 17 of 27, by 1–19 |
+  | Fixed host | 40 | 40 | 0 of 10 |
+
+  Each file's `analytics.r2.perKey` lists the keys without the run's own `rr1/<run>/` prefix, which
+  `analytics.r2.perKeyPrefixStripped` names. Each file's own `analytics.workerCountedGets` and `getObjectTotal` are
+  the two totals in its row.
 
   The per-key differences fall where 85–620 GETs land within a second or two: the memo-only, isolates and (in the
   variant) burst keys, plus three staggered keys off by 1–2. The totals still agree. R2's adaptive analytics sample,
@@ -382,7 +389,10 @@ down and was verified empty afterwards. They shaped the script:
      because Cloudflare answers 204 with no body; the script now reads that as success.
 2. **Run 2** (evidence `replicated-rr1-run2.json`).
    - **What happened:** a complete run. Its verdict was wrong: it judged the cache across DO instances in *all* colos,
-     and it did not separate GETs during and after each colo's fill.
+     and it did not separate GETs during and after each colo's fill. Its file keeps the printed line as
+     `verdict.lineAsPrinted`. `verdict.line` was re-derived after the run from the file's own data: the Cache API works
+     on both hosts (776 and 790 of 1,000 reads served by it; 2 of 2 DOs hit in the putter's colo). The staggered half of
+     C4 **cannot be recomputed** from that file, because its per-read rows carry no read times.
    - **Fix:** probes now compare within the putter's colo, and rounds split the GETs per colo at the fill.
 3. **Attempt 3** (log `replicated-rr1-attempt3-log.txt`).
    - **What happened:** after the custom domain first answered, DoH answered NXDOMAIN again.
