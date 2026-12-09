@@ -435,6 +435,10 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           const self = this as unknown as { userForSync?: UserLoader };
           await drain(this.ctx.storage, this.env, typeof self.userForSync === "function" ? (id) => self.userForSync!(id) : undefined);
           if (reader) await replicate(this.ctx.storage, this.env);
+          // The Auth class's own alarm (the uniqueness directory's on Auth shards, #217 c2; none at N = 1), last: the
+          // turns above may move the alarm later, and it moves it back to what it still needs.
+          const own = (Auth.prototype as { alarm?: () => Promise<void> }).alarm;
+          if (typeof own === "function") await own.call(this);
         }
         /** Resync one org shard (or every one: `null`) from the Auth DO's current rows (admin endpoint). */
         async replicaResync(shard: string | null): Promise<{ ok: true; targets: number } | { ok: false; error: string }> {

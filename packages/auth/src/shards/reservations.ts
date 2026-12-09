@@ -1,0 +1,281 @@
+/**
+ * The reservation protocol on one Auth shard (docs/design/auth-sharding.md §5.2, §4.2–§4.3, #217 c2): the request's
+ * reservations before Better Auth's transaction, the co-located path and the grant check in the adapter's writes,
+ * fence-and-cancel at the end of the request, D's RPCs, and the alarm that drains the per-pair queues, runs D's check
+ * and the daily audit. Installed only on Auth shards (the `testShards` flag with N > 1).
+ *
+ * No cross-shard call runs inside a transaction (D-c4): a reserve is sent before Better Auth runs, the adapter's
+ * writes only read the grant the request already holds, and the confirm, cancel and release travel in the queues.
+ */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { APIError } from "better-auth/api";
+import type { SqlLike, TableSpec } from "../ddl.ts";
+import { notRoutable, place, type PlaceKey } from "../routing.ts";
+import {
+  activeElsewhere, answerQuery, bind, colocate, dirAnswer, dirApply, dirDue, dirNextCheck, dirReserve, dirSample, dispute, fence,
+  isAnonymousEmail, keyOf, keySpecsOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
+} from "./directory.ts";
+import { drainQueues, enqueue, nextQueueDue, receive, stuckQueues, type QueuedMsg } from "./queues.ts";
+
+/** D-c14, §15 row 7: HTTP 503 with `Retry-After: 1`. */
+export const AUTH_BUSY = "AUTH_BUSY";
+export const authBusy = (message: string): APIError => new APIError("SERVICE_UNAVAILABLE", { code: AUTH_BUSY, message }, { "Retry-After": "1" });
+
+/** The RPCs one Auth shard serves to the others (§12: counted per operation like every Auth RPC). */
+export interface DirectoryRpc {
+  reserve(m: ReserveMsg): Promise<ReserveAnswer>;
+  queryKey(m: { kind: string; key: string; r: string }): Promise<QueryAnswer>;
+  deliver(m: { source: number; batch: QueuedMsg[] }): Promise<number>;
+}
+
+/** What the Auth DO (or a test harness) gives the directory. */
+export interface DirectoryHost {
+  n: number;
+  self: number;
+  placeKey(): Promise<PlaceKey>;
+  sql: SqlLike;
+  /**
+   * A transaction over synchronous SQL (`transactionSync` in the DO). A harness may answer a promise: it then holds the
+   * shard's other transactions off meanwhile, as the DO's input gate does.
+   */
+  tx<R>(fn: () => R): R | Promise<R>;
+  now(): number;
+  stub(shard: number): DirectoryRpc;
+  specs: readonly TableSpec[];
+  /** Asks for the alarm at `at` (or earlier, if one is set earlier). */
+  arm(at: number): Promise<void>;
+  /** Email sign-up hides duplicates (`requireEmailVerification` or `autoSignIn: false`): an email conflict is a 403. */
+  genericDuplicates: boolean;
+}
+
+/** §4.2: a remote call has a 2 s deadline. §5.2 step 5: two retries with a new id, after 200 and 800 ms. */
+const DEADLINE_MS = 2000;
+const RETRY_MS = [200, 800];
+const AUDIT_EVERY_MS = 86_400_000;
+const AUDIT_SAMPLE = 16;
+const AUDIT_META = "dir_audit_at";
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+function within<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const t = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms)));
+  return Promise.race([p, t]).finally(() => clearTimeout(timer));
+}
+/** A request id: 128 random bits, drawn in memory outside any transaction, never reused (§5.1). */
+export const newRequestId = (): string => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+const kk = (kind: string, key: string) => `${kind}\u0000${key}`;
+
+const CONFLICTS: Record<string, readonly [APIError["status"], string, string]> = {
+  email: ["UNPROCESSABLE_ENTITY", "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL", "User already exists. Use another email."],
+  username: ["UNPROCESSABLE_ENTITY", "USERNAME_IS_ALREADY_TAKEN", "Username is already taken. Please try another."],
+  phone: ["BAD_REQUEST", "PHONE_NUMBER_EXIST", "Phone number already exists"],
+  slug: ["BAD_REQUEST", "ORGANIZATION_ALREADY_EXISTS", "Organization already exists"],
+  account: ["UNPROCESSABLE_ENTITY", "ACCOUNT_ALREADY_LINKED_TO_DIFFERENT_USER", "Account already linked to a different user"],
+};
+
+/**
+ * The keys a route names in its body, reserved before Better Auth runs (§4.2 "pre-reservation"; c2-1: these three
+ * routes in c2, the rest with c3b): normalized as Better Auth stores them.
+ */
+export function bodyKeys(route: string, body: unknown, usernameNormalization?: false | ((u: string) => string)): Array<{ kind: string; key: string }> {
+  if (typeof body !== "object" || body === null) return [];
+  const b = body as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
+  const out: Array<{ kind: string; key: string }> = [];
+  if (route === "/sign-up/email" || route === "/admin/create-user") {
+    const email = str(b.email);
+    if (email) out.push({ kind: "email", key: email.toLowerCase() });
+  }
+  const username = route === "/sign-up/email" ? str(b.username) : undefined;
+  if (username) out.push({ kind: "username", key: usernameNormalization === false ? username : usernameNormalization ? usernameNormalization(username) : username.toLowerCase() });
+  const slug = route === "/organization/create" ? str(b.slug) : undefined;
+  if (slug) out.push({ kind: "slug", key: slug });
+  return out;
+}
+
+interface Scope {
+  /** Every request id sent to D, granted or not: the end of the request fences and cancels the unused ones. */
+  sent: Map<string, { kind: string; key: string; dir: number }>;
+  /** The outcome per key: a grant (with its id), a conflict, a stale answer, or no answer. */
+  got: Map<string, { answer: ReserveAnswer | "unavailable"; r?: string }>;
+  /** Co-located conflicts with another home's active entry: disputed once the request's transaction is over. */
+  disputes: Array<[string, string]>;
+}
+
+export type Directory = ReturnType<typeof createDirectory>;
+
+export function createDirectory(h: DirectoryHost) {
+  const { sql, self } = h;
+  const keys = keySpecsOf(h.specs);
+  const scope = new AsyncLocalStorage<Scope>();
+  const user = h.specs.find((t) => t.key === "user");
+  const col = (field: string) => user?.columns.find((c) => c.field === field)?.name;
+  const emailCol = col("email");
+  const anonCol = col("isAnonymous");
+  const dirOf = async (kind: string, key: string) => (await place(await h.placeKey(), `${kind}:${key}`)) % h.n;
+
+  const conflict = (kind: string): APIError => {
+    const [status, code, message] = CONFLICTS[kind] ?? ["UNPROCESSABLE_ENTITY", "KEY_ALREADY_EXISTS", `This ${kind} is already taken`];
+    // Sign-up turns a 403 into its generic duplicate answer (`sign-up.mjs`), which hides that the email exists.
+    return new APIError(kind === "email" && h.genericDuplicates ? "FORBIDDEN" : status, { code, message });
+  };
+
+  /** Re-sends the same reserve (same id, same `sentAt`) until it is answered or the deadline passes. */
+  async function send(dir: number, m: ReserveMsg): Promise<ReserveAnswer | "unavailable"> {
+    const end = h.now() + DEADLINE_MS;
+    for (;;) {
+      try {
+        return await within(h.stub(dir).reserve(m), Math.max(1, end - h.now()));
+      } catch {
+        if (h.now() >= end) return "unavailable";
+        await sleep(50);
+      }
+    }
+  }
+
+  /** §5.2 steps 2 and 5 for one key: up to three request ids, each re-sent until answered. */
+  async function reserveKey(s: Scope, kind: string, key: string, owner: string | null, dir: number): Promise<void> {
+    let last: ReserveAnswer | "unavailable" = "unavailable";
+    for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
+      if (attempt) await sleep(RETRY_MS[attempt - 1]!);
+      const r = newRequestId();
+      s.sent.set(r, { kind, key, dir });
+      last = await send(dir, { kind, key, home: self, r, owner, sentAt: h.now() });
+      if (last === "grant") {
+        if (await h.tx(() => recordGrant(sql, r, kind, key, h.now()))) return void s.got.set(kk(kind, key), { answer: "grant", r });
+        last = "stale"; // fenced meanwhile (D's check asked about it): a new id
+      } else if (last === "unavailable") break;
+    }
+    s.got.set(kk(kind, key), { answer: last });
+  }
+
+  /** §5.2 step 4: every request id no commit used is fenced and cancelled at D; co-located conflicts are disputed. */
+  async function end(s: Scope): Promise<void> {
+    const now = h.now();
+    await h.tx(() => {
+      for (const [r, { kind, key, dir }] of s.sent) if (fence(sql, r, kind, key, now)) enqueue(sql, dir, { t: "cancel", kind, key, home: self, r }, now);
+      for (const [kind, key] of s.disputes) dispute(sql, kind, key);
+    });
+    const due = [nextQueueDue(sql), dirNextCheck(sql, now)].filter((x): x is number => x !== null);
+    if (due.length) await h.arm(Math.min(...due));
+  }
+
+  /** The holder's answer (local when this shard is the holder). */
+  const ask = (home: number, m: { kind: string; key: string; r: string }): Promise<QueryAnswer> =>
+    home === self ? Promise.resolve(h.tx(() => answerQuery(sql, keys, m, h.now()))) : within(h.stub(home).queryKey(m), DEADLINE_MS);
+
+  return {
+    keys,
+    /**
+     * Runs `fn` (one request) in a reservation scope: the remote keys of `wanted` are reserved first, outside any
+     * transaction; when `fn` ends, by an answer or a throw, every grant no commit used is fenced and cancelled.
+     */
+    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string }>, fn: () => Promise<R>): Promise<R> {
+      const s: Scope = { sent: new Map(), got: new Map(), disputes: [] };
+      try {
+        await Promise.all(
+          wanted.map(async (w) => {
+            const dir = await dirOf(w.kind, w.key);
+            if (dir !== self && !s.got.has(kk(w.kind, w.key))) await reserveKey(s, w.kind, w.key, w.owner ?? null, dir);
+          }),
+        );
+        return await scope.run(s, fn);
+      } finally {
+        await end(s);
+      }
+    },
+    /** The columns of `table` that hold a directory key (an update that sets none needs no check). */
+    keyColumns(table: string): ReadonlySet<string> {
+      return new Set(keys.filter((k) => k.table === table).flatMap((k) => k.columns));
+    },
+    /**
+     * The adapter's check before it writes `row` (physical columns, its id included) to `table`; `prev` is the row an
+     * update changes. Null when the write sets no key. Otherwise the answer runs, synchronously and in the same
+     * transaction as the write, the binding of each key the write sets: co-located, with its entry (§5.2 step 1);
+     * remote, under the request's own grant, with the confirm (step 3). A key without either is refused.
+     */
+    async prepareWrite(table: string, row: Record<string, unknown>, prev?: Record<string, unknown>): Promise<(() => void) | null> {
+      const steps: Array<() => void> = [];
+      for (const spec of keys) {
+        if (spec.table !== table) continue;
+        const key = keyOf(spec, row);
+        if (key === null || (prev && keyOf(spec, prev) === key)) continue;
+        if (spec.kind === "email" && emailCol && anonCol && isAnonymousEmail(row, emailCol, anonCol)) continue;
+        if (row.id === undefined || row.id === null) throw notRoutable(`a ${spec.kind} written without its row id`);
+        const owner = String(row.id);
+        const dir = await dirOf(spec.kind, key);
+        const s = scope.getStore();
+        if (dir === self) {
+          steps.push(() => {
+            const r = newRequestId();
+            if (!colocate(sql, self, spec.kind, key, owner, r, h.now())) {
+              if (activeElsewhere(sql, self, spec.kind, key)) s?.disputes.push([spec.kind, key]);
+              throw conflict(spec.kind);
+            }
+            if (!bind(sql, { self, kind: spec.kind, key, owner, bid: r, dir, now: h.now() })) throw conflict(spec.kind);
+          });
+          continue;
+        }
+        const g = s?.got.get(kk(spec.kind, key));
+        if (!g) throw notRoutable(`a ${spec.kind} set on Auth shard ${self} needs its reservation at shard ${dir} before the transaction (#217 c3b)`);
+        if (g.answer === "conflict") throw conflict(spec.kind);
+        if (g.answer !== "grant") throw authBusy(`the ${spec.kind} could not be reserved (${g.answer})`);
+        steps.push(() => {
+          if (!bind(sql, { self, kind: spec.kind, key, owner, bid: g.r!, dir, now: h.now() })) throw conflict(spec.kind);
+        });
+      }
+      return steps.length ? () => steps.forEach((f) => f()) : null;
+    },
+    /** D's answer to a reserve (§5.2 step 2.2), one atomic step. */
+    async reserve(m: ReserveMsg): Promise<ReserveAnswer> {
+      if ((await dirOf(m.kind, m.key)) !== self) throw notRoutable(`reserve of a ${m.kind} whose directory shard is not ${self}`);
+      const a = await h.tx(() => dirReserve(sql, m, h.now()));
+      // A grant's pending entry is checked after its timeout (a crashed home cancels nothing), a dispute at once.
+      const at = a === "stale" ? null : dirNextCheck(sql, h.now());
+      if (at !== null) await h.arm(at);
+      return a;
+    },
+    /** The holder's answer to D's query (§5.2 step 7), one atomic step. */
+    queryKey: async (m: { kind: string; key: string; r: string }): Promise<QueryAnswer> => h.tx(() => answerQuery(sql, keys, m, h.now())),
+    /** A delivery from `source`'s queue for this shard (deduplicated by its sequence numbers). */
+    deliver: (m: { source: number; batch: QueuedMsg[] }): Promise<number> =>
+      receive(sql, (fn) => h.tx(fn), m.source, m.batch, (msg) => {
+        if (!dirApply(sql, msg, h.now())) throw new Error(`auth: unknown queue message ${JSON.stringify(msg.t)}`);
+      }),
+    /** The alarm: the queues, D's check (§5.2 step 7), the daily audit (§5.3), the retention; re-armed for what is left. */
+    async alarm(): Promise<void> {
+      let next = await drainQueues({ sql, tx: (fn) => h.tx(fn), now: h.now, send: (t, batch) => within(h.stub(t).deliver({ source: self, batch }), DEADLINE_MS) });
+      let failed = false;
+      for (const e of await h.tx(() => dirDue(sql, h.now()))) {
+        try {
+          const a = await ask(e.home, { kind: e.kind, key: e.key, r: e.req });
+          await h.tx(() => dirAnswer(sql, e, a, h.now()));
+        } catch (err) {
+          failed = true;
+          console.warn(`ember: auth directory: shard ${e.home} did not answer the check of a ${e.kind} entry: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      const now = h.now();
+      const last = Number(sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, AUDIT_META).toArray()[0]?.value ?? 0);
+      if (now - last >= AUDIT_EVERY_MS) {
+        await h.tx(() => sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, AUDIT_META, String(now)));
+        for (const e of dirSample(sql, AUDIT_SAMPLE)) {
+          try {
+            const a = await ask(e.home, { kind: e.kind, key: e.key, r: e.req });
+            if (a.held ? a.owner !== e.owner : !a.releasing) console.error(`ember: auth AuthDirectoryMismatch: the active ${e.kind} entry names shard ${e.home}, owner ${e.owner}; its holder answered ${a.held ? `held by ${a.owner}` : "free"}`);
+          } catch {
+            // an unreachable holder is the check's business, not a mismatch
+          }
+        }
+      }
+      await h.tx(() => pruneDirectory(sql, now));
+      for (const st of stuckQueues(sql, now)) console.warn(`ember: auth stuckQueues: the queue from shard ${self} to shard ${st.target} has failed since ${new Date(st.since).toISOString()} (${st.attempts} attempts): ${st.error}`);
+      next = [next, nextQueueDue(sql), dirNextCheck(sql, now), now - last >= AUDIT_EVERY_MS ? now + AUDIT_EVERY_MS : last + AUDIT_EVERY_MS]
+        .filter((x): x is number => x !== null)
+        .reduce((a, b) => Math.min(a, b));
+      const oldest = sql.exec(`SELECT MIN("at") AS at FROM (SELECT "at" FROM "_ember_auth_dir_seen" UNION ALL SELECT "at" FROM "_ember_auth_req_grants")`).toArray()[0]?.at;
+      if (oldest !== null && oldest !== undefined) next = Math.min(next, Number(oldest) + TOMBSTONE_MS);
+      await h.arm(failed ? Math.max(next, now + 5000) : next);
+    },
+  };
+}

@@ -301,6 +301,19 @@ export function emberAuthLazy(
     adminRevoke(...args: Parameters<AuthRpc["adminRevoke"]>) {
       return this.inner.adminRevoke(...args);
     }
+    async reserve(...args: Parameters<AuthRpc["reserve"]>) {
+      return this.inner.reserve(...args);
+    }
+    async queryKey(...args: Parameters<AuthRpc["queryKey"]>) {
+      return this.inner.queryKey(...args);
+    }
+    async deliver(...args: Parameters<AuthRpc["deliver"]>) {
+      return this.inner.deliver(...args);
+    }
+    /** The full class's alarm (the directory's, #217 c2: nothing at N = 1). */
+    override async alarm() {
+      return this.inner.alarm?.();
+    }
   }
   Object.defineProperty(Auth, "name", { value: "Auth" });
 

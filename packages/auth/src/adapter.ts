@@ -77,6 +77,15 @@ export type DOSqliteAdapterConfig = {
     generateId: (o: { model: string }) => string;
     aroundCreate: <R>(model: string, data: Record<string, unknown>, run: (data: Record<string, unknown>) => Promise<R>) => Promise<R>;
   };
+  /**
+   * The uniqueness directory at N > 1 (`shards/reservations.ts`, #217 c2); absent: none of it. Before a write that
+   * sets a directory key, `prepareWrite` checks the request's reservation and answers the binding step, which runs in
+   * the same transaction as the write (one is opened for a write outside Better Auth's).
+   */
+  directory?: {
+    keyColumns(table: string): ReadonlySet<string>;
+    prepareWrite(table: string, row: Record<string, unknown>, prev?: Record<string, unknown>): Promise<(() => void) | null>;
+  };
 };
 
 /**
@@ -164,6 +173,20 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
       },
       adapter: ({ getFieldName }) => {
         const run = async (sql: string, params: SqlValue[], o?: { changes?: boolean }) => (o ? exec.exec(sql, params, o) : exec.exec(sql, params));
+        const dir = config.directory;
+        /** The write `w` after the directory's binding step `bind`, atomically: inside Better Auth's transaction, or in one of its own. */
+        const keyed = async <R>(bind: (() => void) | null, w: (x: SqlExecutor) => Promise<R>): Promise<R> => {
+          if (!bind) return w(exec);
+          if (inTransaction || !exec.transaction) {
+            bind();
+            return w(exec);
+          }
+          return exec.transaction(async (tx) => {
+            bind();
+            return w(tx);
+          });
+        };
+        const setsKey = (model: string, update: Record<string, unknown>) => !!dir && Object.keys(update).some((k) => dir.keyColumns(model).has(k));
 
         const col = (modelKey: string, field: string) => q(getFieldName({ model: modelKey, field }));
 
@@ -307,7 +330,8 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               : entries.length
                 ? `INSERT INTO ${q(model)} (${entries.map(([k]) => q(k)).join(", ")}) VALUES (${entries.map(() => "?").join(", ")}) RETURNING *`
                 : `INSERT INTO ${q(model)} DEFAULT VALUES RETURNING *`;
-            const { rows } = await run(sql, [...(floor !== null ? [floor] : []), ...entries.map(([, v]) => toSqlValue(v))]);
+            const bind = dir ? await dir.prepareWrite(model, Object.fromEntries(entries)) : null;
+            const { rows } = await keyed(bind, async (x) => x.exec(sql, [...(floor !== null ? [floor] : []), ...entries.map(([, v]) => toSqlValue(v))]));
             if (rows[0]) config.onCreate?.(model, rows[0]);
             return rows[0] as any;
           },
@@ -343,15 +367,21 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               const { rows } = await run(`SELECT * FROM ${q(model)}${w.sql} LIMIT 1`, w.params);
               return (rows[0] ?? null) as any;
             }
-            const { rows } = await run(
-              `UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")} WHERE ${oneRow(model, modelKey, where, w)} RETURNING *`,
-              [...entries.map(([, v]) => toSqlValue(v)), ...w.params],
+            let bind: (() => void) | null = null;
+            if (setsKey(model, update as Record<string, unknown>)) {
+              const { rows: [prev] } = await run(`SELECT * FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)}`, w.params);
+              if (prev) bind = await dir!.prepareWrite(model, { ...prev, ...Object.fromEntries(entries) }, prev);
+            }
+            const { rows } = await keyed(bind, async (x) =>
+              x.exec(`UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")} WHERE ${oneRow(model, modelKey, where, w)} RETURNING *`, [...entries.map(([, v]) => toSqlValue(v)), ...w.params]),
             );
             return (rows[0] ?? null) as any;
           },
           async updateMany({ model, modelKey = model, where, update }) {
             const entries = Object.entries(update).filter(([, v]) => v !== undefined);
             if (!entries.length) return 0;
+            // A unique key is one row's: no write sets it on many rows (the commit triggers would refuse it anyway).
+            if (setsKey(model, update)) throw new Error(`ember auth: updateMany sets a directory key of ${model} on Auth shards`);
             const w = whereSql(modelKey, where);
             const { rowsWritten } = await run(
               `UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")}${w.sql}`,
