@@ -5549,7 +5549,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       await this.reportCatalog(false);
       // The size tick (catalog §7.1): a bucket report when the size doubled or quartered, at most once a day.
       if (this.reportsLive() && this.reports.sizeTick(this.ctx.storage.sql.databaseSize, dirNow())) await this.sendDirReport();
-    } else if (this.getMeta("catalog_due") !== null && this.d1Catalog()) {
+    } else if (this.d1Catalog() && this.getMeta("catalog_due") !== null) {
       await this.reportCatalog(false);
       // Failed again: retried by a tick an hour later (one that finds nothing committed records no bookmark either).
       if (this.getMeta("catalog_due") !== null && this.getMeta("next_maint") === null) {
