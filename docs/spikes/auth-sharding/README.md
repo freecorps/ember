@@ -1,35 +1,12 @@
 # Sharded Auth: reservation and move models
 
-Evidence for [`docs/design/auth-sharding.md`](../../design/auth-sharding.md) §5.4 and [`docs/design/auth-rebalance.md`](../../design/auth-rebalance.md) §11.3.6. The rebalance is deferred (D-49 on #250), so model R's move jobs stay here, with no CI row, for #327. Its no-move part goes to CI with auth-sharding.md's slices (D-52): c5a moves it into `packages/auth/test/move-model/` with R2 and R3 at `moves: 0`, and c5c adds R17 and R18 at `moves: 0` and R19. Both models run on the explicit-state checker of #218's directory model (`packages/runtime/test/directory-model/checker.ts`). Each file's header states its steps, invariants and bounds.
+Evidence for [`docs/design/auth-rebalance.md`](../../design/auth-rebalance.md) §11.3.6. The rebalance is deferred (D-49 on #250), so model R's move jobs stay here, with no CI row, for #327. Its no-move part goes to CI with auth-sharding.md's slices (D-52): c5a moves it into `packages/auth/test/move-model/` with R2 and R3 at `moves: 0`, and c5c adds R17 and R18 at `moves: 0` and R19. Both models run on the explicit-state checker of #218's directory model (`packages/runtime/test/directory-model/checker.ts`). Each file's header states its steps, invariants and bounds.
 
-## `reservation-model.ts`: the uniqueness directory (§5)
+## `reservation-model.ts`: moved to `packages/auth/test/directory-model/` (#217 c2)
 
-An explicit-state model of the reservation protocol, revision 3. It covers:
-- the steps: the reserve before the transaction, grants outside it, commit or abort, the fence and cancel at the end of a request;
-- binding ids, which are the acquiring request's id;
-- D's tombstone set;
-- the entry's `owner`, set by the confirm and by `held` (RA9, RB6);
-- the re-run: a rollback that keeps its grant (RB4);
-- an optional bounded clock, with tombstone expiry, the age check on `sentAt` and the sender's skew (CodeRabbit r4828402788);
-- the invariants: U1, U2 (with the owner), and U3 as liveness.
-
-```sh
-bun docs/spikes/auth-sharding/reservation-model.ts --job "remote 1/1/2 all"   # one job
-bun docs/spikes/auth-sharding/reservation-model.ts --seeded                  # the seeded bugs
-bun docs/spikes/auth-sharding/reservation-model.ts                           # every job, then the seeded bugs
-```
-
-What the run checks:
-- **Jobs** (`JOBS`): the target bounds `S_BOUNDS`, reduced in a stated way. Each job checks safety and liveness. In `remote`, a symmetry reduction treats A and B as interchangeable when their bounds are equal. The `R3 …` jobs add the re-run, the owner and the clock.
-- **Seeded bugs** (`SEEDED`), each at its own small bounds:
-  - revision 1's protocol: `reservation-in-transaction`, review A1/B1;
-  - B3's per-row versions: `binding-restarts-per-row`;
-  - A9's version bumped by an update: `binding-bumped-by-update`;
-  - revision 3: `stale-owner`, `rerun-fences`, `tomb-expiry-without-age`, `skew-beyond-margin`, `resend-refreshes-sentat`;
-  - the earlier protocol bugs;
-  - `abort-without-cancel`, which is expected to **pass**: the cancel is an optimisation, not a safety rule.
-
-  Each seed names the property it must violate (`why`: U1, U2 or `liveness`). Before each seed, the correct model runs at the same bounds and must pass (`BASELINE FAILS` otherwise), and a seed caught by another property fails the run (`WRONG REASON`, CodeRabbit r4830239443).
+Slice c2 moved the reservation model next to the code it checks, with its jobs in CI (`test:model:directory`, rows
+`d1`–`d3` per pull request and `weekly` in model-check.yml) and the multi-key creates as a third scenario
+(`multi-model.ts`). Its header, the job runner (`job.ts`) and auth-sharding.md §5.4 describe it.
 
 ## `move-model.ts`: the rebalance's move protocol (auth-rebalance.md §11.3, model R)
 
@@ -86,7 +63,7 @@ Each seed names the property it must violate (`expect`). Before each seed, the c
 
 ## Running
 
-Both scripts take the same arguments:
+The move model takes these arguments (the reservation model, now in `packages/auth/test/directory-model/`, takes the same ones but `--probes`):
 - none: every job, then every seeded bug;
 - `--job <label>`: one job;
 - `--seeded`: every seeded bug;
@@ -99,4 +76,4 @@ Each run exits non-zero when a correct job fails or a seeded bug is not caught. 
 
 Run each job under the shared heavy lock (AGENTS.md), **one job per acquisition**, so queued work can get in between. The design note lists each job's numbers and the bounds that stay unchecked.
 
-Slice c2 moves the reservation model into `packages/auth/test/` (auth-sharding.md §17); c5a moves model R's no-move part (D-52); c8a would move the rest, if the deferred rebalance is built (auth-rebalance.md §17, #327). Nothing imports this directory.
+Slice c2 moved the reservation model into `packages/auth/test/directory-model/` (auth-sharding.md §17); c5a moves model R's no-move part (D-52); c8a would move the rest, if the deferred rebalance is built (auth-rebalance.md §17, #327). Nothing imports this directory.
