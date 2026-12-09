@@ -15,6 +15,10 @@
 //     --expires-up   the Cache API entry's Expires rounded up to the next second, the reader rejecting an entry by
 //                    its exact read time (the variant run; without it, Expires is truncated as `toUTCString` does)
 //     --only=c4      skip the isolates step
+//     --fixed-host   slice 2's cache key instead (#362): every head under https://ember-replicas.invalid/<scope>/head
+//                    and objects under the same host by key, <scope> a random 64-hex id per app; per host, probes
+//                    (put/match in a DO, same colo vs other colos, two scopes kept apart, an object key, the other
+//                    host) and ROUNDS staggered rounds with Expires rounded up. No burst, memo-only or isolates step.
 //     --tag=<name>   evidence as replicated-rr1-<name>.json and -log.txt
 //
 // What `run` does (only resources named ember-bench-rr1-<run>, <run> drawn at random per process):
@@ -70,7 +74,10 @@ const BUDGET = {
   apiCalls: 600,
   wallMs: 75 * 60_000,
 };
-const PLANNED_DO = 2 * (TARGETS + 2 * ROUNDS * TARGETS + EXPIRY_READS + 20 + TARGETS) + 2 * MEMO_ROUNDS * TARGETS + 2 * ISO_TARGETS;
+const FIXED_HOST_MODE = process.argv.includes("--fixed-host");
+const PLANNED_DO = FIXED_HOST_MODE
+  ? 2 * (TARGETS + ROUNDS * TARGETS + 80)
+  : 2 * (TARGETS + 2 * ROUNDS * TARGETS + EXPIRY_READS + 20 + TARGETS) + 2 * MEMO_ROUNDS * TARGETS + 2 * ISO_TARGETS;
 if (TARGETS > 100 || ISO_TARGETS > 1_000 || PLANNED_DO > 12_000 || TTL_MS !== 3_000 || (TARGETS - 1) * SPACING_MS > TTL_MS - 700)
   throw new Error("outside the envelope");
 
@@ -317,7 +324,7 @@ const PHASE_SUFFIX = (() => {
   if (tag && !/^[a-z0-9-]+$/.test(tag)) throw new Error("--tag: lowercase letters, digits and dashes");
   return tag ? `-${tag}` : "";
 })();
-const EXPIRES_ROUND = argv.includes("--expires-up") ? "up" : "truncate";
+const EXPIRES_ROUND = argv.includes("--expires-up") || FIXED_HOST_MODE ? "up" : "truncate";
 const ONLY_C4 = argv.includes("--only=c4");
 const EV_FILE = join(OUT_DIR, `replicated-rr1${PHASE_SUFFIX}.json`);
 const LOG_FILE = join(OUT_DIR, `replicated-rr1${PHASE_SUFFIX}-log.txt`);
@@ -744,6 +751,102 @@ async function c4(label: keyof Hosts, base: string) {
   return out;
 }
 
+// ------------------------------------------------------------------ slice 2's fixed `.invalid` cache key (#362)
+
+const FIXED_HOST = "ember-replicas.invalid";
+const fixedHeadUrl = (scope: string) => `https://${FIXED_HOST}/${scope}/head`;
+const fixedObjectUrl = (scope: string, key: string) => `https://${FIXED_HOST}/${scope}/${key}`;
+const newScope = () => randomBytes(32).toString("hex"); // the shape of a Durable Object id (global:main's, per app)
+
+/**
+ * Per host: is a `caches.default` entry under the fixed `.invalid` host stored and served inside a DO, shared by the
+ * DOs of the putter's colo and by no other colo, and are two scopes kept apart? `crossFrom`: a head put through the
+ * other host, matched here by the same DO (the DO's cache does not depend on the hostname it was reached through).
+ */
+async function fixedProbes(label: keyof Hosts, base: string, crossFrom?: { scope: string; value: string }) {
+  const a = newScope();
+  const b = newScope();
+  const v1 = `a-${randomBytes(4).toString("hex")}`;
+  const v2 = `b-${randomBytes(4).toString("hex")}`;
+  const v3 = `o-${randomBytes(4).toString("hex")}`;
+  const objKey = `rep/v1/snap/g/${randomBytes(4).toString("hex")}/1/0.ndjson.gz`;
+  const others = Array.from({ length: 12 }, (_, i) => `probe-${String.fromCharCode(98 + i)}`); // probe-b … probe-m
+  const step = async (steps: Record<string, unknown>[]) => (await drive(base, { kind: "probe", steps }, steps.length)).results as any[];
+  const head = (scope: string) => ({ key: "head", url: fixedHeadUrl(scope) });
+  const [coldB] = await step([{ target: "probe-a", step: "match", ...head(b), value: v2 }]);
+  const [put] = await step([{ target: "probe-a", step: "put", ...head(a), value: v1 }]);
+  const [again] = await step([{ target: "probe-a", step: "match", ...head(a), value: v1 }]);
+  const across = await step(others.map((t) => ({ target: t, step: "match", ...head(a), value: v1 })));
+  // Scopes apart: B is absent while A is there; once B is put, each DO of the colo reads A's value under A and B's under B.
+  const [bAfterA] = await step([{ target: "probe-a", step: "match", ...head(b), value: v2 }]);
+  const [putB] = await step([{ target: "probe-a", step: "put", ...head(b), value: v2 }]);
+  const sameColo = across.filter((r) => r.colo === put.colo).map((r) => r.target as string);
+  const both = await step(["probe-a", ...sameColo].flatMap((t) => [{ target: t, step: "match", ...head(a), value: v1 }, { target: t, step: "match", ...head(b), value: v2 }]));
+  // An immutable object by key, under the same host and scope.
+  const [putObj] = await step([{ target: "probe-a", step: "put", key: objKey, url: fixedObjectUrl(a, objKey), value: v3 }]);
+  const objAcross = await step(others.map((t) => ({ target: t, step: "match", key: objKey, url: fixedObjectUrl(a, objKey), value: v3 })));
+  const [cross] = crossFrom ? await step([{ target: "probe-a", step: "match", ...head(crossFrom.scope), value: crossFrom.value }]) : [];
+  const ok = (r: any) => r.hit && r.valueMatches;
+  const out = {
+    url: `https://${FIXED_HOST}/<scope>/head`,
+    doColos: [...new Set([put, ...across].map((r) => r.colo))],
+    putColo: put.colo,
+    doPutOk: put.putOk,
+    doPutError: put.putError ?? null,
+    coldMiss: !coldB.hit,
+    doSameRequest: ok(put),
+    doAcrossRequests: ok(again),
+    doSameColoInstances: across.filter((r) => r.colo === put.colo).length,
+    doSameColoHits: across.filter((r) => r.colo === put.colo && ok(r)).length,
+    doOtherColoInstances: across.filter((r) => r.colo !== put.colo).length,
+    doOtherColoHits: across.filter((r) => r.colo !== put.colo && r.hit).length,
+    isolates: new Set(across.map((r) => r.isolate)).size,
+    scopes: {
+      bMissWhileAPresent: !bAfterA.hit,
+      bPutOk: putB.putOk,
+      matches: both.length,
+      eachReadsItsOwn: both.filter(ok).length,
+      wrongValue: both.filter((r) => r.hit && !r.valueMatches).length,
+    },
+    object: {
+      putOk: putObj.putOk && ok(putObj),
+      sameColoHits: objAcross.filter((r) => r.colo === putObj.colo && ok(r)).length,
+      sameColoInstances: objAcross.filter((r) => r.colo === putObj.colo).length,
+      otherColoHits: objAcross.filter((r) => r.colo !== putObj.colo && r.hit).length,
+    },
+    ...(crossFrom ? { otherHostEntrySeen: ok(cross), otherHostColo: cross.colo } : {}),
+    raw: { coldB, put, again, across, bAfterA, putB, both, putObj, objAcross, ...(cross ? { cross } : {}) },
+  };
+  const works =
+    out.coldMiss && out.doAcrossRequests && out.doSameColoInstances > 0 && out.doSameColoHits === out.doSameColoInstances && out.doOtherColoHits === 0 &&
+    out.scopes.bMissWhileAPresent && out.scopes.eachReadsItsOwn === out.scopes.matches && out.object.putOk && out.object.sameColoHits === out.object.sameColoInstances;
+  say(`fixed-host probes ${label}: ${works ? "WORKS" : "does not work"}`, { ...out, raw: undefined });
+  return { ...out, works, own: { scope: a, value: v1 } };
+}
+
+/** ROUNDS staggered rounds, every head under one fixed `.invalid` key of one scope (a fresh R2 key per round). */
+async function fixedRounds(label: keyof Hosts, base: string) {
+  const targets = Array.from({ length: TARGETS }, (_, i) => `c4-${i}`);
+  const warm = await drive(base, { kind: "ping", targets }, TARGETS);
+  const scope = newScope();
+  const out: Record<string, any> = { warm: { isolates: new Set(warm.results.map((r: any) => r.isolate)).size, colos: [...new Set(warm.results.map((r: any) => r.colo))] }, staggered: [] };
+  for (let round = 0; round < ROUNDS; round++) {
+    const key = `rr1/${RUN}/${label}/fixed/${round}/head.json`;
+    await seed(base, key);
+    const res = await drive(base, { kind: "read", mode: "staggered", targets: rotate(targets, round * 17), key, cache: true, ttlMs: TTL_MS, spacingMs: SPACING_MS, expiresRound: EXPIRES_ROUND, fixedScope: scope }, TARGETS);
+    countReads(key, res.results);
+    const r = { key, entryColo: res.entryColo, driveMs: res.ms, ...analyzeRound(res.results, TTL_MS) };
+    const foreign = (res.results as Read[]).filter((x) => x.cacheErrors?.includes("entry of another key rejected")).length;
+    say(`fixed-host ${label} staggered #${round}: R2 GETs ${r.r2Gets}, colos ${r.colos}, isolates ${r.isolates}, max/colo ${r.maxR2PerColo}, after the fill ${r.afterFillR2Gets}, max/isolate ${r.maxR2PerIsolate}, sources ${JSON.stringify(r.sources)}, per colo ${JSON.stringify(Object.fromEntries(Object.entries(r.byColo).map(([c, x]) => [c, `${x.r2Gets}/${x.reads} fill ${x.fillMs ?? "-"} ms, after ${x.afterFillR2Gets}/${x.afterFillReads}`])))}, foreign entries rejected ${foreign}, cache errors ${JSON.stringify(r.cacheErrors)}, errors ${r.errors}`);
+    if (r.errors > TARGETS * 0.05) throw new Error(`fixed-host ${label} #${round}: ${r.errors} read errors (${JSON.stringify(r.errorSamples)})`);
+    out.staggered.push({ ...r, foreignRejected: foreign });
+    if (round === 0) point("c4");
+    // The fixed key outlives the round (Expires rounded up: ≤ headTtl + 1 s after the fill): let it lapse first.
+    await sleep(TTL_MS + 1_500);
+  }
+  return out;
+}
+
 async function isolates(base: string) {
   const targets = Array.from({ length: ISO_TARGETS }, (_, i) => `iso-${i}`);
   const chunks: string[][] = [];
@@ -1049,6 +1152,7 @@ async function analytics(st: State) {
 // ------------------------------------------------------------------ verdict
 
 function verdict() {
+  if (FIXED_HOST_MODE) return fixedVerdict();
   const p = ev.probes ?? {};
   const c = ev.c4 ?? {};
   const yn = (b: boolean | undefined) => (b === undefined ? "unmeasured" : b ? "yes" : "no");
@@ -1073,6 +1177,31 @@ function verdict() {
       workersDevStaggeredPerColo: staggeredMet("workersDev") ?? null,
       workersDevBurstPerIsolate: burstPerIsolate("workersDev") ?? null,
     },
+  };
+  say(`VERDICT: ${line}`);
+}
+
+function fixedVerdict() {
+  const f = ev.fixedHost ?? { probes: {}, rounds: {} };
+  // Per host: the probes hold, and every staggered round was served by the Cache API with no GET after a colo's fill.
+  const host = (h: string) => {
+    const p = f.probes?.[h];
+    const rounds: any[] = f.rounds?.[h]?.staggered ?? [];
+    if (!p || rounds.length < ROUNDS) return undefined;
+    const served = rounds.reduce((a, r) => a + (r.sources?.cache ?? 0), 0);
+    // One isolate (Miniflare) serves every read from its memo: the Cache API has nothing to serve there.
+    const oneIsolate = rounds.every((r) => r.isolates === 1);
+    return p.works && (served > 0 || oneIsolate) && rounds.every((r) => r.maxAfterFillR2PerColo === 0);
+  };
+  const c = host("custom");
+  const w = host("workersDev");
+  const word = (b: boolean | undefined) => (b === undefined ? "unmeasured" : b ? "works" : "doesn't");
+  const all = c === undefined || w === undefined ? undefined : c && w;
+  const line = `fixed \`.invalid\` host: ${word(all)} (custom domain: ${word(c)}; workers.dev: ${word(w)})`;
+  ev.verdict = {
+    line,
+    perHost: { custom: c ?? null, workersDev: w ?? null },
+    cacheServedReads: Object.fromEntries(["custom", "workersDev"].map((h) => [h, (f.rounds?.[h]?.staggered ?? []).reduce((a: number, r: any) => a + (r.sources?.cache ?? 0), 0)])),
   };
   say(`VERDICT: ${line}`);
 }
@@ -1134,7 +1263,7 @@ ev.meta = {
   mode: acct.kind,
   at: new Date().toISOString(),
   host: st.host,
-  params: { TARGETS, ROUNDS, MEMO_ROUNDS, TTL_MS, SPACING_MS, ISO_TARGETS, IDLE_MS, EXPIRY_READS, BURST_CHUNK, expiresRound: EXPIRES_ROUND, onlyC4: ONLY_C4 },
+  params: { TARGETS, ROUNDS, MEMO_ROUNDS, TTL_MS, SPACING_MS, ISO_TARGETS, IDLE_MS, EXPIRY_READS, BURST_CHUNK, expiresRound: EXPIRES_ROUND, onlyC4: ONLY_C4, fixedHost: FIXED_HOST_MODE },
   budget: BUDGET,
   plannedDoRequests: PLANNED_DO,
   tools: { dns: acct.kind === "fake" ? "fake" : "cf CLI", worker: acct.kind === "fake" ? "Miniflare" : "Cloudflare REST API (packages/cli CfClient)" },
@@ -1160,20 +1289,34 @@ try {
   flush();
   // 2. deploy
   const hosts = await deployAll(st);
-  // 3. probes
-  ev.probes = {};
-  for (const h of ["custom", "workersDev"] as const) ev.probes[h] = await probes(h, hosts[h]);
-  point("probes");
-  flush();
-  // 4. C4
-  ev.c4 = {};
-  for (const h of ["custom", "workersDev"] as const) {
-    ev.c4[h] = await c4(h, hosts[h]);
+  if (FIXED_HOST_MODE) {
+    // 3–4. slice 2's fixed `.invalid` key: probes per host (workers.dev also matches the custom domain's head), rounds.
+    ev.fixedHost = { probes: {}, rounds: {} };
+    const custom = await fixedProbes("custom", hosts.custom);
+    ev.fixedHost.probes.custom = { ...custom, own: undefined };
+    ev.fixedHost.probes.workersDev = { ...(await fixedProbes("workersDev", hosts.workersDev, custom.own)), own: undefined };
+    point("probes");
     flush();
+    for (const h of ["custom", "workersDev"] as const) {
+      ev.fixedHost.rounds[h] = await fixedRounds(h, hosts[h]);
+      flush();
+    }
+  } else {
+    // 3. probes
+    ev.probes = {};
+    for (const h of ["custom", "workersDev"] as const) ev.probes[h] = await probes(h, hosts[h]);
+    point("probes");
+    flush();
+    // 4. C4
+    ev.c4 = {};
+    for (const h of ["custom", "workersDev"] as const) {
+      ev.c4[h] = await c4(h, hosts[h]);
+      flush();
+    }
+    // 5. isolates
+    // workers.dev: the isolates step reads memo-only (no Cache API), and 200 concurrent requests go through fetch, not curl.
+    if (!ONLY_C4) ev.isolates = await isolates(hosts.workersDev);
   }
-  // 5. isolates
-  // workers.dev: the isolates step reads memo-only (no Cache API), and 200 concurrent requests go through fetch, not curl.
-  if (!ONLY_C4) ev.isolates = await isolates(hosts.workersDev);
   ev.counterCrossCheck = { readsFlaggedR2: Object.values(workerCounts).reduce((a, b) => a + b, 0), perKey: Object.keys(workerCounts).length };
 } catch (e) {
   failure = e;

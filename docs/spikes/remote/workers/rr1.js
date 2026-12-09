@@ -50,6 +50,11 @@ function colo(env) {
 }
 
 const cacheUrl = (host, key) => `https://${host}/__rr1/head/${encodeURIComponent(key)}`;
+/** Slice 2's key (#362): a fixed host the app does not own, scoped per app by `global:main`'s id. */
+const FIXED_HOST = "ember-replicas.invalid";
+const fixedHeadUrl = (scope) => `https://${FIXED_HOST}/${scope}/head`;
+/** The cache key of a head read: slice 2's fixed `.invalid` key with `o.fixedScope`, else the request's host. */
+const headCacheUrl = (o, key) => (o.fixedScope ? fixedHeadUrl(o.fixedScope) : cacheUrl(o.cacheHost, key));
 
 /**
  * D-r8's head read. `o.cache === false` skips the Cache API (the memo-only fallback). The result says which layer
@@ -70,7 +75,7 @@ async function readHead(env, key, o) {
     return { ...r, source: "inflight", joined: r.source };
   }
   const p = (async () => {
-    const req = new Request(cacheUrl(o.cacheHost, key));
+    const req = new Request(headCacheUrl(o, key));
     const errors = [];
     if (o.cache !== false) {
       try {
@@ -81,6 +86,10 @@ async function readHead(env, key, o) {
         if (hit && o.expiresRound === "up" && Date.now() >= readAt + ttlMs) {
           counters.cacheStaleRejected = (counters.cacheStaleRejected ?? 0) + 1;
           errors.push("stale entry rejected");
+        } else if (hit && o.fixedScope && hit.headers.get("x-rr1-key") !== key) {
+          // One fixed key serves every round: an entry left by an earlier round's head is never served for this one.
+          counters.cacheForeignRejected = (counters.cacheForeignRejected ?? 0) + 1;
+          errors.push("entry of another key rejected");
         } else if (hit) {
           counters.cacheHits++;
           const body = await hit.text();
@@ -113,6 +122,7 @@ async function readHead(env, key, o) {
               date: new Date(readAt).toUTCString(),
               expires: new Date(expiresHeader).toUTCString(),
               "x-rr1-read-at": String(readAt),
+              "x-rr1-key": key,
             },
           }),
         );
@@ -134,7 +144,8 @@ async function readHead(env, key, o) {
 
 /** One cache probe step, from wherever it runs (a Durable Object or the Worker entry). */
 async function cacheProbe(o) {
-  const req = new Request(cacheUrl(o.cacheHost, `probe/${o.key}`));
+  // `o.url`: an explicit cache key (slice 2's fixed `.invalid` host); otherwise the request's host.
+  const req = new Request(o.url ?? cacheUrl(o.cacheHost, `probe/${o.key}`));
   const out = { step: o.step };
   if (o.step === "put") {
     try {
@@ -221,10 +232,10 @@ async function inChunks(items, size, fn) {
 /**
  * Runs one plan from this Worker invocation:
  *   ping:  { kind, targets }                                   → each target's isolate and colo
- *   read:  { kind, mode: "burst" | "staggered", targets, key, cache, ttlMs, spacingMs }
+ *   read:  { kind, mode: "burst" | "staggered", targets, key, cache, ttlMs, spacingMs, expiresRound?, fixedScope? }
  *          burst: every read starts in the same tick; staggered: the first read completes (the fill), then the
  *          others start `spacingMs` apart.
- *   probe: { kind, steps: [{ target | "entry", step, key, value }] } run in order
+ *   probe: { kind, steps: [{ target | "entry", step, key, value, url? }] } run in order
  */
 async function drive(env, plan, host, entryColo) {
   const t0 = Date.now();
@@ -233,7 +244,7 @@ async function drive(env, plan, host, entryColo) {
     return { kind: "ping", results, ms: Date.now() - t0 };
   }
   if (plan.kind === "read") {
-    const o = (t) => ({ target: t, key: plan.key, cache: plan.cache !== false, ttlMs: plan.ttlMs ?? DEFAULT_TTL_MS, cacheHost: host, expiresRound: plan.expiresRound ?? "truncate" });
+    const o = (t) => ({ target: t, key: plan.key, cache: plan.cache !== false, ttlMs: plan.ttlMs ?? DEFAULT_TTL_MS, cacheHost: host, expiresRound: plan.expiresRound ?? "truncate", fixedScope: plan.fixedScope });
     const launch = (t, at) =>
       stub(env, t)
         .read(o(t))
