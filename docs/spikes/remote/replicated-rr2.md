@@ -38,8 +38,8 @@ bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicat
    holding it.
 4. **Costs.** `global:main`'s rows written per `rates` write (the admin `inspect` counters around a single write with
    no noise and nothing else running), before the targets exist and again at the end with 10,100 of them: equal is
-   C1's second half. The push targets `global:main` holds (`GET /api/_ember/replicas`): 0, so 0 deliveries.
-5. **Teardown** in `finally` (also on an error or SIGINT): `ember destroy` (the Worker and the replicas bucket), then
+   C1's second half. The push targets `global:main` holds (`GET /api/_ember/replicas`): 0, so there is nothing to deliver to (the runtime counts deliveries only in tests: the evidence reports targets, not deliveries).
+5. **Teardown** in `finally` (on an error too), and on SIGINT before the script exits 130 (a second SIGINT exits at once; `teardown` recovers what is left). The heavy lock is taken with the script's pid (a dead pid's lock is taken over) and released on every exit. Teardown: `ember destroy` (the Worker and the replicas bucket), then
    the account's Workers and R2 buckets listed; nothing named `ember-bench-rr2-<run>*` may remain.
 
 **Envelope.** 10,000 targets × (1 snapshot + 20 catch-ups) ≈ 210k replica rows written, plus the writes in
@@ -59,7 +59,7 @@ Result (`bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts
 | | |
 |---|---|
 | C1/E1: `global:main` rows written per write, before any target / with 40 | 9 / 9 (equal) |
-| Push targets, push deliveries | 0, 0 (layout `pull`) |
+| Push targets | 0 (layout `pull`) |
 | C2: (target, write) pairs seen / missed / failed reads | 120 / 0 / 0 |
 | C2: staleness p50 / p99 / max | 15.1 s / 25.2 s / 30.0 s (all 120 within the 33 s bound) |
 | Subscribers: pairs seen / missed, p50 / max | 12 / 0, 20.1 s / 25.2 s |

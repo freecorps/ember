@@ -22,8 +22,9 @@
 //               before its answer ended); a subscriber's is the arrival of the first result holding w.
 //   4. costs    global:main's rows written per `rates` write (the admin `inspect` counters around single writes with
 //               no noise, at the start and at the end: equal at any target count), the push targets the source
-//               holds (`GET /api/_ember/replicas`: 0) and its push deliveries (0: there is no target to deliver to).
-//   5. teardown (in `finally`, also on an error or SIGINT) `ember destroy` (the Worker and the bucket), then the
+//               holds (`GET /api/_ember/replicas`: 0, so nothing push could deliver to; the runtime counts no deliveries
+//               outside tests, so none is reported).
+//   5. teardown (in `finally`, on an error, and on SIGINT before exiting 130) `ember destroy` (the Worker and the bucket), then the
 //               account's Workers and R2 buckets listed: nothing named ember-bench-rr2-<run>* is left.
 // The envelope: 10,000 targets × (1 snapshot + 20 catch-ups) ≈ 210k replica rows written, plus 20 + noise writes in
 // global:main, far under the bench envelope's 1M rows. Evidence holds counts, timings and SHA-256 digests only: no
@@ -279,7 +280,7 @@ async function measure(url: string): Promise<void> {
   const src = status.sources["global:main"] ?? {};
   for (const c of subs) c.close();
   http.close();
-  ev.c1 = { rowsWrittenPerWrite: { beforeTargets: cold, after: warm, equal: cold === warm }, pushTargets: src.targets?.length ?? null, pushDeliveries: 0, layout: src.publish?.layout ?? null, lineageDigest: src.publish?.lineage ? digest(src.publish.lineage) : null };
+  ev.c1 = { rowsWrittenPerWrite: { beforeTargets: cold, after: warm, equal: cold === warm }, pushTargets: src.targets?.length ?? null, layout: src.publish?.layout ?? null, lineageDigest: src.publish?.lineage ? digest(src.publish.lineage) : null };
   ev.c2 = {
     pairs: acks.length * P.TARGETS,
     seen: lat.length,
@@ -323,10 +324,42 @@ async function fake(): Promise<void> {
   }
 }
 
+/** The heavy lock (AGENTS.md): taken with this pid; a lock whose pid is dead is stale and taken over; never another's. */
+let lockMine = false;
+function takeLock(): void {
+  for (;;) {
+    try {
+      mkdirSync(LOCK);
+      writeFileSync(join(LOCK, "pid"), String(process.pid));
+      lockMine = true;
+      return;
+    } catch (e) {
+      if ((e as { code?: string }).code !== "EEXIST") throw e;
+    }
+    const pid = Number(existsSync(join(LOCK, "pid")) ? readFileSync(join(LOCK, "pid"), "utf8") : NaN);
+    let alive = Number.isSafeInteger(pid) && pid > 0;
+    if (alive) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        alive = false;
+      }
+    }
+    if (alive || !Number.isSafeInteger(pid)) throw new Error(`the heavy lock is held (${LOCK}, pid ${Number.isNaN(pid) ? "unknown" : pid}): run it when it is free`);
+    say(`the heavy lock of dead pid ${pid} is stale: taking it`);
+    rmSync(LOCK, { recursive: true, force: true });
+  }
+}
+function releaseLock(): void {
+  if (lockMine) rmSync(LOCK, { recursive: true, force: true });
+  lockMine = false;
+}
+
+/** Set once the remote run may have created something: teardown must run on an error, an abort or SIGINT (D-66). */
+let created: { account: string; token: string } | null = null;
+
 async function remote(): Promise<void> {
-  if (existsSync(LOCK)) throw new Error(`the heavy lock is held (${LOCK}): run it when it is free`);
-  mkdirSync(LOCK);
-  writeFileSync(join(LOCK, "pid"), String(process.pid));
+  takeLock();
   const token = resolveToken();
   const accounts = (await (await fetch("https://api.cloudflare.com/client/v4/accounts", { headers: { authorization: `Bearer ${token}` } })).json()) as { result: Array<{ id: string }> };
   const account = accounts.result[0]!.id;
@@ -334,6 +367,7 @@ async function remote(): Promise<void> {
   const subdomain = ((await cf.request<{ subdomain?: string }>("GET", "/workers/subdomain")).result?.subdomain ?? "") as string;
   secrets = [...secrets, account, subdomain, token];
   let ok = false;
+  created = { account, token };
   try {
     writeProject(account);
     const r = await deploy(loadProject(ROOT), { env: RUN, adminToken: ADMIN, registry: false, token, wait: { timeoutMs: 180_000 }, message: "R-r2", log: (l) => say(`  deploy ${l}`) });
@@ -343,7 +377,7 @@ async function remote(): Promise<void> {
     ok = true;
   } finally {
     ok = (await teardown(account, token)) && ok;
-    rmSync(LOCK, { recursive: true, force: true });
+    created = null;
   }
   if (!ok) process.exitCode = 1;
 }
@@ -362,9 +396,25 @@ async function teardown(account?: string, token?: string): Promise<boolean> {
 }
 
 let finished = false;
+let interrupted = false;
+// SIGINT (D-66): the run's resources are torn down before exiting, the lock released, the evidence flushed as aborted.
+// A second SIGINT exits at once (the `teardown` mode recovers what is left, from the state on the account).
 process.on("SIGINT", () => {
-  if (!finished) flush(false);
-  process.exit(130);
+  if (interrupted) process.exit(130);
+  interrupted = true;
+  say("SIGINT: tearing down (press again to exit at once; `teardown` then recovers what is left)");
+  void (async () => {
+    try {
+      if (created) ev.aborted = { teardownClean: await teardown(created.account, created.token) };
+    } catch (e) {
+      ev.aborted = { teardownClean: false };
+      say(`teardown after SIGINT failed: ${(e as Error).message}`);
+    } finally {
+      releaseLock();
+      if (!finished) flush(false);
+      process.exit(130);
+    }
+  })();
 });
 try {
   if (MODE === "fake") await fake();
@@ -377,4 +427,6 @@ try {
   finished = true;
   flush(false);
   process.exitCode = 1;
+} finally {
+  releaseLock();
 }
