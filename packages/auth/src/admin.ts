@@ -127,7 +127,8 @@ export type RevokeClaims = { claims: Record<string, string[]>; partial: string[]
  * Auth DO), `org`: every organization the user is a member of plus every session's active one (a token minted before
  * a switch or a removal names one of these). `appClaims` (the app's `ember.claims`) runs over the same session rows,
  * reserved names dropped, and its values join the base ones, so an override (an `org` slug) or a custom claim is
- * derived as the tokens carry it; when it throws, or the sessions cannot be read whole, nothing is known (undefined).
+ * derived as the tokens carry it; when it throws nothing is known (undefined), and when the sessions cannot be read
+ * whole every claim is `partial` (an unread session may override any of them).
  * A claim read from a source that failed or was cut at {@link REVOKE_CLAIM_ROWS} rows is listed in `partial`; one it
  * leaves out is not known (`underived`). Undefined when the user row cannot be read: nothing is derived.
  *
@@ -175,15 +176,16 @@ export async function revokeClaims(adapter: AdminAdapter, userId: string, o: { o
     }
   }
   if (o.appClaims) {
-    // What it returns for a session no read covers is unknown, and so is which base claims it overrides.
-    if (!sessions?.whole) return undefined;
     try {
-      for (const session of sessions.rows) {
+      for (const session of sessions?.rows ?? []) {
         for (const [k, v] of Object.entries(withoutReservedClaims(await o.appClaims({ session, user } as AuthSession)).claims)) add(k, v);
       }
     } catch {
       return undefined;
     }
+    // What it returns for a session no read covers is unknown: it may override any claim there (its keys are per
+    // session), so every claim is known only in part, never complete; the values read are still derived.
+    if (!sessions?.whole) for (const k of sets.keys()) partial.add(k);
   }
   return { claims: Object.fromEntries([...sets].map(([k, v]) => [k, [...v].sort()])), partial: [...partial].sort() };
 }
