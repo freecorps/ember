@@ -20,6 +20,8 @@ export const probes = {
   revoked: new Set<string>(),
   /** Alarm runs of the outbox test DO, by name (a held-back row must not make the alarm spin). */
   outboxAlarms: new Map<string, number>(),
+  /** Runs of the wrapped class's own alarm (the Auth DO's, the uniqueness directory's on Auth shards), by name. */
+  ownAlarms: new Map<string, number>(),
   /** Calls to the mock Images binding. */
   images: [] as Array<{ transform: Record<string, unknown>; format: string; inputBytes: number }>,
   /** Sessions of the fake origin backend (remote auth, L14): sid → alive; and the lookups it answered. */
@@ -170,6 +172,11 @@ class OutboxBase extends DurableObject {
   }
   async journal() {
     return this.ctx.storage.sql.exec(`SELECT user_id, event FROM _ember_user_journal ORDER BY seq`).toArray();
+  }
+  /** The wrapped class's own alarm, as @freecorps/ember-auth's Auth DO has one (#217 c2): the wrap runs it after its drain. */
+  override async alarm() {
+    const name = this.ctx.id.name ?? this.ctx.id.toString();
+    probes.ownAlarms.set(name, (probes.ownAlarms.get(name) ?? 0) + 1);
   }
 }
 const WrappedOutbox = outbox.wrap(OutboxBase) as unknown as new (ctx: DurableObjectState, env: unknown) => OutboxBase & { alarm(): Promise<void> };

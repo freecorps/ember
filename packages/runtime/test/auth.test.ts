@@ -171,6 +171,12 @@ describe("auth outbox (internal.users.sync)", () => {
     expect(await off().outbox()).toEqual([]);
   });
 
+  it("the wrap's alarm runs the wrapped class's own alarm once, after its drain (#217 c2)", async () => {
+    const name = "own-alarm";
+    await inDO(box(name), (instance) => instance.alarm());
+    expect([probes.outboxAlarms.get(name), probes.ownAlarms.get(name)]).toEqual([1, 1]);
+  });
+
   it("the outbox table exists when the object starts: the hook runs no DDL", async () => {
     const b = box("no-ddl");
     const statements = await inDO(b, async (instance, state): Promise<string[]> => {
