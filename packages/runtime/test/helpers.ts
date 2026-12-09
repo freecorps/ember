@@ -3,6 +3,23 @@ import { decodeServerMessage, encodeClientMessage, type ClientMessage, type Serv
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * The hang guard of a loop that polls for a short-lived token's expiry (`soon:<subject>:<ms>`, test/worker.ts; #330).
+ * The loop exits on the first refusal it observes; the guard is never a pass condition. Called at each iteration, it
+ * fails naming `what` was not observed once the token's lifetime plus 10 s have passed since the guard was made (when
+ * the token was sent): far above the expiry, and below the suite's 20 s test timeout, so a token that is never
+ * enforced fails with this message rather than a generic timeout.
+ */
+export function expiryGuard(token: string, what: string): () => void {
+  const ms = Number(token.split(":")[2]);
+  if (!token.startsWith("soon:") || !Number.isFinite(ms)) throw new Error(`expiryGuard: not a soon:<subject>:<ms> token: ${token}`);
+  const limit = ms + 10_000;
+  const deadline = Date.now() + limit;
+  return () => {
+    if (Date.now() > deadline) throw new Error(`${what} was not observed within ${limit} ms of sending ${token} (it expires ${ms} ms after it is verified)`);
+  };
+}
+
 export function shardStub(name: string) {
   return env.SHARD.get(env.SHARD.idFromName(name));
 }

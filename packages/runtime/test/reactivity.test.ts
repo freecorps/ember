@@ -4,9 +4,10 @@ import { describe, expect, it } from "vitest";
 import type { EmberConfig } from "../src/config.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import type { Shard } from "../src/shard.ts";
-import { connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { connect, expiryGuard, hello, is, shardStub, sleep } from "./helpers.ts";
 
 type Patch = Extract<ServerMessage, { t: "patch" }>;
+type Mres = Extract<ServerMessage, { t: "mres" }>;
 type Err = Extract<ServerMessage, { t: "err" }>;
 type Snap = Extract<ServerMessage, { t: "snap" }> & { value?: any };
 
@@ -120,24 +121,47 @@ describe("reactivity", () => {
     const shard = "rx:expired";
     const a = await connect(shard);
     const b = await connect(shard);
-    await hello(a, "dev-e", "soon:eve:150");
+    // Set up under a token that does not expire, so the setup's own latency never races the expiry (#330). Then a
+    // renewal (same subject and claims, no re-run) to a token that expires shortly after it is verified: only the
+    // expiry itself is timed.
+    await hello(a, "dev-e", "good:eve");
     await hello(b);
     a.send({ t: "sub", qid: 1, fn: "messages:list", args: { channel: "e" } });
     await a.waitFor(is("snap"));
     b.send({ t: "mut", mid: 1, fn: "messages:send", args: { channel: "e", body: "before" } });
     await a.waitFor(is("patch"));
-    await sleep(200);
-    b.send({ t: "mut", mid: 2, fn: "messages:send", args: { channel: "e", body: "after 1" } });
-    await a.waitFor(is("authExpired"));
+    const SHORT = "soon:eve:300";
+    a.send({ t: "auth", token: SHORT });
+    const overdue = expiryGuard(SHORT, "authExpired in place of a patch after the token's expiry");
+    // The expiry, observed rather than slept through: each commit reaches `a` as its patch while the token lives, and
+    // the first one after it expires as `authExpired` instead. The loop stops committing there: exactly one commit
+    // after the expiry is withheld. `committed` is what `b`'s mres say landed; `live`, what reached `a` as patches.
+    const committed: string[] = [];
+    const live: string[] = [];
+    for (let i = 0; ; i++) {
+      overdue();
+      const body = `after 1.${i}`;
+      b.send({ t: "mut", mid: `live-${i}`, fn: "messages:send", args: { channel: "e", body } });
+      expect(await b.waitFor<Mres>(is("mres", (m) => m.mid === `live-${i}`))).toMatchObject({ ok: true });
+      committed.push(body);
+      const m = await a.waitFor((f) => f.t === "patch" || f.t === "authExpired");
+      expect(a.frames.filter((f) => f.t === "err")).toEqual([]); // the renewal was accepted
+      if (m.t === "authExpired") break;
+      live.push(body);
+      expect(((m as Patch).changes[0]!.value as Array<{ body: string }>).map((x) => x.body)).toEqual(["before", ...live]);
+      await sleep(25); // the poll's pace; correctness never depends on it
+    }
+    // Every commit before the expiry was patched; the one after it was withheld.
+    expect(committed).toEqual([...live, `after 1.${live.length}`]);
     b.send({ t: "mut", mid: 3, fn: "messages:send", args: { channel: "e", body: "after 2" } });
     await b.waitFor(is("mres", (m) => m.mid === 3));
     await sleep(50);
     expect(a.frames.filter((f) => f.t === "patch" || f.t === "authExpired")).toEqual([]);
     a.send({ t: "auth", token: "good:eve" });
     const snap = await a.waitFor<Snap>(is("snap"));
-    expect((snap.value as Array<{ body: string }>).map((m) => m.body)).toEqual(["before", "after 1", "after 2"]);
+    expect((snap.value as Array<{ body: string }>).map((m) => m.body)).toEqual(["before", ...committed, "after 2"]);
     b.send({ t: "mut", mid: 4, fn: "messages:send", args: { channel: "e", body: "fresh" } });
-    expect(((await a.waitFor<Patch>(is("patch"))).changes[0]!.value as unknown[]).length).toBe(4);
+    expect(((await a.waitFor<Patch>(is("patch"))).changes[0]!.value as unknown[]).length).toBe(committed.length + 3);
     a.close();
     b.close();
   });

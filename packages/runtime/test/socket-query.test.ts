@@ -2,7 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { Shard } from "../src/shard.ts";
 import type { ServerMessage } from "../src/protocol.ts";
-import { connect, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
+import { connect, expiryGuard, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
 
 type QRes = Extract<ServerMessage, { t: "qres" }>;
 const query = async (c: Client, qid: string | number, fn = "messages:list", args: Record<string, unknown> = { channel: "x" }) => {
@@ -57,12 +57,27 @@ describe("one-shot socket queries", () => {
   it("refuses missing/internal functions, mutations, expired and revoked identities", async () => {
     const shard = "socket:refusals";
     const c = await connect(shard);
-    await hello(c, "a", "soon:alice:150");
+    // Set up under a token that does not expire, so the refusals below never race the expiry (#330); then a renewal
+    // (same subject and claims) to a token that expires shortly after it is verified: only the expiry is timed.
+    await hello(c, "a", "good:alice");
     for (const [fn, code] of [["missing:query", "FunctionNotFound"], ["messages:echo", "FunctionNotFound"], ["messages:send", "InvalidFunction"]] as const) {
       expect(await query(c, fn, fn, {})).toMatchObject({ ok: false, error: { code } });
     }
-    await sleep(200);
-    expect(await query(c, "expired", "auth:whoami", {})).toMatchObject({ ok: false, error: { code: "auth_expired" } });
+    const SHORT = "soon:alice:300";
+    c.send({ t: "auth", token: SHORT });
+    const overdue = expiryGuard(SHORT, "a query refused with auth_expired after the token's expiry");
+    // The expiry, observed rather than slept through: the query answers until the token expires, then is refused.
+    for (let i = 0; ; i++) {
+      overdue();
+      const r = await query(c, `expired-${i}`, "auth:whoami", {});
+      expect(c.frames.filter((m) => m.t === "err")).toEqual([]); // the renewal was accepted
+      if (!r.ok) {
+        expect(r).toMatchObject({ ok: false, error: { code: "auth_expired" } });
+        break;
+      }
+      expect(r).toMatchObject({ ok: true, value: "alice" });
+      await sleep(25); // the poll's pace; correctness never depends on it
+    }
     await c.waitFor(is("authExpired"));
     c.send({ t: "auth", token: "sess:alice:s1:1" });
     expect(await query(c, "fresh", "auth:whoami", {})).toMatchObject({ ok: true, value: "alice" });

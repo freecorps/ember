@@ -3,7 +3,7 @@
 // missed patches while expired still re-evaluate every subscription.
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
-import { api, connect, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
+import { api, connect, expiryGuard, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
 
 type Snap = Extract<ServerMessage, { t: "snap" }>;
 const FEATURES = ["rowdiff", "vdiff", "ident", "query", "ack", "batch"];
@@ -64,13 +64,32 @@ describe("auth renewal on a socket", () => {
 
   it("an exp-only renewal is a renewal too; its new exp is the one enforced", async () => {
     const shard = "renew:exp";
-    const c = await subscribed(shard, "soon:erin:1000");
+    // Set up under a token that does not expire (#330). Then two renewals: to a token with an `exp` 30 s away, which
+    // outlives any gap between two frames, and right behind it the exp-only renewal (only `exp` differs) to 60 s.
+    const c = await subscribed(shard, "good:erin");
+    c.send({ t: "auth", token: "soon:erin:30000" });
     c.send({ t: "auth", token: "soon:erin:60000" });
     await settle(c);
+    // A renewal: no re-run, no snapshot, nothing refused; frames still run under the renewed token.
     expect(c.frames.filter((m) => m.t === "snap")).toEqual([]);
-    await sleep(1100);
-    // The first token has expired; the renewed one has not: frames still run.
+    expect(c.frames.filter((m) => m.t === "err" || m.t === "authExpired")).toEqual([]);
     expect((await settle(c)).ok).toBe(true);
+    // Its new exp is the one enforced: one more exp-only renewal, to a token that expires shortly after it is verified,
+    // and frames are refused once it has, although the previous token had 60 s left. Observed, not slept through.
+    const SHORT = "soon:erin:300";
+    c.send({ t: "auth", token: SHORT });
+    const overdue = expiryGuard(SHORT, "a frame refused after the renewed token's expiry");
+    for (;;) {
+      overdue();
+      const r = await settle(c);
+      expect(c.frames.filter((m) => m.t === "snap" || m.t === "err")).toEqual([]); // a renewal again: nothing re-ran
+      if (!r.ok) {
+        expect(r.error).toMatchObject({ code: "auth_expired" });
+        await c.waitFor(is("authExpired"));
+        break;
+      }
+      await sleep(25); // the poll's pace; correctness never depends on it
+    }
     c.close();
   });
 
@@ -99,14 +118,37 @@ describe("auth renewal on a socket", () => {
 
   it("a socket whose token expired (patches withheld) gets every snapshot again, even with the same claims", async () => {
     const shard = "renew:expired";
-    const c = await subscribed(shard, "soon:hal:600");
-    await sleep(700);
-    // A commit while expired: its patch is withheld and the socket is told `authExpired`.
-    expect((await api("mutation", { fn: "messages:send", args: { channel: "r1", body: "missed" }, shard })).body.ok).toBe(true);
-    await c.waitFor(is("authExpired"));
+    // Set up under a token that does not expire, then renewed (same subject and claims) to one that expires shortly
+    // after it is verified: only the expiry is timed (#330). The expiry is observed: each commit reaches the socket as
+    // its patch while the token lives; the first one after it expires is withheld and the socket told `authExpired`.
+    const c = await subscribed(shard, "good:hal");
+    const SHORT = "soon:hal:300";
+    c.send({ t: "auth", token: SHORT });
+    const overdue = expiryGuard(SHORT, "authExpired in place of a patch after the token's expiry");
+    // The loop stops committing at the first withheld patch: exactly one commit after the expiry. `committed` is what
+    // the mutations' answers say landed; `live`, what reached the socket as patches.
+    const committed: string[] = [];
+    const live: string[] = [];
+    for (let i = 0; ; i++) {
+      overdue();
+      const body = `missed ${i}`;
+      // A commit while expired (the last one): its patch is withheld and the socket is told `authExpired`.
+      expect((await api("mutation", { fn: "messages:send", args: { channel: "r1", body }, shard })).body.ok).toBe(true);
+      committed.push(body);
+      const m = await c.waitFor((f) => f.t === "patch" || f.t === "authExpired");
+      expect(c.frames.filter((f) => f.t === "err")).toEqual([]); // the renewal was accepted
+      if (m.t === "authExpired") break;
+      expect(m).toMatchObject({ changes: [{ qid: 1 }] });
+      live.push(body);
+      await sleep(25); // the poll's pace; correctness never depends on it
+    }
+    // Every commit before the expiry was patched; the one after it was withheld.
+    expect(committed).toEqual([...live, `missed ${live.length}`]);
     c.send({ t: "auth", token: "soon:hal:60000" });
     const snap = await c.waitFor<Snap>(is("snap", (m) => m.qid === 1));
-    expect(((snap as { value?: Array<{ body: string }> }).value ?? []).map((m) => m.body)).toEqual(["missed"]);
+    // Every frame sent before the snapshot has arrived (frames are ordered per socket): no patch after `authExpired`.
+    expect(c.frames.filter((f) => f.t === "patch")).toEqual([]);
+    expect(((snap as { value?: Array<{ body: string }> }).value ?? []).map((m) => m.body)).toEqual(committed);
     c.close();
   });
 });
