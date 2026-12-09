@@ -29,7 +29,7 @@ export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
 import { E2eeCoverageError, e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
 import { claimsVersionWarnings, getSessionLines } from "./claims.ts";
 import { checkCredentialUrl } from "../secure-url.ts";
-import { decideReplicasLayout, ensureReplicasBucket, isReplicasReserved, readPreviousReplicated, readReplicasLayout, readReplicasStatus, readUnfinishedMigration, replicasBucketName, ReplicasFloorError, type ReplicasDecision } from "./replicas.ts";
+import { decideReplicasLayout, ensureReplicasBucket, isReplicasReserved, readMigrationStep, readPreviousReplicated, readReplicasLayout, readReplicasPause, readReplicasStatus, replicasBucketName, ReplicasFloorError, type ReplicasDecision } from "./replicas.ts";
 
 export * from "./plan.ts";
 export { waitForShards, MigrationRefusedError, type WaitOptions, type ShardStatus } from "./wait.ts";
@@ -744,14 +744,24 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     const registryLayout = rexec ? await readReplicasLayout(rexec, c.project, env.name) : null;
     if (schemaReplicated || opts.replicas || registryLayout) {
       const previous = rexec ? await readPreviousReplicated(rexec, c.project, env.name, current.exists) : current.exists ? null : false;
-      // The floor (§11.2) when the registry may lag global:main: an `ember replicas migrate` left unfinished (its lock
-      // broken with --unlock) may have committed the layout before recording it, so an ordinary deploy waits for it.
-      const unfinished = rexec && !opts.replicas && registryLayout !== "pull" ? await readUnfinishedMigration(rexec, c.project, env.name) : null;
-      if (unfinished) throw new ReplicasFloorError(`${env.name}: ember replicas migrate did not finish (step ${unfinished}): finish it with \`ember replicas migrate --env ${env.name} --yes\` or undo it with \`--abort --yes\` before deploying; nothing was uploaded`);
-      // global:main's status on an existing Worker unless the registry records the committed layout or that no deploy
-      // had replicated tables: it reports a commit the registry missed (the floor) and tells an older CLI's deploys.
-      const statusUrl = current.exists && registryLayout !== "pull" && (previous !== false || !rexec) && adminToken ? (opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain())) : null;
-      const status = statusUrl && adminToken ? await readReplicasStatus({ url: statusUrl, adminToken, env: env.name, ...(opts.fetch ? { fetch: opts.fetch } : {}) }) : null;
+      // An `ember replicas migrate` on record (its own deploys aside): unfinished (its lock broken with --unlock), its
+      // `rep_layout` (written before the resume, review A-M2) cannot tell whether the resume committed, so only
+      // global:main's answer decides; ended, a pause a restore brought back is reported (review A-m6).
+      const migration = rexec && !opts.replicas ? await readMigrationStep(rexec, c.project, env.name) : null;
+      const unfinished = migration !== null && migration !== "done" && migration !== "aborted" ? migration : null;
+      // global:main's status on an existing Worker unless the registry records the committed layout (with no migration
+      // left unfinished) or that no deploy had replicated tables: it reports a commit the registry missed (the floor)
+      // and tells an older CLI's deploys.
+      const readStatus = current.exists && (unfinished !== null || (registryLayout !== "pull" && (previous !== false || !rexec)));
+      const statusUrl = (readStatus || migration !== null) && adminToken ? (opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain())) : null;
+      const status = readStatus && statusUrl && adminToken ? await readReplicasStatus({ url: statusUrl, adminToken, env: env.name, ...(opts.fetch ? { fetch: opts.fetch } : {}) }) : null;
+      if (unfinished) {
+        if (status?.layout !== "pull") throw new ReplicasFloorError(`${env.name}: ember replicas migrate did not finish (step ${unfinished}) and global:main ${status ? `reports the ${status.layout ?? "push"} layout` : "could not be read"}: finish it with \`ember replicas migrate --env ${env.name} --yes\` or undo it with \`--abort --yes\` before deploying; nothing was uploaded`);
+        log(`  warning: ember replicas migrate did not record its end (step ${unfinished}), and global:main reports the pull layout committed: this deploy keeps pull; run \`ember replicas migrate --env ${env.name} --yes\` to record it (it clears the pause if one is left)`);
+      } else if (migration !== null && statusUrl && adminToken) {
+        const paused = await readReplicasPause({ url: statusUrl, adminToken, env: env.name, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
+        if (paused) log(`  warning: replicated writes in ${env.name} are paused (since ${new Date(paused.at).toISOString()}, ${paused.refused} commit attempt(s) refused) although ember replicas migrate ${migration === "done" ? "finished" : "was aborted"} (a restore of global:main into its window?): ${migration === "done" ? "global:main clears it once its boot check reads the marked head from R2 (POST /api/_ember/replicas/migration { resume: true } runs that check now)" : `clear it with \`ember replicas migrate --env ${env.name} --abort --yes\``}`);
+      }
       replicas = decideReplicasLayout({ schemaReplicated, registryLayout, runtimeSupports: (build.replicasLayout ?? 0) >= 1, ...(opts.replicas ? { migrate: { layout: opts.replicas.layout } } : {}), previous, status, workerExists: current.exists }, env.name);
       if (replicas.layout) {
         const bucket = replicasBucketName(c.project, env.name);

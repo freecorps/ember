@@ -9,11 +9,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { projectFrom, validateConfig, type EmberConfigFile, type Project } from "../src/config.ts";
-import { decideReplicasLayout, deploy, ReplicasFloorError, type DeployOptions, type ReplicasFacts } from "../src/deploy/index.ts";
+import { decideReplicasLayout, deploy, readReplicasPause, readReplicasStatus, ReplicasFloorError, type DeployOptions, type ReplicasFacts } from "../src/deploy/index.ts";
 import { destroy } from "../src/destroy.ts";
 import { DirectoryLock, type RegistryExec } from "../src/directory-registry.ts";
 import { REGISTRY_DDL } from "../src/registry.ts";
 import { runtimeReplicasLayout } from "../src/build.ts";
+import { readReplicasMigrateRecord, replicasMigrateCommand, type ReplicasMigrateDeps } from "../src/replicas-migrate.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { TMP } from "./helpers.ts";
 
@@ -260,6 +261,123 @@ describe("the layout floor (§11.2) and the reserved names", () => {
         expect(w.uploads(), step).toBe(uploads + 1);
       }
     }
+  });
+
+  it("a resume committed in global:main whose answer was lost, the lock broken with --unlock: the next ember deploy keeps pull; one never committed is refused (review A-M2)", async () => {
+    for (const committed of [true, false]) {
+      const w = world();
+      const p = repo();
+      await w.run(p, { prebuilt: bundle({ layout: null }) }); // an existing environment on push
+      await w.run(p); // a later deploy whose runtime has the layout: still push (replicated = 1 recorded)
+      expect(w.replicatedCol()).toEqual([1, 1]);
+      // global:main as its admin endpoints show it; the resume's answer is lost (after the commit, or before it).
+      const rt = { layout: "push" as "push" | "migrating" | "pull", paused: null as { at: number; refused: number } | null, statusReads: 0 };
+      const json = (b: unknown, status = 200) => Response.json(b, { status });
+      const rtFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (url.origin !== BASE) return w.fetchImpl(input, init);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        switch (url.pathname) {
+          case "/api/_ember/capabilities":
+            return json({ ok: true, level: 31, features: ["replicas/publish", "replicas/migration"] });
+          case "/api/_ember/bookmark":
+            return json({ ok: true, bookmark: { bookmark: "bm-1" } });
+          case "/api/_ember/replicas":
+            rt.statusReads++;
+            return json({ ok: true, sources: { "global:main": { enabled: true, ...(rt.layout === "push" ? {} : { publish: { layout: rt.layout } }) } } });
+          case "/api/_ember/replicas/migration/verify":
+            return json({ ok: true, ready: true, lineage: [1, "n1"], seq: 3, match: true, groups: [{ g: "g1", source: { rows: 1, hash: "h" }, r2: { rows: 1, hash: "h" }, match: true }] });
+          case "/api/_ember/replicas/migration":
+            if (init?.method !== "POST") return json({ ok: true, layout: rt.layout, bound: rt.layout !== "push", paused: rt.paused, lineage: [1, "n1"], seq: 3, targets: 1, groups: [{ g: "g1", rows: 1, bytes: 10 }], maxRows: 20_000, maxBytes: 1 << 25 });
+            if (body.pause) return json({ ok: true, paused: (rt.paused ??= { at: 1, refused: 0 }) });
+            if (body.resume) {
+              if (committed) rt.layout = "pull";
+              throw new TypeError("fetch failed: the answer was lost");
+            }
+        }
+        return new Response("{}", { status: 503 });
+      }) as typeof fetch;
+      const lastVersion = () => String(w.sql("SELECT version_id FROM deployments WHERE project = 'chat' AND env = 'prod' ORDER BY id DESC LIMIT 1")[0]!.version_id);
+      const deps: ReplicasMigrateDeps = {
+        exec: w.exec,
+        project: "chat",
+        env: "prod",
+        admin: { url: BASE, adminToken: "admin", fetch: rtFetch },
+        versions: async () => ({ deployed: lastVersion(), latest: lastVersion() }),
+        bundleSupports: () => true,
+        bucket: async () => "exists",
+        deploy: async ({ holder, bundleHash }) => {
+          await w.run(p, { fetch: rtFetch, replicas: { holder, bundleHash, layout: "migrating" } });
+          rt.layout = "migrating";
+        },
+        deployVersion: async () => {},
+        sleep: async () => {},
+        log: () => {},
+      };
+      await expect(replicasMigrateCommand(deps, { yes: true })).rejects.toThrow(/the answer was lost/);
+      expect(await readReplicasMigrateRecord(w.exec, "chat", "prod")).toMatchObject({ step: "verified" });
+      // Recorded before the resume was sent, whatever its answer.
+      expect(w.envRow()).toEqual({ rep_layout: "pull" });
+      await replicasMigrateCommand(deps, { unlock: true, yes: true });
+      const uploads = w.uploads();
+      const reads = rt.statusReads;
+      if (committed) {
+        const r = await w.run(p, { fetch: rtFetch });
+        expect(r.replicas).toMatchObject({ layout: "pull", reason: "committed (registry)" });
+        expect(sorted(w.replicaBindings())).toEqual(PULL);
+        expect(rt.statusReads).toBe(reads + 1); // the unfinished migration's status read
+        expect(w.lines.join("\n")).toMatch(/ember replicas migrate did not record its end \(step verified\), and global:main reports the pull layout committed: this deploy keeps pull/);
+        // Migrate then records it (the resume again: committed, the pause cleared).
+      } else {
+        await expect(w.run(p, { fetch: rtFetch })).rejects.toThrow(/ember replicas migrate did not finish \(step verified\) and global:main reports the migrating layout: .*nothing was uploaded/);
+        expect(w.uploads()).toBe(uploads);
+      }
+    }
+  });
+
+  it("a pause left after the migration ended (a restore into its window) is reported by ember deploy (review A-m6)", async () => {
+    for (const [step, paused, want] of [
+      ["aborted", { at: 1_700_000_000_000, refused: 3 }, /warning: replicated writes in prod are paused \(since 2023-11-14T22:13:20\.000Z, 3 commit attempt\(s\) refused\) although ember replicas migrate was aborted .*ember replicas migrate --env prod --abort --yes/],
+      ["done", { at: 1_700_000_000_000, refused: 0 }, /although ember replicas migrate finished .*global:main clears it once its boot check reads the marked head/],
+      ["aborted", null, null],
+    ] as const) {
+      const w = world();
+      const p = repo();
+      await w.run(p, { prebuilt: bundle({ layout: null }) });
+      w.sql("UPDATE environments SET rep_migrate = ? WHERE project = 'chat' AND env = 'prod'", JSON.stringify({ step }));
+      if (step === "done") w.sql("UPDATE environments SET rep_layout = 'pull' WHERE project = 'chat' AND env = 'prod'");
+      let reads = 0;
+      const f = (async (input: string | URL | Request, init?: RequestInit) => {
+        if (new URL(String(input)).pathname !== "/api/_ember/replicas/migration") return w.fetchImpl(input, init);
+        reads++;
+        return Response.json({ ok: true, layout: step === "done" ? "pull" : "push", paused });
+      }) as typeof fetch;
+      await w.run(p, { fetch: f, ...(step === "done" ? {} : { prebuilt: bundle({ layout: null }) }) });
+      expect(reads, step).toBe(1);
+      if (want) expect(w.lines.join("\n"), step).toMatch(want);
+      else expect(w.lines.join("\n")).not.toMatch(/are paused/);
+    }
+  });
+
+  it("the status reads send the admin token only where checkCredentialUrl allows (review A-m5)", async () => {
+    let sent = 0;
+    const f = (async () => {
+      sent++;
+      return Response.json({});
+    }) as unknown as typeof fetch;
+    for (const read of [readReplicasStatus, readReplicasPause]) {
+      await expect(read({ url: "http://ember-chat-prod.example.com", adminToken: "admin", env: "prod", fetch: f })).rejects.toThrow(/Refusing to send the admin token over plain http/);
+      await expect(read({ url: "ftp://x", adminToken: "admin", env: "prod", fetch: f })).rejects.toThrow(/only https:\/\/ URLs/);
+    }
+    expect(sent).toBe(0);
+    // A mounted runtime keeps its base path.
+    const urls: string[] = [];
+    const g = (async (input: string | URL) => {
+      urls.push(String(input));
+      return new Response("{}", { status: 503 });
+    }) as unknown as typeof fetch;
+    expect(await readReplicasStatus({ url: "https://x.example.com/ember/", adminToken: "a", env: "prod", fetch: g })).toBeNull();
+    expect(urls).toEqual(["https://x.example.com/ember/api/_ember/replicas?source=global:main"]);
   });
 
   it("ember.json vars may not name EMBER_REPLICAS or EMBER_REPLICAS_LAYOUT", async () => {

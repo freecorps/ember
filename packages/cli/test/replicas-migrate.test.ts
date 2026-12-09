@@ -396,6 +396,38 @@ describe("--abort (§11.3) and --dry-run", () => {
     await expectDone(w);
   });
 
+  it("`rep_layout` is recorded before the resume is sent; a resume that never committed is aborted, and the abort takes it back first (review A-M2)", async () => {
+    const w = await setup();
+    w.rt.s.notReady = 0;
+    w.rt.s.failOn = "resume"; // before the runtime ran it: not committed
+    let atResume: unknown = null;
+    const fetch0 = w.deps.admin.fetch!;
+    w.deps.admin = { ...w.deps.admin, fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.body && String(init.body).includes('"resume"')) atResume = (await w.env()).rep_layout;
+      return fetch0(input, init);
+    }) as typeof fetch };
+    await expect(w.run()).rejects.toThrow(/crash at resume/);
+    expect(atResume).toBe("pull");
+    expect(await w.env()).toEqual({ rep_layout: "pull", dir_op: expect.stringMatching(/^replicas-migrate:/) });
+    expect(w.rt.s.layout).toBe("migrating");
+    w.rt.s.failOn = "deployVersion";
+    await expect(w.run({ abort: true })).rejects.toThrow(/crash at deployVersion/);
+    expect((await w.env()).rep_layout).toBeNull(); // taken back before the redeploy
+    await w.run({ abort: true });
+    expect(await w.env()).toEqual({ rep_layout: null, dir_op: null });
+    expect(w.rt.s).toMatchObject({ layout: "push", paused: null });
+  });
+
+  it("a re-run after a resume that never committed resumes, not \"already pull\" (review A-M2)", async () => {
+    const w = await setup();
+    w.rt.s.notReady = 0;
+    w.rt.s.failOn = "resume";
+    await expect(w.run()).rejects.toThrow(/crash at resume/);
+    expect((await w.env()).rep_layout).toBe("pull");
+    await w.run();
+    await expectDone(w);
+  });
+
   it("--dry-run reports the groups, the estimate and the preconditions, and writes nothing", async () => {
     const w = await setup();
     w.rt.s.groups = [{ g: "g1", rows: 30_000, bytes: 10 }];

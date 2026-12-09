@@ -6,8 +6,9 @@
 //
 // Steps: preconditions → lock → PITR bookmark of `global:main` → the pause (`rep_paused`) → the deploy with the bucket
 // and `EMBER_REPLICAS_LAYOUT=migrating` (the publisher beside push, its heads unmarked) → verify (`{ rows, DocSetHash }`
-// per group, source against R2) → resume (the runtime commits `pub_layout`, waits for a marked head, clears the pause;
-// the registry's `rep_layout` = `pull`) → record and release. `--abort`, before the resume only, deploys the version
+// per group, source against R2) → resume (the registry's `rep_layout` = `pull` first, so `ember deploy`'s floor holds
+// whatever happens to this run's answer; then the runtime commits `pub_layout`, waits for a marked head, clears the
+// pause) → record and release. `--abort`, before the resume only, deploys the version
 // that ran before the migration again and clears the pause, also resumably.
 
 import { D1_NOW_MS, DirectoryLock, DirectoryLockError, lockedMessage, readDirectoryEnv, type RegistryExec } from "./directory-registry.ts";
@@ -118,7 +119,8 @@ export async function replicasMigrateCommand(deps: ReplicasMigrateDeps, o: Repli
   if (o.abort) return abort(deps, o, rec);
   if (rec?.step === "aborting") throw new ReplicasMigrateError(`${where}: an abort is in progress: finish it with \`ember replicas migrate --env ${env} --abort --yes\`, then migrate again`);
   const [layout] = await exec("SELECT rep_layout FROM environments WHERE project = ? AND env = ?", project, env);
-  if (rec?.step === "done" || (layout?.rep_layout === "pull" && rec?.step !== "resumed")) {
+  // `rep_layout` is written before the resume (review A-M2): with a run on record, only its step says it finished.
+  if (rec?.step === "done" || (layout?.rep_layout === "pull" && (!rec || rec.step === "aborted"))) {
     log(`${where} already runs .replicated() tables in the pull layout${rec?.resumedAt !== undefined ? ` (resumed at ${iso(rec.resumedAt)})` : ""}: nothing to do`);
     return rec;
   }
@@ -178,6 +180,12 @@ export async function replicasMigrateCommand(deps: ReplicasMigrateDeps, o: Repli
         // The pause as the runtime holds it right before the resume clears it (a resume whose answer was lost loses it).
         const s = await adminRequest<Status>(deps.admin, "GET", PATH);
         if (s.paused) await save({ pause: s.paused });
+        // The floor's input before the irreversible commit (review A-M2): a resume whose answer is lost, a run that
+        // dies after it, or a registry write that fails after it would otherwise leave global:main committed while the
+        // registry says push, and an `ember deploy` after `--unlock` would send push. `--abort`, the one path that can
+        // still find the runtime uncommitted, reads the status first and clears this before it deploys.
+        const [held] = await exec("UPDATE environments SET rep_layout = 'pull' WHERE project = ? AND env = ? AND dir_op = ? RETURNING 1 AS ok", project, env, lock.holder);
+        if (!held) throw new ReplicasMigrateError("the registry lock was broken meanwhile (--unlock): this run stops before the resume; re-run migrate to resume");
         let r: { paused: Pause | null; resumedAt: number; lineage: Lineage };
         try {
           // `not_published`: committed, and the marked head is not in R2 yet (a turn that deferred a group, an R2 error;
@@ -200,9 +208,6 @@ export async function replicasMigrateCommand(deps: ReplicasMigrateDeps, o: Repli
           continue;
         }
         const pause = r.paused ?? rec.pause;
-        // The layout committed: from here `ember deploy` sends `pull` (the floor) whatever this run does next.
-        const [ok] = await exec("UPDATE environments SET rep_layout = 'pull' WHERE project = ? AND env = ? AND dir_op = ? RETURNING 1 AS ok", project, env, lock.holder);
-        if (!ok) throw new ReplicasMigrateError("the registry lock was broken meanwhile (--unlock): the layout is committed in global:main; re-run migrate to record it");
         await save({ step: "resumed", ...(pause ? { pause, pauseMs: Math.max(0, r.resumedAt - pause.at), refused: pause.refused } : {}) }, "resumedAt");
       }
     }
@@ -258,7 +263,7 @@ export async function preconditionFailures(deps: ReplicasMigrateDeps): Promise<s
   const fails: string[] = [];
   const { deployed, latest } = await deps.versions();
   if (!deployed) fails.push("no single version serves 100% of traffic (a gradual split is active, or nothing is deployed)");
-  else if (deployed !== latest) fails.push("the latest uploaded version is not the deployed one");
+  else if (deployed !== latest) fails.push("the latest uploaded version is not the deployed one: run `ember deploy` first (after an --abort, the migration's own upload is still the latest)");
   if (!deps.bundleSupports()) fails.push("the bundle built here has no pull layout (its @freecorps/ember-runtime declares no replicasLayout): upgrade it");
   try {
     const caps = await adminRequest<{ features?: string[] }>(deps.admin, "GET", "/api/_ember/capabilities");
@@ -310,6 +315,10 @@ async function abort(deps: ReplicasMigrateDeps, o: ReplicasMigrateOptions, rec: 
   try {
     await save({ step: "aborting", holder: lock.holder, ...(from ? { abortFrom: from } : {}) });
     if ((rec.abortStep ?? 0) < 1) {
+      // The runtime is not committed (read above): the `pull` a resume attempt recorded first is taken back before
+      // anything deploys, so the redeploy and every later `ember deploy` send push (review A-M2).
+      const [held] = await exec("UPDATE environments SET rep_layout = NULL WHERE project = ? AND env = ? AND dir_op = ? RETURNING 1 AS ok", project, env, lock.holder);
+      if (!held) throw new ReplicasMigrateError("the registry lock was broken meanwhile (--unlock): the abort stops; re-run it");
       // Only once step 4 may have run is there a deploy to undo.
       if (from === "paused" || from === "deployed" || from === "verified") {
         if (!rec.previousVersion) throw new ReplicasMigrateError(`${where}: the version deployed before the migration is unknown; deploy it by hand, then --abort again`);
@@ -329,7 +338,7 @@ async function abort(deps: ReplicasMigrateDeps, o: ReplicasMigrateOptions, rec: 
   }
   const out = await saveRecord(deps, lock, { step: "aborted", ...(rec.bookmark ? { bookmark: rec.bookmark } : {}), ...(rec.refused !== undefined ? { refused: rec.refused } : {}) });
   await lock.release();
-  log(`${where}: the migration was aborted; .replicated() tables stay on push (the bucket's objects are inert)`);
+  log(`${where}: the migration was aborted; .replicated() tables stay on push (the bucket's objects are inert). Its step-4 upload stays the latest version: run \`ember deploy\` before migrating again`);
   return out;
 }
 

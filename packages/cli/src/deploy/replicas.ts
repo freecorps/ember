@@ -6,6 +6,7 @@
 // only through `ember replicas migrate` (replicas-migrate.ts), whose step-4 deploy carries `migrating`.
 import { CloudflareApiError, type CfClient } from "./cf.ts";
 import { isConflict } from "./files.ts";
+import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 
 export const REPLICAS_BINDING = "EMBER_REPLICAS";
 export const REPLICAS_LAYOUT_VAR = "EMBER_REPLICAS_LAYOUT";
@@ -107,11 +108,11 @@ export async function readReplicasLayout(exec: (sql: string, ...p: unknown[]) =>
 }
 
 /**
- * The step of an `ember replicas migrate` that has not finished (`environments.rep_migrate`), null when none is on record
- * or it ended (`done`, `aborted`). Read by the deploy: after `--unlock`, a migration's resume may have committed the
- * layout in `global:main` without the registry knowing (its `rep_layout` write comes after the resume's answer).
+ * The step `environments.rep_migrate` records (`ember replicas migrate`), null when none is on record. The deploy reads
+ * global:main's status while a run has not finished (`done`, `aborted`): the registry's `rep_layout` (written before
+ * the resume, review A-M2) cannot tell whether the resume committed, so only the runtime's answer can.
  */
-export async function readUnfinishedMigration(exec: (sql: string, ...p: unknown[]) => Promise<Array<Record<string, unknown>>>, project: string, env: string): Promise<string | null> {
+export async function readMigrationStep(exec: (sql: string, ...p: unknown[]) => Promise<Array<Record<string, unknown>>>, project: string, env: string): Promise<string | null> {
   let raw: unknown;
   try {
     raw = (await exec("SELECT rep_migrate FROM environments WHERE project = ? AND env = ?", project, env))[0]?.rep_migrate;
@@ -121,7 +122,6 @@ export async function readUnfinishedMigration(exec: (sql: string, ...p: unknown[
   }
   if (typeof raw !== "string") return null;
   const step = (JSON.parse(raw) as { step?: unknown }).step;
-  if (step === "done" || step === "aborted") return null;
   return typeof step === "string" ? step : "unknown";
 }
 
@@ -140,16 +140,37 @@ export async function readPreviousReplicated(exec: (sql: string, ...p: unknown[]
   return Number(rows[0]?.unknown ?? 0) > 0 ? null : false;
 }
 
-/** `global:main`'s replicated status through the admin API (`ReplicasFacts.status`); null when it cannot be read. */
+/**
+ * `global:main`'s replicated status through the admin API (`ReplicasFacts.status`); null when it cannot be read. The
+ * token goes only to a URL `checkCredentialUrl` accepts (it throws otherwise, before any request).
+ */
 export async function readReplicasStatus(o: { url: string; adminToken: string; env: string; fetch?: typeof fetch }): Promise<ReplicasFacts["status"]> {
+  const url = apiUrl(checkCredentialUrl(o.url), "/api/_ember/replicas?source=global:main");
   try {
-    const res = await (o.fetch ?? fetch)(`${o.url.replace(/\/+$/, "")}/api/_ember/replicas?source=global:main`, { headers: { authorization: `Bearer ${o.adminToken}`, "x-ember-env": o.env } });
+    const res = await (o.fetch ?? fetch)(url, { headers: { authorization: `Bearer ${o.adminToken}`, "x-ember-env": o.env } });
     if (!res.ok) return null;
     const b = (await res.json()) as { sources?: Record<string, { enabled?: unknown; publish?: { layout?: unknown } }> };
     const s = b.sources?.["global:main"];
     if (!s) return null;
     // `enabled: false` only when the deployed schema has no replicated table.
     return { enabled: s.enabled !== false, layout: typeof s.publish?.layout === "string" ? s.publish.layout : null };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The migration's pause as `GET /api/_ember/replicas/migration` reports it, null when absent or unreadable. The deploy
+ * reads it after a migration ended (`done`, `aborted`): a restore of global:main into the migration's window brings the
+ * pause back, which nothing else surfaces (review A-m6).
+ */
+export async function readReplicasPause(o: { url: string; adminToken: string; env: string; fetch?: typeof fetch }): Promise<{ at: number; refused: number } | null> {
+  const url = apiUrl(checkCredentialUrl(o.url), "/api/_ember/replicas/migration");
+  try {
+    const res = await (o.fetch ?? fetch)(url, { headers: { authorization: `Bearer ${o.adminToken}`, "x-ember-env": o.env } });
+    if (!res.ok) return null;
+    const p = ((await res.json()) as { paused?: unknown }).paused;
+    return p && typeof p === "object" && typeof (p as { at?: unknown }).at === "number" ? { at: (p as { at: number }).at, refused: Number((p as { refused?: unknown }).refused ?? 0) } : null;
   } catch {
     return null;
   }
