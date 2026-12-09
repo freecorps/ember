@@ -92,7 +92,8 @@ afterAll(() => {
 describe("singleton guard: the `pull` scenario (§14)", () => {
   it("a check, a catch-up and a switch: 0 on a warm, a cold and a warm-again shard of the target kind", async () => {
     const shard = `team:guard-pull-${Date.now()}`;
-    // First contact: the registration with global:main (the allowed call, until slice 3 turns it off), then the load.
+    // First contact: the catalog's registration with global:main (allowed, removedBy #218: it stays the catalog's RPC
+    // in the pull layout, D-73, where it writes the catalog's row only), then the load.
     const first = await singletonCalls(() => count(shard));
     expect(first).toEqual(ALLOWED.firstRegistration.expect);
     let rows = 1;
@@ -121,5 +122,37 @@ describe("singleton guard: the `pull` scenario (§14)", () => {
     await evictDurableObject(stub(shard));
     await round("cold");
     await round("warm-again");
+  });
+
+  it("D-73: a pull target makes no replication-only RPC: neither the post-restore resync nor the buckets announcement", async () => {
+    const shard = `team:guard-only-${Date.now()}`;
+    expect(await count(shard)).toBeGreaterThan(0); // registered (the catalog's call) and holding a pull copy
+    type Target = { replicatedAfterRestore(): void; announcePending(name: string): Promise<void>; getMeta(k: string): string | null; setMeta(k: string, v: string): void };
+    const restored = () => runInDurableObject(stub(shard), (i: Shard) => (i as unknown as Target).replicatedAfterRestore());
+    const announced = (pending: string) =>
+      runInDurableObject(stub(shard), async (i: Shard) => {
+        const t = i as unknown as Target;
+        t.setMeta("bcast_pending", pending);
+        await t.announcePending(shard);
+        return t.getMeta("bcast_pending");
+      });
+    // Restored (its marks went back) and owing an announcement or a resync: no call, the owed request kept.
+    expect(await singletonCalls(restored)).toEqual(NONE);
+    for (const pending of ["announce", "resync"]) {
+      let left: string | null = null;
+      expect(await singletonCalls(async () => (left = await announced(pending)))).toEqual(NONE);
+      expect(left).toBe(pending);
+    }
+    // The guard is observable: the same target mid-migration (`migrating`) without a pull copy asks push for a fresh
+    // copy (one registerShard RPC to global:main), as a push target does.
+    await runInDurableObject(stub(shard), (_i: Shard, st) => void st.storage.sql.exec("DELETE FROM _ember_replicas WHERE source = 'global:main#pull'"));
+    replicasTest.layout = "migrating";
+    try {
+      const calls = await singletonCalls(restored);
+      expect(calls.calls).toEqual(["global.registerShard"]);
+    } finally {
+      delete replicasTest.layout;
+      await runInDurableObject(stub(shard), (i: Shard) => void (i as unknown as { deleteMeta(k: string): void }).deleteMeta("bcast_pending"));
+    }
   });
 });

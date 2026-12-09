@@ -101,6 +101,11 @@ const sql = (q: string, ...p: SqlStorageValue[]) => runInDurableObject(gm(), (_i
 /** A fresh `global:main` (a new object) and an empty bucket, running `cfg`. */
 async function fresh(cfg: EmberConfig): Promise<void> {
   worker = createEmberWorker(cfg);
+  // The previous test's object stops (alarm and memory): a publisher left running would write the shared bucket's head.
+  if (source) {
+    await runInDurableObject(source, (_i: Shard, s) => s.storage.deleteAlarm());
+    await evictDurableObject(source).catch(() => undefined);
+  }
   source = env.SHARD.get(env.SHARD.newUniqueId());
   let page: R2Objects | null = null;
   do {
@@ -115,13 +120,10 @@ async function restart(cfg: EmberConfig): Promise<void> {
     if (!/not currently running/.test(String(e))) throw e;
   });
 }
-/** `n` push targets as registrations would have left them (catalog row + target row). */
+/** `n` targets as the pull layout's registrations leave them (D-73): the catalog's row, no replica target row. */
 async function targets(from: number, to: number): Promise<void> {
   await runInDurableObject(gm(), (_i: Shard, s) => {
-    for (let k = from; k < to; k++) {
-      s.storage.sql.exec("INSERT INTO _ember_shard_directory (shard, kind, key, registered_at) VALUES (?, 'team', ?, 0)", `team:${k}`, String(k));
-      s.storage.sql.exec("INSERT INTO _ember_bcast_targets (target, kind, snapshot, next_at) VALUES (?, 'team', 1, 0)", `team:${k}`);
-    }
+    for (let k = from; k < to; k++) s.storage.sql.exec("INSERT INTO _ember_shard_directory (shard, kind, key, registered_at) VALUES (?, 'team', ?, 0)", `team:${k}`, String(k));
   });
 }
 
@@ -162,10 +164,14 @@ describe("global:main publishes under the test flag", () => {
     expect(await sql("SELECT COUNT(*) AS n FROM _ember_bcast_log")).toEqual([{ n: 0 }]);
   });
 
-  it("C1/E1: a write makes no delivery to targets, and costs the same rows at 5 and 50 targets", async () => {
+  it("C1/E1: a write makes no delivery to targets (0 RPCs), and costs the same rows at 5 and 50 targets", async () => {
     await write("t:putRate", { base: "warm" });
     await settled();
-    await targets(0, 5);
+    // Five targets register through the RPC they call (registerInCatalog): the catalog's row only (D-73).
+    for (let k = 0; k < 5; k++) expect(await gm().registerShard(`team:${k}`)).toMatchObject({ registered: true });
+    expect(await sql("SELECT COUNT(*) AS n FROM _ember_shard_directory WHERE kind = 'team'")).toEqual([{ n: 5 }]);
+    expect(await sql("SELECT COUNT(*) AS n FROM _ember_bcast_targets")).toEqual([{ n: 0 }]);
+    replicasTest.pushRpcs = 0;
     // Steady state: the first commits after a start also write the shard's own bookkeeping once.
     const perWrite = async (base: string) => {
       const c0 = await counters();
@@ -179,9 +185,54 @@ describe("global:main publishes under the test flag", () => {
     await targets(5, 50);
     const at50 = await perWrite("fifty");
     expect(at50).toBe(at5);
-    // The push drain never ran: no target was delivered anything (0 RPCs), and none is waiting with a backoff.
-    expect(await sql("SELECT COUNT(*) AS n FROM _ember_bcast_targets WHERE delivered_at IS NOT NULL OR attempts > 0")).toEqual([{ n: 0 }]);
+    // E1's numbers (the PR body): rows written per write in global:main, and push RPCs, at 5 and 50 targets.
+    console.log(`C1/E1: global:main rows written per write: ${at5} at 5 targets, ${at50} at 50; push RPCs: ${replicasTest.pushRpcs}`);
+    // The push drain never ran: no target was delivered anything, and there is no target row to deliver to.
+    expect(replicasTest.pushRpcs).toBe(0);
+    delete replicasTest.pushRpcs;
+    expect(await sql("SELECT COUNT(*) AS n FROM _ember_bcast_targets")).toEqual([{ n: 0 }]);
     expect((await head()).seq).toBe(4);
+  });
+
+  it("push rows a migration left behind are deleted by pages of 10,000, never delivered (§11.4 row 6)", async () => {
+    await write("t:putRate", { base: "EUR" });
+    await settled();
+    replicasTest.pushRpcs = 0;
+    const left = await runInDurableObject(gm(), (i: Shard, s) => {
+      for (let k = 0; k < 25_000; k++) s.storage.sql.exec("INSERT INTO _ember_bcast_targets (target, kind, snapshot, next_at) VALUES (?, 'team', 1, 0)", `team:${k}`);
+      const x = i as unknown as { pushRowsLeft: boolean | undefined; dropPushRows(): void };
+      x.pushRowsLeft = undefined;
+      const n = () => Number(s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").one().n);
+      const out: number[] = [];
+      for (let p = 0; p < 4; p++) {
+        x.dropPushRows();
+        out.push(n());
+      }
+      return { out, flag: x.pushRowsLeft };
+    });
+    expect(left).toEqual({ out: [15_000, 5_000, 0, 0], flag: false });
+    expect(replicasTest.pushRpcs).toBe(0);
+    delete replicasTest.pushRpcs;
+  });
+
+  it("the alarm deletes the rows a migration left, with no RPC to their targets", async () => {
+    await write("t:putRate", { base: "EUR" });
+    await settled();
+    replicasTest.pushRpcs = 0;
+    await restart(v1); // the push rows existed at the start (the commit's object)
+    await runInDurableObject(gm(), (_i: Shard, s) => {
+      for (let k = 0; k < 12; k++) s.storage.sql.exec("INSERT INTO _ember_bcast_targets (target, kind, snapshot, next_at) VALUES (?, 'team', 1, 0)", `team:${k}`);
+    });
+    await restart(v1);
+    expect((await write("t:putRate", { base: "USD" })).ok).toBe(true);
+    let n = -1;
+    for (let k = 0; k < 600 && n !== 0; k++) {
+      n = Number((await sql("SELECT COUNT(*) AS n FROM _ember_bcast_targets"))[0]!.n);
+      if (n !== 0) await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(n).toBe(0);
+    expect(replicasTest.pushRpcs).toBe(0);
+    delete replicasTest.pushRpcs;
   });
 
   it("C3: a deploy that changes the replicated set costs global:main the same at boot at 5 and 500 targets", async () => {
@@ -206,7 +257,7 @@ describe("global:main publishes under the test flag", () => {
       expect(after.tl).toEqual(before.tl);
       expect(Object.keys(after.groups)).toHaveLength(1);
       expect(Object.keys(after.groups)[0]).not.toBe(Object.keys(before.groups)[0]);
-      expect(await sql("SELECT COUNT(*) AS n FROM _ember_bcast_targets WHERE snapshot = 1")).toEqual([{ n }]); // untouched
+      expect(await sql("SELECT COUNT(*) AS n FROM _ember_bcast_targets")).toEqual([{ n: 0 }]); // no target row to resync
       return c1;
     };
     const at5 = await deploy(5);

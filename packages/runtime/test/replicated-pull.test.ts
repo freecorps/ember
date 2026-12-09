@@ -32,7 +32,7 @@ const group = (o: Partial<HeadGroup> = {}): HeadGroup => ({
   older: [{ from: 3, to: 6, at: 0, key: "d6", bytes: 1, sha256: "x" }],
   ...o,
 });
-const head = (tl: [number, string], g = group()): Head => ({ v: 1, tl, seq: 12, at: 0, put: "p", groups: { g } });
+const head = (tl: [number, string], g = group()): Head => ({ v: 1, tl, seq: 12, at: 0, put: "p", layout: "pull", groups: { g } });
 const read = (h: Head | null, uncached: boolean): HeadRead => ({ head: h, readAt: 0, uncached });
 const held = (tl: [number, string], seq: number, g = "g"): Held => ({ tl, g, seq });
 const L: [number, string] = [2, "b"];
@@ -41,6 +41,11 @@ describe("the decision table (§6.2)", () => {
   it("no head, or no entry for the target's group: wait (the publisher runs another version, §8.1)", () => {
     expect(decide(read(null, true), null, "g")).toEqual({ kind: "wait" });
     expect(decide(read(head(L), true), held(L, 10), "other")).toEqual({ kind: "wait" });
+  });
+  it("D-73: a head without the layout marker (a migration's, before its commit) is wait, whatever the target holds", () => {
+    const { layout: _, ...unmarked } = head(L);
+    for (const h of [null, held(L, 2), held([1, "a"], 10)]) expect(decide(read(unmarked, true), h, "g")).toEqual({ kind: "wait" });
+    expect(decide(read(head(L), true), null, "g")).toMatchObject({ kind: "apply" });
   });
   it("this lineage: current, deltas from the mark (older ones included), a snapshot below what is retained", () => {
     expect(decide(read(head(L), false), held(L, 10), "g")).toEqual({ kind: "current" });
@@ -129,7 +134,7 @@ function fakeR2() {
 }
 /** A head of one lineage whose groups each hold a snapshot (no deltas), as the publisher writes it. */
 async function snapshotHead(tl: [number, string], groups: Record<string, { seq: number; key: string; rows: ObjectLine[] }>) {
-  const out: Head = { v: 1, tl, seq: 0, at: 0, put: "p", groups: {} };
+  const out: Head = { v: 1, tl, seq: 0, at: 0, put: "p", layout: "pull", groups: {} };
   const objects = new Map<string, Uint8Array>();
   for (const [g, s] of Object.entries(groups)) {
     const { body, sha256 } = await encodeObject(s.rows.map(encodeLine).join("\n"));
@@ -354,7 +359,7 @@ describe("the pull as code, randomized (gotcha 11)", () => {
       let deltas: DeltaRef[] = [];
       const publish = () => {
         const g: HeadGroup = { set: "g", kinds: ["org"], seq, base: snap.seq, snap: { seq: snap.seq, rows: 0, chunks: [{ key: snap.key, bytes: 1, sha256: "x" }] }, deltas, retainFrom: snap.seq, older: [] };
-        r.objects.set(HEAD_KEY, JSON.stringify({ v: 1, tl, seq, at: now, put: `p${now}`, groups: { g } } satisfies Head));
+        r.objects.set(HEAD_KEY, JSON.stringify({ v: 1, tl, seq, at: now, put: `p${now}`, layout: "pull", groups: { g } } satisfies Head));
       };
       publish();
       const targets = Array.from({ length: 3 }, () => ({ held: null as Held | null, rows: new Map() as Rows, maxGen: 0 }));
@@ -716,7 +721,7 @@ async function scene(o: { kind?: string; before?: () => Promise<void>; cache?: H
     },
     head: () => w.bucket.head_(),
   };
-  s.pub = w.publisher();
+  s.pub = await s.inA(() => w.publisher());
   return s;
 }
 
@@ -899,7 +904,7 @@ describe("pulling end to end (§6, §16)", () => {
     const tl = s.head().tl;
     // Restored before USD's publish: the head names a seq above the restored intent, so a new lineage starts.
     await s.inA(() => s.w.restore(cp));
-    s.pub = s.w.publisher();
+    s.pub = await s.inA(() => s.w.publisher());
     await s.inA(() => s.w.put("rates", { base: "CHF", rate: 3 })); // the same seq as USD, another row
     await s.publish();
     expect(s.head().tl[0]).toBe(tl[0] + 1);
@@ -916,7 +921,7 @@ describe("pulling end to end (§6, §16)", () => {
     const cp = await s.inA(() => s.w.checkpoint());
     const tl = s.head().tl;
     await s.inA(() => s.w.restore(cp));
-    s.pub = s.w.publisher();
+    s.pub = await s.inA(() => s.w.publisher());
     await s.inA(() => s.w.put("rates", { base: "USD", rate: 2 }));
     await s.publish();
     expect(s.head().tl).toEqual(tl);
@@ -980,7 +985,7 @@ describe("pulling end to end (§6, §16)", () => {
     await s.check();
     const tl = s.head().tl;
     s.w.bucket.objects.delete(HEAD_KEY);
-    s.pub = s.w.publisher(); // the next boot finds no head
+    s.pub = await s.inA(() => s.w.publisher()); // the next boot finds no head
     await s.inA(() => s.w.put("rates", { base: "USD", rate: 2 }));
     await s.publish();
     expect(s.head().tl[0]).toBe(tl[0] + 1);

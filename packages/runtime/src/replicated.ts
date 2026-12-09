@@ -99,7 +99,7 @@ function requestSnapshot(db: Db, target: string, now: number): void {
  * A shard announces itself (its first request, or `resync` after a restore). New in the catalog → `registered`; a kind
  * that receives `.replicated()` tables gets a full copy (`snapshot`) when it is new to the targets or asks for one.
  */
-export function registerShard(db: Db, m: Pick<SchemaManifest, "tables">, shard: string, opts: { resync?: boolean; noRow?: boolean } = {}, now = Date.now()): { registered: boolean; snapshot: boolean } {
+export function registerShard(db: Db, m: Pick<SchemaManifest, "tables">, shard: string, opts: { resync?: boolean; noRow?: boolean; noTarget?: boolean } = {}, now = Date.now()): { registered: boolean; snapshot: boolean } {
   if (!isValidShardName(shard) || shard === REPLICATED_SOURCE) return { registered: false, snapshot: false };
   ensureBroadcastTables(db);
   return db.transaction(() => {
@@ -107,7 +107,8 @@ export function registerShard(db: Db, m: Pick<SchemaManifest, "tables">, shard: 
     // `noRow` (the bucketed catalog's forward and announce, shard.ts `registerShard`): the row is the bucket's.
     const registered = !opts.noRow && rows(db, `INSERT INTO ${DIRECTORY_TABLE} (shard, kind, key, registered_at) VALUES (?, ?, ?, ?) ON CONFLICT (shard) DO NOTHING RETURNING shard`, shard, kind, shard.slice(kind.length + 1), now).length > 0;
     let snapshot = false;
-    if (kindReceivesReplicated(m, kind)) {
+    // `noTarget` (the pull layout, #220 slice 3): the catalog row only; targets pull, `global:main` keeps no target row.
+    if (!opts.noTarget && kindReceivesReplicated(m, kind)) {
       const known = rows(db, `SELECT 1 AS x FROM ${BROADCAST_TARGETS} WHERE target = ?`, shard).length > 0;
       if (!known || opts.resync) {
         requestSnapshot(db, shard, now);

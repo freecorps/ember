@@ -14,7 +14,6 @@ import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirGenOf, dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { REPLICAS_TEST_FLAG } from "./replicated-publish.ts";
 import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
@@ -23,7 +22,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 30;
+export const ADMIN_API_LEVEL = 31;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -164,6 +163,11 @@ export const ADMIN_FEATURES = [
   // availability watch, and with `t0` a watch that stopped and started before it restarts (EE9). Advertised only where
   // it is served, as `shards-migration-start`
   "shards-buckets",
+  // level 31 (#220 slice 3): `GET replicas/migration` (layout, pause, per-table and per-group sizes against the cap),
+  // `POST replicas/migration { pause } | { resume, lineage? } | { abort }` and `POST replicas/migration/verify` (each
+  // group's `{ rows, DocSetHash }` in R2 and in the tables): `ember replicas migrate` (replicated-snapshots.md §11.3,
+  // D-73). `replicas/publish` is advertised from level 31 on: served wherever the layout is (no test flag)
+  "replicas/migration",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -202,14 +206,13 @@ export type AdminFeature = (typeof ADMIN_FEATURES)[number];
  * say "not reported" rather than show a 0 nobody measured. (Worker entry points wait for AsyncLocalStorage to settle
  * before the handler runs, worker.ts.) `shards-migration-start` and `shards-migration-copy` are served only under the
  * bucketed catalog's test flag (catalog §13: no deployed Worker carries it before slice 6b), so a deployed runtime
- * does not list them; nor `replicas/publish`, served only under the replicated tables' test flag until #220 slice 3.
+ * does not list them. `replicas/publish` is advertised since #220 slice 3 (the layout decides, not a test flag).
  */
 export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
   return ADMIN_FEATURES.filter(
     (f) =>
       (f !== "metrics/singletons" || singletonScopes) &&
-      ((f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate" && f !== "shards-losses" && f !== "shards-buckets") || DIR_TEST_FLAG) &&
-      (f !== "replicas/publish" || REPLICAS_TEST_FLAG),
+      ((f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate" && f !== "shards-losses" && f !== "shards-buckets") || DIR_TEST_FLAG),
   );
 }
 
@@ -1466,6 +1469,7 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
     return deps.json({ ok: true, vars: names });
   }
   if (p === "/api/_ember/replicas" || p === "/api/_ember/replicas/resync") return replicasEndpoint(request, url, deps);
+  if (p === "/api/_ember/replicas/migration" || p === "/api/_ember/replicas/migration/verify") return replicasMigrationEndpoint(request, url, deps);
   if (p === "/api/_ember/keys/rotate-emergency") return rotateEmergencyEndpoint(request, deps);
   if (!p.startsWith("/api/_ember/auth/")) return null;
   if (p === "/api/_ember/auth/revoke-sockets") return revokeSocketsEndpoint(request, deps);
@@ -1534,6 +1538,36 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
     return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
   }
   return deps.error(404, "not_found", "not found");
+}
+
+/**
+ * `ember replicas migrate` (#220 slice 3, replicated-snapshots.md §11.3, D-73), answered by `global:main`:
+ * `GET replicas/migration`, `POST replicas/migration { pause: true } | { resume: true, lineage? } | { abort: true }`,
+ * `POST replicas/migration/verify`. A refusal answers 409 with its code.
+ */
+async function replicasMigrationEndpoint(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
+  const gm = deps.config.replicas?.sources?.[REPLICATED_SOURCE]?.(deps.env);
+  if (!gm?.replicaMigration) return deps.error(404, "no_replicated_tables", "this deployment has no .replicated() tables");
+  try {
+    let op: Parameters<NonNullable<typeof gm.replicaMigration>>[0];
+    if (url.pathname.endsWith("/verify")) {
+      if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
+      op = { verify: true };
+    } else if (request.method === "GET") op = { status: true };
+    else if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use GET or POST");
+    else {
+      const b = await jsonBody(request);
+      const tl = b?.lineage;
+      const lineage = Array.isArray(tl) && tl.length === 2 && typeof tl[0] === "number" && typeof tl[1] === "string" ? (tl as [number, string]) : undefined;
+      const which = (["pause", "resume", "abort"] as const).filter((k) => b?.[k] === true);
+      if (which.length !== 1 || (tl !== undefined && (!lineage || which[0] !== "resume"))) return deps.error(400, "bad_request", "body must be { pause: true } | { resume: true, lineage? } | { abort: true }");
+      op = which[0] === "pause" ? { pause: true } : which[0] === "abort" ? { abort: true } : { resume: true, ...(lineage ? { lineage } : {}) };
+    }
+    const r = await gm.replicaMigration(op);
+    return r.ok ? deps.json(r) : deps.error(409, r.code, r.message);
+  } catch (e) {
+    return deps.json({ ok: false, error: { code: "ReplicationError", message: (e as Error).message } }, 500);
+  }
 }
 
 /**

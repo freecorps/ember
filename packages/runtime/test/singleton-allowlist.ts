@@ -1,6 +1,11 @@
 // The singleton RPCs allowed off the steady state (PLAN D16, #221), with exact counts: test/singleton-guard.test.ts
 // and examples/files-auth-jobs/test/singletons.test.ts (the real Auth DO) assert them. The list shrinks as the issues
 // land: the test that uses an entry fails once its call is gone, and the entry goes with it.
+//
+// #220's pull layout (slice 3, D-73) adds and removes no entry: `registerShard` stays the catalog's RPC there (it only
+// stops writing a target row), so `firstRegistration`/`dailyRegistration` stay with #218. The calls the layout retires
+// (a target's post-restore `resync` and the buckets catalog's announcement) were never entries here; they are held at
+// 0 by test/singleton-guard-pull.test.ts.
 import type { SingletonCounts } from "../src/singletons.ts";
 
 export type Calls = { counts: SingletonCounts; calls: string[] };

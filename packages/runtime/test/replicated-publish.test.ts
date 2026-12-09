@@ -332,6 +332,7 @@ describe("intent before every PUT (I-r2)", () => {
     await inBox(async (w) => {
       let fail = false;
       const p = new Publisher({ bucket: w.bucket, db: w.driver, manifest: () => schema.manifest, now: w.now, graceMs: 0, beforeHeadPut: async () => (fail ? Promise.reject(new Error("before the head")) : undefined) });
+      p.commitLayout();
       w.put("rates", { base: "A", rate: 1 });
       await turn(p);
       w.put("rates", { base: "B", rate: 2 });

@@ -1,7 +1,7 @@
 // `.replicated()` tables pulled by their targets (#220 slice 2, docs/design/replicated-snapshots.md §6): the target's
-// side of the pull layout. Inert outside tests: the Shard builds a `Puller` only under `REPLICAS_TEST_FLAG` (the same
-// Vitest build-time constant as the publisher), with the `EMBER_REPLICAS` binding, in a shard whose kind receives a
-// replicated table (never `global:main`).
+// side of the pull layout. The Shard builds a `Puller` with the `EMBER_REPLICAS` binding and `EMBER_REPLICAS_LAYOUT`
+// (#220 slice 3, D-73), in a shard whose kind receives a replicated table (never `global:main`); it acts only on a head
+// that carries the layout marker, so during `ember replicas migrate` (before its commit) targets keep today's push.
 //
 // - **When** (§6.1, D-r7, D-55): the first request after the object starts, then at most once per `staleness`, on a
 //   request (RPC, WebSocket message, app alarm); and from an alarm while a live subscription reads a replicated table.
@@ -329,7 +329,7 @@ export function resetPullHeads(): void {
 export type Held = { tl: Lineage; g: string; seq: number };
 
 export type PullPlan =
-  /** Nothing to do: no head, no entry for this group (the publisher runs another version, §8.1), current, or stale. */
+  /** Nothing to do: no head, an unmarked head (D-73), no entry for this group (another version, §8.1), current. */
   | { kind: "wait" | "current" }
   /** A head of this lineage below the mark: stale (`split`: read uncached, which only a split history explains, §5.1). */
   | { kind: "stale"; split: boolean }
@@ -355,7 +355,8 @@ function chainFrom(e: HeadGroup, from: number): DeltaRef[] | null {
 export function decide(read: HeadRead, held: Held | null, g: string): PullPlan {
   const h = read.head;
   const e = h?.groups[g];
-  if (!h || !e) return { kind: "wait" };
+  // D-73: a head without the layout marker is a migration's, not committed yet (push still serves this target).
+  if (!h || !e || h.layout !== "pull") return { kind: "wait" };
   const own = !!held && sameTl(held.tl, h.tl);
   // R2 is authoritative for lineages; a cache is not: a cached head of a lower gen is stale, an uncached one is adopted.
   if (held && !own && !read.uncached && h.tl[0] < held.tl[0]) return { kind: "reread" };
@@ -491,7 +492,8 @@ export class Puller {
     return run;
   }
 
-  private held(): Held | null {
+  /** The copy this target holds (lineage, group, mark), or null: no pull copy (D-73: a restored target asks push then). */
+  held(): Held | null {
     return readReplicaPull((sql, ...p) => this.o.db.exec(sql, ...p).rows as Array<Record<string, unknown>>, REPLICATED_SOURCE);
   }
 
