@@ -13,9 +13,9 @@ end of the poll **action** (500 reads, up to ≈ 30 s), and every such pair's lo
 times each read inside the action (below, "Harness findings"); a second run, if the manager approves it, decides C2.
 
 Evidence (counts, timings and SHA-256 digests only):
-- the run: [`evidence/replicated-rr2.json`](evidence/replicated-rr2.json), log [`evidence/replicated-rr2-log.txt`](evidence/replicated-rr2-log.txt);
-- its teardown: [`evidence/replicated-rr2-teardown.json`](evidence/replicated-rr2-teardown.json), log [`evidence/replicated-rr2-teardown-log.txt`](evidence/replicated-rr2-teardown-log.txt);
-- its usage from the account's analytics: [`evidence/replicated-rr2-usage.json`](evidence/replicated-rr2-usage.json);
+- run 1 (kept as recorded, renamed `-run1`): [`evidence/replicated-rr2-run1.json`](evidence/replicated-rr2-run1.json), log [`evidence/replicated-rr2-run1-log.txt`](evidence/replicated-rr2-run1-log.txt);
+- its teardown: [`evidence/replicated-rr2-run1-teardown.json`](evidence/replicated-rr2-run1-teardown.json), log [`evidence/replicated-rr2-run1-teardown-log.txt`](evidence/replicated-rr2-run1-teardown-log.txt);
+- its usage from the account's analytics: [`evidence/replicated-rr2-run1-usage.json`](evidence/replicated-rr2-run1-usage.json); a note on the account's counts: [`evidence/replicated-rr2-run1-account-note.txt`](evidence/replicated-rr2-run1-account-note.txt);
 - the dry run (Miniflare): [`evidence/replicated-rr2-fake.json`](evidence/replicated-rr2-fake.json), log [`evidence/replicated-rr2-fake-log.txt`](evidence/replicated-rr2-fake-log.txt).
 
 R-r2 is the remote measurement that [`docs/design/replicated-snapshots.md`](../../design/replicated-snapshots.md)
@@ -104,7 +104,7 @@ Durable Objects and the replicas bucket). The analytics reads use account-level 
 | Teardown | 0 Workers, 0 R2 buckets, 0 DO namespaces, 0 queues named `ember-bench-rr2-r84c21*` left; 253 bucket objects deleted |
 | Account totals before / after (Workers, R2 buckets, DO namespaces, queues) | 27, 9, 17, 6 / 28, 9, 17, 6 (the extra Worker is not this run's: its own count is 0; other sessions use the account) |
 
-**Rows written and cost** ([`evidence/replicated-rr2-usage.json`](evidence/replicated-rr2-usage.json), the account's
+**Rows written and cost** ([`evidence/replicated-rr2-run1-usage.json`](evidence/replicated-rr2-run1-usage.json), the account's
 analytics for the run's two DO namespaces, at list price with no monthly allowance left):
 
 | | Estimate (before the run) | Actual |
@@ -146,17 +146,31 @@ From the run:
 - **An expired token failed the in-run teardown.** The run resolved the cached wrangler OAuth token (valid an hour)
   with ≈ 19 min left; it expired at ≈ 14:00, and every API call of the teardown failed ("listing the account's Workers
   failed"), so the script stopped before its usage read. The `teardown` mode, a minute later with a fresh token,
-  removed everything (verified). Now the teardown and the usage read resolve a fresh token and retry once
-  (`withFreshToken`).
+  removed everything (verified). Now every Cloudflare request after the deploy (teardown, listings, the analytics,
+  the usage read and `replicated-rr2-usage.ts`) takes the token from one place at the moment it is sent
+  (`TokenSource` + `tokenFetch`): resolved again every minute and right after a 401/403, so an expiry costs one
+  refused request (a test expires the first token mid-teardown). Review fixes with it: `emptyBucket` refuses any bucket
+  but an R-r2 run's replicas bucket before a request (`^ember-bench-rr2-[a-z0-9]+-replicas$`) and checks its deadline
+  before each listing; R2 operations are classed per [R2's pricing](https://developers.cloudflare.com/r2/pricing/)
+  (DeleteObject and DeleteBucket are free; run 1's 528 class A / 10,370 class B stand); one minute window serves every
+  analytics query; a GraphQL answer carrying any error is a failed read, never partial totals; the usage script refuses
+  when the namespaces it matches are not the expected count (2).
 - **The `teardown` mode overwrote the run's evidence** and did not redact the account id (R2's "bucket not empty"
   message carries it). It writes its own files now, and the scrub removes any 32-hex id (`scrub`); the run's files
   were restored from a copy, the teardown's scrubbed.
 - **The polled upper bound was per action, not per read** (C2 above). The action now returns each read's start and end
   offsets and its own duration; the client places each read without trusting the server's clock (`readWindow`).
 - **The rows watch was blind on Cloudflare.** The sampled targets' `inspect` counters read 0 there (in-memory, per
-  instance; the Miniflare dry run read them), so the watch projected only the boot floor and `global:main`'s rows, ≤
-  691k, while the run wrote 974k. It now also reads the run's namespaces' rows from the analytics every minute
-  (with 3 min of lag allowance), and the boot floor is Cloudflare's 73.
+  instance; the Miniflare dry run read them). So run 1's `rows` block in `replicated-rr2-run1.json`
+  (`perRatesWritePerTarget`, `perTargetAtWarm`, `perTargetAtEnd`: all 0) is not a measurement of the targets' rows:
+  those fields are blind there. The targets' rows above (≈ 73 at boot, ≈ 4 per target per `rates` write, 0 in the
+  noise-only window) come from the account's analytics, `durableObjectsPeriodicGroups.sum.rowsWritten`, transcribed in
+  `replicated-rr2-run1-usage.json` as `shardPerMinute` and summed by phase in `phases`. Run 2's `rows` block carries
+  that analytics figure with its source (`rows.analytics`) and labels the sampled ones as per-instance counters. The
+  watch therefore projected only the boot floor and `global:main`'s rows, ≤ 691k, while the run wrote 974k. It now
+  reads the run's namespaces' rows from the analytics every minute (with 3 min of lag allowance; 2 checks in a row
+  without them stop the drive), a gate before the drive waits until the analytics show the warm-up's rows (or stops
+  the run rather than drive blind), and the boot floor is Cloudflare's 73.
 - **The analytics drop a deleted namespace's rows** some minutes after its deletion (there 6 min after, gone 20 min
   after). The usage here comes from a read at 14:07–14:09 UTC; `replicated-rr2-usage.ts` says to run it at once.
 
