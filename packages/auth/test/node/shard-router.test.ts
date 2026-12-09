@@ -122,6 +122,9 @@ describe("the owner rule (§4.1) for every clause of the organization plugin (§
     expect(where("findOne", "ssoProvider", [eq("organizationId", org)])).toMatchObject({ t: "shard", shard: O });
     expect(where("findOne", "verification", [eq("identifier", "x")])).toMatchObject({ t: "local" });
     expect(where("findMany", "jwks", [])).toMatchObject({ t: "local" });
+    // An API key by its hash: the Worker routed the request to the key's suffix shard (§8), so it is local.
+    expect(where("findOne", "apikey", [eq("key", "hashed-key")])).toMatchObject({ t: "local" });
+    expect(where("findOne", "apikey", [eq("key", "hashed-key"), eq("referenceId", org)])).toMatchObject({ t: "shard", shard: O });
     // The api-key plugin's expired-key sweep (`deleteAllExpiredApiKeys`) cleans each shard's own part (§4.1, §8).
     const expired = [{ field: "expiresAt", value: new Date(), operator: "lt", connector: "AND" }, { field: "expiresAt", value: null, operator: "ne", connector: "AND" }] as Clause[];
     expect(where("deleteMany", "apikey", expired)).toMatchObject({ t: "local" });

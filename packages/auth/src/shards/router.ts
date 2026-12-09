@@ -107,6 +107,11 @@ const LOCAL_MODELS: ReadonlySet<string> = new Set(["verification", "rateLimit", 
  * clause is on the field named (the api-key plugin's `deleteAllExpiredApiKeys`: `expiresAt lt now`, `expiresAt ne null`).
  */
 const SWEEPS: Readonly<Record<string, string>> = { apikey: "expiresAt" };
+/**
+ * Lookups the Worker already routed to the right shard, local (§4.1 `verification.identifier`, §8 `apiKey`): an API key
+ * by its hash runs on its suffix's shard (`queryShard`, `apiKeySuffix`), as a verification by its identifier does.
+ */
+const ROUTED_LOOKUPS: Readonly<Record<string, string>> = { apikey: "key" };
 /** Another plugin's model: the owner rule's fields in order (§2.3), then its id. */
 const OTHER_FIELDS = ["organizationId", "referenceId", "userId", "id"];
 /** The membership mirror's clauses (§6.4): `<model> where userId` with no placement field. */
@@ -176,6 +181,9 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
     const c = byField.get(f);
     if (c && isEq(c) && nonEmpty(c.value)) return { t: "shard", shard: shardOf(c.value, n), field: f };
   }
+  const lookup = ROUTED_LOOKUPS[modelKey];
+  const looked = lookup ? byField.get(lookup) : undefined;
+  if (looked && isEq(looked) && nonEmpty(looked.value)) return { t: "local", why: `${modelKey} by its ${lookup}: the request was routed to its shard` };
   // The placement field (or the row's id) `IN (…)`: each shard's part to that shard (§4.1).
   for (const f of fields) {
     const c = byField.get(f);
