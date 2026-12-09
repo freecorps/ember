@@ -287,19 +287,46 @@ describe("two Auth shards through the router", () => {
     await expect(c.call(0, "listOrganizations", { headers: invitee.headers })).rejects.toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("c5b") });
   });
 
-  it("hook locality: a user's profile sync runs on the user's home, once, also for a write another shard routed there", async () => {
-    const events: Array<{ shard: number; event: string; id: unknown; name: unknown }> = [];
-    const c = await routerCluster({ onUserChange: (shard, event, user) => void events.push({ shard, event, id: user.id, name: user.name }) });
-    const u = await signUp(c, 1, "sync@example.com");
-    expect(events).toEqual([{ shard: 1, event: "create", id: u.user.id, name: "sync" }]);
-    events.length = 0;
-    // From shard 0: the session is read on H, the user's update is sent to H, which runs the hook; shard 0's is skipped.
-    await c.call(0, "updateUser", { body: { name: "Renamed" }, headers: u.headers });
-    expect(events).toEqual([{ shard: 1, event: "update", id: u.user.id, name: "Renamed" }]);
-    expect(c.shards[1]!.store.peek(`SELECT "name" FROM "user" WHERE "id" = ?`, u.user.id)).toEqual([{ name: "Renamed" }]);
-    expect(c.shards[0]!.store.peek(`SELECT 1 FROM "user" WHERE "id" = ?`, u.user.id)).toEqual([]);
+  it("hook locality: the profile-sync journal row lands in the home's outbox exactly once, and nothing in the executing shard's (a seeded hook on every shard is caught)", async () => {
+    await check(await routerCluster(hook()));
+    await expect(check(await routerCluster({ ...hook(), hooksEverywhere: true }))).rejects.toThrow();
   });
+});
 
+/**
+ * Hook locality's check: the runtime's hook (packages/runtime `auth-outbox.ts` `onUserChange`) writes an outbox row and
+ * consumes the trigger's journal row on the shard that ran it; `hook()` does the same into `test_outbox`.
+ */
+let current: Cluster;
+const hook = (): RouterOptions => ({
+  onUserChange: (shard, event, user) => {
+    const sql = current.shards[shard]!.store.sql;
+    sql.exec(`INSERT INTO "test_outbox" ("event", "user_id", "name") VALUES (?, ?, ?)`, event, user.id, user.name);
+    sql.exec(`DELETE FROM "_ember_user_journal" WHERE "seq" = (SELECT MIN("seq") FROM "_ember_user_journal" WHERE "user_id" = ? AND "event" = ?)`, user.id, event);
+  },
+});
+async function check(c: Cluster) {
+  current = c;
+  const outbox = (shard: number) => c.shards[shard]!.store.peek(`SELECT "event", "user_id" AS "id", "name" FROM "test_outbox" ORDER BY "seq"`);
+  const journal = (shard: number) => c.shards[shard]!.store.peek(`SELECT "event", "user_id" AS "id" FROM "_ember_user_journal" ORDER BY "seq"`);
+  for (const shard of [0, 1]) c.shards[shard]!.store.sql.exec(`CREATE TABLE "test_outbox" ("seq" INTEGER PRIMARY KEY AUTOINCREMENT, "event" TEXT, "user_id" TEXT, "name" TEXT)`);
+  const u = await signUp(c, 1, "sync@example.com");
+  expect(outbox(1)).toEqual([{ event: "create", id: u.user.id, name: "sync" }]);
+  // From shard 0: the session is read on H, the user's update is sent to H, whose trigger journals it and whose hook
+  // turns it into one outbox row; shard 0's own hook (Better Auth's after-hook runs there) skips a user of H.
+  await c.call(0, "updateUser", { body: { name: "Renamed" }, headers: u.headers });
+  expect(outbox(1)).toEqual([
+    { event: "create", id: u.user.id, name: "sync" },
+    { event: "update", id: u.user.id, name: "Renamed" },
+  ]);
+  expect(journal(1)).toEqual([]);
+  expect(outbox(0)).toEqual([]);
+  expect(journal(0)).toEqual([]);
+  expect(c.shards[1]!.store.peek(`SELECT "name" FROM "user" WHERE "id" = ?`, u.user.id)).toEqual([{ name: "Renamed" }]);
+  expect(c.shards[0]!.store.peek(`SELECT 1 FROM "user" WHERE "id" = ?`, u.user.id)).toEqual([]);
+}
+
+describe("two Auth shards through the router (RB3-3)", () => {
   it("RB3-3: a remote write that sets a directory key is reserved by the committing shard (a seeded reserve that skips it is caught)", async () => {
     const check = async (c: Cluster) => {
       // The user on H = 1; the account's key (google, sub) has its directory shard on 0, not H.

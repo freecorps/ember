@@ -21,7 +21,7 @@ import { betterAuth } from "better-auth";
 import { admin, anonymous, organization, phoneNumber, siwe, username } from "better-auth/plugins";
 import Stripe from "stripe";
 import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adapter.ts";
-import { migrate, tableSpecs, type SqlLike } from "../../src/ddl.ts";
+import { migrate, tableSpecs, userJournalDDL, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
 import { importPlaceKey, place } from "../../src/routing.ts";
@@ -167,6 +167,8 @@ export interface RouterOptions {
   reserve?: (dir: Directory) => RouterHost["reserve"];
   /** Ember's profile-sync hook, per shard (hook locality, §4.2). */
   onUserChange?: (shard: number, event: "create" | "update" | "delete", user: Record<string, unknown>) => void;
+  /** A seeded bug: every shard runs the hook for every user it writes, home or not (no `homeUsersOnly`). */
+  hooksEverywhere?: boolean;
 }
 
 export interface Cluster {
@@ -399,7 +401,7 @@ export async function cluster(
         ...(router ? { router } : {}),
       }),
       shards: placement,
-      ...(sync ? { onUserChange: homeUsersOnly(n, self, (event, user) => sync(self, event, user)) } : {}),
+      ...(sync ? { onUserChange: ro?.hooksEverywhere ? (event, user) => sync(self, event, user) : homeUsersOnly(n, self, (event, user) => sync(self, event, user)) } : {}),
     });
     const specs = tableSpecs(options);
     const shard = { self, store, alarmAt: null, router } as Shard;
@@ -421,6 +423,8 @@ export async function cluster(
       migrate(store.sql, options, o.withReferences === false ? { withReferences: false } : {});
       store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
       for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(specs, self).map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
+      // With a profile-sync hook: the user journal's triggers, as the Auth DO's boot installs them.
+      if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
     }
     if (!c.keys.length) c.keys = keySpecsOf(specs);
     auth = betterAuth(options);
