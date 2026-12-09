@@ -1,0 +1,214 @@
+{
+  "window": {
+    "from": "2026-12-09T16:14:26Z",
+    "to": "2026-12-09T16:36:05Z"
+  },
+  "namespaces": 2,
+  "totals": {
+    "rowsWritten": 850794,
+    "rowsRead": 6269455,
+    "doRequests": 281961,
+    "doErrors": 3,
+    "activeS": 35467,
+    "gbS": 4433,
+    "cpuS": 488,
+    "r2": {
+      "classA": 291,
+      "classB": 4143,
+      "free": 61,
+      "unknown": 0,
+      "byAction": {
+        "PutObject": 289,
+        "DeleteObject": 60,
+        "GetObject": 4132,
+        "HeadObject": 8,
+        "PutBucket": 1,
+        "ListObjects": 1,
+        "HeadBucket": 3,
+        "DeleteBucket": 1
+      }
+    }
+  },
+  "costUsdListPrice": {
+    "rowsWritten": 0.8508,
+    "rowsRead": 0.0063,
+    "doRequests": 0.0423,
+    "duration": 0.0554,
+    "r2ClassA": 0.0013,
+    "r2ClassB": 0.0015,
+    "total": 0.96
+  },
+  "perMinute": [
+    {
+      "minute": "16:15",
+      "rowsWritten": 141,
+      "rowsRead": 973,
+      "activeS": 6,
+      "cpuS": 0,
+      "requests": 35,
+      "errors": 0
+    },
+    {
+      "minute": "16:16",
+      "rowsWritten": 32479,
+      "rowsRead": 130383,
+      "activeS": 185,
+      "cpuS": 13,
+      "requests": 873,
+      "errors": 0
+    },
+    {
+      "minute": "16:17",
+      "rowsWritten": 64442,
+      "rowsRead": 258602,
+      "activeS": 337,
+      "cpuS": 20,
+      "requests": 1694,
+      "errors": 0
+    },
+    {
+      "minute": "16:18",
+      "rowsWritten": 64448,
+      "rowsRead": 258605,
+      "activeS": 337,
+      "cpuS": 17,
+      "requests": 1697,
+      "errors": 0
+    },
+    {
+      "minute": "16:19",
+      "rowsWritten": 63609,
+      "rowsRead": 255255,
+      "activeS": 325,
+      "cpuS": 17,
+      "requests": 1674,
+      "errors": 0
+    },
+    {
+      "minute": "16:20",
+      "rowsWritten": 64296,
+      "rowsRead": 258001,
+      "activeS": 339,
+      "cpuS": 17,
+      "requests": 1691,
+      "errors": 0
+    },
+    {
+      "minute": "16:21",
+      "rowsWritten": 64606,
+      "rowsRead": 259211,
+      "activeS": 339,
+      "cpuS": 18,
+      "requests": 1700,
+      "errors": 0
+    },
+    {
+      "minute": "16:22",
+      "rowsWritten": 63834,
+      "rowsRead": 256160,
+      "activeS": 337,
+      "cpuS": 17,
+      "requests": 1680,
+      "errors": 0
+    },
+    {
+      "minute": "16:23",
+      "rowsWritten": 64144,
+      "rowsRead": 257374,
+      "activeS": 341,
+      "cpuS": 17,
+      "requests": 1688,
+      "errors": 0
+    },
+    {
+      "minute": "16:24",
+      "rowsWritten": 66017,
+      "rowsRead": 264999,
+      "activeS": 342,
+      "cpuS": 17,
+      "requests": 1721,
+      "errors": 0
+    },
+    {
+      "minute": "16:25",
+      "rowsWritten": 64679,
+      "rowsRead": 259514,
+      "activeS": 340,
+      "cpuS": 17,
+      "requests": 1701,
+      "errors": 0
+    },
+    {
+      "minute": "16:26",
+      "rowsWritten": 65293,
+      "rowsRead": 261967,
+      "activeS": 325,
+      "cpuS": 17,
+      "requests": 1718,
+      "errors": 0
+    },
+    {
+      "minute": "16:27",
+      "rowsWritten": 63302,
+      "rowsRead": 254035,
+      "activeS": 323,
+      "cpuS": 16,
+      "requests": 1667,
+      "errors": 0
+    },
+    {
+      "minute": "16:28",
+      "rowsWritten": 27326,
+      "rowsRead": 120042,
+      "activeS": 145,
+      "cpuS": 8,
+      "requests": 1036,
+      "errors": 0
+    },
+    {
+      "minute": "16:29",
+      "rowsWritten": 0,
+      "rowsRead": 18468,
+      "activeS": 20,
+      "cpuS": 1,
+      "requests": 200,
+      "errors": 0
+    },
+    {
+      "minute": "16:30",
+      "rowsWritten": 472,
+      "rowsRead": 1315132,
+      "activeS": 10208,
+      "cpuS": 90,
+      "requests": 52941,
+      "errors": 1
+    },
+    {
+      "minute": "16:31",
+      "rowsWritten": 80971,
+      "rowsRead": 1644815,
+      "activeS": 14316,
+      "cpuS": 144,
+      "requests": 81163,
+      "errors": 1
+    },
+    {
+      "minute": "16:32",
+      "rowsWritten": 735,
+      "rowsRead": 195919,
+      "activeS": 6902,
+      "cpuS": 42,
+      "requests": 119405,
+      "errors": 1
+    },
+    {
+      "minute": "16:33",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "activeS": 0,
+      "cpuS": 0,
+      "requests": 7677,
+      "errors": 0
+    }
+  ]
+}
