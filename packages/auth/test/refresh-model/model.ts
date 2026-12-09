@@ -1399,10 +1399,46 @@ function mustServe(cfg: Config, s: St, i: number, g: Grant): boolean {
 // ———————————————————————————————————————— steps
 
 type Next = [string, St];
-function cloneRecord<T>(rec: Record<string, T[]>): Record<string, T[]> {
+function cloneRecord<T extends readonly number[]>(rec: Record<string, T[]>): Record<string, T[]> {
   const out: Record<string, T[]> = {};
-  for (const k in rec) out[k] = rec[k]!.slice();
+  for (const k in rec) out[k] = rec[k]!.map((t) => [...t] as unknown as T);
   return out;
+}
+function cloneResp(r: Resp): Resp {
+  if (r.kind === "p") {
+    return {
+      kind: "p",
+      ep: r.ep,
+      kr: r.kr,
+      n: r.n,
+      closed: r.closed,
+      head: r.head,
+      at: r.at,
+      floor: r.floor,
+      sp: r.sp ? [r.sp[0], r.sp[1]] : null,
+      cv: { ...r.cv },
+      rows: r.rows.map((x): [number, string] => [x[0], x[1]]),
+      mac: r.mac,
+    };
+  }
+  if (r.kind === "f") {
+    return { kind: "f", ep: r.ep, kr: r.kr, from: r.from, to: r.to, keys: r.keys.slice(), mac: r.mac };
+  }
+  if (r.kind === "k") {
+    return {
+      kind: "k",
+      kid: r.kid,
+      ep: r.ep,
+      kr: r.kr,
+      seq: r.seq,
+      at: r.at,
+      page: cloneResp(r.page) as PageResp,
+    };
+  }
+  if (r.kind === "kp") {
+    return { kind: "kp", kid: r.kid, ep: r.ep, kr: r.kr, seq: r.seq, at: r.at, floor: r.floor };
+  }
+  return { kind: "off" };
 }
 function clone(s: St): St {
   const d = s.d;
@@ -1414,7 +1450,13 @@ function clone(s: St): St {
     rows: d.rows.map((r) => ({ s: r.s, k: r.k, at: r.at, c: r.c })),
     head: d.head,
     floor: d.floor,
-    sp: d.sp ? { from: d.sp.from, keys: d.sp.keys.slice(), folded: d.sp.folded.slice() } : null,
+    sp: d.sp
+      ? {
+          from: d.sp.from,
+          keys: d.sp.keys.map((k): [string, number] => [k[0], k[1]]),
+          folded: d.sp.folded.map((f): [number, number] => [f[0], f[1]]),
+        }
+      : null,
     ep: d.ep,
     mode: d.mode,
     trig: d.trig,
@@ -1425,7 +1467,7 @@ function clone(s: St): St {
     cv: { ...d.cv },
     tx: d.tx ? { h: d.tx.h, t: d.tx.t, op: d.tx.op, slot: d.tx.slot, seqs: d.tx.seqs.slice() } : null,
     tk: d.tk ? { slot: d.tk.slot, sid: d.tk.sid, fresh: d.tk.fresh, h0: d.tk.h0, at0: d.tk.at0, ph: d.tk.ph, b: d.tk.b ? { ...d.tk.b } : null } : null,
-    held: d.held.map((x) => ({ ...x })),
+    held: d.held.map((x) => (x.bd ? { ...x, bd: { ...x.bd } } : { ...x })),
   };
   if (d.vis !== undefined) d2.vis = d.vis;
   if (d.off !== undefined) d2.off = d.off;
@@ -1434,32 +1476,50 @@ function clone(s: St): St {
   for (let i = 0; i < s.iso.length; i++) {
     const x = s.iso[i]!;
     iso2[i] = {
-      P: x.P ? { ep: x.P.ep, kr: x.P.kr, head: x.P.head, at: x.P.at, floor: x.P.floor, sp: x.P.sp, cv: x.P.cv } : null,
-      pages: x.pages.slice(),
-      filt: x.filt,
+      P: x.P
+        ? {
+            ep: x.P.ep,
+            kr: x.P.kr,
+            head: x.P.head,
+            at: x.P.at,
+            floor: x.P.floor,
+            sp: x.P.sp ? [x.P.sp[0], x.P.sp[1]] : null,
+            cv: { ...x.P.cv },
+          }
+        : null,
+      pages: x.pages.map((c) => ({
+        n: c.n,
+        closed: c.closed,
+        at: c.at,
+        rows: c.rows.map((r): [number, string] => [r[0], r[1]]),
+      })),
+      filt: x.filt ? { from: x.filt.from, to: x.filt.to, keys: x.filt.keys.slice() } : null,
       key: x.key ? { kid: x.key.kid, ep: x.key.ep, seq: x.key.seq, at: x.key.at, p0: x.key.p0, seen: x.key.seen } : null,
-      q: x.q.slice(),
+      q: x.q.map(cloneResp),
     };
   }
   const gs2: Grant[] = new Array(s.gs.length);
-  for (let i = 0; i < s.gs.length; i++) gs2[i] = { ...s.gs[i]! };
+  for (let i = 0; i < s.gs.length; i++) {
+    const gr = s.gs[i]!;
+    gs2[i] = gr.bd ? { ...gr, bd: { ...gr.bd } } : { ...gr };
+  }
   const g2: Ghost = {
     reg: g.reg,
-    regEnds: g.regEnds.slice(),
+    regEnds: g.regEnds.map((e): [number, number] => [e[0], e[1]]),
     sh: cloneRecord(g.sh),
-    uh: g.uh.slice(),
-    log: g.log.slice(),
+    uh: g.uh.map((e): [number, number] => [e[0], e[1]]),
+    log: g.log.map((e): [number, string, number] => [e[0], e[1], e[2]]),
     floors: g.floors,
-    kEnds: g.kEnds.slice(),
+    kEnds: g.kEnds.map((e): [number, number] => [e[0], e[1]]),
     fault: g.fault,
     pend8: g.pend8.slice(),
     rev: g.rev,
   };
   if (g.sx) g2.sx = cloneRecord(g.sx);
-  if (g.vh) g2.vh = g.vh.slice();
+  if (g.vh) g2.vh = g.vh.map((e): [number, number, number] => [e[0], e[1], e[2]]);
   if (g.era !== undefined) g2.era = g.era;
-  if (g.cvh) g2.cvh = g.cvh.slice();
-  return { t: s.t, w: s.w, d: d2, iso: iso2, colo: s.colo.slice(), gs: gs2, g: g2, sec: null };
+  if (g.cvh) g2.cvh = g.cvh.map((c) => ({ ...c }));
+  return { t: s.t, w: s.w, d: d2, iso: iso2, colo: s.colo.map(cloneResp), gs: gs2, g: g2, sec: null };
 }
 
 function cmpStr(a: string, b: string): number {

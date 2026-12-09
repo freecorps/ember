@@ -207,7 +207,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: auth, run: "bun run --cwd packages/auth test:auth" }
+          - { name: "auth 1/2", run: "bun run --cwd packages/auth test:auth --shard=1/2" }
+          - { name: "auth 2/2", run: "bun run --cwd packages/auth test:auth --shard=2/2" }
           - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins" }
           - { name: auth node, run: "bun run --cwd packages/auth test:node" }
     steps:

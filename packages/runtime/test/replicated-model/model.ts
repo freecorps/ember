@@ -123,9 +123,9 @@ const sameTl = (a: Tl, b: Tl) => a[0] === b[0] && a[1] === b[1];
 
 function cloneSrc(s: Src): Src {
   return {
-    tl: s.tl,
+    tl: [s.tl[0], s.tl[1]],
     seq: s.seq,
-    glog: s.glog.slice(),
+    glog: s.glog.map((e): Entry => [e[0], e[1], e[2]]),
     logMin: s.logMin,
     intent: s.intent,
     mode: s.mode,
@@ -136,7 +136,13 @@ function cloneSrc(s: Src): Src {
   };
 }
 function cloneTgt(t: Tgt): Tgt {
-  return { tl: t.tl, seq: t.seq, set: t.set, rows: t.rows, ann: t.ann };
+  return {
+    tl: [t.tl[0], t.tl[1]],
+    seq: t.seq,
+    set: t.set,
+    rows: t.rows.map((r): [string, number] => [r[0], r[1]]),
+    ann: t.ann,
+  };
 }
 function cloneSt(st: St): St {
   const p = st.tPend;

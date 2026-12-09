@@ -9,9 +9,11 @@ const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-reader
 // default layout only, D-73): the same kind of
 // build-time constant, of the `replicas` project only.
 const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replicated-pull-shard.test.ts", "test/replicated-pull.test.ts", "test/singleton-guard-pull.test.ts", "test/replicated-migrate.test.ts"];
-// Files that mutate `global:main` schema/state or check warn-once module singletons and therefore require a fresh isolate.
+// Files that mutate `global:main` schema/state, check warn-once module singletons, or assert exact SQL row-read deltas
+// and therefore require a fresh isolate.
 const ISOLATED_RUNTIME = [
   "test/admin-ops.test.ts",
+  "test/auth-renewal.test.ts",
   "test/components.test.ts",
   "test/crons.test.ts",
   "test/dedup-ring.test.ts",
@@ -24,6 +26,7 @@ const ISOLATED_RUNTIME = [
   "test/metrics.test.ts",
   "test/ops.test.ts",
   "test/queue-partitions.test.ts",
+  "test/replicated-publish-inert.test.ts",
 ];
 // Recorded CI durations (seconds, including cold-import cost for isolated projects) for balanced `--shard=i/n` packing.
 const RUNTIME_WEIGHTS: Record<string, number> = {

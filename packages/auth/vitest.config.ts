@@ -7,18 +7,21 @@ import { buildSync } from "esbuild";
 import { defineConfig } from "vitest/config";
 import { weightedShardSequencer, workerdSourceResolve } from "../../vitest.shared.mjs";
 
-// Recorded durations (seconds) for the heaviest workerd auth tests so `--shard=1/2` / `2/2` stay balanced.
+// Recorded durations (seconds, including cold-import cost for isolated files) so `--shard=1/2` / `2/2` stay balanced.
 const AUTH_WEIGHTS: Record<string, number> = {
   "test/refresh-spill.test.ts": 10.5,
+  "test/directory.test.ts": 10,
+  "test/rerun.test.ts": 9,
+  "test/flows.test.ts": 8,
+  "test/shards.test.ts": 7,
   "test/get-session-disabled.test.ts": 7,
+  "test/stub.test.ts": 6,
   "test/refresh-live-count.test.ts": 5,
-  "test/directory.test.ts": 4,
   "test/refresh-worker.test.ts": 3.5,
   "test/refresh-feed.test.ts": 3,
   "test/adapter.test.ts": 3,
   "test/refresh-grant.test.ts": 2.8,
   "test/rate-limit.test.ts": 2,
-  "test/flows.test.ts": 1.5,
   "test/refresh-keys.test.ts": 1.5,
 };
 

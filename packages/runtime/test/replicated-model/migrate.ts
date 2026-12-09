@@ -149,21 +149,21 @@ function rowsEq(a: Rows, b: Rows): boolean {
 function cloneStore(s: Store): Store {
   return {
     seq: s.seq,
-    hist: s.hist.slice(),
+    hist: s.hist.map((e): Entry => [e[0], e[1], e[2]]),
     logMin: s.logMin,
     intent: s.intent,
-    tl: s.tl,
-    row: s.row,
+    tl: [s.tl[0], s.tl[1]],
+    row: s.row ? { last: s.row.last } : null,
     committed: s.committed,
     paused: s.paused,
-    rv: s.rv,
+    rv: s.rv ? [s.rv[0], s.rv[1]] : null,
   };
 }
 function cloneMSt(st: MSt): MSt {
   return {
     s: cloneStore(st.s),
     booted: st.booted,
-    cp: st.cp,
+    cp: st.cp ? cloneStore(st.cp) : null,
     restores: st.restores,
     restarts: st.restarts,
     writes: st.writes,
