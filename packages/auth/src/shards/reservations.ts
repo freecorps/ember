@@ -56,6 +56,15 @@ const AUDIT_SAMPLE = 16;
 const AUDIT_META = "dir_audit_at";
 /** Reserves in flight per request: an import of many rows does not queue them all at its directory shards at once. */
 const RESERVE_CONCURRENCY = 16;
+/**
+ * D's check (§5.2 step 7) per alarm: pages of due entries, oldest first; the homes asked in parallel (at most this
+ * many at once), each home's entries one at a time until one fails, and a failed home skipped for the rest of the
+ * round. Every due entry of a reachable home is asked within a bounded number of rounds, whatever the down shards
+ * hold: the fairness both models assume for D's check (review A-3).
+ */
+const CHECK_PAGE = 32;
+const CHECK_PAGES = 8;
+const CHECK_HOMES = 8;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 function within<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -291,27 +300,47 @@ export function createDirectory(h: DirectoryHost) {
     /** The alarm: the queues, D's check (§5.2 step 7), the daily audit (§5.3), the retention; re-armed for what is left. */
     async alarm(): Promise<void> {
       let next = await drainQueues({ sql, tx: (fn) => h.tx(fn), now: h.now, send: (t, batch) => within(h.stub(t).deliver({ source: self, batch }), DEADLINE_MS) });
-      let failed = false;
-      for (const e of await h.tx(() => dirDue(sql, h.now()))) {
-        try {
-          const a = await ask(e.home, { kind: e.kind, key: e.key, r: e.req });
-          await h.tx(() => dirAnswer(sql, e, a, h.now()));
-        } catch (err) {
-          failed = true;
-          console.warn(`ember: auth directory: shard ${e.home} did not answer the check of a ${e.kind} entry: ${err instanceof Error ? err.message : String(err)}`);
-        }
+      const down = new Set<number>();
+      const asked = new Set<string>();
+      for (let page = 0; page < CHECK_PAGES; page++) {
+        const due = (await h.tx(() => dirDue(sql, h.now(), CHECK_PAGE, [...down]))).filter((e) => !asked.has(`${e.kind}\0${e.key}\0${e.req}`));
+        if (!due.length) break;
+        const byHome = new Map<number, typeof due>();
+        for (const e of due) byHome.set(e.home, [...(byHome.get(e.home) ?? []), e]);
+        const homes = [...byHome.values()];
+        let i = 0;
+        await Promise.all(
+          Array.from({ length: Math.min(CHECK_HOMES, homes.length) }, async () => {
+            for (let es = homes[i++]; es; es = homes[i++]) {
+              for (const e of es) {
+                asked.add(`${e.kind}\0${e.key}\0${e.req}`);
+                try {
+                  const a = await ask(e.home, { kind: e.kind, key: e.key, r: e.req });
+                  await h.tx(() => dirAnswer(sql, e, a, h.now()));
+                } catch (err) {
+                  down.add(e.home);
+                  console.warn(`ember: auth directory: shard ${e.home} did not answer the check of a ${e.kind} entry: ${err instanceof Error ? err.message : String(err)}`);
+                  break;
+                }
+              }
+            }
+          }),
+        );
       }
+      const failed = down.size > 0; // read before the audit: its own failures do not hurry the next round
       const now = h.now();
       const last = Number(sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, AUDIT_META).toArray()[0]?.value ?? 0);
       const auditDue = now - last >= AUDIT_EVERY_MS;
       if (auditDue) {
         await h.tx(() => sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, AUDIT_META, String(now)));
         for (const e of dirSample(sql, AUDIT_SAMPLE)) {
+          if (down.has(e.home)) continue; // already unreachable this round
           try {
             const a = await ask(e.home, { kind: e.kind, key: e.key, r: e.req });
             if (a.held ? a.owner !== e.owner : !a.releasing) console.error(`ember: auth AuthDirectoryMismatch: the active ${e.kind} entry names shard ${e.home}, owner ${e.owner}; its holder answered ${a.held ? `held by ${a.owner}` : "free"}`);
           } catch {
             // an unreachable holder is the check's business, not a mismatch
+            down.add(e.home);
           }
         }
       }

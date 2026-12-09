@@ -53,6 +53,12 @@
 //             while age + skew < tomb, provided `sentAt` is fixed when the request id is drawn and every re-send of
 //             that id carries it (the job "remote 2/0/1 clock all" failed with re-sends stamped at the current time).
 //
+// Fairness assumed (review A-3): D's check of a due entry (a pending one past its timeout, or a disputed one) may fire
+// at any time, whatever other entries are due. The code provides it in `reservations.ts`'s alarm (`CHECK_PAGE`,
+// `CHECK_PAGES`, `CHECK_HOMES`): due entries oldest first, the homes asked in parallel, and a home that fails skipped
+// for the rest of the round, so a down shard's entries never hide a reachable home's. No home stays down here (a
+// crash loses its memory and it answers again at once): the entries of a home that does are checked when it is back.
+//
 // Run: `bun packages/auth/test/directory-model/reservation-model.ts [--seeded | --job <label>]` (prints each job's
 // statistics and each seeded bug's counterexample; exits non-zero if a correct job fails or a seeded bug is not caught).
 // Run one job per heavy-lock acquisition (AGENTS.md): `--job` selects it. CI runs the jobs in rows (`job.ts`); the

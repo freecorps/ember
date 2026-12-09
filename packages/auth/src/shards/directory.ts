@@ -193,9 +193,12 @@ export function dirApply(sql: SqlLike, m: QueueMsg, now: number): boolean {
 }
 
 /** The entries D must ask about (§5.2 step 7): pending past the timeout, or disputed. */
-export function dirDue(sql: SqlLike, now: number, limit = 32): Array<{ kind: string; key: string; home: number; req: string }> {
+export function dirDue(sql: SqlLike, now: number, limit = 32, skip: readonly number[] = []): Array<{ kind: string; key: string; home: number; req: string }> {
+  // Oldest first, without the homes `skip` names (they failed this round): a down shard's entries do not hide the
+  // others' from D's check (review A-3).
+  const not = skip.length ? ` AND "home" NOT IN (${skip.map(() => "?").join(", ")})` : "";
   return sql
-    .exec(`SELECT "kind", "key", "home", "req" FROM "${DIR}" WHERE ("state" = 1 AND "at" <= ?) OR "disputed" = 1 LIMIT ?`, now - PENDING_TIMEOUT_MS, limit)
+    .exec(`SELECT "kind", "key", "home", "req" FROM "${DIR}" WHERE (("state" = 1 AND "at" <= ?) OR "disputed" = 1)${not} ORDER BY "at" LIMIT ?`, now - PENDING_TIMEOUT_MS, ...skip, limit)
     .toArray() as Array<{ kind: string; key: string; home: number; req: string }>;
 }
 

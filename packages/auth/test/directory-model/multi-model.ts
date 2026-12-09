@@ -16,6 +16,12 @@
 // entry, an active entry's owner is the holder's row); and U4: a row holds every key its create asked for, or none.
 // Liveness (the checker's F12 pass): every quiescent state is consistent per key (U3).
 //
+// Fairness assumed (review A-3): D's check of a due entry (a pending one past its timeout, or a disputed one) may fire
+// at any time, whatever other entries are due. The code provides it in `reservations.ts`'s alarm (`CHECK_PAGE`,
+// `CHECK_PAGES`, `CHECK_HOMES`): due entries oldest first, the homes asked in parallel, and a home that fails skipped
+// for the rest of the round, so a down shard's entries never hide a reachable home's. No home stays down here (a
+// crash loses its memory and it answers again at once): the entries of a home that does are checked when it is back.
+//
 // Run: `bun packages/auth/test/directory-model/multi-model.ts [--seeded | --job <label>]`, one job per heavy-lock
 // acquisition (AGENTS.md); CI runs the jobs through `job.ts`.
 

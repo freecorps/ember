@@ -569,6 +569,29 @@ describe("faults: loss, duplicate, delay, abort, crash", () => {
   });
 });
 
+describe("D's check is fair across homes (review A-3)", () => {
+  it("a down shard's many due entries do not starve a reachable home's entry", async () => {
+    const c = await cluster(3, { checkEveryStep: false });
+    const [d, x, y] = [0, 1, 2];
+    const D = c.shards[d]!.store;
+    const at = c.now(d) - 120_000;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // 40 disputed active entries and 40 timed-out pending ones held by shard x, which then goes down.
+    for (let i = 0; i < 40; i++) {
+      D.sql.exec(`INSERT INTO "_ember_auth_dir" ("kind", "key", "home", "owner", "state", "req", "disputed", "at") VALUES ('email', ?, ?, 'o', 2, ?, 1, ?)`, `a-${i}@x.example`, x, `ra${i}`, at);
+      D.sql.exec(`INSERT INTO "_ember_auth_dir" ("kind", "key", "home", "owner", "state", "req", "disputed", "at") VALUES ('email', ?, ?, NULL, 1, ?, 0, ?)`, `b-${i}@x.example`, x, `rb${i}`, at);
+    }
+    // One timed-out pending entry of a request on shard y that crashed before its commit: y is up and holds nothing.
+    D.sql.exec(`INSERT INTO "_ember_auth_dir" ("kind", "key", "home", "owner", "state", "req", "disputed", "at") VALUES ('email', 'z@y.example', ?, NULL, 1, 'ry', 0, ?)`, y, c.now(d) - 40_000);
+    c.crash(x);
+    await c.alarms({ rounds: 1, all: true });
+    expect(D.peek(`SELECT * FROM "_ember_auth_dir" WHERE "key" = 'z@y.example'`)).toEqual([]);
+    // The down home was asked once in the round, not once per entry.
+    expect(c.log.filter((l) => l.op === "queryKey" && l.from === d && l.to === x)).toHaveLength(1);
+    warn.mockRestore();
+  });
+});
+
 describe("per-pair queues", () => {
   it("one stuck target does not block another, nothing parks, and a stuck pair is reported", async () => {
     const c = await cluster(3);
