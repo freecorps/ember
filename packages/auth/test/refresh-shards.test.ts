@@ -341,4 +341,27 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
     await sql(H, `UPDATE "session" SET "expiresAt" = ? WHERE "id" = ?`, new Date(Date.now() - 60_000).toISOString(), sa);
     expect(await raw(H).remote(write(sa, a.token))).not.toHaveProperty("reset");
   });
+
+  it("H's reads before the write fail: the write commits and answers \"1\", never an error (Mira 4862857179)", async () => {
+    const a = await userOn(H);
+    const sid = (await sql<{ id: string }>(H, `SELECT "id" FROM "session" WHERE "token" = ?`, a.token))[0]!.id;
+    const op = (team: string): RemoteOp => ({
+      op: "update",
+      args: { model: "session", modelKey: "session", where: [{ field: "id", value: sid, operator: "eq", connector: "AND" }], update: { activeTeamId: team } },
+      reset: a.token,
+    });
+    // The safe point read throws (the feed's epoch row gone: "the feed is not installed"), in the step that also reads
+    // the token's session; the write itself needs neither.
+    const [epoch] = await sql<{ value: string }>(H, `SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'feed_epoch'`);
+    expect(epoch).toBeDefined();
+    await sql(H, `DELETE FROM "_ember_auth_meta" WHERE "key" = 'feed_epoch'`);
+    try {
+      expect(await raw(H).remote(op("t-unreadable"))).toMatchObject({ ok: true, reset: "1" });
+      expect(await sql(H, `SELECT "activeTeamId" FROM "session" WHERE "id" = ?`, sid)).toEqual([{ activeTeamId: "t-unreadable" }]);
+    } finally {
+      await sql(H, `INSERT INTO "_ember_auth_meta" ("key", "value") VALUES ('feed_epoch', ?)`, epoch!.value);
+    }
+    // Readable again: the caller's own value.
+    expect(await raw(H).remote(op("t-readable"))).toMatchObject({ ok: true, reset: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+  });
 });
