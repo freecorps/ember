@@ -1,0 +1,88 @@
+/**
+ * #217 c5a1 in workerd (docs/design/auth-sharding.md §6.2–§6.3): the organization tier's references at N = 4 on real
+ * Auth shards (`AUTH_SHARDS`, every RPC counted with the shard it reached), through the Worker:
+ *
+ * - an organization on O, an invitation to a new email whose home H is another shard, its sign-up, its accept: O
+ *   registers with H (`refAdd`, one RPC), the member row commits on O with the user's copy;
+ * - get-full-organization on O lists the member homed on H from the copy: no read of H's user table;
+ * - the member deletes their account on H: H's `userDeleted` (its alarm) removes the member row and the copy on O.
+ */
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { importPlaceKey, shardOf } from "../src/routing.ts";
+import { uncountedAuthStub } from "../src/stub.ts";
+import type { AuthRpc } from "../src/worker.ts";
+import { Client, rnd } from "./helpers.ts";
+import { SHARDS_PLACE_KEY, SHARDS_RPCS } from "./worker.ts";
+
+const N = 4;
+const PASSWORD = "password-123456";
+const bindings = env as unknown as Record<string, unknown>;
+const raw = (k: number) => uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, "AUTH_SHARDS", "auth", { shard: k });
+const sql = (k: number, q: string, ...p: unknown[]) => runInDurableObject(raw(k), (_i, st) => st.storage.sql.exec(q, ...p).toArray());
+
+/** An email whose directory shard (and so its sign-up's home) is `d`. */
+async function emailAt(d: number): Promise<string> {
+  const key = await importPlaceKey(SHARDS_PLACE_KEY);
+  for (;;) {
+    const email = `${rnd()}@org-refs.test`;
+    const v = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`email:${email}`)));
+    if ((((v[0]! << 8) | v[1]!) % 4096) % N === d) return email;
+  }
+}
+
+
+const req = (path: string, token: string | null, body?: unknown) =>
+  new Client().req(`/api/auth${path}`, { headers: { "x-auth": "shards", ...(token ? { authorization: `Bearer ${token}` } : {}) }, ...(body !== undefined ? { body } : {}) });
+const rpcs = () => SHARDS_RPCS.map(([k, m]) => `${m}@${k}`).sort();
+
+describe("c5a1 at N = 4 (§6.2–§6.3)", () => {
+  it("invite, sign-up and accept across shards; the copy serves get-full-organization; the user's delete cascades to O", async () => {
+    const O = 1;
+    const H = 3;
+    const ownerUp = await req("/sign-up/email", null, { email: await emailAt(O), password: PASSWORD, name: "Owner" });
+    expect(ownerUp.status, ownerUp.text).toBe(200);
+    const owner = ownerUp.json.token as string;
+    const org = await req("/organization/create", owner, { name: "Refs", slug: `refs-${rnd()}` });
+    expect(org.status, org.text).toBe(200);
+    expect(shardOf(org.json.id, N)).toBe(O);
+    const email = await emailAt(H);
+    const inv = await req("/organization/invite-member", owner, { email, role: "member", organizationId: org.json.id });
+    expect(inv.status, inv.text).toBe(200);
+    const up = await req("/sign-up/email", null, { email, password: PASSWORD, name: "Invitee" });
+    expect(up.status, up.text).toBe(200);
+    const invitee = { id: up.json.user.id as string, token: up.json.token as string };
+    expect(shardOf(invitee.id, N)).toBe(H);
+
+    // The accept, routed to O by its invitation: O's handle, the session read on H, and one refAdd to H.
+    SHARDS_RPCS.length = 0;
+    const accepted = await req("/organization/accept-invitation", invitee.token, { invitationId: inv.json.id });
+    expect(accepted.status, accepted.text).toBe(200);
+    expect(SHARDS_RPCS.filter(([, m]) => m === "refAdd")).toEqual([[H, "refAdd"]]);
+    expect(await sql(O, `SELECT "organizationId" FROM "member" WHERE "userId" = ?`, invitee.id)).toEqual([{ organizationId: org.json.id }]);
+    expect(await sql(O, `SELECT "home" FROM "_ember_auth_member_users" WHERE "id" = ?`, invitee.id)).toEqual([{ home: H }]);
+    expect(await sql(H, `SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, invitee.id)).toEqual([{ shard: O, live: 1 }]);
+
+    // get-full-organization by the owner (homed on O): O alone serves it, the member homed on H from the copy.
+    SHARDS_RPCS.length = 0;
+    const full = await req(`/organization/get-full-organization?organizationId=${org.json.id}`, owner);
+    expect(full.status, full.text).toBe(200);
+    expect((full.json.members as Array<{ userId: string; user: { name: string } }>).map((m) => [m.userId === invitee.id, m.user.name]).sort()).toEqual([
+      [false, "Owner"],
+      [true, "Invitee"],
+    ]);
+    expect(rpcs()).toEqual([`handle@${O}`]);
+
+    // The invitee deletes their account on H; H's alarm delivers userDeleted to O.
+    const del = await req("/delete-user", invitee.token, { password: PASSWORD });
+    expect(del.status, del.text).toBe(200);
+    expect(await sql(H, `SELECT 1 FROM "user" WHERE "id" = ?`, invitee.id)).toEqual([]);
+    await runDurableObjectAlarm(raw(H));
+    expect(await sql(O, `SELECT 1 FROM "member" WHERE "userId" = ?`, invitee.id)).toEqual([]);
+    expect(await sql(O, `SELECT 1 FROM "_ember_auth_member_users" WHERE "id" = ?`, invitee.id)).toEqual([]);
+    expect(await sql(O, `SELECT 1 AS t FROM "_ember_auth_ref_tombs" WHERE "userId" = ?`, invitee.id)).toEqual([{ t: 1 }]);
+    const after = await req(`/organization/get-full-organization?organizationId=${org.json.id}`, owner);
+    expect(after.status, after.text).toBe(200);
+    expect((after.json.members as Array<{ userId: string }>).map((m) => m.userId)).not.toContain(invitee.id);
+  });
+});

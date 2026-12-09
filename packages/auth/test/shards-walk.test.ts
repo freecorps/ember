@@ -28,11 +28,9 @@ const sql = (k: number, q: string, ...p: unknown[]) => runInDurableObject(raw(k)
  * Rows a later slice completes at N > 1, with that slice: the walk asserts their clean refusal. Remove a row when its
  * slice lands (the walk then asserts it is served).
  */
-const LATER: Record<string, "c5a" | "c5b" | "c6"> = {
+const LATER: Record<string, "c5b" | "c6"> = {
   // §9: the whole tier's user list; the Worker refuses it.
   "member /admin/list-users": "c6",
-  // §6.2: a member row on O for a user homed on another shard needs that home's refAdd; O's hook refuses it first.
-  "invitee /organization/accept-invitation": "c5a",
   // §4.4: the invitations by the session's email, a scatter over the organizations' shards (review A-4 on #381).
   "invitee /organization/list-user-invitations": "c5b",
 };
@@ -265,20 +263,23 @@ describe("§3.2's walk at N = 4", () => {
       if (/sign-out|delete-user|\/organization\/(delete|leave|cancel-invitation)$|revoke-sessions|revoke-other-sessions/.test(route)) continue;
       await walk(route, rule, "member", user.token, mine);
     }
-    // The invitee: the organization's rows as a user homed on shard 2, invited to it (§6: what c5a and c5b complete).
+    // The invitee: the organization's rows as a user homed on shard 2, invited to it (§6: what c5a and c5b complete),
+    // walked before it accepts (accept-invitation last, below).
     expect(invitation.status, invitation.text).toBe(200);
     const theirs = { organizationId: org.id, teamId: org.teamId, invitationId: invitation.id!, id: invitation.id!, email: other.email, userId: other.id, role: "member", name: "I", slug: `walk-${rnd()}` };
     for (const [route, rule] of Object.entries(AUTH_ROUTES)) {
       if (!route.startsWith("/organization/")) continue;
-      if (/\/(delete|leave|reject-invitation|cancel-invitation|remove-member|remove-team|remove-team-member|delete-role)$/.test(route)) continue;
+      if (/\/(delete|leave|reject-invitation|cancel-invitation|remove-member|remove-team|remove-team-member|delete-role|accept-invitation)$/.test(route)) continue;
       await walk(route, rule, "invitee", other.token, theirs);
     }
-    // c5a's row, by name (D-82): the invitation is still pending on the organization's shard, and no shard holds a
-    // member or team member row for the invitee. With the reference dropped, the same accept commits: c3b's
-    // test/rerun.test.ts, "accept-invitation to a team … for a user homed on the other".
-    expect(await sql(1, `SELECT "status" FROM "invitation" WHERE "id" = ?`, invitation.id)).toEqual([{ status: "pending" }]);
-    // (The invitee's own organization, from the walk's `invitee /organization/create`, has its member row on shard 2.)
-    for (const k of [0, 1, 2, 3]) expect(await sql(k, `SELECT 1 FROM "member" WHERE "userId" = ? AND "organizationId" = ?`, other.id, org.id), `member on ${k}`).toEqual([]);
+    // #217 c5a1 (§6.2): the accept is served on the organization's shard, which registers with the invitee's home first.
+    await walk("/organization/accept-invitation", AUTH_ROUTES["/organization/accept-invitation"]!, "invitee", other.token, theirs);
+    // The invitation accepted on the organization's shard (1), the member row there, its user copied (§6.3), and the
+    // invitee's home (2) lists shard 1 among its references.
+    expect(await sql(1, `SELECT "status" FROM "invitation" WHERE "id" = ?`, invitation.id)).toEqual([{ status: "accepted" }]);
+    for (const k of [0, 1, 2, 3]) expect(await sql(k, `SELECT 1 AS m FROM "member" WHERE "userId" = ? AND "organizationId" = ?`, other.id, org.id), `member on ${k}`).toEqual(k === 1 ? [{ m: 1 }] : []);
+    expect(await sql(1, `SELECT "home" FROM "_ember_auth_member_users" WHERE "id" = ?`, other.id)).toEqual([{ home: 2 }]);
+    expect(await sql(2, `SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, other.id)).toContainEqual({ shard: 1, live: 1 });
     // Every pinned row was walked, and no row went unpinned.
     expect(Object.keys(outcomes).filter((r) => !LATER[r]).sort()).toEqual(Object.keys(STATUS).sort());
   });
@@ -384,6 +385,7 @@ const STATUS: Record<string, number> = {
   "invitee /organization/invite-member": 400,
   "invitee /organization/list-invitations": 403,
   "invitee /organization/get-invitation": 200,
+  "invitee /organization/accept-invitation": 200,
   "invitee /organization/list": 200,
   "invitee /organization/create-team": 403,
   "invitee /organization/update-team": 403,

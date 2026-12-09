@@ -89,24 +89,6 @@ async function userOn(k: number, which = "shards-refresh") {
   return { email, id: res.json.user.id as string, token: res.json.token as string };
 }
 
-/** Test-only, as c5a will (§6.2): `tables` on shard `k` without their references to `user` (test/rerun.test.ts's). */
-async function dropUserReferences(k: number, tables: string[]) {
-  await runInDurableObject(raw(k), (_i, state) => {
-    const s = state.storage.sql;
-    for (const t of tables) {
-      const objs = s.exec(`SELECT "type", "name", "sql" FROM "sqlite_master" WHERE "tbl_name" = ? AND "sql" IS NOT NULL`, t).toArray() as Array<{ type: string; name: string; sql: string }>;
-      const table = objs.find((o) => o.type === "table")!;
-      const plain = table.sql.replace(/\s+REFERENCES\s+"user"\s*\("id"\)(\s+ON\s+DELETE\s+\w+)?/gi, "");
-      if (plain === table.sql) continue;
-      s.exec(plain.replace(`CREATE TABLE "${t}"`, `CREATE TABLE "${t}__nofk"`));
-      s.exec(`INSERT INTO "${t}__nofk" SELECT * FROM "${t}"`);
-      s.exec(`DROP TABLE "${t}"`);
-      s.exec(`ALTER TABLE "${t}__nofk" RENAME TO "${t}"`);
-      for (const o of objs) if (o.type !== "table") s.exec(o.sql);
-    }
-  });
-}
-
 beforeEach(() => {
   SHARDS_REFRESH_RPCS.length = 0;
   SHARDS_REFRESH_REMOTES.length = 0;
@@ -173,7 +155,6 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
     expect(shardOf(org.id, N)).toBe(O);
     const team = (await direct(O, "/organization/create-team", { bearer: owner.token, body: { name: "Blue", organizationId: org.id } })).json as { id: string };
     const member = await userOn(H);
-    await dropUserReferences(O, ["member", "teamMember"]);
     const inv = (await direct(O, "/organization/invite-member", { bearer: owner.token, body: { email: member.email, role: "member", organizationId: org.id, teamId: team.id } })).json as { id: string };
     return { owner, org, team, member, inv };
   }
