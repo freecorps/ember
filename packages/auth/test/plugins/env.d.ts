@@ -8,6 +8,7 @@ declare namespace Cloudflare {
   interface Env {
     AUTH: DurableObjectNamespace;
     AUTH_SHARDS_OUTBOX: DurableObjectNamespace;
+  AUTH_SHARDS_OUTBOX_LAZY: DurableObjectNamespace;
     SHARD: DurableObjectNamespace;
     SYSTEM: DurableObjectNamespace;
     EMBER_AUTH_SECRET: string;

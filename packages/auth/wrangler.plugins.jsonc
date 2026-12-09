@@ -9,10 +9,11 @@
       { "name": "SHARD", "class_name": "Shard" },
       { "name": "SYSTEM", "class_name": "System" },
       { "name": "AUTH", "class_name": "Auth" },
-      { "name": "AUTH_SHARDS_OUTBOX", "class_name": "ShardsOutboxAuth" }
+      { "name": "AUTH_SHARDS_OUTBOX", "class_name": "ShardsOutboxAuth" },
+      { "name": "AUTH_SHARDS_OUTBOX_LAZY", "class_name": "ShardsOutboxLazyAuth" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "Auth"] }, { "tag": "v2", "new_sqlite_classes": ["ShardsOutboxAuth"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "Auth"] }, { "tag": "v2", "new_sqlite_classes": ["ShardsOutboxAuth", "ShardsOutboxLazyAuth"] }],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",
     "EMBER_AUTH_URL": "http://localhost:8787",

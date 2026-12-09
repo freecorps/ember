@@ -9,6 +9,7 @@
  *   export default createEmberWorker({ ..., auth });   // auth.verify(token)
  *   // and in fetch: (await auth.fetch(request, env)) ?? <ember routes>
  */
+import { OWN_ALARM } from "./own-alarm.ts";
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
@@ -308,7 +309,7 @@ type DirectNames = { user: DirectTable; session: DirectTable; account: DirectTab
 export const isSessionTokenShape = (token: string) => /^[A-Za-z0-9]{32,33}(?:$|[.%])/.test(token);
 
 /** Instance of the Auth DO class (what `ctx.exports` / bindings see). */
-export type AuthDurableObject = DurableObject<AuthEnv> & AuthRpc & { readonly options: BetterAuthOptions };
+export type AuthDurableObject = DurableObject<AuthEnv> & AuthRpc & { readonly options: BetterAuthOptions; [OWN_ALARM]?(): boolean };
 export type AuthClass = new (ctx: DurableObjectState, env: AuthEnv) => AuthDurableObject;
 /**
  * The same class, as `lazy.ts` constructs it inside its own `Auth` (which already holds `blockConcurrencyWhile`):
@@ -677,6 +678,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     async deliver(m: { source: number; batch: QueuedMsg[] }): Promise<number> {
       return this.#dir().deliver(m);
+    }
+
+    /**
+     * Whether `alarm` has work of its own (the directory, on an Auth shard): the runtime's outbox wrap then tells it the
+     * running alarm's time. Symbol-keyed, so not an RPC method; false at N = 1, where the wrap reads nothing more.
+     */
+    [OWN_ALARM](): boolean {
+      return this.#directory !== null;
     }
 
     /**

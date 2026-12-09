@@ -5,6 +5,7 @@ import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
 import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
 import { withTestShards } from "../../src/shards/flag.ts";
+import { emberAuthLazy } from "../../src/lazy.ts";
 import { emberAuth } from "../../src/worker.ts";
 import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN } from "./auth.config.ts";
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
@@ -31,15 +32,24 @@ export const Auth = outbox.wrap(auth.Auth);
  * handler leaves is recorded at its end (`directoryOutboxAlarms`), before workerd can fire the next one.
  */
 export const shardsOutbox = authOutbox({ shard: SHARD, fn: "users:sync", batch: 2, journalGraceMs: 500, backoffBaseMs: 20, backoffMaxMs: 100 });
-const shardsOutboxAuth = emberAuth({ emailAndPassword: { enabled: true } }, withTestShards({ project: "plug-shards", binding: "AUTH_SHARDS_OUTBOX", onUserChange: shardsOutbox.onUserChange }, { shards: 2, placeKey: "5a".repeat(32) }));
+const shardsSettings = (binding: string) => withTestShards({ project: "plug-shards", binding, onUserChange: shardsOutbox.onUserChange }, { shards: 2, placeKey: "5a".repeat(32) });
+const shardsOutboxAuth = emberAuth({ emailAndPassword: { enabled: true } }, shardsSettings("AUTH_SHARDS_OUTBOX"));
+// The same through `emberAuthLazy`, as the generated Worker entry builds it: its `Auth` forwards the alarm to the full class.
+const shardsOutboxLazy = emberAuthLazy(async () => ({ default: { emailAndPassword: { enabled: true } } }), shardsSettings("AUTH_SHARDS_OUTBOX_LAZY"), () => import("../../src/worker.ts"));
 export const directoryOutboxAlarms: Array<{ at: number | null; endedAt: number }> = [];
-export class ShardsOutboxAuth extends (shardsOutbox.wrap(shardsOutboxAuth.Auth) as unknown as typeof shardsOutboxAuth.Auth) {
-  override async alarm(info?: AlarmInvocationInfo): Promise<void> {
-    // The outbox wrap's alarm (it calls the Auth class's own after its drain).
-    await (super.alarm as (i?: AlarmInvocationInfo) => Promise<void>).call(this, info);
-    directoryOutboxAlarms.push({ at: await this.ctx.storage.getAlarm(), endedAt: Date.now() });
+/** The outbox-wrapped class, recording the alarm its handler leaves. */
+const recording = <C extends abstract new (...args: any[]) => { ctx: DurableObjectState }>(Base: C) => {
+  abstract class Recording extends Base {
+    async alarm(info?: AlarmInvocationInfo): Promise<void> {
+      // The outbox wrap's alarm (it calls the Auth class's own after its drain).
+      await ((Base.prototype as { alarm(i?: AlarmInvocationInfo): Promise<void> }).alarm).call(this, info);
+      directoryOutboxAlarms.push({ at: await this.ctx.storage.getAlarm(), endedAt: Date.now() });
+    }
   }
-}
+  return Recording;
+};
+export const ShardsOutboxAuth = recording(shardsOutbox.wrap(shardsOutboxAuth.Auth) as unknown as abstract new (...args: any[]) => { ctx: DurableObjectState }) as unknown as typeof shardsOutboxAuth.Auth;
+export const ShardsOutboxLazyAuth = recording(shardsOutbox.wrap(shardsOutboxLazy.Auth) as unknown as abstract new (...args: any[]) => { ctx: DurableObjectState }) as unknown as typeof shardsOutboxLazy.Auth;
 
 const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);

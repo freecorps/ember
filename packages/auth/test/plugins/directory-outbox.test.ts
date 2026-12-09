@@ -8,8 +8,12 @@ import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test"
 import { expect, it, vi } from "vitest";
 import { directoryOutboxAlarms, SHARD } from "./worker.ts";
 
-it("the outbox's alarm now is kept by the directory's alarm after it (review A-2)", async () => {
-  const stub = env.AUTH_SHARDS_OUTBOX.get(env.AUTH_SHARDS_OUTBOX.idFromName("auth:1"));
+it.each([
+  ["emberAuth", "AUTH_SHARDS_OUTBOX"],
+  ["emberAuthLazy (the generated Worker's)", "AUTH_SHARDS_OUTBOX_LAZY"],
+] as const)("the outbox's alarm now is kept by the directory's alarm after it (review A-2): %s", async (_name, binding) => {
+  const ns = env[binding];
+  const stub = ns.get(ns.idFromName("auth:1"));
   // Three rows (batch 2) in one transaction, then the alarm: the first alarm run sees all three.
   await runInDurableObject(stub, async (_i, state: DurableObjectState) => {
     const now = Date.now();
