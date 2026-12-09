@@ -23,6 +23,9 @@ function runtime() {
     layout: "push" as "push" | "migrating" | "pull",
     paused: null as { at: number; refused: number } | null,
     lineage: null as [number, string] | null,
+    /** `rep_verified`: the lineage the last matching verify of this pause recorded (a fresh pause and the abort drop it);
+     * resume acts only on it, the CLI's lineage asserting it (Gitar on #370). */
+    verified: null as [number, string] | null,
     /** Verify calls answered `ready: false` before the first snapshot is published. */
     notReady: 1,
     mismatch: false,
@@ -31,6 +34,8 @@ function runtime() {
     /** The step that throws once (a crash or a lost answer), and whether the step ran before it threw. */
     failOn: null as Step | null,
     failAfter: false,
+    /** Calls of `failOn` let through before the one that throws. */
+    failSkip: 0,
     now: 5_000,
     calls: [] as Step[],
     /** Resume answers `lineage_changed` this many times (global:main started another lineage). */
@@ -40,13 +45,16 @@ function runtime() {
     /** Resume commits, then answers `lineage_changed` this many times: a turn of its wait started a new lineage (R2 lost
      * the head; review A-m3). The pause stays; verify is answered after the commit too, as global:main does. */
     lineageAfterCommit: 0,
+    /** A matching verify whose record is gone right after its answer this many times (a restore of global:main into
+     * the pause, to before the verify). */
+    verifyLost: 0,
     /** A verify answer after which the pause is gone this many times (a restore of global:main to before it). */
     pauseLost: 0,
   };
   const g = { g: "g1", source: { rows: 3, hash: "h-src" } };
   const step = <T>(name: Step, fn: () => T): T => {
     s.calls.push(name);
-    if (s.failOn === name) {
+    if (s.failOn === name && s.failSkip-- <= 0) {
       s.failOn = null;
       if (s.failAfter) fn();
       throw new Error(`crash at ${name}`);
@@ -70,6 +78,7 @@ function runtime() {
           s.pauseLost--;
           s.paused = null;
         }
+        if (!s.mismatch) s.verified = s.verifyLost-- > 0 ? null : s.lineage;
         return json({ ok: true, ready: true, lineage: s.lineage, seq: 7, match: !s.mismatch, groups: [{ ...g, r2: s.mismatch ? { rows: 2, hash: "h-other" } : g.source, match: !s.mismatch }] });
       });
     }
@@ -77,6 +86,7 @@ function runtime() {
     if (body.pause) {
       return step("pause", () => {
         if (s.layout === "pull") return refuse("layout_committed");
+        if (!s.paused) s.verified = null; // a fresh pause: the verify of an earlier run does not carry over
         s.paused ??= { at: s.now, refused: 0 };
         return json({ ok: true, paused: s.paused });
       });
@@ -86,6 +96,7 @@ function runtime() {
         if (s.layout === "pull") return refuse("layout_committed");
         const was = s.paused;
         s.paused = null;
+        s.verified = null;
         return json({ ok: true, paused: was, resumedAt: s.now });
       });
     }
@@ -97,9 +108,11 @@ function runtime() {
           s.lineage = [s.lineage![0] + 1, "n2"];
           return refuse("lineage_changed");
         }
-        const tl = body.lineage as [number, string] | undefined;
-        if (tl && (tl[0] !== s.lineage![0] || tl[1] !== s.lineage![1])) return refuse("lineage_changed");
+        const same = (a: [number, string] | null | undefined, b: [number, string] | null | undefined) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
+        const want = (body.lineage as [number, string] | undefined) ?? s.verified;
+        if (!same(s.verified, want)) return refuse("not_verified");
         if (s.layout !== "pull" && !s.paused) return refuse("not_paused");
+        if (!same(want, s.lineage)) return refuse("lineage_changed");
         s.layout = "pull";
         if (s.lineageAfterCommit > 0) {
           s.lineageAfterCommit--;
@@ -328,6 +341,35 @@ describe("ember replicas migrate, start to finish (§11.3)", () => {
     expect(w.rt.s.calls.filter((c) => c === "resume")).toHaveLength(2);
     expect(rec.pause).toEqual({ at: 25_000, refused: 0 }); // the second pause, the one the resume ended
     expect(w.log.some((l) => /not_paused: pausing again/.test(l))).toBe(true);
+  });
+
+  it("a crash between that pause again and the record: `--resume` verifies again before it resumes, never resumes on the old verify (Gitar on #370)", async () => {
+    const w = await setup();
+    w.rt.s.pauseLost = 1;
+    w.rt.s.notReady = 0;
+    w.rt.s.failOn = "pause";
+    w.rt.s.failSkip = 1; // the first pause (step 3) goes through; the second, after `not_paused`, lands and the run dies
+    w.rt.s.failAfter = true;
+    await expect(w.run()).rejects.toThrow(/crash at pause/);
+    // The runtime: paused again (a fresh pause), no verify recorded. The record is back at `deployed`, never `verified`.
+    expect(w.rt.s).toMatchObject({ layout: "migrating", paused: { at: 25_000 }, verified: null });
+    expect(await w.record()).toMatchObject({ step: "deployed" });
+    const before = w.rt.s.calls.length;
+    await w.run({ resume: true });
+    const rec = await expectDone(w);
+    // A verify first, then one resume: none sent on the old run's lineage and refused.
+    expect(w.rt.s.calls.slice(before).filter((c) => c === "verify" || c === "resume")).toEqual(["verify", "resume"]);
+    expect(rec.lineage).toEqual([1, "n1"]);
+  });
+
+  it("a resume refused `not_verified` (global:main holds no verify of the lineage: a restore took it) is verified again, then resumed (Gitar on #370)", async () => {
+    const w = await setup();
+    w.rt.s.notReady = 0;
+    w.rt.s.verifyLost = 1;
+    await w.run();
+    await expectDone(w);
+    expect(w.rt.s.calls.filter((c) => c === "verify" || c === "resume")).toEqual(["verify", "resume", "verify", "resume"]);
+    expect(w.log.some((l) => /not_verified: verifying again/.test(l))).toBe(true);
   });
 
   it("verify keeps answering not ready: stops after its attempts with the pause set", async () => {

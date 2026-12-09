@@ -204,13 +204,18 @@ export async function replicasMigrateCommand(deps: ReplicasMigrateDeps, o: Repli
         } catch (e) {
           if (e instanceof AdminApiError && e.code === "not_paused") {
             // The pause is gone (a restore of global:main to before it): writes since are in no verify. Pause again
-            // (the deploy with `migrating` is still in place), then verify again.
+            // (the deploy with `migrating` is still in place), then verify again. The step goes back first: a run that
+            // dies after the new pause, before saving, verifies again rather than resume on the old verify (Gitar on
+            // #370; the runtime refuses that resume `not_verified` too, the fresh pause dropped its record).
             log(`  ${e.message}: pausing again`);
+            await save({ step: "deployed" });
             const p = await adminRequest<{ paused: Pause }>(deps.admin, "POST", PATH, { pause: true });
-            await save({ step: "deployed", pause: p.paused }, "pausedAt");
+            await save({ pause: p.paused }, "pausedAt");
             continue;
           }
-          if (!(e instanceof AdminApiError && e.code === "lineage_changed")) throw e;
+          // `not_verified`: global:main holds no verify of this lineage in this pause (a restore took it, a pause again
+          // dropped it); `lineage_changed`: global:main started another lineage. Either way: verify again.
+          if (!(e instanceof AdminApiError && (e.code === "lineage_changed" || e.code === "not_verified"))) throw e;
           log(`  ${e.message}: verifying again`);
           await save({ step: "deployed" });
           continue;
