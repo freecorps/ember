@@ -21,6 +21,7 @@ import { feedDefaults, feedSwitch } from "../test/worker.ts";
 const BUDGET_MS = 100;
 const SAMPLES = 5;
 const RUNS = Number(env.PRUNE_BENCH_RUNS ?? 3);
+if (!Number.isInteger(RUNS) || RUNS < 1) throw new Error(`PRUNE_BENCH_RUNS must be a positive integer, got ${JSON.stringify(env.PRUNE_BENCH_RUNS)}`);
 
 const med = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);

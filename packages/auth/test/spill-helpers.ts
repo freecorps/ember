@@ -60,31 +60,40 @@ type Sign = SubtleCrypto["sign"];
  * Test-only work counters around one call into the DO (#330): every statement its SQLite ran, with the rows read and
  * written, and every HMAC signed. The DO runs in this test's isolate (what `runInDurableObject` needs), so wrapping
  * `SqlStorage.prototype.exec` and `SubtleCrypto.prototype.sign` here sees its work; both are restored when the call
- * settles. Nothing on the production path. The call must be the only work in flight (the test's own SQL waits).
+ * settles. Nothing on the production path. The call must be the only work in flight (the test's own SQL waits): the
+ * wrappers are isolate-wide, so a `counted` entered while another is active throws instead of counting both calls' work.
  */
+let countedActive = false;
 export async function counted<T>(stub: DurableObjectStub, fn: () => Promise<T>): Promise<{ value: T; statements: Statement[]; hmacs: number }> {
-  const proto = await runInDurableObject(stub, (_i, state) => Object.getPrototypeOf(state.storage.sql) as { exec: Exec });
-  const subtle = Object.getPrototypeOf(crypto.subtle) as { sign: Sign };
-  const exec = proto.exec;
-  const sign = subtle.sign;
-  const cursors: [string, SqlStorageCursor<Record<string, SqlStorageValue>>][] = [];
-  let hmacs = 0;
-  proto.exec = function (q, ...p) {
-    const c = exec.call(this, q, ...p);
-    cursors.push([q, c]);
-    return c;
-  };
-  subtle.sign = function (this: SubtleCrypto, alg, ...rest) {
-    if ((typeof alg === "string" ? alg : alg.name).toUpperCase() === "HMAC") hmacs++;
-    return sign.call(this, alg, ...rest);
-  } as Sign;
+  if (countedActive) throw new Error("counted: already active (the SQL and HMAC wrappers are isolate-wide; overlapping calls would count each other's work)");
+  countedActive = true;
+  let restore = () => {};
   try {
+    const proto = await runInDurableObject(stub, (_i, state) => Object.getPrototypeOf(state.storage.sql) as { exec: Exec });
+    const subtle = Object.getPrototypeOf(crypto.subtle) as { sign: Sign };
+    const exec = proto.exec;
+    const sign = subtle.sign;
+    restore = () => {
+      proto.exec = exec;
+      subtle.sign = sign;
+    };
+    const cursors: [string, SqlStorageCursor<Record<string, SqlStorageValue>>][] = [];
+    let hmacs = 0;
+    proto.exec = function (q, ...p) {
+      const c = exec.call(this, q, ...p);
+      cursors.push([q, c]);
+      return c;
+    };
+    subtle.sign = function (this: SubtleCrypto, alg, ...rest) {
+      if ((typeof alg === "string" ? alg : alg.name).toUpperCase() === "HMAC") hmacs++;
+      return sign.call(this, alg, ...rest);
+    } as Sign;
     const value = await fn();
     // Read once the call settled: every cursor it consumed is final.
     return { value, hmacs, statements: cursors.map(([q, c]) => ({ sql: q, read: c.rowsRead, written: c.rowsWritten })) };
   } finally {
-    proto.exec = exec;
-    subtle.sign = sign;
+    restore();
+    countedActive = false;
   }
 }
 
