@@ -19,7 +19,9 @@
       { "name": "AUTH_REFRESH_LAZY", "class_name": "LazyRefreshAuth" },
       { "name": "AUTH_REFRESH_R1", "class_name": "RotatedRefreshAuth" },
       { "name": "AUTH_PUBLIC_FLAG", "class_name": "PublicFlagAuth" },
-      { "name": "AUTH_FEED", "class_name": "FeedAuth" }
+      { "name": "AUTH_FEED", "class_name": "FeedAuth" },
+      { "name": "AUTH_SHARDS", "class_name": "ShardsAuth" },
+      { "name": "AUTH_SHARDS_N1", "class_name": "ShardsN1Auth" }
     ]
   },
   "migrations": [
@@ -30,7 +32,8 @@
     { "tag": "v5", "new_sqlite_classes": ["NamedLocalRateLimitAuth", "LazyRateLimitAuth"] },
     { "tag": "v6", "new_sqlite_classes": ["RefreshAuth", "LazyRefreshAuth", "RotatedRefreshAuth"] },
     { "tag": "v7", "new_sqlite_classes": ["PublicFlagAuth"] },
-    { "tag": "v8", "new_sqlite_classes": ["FeedAuth"] }
+    { "tag": "v8", "new_sqlite_classes": ["FeedAuth"] },
+    { "tag": "v9", "new_sqlite_classes": ["ShardsAuth", "ShardsN1Auth"] }
   ],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",

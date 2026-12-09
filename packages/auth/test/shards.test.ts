@@ -1,0 +1,267 @@
+/**
+ * #217 c1 in workerd (docs/design/auth-sharding.md §2, §18 c1 row): 4 real Auth shards of `AUTH_SHARDS` under the
+ * internal `testShards` flag (test/worker.ts).
+ *
+ * - 33-character session tokens verify in `lookupSession`, routed to their shard by tag, with API keys on (a tagged
+ *   token is a session token, never an API key);
+ * - a misrouted request is refused (`AuthMisrouted`): another index named by the Worker, a session lookup for another
+ *   shard's token, an object that is none of the shards;
+ * - the flag off gives today's DDL (and c1 changes none at N > 1 either);
+ * - every shard's RPCs are counted per operation under `auth`, with the location hint on every shard's stub;
+ * - per-user admin RPCs and server-side `api()` route by the owner's tag, a shard refuses another shard's user, and
+ *   what needs every shard is refused at N > 1 until c6 (review A F1);
+ * - API keys carry their owner's shard suffix and verify on that shard (D-71).
+ */
+import { env, runInDurableObject } from "cloudflare:test";
+import { afterEach, describe, expect, it } from "vitest";
+import { bucketOfApiKey, bucketOfTag, place, importPlaceKey, keepHighBits, shardOf, taggedRandom, TAGGED_LENGTH } from "../src/routing.ts";
+import { authStub, uncountedAuthStub } from "../src/stub.ts";
+import { isSessionTokenShape, type AuthRpc } from "../src/worker.ts";
+import { Client, ORIGIN, rnd, worker } from "./helpers.ts";
+import { shardsAuth, shardsLazy, shardsN1Auth, SHARDS_PLACE_KEY } from "./worker.ts";
+
+const N = 4;
+const bindings = env as unknown as Record<string, unknown>;
+const shardStub = (k: number) => authStub<AuthRpc>(bindings, "AUTH_SHARDS", "auth", { shard: k });
+
+/** A sign-up run on shard `k` directly (c1 routes keyed requests to shard 0; c4 routes them by their key). */
+async function signUpOn(k: number, email = `${rnd()}@shards.test`) {
+  const request = new Request(`${ORIGIN}/api/auth/sign-up/email`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": String(k) },
+    body: JSON.stringify({ email, password: "password-123456", name: "S" }),
+  });
+  const res = await shardStub(k).handle(request);
+  expect(res.status).toBe(200);
+  return { email, ...((await res.json()) as { token: string; user: { id: string } }) };
+}
+
+/** `lookupSession` on shard `k` from the test Worker (`/__test/shards-lookup`): a refusal as the Worker sees it. */
+async function lookupVia(k: number, q: Parameters<AuthRpc["lookupSession"]>[0], instance?: string): Promise<unknown> {
+  const res = await worker.fetch(`${ORIGIN}/__test/shards-lookup`, { method: "POST", body: JSON.stringify({ shard: k, q, ...(instance ? { instance } : {}) }) });
+  return res.json();
+}
+
+/** An RPC on shard `k` from the test Worker (`/__test/shards-lookup`): its answer, or its refusal as the Worker sees it. */
+async function rpcVia(k: number, op: "adminSessions" | "adminRevoke", q: unknown): Promise<unknown> {
+  const res = await worker.fetch(`${ORIGIN}/__test/shards-lookup`, { method: "POST", body: JSON.stringify({ shard: k, op, q }) });
+  return res.json();
+}
+
+const HOOK = Symbol.for("ember.singletonStub");
+const g = globalThis as unknown as Record<symbol, unknown>;
+afterEach(() => {
+  delete g[HOOK];
+});
+
+describe("33-character session tokens (§2.2, §15 row 1)", () => {
+  it("the session-token shape accepts 32 and 33 alphanumerics, signed or not, and nothing else", () => {
+    const t33 = "e00a" + "A1".repeat(14) + "z";
+    expect(t33.length).toBe(33);
+    for (const ok of ["a".repeat(32), t33, `${t33}.sig`, `${t33}%2Esig`]) expect(isSessionTokenShape(ok)).toBe(true);
+    for (const no of ["a".repeat(31), "a".repeat(34), `ak_${"a".repeat(64)}`, `${"a".repeat(32)}-e001`]) expect(isSessionTokenShape(no)).toBe(false);
+  });
+
+  it("a sign-up on shard k: its user in the email's bucket on k, its token tagged with the user's bucket", async () => {
+    const key = await importPlaceKey(SHARDS_PLACE_KEY);
+    for (const k of [1, 2, 3]) {
+      const s = await signUpOn(k);
+      expect(bucketOfTag(s.user.id)).toBe(keepHighBits(await place(key, "email:" + s.email), k, N));
+      expect(s.token.length).toBe(TAGGED_LENGTH);
+      expect(bucketOfTag(s.token)).toBe(bucketOfTag(s.user.id));
+    }
+  });
+
+  it("verifies through lookupSession on the token's shard, as a bearer even with API keys on", async () => {
+    const s = await signUpOn(2);
+    const r = await shardsAuth.verifyDetailed(s.token);
+    expect(r?.identity.subject).toBe(s.user.id);
+    expect(r?.via).toBe("session");
+    // The lazy Worker routes the same way.
+    expect((await shardsLazy.verifyDetailed(s.token))?.identity.subject).toBe(s.user.id);
+    // The stub of its shard answers the lookup; the session id routes there too.
+    const info = await shardStub(2).lookupSession({ token: s.token });
+    expect(info?.userId).toBe(s.user.id);
+    expect((await shardStub(2).lookupSession({ sessionId: info!.sessionId }))?.userId).toBe(s.user.id);
+  });
+
+  it("the Worker routes a request by its session cookie's tag to that shard", async () => {
+    const s = await signUpOn(3);
+    for (const which of ["shards", "shards-lazy"]) {
+      const c = new Client();
+      c.jar.set("acme.session_token", encodeURIComponent(`${s.token}.unchecked-signature`));
+      // The signature is not checked to route; the shard that gets it answers Better Auth's normal "no session".
+      const res = await c.req("/api/auth/get-session", { headers: { "x-auth": which } });
+      expect(res.status).toBe(200);
+      expect(res.json).toBeNull();
+      const bearer = await new Client().req("/api/auth/get-session", { headers: { "x-auth": which, authorization: `Bearer ${s.token}` } });
+      expect(bearer.status).toBe(200);
+      expect(bearer.json?.user?.id).toBe(s.user.id);
+      expect(shardOf(bearer.json?.session?.id, N)).toBe(3);
+    }
+  });
+});
+
+describe("the shard self-check (§2.1)", () => {
+  it("refuses a request the Worker routed to another index, with AuthMisrouted", async () => {
+    const res = await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "2" } }));
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ code: "AuthMisrouted" });
+    // Its own index, or no header (an internal call), is served.
+    expect((await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "1" } }))).status).toBe(200);
+    expect((await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`))).status).toBe(200);
+    // A malformed index is another index.
+    expect((await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "x" } }))).status).toBe(500);
+  });
+
+  it("refuses a session lookup for another shard's token or session id", async () => {
+    const s = await signUpOn(2);
+    const refused = { ok: false, name: "AuthMisrouted" };
+    expect(await lookupVia(1, { token: s.token })).toMatchObject({ ...refused, message: "AuthMisrouted: routed to Auth shard 2, reached 1" });
+    const sid = (await shardStub(2).lookupSession({ token: s.token }))!.sessionId;
+    expect(await lookupVia(0, { sessionId: sid })).toMatchObject({ ...refused, message: "AuthMisrouted: routed to Auth shard 2, reached 0" });
+    expect(await lookupVia(3, { headers: [["authorization", `Bearer ${s.token}`]] })).toMatchObject(refused);
+    // A legacy (untagged) value is shard 0's.
+    expect(await lookupVia(0, { token: "a".repeat(32) })).toEqual({ ok: true, value: null });
+    expect(await lookupVia(1, { token: "a".repeat(32) })).toMatchObject(refused);
+  });
+
+  it("an object that is none of the N shards refuses everything", async () => {
+    const stranger = authStub<AuthRpc>(bindings, "AUTH_SHARDS", "not-an-auth-shard");
+    const res = await stranger.handle(new Request(`${ORIGIN}/api/auth/ok`));
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ code: "AuthMisrouted" });
+    expect(await lookupVia(0, { token: "a".repeat(32) }, "not-an-auth-shard")).toMatchObject({ ok: false, name: "AuthMisrouted" });
+  });
+});
+
+describe("per-user admin and server-side api() at N = 4 (§9, review A F1)", () => {
+  const e = bindings as never;
+
+  it("admin.sessions and admin.revoke go to the user's shard, which revokes; another shard refuses the user", async () => {
+    for (const auth of [shardsAuth, shardsLazy]) {
+      const s = await signUpOn(2);
+      expect((await auth.admin.sessions(e, s.user.id)).map((x) => x.id)).toHaveLength(1);
+      // A shard asked about another shard's user refuses it (AuthMisrouted), never answers [] or { revoked: 0 }.
+      expect(await rpcVia(0, "adminSessions", s.user.id)).toMatchObject({ ok: false, name: "AuthMisrouted" });
+      expect(await rpcVia(0, "adminRevoke", { userId: s.user.id })).toMatchObject({ ok: false, name: "AuthMisrouted" });
+      expect(await auth.admin.revoke(e, { userId: s.user.id })).toEqual({ revoked: 1 });
+      expect(await shardStub(2).lookupSession({ token: s.token })).toBeNull();
+    }
+  });
+
+  it("what needs every shard is refused at N > 1 until c6: the user list, key rotation, status, the JWKS", async () => {
+    for (const auth of [shardsAuth, shardsLazy]) {
+      const refused = { name: "AuthNotRoutable" };
+      await expect(auth.admin.users(e)).rejects.toMatchObject(refused);
+      await expect(auth.rotateKeys(e)).rejects.toMatchObject(refused);
+      await expect(auth.rotateKeysOnce(e, "r-1")).rejects.toMatchObject(refused);
+      await expect(auth.status(e)).rejects.toMatchObject(refused);
+      await expect(auth.jwks(e)).rejects.toMatchObject(refused);
+    }
+  });
+
+  it("api() routes by its credential and the owner ids it names; two shards are refused, and a shard checks it again", async () => {
+    const s = await signUpOn(2);
+    const other = await signUpOn(1);
+    const headers: [string, string][] = [["authorization", `Bearer ${s.token}`]];
+    for (const auth of [shardsAuth, shardsLazy]) {
+      expect(await auth.api("getSession", { headers })).toMatchObject({ ok: true, value: { user: { id: s.user.id } } });
+      expect(await auth.api("listSessions", { headers, body: { userId: other.user.id } })).toMatchObject({ ok: false, error: { status: 500, code: "AuthNotRoutable" } });
+    }
+    expect(await shardStub(0).api("getSession", { headers })).toMatchObject({ ok: false, error: { status: 500, code: "AuthMisrouted" } });
+  });
+});
+
+describe("API keys at N = 4 (D-71)", () => {
+  it("a key minted for a user on shard 2 ends with that user's suffix and verifies there, by bearer and by header", async () => {
+    const s = await signUpOn(2);
+    // `api()` passes headers, so Better Auth reads it as a client request: the key is the session's user's.
+    const created = await shardsAuth.api("createApiKey", { headers: [["authorization", `Bearer ${s.token}`]], body: {} });
+    expect(created.ok).toBe(true);
+    const key = (created as { value: { key: string } }).value.key;
+    expect(bucketOfApiKey(key)).toBe(bucketOfTag(s.user.id));
+    expect((await shardsAuth.verifyDetailed(key))?.identity.subject).toBe(s.user.id);
+    expect((await shardsLazy.verifyDetailed(key))?.identity.subject).toBe(s.user.id);
+    for (const which of ["shards", "shards-lazy"]) {
+      const res = await worker.fetch(`${ORIGIN}/api/auth/get-session`, { headers: { "x-auth": which, origin: ORIGIN, "x-api-key": key } });
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { user: { id: string } }).user.id).toBe(s.user.id);
+    }
+  });
+
+  it("at N = 1 an apiKey from @better-auth/api-key is accepted, and keys and tokens keep today's shape (review A F9)", async () => {
+    const r = (await shardsN1Auth.api("signUpEmail", { body: { email: `${rnd()}@n1.test`, password: "password-123456", name: "N" } })) as { ok: true; value: { token: string; user: { id: string } } };
+    expect(r.ok).toBe(true);
+    for (const v of [r.value.token, r.value.user.id]) {
+      expect(v).toMatch(/^[A-Za-z0-9]{32}$/);
+      expect(bucketOfTag(v)).toBeUndefined();
+    }
+    const created = (await shardsN1Auth.api("createApiKey", { headers: [["authorization", `Bearer ${r.value.token}`]], body: {} })) as { ok: true; value: { key: string } };
+    expect(created.value.key).toMatch(/^[A-Za-z]{64}$/);
+    expect(bucketOfApiKey(created.value.key)).toBeUndefined();
+  });
+});
+
+describe("an import of existing rows (Gitar on #361)", () => {
+  const at = "2026-01-02T03:04:05.000Z";
+  const rows = (id = `usr_${rnd()}`) => ({
+    users: [{ id, email: `imported-${rnd()}@shards.test`, name: "I", emailVerified: 1, image: null, createdAt: at, updatedAt: at }],
+    accounts: [{ id: `acc_${rnd()}`, accountId: id, providerId: "github", userId: id, createdAt: at, updatedAt: at }],
+  });
+  const idsIn = (stub: unknown, table: string, id: string) =>
+    runInDurableObject(stub as DurableObjectStub, (_i, state) => state.storage.sql.exec(`SELECT id FROM "${table}" WHERE id = ?`, id).toArray().map((r) => r.id));
+
+  it("keeps legacy ids at N = 1 and on shard 0 at N = 4; another shard, or a tagged id of another bucket, is refused", async () => {
+    for (const stub of [uncountedAuthStub<AuthRpc>(bindings, "AUTH_SHARDS_N1", "auth"), uncountedAuthStub<AuthRpc>(bindings, "AUTH_SHARDS", "auth", { shard: 0 })]) {
+      const r = rows();
+      expect(await stub.importUsers(r)).toEqual({ ok: true, users: 1, accounts: 1, skipped: 0 });
+      expect(await idsIn(stub, "user", r.users[0]!.id)).toEqual([r.users[0]!.id]);
+      expect(await idsIn(stub, "account", r.accounts[0]!.id)).toEqual([r.accounts[0]!.id]);
+    }
+    // Legacy ids route to shard 0: another shard does not take them, and a tagged id must be in its row's bucket.
+    expect(await uncountedAuthStub<AuthRpc>(bindings, "AUTH_SHARDS", "auth", { shard: 2 }).importUsers(rows())).toMatchObject({ ok: false });
+    const tagged = rows(taggedRandom(1));
+    expect(await uncountedAuthStub<AuthRpc>(bindings, "AUTH_SHARDS", "auth", { shard: 0 }).importUsers(tagged)).toMatchObject({ ok: false });
+    expect(await idsIn(uncountedAuthStub(bindings, "AUTH_SHARDS", "auth", { shard: 0 }), "user", tagged.users[0]!.id)).toEqual([]);
+  });
+});
+
+describe("DDL (§2.1, §18 c1 row)", () => {
+  type Row = { type: string; name: string; tbl_name: string; sql: string | null };
+  const schemaOf = async (binding: string, instance: string, shard = 0): Promise<Row[]> => {
+    const stub = uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, binding, instance, { shard });
+    await stub.stats();
+    return runInDurableObject(stub as unknown as DurableObjectStub, (_i, state) =>
+      state.storage.sql.exec("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE '_cf_%' ORDER BY type, name").toArray() as unknown as Row[],
+    );
+  };
+
+  it("the flag off gives today's DDL, the flag at N = 1 the same, and c1 changes none at N > 1", async () => {
+    // AUTH_NOSYNC: the same config with no profile sync, as the shards' (no user journal triggers).
+    const today = await schemaOf("AUTH_NOSYNC", `ddl-${rnd()}`);
+    expect(today.some((r) => r.name === "user" && r.type === "table")).toBe(true);
+    expect(await schemaOf("AUTH_SHARDS_N1", `ddl-${rnd()}`)).toEqual(today);
+    for (const k of [0, 3]) expect(await schemaOf("AUTH_SHARDS", "auth", k)).toEqual(today);
+  });
+});
+
+describe("stubs (§2.1, §12)", () => {
+  it("every shard's RPCs are counted per operation under auth, with the location hint", async () => {
+    const seen: unknown[][] = [];
+    Object.defineProperty(g, HOOK, { value: (...a: unknown[]) => void seen.push(a), configurable: true, writable: true });
+    for (const k of [0, 1, 2, 3]) {
+      const stub = authStub<AuthRpc>(bindings, "AUTH_SHARDS", "auth", { shard: k, locationHint: "weur" });
+      expect(Array.isArray((await stub.getJwks()).keys)).toBe(true);
+    }
+    expect(seen).toEqual([0, 1, 2, 3].map(() => ["auth", "getJwks"]));
+  });
+
+  it("shard 0 is the object named instance, shard k the one named instance:k", () => {
+    const ns = env.AUTH_SHARDS;
+    const id = (s: unknown) => (s as DurableObjectStub).id;
+    expect(id(uncountedAuthStub(bindings, "AUTH_SHARDS", "auth")).equals(ns.idFromName("auth"))).toBe(true);
+    expect(id(uncountedAuthStub(bindings, "AUTH_SHARDS", "auth", { shard: 0 })).equals(ns.idFromName("auth"))).toBe(true);
+    expect(id(uncountedAuthStub(bindings, "AUTH_SHARDS", "auth", { shard: 3 })).equals(ns.idFromName("auth:3"))).toBe(true);
+  });
+});

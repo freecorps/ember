@@ -39,6 +39,8 @@ import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } fr
 import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
+import { apiShard, AUTH_NOT_ROUTABLE, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf } from "./routing.ts";
+import { shardLayoutOf } from "./shards/flag.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
@@ -112,8 +114,28 @@ export function emberAuthLazy(
   const getEnv = (): AuthEnv => settings.env ?? (workerEnv as unknown as AuthEnv);
   const bindingName = settings.binding ?? "AUTH";
   const instance = settings.instance ?? "auth";
-  const stubOf = (env: AuthEnv): AuthRpc => authStub<AuthRpc>(env, bindingName, instance);
+  // Auth shards (#217 c1, only under the internal `testShards` flag with N > 1): routed as `emberAuth` routes them.
+  const layout = shardLayoutOf(settings);
+  if (layout && known?.refresh) throw new Error("auth: ember.refresh mode \"worker\" on Auth shards needs per-shard keys and feeds (#217 c4)");
+  const stubOf = (env: AuthEnv, shard = 0): AuthRpc =>
+    authStub<AuthRpc>(env, bindingName, instance, layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}) } : undefined);
   const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
+  const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
+  // Routed as `emberAuth` routes them (`worker.ts`): per-user admin by the user id's tag, `api()` by `apiShard`, and
+  // what needs every shard refused at N > 1 until its slice.
+  const ownerShard = (id: unknown): number => (layout ? shardOf(id, layout.n) : 0);
+  const apiShardOf = (input: AuthApiInput): number | null => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
+  const wholeTier = (what: string, slice: string): void => {
+    if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
+  };
+  /** The shard of a `<basePath>/*` request (§3), named on the request for the shard's self-check; 0 without shards. */
+  const routed = (request: Request, route: string): { request: Request; shard: number } => {
+    if (!layout) return { request, shard: 0 };
+    const shard = routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader });
+    const headers = new Headers(request.headers);
+    headers.set(ROUTED_SHARD_HEADER, String(shard));
+    return { request: new Request(request, { headers }), shard };
+  };
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */
   let active: AuthStaticSettings | null = known ?? null;
@@ -176,15 +198,21 @@ export function emberAuthLazy(
     return path;
   };
   /** The DO path for a request past the gate and the password plan: the refresh path in `worker` mode. */
-  const send = async (request: Request, env: AuthEnv, ctx: WaitUntil | undefined, plan?: Parameters<AuthRpc["handle"]>[1]): Promise<Response> => {
+  const send = async (request: Request, env: AuthEnv, ctx: WaitUntil | undefined, plan?: Parameters<AuthRpc["handle"]>[1], shard = 0): Promise<Response> => {
     const s = active;
     if (s?.refresh) return (await pathOf(s)).send(request, env, ctx, plan);
-    return withoutInternalHeaders(await stubOf(env).handle(request, plan));
+    return withoutInternalHeaders(await stubOf(env, shard).handle(request, plan));
   };
 
   const getVerifier = async (): Promise<Verifier> => {
     if (!active) return (await loadOnce()).verifier();
-    return (verifier ??= makeVerifier({ project: settings.project, settings, config: active, env: getEnv(), stub: () => stubOf(getEnv()) }));
+    return (verifier ??= makeVerifier({
+      project: settings.project,
+      settings,
+      config: active,
+      env: getEnv(),
+      stub: (q) => stubOf(getEnv(), layout && q ? queryShard(q, { n: layout.n, project: settings.project, apiKeyHeader }) : 0),
+    }));
   };
 
   class Auth extends DurableObject<AuthEnv> implements AuthRpc {
@@ -286,7 +314,10 @@ export function emberAuthLazy(
       if (rulesFor?.s !== active) rulesFor = { s: active, rules: rulesOf(active) };
       const rules = rulesFor.rules;
       const passwordWork = needsPasswordPlan(request.method, route, rules);
-      if (!settings.turnstile && !passwordWork) return send(request, env, ctx);
+      if (!settings.turnstile && !passwordWork) {
+        const r = routed(request, route);
+        return send(r.request, env, ctx, undefined, r.shard);
+      }
       // Settings from an older CLI: the Worker's own work needs the config.
       const light = active.worker;
       if (!light) return (await loadOnce()).fetch(request, env, ctx);
@@ -295,19 +326,23 @@ export function emberAuthLazy(
         const rejected = await gate(request, env);
         if (rejected) return rejected;
       }
-      if (!passwordWork) return send(request, env, ctx);
+      if (!passwordWork) {
+        const r = routed(request, route);
+        return send(r.request, env, ctx, undefined, r.shard);
+      }
       // The config's own password hooks: hashed with them (the token, if any, is spent: no second gate).
       if (light.hasher !== "default") return (await loadOnce()).fetchGated(request, env, ctx);
       const { defaultHasher, preparePasswordPlan } = await import("./password.ts");
       // A load during the gate (or that import) may have found a divergence (`active` is then null): the runtime
       // config's hasher, past the gate already (no second gate, the token is spent).
       if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
-      const stub = stubOf(env);
-      const { request: forward, plan } = await preparePasswordPlan(request, route, defaultHasher, (by) => stub.credentialHash(by), rules);
+      const r = routed(request, route);
+      const stub = stubOf(env, r.shard);
+      const { request: forward, plan } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by), rules);
       // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
       // hooks. `forward` still carries the body; past the gate already.
       if (!active) return (await loadOnce()).fetchGated(forward, env, ctx);
-      return send(forward, env, ctx, plan);
+      return send(forward, env, ctx, plan, r.shard);
     },
     verify: async (token, o) => (await getVerifier()).verify(token, o),
     verifySensitive: async (token) => (await getVerifier()).verify(token, { sensitive: true }),
@@ -315,14 +350,20 @@ export function emberAuthLazy(
     verifyDetailed: async (token, o) => (await getVerifier()).verifyDetailed(token, o),
     verifyRequestDetailed: async (request, o) => (await getVerifier()).verifyRequestDetailed(request, o),
     stub: (env = getEnv()) => rawStubOf(env),
-    api: (endpoint, input, env = getEnv()) => stubOf(env).api(endpoint, input),
+    async api(endpoint, input, env = getEnv()) {
+      const shard = apiShardOf(input ?? {});
+      if (shard === null) return { ok: false, error: { status: 500, code: AUTH_NOT_ROUTABLE, message: `${AUTH_NOT_ROUTABLE}: api ${endpoint} names rows of two Auth shards (a remote write, #217 c3a)` } };
+      return stubOf(env, shard).api(endpoint, input);
+    },
     async rotateKeysOnce(env, rotationId) {
+      wholeTier("key rotation", "c6");
       if (!active) return (await loadOnce()).rotateKeysOnce(env, rotationId);
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
     async rotateKeys(env = getEnv(), o = {}) {
+      wholeTier("key rotation", "c6");
       checkRotateOptions(o);
       // Without static settings the full verifier is the one in use: let it drop its cached keys itself.
       if (!active) return (await loadOnce()).rotateKeys(env, o);
@@ -336,12 +377,24 @@ export function emberAuthLazy(
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
-    status: (env = getEnv()) => stubOf(env).authStatus(),
-    jwks: (env = getEnv()) => stubOf(env).getJwks(),
+    async status(env = getEnv()) {
+      wholeTier("the Auth status", "c6");
+      return stubOf(env).authStatus();
+    },
+    async jwks(env = getEnv()) {
+      wholeTier("the JWKS union", "c6");
+      return stubOf(env).getJwks();
+    },
     admin: {
-      users: (env, q) => stubOf(env).adminUsers(q),
-      sessions: (env, userId) => stubOf(env).adminSessions(userId),
-      revoke: (env, o) => stubOf(env).adminRevoke(o),
+      async users(env, q) {
+        wholeTier("the user list", "c6 (§9's merge)");
+        return stubOf(env).adminUsers(q);
+      },
+      sessions: (env, userId) => stubOf(env, ownerShard(userId)).adminSessions(userId),
+      async revoke(env, o) {
+        if (o.sessionId !== undefined && ownerShard(o.sessionId) !== ownerShard(o.userId)) throw notRoutable("adminRevoke: the session is not on its user's Auth shard");
+        return stubOf(env, ownerShard(o.userId)).adminRevoke(o);
+      },
     },
     workerStats: (): RefreshWorkerStats => {
       if (refreshStats) return structuredClone(refreshStats);

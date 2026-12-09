@@ -318,7 +318,8 @@ export function makeVerifier(o: {
   settings: { baseURL?: string; secret?: string; sensitive?: boolean; jwks?: JSONWebKeySet };
   config: AuthStaticSettings;
   env: AuthEnv;
-  stub: () => VerifierStub;
+  /** The Auth DO stub; for a session lookup, the one for that query (its Auth shard at N > 1, #217 c1). */
+  stub: (q?: SessionQuery) => VerifierStub;
 }): Verifier {
   const issuer = staticIssuer({ baseURL: o.settings.baseURL, env: o.env, config: o.config });
   return createVerifier({
@@ -329,7 +330,7 @@ export function makeVerifier(o: {
       fetch: () => o.stub().getJwks(),
     },
     cookie: { secret: secretOf(o.settings, o.env), prefix: o.project, strategy: o.config.cookieStrategy },
-    lookup: (q) => o.stub().lookupSession(q),
+    lookup: (q) => o.stub(q).lookupSession(q),
     ...(o.settings.sensitive !== undefined ? { sensitive: o.settings.sensitive } : {}),
   });
 }

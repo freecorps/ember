@@ -66,6 +66,17 @@ export type DOSqliteAdapterConfig = {
    * an emergency rotation emptied `jwks` never takes a deleted kid (#217).
    */
   rowidFloor?: (table: string) => number | null;
+  /**
+   * The Auth DO's placement at N > 1 (`shards/placement.ts`, #217 c1); absent: none of it. `generateId` is the
+   * factory's `customIdGenerator`, so Better Auth's options keep no `advanced.database.generateId` and its paths gated
+   * on that option behave as at N = 1. `aroundCreate` runs each create of every adapter the factory makes (base and
+   * per transaction) inside the row's placement scope, before the factory draws its id; it may re-draw an id Better
+   * Auth drew outside the scope.
+   */
+  placement?: {
+    generateId: (o: { model: string }) => string;
+    aroundCreate: <R>(model: string, data: Record<string, unknown>, run: (data: Record<string, unknown>) => Promise<R>) => Promise<R>;
+  };
 };
 
 /**
@@ -145,6 +156,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         supportsDates: false,
         supportsBooleans: false,
         supportsArrays: false,
+        ...(config.placement ? { customIdGenerator: config.placement.generateId } : {}),
         transaction:
           !inTransaction && exec.transaction
             ? (cb) => exec.transaction!((tx): Promise<any> => cb(txAdapter(tx)))
@@ -398,7 +410,15 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         };
       },
     });
-    return (o) => wholeTableReads(factory(o), o);
+    return (o) => {
+      const adapter = wholeTableReads(factory(o), o);
+      const around = config.placement?.aroundCreate;
+      if (!around) return adapter;
+      const create = adapter.create.bind(adapter);
+      type Create = DBAdapter<BetterAuthOptions>["create"];
+      adapter.create = ((args: Parameters<Create>[0]) => around(args.model, args.data as Record<string, unknown>, (data) => create({ ...args, data }))) as Create;
+      return adapter;
+    };
   };
 
   const creator = build(executor, false);

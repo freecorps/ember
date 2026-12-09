@@ -3,9 +3,12 @@ import { emberAuth, type AuthDurableObject, type AuthRpc, type EmberAuth, type E
 import type { InternalRefreshForTests } from "../src/refresh/test-flag.ts";
 import { emberAuthLazy, type EmberAuthLazy } from "../src/lazy.ts";
 import { withInternalRefreshForTests, withRotationDelayForTests } from "../src/refresh/test-flag.ts";
+import { withTestShards } from "../src/shards/flag.ts";
+import { authStub } from "../src/stub.ts";
 import { defineAuth, resolveAuthConfig, type EmberAuthConfig } from "../src/define.ts";
 import { authStaticSettings, staticSettingsOfResolved } from "../src/settings.ts";
 import { apiKey } from "@better-auth/api-key";
+import { apiKey as emberApiKey } from "../src/plugins.ts";
 import { createAuthMiddleware, dispatchAuthEndpoint, getSession } from "better-auth/api";
 import config from "./auth.config.ts";
 import passwordsConfig from "./passwords.config.ts";
@@ -310,6 +313,25 @@ for (const v of VARIANTS) {
   }
 }
 
+/**
+ * Auth shards (#217 c1) under the internal `testShards` flag: 4 shards of `AUTH_SHARDS` (`auth`, `auth:1`, … `auth:3`),
+ * API keys as identities (a 33-character bearer must still reach the bearer plugin), requests with `x-auth: shards`
+ * (full) or `shards-lazy` (`emberAuthLazy`, the same objects). `AUTH_SHARDS_N1`: the flag at N = 1, which installs
+ * nothing.
+ */
+export const SHARDS_PLACE_KEY = "5a".repeat(32);
+const shardsFlag = { shards: 4, placeKey: SHARDS_PLACE_KEY, locationHint: "weur" };
+/** The test config with Ember's `apiKey` (D-71): at N > 1 one imported from `@better-auth/api-key` is refused. */
+const shardsConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(config, e as Record<string, unknown>) as EmberAuthConfig;
+  return { ...c, plugins: (c.plugins ?? []).map((p) => (p.id === "api-key" ? emberApiKey({ enableSessionForAPIKeys: true }) : p)) };
+});
+export const shardsAuth = emberAuth(shardsConfig, withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true }, shardsFlag));
+export const ShardsAuth = shardsAuth.Auth;
+export const shardsLazy = emberAuthLazy(async () => ({ default: shardsConfig }), withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true, static: knownStatic }, shardsFlag));
+export const shardsN1Auth = emberAuth(config, withTestShards({ project: "acme", binding: "AUTH_SHARDS_N1" }, { shards: 1 }));
+export const ShardsN1Auth = shardsN1Auth.Auth;
+
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */
 export const pwUserEvents: { event: string; user: Record<string, unknown> }[] = [];
 
@@ -385,6 +407,8 @@ export default {
       : which === "rl-local" ? rlLocalAuth
       : which === "rl-named" ? rlNamedAuth
       : which === "rl-lazy" ? rlLazyAuth
+      : which === "shards" ? shardsAuth
+      : which === "shards-lazy" ? shardsLazy
       : request.headers.get("x-lazy") === "1" ? lazyAuth
       : auth;
     const handled = await a.fetch(request);
@@ -399,6 +423,17 @@ export default {
         return Response.json({ ok: true });
       } catch (e) {
         return Response.json({ ok: false, name: (e as Error).name, message: (e as Error).message, text: String(e) });
+      }
+    }
+    if (url.pathname === "/__test/shards-lookup") {
+      // A shard's refusal as the Worker sees it across the RPC boundary (#217 c1): `{ shard, instance?, q }` in the body.
+      // `op`: `lookupSession` (default, `q` its query), `adminSessions` (`q` a user id) or `adminRevoke` (`q` its options).
+      const { shard, instance, q, op } = (await request.json()) as { shard: number; instance?: string; q: never; op?: "lookupSession" | "adminSessions" | "adminRevoke" };
+      try {
+        const stub = authStub<AuthRpc>(env as unknown as Record<string, unknown>, "AUTH_SHARDS", instance ?? "auth", { shard });
+        return Response.json({ ok: true, value: await stub[op ?? "lookupSession"](q) });
+      } catch (e) {
+        return Response.json({ ok: false, name: (e as Error).name, message: (e as Error).message });
       }
     }
     if (url.pathname === "/whoami") {

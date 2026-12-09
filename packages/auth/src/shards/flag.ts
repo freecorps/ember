@@ -1,0 +1,47 @@
+/**
+ * The internal `testShards` flag of the sharded Auth (#217 c, docs/design/auth-sharding.md §17) until c6 ships
+ * `ember.shards`: N Auth shards exist only under it. Like (b)'s `withInternalRefreshForTests`, it is a property under a
+ * symbol private to this module, which is no entry point of the package (`package.json` `exports`): no published
+ * option type, `ember.json` or `auth.config.ts` can carry it, and only the repo's tests (from source) set it.
+ *
+ * Imports nothing heavy (`routing.ts` only): `lazy.ts` reads it.
+ */
+import { isAuthShardCount } from "../routing.ts";
+
+const TEST_SHARDS = Symbol("ember.auth.testShards");
+
+export interface TestShards {
+  /** N: a power of two from 1 to 64. 1 changes nothing (§2.2: no hook is installed). */
+  shards: number;
+  /** `K_place` (§2.2): 32 bytes as 64 hex characters or base64url. Required when `shards` > 1. */
+  placeKey?: string;
+  /** The one location hint every shard is created with (D-c17; c6's `ember.locationHint`). */
+  locationHint?: string;
+}
+
+/** `settings` with the flag (tests only). */
+export function withTestShards<T extends object>(settings: T, flag: TestShards): T {
+  return { ...settings, [TEST_SHARDS]: flag };
+}
+
+/** What the flag turns on: N > 1 and the placement key. */
+export interface ShardLayout {
+  n: number;
+  placeKey: string;
+  locationHint?: string;
+}
+
+/**
+ * The layout the flag asks for, or null when it is absent or N = 1 (§2.2: at N = 1 none of the hooks is installed,
+ * so ids, tokens, keys and DDL stay exactly as they are). Throws on a malformed flag.
+ */
+export function shardLayoutOf(settings: object): ShardLayout | null {
+  const f = (settings as { [TEST_SHARDS]?: unknown })[TEST_SHARDS];
+  if (f === undefined) return null;
+  const { shards, placeKey, locationHint } = (f ?? {}) as Partial<TestShards>;
+  if (!isAuthShardCount(shards)) throw new Error(`auth: testShards.shards must be a power of two from 1 to 64 (got ${String(shards)})`);
+  if (shards === 1) return null;
+  if (typeof placeKey !== "string" || !placeKey) throw new Error("auth: testShards with shards > 1 needs placeKey (K_place, 32 bytes)");
+  if (locationHint !== undefined && (typeof locationHint !== "string" || !locationHint)) throw new Error("auth: testShards.locationHint must be a Cloudflare location hint");
+  return { n: shards, placeKey, ...(locationHint ? { locationHint } : {}) };
+}
