@@ -246,20 +246,44 @@ export function authRouteOf(route: string): AuthRoute | undefined {
 }
 
 /**
- * The shard a `<basePath>/*` request goes to under c1 (§3.1): the shard of the caller's credential tag (a session
- * token, or a suffixed API key) unless the route says shard 0; else shard 0, which also serves every keyed route until
- * c4 routes it by its key.
+ * The shard a `<basePath>/*` request goes to under c1 (§3.1): for a route the table routes by the session (or one it
+ * does not list), the shard of the caller's credential (a session token's tag, or an API key's suffix, also as a
+ * bearer); every other listed route (keyed by an email, a username, a slug, the probe, or shard 0) goes to shard 0
+ * whatever credential it carries, until c4 routes it by its key (§3.1 step 6). An unverified tag never picks the shard
+ * of a keyed route.
  */
 export function routeShard(o: { route: string; headers: Headers; project: string; n: number; apiKeyHeader?: string | null }): number {
   const rule = authRouteOf(o.route);
-  if (rule?.by[0] === "shard0") return 0;
-  const c = requestCredential(o.headers, o.project, o.apiKeyHeader);
-  if (c.session !== undefined) return shardOf(c.session, o.n);
-  if (c.apiKey !== undefined) {
-    const v = bucketOfApiKey(c.apiKey);
-    return v === undefined ? 0 : v % o.n;
+  if (rule && !rule.by.includes("session")) return 0;
+  return credentialShard(requestCredential(o.headers, o.project, o.apiKeyHeader), o.n);
+}
+
+/** The shard of a credential (`requestCredential`): its tag, else its API-key suffix; none or legacy: shard 0. */
+function credentialShard(c: { session?: string; apiKey?: string }, n: number): number {
+  const v = c.session !== undefined ? (bucketOfTag(c.session) ?? bucketOfApiKey(c.session)) : c.apiKey !== undefined ? bucketOfApiKey(c.apiKey) : undefined;
+  return v === undefined ? 0 : v % n;
+}
+
+/** The fields of a server-side `api()` input that name an owner by its tagged id (§4.1's owner rule). */
+const API_OWNER_FIELDS = ["userId", "organizationId", "teamId", "sessionId", "referenceId"] as const;
+
+/**
+ * The shard of a server-side `AuthRpc.api` call under c1: the shard of the credential its headers carry and of every
+ * owner id its body or query names (`userId`, `organizationId`, `teamId`, `sessionId`, `referenceId`; a `sessionToken`
+ * by its tag), which must all agree; none of them: shard 0 (a keyed call, as `routeShard` sends one). Null when they
+ * name two shards: a cross-shard call is c3a's remote write, refused until then (`AuthNotRoutable`).
+ */
+export function apiShard(input: { body?: unknown; query?: Record<string, unknown>; headers?: [string, string][] }, o: { n: number; project: string; apiKeyHeader?: string | null }): number | null {
+  const shards = new Set<number>();
+  const c = requestCredential(new Headers(input.headers ?? []), o.project, o.apiKeyHeader);
+  if (c.session !== undefined || c.apiKey !== undefined) shards.add(credentialShard(c, o.n));
+  for (const src of [input.body, input.query]) {
+    if (typeof src !== "object" || src === null) continue;
+    const r = src as Record<string, unknown>;
+    for (const f of API_OWNER_FIELDS) if (typeof r[f] === "string" && r[f]) shards.add(shardOf(r[f], o.n));
+    if (typeof r.sessionToken === "string" && r.sessionToken) shards.add(shardOf(tokenPart(r.sessionToken), o.n));
   }
-  return 0;
+  return shards.size > 1 ? null : (shards.values().next().value ?? 0);
 }
 
 /**
@@ -283,3 +307,13 @@ export const ROUTED_SHARD_HEADER = "x-ember-auth-shard";
 
 /** The error code of a request that reached a shard other than the one its route names (§2.1, §15 row 24). */
 export const AUTH_MISROUTED = "AuthMisrouted";
+
+/** The error code of a call no one shard can answer yet (§15 row 24): a cross-shard call, or one a later slice routes. */
+export const AUTH_NOT_ROUTABLE = "AuthNotRoutable";
+
+/** An `AuthNotRoutable` error: refused, never answered from a shard that does not hold what it asks. */
+export function notRoutable(message: string): Error {
+  const e = new Error(`${AUTH_NOT_ROUTABLE}: ${message}`);
+  e.name = AUTH_NOT_ROUTABLE;
+  return e;
+}

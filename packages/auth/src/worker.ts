@@ -564,7 +564,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             const n = jwksTable;
             return n && table === n.table ? jwksRowidFloor(ctx.storage.sql, n) : null;
           },
-          ...(placement ? { aroundCreate: placement.aroundCreate } : {}),
+          ...(placement ? { placement } : {}),
         }),
         password,
         ...(sync ? { onUserChange: (event, user) => sync(event, user, { storage: ctx.storage, env }) } : {}),

@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  apiShard,
   apiKeySuffix,
   AUTH_BUCKETS,
   AUTH_ROUTES,
@@ -173,6 +174,35 @@ describe("request routing (§3.1 step 1b, step 6)", () => {
     expect(at("/jwks", { authorization: `Bearer ${t5}` })).toBe(0);
     expect(at("/api-key/verify", { "x-api-key": `ak_abc${apiKeySuffix(14)}` })).toBe(6);
     expect(at("/api-key/verify", { "x-api-key": "ak_legacy" })).toBe(0);
+  });
+
+  it("a keyed route goes to shard 0 whatever session tag it carries; only session routes follow the tag (review A F4, P3)", () => {
+    const at = (route: string, h: Record<string, string>) => routeShard({ route, headers: new Headers(h), project, n, apiKeyHeader: "x-api-key" });
+    const crafted = "e00" + "5" + "A".repeat(29); // an unverified tag naming shard 5
+    expect(routeShard({ route: "/sign-up/email", headers: new Headers({ authorization: "Bearer e003" + "A".repeat(29) }), project: "acme", n: 4 })).toBe(0);
+    for (const [route, rule] of Object.entries(AUTH_ROUTES)) {
+      const expected = rule.by.includes("session") ? 5 : 0;
+      expect(at(route, { authorization: `Bearer ${crafted}` }), route).toBe(expected);
+      expect(at(route, { cookie: `acme.session_token=${crafted}.sig` }), route).toBe(expected);
+      expect(at(route, { "x-api-key": `ak_abc${apiKeySuffix(13)}` }), route).toBe(expected);
+    }
+    // A path the table does not list routes by the credential (a session or a suffixed key, also as a bearer).
+    expect(at("/api-key/list", { authorization: `Bearer ak_abc${apiKeySuffix(13)}` })).toBe(5);
+  });
+
+  it("routes a server-side api() call by its credential and the owner ids it names, refusing two shards (review A F1)", () => {
+    const o = { n, project, apiKeyHeader: "x-api-key" };
+    const t2 = taggedRandom(10); // shard 2
+    expect(apiShard({}, o)).toBe(0);
+    expect(apiShard({ body: { email: "a@b.c" } }, o)).toBe(0);
+    expect(apiShard({ headers: [["authorization", `Bearer ${t5}`]] }, o)).toBe(5);
+    expect(apiShard({ body: { userId: t2 } }, o)).toBe(2);
+    expect(apiShard({ query: { organizationId: t2 } }, o)).toBe(2);
+    expect(apiShard({ body: { sessionToken: `${t5}.sig` } }, o)).toBe(5);
+    expect(apiShard({ headers: [["x-api-key", `ak_x${apiKeySuffix(10)}`]], body: { userId: t2 } }, o)).toBe(2);
+    expect(apiShard({ headers: [["authorization", `Bearer ${t5}`]], body: { userId: t5 } }, o)).toBe(5);
+    expect(apiShard({ headers: [["authorization", `Bearer ${t5}`]], body: { userId: t2 } }, o)).toBeNull();
+    expect(apiShard({ body: { userId: t2, organizationId: legacy() } }, o)).toBeNull();
   });
 
   it("routes a session lookup by the sid, the token's tag or suffix, or the headers", () => {

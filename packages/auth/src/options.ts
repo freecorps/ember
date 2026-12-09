@@ -12,6 +12,7 @@ import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts"
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
 import { withoutReservedClaims } from "./refresh/claims.ts";
+import { rebuildApiKey } from "./shards/api-key.ts";
 import type { ShardHooks } from "./shards/placement.ts";
 
 import { DEFAULT_BASE_PATH, jwtIssuer } from "./settings.ts";
@@ -380,10 +381,13 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
 type SessionCreateBefore = NonNullable<NonNullable<NonNullable<NonNullable<BetterAuthOptions["databaseHooks"]>["session"]>["create"]>["before"]>;
 
 /**
- * The options at N > 1 (§2.2): Ember's tagged `generateId` (an app's own generator, or the deprecated
- * `advanced.generateId` that Better Auth's context would prefer, is refused: D-c10), the session create hook run after
- * the app's own, so a session's id and token are always in its user's bucket, and the magic-link plugin rebuilt with
- * a tagged `generateToken`.
+ * The options at N > 1 (§2.2). The adapter draws tagged ids (`doSqliteAdapter`'s `placement`, the factory's
+ * `customIdGenerator`), so these options set no `advanced.database.generateId`: Better Auth's paths gated on it
+ * (one verification row per identifier, invitations by id without a verified email) behave as at N = 1. An app's own
+ * generator, or the deprecated `advanced.generateId`, is refused (D-c10). Also: the context's `generateId`, for the
+ * ids Better Auth draws outside the adapter (§2.2's table), tagged by the `ember-shards` plugin; the session create
+ * hook run after the app's own, so a session's id and token are always in its user's bucket; the magic-link plugin's
+ * endpoints rebuilt with a tagged `generateToken`.
  */
 function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthOptions {
   const advanced = out.advanced as (BetterAuthOptions["advanced"] & { generateId?: unknown }) | undefined;
@@ -401,17 +405,25 @@ function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthO
     return { data: { ...data, ...shards.sessionIds(data.userId) } as typeof session };
   };
   const plugins = (out.plugins ?? []).map((p) => {
+    // API keys carry their owner's shard suffix (D-71); a plugin not built by Ember's `apiKey` is refused there.
+    if (p.id === "api-key") return rebuildApiKey(p, (owner) => shards.apiKeySuffix(owner));
     if (p.id !== "magic-link") return p;
     const o = (p as unknown as { options?: Parameters<typeof magicLink>[0] }).options;
     if (!o) throw new Error("auth: the magic-link plugin's options could not be read: Auth shards cannot tag its tokens");
     // An app's own token generator: open point of #217 c1 (docs/design/auth-sharding.md, "c1 as built").
     if (o.generateToken) throw new Error("auth: Auth shards tag magic-link tokens; a custom magicLink({ generateToken }) is not supported yet");
-    return magicLink({ ...o, generateToken: () => shards.magicLinkToken() }) as unknown as BetterAuthPlugin;
+    // Only the endpoints read `generateToken` (a closure over the options): the rest of the app's plugin object is kept.
+    const rebuilt = magicLink({ ...o, generateToken: () => shards.magicLinkToken() });
+    return { ...p, endpoints: rebuilt.endpoints, options: rebuilt.options } as unknown as BetterAuthPlugin;
   });
+  // Better Auth's own draws outside the adapter go through the context's generator (`ctx.context.generateId`).
+  const tagged: BetterAuthPlugin = {
+    id: "ember-shards",
+    init: () => ({ context: { generateId: ({ model }: { model: string }) => shards.generateId({ model }) } }),
+  };
   return {
     ...out,
-    plugins,
-    advanced: { ...out.advanced, database: { ...out.advanced?.database, generateId: ({ model }) => shards.generateId({ model }) } },
+    plugins: [...plugins, tagged],
     databaseHooks: { ...out.databaseHooks, session: { ...out.databaseHooks?.session, create: { ...out.databaseHooks?.session?.create, before } } },
   };
 }

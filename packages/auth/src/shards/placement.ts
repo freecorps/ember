@@ -9,18 +9,23 @@
  * of this shard.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { bucketOfTag, keepHighBits, place, randomBucketOf, taggedRandom, type PlaceKey } from "../routing.ts";
+import { apiKeySuffix, bucketOfTag, keepHighBits, place, randomBucketOf, taggedRandom, type PlaceKey } from "../routing.ts";
 
 /** What the Auth DO's options install at N > 1 (`ResolveOptions.shards`). */
 export interface ShardHooks {
   /** `advanced.database.generateId`: a tagged id in the bucket the adapter's create scope set. */
   generateId(o: { model: string }): string;
-  /** Run by the adapter around each create: sets the row's bucket for `generateId`. */
-  aroundCreate<R>(model: string, data: Record<string, unknown>, run: () => Promise<R>): Promise<R>;
+  /**
+   * Run by the adapter around each create: sets the row's bucket for `generateId`, and runs the create with `data`,
+   * whose id, when Better Auth gave one, is checked against that bucket (see `createPlacement`).
+   */
+  aroundCreate<R>(model: string, data: Record<string, unknown>, run: (data: Record<string, unknown>) => Promise<R>): Promise<R>;
   /** The session create hook (§2.2): a new session's id and token, both in its user's bucket. */
   sessionIds(userId: unknown): { id: string; token: string };
   /** The magic-link plugin's `generateToken` (§2.2): a token tagged with this shard. */
   magicLinkToken(): string;
+  /** An API key's suffix (§2.2, D-71): its owner's bucket (a user or an organization id), or this shard's without one. */
+  apiKeySuffix(owner: unknown): string;
 }
 
 /** Models whose rows are placed by the user's bucket (§2.3, §4.1's placement field `userId`). */
@@ -81,17 +86,33 @@ export function createPlacement(o: { n: number; self: number | null; placeKey: (
     return owner !== undefined && owner !== null ? ofOwner(owner) : randomBucketOf(self(), n);
   }
 
+  /**
+   * A create that carries its own id (`forceAllowId`). A `verification` row keeps it: Better Auth derives one id per
+   * identifier there, its one-row-per-identifier guard (`db/verification.mjs`), and the row is local. An invitation's
+   * id was drawn by Better Auth before the create, outside the scope (`organization/adapter.mjs`): it is drawn again in
+   * the invitation's bucket. Any other id must already be in the row's bucket (Ember's session hook sets the session's
+   * so); one that is not, such as an app hook's own id, is refused: its row would route to another shard.
+   */
+  function withId(model: string, data: Record<string, unknown>, v: number): Record<string, unknown> {
+    const id = data.id;
+    if (id === undefined || id === null || model === "verification" || bucketOfTag(id) === v) return data;
+    if (model === "invitation") return { ...data, id: taggedRandom(v) };
+    throw new Error(`auth: a ${model} row created with its own id on Auth shards: only Ember draws ids there (the row's bucket is ${v}, #217 c1)`);
+  }
+
   return {
     generateId() {
       return taggedRandom(scope.getStore() ?? randomBucketOf(self(), n));
     },
     async aroundCreate(model, data, run) {
-      return scope.run(await bucketOf(model, data), run);
+      const v = await bucketOf(model, data);
+      return scope.run(v, () => run(withId(model, data, v)));
     },
     sessionIds(userId) {
       const v = ofOwner(userId);
       return { id: taggedRandom(v), token: taggedRandom(v) };
     },
     magicLinkToken: () => taggedRandom(self()),
+    apiKeySuffix: (owner) => apiKeySuffix(owner === undefined || owner === null ? randomBucketOf(self(), n) : ofOwner(owner)),
   };
 }
