@@ -4,7 +4,7 @@
 // written to the bucket, no publisher table exists, the push drain delivers to a target, the admin status has no
 // `publish`. Since #220 slice 3 the layout decides, not the flag: a binding without `EMBER_REPLICAS_LAYOUT` (an
 // environment `ember replicas migrate` has not moved) is this push path; the capabilities list `replicas/publish`
-// (level 30) since the shipped build serves it where the layout is. The flag-on behaviour: replicated-publish-shard.test.ts.
+// (level 31) since the shipped build serves it where the layout is. The flag-on behaviour: replicated-publish-shard.test.ts.
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defineSchema, defineShard, defineTable, mutation, query, v, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
@@ -122,7 +122,7 @@ describe("without the test flag (the build that ships)", () => {
     expect(meta).toEqual([]);
   });
 
-  it("the admin status has no `publish` without the layout (capabilities list `replicas/publish` since level 30)", async () => {
+  it("the admin status has no `publish` without the layout (capabilities list `replicas/publish` since level 31)", async () => {
     const status = (await call("/api/_ember/replicas?source=global:main")) as { ok: boolean; sources: Record<string, Record<string, unknown>> };
     expect(status.ok).toBe(true);
     expect(status.sources["global:main"]).not.toHaveProperty("publish");

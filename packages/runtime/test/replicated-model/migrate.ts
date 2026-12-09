@@ -314,7 +314,7 @@ function settle(cfg: MConfig, st0: MSt): void {
   if (!ok) throw new MViolation("I2", `T does not converge: ${JSON.stringify(t)}, S at ${s.seq} (${s.committed ? "pull" : "push"}) with ${JSON.stringify(want)}`);
 }
 
-export function exploreMigrate(cfg: MConfig, maxMs: number): Result & { violation: { inv: MInv; msg: string; trace: string[] } | null } {
+export function exploreMigrate(cfg: MConfig, maxMs: number): Omit<Result, "violation"> & { violation: { inv: MInv; msg: string; trace: string[] } | null } {
   const t0 = Date.now();
   const parent = new Map<string, [string, string]>();
   const s0 = initial(cfg);

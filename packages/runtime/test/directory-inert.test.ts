@@ -93,7 +93,8 @@ describe("the build without the test flag (the one that ships)", () => {
     for (const gone of ["legacy", "legacyFrozenAt", "globalMain", "copy", "quarantined"]) expect(m, gone).not.toHaveProperty(gone);
     // `start` and the copy are not served without the flag: not advertised, and POST stays 405, with or without a body.
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
-    expect(caps.level).toBe(30);
+    expect(caps.level).toBe(31); // #220 slice 3: `replicas/migration`, served by the build that ships
+    expect(caps.features).toContain("replicas/migration");
     expect(caps.features).not.toContain("shards-migrate");
     expect(caps.features).not.toContain("shards-migration-start");
     expect(caps.features).not.toContain("shards-migration-copy");

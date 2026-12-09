@@ -52,7 +52,7 @@ function runtime() {
     const url = new URL(String(input));
     const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
     const p = url.pathname;
-    if (p === "/api/_ember/capabilities") return step("capabilities", () => json({ ok: true, level: 30, features: s.features }));
+    if (p === "/api/_ember/capabilities") return step("capabilities", () => json({ ok: true, level: 31, features: s.features }));
     if (p === "/api/_ember/bookmark") return step("bookmark", () => json({ ok: true, bookmark: { bookmark: `bm-${s.now}` } }));
     if (!s.replicated) return json({ ok: false, error: { code: "no_replicated_tables", message: "none" } }, 404);
     if (p === "/api/_ember/replicas/migration/verify") {
