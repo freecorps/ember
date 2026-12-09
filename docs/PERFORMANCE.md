@@ -74,6 +74,7 @@ DO rows read and written, jobs, and requests, measured in each PR's counter test
   - Targets: ≈ 73 rows at a target's first boot (schema, catalog and snapshot), ≈ 4 per replicated write it receives, 0 for writes to another group; R2: 10,370 GETs for 10,100 targets (the Cache API served the rest).
   - Write → visible: subscribers p50 / p99 / max 17.0 / 27.9 / 28.2 s; polled targets 15.7 / 27.8 / 42.5 s as upper bounds (the bound included the poll action's duration; the harness now times each read).
   - Cost: 974k rows written, ≈ $1.11. Details in `spikes/remote/replicated-rr2.md`.
+  - Run 2 (each read timed, 4 writes) stopped on its rows watch after 2 writes, before measuring latency: the analytics lagged ≈ 8 min and the warm-up's late rows read as the drive's rate. It wrote 828,677 rows ($0.91). C2 for polled targets is still not shown.
 
 ## Post-0.9.0: sparse indexes and one write per document (0.10 PR 3a)
 

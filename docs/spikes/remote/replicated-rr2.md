@@ -1,16 +1,20 @@
 # Replicated snapshots R-r2: the pull layout at 10,000 targets (issue #220)
 
-**Status: run once on Cloudflare (2026-12-09), in D-78's shape.** **Verdict:**
+**Status: run twice on Cloudflare (2026-12-09), in D-78's shape; run 2 in D-79's (4 writes).** **Verdict:**
 
-> R-r2: **C1 met** (0 push targets, so 0 RPCs from `global:main` to targets; `global:main` wrote 9 rows per write at
-> 0 targets and at 10,100, on 5 of 5 plain turns each); **C2 not met (not shown for polled targets)** (polled p50 /
-> p99 / max 15.7 / 27.8 / **42.5 s**, upper bounds, 49,979 of 50,000 pairs within 35 s; subscribers p50 / p99 / max
-> 17.0 / 27.9 / 28.2 s, 500 of 500 within 35 s); **E1 met** (9 rows per write and 525 R2 PUTs for ≈ 277 writes, at any target
-> count).
+> R-r2: **C1 met** (run 1: 0 push targets, so 0 RPCs from `global:main` to targets; `global:main` wrote 9 rows per
+> write at 0 targets and at 10,100, on 5 of 5 plain turns each); **C2 not shown** (run 1: polled upper bounds p50 /
+> p99 / max 15.7 / 27.8 / **42.5 s**, 49,979 of 50,000 pairs within 35 s, the bound inflated by the poll action's
+> duration; subscribers 17.0 / 27.9 / 28.2 s, 500 of 500 within 35 s. Run 2, with each read timed, **stopped on its
+> rows watch after 2 of 4 writes, before measuring any latency**); **E1 met** (run 1: 9 rows per write and 525 R2 PUTs
+> for ≈ 277 writes, at any target count; run 2: 9 rows per write before any target, 5 of 5).
 
-C2's 21 polled pairs over 35 s are a limit of the measurement, not an observed late read: the upper bound used the
-end of the poll **action** (500 reads, up to ≈ 30 s), and every such pair's lower bound is ≤ 12.5 s. The harness now
-times each read inside the action (below, "Harness findings"); a second run, if the manager approves it, decides C2.
+Run 1's C2 was not shown because of how it timed reads, not because a read was late. The upper bound used the end of
+the poll **action** (500 reads, up to ≈ 30 s), and every pair over 35 s has a lower bound ≤ 12.5 s. C2 was to be judged
+on run 2 (D-79), which times each read inside its action. Run 2's rows watch stopped the drive at 126 s, with the
+projection at 2.23M rows. The analytics it reads were ≈ 8 min behind, so the warm-up's rows landing late looked like
+the drive's write rate (below, "Run 2"). The run wrote 828,677 rows. Per the rules a stopped run is evidence, not a
+retry: there is no third run without the manager's decision ("Next step").
 
 Evidence (counts, timings and SHA-256 digests only):
 - run 1 (kept as recorded, renamed `-run1`): [`evidence/replicated-rr2-run1.json`](evidence/replicated-rr2-run1.json), log [`evidence/replicated-rr2-run1-log.txt`](evidence/replicated-rr2-run1-log.txt) (the
@@ -19,6 +23,11 @@ Evidence (counts, timings and SHA-256 digests only):
   fields read 0 on Cloudflare: [`evidence/replicated-rr2-run1.NOTE.md`](evidence/replicated-rr2-run1.NOTE.md));
 - its teardown: [`evidence/replicated-rr2-run1-teardown.json`](evidence/replicated-rr2-run1-teardown.json), log [`evidence/replicated-rr2-run1-teardown-log.txt`](evidence/replicated-rr2-run1-teardown-log.txt);
 - its usage from the account's analytics: [`evidence/replicated-rr2-run1-usage.json`](evidence/replicated-rr2-run1-usage.json); a note on the account's counts: [`evidence/replicated-rr2-run1-account-note.txt`](evidence/replicated-rr2-run1-account-note.txt);
+- run 2: [`evidence/replicated-rr2-run2.json`](evidence/replicated-rr2-run2.json) (SHA-256
+  `eb756523bb520d319f30cc61cc003a40cd0ad8c1a1f39ae761945c240d95545b`), log
+  [`evidence/replicated-rr2-run2-log.txt`](evidence/replicated-rr2-run2-log.txt); its teardown and its usage read are in
+  the JSON (`teardown`, `account`, `usage`); a second usage read 3 min after the teardown:
+  [`evidence/replicated-rr2-run2-usage-after.json`](evidence/replicated-rr2-run2-usage-after.json);
 - the dry run (Miniflare): [`evidence/replicated-rr2-fake.json`](evidence/replicated-rr2-fake.json), log [`evidence/replicated-rr2-fake-log.txt`](evidence/replicated-rr2-fake-log.txt).
 
 R-r2 is the remote measurement that [`docs/design/replicated-snapshots.md`](../../design/replicated-snapshots.md)
@@ -86,7 +95,7 @@ accounts without `CLOUDFLARE_ACCOUNT_ID` is refused. It deploys to `*.workers.de
 DNS record, route or custom domain (D-66). It creates only resources named `ember-bench-rr2-<run>*` (the Worker, its
 Durable Objects and the replicas bucket). The analytics reads use account-level datasets.
 
-## Results (remote, 2026-12-09, run `r84c21`, 13:41:50–14:00:58 UTC, then the teardown until 14:06:13)
+## Run 1 (remote, 2026-12-09, run `r84c21`, 13:41:50–14:00:58 UTC, then the teardown until 14:06:13)
 
 | | |
 |---|---|
@@ -131,6 +140,58 @@ publisher running a turn every second. The polled targets' upper bounds include 
 in this run, the whole action's duration (up to ≈ 30 s), since each of an action's 500 reads was given the action's
 end. Their lower bounds never pass 12.5 s. So no read was seen late, but the run cannot show the 21 pairs whose upper
 bound passed 35 s were within it: C2 is **not met as measured** for polled targets.
+
+## Run 2 (remote, 2026-12-09, run `r84c21` again, 15:35:09–15:56:25 UTC, then the teardown until 15:58:41)
+
+D-79's shape: 4 `rates` writes 45 s apart, `POLL_CHUNK` 200 (50 actions a round), each read timed inside its action,
+the rows watch fed by the account's analytics with a gate before the drive, the boot floor at 73 rows. The harness was
+commit `8a4a5d0d` (the run's checkout, `e89f7693`, adds only the dry run's evidence). The run id came from the state
+file, as run 1's did: before the run the account held 0 resources of that name.
+
+| | |
+|---|---|
+| Deploy | new environment, pull layout chosen, bucket created by the deploy |
+| **C1/E1:** `global:main` rows written per write, 0 targets | **9, 9, 9, 9, 9** (plain turns); the 10,100-target samples come after the drive and were not reached |
+| Warm-up | 10,000 targets in 672 s (0 failed reads) |
+| Gate (the analytics must show ≥ 25 % of the warm-up's 730k rows) | passed after 375 s: 256,809 rows shown, ≈ 35 % of what the warm-up had written by then |
+| Noise-only window | 15:54:27–15:55:22; the analytics show 508 rows in its first minute (≈ 0 per target) |
+| Writes | 1 at 15:55:22, 2 at 15:56:07; then the stop |
+| Rows watch | +62 s: analytics 336,503, projection 737,775; +126 s: analytics 676,522, projection **2,234,127 > 1,000,000**: **budget stop** |
+| Outcome | `stopped`; C2 not computed (the stop comes before the latencies), C1's 10,100-target samples not taken |
+| Teardown | verified: 0 Workers, 0 R2 buckets, 0 DO namespaces, 0 queues named `ember-bench-rr2-r84c21*` left; 111 bucket objects deleted |
+| Account totals before / after (Workers, R2 buckets, DO namespaces, queues) | 28, 9, 17, 6 / 28, 9, 17, 6 |
+
+**Usage** (the run's own read after its teardown, `usage` in the JSON: `durableObjectsPeriodicGroups` and
+`durableObjectsInvocationsAdaptiveGroups` for the run's two namespaces, `r2OperationsAdaptiveGroups` for its bucket; list
+price, no allowance left):
+
+| | Actual |
+|---|---|
+| Rows written | **828,677** ($0.83): Shard 828,669, System 8 |
+| DO requests | 217,285 (3 errors) ($0.03) |
+| DO duration | 28,161 active s ≈ 3,520 GB-s ($0.04) |
+| Rows read | 5.0M ($0.005) |
+| R2 class A / class B / free | 227 / 4,899 / 24 |
+| **Total** | **$0.91** |
+
+Rows written per minute (`usage.rowsWrittenPerMinute`): 63–67k a minute through the warm-up (15:37–15:47, ≈ 737k in
+all, ≈ 73 per target as in run 1), 0 from 15:49 to 15:53, 508 at 15:54 (the noise-only window), **80,885 at 15:55**
+(write 1, ≈ 8 per target), 495 at 15:56 (write 2 at 15:56:07: the drive stopped 18 s later and a target pulls only when
+read, so few pulled it). The second read, 3 min after the teardown (`-run2-usage-after.json`), gives 806,690 rows. Its
+per-minute values are multiples of 10 or 730, as if sampled, and it matched 1 namespace, not 2: the System
+namespace's 8 rows were not in it. The script refused the expected count of 2 and was run again with 1. The run's own
+read is the figure.
+
+**Why the watch stopped.** Between its two checks the analytics went from 336,503 to 676,522 rows: +340k in 63 s.
+Those were the warm-up's minutes (15:37–15:48) arriving late: the per-minute read shows the drive itself wrote
+≈ 81k by then. The watch takes the rate between two checks as the drive's rate and extrapolates it over the time left
+plus a 3 min lag allowance. The analytics were in fact ≈ 8 min behind: at the gate, 6 min after the warm-up ended,
+they showed 256,809 of its ≈ 737k rows. So the 2.23M projection was the backlog, not the drive.
+
+**Would the run have stayed under 1M?** Not certainly. Run 1's writes averaged ≈ 40.6k rows (≈ 4 per target). Run 2's
+first write shows 80,885 in its minute (≈ 8 per target). The full run would have written ≈ 737k + ≈ 33k in
+`global:main` + ≈ 7k for the subscribers' boots + 4 writes at 40–81k, so ≈ 0.94–1.10M. The stop came for the wrong
+reason, but the run's shape had no margin left under the envelope.
 
 ## Harness findings (fixed in the PR, with tests in `replicated-rr2-lib.test.ts`)
 
@@ -177,13 +238,19 @@ From the run:
 - **The analytics drop a deleted namespace's rows** some minutes after its deletion (there 6 min after, gone 20 min
   after). The usage here comes from a read at 14:07–14:09 UTC; `replicated-rr2-usage.ts` says to run it at once.
 
-## Next step (proposed; a second run needs the manager's approval)
+## Next step (proposed: a third run needs the manager's decision)
 
-One more run with the fixed harness decides C2 for polled targets: each read timed inside its action, so the bound no
-longer includes the action's duration. In the same shape it would write ≈ 0.97M rows (731k boot + 203k + 40k), under
-1M but over the 0.95M line D-78 set; with 4 writes ≈ 0.93M (40,000 polled samples, 400 from subscribers), ≈ $1.1. A
-smaller `POLL_CHUNK` (200: 50 actions per round) would bring the round near 5 s; it adds DO requests (≈ $0.05), no
-rows.
+C2 for polled targets is still not shown. A third run would need two changes, each with a test before it:
+1. **The rows watch's rate.** Take the drive's rate only from the analytics' minutes at or after the drive's start,
+   excluding the latest (partial) minute, so the warm-up's backlog landing late cannot read as the drive. Measure the
+   lag from the latest minute the analytics hold instead of assuming 3 min. Keep the projection's floor at the
+   warm-up's known rows (targets × 73).
+2. **A stop keeps what was measured.** On a budget or rows stop, compute and record C1 and the latencies of the writes
+   already acknowledged before throwing, so a stopped run still carries its partial C2.
+
+The envelope also needs fewer writes. Boot alone is ≈ 0.78M (737k for the targets plus `global:main` and the
+subscribers), and a write costs 40–81k, so 2 writes stay ≤ 0.94M even at run 2's first-write cost: 20,000 polled pairs
+and 200 from subscribers, ≈ $0.9.
 
 ## The dry run (Miniflare)
 
@@ -197,6 +264,7 @@ code path as the remote run. Its timings are a laptop's and say nothing about Cl
 | Noise-only window: rows per sampled target | 0 (8 of 8) |
 | Rows per `rates` write per target | 4 |
 | C2: pairs seen / missed / failed reads | 120 / 0 / 0 |
-| C2: polled upper bound p50 / p99 / max | 15.1 s / 20.0 s / 20.0 s (each read timed inside its action; lower bound max 15.0 s) |
-| Driver | a round every 5.4 s, actions 12–22 ms |
+| C2: polled upper bound p50 / p99 / max | 15.1 s / 20.1 s / 20.1 s (each read timed inside its action; lower bound max 15.0 s) |
+| Driver | a round every 5.4 s, actions 11–21 ms |
 | Subscribers: pairs seen / missed, p50 / max | 12 / 0, 15.0 s / 20.2 s |
+| Outcome | `ok` (on the run's harness, `8a4a5d0d`) |

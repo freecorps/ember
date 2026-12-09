@@ -1,0 +1,241 @@
+{
+  "window": {
+    "from": "2026-12-09T15:35:09Z",
+    "to": "2026-12-09T15:58:40Z"
+  },
+  "namespaces": 1,
+  "totals": {
+    "rowsWritten": 806690,
+    "rowsRead": 5078860,
+    "doRequests": 222940,
+    "doErrors": 3,
+    "activeS": 28698,
+    "gbS": 3587,
+    "cpuS": 407,
+    "r2": {
+      "classA": 236,
+      "classB": 4973,
+      "free": 79,
+      "unknown": 0,
+      "byAction": {
+        "PutObject": 234,
+        "DeleteObject": 78,
+        "GetObject": 4962,
+        "HeadObject": 8,
+        "PutBucket": 1,
+        "ListObjects": 1,
+        "HeadBucket": 3,
+        "DeleteBucket": 1
+      }
+    }
+  },
+  "costUsdListPrice": {
+    "rowsWritten": 0.8067,
+    "rowsRead": 0.0051,
+    "doRequests": 0.0334,
+    "duration": 0.0448,
+    "r2ClassA": 0.0011,
+    "r2ClassB": 0.0018,
+    "total": 0.89
+  },
+  "perMinute": [
+    {
+      "minute": "15:35",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "activeS": 0,
+      "cpuS": 0,
+      "requests": 22,
+      "errors": 0
+    },
+    {
+      "minute": "15:36",
+      "rowsWritten": 7300,
+      "rowsRead": 30380,
+      "activeS": 39,
+      "cpuS": 4,
+      "requests": 310,
+      "errors": 0
+    },
+    {
+      "minute": "15:37",
+      "rowsWritten": 61320,
+      "rowsRead": 255350,
+      "activeS": 263,
+      "cpuS": 21,
+      "requests": 1780,
+      "errors": 0
+    },
+    {
+      "minute": "15:38",
+      "rowsWritten": 59130,
+      "rowsRead": 246240,
+      "activeS": 246,
+      "cpuS": 17,
+      "requests": 1758,
+      "errors": 0
+    },
+    {
+      "minute": "15:39",
+      "rowsWritten": 75920,
+      "rowsRead": 316150,
+      "activeS": 312,
+      "cpuS": 19,
+      "requests": 1779,
+      "errors": 0
+    },
+    {
+      "minute": "15:40",
+      "rowsWritten": 56210,
+      "rowsRead": 234060,
+      "activeS": 256,
+      "cpuS": 13,
+      "requests": 1754,
+      "errors": 0
+    },
+    {
+      "minute": "15:41",
+      "rowsWritten": 64240,
+      "rowsRead": 267480,
+      "activeS": 272,
+      "cpuS": 15,
+      "requests": 1815,
+      "errors": 0
+    },
+    {
+      "minute": "15:42",
+      "rowsWritten": 59130,
+      "rowsRead": 246230,
+      "activeS": 241,
+      "cpuS": 15,
+      "requests": 1826,
+      "errors": 0
+    },
+    {
+      "minute": "15:43",
+      "rowsWritten": 66430,
+      "rowsRead": 276630,
+      "activeS": 273,
+      "cpuS": 16,
+      "requests": 1805,
+      "errors": 0
+    },
+    {
+      "minute": "15:44",
+      "rowsWritten": 73730,
+      "rowsRead": 307030,
+      "activeS": 301,
+      "cpuS": 18,
+      "requests": 1794,
+      "errors": 0
+    },
+    {
+      "minute": "15:45",
+      "rowsWritten": 61320,
+      "rowsRead": 255330,
+      "activeS": 258,
+      "cpuS": 15,
+      "requests": 1793,
+      "errors": 0
+    },
+    {
+      "minute": "15:46",
+      "rowsWritten": 67890,
+      "rowsRead": 282700,
+      "activeS": 288,
+      "cpuS": 15,
+      "requests": 1769,
+      "errors": 0
+    },
+    {
+      "minute": "15:47",
+      "rowsWritten": 54750,
+      "rowsRead": 227990,
+      "activeS": 220,
+      "cpuS": 13,
+      "requests": 1768,
+      "errors": 0
+    },
+    {
+      "minute": "15:48",
+      "rowsWritten": 13440,
+      "rowsRead": 79700,
+      "activeS": 76,
+      "cpuS": 4,
+      "requests": 699,
+      "errors": 0
+    },
+    {
+      "minute": "15:49",
+      "rowsWritten": 0,
+      "rowsRead": 13820,
+      "activeS": 16,
+      "cpuS": 1,
+      "requests": 200,
+      "errors": 0
+    },
+    {
+      "minute": "15:50",
+      "rowsWritten": 0,
+      "rowsRead": 21260,
+      "activeS": 26,
+      "cpuS": 1,
+      "requests": 308,
+      "errors": 0
+    },
+    {
+      "minute": "15:51",
+      "rowsWritten": 0,
+      "rowsRead": 23140,
+      "activeS": 26,
+      "cpuS": 2,
+      "requests": 200,
+      "errors": 0
+    },
+    {
+      "minute": "15:52",
+      "rowsWritten": 0,
+      "rowsRead": 18540,
+      "activeS": 23,
+      "cpuS": 1,
+      "requests": 200,
+      "errors": 0
+    },
+    {
+      "minute": "15:53",
+      "rowsWritten": 0,
+      "rowsRead": 25040,
+      "activeS": 27,
+      "cpuS": 2,
+      "requests": 300,
+      "errors": 0
+    },
+    {
+      "minute": "15:54",
+      "rowsWritten": 0,
+      "rowsRead": 1360910,
+      "activeS": 12380,
+      "cpuS": 102,
+      "requests": 64908,
+      "errors": 1
+    },
+    {
+      "minute": "15:55",
+      "rowsWritten": 85560,
+      "rowsRead": 578480,
+      "activeS": 13119,
+      "cpuS": 112,
+      "requests": 98458,
+      "errors": 1
+    },
+    {
+      "minute": "15:56",
+      "rowsWritten": 320,
+      "rowsRead": 12400,
+      "activeS": 36,
+      "cpuS": 1,
+      "requests": 37694,
+      "errors": 1
+    }
+  ]
+}
