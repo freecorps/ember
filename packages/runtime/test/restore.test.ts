@@ -148,6 +148,8 @@ describe("PITR bookmarks", () => {
     expect(after.epoch).not.toBe(before.epoch);
     const reasons = (await shardStub(shard).bookmarks(shard)).map((r) => r.reason);
     expect(reasons.filter((r) => /:t1$/.test(r))).toEqual(["pre-restore:t1", "undo:t1", "restore:t1"]);
+    // A `global` environment (#218 slice 7a′1): the bucket reports' state is never written, by a restore or before it.
+    expect(await runInDurableObject(shardStub(shard), (_i: Shard, s) => s.storage.sql.exec("SELECT k FROM _ember_rt_meta WHERE k LIKE 'dir_re%'").toArray())).toEqual([]);
     // Finishing again (the Worker's own finish arriving late) changes nothing.
     expect(await shardStub(shard).restoreFinish(shard, info)).toMatchObject({ epoch: after.epoch });
     expect((await shardStub(shard).bookmarks(shard)).length).toBe(reasons.length);

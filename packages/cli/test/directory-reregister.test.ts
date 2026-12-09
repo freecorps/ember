@@ -233,6 +233,16 @@ describe("reregister: the bump (§4.3)", () => {
     expect(w.rt.s.reads).toEqual(["?from=1&limit=3"]);
   });
 
+  it("W reads the buckets' `shard_buckets` rows of the current incarnation only (slice 7a′1: the buckets write them)", async () => {
+    const w = await setup();
+    const row = (inc: string, b: number, shards: number) => w.reg.exec("INSERT INTO shard_buckets (project, env, incarnation, bucket, stats, at) VALUES (?, ?, ?, ?, ?, 1)", P, E, inc, b, JSON.stringify({ v: 1, shards, bytes: 0, kinds: {}, schemas: {} }));
+    // An earlier incarnation's catalog held 900,000 rows in bucket 1; this one's bucket 2 holds 180,000.
+    await row("an-earlier-incarnation", 1, 900_000);
+    await row(INC, 2, 180_000);
+    expect(await reregisterCommand(w.deps, { yes: true, buckets: [1, 2] })).toEqual({ gen: 1, loss: 1 });
+    expect(await w.env()).toMatchObject({ dir_gen_map: JSON.stringify({ b: { "1": [1, 600], "2": [1, 1800] } }) });
+  });
+
   it("a bump of every bucket: all = [g, max W], the per-bucket entries dropped; W never below its previous value", async () => {
     const w = await setup();
     w.rt.s.buckets.get(3)!.rows = 120_000;
