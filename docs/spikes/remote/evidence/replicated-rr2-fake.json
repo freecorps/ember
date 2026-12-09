@@ -11,89 +11,100 @@
     "POLL_CHUNK": 20,
     "NOISE_ONLY_MS": 55000
   },
-  "startedAt": "2026-12-09T14:25:59.762Z",
+  "startedAt": "2026-12-09T15:30:42.960Z",
+  "timeline": {
+    "warmMs": 174,
+    "driveStartMs": 15909,
+    "noiseOnlyStartMs": 15915,
+    "writesMs": [
+      70925,
+      110932,
+      150938
+    ],
+    "driveEndMs": 191241
+  },
   "budget": {
     "driveMs": 350000,
     "polls": 140,
     "failedReads": 70,
     "rowsWritten": 1000000,
     "used": {
-      "driveMs": 175595,
+      "driveMs": 175332,
       "polls": 70,
       "failedReads": 0
     },
     "rowChecks": [
       {
-        "atMs": 20135,
+        "atMs": 20084,
         "targetMean": 51.6,
         "source": 421,
         "now": 3017,
-        "projected": 4325,
+        "projected": 4328,
         "analytics": null,
-        "analyticsProjected": null
+        "watchProjected": 4328
       },
       {
-        "atMs": 40221,
+        "atMs": 40145,
         "targetMean": 51.6,
-        "source": 601,
-        "now": 3197,
-        "projected": 4370,
+        "source": 593,
+        "now": 3189,
+        "projected": 4338,
         "analytics": null,
-        "analyticsProjected": null
+        "watchProjected": 4338
       },
       {
-        "atMs": 60300,
+        "atMs": 60242,
         "targetMean": 51.6,
-        "source": 789,
-        "now": 3385,
-        "projected": 4408,
+        "source": 773,
+        "now": 3369,
+        "projected": 4363,
         "analytics": null,
-        "analyticsProjected": null
+        "watchProjected": 4363
       },
       {
-        "atMs": 80391,
+        "atMs": 80330,
         "targetMean": 55.6,
-        "source": 1033,
-        "now": 3805,
-        "projected": 4932,
+        "source": 1021,
+        "now": 3793,
+        "projected": 4908,
         "analytics": null,
-        "analyticsProjected": null
+        "watchProjected": 4908
       },
       {
-        "atMs": 100482,
+        "atMs": 100416,
         "targetMean": 59.6,
-        "source": 1217,
-        "now": 4165,
-        "projected": 5142,
+        "source": 1209,
+        "now": 4157,
+        "projected": 5130,
         "analytics": null,
-        "analyticsProjected": null
+        "watchProjected": 5130
       },
       {
-        "atMs": 120569,
+        "atMs": 120490,
         "targetMean": 59.6,
-        "source": 1456,
-        "now": 4404,
-        "projected": 5107,
+        "source": 1448,
+        "now": 4396,
+        "projected": 5097,
         "analytics": null,
-        "analyticsProjected": null
+        "watchProjected": 5097
       },
       {
-        "atMs": 140720,
+        "atMs": 140583,
         "targetMean": 59.6,
-        "source": 1712,
-        "now": 4660,
-        "projected": 5102,
+        "source": 1704,
+        "now": 4652,
+        "projected": 5094,
         "analytics": null,
-        "analyticsProjected": null
+        "watchProjected": 5094
       },
       {
-        "atMs": 160860,
+        "atMs": 160676,
         "targetMean": 63.6,
-        "source": 1888,
-        "now": 5012,
-        "projected": 5202,
+        "source": 1880,
+        "now": 5004,
+        "projected": 5196,
         "analytics": null,
-        "analyticsProjected": null
+        "watchProjected": 5196
       }
     ],
     "stopped": null
@@ -120,6 +131,11 @@
       "after": [
         {
           "rows": 9,
+          "deltasBefore": 44,
+          "deltasAfter": 45
+        },
+        {
+          "rows": 9,
           "deltasBefore": 45,
           "deltasAfter": 46
         },
@@ -127,11 +143,6 @@
           "rows": 9,
           "deltasBefore": 46,
           "deltasAfter": 47
-        },
-        {
-          "rows": 9,
-          "deltasBefore": 47,
-          "deltasAfter": 48
         }
       ],
       "plainBefore": [
@@ -150,9 +161,11 @@
     },
     "pushTargets": 0,
     "layout": "pull",
-    "lineageDigest": "2d9f69f9f05a263e7bdd1a8bf0b4a87b22ef86b7b90f87edea39d7c50869ff4a"
+    "lineageDigest": "7d8cb7bca95599387f5f95a43073ae35eedb21bff456de51230af40292ef5564"
   },
   "rows": {
+    "sampledCounters": "inspect rows.written: per-instance in-memory counters, reset on eviction",
+    "analytics": null,
     "sampledTargets": 8,
     "noiseOnly": {
       "sampled": 8,
@@ -186,9 +199,9 @@
       "min": 12,
       "max": 71
     },
-    "sourceAtEnd": 2079,
+    "sourceAtEnd": 2075,
     "bootRows": 59,
-    "allTargetsAtEnd": 5203
+    "allTargetsAtEnd": 5199
   },
   "c2": {
     "boundMs": 35000,
@@ -196,43 +209,44 @@
     "seen": 120,
     "missed": 0,
     "failedReads": 0,
-    "p50": 15057,
-    "p99": 20031,
-    "max": 20031,
+    "p50": 15054,
+    "p99": 20050,
+    "max": 20050,
     "withinBound": 120,
     "lowerBound": {
-      "p50": 10033,
-      "p99": 15010,
-      "max": 15010
+      "p50": 10043,
+      "p99": 15029,
+      "max": 15029
     },
     "pollContribution": {
       "p50": 5021,
-      "p99": 5024,
-      "max": 5024
+      "p99": 5023,
+      "max": 5023
     },
     "subscribers": {
       "pairs": 12,
       "seen": 12,
       "missed": 0,
-      "p50": 15027,
-      "p99": 20248,
-      "max": 20248,
+      "p50": 15003,
+      "p99": 20222,
+      "max": 20222,
       "withinBound": 12
     },
     "noiseWrites": 173,
     "driver": {
       "rounds": 35,
-      "roundMs": 5405,
+      "roundMs": 5398,
       "actionMs": {
-        "p50": 12,
-        "p99": 22,
-        "max": 22
+        "p50": 11,
+        "p99": 21,
+        "max": 21
       }
     },
-    "warmMs": 178,
+    "warmMs": 174,
     "warmFailed": 0
   },
+  "outcome": "ok",
   "ok": true,
-  "endedAt": "2026-12-09T14:29:26.482Z",
-  "logDigest": "34adf4e6d012251ee1c7badccbe9f0d7ad52e4c881aed2e9247216ef3070d6e1"
+  "endedAt": "2026-12-09T15:34:07.838Z",
+  "logDigest": "17968aeaecef08c1aab47af9ace63ef491f1502255fe75bd5496a5f8ef0b3273"
 }
