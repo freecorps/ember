@@ -95,6 +95,20 @@ describe("admission control (V16): the fixed order", () => {
     expect(a.rate()).toBe(1);
   });
 
+  it("a clock that goes backwards restarts the window instead of counting into a second it no longer covers (Mira, #367)", () => {
+    const a = new Admission();
+    while (a.rate() < ADMISSION_LIMITS.report) expect(a.admit("read", 5000, 0)).toBeNull();
+    expect(a.admit("report", 5000, 0)).toBe(1000);
+    // Two seconds back: a new window (one call), not the 500 of the second at t = 5000.
+    expect(a.admit("report", 3000, 0)).toBeNull();
+    expect(a.rate()).toBe(1);
+    // Back at t = 5000 (two seconds later for this window): empty again, nothing stale.
+    expect(a.admit("report", 5000, 0)).toBeNull();
+    expect(a.rate()).toBe(1);
+    // Within a slot's 100 ms backwards: a new window too (a lower slot), counting from there.
+    expect([a.admit("report", 4950, 0), a.rate()]).toEqual([null, 1]);
+  });
+
   it("a bucket: a re-registration above 800/s is shed (DirectoryBusy, counted per generation), a first registration only above 950/s, reads never", async () => {
     const b = 3;
     const old = nameIn(b);

@@ -1992,7 +1992,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (at !== null) return now >= Number(at);
     const b = bucketOf(name, rec.n);
     const gen = dirGenOf(this.env);
-    const spread = dirNeed(gen, b) > Number(this.getMeta("dir_gen") ?? "0") ? dirWindowS(gen, b) * 1000 : this.getMeta("dir_registered") === null ? LEGACY_SPREAD_MS : null;
+    const spread = dirNeed(gen, b) > Number(this.getMeta("dir_gen") ?? "0") ? dirWindowS(gen, b) * 1000 : this.getMeta("dir_registered") === null && this.getMeta("catalog_registered") !== null ? LEGACY_SPREAD_MS : null;
     if (spread === null) return false;
     const due = now + (stableHash(`ember-rereg:${name}`) % spread);
     this.setMeta("dir_rereg_at", String(due));

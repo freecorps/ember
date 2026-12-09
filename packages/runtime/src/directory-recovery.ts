@@ -30,9 +30,11 @@ export class Admission {
   /** null: admitted (and counted); otherwise the retry delay (ms) to answer the shed caller. */
   admit(cls: AdmitClass, now: number, random: number): number | null {
     const cur = Math.floor(now / SLOT_MS);
-    if (cur - this.slot >= SLOTS) this.slots.fill(0);
+    // A clock that went backwards (another isolate's, a test's) restarts the window: counting into slots the current
+    // window no longer covers would keep a stale second's count, shedding for as long as the clock lags (Mira, #367).
+    if (cur < this.slot || cur - this.slot >= SLOTS) this.slots.fill(0);
     else for (let s = this.slot + 1; s <= cur; s++) this.slots[s % SLOTS] = 0;
-    this.slot = Math.max(this.slot, cur);
+    this.slot = cur;
     const limit = cls === "read" || cls === "fence" ? Infinity : ADMISSION_LIMITS[cls];
     if (this.rate() >= limit) return 1000 + Math.floor(random * 1000);
     this.slots[cur % SLOTS]!++;

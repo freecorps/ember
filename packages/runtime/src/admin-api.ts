@@ -1091,7 +1091,8 @@ async function handleShardsBuckets(url: URL, request: Request, deps: AdminDeps):
   const n = st.record.n;
   const losses = st.losses ?? null;
   // The unacknowledged bumps (§4.4): their generation and scope.
-  const bumps = (losses?.rows ?? []).filter((r) => r.cause.startsWith("bump:") && r.loss > losses!.acked && r.gen !== null).map((r) => ({ gen: r.gen!, scope: r.scope === "all" ? null : new Set(r.scope.split(",").map(Number)) }));
+  const acked = losses?.acked ?? 0;
+  const bumps = (losses?.rows ?? []).filter((r) => r.cause.startsWith("bump:") && r.loss > acked && r.gen !== null).map((r) => ({ gen: r.gen!, scope: r.scope === "all" ? null : new Set(r.scope.split(",").map(Number)) }));
   const end = Math.min(n, from + Math.min(limit, BUCKETS_PAGE_MAX));
   const buckets: Array<DirBucketStatus | { b: number; error: string }> = [];
   for (let b = from; b < end; b++) {
