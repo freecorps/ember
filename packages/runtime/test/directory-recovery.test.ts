@@ -370,10 +370,10 @@ describe("the availability watch (DD1, EE9, EE10)", () => {
     expect(typeof x.bytes).toBe("number");
   });
 
-  it("capabilities: level 30 lists shards-buckets and reports the generations per bucket", async () => {
+  it("capabilities: level 30 lists shards-buckets and reports the generations per bucket (the current level is 31, #220)", async () => {
     dirTest.gen = JSON.stringify({ all: [2, 600], b: { "4": [5, 900] } });
     const c = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[]; directory: Record<string, unknown> };
-    expect(c.level).toBe(30);
+    expect(c.level).toBe(31);
     expect(c.features).toContain("shards-buckets");
     expect(c.directory).toMatchObject({ layout: "buckets", gen: 5, gens: { all: 2, b: { "4": 5 } } });
   });
