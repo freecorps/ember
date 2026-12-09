@@ -11,6 +11,7 @@ import { config } from "./worker.ts";
 type Snap = Extract<ServerMessage, { t: "snap" }> & { value?: any };
 type Patch = Extract<ServerMessage, { t: "patch" }>;
 type Mres = Extract<ServerMessage, { t: "mres" }>;
+type Qres = Extract<ServerMessage, { t: "qres" }>;
 type Err = Extract<ServerMessage, { t: "err" }>;
 
 async function until<T>(f: () => Promise<T>, ok: (v: T) => boolean, timeoutMs = 10_000): Promise<T> {
@@ -134,10 +135,27 @@ describe("real engine end to end", () => {
   it("frames after token expiry are refused (never run anonymously); auth refreshes; token null signs out", async () => {
     const shard = "e2e:expiry";
     const c = await connect(shard);
-    await hello(c, "dev-x", "soon:xena:150");
+    // Set up under a token that does not expire, so the setup's own latency never races the expiry (CI's runtime 2/4
+    // once answered qid 1 after a 150 ms token had expired). Then a renewal (same subject and claims, no re-run) to a
+    // token that expires shortly after it is verified: only the expiry itself is timed.
+    await hello(c, "dev-x", "good:xena");
     c.send({ t: "sub", qid: 1, fn: "auth:whoami", args: {} });
-    expect(await c.waitFor<Snap>(is("snap"))).toMatchObject({ value: "xena" });
-    await sleep(200);
+    expect(await c.waitFor<Snap>(is("snap"))).toMatchObject({ qid: 1, value: "xena" });
+    c.send({ t: "auth", token: "soon:xena:300" });
+    // The expiry, observed rather than slept through: a one-shot query answers until the token expires, then is
+    // refused like any frame (authExpired, then the qres with auth_expired). Frames on a socket are answered in order.
+    for (let i = 0; ; i++) {
+      c.send({ t: "q", qid: `probe-${i}`, fn: "auth:whoami", args: {} });
+      const r = await c.waitFor<Qres>(is("qres", (m) => m.qid === `probe-${i}`));
+      expect(c.frames.filter((m) => m.t === "err")).toEqual([]); // the renewal was accepted
+      if (!r.ok) {
+        expect(r.error).toMatchObject({ code: "auth_expired" });
+        await c.waitFor(is("authExpired"));
+        break;
+      }
+      expect(r.value).toBe("xena");
+      await sleep(25); // the poll's pace; correctness never depends on it
+    }
     c.send({ t: "mut", mid: "late", fn: "messages:send", args: { channel: "z", body: "late" } });
     await c.waitFor(is("authExpired"));
     expect(await c.waitFor<Mres>(is("mres"))).toMatchObject({ mid: "late", ok: false, error: { code: "auth_expired" } });
