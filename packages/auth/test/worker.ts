@@ -6,7 +6,8 @@ import { withInternalRefreshForTests, withRotationDelayForTests } from "../src/r
 import { withTestShards } from "../src/shards/flag.ts";
 import { authStub } from "../src/stub.ts";
 import { defineAuth, resolveAuthConfig, type EmberAuthConfig } from "../src/define.ts";
-import { authStaticSettings, staticSettingsOfResolved } from "../src/settings.ts";
+import { authStaticSettings, secretOf, staticIssuer, staticSettingsOfResolved } from "../src/settings.ts";
+import { shardedRefresh } from "../src/refresh/worker-path.ts";
 import { apiKey } from "@better-auth/api-key";
 import { apiKey as emberApiKey } from "../src/plugins.ts";
 import { createAuthMiddleware, dispatchAuthEndpoint, getSession } from "better-auth/api";
@@ -477,6 +478,42 @@ export class ShardsRateLimitAuth extends shardsRlAuth.Auth {
 }
 
 /**
+ * #217 c4b: Worker refresh on 4 Auth shards (`AUTH_SHARDS_REFRESH`, `x-auth: shards-refresh` and `shards-refresh-lazy`,
+ * test/refresh-shards.test.ts): `AUTH_SHARDS`' config with `ember.refresh` mode "worker" (feedMaxAge 2 s), every RPC
+ * counted with the shard it reached in `SHARDS_REFRESH_RPCS`.
+ */
+export const SHARDS_REFRESH_PLACE_KEY = "4e".repeat(32);
+export const SHARDS_REFRESH_RPCS: Array<[shard: number, method: string]> = [];
+const shardsRefreshFlag = { shards: 4, placeKey: SHARDS_REFRESH_PLACE_KEY, locationHint: "weur", observeRpc: (shard: number, method: string) => void SHARDS_REFRESH_RPCS.push([shard, method]) };
+const shardsRefreshConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(shardsConfig, e as Record<string, unknown>) as EmberAuthConfig;
+  return { ...c, ember: { ...c.ember, refresh: { mode: "worker" as const, feedMaxAge: "2s" } } } as EmberAuthConfig;
+});
+export const shardsRefreshAuth = emberAuth(shardsRefreshConfig, withTestShards({ project: "acme", binding: "AUTH_SHARDS_REFRESH", apiKeys: true }, shardsRefreshFlag));
+export const ShardsRefreshAuth = shardsRefreshAuth.Auth;
+/**
+ * The Worker's per-shard refresh paths of `AUTH_SHARDS_REFRESH` (the same objects `shardsRefreshAuth` uses: one path
+ * per isolate and key), or with `isolate` another isolate's (its own paths, no key fetched yet, over the same colo
+ * entries): `/__test/shards-refresh-deliver` sends a request to a shard through them, past the routing table, as the
+ * router would once c5a routes it (accept-invitation for a member homed elsewhere).
+ */
+export function shardsRefreshPaths(isolate?: string) {
+  const settings = shardsRefreshAuth.staticSettings.refresh!;
+  return shardedRefresh({ binding: "AUTH_SHARDS_REFRESH", instance: "auth" }, 4, {
+    project: "acme",
+    basePath: "/api/auth",
+    settings: isolate ? ({ ...settings, isolate } as typeof settings) : settings,
+    issuer: (e) => staticIssuer({ env: e, config: shardsRefreshAuth.staticSettings }),
+    secret: (e) => secretOf({}, e),
+    stub: (e, k) => authStub<AuthRpc>(e, "AUTH_SHARDS_REFRESH", "auth", { shard: k, observe: (m) => shardsRefreshFlag.observeRpc(k, m) }),
+  });
+}
+export const shardsRefreshLazy = emberAuthLazy(
+  async () => ({ default: shardsRefreshConfig }),
+  withTestShards({ project: "acme", binding: "AUTH_SHARDS_REFRESH", apiKeys: true, static: staticSettingsOfResolved(resolveAuthConfig(shardsRefreshConfig, env as unknown as Record<string, unknown>)) }, shardsRefreshFlag),
+);
+
+/**
  * #217 c3b's re-run in workerd (test/rerun.test.ts): 2 shards of `AUTH_RERUN` (requests with `x-auth: rerun`), the test
  * config with organization teams and SSO (IdP-initiated SAML; the test adds its providers to `RERUN_SSO`, the plugin's
  * `defaultSSO`, before the shards boot).
@@ -564,6 +601,9 @@ export default {
   async fetch(request: Request, _env: unknown, ctx: ExecutionContext) {
     const which = request.headers.get("x-auth");
     if (which === "feed") return (await feedAuthOf(request.headers.get("x-feed-name") ?? "auth").fetch(request)) ?? new Response("not found", { status: 404 });
+    if (which === "shards-refresh" || which === "shards-refresh-lazy") {
+      return (await (which === "shards-refresh" ? shardsRefreshAuth : shardsRefreshLazy).fetch(request, undefined, ctx)) ?? new Response("not found", { status: 404 });
+    }
     if (which === "feed-worker" || which === "feed-worker-lazy") {
       const w = feedWorkerOf(request.headers.get("x-feed-name") ?? "auth");
       return (await (which === "feed-worker" ? w.full : w.lazy).fetch(request, undefined, ctx)) ?? new Response("not found", { status: 404 });
@@ -608,6 +648,21 @@ export default {
       } catch (e) {
         return Response.json({ ok: false, name: (e as Error).name, message: (e as Error).message });
       }
+    }
+    if (url.pathname === "/__test/shards-refresh-deliver") {
+      // `?shard=k[&isolate=name]`, the request's own path and method in `x-deliver-path` and `x-deliver-method` (#217 c4b).
+      const k = Number(url.searchParams.get("shard"));
+      const method = request.headers.get("x-deliver-method") ?? "POST";
+      const forward = new Request(new URL(request.headers.get("x-deliver-path")!, url), { method, headers: request.headers, body: method === "GET" ? null : await request.arrayBuffer() });
+      forward.headers.delete("x-deliver-path");
+      forward.headers.delete("x-deliver-method");
+      forward.headers.set("x-ember-auth-shard", String(k));
+      const paths = shardsRefreshPaths(url.searchParams.get("isolate") ?? undefined);
+      const res = await paths.send(forward, k, env as unknown as Record<string, unknown>, ctx, undefined);
+      // The shard's path's counters after it, for the test to read.
+      const out = new Response(res.body, res);
+      out.headers.set("x-test-stats", JSON.stringify(paths.pathOf(k).stats));
+      return out;
     }
     if (url.pathname === "/whoami") {
       const r = await a.verifyRequestDetailed(request, { sensitive: url.searchParams.has("sensitive") });
