@@ -372,12 +372,15 @@ const shardsFlag = { shards: 4, placeKey: SHARDS_PLACE_KEY, locationHint: "weur"
 export const DIRECTORY_USER_HOOK = Symbol.for("ember.test.directoryUserHook");
 export const DIRECTORY_DELIVER_HOOK = Symbol.for("ember.test.directoryDeliverHook");
 const testHooks = globalThis as unknown as Record<symbol, ((a: unknown) => unknown) | undefined>;
+export const SHARDS_GOOGLE_CLIENT_ID = "ember-shards.apps.googleusercontent.com";
 const shardsConfig = defineAuth((e) => {
   const c = resolveAuthConfig(config, e as Record<string, unknown>) as EmberAuthConfig;
   const create = c.databaseHooks?.user?.create;
   return {
     ...c,
     plugins: (c.plugins ?? []).map((p) => (p.id === "api-key" ? emberApiKey({ enableSessionForAPIKeys: true }) : p)),
+    // #217 c3a's OAuth callbacks across shards (test/router.test.ts): Google's token endpoint is faked there.
+    socialProviders: { ...c.socialProviders, google: { clientId: SHARDS_GOOGLE_CLIENT_ID, clientSecret: "shards-google-secret" } },
     databaseHooks: {
       ...c.databaseHooks,
       user: {
