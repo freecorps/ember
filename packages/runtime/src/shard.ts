@@ -1861,6 +1861,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private pullLive(p: Puller): boolean {
     const tables = p.tables;
+    // Every live function is recorded (not only the first): after a hibernation each one's dormant subscriptions count.
+    let live = false;
     for (const e of this.queries.values()) {
       if (!e.subs.size || !e.readSet?.some((r) => tables.includes(r.table))) continue;
       const fns = this.pullFns();
@@ -1868,8 +1870,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         fns.add(e.fn);
         this.setMeta("pull_fns", JSON.stringify([...fns]));
       }
-      return true;
+      live = true;
     }
+    if (live) return true;
     if (this.dormant.size) {
       const fns = this.pullFns();
       if (fns.size) for (const d of this.dormant.values()) if (fns.has(d.fn)) return true;

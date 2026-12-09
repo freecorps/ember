@@ -98,6 +98,7 @@ function targetWorld(storage: DurableObjectStorage, heads: () => HeadSource, now
   const sql = (q: string, ...p: Array<string | number | null>) => driver.exec(q, ...p).rows as Array<Record<string, unknown>>;
   const apply = async (pull: ReplicaPull) => {
     t.calls++;
+    if (t.failApply) return { ok: false as const, error: { code: "ValidationError", message: "a refused row (test)" } };
     try {
       return { ok: true as const, value: driver.transaction(() => engine.runMutation(APPLY, { source: SRC, pull }).value) };
     } catch (e) {
@@ -105,13 +106,19 @@ function targetWorld(storage: DurableObjectStorage, heads: () => HeadSource, now
     }
   };
   const errors: unknown[] = [];
-  const make = () => new Puller({ heads, db: driver, group: g, apply, keepAlive: () => undefined, report: (e) => void errors.push(e), now, ...(before ? { beforeApply: before } : {}) });
+  /** For each report, whether the applier failed (true) or a read (false). */
+  const kinds: boolean[] = [];
+  const make = () =>
+    new Puller({ heads, db: driver, group: g, apply, keepAlive: () => undefined, report: (e, applier) => void (errors.push(e), kinds.push(applier)), now, ...(before ? { beforeApply: before } : {}) });
   const t = {
     driver,
     g,
     errors,
+    kinds,
     /** Applier calls so far. */
     calls: 0,
+    /** Every applier call fails as a refused row would. */
+    failApply: false,
     puller: null as unknown as Puller,
     sql,
     apply,
@@ -431,6 +438,27 @@ describe("pulling end to end (§6, §16)", () => {
     await s.check();
     expect(await s.inB(() => s.t.held())).toEqual({ tl: h.tl, g, seq: seq + 1 });
     expect(await s.inB(() => s.t.rows())).toEqual(new Map());
+  });
+
+  it("each kind of failure is reported once per object instance: an R2 failure never hides a later applier failure", async () => {
+    const s = await scene();
+    await s.inA(() => s.w.put("rates", { base: "EUR", rate: 1 }));
+    await s.publish();
+    const real = s.w.bucket.get.bind(s.w.bucket);
+    s.w.bucket.get = async () => {
+      throw new Error("r2: 503");
+    };
+    await s.check();
+    expect(s.t.kinds).toEqual([false]);
+    s.w.bucket.get = real;
+    s.t.failApply = true;
+    for (let i = 0; i < 3; i++) await s.check();
+    expect(s.t.kinds).toEqual([false, true]);
+    expect(s.t.puller.stats.failures).toBe(4);
+    s.t.failApply = false;
+    await s.check();
+    await expectConverged(s);
+    expect(s.t.kinds).toEqual([false, true]);
   });
 
   it("a failing R2: the target keeps its copy and retries after min(staleness, backoff) — exact head GETs", async () => {

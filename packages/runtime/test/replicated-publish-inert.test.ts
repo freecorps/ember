@@ -6,7 +6,7 @@
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defineSchema, defineShard, defineTable, mutation, query, v, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
-import { setEmberConfig } from "../src/config.ts";
+import { appEnv, setEmberConfig } from "../src/config.ts";
 import { REPLICAS_TEST_FLAG } from "../src/replicated-publish.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { appWithoutScreens } from "./components-app.ts";
@@ -52,6 +52,26 @@ beforeAll(async () => {
   }
 });
 afterAll(() => setEmberConfig(config));
+
+describe("appEnv (D-r18): the env app code sees", () => {
+  it("never shows EMBER_REPLICAS, and stays a live view of the env it covers", () => {
+    const plain: Record<string, unknown> = { A: 1 };
+    expect(appEnv(plain)).toBe(plain);
+    const bound: Record<string, unknown> = { A: 1, EMBER_REPLICAS: {} };
+    const seen = appEnv(bound);
+    expect(seen.EMBER_REPLICAS).toBeUndefined();
+    expect("EMBER_REPLICAS" in seen).toBe(false);
+    expect(Object.keys(seen)).toEqual(["A"]);
+    expect({ ...seen }).toEqual({ A: 1 });
+    expect(Object.getOwnPropertyDescriptor(seen, "EMBER_REPLICAS")).toBeUndefined();
+    // Changed in place after the first call: the same view, current, still without the bucket.
+    bound.B = 2;
+    bound.EMBER_REPLICAS = { other: true };
+    expect(appEnv(bound)).toBe(seen);
+    expect({ ...appEnv(bound) }).toEqual({ A: 1, B: 2 });
+    expect(appEnv(bound).EMBER_REPLICAS).toBeUndefined();
+  });
+});
 
 describe("without the test flag (the build that ships)", () => {
   it("has the flag off and the binding present", () => {

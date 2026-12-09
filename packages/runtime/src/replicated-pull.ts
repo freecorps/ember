@@ -245,7 +245,8 @@ export class Puller {
   /** The next check reads the head from R2 (after a missing or corrupt object, §6.5). */
   private uncachedNext = false;
   private running: { p: Promise<void>; startedReal: number } | null = null;
-  private reported = false;
+  /** Which kinds of failure were reported (true: the applier's, false: a read's). */
+  private readonly reported = new Set<boolean>();
   readonly stats: PullStats = { checks: 0, current: 0, applied: 0, switches: 0, failures: 0, splits: 0 };
 
   constructor(o: PullerOptions) {
@@ -335,9 +336,11 @@ export class Puller {
       this.stats.failures++;
       this.retryAt = this.now() + Math.min(this.staleness, backoff(this.failures));
       if (e instanceof MissingObject) this.uncachedNext = true;
-      if (!this.reported) {
-        this.reported = true;
-        this.o.report(e, e instanceof ApplierError);
+      // Each kind once per object instance: an R2 failure (logged) never hides a later applier failure (reported).
+      const applier = e instanceof ApplierError;
+      if (!this.reported.has(applier)) {
+        this.reported.add(applier);
+        this.o.report(e, applier);
       }
     }
   }

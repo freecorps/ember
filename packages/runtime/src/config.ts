@@ -263,18 +263,23 @@ export interface EmberEnv {
 }
 
 const appEnvs = new WeakMap<object, Record<string, unknown>>();
+const INTERNAL_BINDINGS: ReadonlySet<PropertyKey> = new Set(["EMBER_REPLICAS"]);
+const hideInternal: ProxyHandler<Record<string, unknown>> = {
+  get: (t, k, r) => (INTERNAL_BINDINGS.has(k) ? undefined : Reflect.get(t, k, r)),
+  has: (t, k) => !INTERNAL_BINDINGS.has(k) && Reflect.has(t, k),
+  ownKeys: (t) => Reflect.ownKeys(t).filter((k) => !INTERNAL_BINDINGS.has(k)),
+  getOwnPropertyDescriptor: (t, k) => (INTERNAL_BINDINGS.has(k) ? undefined : Reflect.getOwnPropertyDescriptor(t, k)),
+};
 
 /**
  * The env app and component code sees (`ctx.env`, `onError`'s): the runtime's internal bindings left out. One `put` of
- * `EMBER_REPLICAS`' head would rewrite every target's replicated tables, so no action may hold it (D-r18, m6).
+ * `EMBER_REPLICAS`' head would rewrite every target's replicated tables, so no action may hold it (D-r18, m6). A live
+ * view over `env` (memoized per object), so a binding set or changed on it later is seen, and the internal one never.
  */
 export function appEnv(env: Record<string, unknown>): Record<string, unknown> {
   if (env.EMBER_REPLICAS === undefined) return env;
   let out = appEnvs.get(env);
-  if (!out) {
-    const { EMBER_REPLICAS: _internal, ...rest } = env;
-    appEnvs.set(env, (out = rest));
-  }
+  if (!out) appEnvs.set(env, (out = new Proxy(env, hideInternal)));
   return out;
 }
 

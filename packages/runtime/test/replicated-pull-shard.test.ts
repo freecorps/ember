@@ -361,8 +361,13 @@ describe("targets pull under the test flag", () => {
         const live = self.pullLive(self.pullerMemo);
         return { live, pullAt: self.pullerMemo.alarmAt(live), checkedAt: self.pullerMemo.checkedAt, alarm: await s.storage.getAlarm() };
       });
+    c.send({ t: "sub", qid: 3, fn: "t:view", args: {} });
+    await c.waitFor(is("snap", (m) => m.qid === 3));
     const a = await armed();
     expect(a.live).toBe(true);
+    // Every live function is recorded for after a hibernation, not only the first one found.
+    const fns = await runInDurableObject(stub(t), (i: Shard) => JSON.parse((i as unknown as { getMeta(k: string): string | null }).getMeta("pull_fns") ?? "[]") as string[]);
+    expect(fns.sort()).toEqual(["t:rates", "t:view"]);
     expect(a.pullAt).toBe(a.checkedAt! + STALENESS_MS);
     // The shard's alarm is the earliest of its candidates, the pull's among them.
     expect(a.alarm).not.toBeNull();
@@ -376,6 +381,7 @@ describe("targets pull under the test flag", () => {
     await c.waitFor(is("patch", () => true));
     expect(await q<string[]>(t, "t:rates")).toContain("SEK=4");
     c.send({ t: "unsub", qid: 1 });
+    c.send({ t: "unsub", qid: 3 });
     c.send({ t: "sub", qid: 2, fn: "t:notes", args: {} });
     await c.waitFor(is("snap", (m) => m.qid === 2));
     // A subscription to other tables only arms nothing.
