@@ -108,91 +108,149 @@ export interface HeadRead {
   head: Head | null;
   /** When the R2 read behind it started: the head is no older than that. */
   readAt: number;
-  /** Read from R2 by this isolate (by this call or one it joined), not served by the Cache API. */
+  /** Read from R2 by this isolate during the asking check (begun at or after its start), never a memo or cache hit. */
   uncached: boolean;
 }
 
-/** The head as one isolate sees it: the memo, its single-flight, and the pacing of a failing R2 (gotcha 10). */
+/** A head GET slower than this fails (§6.5 "fails or times out"), and frees the isolate's shared read (review A2). */
+export const HEAD_GET_TIMEOUT_MS = 5_000;
+/** An object GET (a delta, a snapshot chunk) slower than this fails the check. */
+export const OBJECT_GET_TIMEOUT_MS = 30_000;
+
+/** `p`, or a rejection after `ms` (the timer cleared either way). */
+async function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([p, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`replicated tables: ${what} timed out after ${ms} ms`)), ms)))]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+type Flight = { head: Head | null; readAt: number; r2: boolean };
+type Decoded = { lines: ObjectLine[]; bytes: number };
+
+/**
+ * The head and the objects as one isolate sees them: the memo, one shared read (the cache lookup and the R2 GET behind
+ * it), the pacing of a failing R2 (gotcha 10), objects shared per key while in flight, and one switch at a time.
+ */
 export class HeadSource {
-  private memo: { head: Head | null; readAt: number; r2: boolean } | null = null;
-  private inflight: Promise<HeadRead> | null = null;
+  private memo: Flight | null = null;
+  private inflight: Promise<Flight> | null = null;
   private failures = 0;
   private retryAt = 0;
   private lastError: unknown = null;
+  private readonly objects = new Map<string, Promise<Decoded | null>>();
+  private window: { key: string; n: number; share: Map<string, Promise<Decoded | null>>; done: Promise<void>; release: () => void } | null = null;
   /** R2 GETs of the head this isolate made (C4's counter). */
   gets = 0;
   /** Heads the cache layer served this isolate. */
   cacheHits = 0;
+  /** R2 GETs of objects this isolate made, by key. */
+  readonly objectGets = new Map<string, number>();
+  /** The most switches this isolate ran at once (all to one snapshot, review A3). */
+  maxSwitching = 0;
 
   constructor(
     readonly bucket: ReplicaBucket,
     readonly cache: HeadCacheLayer | null = null,
+    readonly timeouts: { head: number; object: number } = { head: HEAD_GET_TIMEOUT_MS, object: OBJECT_GET_TIMEOUT_MS },
   ) {}
 
   /**
-   * A head no older than `ttl`: the memo, then the cache layer, then R2. With `since`, a head this isolate read from R2
-   * at or after `since` (an uncached read: R2 is authoritative for lineages, §6.2).
+   * The head for a check that began at `t0`: one no older than `ttl` (the memo, then the cache layer, then R2), or with
+   * `fresh` one read from R2 at or after `t0`. **`uncached` only for an R2 read begun at or after `t0`** (review A1): a
+   * memo hit from an earlier read (another check's, up to `ttl` old) and a Cache API hit are cached reads, so a lower
+   * gen they show is re-read before it is adopted, and a head below the copy counts no split (§6.2).
    */
-  async read(now: () => number, ttl: number, since: number | null = null): Promise<HeadRead> {
+  async read(now: () => number, ttl: number, t0: number, fresh = false): Promise<HeadRead> {
+    const usable = (f: Flight) => (fresh ? f.r2 && f.readAt >= t0 : now() - f.readAt < ttl);
+    const out = (f: Flight): HeadRead => ({ head: f.head, readAt: f.readAt, uncached: f.r2 && f.readAt >= t0 });
     for (;;) {
-      const m = this.memo;
-      if (m && (since === null ? now() - m.readAt < ttl : m.r2 && m.readAt >= since)) return { head: m.head, readAt: m.readAt, uncached: m.r2 };
+      if (this.memo && usable(this.memo)) return out(this.memo);
       if (this.inflight) {
-        const r = await this.inflight;
-        if (since === null ? now() - r.readAt < ttl : r.readAt >= since) return r;
+        const f = await this.inflight;
+        if (usable(f)) return out(f);
         continue;
       }
-      if (since === null && this.cache) {
-        const c = await this.cache.getHead().catch(() => null);
-        // The entry's own read time decides (D-r8, R-r1), never `Expires`; and an entry older than what this isolate
-        // already holds never replaces it (the memo stays in front).
-        if (c && now() - c.readAt < ttl && (!this.memo || c.readAt >= this.memo.readAt)) {
-          const head = c.text === null ? null : parseHead(c.text);
-          this.memo = { head, readAt: c.readAt, r2: false };
-          this.cacheHits++;
-          return { head, readAt: c.readAt, uncached: false };
-        }
-        if (this.inflight) continue;
-      }
+      const viaCache = !fresh && !!this.cache;
       // A failing R2 is read again at most once per backoff, by one of this isolate's targets.
-      if (now() < this.retryAt) throw this.lastError;
-      const p = this.fromR2(now, ttl);
-      this.inflight = p;
-      try {
-        return await p;
-      } finally {
+      if (!viaCache && now() < this.retryAt) throw this.lastError;
+      const p: Promise<Flight> = (viaCache ? this.fromCacheOrR2(now, ttl) : this.fromR2(now, ttl)).finally(() => {
         if (this.inflight === p) this.inflight = null;
-      }
+      });
+      this.inflight = p;
+      const f = await p;
+      if (usable(f)) return out(f);
     }
   }
 
-  private async fromR2(now: () => number, ttl: number): Promise<HeadRead> {
+  /** The colo's entry when fresh and not older than the memo (D-r8, R-r1), else R2: one shared read either way (N3). */
+  private async fromCacheOrR2(now: () => number, ttl: number): Promise<Flight> {
+    const c = await this.cache!.getHead().catch(() => null);
+    // The entry's own read time decides, never `Expires`; an entry older than what this isolate holds never replaces it.
+    if (c && now() - c.readAt < ttl && (!this.memo || c.readAt >= this.memo.readAt)) {
+      let head: Head | null = null;
+      try {
+        head = c.text === null ? null : parseHead(c.text);
+      } catch {
+        return this.fromR2(now, ttl); // a corrupt entry: R2
+      }
+      this.memo = { head, readAt: c.readAt, r2: false };
+      this.cacheHits++;
+      return this.memo;
+    }
+    if (now() < this.retryAt) throw this.lastError;
+    return this.fromR2(now, ttl);
+  }
+
+  private async fromR2(now: () => number, ttl: number): Promise<Flight> {
     const readAt = now();
     this.gets++;
     let text: string | null;
+    let head: Head | null;
     try {
-      const o = await this.bucket.get(HEAD_KEY);
-      text = o ? await o.text() : null;
+      text = await withTimeout(
+        (async () => {
+          const o = await this.bucket.get(HEAD_KEY);
+          return o ? await o.text() : null;
+        })(),
+        this.timeouts.head,
+        "the head's GET",
+      );
+      // Parsed inside: a corrupt head is a failed read, paced like one (review A10).
+      head = text === null ? null : parseHead(text);
     } catch (e) {
       this.failures++;
       this.lastError = e;
       this.retryAt = readAt + backoff(this.failures);
       throw e;
     }
-    const head = text === null ? null : parseHead(text);
     this.failures = 0;
-    if (!this.memo || this.memo.readAt <= readAt) this.memo = { head, readAt, r2: true };
+    const f: Flight = { head, readAt, r2: true };
+    if (!this.memo || this.memo.readAt <= readAt) this.memo = f;
     // Off the single-flight: the readers waiting on this read do not wait for the cache's put too.
     if (this.cache) void this.cache.putHead(text, readAt, ttl).catch(() => undefined);
-    return { head, readAt, uncached: true };
+    return f;
   }
 
   /**
-   * An immutable object, decoded and checked against its SHA-256: the cache layer, then R2 (null: missing from R2).
-   * A cached copy that fails the check is deleted and read again from R2 in the same call, never served again; only a
-   * copy that passed it is put in the cache. `fresh`: R2 only (the check after a missing or corrupt object).
+   * An immutable object, decoded and checked against its SHA-256 (null: missing from R2), shared by the isolate's
+   * targets while in flight: one GET and one decoded copy per key (review A3; the lines are read-only). The cache
+   * layer first; a cached copy that fails the check is deleted and read again from R2 in the same call, never served
+   * again (A9); only a copy that passed it is put in the cache. `fresh`: R2 only (the check after a missing object).
    */
-  async object(ref: ObjectRef, fresh = false): Promise<{ lines: ObjectLine[]; bytes: number } | null> {
+  object(ref: ObjectRef, fresh = false): Promise<Decoded | null> {
+    const k = `${fresh ? "r2" : "any"}\0${ref.key}`;
+    let p = this.objects.get(k);
+    if (!p) {
+      p = this.loadObject(ref, fresh).finally(() => this.objects.delete(k));
+      this.objects.set(k, p);
+    }
+    return p;
+  }
+
+  private async loadObject(ref: ObjectRef, fresh: boolean): Promise<Decoded | null> {
     const hit = this.cache && !fresh ? await this.cache.getObject(ref.key).catch(() => null) : null;
     if (hit) {
       try {
@@ -201,10 +259,17 @@ export class HeadSource {
         await this.cache!.deleteObject(ref.key).catch(() => undefined);
       }
     }
-    const o = await this.bucket.get(ref.key);
-    if (!o) return null;
-    const body = await o.arrayBuffer();
-    let decoded: { lines: ObjectLine[]; bytes: number };
+    this.objectGets.set(ref.key, (this.objectGets.get(ref.key) ?? 0) + 1);
+    const body = await withTimeout(
+      (async () => {
+        const o = await this.bucket.get(ref.key);
+        return o ? await o.arrayBuffer() : null;
+      })(),
+      this.timeouts.object,
+      `the GET of ${ref.key}`,
+    );
+    if (!body) return null;
+    let decoded: Decoded;
     try {
       decoded = await decodeObjectSized(body, ref.sha256);
     } catch (e) {
@@ -214,7 +279,34 @@ export class HeadSource {
     return decoded;
   }
 
+  /**
+   * Runs a switch (a catch-up carrying the snapshot `key`) while no switch to another snapshot runs in this isolate
+   * (review A3). Switches to the same snapshot run together and share its decoded chunks (`share`, kept until the last
+   * of them ends), so an isolate holds at most one decoded snapshot (≤ the cap, D-r11) whatever the number of its
+   * targets switching, and fetches each chunk once per window.
+   */
+  async exclusive<T>(key: string, fn: (share: Map<string, Promise<Decoded | null>>) => Promise<T>): Promise<T> {
+    while (this.window && this.window.key !== key) await this.window.done;
+    if (!this.window) {
+      let release!: () => void;
+      const done = new Promise<void>((r) => (release = r));
+      this.window = { key, n: 0, share: new Map(), done, release };
+    }
+    const w = this.window;
+    w.n++;
+    this.maxSwitching = Math.max(this.maxSwitching, w.n);
+    try {
+      return await fn(w.share);
+    } finally {
+      if (--w.n === 0) {
+        this.window = null;
+        w.release();
+      }
+    }
+  }
 }
+
+class MissingObject extends Error {}
 
 let isolateHeads: { binding: object; source: HeadSource } | null = null;
 
@@ -315,8 +407,6 @@ export interface PullStats {
   splits: number;
 }
 
-class MissingObject extends Error {}
-
 /** A target's puller (one per object instance). */
 export class Puller {
   private readonly o: PullerOptions;
@@ -331,6 +421,7 @@ export class Puller {
   /** The next check reads the head from R2 (after a missing or corrupt object, §6.5). */
   private uncachedNext = false;
   private running: { p: Promise<void>; startedReal: number } | null = null;
+  private brokenLogged = false;
   /** Which kinds of failure were reported (true: the applier's, false: a read's). */
   private readonly reported = new Set<boolean>();
   readonly stats: PullStats = { checks: 0, current: 0, applied: 0, switches: 0, failures: 0, splits: 0 };
@@ -384,7 +475,12 @@ export class Puller {
     const run = {
       p: this.runCheck().finally(() => {
         if (this.running === run) this.running = null;
-        this.o.settled?.();
+        // A failing re-arm never fails the requests waiting on this check (nor leaves the waitUntil rejected).
+        try {
+          this.o.settled?.();
+        } catch (e) {
+          this.o.report(e, false);
+        }
       }),
       startedReal: Date.now(),
     };
@@ -404,10 +500,10 @@ export class Puller {
       const heads = this.o.heads();
       // After a missing or corrupt object, this check reads the head and the objects from R2 (§6.5).
       const fresh = this.uncachedNext;
-      let read = await heads.read(this.now, this.headTtl, fresh ? t0 : null);
+      let read = await heads.read(this.now, this.headTtl, t0, fresh);
       let plan = decide(read, this.held(), this.o.group.g);
       if (plan.kind === "reread") {
-        read = await heads.read(this.now, this.headTtl, t0);
+        read = await heads.read(this.now, this.headTtl, t0, true);
         plan = decide(read, this.held(), this.o.group.g);
       }
       this.uncachedNext = false;
@@ -416,8 +512,16 @@ export class Puller {
         console.error("ember: replicated tables: R2's head of this shard's lineage is below its copy (a split history of global:main?)");
       }
       if (plan.kind === "current") this.stats.current++;
+      // A head whose deltas do not chain from its own snapshot (never written, I2): every check would load the snapshot
+      // and make no progress; said once per object instance.
+      if (plan.kind === "apply" && plan.snapshot && plan.to < read.head!.groups[plan.g]!.seq && !this.brokenLogged) {
+        this.brokenLogged = true;
+        console.error(`ember: replicated tables: R2's head of this shard's group has no delta chain from its snapshot at ${plan.snapshot.seq}`);
+      }
       // A plan the copy changed under (§6.4's re-validation) is not a failure: the next request checks again.
-      this.checkedAt = plan.kind === "apply" && !(await this.catchUp(heads, plan, fresh)) ? null : t0;
+      // A switch waits for the isolate's other switches (review A3); the applier re-validates the plan when it runs.
+      const caught = plan.kind !== "apply" || (await (plan.snapshot ? heads.exclusive(snapshotKey(plan), (share) => this.catchUp(heads, plan, fresh, share)) : this.catchUp(heads, plan, fresh)));
+      this.checkedAt = caught ? t0 : null;
       this.failures = 0;
     } catch (e) {
       this.failures++;
@@ -437,9 +541,21 @@ export class Puller {
    * Fetches and applies a plan: one applier call per `ATOMIC_BYTES` of deltas, the snapshot in the first (§6.3, §6.4).
    * False: the applier found the plan stale (nothing more applied).
    */
-  private async catchUp(heads: HeadSource, plan: Extract<PullPlan, { kind: "apply" }>, fresh: boolean): Promise<boolean> {
-    const fetch = async (ref: ObjectRef): Promise<{ lines: ObjectLine[]; bytes: number }> => {
-      const o = await heads.object(ref, fresh);
+  private async catchUp(heads: HeadSource, plan: Extract<PullPlan, { kind: "apply" }>, fresh: boolean, share?: Map<string, Promise<Decoded | null>>): Promise<boolean> {
+    const load = (ref: ObjectRef): Promise<Decoded | null> => {
+      if (!share) return heads.object(ref, fresh);
+      const k = `${fresh ? "r2" : "any"}\0${ref.key}`;
+      let p = share.get(k);
+      if (!p) {
+        p = heads.object(ref, fresh);
+        share.set(k, p);
+        // A failed read is not shared with the switches that come later in the window.
+        p.catch(() => share.get(k) === p && share.delete(k));
+      }
+      return p;
+    };
+    const fetch = async (ref: ObjectRef): Promise<Decoded> => {
+      const o = await load(ref);
       if (!o) throw new MissingObject(`replicated tables: ${ref.key} is missing from R2`);
       return o;
     };
@@ -477,7 +593,11 @@ export class Puller {
         const o = await fetch(d);
         if ((buf.length || snapshot) && bytes + o.bytes > ATOMIC_BYTES) await flush();
         bytes += o.bytes;
-        for (const l of o.lines) buf.push({ seq: l.s ?? d.to, table: l.t, id: l.id, op: l.op, ...(l.doc ? { doc: l.doc } : {}) });
+        for (const l of o.lines) {
+          // Every delta line carries its seq (`deltaLine`); without it rows would share one and all but the first be lost.
+          if (typeof l.s !== "number") throw new MissingObject(`replicated tables: ${d.key} has a line without its seq`);
+          buf.push({ seq: l.s, table: l.t, id: l.id, op: l.op, ...(l.doc ? { doc: l.doc } : {}) });
+        }
         last = d.to;
       }
       await flush();
@@ -490,6 +610,9 @@ export class Puller {
 }
 
 class StalePlan extends Error {}
+
+/** A snapshot's identity in an isolate's switch window: its lineage, group and seq. */
+const snapshotKey = (p: Extract<PullPlan, { kind: "apply" }>): string => `${p.tl[0]}/${p.tl[1]}/${p.g}/${p.snapshot!.seq}`;
 
 /** The applier refused the call (a malformed row, a document the schema refuses): it rolled back entirely (§6.5). */
 export class ApplierError extends Error {

@@ -5,11 +5,11 @@
 // publisher's own tests do. The Shard's wiring (requests, the live-subscription alarm, the wait, C2 and C4 on
 // Miniflare's R2): replicated-pull-shard.test.ts.
 import { runInDurableObject } from "cloudflare:test";
-import { coalesceReplicaRows, createEngine, readReplicaPull, readReplicaStatus, replicaApplyFunction, replicatedGroupOf, replicatedSnapshot, type Engine, type ReplicaPull, type ReplicaRow } from "@freecorps/ember-server";
+import { coalesceReplicaRows, createEngine, readReplicaPull, readReplicaStatus, replicaApplyFunction, replicatedGroupOf, replicatedSnapshot, type Engine, type ReplicaPull, type ReplicaRow, type ReplicatedGroup, type SqlDriver } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { DoSqlDriver } from "../src/index.ts";
-import { HEAD_KEY, type Head, type HeadGroup, type Publisher } from "../src/replicated-publish.ts";
-import { cacheApiLayer, replicasCacheKeys, decide, HEAD_TTL_MS, HeadSource, Puller, STALENESS_MS, type HeadCacheLayer, type HeadRead, type Held, type PullPlan } from "../src/replicated-pull.ts";
+import { encodeLine, encodeObject, HEAD_KEY, type DeltaRef, type Head, type HeadGroup, type ObjectLine, type Publisher, type ReplicaBucket } from "../src/replicated-publish.ts";
+import { cacheApiLayer, replicasCacheKeys, decide, HEAD_TTL_MS, HeadSource, Puller, STALENESS_MS, type HeadCacheLayer, type HeadRead, type Held, type PullApplyOutcome, type PullPlan } from "../src/replicated-pull.ts";
 import { stringify } from "../src/wire.ts";
 import { box, functions, schema, world, type World } from "./replicated-fixtures.ts";
 
@@ -107,6 +107,289 @@ describe("the decision table (§6.2)", () => {
   });
 });
 
+// ------------------------------------------------------------------------------------------------ one isolate's reads
+
+/** An in-memory R2 as one isolate reads it: GETs counted per key; a key in `hang` never answers. */
+function fakeR2() {
+  const r = { objects: new Map<string, string | Uint8Array>(), gets: new Map<string, number>(), hang: new Set<string>() };
+  const bytes = (v: string | Uint8Array) => (typeof v === "string" ? new TextEncoder().encode(v) : v);
+  const bucket: ReplicaBucket = {
+    get: (k) => {
+      r.gets.set(k, (r.gets.get(k) ?? 0) + 1);
+      if (r.hang.has(k)) return new Promise(() => {});
+      const v = r.objects.get(k);
+      if (v === undefined) return Promise.resolve(null);
+      return Promise.resolve({ etag: "e", text: async () => new TextDecoder().decode(bytes(v)), arrayBuffer: async () => bytes(v).slice().buffer as ArrayBuffer });
+    },
+    head: async () => null,
+    put: async () => null,
+    delete: async () => {},
+  };
+  return { r, bucket, gets: (k: string) => r.gets.get(k) ?? 0 };
+}
+/** A head of one lineage whose groups each hold a snapshot (no deltas), as the publisher writes it. */
+async function snapshotHead(tl: [number, string], groups: Record<string, { seq: number; key: string; rows: ObjectLine[] }>) {
+  const out: Head = { v: 1, tl, seq: 0, at: 0, put: "p", groups: {} };
+  const objects = new Map<string, Uint8Array>();
+  for (const [g, s] of Object.entries(groups)) {
+    const { body, sha256 } = await encodeObject(s.rows.map(encodeLine).join("\n"));
+    objects.set(s.key, body);
+    out.seq = Math.max(out.seq, s.seq);
+    out.groups[g] = { set: g, kinds: ["org"], seq: s.seq, base: s.seq, snap: { seq: s.seq, rows: s.rows.length, chunks: [{ key: s.key, bytes: body.length, sha256 }] }, deltas: [], retainFrom: s.seq, older: [] };
+  }
+  return { head: out, objects };
+}
+/** A target with no copy (its pull row absent), whose applier calls go to `apply`. */
+function bareTarget(heads: HeadSource, g: string, clock: () => number, apply: (p: ReplicaPull) => Promise<PullApplyOutcome>, o: { waitMs?: number } = {}) {
+  const t = { settled: 0, reports: [] as unknown[] };
+  const puller = new Puller({
+    heads: () => heads,
+    db: { exec: () => ({ rows: [] }) } as unknown as Pick<SqlDriver, "exec">,
+    group: { g, set: g, kinds: ["org"], tables: ["rates"] } as unknown as ReplicatedGroup,
+    apply,
+    keepAlive: () => {},
+    settled: () => void t.settled++,
+    report: (e) => void t.reports.push(e),
+    now: clock,
+    waitMs: o.waitMs ?? 10_000,
+  });
+  return Object.assign(t, { puller });
+}
+const applied = async (): Promise<PullApplyOutcome> => ({ ok: true, value: { seq: 0, applied: 1, skipped: 0 } });
+
+describe("one isolate's reads (review A)", () => {
+  it("A1: only an R2 read made during the check is uncached: a memo hit from an earlier read re-reads a lower gen first", async () => {
+    // The reviewer's probe: this isolate read gen 3 from R2; global:main restored, gen 4 published; a target already on
+    // gen 4 (switched in another isolate, then re-created here) checks 1 s later. The memo's gen 3 must not move it back.
+    const { r, bucket, gets } = fakeR2();
+    const h = (tl: [number, string]) => JSON.stringify(head(tl, group({ seq: 6, base: 6, retainFrom: 6, deltas: [], older: [] })));
+    r.objects.set(HEAD_KEY, h([3, "old"]));
+    let now = 1_000_000;
+    const clock = () => now;
+    const src = new HeadSource(bucket);
+    expect(await src.read(clock, HEAD_TTL_MS, now)).toMatchObject({ readAt: 1_000_000, uncached: true });
+    r.objects.set(HEAD_KEY, h([4, "new"]));
+    now += 1_000;
+    const t0 = now;
+    const memo = await src.read(clock, HEAD_TTL_MS, t0);
+    expect(memo).toMatchObject({ readAt: 1_000_000, uncached: false });
+    expect(gets(HEAD_KEY)).toBe(1);
+    expect(decide(memo, held([4, "new"], 6), "g")).toEqual({ kind: "reread" });
+    // The re-read goes to R2 (the memo is from before this check) and is adopted: the target is current.
+    const fresh = await src.read(clock, HEAD_TTL_MS, t0, true);
+    expect(fresh).toMatchObject({ readAt: t0, uncached: true });
+    expect(gets(HEAD_KEY)).toBe(2);
+    expect(decide(fresh, held([4, "new"], 6), "g")).toEqual({ kind: "current" });
+    // A Cache API hit is never uncached either, even one filled during this check by another isolate.
+    const { c, layer } = colo();
+    c.head = { text: h([3, "old"]), readAt: t0 + 10 };
+    now = t0 + 20;
+    const viaCache = await new HeadSource(bucket, layer).read(clock, HEAD_TTL_MS, t0);
+    expect(viaCache).toMatchObject({ readAt: t0 + 10, uncached: false });
+    expect(decide(viaCache, held([4, "new"], 6), "g")).toEqual({ kind: "reread" });
+  });
+
+  it("A2: a head GET that never answers times out: the shared read is freed, the checks back off, the alarm stays armed", async () => {
+    // The reviewer's probe: one hung GET used to freeze every check of every target in the isolate, forever.
+    const { r, bucket, gets } = fakeR2();
+    r.hang.add(HEAD_KEY);
+    let now = 1_000_000;
+    const clock = () => now;
+    const src = new HeadSource(bucket, null, { head: 5, object: 5 });
+    const a = bareTarget(src, "g", clock, applied);
+    const b = bareTarget(src, "g", clock, applied);
+    // Both join the one read; it times out; both fail into backoff (1 s), re-armed by `settled`.
+    await Promise.all([a.puller.check(), b.puller.check()]);
+    expect(gets(HEAD_KEY)).toBe(1);
+    expect([a.puller.stats.failures, b.puller.stats.failures]).toEqual([1, 1]);
+    expect([a.settled, b.settled]).toEqual([1, 1]);
+    expect(a.puller.alarmAt(true)).toBe(now + 1_000);
+    expect(String(a.reports[0])).toMatch(/the head's GET timed out after 5 ms/);
+    // Within the isolate's backoff: no GET, still a failure.
+    await b.puller.check();
+    expect(gets(HEAD_KEY)).toBe(1);
+    // R2 answers again: one GET after the backoff, shared by both targets.
+    r.hang.delete(HEAD_KEY);
+    now += 1_000;
+    await Promise.all([a.puller.check(), b.puller.check()]);
+    expect(gets(HEAD_KEY)).toBe(2);
+    expect([a.puller.stats.failures, b.puller.stats.failures]).toEqual([1, 2]);
+    expect(a.puller.checkedAt).toBe(now);
+    expect(a.puller.alarmAt(true)).toBe(now + STALENESS_MS);
+  });
+
+  it("A2: an object GET that never answers times out: the check fails, the next one GETs it again", async () => {
+    const { r, bucket, gets } = fakeR2();
+    const { head: h, objects } = await snapshotHead([1, "x"], { g: { seq: 4, key: "snap/g", rows: [{ t: "rates", id: "a", op: "upsert", doc: { rate: 1 } }] } });
+    r.objects.set(HEAD_KEY, JSON.stringify(h));
+    for (const [k, v] of objects) r.objects.set(k, v);
+    r.hang.add("snap/g");
+    let now = 1_000_000;
+    const clock = () => now;
+    const src = new HeadSource(bucket, null, { head: 5, object: 5 });
+    const pulls: ReplicaPull[] = [];
+    const t = bareTarget(src, "g", clock, async (p) => (pulls.push(p), applied()));
+    await t.puller.check();
+    expect([gets(HEAD_KEY), gets("snap/g"), t.puller.stats.failures, pulls.length]).toEqual([1, 1, 1, 0]);
+    expect(String(t.reports[0])).toMatch(/the GET of snap\/g timed out after 5 ms/);
+    expect(t.puller.alarmAt(true)).toBe(now + 1_000);
+    r.hang.delete("snap/g");
+    now += 1_000;
+    await t.puller.check();
+    expect([gets("snap/g"), t.puller.stats.failures, pulls.length]).toEqual([2, 1, 1]);
+    expect(pulls[0]!.snapshot?.rows).toEqual([{ table: "rates", id: "a", doc: { rate: 1 } }]);
+  });
+
+  it("A3: switches to one snapshot run together on one fetch; a switch to another waits for them (one decoded snapshot)", async () => {
+    const { r, bucket, gets } = fakeR2();
+    const row = (id: string): ObjectLine => ({ t: "rates", id, op: "upsert", doc: { id } });
+    const { head: h, objects } = await snapshotHead([1, "x"], { g1: { seq: 4, key: "snap/g1", rows: [row("a"), row("b")] }, g2: { seq: 7, key: "snap/g2", rows: [row("c")] } });
+    r.objects.set(HEAD_KEY, JSON.stringify(h));
+    for (const [k, v] of objects) r.objects.set(k, v);
+    const clock = () => 1_000_000;
+    const src = new HeadSource(bucket);
+    const log: string[] = [];
+    const gates: Array<() => void> = [];
+    const target = (name: string, g: string) =>
+      bareTarget(src, g, clock, async (p) => {
+        log.push(`${name} apply ${p.snapshot!.seq} (g1 GETs ${gets("snap/g1")}, g2 GETs ${gets("snap/g2")})`);
+        await new Promise<void>((res) => gates.push(res));
+        log.push(`${name} done`);
+        return applied();
+      });
+    const [a, b, c] = [target("a", "g1"), target("b", "g1"), target("c", "g2")];
+    const runs = [a.puller.check(), b.puller.check(), c.puller.check()];
+    for (let i = 0; i < 100 && gates.length < 2; i++) await new Promise((res) => setTimeout(res, 1));
+    // a and b switch together on one GET of g1's chunk; c (g2) has not fetched anything yet.
+    expect(log).toEqual(["a apply 4 (g1 GETs 1, g2 GETs 0)", "b apply 4 (g1 GETs 1, g2 GETs 0)"]);
+    expect(src.maxSwitching).toBe(2);
+    gates.shift()!();
+    await new Promise((res) => setTimeout(res, 5));
+    expect(gets("snap/g2")).toBe(0); // b still holds the window
+    gates.shift()!();
+    for (let i = 0; i < 100 && gates.length < 1; i++) await new Promise((res) => setTimeout(res, 1));
+    gates.shift()!();
+    await Promise.all(runs);
+    expect(log).toEqual(["a apply 4 (g1 GETs 1, g2 GETs 0)", "b apply 4 (g1 GETs 1, g2 GETs 0)", "a done", "b done", "c apply 7 (g1 GETs 1, g2 GETs 1)", "c done"]);
+    expect([gets(HEAD_KEY), gets("snap/g1"), gets("snap/g2")]).toEqual([1, 1, 1]);
+    expect([a, b, c].map((t) => t.puller.stats.switches)).toEqual([1, 1, 1]);
+    // Objects are shared per key in flight outside a switch too: two reads at once, one GET.
+    const ref = h.groups.g2!.snap.chunks[0]!;
+    const [x, y] = await Promise.all([src.object(ref), src.object(ref)]);
+    expect(x).toBe(y);
+    expect(gets("snap/g2")).toBe(2);
+  });
+});
+
+describe("the pull as code, randomized (gotcha 11)", () => {
+  it("memo, decision table and coalescing over two isolates and restores: a copy never moves to a lower gen nor holds a state the source never had", async () => {
+    // The model checks the protocol; this checks the code: the real `HeadSource` memos (two isolates over one fake R2),
+    // `decide` and `coalesceReplicaRows`, with a stand-in for the applier's pull variant (its re-validation included).
+    // Targets move between isolates (an eviction re-creates one anywhere), so a memo from before a restore meets a
+    // target already on the new lineage: the re-read rule (review A1) is what keeps it there.
+    type Rows = Map<string, string>;
+    let seed = 11;
+    const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+    for (let run = 0; run < 150; run++) {
+      const { r, bucket } = fakeR2();
+      let now = 1_000_000;
+      const clock = () => now;
+      const isolates = [new HeadSource(bucket), new HeadSource(bucket)];
+      // The source: its lineage, seq and rows; every state it had, per lineage and seq; the objects' lines.
+      let tl: [number, string] = [1, "l1"];
+      let seq = 0;
+      let rows: Rows = new Map();
+      const had = new Map<string, Rows>();
+      const at = (l: [number, string], s: number) => `${l[0]}/${l[1]}@${s}`;
+      had.set(at(tl, 0), new Map());
+      const lines = new Map<string, ObjectLine[]>();
+      const snaps = new Map<string, Rows>();
+      let snap = { seq: 0, key: "s1@0" };
+      snaps.set(snap.key, new Map());
+      let deltas: DeltaRef[] = [];
+      const publish = () => {
+        const g: HeadGroup = { set: "g", kinds: ["org"], seq, base: snap.seq, snap: { seq: snap.seq, rows: 0, chunks: [{ key: snap.key, bytes: 1, sha256: "x" }] }, deltas, retainFrom: snap.seq, older: [] };
+        r.objects.set(HEAD_KEY, JSON.stringify({ v: 1, tl, seq, at: now, put: `p${now}`, groups: { g } } satisfies Head));
+      };
+      publish();
+      const targets = Array.from({ length: 3 }, () => ({ held: null as Held | null, rows: new Map() as Rows, maxGen: 0 }));
+      const apply = (t: (typeof targets)[number], p: Extract<PullPlan, { kind: "apply" }>) => {
+        const same = !!t.held && t.held.tl[0] === p.tl[0] && t.held.tl[1] === p.tl[1] && t.held.g === p.g;
+        let mark = t.held?.seq ?? 0;
+        let copy = t.rows;
+        if (p.snapshot && !(same && mark >= p.snapshot.seq)) {
+          copy = new Map(snaps.get(p.snapshot.chunks[0]!.key)!);
+          mark = p.snapshot.seq;
+        } else if (!same || mark < p.from) return; // stale: the next check starts over
+        const all: ReplicaRow[] = p.deltas.flatMap((d) => lines.get(d.key)!.map((l) => ({ seq: l.s!, table: l.t, id: l.id, op: l.op, ...(l.doc ? { doc: l.doc } : {}) })));
+        for (const x of coalesceReplicaRows(all, p.from)) {
+          if (x.seq <= mark) continue;
+          if (x.op === "delete") copy.delete(x.id as string);
+          else copy.set(x.id as string, JSON.stringify(x.doc));
+          mark = x.seq;
+        }
+        t.rows = copy;
+        t.held = { tl: p.tl, g: p.g, seq: mark };
+      };
+      for (let step = 0; step < 70; step++) {
+        const e = rnd(10);
+        if (e <= 2) {
+          // A write and its delta.
+          seq++;
+          const id = `r${rnd(4)}`;
+          const line: ObjectLine = rnd(4) === 0 ? { s: seq, t: "rates", id, op: "delete" } : { s: seq, t: "rates", id, op: "upsert", doc: { v: seq } };
+          if (line.op === "delete") rows.delete(id);
+          else rows.set(id, JSON.stringify(line.doc));
+          const key = `d${tl[0]}@${seq}`;
+          lines.set(key, [line]);
+          deltas = [...deltas, { from: seq - 1, to: seq, at: now, key, bytes: 1, sha256: "x" }];
+          had.set(at(tl, seq), new Map(rows));
+          if (rnd(2)) publish();
+        } else if (e === 3) {
+          // Compaction: a new snapshot at the version, older deltas gone.
+          snap = { seq, key: `s${tl[0]}@${seq}` };
+          snaps.set(snap.key, new Map(rows));
+          deltas = [];
+          publish();
+        } else if (e === 4) {
+          // global:main restored to an earlier state of this lineage: a new lineage of a higher gen, its own snapshot.
+          const back = rnd(seq + 1);
+          rows = new Map(had.get(at(tl, back))!);
+          tl = [tl[0] + 1, `l${tl[0] + 1}`];
+          seq = back;
+          had.set(at(tl, seq), new Map(rows));
+          snap = { seq, key: `s${tl[0]}@${seq}` };
+          snaps.set(snap.key, new Map(rows));
+          deltas = [];
+          publish();
+        } else if (e <= 6) {
+          // Short moves (≤ 1.5 s, under `headTtl`): memos and restores overlap, the case review A1 is about.
+          now += rnd(1_500);
+        } else {
+          // A check of a random target in a random isolate, as `Puller.runCheck` reads and decides.
+          const t = targets[rnd(targets.length)]!;
+          const iso = isolates[rnd(2)]!;
+          const t0 = now;
+          let read = await iso.read(clock, HEAD_TTL_MS, t0);
+          let plan = decide(read, t.held, "g");
+          if (plan.kind === "reread") {
+            read = await iso.read(clock, HEAD_TTL_MS, t0, true);
+            plan = decide(read, t.held, "g");
+          }
+          if (plan.kind === "apply") apply(t, plan);
+          if (t.held) {
+            const where = `run ${run} step ${step}: held ${JSON.stringify(t.held)}, source ${JSON.stringify(tl)}@${seq}`;
+            expect(t.held.tl[0], `${where}: moved to a lower gen`).toBeGreaterThanOrEqual(t.maxGen);
+            t.maxGen = t.held.tl[0];
+            expect(had.has(at(t.held.tl, t.held.seq)), `${where}: a state the source never had`).toBe(true);
+            expect(t.rows, where).toEqual(had.get(at(t.held.tl, t.held.seq)));
+          }
+        }
+      }
+    }
+  });
+});
+
 // ------------------------------------------------------------------------------------------------ the head's cache (D-r8)
 
 /** A colo's Cache API entry as `HeadCacheLayer` sees it (in memory, shared by "isolates"), with its reads counted. */
@@ -160,31 +443,33 @@ describe("the head's cache layer (D-r8, R-r1)", () => {
     const clock = () => now;
     const one = new HeadSource(s.w.bucket, layer);
     const two = new HeadSource(s.w.bucket, layer);
-    const fill = await one.read(clock, HEAD_TTL_MS);
+    // Each read is a check of its own, begun now: only an R2 read made during it is `uncached` (review A1).
+    const read = (h: HeadSource) => h.read(clock, HEAD_TTL_MS, now);
+    const fill = await read(one);
     expect(fill).toMatchObject({ readAt: 9_000_000, uncached: true });
     expect(c.head?.readAt).toBe(9_000_000);
     expect(c.headGets).toBe(1); // the fill asked the colo first (empty)
-    // Isolate one: its memo, the cache not asked again.
+    // Isolate one: its memo, the cache not asked again; a read of an earlier check, so not `uncached`.
     now += 2_000;
-    expect(await one.read(clock, HEAD_TTL_MS)).toMatchObject({ readAt: 9_000_000, uncached: true });
+    expect(await read(one)).toMatchObject({ readAt: 9_000_000, uncached: false });
     expect(c.headGets).toBe(1);
     // Isolate two, 2.999 s after the fill's read: the entry, with the fill's read time (not the time of the match).
     now += 999;
-    expect(await two.read(clock, HEAD_TTL_MS)).toMatchObject({ readAt: 9_000_000, uncached: false });
+    expect(await read(two)).toMatchObject({ readAt: 9_000_000, uncached: false });
     expect([one.gets, two.gets, two.cacheHits]).toEqual([1, 0, 1]);
     // 3 s after the fill's read the entry is too old, whatever `Expires` says: R2.
     now += 1;
-    expect(await two.read(clock, HEAD_TTL_MS)).toMatchObject({ readAt: 9_003_000, uncached: true });
+    expect(await read(two)).toMatchObject({ readAt: 9_003_000, uncached: true });
     expect(two.gets).toBe(1);
     // An older entry written late by another isolate: the fresh memo is served, the cache not asked.
     c.head = { text: c.head!.text, readAt: 9_002_500 };
     const asked = c.headGets;
     now += 100;
-    expect(await two.read(clock, HEAD_TTL_MS)).toMatchObject({ readAt: 9_003_000, uncached: true });
+    expect(await read(two)).toMatchObject({ readAt: 9_003_000, uncached: false });
     expect(c.headGets).toBe(asked);
     // Once the memo is headTtl old, that entry is older still: R2.
     now = 9_006_000;
-    expect(await two.read(clock, HEAD_TTL_MS)).toMatchObject({ readAt: 9_006_000, uncached: true });
+    expect(await read(two)).toMatchObject({ readAt: 9_006_000, uncached: true });
     expect(two.gets).toBe(2);
   });
 
@@ -311,7 +596,11 @@ function targetWorld(storage: DurableObjectStorage, heads: () => HeadSource, now
       return out;
     },
     checkpoint: (): Map<string, Array<Record<string, unknown>>> => new Map(sql(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%'`).map((r) => [String(r.name), sql(`SELECT * FROM "${String(r.name)}"`)])),
-    restore(cp: Map<string, Array<Record<string, unknown>>>) {
+    /** A push delivery (a delta or a resync page) through the same applier. */
+    push: (args: { prev: number; rows: ReplicaRow[] } | { snapshot: { id: string; first?: boolean; rows: Array<{ table: string; id: string; doc: Record<string, unknown> }>; end?: { cut: number } } }) =>
+      driver.transaction(() => engine.runMutation(APPLY, { source: SRC, ...args }).value) as { seq: number; applied: number; resync?: true },
+    /** `restart`: false keeps the object instance (a restore under a running check). */
+    restore(cp: Map<string, Array<Record<string, unknown>>>, restart = true) {
       driver.transaction(() => {
         for (const [name, rows] of cp) {
           driver.exec(`DELETE FROM "${name}"`);
@@ -321,7 +610,7 @@ function targetWorld(storage: DurableObjectStorage, heads: () => HeadSource, now
           }
         }
       });
-      t.restart();
+      if (restart) t.restart();
     },
   };
   t.puller = make();
@@ -431,6 +720,46 @@ describe("the applier's pull variant (§6.4)", () => {
     expect(out).toMatchObject({ ok: false, error: { code: "ValidationError" } });
     expect(await s.inB(() => s.t.rows())).toEqual(rows);
     expect(await s.inB(() => [s.t.held(), s.t.status()])).toEqual(before);
+  });
+
+  it("A5: deltas from above the mark (a gap: the copy moved back since the plan) are a stale plan; nothing applied", async () => {
+    const s = await scene();
+    const id = await s.inA(() => s.w.put("rates", { base: "EUR", rate: 1 }));
+    const doc = (rate: number) => ({ _id: id, _creationTime: 1, base: "EUR", rate });
+    const tl: [number, string] = [1, "x"];
+    const g = s.t.g.g;
+    await s.inB(() => s.t.apply({ tl, g, snapshot: { seq: 5, rows: [{ table: "rates", id, doc: doc(5) }] }, prev: 5, rows: [] }));
+    // The plan was made from a mark of 7; the copy holds 5: rows 6 and 7 would be skipped.
+    expect(await s.inB(() => s.t.apply({ tl, g, prev: 7, rows: [{ seq: 8, table: "rates", id, op: "upsert", doc: doc(8) }] }))).toMatchObject({ ok: true, value: { seq: 5, applied: 0, skipped: 1, stale: true } });
+    expect([...(await s.inB(() => s.t.rows())).values()]).toEqual([stringify(doc(5))]);
+    expect(await s.inB(() => s.t.held())).toEqual({ tl, g, seq: 5 });
+    // From the mark itself: applied.
+    expect(await s.inB(() => s.t.apply({ tl, g, prev: 5, rows: [{ seq: 8, table: "rates", id, op: "upsert", doc: doc(8) }] }))).toMatchObject({ ok: true, value: { seq: 8, applied: 1 } });
+  });
+
+  it("A4: a push delivery drops the pull row: a pull after a push resync page or delta loads the full copy", async () => {
+    const s = await scene();
+    await s.inA(() => s.w.put("rates", { base: "EUR", rate: 1 }));
+    const usd = await s.inA(() => s.w.put("rates", { base: "USD", rate: 2 }));
+    await s.publish();
+    await s.check();
+    await expectConverged(s);
+    const h = s.head();
+    const top = h.groups[s.t.g.g]!.seq;
+    // The reviewer's scenario: push sends a single-page resync carrying one row, cut at the head's version. Kept, the
+    // pull row would make the next pull see a current copy of `h.tl` at `top`, and EUR would never come back.
+    await s.inB(() => s.t.push({ snapshot: { id: "push-1", first: true, rows: [{ table: "rates", id: usd, doc: { _id: usd, _creationTime: 1, base: "USD", rate: 2 } }], end: { cut: top } } }));
+    expect(await s.inB(() => s.t.rows())).toHaveProperty("size", 1);
+    expect(await s.inB(() => s.t.held())).toBeNull();
+    await s.check();
+    await expectConverged(s);
+    expect(s.t.puller.stats.switches).toBe(2);
+    // A push delta too.
+    await s.inB(() => s.t.push({ prev: top, rows: [] }));
+    expect(await s.inB(() => s.t.held())).toBeNull();
+    await s.check();
+    await expectConverged(s);
+    expect(s.t.puller.stats.switches).toBe(3);
   });
 });
 
@@ -565,6 +894,38 @@ describe("pulling end to end (§6, §16)", () => {
     await s.check();
     await expectConverged(s);
     expect(s.t.puller.stats).toMatchObject({ checks: 1, switches: 0, applied: 1 });
+  });
+
+  it("A5 end to end: the copy restored lower under a running check (a gap at the apply): stale, then deltas from the real mark", async () => {
+    let hook: (() => void) | null = null;
+    const s = await scene({
+      before: async () => {
+        const h = hook;
+        hook = null;
+        h?.();
+      },
+    });
+    await s.inA(() => s.w.put("rates", { base: "EUR", rate: 1 }));
+    await s.publish();
+    await s.check();
+    const cp = await s.inB(() => s.t.checkpoint());
+    const low = (await s.inB(() => s.t.held()))!.seq;
+    await s.inA(() => s.w.put("rates", { base: "USD", rate: 2 }));
+    await s.publish();
+    await s.check();
+    await s.inA(() => s.w.put("rates", { base: "SEK", rate: 3 }));
+    await s.publish();
+    // The plan chains from the current mark; just before its apply the copy goes back to `low` (same lineage).
+    hook = () => s.t.restore(cp, false);
+    const applied = s.t.puller.stats.applied;
+    await s.check();
+    expect(await s.inB(() => s.t.held())).toMatchObject({ seq: low });
+    expect(s.t.puller.stats.applied).toBe(applied);
+    expect(s.t.puller.checkedAt).toBeNull(); // the next request checks again
+    expect(s.due()).toBe(true);
+    await s.inB(() => s.t.puller.check());
+    await expectConverged(s);
+    expect(s.t.puller.stats).toMatchObject({ applied: applied + 2, switches: 1 });
   });
 
   it("the head lost: a new lineage, every target reloads a snapshot", async () => {
