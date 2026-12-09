@@ -116,6 +116,7 @@ import { createPlacement } from "./shards/placement.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
+import { deferSends } from "./shards/sends.ts";
 import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -547,7 +548,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     constructor(ctx: DurableObjectState, env: AuthEnv, opts?: { deferBoot?: boolean }) {
       super(ctx, env);
       this.#shard = layout ? authShardIndexOf(env, bindingName, instance, ctx.id, layout.n) : undefined;
-      const placement = layout ? createPlacement({ n: layout.n, self: this.#shard ?? null, placeKey: () => placeKeyOf(layout.placeKey) }) : null;
+      // The re-run's pinned ids (#217 c3b): read through the router, created below.
+      const placement = layout
+        ? createPlacement({ n: layout.n, self: this.#shard ?? null, placeKey: () => placeKeyOf(layout.placeKey), pin: (model, v, draw) => (this.#adapterRouter ? this.#adapterRouter.pin(model, v, draw) : draw()) })
+        : null;
       // While the feed is served, the outermost transaction records its safe point (§3.2) as it opens, and drops it
       // once it has committed or rolled back.
       const transaction: SqlExecutor["transaction"] = (fn) => {
@@ -599,6 +603,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               remote: (k, op) => authStub<AuthRpc>(env, bindingName, instance, at(k)).remote(op),
               reserve: (wanted, fn) => this.#dir().withKeys(wanted, fn),
               reserved: (kind, key) => this.#dir().reserved(kind, key),
+              scoped: (fn) => this.#dir().scoped(fn),
+              // D-77: an app hook on account creates could change the row written first after Better Auth checked it.
+              writeFirst: !config.databaseHooks?.account?.create?.before,
               ...(sync
                 ? {
                     profileSync: {
@@ -661,10 +668,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           specs: tableSpecs(this.options),
           arm: (t) => this.#armAt(t),
           genericDuplicates: !!email?.requireEmailVerification || email?.autoSignIn === false,
+          // The re-run (#217 c3b): a key a transaction writes without a grant is its need; no RPC inside a transaction.
+          ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
         });
       }
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
       this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
+      // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Registered
+      // before any request awaits the context, so no request sees the options unwrapped.
+      if (router) void this.auth.$context.then((c: { options: BetterAuthOptions }) => deferSends(c.options, router), () => undefined);
       const userFields = getAuthTables(this.options).user?.fields ?? {};
       this.hiddenUser = hiddenFieldsOf("user", userFields, hiddenUserFieldsOf(config));
       if (!opts?.deferBoot) void ctx.blockConcurrencyWhile(() => this.boot());

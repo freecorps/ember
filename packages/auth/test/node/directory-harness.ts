@@ -30,6 +30,7 @@ import { createPlacement } from "../../src/shards/placement.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
 import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router, type RouterHost } from "../../src/shards/router.ts";
+import { deferSends } from "../../src/shards/sends.ts";
 
 export const KEY = "0f".repeat(32);
 const SECRET = "directory-secret-directory-secret-directory-0123456789";
@@ -169,6 +170,14 @@ export interface RouterOptions {
   onUserChange?: (shard: number, event: "create" | "update" | "delete", user: Record<string, unknown>) => void;
   /** A seeded bug: every shard runs the hook for every user it writes, home or not (no `homeUsersOnly`). */
   hooksEverywhere?: boolean;
+  /** §6.2's `refAdd` (#217 c5a's), faked per shard: absent, a recorded `refAdd` need is refused. */
+  refAdd?: (shard: number, userId: string) => Promise<void>;
+  /** D-77: false as when the app has an `account.create.before` hook. */
+  writeFirst?: boolean;
+  /** A seeded bug of the re-run (#217 c3b, `RouterHost.seeded`). */
+  seeded?: RouterHost["seeded"];
+  /** Seeded: the app's send callbacks are not deferred to the committing run (no `deferSends`). */
+  eagerSends?: boolean;
 }
 
 export interface Cluster {
@@ -180,6 +189,11 @@ export interface Cluster {
   fault: (c: Call) => Fault | undefined;
   /** Every call the transport saw, with its outcome. */
   log: Array<Call & { outcome: "ok" | "lost" | "answer-lost" | "down" | "error" }>;
+  /**
+   * §4.2's assertion, seen by the transport (#217 c3b): every call sent while a transaction of its sender was open in the
+   * sender's context. Empty in every test: a call there is refused by the sender before it is sent.
+   */
+  inTx: Call[];
   down: Set<number>;
   /** The directory shard of a key. */
   dirOf(kind: string, key: string): Promise<number>;
@@ -229,6 +243,7 @@ export async function cluster(
     clock: { skew: Array.from({ length: n }, () => 0) },
     fault: () => undefined,
     log: [],
+    inTx: [],
     down: new Set(),
     dirOf: async (kind, key) => (await place(k, `${kind}:${key}`)) % n,
     call: async (i, name, input) => {
@@ -314,6 +329,7 @@ export async function cluster(
   const stub = (from: number, to: number): DirectoryRpc => {
     const via = <A extends object, R>(op: Op, arg: A, handle: (s: Shard, a: A) => Promise<R>): Promise<R> => {
       const call = { from, to, op, arg: structuredClone(arg) as Record<string, unknown> };
+      if (c.shards[from]?.router?.inTransaction()) c.inTx.push(call);
       const f = c.fault(call);
       const deliver = async () => {
         if (c.down.has(to) || c.down.has(from)) throw new Crashed(c.down.has(to) ? to : from);
@@ -346,6 +362,7 @@ export async function cluster(
   /** `Auth.remote` through the same transport and fault plan (#217 c3a). */
   const viaRemote = (from: number, to: number, m: RemoteOp): Promise<RemoteAnswer> => {
     const call = { from, to, op: "remote" as const, arg: structuredClone(m) as unknown as Record<string, unknown> };
+    if (c.shards[from]?.router?.inTransaction()) c.inTx.push(call);
     const f = c.fault(call);
     const record = (outcome: Cluster["log"][number]["outcome"]) => void c.log.push({ ...call, outcome });
     const deliver = async () => {
@@ -376,10 +393,12 @@ export async function cluster(
   async function build(self: number, prior?: ReturnType<typeof sqlite>): Promise<Shard> {
     const gate = new Gate();
     const store = prior ?? sqlite(() => c.down.has(self), self, gate, o.mutateSql);
-    const placement = createPlacement({ n, self, placeKey: () => placeKey });
     let dir: Directory | undefined;
     let auth: ReturnType<typeof betterAuth> | undefined;
     const ro = o.router;
+    // The re-run's pinned ids (#217 c3b), through the router created below.
+    let pin: Router["pin"] | undefined;
+    const placement = createPlacement({ n, self, placeKey: () => placeKey, pin: (model, v, draw) => (pin ? pin(model, v, draw) : draw()) });
     const router = ro
       ? createRouter({
           n,
@@ -390,7 +409,11 @@ export async function cluster(
           remote: (to, m) => viaRemote(self, to, m),
           reserve: ro.reserve ? (w, fn) => ro.reserve!(dir!)(w, fn) : (w, fn) => dir!.withKeys(w, fn),
           reserved: (kind, key) => dir!.reserved(kind, key),
+          scoped: (fn) => dir!.scoped(fn),
           ...(ro.classify ? { classify: ro.classify } : {}),
+          ...(ro.refAdd ? { refAdd: (userId: string) => ro.refAdd!(self, userId) } : {}),
+          ...(ro.writeFirst === false ? { writeFirst: false } : {}),
+          ...(ro.seeded ? { seeded: ro.seeded } : {}),
           ...(ro.onUserChange
             ? {
                 profileSync: {
@@ -401,6 +424,7 @@ export async function cluster(
             : {}),
         })
       : null;
+    if (router) pin = (model, v, draw) => router.pin(model, v, draw);
     const sync = ro?.onUserChange;
     const options = resolveAuthOptions(cfg, {
       project: "acme",
@@ -429,6 +453,7 @@ export async function cluster(
         if (shard.alarmAt === null || at < shard.alarmAt) shard.alarmAt = at;
       },
       genericDuplicates: false,
+      ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
     });
     if (!prior) {
       migrate(store.sql, options, o.withReferences === false ? { withReferences: false } : {});
@@ -439,6 +464,7 @@ export async function cluster(
     }
     if (!c.keys.length) c.keys = keySpecsOf(specs);
     auth = betterAuth(options);
+    if (router && !ro?.eagerSends) deferSends((await auth.$context).options, router);
     return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir });
   }
 
