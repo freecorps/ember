@@ -120,6 +120,26 @@ describe("keyed requests at N = 4 (§3.1 step 2, §3)", () => {
     }
   });
 
+  it("a sign-in for a user homed on D, or an unknown email, makes the same 3 DO calls: A18's pad on its fixed other shard", async () => {
+    const padOf = async (email: string) => (2 + 1 + ((await place(await importPlaceKey(SHARDS_PLACE_KEY), `pad:${JSON.stringify({ email })}`)) % (N - 1))) % N;
+    for (const which of ["shards", "shards-lazy"]) {
+      const u = await homedOn(2, 2);
+      SHARDS_RPCS.length = 0;
+      const ok = await new Client().req("/api/auth/sign-in/email", { headers: { "x-auth": which }, body: { email: u.email, password: PASSWORD } });
+      expect(ok.status).toBe(200);
+      expect(shardOf(ok.json.token, N)).toBe(2);
+      const pad = await padOf(u.email);
+      expect(pad).not.toBe(2);
+      expect([which, routing()]).toEqual([which, ["credentialHash@2", `credentialHash@${pad}`, "handle@2"]]);
+
+      const unknown = await emailAt(2);
+      SHARDS_RPCS.length = 0;
+      const no = await new Client().req("/api/auth/sign-in/email", { headers: { "x-auth": which }, body: { email: unknown, password: PASSWORD } });
+      expect(no.status).toBe(401);
+      expect([which, routing()]).toEqual([which, ["credentialHash@2", `credentialHash@${await padOf(unknown)}`, "handle@2"]]);
+    }
+  });
+
   it("A18's timing pad never changes a sign-in: every other shard down, the sign-in on D is served, the pad dropped, logged and counted (D-83)", async () => {
     // A user homed on its email's directory shard: the lookup there answers itself, so the Worker pads on another shard.
     const u = await homedOn(2, 2);

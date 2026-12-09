@@ -392,7 +392,7 @@ export type PlanOf = (request: Request, lookup: (by: CredentialLookup) => Promis
  * A `<basePath>/*` request at N > 1, from both Worker entry points (`emberAuth`, `emberAuthLazy`; review A-1 on #374):
  * routed (`routeRequest`), the password plan made against the shard reached (its credential lookup answers the key's
  * home when another shard holds the user, which the Worker follows as the one redirect: `credentialHash` there, then
- * `handle`, three DO calls), and sent (`sendRouted`).
+ * `handle`, three DO calls; A18's pad makes the same three when the key's shard answers itself), and sent (`sendRouted`).
  */
 export async function routedFetch(host: RouteHost, request: Request, route: string, env: Record<string, unknown>, planOf: PlanOf | null): Promise<Response> {
   const r = await routeRequest(host, request, route, env);
