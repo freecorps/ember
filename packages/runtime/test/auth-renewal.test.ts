@@ -125,20 +125,30 @@ describe("auth renewal on a socket", () => {
     const SHORT = "soon:hal:300";
     c.send({ t: "auth", token: SHORT });
     const overdue = expiryGuard(SHORT, "authExpired in place of a patch after the token's expiry");
+    // The loop stops committing at the first withheld patch: exactly one commit after the expiry. `committed` is what
+    // the mutations' answers say landed; `live`, what reached the socket as patches.
+    const committed: string[] = [];
     const live: string[] = [];
     for (let i = 0; ; i++) {
       overdue();
+      const body = `missed ${i}`;
       // A commit while expired (the last one): its patch is withheld and the socket is told `authExpired`.
-      expect((await api("mutation", { fn: "messages:send", args: { channel: "r1", body: `missed ${i}` }, shard })).body.ok).toBe(true);
+      expect((await api("mutation", { fn: "messages:send", args: { channel: "r1", body }, shard })).body.ok).toBe(true);
+      committed.push(body);
       const m = await c.waitFor((f) => f.t === "patch" || f.t === "authExpired");
       expect(c.frames.filter((f) => f.t === "err")).toEqual([]); // the renewal was accepted
       if (m.t === "authExpired") break;
-      live.push(`missed ${i}`);
+      expect(m).toMatchObject({ changes: [{ qid: 1 }] });
+      live.push(body);
       await sleep(25); // the poll's pace; correctness never depends on it
     }
+    // Every commit before the expiry was patched; the one after it was withheld.
+    expect(committed).toEqual([...live, `missed ${live.length}`]);
     c.send({ t: "auth", token: "soon:hal:60000" });
     const snap = await c.waitFor<Snap>(is("snap", (m) => m.qid === 1));
-    expect(((snap as { value?: Array<{ body: string }> }).value ?? []).map((m) => m.body)).toEqual([...live, `missed ${live.length}`]);
+    // Every frame sent before the snapshot has arrived (frames are ordered per socket): no patch after `authExpired`.
+    expect(c.frames.filter((f) => f.t === "patch")).toEqual([]);
+    expect(((snap as { value?: Array<{ body: string }> }).value ?? []).map((m) => m.body)).toEqual(committed);
     c.close();
   });
 });
