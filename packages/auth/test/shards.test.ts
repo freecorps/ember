@@ -176,7 +176,8 @@ describe("per-user admin and server-side api() at N = 4 (§9, review A F1)", () 
 describe("API keys at N = 4 (D-71)", () => {
   it("a key minted for a user on shard 2 ends with that user's suffix and verifies there, by bearer and by header", async () => {
     const s = await signUpOn(2);
-    const created = await shardsAuth.api("createApiKey", { body: { userId: s.user.id } });
+    // `api()` passes headers, so Better Auth reads it as a client request: the key is the session's user's.
+    const created = await shardsAuth.api("createApiKey", { headers: [["authorization", `Bearer ${s.token}`]], body: {} });
     expect(created.ok).toBe(true);
     const key = (created as { value: { key: string } }).value.key;
     expect(bucketOfApiKey(key)).toBe(bucketOfTag(s.user.id));
@@ -196,7 +197,7 @@ describe("API keys at N = 4 (D-71)", () => {
       expect(v).toMatch(/^[A-Za-z0-9]{32}$/);
       expect(bucketOfTag(v)).toBeUndefined();
     }
-    const created = (await shardsN1Auth.api("createApiKey", { body: { userId: r.value.user.id } })) as { ok: true; value: { key: string } };
+    const created = (await shardsN1Auth.api("createApiKey", { headers: [["authorization", `Bearer ${r.value.token}`]], body: {} })) as { ok: true; value: { key: string } };
     expect(created.value.key).toMatch(/^[A-Za-z]{64}$/);
     expect(bucketOfApiKey(created.value.key)).toBeUndefined();
   });
