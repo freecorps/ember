@@ -213,13 +213,21 @@ describe("ephemeral channels", () => {
 
   it("an expired socket stops receiving at once", async () => {
     const shard = "eph:expire";
-    const a = await member(shard, "soon:ana:600");
+    // Joined under a token that does not expire, then renewed (same subject and claims) to one that expires shortly
+    // after it is verified: only the expiry is timed (#330). The expiry is observed: each message reaches `a` while its
+    // token lives, and the first one after it expires is withheld and `a` is told `authExpired`.
+    const a = await member(shard, "good:ana");
     const b = await member(shard, "good:bia");
     await join(a, "room:e");
     await join(b, "room:e");
-    await sleep(700);
-    b.send({ t: "pub", ch: "room:e", data: "late" });
-    await a.waitFor(is("authExpired"));
+    a.send({ t: "auth", token: "soon:ana:300" });
+    for (let i = 0; ; i++) {
+      b.send({ t: "pub", ch: "room:e", data: `late ${i}` });
+      const m = await a.waitFor((f) => (f.t === "msg" && (f as Msg).data === `late ${i}`) || f.t === "authExpired");
+      expect(a.frames.filter((f) => f.t === "err" || f.t === "left")).toEqual([]); // the renewal was accepted
+      if (m.t === "authExpired") break;
+      await sleep(25); // the poll's pace; correctness never depends on it
+    }
     await sleep(30);
     expect(a.frames.some((f) => f.t === "msg")).toBe(false);
     a.close();

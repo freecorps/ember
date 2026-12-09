@@ -251,10 +251,24 @@ describe("shared query results", () => {
     s.token = "good:a";
     await expectTruth(shard, [s]);
     // A token that expires: no more values once it has (the shared entry keeps running for others).
-    const soon = await socket(shard, "soon:a:150");
+    // Set up under a token that does not expire, then renewed (same subject and claims) to one that expires shortly
+    // after it is verified: only the expiry is timed (#330). The expiry is observed: a one-shot query answers while
+    // the token lives, and is refused (`auth_expired`) once it has.
+    const soon = await socket(shard, "good:a");
     soon.sub("g", "shared:gated", { room: "r" });
     await soon.settle();
-    await sleep(250);
+    expect(soon.held.get("g")).toMatchObject({ value: [expect.objectContaining({ body: "members only" })] });
+    soon.c.send({ t: "auth", token: "soon:a:300" });
+    for (let i = 0; ; i++) {
+      soon.c.send({ t: "q", qid: `probe-${i}`, fn: "shared:failing", args: { room: "__none__" } });
+      const r = await soon.c.waitFor<Extract<ServerMessage, { t: "qres" }>>((m) => m.t === "qres" && m.qid === `probe-${i}`);
+      expect(soon.c.frames.filter((m) => m.t === "err")).toEqual([]); // the renewal was accepted
+      if (!r.ok) {
+        expect(r.error).toMatchObject({ code: "auth_expired" });
+        break;
+      }
+      await sleep(25); // the poll's pace; correctness never depends on it
+    }
     await mutate(writer.c, "shared:put", { room: "r", body: "after expiry" });
     await s.settle();
     expect(JSON.stringify(soon.held.get("g"))).not.toContain("after expiry");

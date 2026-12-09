@@ -140,11 +140,23 @@ describe("revokeSockets", () => {
     const shard = "revoke:marked";
     const old = sess("ana", "s1");
     const c = await subscribed(shard, old);
-    // Plain expiry (a frame sent after it): `authExpired` without `revoked`.
-    const soon = await subscribed(shard, "soon:ana:300");
-    await sleep(350);
-    soon.send({ t: "sub", qid: 9, fn: "messages:list", args: { channel: "e" } });
-    expect(await soon.waitFor(is("authExpired"))).toEqual({ t: "authExpired" });
+    // Plain expiry (a frame sent after it): `authExpired` without `revoked`. Set up under a token that does not expire,
+    // then renewed (same subject and claims) to one that expires shortly after it is verified: only the expiry is timed
+    // (#330). The expiry is observed: each `sub` answers its snap while the token lives, the first one after it
+    // `authExpired`.
+    const soon = await subscribed(shard, "good:ana");
+    soon.send({ t: "auth", token: "soon:ana:300" });
+    for (let i = 0; ; i++) {
+      soon.send({ t: "sub", qid: `probe-${i}`, fn: "messages:list", args: { channel: "e" } });
+      const m = await soon.waitFor((f) => (f.t === "snap" && f.qid === `probe-${i}`) || f.t === "authExpired");
+      expect(soon.frames.filter((f) => f.t === "err")).toEqual([]); // the renewal was accepted
+      if (m.t === "authExpired") {
+        expect(m).toEqual({ t: "authExpired" });
+        break;
+      }
+      soon.send({ t: "unsub", qid: `probe-${i}` });
+      await sleep(25); // the poll's pace; correctness never depends on it
+    }
     await revoker(shard).revokeSockets(shard, { claim: "sid", value: "s1" });
     expect(await c.waitFor(is("authExpired"))).toEqual({ t: "authExpired", revoked: true });
     // A refused `auth` frame and a refused `hello`.
