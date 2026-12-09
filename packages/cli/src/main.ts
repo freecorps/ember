@@ -489,6 +489,7 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
           env,
           admin: { url, adminToken, headers: { "x-ember-env": env } },
           versions: () => workerVersions(client, worker),
+          batch: (stmts) => reg.batch(stmts),
           deployBump: async ({ holder, bundleHash }) => {
             await deploy(project, { env, adminToken, directory: { holder, bundleHash }, ...(values.registry ? { registryName: values.registry } : {}) });
           },

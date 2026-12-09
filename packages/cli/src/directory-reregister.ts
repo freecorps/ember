@@ -9,9 +9,9 @@
 // (the allocator keys on the cause, the root merges by cause, the deploy re-sends the registry's secrets).
 
 import { DIR_W_FLOOR_S } from "@freecorps/ember-server";
-import { D1_NOW_MS, DirectoryLock, readDirectoryEnv, type RegistryExec } from "./directory-registry.ts";
+import { D1_NOW_MS, DirectoryLock, readDirectoryEnv, type RegistryBatch, type RegistryExec } from "./directory-registry.ts";
 import { directoryStatus } from "./directory.ts";
-import { allocateLoss, syncRootLosses, windowOf, type ShedRecord } from "./directory-losses.ts";
+import { allocateLoss, lossInsert, syncRootLosses, windowOf, type ShedRecord } from "./directory-losses.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
 /** One bucket of `GET /shards/buckets` (§6.2). */
@@ -97,6 +97,8 @@ export interface ReregisterDeps {
   versions(): Promise<{ deployed: string | null; latest: string | null }>;
   /** `ember deploy` under the lock `holder`, refused unless its bundle is `bundleHash` (K16); it re-sends the registry's secrets. */
   deployBump(o: { holder: string; bundleHash: string }): Promise<void>;
+  /** Statements run in one D1 batch (one transaction): the generation and its loss (§4.3 step 2). */
+  batch: RegistryBatch;
   log(line: string): void;
 }
 
@@ -160,7 +162,13 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
       scope = asked ? asked.join(",") : "all";
       const w = await windows(deps, n, asked ?? Array.from({ length: n }, (_, b) => b), d.genMap);
       const map = nextGenMap(d.genMap, g + 1, asked, w);
-      const [won] = await exec("UPDATE environments SET dir_gen = ?, dir_gen_map = ? WHERE project = ? AND env = ? AND dir_gen = ? AND dir_op = ? RETURNING 1 AS ok", g + 1, map, project, env, g, lock.holder);
+      // §4.3 step 2: the generation and its loss `bump:<g>` in one D1 batch (one transaction), the loss inserted only
+      // under the generation this batch set and this run's lock: no state where EMBER_DIR_GEN carries g and no loss
+      // records it, whatever happens to the lock afterwards (`migrate --unlock`, review A M2).
+      const won = (await deps.batch([
+        { sql: "UPDATE environments SET dir_gen = ?, dir_gen_map = ? WHERE project = ? AND env = ? AND dir_gen = ? AND dir_op = ? RETURNING 1 AS ok", params: [g + 1, map, project, env, g, lock.holder] },
+        lossInsert({ project, env, incarnation: inc, cause: `bump:${g + 1}`, kind: "bump", scope, gen: g + 1, seed: status.losses?.since ?? 0, holder: lock.holder, atGen: g + 1 }),
+      ]))[0]?.[0];
       if (!won) throw new Error(`${where}: the registry's generation moved, or the directory lock was broken meanwhile; nothing was bumped (re-run)`);
       owed = true;
       g += 1;
@@ -240,7 +248,8 @@ async function windows(deps: ReregisterDeps, n: number, scope: number[], prev: s
  * one `/shards/buckets` makes (it starts the watch of a scope bucket holding no record, DD9). Empty: no such loss.
  */
 export async function bumpProgress(admin: AdminTarget, s: { n: number | null; losses?: { acked: number; rows: Array<{ loss: number; cause: string; scope: string; gen: number | null }> } | null }): Promise<string[]> {
-  const open = (s.losses?.rows ?? []).filter((r) => r.cause.startsWith("bump:") && r.loss > s.losses!.acked && r.gen !== null);
+  const acked = s.losses?.acked ?? 0;
+  const open = (s.losses?.rows ?? []).filter((r) => r.cause.startsWith("bump:") && r.loss > acked && r.gen !== null);
   if (!open.length || s.n === null) return [];
   const n = s.n;
   const scopes = open.map((r) => (r.scope === "all" ? Array.from({ length: n }, (_, b) => b) : r.scope.split(",").map(Number)));
@@ -250,7 +259,9 @@ export async function bumpProgress(admin: AdminTarget, s: { n: number | null; lo
   return open.flatMap((r, i) => [
     `bump        loss ${r.loss} (generation ${r.gen}, scope ${r.scope}):`,
     ...scopes[i]!.map((b) => {
-      const x = all.get(b)!;
+      const x = all.get(b);
+      // A bucket the runtime did not return (its layout's `n` differs from the root's): said, not a TypeError.
+      if (!x) return `  bucket ${b}: not reported by the runtime (its layout has fewer buckets than the directory root's n = ${n})`;
       const shed = x.shed.find((y) => y.gen === r.gen);
       return `  bucket ${b}: ${x.atGen.rows}/${x.rows} rows at generation ≥ ${x.atGen.gen}, ${x.legacy} legacy; ${shed ? `shed record n = ${shed.n}, last ${iso(shed.lastAt)}, watch ${shed.watch}` : "no shed record"}`;
     }),

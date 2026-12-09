@@ -162,6 +162,11 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
   await checkBucketSupport(o);
   const layout = layoutSecret(d);
   if (!layout) throw new Error(`${o.project}/${o.env}: the registry's bucketed layout is incomplete (dir_buckets or dir_incarnation is NULL); re-run the directory operation that left it so`);
+  // A generation with no `bump:<g>` loss in this incarnation (a `reregister` that never recorded it, its lock broken
+  // since): shipping it would re-register shards for g while nothing marks the directory lossy (review A M2). Refused.
+  if (d.gen > 0 && !(await o.exec("SELECT 1 AS x FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?", o.project, o.env, d.incarnation, `bump:${d.gen}`)).length) {
+    throw new Error(`${o.project}/${o.env}: the registry's directory generation ${d.gen} has no recorded loss bump:${d.gen}; nothing was uploaded. Re-run \`ember shards directory reregister --env ${o.env} --yes\` to finish the bump`);
+  }
   secrets.EMBER_DIR_LAYOUT = layout;
   if (d.genMap !== null) secrets.EMBER_DIR_GEN = d.genMap;
   if (d.instanceId !== null) secrets[INSTANCE_SECRET] = d.instanceId;
