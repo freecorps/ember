@@ -291,7 +291,7 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 | sign-in | 29/s (32, 17–32), p50 543 ms | 27/s (32, 17–32), p50 552 ms | 27/s (32, 16–32), p50 547 ms |
 | `sensitive` check | 2,872/s (2,880, 2,817–2,960), p50 4.9 ms | 2,502/s (2,496, 2,465–2,576), p50 5.6 ms | 2,520/s (2,534, 2,400–2,624), p50 5.6 ms |
 
-- Sign-up and sign-in are bound by the Worker's password hash (scrypt, one per request, on the same cores as every shard), so N does not move them; a sign-in at N > 1 adds the credential lookup on the email's directory shard (one DO call, or three when the user's home is another shard), invisible next to the hash.
+- Sign-up and sign-in are bound by the Worker's password hash (scrypt, one per request, on the same cores as every shard), so N does not move them; a sign-in at N > 1 makes three DO calls where N = 1 makes two (the credential lookup on the email's directory shard, a second lookup, and the sign-in itself): the second lookup is the user's home when it is another shard, else A18's timing pad on a fixed other shard (auth-sharding.md c4a-11), invisible next to the hash.
 - The `sensitive` check (a session lookup on the token's shard) costs ≈ 13 % more throughput at N = 4 and 16 than at N = 1 here, the same at 4 and at 16.
 - N = 1 (Q12, `bun run bench:get-session` in `packages/auth`, main `806b006b` → this branch, µs per request): Worker `/get-session` and Worker `/token` (refresh) unchanged within noise in every cookie cache mode and request shape (e.g. cache off, bearer: 254 → 254 and 154 → 152; JWE, cookie: 317 → 316 and 340 → 346), Better Auth's own `/get-session` 424 → 423.
 
