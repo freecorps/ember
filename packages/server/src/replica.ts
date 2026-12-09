@@ -562,10 +562,18 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
     return { seq, applied, skipped };
   }
 
-  if ("snapshot" in args && args.snapshot !== undefined) return resync(args.snapshot);
+  // A push delivery (a delta or a resync page) writes rows no pull record describes: the pull row goes in the same
+  // transaction, so the next pull loads a full snapshot instead of continuing from a mark push moved (review A4).
+  const dropPull = () => missingTableIsEmpty(() => exec(`DELETE FROM "${REPLICA_STATE_TABLE}" WHERE "source" = ?`, pullSourceOf(source)));
+
+  if ("snapshot" in args && args.snapshot !== undefined) {
+    dropPull();
+    return resync(args.snapshot);
+  }
 
   const { prev, rows } = args as Extract<ReplicaApplyArgs, { rows: ReplicaRow[] }>;
   if (!Array.isArray(rows) || typeof prev !== "number") throw new EmberError("ValidationError", "replicaApply: deltas need { prev, rows }");
+  dropPull();
   // A gap: the source delivered rows here that this shard no longer has (or never had, then lost its state).
   if ((hwm ?? 0) < prev || (state && state.snapshot !== null)) return { seq: hwm ?? 0, applied: 0, skipped: rows.length, resync: true };
   let seq = hwm ?? 0;
