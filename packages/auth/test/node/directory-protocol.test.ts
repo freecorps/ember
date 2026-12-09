@@ -569,6 +569,82 @@ describe("faults: loss, duplicate, delay, abort, crash", () => {
   });
 });
 
+/**
+ * A confirm, cancel or release of an older request reaches D only after a newer pending entry of the same home exists
+ * (review A-10, gotcha 11): the pair's queue is down while the old request's entry is cleared by D's check and the home
+ * reserves the key again. Each message names its request; the newer entry must stay `(home, r2)` pending, owner null.
+ * Answers the entry as the old message's first delivery left it, while the newer request still holds its grant.
+ */
+async function staleAtD(c: Cluster, msg: "confirm" | "cancel" | "release", email: string) {
+  const d = await c.dirOf("email", email);
+  const h = homeOtherThan(3, d);
+  const other = homeOtherThan(3, d, [h]);
+  const queueDown = () => (c.fault = (call) => (call.op === "deliver" && call.from === h && call.to === d ? "loss" : undefined));
+  if (msg === "release") {
+    // Committed and confirmed, then deleted with the queue down: the release waits; a rival's dispute frees the entry.
+    const { user } = await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "Old" } });
+    await c.alarms({ rounds: 2 });
+    expect((await c.entry("email", email))?.state).toBe(2);
+    queueDown();
+    await c.inRequest(h, [], async (s) => (await ctxOf(s)).adapter.delete({ model: "user", where: [{ field: "id", value: user.id }] }));
+    await expect(c.call(other, "signUpEmail", { body: { email, password: PASSWORD, name: "Rival" } })).rejects.toMatchObject({ statusCode: 422 });
+    expect((await c.entry("email", email))?.disputed).toBe(1);
+    await c.alarms({ all: true });
+  } else {
+    queueDown();
+    if (msg === "confirm") {
+      // Committed with the queue down (the confirm waits), then deleted (its release waits behind it).
+      const { user } = await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "Old" } });
+      await c.inRequest(h, [], async (s) => (await ctxOf(s)).adapter.delete({ model: "user", where: [{ field: "id", value: user.id }] }));
+    } else {
+      // A request that fails after its grant: its end fences the grant and queues the cancel, which waits.
+      await expect(c.inRequest(h, [{ kind: "email", key: email }], async () => Promise.reject(new Error("the request fails")))).rejects.toThrow("the request fails");
+    }
+    expect((await c.entry("email", email))?.state).toBe(1);
+    c.clock.skew[d] = 31_000;
+    await c.alarms(); // D's check of the timed-out pending entry: the home holds nothing, answers free
+    c.clock.skew[d] = 0;
+  }
+  const r1 = c.log.find((x) => x.op === "reserve" && x.from === h && x.outcome === "ok")!.arg.r as string;
+  expect(await c.entry("email", email)).toBeUndefined();
+  // The same home reserves the key again; while that request holds its grant, the old message reaches D.
+  return c.inRequest(h, [{ kind: "email", key: email }], async () => {
+    const pending = (await c.entry("email", email))!;
+    expect(pending).toMatchObject({ home: h, state: 1, owner: null });
+    expect(pending.req).not.toBe(r1);
+    c.fault = () => undefined;
+    c.clock.skew[h] = 120_000; // past the queue's backoff, short of the grants' 10 min retention
+    await c.alarms({ all: true });
+    c.clock.skew[h] = 0;
+    expect(c.log.filter((x) => x.op === "deliver" && x.from === h && x.to === d).at(-1)?.outcome).toBe("ok");
+    return { r2: pending.req as string, home: h, after: await c.entry("email", email) };
+  });
+}
+
+/** The seeds: each message's statement at D without its request id (`? IS NOT NULL` keeps the parameter count). */
+const staleSeeds = {
+  confirm: (q: string) => (q.startsWith(`UPDATE "_ember_auth_dir" SET "state" = 2, "disputed" = 0, "owner" = ?`) && q.endsWith(`AND "req" = ? AND "state" = 1`) ? q.replace(`"req" = ?`, `? IS NOT NULL`) : q),
+  cancel: (q: string) => (q === `DELETE FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ? AND "home" = ? AND "req" = ? AND "state" = 1` ? q.replace(`"req" = ?`, `? IS NOT NULL`) : q),
+  release: (q: string) => (q === `DELETE FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ? AND "req" = ?` ? q.replace(`"req" = ?`, `? IS NOT NULL`) : q),
+};
+
+describe("stale messages at D (review A-10)", () => {
+  for (const msg of ["confirm", "cancel", "release"] as const) {
+    it(`an old request's ${msg}, delivered after the same home's newer reserve, leaves the newer entry pending`, async () => {
+      const c = await cluster(3, { checkEveryStep: false });
+      const { r2, home, after } = await staleAtD(c, msg, `stale-${msg}@example.com`);
+      expect(after).toMatchObject({ home, req: r2, state: 1, owner: null });
+      await c.alarms({ rounds: 3, all: true });
+      c.invariants();
+    });
+    it(`seeded in the code: the ${msg} without its request id is caught`, async () => {
+      const c = await cluster(3, { checkEveryStep: false, mutateSql: staleSeeds[msg] });
+      const { r2, home, after } = await staleAtD(c, msg, `stale-${msg}@example.com`);
+      expect(after).not.toMatchObject({ home, req: r2, state: 1, owner: null });
+    });
+  }
+});
+
 describe("D's check is fair across homes (review A-3)", () => {
   it("a down shard's many due entries do not starve a reachable home's entry", async () => {
     const c = await cluster(3, { checkEveryStep: false });
