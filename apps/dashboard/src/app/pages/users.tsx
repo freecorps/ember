@@ -26,6 +26,21 @@ interface Session {
   active: boolean;
 }
 
+/** `POST auth/revoke`'s answer; level 34 (`auth-revoke-derived`) adds what the runtime derived and what it could not reach. */
+type RevokeAnswer = { revoked: number; sockets: number; failed?: string[]; unresolved?: string[]; underived?: string[]; lossy?: boolean };
+
+/** What the cut did not cover, for the toast (empty against an older runtime, which answers none of it). */
+function revokeNotes(v: RevokeAnswer): string {
+  const plural = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
+  const notes = [
+    ...(v.failed?.length ? [`${plural(v.failed.length, "shard")} unreachable`] : []),
+    ...(v.unresolved?.length ? [`${plural(v.unresolved.length, "derived shard")} not checked`] : []),
+    ...(v.underived?.length ? [`not derived for ${v.underived.join(", ")}`] : []),
+    ...(v.lossy ? ["the shard catalog reports a loss"] : []),
+  ];
+  return notes.length ? ` (${notes.join("; ")})` : "";
+}
+
 export function Users({ project, env, initialQuery }: { project: string; env: string; initialQuery?: string }) {
   // `initialQuery`: the route's search (`users/<email>`, the command palette's link).
   const [draft, setDraft] = useState(initialQuery ?? "");
@@ -96,8 +111,8 @@ function SessionsDialog({ project, env, user, onClose }: { project: string; env:
     setBusy(true);
     setError(null);
     try {
-      const r = await api.post<{ value: { revoked: number; sockets: number } }>("/api/users/revoke", { project, env, userId: user.id, ...(revoke.sessionId ? { sessionId: revoke.sessionId } : {}) });
-      s.toast({ text: `Ended ${r.value.revoked} session${r.value.revoked === 1 ? "" : "s"} of ${user.email ?? user.id}; ${r.value.sockets} live connection${r.value.sockets === 1 ? "" : "s"} cut` });
+      const r = await api.post<{ value: RevokeAnswer }>("/api/users/revoke", { project, env, userId: user.id, ...(revoke.sessionId ? { sessionId: revoke.sessionId } : {}) });
+      s.toast({ text: `Ended ${r.value.revoked} session${r.value.revoked === 1 ? "" : "s"} of ${user.email ?? user.id}; ${r.value.sockets} live connection${r.value.sockets === 1 ? "" : "s"} cut${revokeNotes(r.value)}` });
       setRevoke(null);
       sessions.reload();
     } catch (e) {
