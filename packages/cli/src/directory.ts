@@ -142,6 +142,16 @@ export function formatDirectoryStatus(s: MigrationStatus | null): string {
   return lines.join("\n");
 }
 
+/** The directory root's mismatch (§4.5): its layouts disagree, and every call is refused until an operator acts. */
+export class DirectoryMismatchError extends Error {
+  override name = "DirectoryMismatchError";
+  readonly mismatch: string;
+  constructor(mismatch: string) {
+    super(`the directory root refuses every call: ${mismatch}`);
+    this.mismatch = mismatch;
+  }
+}
+
 /**
  * Level 32: the occupancy cross-check (§4.5, V1). Not `shards-occupancy-check`, the name the 4b2′–6a′ guards read as
  * already checked: a runtime advertising only that one (none ships) is a gap here, and those CLIs keep theirs.
@@ -158,7 +168,14 @@ export async function occupancyCheck(t: AdminTarget): Promise<{ missing: string[
   const missing: string[] = [];
   const errors: string[] = [];
   for (let from: number | null = 0; from !== null; ) {
-    const page: { missing?: unknown; errors?: unknown; next?: unknown } = await adminRequest(t, "GET", `/api/_ember/shards/buckets?check=occupancy&from=${from}&limit=64`);
+    let page: { missing?: unknown; errors?: unknown; next?: unknown };
+    try {
+      page = await adminRequest(t, "GET", `/api/_ember/shards/buckets?check=occupancy&from=${from}&limit=64`);
+    } catch (e) {
+      // 409 `directory_mismatch` (§4.5): the root refuses every call until an operator acts; never a transient failure.
+      if (e instanceof AdminApiError && e.code === "directory_mismatch") throw new DirectoryMismatchError(e.message.replace(/^.*?directory_mismatch: /, ""));
+      throw e;
+    }
     if (!Array.isArray(page.missing) || !Array.isArray(page.errors) || !(page.next === null || (isCount(page.next) && page.next > from))) throw new Error(`GET /api/_ember/shards/buckets?check=occupancy answered an unexpected page: ${JSON.stringify(page).slice(0, 200)}`);
     for (const m of page.missing as unknown[]) {
       const [ns, grp, b] = Array.isArray(m) ? m : [];

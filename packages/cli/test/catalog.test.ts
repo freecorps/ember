@@ -141,7 +141,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
   const S2 = "2".repeat(64);
   type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending"; mismatch?: string; rootLayout?: false };
   /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-cross-check`), `protocol` in capabilities. */
-  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[]; pending?: string[] } | null; registry?: { since: number; acked: number; quarantined?: string[] }; occupancy?: { missing: unknown[]; errors: unknown[] } | "down" }) {
+  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[]; pending?: string[] } | null; registry?: { since: number; acked: number; quarantined?: string[] }; occupancy?: { missing: unknown[]; errors: unknown[] } | "down" | { mismatch: string } }) {
     const seen: string[] = [];
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
@@ -167,6 +167,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
       // The occupancy cross-check (level 32, slice 6b′): one page of every bucket.
       if (url.pathname === "/api/_ember/shards/buckets" && url.searchParams.get("check") === "occupancy") {
         const c = o.occupancy ?? { missing: [], errors: [] };
+        if (c !== "down" && "mismatch" in c) return json({ ok: false, error: { code: "directory_mismatch", message: c.mismatch } }, 409);
         return c === "down" ? json({ ok: false, error: { code: "directory_unavailable", message: "the root could not be read" } }, 503) : json({ ok: true, n: 32, check: "occupancy", ...c, next: null });
       }
       if (url.pathname === "/api/_ember/preflight") {
@@ -231,6 +232,11 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
       { shard: "*", error: `the directory root refuses every call: ${m}` },
       { shard: "*", error: 'the directory root answered "pending", not decided' },
     ]);
+    // A mismatch the cross-check meets after the status read (409 `directory_mismatch`, Mira on #379): the mismatch's
+    // own message, not "could not run" (a transient failure to retry).
+    const late = await guarded({ ...BUCKETS_OK, occupancy: { mismatch: m } }).run();
+    expect(late).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: `the directory root refuses every call: ${m}` }] });
+    expect(JSON.stringify(late.unchecked)).not.toMatch(/retry|could not run/);
     // A runtime that reported such a root as `global` (#379's first head) still fails the guard.
     const global = await guarded({ status: { layout: "global", root: "decided", mismatch: m } }).run();
     expect(global).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: `the directory root refuses every call: ${m}` }] });

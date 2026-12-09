@@ -15,7 +15,7 @@
 //   silently: every refusal names what is missing. No fence, lease or freeze (D-53).
 
 import { D1_NOW_MS, DirectoryLock, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "./directory-registry.ts";
-import { directoryStatus, OCCUPANCY_CHECK_FEATURE, occupancyCheck, type MigrationStatus } from "./directory.ts";
+import { DirectoryMismatchError, directoryStatus, OCCUPANCY_CHECK_FEATURE, occupancyCheck, type MigrationStatus } from "./directory.ts";
 import type { CfClient } from "./deploy/cf.ts";
 import type { VersionDirectory } from "./deploy/directory.ts";
 import { adminRequest, type AdminTarget } from "./shards.ts";
@@ -553,6 +553,8 @@ async function occupancyFinding(admin: AdminTarget): Promise<OccupancyFinding> {
     if (!Array.isArray(f) || !f.includes(OCCUPANCY_CHECK_FEATURE)) return { error: "this runtime does not serve shards-occupancy-cross-check (admin API level 32)" };
     return await occupancyCheck(admin);
   } catch (e) {
+    // A mismatch is the root refusing every call (§4.5): the scrub stops on it, past `--accept-directory-loss` too.
+    if (e instanceof DirectoryMismatchError) throw new LossError(e.message);
     return { error: (e as Error).message };
   }
 }

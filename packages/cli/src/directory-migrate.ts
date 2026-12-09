@@ -25,6 +25,12 @@ export interface QuarantinedName {
   registeredAt: number;
 }
 
+/**
+ * The admin API level this CLI's `migrate` speaks, sent with `start` and `open` (review B on #379, nm4): a runtime from
+ * slice 6b′ refuses a `start` or `open` without it (409 `cli_too_old`), so an older CLI fails closed there.
+ */
+const MIGRATE_CLI_LEVEL = 32;
+
 /** `environments.dir_migrate` (catalog §4.1): the migration's progress. Times are D1-stamped ms. */
 export interface MigrateRecord {
   n: number;
@@ -285,7 +291,7 @@ async function start(deps: MigrateDeps, lock: DirectoryLock, rec: MigrateRecord,
     const d = await readDirectoryEnv(exec, project, env);
     if (d?.incarnation !== rec.incarnation || d.n !== rec.n) throw new MigrateError(`${project}/${env}: the registry reserved incarnation ${String(d?.incarnation)} (n = ${String(d?.n)}), not this migration's ${rec.incarnation}`);
   }
-  const r = await adminRequest<{ lossy: boolean }>(deps.admin, "POST", "/api/_ember/shards/migration", { start: true, n: rec.n, incarnation: rec.incarnation });
+  const r = await adminRequest<{ lossy: boolean }>(deps.admin, "POST", "/api/_ember/shards/migration", { start: true, n: rec.n, incarnation: rec.incarnation, cli: MIGRATE_CLI_LEVEL });
   const s = await adminRequest<Status>(deps.admin, "GET", "/api/_ember/shards/migration");
   if (!s.dirDoId) throw new MigrateError(`${project}/${env}: the directory root reported no identity after start; re-run`);
   await exec("UPDATE environments SET dir_layout = 'buckets', root_do_id = ? WHERE project = ? AND env = ? AND dir_op = ?", s.dirDoId, project, env, lock.holder);
@@ -375,7 +381,7 @@ async function open(deps: MigrateDeps, lock: DirectoryLock, rec: MigrateRecord, 
   if (rec.step !== "opening") rec = await save({ step: "opening" });
   let r: { lossy: boolean };
   try {
-    r = await adminRequest<{ lossy: boolean }>(deps.admin, "POST", "/api/_ember/shards/migration", { open: true, incarnation: rec.incarnation, maxRowid: rec.verified!.maxRowid, ...(o.keepLegacy ? { keepLegacy: true } : {}) });
+    r = await adminRequest<{ lossy: boolean }>(deps.admin, "POST", "/api/_ember/shards/migration", { open: true, incarnation: rec.incarnation, maxRowid: rec.verified!.maxRowid, cli: MIGRATE_CLI_LEVEL, ...(o.keepLegacy ? { keepLegacy: true } : {}) });
   } catch (e) {
     if (e instanceof AdminApiError && e.code === "rowid_moved") {
       deps.log("  global:main's legacy table grew after the verify: copying the tail and verifying again");
@@ -422,6 +428,11 @@ async function abort(deps: MigrateDeps, o: MigrateOptions, rec: MigrateRecord | 
   const finish = `; run \`ember shards directory migrate --env ${env} --yes\` to finish it`;
   if (rec.step !== "locked") {
     const s = await adminRequest<Status>(deps.admin, "GET", "/api/_ember/shards/migration");
+    // H8 (§9.1 step 6): a root reset after `start` re-adopted the layout `open`, though nothing opened; `migrate`
+    // finishes such a run lossy (review B on #379, nn2).
+    if (s.moved !== true && s.state === "open" && rec.rootDoId !== undefined && typeof s.dirDoId === "string" && s.dirDoId !== rec.rootDoId) {
+      throw new MigrateError(`${where}: the directory root's storage was reset after start (identity ${s.dirDoId}, start recorded ${rec.rootDoId}): it re-adopted the layout open, so the run cannot be aborted${finish} lossy`);
+    }
     if (s.moved === true || s.state === "open") throw new MigrateError(`${opened}${s.moved === true && rec.step !== "aborting" ? finish : ""}`);
     // The marker is written before the root opens: only a runtime that says `moved: false` proves an `open` did not run.
     if (rec.step === "opening" && s.moved !== false) throw new MigrateError(`${where}: the migration's open was sent and may have run${finish}`);

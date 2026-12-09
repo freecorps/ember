@@ -53,6 +53,8 @@ function runtime(legacy: string[]) {
     losses: null as { since: number; acked: number; rows: Array<Record<string, unknown>> } | null,
     /** A reset root whose layouts disagree (§4.5): pending, every call refused. */
     mismatch: null as string | null,
+    /** The cross-check's root refusing with a mismatch that began after the status read (409 `directory_mismatch`). */
+    occupancyMismatch: null as string | null,
   };
   const hash = (items: Array<{ shard: string; at: number }>) => {
     const h = new DocSetHash();
@@ -101,12 +103,17 @@ function runtime(legacy: string[]) {
     }
     // A level-32 runtime (slice 6b′): the scrub's occupancy cross-check, here with nothing missing (not counted in calls).
     if (url.pathname === "/api/_ember/capabilities") return Response.json({ ok: true, level: 32, features: ["shards-occupancy-cross-check"] });
-    if (url.pathname === "/api/_ember/shards/buckets" && url.searchParams.get("check") === "occupancy") return Response.json({ ok: true, n: s.rootRecord?.n ?? 0, check: "occupancy", missing: [], errors: [], next: null });
+    if (url.pathname === "/api/_ember/shards/buckets" && url.searchParams.get("check") === "occupancy") {
+      if (s.occupancyMismatch) return Response.json({ ok: false, error: { code: "directory_mismatch", message: s.occupancyMismatch } }, { status: 409 });
+      return Response.json({ ok: true, n: s.rootRecord?.n ?? 0, check: "occupancy", missing: [], errors: [], next: null });
+    }
     if (url.pathname !== "/api/_ember/shards/migration") throw new Error(`unexpected ${url.pathname}`);
     if (init?.method !== "POST") {
       if (s.mismatch) return answer("status", { ok: true, layout: "buckets", n: 32, incarnation: "inc-secret", root: "pending", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: null, keepLegacy: s.keep, moved: s.marker, losses: null, mismatch: s.mismatch });
       return answer("status", { ok: true, layout: s.rootRecord ? "buckets" : "global", n: s.rootRecord?.n ?? null, incarnation: s.rootRecord?.incarnation ?? null, root: "decided", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: s.state, keepLegacy: s.keep, moved: s.marker, ...(s.rootRecord ? { losses: s.losses } : {}) });
     }
+    // A 6b′ runtime refuses `start` and `open` from a CLI that does not declare level 32 (review B on #379, nm4).
+    if ((body.start || body.open) && body.cli !== 32) return fail(body.start ? "start" : "open", "cli_too_old", 409);
     if (body.start) {
       if (s.rootRecord && s.rootRecord.incarnation !== body.incarnation) return fail("start", "bad_request", 400);
       if (!s.rootRecord) {
@@ -346,6 +353,20 @@ describe("migrate, start to finish (§9.1)", () => {
     expect(w.log.some((l) => /storage was reset since start \(identity root-2, recorded root-1\)/.test(l))).toBe(true);
   });
 
+  it("H8 met by --abort (review B on #379, nn2): the refusal names the root's reset and the lossy finish, not an open that never ran", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.failOn = "losses:record";
+    w.rt.s.lossy = true;
+    await expect(w.run()).rejects.toThrow(/crash at losses:record/);
+    // The root's storage is reset meanwhile: it re-adopted the layout open under another identity.
+    w.rt.s.dirDoId = "root-2";
+    w.rt.s.state = "open";
+    await expect(w.run({ abort: true })).rejects.toThrow(
+      /storage was reset after start \(identity root-2, start recorded root-1\): it re-adopted the layout open, so the run cannot be aborted; run `ember shards directory migrate --env prod --yes` to finish it lossy/,
+    );
+    expect(w.deploys.filter((d) => d.version)).toEqual([]);
+  });
+
   it("lossy: one `legacy` loss (cause flip:<incarnation>) recorded at open, once, and dir_loss_since raised", async () => {
     const w = await setup({ legacy: ["org:a"] });
     w.rt.s.lossy = true;
@@ -472,6 +493,13 @@ describe("preconditions and the lock (§9.1 step 1, §4.1)", () => {
     w.rt.s.mismatch = "the layouts disagree";
     const { scrubFacts } = await import("../src/directory-losses.ts");
     await expect(scrubFacts(w.reg.exec, P, E, w.deps.admin)).rejects.toThrow(/^the directory root refuses every call: the layouts disagree$/);
+    // A mismatch the cross-check meets (409 `directory_mismatch`, Mira on #379): the same refusal, never "retry", and
+    // not a finding `--accept-directory-loss` could pass.
+    w.rt.s.mismatch = null;
+    w.rt.s.occupancyMismatch = "the layouts disagree";
+    const e = await scrubFacts(w.reg.exec, P, E, w.deps.admin).then(() => null, (x: unknown) => x as Error);
+    expect(e?.name).toBe("LossError");
+    expect(e?.message).toBe("the directory root refuses every call: the layouts disagree");
   });
 
   it("a deployed version without bucket support, a gradual split, N > 32 without paidPlan: refused, nothing changed, the lock freed", async () => {

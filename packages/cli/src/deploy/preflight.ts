@@ -4,7 +4,7 @@
 // rolled back: nothing is written. Exit 1 when any shard would refuse the schema or could not be checked, or when the
 // schema is a rollback (schema-history.ts) without --allow-schema-rollback, as the deploy itself would stop.
 
-import { directoryStatus, OCCUPANCY_CHECK_FEATURE, occupancyCheck } from "../directory.ts";
+import { DirectoryMismatchError, directoryStatus, OCCUPANCY_CHECK_FEATURE, occupancyCheck } from "../directory.ts";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { checkSchemaHistory, schemaHistoryWarning, schemaRollbackLines, type DeployHistoryRow, type SchemaHistoryCheck } from "./schema-history.ts";
 
@@ -579,7 +579,7 @@ async function catalogGaps(o: PreflightOptions, support: { features?: string[]; 
         if (c.missing.length) out.push({ shard: "*", error: `the occupancy cross-check found ${c.missing.length} group(s) the directory root did not list (${c.missing.slice(0, 5).join(", ")}): run again once repaired` });
         for (const e of c.errors) out.push({ shard: "*", error: `the occupancy cross-check: ${e}` });
       } catch (e) {
-        out.push({ shard: "*", error: `the occupancy cross-check could not run (${(e as Error).message})` });
+        out.push({ shard: "*", error: e instanceof DirectoryMismatchError ? e.message : `the occupancy cross-check could not run (${(e as Error).message})` });
       }
     }
     if (support.directory?.protocol == null) out.push({ shard: "*", error: "the pinned version reports no bucket support: it would read the legacy table alone" });
