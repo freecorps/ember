@@ -65,6 +65,7 @@ describe("ci-changes", () => {
       "packages/runtime/src/shard.ts",
       "packages/runtime/src/replicated.ts",
       "packages/runtime/src/directory-gate.ts",
+      "packages/runtime/src/directory-report.ts",
       "packages/runtime/test/directory-model/a1b.ts",
       "packages/client/src/client.ts",
       "packages/client/src/multitab.ts",

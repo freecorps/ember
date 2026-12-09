@@ -179,8 +179,9 @@ Commands:
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
   domains ls                              Domains in the registry
-  metrics [--env name] [--hours 24] [--all] [--json]
-                                          p50/p95, error rate and rows per function (Analytics Engine SQL)
+  metrics [--env name] [--hours 24] [--all] [--json] [--directory]
+                                          p50/p95, error rate and rows per function (Analytics Engine SQL);
+                                          --directory adds the shard catalog's directory objects (_dir)
   restore --shard kind:key --list [--env name]
                                           Bookmarks the shard recorded (per deploy, migration and active hour)
   restore --shard kind:key --mark <label>  Record a bookmark now (e.g. before a risky import)
@@ -990,7 +991,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     case "metrics": {
       const { values } = parseArgs({
         args: rest,
-        options: { env: { type: "string" }, hours: { type: "string" }, all: { type: "boolean" }, json: { type: "boolean" }, dataset: { type: "string" }, account: { type: "string" } },
+        options: { env: { type: "string" }, hours: { type: "string" }, all: { type: "boolean" }, json: { type: "boolean" }, dataset: { type: "string" }, account: { type: "string" }, directory: { type: "boolean" } },
       });
       const project = maybeProject();
       const env = project && !values.all ? resolveEnv(project, values.env) : null;
@@ -1001,6 +1002,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         dataset: values.dataset ?? project?.config.metrics?.dataset ?? process.env.EMBER_METRICS_DATASET ?? DEFAULT_METRICS_DATASET,
         ...(project && env ? { project: project.config.project, env: env.name } : {}),
         sinceHours: values.hours ? Number(values.hours) : 24,
+        // The shard catalog's directory objects (`_dir`, catalog §7.1) are left out unless asked for.
+        ...(values.directory ? { directory: true } : {}),
       });
       if (values.json) console.log(JSON.stringify(stats, null, 2));
       else if (!stats.length) console.log("No executions recorded in this window.");

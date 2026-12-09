@@ -14,7 +14,7 @@ import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirGenOf, dirLayoutOf, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
+import { invocationBudget, readCatalogPage, type CatalogPage, type CatalogRange } from "./directory-reader.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
@@ -22,7 +22,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 32;
+export const ADMIN_API_LEVEL = 33;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -177,6 +177,10 @@ export const ADMIN_FEATURES = [
   // `shards-occupancy-check`: the 4b2′–6a′ CLIs read that name's presence as "checked" without running the check, so
   // they keep their gap (and fail closed) against this runtime
   "shards-occupancy-cross-check",
+  // level 33 (#218 slice 7a′1): `GET shards?fields=report`, each row with its last applied report (`schemaVersion`,
+  // `dbSize`, `lastWrite`, `reportedAt`; null where none was applied, and always null in the `global` layout, whose
+  // reports are the registry's) (catalog §6.2, §15 row 39)
+  "shards-report",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -801,6 +805,10 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
   const lossyOk = url.searchParams.get("lossy");
   // Flag-gated with the feature: the build that ships ignores the parameter as it ignores any unknown one.
   if (lossyOk !== null && lossyOk !== "ok") return deps.error(400, "bad_request", "lossy takes only `ok`");
+  // `fields=report` (level 33, catalog §6.2): each row with its last applied report.
+  const fields = url.searchParams.get("fields");
+  if (fields !== null && fields !== "report") return deps.error(400, "bad_request", "fields takes only `report`");
+  const report = fields === "report";
   const budget = invocationBudget();
   const layout = dirLayoutOf(deps.env);
   // Only a reader that knows `buckets` asks the root for loss facts (catalog §4.4): the `global` layout has none.
@@ -808,7 +816,7 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
   let readAny = false;
   const read = async (range: CatalogRange, after: string | null, n: number) => {
     readAny = true;
-    const page = await readCatalogPage(deps.env, layout, deps.stub(REPLICATED_SOURCE), range, { after, limit: n, budget, losses: true });
+    const page = await readCatalogPage(deps.env, layout, deps.stub(REPLICATED_SOURCE), range, { after, limit: n, budget, losses: true, ...(report ? { report: true } : {}) });
     if (page.lossy) lossy = true;
     return page;
   };
@@ -832,7 +840,7 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
       at = Number(m[1]);
       inner = m[2] || null;
     }
-    const shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }> = [];
+    const shards: Array<CatalogPage["shards"][number]> = [];
     while (at < kinds.length && shards.length < limit) {
       const page = await read({ kind: kinds[at]! }, inner, limit - shards.length);
       if (lossy && lossyOk === null) return lossyRefusal();

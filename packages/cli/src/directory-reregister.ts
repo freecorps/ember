@@ -160,7 +160,7 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
       log(`${where}: resuming the bump to generation ${g} (scope ${scope})${asked ? "; the buckets asked now are ignored" : ""}`);
     } else {
       scope = asked ? asked.join(",") : "all";
-      const w = await windows(deps, n, asked ?? Array.from({ length: n }, (_, b) => b), d.genMap);
+      const w = await windows(deps, n, inc, asked ?? Array.from({ length: n }, (_, b) => b), d.genMap);
       const map = nextGenMap(d.genMap, g + 1, asked, w);
       // §4.3 step 2: the generation and its loss `bump:<g>` in one D1 batch (one transaction), the loss inserted only
       // under the generation this batch set and this run's lock: no state where EMBER_DIR_GEN carries g and no loss
@@ -219,14 +219,15 @@ function scopeOfMap(map: string | null, g: number): string {
 
 /**
  * Each scope bucket's W in seconds (§4.3): `max(600, max(shards_b, D1 shard_buckets row of b, registry total / N) /
- * 100)`, never lower than its previous W. `shards_b` from `/shards/buckets` (its rows); the registry total counts the
- * environment's D1 rows. `w(-1)` is the largest, for a bump of every bucket.
+ * 100)`, never lower than its previous W. `shards_b` from `/shards/buckets` (its rows); the `shard_buckets` rows of the
+ * current incarnation (§7.1: the buckets write them since slice 7a′1; an earlier incarnation's are another catalog);
+ * the registry total counts the environment's D1 rows. `w(-1)` is the largest, for a bump of every bucket.
  */
-async function windows(deps: ReregisterDeps, n: number, scope: number[], prev: string | null): Promise<(b: number) => number> {
+async function windows(deps: ReregisterDeps, n: number, incarnation: string, scope: number[], prev: string | null): Promise<(b: number) => number> {
   const { exec, project, env } = deps;
   const rows = (await readBuckets(deps.admin, scope)) ?? new Map<number, BucketStatus>();
   const d1 = new Map<number, number>();
-  for (const r of await exec("SELECT bucket, stats FROM shard_buckets WHERE project = ? AND env = ?", project, env).catch(() => [])) {
+  for (const r of await exec("SELECT bucket, stats FROM shard_buckets WHERE project = ? AND env = ? AND incarnation = ?", project, env, incarnation).catch(() => [])) {
     try {
       const s = JSON.parse(String(r.stats)) as { shards?: unknown };
       if (Number.isSafeInteger(s.shards)) d1.set(Number(r.bucket), Number(s.shards));

@@ -6,7 +6,7 @@
 //
 // `a1` (A1a, A1b, E: ≈ 11 s on a laptop) is held under JOB_MS, #311's 2-minute ceiling for a model job, so the models
 // of slices 1 and 4a1 cannot grow into it unnoticed. `b` (B1b, B2: slice 5a′) and `a2`, `a2-bugs`, `a2-facets` (A2: slice
-// 6b′) are held under the same ceiling.
+// 6b′) and `g` (G: slice 7a′1) are held under the same ceiling.
 import { spawn, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -26,6 +26,9 @@ const JOBS: Record<string, { files: string[]; limitMs: number | null }> = {
   a2: { files: ["a2.test.ts"], limitMs: JOB_MS },
   "a2-bugs": { files: ["a2-bugs.test.ts"], limitMs: JOB_MS },
   "a2-facets": { files: ["a2-facets.test.ts"], limitMs: JOB_MS },
+  // Slice 7a′1: report order across an app-shard restore (G): its three S jobs, the migration job among them, and its
+  // seeded bugs (≈ 2 s on a laptop).
+  g: { files: ["g.test.ts", "g-bugs.test.ts"], limitMs: JOB_MS },
 };
 
 const proc = (globalThis as unknown as { process: { argv: string[]; execArgv: string[]; execPath: string; exitCode?: number; stdout: { write(s: string): void }; stderr: { write(s: string): void } } }).process;

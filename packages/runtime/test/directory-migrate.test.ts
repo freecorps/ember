@@ -283,6 +283,53 @@ describe("the copy and the verify (§9.1 steps 5 and 6)", () => {
   });
 });
 
+describe("reports during the pause (slice 7a′1, review A M1 and m7)", () => {
+  it("a shard whose row is not copied: one held registration per backoff window, not a loop; a fence is not counted as held", async () => {
+    dirTest.layout = SECRET;
+    let t = Date.now() + 10 * 365 * 86_400_000; // years ahead: no alarm fires by itself
+    dirTest.now = () => t;
+    dirTest.random = () => 0;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const b = bucketOf(HELD!, N);
+      let name: string;
+      do name = `pausekind:${crypto.randomUUID().slice(0, 12)}`;
+      while (bucketOf(name, N) !== b);
+      const held = async () => ((await bucket(b).dirSum(b)) as { held: number }).held;
+      // A legacy shard (registered with global:main before the migration, no bucket row yet) with a report due.
+      await runInDurableObject(byName(name), (i: Shard) => {
+        inner(i).setMeta("catalog_registered", "1700000000000");
+        inner(i).setShardName(name);
+      });
+      const h0 = await held();
+      await runInDurableObject(byName(name), async (i: Shard) => {
+        (i as unknown as { reports: { markDue(now: number): void } }).reports.markDue(t);
+        await (i as unknown as { sendDirReport(): Promise<void> }).sendDirReport();
+      });
+      // `unknown` (reports are accepted while closed), one registration refused and held, the report paced by it.
+      expect(await held()).toBe(h0 + 1);
+      const m = await runInDurableObject(byName(name), (i: Shard) => ({ at: inner(i).getMeta("dir_report_at"), rereg: inner(i).getMeta("dir_rereg_at"), due: inner(i).getMeta("dir_report_due") }));
+      expect(m).toMatchObject({ at: m.rereg, due: "1" });
+      expect(Number(m.at)).toBeGreaterThan(t);
+      await runInDurableObject(byName(name), (i: Shard) => i.alarm());
+      expect(await held()).toBe(h0 + 1);
+      for (let w = 2; w <= 4; w++) {
+        t = Number(await runInDurableObject(byName(name), (i: Shard) => inner(i).getMeta("dir_rereg_at")));
+        await runInDurableObject(byName(name), (i: Shard) => i.alarm());
+        expect(await held()).toBe(h0 + w);
+      }
+      // A report fence refused while closed is not a held registration (m7).
+      expect(await bucket(b).dirReportFence({ p: DIR_PROTOCOL, ...START, b, shard: name })).toMatchObject({ ok: false, code: "DirectoryClosed" });
+      expect(await held()).toBe(h0 + 4);
+      // The count back to the pause's own registrations, as the steps below expect it.
+      await rowsOf(bucket(b), "UPDATE _ember_rt_meta SET v = ? WHERE k = 'dir_held'", String(h0));
+    } finally {
+      delete dirTest.now;
+      delete dirTest.random;
+    }
+  });
+});
+
 describe("`open` (§9.1 step 7, §9.2)", () => {
   it("refused when max(rowid) moved since the verify (rowid_moved); then the marker, the root `open`, and the held shard registers on its retry", async () => {
     dirTest.layout = SECRET;

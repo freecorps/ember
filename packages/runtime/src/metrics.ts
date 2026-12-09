@@ -47,7 +47,11 @@ export interface D1Like {
   prepare(sql: string): { bind(...values: unknown[]): { run(): Promise<unknown> } };
 }
 
-export type ExecutionKind = "query" | "subscription" | "mutation" | "job" | "action";
+/**
+ * `directory`: an RPC or alarm of the bucketed shard catalog's directory objects (#218 slice 7a′1, catalog §7.1), whose
+ * shard is `_dir:<b>` or `_dir:root` (shard kind `_dir`). Readers leave them out of totals by default.
+ */
+export type ExecutionKind = "query" | "subscription" | "mutation" | "job" | "action" | "directory";
 
 /**
  * What `durationMs` measures. In production the Workers clock only advances on I/O (Spectre mitigation), so

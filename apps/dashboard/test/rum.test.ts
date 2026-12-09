@@ -3,6 +3,23 @@
 import { describe, expect, it } from "vitest";
 import { functionErrorsSql, functionSeriesSql, functionStatsSql, functionTotalsSql, RUM_MAX_ROWS, rumAggregate, rumBucketMs, rumSql, shardStatsSql, usageTotalsSql } from "../src/metrics-sql.ts";
 
+describe("the shard catalog's directory objects (#218 slice 7a′1, §15 row 49)", () => {
+  it("their `_dir` points are left out of totals, the function list, the cost and the busiest shards unless asked for", () => {
+    const scope = { dataset: "ember_metrics", project: "chat", env: "prod" };
+    for (const [name, f] of [
+      ["functionStatsSql", functionStatsSql],
+      ["shardStatsSql", shardStatsSql],
+      ["functionTotalsSql", functionTotalsSql],
+      ["usageTotalsSql", usageTotalsSql],
+    ] as const) {
+      expect(f(scope), name).toContain("blob3 != '_dir'");
+      const all = f({ ...scope, directory: true });
+      expect(all, name).not.toContain("_dir");
+      expect(all, name).toContain("blob5 != 'rum'");
+    }
+  });
+});
+
 describe("RUM in the dashboard", () => {
   it("RUM points are read apart: never counted as function or shard executions", () => {
     expect(functionStatsSql({ dataset: "ember_metrics", project: "chat", env: "prod" })).toContain("blob5 != 'rum'");

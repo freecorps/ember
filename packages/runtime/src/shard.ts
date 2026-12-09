@@ -111,8 +111,9 @@ import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeE
 import { dirStub, isDirectoryId, replicasCacheScope, rootStub, shardStub, singletonStub } from "./stubs.ts";
 import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type OpenAnswer, type StartAnswer, type VerifyAnswer } from "./directory-legacy.ts";
 import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
+import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-report.ts";
 import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
-import { directoryRoleAtBoot, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { directoryRoleAtBoot, dirRoleName, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, dirNeed, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
@@ -930,6 +931,17 @@ class DirBusy extends Error {
     super(message);
   }
 }
+/** A bucket refused a report fence (catalog §7.1): `code` tells a retryable refusal from one that will not end. */
+class DirFenceRefused extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+  ) {
+    super(message);
+  }
+}
+/** Each pre-restore fence attempt's deadline (review A m5): "unreachable" is decided in bounded time (EE13). */
+const FENCE_ATTEMPT_MS = 2_000;
 /** `Shard.restoring` between a `restorePrepare`'s reservation and its schedule (catalog §4.6, F6): never a nonce. */
 const RESTORE_RESERVED = "\u0000reserved";
 
@@ -1070,6 +1082,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private announcing: Promise<void> | null = null;
   /** The `buckets` layout's registration gate (catalog §5) and the persisted layout, read once. */
   private regGateMemo: RegistrationGate | undefined;
+  /** The shard's reports to its bucket (catalog §7.1, slice 7a′1), over its meta. */
+  private reportsMemo: ShardReports | undefined;
+  /** The one report send in flight, and the one post-restore fence in flight (rule 2a). */
+  private dirReporting: Promise<void> | null = null;
+  private refencing: Promise<void> | null = null;
+  /** The owed fence's and the due report's times as `armAlarm` last read them; dropped by a write of a `dir_re*` key. */
+  private reportTimes: { fence: number | null; due: number | null } | undefined;
   private dirLayoutMemo: DirLayoutRecord | null | undefined;
   /**
    * Sockets whose mutations the gate holds (`held`), or that the boot scan found carrying `hold` (`lost`: their held
@@ -1176,6 +1195,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Re-assertion (catalog §4.5, V1): once per boot, off every ack path.
     this.ctx.waitUntil(bucket.reassert().catch((e: unknown) => console.error(`ember: bucket ${bucket.b}'s re-assertion failed`, e)));
     await this.armDirAlarm(bucket.bootWatch(dirNeed(dirGenOf(this.env), bucket.b), dirNow()));
+    // The aggregates' duty (review A M2): owed with no alarm after a reset between its commit and `setAlarm`, during its
+    // write, or an alarm an older runtime consumed.
+    await this.armDirAlarm(bucket.aggDue());
   }
 
   /** Arms a directory object's alarm at `at` unless one is due sooner (a call never postpones the watch's firing). */
@@ -1365,6 +1387,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
     if (migrated) await this.recordBookmark("migrate");
     if (migrated) this.ctx.waitUntil(this.reportCatalog(true));
+    // The bucket's report (catalog §7.1, F11): due once after each migration, at `migrated_at + hash(name) mod 1 h`. A
+    // brand-new shard learns its name with its first request: its report is due at the spread's end, and rides on its
+    // first registration (V15), which sends a due report whatever its time.
+    if (migrated && !this.refused && this.shardName !== REPLICATED_SOURCE && this.bucketLayout() !== null) {
+      this.reports.markDue(dirNow() + (this.shardName ? stableHash(`ember-report:${this.shardName}`) % REPORT_SPREAD_MS : REPORT_SPREAD_MS));
+    }
     this.rebuildRegistry();
     this.dirBootScan();
     this.catalogBoot();
@@ -1839,6 +1867,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private metaChanged(k: string): void {
     if (k === "next_maint") this.nextMaintAt = undefined;
     else if (k === "backfill") this.backfillDue = undefined;
+    else if (k.startsWith("dir_re")) this.reportTimes = undefined;
   }
 
   private setShardName(name: string | null | undefined): void {
@@ -2013,6 +2042,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (this.registrationDue()) this.ctx.waitUntil(this.registerInCatalog(false).catch((e: unknown) => console.error(`ember: shard catalog: ${this.shardName} boot registration failed`, e)));
     else if (this.getMeta(BCAST_PENDING) !== null) this.ctx.waitUntil(this.announcePending(this.shardName));
+    this.kickDirReports();
   }
 
   /**
@@ -2271,9 +2301,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // A registered shard's call is a re-registration whether or not its bucket still holds its row (review A B2); the
       // gate's first registration (neither key set) never says so (EE17).
       const rereg = this.getMeta("dir_registered") !== null || this.getMeta("catalog_registered") !== null;
-      const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard: name, ...(gen > 0 ? { gen } : {}), ...(late ? { late: true } : {}), ...(rereg ? { rereg: true } : {}) });
+      // A due report rides on the registration (catalog §7.1, V15), its `seq` persisted first; none while reserved (rule 2).
+      const pair = this.reportsLive() ? this.reports.take() : null;
+      const data = pair ? this.reportData() : null;
+      const report = pair && data ? { report: { ...pair, ...data } } : {};
+      const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard: name, ...(gen > 0 ? { gen } : {}), ...(late ? { late: true } : {}), ...(rereg ? { rereg: true } : {}), ...report });
       if (r.ok) {
         this.persistDirAck(r);
+        // An adoption re-sends at once: from here, or, when this registration is `dirReportTurn`'s own after an `unknown`
+        // (the call below then joins that turn), from that turn's next pass, which finds the flag due now.
+        if (r.report && data && this.reports.answer(r.report as DirReportAnswer, dirNow(), data.dbSize) === "resend") this.ctx.waitUntil(this.sendDirReport());
         // The target a receiving kind's first registration created in `global:main` (catalog §8): owed, sent in the
         // background, never on the gate's path.
         if (this.getMeta(BCAST_PENDING) === null && this.getMeta("bcast_announced") === null && kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(name))) {
@@ -2318,6 +2355,224 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.deleteMeta("dir_rereg_fail");
     });
     this.dirLayoutMemo = undefined;
+  }
+
+  // ------------------------------------------------------------------ reports to the bucket (catalog §7.1, slice 7a′1)
+
+  /**
+   * Whether the bucket report protocol runs here: an app shard that knows its name and the `buckets` layout (the
+   * persisted one, or the secret's), whose runtime tables it understands. Never in the `global` layout (row 7a′1's
+   * always-on rule: a `global` environment's paths are unchanged).
+   */
+  private reportsLive(): boolean {
+    return !this.notApp && !!this.shardName && !this.isReplicatedSource && !this.runtimeAhead && !this.refused && this.bucketLayout() !== null;
+  }
+
+  private get reports(): ShardReports {
+    return (this.reportsMemo ??= new ShardReports({
+      getMeta: (k) => this.getMeta(k),
+      setMeta: (k, v) => this.setMeta(k, v),
+      deleteMeta: (k) => this.deleteMeta(k),
+      transaction: (fn) => this.driver.transaction(fn),
+      reserved: () => this.restoring !== null,
+    }));
+  }
+
+  /** What a report carries (catalog §7.1): the schema, the database size and the last write. */
+  private reportData(): DirReportData {
+    // The in-memory last write, else the one the D1 report persisted (`reportCatalog`); read, never written here.
+    const lw = this.lastWrite ?? (this.getMeta("last_write") === null ? null : Number(this.getMeta("last_write")));
+    return { schemaVersion: this.getMeta("schema_version"), dbSize: this.ctx.storage.sql.databaseSize, lastWrite: lw };
+  }
+
+  /** The reports' next alarm time (null: none): the owed fence's retry, the due report (`armAlarm`'s candidate). */
+  private reportAlarmAt(): number | null {
+    if (this.restoring !== null || !this.reportsLive()) return null;
+    const t = (this.reportTimes ??= { fence: this.reports.refenceAt(), due: this.reports.dueAt() });
+    const due = t.due !== null && this.gatedOnCatalog() ? null : t.due;
+    return t.fence === null ? due : due === null ? t.fence : Math.min(t.fence, due);
+  }
+
+  /** Boot, a learned name, a finished restore: whatever is owed now is sent in the background, the rest armed. */
+  private kickDirReports(): void {
+    if (!this.reportsLive()) return;
+    const now = dirNow();
+    const fence = this.reports.refenceAt();
+    const due = this.reports.dueAt();
+    if (fence !== null && fence <= now) this.ctx.waitUntil(this.refence());
+    else if (due !== null && due <= now) this.ctx.waitUntil(this.sendDirReport());
+    if ((fence !== null && fence > now) || (due !== null && due > now)) this.armAlarm();
+  }
+
+  /** The alarm's turn (catalog §7.1): the owed post-restore fence, then a due report. */
+  private async dirReportsAlarm(): Promise<void> {
+    if (this.restoring !== null || !this.reportsLive()) return;
+    const fence = this.reports.refenceAt();
+    if (fence !== null && fence <= dirNow()) await this.refence();
+    const due = this.reports.dueAt();
+    if (due !== null && due <= dirNow()) await this.sendDirReport();
+  }
+
+  /** The one report send in flight (catalog §7.1): every trigger shares it. Never throws. */
+  private sendDirReport(): Promise<void> {
+    return (this.dirReporting ??= this.dirReportTurn()
+      .catch((e: unknown) => console.error(`ember: shard catalog: ${this.shardName}'s report to its bucket failed (retried)`, e))
+      .finally(() => {
+        this.dirReporting = null;
+        // A trigger that joined this send after its last check (an adoption, a fence's answer) is the alarm's.
+        if (this.reportsLive() && this.reports.dueAt() !== null) this.armAlarm();
+      }));
+  }
+
+  /**
+   * Sends the due report (rule 1: its `seq` persisted first) and handles the answer: while the flag stays due (an
+   * adoption, rule 3; an applied answer not above `due_from`, FF1) it sends again, 3 sends at most; `unknown` registers
+   * again with the report attached (V15); a shed or failed send keeps the flag (EE6) and retries later. Nothing while
+   * reserved (rule 2) or gated (the gate's registration carries it).
+   */
+  private async dirReportTurn(): Promise<void> {
+    for (let turn = 0; turn < 3; turn++) {
+      const name = this.shardName;
+      const rec = this.bucketLayout();
+      if (!name || !rec || !this.reportsLive() || this.gatedOnCatalog()) return;
+      const at = this.reports.dueAt();
+      if (at === null || at > dirNow()) return;
+      const data = this.reportData();
+      const pair = this.reports.take();
+      if (!pair) return;
+      const b = bucketOf(name, rec.n);
+      let r: DirAnswer<DirReportAnswer>;
+      try {
+        if (DIR_TEST_FLAG && dirTest.failReport && dirTest.failReport-- > 0) throw new Error("test: the bucket cannot be reached");
+        r = await (dirStub(this.env, b) as unknown as Shard).dirReport({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard: name, ...pair, report: data });
+      } catch (e) {
+        // The pair is spent (rule 1: never sent twice); the flag stays, so the retry sends the next one. Only an applied
+        // answer above `due_from` clears the flag meanwhile (FF1), and that is a report this one need not repeat.
+        this.reports.retryAt(dirNow() + REPORT_RETRY_MS);
+        this.armAlarm();
+        throw e;
+      }
+      if (DIR_TEST_FLAG && dirTest.reportAnswered) await dirTest.reportAnswered(name);
+      if (!r.ok) {
+        // Shed (V16): after its `retry-after` plus up to 50% jitter; any other refusal: after the retry delay.
+        this.reports.retryAt(dirNow() + (r.code === "DirectoryBusy" ? Math.ceil((r.retryAfterMs ?? 1000) * (1 + dirRandom() / 2)) : REPORT_RETRY_MS));
+        this.armAlarm();
+        if (r.code !== "DirectoryBusy") console.error(`ember: shard catalog: bucket ${b} refused ${name}'s report: ${r.code} (${r.reason}) ${r.message}`);
+        return;
+      }
+      if (this.reports.answer(r, dirNow(), data.dbSize) === "register" && !(await this.registerForReport())) return;
+    }
+  }
+
+  /**
+   * `unknown` (V15): the registration carries the due report, paced by the registration's own backoff (review A M1),
+   * so a bucket refusing registrations (`DirectoryClosed` during `migrate`'s pause, an unreachable one) sees one per
+   * backoff window, not one per report. While a failed re-registration waits for its `dir_rereg_at`, nothing is sent:
+   * the report waits for that registration, which carries it. Otherwise the report's retry is set first, then the
+   * registration runs; when it fails, its new `dir_rereg_at` paces the report. True when the flag is due now (an
+   * adoption the registration's answer asked for), which the turn's next pass sends.
+   */
+  private async registerForReport(): Promise<boolean> {
+    const paced = () => (this.getMeta("dir_rereg_fail") === null ? null : Number(this.getMeta("dir_rereg_at") ?? "0"));
+    const wait = paced();
+    if (wait !== null && wait > dirNow()) {
+      this.reports.retryAt(wait);
+      this.armAlarm();
+      return false;
+    }
+    this.reports.retryAt(dirNow() + REPORT_RETRY_MS);
+    await this.registerInCatalog(false);
+    const again = paced();
+    if (again !== null) this.reports.retryAt(again);
+    const at = this.reports.dueAt();
+    return at !== null && at <= dirNow();
+  }
+
+  /**
+   * `dirReportFence` to this shard's bucket (catalog §7.1); throws unless it answered the new pair (a refusal as
+   * `DirFenceRefused`). `deadlineMs`: the attempt's deadline, after which it counts as failed.
+   */
+  private async callFence(name: string, rec: DirLayoutRecord, gen: number, deadlineMs?: number): Promise<{ epoch: number; seq: number }> {
+    if (DIR_TEST_FLAG && dirTest.failFence && dirTest.failFence-- > 0) throw new Error("test: the bucket cannot be reached");
+    const b = bucketOf(name, rec.n);
+    const call: Promise<DirAnswer<{ epoch: number; seq: number }>> =
+      DIR_TEST_FLAG && dirTest.hangFence && dirTest.hangFence-- > 0 ? new Promise(() => {}) : (dirStub(this.env, b) as unknown as Shard).dirReportFence({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard: name, ...(gen > 0 ? { gen } : {}) });
+    const r = deadlineMs === undefined ? await call : await withTimeout(call, (DIR_TEST_FLAG ? dirTest.fenceAttemptMs : undefined) ?? deadlineMs, `bucket ${b}'s report fence for ${name}`);
+    if (!r.ok) throw new DirFenceRefused(`bucket ${b} refused ${name}'s report fence: ${r.code} (${r.reason}) ${r.message}`, r.code);
+    return { epoch: r.epoch, seq: r.seq };
+  }
+
+  /**
+   * Rule 2 (catalog §7.1, DD13, EE13, EE18): `restorePrepare` of an app shard that knows the `buckets` layout (its
+   * refused-runtime path too) fences its reports at its bucket before the restore is scheduled, 3 attempts (50, 200 ms
+   * apart), each with a deadline (`FENCE_ATTEMPT_MS`, review A m5). Unreachable after them, the restore proceeds
+   * unfenced and says so through `onError` (rule 2a repairs it after `restoreFinish`). Runs inside the reservation: no
+   * report goes out meanwhile.
+   */
+  private async fenceBeforeRestore(shard: string, bookmark: string): Promise<void> {
+    const unfenced = (cause: unknown) => {
+      const message = `${shard}: restore to ${bookmark}: reports not fenced; repair pending after restoreFinish (${errInfo(cause, "Error").message})`;
+      console.warn(`ember: shard catalog: ${message}`);
+      this.reportError("job", "_ember/restore", { code: "ReportsNotFenced", message });
+    };
+    // The layout: the persisted or the secret's; the secret's alone on the refused-runtime path (its meta is a newer
+    // runtime's). One that cannot be read is an unfenced restore, logged, never a fence at another layout.
+    let rec: DirLayoutRecord | null;
+    try {
+      rec = this.runtimeAhead ? dirLayoutOf(this.env) : this.bucketLayout();
+    } catch (e) {
+      unfenced(e);
+      return;
+    }
+    if (!rec || this.isReplicatedSource) return;
+    // The generation it saw (§4.3): the secret's `need(b)`, which needs no meta, and, unless this runtime is behind its
+    // meta (the refused-runtime path), never below the one it recorded (review A m4).
+    let gen = 0;
+    try {
+      gen = dirNeed(dirGenOf(this.env), bucketOf(shard, rec.n));
+      if (!this.runtimeAhead) gen = Math.max(gen, Number(this.getMeta("dir_gen") ?? "0"));
+    } catch {
+      // The generation map unreadable: the floor (a re-registration's generation is advisory, §4.3).
+    }
+    let last: unknown;
+    for (let i = 0; i < 3; i++) {
+      if (i) await new Promise((r) => setTimeout(r, 50 * 4 ** (i - 1)));
+      try {
+        await this.callFence(shard, rec, gen, FENCE_ATTEMPT_MS);
+        return;
+      } catch (e) {
+        last = e;
+      }
+    }
+    unfenced(last);
+  }
+
+  /**
+   * Rule 2a (catalog §7.1, FF2, II2): the fence every restored shard owes, from boot, `restoreFinish` and the alarm,
+   * retried with the gate's backoff until a call succeeds. Its answer is handled like a refusal; the debt is cleared
+   * only outside a reservation. The restore never waits for it.
+   */
+  private refence(): Promise<void> {
+    return (this.refencing ??= (async () => {
+      const name = this.shardName;
+      const rec = this.bucketLayout();
+      const at = this.reports.refenceAt();
+      if (!name || !rec || at === null || at > dirNow() || this.restoring !== null) return;
+      try {
+        const gen = Math.max(dirNeed(dirGenOf(this.env), bucketOf(name, rec.n)), Number(this.getMeta("dir_gen") ?? "0"));
+        const ans = await this.callFence(name, rec, gen);
+        // The adoption's report, inside this fence's promise: the alarm that paid the debt awaits it too.
+        if (this.reports.fenced(ans, dirNow())) await this.sendDirReport();
+      } catch (e) {
+        // A refusal that will not end by itself (a `DirectoryMismatch`: another layout, a root that will not adopt) keeps
+        // the debt, retried hourly (review A m1): an idle restored shard does not wake every minute, and the fence still
+        // lands once the mismatch is repaired (dropping it could let a pre-restore report in later, I16).
+        const lasting = e instanceof DirFenceRefused && e.code !== "DirectoryClosed" && e.code !== "DirectoryBusy";
+        console.error(`ember: shard catalog: ${name}'s post-restore report fence ${lasting ? "was refused (retried hourly)" : "failed (retried)"}`, e);
+        this.reports.refenceFailed(dirNow(), dirRandom(), lasting);
+        this.armAlarm();
+      }
+    })().finally(() => (this.refencing = null)));
   }
 
   /** The `buckets` layout's registration gate (catalog §5): its failure state lives in this shard's meta. */
@@ -2620,13 +2875,31 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Bucket RPC `dirRegister` (catalog §5): registers `shard` (its group occupied in the root first, §4.5). */
   async dirRegister(a: DirRegisterArgs): Promise<DirAnswer<DirRegistered>> {
     const d = this.dirFor({ kind: "bucket", b: a.b });
-    return d instanceof DirBucket ? d.register(a) : d;
+    return d instanceof DirBucket ? this.aggArmed(d, await d.register(a)) : d;
   }
 
   /** Bucket RPC `dirImport` (catalog §9.2): legacy rows, `origin = legacy`, never overwriting a registration. */
   async dirImport(a: DirImportArgs): Promise<DirAnswer<{ p: number; inserted: number; existing: number }>> {
     const d = this.dirFor({ kind: "bucket", b: a.b });
-    return d instanceof DirBucket ? d.import(a) : d;
+    return d instanceof DirBucket ? this.aggArmed(d, await d.import(a)) : d;
+  }
+
+  /** Bucket RPC `dirReport` (catalog §7.1, slice 7a′1): a shard's report, ordered by its `(epoch, seq)`. */
+  async dirReport(a: DirReportArgs): Promise<DirAnswer<DirReportAnswer>> {
+    const d = this.dirFor({ kind: "bucket", b: a.b });
+    return d instanceof DirBucket ? this.aggArmed(d, d.report(a)) : d;
+  }
+
+  /** Bucket RPC `dirReportFence` (catalog §7.1 rules 2 and 2a): the shard's row, its report epoch raised. */
+  async dirReportFence(a: DirRegisterArgs): Promise<DirAnswer<{ epoch: number; seq: number }>> {
+    const d = this.dirFor({ kind: "bucket", b: a.b });
+    return d instanceof DirBucket ? this.aggArmed(d, await d.fence(a)) : d;
+  }
+
+  /** After a bucket call: the aggregates' write a change made due (catalog §7.1) arms the alarm, then the answer goes. */
+  private async aggArmed<T>(bucket: DirBucket, answer: T): Promise<T> {
+    await this.armDirAlarm(bucket.takeAggArm());
+    return answer;
   }
 
   /** Bucket RPC `dirPage` (catalog §3): one kind's rows in order-key order. */
@@ -2843,6 +3116,57 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
+  /**
+   * The directory objects' executions (#218 slice 7a′1, catalog §7.1, §15 row 49): each directory RPC writes one point
+   * (sampled like every execution, only with metrics on) tagged with the object's name, `_dir:<b>` or `_dir:root`, so
+   * its shard kind is `_dir`, and kind `directory`; a refusal answer is an error with its code. An app shard's answer
+   * to a misrouted directory call writes none. Readers leave `_dir` out of totals by default.
+   */
+  static recordDirectoryEntryPoints(names: readonly string[]): void {
+    const proto = Shard.prototype as unknown as Record<string, (...a: unknown[]) => unknown>;
+    for (const name of names) {
+      // Once per method of this class, whatever wraps it later (the singleton scopes): a second call records nothing twice.
+      if (Shard.directoryRecorded.has(name)) continue;
+      Shard.directoryRecorded.add(name);
+      const orig = proto[name];
+      if (typeof orig !== "function") throw new Error(`recordDirectoryEntryPoints: ${name} is not a method`);
+      const recorded = async function (this: Shard, ...args: unknown[]): Promise<unknown> {
+        if (!metricsEnabled(this.env)) return orig.apply(this, args);
+        const t0 = performance.now();
+        let out: unknown;
+        try {
+          out = await orig.apply(this, args);
+        } catch (e) {
+          this.recordDirectory(name, t0, "Error");
+          throw e;
+        }
+        const refused = out !== null && typeof out === "object" && (out as { ok?: unknown }).ok === false ? String((out as { code?: unknown }).code ?? "Error") : null;
+        this.recordDirectory(name, t0, refused);
+        return out;
+      };
+      Object.defineProperty(recorded, "name", { value: name });
+      Object.defineProperty(Shard.prototype, name, { value: recorded, writable: true, configurable: true, enumerable: false });
+    }
+  }
+
+  /** The methods `recordDirectoryEntryPoints` wrapped. */
+  private static readonly directoryRecorded = new Set<string>();
+
+  /** One directory execution's point (`recordDirectoryEntryPoints`), nothing on an app shard. */
+  private recordDirectory(fn: string, t0: number, errorCode: string | null): void {
+    const d = this.dir;
+    if (!d) return;
+    recordExecution(this.env, {
+      fn: `_dir.${fn}`,
+      kind: "directory",
+      shard: dirRoleName(d.role),
+      status: errorCode === null ? "ok" : "error",
+      ...(errorCode === null ? {} : { errorCode }),
+      durationMs: performance.now() - t0,
+      timing: "wall",
+    });
+  }
+
   private async rootAlarm(root: DirRoot): Promise<void> {
     const raw = this.env as unknown as Record<string, unknown>;
     const str = (v: unknown) => (typeof v === "string" && v ? v : "unknown");
@@ -2864,15 +3188,30 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (next !== null) await this.ctx.storage.setAlarm(next);
   }
 
-  /** A bucket's alarm (slice 6a′): the availability watch's firing (DD1, EE10); the next one while a watch runs. */
+  /**
+   * A bucket's alarm: the availability watch's firing (slice 6a′: DD1, EE10), the next one while a watch runs; and the
+   * aggregates' `shard_buckets` row once due (catalog §7.1, slice 7a′1).
+   */
   private async bucketAlarm(bucket: DirBucket): Promise<void> {
+    let next: number | null = null;
+    const at = (t: number | null) => {
+      if (t !== null) next = next === null ? t : Math.min(next, t);
+    };
     try {
-      const next = bucket.fireWatch(dirNow(), dirWindowS(dirGenOf(this.env), bucket.b) * 1000);
-      if (next !== null) await this.ctx.storage.setAlarm(next);
+      at(bucket.fireWatch(dirNow(), dirWindowS(dirGenOf(this.env), bucket.b) * 1000));
     } catch (e) {
       console.error(`ember: bucket ${bucket.b}'s watch alarm failed`, e);
-      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+      at(Date.now() + 60_000);
     }
+    const raw = this.env as unknown as Record<string, unknown>;
+    const str = (v: unknown) => (typeof v === "string" && v ? v : "unknown");
+    try {
+      at(await bucket.flushAggregates({ db: raw.EMBER_REGISTRY as SentinelSink["db"], project: str(raw.EMBER_PROJECT), env: str(raw.EMBER_ENV) }, dirNow()));
+    } catch (e) {
+      console.error(`ember: bucket ${bucket.b}'s aggregates write failed`, e);
+      at(Date.now() + 60_000);
+    }
+    if (next !== null) await this.ctx.storage.setAlarm(next);
   }
 
   /** The app side of `notApp`: whether to run the entry point (false: an alarm on a directory object). */
@@ -2881,8 +3220,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // The root's alarm writes the registry sentinels it owes (catalog §7.3, K12) and runs the occupancy rebuilds; a
       // bucket's fires its availability watch (slice 6a′; without the flag it arms none, and one left is dropped).
       if (name === "alarm") {
-        if (this.dir instanceof DirRoot) await this.rootAlarm(this.dir);
-        else await this.bucketAlarm(this.dir);
+        const t0 = performance.now();
+        try {
+          if (this.dir instanceof DirRoot) await this.rootAlarm(this.dir);
+          else await this.bucketAlarm(this.dir);
+        } catch (e) {
+          // An alarm that throws is an error point, as a directory RPC's is (review A n3).
+          if (metricsEnabled(this.env)) this.recordDirectory("alarm", t0, "Error");
+          throw e;
+        }
+        if (metricsEnabled(this.env)) this.recordDirectory("alarm", t0, null);
         return false;
       }
       throw new EmberError<string>("DirectoryRole", `ember: an app request (${name}) reached the shard catalog's ${this.dir.role.kind === "root" ? "directory root" : `bucket ${this.dir.role.b}`}`);
@@ -4475,6 +4822,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.nextBcastAt = undefined;
     this.nextMaintAt = undefined;
     this.backfillDue = undefined;
+    this.reportTimes = undefined;
   }
 
   /**
@@ -4512,6 +4860,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (gateAt !== null) candidates.push(Math.max(gateAt, now));
     const reregAt = this.reregAt();
     if (reregAt !== null) candidates.push(Math.max(reregAt, now));
+    const reportAt = this.reportAlarmAt();
+    if (reportAt !== null) candidates.push(Math.max(reportAt, now));
     if (this.nextFilesAt === undefined) {
       this.nextFilesAt = this.files.nextGcAt();
       this.alarmStats.alarmFileReads++;
@@ -5083,6 +5433,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (pub?.committed) this.dropPushRows();
       }
       await this.gateAlarm();
+      await this.dirReportsAlarm();
       // A registered shard's re-registration at its `dir_rereg_at` (catalog §4.3), even while idle.
       if (this.shardName && !this.isReplicatedSource && this.reregAt() !== null && this.reregDue()) await this.registerInCatalog(false);
       if (this.catalogMoved && this.isReplicatedSource) this.legacyDeleteDue = this.legacy.deleteBatch();
@@ -5165,6 +5516,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (active) {
       await this.recordBookmark("hourly");
       await this.reportCatalog(false);
+      // The size tick (catalog §7.1): a bucket report when the size doubled or quartered, at most once a day.
+      if (this.reportsLive() && this.reports.sizeTick(this.ctx.storage.sql.databaseSize, dirNow())) await this.sendDirReport();
     } else if (this.env.EMBER_REGISTRY && this.getMeta("catalog_due") !== null) {
       await this.reportCatalog(false);
       // Failed again: retried by a tick an hour later (one that finds nothing committed records no bookmark either).
@@ -6329,11 +6682,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const nonce = crypto.randomUUID();
       // `global:main`, both layouts (V10, V13): the root records the restore before it is scheduled, or it is refused.
       if (this.isReplicatedSource) await this.restoreRecordAtRoot(nonce);
+      // An app shard in the `buckets` layout fences its reports at its bucket first (catalog §7.1 rule 2, DD13, EE13).
+      else await this.fenceBeforeRestore(shard, bookmark);
       const prepared = this.runtimeAhead ? await this.restorePrepareAhead(shard, bookmark, label, nonce) : await this.restorePrepareHere(shard, bookmark, label, nonce);
       this.restoring = prepared.nonce;
       return prepared;
     } finally {
-      if (this.restoring === RESTORE_RESERVED) this.restoring = null;
+      if (this.restoring === RESTORE_RESERVED) {
+        this.restoring = null;
+        // A post-restore fence or a report the reservation held (II2) is retried now that it ended.
+        if (this.reportsLive() && (this.reports.refenceAt() !== null || this.reports.dueAt() !== null)) this.armAlarm();
+      }
     }
   }
 
@@ -6555,8 +6914,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (info.undo) this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?)", at, info.undo, `undo:${info.label}`);
         this.setMeta("epoch", epoch);
         this.setRestoreOutcome(info.nonce, { stage: "applied", at, bookmark: info.bookmark, undo: info.undo, label: info.label });
+        // Rule 2a (catalog §7.1, FF2): every restored shard in the `buckets` layout fences its reports again.
+        if (this.reportsLive()) this.reports.owe(info.nonce);
       });
       this.epoch = epoch;
+      this.kickDirReports();
     }
     for (const ws of this.ctx.getWebSockets()) {
       const att = ws.deserializeAttachment() as Attachment | null;
@@ -6838,6 +7200,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 export const SHARD_ENTRY_POINTS = [
   "dirRegister",
   "dirImport",
+  "dirReport",
+  "dirReportFence",
   "dirPage",
   "dirGet",
   "dirKinds",
@@ -6937,8 +7301,9 @@ const isCapError = (e: unknown): boolean => e instanceof EmberError && (e.code =
 /** `ember replicas migrate`'s pause refused the commit (`refuseIfPaused`): nothing ran, a job waits uncharged (A-M1). */
 const isPauseError = (e: unknown): e is EmberError => e instanceof EmberError && e.code === "Unavailable" && (e.data as UnavailableData | undefined)?.reason === "maintenance";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
-export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared", "dirCheckOccupancy"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
+export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirReport", "dirReportFence", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared", "dirCheckOccupancy"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).
 Shard.guardAppEntryPoints(SHARD_ENTRY_POINTS.filter((n) => !(DIR_ENTRY_POINTS as readonly string[]).includes(n)));
+Shard.recordDirectoryEntryPoints(DIR_ENTRY_POINTS);
 // Metrics off: no scope (nothing would read its counts).
 scopeEntryPoints(Shard.prototype, SHARD_ENTRY_POINTS, (s) => metricsEnabled((s as { env: EmberEnv }).env));
