@@ -24,7 +24,7 @@ import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adap
 import { migrate, tableSpecs, userJournalDDL, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
-import { importPlaceKey, place } from "../../src/routing.ts";
+import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
@@ -237,9 +237,15 @@ export async function cluster(
       if (!fn) throw new Error(`no endpoint ${name}`);
       const body = (input as { body?: unknown } | undefined)?.body;
       try {
-        return await routed(s, () => s.dir.inRequest(typeof fn.path === "string" ? bodyKeys(fn.path, body) : [], () => fn(input)), (f) => {
-          throw f;
-        });
+        const headers = new Headers((input as { headers?: HeadersInit } | undefined)?.headers);
+        return await routed(
+          s,
+          () => s.dir.inRequest(typeof fn.path === "string" ? bodyKeys(fn.path, body) : [], () => fn(input)),
+          (f) => {
+            throw f;
+          },
+          apiKeyShardOf({ headers, body, n, apiKeyHeader: "x-api-key" }),
+        );
       } finally {
         step();
       }
@@ -249,7 +255,12 @@ export async function cluster(
       const path = new URL(request.url).pathname.replace(/^\/api\/auth/, "");
       const body = request.method === "POST" ? await request.clone().json().catch(() => null) : null;
       try {
-        return await routed(s, () => s.dir.inRequest(bodyKeys(path, body), () => s.auth.handler(request)), (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }));
+        return await routed(
+          s,
+          () => s.dir.inRequest(bodyKeys(path, body), () => s.auth.handler(request)),
+          (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
+          apiKeyShardOf({ headers: request.headers, n, apiKeyHeader: "x-api-key" }),
+        );
       } finally {
         step();
       }
@@ -287,9 +298,9 @@ export async function cluster(
     if (o.checkEveryStep !== false) c.invariants();
   };
   /** The DO's `#routed`: a failure the router recorded answers `answer(failure)`, whatever Better Auth made of it. */
-  const routed = async <R>(s: Shard, fn: () => Promise<R>, answer: (f: Error) => R): Promise<R> => {
+  const routed = async <R>(s: Shard, fn: () => Promise<R>, answer: (f: Error) => R, apiKeyShard: number | undefined): Promise<R> => {
     if (!s.router) return fn();
-    const out = await s.router.inRequest(fn);
+    const out = await s.router.inRequest(fn, { apiKeyShard });
     if (out.failure) return answer(out.failure);
     if ("error" in out) throw out.error;
     return out.value;

@@ -208,6 +208,15 @@ describe("API keys at N = 4 (D-71)", () => {
       expect(res.status).toBe(200);
       expect(((await res.json()) as { user: { id: string } }).user.id).toBe(s.user.id);
     }
+    // `verifyApiKey` (server-only, `api()`'s alone): routed by the body's key to its suffix's shard (review A-1 on #374).
+    for (const a of [shardsAuth, shardsLazy]) {
+      expect(await a.api("verifyApiKey", { body: { key } })).toMatchObject({ ok: true, value: { valid: true, key: { referenceId: s.user.id } } });
+    }
+    // Shard 0 holds no row of it: a call or a request that reaches it is refused, never answered "not found".
+    expect(await shardStub(0).api("verifyApiKey", { body: { key } })).toMatchObject({ ok: false, error: { status: 500, code: "AuthMisrouted" } });
+    const onZero = await shardStub(0).handle(new Request(`${ORIGIN}/api/auth/get-session`, { headers: { origin: ORIGIN, "x-api-key": key, "x-ember-auth-shard": "0" } }));
+    expect(onZero.status).toBe(500);
+    expect(await onZero.json()).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("not routed here by that API key") });
   });
 
   it("at N = 1 an apiKey from @better-auth/api-key is accepted, and keys and tokens keep today's shape (review A F9)", async () => {

@@ -130,8 +130,8 @@ describe("the owner rule (§4.1) for every clause of the organization plugin (§
     expect(where("findOne", "ssoProvider", [eq("organizationId", org)])).toMatchObject({ t: "shard", shard: O });
     expect(where("findOne", "verification", [eq("identifier", "x")])).toMatchObject({ t: "local" });
     expect(where("findMany", "jwks", [])).toMatchObject({ t: "local" });
-    // An API key by its hash: the Worker routed the request to the key's suffix shard (§8), so it is local.
-    expect(where("findOne", "apikey", [eq("key", "hashed-key")])).toMatchObject({ t: "local" });
+    // An API key by its hash: local, answered only on the shard the request's API key names (§8, review A-1)...
+    expect(where("findOne", "apikey", [eq("key", "hashed-key")])).toMatchObject({ t: "local", byApiKey: true });
     expect(where("findOne", "apikey", [eq("key", "hashed-key"), eq("referenceId", org)])).toMatchObject({ t: "shard", shard: O });
     // The api-key plugin's expired-key sweep (`deleteAllExpiredApiKeys`) cleans each shard's own part (§4.1, §8).
     const expired = [{ field: "expiresAt", value: new Date(), operator: "lt", connector: "AND" }, { field: "expiresAt", value: null, operator: "ne", connector: "AND" }] as Clause[];
@@ -315,17 +315,25 @@ describe("two Auth shards through the router", () => {
     expect(remote.map((l) => `${l.from}>${l.to} ${String(l.arg.op)} ${String((l.arg.args as { modelKey?: string }).modelKey)}`)).toContain("0>1 update session");
   });
 
-  it("accept-invitation's deferred write fails after the commit: AuthPartialCommit, the member stays committed on O", async () => {
+  it("accept-invitation's deferred write fails after the commit: AuthPartialCommit, the member and the accepted invitation stay committed on O, and a retry adds no second member", async () => {
     const c = await routerCluster();
     const { org, invitee, inv } = await orgAndInvitee(c, 0, 1, "partial");
     c.fault = (call) => (call.op === "remote" && call.to === 1 && call.arg.op === "update" ? "loss" : undefined);
     const err = await c.call(0, "acceptInvitation", { body: { invitationId: inv.id }, headers: invitee.headers }).catch((e: unknown) => e);
     c.fault = () => undefined;
     expect(err).toMatchObject({ name: "AuthPartialCommit" });
-    expect(c.shards[0]!.store.peek(`SELECT "role" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, org.id, invitee.user.id)).toEqual([{ role: "member" }]);
+    const members = () => c.shards[0]!.store.peek(`SELECT "role" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, org.id, invitee.user.id);
+    expect(members()).toEqual([{ role: "member" }]);
     expect(c.shards[1]!.store.peek(`SELECT "activeOrganizationId" FROM "session" WHERE "token" = ?`, invitee.token)).toEqual([{ activeOrganizationId: null }]);
-    // Better Auth's catch put the invitation back to pending (crud-invites.mjs), outside the transaction that committed.
-    expect(c.shards[0]!.store.peek(`SELECT "status" FROM "invitation" WHERE "id" = ?`, inv.id)).toEqual([{ status: "pending" }]);
+    // After the partial commit the request writes nothing more (§4.2, review A-2): Better Auth's catch (crud-invites.mjs)
+    // could not put the invitation back to pending, so it matches the committed member.
+    expect(c.shards[0]!.store.peek(`SELECT "status" FROM "invitation" WHERE "id" = ?`, inv.id)).toEqual([{ status: "accepted" }]);
+    // A retry (a client re-sending after the 500) finds no pending invitation: still one member row.
+    await expect(c.call(0, "acceptInvitation", { body: { invitationId: inv.id }, headers: invitee.headers })).rejects.toMatchObject({ status: "BAD_REQUEST" });
+    expect(members()).toEqual([{ role: "member" }]);
+    // What the partial commit left out, the session's active organization, is set again on the user's home.
+    await c.call(1, "setActiveOrganization", { body: { organizationId: org.id }, headers: invitee.headers });
+    expect(c.shards[1]!.store.peek(`SELECT "activeOrganizationId" FROM "session" WHERE "token" = ?`, invitee.token)).toEqual([{ activeOrganizationId: org.id }]);
   });
 
   it("until c5b: an org homed on another shard is missing from the user's list, and O refuses the user's list", async () => {

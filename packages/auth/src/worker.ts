@@ -110,7 +110,7 @@ import { emptyRefreshStats, sharedRefreshPath, type RefreshWorkerStats, type Wai
 import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, setSessionData, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { sessionDataDigest } from "./refresh/cookie.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
-import { apiShard, AUTH_MISROUTED, AUTH_NOT_ROUTABLE, importPlaceKey, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf, type PlaceKey } from "./routing.ts";
+import { apiKeyShardOf, apiShard, AUTH_MISROUTED, AUTH_NOT_ROUTABLE, importPlaceKey, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf, type PlaceKey } from "./routing.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
@@ -464,6 +464,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const ownerShard = (id: unknown): number => (layout ? shardOf(id, layout.n) : 0);
   /** The shard of a server-side `api()` call (`apiShard`): 0 without shards. */
   const apiShardOf = (input: AuthApiInput): number => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
+  /** The shard a request's API keys name (`apiKeyShardOf`, review A-1 on #374): the router answers a key's hash only there. */
+  const keyShardOf = (headers: Headers, body?: unknown): { apiKeyShard?: number } => {
+    const k = layout ? apiKeyShardOf({ headers, body, n: layout.n, apiKeyHeader }) : undefined;
+    return k === undefined ? {} : { apiKeyShard: k };
+  };
   /** A Worker-side call that needs every shard (§7.3, §9): refused at N > 1 until its slice, never answered by one. */
   const wholeTier = (what: string, slice: string): void => {
     if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
@@ -725,9 +730,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * it answers 500 with its code, whatever Better Auth made of it (a `catch` that swallowed it, a fallback join that
      * logged it). At N = 1, `fn` as is.
      */
-    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error) => R): Promise<R> {
+    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error) => R, routed: { apiKeyShard?: number } = {}): Promise<R> {
       if (!this.#adapterRouter) return fn();
-      const out = await this.#adapterRouter.inRequest(fn);
+      const out = await this.#adapterRouter.inRequest(fn, routed);
       if (out.failure) {
         console.error(`ember: auth ${out.failure.message}`);
         return answer(out.failure);
@@ -1297,6 +1302,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return this.#routed(
           () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts)),
           (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
+          keyShardOf(request.headers),
         );
       }
       return this.#serve(request, plan, opts);
@@ -1778,7 +1784,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async lookupSession(q: SessionQuery): Promise<SessionInfo | null> {
-      return bounded(() => this.#lookupSession(q));
+      // In the router's scope (#217 c3a): an API key's lookup by its hash is answered here only for a key naming this
+      // shard (review A-1 on #374), and a router failure throws, never a silent null.
+      const keys = "token" in q ? (apiKeyHeader && !isSessionTokenShape(q.token) ? new Headers({ [apiKeyHeader]: q.token }) : null) : "headers" in q ? asHeaders(q.headers) : null;
+      return bounded(() =>
+        this.#routed(
+          () => this.#lookupSession(q),
+          (f) => {
+            throw f;
+          },
+          keys ? keyShardOf(keys) : {},
+        ),
+      );
     }
 
     async #lookupSession(q: SessionQuery): Promise<SessionInfo | null> {
@@ -1863,7 +1880,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async api(endpoint: string, input: AuthApiInput = {}): Promise<AuthApiResult> {
-      return bounded(() => this.#routed(() => this.#api(endpoint, input), (f) => ({ ok: false, error: { status: 500, code: f.name, message: f.message } })));
+      return bounded(() =>
+        this.#routed(
+          () => this.#api(endpoint, input),
+          (f) => ({ ok: false, error: { status: 500, code: f.name, message: f.message } }),
+          keyShardOf(new Headers(input.headers ?? []), input.body),
+        ),
+      );
     }
 
     async #api(endpoint: string, input: AuthApiInput): Promise<AuthApiResult> {

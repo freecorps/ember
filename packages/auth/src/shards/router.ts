@@ -32,6 +32,14 @@ export type AdapterOp = "create" | "findOne" | "findMany" | "count" | "update" |
 const READS: ReadonlySet<AdapterOp> = new Set(["findOne", "findMany", "count"]);
 /** Writes a transaction may defer until after its commit: their answer does not depend on the target's rows (create) or is not known (update: null). */
 const DEFERRABLE: ReadonlySet<AdapterOp> = new Set(["create", "update", "delete"]);
+/**
+ * The updates a transaction defers (§4.2, review A-3 on #374): a deferred update answers `null`, so only an update whose
+ * every caller inside a transaction drops its answer is listed, by model and the logical fields it may set. Audited:
+ * accept-invitation's `setActiveOrganization` (`crud-invites.mjs`: `await adapter.setActiveOrganization(…)`, answer
+ * unused). Not listed: its `setActiveTeam`, whose answer `setSessionCookie` reads, and every other update (#217 c3b
+ * reads the row outside the transaction and re-runs).
+ */
+const DEFERRED_UPDATES: Readonly<Record<string, ReadonlySet<string>>> = { session: new Set(["activeOrganizationId", "updatedAt"]) };
 
 /** One clause as the factory hands it to the inner adapter (`CleanedWhere`): `field` is the physical column. */
 export interface Clause {
@@ -63,7 +71,7 @@ export type RemoteAnswer = { ok: true; value: unknown } | { ok: true; home: numb
 
 /** Where an operation goes (§4.1's classifier). */
 export type Target =
-  | { t: "local"; why: string }
+  | { t: "local"; why: string; byApiKey?: true }
   | { t: "shard"; shard: number; field: string }
   | { t: "split"; field: string; at: number; parts: Map<number, unknown[]> }
   | { t: "directory"; kind: string; key: string }
@@ -108,8 +116,9 @@ const LOCAL_MODELS: ReadonlySet<string> = new Set(["verification", "rateLimit", 
  */
 const SWEEPS: Readonly<Record<string, string>> = { apikey: "expiresAt" };
 /**
- * Lookups the Worker already routed to the right shard, local (§4.1 `verification.identifier`, §8 `apiKey`): an API key
- * by its hash runs on its suffix's shard (`queryShard`, `apiKeySuffix`), as a verification by its identifier does.
+ * Lookups the Worker routes to the right shard (§8 `apiKey`): an API key by its hash runs on its suffix's shard
+ * (`routeShard`, `queryShard`, `apiShard`). A hash names no shard, so the router answers it from this shard's rows only
+ * when the running request was routed here by that key (`RouterOutcome.apiKeyShard`), and refuses it otherwise.
  */
 const ROUTED_LOOKUPS: Readonly<Record<string, string>> = { apikey: "key" };
 /** Another plugin's model: the owner rule's fields in order (§2.3), then its id. */
@@ -183,7 +192,7 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
   }
   const lookup = ROUTED_LOOKUPS[modelKey];
   const looked = lookup ? byField.get(lookup) : undefined;
-  if (looked && isEq(looked) && nonEmpty(looked.value)) return { t: "local", why: `${modelKey} by its ${lookup}: the request was routed to its shard` };
+  if (looked && isEq(looked) && nonEmpty(looked.value)) return { t: "local", why: `${modelKey} by its ${lookup}: the request was routed to its shard`, byApiKey: true };
   // The placement field (or the row's id) `IN (…)`: each shard's part to that shard (§4.1).
   for (const f of fields) {
     const c = byField.get(f);
@@ -202,7 +211,10 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
     const key = keyOf(spec, Object.fromEntries(spec.columns.map((col) => [col, eqs.get(col)])));
     if (key !== null) return { t: "directory", kind: spec.kind, key };
   }
-  // A unique key derived from org-scoped rows, local on O (§4.1): `teamMember.membershipKey`.
+  // A unique key derived from org-scoped rows, local on O (§4.1): `teamMember.membershipKey`. A hash names no shard, so
+  // on X ≠ O it reads X's rows and answers null; every caller (`findTeamMemberByKeyOrPair`) then looks the pair
+  // (teamId, userId) up, which routes to O: remote outside a transaction, refused (c3b) inside one (review A-6 on #374,
+  // pinned by its X ≠ O test).
   const mk = byField.get("membershipKey");
   if (modelKey === "teamMember" && mk && isEq(mk)) return { t: "local", why: "teamMember.membershipKey is derived from O's rows" };
   if (MIRROR.has(modelKey)) {
@@ -264,6 +276,8 @@ export interface RouterHost {
 /** What went wrong in a request, whatever Better Auth made of it: the Auth DO answers it as a 500. */
 export interface RouterOutcome {
   failure: Error | null;
+  /** The shard the request's API keys name (`apiKeyShardOf`): an API key's lookup by its hash is answered only there. */
+  apiKeyShard?: number | undefined;
 }
 
 /** A router error: its `name` is the code (§15 row 24), its message starts with it. */
@@ -361,19 +375,44 @@ export function createRouter(h: RouterHost) {
     if (shard === self) return here(op.op, op.args, local, inTx);
     if (!inTx) return value(shard, op);
     const t = tx.getStore();
+    const what = `${op.op} ${op.args.modelKey ?? op.args.model} on Auth shard ${shard} inside a transaction`;
     if (DEFERRABLE.has(op.op) && t) {
+      if (op.op === "update") {
+        // A deferred update answers null: only one whose callers drop the answer (review A-3 on #374).
+        const allowed = DEFERRED_UPDATES[op.args.modelKey ?? op.args.model];
+        const names = base?.names;
+        const set = Object.keys((op.args.update as Record<string, unknown> | undefined) ?? {}).map((c) => (names ? logicalOf(names, op.args.modelKey ?? op.args.model, c) : c));
+        if (!allowed || !set.every((f) => allowed.has(f))) throw refuse(`${what}: a deferred update answers no row, and its caller may read it; that needs the re-run (#217 c3b)`);
+      }
+      // A key the write sets would be reserved by the target after this shard committed (review A-7 on #374): c3b's.
+      if (op.op !== "delete" && (await deferredKeys(op))) throw refuse(`${what} sets a directory key, which needs the re-run (#217 c3b)`);
       // §4.2 "Deferred writes": sent right after the local commit, before the answer.
       t.deferred.push({ shard, op });
       return op.op === "create" ? { ...op.args.data } : emptyAnswer(op.op);
     }
-    throw refuse(`${op.op} ${op.args.modelKey ?? op.args.model} on Auth shard ${shard} inside a transaction needs the re-run (#217 c3b)`);
+    throw refuse(`${what} needs the re-run (#217 c3b)`);
+  }
+
+  /** Whether a deferred create or update sets a directory key (§5.1): a create by its data, an update by its columns. */
+  async function deferredKeys(op: RemoteOp): Promise<boolean> {
+    if (op.op === "create") return keysOf(op.args.model, op.args.data ?? {}).length > 0;
+    const columns = new Set(h.keys().filter((k) => k.table === op.args.model).flatMap((k) => k.columns));
+    return Object.keys((op.args.update as Record<string, unknown> | undefined) ?? {}).some((c) => columns.has(c));
   }
 
   /** The routed operation (§4.1): what the router puts in place of the inner adapter's `op`. */
   async function route(op: AdapterOp, args: OpArgs, local: InnerAdapter, names: FieldNames, inTx: boolean): Promise<unknown> {
+    // After a partial commit the request writes nothing more (§4.2, review A-2 on #374): Better Auth's compensating
+    // `catch` (accept-invitation's revert to pending) would undo state the commit kept. Reads still run.
+    if (!READS.has(op) && request.getStore()?.failure?.name === AUTH_PARTIAL_COMMIT) {
+      throw refuse(`${op} ${args.modelKey ?? args.model} after a partial commit: the request writes nothing more (§4.2)`);
+    }
     const target = classifyOp(n, op, args, names, h.keys());
     switch (target.t) {
       case "local":
+        if (target.byApiKey && request.getStore()?.apiKeyShard !== self) {
+          throw refuse(`${op} ${args.modelKey ?? args.model} by its key on Auth shard ${self}: the request was not routed here by that API key's suffix (§8), and a hash names no shard`);
+        }
         return here(op, args, local, inTx);
       case "refused":
         throw refuse(target.why);
@@ -393,7 +432,9 @@ export function createRouter(h: RouterHost) {
         if (inTx) throw refuse(`the ${target.kind} lookup on another Auth shard inside a transaction needs the re-run (#217 c3b)`);
         if ("home" in r) return value(r.home, { op, args, home: true });
         const a = await call(r.dir, { op, args });
-        return "home" in a ? value(a.home, { op, args, home: true }) : a.value;
+        if (!("home" in a)) return a.value;
+        // D named this shard (its entry pending for this shard's own reservation): its rows answer, no call to itself.
+        return a.home === self ? here(op, args, local, inTx) : value(a.home, { op, args, home: true });
       }
     }
   }
@@ -408,22 +449,27 @@ export function createRouter(h: RouterHost) {
     if (op === "findMany") {
       const limit = typeof args.limit === "number" ? args.limit : undefined;
       const offset = typeof args.offset === "number" ? args.offset : 0;
-      const each = { ...args, ...(limit !== undefined ? { limit: limit + offset } : {}), offset: undefined };
+      const sortBy = args.sortBy as { field: string; direction?: string } | undefined;
+      // The field the merge orders by is read from every part even when `select` leaves it out, then dropped (review A-8).
+      const by = sortBy?.field ?? t.field;
+      const select = Array.isArray(args.select) && args.select.length ? (args.select as string[]) : undefined;
+      const added = select !== undefined && !select.includes(by);
+      const each = { ...args, ...(limit !== undefined ? { limit: limit + offset } : {}), offset: undefined, ...(added ? { select: [...select, by] } : {}) };
       const parts = await Promise.all(shards.map((s) => on(s, { op, args: { ...each, where: partArgs(t.parts.get(s)!).where } }, local, inTx)));
       let rows = parts.flat() as Record<string, unknown>[];
-      const sortBy = args.sortBy as { field: string; direction?: string } | undefined;
-      const physical = (f: string) => physicalOf(names, modelKey, f);
+      const col = physicalOf(names, modelKey, by);
       if (sortBy?.field) {
-        // The same order as one shard's `ORDER BY` (a stable sort keeps each part's own order among equal values).
-        const col = physical(sortBy.field);
+        // The same order as one shard's `ORDER BY`, NULLs first ascending as SQLite has them (a stable sort keeps each
+        // part's own order among equal values).
         const sign = sortBy.direction === "desc" ? -1 : 1;
-        rows.sort((a, b) => (a[col] === b[col] ? 0 : (a[col] as never) < (b[col] as never) ? -sign : sign));
+        const cmp = (x: unknown, y: unknown) => (x === y ? 0 : x === null || x === undefined ? -1 : y === null || y === undefined ? 1 : (x as never) < (y as never) ? -1 : 1);
+        rows.sort((a, b) => sign * cmp(a[col], b[col]));
       } else {
-        const col = physical(t.field);
         const at = orderOf((args.where ?? [])[t.at]!.value as unknown[]);
         rows.sort((a, b) => at(a, col) - at(b, col));
       }
       rows = rows.slice(offset, limit === undefined ? undefined : offset + limit);
+      if (added) for (const r of rows) delete r[col];
       return rows;
     }
     if (op === "count" || op === "updateMany" || op === "deleteMany") {
@@ -494,9 +540,12 @@ export function createRouter(h: RouterHost) {
     return { value: result };
   }
 
-  /** Runs one request (a `handle`, an `api()` call or a `remote`): what failed in it, whatever Better Auth caught. */
-  async function inRequest<R>(fn: () => Promise<R>): Promise<{ value: R; failure: Error | null } | { error: unknown; failure: Error | null }> {
-    const r: RouterOutcome = { failure: null };
+  /**
+   * Runs one request (a `handle`, an `api()` call, a session lookup or a `remote`): what failed in it, whatever Better
+   * Auth caught. `routed.apiKeyShard`: the shard its API keys name (`apiKeyShardOf`).
+   */
+  async function inRequest<R>(fn: () => Promise<R>, routed: { apiKeyShard?: number | undefined } = {}): Promise<{ value: R; failure: Error | null } | { error: unknown; failure: Error | null }> {
+    const r: RouterOutcome = { failure: null, apiKeyShard: routed.apiKeyShard };
     try {
       return { value: await request.run(r, fn), failure: r.failure };
     } catch (error) {
@@ -558,5 +607,6 @@ export function createRouter(h: RouterHost) {
  * homed elsewhere (through `remote`) skips it: the home ran it as it applied the write.
  */
 export function homeUsersOnly<A extends unknown[]>(n: number, self: number, hook: (event: "create" | "update" | "delete", user: Record<string, unknown>, ...rest: A) => void | Promise<void>) {
-  return (event: "create" | "update" | "delete", user: Record<string, unknown>, ...rest: A): void | Promise<void> => (shardOf(user.id, n) === self ? hook(event, user, ...rest) : undefined);
+  // Better Auth runs an after-hook with the adapter's answer even when it is null (a deferred update's): no user, no sync.
+  return (event: "create" | "update" | "delete", user: Record<string, unknown> | null, ...rest: A): void | Promise<void> => (user && shardOf(user.id, n) === self ? hook(event, user, ...rest) : undefined);
 }
