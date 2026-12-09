@@ -247,9 +247,13 @@ export function lossVerdict(r: LossRow, x: LossInputs): LossVerdict {
   for (const v of x.versions) {
     if ("error" in v.dir) hard.push(`active version ${v.id}: its capabilities could not be read (${v.dir.error})`);
     else if (v.dir.layout !== "buckets") hard.push(`active version ${v.id} reports the ${v.dir.layout} layout`);
-    // H7: a version that does not carry the bump (a rollback). Until slice 6a′ reports per-bucket generations, the
-    // version's single `gen` stands for every bucket of the scope.
-    else if (g !== null && !rootReset && v.dir.gen < g) hard.push(`active version ${v.id} carries generation ${v.dir.gen}, not the bump's ${g}`);
+    // H7: a version that does not carry the bump (a rollback), for some bucket of the scope: `need(b)` from its
+    // per-bucket generations (level 30); an older runtime's single `gen` stands for every bucket.
+    else if (g !== null && !rootReset) {
+      const dir = v.dir;
+      const low = scopeOf(r, x.n).filter((b) => (dir.gens ? Math.max(dir.gens.all, dir.gens.b[String(b)] ?? 0) : dir.gen) < g);
+      if (low.length) hard.push(dir.gens ? `active version ${v.id} does not carry the bump's generation ${g} for bucket(s) ${low.slice(0, 8).join(", ")}${low.length > 8 ? ", …" : ""}` : `active version ${v.id} carries generation ${dir.gen}, not the bump's ${g}`);
+    }
   }
   if (!x.versions.length) hard.push("no active version could be listed");
   const scope = scopeOf(r, x.n);

@@ -1,0 +1,306 @@
+// The generation bump on the CLI side (#218 slice 6a′, docs/design/catalog.md §4.3, §4.4, §6.2): `ember shards
+// directory reregister [--bucket b]… --yes` against a node:sqlite registry, the fake account's versions and
+// deployments, and an in-memory runtime answering `/shards/migration`, `/shards/losses` and `/shards/buckets` as the
+// runtime does: its refusals, the allocation (EMBER_DIR_GEN's map, each scope bucket's W, coalescing past 1 KiB), the
+// lock (the plain compare-and-set, a crashed run's lock taken over), a crash at every step and the resume that finishes
+// the same bump, and `ack-loss` reading real shed records through `GET /shards/buckets?t0=`.
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it } from "vitest";
+import { ackLossCommand, registryLosses, RETRY_MAX_MS, type AckLossDeps } from "../src/directory-losses.ts";
+import { D1_NOW_MS, DIRECTORY_TABLES_DDL, DirectoryLock, migrateDirectoryRegistry, type RegistryExec } from "../src/directory-registry.ts";
+import { bumpProgress, GEN_MAP_MAX, nextGenMap, readBuckets, reregisterCommand, shedRecords, type BucketStatus, type ReregisterDeps } from "../src/directory-reregister.ts";
+import type { VersionDirectory } from "../src/deploy/directory.ts";
+import { REGISTRY_DDL } from "../src/registry.ts";
+import { fakeAccount } from "./fake-account.ts";
+
+const P = "chat";
+const E = "prod";
+const INC = "i0123456789abcdef0123";
+const WORKER = "ember-chat-prod";
+const N = 4;
+const H = 3_600_000;
+const T0 = 1_800_000_000_000;
+const HASH = "sha256-bundle";
+
+function registry() {
+  const db = new DatabaseSync(":memory:");
+  const clock = { ms: T0 };
+  /** Throws once on the first statement matching (before it runs: the statement never committed). */
+  const crash = { on: null as RegExp | null };
+  const exec: RegistryExec = async (sql, ...params) => {
+    if (crash.on?.test(sql)) {
+      crash.on = null;
+      throw new Error("crash: the registry call failed");
+    }
+    const q = sql.replaceAll(D1_NOW_MS, String(clock.ms));
+    const stmt = db.prepare(q);
+    return /RETURNING|^\s*SELECT/i.test(q) ? (stmt.all(...(params as Array<string | number | null>)) as Array<Record<string, unknown>>) : (stmt.run(...(params as Array<string | number | null>)), []);
+  };
+  for (const q of [...REGISTRY_DDL, ...DIRECTORY_TABLES_DDL]) db.exec(q);
+  return { db, clock, crash, exec };
+}
+
+type Loss = { loss: number; cause: string; kind: string; scope: string; gen: number | null; at: number; deployedAt: number | null; ackFast: boolean };
+
+/** The runtime as the CLI sees it: the root's losses (merged by cause, `deployedAt` completed), and its buckets' status. */
+function runtime() {
+  const s = {
+    losses: null as { since: number; acked: number; rows: Loss[] } | null,
+    buckets: new Map<number, BucketStatus>(Array.from({ length: N }, (_, b) => [b, { b, rows: 0, atGen: { gen: 0, rows: 0 }, legacy: 0, bytes: 4096, shed: [] }])),
+    /** Every `/shards/buckets` query string, in order. */
+    reads: [] as string[],
+    records: [] as Array<{ cause: string; deployedAt?: number | null }>,
+    /** The next POST of a record fails (nothing taken). */
+    down: false,
+    /** Buckets that answer an error in their slot. */
+    broken: new Set<number>(),
+    /** Not served (a runtime before level 30). */
+    noBuckets: false,
+  };
+  const json = (body: unknown, status = 200) => Response.json(body, { status });
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/_ember/shards/migration") {
+      return json({ ok: true, layout: "buckets", n: N, incarnation: INC, root: "decided", dirDoId: "root-1", maxRowid: 0, state: "open", losses: s.losses });
+    }
+    if (url.pathname === "/api/_ember/shards/buckets" && !s.noBuckets) {
+      s.reads.push(url.search);
+      const from = Number(url.searchParams.get("from"));
+      const end = Math.min(N, from + Number(url.searchParams.get("limit")));
+      const out = [];
+      for (let b = from; b < end; b++) out.push(s.broken.has(b) ? { b, error: "DirectoryMismatch (layout) gone" } : s.buckets.get(b)!);
+      return json({ ok: true, n: N, buckets: out, next: end < N ? end : null });
+    }
+    if (url.pathname !== "/api/_ember/shards/losses" || init?.method !== "POST") return json({ ok: false, error: { code: "not_found", message: "no" } }, 404);
+    if (s.down) {
+      s.down = false;
+      return json({ ok: false, error: { code: "directory_unavailable", message: "down" } }, 503);
+    }
+    const body = JSON.parse(String(init.body)) as { record?: Loss; ack?: { loss: number } };
+    const l = (s.losses ??= { since: 0, acked: 0, rows: [] });
+    if (body.record) {
+      const r = body.record;
+      s.records.push({ cause: r.cause, deployedAt: r.deployedAt ?? null });
+      const old = l.rows.find((x) => x.cause === r.cause);
+      if (!old) l.rows.push({ ...r, deployedAt: r.deployedAt ?? null, ackFast: false });
+      else if (old.deployedAt === null && typeof r.deployedAt === "number") old.deployedAt = r.deployedAt;
+      l.since = Math.max(l.since, r.loss);
+    } else if (body.ack) {
+      l.acked = Math.max(l.acked, body.ack.loss);
+    }
+    return json({ ok: true, since: l.since, acked: l.acked });
+  }) as typeof fetch;
+  return { s, admin: { url: "https://ember-chat-prod.acme.workers.dev", adminToken: "t", fetch: fetchImpl } };
+}
+
+/** A bucketed environment (migrated at T0), version `v1` deployed by this CLI (its bundle hash recorded). */
+async function setup(o: { layout?: "global" | "buckets" } = {}) {
+  const reg = registry();
+  await migrateDirectoryRegistry(reg.exec, { tables: false });
+  await reg.exec("INSERT INTO environments (project, env, worker, created_at, updated_at) VALUES (?, ?, ?, 0, 0)", P, E, WORKER);
+  if ((o.layout ?? "buckets") === "buckets") {
+    await reg.exec("UPDATE environments SET dir_layout = 'buckets', dir_buckets = ?, dir_incarnation = ?, dir_migrate = ? WHERE project = ? AND env = ?", N, INC, JSON.stringify({ n: N, incarnation: INC, step: "done", openedAt: T0 }), P, E);
+  }
+  const cf = fakeAccount({ versions: true, d1Now: () => reg.clock.ms });
+  cf.clock.now = () => reg.clock.ms;
+  cf.workers.add(WORKER);
+  cf.addVersion(WORKER, []); // v0
+  const v1 = cf.addVersion(WORKER, []);
+  cf.deployNow(WORKER, [{ version_id: v1, percentage: 100 }]);
+  /** What a deploy of this CLI records: its deployments row (with the bundle hash) and the bucketed layout's dir_deployments row. */
+  const recordDeploy = async (v: string) => {
+    await reg.exec("INSERT INTO deployments (project, env, worker, version_id, at, bundle_hash) VALUES (?, ?, ?, ?, ?, ?)", P, E, WORKER, v, reg.clock.ms, HASH);
+    await reg.exec("INSERT INTO dir_deployments (project, env, incarnation, version_id, at) VALUES (?, ?, ?, ?, ?)", P, E, INC, v, reg.clock.ms);
+  };
+  await recordDeploy(v1);
+  const rt = runtime();
+  const log: string[] = [];
+  const deploys: Array<{ holder: string; bundleHash: string; gen: number; map: string | null }> = [];
+  /** The deploy fails once before uploading (the K16 redeploy crashed). */
+  const deployFails = { next: false };
+  const deps: ReregisterDeps = {
+    exec: reg.exec,
+    project: P,
+    env: E,
+    admin: rt.admin,
+    versions: async () => {
+      const head = cf.history.get(WORKER)?.[0]?.versions ?? [];
+      const latest = [...(cf.versionsOf.get(WORKER)?.keys() ?? [])].at(-1) ?? null;
+      return { deployed: head.length === 1 && head[0]!.percentage === 100 ? head[0]!.version_id : null, latest };
+    },
+    deployBump: async ({ holder, bundleHash }) => {
+      const [row] = await reg.exec("SELECT dir_gen, dir_gen_map, dir_op FROM environments");
+      // `ember deploy` under the lock: refused unless its holder holds it (as `deploy`'s directory option does).
+      if (row!.dir_op !== holder) throw new Error("deploy: the directory lock is not held by this run");
+      deploys.push({ holder, bundleHash, gen: Number(row!.dir_gen), map: row!.dir_gen_map as string | null });
+      if (deployFails.next) {
+        deployFails.next = false;
+        throw new Error("deploy: the upload failed");
+      }
+      reg.clock.ms += 30_000;
+      const v = cf.addVersion(WORKER, []);
+      cf.deployNow(WORKER, [{ version_id: v, percentage: 100 }]);
+      await recordDeploy(v);
+    },
+    log: (l) => log.push(l),
+  };
+  const env = async () => (await reg.exec("SELECT dir_gen, dir_gen_map, dir_op FROM environments"))[0]!;
+  const facts = () => registryLosses(reg.exec, P, E, INC);
+  return { reg, cf, rt, deps, log, deploys, deployFails, env, facts };
+}
+
+describe("reregister: refusals", () => {
+  it("a global environment, a missing --yes, a split, a version this CLI did not upload: nothing bumped, the lock free", async () => {
+    const g = await setup({ layout: "global" });
+    await expect(reregisterCommand(g.deps, { yes: true })).rejects.toThrow(/is not bucketed: there is no generation to bump/);
+    const w = await setup();
+    await expect(reregisterCommand(w.deps, {})).rejects.toThrow(/every DO resets|every Durable Object resets and every WebSocket reconnects.*Re-run with --yes/s);
+    await expect(reregisterCommand(w.deps, { yes: true, buckets: [N] })).rejects.toThrow(/--bucket takes bucket numbers 0\.\.3/);
+    // A newer upload than the deployed version (or a split): refused.
+    const v2 = w.cf.addVersion(WORKER, []);
+    await expect(reregisterCommand(w.deps, { yes: true })).rejects.toThrow(/not the one deployed to 100%/);
+    // Deployed, but by another tool (no bundle hash): its build cannot be re-deployed (K16).
+    w.cf.deployNow(WORKER, [{ version_id: v2, percentage: 100 }]);
+    await expect(reregisterCommand(w.deps, { yes: true })).rejects.toThrow(/was not uploaded by this CLI.*\(K16\)/);
+    expect(await w.env()).toEqual({ dir_gen: 0, dir_gen_map: null, dir_op: null });
+    expect((await w.facts()).rows).toEqual([]);
+    expect(w.deploys).toEqual([]);
+  });
+
+  it("refused while another directory operation holds the lock", async () => {
+    const w = await setup();
+    await DirectoryLock.acquire(w.reg.exec, P, E, "migrate");
+    await expect(reregisterCommand(w.deps, { yes: true })).rejects.toThrow(/lock/);
+    expect((await w.env()).dir_gen).toBe(0);
+  });
+});
+
+describe("reregister: the bump (§4.3)", () => {
+  it("--bucket: g = 1 over its scope with each bucket's W, the loss recorded and sent to the root, the build re-deployed, deployed_at from dir_deployments", async () => {
+    const w = await setup();
+    // Bucket 3 holds 120,000 rows: W = 1,200 s; bucket 1 the floor.
+    w.rt.s.buckets.get(3)!.rows = 120_000;
+    expect(await reregisterCommand(w.deps, { yes: true, buckets: [3, 1, 3] })).toEqual({ gen: 1, loss: 1 });
+    const map = JSON.stringify({ b: { "1": [1, 600], "3": [1, 1200] } });
+    expect(await w.env()).toEqual({ dir_gen: 1, dir_gen_map: map, dir_op: null });
+    expect(w.deploys).toEqual([{ holder: expect.stringMatching(/^reregister:/), bundleHash: HASH, gen: 1, map }]);
+    // The loss row and the root's copy: the record first (the rebuild starts before the deploy), then deployedAt.
+    const deployedAt = T0 + 30_000;
+    expect(await w.facts()).toMatchObject({ since: 1, acked: 0, rows: [{ loss: 1, cause: "bump:1", kind: "bump", scope: "1,3", gen: 1, deployedAt }] });
+    expect(w.rt.s.records).toEqual([{ cause: "bump:1", deployedAt: null }, { cause: "bump:1", deployedAt }]);
+    expect(w.rt.s.losses!.rows).toMatchObject([{ loss: 1, cause: "bump:1", deployedAt }]);
+    // W's read went to the scope buckets only.
+    expect(w.rt.s.reads).toEqual(["?from=1&limit=3"]);
+  });
+
+  it("a bump of every bucket: all = [g, max W], the per-bucket entries dropped; W never below its previous value", async () => {
+    const w = await setup();
+    w.rt.s.buckets.get(3)!.rows = 120_000;
+    await reregisterCommand(w.deps, { yes: true, buckets: [3] });
+    w.rt.s.buckets.get(3)!.rows = 0;
+    expect(await reregisterCommand(w.deps, { yes: true })).toEqual({ gen: 2, loss: 2 });
+    expect(await w.env()).toMatchObject({ dir_gen: 2, dir_gen_map: JSON.stringify({ all: [2, 1200] }) });
+    expect((await w.facts()).rows.map((r) => [r.cause, r.scope])).toEqual([["bump:1", "3"], ["bump:2", "all"]]);
+  });
+
+  it("the map stays ≤ 1 KiB: past it, every entry is coalesced into all at the highest generation and window", () => {
+    const w = (b: number) => (b === 7 ? 3600 : 600);
+    expect(nextGenMap(null, 1, [7], w)).toBe(JSON.stringify({ b: { "7": [1, 3600] } }));
+    expect(nextGenMap(JSON.stringify({ all: [1, 900], b: { "2": [1, 600] } }), 2, [7], w)).toBe(JSON.stringify({ all: [1, 900], b: { "2": [1, 600], "7": [2, 3600] } }));
+    const many = Array.from({ length: 200 }, (_, b) => b);
+    const big = nextGenMap(null, 3, many, w);
+    expect(big.length).toBeLessThanOrEqual(GEN_MAP_MAX);
+    expect(big).toBe(JSON.stringify({ all: [3, 3600] }));
+  });
+
+  it("status shows each scope bucket's progress and shed record while the bump is unacknowledged", async () => {
+    const w = await setup();
+    await reregisterCommand(w.deps, { yes: true, buckets: [2] });
+    w.rt.s.buckets.set(2, { b: 2, rows: 10, atGen: { gen: 1, rows: 7 }, legacy: 1, bytes: 1, shed: [{ gen: 1, n: 2, lastAt: T0, watch: "running", watchAt: T0, startedAt: T0 }] });
+    const lines = await bumpProgress(w.rt.admin, { n: N, losses: w.rt.s.losses });
+    expect(lines).toEqual(["bump        loss 1 (generation 1, scope 2):", `  bucket 2: 7/10 rows at generation ≥ 1, 1 legacy; shed record n = 2, last ${new Date(T0).toISOString()}, watch running`]);
+    w.rt.s.losses!.acked = 1;
+    expect(await bumpProgress(w.rt.admin, { n: N, losses: w.rt.s.losses })).toEqual([]);
+  });
+});
+
+describe("reregister: a crash at each step and the resume (one bump, never two)", () => {
+  const steps: Array<[string, (w: Awaited<ReturnType<typeof setup>>) => void]> = [
+    ["the loss row", (w) => void (w.reg.crash.on = /INSERT INTO dir_losses/)],
+    ["the root's copy", (w) => void (w.rt.s.down = true)],
+    ["the deploy", (w) => void (w.deployFails.next = true)],
+    ["deployed_at", (w) => void (w.reg.crash.on = /UPDATE dir_losses SET deployed_at/)],
+  ];
+  for (const [step, arm] of steps) {
+    it(`a crash at ${step}: the re-run (taking over the crashed run's lock) finishes generation 1`, async () => {
+      const w = await setup();
+      arm(w);
+      await expect(reregisterCommand(w.deps, { yes: true, buckets: [1] })).rejects.toThrow();
+      expect((await w.env()).dir_gen).toBe(1);
+      // A killed process leaves its lock: the re-run takes it over (a resumable operation).
+      await w.reg.exec("UPDATE environments SET dir_op = 'reregister:killed', dir_op_at = 1");
+      // The buckets asked now are ignored: the bump left is finished as it was allocated.
+      expect(await reregisterCommand(w.deps, { yes: true, buckets: [0, 2] })).toEqual({ gen: 1, loss: 1 });
+      expect(await w.env()).toEqual({ dir_gen: 1, dir_gen_map: JSON.stringify({ b: { "1": [1, 600] } }), dir_op: null });
+      const f = await w.facts();
+      expect(f.rows).toMatchObject([{ loss: 1, cause: "bump:1", scope: "1", gen: 1, deployedAt: expect.any(Number) }]);
+      expect(w.rt.s.losses!.rows).toMatchObject([{ loss: 1, cause: "bump:1", deployedAt: f.rows[0]!.deployedAt }]);
+      expect(w.log.some((l) => /resuming the bump to generation 1 \(scope 1\); the buckets asked now are ignored/.test(l))).toBe(true);
+      // Exactly one successful deploy, and its version's dir_deployments time is the loss's deployed_at.
+      const [d] = await w.reg.exec("SELECT MIN(at) AS at FROM dir_deployments WHERE version_id = (SELECT version_id FROM deployments ORDER BY id DESC LIMIT 1)");
+      expect(f.rows[0]!.deployedAt).toBe(Number(d!.at));
+      // A further run is a new bump.
+      expect(await reregisterCommand(w.deps, { yes: true, buckets: [1] })).toEqual({ gen: 2, loss: 2 });
+    });
+  }
+});
+
+describe("GET /shards/buckets on the CLI side (§6.2) and ack-loss's shed rule against it", () => {
+  it("reads pages of ≤ 64 buckets with t0; null where it is not served; a bucket that answers an error throws", async () => {
+    const w = await setup();
+    w.rt.s.buckets.get(1)!.shed.push({ gen: 4, n: 1, lastAt: 5, watch: "stopped", watchAt: 6, startedAt: 2 });
+    expect(await shedRecords(w.rt.admin, { gen: 4, scope: [1, 3], t0: 99 })).toEqual(
+      new Map([
+        [1, { gen: 4, n: 1, lastAt: 5, watch: "stopped", watchAt: 6, startedAt: 2 }],
+        [3, null],
+      ]),
+    );
+    expect(w.rt.s.reads).toEqual(["?from=1&limit=3&t0=99"]);
+    w.rt.s.broken.add(3);
+    await expect(readBuckets(w.rt.admin, [3])).rejects.toThrow(/bucket 3 could not be read/);
+    w.rt.s.noBuckets = true;
+    expect(await shedRecords(w.rt.admin, { gen: 4, scope: [1], t0: null })).toBeNull();
+  });
+
+  it("ack-loss after a reregister: refused while a scope bucket holds no shed record (even with --force), then after max(2W, 90 min) from its last record", async () => {
+    const w = await setup();
+    await reregisterCommand(w.deps, { yes: true, buckets: [0, 1] });
+    const deployedAt = (await w.facts()).rows[0]!.deployedAt!;
+    const bumped: VersionDirectory = { layout: "buckets", n: N, protocol: 1, gen: 1, gens: { all: 0, b: { "0": 1, "1": 1 } }, born: false, instance: null };
+    const deps: AckLossDeps = {
+      exec: w.reg.exec,
+      project: P,
+      env: E,
+      admin: w.rt.admin,
+      activeVersions: async () => (w.cf.history.get(WORKER)?.[0]?.versions ?? []).map((v) => v.version_id),
+      readVersion: async () => bumped,
+      history: async () => null,
+      shed: (o) => shedRecords(w.rt.admin, o),
+      log: () => {},
+    };
+    w.reg.clock.ms = deployedAt + 5 * H;
+    // The progress read (with t0 = the deploy) found no record for generation 1 in bucket 1: unwaivable.
+    w.rt.s.buckets.get(0)!.shed.push({ gen: 1, n: 0, lastAt: deployedAt, watch: "running", watchAt: deployedAt, startedAt: deployedAt });
+    await expect(ackLossCommand(deps, 1, { force: true })).rejects.toThrow(/bucket 1 holds no shed record for generation 1/);
+    expect(w.rt.s.reads.at(-1)).toBe(`?from=0&limit=2&t0=${deployedAt}`);
+    // A version that does not carry generation 1 for bucket 1 is refused too.
+    w.rt.s.buckets.get(1)!.shed.push({ gen: 1, n: 3, lastAt: deployedAt + 4 * H, watch: "running", watchAt: deployedAt + 4 * H, startedAt: deployedAt });
+    const without = { ...bumped, gens: { all: 0, b: { "0": 1 } } };
+    await expect(ackLossCommand({ ...deps, readVersion: async () => without }, 1)).rejects.toThrow(/does not carry the bump's generation 1 for bucket\(s\) 1/);
+    // Bucket 1's last record 4 h after the deploy: held until then + 90 min.
+    await expect(ackLossCommand(deps, 1)).rejects.toThrow(/bucket 1: max\(2W, 90 min\)/);
+    w.reg.clock.ms = deployedAt + 4 * H + RETRY_MAX_MS;
+    expect(await ackLossCommand(deps, 1)).toBe(1);
+    expect(w.rt.s.losses!.acked).toBe(1);
+  });
+});

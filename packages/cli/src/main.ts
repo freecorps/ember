@@ -21,6 +21,7 @@ import { streamLogs } from "./logs.ts";
 import { D1Registry, registryName } from "./registry.ts";
 import { deploy, deployExitCode, fetchCurrentState } from "./deploy/index.ts";
 import { pruneCommand, secretsOnlyCommand, type LiveWorker } from "./directory-instance.ts";
+import { bumpProgress, reregisterCommand, shedRecords } from "./directory-reregister.ts";
 import { preflightDeploy } from "./deploy/preflight.ts";
 import { runtimeDirectoryProtocol, runtimeVersion } from "./build.ts";
 import { dev } from "./dev.ts";
@@ -155,6 +156,10 @@ Commands:
                                           Confirm a Worker recreated outside this CLI and delete the registry rows of
                                           shards that last reported before the current Worker instance and that the
                                           live Worker does not list (audit_log)
+  shards directory reregister [--bucket b]… --env name --yes
+                                          Bump the directory generation (every bucket, or the ones named) and record a
+                                          loss: active shards re-register within their bucket's window (resumable;
+                                          one deploy to 100%: every Durable Object resets)
   shards directory reregister --secrets-only --env name --yes
                                           Re-deploy the deployed version (only a build the registry recorded) with
                                           the registry's directory secrets and EMBER_INSTANCE_ID (one deploy to
@@ -373,6 +378,7 @@ type DirectoryFlags = {
   quarantine?: boolean;
   "previous-instance"?: boolean;
   "secrets-only"?: boolean;
+  bucket?: string[];
   force?: boolean;
 };
 
@@ -380,6 +386,7 @@ const DIRECTORY_USAGE =
   "usage: ember shards directory status [--env name | --url URL] [--json] [--quarantine]\n" +
   "       ember shards directory migrate --env name [--yes] [--dry-run | --abort | --unlock | --drop-legacy] [--accept-quarantined] [--keep-legacy]\n" +
   "       ember shards directory prune --previous-instance --env name --yes\n" +
+  "       ember shards directory reregister [--bucket b]… --env name --yes\n" +
   "       ember shards directory reregister --secrets-only --env name --yes\n" +
   "       ember shards directory ack-loss <L> --env name [--force]";
 
@@ -405,7 +412,9 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
     }
     const target = { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) }), adminToken };
     const s = await directoryStatus(target);
-    console.log(values.json ? JSON.stringify(s, null, 2) : formatDirectoryStatus(s));
+    // The bump progress of an unacknowledged `bump:` loss (catalog §4.3, slice 6a′), read from `/shards/buckets`.
+    const progress = s?.layout === "buckets" ? await bumpProgress(target, s) : [];
+    console.log(values.json ? JSON.stringify(s, null, 2) : [formatDirectoryStatus(s), ...progress].join("\n"));
     return 0;
   }
   if (!values.env || values.url) throw new Error(`${sub} acts on a deployed environment through the registry: pass --env (not --url)`);
@@ -455,8 +464,8 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
         activeVersions: () => activeVersionIds(client, worker),
         readVersion: versionDirectoryReader({ worker, adminToken, url: async () => url }),
         history: () => cloudflareHistory(client, worker),
-        // The shed records are slice 6a′'s (`/shards/buckets`, with the generation bump): no `bump` loss exists before it.
-        shed: async () => null,
+        // `/shards/buckets?t0=` (slice 6a′): starts the watch of a scope bucket with no record, restarts one stopped before t0.
+        shed: (o) => shedRecords(admin, o),
         log: (l) => console.log(l),
       },
       L,
@@ -465,11 +474,31 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
     return 0;
   }
   if (sub === "reregister") {
-    // The generation bump (`reregister [--bucket b]…`) is slice 6a′'s; this slice ships `--secrets-only` (§4.3).
-    if (!values["secrets-only"]) throw new Error("ember shards directory reregister: only --secrets-only exists yet (the generation bump comes with a later release)");
     const client = accountClient(project, undefined, env);
     const reg = await registry(env);
     const worker = workerName(project.config.project, env);
+    if (!values["secrets-only"]) {
+      // The generation bump (§4.3, slice 6a′): `--bucket b` (repeatable) narrows its scope.
+      const buckets = (values.bucket ?? []).map((b) => (/^(0|[1-9]\d{0,3})$/.test(b) ? Number(b) : NaN));
+      if (buckets.some((b) => Number.isNaN(b))) throw new Error(`--bucket takes a bucket number\n${DIRECTORY_USAGE}`);
+      const url = resolveBaseUrl(project, { env });
+      await reregisterCommand(
+        {
+          exec: (sql, ...p) => reg.exec(sql, ...p),
+          project: project.config.project,
+          env,
+          admin: { url, adminToken, headers: { "x-ember-env": env } },
+          versions: () => workerVersions(client, worker),
+          deployBump: async ({ holder, bundleHash }) => {
+            await deploy(project, { env, adminToken, directory: { holder, bundleHash }, ...(values.registry ? { registryName: values.registry } : {}) });
+          },
+          log: (l) => console.log(l),
+        },
+        { ...(values.yes ? { yes: true } : {}), ...(buckets.length ? { buckets } : {}) },
+      );
+      return 0;
+    }
+    if (values.bucket?.length) throw new Error(`--bucket goes with the generation bump, not --secrets-only\n${DIRECTORY_USAGE}`);
     await secretsOnlyCommand(
       {
         exec: (sql, ...p) => reg.exec(sql, ...p),
@@ -848,7 +877,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const sharedOptions = { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } } as const;
       const shardsOptions = { ...sharedOptions, kind: { type: "string" } } as const;
       const flag = { type: "boolean" } as const;
-      const directoryOptions = { ...sharedOptions, yes: flag, "dry-run": flag, abort: flag, unlock: flag, "accept-quarantined": flag, "keep-legacy": flag, "drop-legacy": flag, quarantine: flag, "previous-instance": flag, "secrets-only": flag, force: flag } as const;
+      const directoryOptions = { ...sharedOptions, yes: flag, "dry-run": flag, abort: flag, unlock: flag, "accept-quarantined": flag, "keep-legacy": flag, "drop-legacy": flag, quarantine: flag, "previous-instance": flag, "secrets-only": flag, bucket: { type: "string", multiple: true }, force: flag } as const;
       const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: shardsOptions }).positionals[0] === "directory";
       const { values, positionals } = isDirectory
         ? parseArgs({ args: rest, allowPositionals: true, options: directoryOptions })
@@ -856,7 +885,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const [sub, shard] = positionals;
       if (sub === "directory") {
         // Each subcommand's own flags: `status` takes `--quarantine` only, `migrate` the rest (parseArgs' wording).
-        const own: Record<string, string[]> = { status: ["quarantine"], migrate: ["yes", "dry-run", "abort", "unlock", "accept-quarantined", "keep-legacy", "drop-legacy"], prune: ["yes", "previous-instance"], reregister: ["yes", "secrets-only"], "ack-loss": ["force"] };
+        const own: Record<string, string[]> = { status: ["quarantine"], migrate: ["yes", "dry-run", "abort", "unlock", "accept-quarantined", "keep-legacy", "drop-legacy"], prune: ["yes", "previous-instance"], reregister: ["yes", "secrets-only", "bucket"], "ack-loss": ["force"] };
         const mine = own[positionals[1] ?? ""] ?? [];
         const other = Object.keys(values).find((k) => k in directoryOptions && !(k in sharedOptions) && !mine.includes(k));
         if (other) throw new TypeError(`Unknown option '--${other}'`);
