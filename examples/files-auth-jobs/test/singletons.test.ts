@@ -368,15 +368,19 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
         const cfg = o.getSession === false ? defineAuth({ ...lazyRefreshConfig, ember: { ...lazyRefreshConfig.ember, refresh: { ...lazyRefreshConfig.ember!.refresh!, getSession: false } } }) : lazyRefreshConfig;
         const s = authStaticSettings(cfg)!;
         const settings = o.feedMaxAgeMs ? { ...s, refresh: { ...s.refresh!, feedMaxAgeMs: o.feedMaxAgeMs } } : s;
-        return emberAuthLazy(async () => ({ default: lazyRefreshConfig }), { project: PROJECT, binding: "AUTH_LAZY", instance, static: settings });
+        // The same config the static settings came from, though no measure here loads it (`loaded()` stays false). The
+        // Auth DO's own config is the AUTH_LAZY class's (`lazyRefreshConfig`): what is measured is the Worker's dispatch.
+        return emberAuthLazy(async () => ({ default: cfg }), { project: PROJECT, binding: "AUTH_LAZY", instance, static: settings });
       };
       /** `GET /get-session` as a bearer client, with a grant or none: the answer, the grant and the JWT it carries. */
       const getSession = async (a: A, token: string, o: { grant?: string | null; url?: string } = {}) => {
         const headers: Record<string, string> = { authorization: `Bearer ${token}` };
         if (o.grant) headers["x-ember-grant"] = o.grant;
         const res = (await a.fetch(new Request(o.url ?? `${BASE}/api/auth/get-session`, { headers }), env as never, { waitUntil: () => undefined }))!;
-        const json = (await res.json().catch(() => null)) as { session?: { id: string; token: string }; user?: { email: string } } | null;
-        return { status: res.status, json, grant: res.headers.get("set-auth-grant"), jwt: res.headers.get("set-auth-jwt") };
+        // Every answer here is JSON (Better Auth's `null` for no session): a body that does not parse fails the test.
+        const text = await res.text();
+        const json = JSON.parse(text) as { session?: { id: string; token: string }; user?: { email: string } } | null;
+        return { status: res.status, text, json, grant: res.headers.get("set-auth-grant"), jwt: res.headers.get("set-auth-jwt") };
       };
       const signUpOn = async (a: A, name: string) => {
         const email = `${name}-${Date.now()}-${n++}@example.test`.toLowerCase();
@@ -437,6 +441,11 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
         expect(dev.workerStats()).toEqual(refreshStats({ gsFallbacks: { "no-grant": 1 } }));
         // getSession: false: every /get-session one plain DO call, a grant or none.
         const off = lazyOn(instance, { getSession: false });
+        // The value form spreads: the off settings are the app's, with only getSession turned off.
+        const { getSession: offGs, ...offRest } = authStaticSettings(defineAuth({ ...lazyRefreshConfig, ember: { ...lazyRefreshConfig.ember, refresh: { ...lazyRefreshConfig.ember!.refresh!, getSession: false } } }))!.refresh!;
+        const { getSession: onGs, ...onRest } = authStaticSettings(lazyRefreshConfig)!.refresh!;
+        expect([offGs, onGs]).toEqual([{ on: false, why: "ember.refresh.getSession is false" }, { on: true }]);
+        expect(offRest).toEqual(onRest);
         expect(await singletonCalls(as(() => getSession(off, ana.token, { grant }))), "getSession: false").toEqual(ONE_HANDLE);
         expect(r!.json?.user?.email).toBe(ana.email);
         expect(off.workerStats()).toEqual(refreshStats({ gsFallbacks: { off: 1 } }));
@@ -477,7 +486,8 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
         let last: Awaited<ReturnType<typeof getSession>>;
         for (;;) {
           last = await getSession(workerAuth, lee.token, { grant });
-          if (last.json === null) break;
+          if (last.text === "null") break;
+          expect(last.json?.session?.id, "a session answer").toBe(served.json!.session!.id);
           lastSession = Date.now();
           expect(Date.now() - signedOutAt, "a session answer past B").toBeLessThan(B + 1_000);
           await sleep(100);
