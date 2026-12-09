@@ -18,6 +18,7 @@
  */
 import { getCurrentAdapter, runWithTransaction } from "@better-auth/core/context";
 import { createAuthEndpoint } from "better-auth/api";
+import type { BetterAuthPlugin } from "better-auth";
 import { organization } from "better-auth/plugins";
 import { describe, expect, it, vi } from "vitest";
 import { apiKey } from "../../src/plugins.ts";
@@ -80,22 +81,26 @@ describe("A-3: a deferred update whose answer the caller reads", () => {
     expect(c.shards[0]!.store.peek(`SELECT "teamId" FROM "teamMember" WHERE "userId" = ?`, invitee.user.id)).toEqual([{ teamId: team.id }]);
     expect(c.shards[0]!.store.peek(`SELECT "status" FROM "invitation" WHERE "id" = ?`, inv.id)).toEqual([{ status: "accepted" }]);
     expect(c.shards[1]!.store.peek(`SELECT "activeOrganizationId", "activeTeamId" FROM "session" WHERE "token" = ?`, invitee.token)).toEqual([{ activeOrganizationId: org.id, activeTeamId: team.id }]);
-    // The session's row was read outside the transaction (a need), then both updates sent after the commit.
-    const remote = c.log.slice(at).filter((l) => l.op === "remote" && l.to === 1).map((l) => (l.arg as { op: string; args: { model: string } }).op + " " + (l.arg as { args: { model: string } }).args.model);
-    expect(remote.filter((r) => r === "update session")).toHaveLength(2);
-    expect(remote).toContain("findOne session");
+    // The session's row was read outside the transaction (a need), then both updates sent after the commit: the
+    // organization's and the team's, two different writes, each once (a duplicate or a rolled-back run's send fails).
+    const sent = c.log.slice(at).filter((l) => l.op === "remote" && l.to === 1).map((l) => l.arg as { op: string; args: { model: string; update?: Record<string, unknown> } });
+    expect(sent.map((r) => `${r.op} ${r.args.model}`)).toContain("findOne session");
+    const updates = sent.filter((r) => r.op === "update" && r.args.model === "session").map((r) => Object.fromEntries(Object.entries(r.args.update ?? {}).filter(([k]) => k !== "updatedAt")));
+    expect(updates).toHaveLength(2);
+    expect(updates).toEqual(expect.arrayContaining([{ activeOrganizationId: org.id }, { activeTeamId: team.id }]));
     expect(c.inTx).toEqual([]);
   });
 });
 
 describe("A-4: a router failure swallowed inside a transaction", () => {
   /** A Better Auth-style flow: a catch inside the transaction turns the router's answer into a fallback, then writes. */
-  const swallowing = (read: (ctx: { adapter: unknown }) => Promise<unknown>, runs: { n: number }) => ({
+  /** `runs.txRuns`: the runs of the endpoint's one transaction (each test posts once). */
+  const swallowing = (read: (ctx: { adapter: unknown }) => Promise<unknown>, runs: { txRuns: number }) => ({
     id: "swallow",
     endpoints: {
       swallow: createAuthEndpoint("/swallow", { method: "POST" }, async (ctx) => {
         await runWithTransaction(ctx.context.adapter, async () => {
-          runs.n++;
+          runs.txRuns++;
           const a = await getCurrentAdapter(ctx.context.adapter);
           try {
             await read({ adapter: a });
@@ -111,25 +116,25 @@ describe("A-4: a router failure swallowed inside a transaction", () => {
   const post = (c: Cluster) => c.handle(0, new Request(`${ORIGIN}/api/auth/swallow`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json" }, body: "{}" }));
 
   it("a refusal stops its commit, and the request answers 500 (a seeded removal of the transaction's check is caught)", async () => {
-    const runs = { n: 0 };
+    const runs = { txRuns: 0 };
     // A scan, refused whatever the shard (§4.1): never a need.
     const swallow = swallowing(({ adapter }) => (adapter as { findMany(o: unknown): Promise<unknown> }).findMany({ model: "user", where: [{ field: "name", value: "x" }] }), runs);
     const c = await cluster(2, { router: {}, withReferences: false, config: pluginsConfig({ plugins: [swallow] }) });
     const res = await post(c);
     expect(res.status).toBe(500);
     expect(await res.json()).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("a scan of every shard") });
-    expect(runs.n).toBe(1);
+    expect(runs.txRuns).toBe(1);
     expect(c.shards[0]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = 'swallowed'`)).toEqual([]);
   });
 
   it("a need swallowed by the callback still rolls the run back (#217 c3b): nothing commits from it, and the re-run commits once with the read's answer", async () => {
-    const runs = { n: 0 };
+    const runs = { txRuns: 0 };
     const other = taggedRandom(1);
     const swallow = swallowing(({ adapter }) => (adapter as { findOne(o: unknown): Promise<unknown> }).findOne({ model: "user", where: [{ field: "id", value: other }] }), runs);
     const c = await cluster(2, { router: {}, withReferences: false, config: pluginsConfig({ plugins: [swallow] }) });
     const res = await post(c);
     expect(res.status).toBe(200);
-    expect(runs.n).toBe(2);
+    expect(runs.txRuns).toBe(2);
     expect(c.shards[0]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = 'swallowed'`)).toHaveLength(1);
   });
 });
@@ -174,8 +179,8 @@ describe("A-6: teamMember where membershipKey on a shard other than the team's",
 });
 
 describe("A-7: a deferred write that sets a directory key, or an update not listed", () => {
-  const setup = async (o: { writeFirst?: false } = {}) => {
-    const c = await cluster(2, { router: o.writeFirst === false ? { writeFirst: false } : {}, withReferences: false });
+  const setup = async (o: { writeFirst?: false; config?: ReturnType<typeof pluginsConfig> } = {}) => {
+    const c = await cluster(2, { router: o.writeFirst === false ? { writeFirst: false } : {}, withReferences: false, ...(o.config ? { config: o.config } : {}) });
     const h = await signUp(c, 1, "home-a7@example.com");
     const ctx = await c.shards[0]!.auth.$context;
     let runs = 0;
@@ -209,22 +214,37 @@ describe("A-7: a deferred write that sets a directory key, or an update not list
   });
 
   it("any other key a write on another shard sets inside a transaction is refused (D-77), as is the account link with the app's account create hook; nothing is sent, the local part rolls back", async () => {
-    for (const writeFirst of [undefined, false] as const) {
-      const { c, h, run, runs } = await setup(writeFirst === false ? { writeFirst } : {});
+    // Two cases: write-first on (the default) and off (the app's account create hook, `writeFirst: false`).
+    for (const writeFirst of [true, false]) {
+      const { c, h, run, runs } = await setup(writeFirst ? {} : { writeFirst: false });
       const at = c.log.length;
       // The user's email changed on its home, inside the transaction.
       const email = await run((tx) => tx.update({ model: "user", where: [{ field: "id", value: h.user.id }], update: { email: "moved-a7@example.com" } }));
       expect(email.failure).toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("update user on Auth shard 1 inside a transaction sets a directory key, and only an account link is written first (D-77)") });
       const account = await run((tx) => tx.create({ model: "account", data: { userId: h.user.id, providerId: "github", accountId: "gh-a7", createdAt: new Date(), updatedAt: new Date() } }));
-      if (writeFirst === false) {
-        expect(account.failure).toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("the app's account create hook could change the row after Better Auth checked it (D-77)") });
+      if (!writeFirst) {
+        expect(account.failure).toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("an account create hook (the app's or a plugin's) could change the row after Better Auth checked it (D-77)") });
         expect(runs()).toBe(1);
       } else expect(account.failure).toBeNull();
       // The email update read its row first (it names the key's columns: does it change the key?), then was refused.
-      expect(remoteOps(c, at).map((l) => `${(l.arg as { op: string }).op} ${(l.arg as { args: { model: string } }).args.model}`)).toEqual(writeFirst === false ? ["findOne user"] : ["findOne user", "create account"]);
+      expect(remoteOps(c, at).map((l) => `${(l.arg as { op: string }).op} ${(l.arg as { args: { model: string } }).args.model}`)).toEqual(!writeFirst ? ["findOne user"] : ["findOne user", "create account"]);
       expect(c.shards[1]!.store.peek(`SELECT "email" FROM "user" WHERE "id" = ?`, h.user.id)).toEqual([{ email: "home-a7@example.com" }]);
-      expect(c.shards[1]!.store.peek(`SELECT 1 FROM "account" WHERE "accountId" = 'gh-a7'`)).toHaveLength(writeFirst === false ? 0 : 1);
-      expect(c.shards[0]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = 'a7'`)).toHaveLength(writeFirst === false ? 0 : 1);
+      expect(c.shards[1]!.store.peek(`SELECT 1 FROM "account" WHERE "accountId" = 'gh-a7'`)).toHaveLength(!writeFirst ? 0 : 1);
+      expect(c.shards[0]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = 'a7'`)).toHaveLength(!writeFirst ? 0 : 1);
+    }
+  });
+
+  it("an account create hook a plugin's init returns, or the app's own, turns write-first off: the link is refused, nothing sent (review A6 on #376)", async () => {
+    const before = vi.fn(async (account: Record<string, unknown>) => ({ data: account }));
+    const viaPlugin: BetterAuthPlugin = { id: "account-hook", init: () => ({ options: { databaseHooks: { account: { create: { before } } } } }) };
+    for (const config of [pluginsConfig({ plugins: [viaPlugin] }), pluginsConfig({ databaseHooks: { account: { create: { before } } } })]) {
+      const { c, h, run, runs } = await setup({ config });
+      const at = c.log.length;
+      const account = await run((tx) => tx.create({ model: "account", data: { userId: h.user.id, providerId: "github", accountId: "gh-a6", createdAt: new Date(), updatedAt: new Date() } }));
+      expect(account.failure).toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("an account create hook (the app's or a plugin's) could change the row after Better Auth checked it (D-77)") });
+      expect(runs()).toBe(1);
+      expect(c.log.slice(at).filter((l) => l.op === "remote")).toEqual([]);
+      expect(c.shards[1]!.store.peek(`SELECT 1 FROM "account" WHERE "accountId" = 'gh-a6'`)).toEqual([]);
     }
   });
 

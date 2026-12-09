@@ -31,6 +31,7 @@ import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
 import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router, type RouterHost } from "../../src/shards/router.ts";
 import { deferSends } from "../../src/shards/sends.ts";
+import { watchAccountCreateHooks } from "../../src/shards/write-first.ts";
 
 export const KEY = "0f".repeat(32);
 const SECRET = "directory-secret-directory-secret-directory-0123456789";
@@ -430,6 +431,7 @@ export async function cluster(
     const ro = o.router;
     // The re-run's pinned ids (#217 c3b), through the router created below.
     let pin: Router["pin"] | undefined;
+    let writeFirst: () => boolean = () => false;
     const placement = createPlacement({ n, self, placeKey: () => placeKey, pin: (model, v, draw) => (pin ? pin(model, v, draw) : draw()) });
     const router = ro
       ? createRouter({
@@ -444,7 +446,8 @@ export async function cluster(
           scoped: (fn) => dir!.scoped(fn),
           ...(ro.classify ? { classify: ro.classify } : {}),
           ...(ro.refAdd ? { refAdd: (userId: string) => ro.refAdd!(self, userId) } : {}),
-          ...(ro.writeFirst === false ? { writeFirst: false } : {}),
+          // D-77: off when asked, else from the hooks, the plugins' included, as the Auth DO decides (`worker.ts`).
+          writeFirst: ro.writeFirst === false ? false : () => writeFirst(),
           ...(ro.seeded ? { seeded: ro.seeded } : {}),
           ...(ro.onUserChange
             ? {
@@ -495,8 +498,10 @@ export async function cluster(
       if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
     }
     if (!c.keys.length) c.keys = keySpecsOf(specs);
+    // RC17: the send callbacks wrapped before `betterAuth()` reads the options, as the Auth DO does (`worker.ts`).
+    if (router && !ro?.eagerSends) deferSends(options);
+    if (router) writeFirst = watchAccountCreateHooks(options);
     auth = betterAuth(options);
-    if (router && !ro?.eagerSends) deferSends((await auth.$context).options, router);
     return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir });
   }
 

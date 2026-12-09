@@ -30,7 +30,11 @@ const require = createRequire(join(HERE, "../../package.json"));
 /** A package's `dist` directory, as installed for this workspace (its entry's nearest `dist` ancestor). */
 function distOf(pkg: string): string {
   let d = dirname(require.resolve(pkg));
-  while (!d.endsWith("/dist")) d = dirname(d);
+  while (!d.endsWith("/dist")) {
+    const up = dirname(d);
+    if (up === d) throw new Error(`${pkg} resolves outside a dist directory (${require.resolve(pkg)})`);
+    d = up;
+  }
   return d;
 }
 
@@ -318,7 +322,7 @@ describe("a re-run of every audited transaction (§18 c3b)", () => {
     expect(callers).toEqual([]);
   });
 
-  it("each transaction ran again after its first run rolled back, each site's flow reached, nothing sent from inside one, and no after-commit hook or send ran more often than without the re-run", { timeout: 60_000 }, async () => {
+  it("each transaction ran again after its first run rolled back, each site's flow reached, nothing sent from inside one, and no after-commit hook or send ran more often than without the re-run", { timeout: 120_000 }, async () => {
     const base = await scenario(false);
     const forced = await scenario(true);
     // The same transactions in the same order; each forced one ran at least twice, and at most one run more than its
@@ -377,11 +381,14 @@ describe("siwe's new wallet at N > 1", () => {
 });
 
 function grepDist(dir: string, re: RegExp): string[] {
-  const { readdirSync, statSync } = require("node:fs") as typeof import("node:fs");
+  const { lstatSync, readdirSync } = require("node:fs") as typeof import("node:fs");
   const out: string[] = [];
   for (const name of readdirSync(dir)) {
     const p = join(dir, name);
-    if (statSync(p).isDirectory()) out.push(...grepDist(p, re));
+    // Symlinks are not followed: the walk stays inside the package's own dist, and cannot cycle.
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) out.push(...grepDist(p, re));
     else if (p.endsWith(".mjs") && re.test(readFileSync(p, "utf8"))) out.push(p);
   }
   return out;

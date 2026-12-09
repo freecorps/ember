@@ -22,7 +22,7 @@
 import { getCurrentAdapter, runWithTransaction } from "@better-auth/core/context";
 import { getWithHooks } from "better-auth/db";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { shardOf, taggedRandom } from "../../src/routing.ts";
+import { bucketOfTag, shardOf, taggedRandom } from "../../src/routing.ts";
 import { bodyKeys } from "../../src/shards/reservations.ts";
 import { GOOGLE_APIS, google, interceptFetch } from "../plugins/fakes.ts";
 import { cluster, pluginsConfig, ORIGIN, type Cluster, type RouterOptions } from "./directory-harness.ts";
@@ -34,12 +34,15 @@ const H = 1;
 
 /** An id whose tag places it on shard `s` of 2 (no row: a read of it is still a read on that shard). */
 function idOn(s: number, i = 0): string {
-  for (let v = i; ; v++) {
+  // A tag's shard is its bucket mod N: two consecutive buckets always cover both shards; the bound turns a change in
+  // `routing.ts` into a failure instead of a hang.
+  for (let v = i; v < i + 64; v++) {
     const id = taggedRandom(v);
     if (shardOf(id, 2) === s) return id;
   }
+  throw new Error(`shard-rerun: no id on shard ${s} among buckets ${i} to ${i + 63}`);
 }
-/** The first `<prefix>-<i>@rerun.test` that `ok` accepts (drawn deterministically: the cluster's place key is fixed). */
+/** The first `<prefix>-<i>@rerun.test` that `ok` accepts (deterministic: every cluster imports the harness's fixed `KEY`). */
 async function emailWhere(c: Cluster, prefix: string, ok: (e: string) => Promise<boolean>): Promise<string> {
   for (let i = 0; i < 256; i++) {
     const e = `${prefix}-${i}@rerun.test`;
@@ -221,6 +224,35 @@ describe("the re-run (#217 c3b, §4.2)", () => {
     expect(ids[0]![1]).not.toEqual(ids[0]![0]);
   });
 
+  it("an invitation's redrawn id is pinned by its own ordinal: a run that draws other models' ids first does not move it (review on #376)", async () => {
+    const c = await two({}, { forceRerun: true });
+    const ctx = await c.shards[X]!.auth.$context;
+    const org = idOn(X);
+    const ids: string[] = [];
+    let runs = 0;
+    const out = await c.shards[X]!.router!.inRequest(() =>
+      ctx.adapter.transaction(async (tx) => {
+        runs++;
+        // Only the first run draws a verification id before the invitation: ordinals are per model.
+        if (runs === 1) await tx.create({ model: "verification", data: { identifier: "inv-first", value: "v", expiresAt: new Date(Date.now() + 60_000) } });
+        // An invitation created with an id of its own outside its organization's bucket is redrawn (`withId`).
+        const inv = (await tx.create({
+          model: "invitation",
+          data: { id: "legacy-invitation-id", organizationId: org, email: "invitee@rerun.test", role: "member", status: "pending", expiresAt: new Date(Date.now() + 60_000), inviterId: idOn(X, 9), createdAt: new Date() },
+          forceAllowId: true,
+        })) as { id: string };
+        ids.push(inv.id);
+      }),
+    );
+    expect(out.failure).toBeNull();
+    expect(runs).toBe(2);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[0]).not.toBe("legacy-invitation-id");
+    expect(shardOf(ids[0], 2)).toBe(X);
+    expect(c.shards[X]!.store.peek(`SELECT "id" FROM "invitation"`)).toEqual([{ id: ids[0] }]);
+    expect(c.shards[X]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = 'inv-first'`)).toEqual([]);
+  });
+
   it("a real flow's ids: sign-up re-run once creates its user, account, session and session token under the first run's ids", async () => {
     const c = await two({}, { forceRerun: true });
     const router = c.shards[X]!.router!;
@@ -277,10 +309,16 @@ describe("the re-run (#217 c3b, §4.2)", () => {
     expect(eager.sent).toEqual([1, 2]);
   });
 
+  type Homed = { other: string; ids: readonly [string, string] };
   /** D-77's write-first site: an account link to a user homed on H, inside a transaction on X; `write(run)` decides it. */
-  async function writeFirst(write: (run: number) => Record<string, unknown> | null, seeded?: RouterOptions["seeded"]) {
+  async function writeFirst(write: (run: number, homed: Homed) => Record<string, unknown> | null, seeded?: RouterOptions["seeded"], ready?: (c: Cluster) => void) {
     const c = await two({}, seeded ? { seeded } : {});
     const h = await c.call(H, "signUpEmail", { body: { email: "wf-home@rerun.test", password: PASSWORD, name: "Home" } });
+    // A second user homed on H, for a re-run that links another user (review A7 on #376).
+    const other = (await c.call(H, "signUpEmail", { body: { email: "wf-other@rerun.test", password: PASSWORD, name: "Other" } })).user.id as string;
+    // Two ids in the user's bucket, for a re-run whose pinned id differs (an id outside it is refused before the site).
+    const ids = [taggedRandom(bucketOfTag(h.user.id)!), taggedRandom(bucketOfTag(h.user.id)!)] as const;
+    ready?.(c);
     const ctx = await c.shards[X]!.auth.$context;
     let runs = 0;
     const at = c.log.length;
@@ -289,14 +327,15 @@ describe("the re-run (#217 c3b, §4.2)", () => {
         ctx.adapter.transaction(async (tx) => {
           runs++;
           await tx.create({ model: "verification", data: { identifier: "wf", value: "v", expiresAt: new Date(Date.now() + 60_000) } });
-          const data = write(runs);
-          return data ? tx.create({ model: "account", data: { userId: h.user.id, providerId: "github", createdAt: new Date(), updatedAt: new Date(), ...data } }) : null;
+          const data = write(runs, { other, ids });
+          return data ? tx.create({ model: "account", data: { userId: h.user.id, providerId: "github", createdAt: new Date(), updatedAt: new Date(), ...data }, ...(data.id ? { forceAllowId: true } : {}) }) : null;
         }),
       { flow: "POST /test/write-first" },
     );
     const accounts = c.shards[H]!.store.peek(`SELECT "accountId", "scope" FROM "account" WHERE "providerId" = 'github'`);
+    const owners = c.shards[H]!.store.peek(`SELECT "id", "userId" FROM "account" WHERE "providerId" = 'github'`) as Array<{ id: string; userId: string }>;
     const local = c.shards[X]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = 'wf'`).length;
-    return { c, out, runs, accounts, local, creates: remoteOps(c, at).filter((l) => (l.arg as { op: string }).op === "create").length };
+    return { c, h, other, ids, out, runs, accounts, owners, local, creates: remoteOps(c, at).filter((l) => (l.arg as { op: string }).op === "create").length };
   }
 
   it("D-77: a re-run whose write-first write differs is refused, and the first write, left on H, is logged AuthWriteFirstKept", async () => {
@@ -309,6 +348,38 @@ describe("the re-run (#217 c3b, §4.2)", () => {
     expect(r.accounts).toEqual([{ accountId: "gh-wf", scope: "read" }]);
     expect(r.local).toBe(0);
     expect(logged("AuthWriteFirstKept").slice(before)).toEqual([expect.stringMatching(/the account written first on Auth shard 1 for POST \/test\/write-first on shard 0 stays committed: its transaction failed/)]);
+  });
+
+  for (const [what, vary] of [
+    ["its user (another user homed on H)", (run: number, homed: Homed) => ({ accountId: "gh-wf", ...(run === 1 ? {} : { userId: homed.other }) })],
+    ["its pinned id (an id drawn again in the same bucket)", (run: number, homed: Homed) => ({ accountId: "gh-wf", id: homed.ids[run === 1 ? 0 : 1] })],
+  ] as const) {
+    it(`D-77: a re-run whose write-first write differs in ${what} is refused, the kept answer never returned (review A7 on #376)`, async () => {
+      const before = logged("AuthWriteFirstKept").length;
+      const r = await writeFirst(vary);
+      expect(r.out.failure).toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("the re-run wrote a different account on Auth shard 1 at its write-first site") });
+      expect("value" in r.out).toBe(false);
+      expect(r.runs).toBe(2);
+      expect(r.creates).toBe(1);
+      // The first run's write alone, on H: its user and id; nothing committed on X.
+      expect(r.owners).toEqual([{ id: what.startsWith("its pinned") ? r.ids[0] : expect.any(String), userId: r.h.user.id }]);
+      expect(r.local).toBe(0);
+      expect(logged("AuthWriteFirstKept").slice(before)).toEqual([expect.stringContaining("stays committed: its transaction failed")]);
+    });
+  }
+
+  it("D-77: a write-first call whose answer is lost fails the request, and its write, possibly committed on H, is logged AuthWriteFirstKept with its id (review A5 on #376)", async () => {
+    const before = logged("AuthWriteFirstKept").length;
+    const lose = (c: Cluster) => {
+      c.fault = (call) => (call.op === "remote" && (call.arg as { op: string; args: { model: string } }).op === "create" && (call.arg as { args: { model: string } }).args.model === "account" ? "lose-answer" : undefined);
+    };
+    const r = await writeFirst(() => ({ accountId: "gh-lost" }), undefined, lose);
+    expect(r.out.failure).toMatchObject({ name: "AuthRemoteUnavailable" });
+    expect(r.runs).toBe(1);
+    // H ran the create and committed it; only its answer was lost. Nothing committed on X.
+    expect(r.owners).toEqual([{ id: expect.any(String), userId: r.h.user.id }]);
+    expect(r.local).toBe(0);
+    expect(logged("AuthWriteFirstKept").slice(before)).toEqual([`ember: auth AuthWriteFirstKept: the account ${r.owners[0]!.id} written first on Auth shard 1 for POST /test/write-first on shard 0 is possibly committed: its answer was lost (AuthRemoteUnavailable: create account on Auth shard 1: the answer was lost)`]);
   });
 
   it("seeded bug (any-write: the kept answer returned for a different write): the mismatched re-run commits on the first write's answer, caught", async () => {
@@ -327,6 +398,33 @@ describe("the re-run (#217 c3b, §4.2)", () => {
     expect(r.runs).toBe(2);
     expect(r.accounts).toEqual([{ accountId: "gh-gone", scope: null }]);
     expect(logged("AuthWriteFirstKept").slice(before)).toEqual([expect.stringContaining("the transaction committed without reaching its write-first site again")]);
+  });
+
+  it("read-your-writes in a run: a read, and a later deferred update's answer, after a deferred update of the same row on another shard see it, as at N = 1 (review A4 on #376)", async () => {
+    const outs: unknown[] = [];
+    for (const n of [1, 2]) {
+      const c = n === 1 ? await cluster(1, { config: pluginsConfig() }) : await two();
+      const home = n - 1;
+      const { user } = await c.call(home, "signUpEmail", { body: { email: `a4-${n}@rerun.test`, password: PASSWORD, name: "Before" } });
+      const ctx = await c.shards[X]!.auth.$context;
+      const body = () =>
+        runWithTransaction(ctx.adapter, async () => {
+          const u1 = (await ctx.internalAdapter.updateUser(user.id, { name: "After" })) as { name: string } | null;
+          const u2 = (await ctx.internalAdapter.updateUser(user.id, { image: "https://img.test/a.png" })) as { name: string; image: string | null } | null;
+          const read = (await ctx.internalAdapter.findUserById(user.id)) as { name: string; image: string | null } | null;
+          return { u1: u1?.name, u2: u2 && { name: u2.name, image: u2.image }, read: read && { name: read.name, image: read.image } };
+        });
+      if (n === 1) outs.push(await body());
+      else {
+        const o = await c.shards[X]!.router!.inRequest(body);
+        expect(o.failure).toBeNull();
+        outs.push((o as { value: unknown }).value);
+        // The updates reached H after the commit.
+        expect(c.shards[home]!.store.peek(`SELECT "name", "image" FROM "user" WHERE "id" = ?`, user.id)).toEqual([{ name: "After", image: "https://img.test/a.png" }]);
+      }
+    }
+    const want = { u1: "After", u2: { name: "After", image: "https://img.test/a.png" }, read: { name: "After", image: "https://img.test/a.png" } };
+    expect(outs).toEqual([want, want]);
   });
 
   it("§4.2: no Auth RPC starts inside a transaction (the directory's reserve and the router's remote read refused before they are sent)", async () => {

@@ -3,6 +3,7 @@
  * other serves its remote operations through `Auth.remote`, each with the full directory and the router.
  */
 import type { BetterAuthOptions } from "better-auth";
+import { expect } from "vitest";
 import { doSqliteAdapter } from "../../src/adapter.ts";
 import { migrate, tableSpecs } from "../../src/ddl.ts";
 import { importPlaceKey } from "../../src/routing.ts";
@@ -29,8 +30,11 @@ export function suiteNodes(o: { placed?: boolean } = {}) {
   const nodes: Node[] = Array.from({ length: N }, (_, i) => ({ store: sqlite(() => false, i, new Gate()), dir: null, router: null }));
   // Ember's placement per node (c1), its ids pinned through the node's router (#217 c3b).
   const placements = nodes.map((node, self) => createPlacement({ n: N, self, placeKey: () => placeKey, pin: (model, v, draw) => (node.router ? node.router.pin(model, v, draw) : draw()) }));
-  /** Every transaction a node's router ran, counted per run (the re-run's runs, #217 c3b). */
-  const runs = { transactions: 0, reruns: 0 };
+  /**
+   * Every transaction the suite's shard ran through its router, with its runs (the re-run's, #217 c3b), in order, for
+   * the whole `suiteNodes()` (every build of it): `perTx[i]` is the i-th transaction's runs and the test that ran it.
+   */
+  const runs = { transactions: 0, reruns: 0, perTx: [] as { test: string; runs: number }[] };
 
   const directoryStub = (to: number): DirectoryRpc => ({
     reserve: async (m) => structuredClone(await nodes[to]!.dir!.reserve(structuredClone(m))),
@@ -74,10 +78,10 @@ export function suiteNodes(o: { placed?: boolean } = {}) {
         wrap: router.wrap,
         transaction: (go) => {
           runs.transactions++;
-          let first = true;
+          const t = { test: expect.getState().currentTestName ?? "", runs: 0 };
+          runs.perTx.push(t);
           return router.transaction((check) => {
-            if (!first) runs.reruns++;
-            first = false;
+            if (t.runs++ > 0) runs.reruns++;
             return go(check);
           });
         },
@@ -122,6 +126,10 @@ export function suiteNodes(o: { placed?: boolean } = {}) {
   const runMigrations = (options: BetterAuthOptions) => {
     const specs = tableSpecs(options);
     for (const [self, node] of nodes.entries()) {
+      // The directory's and queues' rows of an earlier pass would outlive the model tables migrate recreates: a binding
+      // or grant naming a row gone. Cleared with them (review on #376).
+      const internal = node.store.sql.exec(`SELECT "name" FROM sqlite_schema WHERE "type" = 'table' AND "name" LIKE '\\_ember\\_auth\\_%' ESCAPE '\\'`).toArray() as { name: string }[];
+      for (const { name } of internal) node.store.sql.exec(`DELETE FROM "${name.replaceAll('"', '""')}"`);
       migrate(node.store.sql, options, { destructive: true, withReferences: false });
       for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(specs, self)]) node.store.sql.exec(stmt);
     }

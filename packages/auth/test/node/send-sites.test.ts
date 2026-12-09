@@ -19,8 +19,9 @@ import { readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { sso } from "@better-auth/sso";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { IDP } from "../plugins/fakes.ts";
+import { DEFERRED } from "../../src/shards/sends.ts";
 import { cluster, ORIGIN, pluginsConfig, type RouterOptions } from "./directory-harness.ts";
 
 const HERE = dirname(new URL(import.meta.url).pathname);
@@ -29,7 +30,11 @@ const PKGS = ["better-auth", "@better-auth/sso", "@better-auth/passkey"] as cons
 /** A package's `dist` directory, as installed for this workspace (its entry's nearest `dist` ancestor). */
 function distOf(pkg: string): string {
   let d = dirname(require.resolve(pkg));
-  while (!d.endsWith("/dist")) d = dirname(d);
+  while (!d.endsWith("/dist")) {
+    const up = dirname(d);
+    if (up === d) throw new Error(`${pkg} resolves outside a dist directory (${require.resolve(pkg)})`);
+    d = up;
+  }
   return d;
 }
 
@@ -174,22 +179,30 @@ describe("RC17: the app's send callbacks run once, from the committing run", () 
   });
 
   /** An SSO sign-in of a new user through IdP-initiated SAML, every transaction re-run once, `sendOnSignUp`. */
-  async function samlSignIn(seeded?: RouterOptions["seeded"]) {
+  async function samlSignIn(seeded?: RouterOptions["seeded"], eagerSends = false, o: { n?: 1 | 2; sendFails?: boolean } = {}) {
+    const n = o.n ?? 2;
     const providers: Array<Record<string, unknown>> = [];
     const sent: Array<{ email: string; inTx: boolean; committed: boolean }> = [];
+    const created: string[] = [];
     const config = pluginsConfig({
       emailVerification: {
         sendOnSignUp: true,
         sendVerificationEmail: async ({ user }) => {
           const s = c.shards[X]!;
           const rows = s.store.peek(`SELECT 1 FROM "user" WHERE "email" = ?`, user.email);
-          sent.push({ email: user.email, inTx: s.router!.inTransaction(), committed: rows.length === 1 });
+          sent.push({ email: user.email, inTx: s.router?.inTransaction() ?? false, committed: rows.length === 1 });
+          if (o.sendFails) throw new Error("smtp down");
         },
       },
+      // An after-commit hook (Better Auth's `pendingHooks`, run once its transaction answered).
+      databaseHooks: { user: { create: { after: async (u) => void created.push(u.email) } } },
       plugins: [sso({ defaultSSO: providers as never, saml: { allowIdpInitiated: true } })],
     });
     const refAdds: string[] = [];
-    const c = await cluster(2, { config, withReferences: false, router: { refAdd: async (_s, id) => void refAdds.push(id), forceRerun: true, ...(seeded ? { seeded } : {}) } });
+    const c =
+      n === 1
+        ? await cluster(1, { config })
+        : await cluster(2, { config, withReferences: false, router: { refAdd: async (_s, id) => void refAdds.push(id), forceRerun: true, ...(seeded ? { seeded } : {}), ...(eagerSends ? { eagerSends } : {}) } });
     const X = 0;
     const mod = await import("samlify");
     const samlify = (mod as unknown as { default?: typeof mod }).default ?? mod;
@@ -211,13 +224,34 @@ describe("RC17: the app's send callbacks run once, from the committing run", () 
     let email = "";
     for (let i = 0; i < 256 && !email; i++) {
       const e = `new-saml-${i}@send.test`;
-      if ((await c.dirOf("email", e)) === X && (await c.dirOf("account", `${providerId}\u001f${e}`)) === X) email = e;
+      if (n === 1 || ((await c.dirOf("email", e)) === X && (await c.dirOf("account", `${providerId}\u001f${e}`)) === X)) email = e;
     }
     if (!email) throw new Error("send-sites: no email among 256 with every key's directory shard on X (check KEY and N)");
     const response = await idp.createLoginResponse(sp, { extract: { request: { id: "" } } } as never, "post", { email });
     const res = await c.handle(X, new Request(acs, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ SAMLResponse: response.context }).toString(), redirect: "manual" }));
-    return { c, X, res, sent, email };
+    return { c, X, res, sent, created, email, ctx: await c.shards[X]!.auth.$context };
   }
+
+  it("a send that rejects after the commit answers as at N = 1: logged, the sign-in signed in, the after-commit hooks run (review A1 on #376)", { timeout: 30_000 }, async () => {
+    const errors: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void errors.push(a.map(String).join(" ")));
+    const answers = [];
+    try {
+      for (const n of [1, 2] as const) {
+        const r = await samlSignIn(undefined, false, { n, sendFails: true });
+        const users = r.c.shards[r.X]!.store.peek(`SELECT 1 FROM "user" WHERE "email" = ?`, r.email).length;
+        answers.push({ status: r.res.status, error: (r.res.headers.get("location") ?? "").includes("error"), users, created: r.created.length, sent: r.sent.map((s) => s.inTx) });
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    // N = 1: Better Auth's own catch (link-account.mjs) logs it. N = 2: the router sends it after the commit and logs it.
+    expect(answers).toEqual([
+      { status: 302, error: false, users: 1, created: 1, sent: [false] },
+      { status: 302, error: false, users: 1, created: 1, sent: [false] },
+    ]);
+    expect(errors.filter((e) => /ember: auth: a send callback of .+ failed after its transaction committed on Auth shard 0: smtp down/.test(e))).toHaveLength(1);
+  });
 
   it("dispatchVerificationEmail inside SSO's transaction, re-run: sent once, after the commit", { timeout: 30_000 }, async () => {
     const { c, X, res, sent, email } = await samlSignIn();
@@ -226,6 +260,17 @@ describe("RC17: the app's send callbacks run once, from the committing run", () 
     expect(c.transactions.map((t) => t.runs)).toEqual([2]);
     expect(sent).toEqual([{ email, inTx: false, committed: true }]);
     expect(c.inTx).toEqual([]);
+  });
+
+  it("Better Auth's context holds the wrapped callbacks (wrapped before betterAuth() reads the options); without the wrap the re-run sends twice", { timeout: 30_000 }, async () => {
+    const wrapped = await samlSignIn();
+    const isWrapped = (fn: unknown) => typeof fn === "function" && (fn as { [DEFERRED]?: true })[DEFERRED] === true;
+    expect(isWrapped(wrapped.ctx.options.emailVerification?.sendVerificationEmail)).toBe(true);
+    // No `deferSends`: the callback Better Auth calls is the app's own, and it runs in the rolled-back run too.
+    const bare = await samlSignIn(undefined, true);
+    expect(isWrapped(bare.ctx.options.emailVerification?.sendVerificationEmail)).toBe(false);
+    expect(bare.res.status).toBe(302);
+    expect(bare.sent.map((s) => s.inTx)).toEqual([true, true]);
   });
 
   it("seeded bug (eager-sends: a send callback is not queued in its run): the re-run sends it twice, caught", { timeout: 30_000 }, async () => {
