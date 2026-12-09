@@ -6,7 +6,7 @@
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defineSchema, defineShard, defineTable, mutation, query, v, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
-import { appEnv, setEmberConfig } from "../src/config.ts";
+import { appEnv, indexEnv, indexOverlay, setEmberConfig } from "../src/config.ts";
 import { REPLICAS_TEST_FLAG } from "../src/replicated-publish.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { appWithoutScreens } from "./components-app.ts";
@@ -70,6 +70,16 @@ describe("appEnv (D-r18): the env app code sees", () => {
     expect(appEnv(bound)).toBe(seen);
     expect({ ...appEnv(bound) }).toEqual({ A: 1, B: 2 });
     expect(appEnv(bound).EMBER_REPLICAS).toBeUndefined();
+  });
+
+  it("external indexes get the same view (review A7; defineAuth's factory: packages/auth/test/node/define-ember.test.ts)", () => {
+    const bound = { A: 1, EMBER_REPLICAS: {} } as unknown as Parameters<typeof indexEnv>[1];
+    let overlaySaw: Record<string, unknown> | null = null;
+    const cfg = { externalIndexes: { env: (e: Record<string, unknown>) => ((overlaySaw = e), { X: 2 }) } } as unknown as EmberConfig;
+    expect(indexEnv(cfg, bound)).toEqual({ A: 1, X: 2 });
+    expect(indexEnv({} as EmberConfig, bound).EMBER_REPLICAS).toBeUndefined();
+    indexOverlay(cfg, bound);
+    expect(overlaySaw!.EMBER_REPLICAS).toBeUndefined();
   });
 });
 

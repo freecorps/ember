@@ -234,7 +234,21 @@ export function isEmberAuthConfig(x: unknown): x is EmberAuthConfig | EmberAuthF
   return typeof x === "object" && x !== null && (x as { __emberAuth?: unknown }).__emberAuth === true;
 }
 
+/**
+ * The runtime's internal bindings, never handed to app code (the runtime's `appEnv`, D-r18 in
+ * docs/design/replicated-snapshots.md): one `put` to the replicated tables' bucket would rewrite every target's copy.
+ */
+const INTERNAL_BINDINGS: ReadonlySet<PropertyKey> = new Set(["EMBER_REPLICAS"]);
+const hideInternal: ProxyHandler<AuthEnv> = {
+  get: (t, k, r) => (INTERNAL_BINDINGS.has(k) ? undefined : Reflect.get(t, k, r)),
+  has: (t, k) => !INTERNAL_BINDINGS.has(k) && Reflect.has(t, k),
+  ownKeys: (t) => Reflect.ownKeys(t).filter((k) => !INTERNAL_BINDINGS.has(k)),
+  getOwnPropertyDescriptor: (t, k) => (INTERNAL_BINDINGS.has(k) ? undefined : Reflect.getOwnPropertyDescriptor(t, k)),
+};
+
 /** The options for `env`: the value form as is, the function form called with it. */
 export function resolveAuthConfig(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, env: AuthEnv): EmberAuthConfig | BetterAuthOptions {
-  return isEmberAuthConfig(config) && "factory" in config && typeof config.factory === "function" ? config.factory(env) : (config as EmberAuthConfig | BetterAuthOptions);
+  if (!(isEmberAuthConfig(config) && "factory" in config && typeof config.factory === "function")) return config as EmberAuthConfig | BetterAuthOptions;
+  // A live view: the factory's hooks see every binding but the runtime's internal ones.
+  return config.factory((env as Record<string, unknown>).EMBER_REPLICAS === undefined ? env : new Proxy(env, hideInternal));
 }
