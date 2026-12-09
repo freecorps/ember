@@ -199,7 +199,7 @@ export interface LossInputs {
   /** Each active version's pinned `capabilities.directory`, or why it could not be read. */
   versions: ReadonlyArray<{ id: string; dir: VersionDirectory | { error: string } }>;
   /** The holding period's start (null: unknown), and where it came from. */
-  t0: { at: number | null; source: "history" | "dir_deployments" | null; why?: string };
+  t0: { at: number | null; source: "history" | "history-window" | "dir_deployments" | null; why?: string };
   /** `migrate`'s record: opened, and when (D1 ms). */
   migration: { openedAt: number | null };
   /** W per bucket in ms (from `EMBER_DIR_GEN`'s map, never below the 600 s floor). */
@@ -273,7 +273,8 @@ export function lossVerdict(r: LossRow, x: LossInputs): LossVerdict {
   else
     for (const b of scope) {
       const s = x.shed.get(b) ?? null;
-      if (!s) wait.push(`bucket ${b} holds no shed record for generation ${g} yet (the progress read started its watch)`);
+      // Not a time condition: `--force` is for a shard that keeps failing (EE17), which presupposes a record (5a-6).
+      if (!s) hard.push(`bucket ${b} holds no shed record for generation ${g} yet (the progress read started its watch; re-run once it records one)`);
       else until(s.lastAt + Math.max(2 * x.w(b), RETRY_MAX_MS), `bucket ${b}: max(2W, 90 min) after its last re-registration record`);
     }
   return { loss: r.loss, hard, wait, fast: false, readyAt };
@@ -299,10 +300,13 @@ export function windowOf(genMap: string | null): (b: number) => number {
 /**
  * The holding period's start t0 (§4.4): the latest deployment since which every deployed version is the anchor (the
  * version whose deploy carried the loss's layout or bump) or one created after it (uploads keep secrets). From the
- * Cloudflare deployments history (newest first, versions ordered by their upload number); a rollback to an older
- * version restarts the clock. When the history cannot tell (unreadable, or the anchor unknown to it), the registry's
- * `dir_deployments` rows since the anchor, which only new-CLI deploys write (each re-sending the registry's secrets):
- * a rollback made by another tool is then invisible, and the caller says it relies on them.
+ * Cloudflare deployments history (sorted newest first here, versions ordered by their upload number); a rollback to an
+ * older version restarts the clock. When the anchor is older than the listed versions (one page of the newest), every
+ * listed version is newer and carries it, and an unlisted one is taken as not carrying it (a rollback, the
+ * conservative reading): if the history shows one, t0 is the first deployment after the newest such
+ * (`history-window`, said out loud). Only when the history cannot tell (unreadable, or it shows no rollback past an
+ * unlisted anchor) does t0 come from the registry's `dir_deployments` rows, which only new-CLI deploys write: a
+ * rollback made by another tool is then invisible, and the caller says it relies on them.
  */
 export function holdingStart(o: {
   anchor: { version: string; at: number } | null;
@@ -310,15 +314,22 @@ export function holdingStart(o: {
 }): LossInputs["t0"] {
   if (!o.anchor) return { at: null, source: null, why: "no new-CLI deploy of the bucketed layout is recorded in dir_deployments" };
   const h = o.history;
-  const mine = h?.order.get(o.anchor.version);
-  if (h && mine !== undefined && h.deployments.length) {
-    const carries = (v: string) => (h.order.get(v) ?? -1) >= mine;
+  if (h && h.deployments.length) {
+    const mine = h.order.get(o.anchor.version);
+    const carries = mine !== undefined ? (v: string) => (h.order.get(v) ?? -1) >= mine : (v: string) => h.order.has(v);
+    const newestFirst = [...h.deployments].sort((a, b) => b.at - a.at);
     let t0: number | null = null;
-    for (const d of h.deployments) {
-      if (!d.versions.length || !d.versions.every(carries)) break;
+    let broke = false;
+    for (const d of newestFirst) {
+      if (!d.versions.length || !d.versions.every(carries)) {
+        broke = true;
+        break;
+      }
       t0 = d.at;
     }
-    return t0 === null ? { at: null, source: "history", why: "the deployed versions do not carry it (a rollback)" } : { at: Math.max(t0, o.anchor.at), source: "history" };
+    if (t0 === null) return { at: null, source: "history", why: "the deployed versions do not carry it (a rollback)" };
+    if (mine !== undefined) return { at: Math.max(t0, o.anchor.at), source: "history" };
+    if (broke) return { at: Math.max(t0, o.anchor.at), source: "history-window" };
   }
   return { at: o.anchor.at, source: "dir_deployments" };
 }
@@ -342,7 +353,9 @@ export interface AckLossDeps {
 
 /**
  * `ember shards directory ack-loss <L> [--force]` (§4.4, §15 row 4). Returns the acknowledged loss. Throws a
- * `LossError` naming every condition that is not met; nothing is written then.
+ * `LossError` naming every condition that is not met; no acknowledgement is written then (a refused run may still
+ * have copied in the root's rows the registry lacked and raised a counter a crashed allocation left behind: repairs
+ * under the lock, never an ack).
  */
 export async function ackLossCommand(deps: AckLossDeps, L: number, o: { force?: boolean } = {}): Promise<number> {
   const { exec, project, env, log } = deps;
@@ -427,6 +440,7 @@ async function verdictsOf(deps: AckLossDeps, d: DirectoryEnv, status: MigrationS
     const from = r.kind === "legacy" ? -Infinity : (r.deployedAt ?? Infinity);
     const anchor = deployments.find((x) => x.at >= from) ?? null;
     const t0 = holdingStart({ anchor, history });
+    if (t0.source === "history-window") deps.log(`  loss ${r.loss}: its anchor is older than the listed versions, and the deployments history shows one of an unlisted (older) version: the holding period starts at the deployment after it, ${iso(t0.at!)} (the conservative reading)`);
     if (t0.source === "dir_deployments") deps.log(`  loss ${r.loss}: the deployments history cannot tell when its holding period started; relying on the registry's dir_deployments rows (a rollback made by another tool is not seen)`);
     const g = r.gen ?? 0;
     const shed = r.kind === "bump" && !/^root-reset/.test(r.cause) ? await deps.shed({ gen: g, scope: scopeOf(r, d.n ?? 0), t0: t0.at }) : new Map<number, ShedRecord | null>();
@@ -461,17 +475,28 @@ export function scrubRefusals(o: { layout: "global" | "buckets"; losses: LossFac
 /**
  * What the scrub's refusals read (§4.4 layer 1): the registry's layout, its losses merged with the root's, and the
  * registry's quarantine list (`dir_migrate.quarantined`). A `global` environment answers without reading the root or
- * its loss rows: nothing in it can trigger a refusal.
+ * its loss rows: nothing in it can trigger a refusal. Throws (no `--accept-directory-loss` past it) while a catalog
+ * migration is unfinished, or when it was lossy and its `flip:` loss is not recorded (review A on #365, M1): the
+ * catalog's facts are not settled then, and a lossy migration's loss must be on record before any scrub.
  */
 export async function scrubFacts(exec: RegistryExec, project: string, env: string, admin: AdminTarget): Promise<{ layout: "global" | "buckets"; losses: LossFacts; quarantined: number }> {
   const d = await readDirectoryEnv(exec, project, env);
   const none = { since: 0, acked: 0, rows: [] };
-  if (!d || d.layout !== "buckets" || d.incarnation === null) return { layout: "global", losses: none, quarantined: 0 };
   const [m] = await exec("SELECT dir_migrate FROM environments WHERE project = ? AND env = ?", project, env);
-  const rec = typeof m?.dir_migrate === "string" ? (JSON.parse(m.dir_migrate) as { quarantined?: unknown[] }) : null;
+  const rec = typeof m?.dir_migrate === "string" ? (JSON.parse(m.dir_migrate) as { step?: unknown; lossy?: unknown; incarnation?: unknown; quarantined?: unknown }) : null;
+  if (rec && rec.step !== "opened" && rec.step !== "done" && rec.step !== "aborted") {
+    throw new LossError(`a shard catalog migration is unfinished (step ${String(rec.step)}): the catalog may miss shards until it finishes; finish it with \`ember shards directory migrate\` (or --abort it), then scrub`);
+  }
+  if (!d || d.layout !== "buckets" || d.incarnation === null) return { layout: "global", losses: none, quarantined: 0 };
+  const q = rec?.quarantined ?? [];
+  if (!Array.isArray(q)) throw new LossError("the registry's quarantine list (dir_migrate.quarantined) is not a list");
   const status = await directoryStatus(admin);
   if (!status || status.layout !== "buckets" || status.root !== "decided") throw new LossError(`the directory root answered ${status ? `"${status.root}"` : "nothing"}: its losses cannot be read`);
-  return { layout: "buckets", losses: mergeLosses(await registryLosses(exec, project, env, d.incarnation), status.losses), quarantined: rec?.quarantined?.length ?? 0 };
+  const losses = mergeLosses(await registryLosses(exec, project, env, d.incarnation), status.losses);
+  if (rec?.lossy === true && !losses.rows.some((r) => r.cause === `flip:${d.incarnation}`)) {
+    throw new LossError(`the catalog migration was lossy, but its loss (flip:${d.incarnation}) is not recorded: re-run \`ember shards directory migrate\` to record it, then scrub`);
+  }
+  return { layout: "buckets", losses, quarantined: q.length };
 }
 
 /**

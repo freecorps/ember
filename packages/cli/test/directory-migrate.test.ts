@@ -131,6 +131,7 @@ function runtime(legacy: string[]) {
       if (s.rootRecord && s.rootRecord.incarnation !== body.incarnation) return fail("abort", "bad_request", 400);
       s.rootRecord = null;
       s.state = null;
+      s.losses = null; // the runtime's root drops a `flip:` loss recorded before open with its record
       // The buckets in pages of 16 (the runtime's are 32): everything the copy wrote.
       const from = Number(body.from ?? 0);
       const end = Math.min(Number(body.n), from + 16);
@@ -322,17 +323,56 @@ describe("migrate, start to finish (§9.1)", () => {
     expect(w.rt.s.losses).toMatchObject({ since: 1, acked: 0, rows: [{ loss: 1, cause: `flip:${rec.incarnation}`, kind: "legacy", scope: "all", gen: null }] });
   });
 
-  it("lossy: the root's answer to the mirror is lost: the run stops at `opening`, the re-run re-sends the same loss (one number, one row)", async () => {
+  it("lossy: the root's answer to the mirror is lost: the run stops before open, the re-run re-sends the same loss (one number, one row)", async () => {
     const w = await setup({ legacy: ["org:a"] });
     w.rt.s.lossy = true;
     w.rt.s.failOn = "losses:record";
     await expect(w.run()).rejects.toThrow(/crash at losses:record/);
-    expect((await w.record())!.step).toBe("opening");
+    // §4.4: recorded before `open` (review A on #365, M1): the catalog is still closed.
+    expect((await w.record())!.step).toBe("verified");
+    expect(w.rt.s).toMatchObject({ state: "closed", marker: false });
     expect(await w.reg.exec("SELECT loss FROM dir_losses")).toEqual([{ loss: 1 }]);
     await w.run();
     expect((await w.record())!.loss).toBe(1);
     expect(await w.reg.exec("SELECT loss FROM dir_losses")).toEqual([{ loss: 1 }]);
     expect(w.rt.s.losses).toMatchObject({ since: 1, rows: [{ loss: 1 }] });
+  });
+
+  it("review A on #365, M1: a lossy migration whose open answer is lost has its loss recorded, and the scrub refuses", async () => {
+    const { scrubFacts, scrubRefusals } = await import("../src/directory-losses.ts");
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.lossy = true;
+    w.rt.s.failOn = "open"; // the fake applies open, then throws: the answer is lost
+    await expect(w.run({ acceptQuarantined: true })).rejects.toThrow(/crash at open/);
+    expect(w.rt.s).toMatchObject({ state: "open" });
+    const rec = (await w.record())!;
+    expect(rec).toMatchObject({ step: "opening", loss: 1 });
+    // The loss was recorded, in the registry and the root, before the root opened.
+    expect(await w.reg.exec("SELECT loss, cause FROM dir_losses")).toEqual([{ loss: 1, cause: `flip:${rec.incarnation}` }]);
+    expect(w.rt.s.losses).toMatchObject({ since: 1, acked: 0, rows: [{ loss: 1, cause: `flip:${rec.incarnation}` }] });
+    // The scrub refuses while the migration is unfinished (no --accept-directory-loss past it) ...
+    await expect(scrubFacts(w.reg.exec, P, E, w.deps.admin)).rejects.toThrow(/a shard catalog migration is unfinished \(step opening\)/);
+    // ... and once it is finished, on the recorded loss.
+    await w.run({ acceptQuarantined: true });
+    const facts = await scrubFacts(w.reg.exec, P, E, w.deps.admin);
+    expect(scrubRefusals({ ...facts, catalog: ["org:a"] })).toEqual([`the directory recorded loss(es) 1 (flip:${rec.incarnation}): shards may be missing from the list, acknowledged or not`]);
+    // A lossy record without its `flip:` row (written by hand, or lost): refused, naming the re-run.
+    await w.reg.exec("DELETE FROM dir_losses");
+    w.rt.s.losses = null;
+    await expect(scrubFacts(w.reg.exec, P, E, w.deps.admin)).rejects.toThrow(/the catalog migration was lossy, but its loss \(flip:.*\) is not recorded: re-run `ember shards directory migrate`/);
+  });
+
+  it("lossy, then --abort before open: the `flip:` loss goes with the layout (registry and root), the environment is global again", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.lossy = true;
+    w.rt.s.failOn = "losses:record";
+    await expect(w.run()).rejects.toThrow(/crash at losses:record/);
+    expect(await w.reg.exec("SELECT dir_loss_since FROM environments")).toEqual([{ dir_loss_since: 1 }]);
+    await w.run({ abort: true });
+    expect(await w.reg.exec("SELECT loss FROM dir_losses")).toEqual([]);
+    expect(await w.reg.exec("SELECT dir_loss_since, dir_loss_acked FROM environments")).toEqual([{ dir_loss_since: 0, dir_loss_acked: 0 }]);
+    expect(w.rt.s.losses).toBeNull();
+    expect(await w.env()).toMatchObject({ layout: "global", incarnation: null });
   });
 
   it("lossy, seeded (V9): the root allocated losses before the registry was bound: they are adopted and the flip loss numbers above them", async () => {

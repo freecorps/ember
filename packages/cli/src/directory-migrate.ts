@@ -345,9 +345,15 @@ async function verify(deps: MigrateDeps, rec: MigrateRecord, o: MigrateOptions, 
   deps.log(`  verified: ${legacy.count} row(s) on both sides, DocSetHash ${legacy.sum}`);
 }
 
-/** Step 7: `open` (the W5 marker, the root `open`), then `opened_at`, the held count and the `flip:` loss when lossy. */
+/**
+ * Step 7: the `flip:` loss when `start` decided lossy, then `open` (the W5 marker, the root `open`), then `opened_at`
+ * and the held count. §4.4: "if the registry cannot record it, `migrate` does not `open`", so the loss is in the
+ * registry and the root before any reader can see the bucketed catalog (review A on #365, M1); only an `open` that
+ * newly answers lossy (a restore between `start` and `open`, which §4.6 refuses) records it after.
+ */
 async function open(deps: MigrateDeps, lock: DirectoryLock, rec: MigrateRecord, o: MigrateOptions, save: (p: Partial<MigrateRecord>, stamp?: "openedAt") => Promise<MigrateRecord>): Promise<void> {
-  // Recorded first: from here the runtime may have opened even if its answer is lost, so --abort refuses (#351 M1).
+  if (rec.lossy === true && rec.loss === undefined) rec = await save({ loss: await recordFlipLoss(deps, rec.incarnation, lock) });
+  // Recorded before the POST: from here the runtime may have opened even if its answer is lost, so --abort refuses (#351 M1).
   if (rec.step !== "opening") rec = await save({ step: "opening" });
   let r: { lossy: boolean };
   try {
@@ -363,7 +369,7 @@ async function open(deps: MigrateDeps, lock: DirectoryLock, rec: MigrateRecord, 
   const lossy = r.lossy || rec.lossy === true;
   rec = await save({ lossy, ...(o.keepLegacy ? { keepLegacy: true } : {}) }, "openedAt");
   const held = (await sumSide(deps.admin, "buckets")).held;
-  const loss = lossy ? await recordFlipLoss(deps, rec.incarnation, lock) : undefined;
+  const loss = lossy ? (rec.loss ?? (await recordFlipLoss(deps, rec.incarnation, lock))) : undefined;
   await save({ step: "opened", held, downtimeMs: rec.openedAt! - rec.pausedAt!, ...(loss !== undefined ? { loss } : {}) });
 }
 
@@ -429,7 +435,10 @@ async function abort(deps: MigrateDeps, o: MigrateOptions, rec: MigrateRecord | 
       await save({ abortStep: 2 });
     }
     if (rec.abortStep! < 3) {
-      await exec("UPDATE environments SET dir_layout = NULL, dir_buckets = NULL, dir_incarnation = NULL, root_do_id = NULL WHERE project = ? AND env = ? AND dir_op = ?", project, env, lock.holder);
+      // A `flip:` loss recorded before `open` (step 7) goes with the layout: the catalog never opened, so nothing was lost;
+      // the environment is `global` again, which holds no loss (§4.4). The root dropped its copy in step 2.
+      await exec("DELETE FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND EXISTS (SELECT 1 FROM environments WHERE project = ? AND env = ? AND dir_op = ?)", project, env, rec.incarnation, project, env, lock.holder);
+      await exec("UPDATE environments SET dir_layout = NULL, dir_buckets = NULL, dir_incarnation = NULL, root_do_id = NULL, dir_loss_since = 0, dir_loss_acked = 0 WHERE project = ? AND env = ? AND dir_op = ?", project, env, lock.holder);
       await exec("DELETE FROM shards WHERE project = ? AND env = ? AND key = ?", project, env, SENTINEL_KEY);
       await save({ abortStep: 3 });
     }

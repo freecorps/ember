@@ -35,8 +35,8 @@ import { e2eeClientManifest } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import type { EmberManifest } from "./codegen/index.ts";
 import type { Project } from "./config.ts";
-import { directoryShards } from "./deploy/preflight.ts";
-import { scrubRefusals, type LossFacts } from "./directory-losses.ts";
+import { CatalogLossyError, directoryShards, LOSSES_FEATURE } from "./deploy/preflight.ts";
+import { LossError, scrubRefusals, type LossFacts } from "./directory-losses.ts";
 import { KINDS_ALL_FEATURE, runtimeFeatures } from "./catalog.ts";
 import { manifestOf, pool } from "./migrations.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
@@ -598,11 +598,18 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
   } catch (e) {
     return incomplete(`the runtime's capabilities could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
   }
+  // The catalog read fails closed while a loss is unacknowledged (503 `directory_lossy`, §4.4). `--accept-directory-loss`
+  // is the operator's explicit acceptance: under it alone the list is read with `lossy=ok` and the run says so loudly
+  // (catalog "Slice 5a′ as built" 5a-10).
+  let lossyList = false;
+  const acceptLossy = o.acceptDirectoryLoss === true && features.includes(LOSSES_FEATURE);
   try {
-    catalog = await directoryShards({ ...t, kindsAll: features.includes(KINDS_ALL_FEATURE) });
+    catalog = await directoryShards({ ...t, kindsAll: features.includes(KINDS_ALL_FEATURE), ...(acceptLossy ? { onLossy: () => (lossyList = true) } : {}) });
   } catch (e) {
+    if (e instanceof CatalogLossyError) return incomplete("the bucketed shard catalog has an unacknowledged loss, so its list may miss shards: acknowledge it once recovered (`ember shards directory status`, then `ember shards directory ack-loss <L>`), or pass --accept-directory-loss to scrub against a list marked lossy");
     return incomplete(`global:main's shard catalog could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
   }
+  if (lossyList && !o.json) log("  WARNING: --accept-directory-loss: the shard catalog has an UNACKNOWLEDGED loss; the list was read with lossy=ok and may miss shards, whose archives keep the table's plaintext");
   // The bucketed catalog's refusals (§4.4, I8): a loss, even acknowledged, may hide a shard whose archives would keep
   // the table's plaintext while the run reports them scrubbed.
   if (o.directoryFacts) {
@@ -610,6 +617,7 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
     try {
       refusals = scrubRefusals({ ...(await o.directoryFacts()), catalog });
     } catch (e) {
+      if (e instanceof LossError) return incomplete(e.message);
       return incomplete(`the shard directory's losses could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
     }
     if (refusals.length && !o.acceptDirectoryLoss) return incomplete(`${refusals.join("; ")}. --accept-directory-loss scrubs anyway (the archives of a shard missing from the catalog keep their rows)`);

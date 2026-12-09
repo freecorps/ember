@@ -830,7 +830,7 @@ export class DirRoot extends DirectoryObject {
 
   /**
    * `migrate --abort`'s step 2 (§9.1 "Abort"): while `closed`, drops the record named by `incarnation`, the occupancy the
-   * copy recorded and the sentinels still owed, so the root is back to "no layout adopted" (the only exception to the
+   * copy recorded, the sentinels still owed and any loss (only a `flip:` loss recorded before `open` can exist then), so the root is back to "no layout adopted" (the only exception to the
    * record's stickiness). Refused once `open`. Idempotent: no record adopted is the aborted state. A sentinel write in
    * flight is awaited first, so none lands after the CLI deletes the registry's sentinels.
    */
@@ -847,6 +847,10 @@ export class DirRoot extends DirectoryObject {
       this.storage.sql.exec(SENTINELS_DDL);
       this.storage.sql.exec("DELETE FROM _ember_dir_sentinels");
       this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'sentinels_owed'");
+      // A `flip:` loss the CLI recorded before `open` (catalog §9.1 step 7): the catalog never opened, nothing was lost.
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('loss_since', 'loss_acked', 'loss_ack_fast')");
+      this.storage.sql.exec(LOSSES_DDL);
+      this.storage.sql.exec("DELETE FROM _ember_dir_losses");
     });
     return { ok: true, aborted: true };
   }
