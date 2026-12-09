@@ -21,7 +21,8 @@ import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
-import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isDisabledAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
+import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
+import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
   defaultHasher,

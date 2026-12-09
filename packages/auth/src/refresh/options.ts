@@ -159,45 +159,4 @@ export function claimsVersionOf(claimsVersion: string, config: unknown, who = "a
   return typeof v === "string" && v !== "1" ? `${claimsVersion}:${v}` : claimsVersion;
 }
 
-/**
- * Better Auth's `disabledPaths` of a config (#358): the string entries of the array, as its router reads them (`onRequest`
- * in better-auth `api/index.mjs`: `disabledPaths.includes(normalizedPath)`, so an entry that is no string matches
- * nothing). Anything else (absent, not an array) is none.
- */
-export function disabledPathsOf(config: unknown): string[] {
-  const d = (config as { disabledPaths?: unknown } | null | undefined)?.disabledPaths;
-  return Array.isArray(d) ? d.filter((p): p is string => typeof p === "string") : [];
-}
-
-/**
- * The path Better Auth's router compares with `disabledPaths` (`normalizePathname` of `@better-auth/core/utils/url`,
- * from a pathname): trailing slashes dropped, then the base path stripped (the base path itself is `"/"`); a path
- * outside the base path stays whole. Entries are compared verbatim, never normalized: `"/token"` disables
- * `<basePath>/token` and `<basePath>/token/`, while `"/token/"`, `"<basePath>/token"` or `"/Token"` disable nothing
- * a request there reaches.
- */
-export function betterAuthPath(pathname: string, basePath: string): string {
-  const path = pathname.replace(/\/+$/, "") || "/";
-  const base = basePath.replace(/\/+$/, "");
-  if (base === "") return path;
-  if (path === base) return "/";
-  if (path.startsWith(base + "/")) return path.slice(base.length).replace(/\/+$/, "") || "/";
-  return path;
-}
-
-/** Whether Better Auth answers its own 404 for a request to `pathname` (`disabledPaths`, #358). */
-export function disabledByBetterAuth(disabledPaths: readonly string[] | undefined, pathname: string, basePath: string): boolean {
-  return disabledPaths !== undefined && disabledPaths.length > 0 && disabledPaths.includes(betterAuthPath(pathname, basePath));
-}
-
-/**
- * Why `ember.refresh` mode `"worker"` is off under this config (#358), or null: Better Auth's `disabledPaths` lists
- * `/token`, which Better Auth then answers with its own 404. The Worker would otherwise renew `/token` from a grant
- * without reaching Better Auth's router, so the mode is off on both sides: the Worker builds no refresh path, the Auth
- * DO serves no feed and issues no grant, and every request goes to Better Auth.
- */
-export function workerRefreshOffReason(config: unknown): string | null {
-  return disabledPathsOf(config).includes("/token") ? 'Better Auth\'s disabledPaths lists "/token", so Better Auth answers it 404 and the Worker must not renew it' : null;
-}
-
 const REFRESH_KEYS = new Set(["mode", "feedMaxAge", "reconfirmAfter", "feedRetention", "claimsVersion", "claimsRollout", "ignoreColumns"]);

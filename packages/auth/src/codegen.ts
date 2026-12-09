@@ -9,7 +9,8 @@ import { resolveAuthConfig, type EmberAuthConfig, type EmberAuthFactory } from "
 import { resolveAuthOptions } from "./options.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf } from "./hidden.ts";
 import { feedDDL } from "./refresh/feed.ts";
-import { betterAuthPath, claimsVersionOf, disabledPathsOf, refreshOptionsOf, workerRefreshOffReason } from "./refresh/options.ts";
+import { betterAuthPath, disabledPathsOf, workerRefreshOffReason } from "./disabled-paths.ts";
+import { claimsVersionOf, refreshOptionsOf } from "./refresh/options.ts";
 import { DEFAULT_BASE_PATH } from "./types.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
 
@@ -110,8 +111,11 @@ export const codegenOptions = (config: EmberAuthConfig | EmberAuthFactory | Bett
 export function authRefreshOptions(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions): { claimsVersion: string; claimsRollout: number | "auto" } | null {
   const resolved = resolveAuthConfig(config, {});
   const r = refreshOptionsOf((resolved as { ember?: { refresh?: unknown; jwtTtl?: unknown } }).ember, "auth");
-  return r?.mode === "worker" && workerRefreshOffReason(resolved) === null ? { claimsVersion: claimsVersionOf(r.claimsVersion, resolved), claimsRollout: r.claimsRollout } : null;
+  return r?.mode === "worker" && workerRefreshOffReason((resolved as { disabledPaths?: unknown }).disabledPaths, "/token") === null ? { claimsVersion: claimsVersionOf(r.claimsVersion, resolved), claimsRollout: r.claimsRollout } : null;
 }
+
+/** The line `ember dev`/`ember deploy` print when `disabledPaths` turns the Worker refresh off (`reason`: `workerRefreshOffReason`). */
+const refreshOffLine = (reason: string) => `auth: ember.refresh mode "worker" is off (${reason}): every /token goes to the Auth DO, which issues no grant`;
 
 /**
  * What `ember dev` and `ember deploy` say about `ember.refresh` mode `"worker"` and Better Auth's `disabledPaths` (#358):
@@ -120,12 +124,13 @@ export function authRefreshOptions(config: EmberAuthConfig | EmberAuthFactory | 
  * relative to the base path), since `/token` and its Worker renewal then stay served. Empty otherwise.
  */
 export function authRefreshNotes(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions): string[] {
-  const resolved = resolveAuthConfig(config, {}) as { basePath?: string; ember?: { refresh?: unknown; jwtTtl?: unknown } };
+  const resolved = resolveAuthConfig(config, {}) as { basePath?: string; disabledPaths?: unknown; ember?: { refresh?: unknown; jwtTtl?: unknown } };
   if (refreshOptionsOf(resolved.ember, "auth")?.mode !== "worker") return [];
-  const off = workerRefreshOffReason(resolved);
-  if (off !== null) return [`auth: ember.refresh mode "worker" is off (${off}): every /token goes to the Auth DO, which issues no grant`];
+  const off = workerRefreshOffReason(resolved.disabledPaths, "/token");
+  if (off !== null) return [refreshOffLine(off)];
   const basePath = resolved.basePath ?? DEFAULT_BASE_PATH;
-  return disabledPathsOf(resolved)
+  const d = disabledPathsOf(resolved.disabledPaths);
+  return (typeof d === "string" || d === null ? [] : d)
     .filter((p) => betterAuthPath(p, basePath) === "/token")
     .map((p) => `auth: disabledPaths lists ${JSON.stringify(p)}, which Better Auth never matches (it compares entries verbatim with the path after ${JSON.stringify(basePath)}, without a trailing slash): /token stays served, by the Worker refresh too; list "/token" to disable it`);
 }

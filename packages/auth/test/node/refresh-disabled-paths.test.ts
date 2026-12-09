@@ -13,9 +13,9 @@ import { describe, expect, it } from "vitest";
 import { authRefreshNotes, authRefreshOptions } from "../../src/codegen.ts";
 import { defineAuth, resolveAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
-import { betterAuthPath, workerRefreshOffReason } from "../../src/refresh/options.ts";
+import { betterAuthPath, isDisabledAuthPath, workerRefreshOffReason } from "../../src/disabled-paths.ts";
 import { refreshSettingsOf, withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
-import { isDisabledAuthPath, sameStaticSettings, staticSettingsOfResolved } from "../../src/settings.ts";
+import { sameStaticSettings, staticSettingsOfResolved } from "../../src/settings.ts";
 
 const ORIGIN = "https://app.test";
 const SECRET = "disabled-paths-secret-disabled-paths-secret";
@@ -79,7 +79,7 @@ describe("the Worker's reading of disabledPaths against Better Auth's 404 (diffe
         expect(isDisabledAuthPath(`${base}${path}`, s), path).toBe(c.disabled);
       }
       // The mode is off on every side exactly when /token is disabled.
-      expect(workerRefreshOffReason(resolved) !== null).toBe(c.disabled);
+      expect(workerRefreshOffReason((resolved as { disabledPaths?: unknown }).disabledPaths, "/token") !== null).toBe(c.disabled);
       expect(s.refresh === undefined).toBe(c.disabled);
       expect(refreshSettingsOf({}, resolved) === null).toBe(c.disabled);
       // The internal test flag too (it turns the mode on whatever the config says, never past disabledPaths).
@@ -92,7 +92,7 @@ describe("the Worker's reading of disabledPaths against Better Auth's 404 (diffe
 describe("what ember dev / ember deploy print (authRefreshNotes)", () => {
   it("one line when /token is disabled; one per entry that looks meant for /token but matches nothing; none otherwise", () => {
     expect(authRefreshNotes(configOf(["/token"]))).toEqual([
-      'auth: ember.refresh mode "worker" is off (Better Auth\'s disabledPaths lists "/token", so Better Auth answers it 404 and the Worker must not renew it): every /token goes to the Auth DO, which issues no grant',
+      'auth: ember.refresh mode "worker" is off (Better Auth\'s disabledPaths lists "/token", so Better Auth answers it 404 and the Worker must not serve it): every /token goes to the Auth DO, which issues no grant',
     ]);
     expect(authRefreshNotes(configOf(["/token/", "/api/auth/token", "/sign-in/email"]))).toEqual([
       'auth: disabledPaths lists "/token/", which Better Auth never matches (it compares entries verbatim with the path after "/api/auth", without a trailing slash): /token stays served, by the Worker refresh too; list "/token" to disable it',
@@ -120,5 +120,90 @@ describe("static settings", () => {
     expect(sameStaticSettings(of(["/token"]), of(undefined))).toBe(false);
     // A disabled path outside /token leaves the mode on.
     expect(of(["/jwks"]).refresh?.mode).toBe("worker");
+  });
+});
+
+/** Better Auth built from `config` (Ember's resolved options), and its status for `GET <path>` with no session. */
+function betterAuthOf(config: ReturnType<typeof defineAuth>) {
+  const resolved = resolveAuthOptions(resolveAuthConfig(config, {}), { project: "p" });
+  const db: Record<string, Array<Record<string, unknown>>> = { user: [], session: [], account: [], verification: [], jwks: [] };
+  const auth = betterAuth({ ...resolved, database: memoryAdapter(db), secret: SECRET, baseURL: ORIGIN, rateLimit: { enabled: false } });
+  // "throws": Better Auth's handler throws (its `.includes` on a value that has none).
+  const status = async (path: string): Promise<number | "throws"> => {
+    try {
+      return (await auth.handler(new Request(`${ORIGIN}${path}`, { headers: { origin: ORIGIN } }))).status;
+    } catch {
+      return "throws";
+    }
+  };
+  return { auth, status };
+}
+
+describe("disabledPaths that is not an array (m1): Better Auth's own reading, or the refresh off", () => {
+  const worker = (disabledPaths: unknown) => defineAuth({ emailAndPassword: { enabled: true }, disabledPaths: disabledPaths as string[], ember: { refresh: { mode: "worker" } } });
+  const sides = (config: ReturnType<typeof defineAuth>) => {
+    const resolved = resolveAuthConfig(config, {}) as Parameters<typeof staticSettingsOfResolved>[0] & { disabledPaths?: unknown };
+    const s = staticSettingsOfResolved(resolved);
+    return {
+      s,
+      off: workerRefreshOffReason(resolved.disabledPaths, "/token") !== null,
+      staticRefresh: s.refresh !== undefined,
+      doRefresh: refreshSettingsOf({}, resolved) !== null,
+      flagRefresh: refreshSettingsOf(withInternalRefreshForTests({}), resolved) !== null,
+      deploy: authRefreshOptions(config) !== null,
+    };
+  };
+
+  it("a string: Better Auth's substring test (`/token` and the base path itself 404), mirrored path by path; the refresh off", async () => {
+    const config = worker("/token");
+    const { status } = betterAuthOf(config);
+    const { s, ...mode } = sides(config);
+    expect(mode).toEqual({ off: true, staticRefresh: false, doRefresh: false, flagRefresh: false, deploy: false });
+    expect(s.disabledPaths).toBe("/token");
+    // `"/token".includes(path)`: `/token` and `/` (the base path) are disabled, `/ok` is not.
+    for (const [path, disabled] of [["/api/auth/token", true], ["/api/auth/token/", true], ["/api/auth", true], ["/api/auth/ok", false]] as const) {
+      expect(await status(path), path).toBe(disabled ? 404 : path.endsWith("/ok") ? 200 : 401);
+      expect(isDisabledAuthPath(path, s), path).toBe(disabled);
+    }
+    expect(authRefreshNotes(config)).toEqual([
+      'auth: ember.refresh mode "worker" is off (Better Auth\'s disabledPaths is the string "/token", which Better Auth reads by substring, so it answers /token 404 and the Worker must not serve it): every /token goes to the Auth DO, which issues no grant',
+    ]);
+  });
+
+  it("another truthy value: Better Auth throws on every request; the refresh off, no path read as disabled", async () => {
+    for (const value of [{ token: true }, 1, true]) {
+      const config = worker(value);
+      const { status } = betterAuthOf(config);
+      expect(await status("/api/auth/token"), JSON.stringify(value)).toBe("throws");
+      const { s, ...mode } = sides(config);
+      expect(mode, JSON.stringify(value)).toEqual({ off: true, staticRefresh: false, doRefresh: false, flagRefresh: false, deploy: false });
+      expect(s.disabledPaths).toBeUndefined();
+      expect(authRefreshNotes(config)).toEqual([expect.stringMatching(new RegExp(`^auth: ember.refresh mode "worker" is off \\(Better Auth's disabledPaths is a ${typeof value}, not an array of paths`))]);
+    }
+  });
+
+  it("a falsy value (`|| []`): none, the refresh on", async () => {
+    for (const value of ["", null, false, 0]) {
+      const config = worker(value);
+      expect(await betterAuthOf(config).status("/api/auth/token"), JSON.stringify(value)).toBe(401);
+      const { s, ...mode } = sides(config);
+      expect(mode, JSON.stringify(value)).toEqual({ off: false, staticRefresh: true, doRefresh: true, flagRefresh: true, deploy: true });
+      expect(s.disabledPaths).toBeUndefined();
+    }
+  });
+});
+
+describe("disabledPaths a plugin's init adds (B1): only Better Auth's resolved options show it", () => {
+  it("Better Auth 404s /token; the config's reading cannot know, the resolved options' (what the Auth DO reads at boot) turns the refresh off", async () => {
+    const plugin = { id: "disable-token", init: () => ({ options: { disabledPaths: ["/token"] } }) };
+    const config = defineAuth({ emailAndPassword: { enabled: true }, plugins: [plugin as never], ember: { refresh: { mode: "worker" } } });
+    const { auth, status } = betterAuthOf(config);
+    expect(await status("/api/auth/token")).toBe(404);
+    const options = ((await auth.$context) as { options: { disabledPaths?: unknown } }).options;
+    expect(options.disabledPaths).toEqual(["/token"]);
+    expect(workerRefreshOffReason(options.disabledPaths, "/token")).toBe('Better Auth\'s disabledPaths lists "/token", so Better Auth answers it 404 and the Worker must not serve it');
+    // The config alone: the Worker builds its path (the DO refuses it: test/refresh-disabled-paths.test.ts).
+    const resolved = resolveAuthConfig(config, {}) as Parameters<typeof staticSettingsOfResolved>[0];
+    expect(staticSettingsOfResolved(resolved).refresh?.mode).toBe("worker");
   });
 });

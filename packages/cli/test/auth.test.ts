@@ -194,7 +194,7 @@ describe("codegen and entry with ember/auth.config.ts", () => {
       writeFileSync(file, withPaths(`["/token"]`));
       const off = (await codegen(project)).warnings.filter((w) => w.includes("ember.refresh") || w.includes("disabledPaths"));
       expect(off).toEqual([
-        'auth: ember.refresh mode "worker" is off (Better Auth\'s disabledPaths lists "/token", so Better Auth answers it 404 and the Worker must not renew it): every /token goes to the Auth DO, which issues no grant',
+        'auth: ember.refresh mode "worker" is off (Better Auth\'s disabledPaths lists "/token", so Better Auth answers it 404 and the Worker must not serve it): every /token goes to the Auth DO, which issues no grant',
       ]);
       writeFileSync(file, withPaths(`["/sign-in/email"]`));
       expect((await codegen(project)).warnings.filter((w) => w.includes("ember.refresh") || w.includes("disabledPaths"))).toEqual([]);

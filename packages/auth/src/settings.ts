@@ -10,7 +10,8 @@ import type { JSONWebKeySet } from "jose";
 import type { AuthEnv, EmberAuthConfig, EmberAuthFactory } from "./define.ts";
 import type { PasswordRule } from "./password-rules.ts";
 import type { TurnstileIpAddressOptions } from "./turnstile.ts";
-import { disabledByBetterAuth, disabledPathsOf, jwtTtlSeconds, refreshOptionsOf, workerRefreshOffReason } from "./refresh/options.ts";
+import { disabledPathsOf, workerRefreshOffReason, type DisabledPaths } from "./disabled-paths.ts";
+import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
 import { DEFAULT_BASE_PATH } from "./types.ts";
 import { createVerifier, type SessionInfo, type SessionQuery, type Verifier } from "./verify.ts";
 
@@ -132,7 +133,7 @@ function apiKeyHeadersOf(plugin: unknown): { headers: string[]; custom: boolean 
 
 /**
  * `AuthStaticSettings.refresh` of a resolved config: absent unless `ember.refresh.mode` is `"worker"`, and absent when
- * Better Auth's `disabledPaths` lists `/token` (#358, `workerRefreshOffReason`).
+ * Better Auth's `disabledPaths` disables `/token` (#358, `workerRefreshOffReason`).
  */
 export function refreshStaticOf(config: {
   disabledPaths?: unknown;
@@ -142,7 +143,7 @@ export function refreshStaticOf(config: {
   session?: { cookieCache?: { enabled?: unknown; maxAge?: unknown; strategy?: unknown; version?: unknown } | undefined } | undefined;
 }): AuthRefreshStaticSettings | undefined {
   const r = refreshOptionsOf(config.ember, "auth");
-  if (r?.mode !== "worker" || workerRefreshOffReason(config) !== null) return undefined;
+  if (r?.mode !== "worker" || workerRefreshOffReason(config.disabledPaths, "/token") !== null) return undefined;
   const plugins = (config.plugins ?? []) as Array<{ id?: unknown; options?: { requireSignature?: unknown } }>;
   const keys = plugins.filter((p) => p?.id === "api-key").map(apiKeyHeadersOf);
   const cookie = refreshCookieOf(config.advanced);
@@ -225,11 +226,12 @@ export interface AuthStaticSettings {
    */
   refresh?: AuthRefreshStaticSettings;
   /**
-   * Better Auth's `disabledPaths` (#358), when it lists any: a request to one of them goes to the Auth DO as is, where
+   * Better Auth's `disabledPaths` (#358, `disabled-paths.ts`), when it disables any: the array (sorted, its string
+   * entries) or a string (Better Auth's substring test). A request to one of them goes to the Auth DO as is, where
    * Better Auth answers its 404 first, so the Worker serves none of them itself (`/jwks` from its cache, the captcha,
    * the password work). Absent: none (also in settings from an older CLI, which `sameStaticSettings` tells apart).
    */
-  disabledPaths?: string[];
+  disabledPaths?: DisabledPaths;
 }
 
 export interface AuthWorkerSettings {
@@ -263,11 +265,6 @@ export function isAuthPath(path: string, s: AuthStaticSettings): boolean {
   return s.issuerMetadata === true && ISSUER_METADATA_PATHS.has(path);
 }
 
-/** Whether Better Auth answers `path` with its own 404 (`disabledPaths`, #358): the Worker then only forwards it. */
-export function isDisabledAuthPath(path: string, s: AuthStaticSettings): boolean {
-  return disabledByBetterAuth(s.disabledPaths, path, s.basePath);
-}
-
 /** From a resolved Better Auth config (`EmberAuthConfig`, the value form). */
 export function staticSettingsOfResolved(config: {
   basePath?: string | undefined;
@@ -283,8 +280,10 @@ export function staticSettingsOfResolved(config: {
   const ipAddress = ipAddressOf(config.advanced?.ipAddress);
   const rules = config.ember?.passwordRules;
   const refresh = refreshStaticOf(config as Parameters<typeof refreshStaticOf>[0]);
-  // Sorted: a reordered list is the same set (`sameStaticSettings` compares the arrays).
-  const disabledPaths = [...new Set(disabledPathsOf(config))].sort();
+  // Sorted: a reordered list is the same set (`sameStaticSettings` compares the arrays). A string stays as is (Better
+  // Auth's substring test); a value Better Auth cannot read (null here) turns the refresh off (`refreshStaticOf`).
+  const d = disabledPathsOf(config.disabledPaths);
+  const disabledPaths = typeof d === "string" ? d : [...new Set(d ?? [])].sort();
   return {
     basePath: config.basePath ?? DEFAULT_BASE_PATH,
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
