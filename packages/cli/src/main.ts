@@ -39,7 +39,8 @@ import { exportEmber, importEmber } from "./export.ts";
 import { keysStatus, rotateKeys, type RotateKind } from "./keys.ts";
 import { filesOrphans, parseDuration } from "./files.ts";
 import { destroy } from "./destroy.ts";
-import { catalogShards, CatalogUnavailableError, formatShardList, formatShardReport, inspectShard, type CatalogShard } from "./shards.ts";
+import { catalogShards, CatalogUnavailableError, formatShardReport, inspectShard } from "./shards.ts";
+import { formatShardListing, LOSSY_NOTE, shardListing, snapshotLabel, type ShardListing } from "./shards-ls.ts";
 import { directoryStatus, formatDirectoryStatus } from "./directory.ts";
 import { checkEnvArgs, DEV_VARS_FILE, envGet, envList, envRm, envSet, loadDevVars, readSecretValue, type EnvTarget } from "./env.ts";
 
@@ -138,9 +139,10 @@ Commands:
                                           Stream the Worker's logs (tail API). --fn/--shard filter per execution
                                           (needs the Worker var EMBER_TRACE=1; else they match log text)
   projects ls [--json]                    Projects and environments in the account registry (D1 ember-registry)
-  shards ls [--env name] [--kind k] [--json]
-                                          The environment's shards from the registry catalog: size, schema version,
-                                          last write (what each shard last reported)
+  shards ls [--env name] [--kind k] [--json] [--admin-token T]
+                                          The environment's shards: size, schema version, last write. With the admin
+                                          token on a bucketed environment, the live catalog (~ = approximate); else
+                                          the registry's rows, labeled "registry snapshot" when no token is given
   shards inspect <kind:key> [--env name | --url URL] [--json] [--admin-token T]
                                           One shard, live (admin endpoints): size, schema and commit version,
                                           tables with row counts, open jobs, subscriptions, files, outbox. Without
@@ -907,21 +909,34 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if ((sub ?? "ls") === "ls") {
         if (values.url) throw new Error("shards ls reads the registry catalog of an environment: pass --env, not --url");
         const env = resolveEnv(project, values.env);
-        let shards: CatalogShard[];
+        const kind = "kind" in values && typeof values.kind === "string" && values.kind ? values.kind : undefined;
+        const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+        let listing: ShardListing;
         try {
-          shards = await catalogShards(() => D1Registry.open(accountClient(project, undefined, env.name), registryName(values.registry), { create: false, ddl: false }), project.config.project, env.name, {
-            registry: registryName(values.registry),
-            ...("kind" in values && typeof values.kind === "string" && values.kind ? { kind: values.kind } : {}),
+          // A bucketed environment's registry rows are a snapshot (catalog §7.2): with the admin token, the live catalog.
+          listing = await shardListing({
+            registry: () =>
+              catalogShards(() => D1Registry.open(accountClient(project, undefined, env.name), registryName(values.registry), { create: false, ddl: false }), project.config.project, env.name, {
+                registry: registryName(values.registry),
+                ...(kind ? { kind } : {}),
+              }),
+            admin: adminToken ? () => ({ url: resolveBaseUrl(project, { env: env.name }), adminToken, headers: { "x-ember-env": env.name } }) : null,
+            ...(kind ? { kind } : {}),
           });
         } catch (e) {
           if (!(e instanceof CatalogUnavailableError)) throw e;
           console.error(`ember shards ls: ${e.message}`);
           return 1;
         }
-        console.log(values.json ? JSON.stringify(shards, null, 2) : formatShardList(shards));
+        if (values.json) {
+          // The JSON stays an array of rows (`approx`, `source` per row); the labels go to stderr.
+          if (listing.snapshot !== undefined) console.error(`ember shards ls: ${snapshotLabel(listing.snapshot)}`);
+          if (listing.lossy) console.error(`ember shards ls: ${LOSSY_NOTE}`);
+          console.log(JSON.stringify(listing.shards, null, 2));
+        } else console.log(formatShardListing(listing));
         return 0;
       }
-      if (sub !== "inspect" || !shard || positionals.length > 2) throw new Error("usage: ember shards ls [--env name] [--kind k] [--json] | ember shards inspect <kind:key> [--env name | --url URL] [--json]");
+      if (sub !== "inspect" || !shard || positionals.length > 2) throw new Error("usage: ember shards ls [--env name] [--kind k] [--json] [--admin-token T] | ember shards inspect <kind:key> [--env name | --url URL] [--json]");
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
       if (!adminToken) throw new Error("shards inspect reads the shard through the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       // Without --env and --url: the local `ember dev`.
