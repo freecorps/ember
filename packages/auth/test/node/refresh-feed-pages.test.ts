@@ -61,8 +61,8 @@ describe("feed windows per shard (§7.2)", () => {
     expect(digest(feedDDL(options, {}))).toBe(MAIN_DDL);
     for (const n of [1, 2, 4, 8, 16, 32, 64]) {
       for (let k = 0; k < n; k++) {
-        const pages = feedPagesOf(n, k);
         if (n > 16 && k > 0) continue;
+        const pages = feedPagesOf(n, k);
         expect(pages, `N = ${n}, shard ${k}`).toBe(WINDOW_PAGES);
         const ddl = feedDDL(options, {}, pages);
         expect(digest(ddl)).toBe(MAIN_DDL);
@@ -114,7 +114,7 @@ describe("feed windows per shard (§7.2)", () => {
     expect(readMeta(sql, COVERAGE_META)).toBe(String(FEED_COVERAGE));
   });
 
-  it("the filter of 2¹⁹·P bits sets the low 19 + log₂ P bits of (b)'s 23-bit index", async () => {
+  it("the filter of 2¹⁹·P bits sets the low 19 + log₂ P bits of (b)'s 23-bit index, and only the folded keys' bits", async () => {
     for (const P of [4, 8, 16]) {
       const { sql, tx } = db();
       tx(() => installFeed(sql, feedDDL(options, {}, P), true));
@@ -127,11 +127,24 @@ describe("feed windows per shard (§7.2)", () => {
       const bits = Uint8Array.from(atob(f!.bits.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
       expect(bits.length).toBe(filterBytesOf(P));
       const mask = filterBytesOf(P) * 8 - 1;
-      // Every folded key's bit is set at its masked index.
-      for (const k of ["s:0", "s:1", "s:996"]) {
-        const i = filterIndex(await hashRowKey(kf, k)) & mask;
-        expect(bits[i >> 3]! & (0x80 >> (i & 7)), `P = ${P}, ${k}`).not.toBe(0);
+      const set = (i: number) => (bits[i >> 3]! & (0x80 >> (i & 7))) !== 0;
+      // Every folded key's bit is set at its masked index (pages 0 … 2 fold every key `s:0` … `s:996`), among them
+      // keys whose unmasked index is past the filter's width (Mira 4862857071: the Worker masks the same way).
+      let past = 0;
+      for (let x = 0; x < 997; x++) {
+        const i = filterIndex(await hashRowKey(kf, `s:${x}`));
+        if (i > mask) past++;
+        expect(set(i & mask), `P = ${P}, s:${x}`).toBe(true);
       }
+      if (P < WINDOW_PAGES) expect(past).toBeGreaterThan(100);
+      // And nothing else (Mira 4862857302): at most one bit per folded key, and keys never written read clear.
+      let ones = 0;
+      for (const b of bits) for (let j = 0; j < 8; j++) ones += (b >> j) & 1;
+      expect(ones).toBeGreaterThan(0);
+      expect(ones).toBeLessThanOrEqual(997);
+      let clear = 0;
+      for (let x = 0; x < 200; x++) if (!set(filterIndex(await hashRowKey(kf, `u:never-${x}`)) & mask)) clear++;
+      expect(clear).toBeGreaterThan(190);
     }
   });
 });

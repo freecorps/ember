@@ -159,6 +159,8 @@ export class FakeAuth implements RefreshStub {
     if ("spill" in q) {
       this.calls.spill++;
       if (!this.spill) return null;
+      // A mask needs a power of two: any other width is the test's mistake, never a filter the isolate could read.
+      if (!Number.isInteger(this.filterBytes) || this.filterBytes <= 0 || (this.filterBytes & (this.filterBytes - 1)) !== 0) throw new Error(`FakeAuth: a filter of ${this.filterBytes} bytes is not a power of two`);
       const bits = new Uint8Array(this.filterBytes);
       for (const k of this.spill.keys) {
         const i = filterIndex(await hashRowKey(this.subkeys.feed, k)) & (this.filterBytes * 8 - 1);
