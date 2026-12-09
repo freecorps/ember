@@ -132,7 +132,7 @@ import {
   syncBroadcastTargets,
 } from "./replicated.ts";
 import { REPLICA_APPLY_FN } from "./replication.ts";
-import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, writePause, type RepPause } from "./replicated-publish.ts";
+import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
@@ -2938,7 +2938,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const sizes = replicatedTableSizes(this.driver, m);
       const groups = replicatedGroups(m).map((g) => ({ g: g.g, kinds: g.kinds, tables: g.tables, rows: g.tables.reduce((n, t) => n + sizes[t]!.rows, 0), bytes: g.tables.reduce((n, t) => n + sizes[t]!.bytes, 0) }));
       const targets = Number(this.driver.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").rows[0]?.n ?? 0);
-      return { ok: true, layout, booted, bound: !!(this.env as EmberEnv).EMBER_REPLICAS, paused: readPause(this.driver), lineage: pub?.head?.tl ?? null, headSeq: pub?.head?.seq ?? null, seq: currentSeq(this.driver), targets, tables: sizes, groups, maxRows: pub?.cap.maxRows ?? GROUP_MAX_ROWS, maxBytes: GROUP_MAX_BYTES };
+      return { ok: true, layout, booted, bound: !!(this.env as EmberEnv).EMBER_REPLICAS, paused: readPause(this.driver), verified: readVerified(this.driver), lineage: pub?.head?.tl ?? null, headSeq: pub?.head?.seq ?? null, seq: currentSeq(this.driver), targets, tables: sizes, groups, maxRows: pub?.cap.maxRows ?? GROUP_MAX_ROWS, maxBytes: GROUP_MAX_BYTES };
     }
     if ("pause" in op) {
       if (layout === "pull") return fail("layout_committed", "the pull layout is committed: there is nothing to migrate");
@@ -2960,15 +2960,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         await pub.turn();
         v = await pub.verify();
       }
+      // The lineage a resume (or the boot, after a restore) may clear the pause on (Gitar on #370).
+      if (v.ready && v.match) writeVerified(this.driver, v.lineage);
       this.armAlarm();
       return { ok: true, layout, ...v };
     }
-    const lineageMoved = (head: typeof pub.head) => !!op.lineage && !(head && head.tl[0] === op.lineage[0] && head.tl[1] === op.lineage[1]);
+    // The verified lineage: the CLI's, or without one the lineage the last matching verify recorded (the operator's
+    // verify then resume, which `ember deploy`'s warning names); none: refused, never a resume on an unverified one.
+    const want = op.lineage ?? readVerified(this.driver);
+    if (!want) return fail("not_verified", "no verified lineage is recorded: run POST /api/_ember/replicas/migration/verify first");
+    const lineageMoved = (head: typeof pub.head) => !(head && head.tl[0] === want[0] && head.tl[1] === want[1]);
     // After the commit the pause stays too: only a resume of a verified lineage clears it, and verify is answered in the
     // committed layout as before it (pause and abort are refused there), so the CLI verifies again and resumes (Mira).
-    const moved = (head: typeof pub.head) => fail("lineage_changed", `the head's lineage is ${head ? JSON.stringify(head.tl) : "unknown"}, not the verified ${JSON.stringify(op.lineage)}${pub.committed ? " (the layout is committed: the pause stays until a resume of a verified lineage)" : ""}: verify again`);
+    const moved = (head: typeof pub.head) => fail("lineage_changed", `the head's lineage is ${head ? JSON.stringify(head.tl) : "unknown"}, not the verified ${JSON.stringify(want)}${pub.committed ? " (the layout is committed: the pause stays until a resume of a verified lineage)" : ""}: verify again`);
     if (lineageMoved(pub.head)) return moved(pub.head);
-    // D-73's order: the commit, then a marked head in R2, then the pause cleared.
+    // D-73's order: the verified lineage recorded, the commit, then a marked head in R2, then the pause cleared.
+    writeVerified(this.driver, want);
     if (!pub.committed) pub.commitLayout();
     // Two turns at most: one the alarm began before the commit (`turn()` joins it) may still write an unmarked head.
     for (let k = 0; k < 2 && pub.head?.layout !== "pull"; k++) await pub.turn();

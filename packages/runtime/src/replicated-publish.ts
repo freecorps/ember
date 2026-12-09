@@ -307,6 +307,20 @@ export function writePause(db: Db, p: RepPause | null): void {
   if (p) db.exec(`INSERT INTO ${META} (k, v) VALUES ('rep_paused', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, JSON.stringify(p));
   else db.exec(`DELETE FROM ${META} WHERE k = 'rep_paused'`);
 }
+/**
+ * `rep_verified` (Gitar on #370): the lineage the migration last verified, written by a verify that matched and by the
+ * resume before its commit. Only a marked head of this lineage clears the pause at boot (D-73), so writes resume on a
+ * verified lineage only. Kept after the resume: a restore into the pause after the verify brings both back together.
+ */
+export function readVerified(db: Db): Lineage | null {
+  ensureBroadcastTables(db);
+  const r = rows(db, `SELECT v FROM ${META} WHERE k = 'rep_verified'`)[0];
+  return r ? (JSON.parse(String(r.v)) as Lineage) : null;
+}
+export function writeVerified(db: Db, tl: Lineage): void {
+  ensureBroadcastTables(db);
+  db.exec(`INSERT INTO ${META} (k, v) VALUES ('rep_verified', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, JSON.stringify(tl));
+}
 /** Whether `pub_layout` is committed (the pull layout, D-73). */
 export function layoutCommitted(db: Db): boolean {
   ensureBroadcastTables(db);
@@ -612,8 +626,14 @@ export class Publisher {
       const obj = await this.bucket.get(HEAD_KEY);
       const head = obj ? parseHead(await obj.text()) : null;
       // D-73: a marked head proves the layout was committed (by any incarnation): a restore to before the commit takes
-      // it back, so it is committed again here, and the migration's pause, which ended with that commit, is cleared.
-      if (head?.layout === "pull" && (!this.committed || readPause(this.db))) this.commitLayout({ unpause: true });
+      // it back, so it is committed again here. The migration's pause is cleared only when that head is of the lineage
+      // the migration verified (`rep_verified`, Gitar on #370): after a lineage that moved during resume's wait, or a
+      // restore to before the verify, the pause stays for a verify and a resume (the status shows it, `ember deploy`
+      // warns), so writes never resume on a lineage nobody verified.
+      if (head?.layout === "pull") {
+        const unpause = !!readPause(this.db) && sameTl(readVerified(this.db), head.tl);
+        if (!this.committed || unpause) this.commitLayout({ unpause });
+      }
       const tl = this.lineage();
       // After a CAS failure in this incarnation, compare with the intent of the last successful fence (§5.1).
       const intent = this.fenceIntent ?? this.intent();

@@ -439,4 +439,59 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     expect((await admin("migration", { resume: true, lineage: h1.tl })).body).toMatchObject({ ok: true, layout: "pull", lineage: h1.tl });
     expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
   });
+  it("a lineage moved after the commit, then a restart before the resume: the boot keeps the pause; a verify and resume of the new lineage clear it (Gitar on #370)", async () => {
+    const shards = await pushEnvironment();
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    await deploy("migrating", shards);
+    const h0 = await published();
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
+    await env.EMBER_REPLICAS.delete(HEAD_KEY);
+    expect(await admin("migration", { resume: true, lineage: h0.tl })).toMatchObject({ status: 409, body: { error: { code: "lineage_changed" } } });
+    const h1 = JSON.parse(await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text()) as Head;
+    expect(h1).toMatchObject({ layout: "pull" });
+    expect(h1.tl).not.toEqual(h0.tl);
+    // global:main restarts (an eviction, a deploy) before the CLI verifies again: its boot reads h1, marked, of a
+    // lineage nobody verified, and keeps the pause.
+    await deploy("migrating", shards);
+    expect(await published()).toMatchObject({ layout: "pull", tl: h1.tl });
+    expect(await meta()).toEqual([
+      { k: "pub_layout", v: "pull" },
+      { k: "rep_paused", v: expect.any(String) },
+    ]);
+    expect((await admin("migration")).body).toMatchObject({ layout: "pull", booted: true, paused: { at: expect.any(Number) }, verified: h0.tl, lineage: h1.tl });
+    expect((await write("t:setRate", { base: "USD", rate: 2 })).error?.code).toBe("Unavailable");
+    // A resume of the old lineage is refused; the verify records the new one, and its resume clears the pause.
+    expect(await admin("migration", { resume: true, lineage: h0.tl })).toMatchObject({ status: 409, body: { error: { code: "lineage_changed" } } });
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h1.tl });
+    expect((await admin("migration")).body).toMatchObject({ verified: h1.tl });
+    expect((await admin("migration", { resume: true, lineage: h1.tl })).body).toMatchObject({ ok: true, layout: "pull", lineage: h1.tl });
+    expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
+    expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
+  });
+  it("a restore of global:main to before the verify, after the migration: the boot re-commits and keeps the pause; the verify then resume the deploy's warning names clear it (Gitar on #370)", async () => {
+    const shards = await pushEnvironment();
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    await deploy("migrating", shards);
+    const h0 = await published();
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
+    expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull" });
+    // The restored database: inside the pause, before the verify (no commit, no verified lineage).
+    await runInDurableObject(gm(), (_i: Shard, st) => {
+      st.storage.sql.exec("DELETE FROM _ember_bcast_meta WHERE k IN ('pub_layout', 'rep_verified')");
+      st.storage.sql.exec("INSERT INTO _ember_bcast_meta (k, v) VALUES ('rep_paused', ?)", JSON.stringify({ at: 1, refused: 0 }));
+    });
+    await deploy("migrating", shards);
+    expect(await published()).toMatchObject({ layout: "pull", tl: h0.tl });
+    // The marked head re-commits the layout (D-73), but no verified lineage is recorded: the pause stays.
+    expect(await meta()).toEqual([
+      { k: "pub_layout", v: "pull" },
+      { k: "rep_paused", v: expect.any(String) },
+    ]);
+    expect((await admin("migration")).body).toMatchObject({ layout: "pull", paused: { at: 1 }, verified: null });
+    expect(await admin("migration", { resume: true })).toMatchObject({ status: 409, body: { error: { code: "not_verified" } } });
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
+    expect((await admin("migration", { resume: true })).body).toMatchObject({ ok: true, layout: "pull", lineage: h0.tl, paused: { at: 1 } });
+    expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
+    expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
+  });
 });

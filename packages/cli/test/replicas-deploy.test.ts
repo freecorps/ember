@@ -338,7 +338,7 @@ describe("the layout floor (§11.2) and the reserved names", () => {
   it("a pause left after the migration ended (a restore into its window) is reported by ember deploy (review A-m6)", async () => {
     for (const [step, paused, want] of [
       ["aborted", { at: 1_700_000_000_000, refused: 3 }, /warning: replicated writes in prod are paused \(since 2023-11-14T22:13:20\.000Z, 3 commit attempt\(s\) refused\) although ember replicas migrate was aborted .*ember replicas migrate --env prod --abort --yes/],
-      ["done", { at: 1_700_000_000_000, refused: 0 }, /although ember replicas migrate finished .*global:main clears it once its boot check reads the marked head/],
+      ["done", { at: 1_700_000_000_000, refused: 0 }, /although ember replicas migrate finished .*global:main clears it at boot when R2's marked head is of the lineage the migration verified; otherwise verify, then resume: POST \/api\/_ember\/replicas\/migration\/verify, then POST \/api\/_ember\/replicas\/migration \{ resume: true \}/],
       ["aborted", null, null],
     ] as const) {
       const w = world();
