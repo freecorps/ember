@@ -13,7 +13,10 @@ end of the poll **action** (500 reads, up to ≈ 30 s), and every such pair's lo
 times each read inside the action (below, "Harness findings"); a second run, if the manager approves it, decides C2.
 
 Evidence (counts, timings and SHA-256 digests only):
-- run 1 (kept as recorded, renamed `-run1`): [`evidence/replicated-rr2-run1.json`](evidence/replicated-rr2-run1.json), log [`evidence/replicated-rr2-run1-log.txt`](evidence/replicated-rr2-run1-log.txt);
+- run 1 (kept as recorded, renamed `-run1`): [`evidence/replicated-rr2-run1.json`](evidence/replicated-rr2-run1.json), log [`evidence/replicated-rr2-run1-log.txt`](evidence/replicated-rr2-run1-log.txt) (the
+  JSON is byte-identical to what the run wrote: SHA-256
+  `23df36ebf38c52ec79c0978ae3d71e67b652512b4e436d99a834688c4f81b5b5`; how to read its `rows` block, whose sampled
+  fields read 0 on Cloudflare: [`evidence/replicated-rr2-run1.NOTE.md`](evidence/replicated-rr2-run1.NOTE.md));
 - its teardown: [`evidence/replicated-rr2-run1-teardown.json`](evidence/replicated-rr2-run1-teardown.json), log [`evidence/replicated-rr2-run1-teardown-log.txt`](evidence/replicated-rr2-run1-teardown-log.txt);
 - its usage from the account's analytics: [`evidence/replicated-rr2-run1-usage.json`](evidence/replicated-rr2-run1-usage.json); a note on the account's counts: [`evidence/replicated-rr2-run1-account-note.txt`](evidence/replicated-rr2-run1-account-note.txt);
 - the dry run (Miniflare): [`evidence/replicated-rr2-fake.json`](evidence/replicated-rr2-fake.json), log [`evidence/replicated-rr2-fake-log.txt`](evidence/replicated-rr2-fake-log.txt).
