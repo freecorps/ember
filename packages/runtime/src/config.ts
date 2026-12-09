@@ -255,10 +255,32 @@ export interface EmberEnv {
   EMBER_FILES?: R2Bucket;
   /**
    * The replicated tables' bucket of the pull layout (#220, docs/design/replicated-snapshots.md D-r4). Read only by
-   * `global:main`'s publisher, and only under the test flag until slice 3: a deployed Worker ignores it.
+   * `global:main`'s publisher and the targets' pulls, and only under the test flag until slice 3: a deployed Worker
+   * ignores it. Never in app or component code's `ctx.env` (`appEnv`, D-r18).
    */
   EMBER_REPLICAS?: R2Bucket;
   [k: string]: unknown;
+}
+
+const appEnvs = new WeakMap<object, Record<string, unknown>>();
+const INTERNAL_BINDINGS: ReadonlySet<PropertyKey> = new Set(["EMBER_REPLICAS"]);
+const hideInternal: ProxyHandler<Record<string, unknown>> = {
+  get: (t, k, r) => (INTERNAL_BINDINGS.has(k) ? undefined : Reflect.get(t, k, r)),
+  has: (t, k) => !INTERNAL_BINDINGS.has(k) && Reflect.has(t, k),
+  ownKeys: (t) => Reflect.ownKeys(t).filter((k) => !INTERNAL_BINDINGS.has(k)),
+  getOwnPropertyDescriptor: (t, k) => (INTERNAL_BINDINGS.has(k) ? undefined : Reflect.getOwnPropertyDescriptor(t, k)),
+};
+
+/**
+ * The env app and component code sees (`ctx.env`, `onError`'s): the runtime's internal bindings left out. One `put` of
+ * `EMBER_REPLICAS`' head would rewrite every target's replicated tables, so no action may hold it (D-r18, m6). Always a
+ * live view over `env` (memoized per object), never `env` itself: a binding set or changed on it later is seen, and the
+ * internal one never, even one bound after the view was handed out.
+ */
+export function appEnv(env: Record<string, unknown>): Record<string, unknown> {
+  let out = appEnvs.get(env);
+  if (!out) appEnvs.set(env, (out = new Proxy(env, hideInternal)));
+  return out;
 }
 
 let current: EmberConfig | null = null;
@@ -289,12 +311,14 @@ export function resolvedCrons(config: EmberConfig): ResolvedCron[] {
 /** The env external indexes see: the Worker's bindings plus `config.externalIndexes.env` (ai-indexes.ts). */
 export function indexEnv(config: EmberConfig, env: EmberEnv): Record<string, unknown> {
   const extra = indexOverlay(config, env);
-  return extra ? { ...env, ...extra } : env;
+  const app = appEnv(env);
+  return extra ? { ...app, ...extra } : app;
 }
 
 /** `config.externalIndexes.env`'s overlay alone (undefined without one): what `indexEnv` lays over the bindings. */
 export function indexOverlay(config: EmberConfig, env: EmberEnv): Record<string, unknown> | undefined {
-  return config.externalIndexes?.env?.(env);
+  // App code: it sees the app's env, never the runtime's internal bindings (D-r18).
+  return config.externalIndexes?.env?.(appEnv(env) as EmberEnv);
 }
 
 export function getEmberConfig(): EmberConfig {

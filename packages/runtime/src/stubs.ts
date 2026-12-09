@@ -121,3 +121,12 @@ export function rootStub(env: EmberEnv): DurableObjectStub<Shard> {
 export function isDirectoryId(env: EmberEnv, id: DurableObjectId, role: DirRole): boolean {
   return env.SHARD.idFromName(role.kind === "root" ? DIR_ROOT : dirName(role.b)).equals(id);
 }
+
+/**
+ * The scope of the replicated tables' Cache API entries (#220 D-r8): the id of `global:main` in this deployment's Shard
+ * namespace, unique to the namespace and computed locally (no stub, no RPC). Two apps whose Durable Objects share a
+ * colo's cache never read each other's head.
+ */
+export function replicasCacheScope(env: EmberEnv): string {
+  return env.SHARD.idFromName(REPLICATED_SOURCE).toString();
+}

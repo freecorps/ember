@@ -33,7 +33,7 @@ import {
   type ShardsApi,
 } from "@freecorps/ember-server";
 import { validate, withDefaults } from "@freecorps/ember-values";
-import { indexEnv, isValidShardName, type EmberConfig, type EmberEnv } from "./config.ts";
+import { appEnv, indexEnv, isValidShardName, type EmberConfig, type EmberEnv } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionImages, actionStorage, type FileRpc, type ImagesBindingLike } from "./files.ts";
 import { recordCall, recordExecution } from "./metrics.ts";
@@ -409,7 +409,7 @@ export class ActionRunner {
         return this.handle(other, identity, scope, system);
       },
       shards: this.shards(identity, scope, system),
-      env: checkedEnv(this.env as Record<string, unknown>, this.config.app?.env),
+      env: checkedEnv(appEnv(this.env as Record<string, unknown>), this.config.app?.env),
       now: Date.now(),
       // External index search (ai-indexes.ts) loads on first use: most actions never search.
       vectorSearch: (table: string, index: string, query: Parameters<typeof vectorSearch>[4]) => {

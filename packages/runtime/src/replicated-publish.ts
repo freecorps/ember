@@ -14,9 +14,10 @@
 //   objects' GC after a grace.
 // - **The cap** (D-r11, Q6): a commit that would grow a group past 20,000 rows or 32 MiB fails with `LimitExceeded`.
 
-import { EmberError, replicatedSnapshot, replicatedTablesOf, replicatedVersion, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
+import { EmberError, replicatedGroups, replicatedSnapshot, replicatedTablesOf, type ReplicatedGroup as GroupDef, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
 import { BROADCAST_LOG, currentSeq, ensureBroadcastTables } from "./replicated.ts";
 import { parse, stringify } from "./wire.ts";
+import type { HeadCacheLayer } from "./replicated-pull.ts";
 
 declare const __EMBER_REPLICAS_TEST__: boolean | undefined;
 
@@ -36,6 +37,18 @@ export const replicasTest: {
   maxRows?: number | undefined;
   /** Called between the objects' PUTs and the head's (a test holds or fails the turn there). */
   beforeHeadPut?: (() => Promise<void>) | undefined;
+  /** Targets (replicated-pull.ts): the clock of `staleness`, `headTtl` and the backoff in place of `Date.now` (C2). */
+  pullNow?: (() => number) | undefined;
+  /** Targets: `staleness`, `headTtl` and `waitMs` in place of the defaults (§6.1, D-r8). */
+  staleness?: number | undefined;
+  headTtl?: number | undefined;
+  waitMs?: number | undefined;
+  /** Targets: wraps the bucket they read (tests count or fail R2 reads). Read when the isolate's head source is made. */
+  pullBucket?: ((b: ReplicaBucket) => ReplicaBucket) | undefined;
+  /** Targets: wraps or drops the Cache API layer (D-r8) they read through. Read when the isolate's head source is made. */
+  pullCache?: ((layer: HeadCacheLayer | null) => HeadCacheLayer | null) | undefined;
+  /** Targets: called between a pull's fetch and its apply, with the shard's name (M3: a test lands a delta there). */
+  beforePullApply?: ((shard: string) => Promise<void>) | undefined;
 } = {};
 
 export const PUBLISH_PREFIX = "rep/v1/";
@@ -123,7 +136,7 @@ const named = (g: HeadGroup): string[] => [...g.snap.chunks.map((c) => c.key), .
 /** Every key a head names. */
 export const headKeys = (h: Head): Set<string> => new Set(Object.values(h.groups).flatMap(named));
 
-function parseHead(text: string): Head {
+export function parseHead(text: string): Head {
   const h = JSON.parse(text) as Head;
   if (h?.v !== 1 || !Array.isArray(h.tl) || typeof h.seq !== "number" || typeof h.groups !== "object" || h.groups === null) throw new Error("replicated tables: head.json is not a v1 head");
   return h;
@@ -131,34 +144,8 @@ function parseHead(text: string): Head {
 
 // ------------------------------------------------------------------------------------------------ groups
 
-export interface GroupDef {
-  g: string;
-  kinds: string[];
-  tables: string[];
-}
-
-/**
- * The set groups of a manifest (D-r5): every kind a `to` names, plus `"*"` for the kinds no `to` names (they receive
- * the tables without `to`). Kinds whose tables are the same share a group; a kind that receives nothing has none.
- */
-export function replicatedGroups(m: Manifest): GroupDef[] {
-  const all = replicatedTablesOf(m);
-  const kinds = new Set<string>();
-  for (const t of all) for (const k of m.tables[t]!.replicated?.to ?? []) kinds.add(k);
-  const byTables = new Map<string, GroupDef>();
-  for (const kind of [...[...kinds].sort(), "*"]) {
-    const tables = all.filter((t) => {
-      const to = m.tables[t]!.replicated?.to;
-      return kind === "*" ? !to : !to || to.includes(kind);
-    });
-    if (!tables.length) continue;
-    const id = tables.join("\0");
-    const known = byTables.get(id);
-    if (known) known.kinds.push(kind);
-    else byTables.set(id, { g: replicatedVersion({ tables: Object.fromEntries(tables.map((t) => [t, m.tables[t]!])) }), kinds: [kind], tables });
-  }
-  return [...byTables.values()];
-}
+export type { ReplicatedGroup as GroupDef } from "@freecorps/ember-server";
+export { replicatedGroups };
 
 /** Every row of one replicated table, oldest first, as `replicatedSnapshot` reads them (one synchronous pass). */
 function tableRows(db: Db, m: Manifest, t: string) {
@@ -204,10 +191,15 @@ export async function encodeObject(text: string): Promise<{ body: Uint8Array; sh
 
 /** A stored body → its lines, after checking the SHA-256 of the decoded text (a mismatch throws, as a lost object). */
 export async function decodeObject(body: ArrayBuffer | Uint8Array, sha256: string): Promise<ObjectLine[]> {
+  return (await decodeObjectSized(body, sha256)).lines;
+}
+
+/** `decodeObject`, with the decoded size (a target's catch-up is bounded by decoded bytes, §6.3). */
+export async function decodeObjectSized(body: ArrayBuffer | Uint8Array, sha256: string): Promise<{ lines: ObjectLine[]; bytes: number }> {
   const raw = await pipe(body instanceof Uint8Array ? body : new Uint8Array(body), new DecompressionStream("gzip"));
   if (hex(await crypto.subtle.digest("SHA-256", raw)) !== sha256) throw new Error("replicated tables: an object's SHA-256 does not match its head");
   const text = new TextDecoder().decode(raw);
-  return text ? text.split("\n").map((l) => parse(l) as ObjectLine) : [];
+  return { lines: text ? text.split("\n").map((l) => parse(l) as ObjectLine) : [], bytes: raw.length };
 }
 
 /**

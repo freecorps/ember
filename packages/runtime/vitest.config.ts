@@ -7,7 +7,7 @@ import { workerdSourceResolve } from "../../vitest.shared.mjs";
 const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-reader.test.ts", "test/catalog-gate-buckets.test.ts", "test/catalog-replica-targets.test.ts", "test/directory-migrate.test.ts", "test/directory-born.test.ts", "test/directory-migrate-bench.test.ts", "test/directory-losses.test.ts"];
 // The replicated tables' slice-1/2 test flag (#220, docs/design/replicated-snapshots.md D-r15): the same kind of
 // build-time constant, of the `replicas` project only.
-const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts"];
+const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replicated-pull-shard.test.ts", "test/replicated-pull.test.ts", "test/singleton-guard-pull.test.ts"];
 
 export default defineConfig({
   ...workerdSourceResolve,

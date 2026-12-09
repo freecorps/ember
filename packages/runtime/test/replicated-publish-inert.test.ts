@@ -6,7 +6,7 @@
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defineSchema, defineShard, defineTable, mutation, query, v, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
-import { setEmberConfig } from "../src/config.ts";
+import { appEnv, indexEnv, indexOverlay, setEmberConfig } from "../src/config.ts";
 import { REPLICAS_TEST_FLAG } from "../src/replicated-publish.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { appWithoutScreens } from "./components-app.ts";
@@ -53,6 +53,46 @@ beforeAll(async () => {
 });
 afterAll(() => setEmberConfig(config));
 
+describe("appEnv (D-r18): the env app code sees", () => {
+  it("never shows EMBER_REPLICAS, and stays a live view of the env it covers", () => {
+    // An env without the binding yet: still a view (memoized), and a binding added later never shows through it.
+    const plain: Record<string, unknown> = { A: 1 };
+    const early = appEnv(plain);
+    expect(early).not.toBe(plain);
+    expect(appEnv(plain)).toBe(early);
+    expect({ ...early }).toEqual({ A: 1 });
+    plain.EMBER_REPLICAS = { late: true };
+    plain.C = 3;
+    expect(early.EMBER_REPLICAS).toBeUndefined();
+    expect("EMBER_REPLICAS" in early).toBe(false);
+    expect(Object.keys(early)).toEqual(["A", "C"]);
+    expect(appEnv(plain).EMBER_REPLICAS).toBeUndefined();
+    const bound: Record<string, unknown> = { A: 1, EMBER_REPLICAS: {} };
+    const seen = appEnv(bound);
+    expect(seen.EMBER_REPLICAS).toBeUndefined();
+    expect("EMBER_REPLICAS" in seen).toBe(false);
+    expect(Object.keys(seen)).toEqual(["A"]);
+    expect({ ...seen }).toEqual({ A: 1 });
+    expect(Object.getOwnPropertyDescriptor(seen, "EMBER_REPLICAS")).toBeUndefined();
+    // Changed in place after the first call: the same view, current, still without the bucket.
+    bound.B = 2;
+    bound.EMBER_REPLICAS = { other: true };
+    expect(appEnv(bound)).toBe(seen);
+    expect({ ...appEnv(bound) }).toEqual({ A: 1, B: 2 });
+    expect(appEnv(bound).EMBER_REPLICAS).toBeUndefined();
+  });
+
+  it("external indexes get the same view (review A7; defineAuth's factory: packages/auth/test/node/define-ember.test.ts)", () => {
+    const bound = { A: 1, EMBER_REPLICAS: {} } as unknown as Parameters<typeof indexEnv>[1];
+    let overlaySaw: Record<string, unknown> | null = null;
+    const cfg = { externalIndexes: { env: (e: Record<string, unknown>) => ((overlaySaw = e), { X: 2 }) } } as unknown as EmberConfig;
+    expect(indexEnv(cfg, bound)).toEqual({ A: 1, X: 2 });
+    expect(indexEnv({} as EmberConfig, bound).EMBER_REPLICAS).toBeUndefined();
+    indexOverlay(cfg, bound);
+    expect(overlaySaw!.EMBER_REPLICAS).toBeUndefined();
+  });
+});
+
 describe("without the test flag (the build that ships)", () => {
   it("has the flag off and the binding present", () => {
     expect(REPLICAS_TEST_FLAG).toBe(false);
@@ -70,6 +110,9 @@ describe("without the test flag (the build that ships)", () => {
       if (copied !== 1) await sleep(10);
     }
     expect(copied).toBe(1);
+    // The target pulls nothing (#220 slice 2): no puller, and its only replica row is push's mark (no pull row).
+    const tgt = await runInDurableObject(byName("team:inert"), (i: Shard, s) => ({ puller: (i as unknown as { pullerMemo?: unknown }).pullerMemo ?? null, rows: s.storage.sql.exec("SELECT source FROM _ember_replicas ORDER BY source").toArray() }));
+    expect(tgt).toEqual({ puller: null, rows: [{ source: "global:main" }] });
     expect((await env.EMBER_REPLICAS.list()).objects).toEqual([]);
     const tables = await runInDurableObject(byName("global:main"), (_i: Shard, s) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE name LIKE '_ember_rep_%'").toArray());
     expect(tables).toEqual([]);

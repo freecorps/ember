@@ -32,6 +32,7 @@ describe("ci-changes", () => {
       "packages/runtime/test/replicated-model/job.ts",
       "packages/runtime/package.json",
       "packages/runtime/src/replicated-publish.ts",
+      "packages/runtime/src/replicated-pull.ts",
       "packages/runtime/src/replicated.ts",
       "packages/runtime/src/shard.ts",
       "packages/server/src/replica.ts",

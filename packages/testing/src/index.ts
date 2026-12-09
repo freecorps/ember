@@ -36,8 +36,11 @@ import {
   matchRoute,
   type HttpRouter,
   isTriggersDefinition,
+  coalesceReplicaRows,
+  readReplicaPull,
   replicaApplyFunction,
   receivesReplicated,
+  replicatedGroupOf,
   replicatedSnapshot,
   seededRandom,
   replicatedTablesOf,
@@ -81,6 +84,7 @@ import {
 } from "@freecorps/ember-values";
 import { collectFiles, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN, testSigner } from "./storage.ts";
 import { harnessCatalog } from "./catalog-layout.ts";
+import { harnessReplicas } from "./replicas-layout.ts";
 
 type Ref<T extends "query" | "mutation" | "action"> = FunctionReference<T, Visibility, object, unknown, ErrorSpec, ShardSpec | null>;
 type Options = { shard?: string };
@@ -518,10 +522,39 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     jobs.sort((a, b) => a.runAt - b.runAt);
   };
 
+  /** The pull layout (`harnessReplicas`): one lineage, the snapshot then coalesced catch-ups through the pull applier. */
+  const pullLayout = harnessReplicas.layout === "pull";
+  const pullOne = (shard: string, kind: string): number => {
+    const group = replicatedGroupOf(schema.manifest, kind);
+    if (!group) return 0;
+    const e = engineOf(shard);
+    const exec = (sql: string, ...p: Array<string | number | null>) => drivers.get(shard)!.exec(sql, ...p).rows;
+    const tl: [number, string] = [1, "harness"];
+    const held = readReplicaPull(exec, REPLICATED_SOURCE);
+    const cut = bcast.length;
+    let pull: Parameters<typeof applierArgs>[0];
+    if (!held || held.tl[0] !== tl[0] || held.tl[1] !== tl[1] || held.g !== group.g) {
+      engineOf(REPLICATED_SOURCE);
+      const src = drivers.get(REPLICATED_SOURCE)!;
+      pull = { tl, g: group.g, snapshot: { seq: cut, rows: replicatedSnapshot((sql, ...p) => src.exec(sql, ...p).rows, schema.manifest, kind) }, prev: cut, rows: [] };
+    } else {
+      const rows = coalesceReplicaRows(bcast.slice(held.seq).filter((r) => receivesReplicated(schema.manifest.tables[r.table]!, kind)), held.seq);
+      if (!rows.length) return 0;
+      pull = { tl, g: group.g, prev: held.seq, rows };
+    }
+    const out = e.runMutation(applier as never, applierArgs(pull));
+    return (out.value as { applied?: number } | null)?.applied ?? 0;
+  };
+  const applierArgs = (pull: { tl: [number, string]; g: string; snapshot?: { seq: number; rows: ReturnType<typeof replicatedSnapshot> }; prev: number; rows: ReplicaRow[] }) => ({ source: REPLICATED_SOURCE, pull });
+
   /** Delivers global:main's `.replicated()` changes to the other shards (a full copy first). Rows applied. */
   const syncReplicated = (): number => {
     if (!replicated.size) return 0;
     let applied = 0;
+    if (pullLayout) {
+      for (const shard of [...engines.keys()]) if (shard !== REPLICATED_SOURCE) applied += pullOne(shard, shardKindOf(shard));
+      return applied;
+    }
     for (const shard of [...engines.keys()]) {
       if (shard === REPLICATED_SOURCE) continue;
       const kind = shardKindOf(shard);

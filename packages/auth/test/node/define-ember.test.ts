@@ -7,6 +7,7 @@ import type { BetterAuthPlugin } from "better-auth";
 import { authReplicaSpec, authStaticSettings, authTablesManifest, defineAuth, userJournalDDL } from "../../src/index.ts";
 import { sameStaticSettings } from "../../src/settings.ts";
 import { codegenOptions } from "../../src/codegen.ts";
+import { resolveAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions, strictSessionRequest } from "../../src/options.ts";
 
 const secretPlugin = { id: "vault", schema: { user: { fields: { vaultSecret: { type: "string", required: false } } } } } as unknown as BetterAuthPlugin;
@@ -316,5 +317,26 @@ describe("waitAtMost", () => {
     let late = false;
     await waitAtMost(new Promise<void>((r) => setTimeout(() => ((late = true), r()), 40)), 0);
     expect(late).toBe(true);
+  });
+});
+
+describe("defineAuth's factory env (D-r18, review A7)", () => {
+  it("never sees the runtime's EMBER_REPLICAS; every other binding, live", () => {
+    let saw: Record<string, unknown> | null = null;
+    const factory = defineAuth((env) => ((saw = env as Record<string, unknown>), { emailAndPassword: { enabled: true } }));
+    const env: Record<string, unknown> = { A: 1, EMBER_REPLICAS: {} };
+    resolveAuthConfig(factory, env as never);
+    expect(saw!.EMBER_REPLICAS).toBeUndefined();
+    expect("EMBER_REPLICAS" in saw!).toBe(false);
+    expect({ ...saw! }).toEqual({ A: 1 });
+    env.B = 2;
+    expect(saw!.B).toBe(2);
+    // Without the binding yet: still a view, and a binding added later never shows through it.
+    const plain: Record<string, unknown> = { A: 1 };
+    resolveAuthConfig(factory, plain as never);
+    expect(saw).not.toBe(plain);
+    plain.EMBER_REPLICAS = {};
+    expect(saw!.EMBER_REPLICAS).toBeUndefined();
+    expect({ ...saw! }).toEqual({ A: 1 });
   });
 });
