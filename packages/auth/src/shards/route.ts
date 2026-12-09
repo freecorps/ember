@@ -6,6 +6,7 @@
  * home). Light: `routing.ts` and WebCrypto, no Better Auth. Nothing here runs at N = 1.
  */
 import {
+  AUTH_BODY_TOO_LARGE,
   AUTH_NOT_ROUTABLE,
   AUTH_ROUTE_LOOP,
   authRouteMatch,
@@ -15,8 +16,8 @@ import {
   requestCredential,
   ROUTE_KEY_HEADER,
   ROUTE_REDIRECT_HEADER,
-  ROUTED_SHARD_HEADER,
   shardOf,
+  withRoutedShard,
   type AuthProbeKind,
   type AuthRoute,
   type PlaceKey,
@@ -25,7 +26,7 @@ import type { CredentialLookup, PasswordPlan } from "../password.ts";
 import { withoutInternalHeaders } from "../refresh/wire.ts";
 import type { AuthRpc } from "../worker.ts";
 
-/** Better Auth's body limit: a body the Worker buffers to re-send is at most this (§3). */
+/** Better Auth's body limit: a body the Worker buffers to re-send is at most this (§3); a longer one is a 413. */
 const MAX_BODY = 1024 * 1024;
 /** The flow cookie's life (§3.1 step 4.1) and the home hint's, the cookie maximum (RB12). */
 const FLOW_MAX_AGE = 600;
@@ -53,6 +54,8 @@ export interface Routed {
   unavailable?: true;
   /** A route that needs every shard, refused until the slice it names (never one shard's part as the whole). */
   refused?: string;
+  /** The body passed Better Auth's 1 MiB limit while the Worker read it: 413, nothing sent (`AuthBodyTooLarge`). */
+  tooLarge?: true;
   /** The buffered body: each send (the redirect's too) is a fresh request with it, never a tee of a body already sent. */
   body?: string;
 }
@@ -100,13 +103,36 @@ function cookieOf(headers: Headers, name: string): string | null {
 }
 const named = (headers: Headers, project: string, name: string) => cookieOf(headers, `__Secure-${project}.${name}`) ?? cookieOf(headers, `${project}.${name}`);
 
-/** The JSON or form body of a request, buffered: its text (re-sent as is) and its fields. */
-async function bufferBody(request: Request): Promise<{ text: string; fields: Record<string, unknown> } | null> {
+const TOO_LARGE = Symbol("tooLarge");
+
+/**
+ * The JSON or form body of a request, buffered: its text (re-sent as is) and its fields. Read through a running byte
+ * cap, whatever `Content-Length` says (missing, lying, chunked): past `MAX_BODY` the read stops, the rest is cancelled
+ * unread, and the answer is `TOO_LARGE` (413). A declared length past the cap is refused before any byte is read.
+ */
+async function bufferBody(request: Request): Promise<{ text: string; fields: Record<string, unknown> } | typeof TOO_LARGE | null> {
   if (request.method === "GET" || request.method === "HEAD" || !request.body) return null;
-  const len = Number(request.headers.get("content-length") ?? "0");
-  if (len > MAX_BODY) return null;
-  const text = await request.text();
-  if (text.length > MAX_BODY) return { text, fields: {} };
+  if (Number(request.headers.get("content-length") ?? "0") > MAX_BODY) return TOO_LARGE;
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY) {
+      void reader.cancel().catch(() => {});
+      return TOO_LARGE;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    bytes.set(c, at);
+    at += c.byteLength;
+  }
+  const text = new TextDecoder().decode(bytes);
   const type = request.headers.get("content-type") ?? "";
   try {
     if (type.includes("application/x-www-form-urlencoded")) return { text, fields: Object.fromEntries(new URLSearchParams(text)) };
@@ -166,12 +192,14 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
   const rule = m?.rule ?? { by: ["session"] as const };
   const url = new URL(request.url);
   const needsBody = rule.by.some((k) => k !== "session" && k !== "flowCookie" && k !== "homeHint" && k !== "shard0") || rule.redirect;
-  const body = needsBody ? await bufferBody(request) : null;
+  const buffered = needsBody ? await bufferBody(request) : null;
+  if (buffered === TOO_LARGE) return { request, shard: 0, tooLarge: true };
+  const body = buffered;
   if (body) request = new Request(request, { body: body.text });
   const value = (f: string): string | undefined => str(m?.params[f]) ?? str(url.searchParams.get(f)) ?? str(body?.fields[f]);
   const key = () => cookieKey(host.secret(env));
   const done = (shard: number, extra: Partial<Routed> = {}, dirKey?: string): Routed => ({
-    request: withShard(request, shard, rule.redirect ? dirKey : undefined),
+    request: withRoutedShard(request, shard, rule.redirect ? dirKey : undefined),
     shard,
     route: rule as AuthRoute,
     ...(body ? { body: body.text } : {}),
@@ -256,15 +284,6 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
   return done(0);
 }
 
-/** `request` naming its shard (§2.1) and the directory key it was routed by, or none: a client's header never stays. */
-function withShard(request: Request, shard: number, dirKey?: string): Request {
-  const headers = new Headers(request.headers);
-  headers.set(ROUTED_SHARD_HEADER, String(shard));
-  if (dirKey === undefined) headers.delete(ROUTE_KEY_HEADER);
-  else headers.set(ROUTE_KEY_HEADER, dirKey);
-  return new Request(request, { headers });
-}
-
 /** A 500 (or 503) with Better Auth's error shape and an Ember code (§15 row 24). */
 export const routeError = (code: string, message: string, status = 500): Response =>
   Response.json({ code, message }, { status, ...(status === 503 ? { headers: { "retry-after": "1" } } : {}) });
@@ -276,6 +295,7 @@ export const routeError = (code: string, message: string, status = 500): Respons
  */
 export async function sendRouted(host: RouteHost, r: Routed, env: Record<string, unknown>, send: (request: Request, shard: number) => Promise<Response>): Promise<Response> {
   if (r.refused) return routeError(AUTH_NOT_ROUTABLE, `${AUTH_NOT_ROUTABLE}: ${new URL(r.request.url).pathname} across Auth shards lands with #217 ${r.refused}`);
+  if (r.tooLarge) return routeError(AUTH_BODY_TOO_LARGE, `${AUTH_BODY_TOO_LARGE}: a request body over ${MAX_BODY} bytes`, 413);
   if (r.unavailable) return routeError("AuthRemoteUnavailable", "an Auth shard did not answer the probe for this link; try again", 503);
   let shard = r.shard;
   // A new request each time, from the buffered body when there is one: the password plan reads the body, and a
@@ -289,7 +309,7 @@ export async function sendRouted(host: RouteHost, r: Routed, env: Record<string,
     shard = k;
     void res.body?.cancel().catch(() => {});
     const again = fresh();
-    res = await send(withShard(again, k, again.headers.get(ROUTE_KEY_HEADER) ?? undefined), k);
+    res = await send(withRoutedShard(again, k, again.headers.get(ROUTE_KEY_HEADER) ?? undefined), k);
     if (res.headers.has(ROUTE_REDIRECT_HEADER)) return loop(shard, res.headers.get(ROUTE_REDIRECT_HEADER)!);
   }
   return withRouteCookies(host, r, res, shard, env);

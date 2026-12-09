@@ -15,7 +15,7 @@ import { describe, expect, it } from "vitest";
 import { AUTH_ROUTES, importPlaceKey, place, ROUTE_KEY_HEADER, ROUTE_REDIRECT_HEADER, ROUTED_SHARD_HEADER, taggedRandom, type AuthRoute, type AuthRouteKey } from "../../src/routing.ts";
 import type { CredentialLookup } from "../../src/password.ts";
 import { refUserElsewhere, routedFetch, routeRequest, sendRouted, type RouteHost, type RouteStub } from "../../src/shards/route.ts";
-import { busyAnswer, routedRateLimit } from "../../src/shards/rate-limit.ts";
+import { busyAnswer, lazyConsume, localConsume, routedRateLimit, type RateLimitContext } from "../../src/shards/rate-limit.ts";
 import { createVerifier, JwksUnavailable } from "../../src/verify-core.ts";
 
 const N = 4;
@@ -192,6 +192,75 @@ describe("a row on O for a user homed elsewhere (§6.2, #217 c5a)", () => {
     expect(await refUserElsewhere(post("/organization/invite-member", { authorization: `Bearer ${onShard(2)}` }), "/organization/invite-member", o)).toBeUndefined();
     // add-member is server-only in Better Auth 1.7.28: no route, nothing for the Worker or the shard to refuse.
     expect(await refUserElsewhere(post("/organization/add-member", {}, { userId: onShard(2) }), "/organization/add-member", o)).toBeUndefined();
+  });
+});
+
+describe("the routed body's 1 MiB cap (§3)", () => {
+  const MiB = 1024 * 1024;
+  const CHUNK = 64 * 1024;
+  /** A body of `total` bytes in 64 KiB chunks, pulled on demand: `pulled` is what the reader asked for, `cancelled` its end. */
+  function body(total: number) {
+    const s = { pulled: 0, cancelled: false };
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(c) {
+          if (s.pulled >= total) return c.close();
+          const n = Math.min(CHUNK, total - s.pulled);
+          s.pulled += n;
+          c.enqueue(new Uint8Array(n).fill(0x20));
+        },
+        cancel() {
+          s.cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return { stream, s };
+  }
+  const signIn = (stream: ReadableStream<Uint8Array>, headers: Record<string, string> = {}) =>
+    new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: stream, duplex: "half" } as RequestInit);
+
+  for (const [what, headers] of [
+    ["chunked (no Content-Length)", {}],
+    ["a lying Content-Length", { "content-length": "100" }],
+  ] as const) {
+    it(`${what} over the cap: 413, the read stopped at the cap, the rest never read, nothing sent`, async () => {
+      const w = world();
+      const { stream, s } = body(8 * MiB);
+      const res = await routedFetch(w.host, signIn(stream, headers), "/sign-in/email", {}, null);
+      expect(res.status).toBe(413);
+      expect(await res.json()).toMatchObject({ code: "AuthBodyTooLarge" });
+      expect(s.pulled).toBeLessThanOrEqual(MiB + 2 * CHUNK);
+      expect(s.cancelled).toBe(true);
+      expect(w.calls).toEqual([]);
+    });
+  }
+
+  it("a declared Content-Length over the cap: 413 before any byte is read", async () => {
+    const w = world();
+    const { stream, s } = body(2 * MiB);
+    const res = await routedFetch(w.host, signIn(stream, { "content-length": String(2 * MiB) }), "/sign-in/email", {}, null);
+    expect(res.status).toBe(413);
+    expect(s.pulled).toBe(0);
+    expect(w.calls).toEqual([]);
+  });
+
+  it("a body at the cap, chunked, is buffered whole and routed by its fields", async () => {
+    const w = world();
+    const json = JSON.stringify({ email: "a@b.test", password: "pw", pad: "" });
+    const text = json.replace('"pad":""', `"pad":"${"x".repeat(MiB - json.length)}"`);
+    expect(text.length).toBe(MiB);
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        const bytes = new TextEncoder().encode(text);
+        for (let at = 0; at < bytes.length; at += CHUNK) c.enqueue(bytes.slice(at, at + CHUNK));
+        c.close();
+      },
+    });
+    const res = await routedFetch(w.host, signIn(stream), "/sign-in/email", {}, null);
+    expect(res.status).toBe(200);
+    expect(w.handled()).toEqual([await dirShard("email", "a@b.test")]);
+    expect((await w.calls[0]!.request!.text()).length).toBe(MiB);
   });
 });
 
@@ -381,6 +450,74 @@ describe("the limiter's shard (D-c9, D-c14)", () => {
     expect(await res.json()).toMatchObject({ code: "AUTH_BUSY" });
     const other = new Error("not ours");
     expect(() => busyAnswer(other)).toThrow(other);
+  });
+
+  /** `localConsume`'s rows in memory, every call a turn of the event loop apart (so concurrent calls interleave). */
+  function memoryLimiter(): RateLimitContext {
+    const rows = new Map<string, { key: string; count: number; lastRequest: number }>();
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    const holds = (row: { key: string; count: number; lastRequest: number }, where: Array<{ field: string; value: unknown; operator?: string }>) =>
+      where.every((w) => {
+        const v = row[w.field as keyof typeof row] as number | string;
+        const x = w.value as number | string;
+        return w.operator === "lt" ? v < x : w.operator === "gt" ? v > x : w.operator === "lte" ? v <= x : v === x;
+      });
+    return {
+      adapter: {
+        async findMany({ where }) {
+          await tick();
+          return [...rows.values()].filter((r) => holds(r, where)).map((r) => ({ ...r }));
+        },
+        async create({ data }) {
+          await tick();
+          if (rows.has(data.key as string)) throw new Error("UNIQUE constraint failed: rateLimit.key");
+          rows.set(data.key as string, data as never);
+          return data;
+        },
+        async incrementOne({ where, increment, set }) {
+          await tick();
+          const row = [...rows.values()].find((r) => holds(r, where));
+          if (!row) return null;
+          for (const [f, by] of Object.entries(increment)) (row as unknown as Record<string, number>)[f]! += by;
+          Object.assign(row, set);
+          return row;
+        },
+        async deleteMany() {
+          return 0;
+        },
+      },
+      rateLimit: { window: 10 },
+      options: {},
+      runInBackgroundOrAwait: (p) => p,
+      logger: { error: () => {} },
+    };
+  }
+
+  it("the shard's consumer is built once: concurrent first calls share it, and the budget is exact", async () => {
+    const ctx = memoryLimiter();
+    let builds = 0;
+    const consume = lazyConsume(
+      () => new Promise<RateLimitContext>((r) => setTimeout(() => r(ctx), 5)),
+      (c) => (builds++, localConsume(c)),
+    );
+    const answers = await Promise.all(Array.from({ length: 20 }, () => consume("203.0.113.7|/sign-in/email", { window: 10, max: 5 })));
+    expect(builds).toBe(1);
+    expect(answers.filter((a) => a.allowed)).toHaveLength(5);
+    expect(answers.filter((a) => !a.allowed).every((a) => a.retryAfter !== null && a.retryAfter > 0)).toBe(true);
+  });
+
+  it("a failed build is not kept: the next call builds again", async () => {
+    const ctx = memoryLimiter();
+    let attempts = 0;
+    const consume = lazyConsume(async () => {
+      if (attempts++ === 0) throw new Error("context not ready");
+      return ctx;
+    });
+    const first = await Promise.allSettled([consume("k", { window: 10, max: 1 }), consume("k", { window: 10, max: 1 })]);
+    expect(first.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(attempts).toBe(1);
+    expect(await consume("k", { window: 10, max: 1 })).toEqual({ allowed: true, retryAfter: null });
+    expect(attempts).toBe(2);
   });
 });
 

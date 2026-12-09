@@ -113,10 +113,12 @@ import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from 
 import {
   apiKeyShardOf,
   apiShard,
+  AUTH_BAD_ROUTE_KEY,
   AUTH_MISROUTED,
   AUTH_NOT_ROUTABLE,
   importPlaceKey,
   notRoutable,
+  parseRouteKey,
   place,
   queryShard,
   ROUTE_KEY_HEADER,
@@ -124,12 +126,13 @@ import {
   ROUTED_SHARD_HEADER,
   routeShard,
   shardOf,
+  withRoutedShard,
   type AuthProbeKind,
   type PlaceKey,
 } from "./routing.ts";
 import { refUserElsewhere, routedFetch, type RouteHost } from "./shards/route.ts";
 import { ownsVerification } from "./shards/probe.ts";
-import { busyAnswer, localConsume, routedRateLimit, type ConsumeAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
+import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
@@ -435,12 +438,8 @@ let tokenHooksWarned = false;
 
 
 
-/** `request` naming the Auth shard it is routed to (§2.1): the header a client sent is replaced, never kept. */
-export function withRoutedShard(request: Request, shard: number): Request {
-  const headers = new Headers(request.headers);
-  headers.set(ROUTED_SHARD_HEADER, String(shard));
-  return new Request(request, { headers });
-}
+/** `request` naming the Auth shard it is routed to (§2.1): a client's routing headers are replaced or removed. */
+export { withRoutedShard };
 
 export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, settings: EmberAuthSettings): EmberAuth {
   const getEnv = (): AuthEnv => settings.env ?? (workerEnv as unknown as AuthEnv);
@@ -1362,8 +1361,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         }
         // §3: the Worker routed a keyed request by its directory key to this shard, the key's directory shard; when
         // the key's active entry names another home, the answer is the redirect the Worker follows once.
-        const sep = dirKey?.indexOf(":") ?? -1;
-        const home = dirKey && sep > 0 ? await this.#homeOf(dirKey.slice(0, sep), decodeURIComponent(dirKey.slice(sep + 1))).catch(() => undefined) : undefined;
+        // The Worker sets or removes the header on every request it sends here (`withRoutedShard`); a malformed one is refused
+        // before anything runs (nothing drained, reserved or served).
+        const parsed = dirKey === null ? null : parseRouteKey(dirKey);
+        if (dirKey !== null && parsed === null) return Response.json({ code: AUTH_BAD_ROUTE_KEY, message: `${AUTH_BAD_ROUTE_KEY}: a malformed ${ROUTE_KEY_HEADER}` }, { status: 400 });
+        const home = parsed ? await this.#homeOf(parsed.kind, parsed.key).catch(() => undefined) : undefined;
         if (home !== undefined) return new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(home) } });
       }
       this.#drainSome();
@@ -1932,9 +1934,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return bounded(() => this.#consumeLocal(m));
     }
 
-    #consumer: ((key: string, rule: RateLimitConsume["rule"]) => Promise<ConsumeAnswer>) | null = null;
-    async #consumeLocal(m: RateLimitConsume): Promise<ConsumeAnswer> {
-      this.#consumer ??= localConsume((await this.auth.$context) as unknown as RateLimitContext);
+    /** The limiter's rows on this shard (D-c9), built once: concurrent first calls share one build (`lazyConsume`). */
+    readonly #consumer = lazyConsume(async () => (await this.auth.$context) as unknown as RateLimitContext);
+    #consumeLocal(m: RateLimitConsume): Promise<ConsumeAnswer> {
       return this.#consumer(m.key, m.rule);
     }
 

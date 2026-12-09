@@ -41,7 +41,7 @@ import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { OWN_ALARM } from "./own-alarm.ts";
-import { apiShard, importPlaceKey, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf, type PlaceKey } from "./routing.ts";
+import { apiShard, importPlaceKey, notRoutable, queryShard, routeShard, shardOf, withRoutedShard, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { turnstileGate } from "./turnstile.ts";
@@ -157,9 +157,7 @@ export function emberAuthLazy(
   const routed = (request: Request, route: string): { request: Request; shard: number } => {
     if (!layout) return { request, shard: 0 };
     const shard = routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader });
-    const headers = new Headers(request.headers);
-    headers.set(ROUTED_SHARD_HEADER, String(shard));
-    return { request: new Request(request, { headers }), shard };
+    return { request: withRoutedShard(request, shard), shard };
   };
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */

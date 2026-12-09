@@ -9,6 +9,8 @@
  * - the reset link and the magic link find their shard by the probe; `/verify-email` by its token's user id;
  * - the home hint is set with the session cookie; the flag at N = 1 sets no route cookie;
  * - `/jwks` is every shard's set: a token signed on shard 3 verifies through it; one shard down answers 503;
+ * - a client's `x-ember-auth-route-key` never reaches a shard (every entry point, `disabledPaths` too); a malformed one
+ *   reaching a shard is a 400 before anything runs;
  * - the limiter counts a client on `place("rl:" + key) mod N` whichever shard the request reached, and fails closed
  *   when that shard does not answer (`AUTH_BUSY`).
  */
@@ -137,6 +139,37 @@ describe("keyed requests at N = 4 (§3.1 step 2, §3)", () => {
     expect(routing()).toEqual(["handle@0"]);
     expect((await sql(2, `SELECT COUNT(*) AS n FROM "user" WHERE "email" = ?`, u.email))[0]).toEqual({ n: 1 });
     expect((await sql(0, `SELECT COUNT(*) AS n FROM "user" WHERE "email" = ?`, u.email))[0]).toEqual({ n: 0 });
+  });
+});
+
+describe("a client's routing headers (gotcha 23, §3)", () => {
+  it("never reach a shard: neither through a routed path nor `disabledPaths`' forward as is, in either entry point", async () => {
+    // A user homed on 3 whose email's directory shard is 0: a client's route key naming that email on a request shard 0
+    // serves would have shard 0 answer the home (a 307 naming shard 3), an oracle on whether the email has an account.
+    const u = await homedOn(3, 0);
+    for (const which of ["shards", "shards-lazy", "shards-disabled", "shards-disabled-lazy"]) {
+      SHARDS_RPCS.length = 0;
+      const res = await new Client().req("/api/auth/ok", { headers: { "x-auth": which, "x-ember-auth-route-key": `email:${encodeURIComponent(u.email)}`, "x-ember-auth-shard": "2" } });
+      expect([which, res.status, res.headers.get("x-ember-auth-route")]).toEqual([which, 200, null]);
+      expect([which, routing()]).toEqual([which, ["handle@0"]]);
+    }
+  });
+
+  it("a malformed route key on a shard is a 400 before anything runs: nothing created", async () => {
+    const email = await emailAt(1);
+    for (const key of ["email:%E0%A4%A", "email", "email:", "secret:x", ":x"]) {
+      const res = await raw(1).handle(
+        new Request(`${ORIGIN}/api/auth/sign-up/email`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": "1", "x-ember-auth-route-key": key },
+          body: JSON.stringify({ email, password: PASSWORD, name: "R" }),
+        }),
+      );
+      expect([key, res.status]).toEqual([key, 400]);
+      expect(await res.json()).toMatchObject({ code: "AuthBadRouteKey" });
+    }
+    expect(await sql(1, `SELECT COUNT(*) AS n FROM "user" WHERE "email" = ?`, email)).toEqual([{ n: 0 }]);
+    expect(await sql(1, `SELECT COUNT(*) AS n FROM "_ember_auth_dir" WHERE "key" = ?`, email)).toEqual([{ n: 0 }]);
   });
 });
 

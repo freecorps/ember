@@ -100,6 +100,24 @@ export function localConsume(ctx: RateLimitContext): (key: string, rule: RateLim
 }
 
 /**
+ * `localConsume` over a context that resolves later (Better Auth's `$context`), built once per shard: the build's
+ * promise is the memo (single flight), so concurrent first calls share one consumer; a failed build is not kept, and
+ * the next call builds again (gotcha 2).
+ */
+export function lazyConsume(ctx: () => Promise<RateLimitContext>, build: (ctx: RateLimitContext) => ReturnType<typeof localConsume> = localConsume): ReturnType<typeof localConsume> {
+  let consumer: Promise<ReturnType<typeof localConsume>> | null = null;
+  return async (key, rule) => {
+    const c = (consumer ??= ctx()
+      .then(build)
+      .catch((e: unknown) => {
+        consumer = null;
+        throw e;
+      }));
+    return (await c)(key, rule);
+  };
+}
+
+/**
  * The limiter's `customStorage` on an Auth shard: the key's own shard counts it, this one (`local`) or another
  * (`remote`, the `consume` RPC). A remote failure is `AUTH_BUSY`.
  */

@@ -425,6 +425,17 @@ export class ShardsAuth extends shardsAuth.Auth {
   }
 }
 export const shardsLazy = emberAuthLazy(async () => ({ default: shardsConfig }), withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true, static: knownStatic }, shardsFlag));
+/**
+ * #217 c4a: Workers whose config disables `/ok` (#358's forward-as-is branch, the one every path takes under an unreadable
+ * `disabledPaths`) on the same 4 shards (`x-auth: shards-disabled`, `shards-disabled-lazy`): a client's routing headers
+ * never reach a shard there either (gotcha 23, test/shards-routing.test.ts). The shards' own config serves `/ok`.
+ */
+const shardsDisabledConfig = defineAuth((e) => ({ ...resolveAuthConfig(shardsConfig, e as Record<string, unknown>), disabledPaths: ["/ok"] }) as EmberAuthConfig);
+export const shardsDisabledAuth = emberAuth(shardsDisabledConfig, withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true }, shardsFlag));
+export const shardsDisabledLazy = emberAuthLazy(
+  async () => ({ default: shardsDisabledConfig }),
+  withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true, static: staticSettingsOfResolved(resolveAuthConfig(shardsDisabledConfig, env as unknown as Record<string, unknown>)) }, shardsFlag),
+);
 export const shardsN1Auth = emberAuth(config, withTestShards({ project: "acme", binding: "AUTH_SHARDS_N1" }, { shards: 1 }));
 export const ShardsN1Auth = shardsN1Auth.Auth;
 /** #217 c4a: the limiter's defaults (#285) on 4 shards (`AUTH_SHARDS_RL`, `x-auth: shards-rl`): `rl:` keys routed (D-c9). */
@@ -543,6 +554,8 @@ export default {
       : which === "rl-lazy" ? rlLazyAuth
       : which === "shards" ? shardsAuth
       : which === "shards-lazy" ? shardsLazy
+      : which === "shards-disabled" ? shardsDisabledAuth
+      : which === "shards-disabled-lazy" ? shardsDisabledLazy
       : which === "shards-n1" ? shardsN1Auth
       : which === "shards-rl" ? shardsRlAuth
       : which === "rerun" ? rerunAuth

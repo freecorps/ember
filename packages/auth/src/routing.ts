@@ -533,5 +533,38 @@ export const ROUTE_REDIRECT_HEADER = "x-ember-auth-route";
  */
 export const ROUTE_KEY_HEADER = "x-ember-auth-route-key";
 
+/** The directory kinds the Worker names in `x-ember-auth-route-key` (`shards/route.ts` `routeRequest`). */
+const ROUTE_KEY_KINDS = new Set(["email", "username", "phone", "slug", "ssoProvider", "ssoDomain", "stripeCustomer"]);
+
+/** `x-ember-auth-route-key`'s `kind:key`, or null when it is malformed (no kind the Worker names, an empty key, a bad escape). */
+export function parseRouteKey(header: string): { kind: string; key: string } | null {
+  const sep = header.indexOf(":");
+  if (sep <= 0 || !ROUTE_KEY_KINDS.has(header.slice(0, sep))) return null;
+  try {
+    const key = decodeURIComponent(header.slice(sep + 1));
+    return key ? { kind: header.slice(0, sep), key } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `request` naming the Auth shard it is routed to (§2.1) and the directory key it was routed by, or none: the routing
+ * headers a client sent are replaced or removed, never kept (gotcha 23). Every send to a shard at N > 1 goes through it.
+ */
+export function withRoutedShard(request: Request, shard: number, dirKey?: string): Request {
+  const headers = new Headers(request.headers);
+  headers.set(ROUTED_SHARD_HEADER, String(shard));
+  if (dirKey === undefined) headers.delete(ROUTE_KEY_HEADER);
+  else headers.set(ROUTE_KEY_HEADER, dirKey);
+  return new Request(request, { headers });
+}
+
+/** The error code of a malformed `x-ember-auth-route-key` (400): refused before anything runs. */
+export const AUTH_BAD_ROUTE_KEY = "AuthBadRouteKey";
+
+/** The error code of a routed body over Better Auth's 1 MiB limit (413): refused before the Worker buffers more. */
+export const AUTH_BODY_TOO_LARGE = "AuthBodyTooLarge";
+
 /** The error code of a second redirect (§3, §15 row 24): the Worker follows one and never more. */
 export const AUTH_ROUTE_LOOP = "AuthRouteLoop";
