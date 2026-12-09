@@ -229,9 +229,11 @@ export interface AuthStaticSettings {
    * Better Auth's `disabledPaths` (#358, `disabled-paths.ts`), when it disables any: the array (sorted, its string
    * entries) or a string (Better Auth's substring test). A request to one of them goes to the Auth DO as is, where
    * Better Auth answers its 404 first, so the Worker serves none of them itself (`/jwks` from its cache, the captcha,
-   * the password work). Absent: none (also in settings from an older CLI, which `sameStaticSettings` tells apart).
+   * the password work). Null: a value Better Auth cannot read (a truthy non-array, non-string: it fails every
+   * request), so every auth request goes to the Auth DO. Absent: none (also in settings from an older CLI, which
+   * `sameStaticSettings` tells apart).
    */
-  disabledPaths?: DisabledPaths;
+  disabledPaths?: DisabledPaths | null;
 }
 
 export interface AuthWorkerSettings {
@@ -283,7 +285,7 @@ export function staticSettingsOfResolved(config: {
   // Sorted: a reordered list is the same set (`sameStaticSettings` compares the arrays). A string stays as is (Better
   // Auth's substring test); a value Better Auth cannot read (null here) turns the refresh off (`refreshStaticOf`).
   const d = disabledPathsOf(config.disabledPaths);
-  const disabledPaths = typeof d === "string" ? d : [...new Set(d ?? [])].sort();
+  const disabledPaths = d === null || typeof d === "string" ? d : [...new Set(d)].sort();
   return {
     basePath: config.basePath ?? DEFAULT_BASE_PATH,
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
@@ -296,7 +298,7 @@ export function staticSettingsOfResolved(config: {
       ...(rules && Object.keys(rules).length ? { passwordRules: rules } : {}),
     },
     ...(refresh ? { refresh } : {}),
-    ...(disabledPaths.length ? { disabledPaths } : {}),
+    ...(disabledPaths === null || disabledPaths.length ? { disabledPaths } : {}),
   };
 }
 
@@ -313,7 +315,7 @@ export function sameStaticSettings(a: AuthStaticSettings, b: AuthStaticSettings)
     (a.refresh === undefined || b.refresh === undefined || JSON.stringify(a.refresh) === JSON.stringify(b.refresh)) &&
     // #358: compared as they are (an older CLI's settings carry none): a config that disables a path the build did not
     // know about loads the full path, which reads them from the config.
-    JSON.stringify(a.disabledPaths ?? []) === JSON.stringify(b.disabledPaths ?? [])
+    JSON.stringify(a.disabledPaths === undefined ? [] : a.disabledPaths) === JSON.stringify(b.disabledPaths === undefined ? [] : b.disabledPaths)
   );
 }
 

@@ -20,7 +20,7 @@ const g = globalThis as unknown as Record<symbol, unknown>;
 
 type Form = "full" | "lazy";
 /** Which Worker (`feedWorkerOf`): `BASE` serves /token, `OFF` lists `DISABLED_PATHS`. */
-type Kind = { disabled?: boolean; plugin?: boolean; turnstile?: boolean };
+type Kind = { disabled?: boolean; plugin?: boolean; turnstile?: boolean; unreadable?: boolean };
 const BASE: Kind = {};
 const OFF: Kind = { disabled: true };
 type Answer = { status: number; body: string; grant: string | null; jwt: string | null; cookies: string[] };
@@ -182,6 +182,30 @@ describe("Worker refresh and Better Auth's disabledPaths (#358)", () => {
       }
       expect(feedWorkerOf(name, kind).lazy.loaded()).toBe(false);
     }
+  });
+
+  it("an unreadable disabledPaths (a number): the Worker serves no auth path itself, every one goes to the DO", async () => {
+    const name = `disabled-unreadable-${rnd()}`;
+    const UNREADABLE: Kind = { unreadable: true };
+    const w = feedWorkerOf(name, UNREADABLE);
+    expect(w.full.staticSettings.disabledPaths).toBeNull();
+    expect(w.full.staticSettings.refresh).toBeUndefined();
+    // The DO here reads none (its own config): what reaches it gets its answer, with one call each.
+    const body = { email: `u-${rnd()}@example.com`, password: "correct horse battery staple" };
+    for (const form of ["full", "lazy"] as const) {
+      const before = w.full.workerStats();
+      const jwks = await through(name, UNREADABLE, form, "/jwks", {});
+      expect({ status: jwks.status, calls: jwks.calls }, form).toEqual({ status: 200, calls: ["handle"] });
+      expect(Array.isArray(JSON.parse(jwks.body).keys), form).toBe(true);
+      const signIn = await through(name, UNREADABLE, form, "/sign-in/email", {}, body);
+      // The DO's own answer to the request as is (no Worker plan: under `strictHashing` it hashes nothing itself).
+      const direct = await runInDurableObject(stubOf(name), async (instance) =>
+        answer(await (instance as unknown as { inner: { handle(r: Request): Promise<Response> } }).inner.handle(request("/sign-in/email", {}, body))),
+      );
+      expect({ status: signIn.status, body: signIn.body, calls: signIn.calls }, form).toEqual({ status: direct.status, body: direct.body, calls: ["handle"] });
+      expect([w.full.workerStats().workerHashes, w.full.workerStats().workerVerifies], form).toEqual([before.workerHashes, before.workerVerifies]);
+    }
+    expect(w.lazy.loaded()).toBe(false);
   });
 
   it("a plugin's init disables /token (B1): the DO issues no grant and refuses the key, so the Worker's /token is Better Auth's 404", async () => {

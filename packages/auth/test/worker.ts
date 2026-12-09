@@ -280,17 +280,20 @@ const workerFeedConfig = defineAuth((e) => {
 });
 const disabledWorkerFeedConfig = defineAuth((e) => ({ ...resolveAuthConfig(workerFeedConfig, e as Record<string, unknown>), disabledPaths: DISABLED_PATHS }));
 const pluginWorkerFeedConfig = withDisablingPlugin(workerFeedConfig);
+/** A `disabledPaths` Better Auth cannot read (a number: its `.includes` throws). Only for Workers: the DO keeps its variant. */
+const unreadableWorkerFeedConfig = defineAuth((e) => ({ ...resolveAuthConfig(workerFeedConfig, e as Record<string, unknown>), disabledPaths: 42 as unknown as string[] }));
 const feedWorkers = new Map<string, { full: EmberAuth; lazy: EmberAuthLazy }>();
 /**
  * #358: `disabled`: the Workers of a config whose `disabledPaths` lists `DISABLED_PATHS`; `plugin`: of a config whose
  * plugin's `init` adds `/token` (the static settings cannot see it); `turnstile`: with `auth.turnstile` on (no secret
- * bound: a gated path answers the gate's 500 without a network call).
+ * bound: a gated path answers the gate's 500 without a network call); `unreadable`: of a config whose `disabledPaths`
+ * is a number.
  */
-export function feedWorkerOf(name: string, o: { disabled?: boolean; plugin?: boolean; turnstile?: boolean } = {}): { full: EmberAuth; lazy: EmberAuthLazy } {
-  const key = JSON.stringify([name, !!o.disabled, !!o.plugin, !!o.turnstile]);
+export function feedWorkerOf(name: string, o: { disabled?: boolean; plugin?: boolean; turnstile?: boolean; unreadable?: boolean } = {}): { full: EmberAuth; lazy: EmberAuthLazy } {
+  const key = JSON.stringify([name, !!o.disabled, !!o.plugin, !!o.turnstile, !!o.unreadable]);
   let w = feedWorkers.get(key);
   if (!w) {
-    const cfg = o.plugin ? pluginWorkerFeedConfig : o.disabled ? disabledWorkerFeedConfig : workerFeedConfig;
+    const cfg = o.unreadable ? unreadableWorkerFeedConfig : o.plugin ? pluginWorkerFeedConfig : o.disabled ? disabledWorkerFeedConfig : workerFeedConfig;
     const base = { project: "acme", binding: "AUTH_FEED", instance: name, strictHashing: true, ...(o.turnstile ? { turnstile: true as const } : {}) };
     const known = staticSettingsOfResolved(resolveAuthConfig(cfg, env as unknown as Record<string, unknown>));
     w = {

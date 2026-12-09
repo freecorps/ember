@@ -42,18 +42,24 @@ export function betterAuthPath(pathname: string, basePath: string): string {
   return path;
 }
 
-/** Whether Better Auth answers its own 404 for a request to `pathname` under `basePath`, given `disabledPaths`. */
-export function disabledByBetterAuth(disabledPaths: DisabledPaths | undefined, pathname: string, basePath: string): boolean {
+/**
+ * Whether the Worker must leave a request to `pathname` under `basePath` to Better Auth, given `disabledPaths`: Better
+ * Auth answers it with its own 404, or (`null`: a value it cannot read, `disabledPathsOf`) fails every request, so
+ * the Worker serves none itself.
+ */
+export function disabledByBetterAuth(disabledPaths: DisabledPaths | null | undefined, pathname: string, basePath: string): boolean {
+  if (disabledPaths === null) return true;
   return disabledPaths !== undefined && disabledPaths.length > 0 && disabledPaths.includes(betterAuthPath(pathname, basePath));
 }
 
 /** What `isDisabledAuthPath` reads of the static settings (`AuthStaticSettings`). */
 export interface DisabledPathSettings {
   basePath: string;
-  disabledPaths?: DisabledPaths;
+  /** Null: a `disabledPaths` Better Auth cannot read (every auth path goes to the DO). */
+  disabledPaths?: DisabledPaths | null;
 }
 
-/** Whether Better Auth answers `path` with its own 404 (`disabledPaths`): the Worker then only forwards it to the DO. */
+/** Whether `disabledPaths` leaves `path` to Better Auth (its 404, or its failure on an unreadable value): the Worker only forwards it to the DO. */
 export function isDisabledAuthPath(path: string, s: DisabledPathSettings): boolean {
   return disabledByBetterAuth(s.disabledPaths, path, s.basePath);
 }

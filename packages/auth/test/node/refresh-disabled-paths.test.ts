@@ -170,14 +170,21 @@ describe("disabledPaths that is not an array (m1): Better Auth's own reading, or
     ]);
   });
 
-  it("another truthy value: Better Auth throws on every request; the refresh off, no path read as disabled", async () => {
+  it("another truthy value: Better Auth throws on every request; the refresh off, and the Worker leaves every auth path to the DO", async () => {
     for (const value of [{ token: true }, 1, true]) {
       const config = worker(value);
       const { status } = betterAuthOf(config);
       expect(await status("/api/auth/token"), JSON.stringify(value)).toBe("throws");
       const { s, ...mode } = sides(config);
       expect(mode, JSON.stringify(value)).toEqual({ off: true, staticRefresh: false, doRefresh: false, flagRefresh: false, deploy: false });
-      expect(s.disabledPaths).toBeUndefined();
+      // Kept as null: the static settings of a config without `disabledPaths` would let the Worker serve /jwks, the
+      // captcha and the password plan while Better Auth fails every request.
+      expect(s.disabledPaths).toBeNull();
+      expect(sameStaticSettings(s, sides(worker(undefined)).s)).toBe(false);
+      for (const path of ["/api/auth/jwks", "/api/auth/sign-in/email", "/api/auth/get-session", "/api/auth/token"]) {
+        expect(await status(path), path).toBe("throws");
+        expect(isDisabledAuthPath(path, s), path).toBe(true);
+      }
       expect(authRefreshNotes(config)).toEqual([expect.stringMatching(new RegExp(`^auth: ember.refresh mode "worker" is off \\(Better Auth's disabledPaths is a ${typeof value}, not an array of paths`))]);
     }
   });
