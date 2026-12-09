@@ -6,7 +6,7 @@
  *   token is a session token, never an API key);
  * - a misrouted request is refused (`AuthMisrouted`): another index named by the Worker, a session lookup for another
  *   shard's token, an object that is none of the shards;
- * - the flag off gives today's DDL (and c1 changes none at N > 1 either);
+ * - the flag off gives today's DDL, and N > 1 adds only c2's directory (c1 changes none);
  * - every shard's RPCs are counted per operation under `auth`, with the location hint on every shard's stub;
  * - per-user admin RPCs and server-side `api()` route by the owner's tag, a shard refuses another shard's user, and
  *   what needs every shard is refused at N > 1 until c6 (review A F1);
@@ -237,12 +237,26 @@ describe("DDL (§2.1, §18 c1 row)", () => {
     );
   };
 
-  it("the flag off gives today's DDL, the flag at N = 1 the same, and c1 changes none at N > 1", async () => {
+  it("the flag off gives today's DDL, the flag at N = 1 the same, and N > 1 adds exactly c2's directory", async () => {
     // AUTH_NOSYNC: the same config with no profile sync, as the shards' (no user journal triggers).
     const today = await schemaOf("AUTH_NOSYNC", `ddl-${rnd()}`);
     expect(today.some((r) => r.name === "user" && r.type === "table")).toBe(true);
     expect(await schemaOf("AUTH_SHARDS_N1", `ddl-${rnd()}`)).toEqual(today);
-    for (const k of [0, 3]) expect(await schemaOf("AUTH_SHARDS", "auth", k)).toEqual(today);
+    // c2 (§5.1): the directory's tables, the queue, and the commit triggers, on every Auth shard; nothing else (c1
+    // changed none). `sqlite_sequence` comes with the queue's AUTOINCREMENT.
+    const directory = (r: Row) => /^_ember_auth_(dir|req_grants|bindings|queue)/.test(r.name) || r.name === "sqlite_sequence";
+    for (const k of [0, 3]) {
+      const shard = await schemaOf("AUTH_SHARDS", "auth", k);
+      expect(shard.filter((r) => !directory(r))).toEqual(today);
+      const triggers = shard.filter((r) => r.type === "trigger" && directory(r));
+      // Four triggers per directory key of this config (insert, key change, delete, release on change), naming this shard.
+      expect(triggers.length % 4).toBe(0);
+      expect(triggers.map((t) => t.name)).toEqual(expect.arrayContaining(["_ember_auth_dir_email_user_i", "_ember_auth_dir_email_user_u", "_ember_auth_dir_email_user_d", "_ember_auth_dir_email_user_r"]));
+      expect(triggers.find((t) => t.name === "_ember_auth_dir_email_user_i")!.sql).toContain(`d."home" = ${k} AND`);
+      expect(shard.filter((r) => r.type === "table" && directory(r)).map((r) => r.name).sort()).toEqual(
+        ["_ember_auth_bindings", "_ember_auth_dir", "_ember_auth_dir_seen", "_ember_auth_queue", "_ember_auth_queue_in", "_ember_auth_req_grants", "sqlite_sequence"],
+      );
+    }
   });
 });
 

@@ -9,6 +9,7 @@
  *   export default createEmberWorker({ ..., auth });   // auth.verify(token)
  *   // and in fetch: (await auth.fetch(request, env)) ?? <ember routes>
  */
+import { OWN_ALARM } from "./own-alarm.ts";
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
@@ -112,6 +113,9 @@ import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from 
 import { apiShard, AUTH_MISROUTED, AUTH_NOT_ROUTABLE, importPlaceKey, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf, type PlaceKey } from "./routing.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
+import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
+import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
+import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
@@ -243,6 +247,12 @@ export interface AuthRpc {
   adminSessions(userId: string): Promise<AdminSession[]>;
   /** Dashboard: ends one session or all of a user's. */
   adminRevoke(o: { userId: string; sessionId?: string }): Promise<{ revoked: number }>;
+  /** Auth shards (#217 c2, §5.2): D's answer to a reserve. Refused (`AuthNotRoutable`) where there is no directory. */
+  reserve(m: ReserveMsg): Promise<ReserveAnswer>;
+  /** Auth shards: the holder's answer to D's query about a key it may hold (§5.2 step 7). */
+  queryKey(m: { kind: string; key: string; r: string }): Promise<QueryAnswer>;
+  /** Auth shards: a delivery of `source`'s per-pair queue for this shard (D-c19); answers the acknowledged sequence. */
+  deliver(m: { source: number; batch: QueuedMsg[] }): Promise<number>;
 }
 
 /** What `api` passes to the endpoint: Better Auth's `{ body, query, headers }`. */
@@ -299,7 +309,7 @@ type DirectNames = { user: DirectTable; session: DirectTable; account: DirectTab
 export const isSessionTokenShape = (token: string) => /^[A-Za-z0-9]{32,33}(?:$|[.%])/.test(token);
 
 /** Instance of the Auth DO class (what `ctx.exports` / bindings see). */
-export type AuthDurableObject = DurableObject<AuthEnv> & AuthRpc & { readonly options: BetterAuthOptions };
+export type AuthDurableObject = DurableObject<AuthEnv> & AuthRpc & { readonly options: BetterAuthOptions; [OWN_ALARM]?(): boolean };
 export type AuthClass = new (ctx: DurableObjectState, env: AuthEnv) => AuthDurableObject;
 /**
  * The same class, as `lazy.ts` constructs it inside its own `Auth` (which already holds `blockConcurrencyWhile`):
@@ -521,6 +531,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #filter: { id: string; value: Promise<AuthFeedSpill | null> } | null = null;
     /** Auth shards (§2.1): this object's index among the N, from its name (null: none of them); undefined at N = 1. */
     readonly #shard: number | null | undefined;
+    /** The uniqueness directory (§5, #217 c2): on an Auth shard only; null at N = 1. */
+    #directory: Directory | null = null;
 
     constructor(ctx: DurableObjectState, env: AuthEnv, opts?: { deferBoot?: boolean }) {
       super(ctx, env);
@@ -584,6 +596,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             return n && table === n.table ? jwksRowidFloor(ctx.storage.sql, n) : null;
           },
           ...(placement ? { placement } : {}),
+          // Read when a write runs, after the directory exists (it needs the resolved options' tables).
+          ...(placement ? { directory: { keyColumns: (t: string) => this.#dir().keyColumns(t), prepareWrite: (t: string, row: Record<string, unknown>, prev?: Record<string, unknown>, o?: { inTransaction?: boolean }) => this.#dir().prepareWrite(t, row, prev, o) } } : {}),
         }),
         password,
         ...(sync ? { onUserChange: (event, user) => sync(event, user, { storage: ctx.storage, env }) } : {}),
@@ -595,11 +609,94 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(placement ? { shards: placement } : {}),
       });
       jwksTable = jwksNames(this.options);
+      const self = this.#shard;
+      if (layout && typeof self === "number") {
+        const username = this.options.plugins?.find((p) => p.id === "username") as { options?: { usernameNormalization?: false | ((u: string) => string) } } | undefined;
+        this.#usernameNormalization = username?.options?.usernameNormalization;
+        const email = this.options.emailAndPassword;
+        this.#directory = createDirectory({
+          n: layout.n,
+          self,
+          placeKey: () => placeKeyOf(layout.placeKey),
+          sql: ctx.storage.sql,
+          tx: (fn) => ctx.storage.transactionSync(fn),
+          now: () => Date.now(),
+          stub: (k) => authStub<AuthRpc>(env, bindingName, instance, at(k)),
+          specs: tableSpecs(this.options),
+          arm: (t) => this.#armAt(t),
+          genericDuplicates: !!email?.requireEmailVerification || email?.autoSignIn === false,
+        });
+      }
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
       this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
       const userFields = getAuthTables(this.options).user?.fields ?? {};
       this.hiddenUser = hiddenFieldsOf("user", userFields, hiddenUserFieldsOf(config));
       if (!opts?.deferBoot) void ctx.blockConcurrencyWhile(() => this.boot());
+    }
+
+    #usernameNormalization: false | ((u: string) => string) | undefined;
+
+    #dir(): Directory {
+      if (!this.#directory) throw notRoutable("the uniqueness directory exists only on Auth shards (#217 c2)");
+      return this.#directory;
+    }
+
+    /** Moves the alarm to `at`, never later than one already set (the runtime's outbox shares it). */
+    async #armAt(at: number): Promise<void> {
+      const cur = await this.ctx.storage.getAlarm();
+      // Inside the alarm handler `getAlarm()` names the running alarm until something sets another, and the running one
+      // is cleared when the handler ends: only that value is stale. An alarm another step set meanwhile (the outbox's
+      // drain, a hook) is kept when it is earlier (review A-2).
+      const stale = this.#runningAlarm !== undefined && cur !== null && cur === this.#runningAlarm;
+      if (cur === null || stale || cur > at) await this.ctx.storage.setAlarm(Math.max(at, Date.now()));
+    }
+
+    /**
+     * While the alarm handler runs: the time of the alarm it runs for (undefined otherwise). The alarm's alone: set as it
+     * starts, cleared as it ends. A hook that runs meanwhile (a user change's `onUserChange`) does not touch it: one that
+     * sets no alarm must leave the running one recognisable, or the directory's re-arm is lost (Gitar r4853775695).
+     */
+    #runningAlarm: number | null | undefined = undefined;
+
+    /** The keys a request's body names (§4.2's pre-reservation, c2-1), on an Auth shard only. */
+    async #bodyKeys(request: Request, route: string | null): Promise<Array<{ kind: string; key: string }>> {
+      if (!route || request.method !== "POST" || !bodyKeys(route, { email: "x", username: "x", slug: "x" }).length) return [];
+      return bodyKeys(route, await request.clone().json().catch(() => null), this.#usernameNormalization);
+    }
+
+    async reserve(m: ReserveMsg): Promise<ReserveAnswer> {
+      return this.#dir().reserve(m);
+    }
+
+    async queryKey(m: { kind: string; key: string; r: string }): Promise<QueryAnswer> {
+      return this.#dir().queryKey(m);
+    }
+
+    async deliver(m: { source: number; batch: QueuedMsg[] }): Promise<number> {
+      return this.#dir().deliver(m);
+    }
+
+    /**
+     * Whether `alarm` has work of its own (the directory, on an Auth shard): the runtime's outbox wrap then tells it the
+     * running alarm's time. Symbol-keyed, so not an RPC method; false at N = 1, where the wrap reads nothing more.
+     */
+    [OWN_ALARM](): boolean {
+      return this.#directory !== null;
+    }
+
+    /**
+     * The directory's alarm (§5.2, §5.3) on an Auth shard; nothing at N = 1. The runtime's outbox calls it from its own,
+     * after its drain, with `running`: the alarm's time as the handler began, or `null` when the drain set the alarm
+     * since (then nothing stored is stale, even at the same millisecond).
+     */
+    override async alarm(_info?: AlarmInvocationInfo, running?: number | null): Promise<void> {
+      if (!this.#directory) return;
+      this.#runningAlarm = running !== undefined ? running : await this.ctx.storage.getAlarm();
+      try {
+        await this.#directory.alarm();
+      } finally {
+        this.#runningAlarm = undefined;
+      }
     }
 
     /** The route table and what the router reads from the context, built once (`#routable`). */
@@ -696,6 +793,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Profile sync off: the user journal triggers of an earlier boot go (idempotent: nothing to do once they are gone).
       const user = settings.onUserChange ? userJournalDDL(this.options, this.hiddenUser) : userJournalDropDDL();
       const replica = replicate ? replicaJournalDDL(this.options) : replicaJournalDropDDL();
+      // The directory (§5.1, #217 c2): its tables and commit triggers, on Auth shards only.
+      if (this.#directory && typeof this.#shard === "number") {
+        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard)];
+        if (!triggersCurrent(storage.sql, dir)) storage.transactionSync(() => { for (const stmt of dir) storage.sql.exec(stmt); });
+        await this.#armAt(Date.now());
+      }
       if (triggersCurrent(storage.sql, [...user, ...replica])) return;
       if (user.length) storage.transactionSync(() => { for (const stmt of user) storage.sql.exec(stmt); });
       storage.transactionSync(() => { for (const stmt of replica) storage.sql.exec(stmt); });
@@ -1127,6 +1230,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         }
       }
       this.#drainSome();
+      // Auth shards (§5.2): the request's reservations first, and fence-and-cancel of the unused ones at its end.
+      if (this.#directory) {
+        const path = new URL(request.url).pathname;
+        const keys = await this.#bodyKeys(request, path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") || "/" : null);
+        return this.#directory.inRequest(keys, () => this.#serve(request, plan, opts));
+      }
+      return this.#serve(request, plan, opts);
+    }
+
+    async #serve(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined): Promise<Response> {
       // §2.2: only with the option (an older Worker never passes it) and only while this DO serves the mode.
       if (typeof opts === "object" && opts !== null && this.#refresh && this.#serving) {
         // A failed read leaves the mode as it is: the handler below fails the same way (Better Auth's init). With Q12 on,
@@ -1699,11 +1812,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const fn = Object.hasOwn(this.auth.api, endpoint) ? this.auth.api[endpoint] : undefined;
       if (typeof fn !== "function") return { ok: false, error: { status: 404, code: "UNKNOWN_ENDPOINT", message: `auth: no endpoint ${endpoint}` } };
       try {
-        const value = await fn({
-          ...(input.body !== undefined ? { body: input.body } : {}),
-          ...(input.query ? { query: input.query } : {}),
-          headers: asHeaders(input.headers ?? []),
-        });
+        const call = () =>
+          fn({
+            ...(input.body !== undefined ? { body: input.body } : {}),
+            ...(input.query ? { query: input.query } : {}),
+            headers: asHeaders(input.headers ?? []),
+          });
+        const path = (fn as { path?: unknown }).path;
+        const value = this.#directory ? await this.#directory.inRequest(typeof path === "string" ? bodyKeys(path, input.body, this.#usernameNormalization) : [], call) : await call();
         // Over RPC: plain data only (a Response, should an endpoint answer one, is read as JSON).
         return { ok: true, value: value instanceof Response ? await value.json().catch(() => null) : value };
       } catch (e) {
@@ -1765,9 +1881,24 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const result = { ok: true as const, imported: {} as Record<string, number>, skipped: 0 };
       const journaled = this.ctx.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, USER_JOURNAL_TABLE).toArray().length > 0;
       const importedUsers: string[] = [];
+      // Auth shards: the keys of every row are reserved before the transaction, owned by the row's id (§5.2).
+      const wanted: Array<{ kind: string; key: string; owner: string }> = [];
+      for (const [model, list] of Object.entries(tables)) {
+        const spec = byKey.get(model)!;
+        for (const ks of this.#directory?.keys ?? []) {
+          if (ks.table !== spec.name) continue;
+          for (const row of list) {
+            // The row as the import writes it (`convert`), so the key is the one the commit trigger will compare.
+            const written = convert(spec, row);
+            const key = keyOf(ks, Object.fromEntries(spec.columns.map((c) => [c.name, written[c.field]])));
+            if (key !== null) wanted.push({ kind: ks.kind, key, owner: String(row.id) });
+          }
+        }
+      }
       // One transaction: a failed row leaves nothing half imported.
       try {
-        await ctx.adapter.transaction(async (tx: typeof ctx.adapter) => {
+        const run = (fn: () => Promise<void>) => (this.#directory ? this.#directory.inRequest(wanted, fn) : fn());
+        await run(() => ctx.adapter.transaction(async (tx: typeof ctx.adapter) => {
           for (const model of order) {
             const spec = byKey.get(model)!;
             for (const row of tables[model]!) {
@@ -1786,7 +1917,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           if (journaled && importedUsers.length) {
             this.ctx.storage.sql.exec(`DELETE FROM "${USER_JOURNAL_TABLE}" WHERE event = 'create' AND user_id IN (SELECT value FROM json_each(?))`, JSON.stringify(importedUsers));
           }
-        });
+        }));
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : String(e) };
       }

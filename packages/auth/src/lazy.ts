@@ -40,6 +40,7 @@ import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } fr
 import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
+import { OWN_ALARM } from "./own-alarm.ts";
 import { apiShard, AUTH_NOT_ROUTABLE, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf } from "./routing.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { turnstileGate } from "./turnstile.ts";
@@ -300,6 +301,22 @@ export function emberAuthLazy(
     }
     adminRevoke(...args: Parameters<AuthRpc["adminRevoke"]>) {
       return this.inner.adminRevoke(...args);
+    }
+    async reserve(...args: Parameters<AuthRpc["reserve"]>) {
+      return this.inner.reserve(...args);
+    }
+    async queryKey(...args: Parameters<AuthRpc["queryKey"]>) {
+      return this.inner.queryKey(...args);
+    }
+    async deliver(...args: Parameters<AuthRpc["deliver"]>) {
+      return this.inner.deliver(...args);
+    }
+    /** The full class's (the directory's, #217 c2: nothing at N = 1), with the running alarm the outbox wrap passes. */
+    [OWN_ALARM](): boolean {
+      return this.inner[OWN_ALARM]?.() === true;
+    }
+    override async alarm(info?: AlarmInvocationInfo, running?: number | null) {
+      return (this.inner.alarm as ((info?: AlarmInvocationInfo, running?: number | null) => Promise<void>) | undefined)?.call(this.inner, info, running);
     }
   }
   Object.defineProperty(Auth, "name", { value: "Auth" });

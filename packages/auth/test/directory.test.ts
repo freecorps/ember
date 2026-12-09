@@ -1,0 +1,192 @@
+/**
+ * #217 c2 in workerd (docs/design/auth-sharding.md §5, §18 c2 row): the uniqueness directory on 4 real Auth shards of
+ * `AUTH_SHARDS` under the internal `testShards` flag (test/worker.ts).
+ *
+ * - concurrent sign-ups for one email on every shard: exactly one winner, its entry confirmed with its row as owner;
+ * - an abort releases at once: the request's end cancels its grant, and the home's alarm delivers the cancel;
+ * - a crash between grant and commit (`ctx.abort()`) leaves a pending entry that D's check clears;
+ * - the queue re-sends a confirm D refused once;
+ * - the directory's RPCs are counted per operation under `auth` (§12);
+ * - at N = 1 (the flag at one shard) there is no directory: its RPCs are refused, no alarm is armed, no table exists.
+ */
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { importPlaceKey, place } from "../src/routing.ts";
+import { uncountedAuthStub } from "../src/stub.ts";
+import type { AuthRpc } from "../src/worker.ts";
+import { ORIGIN, rnd } from "./helpers.ts";
+import { DIRECTORY_DELIVER_HOOK, DIRECTORY_USER_HOOK, SHARDS_PLACE_KEY } from "./worker.ts";
+
+const N = 4;
+const bindings = env as unknown as Record<string, unknown>;
+const stub = (k: number) => uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, "AUTH_SHARDS", "auth", { shard: k });
+const hooks = globalThis as unknown as Record<symbol, unknown>;
+const COUNT_HOOK = Symbol.for("ember.singletonStub");
+afterEach(() => {
+  delete hooks[DIRECTORY_USER_HOOK];
+  delete hooks[DIRECTORY_DELIVER_HOOK];
+  delete hooks[COUNT_HOOK];
+});
+
+const dirOf = async (email: string) => (await place(await importPlaceKey(SHARDS_PLACE_KEY), `email:${email}`)) % N;
+/** An email whose directory shard is `d`. */
+async function emailAt(d: number): Promise<string> {
+  for (;;) {
+    const email = `${rnd()}@directory.test`;
+    if ((await dirOf(email)) === d) return email;
+  }
+}
+
+const signUp = (k: number, email: string, name = "S") =>
+  stub(k).handle(
+    new Request(`${ORIGIN}/api/auth/sign-up/email`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": String(k) },
+      body: JSON.stringify({ email, password: "password-123456", name }),
+    }),
+  );
+
+const sql = <T = Record<string, unknown>>(k: number, q: string, ...params: unknown[]): Promise<T[]> =>
+  runInDurableObject(stub(k), (_i, state) => state.storage.sql.exec(q, ...params).toArray() as T[]);
+const entry = async (email: string) => (await sql(await dirOf(email), `SELECT * FROM "_ember_auth_dir" WHERE "kind" = 'email' AND "key" = ?`, email))[0];
+/** Runs shard `k`'s alarm now, whatever time it was set for (its own alarms also run in real time). */
+const alarm = (k: number) => runDurableObjectAlarm(stub(k));
+
+/** Waits for `check` to pass: the shards' own alarms run the queues and checks in real time (a few seconds at most). */
+const eventually = (check: () => Promise<void>) => vi.waitFor(check, { timeout: 5000, interval: 50 });
+
+/** Waits until every shard's queues are empty (an earlier test's messages delivered). */
+const drained = () => eventually(async () => expect((await Promise.all([0, 1, 2, 3].map((k) => sql(k, `SELECT 1 FROM "_ember_auth_queue"`)))).flat()).toEqual([]));
+
+describe("the uniqueness directory at N = 4 (§5.2)", () => {
+  it("concurrent sign-ups for one email on every shard: exactly one winner", async () => {
+    const email = `race-${rnd()}@directory.test`;
+    const res = await Promise.all([0, 1, 2, 3].map((k) => signUp(k, email)));
+    const statuses = res.map((r) => r.status);
+    expect(statuses.filter((s) => s === 200)).toHaveLength(1);
+    expect(statuses.filter((s) => s !== 200).every((s) => s === 422)).toBe(true);
+    const winner = statuses.indexOf(200);
+    const { user } = (await res[winner]!.json()) as { user: { id: string } };
+    // The winner's confirm (or, co-located, its own transaction) makes the entry active, naming its row.
+    await eventually(async () => expect(await entry(email)).toMatchObject({ home: winner, owner: user.id, state: 2, disputed: 0 }));
+    const holders = await Promise.all([0, 1, 2, 3].map((k) => sql(k, `SELECT "id" FROM "user" WHERE "email" = ?`, email)));
+    expect(holders.map((h) => h.length)).toEqual([0, 1, 2, 3].map((k) => (k === winner ? 1 : 0)));
+  });
+
+  it("an abort releases at once: the home fences and cancels its grant, and its alarm delivers the cancel", async () => {
+    const d = 1;
+    const h = 2;
+    const email = await emailAt(d);
+    hooks[DIRECTORY_USER_HOOK] = (u: { name?: string }) => {
+      if (u.name === "abort") throw new Error("the request aborts after its grant");
+    };
+    const res = await signUp(h, email, "abort");
+    expect(res.status).not.toBe(200);
+    expect(await sql(h, `SELECT "state" FROM "_ember_auth_req_grants" WHERE "key" = ?`, email)).toEqual([{ state: "f" }]);
+    expect(await sql(d, `SELECT 1 FROM "_ember_auth_dir_seen" WHERE "key" = ?`, email)).toHaveLength(1); // D granted it
+    // Within `eventually`'s 5 s: the cancel cleared it, not D's check of a pending entry, which waits 30 s.
+    await eventually(async () => expect(await entry(email)).toBeUndefined());
+    expect((await signUp(3, email)).status).toBe(200);
+  });
+
+  it("a crash between grant and commit (ctx.abort) leaves an entry that D's check clears", async () => {
+    const d = 3;
+    const h = 0;
+    const email = await emailAt(d);
+    let reset: ((reason: string) => void) | undefined;
+    await runInDurableObject(stub(h), (_i, state) => void (reset = (reason) => state.abort(reason)));
+    // The request stops between its grant and its commit, inside Better Auth's create, and the object is reset there
+    // (from inside: the input gate stays shut while the transaction is open, D-b7). Nothing after the reset runs.
+    hooks[DIRECTORY_USER_HOOK] = (u: { name?: string }) => {
+      if (u.name !== "crash") return undefined;
+      try {
+        reset?.("crash between grant and commit");
+      } catch {
+        // `abort()` throws to unwind the caller; the object is already reset.
+      }
+      return new Promise<never>(() => {});
+    };
+    expect(await signUp(h, email, "crash").then((r) => r.status, (e: unknown) => e)).toBeInstanceOf(Error);
+    delete hooks[DIRECTORY_USER_HOOK];
+    // The grant was recorded; the request's end never ran (no fence, no cancel); D holds a pending entry.
+    expect(await sql(h, `SELECT "state" FROM "_ember_auth_req_grants" WHERE "key" = ?`, email)).toEqual([{ state: "g" }]);
+    const pending = (await entry(email))!;
+    expect(pending).toMatchObject({ home: h, state: 1 });
+    // The grant armed D's check for the entry's timeout: D's alarm is exactly its next due work (the oldest pending
+    // entry's timeout, this one's included, or a queue head; no dispute), not earlier.
+    const armed = await runInDurableObject(stub(d), (_i, state) => state.storage.getAlarm());
+    const [pendingDue] = await sql(d, `SELECT MIN("at") + 30000 AS at FROM "_ember_auth_dir" WHERE "state" = 1`);
+    const [queueDue] = await sql(d, `SELECT MIN("next_at") AS at FROM "_ember_auth_queue"`);
+    expect(await sql(d, `SELECT 1 FROM "_ember_auth_dir" WHERE "disputed" = 1`)).toEqual([]);
+    expect(armed).toBe(Math.min(...[pendingDue?.at, queueDue?.at].filter((x) => x !== null && x !== undefined).map(Number)));
+    // Another sign-up meanwhile is refused: a pending entry is not disputed (B14).
+    expect((await signUp(1, email)).status).toBe(422);
+    // 30 s later D asks the holder (the entry's age and running the alarm now stand in for the wait); the holder fences
+    // the grant and answers free.
+    await sql(d, `UPDATE "_ember_auth_dir" SET "at" = "at" - 31000 WHERE "key" = ?`, email);
+    await alarm(d);
+    await eventually(async () => expect(await entry(email)).toBeUndefined());
+    expect(await sql(h, `SELECT "state" FROM "_ember_auth_req_grants" WHERE "key" = ?`, email)).toEqual([{ state: "f" }]);
+    expect((await signUp(1, email)).status).toBe(200);
+  });
+
+  it("the queue re-sends a confirm D refused once", async () => {
+    const d = 2;
+    const h = 1;
+    const email = await emailAt(d);
+    let refusals = 0;
+    // Only this key's confirm (an earlier test's queue may still be draining on these shards).
+    hooks[DIRECTORY_DELIVER_HOOK] = (m: { source: number; batch: Array<{ msg: { t: string; key?: string } }> }) => {
+      if (m.source === h && m.batch.some((x) => x.msg.t === "confirm" && x.msg.key === email) && refusals++ === 0) throw new Error("D is unavailable");
+    };
+    const res = await signUp(h, email);
+    expect(res.status).toBe(200);
+    const { user } = (await res.json()) as { user: { id: string } };
+    // The first delivery is refused: the row stays at the head of the pair, backed off, its alarm re-armed.
+    const head = () => sql<{ attempts: number; msg: string }>(h, `SELECT "attempts", "msg" FROM "_ember_auth_queue" WHERE "target" = ?`, d);
+    await eventually(async () => expect((await head())[0]?.attempts).toBe(1));
+    expect(JSON.parse((await head())[0]!.msg)).toMatchObject({ t: "confirm", kind: "email", key: email, home: h, owner: user.id });
+    expect((await entry(email))?.state).toBe(1);
+    expect(await runInDurableObject(stub(h), (_i, state) => state.storage.getAlarm())).not.toBeNull();
+    // After its backoff (1 s) the alarm re-sends it, and D activates the entry with the owner.
+    await eventually(async () => expect(await entry(email)).toMatchObject({ home: h, state: 2, owner: user.id }));
+    expect(refusals).toBe(2);
+    expect(await head()).toEqual([]);
+  });
+
+  it("the directory's RPCs are counted per operation under auth (§12)", async () => {
+    await drained();
+    const seen: unknown[][] = [];
+    Object.defineProperty(hooks, COUNT_HOOK, { value: (...a: unknown[]) => void seen.push(a), configurable: true, writable: true });
+    const d = 0;
+    const h = 3;
+    const email = await emailAt(d);
+    expect((await signUp(h, email)).status).toBe(200);
+    await eventually(async () => expect((await entry(email))?.state).toBe(2));
+    expect(seen).toEqual([["auth", "reserve"], ["auth", "deliver"]]);
+  });
+});
+
+describe("N = 1: no directory (byte-identical to the flag off)", () => {
+  it("refuses the directory's RPCs, arms no alarm and has none of its tables", async () => {
+    const s = uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, "AUTH_SHARDS_N1", `n1-${rnd()}`);
+    const res = await s.handle(
+      new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN }, body: JSON.stringify({ email: `${rnd()}@n1.test`, password: "password-123456", name: "S" }) }),
+    );
+    expect(res.status).toBe(200);
+    const state = await runInDurableObject(s, async (i, st) => {
+      const a = i as unknown as AuthRpc;
+      const refusal = (p: Promise<unknown>) => p.then(() => "answered", (e: unknown) => (e instanceof Error ? e.name : String(e)));
+      return {
+        refusals: [
+          await refusal(a.reserve({ kind: "email", key: "x@n1.test", home: 0, r: "r", owner: null, sentAt: Date.now() })),
+          await refusal(a.queryKey({ kind: "email", key: "x@n1.test", r: "r" })),
+          await refusal(a.deliver({ source: 1, batch: [] })),
+        ],
+        alarm: await st.storage.getAlarm(),
+        tables: st.storage.sql.exec(`SELECT name FROM sqlite_master WHERE name LIKE '_ember_auth_dir%' OR name LIKE '_ember_auth_queue%' OR name IN ('_ember_auth_req_grants', '_ember_auth_bindings', 'sqlite_sequence')`).toArray(),
+      };
+    });
+    expect(state).toEqual({ refusals: ["AuthNotRoutable", "AuthNotRoutable", "AuthNotRoutable"], alarm: null, tables: [] });
+  });
+});

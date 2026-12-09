@@ -217,6 +217,13 @@ jobs:
           - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins" }
           # The refresh model check (docs/design/auth-refresh.md §8): Node, pure state machines, all seven jobs (each under 2 minutes) and every seeded bug.
           - { name: auth model, run: "bun run --cwd packages/auth test:model" }
+          # The uniqueness directory's model check (docs/design/auth-sharding.md §5.4, #217 c2): §5.4's jobs in rows each
+          # held under 2 minutes (packages/auth/test/directory-model/job.ts); the larger ones run weekly (model-check.yml).
+          - { name: "auth directory model, d1", run: "bun run --cwd packages/auth test:model:directory d1" }
+          - { name: "auth directory model, d2", run: "bun run --cwd packages/auth test:model:directory d2" }
+          - { name: "auth directory model, d3", run: "bun run --cwd packages/auth test:model:directory d3" }
+          - { name: "auth directory model, d4", run: "bun run --cwd packages/auth test:model:directory d4" }
+          - { name: "auth directory model, d5", run: "bun run --cwd packages/auth test:model:directory d5" }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup

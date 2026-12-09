@@ -364,12 +364,42 @@ for (const v of VARIANTS) {
 export const SHARDS_PLACE_KEY = "5a".repeat(32);
 const shardsFlag = { shards: 4, placeKey: SHARDS_PLACE_KEY, locationHint: "weur" };
 /** The test config with Ember's `apiKey` (D-71): at N > 1 one imported from `@better-auth/api-key` is refused. */
+/**
+ * #217 c2's workerd tests (test/directory.test.ts): a test may set `globalThis[DIRECTORY_USER_HOOK]` (run before a
+ * user row is created, between the request's grant and its commit) and `globalThis[DIRECTORY_DELIVER_HOOK]` (run
+ * before a shard applies a queue delivery, so it can refuse one). The Durable Objects share the tests' isolate.
+ */
+export const DIRECTORY_USER_HOOK = Symbol.for("ember.test.directoryUserHook");
+export const DIRECTORY_DELIVER_HOOK = Symbol.for("ember.test.directoryDeliverHook");
+const testHooks = globalThis as unknown as Record<symbol, ((a: unknown) => unknown) | undefined>;
 const shardsConfig = defineAuth((e) => {
   const c = resolveAuthConfig(config, e as Record<string, unknown>) as EmberAuthConfig;
-  return { ...c, plugins: (c.plugins ?? []).map((p) => (p.id === "api-key" ? emberApiKey({ enableSessionForAPIKeys: true }) : p)) };
+  const create = c.databaseHooks?.user?.create;
+  return {
+    ...c,
+    plugins: (c.plugins ?? []).map((p) => (p.id === "api-key" ? emberApiKey({ enableSessionForAPIKeys: true }) : p)),
+    databaseHooks: {
+      ...c.databaseHooks,
+      user: {
+        ...c.databaseHooks?.user,
+        create: {
+          ...create,
+          async before(user: never, ctx: never) {
+            await testHooks[DIRECTORY_USER_HOOK]?.(user);
+            return create?.before?.(user, ctx);
+          },
+        },
+      },
+    },
+  } as EmberAuthConfig;
 });
 export const shardsAuth = emberAuth(shardsConfig, withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true }, shardsFlag));
-export const ShardsAuth = shardsAuth.Auth;
+export class ShardsAuth extends shardsAuth.Auth {
+  override async deliver(m: Parameters<InstanceType<typeof shardsAuth.Auth>["deliver"]>[0]): Promise<number> {
+    await testHooks[DIRECTORY_DELIVER_HOOK]?.(m);
+    return super.deliver(m);
+  }
+}
 export const shardsLazy = emberAuthLazy(async () => ({ default: shardsConfig }), withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true, static: knownStatic }, shardsFlag));
 export const shardsN1Auth = emberAuth(config, withTestShards({ project: "acme", binding: "AUTH_SHARDS_N1" }, { shards: 1 }));
 export const ShardsN1Auth = shardsN1Auth.Auth;

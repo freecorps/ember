@@ -1,0 +1,12 @@
+{
+  "extends": "../../../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "../../.tsbuild/directory-model",
+    "rootDir": "../../..",
+    "lib": ["ES2023"],
+    "types": ["node"]
+  },
+  // The reservation model runs on the runtime's checker (#218), which this project compiles too: a reference to the
+  // runtime would be a cycle (the runtime references this package).
+  "include": [".", "../../../runtime/test/directory-model/checker.ts"]
+}

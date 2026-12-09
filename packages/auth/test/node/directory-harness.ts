@@ -1,0 +1,359 @@
+/**
+ * N in-process Auth shards on `node:sqlite` for the directory's tests (#217 c2, docs/design/auth-sharding.md §18 c2):
+ * each shard is a real `betterAuth` over Ember's DO SQLite adapter with c1's placement and c2's directory, and the
+ * shards talk through a transport that can lose, duplicate, delay or crash any RPC.
+ *
+ * - **D-b7, the input gate.** One gate per shard serializes its transactions (Better Auth's and the directory's) and
+ *   the RPCs it serves, as the DO does: a `reserve` or `query` never interleaves with an open transaction.
+ * - **A crash** drops the shard's memory (its requests in flight, their scopes) and keeps its SQLite: every call into
+ *   it throws until `restart`, which builds a new Better Auth and directory over the same database.
+ * - **The clock** is real time plus `clock.skew` (per shard), so the directory's deadlines run on real timers while a
+ *   test moves past the 30 s and 10 min marks at once.
+ * - **U1 and U2** (§5.3) are read from every shard's tables by `invariants()`; `step` hooks run them after every RPC
+ *   the transport delivers and every request that ends.
+ */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { passkey } from "@better-auth/passkey";
+import { sso } from "@better-auth/sso";
+import { stripe } from "@better-auth/stripe";
+import { betterAuth } from "better-auth";
+import { admin, anonymous, organization, phoneNumber, siwe, username } from "better-auth/plugins";
+import Stripe from "stripe";
+import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adapter.ts";
+import { migrate, tableSpecs, type SqlLike } from "../../src/ddl.ts";
+import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
+import { resolveAuthOptions } from "../../src/options.ts";
+import { importPlaceKey, place } from "../../src/routing.ts";
+import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
+import { createPlacement } from "../../src/shards/placement.ts";
+import { QUEUE_DDL } from "../../src/shards/queues.ts";
+import { bodyKeys, createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
+
+export const KEY = "0f".repeat(32);
+const SECRET = "directory-secret-directory-secret-directory-0123456789";
+export const ORIGIN = "https://app.example";
+
+/** A per-shard async mutex: the DO's input gate as far as these tests need it (D-b7). */
+class Gate {
+  #tail: Promise<unknown> = Promise.resolve();
+  run<R>(fn: () => R | Promise<R>): Promise<R> {
+    const next = this.#tail.then(fn);
+    this.#tail = next.catch(() => undefined);
+    return next;
+  }
+}
+
+export class Crashed extends Error {
+  constructor(shard: number) {
+    super(`auth shard ${shard} crashed`);
+  }
+}
+
+function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: (q: string) => string = (q) => q) {
+  const db = new DatabaseSync(":memory:");
+  const bind = (v: unknown): SQLInputValue => (v instanceof ArrayBuffer ? new Uint8Array(v) : typeof v === "boolean" ? (v ? 1 : 0) : v instanceof Date ? v.getTime() : v === undefined ? null : (v as SQLInputValue));
+  const run = (q: string, params: unknown[]) => {
+    if (isDown()) throw new Crashed(self);
+    const st = db.prepare(mutate(q));
+    if (st.columns().length) return { rows: st.all(...params.map(bind)) as Record<string, unknown>[], changes: 0 };
+    const r = st.run(...params.map(bind));
+    return { rows: [], changes: Number(r.changes) };
+  };
+  const sql: SqlLike = {
+    exec(q, ...params) {
+      const { rows } = run(q, params);
+      return { toArray: () => rows };
+    },
+  };
+  /** Reads for the invariants: they see the database even while the shard is down. */
+  const peek = (q: string, ...params: unknown[]) => db.prepare(q).all(...params.map(bind)) as Record<string, unknown>[];
+  // Nesting is per async context: another request's transaction waits for the gate, it never nests in this one.
+  const open = new AsyncLocalStorage<true>();
+  let names = 0;
+  const savepoint = async <R>(fn: () => Promise<R>): Promise<R> => {
+    if (isDown()) throw new Crashed(self);
+    const name = `sp${++names}`;
+    db.exec(`SAVEPOINT ${name}`);
+    try {
+      const r = await open.run(true, fn);
+      if (isDown()) throw new Crashed(self);
+      db.exec(`RELEASE ${name}`);
+      return r;
+    } catch (e) {
+      db.exec(`ROLLBACK TO ${name}`);
+      db.exec(`RELEASE ${name}`);
+      throw e;
+    }
+  };
+  const executor: SqlExecutor = {
+    exec: (q: string, params: SqlValue[]) => {
+      const { rows, changes } = run(q, params);
+      return { rows, rowsWritten: changes, changes };
+    },
+    reportsChanges: true,
+    // Better Auth's transaction holds the shard's gate (an outer one only: a nested call is a savepoint inside it).
+    transaction: (fn) => (open.getStore() ? savepoint(() => fn(executor)) : gate.run(() => savepoint(() => fn(executor)))),
+  };
+  /** The directory's transactions: synchronous SQL under the gate. */
+  const tx = <R>(fn: () => R): Promise<R> =>
+    gate.run(() => {
+      if (isDown()) throw new Crashed(self);
+      db.exec("BEGIN");
+      try {
+        const r = fn();
+        db.exec("COMMIT");
+        return r;
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    });
+  return { db, sql, peek, executor, tx };
+}
+
+export type Op = "reserve" | "queryKey" | "deliver";
+/** What the transport does with one call: drop it, lose its answer after it ran, run it twice, or hold it. */
+export type Fault = "loss" | "lose-answer" | "duplicate" | { delay: number };
+export interface Call {
+  from: number;
+  to: number;
+  op: Op;
+  arg: Record<string, unknown>;
+}
+
+export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+const noop = async () => {};
+export const pluginsConfig = (extra: Partial<EmberAuthConfig> = {}): EmberAuthConfig =>
+  defineAuth({
+    emailAndPassword: { enabled: true },
+    rateLimit: { enabled: false },
+    plugins: [
+      organization({ async sendInvitationEmail() {} }),
+      admin(),
+      anonymous(),
+      username(),
+      phoneNumber({ sendOTP: noop }),
+      siwe({ domain: "example.com", getNonce: async () => "nonce", verifyMessage: async () => true }),
+      passkey(),
+      sso(),
+      stripe({ stripeClient: new Stripe("sk_test_ember_fake"), stripeWebhookSecret: "whsec_fake", createCustomerOnSignUp: false, subscription: { enabled: true, plans: [] } }),
+    ],
+    ...extra,
+  }) as EmberAuthConfig;
+
+/** The endpoints the tests call, typed loosely (the inferred type of this config omits the plugins'). */
+export type Endpoint = ((input?: unknown) => Promise<any>) & { path?: string };
+
+export interface Shard {
+  self: number;
+  auth: ReturnType<typeof betterAuth>;
+  api: Record<string, Endpoint>;
+  dir: Directory;
+  store: ReturnType<typeof sqlite>;
+  /** The alarm the directory asked for, or null. */
+  alarmAt: number | null;
+}
+
+export interface Cluster {
+  n: number;
+  shards: Shard[];
+  keys: KeySpec[];
+  clock: { skew: number[] };
+  /** Decides each call's fault (none: delivered as is). */
+  fault: (c: Call) => Fault | undefined;
+  /** Every call the transport saw, with its outcome. */
+  log: Array<Call & { outcome: "ok" | "lost" | "answer-lost" | "down" | "error" }>;
+  down: Set<number>;
+  /** The directory shard of a key. */
+  dirOf(kind: string, key: string): Promise<number>;
+  /** Calls endpoint `name` on shard `i` as `Auth.api` does: its body's keys reserved first (§4.2, c2-1). */
+  call(i: number, name: string, input: unknown): Promise<any>;
+  /** Runs `fn` on shard `i` in a reservation scope for `wanted` (the import's path). */
+  inRequest<R>(i: number, wanted: Array<{ kind: string; key: string; owner?: string }>, fn: (s: Shard) => Promise<R>): Promise<R>;
+  /** Runs every shard's alarm that is due (or all of them), as many rounds as asked. */
+  alarms(o?: { rounds?: number; all?: boolean }): Promise<void>;
+  crash(i: number): void;
+  restart(i: number): Promise<void>;
+  /** U1 and U2 over every shard's tables (§5.3); throws with the first violation. */
+  invariants(): void;
+  /** D's entry for a key, read at its directory shard. */
+  entry(kind: string, key: string): Promise<Record<string, unknown> | undefined>;
+  now(i: number): number;
+}
+
+export async function cluster(n: number, o: { config?: EmberAuthConfig; checkEveryStep?: boolean; /** A seeded bug: rewrites each commit-trigger statement. */ mutateTrigger?: (stmt: string) => string; /** A seeded bug: rewrites each statement the shards run. */ mutateSql?: (q: string) => string } = {}): Promise<Cluster> {
+  const cfg = o.config ?? pluginsConfig();
+  const placeKey = importPlaceKey(KEY);
+  const k = await placeKey;
+  const c: Cluster = {
+    n,
+    shards: [],
+    keys: [],
+    clock: { skew: Array.from({ length: n }, () => 0) },
+    fault: () => undefined,
+    log: [],
+    down: new Set(),
+    dirOf: async (kind, key) => (await place(k, `${kind}:${key}`)) % n,
+    call: async (i, name, input) => {
+      const s = live(i);
+      const fn = s.api[name];
+      if (!fn) throw new Error(`no endpoint ${name}`);
+      const body = (input as { body?: unknown } | undefined)?.body;
+      try {
+        return await s.dir.inRequest(typeof fn.path === "string" ? bodyKeys(fn.path, body) : [], () => fn(input));
+      } finally {
+        step();
+      }
+    },
+    inRequest: async (i, wanted, fn) => {
+      const s = live(i);
+      try {
+        return await s.dir.inRequest(wanted, () => fn(s));
+      } finally {
+        step();
+      }
+    },
+    alarms: async (a = {}) => {
+      for (let round = 0; round < (a.rounds ?? 1); round++) {
+        await Promise.all(
+          c.shards.map(async (s) => {
+            if (c.down.has(s.self) || (!a.all && (s.alarmAt === null || s.alarmAt > c.now(s.self)))) return;
+            s.alarmAt = null;
+            await s.dir.alarm();
+          }),
+        );
+        step();
+      }
+    },
+    crash: (i) => void c.down.add(i),
+    restart: async (i) => {
+      c.down.delete(i);
+      c.shards[i] = await build(i, c.shards[i]!.store);
+    },
+    invariants: () => invariants(c),
+    entry: async (kind, key) => c.shards[await c.dirOf(kind, key)]!.store.peek(`SELECT * FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key)[0],
+    now: (i) => Date.now() + c.clock.skew[i]!,
+  };
+  const step = () => {
+    if (o.checkEveryStep !== false) c.invariants();
+  };
+  const live = (i: number) => {
+    if (c.down.has(i)) throw new Crashed(i);
+    return c.shards[i]!;
+  };
+
+  /** The transport: shard `from`'s stub for `to`, through the fault plan, with structured-clone arguments. */
+  const stub = (from: number, to: number): DirectoryRpc => {
+    const via = <A extends object, R>(op: Op, arg: A, handle: (s: Shard, a: A) => Promise<R>): Promise<R> => {
+      const call = { from, to, op, arg: structuredClone(arg) as Record<string, unknown> };
+      const f = c.fault(call);
+      const deliver = async () => {
+        if (c.down.has(to) || c.down.has(from)) throw new Crashed(c.down.has(to) ? to : from);
+        const r = await handle(c.shards[to]!, structuredClone(arg));
+        step();
+        return structuredClone(r);
+      };
+      const record = (outcome: Cluster["log"][number]["outcome"]) => void c.log.push({ ...call, outcome });
+      return (async () => {
+        try {
+          if (f === "loss") throw new Error("lost in the network");
+          if (typeof f === "object") await sleep(f.delay);
+          const r = await deliver();
+          if (f === "duplicate") await deliver().catch(() => undefined);
+          if (f === "lose-answer") throw new Error("the answer was lost");
+          record("ok");
+          return r;
+        } catch (e) {
+          record(f === "loss" ? "lost" : f === "lose-answer" ? "answer-lost" : e instanceof Crashed ? "down" : "error");
+          throw e;
+        }
+      })();
+    };
+    return {
+      reserve: (m) => via("reserve", m, (s, a) => s.dir.reserve(a)),
+      queryKey: (m) => via("queryKey", m, (s, a) => s.dir.queryKey(a)),
+      deliver: (m) => via("deliver", m, (s, a) => s.dir.deliver(a)),
+    };
+  };
+
+  async function build(self: number, prior?: ReturnType<typeof sqlite>): Promise<Shard> {
+    const gate = new Gate();
+    const store = prior ?? sqlite(() => c.down.has(self), self, gate, o.mutateSql);
+    const placement = createPlacement({ n, self, placeKey: () => placeKey });
+    let dir: Directory | undefined;
+    const options = resolveAuthOptions(cfg, {
+      project: "acme",
+      secret: SECRET,
+      baseURL: ORIGIN,
+      database: doSqliteAdapter(store.executor, {
+        placement,
+        directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) },
+      }),
+      shards: placement,
+    });
+    const specs = tableSpecs(options);
+    const shard = { self, store, alarmAt: null } as Shard;
+    dir = createDirectory({
+      n,
+      self,
+      placeKey: () => placeKey,
+      sql: store.sql,
+      tx: store.tx,
+      now: () => c.now(self),
+      stub: (to) => stub(self, to),
+      specs,
+      arm: async (at) => {
+        if (shard.alarmAt === null || at < shard.alarmAt) shard.alarmAt = at;
+      },
+      genericDuplicates: false,
+    });
+    if (!prior) {
+      migrate(store.sql, options);
+      store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
+      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(specs, self).map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
+    }
+    if (!c.keys.length) c.keys = keySpecsOf(specs);
+    const auth = betterAuth(options);
+    return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir });
+  }
+
+  for (let i = 0; i < n; i++) c.shards.push(await build(i));
+  return c;
+}
+
+/**
+ * §5.3's invariants over the whole cluster, read straight from each shard's SQLite:
+ * - every row that holds a directory key has its binding (the commit triggers' promise);
+ * - **U1**: at most one home holds K;
+ * - **U2**: a home that holds K with binding b is named by D's entry as `(home, req) = (h, b)`, pending or active, and
+ *   an active entry's `owner` is the holder's row id.
+ */
+export function invariants(c: Cluster): void {
+  const holders = new Map<string, Array<{ home: number; owner: string; bid: string }>>();
+  for (const s of c.shards) {
+    for (const spec of c.keys) {
+      for (const row of s.store.peek(`SELECT * FROM "${spec.table}"`)) {
+        const key = keyOf(spec, row);
+        if (key === null) continue;
+        const b = s.store.peek(`SELECT "owner", "bid" FROM "_ember_auth_bindings" WHERE "kind" = ? AND "key" = ?`, spec.kind, key)[0];
+        if (!b || b.owner !== row.id) throw new Error(`shard ${s.self}: ${spec.kind} ${JSON.stringify(key)} of row ${String(row.id)} has no binding of its own`);
+        const k = `${spec.kind}\u0000${key}`;
+        holders.set(k, [...(holders.get(k) ?? []), { home: s.self, owner: String(row.id), bid: String(b.bid) }]);
+      }
+    }
+  }
+  for (const [k, hs] of holders) {
+    const [kind, key] = k.split("\u0000") as [string, string];
+    if (hs.length > 1) throw new Error(`U1: ${kind} ${JSON.stringify(key)} is held by ${hs.length} rows (${hs.map((h) => `shard ${h.home}`).join(", ")})`);
+    const h = hs[0]!;
+    const d = c.shards.find((s) => s.store.peek(`SELECT 1 FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key).length);
+    const e = d?.store.peek(`SELECT * FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key)[0];
+    if (!e || e.home !== h.home || e.req !== h.bid) throw new Error(`U2: shard ${h.home} holds ${kind} ${JSON.stringify(key)} with binding ${h.bid}, the entry names ${e ? `shard ${String(e.home)}, ${String(e.req)}` : "nothing"}`);
+    if (e.state === 2 && e.owner !== h.owner) throw new Error(`U2: the active entry of ${kind} ${JSON.stringify(key)} names owner ${String(e.owner)}, the holder's row is ${h.owner}`);
+  }
+}
+
+/** A shard whose directory is not `d` (and, given `not`, none of those either). */
+export const homeOtherThan = (n: number, d: number, not: number[] = []) => [...Array(n).keys()].find((i) => i !== d && !not.includes(i))!;

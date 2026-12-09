@@ -4,6 +4,8 @@ import { env } from "cloudflare:workers";
 import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
 import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
+import { withTestShards } from "../../src/shards/flag.ts";
+import { emberAuthLazy } from "../../src/lazy.ts";
 import { emberAuth } from "../../src/worker.ts";
 import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN } from "./auth.config.ts";
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
@@ -23,6 +25,60 @@ const outbox = authOutbox({ shard: SHARD, fn: "users:sync", journalGraceMs: 500,
 // The feed (#217 b2) on, behind the internal test flag: `feed.test.ts` runs the plugins' rows of §3.1's table.
 export const auth = emberAuth(authConfig, withInternalRefreshForTests({ project: "plug", strictHashing: true, apiKeys: true, onUserChange: outbox.onUserChange }));
 export const Auth = outbox.wrap(auth.Auth);
+
+/**
+ * #217 c2, review A-2: Auth shards (N = 2, the `testShards` flag) wrapped by `authOutbox`, as D-c16 runs them with
+ * profile sync on. The outbox's drain moves the alarm first, then the uniqueness directory's alarm runs: the alarm the
+ * handler leaves is recorded at its end (`directoryOutboxAlarms`), before workerd can fire the next one.
+ */
+export const shardsOutbox = authOutbox({ shard: SHARD, fn: "users:sync", batch: 2, journalGraceMs: 500, backoffBaseMs: 20, backoffMaxMs: 100 });
+const shardsSettings = (binding: string) => withTestShards({ project: "plug-shards", binding, onUserChange: shardsOutbox.onUserChange }, { shards: 2, placeKey: "5a".repeat(32) });
+const shardsOutboxAuth = emberAuth({ emailAndPassword: { enabled: true } }, shardsSettings("AUTH_SHARDS_OUTBOX"));
+// The same through `emberAuthLazy`, as the generated Worker entry builds it: its `Auth` forwards the alarm to the full class.
+const shardsOutboxLazy = emberAuthLazy(async () => ({ default: { emailAndPassword: { enabled: true } } }), shardsSettings("AUTH_SHARDS_OUTBOX_LAZY"), () => import("../../src/worker.ts"));
+export const directoryOutboxAlarms: Array<{ at: number | null; endedAt: number }> = [];
+/** The outbox-wrapped class, recording the alarm its handler leaves. */
+const recording = <C extends abstract new (...args: any[]) => { ctx: DurableObjectState }>(Base: C) => {
+  abstract class Recording extends Base {
+    async alarm(info?: AlarmInvocationInfo): Promise<void> {
+      // The outbox wrap's alarm (it calls the Auth class's own after its drain).
+      await ((Base.prototype as { alarm(i?: AlarmInvocationInfo): Promise<void> }).alarm).call(this, info);
+      directoryOutboxAlarms.push({ at: await this.ctx.storage.getAlarm(), endedAt: Date.now() });
+    }
+  }
+  return Recording;
+};
+export const ShardsOutboxAuth = recording(shardsOutbox.wrap(shardsOutboxAuth.Auth) as unknown as abstract new (...args: any[]) => { ctx: DurableObjectState }) as unknown as typeof shardsOutboxAuth.Auth;
+export const ShardsOutboxLazyAuth = recording(shardsOutbox.wrap(shardsOutboxLazy.Auth) as unknown as abstract new (...args: any[]) => { ctx: DurableObjectState }) as unknown as typeof shardsOutboxLazy.Auth;
+
+/**
+ * Gitar r4853775695: Auth shards (N = 2) whose profile hook records the change and never sets the alarm (an app's own
+ * hook, or the outbox's while it is disabled). A test holds the home's `queryKey` (`globalThis[HOOK_ALARM_GATE]`) so
+ * shard 0's alarm waits in D's check while a user change on shard 0 runs the hook; the alarm each handler leaves is
+ * recorded at its end (`hookAlarms`).
+ */
+export const HOOK_ALARM_GATE = Symbol.for("ember.test.hookAlarmGate");
+export const HOOK_PLACE_KEY = "5a".repeat(32);
+export const hookEvents: string[] = [];
+export const hookAlarms: Array<{ at: number | null; endedAt: number; hooked: boolean }> = [];
+const gateOf = () => (globalThis as unknown as Record<symbol, { started: boolean; wait: Promise<void> } | undefined>)[HOOK_ALARM_GATE];
+const shardsHook = emberAuth({ emailAndPassword: { enabled: true }, baseURL: "http://localhost", trustedOrigins: ["http://localhost"] }, withTestShards({ project: "plug-hook", binding: "AUTH_SHARDS_HOOK", onUserChange: (event) => void hookEvents.push(event) }, { shards: 2, placeKey: HOOK_PLACE_KEY }));
+export class ShardsHookAuth extends shardsHook.Auth {
+  override async queryKey(m: Parameters<InstanceType<typeof shardsHook.Auth>["queryKey"]>[0]) {
+    const gate = gateOf();
+    if (gate) {
+      gate.started = true;
+      await gate.wait;
+    }
+    return super.queryKey(m);
+  }
+  /** Records the alarm each handler leaves, and whether the hook ran during it. */
+  override async alarm(info?: AlarmInvocationInfo): Promise<void> {
+    const events = hookEvents.length;
+    await (super.alarm as (i?: AlarmInvocationInfo) => Promise<void>).call(this, info);
+    hookAlarms.push({ at: await this.ctx.storage.getAlarm(), endedAt: Date.now(), hooked: hookEvents.length > events });
+  }
+}
 
 const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);

@@ -53,11 +53,18 @@
 //             while age + skew < tomb, provided `sentAt` is fixed when the request id is drawn and every re-send of
 //             that id carries it (the job "remote 2/0/1 clock all" failed with re-sends stamped at the current time).
 //
-// Run: `bun docs/spikes/auth-sharding/reservation-model.ts [--seeded | --job <label>]` (prints each job's statistics
-// and each seeded bug's counterexample; exits non-zero if a correct job fails or a seeded bug is not caught). Run one
-// job per heavy-lock acquisition (AGENTS.md): `--job` selects it.
+// Fairness assumed (review A-3): D's check of a due entry (a pending one past its timeout, or a disputed one) may fire
+// at any time, whatever other entries are due. The code provides it in `reservations.ts`'s alarm (`CHECK_PAGE`,
+// `CHECK_PAGES`, `CHECK_HOMES`): due entries oldest first, the homes asked in parallel, and a home that fails skipped
+// for the rest of the round, so a down shard's entries never hide a reachable home's. No home stays down here (a
+// crash loses its memory and it answers again at once): the entries of a home that does are checked when it is back.
+//
+// Run: `bun packages/auth/test/directory-model/reservation-model.ts [--seeded | --job <label>]` (prints each job's
+// statistics and each seeded bug's counterexample; exits non-zero if a correct job fails or a seeded bug is not caught).
+// Run one job per heavy-lock acquisition (AGENTS.md): `--job` selects it. CI runs the jobs in rows (`job.ts`); the
+// multi-key creates are the third scenario, in `multi-model.ts`. (Moved from docs/spikes/auth-sharding in #217 c2.)
 
-import { check, formatStats, Violation, type Model, type Step } from "../../../packages/runtime/test/directory-model/checker.ts";
+import { check, formatStats, Violation, type Model, type Step } from "../../../runtime/test/directory-model/checker.ts";
 
 type Ph = 0 | 1 | 2 | 3; // idle, reserving, granted (transaction running), conflicted
 type MsgT = "reserve" | "grant" | "conflict" | "confirm" | "cancel" | "release" | "query" | "held" | "free";
@@ -119,6 +126,8 @@ export interface Bounds {
   timely?: boolean;
   /** No exogenous abort (only a fenced grant aborts), and every quiescent state must have A's row committed. */
   mustCommit?: boolean;
+  /** Safety only, with the checker's sleep-set partial-order reduction over the steps' channels (no liveness pass). */
+  por?: boolean;
 }
 // The target bounds: two creates per home (a delete and a re-create), two reserve attempts per create, one loss, one
 // duplicate and one crash per trace. They exceed the 5M-state budget, so the run checks the JOBS below (design note
@@ -134,9 +143,10 @@ export const JOBS: Array<{ scenario: Scenario; label: string; bounds: Bounds }> 
   { scenario: "remote", label: "remote 2/1/1 all", bounds: { createsA: 2, createsB: 1, tries: 1, ...ALL } },
   // The class that found revision 1's bug and the reviews' ones: a duplicate, a delete and re-create, and a retry,
   // on one home, against a competitor. B makes one create; no loss or crash.
-  { scenario: "remote", label: "remote 2/1/2 dup", bounds: { createsA: 2, createsB: 1, tries: 2, losses: 0, dups: 1, crashes: 0 } },
+  // Over the 5M budget with liveness (§5.4): checked for safety with partial-order reduction (c2), weekly.
+  { scenario: "remote", label: "remote 2/1/2 dup", bounds: { createsA: 2, createsB: 1, tries: 2, losses: 0, dups: 1, crashes: 0, por: true } },
   // Symmetric bounds: A and B are interchangeable in "remote", and the canonical form orders them.
-  { scenario: "remote", label: "remote 2/2/1 dup", bounds: { createsA: 2, createsB: 2, tries: 1, losses: 0, dups: 1, crashes: 0 } },
+  { scenario: "remote", label: "remote 2/2/1 dup", bounds: { createsA: 2, createsB: 2, tries: 1, losses: 0, dups: 1, crashes: 0, por: true } },
   // The same class with no competitor: A's re-create conflicts with its own old entry until the release lands, so it
   // retries, and a duplicate of any message can arrive late. Kept small so it fits when "remote 2/1/2 dup" does not.
   { scenario: "remote", label: "remote 2/0/2 dup", bounds: { createsA: 2, createsB: 0, tries: 2, losses: 0, dups: 1, crashes: 0 } },
@@ -191,7 +201,8 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
   const oldProtocol = bug === "reservation-in-transaction";
   // Symmetry reduction: only where A and B are interchangeable (remote, equal bounds) and for the correct protocol
   // (seeded runs keep their traces readable: a trace shows canonical states, which a swap would relabel).
-  const symmetric = !colo && bounds.createsA === bounds.createsB && !bug;
+  // Never with `por`: the canonical form does not rename step labels, which the sleep sets compare.
+  const symmetric = !colo && bounds.createsA === bounds.createsB && !bug && !bounds.por;
   const reruns = bounds.reruns ?? 0;
   const clk = bounds.clock;
   /** The reserve(s) a home sends: one per clock skew the sender may have (only with the clock). */
@@ -203,7 +214,12 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
 
   const steps = (s: State): Step<State>[] => {
     const out: Step<State>[] = [];
-    const push = (label: string, actor: string, kind: "progress" | "fault", next: State) => out.push({ label, actor, chans: ["*"], kind, next });
+    // Channels (partial-order reduction, `por`): messages travel per destination (`toD`, `toA`, `toB`); `dir` is D's
+    // entry (A writes it in "colo"); `home:<h>` a home's own state when another actor writes it (a lost outbox row);
+    // the fault budgets are shared counters. Without `por` the checker ignores them.
+    const push = (label: string, actor: string, kind: "progress" | "fault", next: State, chans: readonly string[] = ["*"]) => out.push({ label, actor, chans, kind, next });
+    const to = (h: number) => (h === A ? "toA" : "toB");
+    const D_CHANS = (h: number) => (bounds.timely ? ["*"] : ["dir", "toD", to(h)]);
 
     for (const h of [A, B]) {
       const me = s.homes[h]!;
@@ -234,7 +250,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
             const v = clone(n);
             v.net.push(m);
             v.homes[h]!.s0 = m.s ?? 0;
-            push(`${name(h)} reserves r${x.r}${m.s !== undefined ? ` sentAt ${m.s}` : ""} (create ${x.creates}, before its transaction)`, name(h), "progress", v);
+            push(`${name(h)} reserves r${x.r}${m.s !== undefined ? ` sentAt ${m.s}` : ""} (create ${x.creates}, before its transaction)`, name(h), "progress", v, ["toD", `home:${h}`]);
           }
         } else {
           // Co-located: the entry and the row in one local transaction.
@@ -244,11 +260,11 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
             n.dir = { st: 2, home: h, req: r, ver: r, disputed: false, seen: n.dir.seen, owner: ownerOf(r, 0), seenAt: n.dir.seenAt };
             x.row = r;
             x.rowOwn = ownerOf(r, 0);
-            push(`${name(h)} creates b${r} locally (entry + row, one transaction)`, name(h), "progress", n);
+            push(`${name(h)} creates b${r} locally (entry + row, one transaction)`, name(h), "progress", n, ["dir", `home:${h}`]);
           } else {
             // A conflict: the user sees "already exists"; mark an active entry disputed so D asks its holder.
             if (n.dir.home !== h && n.dir.st === 2) n.dir.disputed = true;
-            push(`${name(h)} create refused locally (entry held by ${name(n.dir.home)})`, name(h), "progress", n);
+            push(`${name(h)} create refused locally (entry held by ${name(n.dir.home)})`, name(h), "progress", n, ["dir", `home:${h}`]);
           }
         }
       }
@@ -260,14 +276,14 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
         for (const m of again) {
           const n = clone(s);
           n.net.push(m);
-          push(`${name(h)} re-sends reserve r${me.r}${m.s !== undefined ? ` sentAt ${m.s}` : ""}`, name(h), "progress", n);
+          push(`${name(h)} re-sends reserve r${me.r}${m.s !== undefined ? ` sentAt ${m.s}` : ""}`, name(h), "progress", n, ["toD", to(h), `home:${h}`]);
         }
       }
       // After a conflict (or a stale answer): retry with a NEW request id, or give up.
       if (me.ph === 3) {
         const g = clone(s);
         g.homes[h]!.ph = 0;
-        push(`${name(h)} gives up (already exists, or AUTH_BUSY after a stale answer)`, name(h), "progress", g);
+        push(`${name(h)} gives up (already exists, or AUTH_BUSY after a stale answer)`, name(h), "progress", g, [`home:${h}`]);
         if (me.tries < bounds.tries) {
           const n = clone(s);
           const x = n.homes[h]!;
@@ -281,7 +297,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
             const v = clone(n);
             v.net.push(m);
             v.homes[h]!.s0 = m.s ?? 0;
-            push(`${name(h)} retries with reserve r${x.r}${m.s !== undefined ? ` sentAt ${m.s}` : ""}`, name(h), "progress", v);
+            push(`${name(h)} retries with reserve r${x.r}${m.s !== undefined ? ` sentAt ${m.s}` : ""}`, name(h), "progress", v, ["toD", `home:${h}`]);
           }
         }
       }
@@ -296,7 +312,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
           setGrant(x, x.r, "u");
           x.outbox.push(bug === "stale-owner" ? { t: "confirm", h, r: x.r, b: x.b } : { t: "confirm", h, r: x.r, b: x.b, o: x.own });
           x.ph = 0;
-          push(`${name(h)} commits b${x.b} (r${x.r}, owner ${x.own})`, name(h), "progress", n);
+          push(`${name(h)} commits b${x.b} (r${x.r}, owner ${x.own})`, name(h), "progress", n, [`home:${h}`]);
         }
         // A rollback for a re-run (the transaction needed a remote read or another key's reservation): the grant is
         // kept, and the next run may draw a new row id. In seeded bug "rerun-fences" it is fenced and cancelled.
@@ -309,7 +325,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
             if (grantOf(x, x.r) !== "u") setGrant(x, x.r, "f");
             x.outbox.push({ t: "cancel", h, r: x.r, b: x.b });
           }
-          push(`${name(h)} rolls back r${me.r} for re-run ${x.runs} (grant kept)`, name(h), "progress", n);
+          push(`${name(h)} rolls back r${me.r} for re-run ${x.runs} (grant kept)`, name(h), "progress", n, [`home:${h}`]);
         }
         // Abort: a hook throws, another key's reservation failed, the grant was fenced, ... The rollback leaves the
         // row unchanged; after it, outside the transaction, the home fences its grant and writes cancel(r).
@@ -322,13 +338,13 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
           // Revision 1: the grant row and the id counter were written inside the transaction and roll back with it.
           y.grants = y.grants.filter(([x]) => x !== me.r);
           y.reuse = me.r;
-          push(`${name(h)} transaction for r${me.r} aborts (grant and id counter roll back)`, name(h), "progress", a);
+          push(`${name(h)} transaction for r${me.r} aborts (grant and id counter roll back)`, name(h), "progress", a, [`home:${h}`]);
         } else {
           if (bug !== "abort-without-cancel") {
             if (grantOf(y, me.r) !== "u") setGrant(y, me.r, "f");
             y.outbox.push({ t: "cancel", h, r: me.r, b: me.b });
           }
-          push(`${name(h)} transaction for r${me.r} aborts; fences r${me.r}, writes cancel`, name(h), "progress", a);
+          push(`${name(h)} transaction for r${me.r} aborts; fences r${me.r}, writes cancel`, name(h), "progress", a, [`home:${h}`]);
         }
         }
       }
@@ -337,7 +353,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
       if (bug === "binding-bumped-by-update" && me.ph === 0 && me.row !== 0 && !me.bumped) {
         const n = clone(s);
         n.homes[h]!.bumped = true; // the binding is unchanged; the row version the bug's query compares is not
-        push(`${name(h)} updates its profile (row version bumped)`, name(h), "progress", n);
+        push(`${name(h)} updates its profile (row version bumped)`, name(h), "progress", n, [`home:${h}`]);
       }
       // Delete the row (user deleted, or its email changed). Not in a `mustCommit` job, whose goal is the committed row.
       if (me.ph === 0 && me.row !== 0 && !bounds.mustCommit) {
@@ -348,10 +364,10 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
         x.rowOwn = 0;
         if (remote) {
           if (bug !== "delete-without-release") x.outbox.push({ t: "release", h, r: 0, b });
-          push(`${name(h)} deletes b${b}`, name(h), "progress", n);
+          push(`${name(h)} deletes b${b}`, name(h), "progress", n, [`home:${h}`]);
         } else {
           if (bug !== "delete-without-release" && n.dir.home === h && n.dir.ver === b) n.dir = cleared(n.dir);
-          push(`${name(h)} deletes b${b} and its entry locally`, name(h), "progress", n);
+          push(`${name(h)} deletes b${b} and its entry locally`, name(h), "progress", n, ["dir", `home:${h}`]);
         }
       }
       // Deliver an outbox row (at-least-once: a lost message returns to the outbox).
@@ -359,7 +375,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
         const n = clone(s);
         const [m] = n.homes[h]!.outbox.splice(i, 1);
         n.net.push(m!);
-        push(`${name(h)} sends ${m!.t} r${m!.r} b${m!.b}`, name(h), "progress", n);
+        push(`${name(h)} sends ${m!.t} r${m!.r} b${m!.b}`, name(h), "progress", n, ["toD", `home:${h}`]);
       }
       // Crash: the in-memory request is lost; SQLite (row, grants, outbox) is kept. A crash during the transaction
       // is an abort without the fence and the cancel: D's timeout check cleans up.
@@ -367,7 +383,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
         const n = clone(s);
         n.homes[h]!.ph = 0;
         n.crashes++;
-        push(`${name(h)} crashes`, name(h), "fault", n);
+        push(`${name(h)} crashes`, name(h), "fault", n, ["crashes", `home:${h}`]);
       }
     }
 
@@ -377,11 +393,11 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
       if (s.dir.st === 1 && bug === "gc-without-asking") {
         const n = clone(s);
         n.dir = cleared(n.dir);
-        push(`D frees pending r${s.dir.req} on timeout`, "D", "progress", n);
+        push(`D frees pending r${s.dir.req} on timeout`, "D", "progress", n, ["dir"]);
       } else {
         const n = clone(s);
         n.net.push({ t: "query", h: s.dir.home, r: s.dir.req, b: s.dir.ver });
-        push(`D asks ${name(s.dir.home)} about r${s.dir.req} b${s.dir.ver}`, "D", "progress", n);
+        push(`D asks ${name(s.dir.home)} about r${s.dir.req} b${s.dir.ver}`, "D", "progress", n, D_CHANS(s.dir.home));
       }
     }
 
@@ -475,20 +491,23 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
           if (d.st !== 0 && d.home === m.h && d.ver === m.b && d.req === m.r) n.dir = cleared(d);
           break;
       }
-      push(label, "net", "progress", n);
+      // The receiver takes the step: D for the messages to D, the home for the others.
+      const toD = m.t !== "grant" && m.t !== "conflict" && m.t !== "query";
+      const dest = toD ? "toD" : to(m.h);
+      push(label, toD ? "D" : name(m.h), "progress", n, toD ? ["dir", "toD", to(m.h)] : [to(m.h), "toD", `home:${m.h}`]);
       if (s.losses < bounds.losses) {
         const l = clone(s);
         l.net.splice(i, 1);
         l.losses++;
         // An outbox row that was lost goes back to its outbox (the sender retries until it is applied).
         if (m.t === "confirm" || m.t === "release" || m.t === "cancel") l.homes[m.h]!.outbox.push(m);
-        push(`lose ${m.t} r${m.r} b${m.b}`, "net", "fault", l);
+        push(`lose ${m.t} r${m.r} b${m.b}`, "net", "fault", l, [dest, "losses", `home:${m.h}`]);
       }
       if (s.dups < bounds.dups) {
         const u = clone(s);
         u.net.push({ ...m });
         u.dups++;
-        push(`duplicate ${m.t} r${m.r} b${m.b}`, "net", "fault", u);
+        push(`duplicate ${m.t} r${m.r} b${m.b}`, "net", "fault", u, [dest, "dups"]);
       }
     }
     // A quiescent state stutters (so it is not a deadlock).
@@ -630,21 +649,55 @@ const parseArgs = (args: string[], jobs: string[], bugs: string[]): { seeded: bo
   if (only !== undefined && !names.includes(only)) {
     return `no ${seeded ? "seeded bug" : "job"} named ${JSON.stringify(only)}; known: ${names.join(", ")}`;
   }
-  return { seeded, only };
+  return only === undefined ? { seeded } : { seeded, only };
 };
+
+const BUDGET = 5_000_000;
+/** The F-sized jobs (safety only, with partial-order reduction): a larger budget, no liveness pass. */
+const POR_BUDGET = 30_000_000;
+
+/** Runs one job: safety and liveness within the budget, or, for a `por` job, safety alone with the reduction. */
+export function runJob(label: string): { ok: boolean; line: string } {
+  const job = JOBS.find((j) => j.label === label);
+  if (!job) throw new Error(`no job ${JSON.stringify(label)}`);
+  const por = job.bounds.por === true;
+  try {
+    return { ok: true, line: `${label}: ${formatStats(check(reservationModel(job.scenario, job.bounds), { budget: por ? POR_BUDGET : BUDGET, por, liveness: !por, timeLimitMs: 1_800_000 }))}` };
+  } catch (e) {
+    // A violation fails the job; a budget or time-limit error leaves it unchecked at these bounds (not a pass).
+    return { ok: false, line: `${e instanceof Violation ? "FAIL" : "UNCHECKED"} ${label}: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
+/** Runs one seeded bug: the unmutated model passes at its bounds, and the seed is caught for its reason (or passes). */
+export function runSeeded(name: Bug): { ok: boolean; line: string; trace?: string[] } {
+  const seed = SEEDED.find((x) => x.bug === name);
+  if (!seed) throw new Error(`no seeded bug ${JSON.stringify(name)}`);
+  const { bug, scenario, bounds, expect, why = "", baseline = bounds } = seed;
+  try {
+    // The correct model at the seed's bounds can be much larger than the seed's run, which stops at the first
+    // violation, so the baseline gets a job's time limit.
+    check(reservationModel(scenario, baseline), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 900_000 });
+  } catch (e) {
+    return { ok: false, line: `BASELINE FAILS for ${bug}: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}` };
+  }
+  const t0 = performance.now();
+  try {
+    check(reservationModel(scenario, bounds, bug), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 60_000 });
+    return expect === "passes" ? { ok: true, line: `passes ${bug} (${scenario}) in ${Math.round(performance.now() - t0)} ms, as expected` } : { ok: false, line: `NOT CAUGHT ${bug}` };
+  } catch (e) {
+    // A budget or time-limit error is not a catch: report it as such, not as a found bug.
+    if (!(e instanceof Violation)) return { ok: false, line: `INCONCLUSIVE ${bug}: ${e instanceof Error ? e.message : String(e)}` };
+    if (expect === "passes") return { ok: false, line: `UNEXPECTED VIOLATION ${bug}: ${e.property.split("\n")[0]}` };
+    if (!e.property.startsWith(why)) return { ok: false, line: `WRONG REASON ${bug}: expected ${why}, got ${e.property.split("\n")[0]}` };
+    return { ok: true, line: `caught ${bug} (${scenario}) in ${Math.round(performance.now() - t0)} ms: ${e.property.split("\n")[0]} [trace of ${e.trace.length - 1} steps]`, trace: e.trace };
+  }
+}
 
 const main = () => {
   const g = globalThis as unknown as { process: { exitCode?: number; argv: string[]; env: Record<string, string | undefined> } };
   const proc = g.process;
-  const argv = proc.argv;
-  const BUDGET = 5_000_000;
-  const end = (ran: number) => {
-    if (ran === 0) {
-      console.error("nothing ran");
-      proc.exitCode = 1;
-    }
-  };
-  const parsed = parseArgs(argv.slice(2), JOBS.map((j) => j.label), SEEDED.map((b) => b.bug));
+  const parsed = parseArgs(proc.argv.slice(2), JOBS.map((j) => j.label), SEEDED.map((b) => b.bug));
   if (typeof parsed === "string") {
     console.error(`${parsed}\nusage: bun <model>.ts [--job <label>] | --seeded [--job <bug>]`);
     proc.exitCode = 2;
@@ -653,63 +706,18 @@ const main = () => {
   const { seeded: seededOnly, only } = parsed;
   // Counts the checks that ran: a run that checked nothing must not exit 0, whatever the arguments were.
   let ran = 0;
-  if (!seededOnly) {
-    for (const { scenario, label, bounds } of JOBS) {
-      if (only !== undefined && label !== only) continue;
-      ran++;
-      try {
-        console.log(`${label}: ${formatStats(check(reservationModel(scenario, bounds), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 900_000 }))}`);
-      } catch (e) {
-        // A violation fails the job; a budget or time-limit error leaves it unchecked at these bounds (not a pass).
-        const what = e instanceof Violation ? "FAIL" : "UNCHECKED";
-        console.log(`${what} ${label}: ${e instanceof Error ? e.message : String(e)}`);
-        proc.exitCode = 1;
-      }
-    }
-  }
-  if (only !== undefined && !seededOnly) return end(ran);
-  for (const { bug, scenario, bounds, expect, why = "", baseline = bounds } of SEEDED) {
-    if (only !== undefined && bug !== only) continue;
+  const report = (r: { ok: boolean; line: string; trace?: string[] }) => {
     ran++;
-    try {
-      // The correct model at the seed's bounds can be much larger than the seed's run, which stops at the first
-      // violation, so the baseline gets a job's time limit.
-      check(reservationModel(scenario, baseline), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 900_000 });
-    } catch (e) {
-      console.log(`BASELINE FAILS for ${bug}: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
-      proc.exitCode = 1;
-      continue;
-    }
-    const t0 = performance.now();
-    try {
-      check(reservationModel(scenario, bounds, bug), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 60_000 });
-      if (expect === "passes") console.log(`passes ${bug} (${scenario}) in ${Math.round(performance.now() - t0)} ms, as expected`);
-      else {
-        console.log(`NOT CAUGHT ${bug}`);
-        proc.exitCode = 1;
-      }
-    } catch (e) {
-      if (!(e instanceof Violation)) {
-        // A budget or time-limit error is not a catch: report it as such, not as a found bug.
-        console.log(`INCONCLUSIVE ${bug}: ${e instanceof Error ? e.message : String(e)}`);
-        proc.exitCode = 1;
-        continue;
-      }
-      if (expect === "passes") {
-        console.log(`UNEXPECTED VIOLATION ${bug}: ${e.property.split("\n")[0]}`);
-        proc.exitCode = 1;
-        continue;
-      }
-      if (!e.property.startsWith(why)) {
-        console.log(`WRONG REASON ${bug}: expected ${why}, got ${e.property.split("\n")[0]}`);
-        proc.exitCode = 1;
-        continue;
-      }
-      console.log(`caught ${bug} (${scenario}) in ${Math.round(performance.now() - t0)} ms: ${e.property.split("\n")[0]} [trace of ${e.trace.length - 1} steps]`);
-      if (proc.env.SHOW_TRACES) console.log(e.trace.join("\n"));
-    }
+    console.log(r.line);
+    if (r.trace && proc.env.SHOW_TRACES) console.log(r.trace.join("\n"));
+    if (!r.ok) proc.exitCode = 1;
+  };
+  if (!seededOnly) for (const { label } of JOBS) if (only === undefined || label === only) report(runJob(label));
+  if (seededOnly || only === undefined) for (const { bug } of SEEDED) if (only === undefined || bug === only) report(runSeeded(bug));
+  if (ran === 0) {
+    console.error("nothing ran");
+    proc.exitCode = 1;
   }
-  end(ran);
 };
 
 if ((import.meta as unknown as { main?: boolean }).main) main();

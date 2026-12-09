@@ -4,7 +4,9 @@
 # rows run the S suite on the PRs that touch the model or the protocol files. Run it by hand from the Actions tab
 # (workflow_dispatch), for example before merging a change to the checker or to a model. The replicated tables' model
 # (docs/design/replicated-snapshots.md §12, #220) runs every one of its jobs here too, so a drift in the runner's speed
-# shows even in a week without a PR touching it.
+# shows even in a week without a PR touching it. The Auth uniqueness directory's model (docs/design/auth-sharding.md
+# §5.4, #217 c2) runs its jobs over ci.yml's 2-minute row ceiling here: seven with liveness (three of them multi-key)
+# and two with partial-order reduction (safety only); 47 minutes and an 8.7 GB peak on the dev laptop.
 name: model-check
 
 on:
@@ -58,3 +60,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - run: bun run --cwd packages/runtime test:model:replicated ${{ matrix.job }}
+
+  auth_directory:
+    name: auth directory model (weekly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      # The `weekly` row of packages/auth/test/directory-model/job.ts.
+      - run: bun run --cwd packages/auth test:model:directory weekly

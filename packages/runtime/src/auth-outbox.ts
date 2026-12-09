@@ -378,6 +378,18 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     return { delivered, failed, recovered };
   }
 
+  /** The Auth class's "my alarm has work" method (`@freecorps/ember-auth`'s `OWN_ALARM`, the same registered symbol). */
+  const OWN_ALARM = Symbol.for("ember.auth.ownAlarm");
+  /** The storage, with `setAlarm` reporting each call (the rest untouched). */
+  const noticingSetAlarm = (storage: DurableObjectStorage, noticed: () => void): DurableObjectStorage =>
+    new Proxy(storage, {
+      get(target, p) {
+        if (p === "setAlarm") return (...a: Parameters<DurableObjectStorage["setAlarm"]>) => (noticed(), target.setAlarm(...a));
+        const v: unknown = Reflect.get(target, p, target);
+        return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
+    });
+
   return {
     async onUserChange(event, user, { storage }) {
       if (!isEnabled()) return discardJournal(storage.sql);
@@ -431,10 +443,21 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             }
           });
         }
-        async alarm() {
+        async alarm(info?: AlarmInvocationInfo) {
+          // The alarm this handler runs for, and whether the turns below set another: the Auth class's own alarm then
+          // keeps theirs when it is earlier, rather than reading it as the running one (#217 c2, review A-2). Only when
+          // that alarm has work (the uniqueness directory on an Auth shard): at N = 1 nothing more is read.
+          const own = (Auth.prototype as { alarm?: (info?: AlarmInvocationInfo, running?: number | null) => Promise<void> }).alarm;
+          const hasWork = (this as { [OWN_ALARM]?: () => boolean })[OWN_ALARM]?.() === true;
+          let rearmed = false;
+          const running = hasWork ? await this.ctx.storage.getAlarm() : undefined;
+          const storage = hasWork ? noticingSetAlarm(this.ctx.storage, () => (rearmed = true)) : this.ctx.storage;
           const self = this as unknown as { userForSync?: UserLoader };
-          await drain(this.ctx.storage, this.env, typeof self.userForSync === "function" ? (id) => self.userForSync!(id) : undefined);
-          if (reader) await replicate(this.ctx.storage, this.env);
+          await drain(storage, this.env, typeof self.userForSync === "function" ? (id) => self.userForSync!(id) : undefined);
+          if (reader) await replicate(storage, this.env);
+          // The Auth class's own alarm (the uniqueness directory's on Auth shards, #217 c2; none at N = 1), last: the
+          // turns above may move the alarm later, and it moves it back to what it still needs.
+          if (typeof own === "function") await own.call(this, info, hasWork ? (rearmed ? null : running) : undefined);
         }
         /** Resync one org shard (or every one: `null`) from the Auth DO's current rows (admin endpoint). */
         async replicaResync(shard: string | null): Promise<{ ok: true; targets: number } | { ok: false; error: string }> {
