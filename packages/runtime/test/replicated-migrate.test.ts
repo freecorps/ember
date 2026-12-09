@@ -229,8 +229,8 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     expect(groups[0]!.r2).toEqual(groups[0]!.source);
     expect(groups[0]!.source.rows).toBe(1);
 
-    // Step 6: the resume with the verified lineage; another lineage is refused.
-    expect(await admin("migration", { resume: true, lineage: [h0.tl[0] + 7, h0.tl[1]] })).toMatchObject({ status: 409, body: { error: { code: "lineage_changed" } } });
+    // Step 6: the resume with the verified lineage; another lineage is not the verified one: refused.
+    expect(await admin("migration", { resume: true, lineage: [h0.tl[0] + 7, h0.tl[1]] })).toMatchObject({ status: 409, body: { error: { code: "not_verified" } } });
     const resumed = await admin("migration", { resume: true, lineage: h0.tl });
     expect(resumed.body).toMatchObject({ ok: true, layout: "pull", lineage: h0.tl, paused: { at: (paused.body.paused as { at: number }).at, refused: 4 }, resumedAt: expect.any(Number) });
     expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
@@ -298,6 +298,7 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     expect((await admin("migration", { pause: true })).body.ok).toBe(true);
     await deploy("migrating", shards);
     const h0 = await published();
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
     expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull" });
     // The restored database: as before step 6 (no commit, the pause set), the object restarted.
     await runInDurableObject(gm(), (_i: Shard, st) => {
@@ -345,6 +346,7 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     expect((await admin("migration", { pause: true })).body.ok).toBe(true);
     await deploy("migrating", shards);
     const h0 = await published();
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
     expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull" });
     // The CLI's next `ember deploy` sends `pull`; global:main is restored to a point inside the pause, before the commit.
     await runInDurableObject(gm(), (_i: Shard, st) => {
@@ -366,6 +368,7 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     await runInDurableObject(gm(), (_i: Shard, st) => {
       for (let k = 0; k < 50_000; k++) st.storage.sql.exec("INSERT OR IGNORE INTO _ember_bcast_targets (target, kind, last_seq, scan_seq, snapshot, next_at) VALUES (?, 'team', 1, 1, 0, 0)", `team:x${k}`);
     });
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
     expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull" });
     // Whenever a push row is left, the log holds every entry above the lowest push cursor up to the head (a push
     // deployed again would read them); observed after a publish turn each time, while the alarm deletes the pages.
@@ -506,8 +509,13 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     expect(await published()).toMatchObject({ tl: h0.tl });
     expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
     expect(await published()).toMatchObject({ tl: h0.tl }); // same lineage, a later seq: the CLI's lineage still matches
+    // The restore took the verify with it: the CLI's lineage asserts a verify the runtime no longer holds.
+    expect(await admin("migration", { resume: true, lineage: h0.tl })).toMatchObject({ status: 409, body: { error: { code: "not_verified" } } });
+    // A verify needs no pause, but covers only the rows of its moment: without the pause, writes go on past it.
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
     expect(await admin("migration", { resume: true, lineage: h0.tl })).toMatchObject({ status: 409, body: { error: { code: "not_paused" } } });
     expect(await meta()).toEqual([]);
+    expect((await admin("migration")).body).toMatchObject({ paused: null, verified: h0.tl });
     expect((await admin("migration", { pause: true })).body.ok).toBe(true);
     expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
     expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull", lineage: h0.tl });
@@ -557,6 +565,31 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     expect(await admin("migration", { resume: true })).toMatchObject({ status: 409, body: { error: { code: "not_verified" } } });
     expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
     expect((await admin("migration", { resume: true })).body).toMatchObject({ ok: true, layout: "pull", lineage: h0.tl });
+    expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
+  });
+  it("the CLI's lineage asserts the record, never stands in for it: after a fresh pause with no verify, a resume of the old run's lineage refuses `not_verified`, nothing committed (Gitar on #370)", async () => {
+    const shards = await pushEnvironment();
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    await deploy("migrating", shards);
+    const h0 = await published();
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
+    // A restore of global:main to before the pause; a replicated write lands; the CLI's resume answers `not_paused`,
+    // the CLI pauses again (a fresh pause) and crashes before saving its step: `--resume` sends the old run's lineage.
+    await runInDurableObject(gm(), (_i: Shard, st) => void st.storage.sql.exec("DELETE FROM _ember_bcast_meta WHERE k IN ('rep_paused', 'rep_verified')"));
+    await deploy("migrating", shards);
+    expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
+    expect(await published()).toMatchObject({ tl: h0.tl }); // the lineage has not moved: only the record tells
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    expect((await admin("migration")).body).toMatchObject({ paused: { at: expect.any(Number) }, verified: null, lineage: h0.tl });
+    const r = await admin("migration", { resume: true, lineage: h0.tl });
+    expect(r).toMatchObject({ status: 409, body: { error: { code: "not_verified" } } });
+    expect(await meta()).toEqual([{ k: "rep_paused", v: expect.any(String) }]);
+    expect(JSON.parse(await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text())).not.toHaveProperty("layout");
+    expect((await write("t:setRate", { base: "GBP", rate: 3 })).error?.code).toBe("Unavailable");
+    // Another lineage than the recorded one is refused the same way; the verify of this pause, then its resume, finish.
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
+    expect(await admin("migration", { resume: true, lineage: [h0.tl[0] + 1, h0.tl[1]] })).toMatchObject({ status: 409, body: { error: { code: "not_verified", message: expect.stringContaining("is not the verified") } } });
+    expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull", lineage: h0.tl });
     expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
   });
 });

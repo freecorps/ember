@@ -166,7 +166,7 @@ export interface Head {
   groups: Record<string, HeadGroup>;
 }
 
-const sameTl = (a: Lineage | null, b: Lineage | null) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
+export const sameTl = (a: Lineage | null, b: Lineage | null) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
 const named = (g: HeadGroup): string[] => [...g.snap.chunks.map((c) => c.key), ...g.deltas.map((d) => d.key), ...g.older.map((d) => d.key)];
 /** Every key a head names. */
 export const headKeys = (h: Head): Set<string> => new Set(Object.values(h.groups).flatMap(named));

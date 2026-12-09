@@ -132,7 +132,7 @@ import {
   syncBroadcastTargets,
 } from "./replicated.ts";
 import { REPLICA_APPLY_FN } from "./replication.ts";
-import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
+import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
@@ -2974,10 +2974,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.armAlarm();
       return { ok: true, layout, ...v };
     }
-    // The verified lineage: the CLI's, or without one the lineage the last matching verify recorded (the operator's
-    // verify then resume, which `ember deploy`'s warning names); none: refused, never a resume on an unverified one.
-    const want = op.lineage ?? readVerified(this.driver);
-    if (!want) return fail("not_verified", "no verified lineage is recorded: run POST /api/_ember/replicas/migration/verify first");
+    // The verified lineage is the one the last matching verify of this pause recorded (`rep_verified`: a fresh pause and
+    // the abort delete it). The CLI's `lineage` only asserts it, never stands in for it: a CLI that crashed between a
+    // pause again and saving its step resumes with the old run's lineage, and no verify covers the writes since (Gitar
+    // on #370). None, or another one: refused, before the commit and after it alike.
+    const rec = readVerified(this.driver);
+    const want = op.lineage ?? rec;
+    const unverified = (got: typeof rec) => fail("not_verified", got && want ? `the lineage to resume ${JSON.stringify(want)} is not the verified ${JSON.stringify(got)}: run POST /api/_ember/replicas/migration/verify again` : "no verified lineage is recorded for this pause: run POST /api/_ember/replicas/migration/verify first");
+    if (!rec || !want || !sameTl(rec, want)) return unverified(rec);
     // The verify covers the rows only while replicated writes stay paused: a restore of global:main to before the pause
     // drops it, and writes since are in no verify. Refused before the commit: pause again, verify again, then resume.
     if (!pub.committed && !readPause(this.driver)) return fail("not_paused", "replicated writes are not paused (a restore of global:main to before the pause?): pause again, verify again, then resume");
@@ -2986,8 +2990,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // committed layout as before it (pause and abort are refused there), so the CLI verifies again and resumes (Mira).
     const moved = (head: typeof pub.head) => fail("lineage_changed", `the head's lineage is ${head ? JSON.stringify(head.tl) : "unknown"}, not the verified ${JSON.stringify(want)}${pub.committed ? " (the layout is committed: the pause stays until a resume of a verified lineage)" : ""}: verify again`);
     if (lineageMoved(pub.head)) return moved(pub.head);
-    // D-73's order: the verified lineage recorded, the commit, then a marked head in R2, then the pause cleared.
-    writeVerified(this.driver, want);
+    // D-73's order: the verified lineage recorded (by the verify, checked above), the commit, then a marked head in R2,
+    // then the pause cleared.
     if (!pub.committed) pub.commitLayout();
     // Two turns at most: one the alarm began before the commit (`turn()` joins it) may still write an unmarked head.
     for (let k = 0; k < 2 && pub.head?.layout !== "pull"; k++) await pub.turn();
@@ -2995,6 +2999,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (pub.head?.layout !== "pull") return fail("not_published", `the layout is committed but no marked head is in R2 yet (${pub.lastError ?? "the turn did not publish"}): retry resume`);
     // A turn of the wait may have started a new lineage (a loss found, §5.3): the verify was of the old one (A-m3).
     if (lineageMoved(pub.head)) return moved(pub.head);
+    // A verify the wait let in may have recorded another lineage: the pause is cleared only on the one recorded.
+    const now = readVerified(this.driver);
+    if (!sameTl(now, want)) return unverified(now);
     const p: RepPause | null = readPause(this.driver);
     writePause(this.driver, null);
     return { ok: true, layout: "pull", paused: p, resumedAt: Date.now(), lineage: pub.head.tl };
