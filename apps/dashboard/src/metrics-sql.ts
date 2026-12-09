@@ -135,9 +135,17 @@ const lit = (s: string) => `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
  */
 const NOT_EXECUTIONS = ["blob5 != 'rum'", "blob5 != 'queue'"];
 
-export function functionStatsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number; limit?: number }): string {
+/**
+ * The bucketed shard catalog's directory objects (`_dir:<b>`, `_dir:root`; #218 slice 7a′1, catalog §7.1, §15 row 49)
+ * write their executions with `shardKind = "_dir"` (blob3) and `blob5 = 'directory'`. Totals, the function list and the
+ * cost exclude them by default (`directory: true` includes them): they are the catalog's cost, not the app's.
+ */
+const NOT_DIRECTORY = "blob3 != '_dir'";
+const executions = (o: { directory?: boolean }): string[] => (o.directory ? NOT_EXECUTIONS : [...NOT_EXECUTIONS, NOT_DIRECTORY]);
+
+export function functionStatsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number; limit?: number; directory?: boolean }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
-  const where = [...scopeWhere(o), ...NOT_EXECUTIONS];
+  const where = [...scopeWhere(o), ...executions(o)];
   const w = "_sample_interval * double5";
   return [
     "SELECT blob1 AS project, blob2 AS env, blob4 AS fn, blob5 AS kind, blob9 AS timing,",
@@ -169,9 +177,9 @@ export function functionStatsSql(o: { dataset: string; project?: string; env?: s
  * Singleton RPCs gather in rarely called functions (first contact, `ctx.shards`, functions routed to `global:main`),
  * exactly the rows a ranking by calls drops.
  */
-export function functionTotalsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number }): string {
+export function functionTotalsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number; directory?: boolean }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
-  const where = [...scopeWhere(o), ...NOT_EXECUTIONS];
+  const where = [...scopeWhere(o), ...executions(o)];
   const w = "_sample_interval * double5";
   return [
     "SELECT blob5 AS kind,",
@@ -207,9 +215,9 @@ export function parseFunctionTotals(body: { data?: Array<Record<string, unknown>
  * The whole environment's usage by kind and timing (no ranking, no per-function limit): what the cost estimate's
  * totals are computed from, while its tables show the ranked lists.
  */
-export function usageTotalsSql(o: { dataset: string; project: string; env: string; sinceHours?: number }): string {
+export function usageTotalsSql(o: { dataset: string; project: string; env: string; sinceHours?: number; directory?: boolean }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
-  const where = [...scopeWhere(o), ...NOT_EXECUTIONS];
+  const where = [...scopeWhere(o), ...executions(o)];
   const w = "_sample_interval * double5";
   return [
     "SELECT blob5 AS kind, blob9 AS timing,",
@@ -285,9 +293,9 @@ function scopeWhere(o: { project?: string; env?: string; sinceHours?: number }):
 }
 
 /** Busiest shards (blob8) of a project/env: calls, errors, rows read and written. */
-export function shardStatsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number; limit?: number }): string {
+export function shardStatsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number; limit?: number; directory?: boolean }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
-  const where = [...scopeWhere(o), "blob8 != ''", ...NOT_EXECUTIONS];
+  const where = [...scopeWhere(o), "blob8 != ''", ...executions(o)];
   const w = "_sample_interval * double5";
   return [
     "SELECT blob8 AS shard,",
@@ -437,7 +445,7 @@ export async function analyticsSql(o: { accountId: string; token: string; sql: s
   return { data: body.data ?? [], rows: body.rows ?? body.data?.length ?? 0 };
 }
 
-export async function queryFunctionStats(o: { accountId: string; token: string; dataset: string; project?: string; env?: string; sinceHours?: number; fetch?: typeof fetch }): Promise<FunctionStats[]> {
+export async function queryFunctionStats(o: { accountId: string; token: string; dataset: string; project?: string; env?: string; sinceHours?: number; directory?: boolean; fetch?: typeof fetch }): Promise<FunctionStats[]> {
   const sql = functionStatsSql(o);
   return parseFunctionStats(await analyticsSql({ accountId: o.accountId, token: o.token, sql, ...(o.fetch ? { fetch: o.fetch } : {}) }));
 }
