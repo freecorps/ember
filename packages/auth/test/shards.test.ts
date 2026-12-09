@@ -152,7 +152,8 @@ describe("per-user admin and server-side api() at N = 4 (§9, review A F1)", () 
       // A shard asked about another shard's user refuses it (AuthMisrouted), never answers [] or { revoked: 0 }.
       expect(await rpcVia(0, "adminSessions", s.user.id)).toMatchObject({ ok: false, name: "AuthMisrouted" });
       expect(await rpcVia(0, "adminRevoke", { userId: s.user.id })).toMatchObject({ ok: false, name: "AuthMisrouted" });
-      expect(await auth.admin.revoke(e, { userId: s.user.id })).toEqual({ revoked: 1 });
+      // The claims the user's shard knows (#218 7a′2); `org` stays unknown at N > 1 (memberships live on the orgs' shards).
+      expect(await auth.admin.revoke(e, { userId: s.user.id })).toEqual({ revoked: 1, claims: { email: [s.email], name: ["S"], emailVerified: [] } });
       expect(await shardStub(2).lookupSession({ token: s.token })).toBeNull();
     }
   });
