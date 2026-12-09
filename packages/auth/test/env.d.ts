@@ -18,6 +18,7 @@ declare namespace Cloudflare {
     AUTH_SHARDS_N1: DurableObjectNamespace;
     AUTH_RERUN: DurableObjectNamespace;
     AUTH_SHARDS_RL: DurableObjectNamespace;
+    AUTH_SHARDS_OFF: DurableObjectNamespace;
     EMBER_AUTH_SECRET: string;
     EMBER_AUTH_URL: string;
     AUTH_TEST_BLOCKED: string;

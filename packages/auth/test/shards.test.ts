@@ -271,12 +271,16 @@ describe("DDL (§2.1, §18 c1 row)", () => {
     const today = await schemaOf("AUTH_NOSYNC", `ddl-${rnd()}`);
     expect(today.some((r) => r.name === "user" && r.type === "table")).toBe(true);
     expect(await schemaOf("AUTH_SHARDS_N1", `ddl-${rnd()}`)).toEqual(today);
+    // N > 1 is compared with its own config with the flag off (AUTH_SHARDS_OFF): that config adds organization teams
+    // (review B-6 on #381), whose tables and session column the base config has not.
+    const off = await schemaOf("AUTH_SHARDS_OFF", `ddl-${rnd()}`);
+    expect(off.some((r) => r.name === "team" && r.type === "table")).toBe(true);
     // c2 (§5.1): the directory's tables, the queue, and the commit triggers, on every Auth shard; nothing else (c1
     // changed none). `sqlite_sequence` comes with the queue's AUTOINCREMENT.
     const directory = (r: Row) => /^_ember_auth_(dir|req_grants|bindings|queue)/.test(r.name) || r.name === "sqlite_sequence";
     for (const k of [0, 3]) {
       const shard = await schemaOf("AUTH_SHARDS", "auth", k);
-      expect(shard.filter((r) => !directory(r))).toEqual(today);
+      expect(shard.filter((r) => !directory(r))).toEqual(off);
       const triggers = shard.filter((r) => r.type === "trigger" && directory(r));
       // Four triggers per directory key of this config (insert, key change, delete, release on change), naming this shard.
       expect(triggers.length % 4).toBe(0);

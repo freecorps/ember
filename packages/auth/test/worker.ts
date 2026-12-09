@@ -454,6 +454,12 @@ export const shardsDisabledLazy = emberAuthLazy(
   withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true, static: staticSettingsOfResolved(resolveAuthConfig(shardsDisabledConfig, env as unknown as Record<string, unknown>)) }, shardsFlag),
 );
 export const shardsN1Auth = emberAuth(config, withTestShards({ project: "acme", binding: "AUTH_SHARDS_N1" }, { shards: 1 }));
+/**
+ * `AUTH_SHARDS`' own config with the flag off (`AUTH_SHARDS_OFF`, test/shards.test.ts's DDL baseline at N > 1): the
+ * shards' config adds organization teams (review B-6 on #381), whose tables the base config has not.
+ */
+export const shardsOffAuth = emberAuth(shardsConfig, { project: "acme", binding: "AUTH_SHARDS_OFF", apiKeys: true });
+export const ShardsOffAuth = shardsOffAuth.Auth;
 export const ShardsN1Auth = shardsN1Auth.Auth;
 /** #217 c4a: the limiter's defaults (#285) on 4 shards (`AUTH_SHARDS_RL`, `x-auth: shards-rl`): `rl:` keys routed (D-c9). */
 const shardsRlFlag = { ...shardsFlag, placeKey: "3d".repeat(32) };
