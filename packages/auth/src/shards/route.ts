@@ -53,6 +53,8 @@ export interface Routed {
   unavailable?: true;
   /** A route that needs every shard, refused until the slice it names (never one shard's part as the whole). */
   refused?: string;
+  /** The buffered body: each send (the redirect's too) is a fresh request with it, never a tee of a body already sent. */
+  body?: string;
 }
 
 const utf8 = new TextEncoder();
@@ -168,7 +170,13 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
   if (body) request = new Request(request, { body: body.text });
   const value = (f: string): string | undefined => str(m?.params[f]) ?? str(url.searchParams.get(f)) ?? str(body?.fields[f]);
   const key = () => cookieKey(host.secret(env));
-  const done = (shard: number, extra: Partial<Routed> = {}, dirKey?: string): Routed => ({ request: withShard(request, shard, rule.redirect ? dirKey : undefined), shard, route: rule as AuthRoute, ...extra });
+  const done = (shard: number, extra: Partial<Routed> = {}, dirKey?: string): Routed => ({
+    request: withShard(request, shard, rule.redirect ? dirKey : undefined),
+    shard,
+    route: rule as AuthRoute,
+    ...(body ? { body: body.text } : {}),
+    ...extra,
+  });
   /** A directory key's shard, named on the request for the redirect check when the rule asks for it. */
   const byKey = async (kind: string, key: string) => done(await dirShard(host, kind, key), {}, `${kind}:${encodeURIComponent(key)}`);
   if (m?.rule.pending) return { request, shard: 0, route: m.rule, refused: m.rule.pending };
@@ -270,14 +278,17 @@ export async function sendRouted(host: RouteHost, r: Routed, env: Record<string,
   if (r.refused) return routeError(AUTH_NOT_ROUTABLE, `${AUTH_NOT_ROUTABLE}: ${new URL(r.request.url).pathname} across Auth shards lands with #217 ${r.refused}`);
   if (r.unavailable) return routeError("AuthRemoteUnavailable", "an Auth shard did not answer the probe for this link; try again", 503);
   let shard = r.shard;
-  // A copy each time: the password plan reads the body, and a redirect re-sends it.
-  let res = await send(r.request.clone(), shard);
+  // A new request each time, from the buffered body when there is one: the password plan reads the body, and a
+  // redirect re-sends it (a tee of a body sent to a DO that answered without reading it never completes).
+  const fresh = () => (r.body !== undefined ? new Request(r.request, { body: r.body }) : r.request.clone());
+  let res = await send(fresh(), shard);
   const to = res.headers.get(ROUTE_REDIRECT_HEADER);
   if (to !== null) {
     const k = /^\d{1,2}$/.test(to) ? Number(to) : -1;
     if (k < 0 || k >= host.n || k === shard) return loop(shard, to);
     shard = k;
-    const again = r.request.clone();
+    void res.body?.cancel().catch(() => {});
+    const again = fresh();
     res = await send(withShard(again, k, again.headers.get(ROUTE_KEY_HEADER) ?? undefined), k);
     if (res.headers.has(ROUTE_REDIRECT_HEADER)) return loop(shard, res.headers.get(ROUTE_REDIRECT_HEADER)!);
   }
@@ -359,4 +370,29 @@ export async function routedFetch(host: RouteHost, request: Request, route: stri
       throw e;
     }
   });
+}
+
+/**
+ * The routes that add a row on O referencing a user (§6.2, the "accept-invitation, add-member, add-team-member" row of
+ * §4.2's table): the user is the session's (accept-invitation) or the body's `userId`, the row the model's. The route
+ * registers that user with its home (`refAdd`) before the endpoint runs, and the N > 1 DDL omits the row's foreign key
+ * to `user`: both land with #217 c5a. Until then the shard refuses a user homed elsewhere there, before anything
+ * commits (D-80), while the model's table still references `user`.
+ */
+const REF_ROUTES: Readonly<Record<string, { by: "session" | "userId"; model: "member" | "teamMember" }>> = {
+  "/organization/accept-invitation": { by: "session", model: "member" },
+  "/organization/add-member": { by: "userId", model: "member" },
+  "/organization/add-team-member": { by: "userId", model: "teamMember" },
+};
+
+/** The shard of the user `route` adds a row for and that row's model, when that shard is not `self` (§6.2). */
+export async function refUserElsewhere(request: Request, route: string, o: { n: number; self: number; project: string }): Promise<{ shard: number; model: string } | undefined> {
+  const r = REF_ROUTES[route];
+  if (!r || request.method !== "POST") return undefined;
+  const id =
+    r.by === "session"
+      ? requestCredential(request.headers, o.project).session
+      : ((await request.clone().json().catch(() => null)) as { userId?: unknown } | null)?.userId;
+  const b = bucketOfTag(id);
+  return b === undefined || b % o.n === o.self ? undefined : { shard: b % o.n, model: r.model };
 }

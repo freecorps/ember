@@ -6,8 +6,10 @@
  * table). A shard that does not answer fails the request closed, `AUTH_BUSY` (503, `Retry-After: 1`, D-c14: a remote
  * call that cannot finish), never a request let through uncounted.
  */
+import { isAPIError } from "better-auth/api";
+import { toResponse } from "better-call";
 import { place, type PlaceKey } from "../routing.ts";
-import { authBusy } from "./reservations.ts";
+import { AUTH_BUSY, authBusy } from "./reservations.ts";
 
 export interface RateLimitRule {
   window: number;
@@ -121,4 +123,13 @@ export function routedRateLimit(o: {
       }
     },
   };
+}
+
+/**
+ * The limiter runs in Better Auth's router `onRequest`, outside the router's own catch: its `AUTH_BUSY` would escape
+ * `auth.handler`. The Auth shard answers it as Better Auth answers an `APIError`; anything else is rethrown.
+ */
+export function busyAnswer(e: unknown): Response {
+  if (isAPIError(e) && (e.body as { code?: unknown } | undefined)?.code === AUTH_BUSY) return toResponse(e);
+  throw e;
 }

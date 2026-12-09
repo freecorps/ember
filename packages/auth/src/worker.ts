@@ -127,9 +127,9 @@ import {
   type AuthProbeKind,
   type PlaceKey,
 } from "./routing.ts";
-import { routedFetch, type RouteHost } from "./shards/route.ts";
+import { refUserElsewhere, routedFetch, type RouteHost } from "./shards/route.ts";
 import { ownsVerification } from "./shards/probe.ts";
-import { localConsume, routedRateLimit, type ConsumeAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
+import { busyAnswer, localConsume, routedRateLimit, type ConsumeAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
@@ -1370,7 +1370,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Auth shards (§5.2): the request's reservations first, and fence-and-cancel of the unused ones at its end.
       if (this.#directory) {
         const path = new URL(request.url).pathname;
-        const keys = await this.#bodyKeys(request, path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") || "/" : null);
+        const route = path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") || "/" : null;
+        // §6.2: a row on O referencing a user homed elsewhere needs that home's `refAdd` first (#217 c5a): refused here,
+        // before the endpoint runs and anything commits (D-80), never left to the foreign key.
+        const ref = route && typeof this.#shard === "number" && layout ? await refUserElsewhere(request, route, { n: layout.n, self: this.#shard, project: settings.project }) : undefined;
+        if (ref !== undefined && (await this.#referencesUser(ref.model))) {
+          const message = `${AUTH_NOT_ROUTABLE}: ${route} for a user homed on Auth shard ${ref.shard} needs its home's refAdd and the N > 1 DDL (§6.2), which land with #217 c5a`;
+          console.error(`ember: auth ${message}`);
+          return Response.json({ code: AUTH_NOT_ROUTABLE, message }, { status: 500 });
+        }
+        const keys = await this.#bodyKeys(request, route);
         return this.#routed(
           () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts)),
           (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
@@ -1381,6 +1390,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.#serve(request, plan, opts);
     }
 
+    /** Whether `model`'s table still references `user` (the DDL before c5a's omission, §6.2). */
+    async #referencesUser(model: string): Promise<boolean> {
+      const table = (await this.auth.$context).tables[model]?.modelName ?? model;
+      const row = this.ctx.storage.sql.exec(`SELECT "sql" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`, table).toArray()[0];
+      return /\sREFERENCES\s+"user"\s*\(/i.test(String(row?.sql ?? ""));
+    }
+
+    /** Better Auth's handler; the routed limiter's `AUTH_BUSY` (thrown in its `onRequest`, N > 1 only) answered. */
+    #authHandler(request: Request): Promise<Response> {
+      return this.auth.handler(request).catch(busyAnswer);
+    }
+
     async #serve(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined): Promise<Response> {
       // §2.2: only with the option (an older Worker never passes it) and only while this DO serves the mode.
       if (typeof opts === "object" && opts !== null && this.#refresh && this.#serving) {
@@ -1389,7 +1410,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const read = await this.#tokenServed().then(() => true, () => false);
         if (this.#refresh && this.#serving && (read || !this.#refresh.getSession)) return this.#handleRefresh(request, plan, opts);
       }
-      const response = await bounded(() => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath))));
+      const response = await bounded(() => planStore.run(plan, () => this.#authHandler(strictSessionRequest(request, basePath))));
       // Better Auth's own `<basePath>/jwks` (the Worker's cache could not answer): Better Auth answers it (its hooks and
       // headers), and its set comes in this DO's order, marked (#298).
       if (request.method === "GET" && new URL(request.url).pathname === `${basePath}/jwks`) return this.#ordered(response);
@@ -1419,7 +1440,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const handled = strictSessionRequest(request, basePath);
       const at = point;
       const box: CaptureBox = { request: handled, classify: at ? (c) => this.#syntheticAt(c, at) : null, sessions: [] };
-      let response = await bounded(() => captureStore.run(box, () => planStore.run(plan, () => this.auth.handler(handled))));
+      let response = await bounded(() => captureStore.run(box, () => planStore.run(plan, () => this.#authHandler(handled))));
       if (request.method === "GET" && route === "/jwks") response = await this.#ordered(response);
       const caps = mints && response.status === 200 ? box.sessions : [];
       // A grant only for one session; two (a conflict) block the grant, never the final check.
@@ -1593,7 +1614,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         // No safe point: a minting answer below cannot be checked by its rows, so its session row decides.
       }
       const again = replay.clone();
-      const r = await bounded(() => this.auth.handler(strictSessionRequest(replay, basePath)));
+      const r = await bounded(() => this.#authHandler(strictSessionRequest(replay, basePath)));
       const mints = !!route && r.status === 200 && mintsJwt(route, r);
       const id = mints && route ? await answerIdentity(route, r) : null;
       // Synchronous from here: no other event runs before the answer leaves.
@@ -1615,7 +1636,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * (`noSessionAnswer`), without the cookie expiry.
      */
     async #noSession(replay: Request, route: string): Promise<Response> {
-      const r = await bounded(() => this.auth.handler(strictSessionRequest(replay, basePath)));
+      const r = await bounded(() => this.#authHandler(strictSessionRequest(replay, basePath)));
       if (r.status === 200 && mintsJwt(route, r)) {
         void r.body?.cancel().catch(() => {});
         console.error(`ember: auth ${route} minted again for a session that ended during the request; answering Better Auth's no-session answer instead`);
