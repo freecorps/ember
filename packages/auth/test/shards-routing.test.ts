@@ -17,13 +17,14 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { importPlaceKey, place, shardOf } from "../src/routing.ts";
-import { uncountedAuthStub } from "../src/stub.ts";
+import { importPlaceKey, place, shardOf, type PlaceKey } from "../src/routing.ts";
+import { busyAnswer, routedRateLimit } from "../src/shards/rate-limit.ts";
+import { authStub, uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { takeMail } from "./auth.config.ts";
 import { GOOGLE_APIS, google, interceptFetch } from "./plugins/fakes.ts";
 import { Client, ORIGIN, rnd } from "./helpers.ts";
-import { SHARDS_DOWN, SHARDS_GOOGLE_CLIENT_ID, SHARDS_PLACE_KEY, SHARDS_RPCS } from "./worker.ts";
+import { SHARDS_DOWN, SHARDS_GOOGLE_CLIENT_ID, SHARDS_PLACE_KEY, SHARDS_RPCS, shardsAuth, shardsLazy, shardsN1Auth } from "./worker.ts";
 
 // Google's token endpoint: a code stands for the identity the test gave it (as test/router.test.ts).
 const codes = new Map<string, { sub: string; email: string; name: string }>();
@@ -72,6 +73,7 @@ beforeEach(() => {
 afterEach(() => {
   SHARDS_DOWN.getJwks.clear();
   SHARDS_DOWN.consume.clear();
+  SHARDS_DOWN.credentialHash.clear();
 });
 
 describe("/jwks with a shard down (first: no verifier in this isolate has fetched a set yet)", () => {
@@ -116,6 +118,31 @@ describe("keyed requests at N = 4 (§3.1 step 2, §3)", () => {
       expect([...c.jar.keys()].filter((n) => n.includes("auth_"))).toEqual(["acme.auth_home"]);
       expect(c.jar.get("acme.auth_home")).toMatch(/^3\./);
     }
+  });
+
+  it("A18's timing pad never changes a sign-in: every other shard down, the sign-in on D is served, the pad dropped, logged and counted (D-83)", async () => {
+    // A user homed on its email's directory shard: the lookup there answers itself, so the Worker pads on another shard.
+    const u = await homedOn(2, 2);
+    for (const k of [0, 1, 3]) SHARDS_DOWN.credentialHash.add(k);
+    const errors = vi.spyOn(console, "error");
+    try {
+      for (const [which, stats] of [["shards", () => shardsAuth.workerStats()], ["shards-lazy", () => shardsLazy.workerStats()]] as const) {
+        const before = stats().shardPadFailures ?? 0;
+        SHARDS_RPCS.length = 0;
+        errors.mockClear();
+        const ok = await new Client().req("/api/auth/sign-in/email", { headers: { "x-auth": which }, body: { email: u.email, password: PASSWORD } });
+        expect([which, ok.status]).toEqual([which, 200]);
+        const bad = await new Client().req("/api/auth/sign-in/email", { headers: { "x-auth": which }, body: { email: u.email, password: "wrong-password-0" } });
+        expect([which, bad.status]).toEqual([which, 401]);
+        expect(routing().filter((r) => r.startsWith("handle"))).toEqual(["handle@2", "handle@2"]);
+        expect([which, (stats().shardPadFailures ?? 0) - before]).toEqual([which, 2]);
+        expect(errors.mock.calls.filter((c) => String(c[0]).includes("the timing pad's lookup")).length).toBe(2);
+      }
+    } finally {
+      errors.mockRestore();
+    }
+    // At N = 1 there is no pad, and no counter.
+    expect(shardsN1Auth.workerStats().shardPadFailures).toBeUndefined();
   });
 
   it("a keyed request without a password plan follows the directory shard's redirect once, body intact", async () => {
@@ -340,6 +367,42 @@ describe("the limiter on Auth shards (D-c9, D-c14)", () => {
     expect(own).toBe(await dirOf("rl", rows[own]![0]!.key, RL_KEY));
     // Each shard other than the counter's asked it (`consume`, counted per shard); the counter's own consumed locally.
     expect(SHARDS_RPCS.filter(([, m]) => m === "consume").map(([k]) => k)).toEqual([0, 1, 2].map(() => own));
+  });
+
+  it("a real consume sent to a shard that does not own the key: AuthMisrouted (500, logged), never AUTH_BUSY (Mira r4861249473)", async () => {
+    const key = "198.51.100.79|/sign-in/email";
+    const own = await dirOf("rl", key, RL_KEY);
+    const rule = { window: 10, max: 3 };
+    const send = (k: number, m: { key: string; rule: typeof rule }) => authStub<AuthRpc>(bindings, "AUTH_SHARDS_RL", "auth", { shard: k }).consume(m);
+    // The shard itself, through the RPC: a value naming the misroute, and no count.
+    const wrong = (own + 1) % N;
+    expect(await send(wrong, { key, rule })).toEqual({ misrouted: expect.stringMatching(/^AuthMisrouted: /) });
+    expect(await rlSql(wrong, `SELECT 1 FROM "rateLimit" WHERE "key" = ?`, key)).toEqual([]);
+    // A caller whose placement disagrees with the shards' (another K_place) sends the key to a shard that is not its
+    // own: the limiter's answer is 500 AUTH_MISROUTED, logged; never AUTH_BUSY.
+    let other: PlaceKey | undefined;
+    let disagree = "";
+    for (let i = 0; !disagree; i++) {
+      other ??= await importPlaceKey("4e".repeat(32));
+      const k = `198.51.100.80|/sign-in/email#${i}`;
+      if ((await place(other, `rl:${k}`)) % N !== (await dirOf("rl", k, RL_KEY))) disagree = k;
+    }
+    const target = (await place(other!, `rl:${disagree}`)) % N;
+    const rl = routedRateLimit({ n: N, self: (target + 1) % N, placeKey: async () => other!, local: async () => ({ allowed: true, retryAfter: null }), remote: send });
+    const errors = vi.spyOn(console, "error");
+    try {
+      const e = await rl.consume(disagree, rule).then(() => null, (x: unknown) => x);
+      const res = busyAnswer(e);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toMatchObject({ code: "AuthMisrouted" });
+      expect(errors.mock.calls.some((c) => String(c[0]).startsWith("ember: auth rate limit: AuthMisrouted: "))).toBe(true);
+      // The same caller with that shard down: AUTH_BUSY.
+      SHARDS_DOWN.consume.add(target);
+      const busy = await rl.consume(disagree, rule).then(() => null, (x: unknown) => x);
+      expect(busyAnswer(busy).status).toBe(503);
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it("the counter's shard does not answer: the request fails closed, AUTH_BUSY 503, nothing served", async () => {

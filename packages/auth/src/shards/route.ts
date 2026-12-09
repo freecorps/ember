@@ -43,6 +43,8 @@ export interface RouteHost {
   /** The auth secret's newest generation: the route cookies' MAC key derives from it. */
   secret: (env: Record<string, unknown>) => string;
   stub: (env: Record<string, unknown>, shard: number) => RouteStub;
+  /** This isolate's routing counters (`workerStats().shardPadFailures`); absent in tests that do not read them. */
+  stats?: { padFailures: number };
 }
 
 /** A request on its way to a shard: its body buffered (when it has one), and the route it matched. */
@@ -405,9 +407,16 @@ export async function routedFetch(host: RouteHost, request: Request, route: stri
             // there, or unknown) makes the same second `credentialHash` as one homed elsewhere, its answer discarded,
             // on another shard fixed per key (as a home is); so a sign-in's timing does not tell an email registered
             // elsewhere from an unknown one. Never on the redirect's re-send, nor for a session's lookup (no home).
+            // The pad never changes the sign-in: its answer is dropped, and its failure is logged, counted and dropped.
             if (k === r.shard && !("headers" in by)) {
               const pad = (k + 1 + ((await place(await host.placeKey(), `pad:${JSON.stringify(by)}`)) % (host.n - 1))) % host.n;
-              await host.stub(env, pad).credentialHash(by).catch(() => null);
+              await host
+                .stub(env, pad)
+                .credentialHash(by)
+                .catch((e: unknown) => {
+                  if (host.stats) host.stats.padFailures++;
+                  console.error(`ember: auth the timing pad's lookup on Auth shard ${pad} failed (dropped, the sign-in goes on): ${e instanceof Error ? e.message : String(e)}`);
+                });
             }
             return h;
           })

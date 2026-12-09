@@ -134,7 +134,7 @@ import {
 } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { ownsVerification } from "./shards/probe.ts";
-import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
+import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type ConsumeRpcAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { createPlacement, schemaReferencesUser } from "./shards/placement.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
@@ -222,8 +222,11 @@ export interface AuthRpc {
   credentialHash(lookup: CredentialLookup): Promise<string | null | { home: number }>;
   /** Auth shards (#217 c4a, §3.1 step 5): whether this shard holds a live verification row for a token-only link. */
   ownsVerification(kind: AuthProbeKind, token: string): Promise<boolean>;
-  /** Auth shards (#217 c4a, D-c9): one rate-limit consume on the shard `place("rl:" + key)` names. */
-  consume(m: RateLimitConsume): Promise<ConsumeAnswer>;
+  /**
+   * Auth shards (#217 c4a, D-c9): one rate-limit consume on the shard `place("rl:" + key)` names; on another shard,
+   * `{ misrouted }` (logged there), never a count.
+   */
+  consume(m: RateLimitConsume): Promise<ConsumeRpcAnswer>;
   lookupSession(q: SessionQuery): Promise<SessionInfo | null>;
   /** Newest first, marked `order: "newest-first"` (#298). */
   getJwks(): Promise<OrderedJwks>;
@@ -407,7 +410,12 @@ export interface EmberAuth {
 }
 
 /** `EmberAuth.workerStats()`. */
-export type EmberAuthWorkerStats = { workerHashes: number; workerVerifies: number } & RefreshWorkerStats;
+export type EmberAuthWorkerStats = {
+  workerHashes: number;
+  workerVerifies: number;
+  /** Auth shards only (N > 1, absent at N = 1): A18's timing pad lookups that failed and were dropped (c4a-11). */
+  shardPadFailures?: number;
+} & RefreshWorkerStats;
 
 /** A 200 of `route` that carries a JWT: `/token`, or `/get-session` with Better Auth's `set-auth-jwt`. */
 const mintsJwt = (route: string, response: Response) => route === "/token" || (route === "/get-session" && response.headers.has("set-auth-jwt"));
@@ -502,7 +510,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   };
   /** The Worker's routing of `<basePath>/*` at N > 1 (`shards/route.ts`, shared with `emberAuthLazy`). */
   const routeHost: RouteHost | null = layout
-    ? { n: layout.n, project: settings.project, apiKeyHeader, placeKey: () => placeKeyOf(layout.placeKey), secret: (env) => secretOf(settings, env as AuthEnv), stub: (env, k) => stubOf(env as AuthEnv, k) }
+    ? { n: layout.n, project: settings.project, apiKeyHeader, placeKey: () => placeKeyOf(layout.placeKey), secret: (env) => secretOf(settings, env as AuthEnv), stub: (env, k) => stubOf(env as AuthEnv, k), stats: { padFailures: 0 } }
     : null;
   /** A Worker-side call that needs every shard (§7.3, §9): refused at N > 1 until its slice, never answered by one. */
   const wholeTier = (what: string, slice: string): void => {
@@ -1907,10 +1915,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /** Auth shards (D-c9): one rate-limit consume, on the shard `place("rl:" + key) mod N` names (`shards/rate-limit.ts`). */
-    async consume(m: RateLimitConsume): Promise<ConsumeAnswer> {
+    async consume(m: RateLimitConsume): Promise<ConsumeRpcAnswer> {
       if (!layout || typeof this.#shard !== "number") throw notRoutable("consume reached an object that is no Auth shard");
       const refused = this.#misrouted((await place(await placeKeyOf(layout.placeKey), `rl:${m.key}`)) % layout.n, "consume");
-      if (refused) throw refused;
+      // A value, not a throw: the caller tells it from an unreachable shard by its shape (`routedRateLimit`).
+      if (refused) return { misrouted: refused.message };
       return bounded(() => this.#consumeLocal(m));
     }
 
@@ -2282,7 +2291,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return stubOf(env).getJwks();
     },
     verifier: getVerifier,
-    workerStats: (): EmberAuthWorkerStats => ({ ...workerStats, ...structuredClone(refreshPath?.stats ?? emptyRefreshStats()) }),
+    workerStats: (): EmberAuthWorkerStats => ({
+      ...workerStats,
+      ...structuredClone(refreshPath?.stats ?? emptyRefreshStats()),
+      ...(routeHost?.stats ? { shardPadFailures: routeHost.stats.padFailures } : {}),
+    }),
     staticSettings,
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {

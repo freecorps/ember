@@ -369,8 +369,11 @@ export const SHARDS_PLACE_KEY = "5a".repeat(32);
 /** Every Auth RPC of `AUTH_SHARDS` (and `AUTH_SHARDS_RL`), with the shard it reached (#217 c4a: by counter, #376 A2). */
 export const SHARDS_RPCS: Array<[shard: number, method: string]> = [];
 const shardsFlag = { shards: 4, placeKey: SHARDS_PLACE_KEY, locationHint: "weur", observeRpc: (shard: number, method: string) => void SHARDS_RPCS.push([shard, method]) };
-/** Shards whose RPC `getJwks` (or `consume`) throws, as an unreachable shard would (#217 c4a's `/jwks` and limiter tests). */
-export const SHARDS_DOWN: { getJwks: Set<number>; consume: Set<number> } = { getJwks: new Set(), consume: new Set() };
+/**
+ * Shards whose RPC `getJwks` (or `consume`, or `credentialHash`) throws, as an unreachable shard would (#217 c4a's
+ * `/jwks`, limiter and timing pad tests).
+ */
+export const SHARDS_DOWN: { getJwks: Set<number>; consume: Set<number>; credentialHash: Set<number> } = { getJwks: new Set(), consume: new Set(), credentialHash: new Set() };
 /** The test config with Ember's `apiKey` (D-71): at N > 1 one imported from `@better-auth/api-key` is refused. */
 /**
  * #217 c2's workerd tests (test/directory.test.ts): a test may set `globalThis[DIRECTORY_USER_HOOK]` (run before a
@@ -422,6 +425,10 @@ export class ShardsAuth extends shardsAuth.Auth {
   override async getJwks() {
     if (this.#k !== undefined && SHARDS_DOWN.getJwks.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);
     return super.getJwks();
+  }
+  override async credentialHash(lookup: Parameters<InstanceType<typeof shardsAuth.Auth>["credentialHash"]>[0]) {
+    if (this.#k !== undefined && SHARDS_DOWN.credentialHash.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);
+    return super.credentialHash(lookup);
   }
 }
 export const shardsLazy = emberAuthLazy(async () => ({ default: shardsConfig }), withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true, static: knownStatic }, shardsFlag));

@@ -23,6 +23,11 @@ export interface ConsumeAnswer {
   allowed: boolean;
   retryAfter: number | null;
 }
+/**
+ * The `consume` RPC's answer: the count, or the shard's refusal of a key that is not its own (`AuthMisrouted`, §2.1),
+ * carried as a value so that it crosses the RPC whatever workerd keeps of a thrown error.
+ */
+export type ConsumeRpcAnswer = ConsumeAnswer | { misrouted: string };
 
 type Where = { field: string; value: unknown; operator?: "lte" | "gt" | "lt" };
 interface RateLimitRow {
@@ -126,25 +131,27 @@ export function routedRateLimit(o: {
   self: number;
   placeKey: () => Promise<PlaceKey>;
   local: (m: RateLimitConsume) => Promise<ConsumeAnswer>;
-  remote: (shard: number, m: RateLimitConsume) => Promise<ConsumeAnswer>;
+  remote: (shard: number, m: RateLimitConsume) => Promise<ConsumeRpcAnswer>;
 }): { consume(key: string, rule: RateLimitRule): Promise<ConsumeAnswer> } {
   return {
     async consume(key, rule) {
       const k = (await place(await o.placeKey(), `rl:${key}`)) % o.n;
       const m = { key, rule: { window: rule.window, max: rule.max } };
       if (k === o.self) return o.local(m);
+      let answer: ConsumeRpcAnswer;
       try {
-        return await o.remote(k, m);
+        answer = await o.remote(k, m);
       } catch (e) {
         const why = e instanceof Error ? e.message : String(e);
-        // A shard that answered `AuthMisrouted` is a routing bug (§2.1), never "busy": a 500 naming it, logged.
-        if (why.startsWith(`${AUTH_MISROUTED}:`)) {
-          console.error(`ember: auth rate limit: ${why}`);
-          throw new APIError("INTERNAL_SERVER_ERROR", { code: AUTH_MISROUTED, message: why });
-        }
         console.error(`ember: auth rate limit: Auth shard ${k} could not count ${JSON.stringify(key)}: ${why}`);
         throw authBusy(`the rate limit's Auth shard ${k} did not answer`);
       }
+      // A shard that refused the key as not its own is a routing bug (§2.1), never "busy": a 500 naming it, logged.
+      if ("misrouted" in answer) {
+        console.error(`ember: auth rate limit: ${answer.misrouted}`);
+        throw new APIError("INTERNAL_SERVER_ERROR", { code: AUTH_MISROUTED, message: answer.misrouted });
+      }
+      return answer;
     },
   };
 }

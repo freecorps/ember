@@ -11,7 +11,7 @@
  * - the verifier's per-shard key caches and the `/jwks` union.
  */
 import { exportJWK, generateKeyPair, SignJWT, type JSONWebKeySet } from "jose";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AUTH_ROUTES, importPlaceKey, noRouteRedirect, place, ROUTE_KEY_HEADER, ROUTE_REDIRECT_HEADER, ROUTED_SHARD_HEADER, taggedRandom, withoutRoutingHeaders, type AuthRoute, type AuthRouteKey } from "../../src/routing.ts";
 import type { CredentialLookup } from "../../src/password.ts";
 import { routedFetch, routeRequest, sendRouted, type RouteHost, type RouteStub } from "../../src/shards/route.ts";
@@ -314,9 +314,25 @@ describe("one redirect (§3)", () => {
       }
       expect(new Set(pads).size, "the pad's shard is fixed per key").toBe(1);
     }
-    // The pad's answer is never used: a pad shard down changes nothing.
-    const down = world({ hash: (k) => (k === d ? "$hash" : (() => { throw new Error("down"); })()) });
-    expect((await routedFetch(down.host, signIn(), "/sign-in/email", {}, plan)).status).toBe(200);
+    // The pad never changes the sign-in (D-83 (a)): its shard down, the same plan reaches the same shard, and the
+    // failure is logged and counted, then dropped.
+    for (const known of [true, false]) {
+      const down = world({ hash: (k) => (k === d ? (known ? "$hash" : null) : (() => { throw new Error("down"); })()) });
+      const stats = { padFailures: 0 };
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      const plans: unknown[] = [];
+      const res = await routedFetch({ ...down.host, stats }, signIn(), "/sign-in/email", {}, async (req, lookup) => {
+        const out = await plan(req, lookup);
+        plans.push(out.plan);
+        return out;
+      });
+      expect(res.status).toBe(200);
+      expect(down.handled()).toEqual([d]);
+      expect(plans).toEqual([{ hashes: [], verdicts: known ? [{ hash: "$hash", password: "pw", ok: true }] : [] }]);
+      expect(stats.padFailures).toBe(1);
+      expect(errors.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringContaining("the timing pad's lookup on Auth shard")]);
+      errors.mockRestore();
+    }
     // A session's lookup (change-password) has no home to hide: one lookup.
     const s = world();
     const req = new Request(`${ORIGIN}/api/auth/change-password`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${onShard(2)}` }, body: JSON.stringify({ currentPassword: "pw", newPassword: "pw2" }) });
@@ -659,13 +675,17 @@ describe("review A and Mira's third round on #381", () => {
     const key = "198.51.100.7|/sign-in/email";
     const own = (await place(await placeKey, `rl:${key}`)) % N;
     const rule = { window: 10, max: 3 };
-    const at = (remote: () => Promise<never>) => routedRateLimit({ n: N, self: (own + 1) % N, placeKey: () => placeKey, local: async () => ({ allowed: true, retryAfter: null }), remote });
-    const misrouted = await at(() => Promise.reject(new Error(`AuthMisrouted: routed to Auth shard ${own}, reached 9`))).consume(key, rule).then(() => null, (e: unknown) => e);
+    const at = (remote: () => Promise<{ misrouted: string }>) => routedRateLimit({ n: N, self: (own + 1) % N, placeKey: () => placeKey, local: async () => ({ allowed: true, retryAfter: null }), remote });
+    // The shard's refusal is a value (`{ misrouted }`, what `Auth.consume` answers: workerd's own test in
+    // shards-routing.test.ts sends a real one), never matched on an error's message.
+    const misrouted = await at(async () => ({ misrouted: `AuthMisrouted: routed to Auth shard ${own}, reached 9` })).consume(key, rule).then(() => null, (e: unknown) => e);
     const res = busyAnswer(misrouted);
     expect(res.status).toBe(500);
     expect(await res.json()).toMatchObject({ code: "AuthMisrouted" });
-    const down = await at(() => Promise.reject(new Error("down"))).consume(key, rule).then(() => null, (e: unknown) => e);
-    expect(busyAnswer(down).status).toBe(503);
+    for (const thrown of [new Error("down"), new Error("AuthMisrouted: a message alone proves nothing")]) {
+      const down = await at(() => Promise.reject(thrown)).consume(key, rule).then(() => null, (e: unknown) => e);
+      expect(busyAnswer(down).status).toBe(503);
+    }
   });
 
   it("the internal headers: a client's are stripped first; a shard's redirect on an unrouted path is never forwarded (A-1)", async () => {

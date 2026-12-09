@@ -92,8 +92,11 @@ export interface EmberAuthLazy {
   /** See `EmberAuth.jwks`. */
   jwks(env?: AuthEnv): Promise<OrderedJwks>;
   admin: EmberAuth["admin"];
-  /** This isolate's `/token` refresh counters (`EmberAuth.workerStats()`'s refresh part, shared with the loaded `emberAuth`). */
-  workerStats(): RefreshWorkerStats;
+  /**
+   * This isolate's `/token` refresh counters (`EmberAuth.workerStats()`'s refresh part, shared with the loaded
+   * `emberAuth`); on Auth shards (N > 1) also the timing pad's failed lookups routed by this entry point.
+   */
+  workerStats(): RefreshWorkerStats & { shardPadFailures?: number };
   /** The full `emberAuth` (loads Better Auth and the config). */
   load(): Promise<EmberAuth>;
   /** Whether `load()` has run in this isolate (tests, diagnostics). */
@@ -151,6 +154,7 @@ export function emberAuthLazy(
           })),
         secret: (env) => secretOf(settings, env as AuthEnv),
         stub: (env, k) => stubOf(env as AuthEnv, k),
+        stats: { padFailures: 0 },
       }
     : null;
   /** The shard of a `<basePath>/*` request (§3), named on the request for the shard's self-check; 0 without shards. */
@@ -460,11 +464,14 @@ export function emberAuthLazy(
         return stubOf(env, ownerShard(o.userId)).adminRevoke(o);
       },
     },
-    workerStats: (): RefreshWorkerStats => {
-      if (refreshStats) return structuredClone(refreshStats);
+    workerStats: (): RefreshWorkerStats & { shardPadFailures?: number } => {
+      const full = loaded?.workerStats();
+      // The pad's failures of both routers: this one's, and the loaded `emberAuth`'s when it served a request.
+      const pad = routeHost?.stats ? { shardPadFailures: routeHost.stats.padFailures + (full?.shardPadFailures ?? 0) } : {};
+      if (refreshStats) return { ...structuredClone(refreshStats), ...pad };
       // The loaded `emberAuth` served every request (no static settings, or a divergence): its path, the same instance.
-      const { workerHashes: _h, workerVerifies: _v, ...r } = loaded?.workerStats() ?? { workerHashes: 0, workerVerifies: 0, ...emptyRefreshStats() };
-      return r;
+      const { workerHashes: _h, workerVerifies: _v, shardPadFailures: _p, ...r } = full ?? { workerHashes: 0, workerVerifies: 0, ...emptyRefreshStats() };
+      return { ...r, ...pad };
     },
     load: loadOnce,
     loaded: () => isLoaded,
