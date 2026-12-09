@@ -90,9 +90,20 @@ export interface RemoteOp {
   args: OpArgs;
   /** Sent to a key's home after its directory shard named it: served only where its binding is. */
   home?: true;
+  /**
+   * #217 c4b (§7.2, D-77, D-84): the caller's session token, added by the executing shard's host (never by the router)
+   * to a write it sends while it serves a request in `ember.refresh` mode `"worker"` and that session is not its own.
+   * The target answers `reset` when the write committed a feed row of that session or its user. Never logged, stored
+   * or echoed: the router never sees it (the host adds it inside its `remote`, the target strips it first thing), and
+   * `keyOfOp`, the one place an op as a whole is serialized, drops it all the same.
+   */
+  reset?: string;
 }
 export type RemoteError = { kind: "api"; status: string | number; body: unknown; headers?: Record<string, string> } | { kind: "ember"; code: string; message: string } | { kind: "error"; message: string };
-export type RemoteAnswer = { ok: true; value: unknown } | { ok: true; home: number } | { ok: false; error: RemoteError };
+/** `reset` (#217 c4b): the target's `Kc(token)` for the caller's colo grant, or `"1"` when its grant key is unreadable. */
+export type RemoteAnswer = { ok: true; value: unknown; reset?: string } | { ok: true; home: number } | { ok: false; error: RemoteError };
+/** Whether a remote operation only reads (it commits no feed row: no `reset` is asked of it). */
+export const isRemoteRead = (op: AdapterOp): boolean => READS.has(op);
 
 /** Where an operation goes (§4.1's classifier). */
 export type Target =
@@ -420,9 +431,13 @@ function rerunSignal(what: string): APIError {
 export const isRerunSignal = (e: unknown): boolean => typeof e === "object" && e !== null && (e as Record<symbol, unknown>)[RERUN] === true;
 
 const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/;
-/** A read's identity in a transaction's cache: its arguments with times folded (a `now` moves between runs). */
-function keyOfOp(op: RemoteOp): string {
+/**
+ * A read's identity in a transaction's cache: its arguments with times folded (a `now` moves between runs), and never
+ * a caller's token (`RemoteOp.reset`, #217 c4b, Mira 4862857205).
+ */
+export function keyOfOp(op: RemoteOp): string {
   return JSON.stringify(op, function (this: Record<string, unknown>, k, v) {
+    if (k === "reset" && this === (op as unknown)) return undefined;
     const raw = this[k];
     return raw instanceof Date || (typeof v === "string" && ISO.test(v)) ? "<time>" : v;
   });

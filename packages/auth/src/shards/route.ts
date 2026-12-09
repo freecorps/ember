@@ -439,7 +439,15 @@ export type PlanOf = (request: Request, lookup: (by: CredentialLookup) => Promis
  * home when another shard holds the user, which the Worker follows as the one redirect: `credentialHash` there, then
  * `handle`, three DO calls; A18's pad makes the same three when the key's shard answers itself), and sent (`sendRouted`).
  */
-export async function routedFetch(host: RouteHost, request: Request, route: string, env: Record<string, unknown>, planOf: PlanOf | null): Promise<Response> {
+export async function routedFetch(
+  host: RouteHost,
+  request: Request,
+  route: string,
+  env: Record<string, unknown>,
+  planOf: PlanOf | null,
+  /** `ember.refresh` mode `"worker"` (#217 c4b): the shard's refresh path sends the request and reads its answer. */
+  deliver?: (request: Request, shard: number, plan: PasswordPlan | undefined) => Promise<Response>,
+): Promise<Response> {
   const r = await routeRequest(host, request, route, env);
   return sendRouted(host, r, env, async (req, k) => {
     const stub = host.stub(env, k);
@@ -453,7 +461,8 @@ export async function routedFetch(host: RouteHost, request: Request, route: stri
             return h;
           })
         : { request: req, plan: undefined };
-      return withoutInternalHeaders(await stub.handle(forward, plan));
+      // The refresh path's `answer` strips them itself; stripped again here, so no delivery can leak them (Mira 4862857192).
+      return withoutInternalHeaders(deliver ? await deliver(forward, k, plan) : await stub.handle(forward, plan));
     } catch (e) {
       if (e instanceof HomeRedirect) return redirectTo(e.home);
       throw e;

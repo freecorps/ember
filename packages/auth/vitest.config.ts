@@ -57,6 +57,7 @@ function bundleSamlify(): string {
 const ISOLATED_AUTH = [
   "test/directory.test.ts",
   "test/flows.test.ts",
+  "test/refresh-shards.test.ts",
   "test/rerun.test.ts",
   "test/shards.test.ts",
   "test/shards-routing.test.ts",

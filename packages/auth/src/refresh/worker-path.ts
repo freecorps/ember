@@ -8,16 +8,19 @@
  */
 import { cacheContentOf, hasBodyVersion, openBody, sessionAnswerOf, type GrantBody } from "./body.ts";
 import { ColoTier, defaultColoCache, type ColoCache } from "./colo.ts";
+import { compactHit, compactRows, type CompactRows } from "./compact.ts";
 import { authCookiesOf, chunkedCookie, cleanSetCookies, decodeSessionData, expires, MAX_GRANT_COOKIE, parseCookies, reissueSessionData, serializeCookie, sessionDataDigest, signedCookie, type AuthCookies } from "./cookie.ts";
 import type { AuthFeedPage, AuthFeedSpill } from "./feed.ts";
 import { hash16, openGrant, signGrant, type GrantPayload } from "./grant.ts";
 import type { AuthSigningKey } from "./keys.ts";
 import { mintJwt, SigningKeyImports, type ImportedSigningKey } from "./mint.ts";
 import type { AuthRefreshStaticSettings } from "../settings.ts";
+import { shardOf } from "../routing.ts";
 import {
   b64url,
   bearerToken,
   emptyRefreshStats,
+  type RefreshWorkerStats,
   DRIFT_HEADER,
   FILTER_BYTES,
   filterHas,
@@ -73,7 +76,38 @@ export interface RefreshPathOptions {
   cache?: () => ColoCache | null;
   /** The Auth DO the colo keys name (`sharedRefreshPath` passes `<binding>/<instance name>`). */
   instance?: string;
+  /**
+   * Auth shards (#217 c4b, docs/design/auth-sharding.md §7.2): pages kept in the compact index (`compact.ts`), and a
+   * spill filter of 2¹⁹·P bits read at its own width. Absent at N = 1, which keeps (b)'s scan (D-84).
+   */
+  compact?: boolean;
+  /**
+   * How many colo grants whose delete failed this path refuses at once (b6-22): 10,000 per isolate, so `shardedRefresh`
+   * gives each of its N paths 10,000 / N (#217 c4b, review A m4).
+   */
+  refusedColoCap?: number;
+  /**
+   * Tests only (the internal `testShards` flag's `refreshWaits`, or a Node test's options): how long a request waits
+   * on a fetch it needs, per tier and for a cold request's whole wait, so a test drives them instead of its machine's
+   * load. Absent in production at every N: 250 ms and 500 ms (§3.6, D-b11).
+   */
+  waits?: RefreshWaits;
 }
+
+/** A request's waits on a fetch (`RefreshPathOptions.waits`), in ms. */
+export interface RefreshWaits {
+  tierMs: number;
+  coldMs: number;
+}
+
+/** The refused colo grants an isolate keeps (b6-22), whatever its number of Auth shards. */
+export const REFUSED_COLO_CAP = 10_000;
+
+/**
+ * `ShardedRefresh`'s reader of the caller's session's shard (#217 c4b): the path of the shard named by the token the DO
+ * reads (bearer, then the session cookie; `token` when the caller has read it already), shard 0 for none or a legacy one.
+ */
+type Via = (request: Request, env: Record<string, unknown>, token?: string | null) => Promise<RefreshPath>;
 
 /** Per tier (§3.6), and a cold request's whole wait (D-b11). */
 const TIER_WAIT_MS = 250;
@@ -90,7 +124,8 @@ const STUCK_MS = 10_000;
 const POLL_MS = 10;
 
 type Snapshot = Omit<AuthFeedPage, "n" | "closed" | "rows" | "mac">;
-type Copy = { n: number; closed: boolean; at: number; rows: Uint8Array };
+/** A page copy: its wire rows in `seq` order, or at N > 1 the same rows sorted by key (`compact`, whose `rows` they are). */
+type Copy = { n: number; closed: boolean; at: number; rows: Uint8Array; compact?: CompactRows };
 type Coverage = "missing" | "clean" | "exact" | "spill";
 type FeedKeys = { kid: string; kg: CryptoKey; kc: CryptoKey; kf: CryptoKey; kb: CryptoKey };
 type Key = { imp: ImportedSigningKey; ep: string; seq: number; at: number; p0: number; fetchedAt: number; hk: Uint8Array; hkx: Uint8Array };
@@ -148,7 +183,7 @@ const sameBytes = (a: Uint8Array, b: Uint8Array, off: number) => {
 };
 
 /** Whether `rows` (one page `n`) hold a row in `(from, head]` for one of `hashes`. */
-function rowsHit(c: Copy, from: number, head: number, hashes: Uint8Array[]): boolean {
+export function rowsHit(c: Copy, from: number, head: number, hashes: Uint8Array[]): boolean {
   for (let o = 0; o + ROW_BYTES <= c.rows.length; o += ROW_BYTES) {
     const seq = c.n * PAGE_SIZE + ((c.rows[o]! << 8) | c.rows[o + 1]!);
     if (seq <= from || seq > head) continue;
@@ -222,6 +257,10 @@ export class RefreshPath {
     return this.#o.settings.feedMaxAgeMs;
   }
 
+  get #tierMs() {
+    return this.#o.waits?.tierMs ?? TIER_WAIT_MS;
+  }
+
   /**
    * Forwards an auth request to the Auth DO: `GET /token` first tries the Worker (§2.3), and so does `GET /get-session`
    * with no query string when the app's static settings allow it (get-session-worker.md G1, G5). A `/get-session` the
@@ -229,7 +268,7 @@ export class RefreshPath {
    * static issuer, an API key request (one of the api-key plugin's headers, or any request when it has a
    * `customAPIKeyGetter`: its session has no grant, R8).
    */
-  async send(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined, plan: unknown): Promise<Response> {
+  async send(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined, plan: unknown, via?: Via): Promise<Response> {
     const url = new URL(request.url);
     const route = url.pathname.startsWith(this.#o.basePath) ? url.pathname.slice(this.#o.basePath.length) : url.pathname;
     const gs = route === "/get-session";
@@ -254,7 +293,13 @@ export class RefreshPath {
       if (never === "no-issuer") this.#logOnce("get-session-no-issuer", 'ember: auth refresh mode "worker" needs a static issuer (EMBER_AUTH_URL or a string baseURL): every /get-session takes the Auth DO');
       if (never === "api-key" && s.apiKeyCustomGetter) this.#logOnce("get-session-api-key", 'ember: auth refresh mode "worker": the api-key plugin has a customAPIKeyGetter, so the Worker cannot tell an API key request: every /get-session takes the Auth DO');
     }
-    if (never || request.method !== "GET" || (route !== "/token" && !gs)) return this.answer(await this.#o.stub(env).handle(request, plan, { refresh: false }), request, env);
+    // Auth shards (#217 c4b, D-84): every DO answer is read by `via`'s path, the caller's session's shard (the token the
+    // DO reads, never the routing credential), whose grant key names its colo grant: a remote write's reset comes from
+    // that shard (§7.2), and a request a bad bearer routed elsewhere still resets its session's own entry (review A m1).
+    if (never || request.method !== "GET" || (route !== "/token" && !gs)) {
+      const r = await this.#o.stub(env).handle(request, plan, { refresh: false });
+      return (via ? await via(request, env) : this).answer(r, request, env);
+    }
     let fb: Fallback;
     const carried: Carried = { token: null, kind: null, grant: request.headers.has(GRANT_HEADER) };
     try {
@@ -273,7 +318,10 @@ export class RefreshPath {
     else this.stats.refreshFallbacks[fb.reason as RefreshFallbackReason]++;
     const prev = request.headers.get(GRANT_HEADER);
     const opts = { refresh: true, ...(prev && prev !== "none" && prev.length <= 8192 ? { prev } : {}) };
-    return this.#admit(fb.sid, async () => this.answer(await this.#o.stub(env).handle(request, plan, opts), request, env, carried));
+    return this.#admit(fb.sid, async () => {
+      const r = await this.#o.stub(env).handle(request, plan, opts);
+      return (via ? await via(request, env, carried.kind ? carried.token : undefined) : this).answer(r, request, env, carried);
+    });
   }
 
   /**
@@ -317,6 +365,12 @@ export class RefreshPath {
       if (g) await tier.put(tier.grantKey(await kcOf(feed.kc, c.token!)), grant, Math.min(g.conf + this.#o.settings.reconfirmAfterMs, g.exp) - this.#now());
     }
     return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
+  }
+
+  /** The session token a request carries (bearer, else the session cookie), as the DO reads it; null: none (#217 c4b). */
+  async tokenOf(request: Request, env: Record<string, unknown>): Promise<string | null> {
+    const issuer = this.#o.issuer(env);
+    return (await this.#carried(request, env, issuer ? this.#cookiesFor(issuer) : null)).token;
   }
 
   /** The cookies Better Auth names for this app (b7), or null without the static `cookie` settings. */
@@ -377,7 +431,7 @@ export class RefreshPath {
   #refuseColoGrant(kc: string): void {
     const now = this.#now();
     for (const [k, until] of this.#refusedColo) if (until <= now) this.#refusedColo.delete(k);
-    if (this.#refusedColo.size < 10_000) this.#refusedColo.set(kc, now + this.#A + SKEW_MS);
+    if (this.#refusedColo.size < (this.#o.refusedColoCap ?? REFUSED_COLO_CAP)) this.#refusedColo.set(kc, now + this.#A + SKEW_MS);
   }
 
   readonly #refusedColo = new Map<string, number>();
@@ -444,7 +498,7 @@ export class RefreshPath {
     // Cold isolate (D-b11): checks 1–2 ran first; now the key, whose answer is a snapshot by itself.
     // A grant under a kid the isolate does not know refetches the key too (§4.2), at most once per A/2 (anyone can
     // send one), and so does a key fetch that left no usable key.
-    const deadline = Date.now() + COLD_WAIT_MS;
+    const deadline = Date.now() + (this.#o.waits?.coldMs ?? COLD_WAIT_MS);
     // Only a grant of the grant's shape names a kid: anything else is `bad-grant` below, with no key fetch.
     const kid = sent ? (GRANT_SHAPE.exec(sent)?.[1] ?? null) : null;
     const t0 = this.#now();
@@ -533,7 +587,7 @@ export class RefreshPath {
       };
       if (ctx) this.#background(this.#feedFlight, job, ctx);
       else {
-        await this.#ensure(() => false, this.#feedFlight, job, Date.now() + TIER_WAIT_MS);
+        await this.#ensure(() => false, this.#feedFlight, job, Date.now() + this.#tierMs);
         P = this.P;
       }
     }
@@ -576,7 +630,7 @@ export class RefreshPath {
     let k = this.#keyCheck(this.P ?? P, now);
     if (k.refetch && this.#keyFetchable()) {
       if (ctx) this.#background(this.#keyFlight, () => this.#fetchKey(env), ctx);
-      else await this.#ensure(() => false, this.#keyFlight, () => this.#fetchKey(env), Date.now() + TIER_WAIT_MS);
+      else await this.#ensure(() => false, this.#keyFlight, () => this.#fetchKey(env), Date.now() + this.#tierMs);
     }
     if (!k.key) {
       if (this.#keyFetchable()) await this.#ensure(() => !!this.P && this.#keyCheck(this.P, this.#now()).key !== null, this.#keyFlight, () => this.#fetchKey(env), deadline);
@@ -620,7 +674,7 @@ export class RefreshPath {
    */
   async #ensure(done: () => boolean, flight: Flight, job: () => Promise<unknown>, deadline: number): Promise<void> {
     for (let i = 0; i < 2 && !done(); i++) {
-      const left = Math.min(TIER_WAIT_MS, deadline - Date.now());
+      const left = Math.min(this.#tierMs, deadline - Date.now());
       if (left <= 0) return;
       const t = flight.run(job);
       await flight.wait(t, left);
@@ -846,8 +900,13 @@ export class RefreshPath {
     const { mac, ...rest } = f;
     const bits = fromB64url(f.bits);
     const sig = fromB64url(mac);
-    if (!bits || !sig || bits.length !== FILTER_BYTES || !(await crypto.subtle.verify("HMAC", feed.kf, sig, spillMacInput(rest)))) return null;
+    if (!bits || !sig || !this.#filterWidth(bits.length) || !(await crypto.subtle.verify("HMAC", feed.kf, sig, spillMacInput(rest)))) return null;
     return { ep: f.ep, kid: f.kid, from: f.from, to: f.to, bits };
+  }
+
+  /** (b)'s 2²³ bits; at N > 1 also a shard k > 0's 2¹⁹·P bits for P = 4 or 8 (§7.2), which its MAC vouches for. */
+  #filterWidth(bytes: number): boolean {
+    return bytes === FILTER_BYTES || (!!this.#o.compact && (bytes === FILTER_BYTES / 4 || bytes === FILTER_BYTES / 2));
   }
 
   /**
@@ -939,7 +998,11 @@ export class RefreshPath {
       this.filter = null;
     }
     const ex = this.pages.get(p.n);
-    if (!ex || (!ex.closed && (p.closed || p.at >= ex.at))) this.pages.set(p.n, { n: p.n, closed: p.closed, at: p.at, rows });
+    if (!ex || (!ex.closed && (p.closed || p.at >= ex.at))) {
+      // At N > 1 the copy is kept sorted (§7.2); a newer copy of the open page merges only its new rows into the older.
+      const compact = this.#o.compact ? compactRows(rows, ex?.compact) : undefined;
+      this.pages.set(p.n, compact ? { n: p.n, closed: p.closed, at: p.at, rows: compact.rows, compact } : { n: p.n, closed: p.closed, at: p.at, rows });
+    }
     if (containsHead && (!P || other || p.at > P.at || (p.at === P.at && p.head > P.head))) {
       const { n: _n, closed: _c, rows: _r, mac: _m, ...snap } = p;
       this.P = snap;
@@ -958,12 +1021,13 @@ export class RefreshPath {
     for (let n = pageOf(Math.max(from, P.floor)); n <= top; n++) {
       const c = this.pages.get(n);
       if (!c || (n < top && !c.closed)) return "missing";
-      if (!hit && rowsHit(c, from, P.head, hashes)) hit = "exact";
+      if (!hit && (c.compact ? compactHit(c.compact, c.n, from, P.head, hashes) : rowsHit(c, from, P.head, hashes))) hit = "exact";
     }
     if (from < P.floor) {
       const f = this.filter;
       if (!P.spill || from < P.spill.from || !f || f.ep !== P.ep || f.kid !== P.kid || f.from !== P.spill.from || f.to !== P.spill.to) return "missing";
-      if (!hit && hashes.some((h) => filterHas(f.bits, filterIndex(h)))) hit = "spill";
+      // Read at its own width (§7.2): the low bits of the 23-bit index; all 23 at (b)'s 2²³ bits.
+      if (!hit && hashes.some((h) => filterHas(f.bits, filterIndex(h) & (f.bits.length * 8 - 1)))) hit = "spill";
     }
     return hit ?? "clean";
   }
@@ -1060,11 +1124,78 @@ const paths = new Map<string, RefreshPath>();
  * set of counters per isolate), keyed by everything the path reads.
  */
 export function sharedRefreshPath(key: { binding: string; instance: string }, o: RefreshPathOptions): RefreshPath {
-  const id = JSON.stringify([key.binding, key.instance, o.project, o.basePath, o.settings]);
+  const id = JSON.stringify([key.binding, key.instance, o.project, o.basePath, o.settings, ...(o.compact ? ["compact", o.refusedColoCap ?? REFUSED_COLO_CAP] : []), ...(o.waits ? ["waits", o.waits] : [])]);
   let p = paths.get(id);
   // The colo keys name the binding too: two Auth namespaces of one app with the same instance name never share entries.
   if (!p) paths.set(id, (p = new RefreshPath({ instance: `${key.binding}/${key.instance}`, ...o })));
   return p;
+}
+
+/** What `shardedRefresh` builds the shards' paths from: every path option but its stub, which names a shard. */
+export type ShardedRefreshOptions = Omit<RefreshPathOptions, "stub" | "compact" | "instance" | "refusedColoCap"> & { stub: (env: Record<string, unknown>, shard: number) => RefreshStub };
+
+/** The isolate's refresh at N > 1: one path per Auth shard, and the send that picks it (`shardedRefresh`). */
+export interface ShardedRefresh {
+  /** Shard `k`'s path: its own snapshot, pages, filter, keys, admission and colo keys (§7.2, D-c7). */
+  pathOf(k: number): RefreshPath;
+  /**
+   * A request routed to shard `k`: `/token` and `/get-session` served on `k`'s path (the router sends them to the
+   * routing credential's shard); every DO answer read by the caller's session's shard's path (the tag of the token the
+   * DO reads; a legacy token or none: shard 0), which is `k`'s unless a bad bearer routed the request (review A m1).
+   */
+  send(request: Request, k: number, env: Record<string, unknown>, ctx: WaitUntil | undefined, plan: unknown): Promise<Response>;
+  /** The counters of every path built, summed. */
+  stats(): RefreshWorkerStats;
+}
+
+/**
+ * Per-shard refresh (#217 c4b, docs/design/auth-sharding.md §7, D-c7): shard 0's path is named as at N = 1
+ * (`<binding>/<instance>`), shard k's `<binding>/<instance>:<k>`, the Auth DO it reads, so each shard has its own colo
+ * entries; every path keeps its pages in the compact index, and refuses up to 10,000 / N failed colo deletes (an
+ * isolate's 10,000, as at N = 1). A path is built at its shard's first request. One per isolate and key, as
+ * `sharedRefreshPath`: `emberAuthLazy` and the `emberAuth` it loads count every shard's path (review A m3).
+ */
+export function shardedRefresh(key: { binding: string; instance: string }, n: number, o: ShardedRefreshOptions): ShardedRefresh {
+  const id = JSON.stringify([key.binding, key.instance, n, o.project, o.basePath, o.settings, ...(o.waits ? [o.waits] : [])]);
+  let s = sharded.get(id);
+  if (!s) sharded.set(id, (s = buildSharded(key, n, o)));
+  return s;
+}
+
+const sharded = new Map<string, ShardedRefresh>();
+
+function buildSharded(key: { binding: string; instance: string }, n: number, o: ShardedRefreshOptions): ShardedRefresh {
+  const paths = new Map<number, RefreshPath>();
+  const refusedColoCap = Math.max(1, Math.floor(REFUSED_COLO_CAP / n));
+  const pathOf = (k: number): RefreshPath => {
+    let p = paths.get(k);
+    if (!p) paths.set(k, (p = sharedRefreshPath({ binding: key.binding, instance: k === 0 ? key.instance : `${key.instance}:${k}` }, { ...o, stub: (env) => o.stub(env, k), compact: true, refusedColoCap })));
+    return p;
+  };
+  // The token the DO itself reads (bearer, then the session cookie): a forged tag only names another shard's entry for
+  // that same token, which holds no grant of it (the reset's value is the DO's `Kc(token)`). A request with neither
+  // header carries none: shard 0's path, with no parse.
+  const viaFrom =
+    (k: number): Via =>
+    async (request, env, token) => {
+      const t = token !== undefined ? token : request.headers.has("authorization") || request.headers.has("cookie") ? await pathOf(k).tokenOf(request, env) : null;
+      return pathOf(shardOf(t, n));
+    };
+  return {
+    pathOf,
+    send: (request, k, env, ctx, plan) => pathOf(k).send(request, env, ctx, plan, viaFrom(k)),
+    stats: () => {
+      const out = emptyRefreshStats();
+      const add = (to: Record<string, unknown>, from: Record<string, unknown>) => {
+        for (const [f, v] of Object.entries(from)) {
+          if (typeof v === "number") to[f] = (to[f] as number) + v;
+          else add(to[f] as Record<string, unknown>, v as Record<string, unknown>);
+        }
+      };
+      for (const p of paths.values()) add(out as unknown as Record<string, unknown>, p.stats as unknown as Record<string, unknown>);
+      return out;
+    },
+  };
 }
 
 /** A feed page's shape (its MAC is checked by `#verifyPage`), or null: what a colo entry must be to be read. */

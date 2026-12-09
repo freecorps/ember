@@ -56,6 +56,18 @@ const SPILL_TABLES = [SPILL_TABLE, FOLDED_TABLE];
 export const WINDOW_PAGES = 16;
 /** Folded pages the spill keeps at most (§3.3, the fold trigger's cap): 256, so never more than 2²⁰ keys. */
 export const SPILL_CAP_PAGES = 256;
+/**
+ * A feed's window in pages (docs/design/auth-sharding.md §7.2, D-c15, #217 c4b): (b)'s 16 at N = 1 and on shard 0 at
+ * every N; P = min(16, 256 / N) on shard k > 0, so 16 up to N = 16, 8 at N = 32, 4 at N = 64. The spill cap
+ * (16·P folded pages, 2¹⁶·P keys) and the filter (2¹⁹·P bits) scale with it, (b)'s ratio. N is sticky, so a shard's
+ * sizes never change; a size other than 16 is part of the coverage version, so a change of P is a real gap (new epoch).
+ */
+export const feedPagesOf = (n: number, shard: number | null | undefined): number => (n > 1 && typeof shard === "number" && shard > 0 ? Math.min(WINDOW_PAGES, 256 / n) : WINDOW_PAGES);
+/** The coverage version a feed of `pages` writes: `FEED_COVERAGE` at (b)'s 16 (unchanged), else with its window. */
+export const coverageOf = (pages: number): string => (pages === WINDOW_PAGES ? String(FEED_COVERAGE) : `${FEED_COVERAGE}/p${pages}`);
+/** The spill filter's bytes for a window of `pages` (2¹⁹·P bits): 1 MiB at 16. */
+export const filterBytesOf = (pages: number): number => 2 ** 16 * pages;
+
 /** Folded pages one prune call removes at most (§3.3 step 1): ≤ 65,536 spill rows. */
 export const PRUNE_FOLDED_PER_CALL = 16;
 
@@ -136,6 +148,8 @@ export interface AuthFeedSpill {
 export interface FeedDDL {
   create: string[];
   triggers: Map<string, string>;
+  /** The coverage version this feed writes (`coverageOf` its window, #217 c4b). */
+  coverage: string;
 }
 
 /**
@@ -166,7 +180,8 @@ function names(t: TableSpec, wanted: readonly string[], what: "session" | "user"
  * - `user` UPDATE of any column other than `updatedAt` and the ignored ones; DELETE → `u:<id>`.
  * - `jwks` UPDATE of `expiresAt` (a retirement; a re-wrap of `privateKey` writes nothing, D-b12) → `k:<id>`; DELETE → `kx:<id>`.
  */
-export function feedDDL(options: BetterAuthOptions, ignore: FeedSettings["ignoreColumns"]): FeedDDL {
+export function feedDDL(options: BetterAuthOptions, ignore: FeedSettings["ignoreColumns"], pages: number = WINDOW_PAGES): FeedDDL {
+  if (![4, 8, 16].includes(pages)) throw new Error(`auth: a feed window of ${pages} pages (4, 8 or 16)`);
   const specs = tableSpecs(options);
   const t = (key: string) => specs.find((s) => s.key === key);
   const col = (s: TableSpec, field: string) => s.columns.find((c) => c.field === field)?.name;
@@ -213,19 +228,19 @@ export function feedDDL(options: BetterAuthOptions, ignore: FeedSettings["ignore
     `CREATE TABLE IF NOT EXISTS ${q(SPILL_TABLE)} (seq INTEGER PRIMARY KEY, k TEXT NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS ${q(FOLDED_TABLE)} (n INTEGER PRIMARY KEY, max_at INTEGER NOT NULL, ix BLOB, kid TEXT)`,
   );
-  const keep = `(NEW.seq / ${PAGE_SIZE} - ${WINDOW_PAGES - 1}) * ${PAGE_SIZE}`;
+  const keep = `(NEW.seq / ${PAGE_SIZE} - ${pages - 1}) * ${PAGE_SIZE}`;
   const floorNow = `(SELECT CAST("value" AS INTEGER) FROM ${META} WHERE "key" = '${FLOOR_META}')`;
   trigger(
     "fold",
     "AFTER INSERT",
     FEED_TABLE,
-    `NEW.seq / ${PAGE_SIZE} - ${WINDOW_PAGES - 1} > ${floorNow} / ${PAGE_SIZE}`,
+    `NEW.seq / ${PAGE_SIZE} - ${pages - 1} > ${floorNow} / ${PAGE_SIZE}`,
     [
       `INSERT OR REPLACE INTO ${q(FOLDED_TABLE)} (n, max_at) SELECT seq / ${PAGE_SIZE}, max(at) FROM ${q(FEED_TABLE)} WHERE seq < ${keep} GROUP BY seq / ${PAGE_SIZE}`,
       `INSERT INTO ${q(SPILL_TABLE)} (seq, k) SELECT max(seq), k FROM ${q(FEED_TABLE)} WHERE seq < ${keep} GROUP BY seq / ${PAGE_SIZE}, k`,
       `DELETE FROM ${q(FEED_TABLE)} WHERE seq < ${keep}`,
       `UPDATE ${META} SET "value" = CAST(${keep} AS TEXT) WHERE "key" = '${FLOOR_META}'`,
-      `DELETE FROM ${q(FOLDED_TABLE)} WHERE n < (SELECT min(n) FROM (SELECT n FROM ${q(FOLDED_TABLE)} ORDER BY n DESC LIMIT ${SPILL_CAP_PAGES}))`,
+      `DELETE FROM ${q(FOLDED_TABLE)} WHERE n < (SELECT min(n) FROM (SELECT n FROM ${q(FOLDED_TABLE)} ORDER BY n DESC LIMIT ${(SPILL_CAP_PAGES / WINDOW_PAGES) * pages}))`,
       `DELETE FROM ${q(SPILL_TABLE)} WHERE seq < (SELECT min(n) FROM ${q(FOLDED_TABLE)}) * ${PAGE_SIZE}`,
     ].join("; "),
   );
@@ -237,7 +252,7 @@ export function feedDDL(options: BetterAuthOptions, ignore: FeedSettings["ignore
     if (jExp) trigger("jwks_upd", "AFTER UPDATE", jwks.name, `OLD.${q(jExp)} IS NOT NEW.${q(jExp)}`, insert(`'k:' || NEW.${kid}`));
     trigger("jwks_del", "AFTER DELETE", jwks.name, null, insert(`'kx:' || OLD.${kid}`));
   }
-  return { create, triggers };
+  return { create, triggers, coverage: coverageOf(pages) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -269,7 +284,7 @@ const spillShaped = (sql: SqlLike) =>
   !one(sql, `SELECT 1 AS x FROM pragma_table_info(?) WHERE name = 'b'`, SPILL_TABLE);
 
 export function feedGap(sql: SqlLike, ddl: FeedDDL): boolean {
-  if (!metaExists(sql) || readMeta(sql, EPOCH_META) === null || readMeta(sql, COVERAGE_META) !== String(FEED_COVERAGE)) return true;
+  if (!metaExists(sql) || readMeta(sql, EPOCH_META) === null || readMeta(sql, COVERAGE_META) !== ddl.coverage) return true;
   if (!tableExists(sql, FEED_TABLE)) return true;
   // A spill table missing next to the feed (a partial restore, tampering, the b2 era), or of another shape (an earlier
   // build under the test flag): pages would name a range its filter no longer covers.
@@ -306,7 +321,7 @@ export function installFeed(sql: SqlLike, ddl: FeedDDL, gap: boolean): { epoch: 
     writeMeta(sql, EPOCH_META, epoch);
     writeMeta(sql, FLOOR_META, "0");
   }
-  if (readMeta(sql, COVERAGE_META) !== String(FEED_COVERAGE)) writeMeta(sql, COVERAGE_META, String(FEED_COVERAGE));
+  if (readMeta(sql, COVERAGE_META) !== ddl.coverage) writeMeta(sql, COVERAGE_META, ddl.coverage);
   return { epoch, created: gap };
 }
 
