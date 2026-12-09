@@ -6,7 +6,7 @@
  * plugin adds `jwks`, `rateLimit.storage: "database"` adds `rateLimit`).
  */
 import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
-import { APIError, createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
+import { createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { bearer, jwt, magicLink, organization } from "better-auth/plugins";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
@@ -14,7 +14,6 @@ import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
 import { withoutReservedClaims } from "./refresh/claims.ts";
 import { rebuildApiKey } from "./shards/api-key.ts";
 import type { ShardHooks } from "./shards/placement.ts";
-import { AUTH_NOT_ROUTABLE } from "./routing.ts";
 
 import { DEFAULT_BASE_PATH, jwtIssuer } from "./settings.ts";
 
@@ -412,42 +411,41 @@ type OrganizationOptions = NonNullable<Parameters<typeof organization>[0]>;
 type OrgHooks = NonNullable<OrganizationOptions["organizationHooks"]>;
 
 /**
- * #217 c4a-9 (D-82): the organization plugin rebuilt so that a member or team-member row for a user homed on another
- * shard than the organization is refused (`AuthNotRoutable`, naming c5a) before anything is written. Better Auth
- * 1.7.28 runs `beforeAcceptInvitation`, `beforeAddMember` and `beforeAddTeamMember` after its checks and before its
- * first write, with the session's user (or the user row) and the organization row: every organization endpoint meets
- * there (HTTP, JSON or form, and `api()`), whatever shard serves it; `beforeCreateOrganization` refuses a creator homed
- * elsewhere before the organization row (review B-4). The app's own hooks run after the check. A row written by any
- * other path (SSO's provisioning, a plugin's `adapter.create`) meets the placement's backstop in `aroundCreate`
- * (review B-2). c5a removes this.
+ * §6.2 (#217 c5a1, D-85): the organization plugin rebuilt so that the organization's shard registers with a user's home
+ * (`refAdd`) before the endpoint's first write of a row naming that user: Better Auth 1.7.28 runs
+ * `beforeCreateOrganization`, `beforeCreateInvitation`, `beforeAcceptInvitation`, `beforeAddMember` and
+ * `beforeAddTeamMember` after its checks, outside any transaction, with the ids it read and verified (the session's
+ * user, the user row), on every path (HTTP and `api()`). accept-invitation's hook runs before it marks the invitation
+ * accepted, so a registration that fails answers with the invitation still pending. The app's own hooks run after it;
+ * a row an app hook or another path writes for another user is registered by the router's check before each create.
+ * Only the organization's shard registers: its id's tag (a new organization is placed on the shard creating it).
  */
-function withRefCheck(p: BetterAuthPlugin, refUser: NonNullable<ShardHooks["refUser"]>, refUserHere: NonNullable<ShardHooks["refUserHere"]>): BetterAuthPlugin {
+function withRefRegistration(p: BetterAuthPlugin, refAdd: NonNullable<ShardHooks["refAdd"]>): BetterAuthPlugin {
   const o: OrganizationOptions = (p as unknown as { options?: OrganizationOptions }).options ?? {};
   const app: OrgHooks = o.organizationHooks ?? {};
-  const refuse = (why: string | undefined) => {
-    if (why === undefined) return;
-    console.error(`ember: auth ${AUTH_NOT_ROUTABLE}: ${why}`);
-    throw new APIError("INTERNAL_SERVER_ERROR", { code: AUTH_NOT_ROUTABLE, message: `${AUTH_NOT_ROUTABLE}: ${why}` });
+  const register = async (userId: unknown, organizationId: unknown) => {
+    if (typeof userId === "string" && userId) await refAdd(userId, organizationId);
   };
-  const check = async (userId: unknown, organizationId: unknown, models: readonly string[]) => refuse(await refUser(userId, organizationId, models));
   const hooks: OrgHooks = {
     ...app,
-    // The creator's member row (and the default team's) is on this shard: refused before the organization row is
-    // written (review B-4 on #381; `beforeAddMember` runs only after it). The app's hook runs after the check.
     beforeCreateOrganization: async (d) => {
-      refuse(await refUserHere(d.user.id, ["member", "teamMember"]));
+      await register(d.user.id, null);
       return app.beforeCreateOrganization?.(d);
     },
+    beforeCreateInvitation: async (d) => {
+      await register(d.invitation.inviterId ?? d.inviter.id, d.organization.id);
+      return app.beforeCreateInvitation?.(d);
+    },
     beforeAcceptInvitation: async (d) => {
-      await check(d.user.id, d.organization.id, ["member", "teamMember"]);
+      await register(d.user.id, d.organization.id);
       return app.beforeAcceptInvitation?.(d);
     },
     beforeAddMember: async (d) => {
-      await check(d.member.userId, d.organization.id, ["member", "teamMember"]);
+      await register(d.member.userId, d.organization.id);
       return app.beforeAddMember?.(d);
     },
     beforeAddTeamMember: async (d) => {
-      await check(d.user.id, d.organization.id, ["teamMember"]);
+      await register(d.teamMember.userId, d.organization.id);
       return app.beforeAddTeamMember?.(d);
     },
   };
@@ -485,7 +483,7 @@ function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthO
   const plugins = (out.plugins ?? []).map((p) => {
     // API keys carry their owner's shard suffix (D-71); a plugin not built by Ember's `apiKey` is refused there.
     if (p.id === "api-key") return rebuildApiKey(p, (owner) => shards.apiKeySuffix(owner));
-    if (p.id === "organization" && shards.refUser && shards.refUserHere) return withRefCheck(p, shards.refUser, shards.refUserHere);
+    if (p.id === "organization" && shards.refAdd) return withRefRegistration(p, shards.refAdd);
     if (p.id !== "magic-link") return p;
     const o = (p as unknown as { options?: Parameters<typeof magicLink>[0] }).options;
     if (!o) throw new Error("auth: the magic-link plugin's options could not be read: Auth shards cannot tag its tokens");

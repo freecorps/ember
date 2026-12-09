@@ -373,6 +373,9 @@ export function emberAuthLazy(
     async deliver(...args: Parameters<AuthRpc["deliver"]>) {
       return this.inner.deliver(...args);
     }
+    async refAdd(...args: Parameters<AuthRpc["refAdd"]>) {
+      return this.inner.refAdd(...args);
+    }
     async remote(...args: Parameters<AuthRpc["remote"]>) {
       return this.inner.remote(...args);
     }

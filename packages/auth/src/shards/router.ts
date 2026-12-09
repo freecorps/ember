@@ -17,9 +17,10 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { APIError } from "better-auth/api";
-import type { SqlLike } from "../ddl.ts";
+import { ORG_USER_REFS, type SqlLike } from "../ddl.ts";
 import { AUTH_NOT_ROUTABLE, bucketOfTag, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
 import { keyOf, type KeySpec } from "./directory.ts";
+import { refusalOf } from "./refs.ts";
 import { AUTH_BUSY, authBusy } from "./reservations.ts";
 import { sendScope } from "./sends.ts";
 
@@ -303,9 +304,22 @@ export interface RouterHost {
   scoped?<R>(fn: () => Promise<R>): Promise<R>;
   /**
    * §6.2 (RC2): registers this shard with the user's home before a transaction stores a row referencing the user
-   * (`refAdd`, #217 c5a). Absent: no shard registers, and a recorded `refAdd` need is refused.
+   * (`refAdd`, `refs.ts`'s `register`), outside any transaction. Absent: no shard registers, and a recorded `refAdd`
+   * need is refused.
    */
   refAdd?(userId: string): Promise<void>;
+  /**
+   * The organization tier's references on this shard (§6.2–§6.3, #217 c5a1, `refs.ts`). Absent: a create is not checked
+   * for a registration, and no read is served from a member-user copy.
+   */
+  refs?: {
+    /** Whether a row naming `userId` may commit here without registering (a copy, or a registration under 60 s old). */
+    registered(userId: string): boolean;
+    /** The registration of a user homed on this shard: no RPC, in the caller's transaction. */
+    registerHere(userId: string): void;
+    /** The member-user copy's rows of `ids`, by id (§6.3). */
+    copied(ids: readonly string[]): Map<string, Record<string, unknown>>;
+  };
   /**
    * Whether the write-first need may run (D-77). False when the app's own `account` create hook could change the row
    * after Better Auth checked the identity it links (`databaseHooks.account.create.before`): the row written first
@@ -327,9 +341,10 @@ export interface RouterHost {
   /**
    * Test seam, a seeded bug of the re-run (#217 c3b, §18): `unpinned` draws every id afresh on each run; `any-write`
    * answers a write-first site from its kept answer without comparing the write; `eager-sends` runs a send callback at
-   * once, in the run that called it. Absent in every deployment.
+   * once, in the run that called it; `no-ref-check` skips the registration check before a create of a row naming a user
+   * (§6.2: the commit triggers are left alone to refuse it). Absent in every deployment.
    */
-  seeded?: "unpinned" | "any-write" | "eager-sends";
+  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check";
   /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
   onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
@@ -354,6 +369,7 @@ type Need =
   | { kind: "lookup"; id: string; target: { kind: string; key: string }; op: RemoteOp }
   | { kind: "reserve"; id: string; dkind: string; key: string; owner: string }
   | { kind: "refAdd"; id: string; userId: string }
+  | { kind: "probe"; id: string }
   | { kind: "write"; id: string; site: string; shard: number; op: RemoteOp };
 
 /** An answer kept for the rest of the transaction: a value, or the error the operation threw. */
@@ -585,9 +601,74 @@ export function createRouter(h: RouterHost) {
    * RB3-3); inside one, the binding step finds the request's reservation, or records it as a need (#217 c3b).
    */
   async function here(op: AdapterOp, args: OpArgs, local: InnerAdapter, inTx: boolean): Promise<unknown> {
-    if (inTx || (op !== "create" && op !== "update")) return local[op](args);
+    if (op === "create") await ensureRef(args);
+    if (inTx || (op !== "create" && op !== "update")) return guarded(() => local[op](args));
     const wanted = await keysFor(op, args, local);
-    return wanted.length ? h.reserve(wanted, () => local[op](args)) : local[op](args);
+    return guarded(() => (wanted.length ? h.reserve(wanted, () => local[op](args)) : local[op](args)));
+  }
+
+  /**
+   * §6.2 (#217 c5a1): before a create of a row naming a user (`ORG_USER_REFS`) commits here, this shard is registered
+   * with the user's home: it already references the user (a copy), registered under 60 s ago, or registers now (inside
+   * a transaction: as a need, or synchronously when the user is homed here). Whatever path writes the row.
+   */
+  async function ensureRef(args: OpArgs): Promise<void> {
+    const modelKey = args.modelKey ?? args.model;
+    const field = Object.hasOwn(ORG_USER_REFS, modelKey) ? ORG_USER_REFS[modelKey]! : undefined;
+    if (!field || !h.refs || h.seeded === "no-ref-check") return;
+    const u = args.data?.[base ? physicalOf(base.names, modelKey, field) : field];
+    if (nonEmpty(u)) await registerUser(String(u));
+  }
+
+  /** `refAdd` (§6.2): registers this shard with `userId`'s home unless it is registered already. */
+  async function registerUser(userId: string): Promise<void> {
+    const r = request.getStore();
+    if (h.refs ? h.refs.registered(userId) : r?.refs.has(userId)) return;
+    const t = tx.getStore();
+    if (t && h.refs && shardOf(userId, n) === self) return h.refs.registerHere(userId);
+    if (t) throw need(t, { kind: "refAdd", id: `refAdd\0${userId}`, userId });
+    if (!h.refAdd) throw refuse(`a row referencing user ${userId} needs its home's refAdd (§6.2), which this shard does not make`);
+    await h.refAdd(userId);
+    r?.refs.add(userId);
+  }
+
+  /** A write's commit-trigger refusal (`refs.ts` `refusalOf`) as its answer, failing the transaction it ran in. */
+  async function guarded<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (e) {
+      const r = refusalOf(e);
+      if (!r) throw e;
+      if (r.name === AUTH_NOT_ROUTABLE) throw fail(r);
+      const t = tx.getStore();
+      if (t && !t.failure) t.failure = r;
+      throw r;
+    }
+  }
+
+  /**
+   * §6.3: `user where id IN (…)` (`listMembers`, `getFullOrganization`, and the member → user joins, which read their
+   * users that way) answered from the member-user copy for the users homed elsewhere that it holds; the other ids as
+   * before (this shard's own users from its table, the rest by tag). Undefined: not such a read, or no copy row.
+   */
+  async function fromCopy(args: OpArgs, local: InnerAdapter, names: FieldNames, inTx: boolean): Promise<unknown[] | undefined> {
+    const where = args.where ?? [];
+    const c = where[0];
+    if (!h.refs || where.length !== 1 || !c || c.operator !== "in" || c.connector === "OR" || c.mode === "insensitive" || !Array.isArray(c.value)) return undefined;
+    if (logicalOf(names, "user", c.field) !== "id" || args.sortBy !== undefined || args.join !== undefined) return undefined;
+    const values = c.value as unknown[];
+    const elsewhere = values.filter((v) => nonEmpty(v) && shardOf(v, n) !== self).map(String);
+    const hits = elsewhere.length ? h.refs.copied(elsewhere) : new Map<string, Record<string, unknown>>();
+    if (!hits.size) return undefined;
+    const rest = values.filter((v) => !hits.has(String(v)));
+    const others = rest.length ? ((await route("findMany", { ...args, where: [{ ...c, value: rest }], limit: rest.length, offset: 0, select: undefined }, local, names, inTx)) as Record<string, unknown>[]) : [];
+    const id = physicalOf(names, "user", "id");
+    const at = orderOf(values);
+    const offset = typeof args.offset === "number" ? args.offset : 0;
+    const limit = typeof args.limit === "number" ? args.limit : undefined;
+    const rows = [...hits.values(), ...others].sort((a, b) => at(a, id) - at(b, id)).slice(offset, limit === undefined ? undefined : offset + limit);
+    const select = Array.isArray(args.select) && args.select.length ? (args.select as string[]).map((f) => physicalOf(names, "user", f)) : null;
+    return select ? rows.map((r) => Object.fromEntries(select.map((col) => [col, r[col]]))) : rows;
   }
 
   /** `op` on shard `shard`: here, remote (outside a transaction), or inside one: kept, a need, deferred or refused. */
@@ -693,6 +774,10 @@ export function createRouter(h: RouterHost) {
     // `catch` (accept-invitation's revert to pending) would undo state the commit kept. Reads still run.
     if (!READS.has(op) && request.getStore()?.failure?.name === AUTH_PARTIAL_COMMIT) {
       throw refuse(`${op} ${args.modelKey ?? args.model} after a partial commit: the request writes nothing more (§4.2)`);
+    }
+    if (op === "findMany" && (args.modelKey ?? args.model) === "user") {
+      const copied = await fromCopy(args, local, names, inTx);
+      if (copied !== undefined) return copied;
     }
     const target = classifyOp(n, op, args, names, h.keys());
     switch (target.t) {
@@ -819,7 +904,9 @@ export function createRouter(h: RouterHost) {
       userId = row ? String(row[idCol]) : null;
       if (op === "delete" && userId) before = await sync.read(userId);
     }
-    const result = await h.reserve(wanted, () => inner[op](args));
+    // §6.2: a row naming a user, written here by another shard (SSO's member provisioning), is registered by this one.
+    if (op === "create") await ensureRef(args);
+    const result = await guarded(() => h.reserve(wanted, () => inner[op](args)));
     if (sync && userId) {
       const user = op === "delete" ? before : await sync.read(userId);
       if (user) await sync.written(op as "create" | "update" | "delete", user);
@@ -876,9 +963,11 @@ export function createRouter(h: RouterHost) {
         await h.reserve([{ kind: nd.dkind, key: nd.key, owner: nd.owner }], async () => undefined);
         return;
       case "refAdd":
-        if (!h.refAdd) throw refuse(`a row referencing user ${nd.userId} needs its home's refAdd (§6.2), which this shard cannot make yet (#217 c5a)`);
+        if (!h.refAdd) throw refuse(`a row referencing user ${nd.userId} needs its home's refAdd (§6.2), which this shard does not make`);
         await h.refAdd(nd.userId);
         r.refs.add(nd.userId);
+        return;
+      case "probe":
         return;
       case "write": {
         let answer: Kept;
@@ -1011,11 +1100,6 @@ export function createRouter(h: RouterHost) {
     inRequest,
     /** Whether a transaction of this shard is open in this context (the no-RPC-in-transaction assertion, §4.2). */
     inTransaction: (): boolean => tx.getStore() !== undefined,
-    /**
-     * Records a refusal made outside the router (the placement's c4a-9 backstop, review B-2 on #381) in the request and
-     * its open transaction, as the router's own: the transaction rolls back and the request answers its code.
-     */
-    fail,
     /** Asserts that no transaction is open before an Auth RPC starts (D-c4): a call made inside one is refused. */
     assertNoTx,
     /**
@@ -1045,17 +1129,18 @@ export function createRouter(h: RouterHost) {
       return t ? need(t, { kind: "reserve", id: `reserve\0${kind}\0${key}`, dkind: kind, key, owner }) : null;
     },
     /**
-     * §6.2 (RC2): this shard registers with `userId`'s home before a row referencing the user commits. Inside a
-     * transaction it is a need (the re-run registers it and keeps it for the request); outside one, the call itself.
+     * §6.2 (RC2): this shard registers with `userId`'s home before a row referencing the user commits, unless it already
+     * references the user or registered under 60 s ago. Inside a transaction it is a need (the re-run registers it), or
+     * synchronous for a user homed here; outside one, the call itself (Better Auth's organization hooks).
      */
-    async refAdd(userId: string): Promise<void> {
-      const r = request.getStore();
-      if (r?.refs.has(userId)) return;
+    refAdd: registerUser,
+    /**
+     * Test seam (#217 c3b's `forceRerun`): inside a transaction, records a need that changes nothing, so the run rolls
+     * back after running whole and runs again.
+     */
+    probe(id: string): void {
       const t = tx.getStore();
-      if (t) throw need(t, { kind: "refAdd", id: `refAdd\0${userId}`, userId });
-      if (!h.refAdd) throw refuse(`a row referencing user ${userId} needs its home's refAdd (§6.2), which this shard cannot make yet (#217 c5a)`);
-      await h.refAdd(userId);
-      r?.refs.add(userId);
+      if (t) need(t, { kind: "probe", id: `probe\0${id}` });
     },
     /** `Auth.remote` (§4.2): runs the operation here, or names the key's home; errors as data. */
     async serve(m: RemoteOp): Promise<RemoteAnswer> {
