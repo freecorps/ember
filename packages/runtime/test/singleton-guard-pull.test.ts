@@ -44,21 +44,25 @@ async function singletonCalls(fn: () => Promise<unknown>): Promise<Calls> {
 const stub = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
 const gm = () => stub("global:main");
 let fake = Date.now() + 86_400_000;
+/** Until global:main has published everything; on a timeout, the state it was last seen in. */
 async function published(): Promise<void> {
+  let last: unknown = null;
   for (let i = 0; i < 600; i++) {
-    const ok = await runInDurableObject(gm(), (inst: Shard, st) => {
-      const p = (inst as unknown as { publisherMemo?: { running: unknown; nextAt(): number | null } | null }).publisherMemo;
+    const state = await runInDurableObject(gm(), (inst: Shard, st) => {
+      const p = (inst as unknown as { publisherMemo?: { running: unknown; nextAt(): number | null; lastError?: unknown } | null }).publisherMemo;
       const log = st.storage.sql.exec("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = '_ember_bcast_log'").one().n === 1 ? Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log").one().n) : 0;
-      return !!p && p.running == null && (p.nextAt() === null || p.nextAt()! > Date.now() + 1_000) && log === 0;
+      return { publisher: !!p, running: p?.running != null, nextAt: p?.nextAt() ?? null, lastError: p?.lastError ? String(p.lastError) : null, log };
     });
-    if (ok) return;
+    if (state.publisher && !state.running && (state.nextAt === null || state.nextAt > Date.now() + 1_000) && state.log === 0) return;
+    last = state;
     await sleep(10);
   }
-  throw new Error("global:main never settled");
+  throw new Error(`global:main never settled: ${JSON.stringify(last)}`);
 }
 const count = async (shard: string) => ((await stub(shard).query(shard, "g:rates", {}, null)) as unknown as { value: number }).value;
 const stats = (shard: string) => runInDurableObject(stub(shard), (i: Shard) => ({ ...(i as unknown as { pullerMemo: Puller }).pullerMemo.stats }));
 
+const knobs = { ...replicasTest };
 beforeAll(async () => {
   createEmberWorker(cfg);
   replicasTest.debounceMs = 0;
@@ -70,7 +74,9 @@ beforeAll(async () => {
   await published();
 });
 afterAll(() => {
+  // Back to what the module set, not cleared: another file's defaults survive this one.
   for (const k of Object.keys(replicasTest)) delete replicasTest[k as keyof typeof replicasTest];
+  Object.assign(replicasTest, knobs);
   resetPullHeads();
   setEmberConfig(config);
 });
