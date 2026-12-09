@@ -5,9 +5,9 @@
  * - an organization on O, an invitation to a new email whose home H is another shard, its sign-up, its accept: O
  *   registers with H (`refAdd`, one RPC), the member row commits on O with the user's copy;
  * - get-full-organization on O lists the member homed on H from the copy: no read of H's user table;
- * - the member deletes their account on H: H's `userDeleted` (its alarm) removes the member row and the copy on O.
+ * - the member deletes their account on H: H's `userDeleted` (its queue to O) removes the member row and the copy on O.
  */
-import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { importPlaceKey, shardOf } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
@@ -73,11 +73,17 @@ describe("c5a1 at N = 4 (§6.2–§6.3)", () => {
     ]);
     expect(rpcs()).toEqual([`handle@${O}`]);
 
-    // The invitee deletes their account on H; H's alarm delivers userDeleted to O.
+    // The invitee deletes their account on H, which queues userDeleted to O in the same transaction.
     const del = await req("/delete-user", invitee.token, { password: PASSWORD });
     expect(del.status, del.text).toBe(200);
     expect(await sql(H, `SELECT 1 FROM "user" WHERE "id" = ?`, invitee.id)).toEqual([]);
-    await runDurableObjectAlarm(raw(H));
+    // The delivery's own barrier, not H's alarm: workerd fires a due alarm by itself, and `runDurableObjectAlarm` does
+    // not wait for one already running (CI 48427397328 read O mid-delivery). What H still holds for O is delivered
+    // here; O's `receive` dedupes it by sequence number against the alarm's delivery. A row H no longer holds was
+    // acknowledged, and O acknowledges only after applying it.
+    const held = await sql(H, `SELECT "seq", "msg" FROM "_ember_auth_queue" WHERE "target" = ? ORDER BY "seq"`, O);
+    expect(held.map((r) => JSON.parse(String(r.msg)))).toEqual(held.length ? [{ t: "userDeleted", u: invitee.id }] : []);
+    if (held.length) await raw(O).deliver({ source: H, batch: held.map((r) => ({ seq: Number(r.seq), msg: JSON.parse(String(r.msg)) })) });
     expect(await sql(O, `SELECT 1 FROM "member" WHERE "userId" = ?`, invitee.id)).toEqual([]);
     expect(await sql(O, `SELECT 1 FROM "_ember_auth_member_users" WHERE "id" = ?`, invitee.id)).toEqual([]);
     expect(await sql(O, `SELECT 1 AS t FROM "_ember_auth_ref_tombs" WHERE "userId" = ?`, invitee.id)).toEqual([{ t: 1 }]);
