@@ -87,19 +87,31 @@ const pickRoot = (r: LossRow) => ({ ...(r.rebuilt !== undefined ? { rebuilt: r.r
  * as last read, so the first registry allocation after the root allocated (no registry until then) starts above every
  * number the root issued. `holder`: the statement runs only while that lock is held (null: no lock needed).
  */
-export async function allocateLoss(exec: RegistryExec, o: { project: string; env: string; incarnation: string; cause: string; kind: "legacy" | "bump"; scope: string; gen: number | null; seed?: number; holder: string | null; deployedAt?: number | null }): Promise<number> {
+type LossInsert = { project: string; env: string; incarnation: string; cause: string; kind: "legacy" | "bump"; scope: string; gen: number | null; seed?: number; holder: string | null; deployedAt?: number | null };
+
+/**
+ * The allocator's statement: the next loss number, inserted under the lock `holder` (when given) and, with `atGen`,
+ * only while the environment's `dir_gen` is that generation (the bump's batch, §4.3 step 2). ON CONFLICT DO NOTHING:
+ * on the cause (already recorded) or the number (a concurrent allocation took it: the caller retries).
+ */
+export function lossInsert(o: LossInsert & { atGen?: number }): { sql: string; params: unknown[] } {
   const { project, env, incarnation, cause } = o;
-  const held = o.holder === null ? "" : " AND dir_op = ?";
-  // ON CONFLICT DO NOTHING: on the cause (already recorded) or the number (a concurrent allocation took it: retried).
-  for (let tries = 0; tries < 5; tries++) {
-    await exec(
-      `INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at, deployed_at)
+  const held = (o.holder === null ? "" : " AND dir_op = ?") + (o.atGen === undefined ? "" : " AND dir_gen = ?");
+  return {
+    sql: `INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at, deployed_at)
        SELECT project, env, ?, MAX(dir_loss_since, dir_loss_acked, ?, COALESCE((SELECT MAX(loss) FROM dir_losses l WHERE l.project = e.project AND l.env = e.env AND l.incarnation = ?), 0)) + 1, ?, ?, ?, ?, ${D1_NOW_MS}, ?
        FROM environments e WHERE project = ? AND env = ?${held}
          AND NOT EXISTS (SELECT 1 FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?)
        ON CONFLICT DO NOTHING`,
-      incarnation, o.seed ?? 0, incarnation, cause, o.kind, o.scope, o.gen, o.deployedAt ?? null, project, env, ...(o.holder === null ? [] : [o.holder]), project, env, incarnation, cause,
-    );
+    params: [incarnation, o.seed ?? 0, incarnation, cause, o.kind, o.scope, o.gen, o.deployedAt ?? null, project, env, ...(o.holder === null ? [] : [o.holder]), ...(o.atGen === undefined ? [] : [o.atGen]), project, env, incarnation, cause],
+  };
+}
+
+export async function allocateLoss(exec: RegistryExec, o: LossInsert): Promise<number> {
+  const { project, env, incarnation, cause } = o;
+  for (let tries = 0; tries < 5; tries++) {
+    const ins = lossInsert(o);
+    await exec(ins.sql, ...ins.params);
     const [row] = await exec("SELECT loss FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?", project, env, incarnation, cause);
     if (row) {
       await exec("UPDATE environments SET dir_loss_since = MAX(dir_loss_since, ?) WHERE project = ? AND env = ?", Number(row.loss), project, env);
@@ -142,12 +154,12 @@ const recordBody = (r: LossRow) => ({ record: { loss: r.loss, cause: r.cause, ki
 
 /**
  * BB5's re-send (and the mirror of every registry loss): the registry's losses the root lacks, then the registry's
- * latest ack with its stored `ack_fast`, to the directory root. `always`: the ack is re-sent whatever the root reports
+ * latest ack with its stored `ack_fast`, to the directory root. `recordsOnly`: the records alone (`ack-loss` before its verdict; its ack goes after). `always`: the ack is re-sent whatever the root reports
  * (every `ack-loss` run); otherwise only when the root is behind (every other new-CLI registry writer: `ember deploy`,
  * `migrate`). A re-sent ack carries the flag stored on its row, never one recomputed. Throws when the root cannot be
  * read or refuses.
  */
-export async function syncRootLosses(o: { exec: RegistryExec; project: string; env: string; incarnation: string; admin: AdminTarget; status?: MigrationStatus | null; always?: boolean; log?: (l: string) => void }): Promise<{ records: number; ack: number | null }> {
+export async function syncRootLosses(o: { exec: RegistryExec; project: string; env: string; incarnation: string; admin: AdminTarget; status?: MigrationStatus | null; always?: boolean; recordsOnly?: boolean; log?: (l: string) => void }): Promise<{ records: number; ack: number | null }> {
   // A registry with no loss and no ack: the root cannot be behind it (nothing to read, nothing to send).
   const mine = await registryLosses(o.exec, o.project, o.env, o.incarnation);
   if (!o.always && mine.since === 0 && mine.acked === 0) return { records: 0, ack: null };
@@ -157,17 +169,19 @@ export async function syncRootLosses(o: { exec: RegistryExec; project: string; e
   const root = status.losses ?? { since: 0, acked: 0, rows: [] };
   await adoptRootLosses(o.exec, o.project, o.env, o.incarnation, root);
   const reg = await registryLosses(o.exec, o.project, o.env, o.incarnation);
-  const known = new Set(root.rows.map((r) => r.cause));
+  // The root's rows by cause, with whether it holds their deployment time: a row it holds without one (a bump whose
+  // last record was lost, slice 6a′) is re-sent once the registry has it.
+  const known = new Map(root.rows.map((r) => [r.cause, r.deployedAt ?? null]));
   // The root answers its newest rows only: an older row it does not list is one it holds when its counter covers it.
   const oldest = root.rows.length ? Math.min(...root.rows.map((r) => r.loss)) : Infinity;
   let records = 0;
   for (const r of reg.rows) {
-    if (known.has(r.cause) || (r.loss < oldest && r.loss <= root.since && root.rows.length >= 100)) continue;
+    if ((known.has(r.cause) && !(known.get(r.cause) === null && r.deployedAt !== null)) || (r.loss < oldest && r.loss <= root.since && root.rows.length >= 100)) continue;
     await adminRequest(o.admin, "POST", "/api/_ember/shards/losses", recordBody(r));
     records++;
   }
   let ack: number | null = null;
-  if (reg.acked > 0 && (o.always || root.acked < reg.acked)) {
+  if (!o.recordsOnly && reg.acked > 0 && (o.always || root.acked < reg.acked)) {
     const fast = reg.rows.find((r) => r.loss === reg.acked)?.ackFast === true;
     await adminRequest(o.admin, "POST", "/api/_ember/shards/losses", { ack: { loss: reg.acked, fast } });
     ack = reg.acked;
@@ -227,7 +241,7 @@ const iso = (ms: number) => new Date(ms).toISOString();
  * Whether loss `r` is recovered (§4.4). Every active version must report `layout = buckets` (and, for a bump, the
  * bump's generation). Then by cause:
  * - `flip:` (`legacy`): the migration is open and `now ≥ max(t0, opened_at) + 2 × 24 h`;
- * - `bump:<g>`: deployed, every scope bucket holds a shed record for `g` (the progress read starts the watch of one
+ * - `bump:<g>`: deployed, its occupancy rebuild finished (§4.5; unknown refuses, `--force` does not waive it), every scope bucket holds a shed record for `g` (the progress read starts the watch of one
  *   that does not) and `now ≥ last_at + max(2 W_b, 90 min)` for each (m10, CR3: a mitigation with a known limitation,
  *   DD12: a failure no bucket saw can still let the ack land while that shard's retry is pending), and
  *   `now ≥ t0 + 2 · max W`;
@@ -247,9 +261,13 @@ export function lossVerdict(r: LossRow, x: LossInputs): LossVerdict {
   for (const v of x.versions) {
     if ("error" in v.dir) hard.push(`active version ${v.id}: its capabilities could not be read (${v.dir.error})`);
     else if (v.dir.layout !== "buckets") hard.push(`active version ${v.id} reports the ${v.dir.layout} layout`);
-    // H7: a version that does not carry the bump (a rollback). Until slice 6a′ reports per-bucket generations, the
-    // version's single `gen` stands for every bucket of the scope.
-    else if (g !== null && !rootReset && v.dir.gen < g) hard.push(`active version ${v.id} carries generation ${v.dir.gen}, not the bump's ${g}`);
+    // H7: a version that does not carry the bump (a rollback), for some bucket of the scope: `need(b)` from its
+    // per-bucket generations (level 30); an older runtime's single `gen` stands for every bucket.
+    else if (g !== null && !rootReset) {
+      const dir = v.dir;
+      const low = scopeOf(r, x.n).filter((b) => (dir.gens ? Math.max(dir.gens.all, dir.gens.b[String(b)] ?? 0) : dir.gen) < g);
+      if (low.length) hard.push(dir.gens ? `active version ${v.id} does not carry the bump's generation ${g} for bucket(s) ${low.slice(0, 8).join(", ")}${low.length > 8 ? ", …" : ""}` : `active version ${v.id} carries generation ${dir.gen}, not the bump's ${g}`);
+    }
   }
   if (!x.versions.length) hard.push("no active version could be listed");
   const scope = scopeOf(r, x.n);
@@ -267,6 +285,9 @@ export function lossVerdict(r: LossRow, x: LossInputs): LossVerdict {
     return { loss: r.loss, hard, wait, fast: x.now < r.at + 2 * maxW, readyAt };
   }
   if (r.deployedAt === null) hard.push(`its bump (generation ${g}) never deployed`);
+  // §4.5: a bump's loss stays unacknowledged until the root's occupancy rebuild of its scope finished; unknown (a
+  // runtime that does not report it) refuses too. Not a time condition: `--force` does not waive it (review A B1).
+  if (r.rebuilt !== true) hard.push(r.rebuilt === false ? "its occupancy rebuild has not finished (the directory root's alarm retries it)" : "its occupancy rebuild's state is unknown (the directory root does not report it)");
   if (x.t0.at === null) wait.push(`the holding period's start is unknown (${x.t0.why ?? "no deployment history"})`);
   else until(x.t0.at + 2 * maxW, "2W after the holding period's start: active shards re-registered");
   if (x.shed === null) hard.push("the scope buckets' shed records cannot be read (a runtime without shards-buckets): a shed or failed re-registration would go unseen");
@@ -374,7 +395,11 @@ export async function ackLossCommand(deps: AckLossDeps, L: number, o: { force?: 
     await adoptRootLosses(exec, project, env, inc, status.losses ?? { since: 0, acked: 0, rows: [] });
     // A crash between the allocator's statements left a row above the counter: raised here, under the lock.
     await exec(`UPDATE environments SET dir_loss_since = MAX(dir_loss_since, COALESCE((SELECT MAX(loss) FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ?), 0)) WHERE project = ? AND env = ? AND dir_op = ?`, project, env, inc, project, env, lock.holder);
-    const facts = mergeLosses(await registryLosses(exec, project, env, inc), status.losses);
+    // The registry's losses the root lacks go first: a `bump:` record is what starts its occupancy rebuild, and the
+    // verdict reads that rebuild's state from the root (§4.5, review A B1). Re-read when something was sent.
+    const pre = await syncRootLosses({ exec, project, env, incarnation: inc, admin: deps.admin, status, recordsOnly: true, log });
+    const root = pre.records > 0 ? ((await directoryStatus(deps.admin)) ?? status) : status;
+    const facts = mergeLosses(await registryLosses(exec, project, env, inc), root.losses);
     if (L > facts.since) throw new LossError(`${where}: no loss ${L} is recorded (the newest is ${facts.since || "none"})`);
     if (L <= facts.acked) log(`${where}: loss ${L} is already acknowledged (up to ${facts.acked})`);
     else {

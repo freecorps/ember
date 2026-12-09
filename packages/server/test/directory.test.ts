@@ -1,10 +1,10 @@
 // The bucketed catalog's pure core (#218, docs/design/catalog.md §2, §4.1): `bucketOf` (C2), `wellFormed`, the
 // `EMBER_DIR_LAYOUT` parser (unknown trailing fields ignored, so `born` and later fields parse from slice 1), and the
-// protocol negotiation.
+// protocol negotiation; the `EMBER_DIR_GEN` parser, `need(b)` and W (§4.3, slice 6a′).
 
 import { describe, expect, test } from "vitest";
 import { murmur3x86_32 } from "../src/hash.ts";
-import { bucketOf, compareCodePoints, DIR_P_FLOOR, DIR_PROTOCOL, isDirBuckets, negotiateDirProtocol, parseDirLayout, sameDirLayout, wellFormed } from "../src/directory.ts";
+import { bucketOf, compareCodePoints, DIR_P_FLOOR, DIR_PROTOCOL, DIR_W_FLOOR_S, dirNeed, dirWindowS, isDirBuckets, negotiateDirProtocol, parseDirGen, parseDirLayout, sameDirLayout, wellFormed } from "../src/directory.ts";
 import * as server from "../src/index.ts";
 
 const UTF8 = new TextEncoder();
@@ -264,5 +264,41 @@ describe("negotiateDirProtocol", () => {
     expect(negotiateDirProtocol(DIR_P_FLOOR - 1)).toBeNull();
     expect(negotiateDirProtocol("1")).toBeNull();
     expect(negotiateDirProtocol(undefined)).toBeNull();
+  });
+});
+
+describe("EMBER_DIR_GEN (§4.3)", () => {
+  const gen = (raw: unknown) => {
+    const p = parseDirGen(raw);
+    if (!p || !("gen" in p)) throw new Error(`not parsed: ${JSON.stringify(p)}`);
+    return p.gen;
+  };
+
+  test("absent is generation 0; set but unreadable is an error (which callers read as 0)", () => {
+    for (const raw of [undefined, null, ""]) expect(parseDirGen(raw)).toBeNull();
+    for (const raw of ["3", "{", "[1,600]", "null", 3]) expect(parseDirGen(raw)).toHaveProperty("error");
+    expect(dirNeed(null, 0)).toBe(0);
+    expect(dirWindowS(null, 0)).toBe(DIR_W_FLOOR_S);
+  });
+
+  test("need(b) = max(all, b[b]); W = max(600, all.W, b[b].W)", () => {
+    const g = gen(JSON.stringify({ all: [2, 900], b: { "3": [5, 600], "7": [1, 7200] } }));
+    expect([dirNeed(g, 3), dirNeed(g, 7), dirNeed(g, 0)]).toEqual([5, 2, 2]);
+    expect([dirWindowS(g, 3), dirWindowS(g, 7), dirWindowS(g, 0)]).toEqual([900, 7200, 900]);
+    const only = gen(JSON.stringify({ b: { "4": [3, 10] } }));
+    expect([dirNeed(only, 4), dirNeed(only, 5), dirWindowS(only, 4)]).toEqual([3, 0, DIR_W_FLOOR_S]);
+  });
+
+  test("bad entries and keys are ignored; unknown fields too (additive)", () => {
+    const g = gen(JSON.stringify({ all: [-1, 600], b: { "01": [9, 600], "4096": [9, 600], x: [9, 600], "2": [1.5, 600], "3": [4], "5": [6, 700, "extra"] }, later: true }));
+    expect(g.all).toBeNull();
+    expect([...g.b]).toEqual([[5, [6, 700]]]);
+  });
+
+  test("exported from the package root", () => {
+    expect(server.parseDirGen).toBe(parseDirGen);
+    expect(server.dirNeed).toBe(dirNeed);
+    expect(server.dirWindowS).toBe(dirWindowS);
+    expect(server.DIR_W_FLOOR_S).toBe(600);
   });
 });

@@ -95,11 +95,16 @@ function world() {
    * Makes the environment bucketed in the registry (as a migration leaves it). The instance the first deploy reserved
    * and delivered stays (#218 4b3: another value there is a secret changed by hand, which the recreation check refuses).
    */
-  const bucketed = (o: { born?: number; genMap?: string | null; gen?: number } = {}) =>
+  const bucketed = (o: { born?: number; genMap?: string | null; gen?: number } = {}) => {
     sql(
       "UPDATE environments SET dir_layout = 'buckets', dir_buckets = 32, dir_incarnation = 'inc-1', dir_born = ?, dir_gen = ?, dir_gen_map = ? WHERE project = 'chat' AND env = 'prod'",
       o.born ?? 0, o.gen ?? 0, o.genMap ?? null,
     );
+    // A generation is `reregister`'s, which records its loss `bump:<g>` in the same batch (review A M2: a deploy
+    // refuses a generation without it).
+    const g = o.gen ?? 0;
+    if (g > 0) sql("INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at, deployed_at) VALUES ('chat', 'prod', 'inc-1', ?, ?, 'bump', 'all', ?, 0, 0) ON CONFLICT DO NOTHING", g, `bump:${g}`, g);
+  };
   /** The bindings of the last upload. */
   const lastUpload = () => cf.calls.findLast((c) => c.metadata)!.metadata.bindings as Array<{ type: string; name: string; text?: string }>;
   const uploads = () => cf.calls.filter((c) => c.method === "POST" && c.path === `/workers/scripts/${W}/versions`).length;

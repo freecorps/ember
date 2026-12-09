@@ -50,6 +50,9 @@ describe("B1b seeded bugs (each must produce a counterexample within 30 s)", () 
     [52, /^I1: a shard active in the holding period is missing after the ack$/],
     // EE10: the stop check before the gap check.
     [53, /^I1: a shard active in the holding period is missing after the ack$/],
+    // Review A B2 on #367: a registered shard's re-registration without `rereg`, its row lost: its failure and its late
+    // retry go unrecorded, as a first registration's.
+    [63, /^I1: a shard active in the holding period is missing after the ack$/],
   ];
   test.each(BUGS)("bug %s", (bug, property) => {
     const t0 = performance.now();

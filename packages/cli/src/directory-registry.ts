@@ -15,6 +15,8 @@ export const D1_NOW_MS = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 type Row = Record<string, unknown>;
 /** The registry's statement runner (`D1Registry.exec`). */
 export type RegistryExec = (sql: string, ...params: unknown[]) => Promise<Row[]>;
+/** Statements in one D1 batch (`D1Registry.batch`): one transaction, all or none; the rows of each, in order. */
+export type RegistryBatch = (stmts: ReadonlyArray<{ sql: string; params: unknown[] }>) => Promise<Row[][]>;
 
 /** The catalog's registry tables (§7.4); their columns are `NOT NULL` except `dir_losses.gen` and `.deployed_at`. */
 export const DIRECTORY_TABLES_DDL: string[] = [

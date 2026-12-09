@@ -28,6 +28,8 @@ export interface VersionDirectory {
   n: number | null;
   protocol: number | null;
   gen: number;
+  /** Per-bucket generations (level 30, slice 6a′): `need(b) = max(all, b[b] ?? 0)`; absent from older runtimes. */
+  gens?: { all: number; b: Record<string, number> };
   born: boolean;
   instance: string | null;
   /** The version's capabilities carry no `directory` (a runtime below `capabilities-directory`): the defaults above. */
@@ -59,7 +61,8 @@ export function versionDirectoryReader(o: { worker: string; url: () => Promise<s
       const d = body.directory;
       // No `directory`: a runtime older than the bucketed catalog (no bucket support, the `global` layout).
       if (!d) return { layout: "global", n: null, protocol: null, gen: 0, born: false, instance: null, absent: true };
-      return { layout: d.layout === "buckets" ? "buckets" : "global", n: d.n ?? null, protocol: typeof d.protocol === "number" ? d.protocol : null, gen: Number(d.gen ?? 0), born: d.born === true, instance: d.instance ?? null };
+      const gens = d.gens && Number.isSafeInteger(d.gens.all) && d.gens.b && typeof d.gens.b === "object" ? { all: d.gens.all, b: Object.fromEntries(Object.entries(d.gens.b).filter(([, g]) => Number.isSafeInteger(g))) } : null;
+      return { layout: d.layout === "buckets" ? "buckets" : "global", n: d.n ?? null, protocol: typeof d.protocol === "number" ? d.protocol : null, gen: Number(d.gen ?? 0), ...(gens ? { gens } : {}), born: d.born === true, instance: d.instance ?? null };
     } catch (e) {
       return { error: (e as Error).message };
     }
@@ -159,6 +162,11 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
   await checkBucketSupport(o);
   const layout = layoutSecret(d);
   if (!layout) throw new Error(`${o.project}/${o.env}: the registry's bucketed layout is incomplete (dir_buckets or dir_incarnation is NULL); re-run the directory operation that left it so`);
+  // A generation with no `bump:<g>` loss in this incarnation (a `reregister` that never recorded it, its lock broken
+  // since): shipping it would re-register shards for g while nothing marks the directory lossy (review A M2). Refused.
+  if (d.gen > 0 && !(await o.exec("SELECT 1 AS x FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?", o.project, o.env, d.incarnation, `bump:${d.gen}`)).length) {
+    throw new Error(`${o.project}/${o.env}: the registry's directory generation ${d.gen} has no recorded loss bump:${d.gen}; nothing was uploaded. Re-run \`ember shards directory reregister --env ${o.env} --yes\` to finish the bump`);
+  }
   secrets.EMBER_DIR_LAYOUT = layout;
   if (d.genMap !== null) secrets.EMBER_DIR_GEN = d.genMap;
   if (d.instanceId !== null) secrets[INSTANCE_SECRET] = d.instanceId;

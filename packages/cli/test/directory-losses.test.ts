@@ -88,7 +88,9 @@ function root(o: { layout?: "global" | "buckets" } = {}) {
     if (body.record) {
       const r = body.record;
       if (typeof r.loss !== "number") return json({ ok: false, error: { code: "registry_allocates", message: "registry allocates" } }, 409);
-      if (!l.rows.some((x) => x.cause === r.cause)) l.rows.push({ ...r, ackFast: false });
+      // A `bump:` record's occupancy rebuild: finished by the time anything reads it here (the root's alarm ran);
+      // directory-reregister.test.ts drives the unfinished case end to end.
+      if (!l.rows.some((x) => x.cause === r.cause)) l.rows.push({ ...r, ackFast: false, ...(r.cause.startsWith("bump:") ? { rebuilt: true } : {}) });
       l.since = Math.max(l.since, r.loss);
       s.records.push(r.cause);
     } else {
@@ -350,7 +352,8 @@ describe("ack-loss <L> (§4.4, §15 row 4)", () => {
 });
 
 describe("the bump rules: the shed rule (m10, CR3) and the holding period", () => {
-  const bump = (over: Partial<LossRow> = {}): LossRow => ({ loss: 1, cause: "bump:1", kind: "bump", scope: "0,1", gen: 1, at: T0, deployedAt: T0, ackFast: false, ...over });
+  // The root's occupancy rebuild finished unless a test says otherwise (§4.5; review A B1 below).
+  const bump = (over: Partial<LossRow> = {}): LossRow => ({ loss: 1, cause: "bump:1", kind: "bump", scope: "0,1", gen: 1, at: T0, deployedAt: T0, ackFast: false, rebuilt: true, ...over });
   const inputs = (over: Partial<LossInputs> = {}): LossInputs => ({
     now: T0 + 10 * H,
     versions: [{ id: "v1", dir: { ...bucketed, gen: 1 } }],
@@ -385,6 +388,12 @@ describe("the bump rules: the shed rule (m10, CR3) and the holding period", () =
   it("hard refusals: shed records unreadable (no shards-buckets), a bump never deployed, a version without the bump's generation", () => {
     expect(lossVerdict(bump(), inputs({ shed: null })).hard).toEqual(["the scope buckets' shed records cannot be read (a runtime without shards-buckets): a shed or failed re-registration would go unseen"]);
     expect(lossVerdict(bump({ deployedAt: null }), inputs()).hard).toEqual(["its bump (generation 1) never deployed"]);
+    // Review A B1 (probe P1): every other condition met, a bump whose occupancy rebuild has not finished, or whose
+    // state the root does not report, is refused (hard: `--force` does not waive it), as a root reset's is.
+    expect(lossVerdict(bump({ rebuilt: false }), inputs())).toMatchObject({ hard: ["its occupancy rebuild has not finished (the directory root's alarm retries it)"], wait: [] });
+    const unreported = bump();
+    delete unreported.rebuilt;
+    expect(lossVerdict(unreported, inputs())).toMatchObject({ hard: ["its occupancy rebuild's state is unknown (the directory root does not report it)"], wait: [] });
     expect(lossVerdict(bump(), inputs({ versions: [{ id: "v1", dir: { ...bucketed, gen: 0 } }] })).hard).toEqual(["active version v1 carries generation 0, not the bump's 1"]);
   });
 

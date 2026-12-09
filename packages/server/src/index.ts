@@ -102,6 +102,11 @@ export {
   DIR_MAX_BUCKETS,
   DIR_PROTOCOL,
   DIR_P_FLOOR,
+  DIR_W_FLOOR_S,
+  parseDirGen,
+  dirNeed,
+  dirWindowS,
+  type DirGen,
   type DirLayout,
   type DirLayoutRecord,
 } from "./directory.ts";

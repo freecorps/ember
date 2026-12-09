@@ -5,7 +5,7 @@
 // loss is unacknowledged unless `lossy=ok`, which marks the page, `GET /shards/migration`'s `losses`, and a `global`
 // environment reaching none of it (no layout secret: the root is never asked; a root without a layout refuses every
 // loss). The flag-off build is test/directory-inert.test.ts.
-import { createExecutionContext, env, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { bucketOf, defineSchema, defineShard, DIR_PROTOCOL, v, type DirLayoutRecord } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
@@ -145,12 +145,17 @@ describe("a bucketed environment", () => {
     expect(await json(await losses({ record: { loss: 2, cause: "bump:1", kind: "bump", scope: "0,5", gen: 1, at: 2_000, deployedAt: 2_500 } }))).toEqual({ status: 200, body: { ok: true, loss: 2, since: 3, acked: 3 } });
     // Loss 3's record arriving after its fast ack: the stored flag lands on the row (BB5, Mira on #365).
     expect(await json(await losses({ record: { loss: 3, cause: "root-reset:r1", kind: "bump", scope: "all", gen: 1, at: 3_000 } }))).toEqual({ status: 200, body: { ok: true, loss: 3, since: 3, acked: 3 } });
+    // `rebuilt` (slice 6a′): the bump's occupancy rebuild runs from the root's alarm, driven here (review A m4); it may
+    // also have run on its own already, so the alarm runs until it reports the rebuild done (one invocation covers
+    // buckets 0 and 5), and the value is then exactly true.
+    const rebuilt = async () => ((await migration()).losses as { rows: Array<{ loss: number; rebuilt?: boolean }> }).rows.find((r) => r.loss === 2)?.rebuilt;
+    for (let k = 0; k < 5 && (await rebuilt()) !== true; k++) await runDurableObjectAlarm(root());
     expect((await migration()).losses).toEqual({
       since: 3,
       acked: 3,
       rows: [
         { loss: 3, cause: "root-reset:r1", kind: "bump", scope: "all", gen: 1, at: 3_000, deployedAt: null, ackFast: true },
-        { loss: 2, cause: "bump:1", kind: "bump", scope: "0,5", gen: 1, at: 2_000, deployedAt: 2_500, ackFast: false },
+        { loss: 2, cause: "bump:1", kind: "bump", scope: "0,5", gen: 1, at: 2_000, deployedAt: 2_500, ackFast: false, rebuilt: true },
         { loss: 1, cause: FLIP.cause, kind: "legacy", scope: "all", gen: null, at: 1_000, deployedAt: null, ackFast: false },
       ],
     });

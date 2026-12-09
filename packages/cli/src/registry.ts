@@ -119,6 +119,12 @@ export class D1Registry implements ProjectRegistry {
     return r?.[r.length - 1]?.results ?? [];
   }
 
+  /** Runs statements in one D1 batch (`{ batch }`: one transaction, rolled back whole on a failure); each one's rows. */
+  async batch(stmts: ReadonlyArray<{ sql: string; params: unknown[] }>): Promise<Row[][]> {
+    const r = await this.client.call<Array<{ results?: Row[]; success: boolean }>>("POST", `/d1/database/${this.databaseId}/query`, { batch: stmts.map((s) => ({ sql: s.sql, params: s.params })) });
+    return stmts.map((_, i) => r?.[i]?.results ?? []);
+  }
+
   async claim(info: { project: string; env: string; worker: string; fingerprint: string; repo?: string | null }): Promise<void> {
     const now = this.now();
     const [owner] = await this.exec("SELECT fingerprint, repo FROM projects WHERE name = ?", info.project);

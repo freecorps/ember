@@ -13,7 +13,7 @@ import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
-import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { dirGenOf, dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { REPLICAS_TEST_FLAG } from "./replicated-publish.ts";
 import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
@@ -23,7 +23,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 29;
+export const ADMIN_API_LEVEL = 30;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -158,6 +158,12 @@ export const ADMIN_FEATURES = [
   // `directory_lossy` without it, and marks the page `lossy: true` with it) and `GET shards/migration`'s `losses`.
   // Advertised only where it is served, as `shards-migration-start`
   "shards-losses",
+  // level 30 (#218 slice 6a′): `GET shards/buckets?from=&limit=&t0=`, per bucket (≤ 64 per call) its rows, rows at or
+  // above its generation, legacy rows, database size and per-generation shed records (catalog §6.2, §15 row 37). Not
+  // read-only (DD9): a scope bucket of an unacknowledged bump holding no shed row for its generation starts its
+  // availability watch, and with `t0` a watch that stopped and started before it restarts (EE9). Advertised only where
+  // it is served, as `shards-migration-start`
+  "shards-buckets",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -202,7 +208,7 @@ export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
   return ADMIN_FEATURES.filter(
     (f) =>
       (f !== "metrics/singletons" || singletonScopes) &&
-      ((f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate" && f !== "shards-losses") || DIR_TEST_FLAG) &&
+      ((f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate" && f !== "shards-losses" && f !== "shards-buckets") || DIR_TEST_FLAG) &&
       (f !== "replicas/publish" || REPLICAS_TEST_FLAG),
   );
 }
@@ -421,6 +427,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   if (url.pathname === "/api/_ember/shards/migration") return handleShardsMigration(request, deps);
   if (url.pathname === "/api/_ember/shards/migration/verify" && DIR_TEST_FLAG) return handleMigrationVerify(url, request, deps);
   if (url.pathname === "/api/_ember/shards/losses" && DIR_TEST_FLAG) return handleShardsLosses(request, deps);
+  if (url.pathname === "/api/_ember/shards/buckets" && DIR_TEST_FLAG) return handleShardsBuckets(url, request, deps);
   if (url.pathname === "/api/_ember/schema") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     return deps.json({ ok: true, ...schemaSummary(deps.config.schema.manifest) });
@@ -850,7 +857,13 @@ export interface DirectoryCapabilities {
   n: number | null;
   /** The bundled directory protocol; null while this runtime does not support buckets (until slice 6b). */
   protocol: number | null;
+  /** The highest generation `EMBER_DIR_GEN` carries (0 without a bump): the registry's `dir_gen` after its deploy. */
   gen: number;
+  /**
+   * Level 30 (slice 6a′): the generations per bucket, `need(b) = max(all, b[b] ?? 0)` (catalog §4.3), which `ack-loss`
+   * checks for every bucket of a bump's scope. Absent from older runtimes (their single `gen` stands for every bucket).
+   */
+  gens?: { all: number; b: Record<string, number> };
   born: boolean;
   /** A hash of `EMBER_INSTANCE_ID` (the value itself is never exposed), or null without one. */
   instance: string | null;
@@ -859,9 +872,13 @@ export interface DirectoryCapabilities {
 function directoryCapabilities(env: EmberEnv): DirectoryCapabilities {
   const layout = dirLayoutOf(env);
   const raw = env as unknown as Record<string, unknown>;
-  const gen = typeof raw.EMBER_DIR_GEN === "string" && /^(0|[1-9]\d{0,14})$/.test(raw.EMBER_DIR_GEN) ? Number(raw.EMBER_DIR_GEN) : 0;
+  // `EMBER_DIR_GEN` is the JSON map of catalog §4.3 (slice 6a′; levels 23–29 read a bare integer, which no CLI wrote).
+  const g = layout ? dirGenOf(env) : null;
+  const all = g?.all?.[0] ?? 0;
+  const b = Object.fromEntries([...(g?.b ?? new Map<number, readonly [number, number]>())].map(([k, v]) => [String(k), v[0]]));
+  const gen = Math.max(all, ...Object.values(b));
   const instance = typeof raw.EMBER_INSTANCE_ID === "string" && raw.EMBER_INSTANCE_ID ? sha256Hex(`ember-instance:${raw.EMBER_INSTANCE_ID}`).slice(0, 32) : null;
-  return { layout: layout ? "buckets" : "global", n: layout?.n ?? null, protocol: DIR_TEST_FLAG ? DIR_PROTOCOL : null, gen: layout ? gen : 0, born: layout?.born ?? false, instance };
+  return { layout: layout ? "buckets" : "global", n: layout?.n ?? null, protocol: DIR_TEST_FLAG ? DIR_PROTOCOL : null, gen, ...(layout ? { gens: { all, b } } : {}), born: layout?.born ?? false, instance };
 }
 
 /**
@@ -1042,6 +1059,52 @@ async function handleShardsLosses(request: Request, deps: AdminDeps): Promise<Re
   if (r.ok) return deps.json(r);
   const [status, code] = LOSS_STATUS[r.reason] ?? [503, "directory_unavailable"];
   return deps.error(status, code, r.message);
+}
+
+/** Buckets read per `GET /shards/buckets` call (catalog §6.2): ≤ 64 bucket RPCs plus the root's status. */
+const BUCKETS_PAGE_MAX = 64;
+
+/**
+ * `GET /shards/buckets?from=&limit=&t0=` (catalog §6.2, §15 row 37, slice 6a′): buckets `from..from+limit-1` of the
+ * root's layout, each with its counts and per-generation shed records (`next`: the next bucket, null when done). Not
+ * read-only (DD9, EE9): each bucket is told the unacknowledged `bump:` generations whose scope holds it (from the
+ * root's losses), and starts the watch of one it holds no row for; `t0` (ms, `ack-loss`'s holding period start) also
+ * restarts a stopped watch that started before it. A bucket that cannot be read answers `error` in its slot.
+ */
+async function handleShardsBuckets(url: URL, request: Request, deps: AdminDeps): Promise<Response> {
+  if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
+  const num = (k: string, d: number) => (url.searchParams.has(k) ? Number(url.searchParams.get(k)) : d);
+  const from = num("from", 0);
+  const limit = num("limit", BUCKETS_PAGE_MAX);
+  const t0 = url.searchParams.has("t0") ? Number(url.searchParams.get("t0")) : null;
+  if (![from, limit].every((x) => Number.isSafeInteger(x) && x >= 0) || limit < 1 || (t0 !== null && !(Number.isSafeInteger(t0) && t0 >= 0))) {
+    return deps.error(400, "bad_request", `buckets takes from=<bucket>, limit=1..${BUCKETS_PAGE_MAX} and t0=<ms>`);
+  }
+  let st: DirAnswer<DirRootStatus>;
+  try {
+    st = await (rootStub(deps.env) as unknown as { dirRootStatus(): Promise<DirAnswer<DirRootStatus>> }).dirRootStatus();
+  } catch (e) {
+    return deps.error(503, "directory_unavailable", `the directory root could not be read: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
+  }
+  if (!st.ok) return deps.error(503, "directory_unavailable", `the directory root could not be read: ${st.code} (${st.reason}) ${st.message}; retry`);
+  if (st.root !== "decided" || !st.record) return deps.error(409, "not_adopted", "the directory root holds no buckets layout");
+  const n = st.record.n;
+  const losses = st.losses ?? null;
+  // The unacknowledged bumps (§4.4): their generation and scope.
+  const acked = losses?.acked ?? 0;
+  const bumps = (losses?.rows ?? []).filter((r) => r.cause.startsWith("bump:") && r.loss > acked && r.gen !== null).map((r) => ({ gen: r.gen!, scope: r.scope === "all" ? null : new Set(r.scope.split(",").map(Number)) }));
+  const end = Math.min(n, from + Math.min(limit, BUCKETS_PAGE_MAX));
+  const buckets: Array<DirBucketStatus | { b: number; error: string }> = [];
+  for (let b = from; b < end; b++) {
+    const gens = bumps.filter((x) => x.scope === null || x.scope.has(b)).map((x) => x.gen);
+    try {
+      const r = await (dirStub(deps.env, b) as unknown as { dirBucketStatus(a: unknown): Promise<DirAnswer<{ status: DirBucketStatus }>> }).dirBucketStatus({ b, gens, t0 });
+      buckets.push(r.ok ? r.status : { b, error: `${r.code} (${r.reason}) ${r.message}` });
+    } catch (e) {
+      buckets.push({ b, error: String((e as Error)?.message ?? e).slice(0, 300) });
+    }
+  }
+  return deps.json({ ok: true, n, buckets, next: end < n ? end : null });
 }
 
 /** The `no_local_auth` message: with remote auth it names where users, sessions and keys live. */
