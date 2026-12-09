@@ -4,7 +4,7 @@ import { weightedShardSequencer, workerdSourceResolve } from "../../vitest.share
 
 // The bucketed catalog's slice-2 test flag (catalog §13, W24) is a build-time constant of the `catalog` project only:
 // every other runtime test runs the build that ships (the flag off), never a Worker var or secret.
-const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-reader.test.ts", "test/catalog-gate-buckets.test.ts", "test/catalog-replica-targets.test.ts", "test/directory-migrate.test.ts", "test/directory-born.test.ts", "test/directory-migrate-bench.test.ts", "test/directory-losses.test.ts", "test/directory-recovery.test.ts", "test/directory-admission-bench.test.ts"];
+const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-reader.test.ts", "test/catalog-gate-buckets.test.ts", "test/catalog-replica-targets.test.ts", "test/directory-migrate.test.ts", "test/directory-born.test.ts", "test/directory-migrate-bench.test.ts", "test/directory-losses.test.ts", "test/directory-recovery.test.ts", "test/directory-admission-bench.test.ts", "test/directory-root-loss.test.ts"];
 // The replicated tables' test flag (#220, docs/design/replicated-snapshots.md D-r15; since slice 3 its test knobs and the
 // default layout only, D-73): the same kind of
 // build-time constant, of the `replicas` project only.

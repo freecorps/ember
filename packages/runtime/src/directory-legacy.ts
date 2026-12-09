@@ -7,13 +7,12 @@
 // `open` (§9.1 step 7: the lossy decision again, the W5 marker), `abort`, the verify's legacy side and the batched
 // deletion after `open` (§9.2) are slice 4b2′'s.
 //
-// Everything here runs only under the slice-2 test flag (`DIR_TEST_FLAG`): without it every migration call refuses.
 // Pure SQL over the host's driver, plus the RPCs the host passes in: no Cloudflare API, so the Shard owns the stubs
 // (counted, PLAN D16).
 
 import { bucketOf, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, wellFormed, type DirLayout, type DirLayoutRecord, type SqlDriver } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
-import { DIR_IMPORT_MAX, DIR_TEST_FLAG, dirTest, type DirAnswer, type DirImportArgs, type DirRefusal } from "./directory.ts";
+import { DIR_IMPORT_MAX, dirTest, type DirAnswer, type DirImportArgs, type DirRefusal } from "./directory.ts";
 import { DIRECTORY_TABLE } from "./replicated.ts";
 
 const COPY_BATCH = 25_600;
@@ -144,15 +143,13 @@ export class LegacyCatalog {
    * `POST /shards/migration { start, n, incarnation }` (§9.1 step 2), refused while a restore of `global:main` is
    * reserved or pending (F6). The lossy decision reads the root's restore records and `global:main`'s own traces (F7;
    * slice 5a records the `legacy` loss it decides, cause `flip:<incarnation>`); then the root adopts the record.
-   * Idempotent: a re-run finds the record adopted. Writes nothing in `global:main`. Refused without the test flag
-   * (inert until slice 6b's bucket-support marker).
+   * Idempotent: a re-run finds the record adopted. Writes nothing in `global:main`.
    *
    * A restore of `global:main` prepared while `start` waits on the root (the input gate is open during each RPC) is
    * refused for `start` too: `restoreBusy` is checked again after each wait, so the lossy decision never answers on
    * restore records read before that restore was recorded. A re-run, once the restore is done, reads it at the root.
    */
   async start(a: { n: number; incarnation: string }): Promise<StartAnswer> {
-    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
     if (!isDirBuckets(a?.n) || !isDirIncarnation(a?.incarnation)) return { ok: false, code: "bad_request", message: "start needs n (a power of two in 16..4096) and an incarnation" };
     const busy: StartAnswer = { ok: false, code: "directory_busy", message: "ember: a restore of global:main is in progress; retry once it is done" };
     if (this.host.restoreBusy()) return busy;
@@ -177,7 +174,6 @@ export class LegacyCatalog {
    * returned, never stored.
    */
   async copy(a: CopyArgs): Promise<CopyAnswer> {
-    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
     if (!isDirBuckets(a?.n) || !isDirIncarnation(a?.incarnation)) return { ok: false, code: "bad_request", message: "copy needs n (a power of two in 16..4096) and an incarnation" };
     if (!isRowid(a.after) || (a.end !== undefined && !(isRowid(a.end) && a.end > a.after)) || (a.done !== undefined && !(a.end !== undefined && Number.isSafeInteger(a.done) && a.done >= 0 && a.done < a.n))) {
       return { ok: false, code: "bad_request", message: "copy takes after (a rowid), and end (> after) with an optional done (a bucket below n) to resume a batch" };
@@ -234,7 +230,6 @@ export class LegacyCatalog {
    * copies the tail and verifies again); then the W5 marker is written and the root moves to `open`. Idempotent.
    */
   async open(a: { incarnation: string; maxRowid: number; keepLegacy?: boolean }): Promise<OpenAnswer> {
-    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
     if (!isDirIncarnation(a?.incarnation) || !isRowid(a.maxRowid) || (a.keepLegacy !== undefined && typeof a.keepLegacy !== "boolean")) return { ok: false, code: "bad_request", message: "open takes the migration's incarnation, maxRowid (the verified max rowid) and an optional keepLegacy" };
     const layout = this.host.layout();
     if (!layout) return { ok: false, code: "not_deployed", message: "ember: this Worker version carries no EMBER_DIR_LAYOUT: deploy the layout secret (migrate's step 4) before open" };
@@ -273,7 +268,6 @@ export class LegacyCatalog {
    * wrote (`dirWipe`, refused by a bucket while the root holds a layout). `next`: the next bucket, null when done.
    */
   async abort(a: { incarnation: string; n: number; from?: number }): Promise<{ ok: true; next: number | null } | { ok: false; code: "unavailable" | "bad_request" | "directory_unavailable" | "directory_open"; message: string }> {
-    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
     const from = a?.from ?? 0;
     if (!isDirIncarnation(a?.incarnation) || !isDirBuckets(a.n) || !Number.isSafeInteger(from) || from < 0 || from >= a.n) return { ok: false, code: "bad_request", message: "abort takes the migration's incarnation, its n and an optional from (a bucket below n)" };
     if (this.host.marker().moved) return { ok: false, code: "directory_open", message: "ember: the migration is open: there is no rollback to the global layout after open" };
@@ -289,7 +283,6 @@ export class LegacyCatalog {
 
   /** `POST /shards/migration { dropLegacy }` (§9.2, `migrate --drop-legacy`): the batched deletion starts. */
   dropLegacy(): { ok: true } | { ok: false; code: "unavailable" | "bad_request"; message: string } {
-    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
     if (!this.host.marker().moved) return { ok: false, code: "bad_request", message: "ember: the migration is not open here: there is no legacy table to drop yet" };
     this.host.dropKeep();
     return { ok: true };
@@ -301,7 +294,6 @@ export class LegacyCatalog {
    * skipped, as the copy skipped them). Read-only.
    */
   verify(a: { after: number }): VerifyAnswer {
-    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
     if (!isRowid(a?.after)) return { ok: false, code: "bad_request", message: "verify takes after (a rowid)" };
     const maxRowid = this.maxRowid();
     const h = new DocSetHash();

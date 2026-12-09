@@ -473,12 +473,16 @@ describe("ember e2ee", () => {
       [{ layout: "buckets", losses: { since: 1, acked: 1, rows: [loss] }, quarantined: 0 }, "the directory recorded loss(es) 1 (flip:i1): shards may be missing from the list, acknowledged or not", null],
       [{ layout: "buckets", losses: none, quarantined: 2 }, "2 name(s) are quarantined in the registry", null],
       [{ layout: "buckets", losses: none, quarantined: 0 }, "1 listed shard name(s) are unchecked", ["org:a", "org:�"]],
+      // Slice 6b′: a pending root-reset loss, and the occupancy cross-check finding a pair or not running (V1).
+      [{ layout: "buckets", losses: { ...none, pending: ["root-reset:r1"] }, quarantined: 0 }, "a root-reset loss is pending (root-reset:r1)", null],
+      [{ layout: "buckets", losses: none, quarantined: 0, occupancy: { missing: ["org@3"], errors: [] } }, "the occupancy cross-check found 1 group(s) the directory root did not list (org@3)", null],
+      [{ layout: "buckets", losses: none, quarantined: 0, occupancy: { error: "this runtime does not serve shards-occupancy-cross-check (admin API level 32)" } }, "the occupancy cross-check did not run (this runtime does not serve", null],
       [null, "the shard directory's losses could not be read (root down)", null],
     ] as const) {
       runtimeCatalog = catalog ? [...catalog] : ["org:a", "org:b"];
       const directoryFacts = async () => {
         if (!facts) throw new Error("root down");
-        return { ...facts, losses: { ...facts.losses, rows: [...facts.losses.rows] } };
+        return JSON.parse(JSON.stringify(facts)) as { layout: "buckets"; losses: { since: number; acked: number; rows: Array<typeof loss>; pending?: string[] }; quarantined: number; occupancy?: { missing: string[]; errors: string[] } | { error: string } };
       };
       purges.length = 0;
       lines.length = 0;

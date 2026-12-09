@@ -13,7 +13,7 @@ import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
-import { dirGenOf, dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { dirGenOf, dirLayoutOf, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
@@ -22,7 +22,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 31;
+export const ADMIN_API_LEVEL = 32;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -138,7 +138,7 @@ export const ADMIN_FEATURES = [
   // runtime that does not list it
   "keys/rotate-emergency",
   // level 25 (#218 slice 4a1): `POST shards/migration { start, n, incarnation }` (catalog §9.1 step 2; level 26 takes
-  // no fence). Advertised only where it is served: under the test flag until slice 6b sets the bucket-support marker
+  // no fence). Advertised only where it is served: under the test flag until slice 6b′ set the bucket-support marker
   "shards-migration-start",
   // level 26 (#218 R): `POST shards/migration { copy, n, incarnation, after, end?, done? }`, one call of the CLI-driven
   // copy of the legacy table into the buckets. Advertised only where it is served, as `shards-migration-start`
@@ -168,6 +168,15 @@ export const ADMIN_FEATURES = [
   // group's `{ rows, DocSetHash }` in R2 and in the tables): `ember replicas migrate` (replicated-snapshots.md §11.3,
   // D-73). `replicas/publish` is advertised from level 31 on: served wherever the layout is (no test flag)
   "replicas/migration",
+  // level 32 (#218 slice 6b′): `GET shards/buckets?check=occupancy&from=&limit=`, the occupancy cross-check (catalog
+  // §4.5, V1, §15 row 38): per bucket (≤ 64 per call) the (namespace, group) pairs it holds that the root's occupancy
+  // lacks, inserted into it (insert-only). The #203 guard and the `--purge-audit` scrub are not complete while one is
+  // found. From this level the catalog's migration features are served in every build (the bucket-support marker, II4),
+  // and `GET shards/migration` answers `root: "pending"` while the root's boot check has not decided, `restoresLost`,
+  // and the root's loss references not yet allocated (`losses.pending`). Named `shards-occupancy-cross-check`, never
+  // `shards-occupancy-check`: the 4b2′–6a′ CLIs read that name's presence as "checked" without running the check, so
+  // they keep their gap (and fail closed) against this runtime
+  "shards-occupancy-cross-check",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -204,15 +213,14 @@ export type AdminFeature = (typeof ADMIN_FEATURES)[number];
  * The features `capabilities` lists. Without AsyncLocalStorage (an embedded Worker with neither `nodejs_als` nor
  * `nodejs_compat`) nothing is counted and doubles 10..12 read 0: leaving `metrics/singletons` out makes the dashboard
  * say "not reported" rather than show a 0 nobody measured. (Worker entry points wait for AsyncLocalStorage to settle
- * before the handler runs, worker.ts.) `shards-migration-start` and `shards-migration-copy` are served only under the
- * bucketed catalog's test flag (catalog §13: no deployed Worker carries it before slice 6b), so a deployed runtime
- * does not list them. `replicas/publish` is advertised since #220 slice 3 (the layout decides, not a test flag).
+ * before the handler runs, worker.ts.) The catalog's migration features (`shards-migration-start` to `shards-buckets`)
+ * are served in every build since slice 6b′'s bucket-support marker (catalog II4; before it only under the catalog's
+ * test flag), and `replicas/publish` since #220 slice 3 (the layout decides, not a test flag).
  */
 export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
   return ADMIN_FEATURES.filter(
     (f) =>
-      (f !== "metrics/singletons" || singletonScopes) &&
-      ((f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate" && f !== "shards-losses" && f !== "shards-buckets") || DIR_TEST_FLAG),
+      f !== "metrics/singletons" || singletonScopes,
   );
 }
 
@@ -428,9 +436,9 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   }
   if (url.pathname === "/api/_ember/shards") return handleShards(request, url, deps);
   if (url.pathname === "/api/_ember/shards/migration") return handleShardsMigration(request, deps);
-  if (url.pathname === "/api/_ember/shards/migration/verify" && DIR_TEST_FLAG) return handleMigrationVerify(url, request, deps);
-  if (url.pathname === "/api/_ember/shards/losses" && DIR_TEST_FLAG) return handleShardsLosses(request, deps);
-  if (url.pathname === "/api/_ember/shards/buckets" && DIR_TEST_FLAG) return handleShardsBuckets(url, request, deps);
+  if (url.pathname === "/api/_ember/shards/migration/verify") return handleMigrationVerify(url, request, deps);
+  if (url.pathname === "/api/_ember/shards/losses") return handleShardsLosses(request, deps);
+  if (url.pathname === "/api/_ember/shards/buckets") return handleShardsBuckets(url, request, deps);
   if (url.pathname === "/api/_ember/schema") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     return deps.json({ ok: true, ...schemaSummary(deps.config.schema.manifest) });
@@ -792,7 +800,7 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
   const cursor = url.searchParams.get("cursor");
   const lossyOk = url.searchParams.get("lossy");
   // Flag-gated with the feature: the build that ships ignores the parameter as it ignores any unknown one.
-  if (DIR_TEST_FLAG && lossyOk !== null && lossyOk !== "ok") return deps.error(400, "bad_request", "lossy takes only `ok`");
+  if (lossyOk !== null && lossyOk !== "ok") return deps.error(400, "bad_request", "lossy takes only `ok`");
   const budget = invocationBudget();
   const layout = dirLayoutOf(deps.env);
   // Only a reader that knows `buckets` asks the root for loss facts (catalog §4.4): the `global` layout has none.
@@ -881,7 +889,7 @@ function directoryCapabilities(env: EmberEnv): DirectoryCapabilities {
   const b = Object.fromEntries([...(g?.b ?? new Map<number, readonly [number, number]>())].map(([k, v]) => [String(k), v[0]]));
   const gen = Math.max(all, ...Object.values(b));
   const instance = typeof raw.EMBER_INSTANCE_ID === "string" && raw.EMBER_INSTANCE_ID ? sha256Hex(`ember-instance:${raw.EMBER_INSTANCE_ID}`).slice(0, 32) : null;
-  return { layout: layout ? "buckets" : "global", n: layout?.n ?? null, protocol: DIR_TEST_FLAG ? DIR_PROTOCOL : null, gen, ...(layout ? { gens: { all, b } } : {}), born: layout?.born ?? false, instance };
+  return { layout: layout ? "buckets" : "global", n: layout?.n ?? null, protocol: DIR_PROTOCOL, gen, ...(layout ? { gens: { all, b } } : {}), born: layout?.born ?? false, instance };
 }
 
 /**
@@ -890,8 +898,8 @@ function directoryCapabilities(env: EmberEnv): DirectoryCapabilities {
  * root that cannot be read makes `root` `unknown`, with a note (X-m1).
  */
 async function handleShardsMigration(request: Request, deps: AdminDeps): Promise<Response> {
-  // `POST { start | copy, … }` (catalog §9.1 step 2, §9.2): test flag only until slice 6b's marker.
-  if (request.method === "POST" && DIR_TEST_FLAG) return handleMigrationPost(request, deps);
+  // `POST { start | copy | open | abort | dropLegacy }` (catalog §9.1, §9.2): served since slice 6b′'s marker (II4).
+  if (request.method === "POST") return handleMigrationPost(request, deps);
   if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
   let gm: LegacyStatus;
   try {
@@ -906,19 +914,33 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
   } catch {
     // unknown, below
   }
-  // With the root unreadable, the layout is the secret's, or `buckets` once `open` wrote the marker here (#348 N1): never
-  // `global` for an environment that is bucketed (the #203 guard reads it); n and incarnation are then the secret's.
-  const record = root?.root === "decided" ? root.record : root ? null : (dirLayoutOf(deps.env) ?? null);
-  const state: DirState | null = root?.root === "decided" ? root.state ?? (root.record ? "open" : null) : null;
+  // Never `global` for an environment that is bucketed (#348 N1; the #203 guard reads it): the layout secret bound (this
+  // build routes app shards into buckets with it), the marker `open` wrote here, a decided root's record, or a mismatch
+  // (§4.5: a bucketed root's reset that could not re-adopt its layout, whatever the secret says). With the root
+  // unreadable, pending or not created yet ("none", which admin reads never decide), n and incarnation are the
+  // secret's. A decided root without a record in a bucketed environment lost its layout (§4.5 m2: the first bucket
+  // that remembers the older root re-adopts it): `rootLayout: false`, n and incarnation the secret's.
+  const secret = dirLayoutOf(deps.env) ?? null;
+  const decided = root?.root === "decided" ? root : null;
+  const record = decided?.record ?? secret;
+  const mismatch = root?.root === "pending" ? root.mismatch : undefined;
+  const bucketed = Boolean(record || mismatch || gm.moved);
+  const state: DirState | null = decided ? decided.state ?? (decided.record ? "open" : null) : null;
   return deps.json({
     ok: true,
-    layout: record || (!root && gm.moved) ? "buckets" : "global",
+    layout: bucketed ? "buckets" : "global",
     n: record?.n ?? null,
     incarnation: record?.incarnation ?? null,
+    ...(decided && !decided.record && bucketed ? { rootLayout: false } : {}),
     root: root ? root.root : "unknown",
-    dirDoId: root?.root === "decided" ? root.dirDoId : null,
+    dirDoId: root && root.root !== "none" ? root.dirDoId : null,
     maxRowid: gm.maxRowid,
-    ...(DIR_TEST_FLAG ? { state, keepLegacy: gm.keepLegacy, moved: gm.moved, losses: root?.root === "decided" ? (root.losses ?? null) : null } : {}),
+    state,
+    keepLegacy: gm.keepLegacy,
+    moved: gm.moved,
+    losses: root?.root === "decided" ? (root.losses ?? null) : null,
+    ...(root?.root === "decided" ? { restoresLost: root.restoresLost === true } : {}),
+    ...(mismatch ? { mismatch } : {}),
     ...(root ? {} : { note: "the directory root could not be read: the layout is unknown (advisory in the global layout); retry" }),
     ...(root && dirLayoutOf(deps.env)?.born && !gm.moved && gm.maxRowid > 0 ? { note: "the layout secret says born bucketed, but global:main holds a legacy catalog: run `ember shards directory migrate`" } : {}),
   });
@@ -983,7 +1005,7 @@ const MIGRATION_STATUS: Record<string, number> = { bad_request: 400, directory_b
 async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<Response> {
   const usage = "body must be { start: true, n, incarnation }, { copy: true, n, incarnation, after, end?, done? }, { open: true, incarnation, maxRowid, keepLegacy? }, { abort: true, incarnation, n, from? } or { dropLegacy: true }";
   const text = await readLimitedText(request, 4096);
-  type Body = { start?: unknown; copy?: unknown; open?: unknown; abort?: unknown; dropLegacy?: unknown; from?: unknown; n?: unknown; incarnation?: unknown; after?: unknown; end?: unknown; done?: unknown; maxRowid?: unknown; keepLegacy?: unknown };
+  type Body = { start?: unknown; copy?: unknown; open?: unknown; abort?: unknown; dropLegacy?: unknown; from?: unknown; n?: unknown; incarnation?: unknown; after?: unknown; end?: unknown; done?: unknown; maxRowid?: unknown; keepLegacy?: unknown; cli?: unknown };
   let b: Body | null = null;
   try {
     b = text === null ? null : (parse(text) as Body | null);
@@ -995,6 +1017,7 @@ async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<R
   if (b.open === true || b.abort === true || b.dropLegacy === true) {
     if (b.open === true && (typeof b.incarnation !== "string" || !Number.isSafeInteger(b.maxRowid) || (b.keepLegacy !== undefined && typeof b.keepLegacy !== "boolean"))) return deps.error(400, "bad_request", usage);
     if (b.abort === true && (typeof b.incarnation !== "string" || !Number.isSafeInteger(b.n) || (b.from !== undefined && !Number.isSafeInteger(b.from)))) return deps.error(400, "bad_request", usage);
+    if (b.open === true && !migrateCliOk(b.cli)) return deps.error(409, "cli_too_old", MIGRATE_CLI_MESSAGE);
     const gm = deps.stub(REPLICATED_SOURCE);
     const what = b.open === true ? "open" : b.abort === true ? "abort" : "drop the legacy table";
     let r: OpenAnswer | Awaited<ReturnType<LegacyCatalog["abort"]>> | ReturnType<LegacyCatalog["dropLegacy"]>;
@@ -1011,6 +1034,7 @@ async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<R
   const int = (v: unknown) => v === undefined || Number.isSafeInteger(v);
   if (!Number.isSafeInteger(b.n) || typeof b.incarnation !== "string") return deps.error(400, "bad_request", usage);
   if (b.copy === true && !(Number.isSafeInteger(b.after) && int(b.end) && int(b.done))) return deps.error(400, "bad_request", usage);
+  if (b.start === true && !migrateCliOk(b.cli)) return deps.error(409, "cli_too_old", MIGRATE_CLI_MESSAGE);
   const gm = deps.stub(REPLICATED_SOURCE);
   let r: StartAnswer | CopyAnswer;
   try {
@@ -1026,6 +1050,16 @@ async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<R
   return deps.json(r);
 }
 
+/**
+ * `migrate`'s `start` and `open` carry `cli`, the admin API level the CLI was built for (review B on #379, nm4): a CLI
+ * from before slice 6b′ (level 32) sends none, and would miss a root reset's lossy finish (H8) and the mismatch's
+ * refusal, so this runtime refuses it before anything starts or opens (409 `cli_too_old`). `copy` and `abort` stay
+ * open to it: an older CLI can still abort the run it holds.
+ */
+const MIGRATE_CLI_MIN = 32;
+const MIGRATE_CLI_MESSAGE = `this runtime's shard catalog migration needs an ember CLI from admin API level ${MIGRATE_CLI_MIN} on (@freecorps/ember-cli with slice 6b′): an older one would miss a root reset's lossy finish and the mismatch's refusal; upgrade the CLI and run migrate again (an older CLI can still --abort)`;
+const migrateCliOk = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= MIGRATE_CLI_MIN;
+
 /** The HTTP status of a loss call's refusal reason (§4.4). */
 const LOSS_STATUS: Record<string, [number, string]> = {
   bad_request: [400, "bad_request"],
@@ -1033,6 +1067,8 @@ const LOSS_STATUS: Record<string, [number, string]> = {
   loss_conflict: [409, "loss_conflict"],
   loss_newer: [409, "loss_newer"],
   registry_allocates: [409, "registry_allocates"],
+  pending: [503, "directory_pending"],
+  mismatch: [409, "directory_mismatch"],
 };
 
 /**
@@ -1080,8 +1116,9 @@ async function handleShardsBuckets(url: URL, request: Request, deps: AdminDeps):
   const from = num("from", 0);
   const limit = num("limit", BUCKETS_PAGE_MAX);
   const t0 = url.searchParams.has("t0") ? Number(url.searchParams.get("t0")) : null;
-  if (![from, limit].every((x) => Number.isSafeInteger(x) && x >= 0) || limit < 1 || (t0 !== null && !(Number.isSafeInteger(t0) && t0 >= 0))) {
-    return deps.error(400, "bad_request", `buckets takes from=<bucket>, limit=1..${BUCKETS_PAGE_MAX} and t0=<ms>`);
+  const check = url.searchParams.get("check");
+  if (![from, limit].every((x) => Number.isSafeInteger(x) && x >= 0) || limit < 1 || (t0 !== null && !(Number.isSafeInteger(t0) && t0 >= 0)) || (check !== null && (check !== "occupancy" || t0 !== null))) {
+    return deps.error(400, "bad_request", `buckets takes from=<bucket>, limit=1..${BUCKETS_PAGE_MAX} and t0=<ms>, or check=occupancy with from and limit`);
   }
   let st: DirAnswer<DirRootStatus>;
   try {
@@ -1090,13 +1127,16 @@ async function handleShardsBuckets(url: URL, request: Request, deps: AdminDeps):
     return deps.error(503, "directory_unavailable", `the directory root could not be read: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
   }
   if (!st.ok) return deps.error(503, "directory_unavailable", `the directory root could not be read: ${st.code} (${st.reason}) ${st.message}; retry`);
+  if (st.root === "pending" && st.mismatch) return deps.error(409, "directory_mismatch", st.mismatch);
+  if (st.root === "pending") return deps.error(503, "directory_pending", "the directory root's boot check has not decided yet; retry");
   if (st.root !== "decided" || !st.record) return deps.error(409, "not_adopted", "the directory root holds no buckets layout");
   const n = st.record.n;
+  const end = Math.min(n, from + Math.min(limit, BUCKETS_PAGE_MAX));
+  if (url.searchParams.get("check") === "occupancy") return occupancyCheck(from, end, n, deps);
   const losses = st.losses ?? null;
   // The unacknowledged bumps (§4.4): their generation and scope.
   const acked = losses?.acked ?? 0;
   const bumps = (losses?.rows ?? []).filter((r) => r.cause.startsWith("bump:") && r.loss > acked && r.gen !== null).map((r) => ({ gen: r.gen!, scope: r.scope === "all" ? null : new Set(r.scope.split(",").map(Number)) }));
-  const end = Math.min(n, from + Math.min(limit, BUCKETS_PAGE_MAX));
   const buckets: Array<DirBucketStatus | { b: number; error: string }> = [];
   for (let b = from; b < end; b++) {
     const gens = bumps.filter((x) => x.scope === null || x.scope.has(b)).map((x) => x.gen);
@@ -1108,6 +1148,43 @@ async function handleShardsBuckets(url: URL, request: Request, deps: AdminDeps):
     }
   }
   return deps.json({ ok: true, n, buckets, next: end < n ? end : null });
+}
+
+/**
+ * `GET /shards/buckets?check=occupancy&from=&limit=` (catalog §4.5 "Cross-check on admin paths", V1, §15 row 38; level
+ * 32): `dirKinds(b)` of buckets `from..end-1`, then one root call that returns every pair the root's occupancy lacks
+ * and inserts it (insert-only). Any `missing` pair, or a bucket that could not be read (`errors`), makes the caller's
+ * run not complete; a re-run after the repair can be complete. ≤ 64 bucket RPCs and 1 root RPC per call.
+ */
+async function occupancyCheck(from: number, end: number, n: number, deps: AdminDeps): Promise<Response> {
+  const items: Array<{ b: number; pairs: Array<[string, string]> }> = [];
+  const errors: Array<{ b: number; error: string }> = [];
+  for (let b = from; b < end; b++) {
+    try {
+      const r = await (dirStub(deps.env, b) as unknown as { dirKinds(b: number): Promise<DirAnswer<{ pairs: Array<[string, string]> }>> }).dirKinds(b);
+      if (r.ok) items.push({ b, pairs: r.pairs });
+      else errors.push({ b, error: `${r.code} (${r.reason}) ${r.message}` });
+    } catch (e) {
+      errors.push({ b, error: String((e as Error)?.message ?? e).slice(0, 300) });
+    }
+  }
+  let missing: Array<[string, string, number]> = [];
+  if (items.some((x) => x.pairs.length > 0)) {
+    let r: DirAnswer<{ missing: Array<[string, string, number]> }>;
+    try {
+      r = await (rootStub(deps.env) as unknown as { dirCheckOccupancy(items: unknown): Promise<typeof r> }).dirCheckOccupancy(items.filter((x) => x.pairs.length > 0));
+    } catch (e) {
+      return deps.error(503, "directory_unavailable", `the directory root could not be cross-checked: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
+    }
+    if (!r.ok) {
+      // A mismatch (§4.5) lasts until an operator corrects the secret or the registry: 409, never "retry" (Mira on #379).
+      if (r.reason === "mismatch") return deps.error(409, "directory_mismatch", r.message);
+      if (r.reason === "pending") return deps.error(503, "directory_pending", r.message);
+      return deps.error(503, "directory_unavailable", `the directory root could not be cross-checked: ${r.code} (${r.reason}) ${r.message}; retry`);
+    }
+    missing = r.missing;
+  }
+  return deps.json({ ok: true, n, check: "occupancy", missing, errors, next: end < n ? end : null });
 }
 
 /** The `no_local_auth` message: with remote auth it names where users, sessions and keys live. */

@@ -1,5 +1,5 @@
 // The bucketed shard catalog's migration paths (#218, docs/design/catalog.md §5, §9, §13) under the test flag (the
-// `catalog` project's `define`, vitest.config.ts; test/directory-inert.test.ts checks the build without it): the
+// `catalog` project's `define`, vitest.config.ts; test/directory-shipped.test.ts checks the build without it): the
 // registration with a layout (the bucket alone), `global:main`'s forward (the bucket's ack, no legacy row), `start`
 // (the lossy decision and the root's adoption, writing nothing in `global:main`), the CLI-driven copy (one batch per
 // call, ≤ 32 RPCs per call, `malformed`, the rows the catalog cannot hold returned and never stored), and the admin
@@ -126,10 +126,10 @@ describe("a global environment (no layout): the always-on items only", () => {
     expect(DIR_TEST_FLAG).toBe(true); // the define reached the modules the Worker and the DOs run
     const m = await getJson("/api/_ember/shards/migration");
     // Level 27 (slice 4b2′) adds the migration state and the legacy table's keep flag, level 29 (5a′) `losses`: none in a
-    // global environment (under the flag only).
+    // global environment (served by both builds since slice 6b′).
     expect(m).toEqual({ ok: true, layout: "global", n: null, incarnation: null, root: "none", dirDoId: null, maxRowid: expect.any(Number), state: null, keepLegacy: false, moved: false, losses: null });
     expect((await call("/api/_ember/shards/quarantine")).status).toBe(404);
-    // Under the flag a POST is `start` or the copy, which needs its body (the shipped build answers 405: directory-inert.test.ts).
+    // A POST is `start` or the copy, which needs its body (the build that ships too since slice 6b′: directory-shipped.test.ts).
     expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(400);
     // Reading wrote nothing: no directory state in global:main, and the root is still "none".
     expect(await gmDirState()).toEqual([]);
@@ -244,19 +244,20 @@ describe("the registration with a layout and the gate (catalog §4.2, §5)", () 
 describe("`start` (§9.1 step 2)", () => {
   beforeAll(adopted);
 
-  it("through global:main and the admin endpoint: the lossy decision and the root's record; global:main writes nothing", async () => {
+  it("through global:main and the admin endpoint: the lossy decision and the root's record; global:main writes only the root's identity", async () => {
     expect(await gm().dirStart(START)).toEqual({ ok: true, lossy: expect.any(Boolean), record: REC });
-    const res = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, ...START }) });
+    const res = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, cli: 32, ...START }) });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, lossy: expect.any(Boolean), record: REC });
     // Another layout than the root's is refused (I7): bad_request.
-    const other = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, n: N, incarnation: "another" }) });
+    const other = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, cli: 32, n: N, incarnation: "another" }) });
     expect(other.status).toBe(400);
     expect(await other.json()).toMatchObject({ ok: false, error: { code: "bad_request" } });
-    for (const body of [{ start: true, n: N }, { start: true, copy: true, ...START }, { start: false, ...START }]) {
+    for (const body of [{ start: true, cli: 32, n: N }, { start: true, cli: 32, copy: true, ...START }, { start: false, ...START }]) {
       expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify(body) })).status, JSON.stringify(body)).toBe(400);
     }
-    expect(await gmDirState()).toEqual([]);
+    // global:main remembers the identity of the root that answered (§4.5 rule 1, slice 6b′), and nothing else.
+    expect(await gmDirState()).toEqual(["dir_root_do_id"]);
   });
 
   describe("its refusals and its lossy decision, over an in-memory host", () => {
@@ -498,7 +499,7 @@ describe("the legacy copy (catalog §9.2), driven call by call", () => {
     expect(returned.map((q) => q.shard).sort()).toEqual([...INVALID].sort());
     expect(returned.every((q: QuarantinedRow) => q.rowId > from && q.registeredAt >= at)).toBe(true);
     expect(answers.reduce((n, r) => n + r.copied, 0)).toBe(valid.length + 2);
-    expect(await gmDirState()).toEqual([]);
+    expect(await gmDirState()).toEqual(["dir_root_do_id"]); // the root's identity (§4.5 rule 1), no catalog state
     expect(await maxRowid()).toBeGreaterThan(from);
   });
 

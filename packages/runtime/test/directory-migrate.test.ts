@@ -122,8 +122,21 @@ afterEach(() => {
 });
 
 describe("`start` closes the registrations (§9.1 step 3)", () => {
+  it("a CLI from before slice 6b′ (no `cli` level in its body) is refused at start and open, before anything (review B on #379, nm4)", async () => {
+    // A 6a′ CLI's request, as it sends it: `{ start, n, incarnation }`.
+    const old = await post({ start: true, ...START });
+    expect(old.status).toBe(409);
+    expect(await old.json()).toMatchObject({ error: { code: "cli_too_old", message: expect.stringMatching(/needs an ember CLI from admin API level 32/) } });
+    expect(await status()).toMatchObject({ layout: "global" });
+    expect((await post({ start: true, cli: 31, ...START })).status).toBe(409);
+    expect((await post({ start: true, cli: 32, ...START })).status).toBe(200);
+    const opened = await post({ open: true, incarnation: REC.incarnation, maxRowid: (await status()).maxRowid });
+    expect(opened.status).toBe(409);
+    expect(await status()).toMatchObject({ state: "closed", moved: false });
+  });
+
   it("the root adopts the record `closed`; GET /shards/migration says so", async () => {
-    expect((await post({ start: true, ...START })).status).toBe(200);
+    expect((await post({ start: true, cli: 32, ...START })).status).toBe(200);
     expect(await status()).toMatchObject({ layout: "buckets", state: "closed" });
   });
 
@@ -149,7 +162,7 @@ describe("`start` closes the registrations (§9.1 step 3)", () => {
   });
 
   it("`open` is refused until the layout secret is deployed (not_deployed)", async () => {
-    const res = await post({ open: true, incarnation: REC.incarnation, maxRowid: (await status()).maxRowid });
+    const res = await post({ open: true, cli: 32, incarnation: REC.incarnation, maxRowid: (await status()).maxRowid });
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ error: { code: "not_deployed" } });
   });
@@ -167,6 +180,11 @@ describe("`--abort` before `open` (§9.1 Abort): back to the state before the mi
     expect((await abortAll("other", N)).status).toBe(400);
     const res = await abortAll(REC.incarnation, N);
     expect(res.status, await res.clone().text()).toBe(200);
+    // While the version still carries the secret the environment is bucketed (it routes into buckets), and a root
+    // without a record says so (`rootLayout: false`, never `global`: #348 N1); abort's step 1 deployed the previous
+    // version, which carries none, and from there the environment is global again.
+    expect(await status()).toMatchObject({ layout: "buckets", rootLayout: false, moved: false });
+    delete dirTest.layout;
     expect(await status()).toMatchObject({ layout: "global", moved: false });
     expect(await rowsOf(root(), "SELECT k FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state')")).toEqual([]);
     expect(await rowsOf(root(), "SELECT 1 FROM _ember_dir_occupancy")).toEqual([]);
@@ -178,7 +196,6 @@ describe("`--abort` before `open` (§9.1 Abort): back to the state before the mi
     }
     // Idempotent; the previous version (no secret) registers through global:main, as before the migration.
     expect((await abortAll(REC.incarnation, N)).status).toBe(200);
-    delete dirTest.layout;
     const [plain] = names("afterabort", 1);
     expect(await register(plain!)).not.toBeNull();
     expect(await legacyRow(plain!)).not.toBeNull();
@@ -188,7 +205,7 @@ describe("`--abort` before `open` (§9.1 Abort): back to the state before the mi
     const stale = async () => ((await (await post({ copy: true, ...START, after: 0 })).json()) as { ok: boolean }).ok;
     expect(await stale()).toBe(false);
     const OTHER = { n: 16, incarnation: "mig-other" };
-    expect((await post({ start: true, ...OTHER })).status).toBe(200);
+    expect((await post({ start: true, cli: 32, ...OTHER })).status).toBe(200);
     expect(await stale()).toBe(false);
     for (let b = 0; b < N; b++) expect(await bucket(b).dirSum(b)).toMatchObject({ ok: true, count: 0 });
     expect((await abortAll(OTHER.incarnation, OTHER.n)).status).toBe(200);
@@ -199,7 +216,7 @@ describe("`--abort` before `open` (§9.1 Abort): back to the state before the mi
       for (const shard of EXTRA) state.storage.sql.exec("DELETE FROM _ember_shard_directory WHERE shard = ?", shard);
       state.storage.sql.exec("UPDATE _ember_shard_directory SET registered_at = registered_at + 1000 WHERE shard = ?", VALID[1]!);
     });
-    expect((await post({ start: true, ...START })).status).toBe(200);
+    expect((await post({ start: true, cli: 32, ...START })).status).toBe(200);
     expect(await status()).toMatchObject({ layout: "buckets", state: "closed" });
     // Two registrations held in the pause (the second paced: no root call within the second).
     const b = bucketOf(HELD!, N);
@@ -270,7 +287,7 @@ describe("`open` (§9.1 step 7, §9.2)", () => {
   it("refused when max(rowid) moved since the verify (rowid_moved); then the marker, the root `open`, and the held shard registers on its retry", async () => {
     dirTest.layout = SECRET;
     const { maxRowid } = await verify("legacy");
-    const moved = await post({ open: true, incarnation: REC.incarnation, maxRowid: maxRowid - 1 });
+    const moved = await post({ open: true, cli: 32, incarnation: REC.incarnation, maxRowid: maxRowid - 1 });
     expect(moved.status).toBe(409);
     expect(await moved.json()).toMatchObject({ error: { code: "rowid_moved" } });
     expect(await status()).toMatchObject({ state: "closed" });
@@ -285,7 +302,7 @@ describe("`open` (§9.1 step 7, §9.2)", () => {
     try {
       expect(await reg()).toMatchObject({ ok: false, code: "DirectoryClosed" });
       // `--keep-legacy`: global:main keeps the table (its alarm deletes nothing until `--drop-legacy`).
-      const res = await post({ open: true, incarnation: REC.incarnation, maxRowid, keepLegacy: true });
+      const res = await post({ open: true, cli: 32, incarnation: REC.incarnation, maxRowid, keepLegacy: true });
       expect(res.status, await res.clone().text()).toBe(200);
       expect(await res.json()).toMatchObject({ ok: true, lossy: false, record: REC });
       clock.mockReturnValue(t0 + 999);
@@ -299,9 +316,9 @@ describe("`open` (§9.1 step 7, §9.2)", () => {
     expect(String((await rowsOf(gm(), "SELECT v FROM _ember_rt_meta WHERE k = 'rt_schema'"))[0]!.v)).toMatch(/^\d+\+catalog$/);
     // Idempotent, even with a stale maxRowid (a re-sent open after the alarm deleted rows); `--abort` is refused from
     // now on (no rollback after open).
-    expect((await post({ open: true, incarnation: REC.incarnation, maxRowid })).status).toBe(200);
-    expect((await post({ open: true, incarnation: REC.incarnation, maxRowid: maxRowid + 5 })).status).toBe(200);
-    expect((await post({ open: true, incarnation: "mig-other", maxRowid })).status).toBe(400);
+    expect((await post({ open: true, cli: 32, incarnation: REC.incarnation, maxRowid })).status).toBe(200);
+    expect((await post({ open: true, cli: 32, incarnation: REC.incarnation, maxRowid: maxRowid + 5 })).status).toBe(200);
+    expect((await post({ open: true, cli: 32, incarnation: "mig-other", maxRowid })).status).toBe(400);
     expect(await status()).toMatchObject({ moved: true });
     const abort = await post({ abort: true, incarnation: REC.incarnation, n: N });
     expect(abort.status).toBe(409);
@@ -414,7 +431,7 @@ describe("the root's registry sentinels (§7.3, K12)", () => {
   it("a kind occupied for the first time owes its sentinel; the alarm writes it once, and retries with a backoff when D1 fails", async () => {
     const out = await runInDurableObject(root(), async (i: Shard) => {
       const dir = inner(i).dir as DirRoot;
-      dir.occupy({ p: DIR_PROTOCOL, b: 3, pairs: [["shards", "sentinelkind"]], layout: { n: N, incarnation: REC.incarnation } });
+      expect(await dir.occupy({ p: DIR_PROTOCOL, b: 3, pairs: [["shards", "sentinelkind"]], layout: { n: N, incarnation: REC.incarnation } })).toMatchObject({ ok: true, adopted: true });
       const failing = sink(true);
       const t0 = Date.now();
       const retryAt = await dir.alarm(failing.s);

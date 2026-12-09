@@ -4,8 +4,8 @@
 // retries inside the invocation's Durable Object RPC budget with 2 in reserve and `Unavailable` (`directory`,
 // `subrequests`, `catalog-moved`), the budget exhausted the way the platform exhausts it (R18),
 // `GET /api/_ember/shards?kinds=all`, `capabilities.directory`, and `ctx.shards` over the merge. Duplicate rows and
-// transient failures of the merge are model E's (test/directory-model/e.test.ts). The flag-off build is
-// test/directory-inert.test.ts.
+// transient failures of the merge are model E's (test/directory-model/e.test.ts). The build that ships is
+// test/directory-shipped.test.ts.
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { action, bucketOf, compareCodePoints, DIR_PROTOCOL, parseDirLayout, query, unsafeRef, v, type ActionCtx, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";

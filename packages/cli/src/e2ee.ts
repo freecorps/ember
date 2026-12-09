@@ -36,7 +36,7 @@ import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import type { EmberManifest } from "./codegen/index.ts";
 import type { Project } from "./config.ts";
 import { CatalogLossyError, directoryShards, LOSSES_FEATURE } from "./deploy/preflight.ts";
-import { LossError, scrubRefusals, type LossFacts } from "./directory-losses.ts";
+import { LossError, scrubRefusals, type LossFacts, type OccupancyFinding } from "./directory-losses.ts";
 import { KINDS_ALL_FEATURE, runtimeFeatures } from "./catalog.ts";
 import { manifestOf, pool } from "./migrations.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
@@ -137,10 +137,11 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
   purgeAudit?: "redact" | "delete";
   /**
    * The bucketed catalog's facts the archive scrub refuses on (#218 slice 5a′, catalog §4.4 layer 1: `scrubFacts`): any
-   * recorded loss, a registry quarantine, an `unchecked` name. Absent: no registry for the target (the scrub, which
-   * needs `--all` and so `--env`, always has it).
+   * recorded loss, a pending one, a registry quarantine, an `unchecked` name, and (slice 6b′) the occupancy
+   * cross-check's finding. Absent: no registry for the target (the scrub, which needs `--all` and so `--env`, always
+   * has it).
    */
-  directoryFacts?: () => Promise<{ layout: "global" | "buckets"; losses: LossFacts; quarantined: number }>;
+  directoryFacts?: () => Promise<{ layout: "global" | "buckets"; losses: LossFacts; quarantined: number; occupancy?: OccupancyFinding }>;
   /** `--accept-directory-loss`: scrub the archives despite those refusals (the operator accepts that a lost shard's archives keep plaintext). */
   acceptDirectoryLoss?: boolean;
   /** Client-side runs of a `scope: "user"` table: the document field holding its user (`user:<doc[field]>`). */

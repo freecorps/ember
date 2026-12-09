@@ -139,9 +139,9 @@ describe("wholeCatalog", () => {
 describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => {
   const S1 = "1".repeat(64);
   const S2 = "2".repeat(64);
-  type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending" };
-  /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-check`), `protocol` in capabilities. */
-  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[] } | null; registry?: { since: number; acked: number } }) {
+  type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending"; mismatch?: string; rootLayout?: false };
+  /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-cross-check`), `protocol` in capabilities. */
+  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[]; pending?: string[] } | null; registry?: { since: number; acked: number; quarantined?: string[] }; occupancy?: { missing: unknown[]; errors: unknown[] } | "down" | { mismatch: string } }) {
     const seen: string[] = [];
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
@@ -164,6 +164,12 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
         if (o.status === "down") return json({ ok: false, error: { code: "unavailable", message: "global:main could not be read" } }, 503);
         return json({ ok: true, n: null, incarnation: null, dirDoId: null, maxRowid: 0, ...o.status, ...(o.losses !== undefined ? { losses: o.losses } : {}) });
       }
+      // The occupancy cross-check (level 32, slice 6b′): one page of every bucket.
+      if (url.pathname === "/api/_ember/shards/buckets" && url.searchParams.get("check") === "occupancy") {
+        const c = o.occupancy ?? { missing: [], errors: [] };
+        if (c !== "down" && "mismatch" in c) return json({ ok: false, error: { code: "directory_mismatch", message: c.mismatch } }, 409);
+        return c === "down" ? json({ ok: false, error: { code: "directory_unavailable", message: "the root could not be read" } }, 503) : json({ ok: true, n: 32, check: "occupancy", ...c, next: null });
+      }
       if (url.pathname === "/api/_ember/preflight") {
         const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string } };
         return json({ ok: true, value: { shard: body.shard, schemaVersion: S1, refused: null, runtime: null, deployedVersion: S1, result: { status: "ok", fromVersion: S1, toVersion: body.schema.version, changed: true, steps: [], staged: [], conversions: [] } } });
@@ -174,7 +180,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     const run = () => e2eeDeployGuard({ url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: fetchImpl, log: (l) => lines.push(l), catalog: async () => ["org:a"], directory: true, sleep: async () => {}, ...(o.registry ? { registryLosses: async () => o.registry! } : {}) });
     return { run, seen, lines };
   }
-  const BUCKETS_OK = { status: { layout: "buckets", root: "decided" } as Status, extra: ["shards-occupancy-check"] };
+  const BUCKETS_OK = { status: { layout: "buckets", root: "decided" } as Status, extra: ["shards-occupancy-cross-check"] };
 
   it("global layout: the root's fields are advisory (an unreachable root is a note); the stream is read with kinds=all", async () => {
     const g = guarded({ status: { layout: "global", root: "unknown" } });
@@ -192,7 +198,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     expect((await guarded(BUCKETS_OK).run())).toMatchObject({ unchecked: [], complete: true });
     const noCheck = await guarded({ ...BUCKETS_OK, extra: [] }).run();
     expect(noCheck.complete).toBe(false);
-    expect(noCheck.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/shards-occupancy-check/) }]);
+    expect(noCheck.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/shards-occupancy-cross-check/) }]);
     for (const root of ["unknown", "pending", "none"] as const) {
       const r = await guarded({ ...BUCKETS_OK, status: { ...BUCKETS_OK.status, root } }).run();
       expect(r.complete).toBe(false);
@@ -200,6 +206,60 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     }
     const noSupport = await guarded({ ...BUCKETS_OK, protocol: null }).run();
     expect(noSupport.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/reports no bucket support/) }]);
+  });
+
+  it("the occupancy cross-check (V1, slice 6b′): a finding, a bucket it could not read or a check that failed is a gap; a re-run after the repair is complete", async () => {
+    const ok = guarded(BUCKETS_OK);
+    expect(await ok.run()).toMatchObject({ unchecked: [], complete: true });
+    expect(ok.seen).toContain("/api/_ember/shards/buckets?check=occupancy&from=0&limit=64");
+    const found = await guarded({ ...BUCKETS_OK, occupancy: { missing: [["shards", "org", 3], ["auth", "u", 5]], errors: [] } }).run();
+    expect(found).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: "the occupancy cross-check found 2 group(s) the directory root did not list (org@3, auth:u@5): run again once repaired" }] });
+    const unread = await guarded({ ...BUCKETS_OK, occupancy: { missing: [], errors: [{ b: 7, error: "unreachable" }] } }).run();
+    expect(unread).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: "the occupancy cross-check: bucket 7: unreachable" }] });
+    const down = await guarded({ ...BUCKETS_OK, occupancy: "down" }).run();
+    expect(down).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: expect.stringMatching(/^the occupancy cross-check could not run \(/) }] });
+    // A global environment never runs it.
+    const g = guarded({ status: { layout: "global", root: "decided" }, extra: ["shards-occupancy-cross-check"], occupancy: "down" });
+    expect(await g.run()).toMatchObject({ unchecked: [], complete: true });
+    expect(g.seen.some((p) => p.includes("check=occupancy"))).toBe(false);
+  });
+
+  it("a root whose layouts disagree (§4.5, Gitar on #379) is a gap, in whatever layout it is reported", async () => {
+    const m = "the directory root's storage was reset, and the layouts it could re-adopt disagree (…)";
+    const bucketed = await guarded({ ...BUCKETS_OK, status: { layout: "buckets", root: "pending", mismatch: m } }).run();
+    expect(bucketed).toMatchObject({ complete: false });
+    expect(bucketed.unchecked).toEqual([
+      { shard: "*", error: `the directory root refuses every call: ${m}` },
+      { shard: "*", error: 'the directory root answered "pending", not decided' },
+    ]);
+    // A mismatch the cross-check meets after the status read (409 `directory_mismatch`, Mira on #379): the mismatch's
+    // own message, not "could not run" (a transient failure to retry).
+    const late = await guarded({ ...BUCKETS_OK, occupancy: { mismatch: m } }).run();
+    expect(late).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: `the directory root refuses every call: ${m}` }] });
+    expect(JSON.stringify(late.unchecked)).not.toMatch(/retry|could not run/);
+    // A runtime that reported such a root as `global` (#379's first head) still fails the guard.
+    const global = await guarded({ status: { layout: "global", root: "decided", mismatch: m } }).run();
+    expect(global).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: `the directory root refuses every call: ${m}` }] });
+  });
+
+  it("the cross-check's feature is `shards-occupancy-cross-check` (Opus review A, M2): a runtime advertising only the name older guards read as checked is a gap, never assumed", async () => {
+    const old = guarded({ ...BUCKETS_OK, extra: ["shards-occupancy-check"] });
+    const r = await old.run();
+    expect(r).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: expect.stringMatching(/cannot cross-check .*shards-occupancy-cross-check/) }] });
+    expect(old.seen.some((p) => p.includes("check=occupancy"))).toBe(false);
+  });
+
+  it("a decided root that lost its layout in a bucketed environment (B1, `rootLayout: false`) is a gap", async () => {
+    const r = await guarded({ ...BUCKETS_OK, status: { layout: "buckets", root: "decided", rootLayout: false }, occupancy: "down" }).run();
+    expect(r.complete).toBe(false);
+    expect(r.unchecked).toContainEqual({ shard: "*", error: "the directory root holds no layout (it lost it): the catalog may miss shards" });
+  });
+
+  it("a pending root-reset loss and a quarantined name (§6.3, slice 6b′) are gaps", async () => {
+    const pending = await guarded({ ...BUCKETS_OK, losses: { since: 0, acked: 0, rows: [], pending: ["root-reset:r1"] } }).run();
+    expect(pending).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: "a root-reset loss is pending (root-reset:r1): the catalog may miss shards" }] });
+    const q = await guarded({ ...BUCKETS_OK, registry: { since: 0, acked: 0, quarantined: ["bad name:x"] } }).run();
+    expect(q).toMatchObject({ complete: false, unchecked: [{ shard: "bad name:x", error: "quarantined in the registry by `ember shards directory migrate`" }] });
   });
 
   it("a lossy catalog (#218 slice 5a′): read with lossy=ok when the runtime has shards-losses, never complete; the root's unacknowledged loss is a gap", async () => {

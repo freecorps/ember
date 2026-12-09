@@ -28,10 +28,11 @@ export const DIR_IMPORT_MAX = 2000;
 declare const __EMBER_DIR_TEST__: boolean | undefined;
 
 /**
- * The slice-2/4 test flag (catalog §13, W24): a Vitest build-time constant (`define` in this package's
- * vitest.config.ts), never a Worker var or secret, so no deployed Worker carries it. Off, every path of slices 2 and 4
- * is inert: the layout secret is ignored (II5, as without bucket support), no shard calls a bucket, and `global:main`'s
- * migration RPCs (`start`, the copy) refuse.
+ * The catalog's test flag (catalog §13, W24): a Vitest build-time constant (`define` in this package's
+ * vitest.config.ts, folded to `false` in `dist/`), never a Worker var or secret. Since slice 6b′ it holds only the
+ * test knobs of `dirTest` (the layout and generation secrets as the shared test env cannot carry them, the clock,
+ * failures): bucket support itself is the runtime's own (`DIR_PROTOCOL`, and package.json's `ember.directoryProtocol`
+ * marker, II4), on in every build.
  */
 export const DIR_TEST_FLAG: boolean = typeof __EMBER_DIR_TEST__ === "boolean" && __EMBER_DIR_TEST__;
 
@@ -63,6 +64,10 @@ export const dirTest: {
   random?: (() => number) | undefined;
   /** The next `failBucket` registrations a bucket admits fail inside its code (DD9: a call that reached it). */
   failBucket?: number | undefined;
+  /** The root's boot-check registry read in place of D1's (slice 6b′: a slow, hung or failed read, §4.5 rule 2). */
+  registryRead?: (() => Promise<Record<string, unknown> | null>) | undefined;
+  /** That read's timeout in place of `ROOT_REGISTRY_TIMEOUT_MS`. */
+  registryTimeoutMs?: number | undefined;
 } = {};
 
 /** The directory's clock (slice 6a′): `dirTest.now` under the test flag, else `Date.now()`. */
@@ -70,10 +75,9 @@ export const dirNow = (): number => (DIR_TEST_FLAG && dirTest.now ? dirTest.now(
 /** The directory's jitter source: `dirTest.random` under the test flag, else `Math.random()`. */
 export const dirRandom = (): number => (DIR_TEST_FLAG && dirTest.random ? dirTest.random() : Math.random());
 
-/** `EMBER_DIR_GEN` (catalog §4.3, slice 6a′): null without the flag, without the secret, or unreadable (generation 0). */
+/** `EMBER_DIR_GEN` (catalog §4.3, slice 6a′): null without the secret, or unreadable (generation 0). */
 export function dirGenOf(env: object): DirGen | null {
-  if (!DIR_TEST_FLAG) return null;
-  const p = parseDirGen(dirTest.gen ?? (env as { EMBER_DIR_GEN?: unknown }).EMBER_DIR_GEN);
+  const p = parseDirGen((DIR_TEST_FLAG ? dirTest.gen : undefined) ?? (env as { EMBER_DIR_GEN?: unknown }).EMBER_DIR_GEN);
   return p && "gen" in p ? p.gen : null;
 }
 
@@ -83,10 +87,9 @@ export interface LegacyDirectoryPage {
   next: string | null;
 }
 
-/** The layout a runtime knows from its secret (catalog §4.2): null without the flag, without a secret, or malformed. */
+/** The layout a runtime knows from its secret (catalog §4.2): null without a secret, or malformed. */
 export function dirLayoutOf(env: object): DirLayout | null {
-  if (!DIR_TEST_FLAG) return null;
-  const p = parseDirLayout(dirTest.layout ?? (env as { EMBER_DIR_LAYOUT?: unknown }).EMBER_DIR_LAYOUT);
+  const p = parseDirLayout((DIR_TEST_FLAG ? dirTest.layout : undefined) ?? (env as { EMBER_DIR_LAYOUT?: unknown }).EMBER_DIR_LAYOUT);
   return p && "layout" in p ? p.layout : null;
 }
 
@@ -215,8 +218,11 @@ export interface DirLoss {
   deployedAt: number | null;
   /** Its acknowledgement skipped the `2W` wait (BB5); false unless an ack said so. */
   ackFast: boolean;
-  /** A `bump:` loss's occupancy rebuild finished (slice 6a′; root-reset losses report it from 6b′). */
+  /** A `bump`-kind loss's occupancy rebuild finished (slice 6a′; root-reset losses from 6b′). */
   rebuilt?: boolean;
+  /** A root-reset loss (6b′): rule 4's conservative loss (M3), and its refinement (Y5, Z3). */
+  conservative?: boolean;
+  refined?: "new" | "reset" | null;
 }
 
 /** The loss counters and rows (§4.4): the directory is lossy while `since > acked`. */
@@ -224,6 +230,8 @@ export interface DirLossFacts {
   since: number;
   acked: number;
   rows: DirLoss[];
+  /** Root-reset loss references the root decided and the allocator has not numbered yet (§4.5): the directory is lossy. */
+  pending?: string[];
 }
 
 /** `POST /shards/losses`'s body (§4.4, §15 row 36): one loss record, or one ack. */
@@ -398,12 +406,12 @@ export class DirBucket extends DirectoryObject {
     super(storage, role, persisted);
     // A bucket is persisted before anything else runs (§2.1): its first transaction runs at boot.
     this.firstTransaction(BUCKET_DDL);
-    if (DIR_TEST_FLAG) this.storage.sql.exec(SHED_DDL);
+    this.storage.sql.exec(SHED_DDL);
   }
 
   /** Admission (V16) of a call that is neither a registration nor an import: reads and fences are counted, never shed. */
   private admitted(cls: AdmitClass): void {
-    if (DIR_TEST_FLAG) this.admission.admit(cls, dirNow(), 0);
+    this.admission.admit(cls, dirNow(), 0);
   }
 
   // ---------------------------------------------------------------- the shed record and the availability watch (§4.3)
@@ -451,7 +459,6 @@ export class DirBucket extends DirectoryObject {
    * alarm should fire (null: none runs). Nothing before a bump (`need` 0, no row).
    */
   bootWatch(need: number, now: number): number | null {
-    if (!DIR_TEST_FLAG) return null;
     const prev = Number(this.meta("dir_boot_gen") ?? "0");
     if (need < 1 && prev < 1 && !this.rows("SELECT 1 FROM _ember_dir_shed LIMIT 1").length) return null;
     this.storage.transactionSync(() => {
@@ -465,7 +472,6 @@ export class DirBucket extends DirectoryObject {
 
   /** The watch's alarm firing (DD1, EE10): each running watch's gap check, then its stop check. Returns the next firing. */
   fireWatch(now: number, wMs: number): number | null {
-    if (!DIR_TEST_FLAG) return null;
     this.storage.transactionSync(() => {
       for (const r of this.shedRows("WHERE watch = 'running'")) this.putShed(watchFire(r, now, wMs));
     });
@@ -642,7 +648,6 @@ export class DirBucket extends DirectoryObject {
    * (a bucketed environment whose root lost its storage, §4.5: never this path). Idempotent.
    */
   async wipe(): Promise<DirAnswer<{ wiped: number }>> {
-    if (!DIR_TEST_FLAG) return refuse("DirectoryMismatch", "protocol", "this runtime's buckets take no migration abort");
     const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs: [] }).catch(() => null);
     if (!ans?.ok || ans.adopted) return refuse("DirectoryMismatch", "adopted", `bucket ${this.b}: the directory root ${ans?.ok ? "holds a layout" : "could not be read"}: abort the root first`);
     if (Number(this.rows("SELECT n FROM _ember_dir_origin_counts WHERE origin = 'shard'")[0]?.n ?? 0) > 0) return refuse("DirectoryMismatch", "registered", `bucket ${this.b} holds registered shards: it is not an aborted migration's`);
@@ -713,7 +718,6 @@ export class DirBucket extends DirectoryObject {
     const bad = this.check(a, [a.shard]);
     if (bad) return bad;
     const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
-    if (!DIR_TEST_FLAG) return this.registerAdmitted(a, gen, false);
     const now = dirNow();
     // A re-registration (a bump's, a legacy shard's): a row that exists, or a registered shard saying so (`rereg`: the
     // bucket lost its row, which is what a bump recovers). Neither: a first registration (the gate's, EE17).
@@ -754,7 +758,7 @@ export class DirBucket extends DirectoryObject {
     if (!Array.isArray(acks)) return acks;
     const closed = await this.closedRefusal(acks, a);
     if (closed) return closed;
-    const now = DIR_TEST_FLAG ? dirNow() : Date.now();
+    const now = dirNow();
     const r = this.storage.transactionSync(() => {
       this.commitOccupied(acks);
       this.holdKinds([kind], now);
@@ -774,10 +778,8 @@ export class DirBucket extends DirectoryObject {
     );
     if (bad) return bad;
     if (a.rows.some((r) => !Number.isSafeInteger(r.registeredAt) || r.registeredAt < 0)) return refuse("DirectoryMismatch", "batch", "dirImport needs an integer registeredAt (ms) per row");
-    if (DIR_TEST_FLAG) {
-      const wait = this.admission.admit("import", dirNow(), dirRandom());
-      if (wait !== null) return { ...refuse("DirectoryBusy", "admission", `bucket ${this.b} is above its import threshold; retry in ${wait} ms`), retryAfterMs: wait };
-    }
+    const wait = this.admission.admit("import", dirNow(), dirRandom());
+    if (wait !== null) return { ...refuse("DirectoryBusy", "admission", `bucket ${this.b} is above its import threshold; retry in ${wait} ms`), retryAfterMs: wait };
     const kinds = a.rows.map((r) => r.shard.slice(0, r.shard.indexOf(":")));
     const acks = await this.occupyAll(a, kinds);
     if (!Array.isArray(acks)) return acks;
@@ -845,9 +847,39 @@ export class DirBucket extends DirectoryObject {
     return { ok: true, count: h.count, sum: h.sum, held: Number(this.meta("dir_held") ?? "0"), kinds, state: this.meta("dir_state") === "closed" ? "closed" : "open" };
   }
 
-  /** `dirKinds(b)` (§2, V7): the (namespace, group) pairs this bucket holds. */
-  kinds(): DirAnswer<{ pairs: Array<[string, string]> }> {
-    return { ok: true, pairs: this.rows("SELECT ns, grp FROM _ember_dir_kinds ORDER BY ns, grp").map((r) => [String(r.ns), String(r.grp)]) };
+  /**
+   * `dirKinds(b)` (§2, V7): the (namespace, group) pairs this bucket holds, and the root identity it remembers (none if
+   * it never met a root, Z3): the root's rebuild and refinement read both.
+   */
+  kinds(): DirAnswer<{ pairs: Array<[string, string]>; rootDoId?: string }> {
+    const id = this.meta("root_do_id");
+    return { ok: true, pairs: this.heldPairs(), ...(id === null ? {} : { rootDoId: id }) };
+  }
+
+  private heldPairs(): Array<[string, string]> {
+    return this.rows("SELECT ns, grp FROM _ember_dir_kinds ORDER BY ns, grp").map((r) => [String(r.ns), String(r.grp)]);
+  }
+
+  /**
+   * The re-assertion (§4.5, V1), once per bucket boot, off every ack path (the Shard runs it in `waitUntil`): every
+   * held pair in one `dirOccupy` with the root identity this bucket remembers, so the root re-inserts a lost occupancy
+   * row (insert-only) and compares the identity with its own (m2). The answer's identity is remembered. Nothing when
+   * the bucket holds no pair or no record.
+   */
+  async reassert(): Promise<void> {
+    const pairs = this.heldPairs();
+    const rec = this.record();
+    if (!pairs.length || !rec) return;
+    const rootDoId = this.meta("root_do_id");
+    const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs, layout: { n: rec.n, incarnation: rec.incarnation }, held: true, ...(rootDoId ? { rootDoId } : {}) });
+    if (!ans.ok || !ans.adopted) {
+      console.error(`ember: bucket ${this.b} could not re-assert its groups at the directory root: ${ans.ok ? "no layout adopted" : `${ans.code} (${ans.reason}) ${ans.message}`}`);
+      return;
+    }
+    if (!sameDirLayout(ans.record, rec)) return;
+    this.storage.transactionSync(() => {
+      if (this.meta("root_do_id") !== ans.dirDoId) this.setMeta("root_do_id", ans.dirDoId);
+    });
   }
 }
 
@@ -878,69 +910,701 @@ export interface DirOccupyArgs {
   pairs: Array<[string, string]>;
   /** The layout of the bucket's caller: another one than the root's is refused before anything is recorded. */
   layout?: { n: number; incarnation: string };
-  /** The root identity the bucket remembers (compared with `dir_do_id` from slice 6b, §4.5). */
+  /** The root identity the bucket remembers: another one than the root's `dir_do_id` is a reset (§4.5 rule 1, m2). */
   rootDoId?: string;
+  /**
+   * A re-assertion: the bucket holds these pairs' rows. To a root without a layout that is proof a bucketed root existed
+   * even when the bucket remembers no identity (AA5), so it re-adopts like m2 (an older root ignores the field).
+   */
+  held?: boolean;
 }
 
 /**
- * The root's admin read (§4.5, Y1): "no root" for empty storage, nothing written. `state` is the record's (§9.1);
- * `losses` (slice 5a′, where `migrate` is served) the loss counters and rows, null when the root never held a loss.
+ * The root's admin read (§4.5, Y1), which never decides and never writes: "no root" for empty storage, "pending" while
+ * its boot check has not decided, with `mismatch` (§4.5) when the records a reset could re-adopt disagree (every call is
+ * refused, and the next deciding call decides again). `state` is the record's (§9.1); `losses` the loss counters, rows
+ * and pending references, null when the root never held one; `restoresLost` (§4.5, m3) a reset lost its restore records.
  */
-export type DirRootStatus = { root: "none" } | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; occupied: number; state?: DirState | null; losses?: DirLossFacts | null };
+export type DirRootStatus =
+  | { root: "none" }
+  | { root: "pending"; dirDoId: string; mismatch?: string }
+  | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; occupied: number; state?: DirState | null; losses?: DirLossFacts | null; restoresLost?: boolean };
+
+/** A deciding caller of the root (§4.5, Y1) and the evidence it carries: the identity it remembers, its layout. */
+export type RootCaller =
+  | { by: "bucket"; rootDoId?: string | undefined; layout?: { n: number; incarnation: string } | undefined; held?: boolean }
+  | { by: "global"; rootDoId?: string | undefined; layout?: DirLayoutRecord | undefined }
+  | { by: "reader"; layout: DirLayoutRecord };
+
+/** The registry as the root reads and writes it (`EMBER_REGISTRY`, D1). */
+export interface RootRegistry {
+  prepare(sql: string): RootStatement;
+  /** D1's atomic batch: every statement or none (§4.4's allocation). */
+  batch(statements: RootBound[]): Promise<Array<{ results?: unknown[] }>>;
+}
+interface RootStatement {
+  bind(...v: unknown[]): RootBound;
+}
+interface RootBound {
+  first(): Promise<Record<string, unknown> | null>;
+  run(): Promise<unknown>;
+}
+
+/** What the root reads besides its storage (§4.5); the Shard builds it from its env and its counted stubs. */
+export interface RootHost {
+  /** The layout secret, with `born` (null without one). */
+  layout(): DirLayout | null;
+  /** The generation a root-reset loss records (§4.4: the current one, the secret's highest). */
+  gen(): number;
+  /** `EMBER_ENV = "local"`: an `ember dev` state (Z2, AA4). */
+  local: boolean;
+  registry: RootRegistry | undefined;
+  project: string;
+  env: string;
+  /** `global:main`'s answer to the refinement (Z3): the root identity it remembers and its restore traces. */
+  evidence(): Promise<{ rootDoId: string | null; traces: boolean }>;
+  /** `dirKinds(b)`: the pairs bucket `b` holds and the root identity it remembers (Z3). */
+  kinds(b: number): Promise<DirAnswer<{ pairs: Array<[string, string]>; rootDoId?: string | null }>>;
+}
+
+/** The boot check's one registry read (§4.5 rule 2): never retried on the call's path. */
+const ROOT_REGISTRY_TIMEOUT_MS = 2000;
+/** While a conservative loss is refined `reset` and unacknowledged here, the root pulls the registry's ack this often (BB5). */
+const ROOT_ACK_PULL_MS = 5 * 60_000;
+/** A failed alarm duty (an allocation, the identity, a refinement read) retries after this. */
+const DUTY_RETRY_MS = 60_000;
+
+/** A root-reset loss as the root tracks it (§4.5): its reference, its number once allocated, and its refinement. */
+interface ResetLoss {
+  cause: string;
+  /** Rule 4's loss (M3), refined from the alarm. */
+  conservative: boolean;
+  refined: "new" | "reset" | null;
+  loss: number | null;
+  /** The buckets' evidence the rebuild gathered (Z3, AA5): another identity, or rows with none remembered. */
+  ev?: "reset" | "unknown";
+  /** The registry's `root_do_id` for the incarnation, read by the refinement (reset evidence only). */
+  reg?: "other" | "none";
+  /** BB5: when the alarm next reads the registry's ack. */
+  pullAt?: number;
+}
+
+/** The registry's answer to the boot check (AA4): a missing table, column or row reads as none. */
+/** `aborted`: the incarnation `dir_migrate` names while `migrate --abort` undoes it, or once it did (absent in a read stored by earlier code). */
+type RegistryRead = { state: "unbound" } | { state: "unreadable" } | { state: "read"; rootDoId: string | null; n: number | null; incarnation: string | null; aborted?: string | null };
+
+/** A D1 error that means "no such registry table or column" (AA4: none, not unreadable). */
+const noSchema = (e: unknown): boolean => /no such (table|column)/i.test(String((e as Error)?.message ?? e));
+
+const LOSS_SQL = {
+  // The CLI's allocator (catalog §4.4, 4b2-6, 5a-3): the next number above both counters, the seed and every row.
+  insert: `INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at, deployed_at)
+    SELECT project, env, ?, MAX(dir_loss_since, dir_loss_acked, ?, COALESCE((SELECT MAX(loss) FROM dir_losses l WHERE l.project = e.project AND l.env = e.env AND l.incarnation = ?), 0)) + 1, ?, 'bump', 'all', ?, CAST(unixepoch('subsec') * 1000 AS INTEGER), NULL
+    FROM environments e WHERE project = ? AND env = ?
+      AND NOT EXISTS (SELECT 1 FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?)
+    ON CONFLICT DO NOTHING`,
+  byCause: "SELECT loss, gen, at FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?",
+  // The counter raised to the cause's number in the same batch as the insert (§4.4: one D1 batch, atomic).
+  since: `UPDATE environments SET dir_loss_since = MAX(dir_loss_since, COALESCE((SELECT loss FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?), 0))
+    WHERE project = ? AND env = ?`,
+};
+
+/**
+ * The root's one registry read (§4.5 rule 2): its identity, its layout, and the incarnation an abort is undoing or
+ * undid (`dir_migrate`'s step `aborting` or `aborted`, a JSON column the CLI writes; an unparsable one names none).
+ * `dir_migrate` precedes `root_do_id` in the registry's column migration (§7.4), so a registry with one has the other.
+ */
+const REGISTRY_READ_SQL = `SELECT root_do_id, dir_buckets, dir_incarnation,
+    CASE WHEN json_valid(dir_migrate) THEN CASE WHEN json_extract(dir_migrate, '$.step') IN ('aborting', 'aborted') THEN json_extract(dir_migrate, '$.incarnation') END END AS dir_aborted
+  FROM environments WHERE project = ? AND env = ?`;
 
 export class DirRoot extends DirectoryObject {
-  /**
-   * The first transaction runs only for a deciding caller (§4.5, Y1): `adopt`, `dirOccupy` and a reader's
-   * `dirOccupancy`. Slice-1 roots write no `boot_check`: they are decided by construction (Y2).
-   */
-  private decide(): void {
-    this.firstTransaction(ROOT_DDL, () => this.setMeta("dir_do_id", crypto.randomUUID()));
+  /** The boot check in flight: concurrent deciding calls await this one decision (I6). */
+  private deciding: Promise<void> | null = null;
+
+  constructor(
+    storage: DurableObjectStorage,
+    role: DirRole,
+    persisted: boolean,
+    private readonly host: RootHost,
+  ) {
+    super(storage, role, persisted);
   }
 
   private get dirDoId(): string {
     return this.meta("dir_do_id")!;
   }
 
-  /** An admin read: never creates the root (Y1). */
+  // ---------------------------------------------------------------- the boot check (§4.5, V1, M3, M4, Y1, Y2)
+
+  /**
+   * Every deciding call runs this first (Y1): an empty root runs its first transaction (the marker, `dir_role`, a fresh
+   * `dir_do_id` and `boot_check = pending`, M4); a pending check is decided once per attempt (single flight: concurrent
+   * calls await the one in flight) and no deciding call is answered before it (I6). A root of earlier code has no
+   * `boot_check` and is decided (Y2). Then a caller that remembers another identity takes the reset path, whenever it
+   * arrives (m2). The one undecided outcome is a mismatch (§4.5): the check stays pending, every call is refused with
+   * `mismatch`, and the next deciding call decides again.
+   */
+  private async ready(c: RootCaller): Promise<DirRefusal | null> {
+    this.firstTransaction(ROOT_DDL, () => {
+      this.setMeta("dir_do_id", crypto.randomUUID());
+      this.setMeta("boot_check", "pending");
+    });
+    if (this.meta("boot_check") === "pending") {
+      this.deciding ??= this.bootCheck(c).finally(() => (this.deciding = null));
+      try {
+        await this.deciding;
+      } catch (e) {
+        // Nothing was committed (§4.5, M4): still pending, refused as such, decided again by the next deciding call.
+        console.error("ember: the directory root could not commit its boot check (the next call decides again)", e);
+      }
+      if (this.meta("boot_check") === "pending") return this.undecided();
+    }
+    try {
+      if (c.by !== "reader" && c.rootDoId && c.rootDoId !== this.dirDoId) return await this.otherIdentity(c);
+      // A bucket that remembers no identity, calling a root without a layout (a bucket remembering this very root is no
+      // evidence: this root answered it, so it dropped its layout on purpose, `migrate --abort`). Its re-assertion of
+      // rows it holds (AA5) is the same proof as an older identity, since only an adopted root ever acknowledged rows.
+      if (c.by === "bucket" && c.layout && !c.rootDoId && !this.record()) {
+        if (c.held) return await this.otherIdentity(c);
+        // Any other call: a conservative reset, under this version's own matching secret only.
+        const r = await this.readopt(c.layout, false);
+        return r === "taken" ? null : r;
+      }
+    } catch (e) {
+      console.error("ember: the directory root could not take the reset path for a call (it retries)", e);
+      return refuse("DirectoryMismatch", "pending", "the directory root could not record a reset this call proves; retry");
+    }
+    return null;
+  }
+
+  /** The refusal of a root whose check has not decided: its mismatch (§4.5), or still pending. */
+  private undecided(): DirRefusal {
+    const m = this.mismatchFacts();
+    return m ? refuse("DirectoryMismatch", "mismatch", m.message) : refuse("DirectoryMismatch", "pending", "the directory root's boot check has not decided yet; retry");
+  }
+
+  /** A mismatch (§4.5): the message, and the registry read it was decided from (reused, so D1 is read once per storage lifetime). */
+  private mismatchFacts(): { message: string; reg: RegistryRead } | null {
+    const v = this.meta("dir_mismatch");
+    if (v === null) return null;
+    try {
+      const m = JSON.parse(v) as { message?: unknown; reg?: RegistryRead };
+      if (typeof m.message === "string" && m.reg && typeof m.reg === "object") return { message: m.message, reg: m.reg };
+    } catch {
+      // Unreadable: refused as a mismatch, decided again with a fresh read.
+    }
+    return { message: v, reg: { state: "unreadable" } };
+  }
+
+  /**
+   * The decision (§4.5), from evidence that never includes a call to `global:main` (D16, M3): (1) the caller remembers
+   * another identity: reset; (2) the secret's `born` and the registry's `root_do_id` for the incarnation (one read, a
+   * 2 s timeout; a missing table, column or row is none, AA4): born decides reset or new, `born` without a registry
+   * binding is new only under `EMBER_ENV = "local"` (Z2), and a registry identity is a reset in any environment; (3)
+   * `global:main` as the caller: new; (4) anything else: a conservative reset. Committed in one transaction with
+   * `boot_check = done` (M4). Evidence that throws is rule 4's (the conservative reset is recorded, never re-run).
+   *
+   * A reset (conservative or not) whose records disagree (the layout it would re-adopt, the secret's, the registry's)
+   * commits only the mismatch, with the registry read it saw: the check stays pending and refuses every call, and the
+   * next deciding call decides again from that read and the secret then in force, so a corrected secret ends it.
+   */
+  private async bootCheck(c: RootCaller): Promise<void> {
+    const own = this.dirDoId;
+    const stored = this.mismatchFacts();
+    let secret: DirLayout | null = null;
+    let decided: "new" | "reset" | "conservative" | null = c.by !== "reader" && c.rootDoId && c.rootDoId !== own ? "reset" : null;
+    // Only a registry answer is reused (an unbound or unreadable one, or rule 1's no read at all, is read again).
+    let reg: RegistryRead = stored?.reg.state === "read" ? stored.reg : { state: "unbound" };
+    let read = reg.state === "read";
+    try {
+      secret = this.host.layout();
+      if (decided === null) {
+        read = true;
+        const mine = this.layoutOf(c, secret);
+        if (reg.state !== "read") reg = await this.readRegistry();
+        const other = reg.state === "read" && this.otherRoot(reg, mine?.incarnation ?? null);
+        if (secret?.born) decided = reg.state === "read" ? (other ? "reset" : "new") : reg.state === "unbound" && this.host.local ? "new" : "conservative";
+        else if (other) decided = "reset";
+        else decided = c.by === "global" ? "new" : "conservative";
+      }
+    } catch (e) {
+      console.error("ember: the directory root's boot check could not gather its evidence: rule 4 decides (a conservative reset)", e);
+    }
+    const verdict = decided ?? "conservative";
+    // What the root adopts: a reset's record (the caller's, else the secret's), or a born root's `new` from the secret
+    // (K6). A `new` without `born` adopts nothing (`migrate`'s `adopt` does); a reset with no record at hand (no caller
+    // layout and no secret: a version without `EMBER_DIR_LAYOUT`) adopts nothing either, and the first bucket that
+    // carries the older identity re-adopts it (m2, `otherIdentity`), since a bucket only remembers a root that adopted.
+    const found = verdict === "new" ? (secret?.born ? this.recordOf(secret) : null) : this.layoutOf(c, secret);
+    // A record to adopt is checked against the registry even when rule 1 decided without it, or the secret could not be
+    // read (review B on #379, nm1 and NB1): its disagreement is the mismatch, its `dir_migrate` an abort.
+    if (found && !read) {
+      try {
+        reg = await this.readRegistry();
+      } catch (e) {
+        console.error("ember: the directory root could not read the registry for its boot check", e);
+      }
+    }
+    // An aborted layout is never re-adopted, nor one nothing but the caller names (`barred`).
+    const take = found && !this.barred(found, secret, reg) ? found : null;
+    // Every other record read must agree (§4.5): the caller's, the secret's and the registry's.
+    const off = take ? this.disagreeing(take, [c.layout ?? null, secret, this.registryRecord(reg)]) : null;
+    try {
+      this.commitDecision(verdict, take, off, reg, own);
+    } catch (e) {
+      // The commit itself failed (Mira on #379): rule 4's decision without a layout, the smallest commit, so the check
+      // is not re-run on every call; the first bucket that proves a layout re-adopts it (m2). If even that fails, the
+      // check stays pending (nothing committed) and `ready` refuses the call.
+      console.error("ember: the directory root could not commit its decision: rule 4 without a layout", e);
+      this.storage.transactionSync(() => {
+        this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_mismatch'");
+        this.setMeta("boot_check", "done");
+      });
+    }
+    this.afterDecision();
+  }
+
+  /** The decision's one transaction (M4): a mismatch alone, or the adoption, the reset's records and `boot_check = done`. */
+  private commitDecision(verdict: "new" | "reset" | "conservative", take: DirLayoutRecord | null, off: DirLayoutRecord | null, reg: RegistryRead, own: string): void {
+    this.storage.transactionSync(() => {
+      if (off && take) {
+        this.setMeta("dir_mismatch", JSON.stringify({ message: this.mismatchMessage(take, off), reg }));
+        return;
+      }
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_mismatch'");
+      if (take) this.adoptOpen(take);
+      if (verdict !== "new" && take) {
+        this.saveReset({ cause: `root-reset:${own}`, conservative: verdict === "conservative", refined: null, loss: null });
+        this.setMeta("restores_lost", "1");
+      } else if (verdict === "reset") this.setMeta("restores_lost", "1");
+      // A conservative reset without a layout (Y1) sets nothing: only `global:main` writes restore records, and its
+      // next call carries the older identity if a root existed (m2).
+      this.setMeta("boot_check", "done");
+    });
+  }
+
+  /**
+   * Whether `rec` must not be (re-)adopted (Gitar and review B on #379): `migrate --abort` dropped a layout here
+   * (`dir_aborted`, which only `adopt` clears), the registry says an abort is undoing or undid that incarnation (which
+   * survives this root's storage), or no record but the caller's exists (no secret and no registry record, as after
+   * `--abort`'s step 3: a bucket's own record is evidence of a root, not of a layout still in force). A secret or a
+   * registry record that names another layout is not barred here: it is the mismatch (`disagreeing`).
+   */
+  private barred(rec: DirLayoutRecord, secret: DirLayout | null, reg: RegistryRead): boolean {
+    if (this.meta("dir_aborted") !== null) return true;
+    if (reg.state === "read" && reg.aborted === rec.incarnation) return true;
+    return secret === null && this.registryRecord(reg) === null;
+  }
+
+  /** Adopts `rec` in state `open` (a reset during `migrate` loses `closed`, which `migrate` detects, H8) and owes the identity's record. */
+  private adoptOpen(rec: DirLayoutRecord): void {
+    this.setMeta("dir_layout", JSON.stringify(rec));
+    this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
+    this.setMeta("id_owed", "1");
+  }
+
+  /** Decided and committed: the owed losses, or the alarm that allocates them. */
+  private afterDecision(): void {
+    try {
+      this.lossOwed();
+    } catch (e) {
+      // The alarm allocates what is owed.
+      console.error("ember: the directory root could not record its owed loss after deciding (the alarm retries)", e);
+      void this.storage.setAlarm(Date.now());
+    }
+  }
+
+  private recordOf(l: { n: number; incarnation: string }): DirLayoutRecord {
+    return { layout: "buckets", n: l.n, incarnation: l.incarnation };
+  }
+
+  /** The registry's layout for the environment, when the read found one. */
+  private registryRecord(reg: RegistryRead): DirLayoutRecord | null {
+    return reg.state === "read" && reg.n !== null && reg.incarnation !== null ? this.recordOf({ n: reg.n, incarnation: reg.incarnation }) : null;
+  }
+
+  /** The first of `others` that names another layout than `rec`. */
+  private disagreeing(rec: DirLayoutRecord, others: ReadonlyArray<{ n: number; incarnation: string } | null>): DirLayoutRecord | null {
+    for (const o of others) if (o && !sameDirLayout(rec, this.recordOf(o))) return this.recordOf(o);
+    return null;
+  }
+
+  private mismatchMessage(a: DirLayoutRecord, b: DirLayoutRecord): string {
+    return `the directory root's storage was reset, and the layouts it could re-adopt disagree (n = ${a.n}, incarnation ${a.incarnation}; n = ${b.n}, incarnation ${b.incarnation}): every call is refused until the layout secret matches the registry`;
+  }
+
+  /** The record a reset would re-adopt: the caller's, else the secret's. */
+  private layoutOf(c: RootCaller, secret: DirLayout | null): DirLayoutRecord | null {
+    return c.layout ? this.recordOf(c.layout) : secret ? this.recordOf(secret) : null;
+  }
+
+  /** Whether the registry names another root of this incarnation (rule 2). */
+  private otherRoot(reg: Extract<RegistryRead, { state: "read" }>, incarnation: string | null): boolean {
+    return reg.rootDoId !== null && reg.rootDoId !== this.dirDoId && (incarnation === null || reg.incarnation === null || reg.incarnation === incarnation);
+  }
+
+  /** The boot check's registry read (rule 2, AA4): unbound, unreadable (a transport failure or the timeout), or read. */
+  private async readRegistry(): Promise<RegistryRead> {
+    const db = this.host.registry;
+    if (!db) return { state: "unbound" };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const read =
+        DIR_TEST_FLAG && dirTest.registryRead
+          ? dirTest.registryRead()
+          : db.prepare(REGISTRY_READ_SQL).bind(this.host.project, this.host.env).first();
+      // A read that settles after the timeout is dropped, never an unhandled rejection.
+      Promise.resolve(read).catch(() => {});
+      const timeout = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), (DIR_TEST_FLAG ? dirTest.registryTimeoutMs : undefined) ?? ROOT_REGISTRY_TIMEOUT_MS)));
+      const row = await Promise.race([read, timeout]);
+      if (row === "timeout") return { state: "unreadable" };
+      const text = (v: unknown) => (typeof v === "string" && v ? v : null);
+      return { state: "read", rootDoId: text(row?.root_do_id), n: Number.isSafeInteger(row?.dir_buckets) ? Number(row!.dir_buckets) : null, incarnation: text(row?.dir_incarnation), aborted: text(row?.dir_aborted) };
+    } catch (e) {
+      if (noSchema(e)) return { state: "read", rootDoId: null, n: null, incarnation: null, aborted: null };
+      console.error("ember: the directory root could not read the registry for its boot check", e);
+      return { state: "unreadable" };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * A call remembering another identity, at any time (m2), or a bucket re-asserting rows it holds to a root without a
+   * layout: a root holding a layout records a `bump` loss over every
+   * bucket, cause `root-reset:<own id>` (one per storage lifetime), with its rebuild; on a conservative one it is
+   * evidence the refinement did not see (Z3). A root without a layout that a bucket calls with its layout re-adopts it:
+   * a bucket only remembers a root that answered it `adopted` (`commitOccupied`, `reassert`), so a bucketed root existed
+   * and this one lost it (a `new` decided wrongly, or a reset with no record at hand). That is the boot check's reset,
+   * checked the same way (against the secret and the registry: a disagreement puts the root back to pending with its
+   * mismatch) and adopted `open`. A root without a layout called by `global:main` (a `global` environment's: it has no
+   * buckets) only loses its restore records (Y10). Either way `restores_lost` (m3).
+   */
+  private async otherIdentity(c: RootCaller): Promise<DirRefusal | null> {
+    if (!this.record() && c.by === "bucket" && c.layout) {
+      // A re-adoption answers here, so a conservative reset loss already held unrefined would miss m2's `refined =
+      // reset` (review B, nn1). Unreachable: a root holds reset facts without a record only after `--abort` dropped
+      // the record, and its tombstone bars every re-adoption there.
+      const r = await this.readopt(c.layout, true);
+      if (r !== "taken") return r;
+    }
+    const rec = this.record();
+    this.storage.transactionSync(() => {
+      if (this.meta("restores_lost") !== "1") this.setMeta("restores_lost", "1");
+      if (!rec) return;
+      const r = this.resetFacts();
+      if (!r) this.saveReset({ cause: `root-reset:${this.dirDoId}`, conservative: false, refined: null, loss: null });
+      else if (r.conservative && r.refined !== "reset") this.markReset(r);
+    });
+    this.afterDecision();
+    return null;
+  }
+
+  /**
+   * The reset's adoption on a decided root without a layout, from a bucket's call carrying `layout` (§4.5 m2): checked
+   * against the secret and the registry (a disagreement puts the root back to `pending` with its mismatch) and adopted
+   * `open` with `restores_lost`. With `proof` (an older identity, held rows) the loss is a reset's; without, it is
+   * rule 4's conservative loss, and only when this root's own version carries the same layout secret: a non-born
+   * environment's secret exists only after `start` adopted at the root (and is gone after `--abort`'s step 1), a born
+   * root adopts it when it decides, so a root without a layout under that secret lost it. "taken": another call adopted
+   * meanwhile.
+   */
+  private async readopt(layout: { n: number; incarnation: string }, proof: boolean): Promise<DirRefusal | null | "taken"> {
+    const take = this.recordOf(layout);
+    let secret: DirLayout | null = null;
+    let reg: RegistryRead = { state: "unbound" };
+    try {
+      secret = this.host.layout();
+      // Without proof, only this version's own matching secret counts: checked before any D1 read.
+      if (!proof && !(secret && sameDirLayout(take, this.recordOf(secret)))) return null;
+      reg = await this.readRegistry();
+    } catch (e) {
+      // Checked against what was read: the caller's record is the evidence (without proof, nothing is adopted).
+      console.error("ember: the directory root could not read the records a re-adoption is checked against", e);
+      if (!proof) return null;
+    }
+    if (this.meta("boot_check") === "pending") return this.undecided();
+    if (this.record()) return "taken";
+    if (this.barred(take, secret, reg)) return null;
+    const off = this.disagreeing(take, [secret, this.registryRecord(reg)]);
+    this.storage.transactionSync(() => {
+      if (off) {
+        this.setMeta("dir_mismatch", JSON.stringify({ message: this.mismatchMessage(take, off), reg }));
+        this.setMeta("boot_check", "pending");
+        return;
+      }
+      this.adoptOpen(take);
+      this.setMeta("restores_lost", "1");
+      if (!this.resetFacts()) this.saveReset({ cause: `root-reset:${this.dirDoId}`, conservative: !proof, refined: null, loss: null });
+    });
+    if (off) return this.undecided();
+    this.afterDecision();
+    return null;
+  }
+
+  /** Reset evidence on a conservative loss (Z3): `refined = reset`; an acknowledged one also owes the evidence loss. */
+  private markReset(r: ResetLoss): void {
+    this.saveReset({ ...r, refined: "reset", pullAt: 0 });
+    if (r.loss !== null && Number(this.meta("loss_acked") ?? "0") >= r.loss) this.oweEvidence();
+  }
+
+  /** `root-reset-evidence:<own id>` (Z3, AA5): not conservative, its own rebuild, recovered like a reset's. */
+  private oweEvidence(): void {
+    if (this.meta("evidence_loss") === null) this.setMeta("evidence_loss", JSON.stringify({ cause: `root-reset-evidence:${this.dirDoId}`, loss: null }));
+  }
+
+  private resetFacts(): ResetLoss | null {
+    const v = this.meta("reset_loss");
+    return v === null ? null : (JSON.parse(v) as ResetLoss);
+  }
+  private saveReset(r: ResetLoss): void {
+    this.setMeta("reset_loss", JSON.stringify(r));
+  }
+
+  /** The loss references not yet allocated (the decision commits before any allocation, §4.5). */
+  private owed(): Array<{ key: "reset_loss" | "evidence_loss"; cause: string }> {
+    const out: Array<{ key: "reset_loss" | "evidence_loss"; cause: string }> = [];
+    for (const key of ["reset_loss", "evidence_loss"] as const) {
+      const v = this.meta(key);
+      const r = v === null ? null : (JSON.parse(v) as { cause: string; loss: number | null });
+      if (r && r.loss === null) out.push({ key, cause: r.cause });
+    }
+    return out;
+  }
+
+  /** A loss reference got its number (a recorded row of its cause). */
+  private numbered(cause: string, loss: number): void {
+    for (const key of ["reset_loss", "evidence_loss"] as const) {
+      const v = this.meta(key);
+      const r = v === null ? null : (JSON.parse(v) as { cause: string; loss: number | null });
+      if (r && r.cause === cause && r.loss === null) this.setMeta(key, JSON.stringify({ ...r, loss }));
+    }
+  }
+
+  /**
+   * After a decision or new evidence: without `EMBER_REGISTRY` the root is the allocator and records the owed losses
+   * at once (§4.4); with it the alarm has the registry allocate them. The alarm also runs the rebuild, the refinement
+   * and the identity's record. Nothing here waits on D1 or `global:main`.
+   */
+  private lossOwed(): void {
+    if (!this.host.registry) {
+      for (const o of this.owed()) {
+        const a = this.losses({ record: { cause: o.cause, kind: "bump", scope: "all", gen: this.host.gen() } }, false);
+        if (!a.ok) console.error(`ember: the directory root could not record its loss ${o.cause}: ${a.message}`);
+      }
+    }
+    if (this.owed().length || this.meta("id_owed") !== null || this.meta("reset_loss") !== null) void this.storage.setAlarm(Date.now());
+  }
+
+  /**
+   * The alarm's duties after a decision (§4.5), in order: the owed losses allocated by the registry (its numbers, by
+   * cause, so a retry never allocates twice); the occupancy rebuilds (`rebuildStep`); the refinement of a conservative
+   * loss; the identity recorded in the registry; BB5's pull of the registry's ack. Returns when the next is due.
+   */
+  async duties(): Promise<number | null> {
+    if (!this.persisted || this.meta("boot_check") === "pending") return null;
+    let next: number | null = null;
+    const due = (t: number | null) => {
+      if (t !== null) next = next === null ? t : Math.min(next, t);
+    };
+    if (this.owed().length && !(await this.allocateInRegistry())) due(Date.now() + DUTY_RETRY_MS);
+    due(await this.rebuildStep());
+    due(await this.refineStep());
+    if (this.meta("id_owed") !== null && !(await this.recordIdentity())) due(Date.now() + DUTY_RETRY_MS);
+    due(await this.pullAck());
+    return next;
+  }
+
+  /** The owed losses through the registry's allocator (§4.4, the statements of 4b2-6), then mirrored here. */
+  private async allocateInRegistry(): Promise<boolean> {
+    const db = this.host.registry;
+    const rec = this.record();
+    if (!db) {
+      this.lossOwed();
+      return this.owed().length === 0;
+    }
+    if (!rec) return true;
+    const k = [this.host.project, this.host.env];
+    for (const o of this.owed()) {
+      try {
+        // The insert, the counter and the read of the cause's row in one atomic batch (§4.4).
+        const out = await db.batch([
+          db.prepare(LOSS_SQL.insert).bind(rec.incarnation, Number(this.meta("loss_since") ?? "0"), rec.incarnation, o.cause, this.host.gen(), ...k, ...k, rec.incarnation, o.cause),
+          db.prepare(LOSS_SQL.since).bind(...k, rec.incarnation, o.cause, ...k),
+          db.prepare(LOSS_SQL.byCause).bind(...k, rec.incarnation, o.cause),
+        ]);
+        const row = out[2]?.results?.[0] as Record<string, unknown> | undefined;
+        if (!row) return false;
+        const a = this.losses({ record: { loss: Number(row.loss), cause: o.cause, kind: "bump", scope: "all", gen: Number(row.gen ?? 0), at: Number(row.at) } }, true);
+        if (!a.ok) throw new Error(a.message);
+      } catch (e) {
+        console.error(`ember: the directory root could not have the registry allocate its loss ${o.cause} (retrying)`, e);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * The refinement of a conservative loss (M3, Y5, Z3), off every first-write path. Reset evidence: a bucket or
+   * `global:main` remembering another identity, a bucket holding rows with none (unknown: it vetoes `new`, AA5), the
+   * registry naming another root, a restore trace in `global:main`. `new` only once the rebuild read every bucket
+   * (each bucket's `dirKinds` answer), none disagreed, and `global:main` answered without evidence. A refinement never
+   * deletes or acknowledges a loss. Returns when to try again (null: nothing to do, or the rebuild drives it).
+   */
+  private async refineStep(): Promise<number | null> {
+    let r = this.resetFacts();
+    if (!r || !r.conservative || r.refined !== null || r.loss === null) return null;
+    if (this.host.registry && r.reg === undefined) {
+      const reg = await this.readRegistry();
+      if (reg.state === "unreadable") return Date.now() + DUTY_RETRY_MS;
+      r = { ...this.resetFacts()!, reg: reg.state === "read" && this.otherRoot(reg, this.record()?.incarnation ?? null) ? "other" : "none" };
+      this.saveReset(r);
+    }
+    if (r.refined !== null) return null;
+    if (r.ev === "reset" || r.reg === "other") return this.refined(true);
+    if (r.ev === "unknown" || !this.rebuildDone(r.loss!)) return null;
+    let gm: { rootDoId: string | null; traces: boolean };
+    try {
+      gm = await this.host.evidence();
+    } catch (e) {
+      console.error("ember: the directory root could not ask global:main for its refinement (retrying)", e);
+      return Date.now() + DUTY_RETRY_MS;
+    }
+    return this.refined(gm.traces || (gm.rootDoId !== null && gm.rootDoId !== this.dirDoId));
+  }
+
+  /** Commits the refinement, re-read after the awaits: a bucket's evidence that arrived meanwhile decides over them. */
+  private refined(reset: boolean): number | null {
+    const r = this.resetFacts();
+    if (!r || r.refined !== null) return null;
+    if (!reset && r.ev === "unknown") return null;
+    if (r.ev === "reset") reset = true;
+    this.storage.transactionSync(() => (reset ? this.markReset(r) : this.saveReset({ ...r, refined: "new" })));
+    this.lossOwed();
+    return reset ? Date.now() : null;
+  }
+
+  private rebuildDone(loss: number): boolean {
+    if (!this.rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_ember_dir_rebuilds'").length) return false;
+    return Number(this.rows("SELECT done FROM _ember_dir_rebuilds WHERE loss = ?", loss)[0]?.done ?? 0) === 1;
+  }
+
+  /** Records `dir_do_id` as the registry's `root_do_id` for the incarnation (§4.5), after any refinement read of the older one. */
+  private async recordIdentity(): Promise<boolean> {
+    const db = this.host.registry;
+    const rec = this.record();
+    const r = this.resetFacts();
+    if (db && rec && r?.conservative && r.refined === null && r.reg === undefined) return true;
+    if (db && rec) {
+      try {
+        await db.prepare("UPDATE environments SET root_do_id = ? WHERE project = ? AND env = ? AND dir_incarnation = ?").bind(this.dirDoId, this.host.project, this.host.env, rec.incarnation).run();
+      } catch (e) {
+        if (!noSchema(e)) {
+          console.error("ember: the directory root could not record its identity in the registry (retrying)", e);
+          return false;
+        }
+      }
+    }
+    this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'id_owed'");
+    return true;
+  }
+
+  /**
+   * BB5 (2): while a conservative loss is refined `reset` and this root applied no ack of it, the alarm reads the
+   * registry's ack every 5 min; an ack found is applied with the stored `ack_fast` of the loss it acknowledges (this one
+   * or a newer one), which owes the evidence loss when the ack skipped the wait (a full-wait ack is valid for a reset loss).
+   */
+  private async pullAck(): Promise<number | null> {
+    const db = this.host.registry;
+    const r = this.resetFacts();
+    const rec = this.record();
+    if (!db || !rec || !r?.conservative || r.refined !== "reset" || r.loss === null || Number(this.meta("loss_acked") ?? "0") >= r.loss) return null;
+    const now = Date.now();
+    if ((r.pullAt ?? 0) > now) return r.pullAt!;
+    const k = [this.host.project, this.host.env];
+    try {
+      const e = await db.prepare("SELECT dir_loss_acked FROM environments WHERE project = ? AND env = ?").bind(...k).first();
+      const acked = Number(e?.dir_loss_acked ?? 0);
+      if (acked >= r.loss) {
+        // The flag of the ack applied, the newest one (it acknowledged this loss too): a fast ack crossing this
+        // refined `reset` loss owes the evidence loss through the ack path itself (AA5).
+        const row = await db.prepare("SELECT ack_fast FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND loss = ?").bind(...k, rec.incarnation, acked).first();
+        const a = this.losses({ ack: { loss: acked, fast: Number(row?.ack_fast ?? 0) === 1 } }, true);
+        return a.ok ? null : now + DUTY_RETRY_MS;
+      }
+    } catch (e) {
+      console.error("ember: the directory root could not read the registry's acknowledgement (retrying)", e);
+    }
+    const at = now + ROOT_ACK_PULL_MS;
+    this.saveReset({ ...this.resetFacts()!, pullAt: at });
+    return at;
+  }
+
+  // ---------------------------------------------------------------- admin reads and losses (§4.4)
+
+  /** An admin read (Y1): never creates the root and never decides; a pending root answers "pending". */
   status(): DirRootStatus {
     if (!this.persisted) return { root: "none" };
+    if (this.meta("boot_check") === "pending") {
+      const m = this.mismatchFacts();
+      return { root: "pending", dirDoId: this.dirDoId, ...(m ? { mismatch: m.message } : {}) };
+    }
     const occupied = Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_occupancy")[0]?.n ?? 0);
     const record = this.record();
-    // `state` (slice 4b2′) and `losses` (5a′) only where `migrate` is served: the shipped build answers as before.
-    return { root: "decided", dirDoId: this.dirDoId, record, occupied, ...(DIR_TEST_FLAG ? { state: record ? this.state() : null, losses: this.lossFacts() } : {}) };
+    return { root: "decided", dirDoId: this.dirDoId, record, occupied, state: record ? this.state() : null, losses: this.lossFacts(), restoresLost: this.meta("restores_lost") === "1" };
   }
 
-  /** The loss counters and the newest rows (§4.4); null when the root never held a loss (only its meta is read). */
+  /**
+   * The loss counters, the newest rows and the references not yet allocated (§4.4); null when the root never held a
+   * loss. A root-reset row carries its rebuild, whether it is conservative, and its refinement (5a-8).
+   */
   private lossFacts(): DirLossFacts | null {
     const since = this.meta("loss_since");
-    if (since === null) return null;
+    const pending = this.owed().map((o) => o.cause);
+    if (since === null && !pending.length) return null;
     const rebuilt = new Map<number, boolean>();
     if (this.rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_ember_dir_rebuilds'").length) for (const r of this.rows("SELECT loss, done FROM _ember_dir_rebuilds")) rebuilt.set(Number(r.loss), Number(r.done) === 1);
-    const rows = this.rows(`SELECT loss, cause, kind, scope, gen, at, deployed_at, ack_fast FROM _ember_dir_losses ORDER BY loss DESC LIMIT ${LOSS_ROWS_MAX}`).map(
-      (r): DirLoss => ({
-        loss: Number(r.loss),
-        cause: String(r.cause),
-        kind: r.kind === "legacy" ? "legacy" : "bump",
-        scope: String(r.scope),
-        gen: r.gen === null ? null : Number(r.gen),
-        at: Number(r.at),
-        deployedAt: r.deployed_at === null ? null : Number(r.deployed_at),
-        ackFast: Number(r.ack_fast) === 1,
-        ...(String(r.cause).startsWith("bump:") && rebuilt.has(Number(r.loss)) ? { rebuilt: rebuilt.get(Number(r.loss))! } : {}),
-      }),
-    );
-    return { since: Number(since), acked: Number(this.meta("loss_acked") ?? "0"), rows };
+    const reset = this.resetFacts();
+    const mine = (cause: string) => cause === `root-reset:${this.dirDoId}` || cause === `root-reset-evidence:${this.dirDoId}`;
+    const rows =
+      since === null
+        ? []
+        : this.rows(`SELECT loss, cause, kind, scope, gen, at, deployed_at, ack_fast FROM _ember_dir_losses ORDER BY loss DESC LIMIT ${LOSS_ROWS_MAX}`).map((r): DirLoss => {
+            const cause = String(r.cause);
+            const loss = Number(r.loss);
+            return {
+              loss,
+              cause,
+              kind: r.kind === "legacy" ? "legacy" : "bump",
+              scope: String(r.scope),
+              gen: r.gen === null ? null : Number(r.gen),
+              at: Number(r.at),
+              deployedAt: r.deployed_at === null ? null : Number(r.deployed_at),
+              ackFast: Number(r.ack_fast) === 1,
+              // This root's own reset rows carry their rebuild and refinement. An earlier root's (synced from the
+              // registry) is covered by this root's own later reset rebuild over every bucket, when it has one; else its
+              // state is unknown here (the CLI refuses to acknowledge it). Departure 6b-8 of docs/design/catalog.md: a
+              // root-reset loss's scope is always `all` (`lossOwed`, `allocateInRegistry`), so this root's reset
+              // rebuild, keyed by its own loss number in `_ember_dir_rebuilds`, covers every bucket the earlier row did.
+              ...(cause.startsWith("bump:") || mine(cause) ? { rebuilt: rebuilt.get(loss) ?? false } : /^root-reset/.test(cause) && reset?.loss != null && reset.loss > loss ? { rebuilt: rebuilt.get(reset.loss) ?? false } : {}),
+              ...(reset && reset.cause === cause ? { conservative: reset.conservative, refined: reset.refined } : mine(cause) ? { conservative: false, refined: null } : {}),
+            };
+          });
+    return { since: Number(since ?? "0"), acked: Number(this.meta("loss_acked") ?? "0"), rows, ...(pending.length ? { pending } : {}) };
   }
 
-  /** Whether an unacknowledged loss exists (§4.4): two meta reads, no table. */
+  /** Whether an unacknowledged loss exists (§4.4), a reference not yet allocated included. */
   private lossy(): boolean {
     const since = this.meta("loss_since");
-    return since !== null && Number(since) > Number(this.meta("loss_acked") ?? "0");
+    return (since !== null && Number(since) > Number(this.meta("loss_acked") ?? "0")) || this.owed().length > 0;
   }
 
   /**
    * `POST /shards/losses` (§4.4, §15 row 36; unfenced, D-53). Only a root that adopted a `buckets` layout holds losses:
-   * a `global` environment's root (restore records only) refuses, so no loss exists there.
+   * a `global` environment's root (restore records only) refuses, so no loss exists there. An admin call: it never
+   * runs the boot check (a pending root refuses it).
    * - `record` with `loss`: a loss the registry allocated (the one allocator when `EMBER_REGISTRY` is bound), merged by
    *   its number and cause; `since` rises to it. The same cause under another number, or the number under another
    *   cause, is refused (`loss_conflict`): two allocators never both ran.
@@ -948,10 +1612,12 @@ export class DirRoot extends DirectoryObject {
    *   the registry bound it refuses (`registry_allocates`, F8): the runtime never allocates a loss number then.
    * - `ack`: with the registry bound, the registry's ack (its compare-and-set already ran), merged by maximum with its
    *   stored `fast` (BB5); without it, the ack is this compare-and-set: `acked = L` only where `since = L`, so an ack
-   *   racing a newer loss is refused (`loss_newer`). Counters never decrease (I7).
+   *   racing a newer loss is refused (`loss_newer`). Counters never decrease (I7). An ack that skipped the `2W` wait
+   *   of a conservative loss that is now refined `reset` owes the evidence loss in the same transaction (AA5).
    */
   losses(a: DirLossesArgs, registry: boolean): DirAnswer<{ loss?: number; since: number; acked: number }> {
     const bad = (why: string) => refuse("DirectoryMismatch", "bad_request", why);
+    if (this.persisted && this.meta("boot_check") === "pending") return this.undecided();
     if (!this.persisted || !this.record()) return refuse("DirectoryMismatch", "not-adopted", "the directory root holds no buckets layout: a global environment records no loss");
     const int = (v: unknown, min: number) => Number.isSafeInteger(v) && (v as number) >= min;
     const since = () => Number(this.meta("loss_since") ?? "0");
@@ -964,12 +1630,14 @@ export class DirRoot extends DirectoryObject {
     if ("ack" in a && a.ack) {
       const { loss, fast } = a.ack;
       if (!int(loss, 1) || (fast !== undefined && typeof fast !== "boolean")) return bad("ack takes { loss: L ≥ 1, fast?: boolean }");
-      return this.storage.transactionSync(() => {
+      let owes = false;
+      const out = this.storage.transactionSync(() => {
         this.storage.sql.exec(LOSSES_DDL);
         if (!registry) {
           if (acked() >= loss) return { ok: true as const, since: since(), acked: acked() };
           if (since() !== loss) return refuse("DirectoryMismatch", "loss_newer", since() > loss ? `loss ${since()} exists; acknowledge that one` : `no loss ${loss} is recorded (the newest is ${since()})`);
         }
+        const was = acked();
         raise("loss_since", loss);
         raise("loss_acked", loss);
         if (acked() === loss) {
@@ -978,8 +1646,16 @@ export class DirRoot extends DirectoryObject {
           this.setMeta("loss_ack_fast", fast === true ? "1" : "0");
           this.storage.sql.exec("UPDATE _ember_dir_losses SET ack_fast = ? WHERE loss = ?", fast === true ? 1 : 0, loss);
         }
+        // AA5: the ack skipped the wait because the loss was refined `new`; refined `reset` meanwhile, it owes the evidence loss.
+        const r = this.resetFacts();
+        if (fast === true && r?.conservative && r.refined === "reset" && r.loss !== null && was < r.loss && acked() >= r.loss) {
+          this.oweEvidence();
+          owes = true;
+        }
         return { ok: true as const, since: since(), acked: acked() };
       });
+      if (owes) this.lossOwed();
+      return out;
     }
     const r = "record" in a ? a.record : null;
     if (!r || typeof r.cause !== "string" || !LOSS_CAUSE.test(r.cause)) return bad("record takes { loss?, cause: flip:|bump:|root-reset:|root-reset-evidence:<id>, kind, scope, gen?, at?, deployedAt? }");
@@ -1006,13 +1682,15 @@ export class DirRoot extends DirectoryObject {
         const fast = loss === acked() && this.meta("loss_ack_fast") === "1" ? 1 : 0;
         this.storage.sql.exec("INSERT INTO _ember_dir_losses (loss, cause, kind, scope, gen, at, deployed_at, ack_fast) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", loss, r.cause, kind, scope, gen, r.at ?? Date.now(), r.deployedAt ?? null, fast);
         // Recording a `bump` loss starts the occupancy rebuild over its scope (§4.3 step 3, §4.5), from the alarm.
-        if (kind === "bump" && DIR_TEST_FLAG) {
+        if (kind === "bump") {
           this.storage.sql.exec(REBUILDS_DDL);
           this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_rebuilds (loss, scope) VALUES (?, ?)", loss, scope);
           this.setMeta("rebuild_owed", "1");
           void this.storage.setAlarm(Date.now());
         }
       }
+      // The root's own reference of this cause, numbered by whichever allocator recorded it.
+      this.numbered(r.cause, loss);
       raise("loss_since", loss);
       if (this.meta("loss_acked") === null) this.setMeta("loss_acked", "0");
       return { ok: true as const, loss, since: since(), acked: acked() };
@@ -1024,36 +1702,43 @@ export class DirRoot extends DirectoryObject {
     return this.meta("dir_state") === "closed" ? "closed" : "open";
   }
 
+  // ---------------------------------------------------------------- `global:main`'s calls (§4.6, §9.1)
+
   /**
    * `adopt(record, closed?)` (§9.1 step 3, from `global:main`'s `start`): the sticky layout record, adopted in state
    * `closed` when `closed` is set. Idempotent for the same record, and it never closes a record that is `open` (a
    * re-run of `start` after `open` changes nothing); a different record is refused (I7). Unfenced: the migration runs
    * under the registry's plain lock (`dir_op`), which the CLI takes and checks (D-53, D-56); the runtime keeps no fence.
    */
-  adopt(a: { record: DirLayoutRecord; closed?: boolean }): DirAnswer<{ record: DirLayoutRecord; dirDoId: string; state?: DirState }> {
+  async adopt(a: { record: DirLayoutRecord; closed?: boolean; rootDoId?: string }): Promise<DirAnswer<{ record: DirLayoutRecord; dirDoId: string; state?: DirState }>> {
     const rec = a.record;
     if (!rec || rec.layout !== "buckets" || !isDirBuckets(rec.n) || !isDirIncarnation(rec.incarnation)) {
       return refuse("DirectoryMismatch", "layout", "adopt needs { layout: 'buckets', n: a power of two in 16..4096, incarnation }");
     }
-    this.decide();
+    const record: DirLayoutRecord = { layout: "buckets", n: rec.n, incarnation: rec.incarnation };
+    const no = await this.ready({ by: "global", rootDoId: a.rootDoId, layout: record });
+    if (no) return no;
     const mine = this.record();
     if (mine && !sameDirLayout(mine, rec)) return refuse("DirectoryMismatch", "layout", `the root holds n = ${mine.n}, incarnation ${mine.incarnation}: a layout never changes`);
-    const record: DirLayoutRecord = { layout: "buckets", n: rec.n, incarnation: rec.incarnation };
     if (!mine) {
       this.storage.transactionSync(() => {
         this.setMeta("dir_layout", JSON.stringify(record));
         if (a.closed === true) this.setMeta("dir_state", "closed");
+        this.setMeta("id_owed", "1");
+        this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_aborted'");
       });
+      void this.storage.setAlarm(Date.now());
     }
-    return { ok: true, record, dirDoId: this.dirDoId, ...(DIR_TEST_FLAG ? { state: this.state() } : {}) };
+    return { ok: true, record, dirDoId: this.dirDoId, state: this.state() };
   }
 
   /**
    * `migrate`'s `open` (§9.1 step 7): the record named by `incarnation` moves to `open` (idempotent). From then on a
    * bucket's next registration hears `open` and the held shards register on their retries.
    */
-  open(a: { incarnation: string }): DirAnswer<{ record: DirLayoutRecord; dirDoId: string }> {
-    this.decide();
+  async open(a: { incarnation: string; rootDoId?: string }): Promise<DirAnswer<{ record: DirLayoutRecord; dirDoId: string }>> {
+    const no = await this.ready({ by: "global", rootDoId: a?.rootDoId });
+    if (no) return no;
     const mine = this.record();
     if (!mine || mine.incarnation !== a?.incarnation) return refuse("DirectoryMismatch", "layout", `the root holds ${mine ? `incarnation ${mine.incarnation}` : "no layout"}, not ${String(a?.incarnation)}`);
     if (this.state() === "closed") this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
@@ -1062,19 +1747,27 @@ export class DirRoot extends DirectoryObject {
 
   /**
    * `migrate --abort`'s step 2 (§9.1 "Abort"): while `closed`, drops the record named by `incarnation`, the occupancy the
-   * copy recorded, the sentinels still owed and any loss (only a `flip:` loss recorded before `open` can exist then), so the root is back to "no layout adopted" (the only exception to the
-   * record's stickiness). Refused once `open`. Idempotent: no record adopted is the aborted state. A sentinel write in
-   * flight is awaited first, so none lands after the CLI deletes the registry's sentinels.
+   * copy recorded, the sentinels still owed and any loss (only a `flip:` loss recorded before `open` can exist then), so
+   * the root is back to "no layout adopted" (the only exception to the record's stickiness). Refused once `open`.
+   * Idempotent: no record adopted is the aborted state. A sentinel write in flight is awaited first, so none lands
+   * after the CLI deletes the registry's sentinels.
    */
-  async abort(a: { incarnation: string }): Promise<DirAnswer<{ aborted: true }>> {
-    this.decide();
+  async abort(a: { incarnation: string; rootDoId?: string }): Promise<DirAnswer<{ aborted: true; dirDoId: string }>> {
+    const no = await this.ready({ by: "global", rootDoId: a?.rootDoId });
+    if (no) return no;
     const mine = this.record();
-    if (!mine) return { ok: true, aborted: true };
+    if (!mine) {
+      // Aborted already, or this root's storage was lost meanwhile: the tombstone again, so nothing re-adopts it.
+      if (isDirIncarnation(a?.incarnation) && this.meta("dir_aborted") === null) this.storage.transactionSync(() => this.setMeta("dir_aborted", a.incarnation));
+      return { ok: true, aborted: true, dirDoId: this.dirDoId };
+    }
     if (mine.incarnation !== a?.incarnation) return refuse("DirectoryMismatch", "layout", `the root holds incarnation ${mine.incarnation}, not ${String(a?.incarnation)}`);
     if (this.state() !== "closed") return refuse("DirectoryMismatch", "open", "the migration is open: there is no rollback to the global layout after open");
     await this.sentinelWrite;
     this.storage.transactionSync(() => {
-      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state')");
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'id_owed')");
+      // The tombstone (Gitar on #379): no bucket's call re-adopts the dropped layout; only `adopt` clears it.
+      this.setMeta("dir_aborted", mine.incarnation);
       this.storage.sql.exec("DELETE FROM _ember_dir_occupancy");
       this.storage.sql.exec(SENTINELS_DDL);
       this.storage.sql.exec("DELETE FROM _ember_dir_sentinels");
@@ -1084,7 +1777,7 @@ export class DirRoot extends DirectoryObject {
       this.storage.sql.exec(LOSSES_DDL);
       this.storage.sql.exec("DELETE FROM _ember_dir_losses");
     });
-    return { ok: true, aborted: true };
+    return { ok: true, aborted: true, dirDoId: this.dirDoId };
   }
 
   private sentinelWrite: Promise<void> = Promise.resolve();
@@ -1136,15 +1829,15 @@ export class DirRoot extends DirectoryObject {
   }
 
   /**
-   * `start`'s first root call (§9.1 step 2): what the lossy decision reads from the root, its restore records (V10).
-   * `restoresLost` (a reset of the root's storage, §4.5) comes with slice 6b: false until then.
+   * `start`'s first root call (§9.1 step 2): what the lossy decision reads from the root, its restore records (V10)
+   * and `restoresLost` (a reset of its storage lost them, §4.5, m3).
    */
-  startCheck(a: { p: number }): DirAnswer<{ p: number; restores: number; restoresLost: boolean; record: DirLayoutRecord | null }> {
-    if (!DIR_TEST_FLAG) return refuse("DirectoryMismatch", "protocol", "this runtime's directory root takes no migration start");
+  async startCheck(a: { p: number; rootDoId?: string }): Promise<DirAnswer<{ p: number; restores: number; restoresLost: boolean; record: DirLayoutRecord | null; dirDoId: string }>> {
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
-    this.decide();
+    const no = await this.ready({ by: "global", rootDoId: a.rootDoId });
+    if (no) return no;
     // The adopted record too: `open` writes its marker only for the layout the root holds.
-    return { ok: true, p: DIR_PROTOCOL, restores: this.restoreCount(), restoresLost: false, record: this.record() };
+    return { ok: true, p: DIR_PROTOCOL, restores: this.restoreCount(), restoresLost: this.meta("restores_lost") === "1", record: this.record(), dirDoId: this.dirDoId };
   }
 
   private restoreCount(): number {
@@ -1155,13 +1848,15 @@ export class DirRoot extends DirectoryObject {
   /**
    * `restorePrepared(nonce, at)` (§4.6, V10, V13), in both layouts from slice 4a1: `global:main` records a restore it is
    * about to schedule, in this never-restored root, before scheduling it. Inserts `_ember_dir_restores(nonce, at)` (a
-   * re-sent call of the same restore inserts nothing) and raises `bcast_floor` to `max(bcast_floor, resyncEpoch + 1)`.
-   * In the `global` layout the root then exists holding only these rows and its marker; nothing else calls it.
+   * re-sent call of the same restore inserts nothing) and raises `bcast_floor` to `max(bcast_floor, resyncEpoch + 1)`
+   * (which nothing reads since D-72, §8). In the `global` layout the root then exists holding only these rows and its
+   * marker, and `global:main`'s calls are the only ones that decide it (Y1, Y10).
    */
-  restorePrepared(a: { nonce: string; at: number; resyncEpoch?: number }): DirAnswer<{ inserted: boolean; bcastFloor: number }> {
+  async restorePrepared(a: { nonce: string; at: number; resyncEpoch?: number; rootDoId?: string }): Promise<DirAnswer<{ inserted: boolean; bcastFloor: number; dirDoId: string }>> {
     if (typeof a?.nonce !== "string" || !/^[\w.:-]{1,100}$/.test(a.nonce) || !Number.isSafeInteger(a.at) || a.at < 0) return refuse("DirectoryMismatch", "restore", "restorePrepared takes { nonce, at (ms) }");
     const epoch = Number.isSafeInteger(a.resyncEpoch) && a.resyncEpoch! >= 0 ? a.resyncEpoch! : 0;
-    this.decide();
+    const no = await this.ready({ by: "global", rootDoId: a.rootDoId });
+    if (no) return no;
     // §4.6, F6: no restore of `global:main` rolls the legacy table back under a running copy; finish or abort first.
     if (this.record() && this.state() === "closed") return refuse("DirectoryMismatch", "closed", "the shard catalog is migrating (the directory root says closed): finish `ember shards directory migrate` or abort it first");
     return this.storage.transactionSync(() => {
@@ -1169,17 +1864,18 @@ export class DirRoot extends DirectoryObject {
       const inserted = this.rows("INSERT OR IGNORE INTO _ember_dir_restores (nonce, at) VALUES (?, ?) RETURNING nonce", a.nonce, a.at).length > 0;
       const floor = Math.max(Number(this.meta("bcast_floor") ?? "0"), epoch + 1);
       if (String(floor) !== this.meta("bcast_floor")) this.setMeta("bcast_floor", String(floor));
-      return { ok: true as const, inserted, bcastFloor: floor };
+      return { ok: true as const, inserted, bcastFloor: floor, dirDoId: this.dirDoId };
     });
   }
 
   /**
    * The occupancy rebuild (§4.5, slice 6a′), from the alarm: for each owed rebuild, `dirKinds(b)` of its scope buckets
    * in order, each answer's pairs inserted (insert-only, never deleting) with the cursor in one transaction, at most
-   * `REBUILD_CALLS_MAX` calls per invocation (EE18). A failed call keeps the cursor and retries in a minute. Returns
-   * when the next step is due (null: nothing owed).
+   * `REBUILD_CALLS_MAX` calls per invocation (EE18). A failed call keeps the cursor and retries in a minute. For a
+   * conservative root-reset loss each answer is also the refinement's evidence (Z3, AA5): a bucket remembering another
+   * identity, or holding pairs with none. Returns when the next step is due (null: nothing owed).
    */
-  async rebuildStep(kinds: (b: number) => Promise<DirAnswer<{ pairs: Array<[string, string]> }>>): Promise<number | null> {
+  async rebuildStep(kinds: RootHost["kinds"] = (b) => this.host.kinds(b)): Promise<number | null> {
     if (!this.persisted || this.meta("rebuild_owed") === null) return null;
     const n = this.record()?.n ?? 0;
     let calls = 0;
@@ -1197,6 +1893,12 @@ export class DirRoot extends DirectoryObject {
         this.storage.transactionSync(() => {
           for (const [ns, grp] of ans.pairs) if (DIR_NAMESPACES.has(ns) && typeof grp === "string" && grp) owed = this.insertPair(ns, grp, b) || owed;
           this.storage.sql.exec("UPDATE _ember_dir_rebuilds SET next = ?, done = ? WHERE loss = ?", i + 1, i + 1 >= scope.length ? 1 : 0, Number(r.loss));
+          const reset = this.resetFacts();
+          if (reset?.conservative && reset.refined === null && reset.loss === Number(r.loss) && reset.ev !== "reset") {
+            const id = typeof ans.rootDoId === "string" && ans.rootDoId ? ans.rootDoId : null;
+            const ev = id !== null && id !== this.dirDoId ? "reset" : id === null && ans.pairs.length > 0 ? "unknown" : null;
+            if (ev) this.saveReset({ ...reset, ev });
+          }
         });
         if (owed) void this.storage.setAlarm(Date.now());
       }
@@ -1211,7 +1913,7 @@ export class DirRoot extends DirectoryObject {
 
   /** Inserts one occupancy triple (insert-only); true when it is a kind's first, whose registry sentinel is now owed (K12). */
   private insertPair(ns: string, grp: string, b: number): boolean {
-    const first = DIR_TEST_FLAG && ns === SHARDS && !this.rows("SELECT 1 FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? LIMIT 1", ns, grp).length;
+    const first = ns === SHARDS && !this.rows("SELECT 1 FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? LIMIT 1", ns, grp).length;
     this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, b);
     if (!first) return false;
     this.storage.sql.exec(SENTINELS_DDL);
@@ -1220,13 +1922,21 @@ export class DirRoot extends DirectoryObject {
     return true;
   }
 
-  /** `dirOccupy` (§4.5): inserts the pairs of bucket `b` (insert-only), answers the record and `dir_do_id`. */
-  occupy(a: DirOccupyArgs): DirOccupied {
+  // ---------------------------------------------------------------- the buckets' and the readers' calls (§4.5, §6.1)
+
+  /**
+   * `dirOccupy` (§4.5): a bucket's first contact for its pairs, or its re-assertion once per boot (V1): inserts the pairs
+   * of bucket `b` (insert-only), answers the record and `dir_do_id`. A deciding call (its remembered `root_do_id` is
+   * the boot check's rule 1 and m2's evidence).
+   */
+  async occupy(a: DirOccupyArgs): Promise<DirOccupied> {
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
     if (!Array.isArray(a.pairs) || !a.pairs.every((x) => Array.isArray(x) && DIR_NAMESPACES.has(x[0]) && typeof x[1] === "string" && x[1].length > 0)) {
       return refuse("DirectoryMismatch", "pairs", "dirOccupy takes [namespace, group] pairs of a known namespace");
     }
-    this.decide();
+    const layout = a.layout !== undefined && isDirBuckets(a.layout?.n) && isDirIncarnation(a.layout?.incarnation) ? a.layout : undefined;
+    const no = await this.ready({ by: "bucket", rootDoId: typeof a.rootDoId === "string" ? a.rootDoId : undefined, layout, held: a.held === true && a.pairs.length > 0 });
+    if (no) return no;
     const rec = this.record();
     if (!rec) return { ok: true, adopted: false, p: DIR_PROTOCOL, dirDoId: this.dirDoId };
     if (!Number.isInteger(a.b) || a.b < 0 || a.b >= rec.n) return refuse("DirectoryMismatch", "bucket", `bucket ${String(a.b)} is outside 0..${rec.n - 1}`);
@@ -1239,18 +1949,20 @@ export class DirRoot extends DirectoryObject {
       for (const [ns, grp] of a.pairs) owed = this.insertPair(ns, grp, a.b) || owed;
     });
     if (owed) void this.storage.setAlarm(Date.now());
-    return { ok: true, adopted: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, ...(DIR_TEST_FLAG ? { state: this.state() } : {}) };
+    return { ok: true, adopted: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, state: this.state() };
   }
 
   /**
    * `dirOccupancy` (§4.5, §6.1): one uncached read per reader page. The reader carries the `buckets` record it knows
-   * (so it is a deciding caller); a different record, or none adopted, is refused.
+   * (so it is a deciding caller, without an identity: rules 2 to 4 decide); a different record, or none adopted, is
+   * refused.
    */
-  occupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string; losses?: boolean }): DirOccupancyAnswer {
+  async occupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string; losses?: boolean }): Promise<DirOccupancyAnswer> {
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
     if (!DIR_NAMESPACES.has(a.ns) || (a.grp !== undefined && (typeof a.grp !== "string" || a.grp.length === 0))) return refuse("DirectoryMismatch", "namespace", "dirOccupancy takes a known namespace and, optionally, a group");
-    if (!a.record || a.record.layout !== "buckets") return refuse("DirectoryMismatch", "layout", "dirOccupancy needs the reader's buckets record");
-    this.decide();
+    if (!a.record || a.record.layout !== "buckets" || !isDirBuckets(a.record.n) || !isDirIncarnation(a.record.incarnation)) return refuse("DirectoryMismatch", "layout", "dirOccupancy needs the reader's buckets record");
+    const no = await this.ready({ by: "reader", layout: a.record });
+    if (no) return no;
     const rec = this.record();
     if (!rec) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
     if (!sameDirLayout(rec, a.record)) return refuse("DirectoryMismatch", "layout", `the root holds n = ${rec.n}, incarnation ${rec.incarnation}`);
@@ -1261,12 +1973,41 @@ export class DirRoot extends DirectoryObject {
     // The admin reader's loss facts (§6.1, §4.4): asked only by `GET /shards`; `ctx.shards` never reads them.
     return { ok: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, buckets: rows.map((r) => [String(r.ns), String(r.grp), Number(r.bucket)]), ...(a.losses === true && this.lossy() ? { lossy: true as const } : {}) };
   }
+
+  /**
+   * The occupancy cross-check (§4.5, V1; `GET /shards/buckets?check=occupancy`, admin level 32): of the pairs each bucket
+   * holds, those the root lacks, inserted (insert-only). An admin call: it never runs the boot check, and a root that
+   * is not decided, or holds no layout, refuses.
+   */
+  repair(items: Array<{ b: number; pairs: Array<[string, string]> }>): DirAnswer<{ missing: Array<[string, string, number]> }> {
+    if (!this.persisted) return refuse("DirectoryMismatch", "none", "the directory root does not exist");
+    if (this.meta("boot_check") === "pending") return this.undecided();
+    const rec = this.record();
+    if (!rec) return refuse("DirectoryMismatch", "not-adopted", "the directory root holds no buckets layout");
+    const ok = Array.isArray(items) && items.every((x) => Number.isInteger(x?.b) && x.b >= 0 && x.b < rec.n && Array.isArray(x?.pairs) && x.pairs.every((p) => Array.isArray(p) && DIR_NAMESPACES.has(p[0]) && typeof p[1] === "string" && p[1].length > 0));
+    if (!ok) return refuse("DirectoryMismatch", "pairs", `the cross-check takes { b < ${rec.n}, pairs: [namespace, group][] } per bucket`);
+    // The answer is the committed transaction's own (a rollback throws out of here, and reports nothing).
+    const { missing, owed } = this.storage.transactionSync(() => {
+      const found: Array<[string, string, number]> = [];
+      let first = false;
+      for (const { b, pairs } of items) {
+        for (const [ns, grp] of pairs) {
+          if (this.rows("SELECT 1 FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? AND bucket = ?", ns, grp, b).length) continue;
+          found.push([ns, grp, b]);
+          first = this.insertPair(ns, grp, b) || first;
+        }
+      }
+      return { missing: found, owed: first };
+    });
+    if (owed) void this.storage.setAlarm(Date.now());
+    return { ok: true, missing };
+  }
 }
 
 /** `dirOccupancy`'s answer (§6.1): the occupied `[ns, grp, bucket]` triples; `lossy` when asked and an unacknowledged loss exists. */
 export type DirOccupancyAnswer = DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]>; lossy?: true }>;
 
 /** The directory object for `role` (a bucket runs its first transaction now, a root on its first deciding call). */
-export function openDirectory(storage: DurableObjectStorage, role: DirRole, persisted: boolean, callRoot: OccupyCall): DirBucket | DirRoot {
-  return role.kind === "root" ? new DirRoot(storage, role, persisted) : new DirBucket(storage, role, persisted, callRoot);
+export function openDirectory(storage: DurableObjectStorage, role: DirRole, persisted: boolean, callRoot: OccupyCall, host: RootHost): DirBucket | DirRoot {
+  return role.kind === "root" ? new DirRoot(storage, role, persisted, host) : new DirBucket(storage, role, persisted, callRoot);
 }

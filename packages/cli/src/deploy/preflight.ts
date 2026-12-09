@@ -4,7 +4,7 @@
 // rolled back: nothing is written. Exit 1 when any shard would refuse the schema or could not be checked, or when the
 // schema is a rollback (schema-history.ts) without --allow-schema-rollback, as the deploy itself would stop.
 
-import { directoryStatus } from "../directory.ts";
+import { DirectoryMismatchError, directoryStatus, OCCUPANCY_CHECK_FEATURE, occupancyCheck } from "../directory.ts";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { checkSchemaHistory, schemaHistoryWarning, schemaRollbackLines, type DeployHistoryRow, type SchemaHistoryCheck } from "./schema-history.ts";
 
@@ -53,7 +53,7 @@ export interface PreflightOptions {
    * The registry's loss counters of a bucketed environment (#218 slice 5a′), merged with the root's in the guard's
    * catalog gaps: a loss the root has not been sent yet still counts (review A on #365, m3). Null: none to merge.
    */
-  registryLosses?: () => Promise<{ since: number; acked: number } | null>;
+  registryLosses?: () => Promise<{ since: number; acked: number; quarantined?: readonly string[] } | null>;
   adminToken: string;
   /** The schema manifest about to be deployed (`ember codegen`). */
   schema: { version: string };
@@ -545,8 +545,9 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
 /**
  * The directory conditions of the guard's single rule (catalog §6.3), as unchecked entries (each makes the guard not
  * complete): `GET /shards/migration` unreadable after its retries; in the `buckets` layout, a root that did not answer
- * as decided, no occupancy cross-check (`shards-occupancy-check`, slice 6b: bucketed environments before it are
- * experimental) or a pinned version without bucket support. In the `global` layout the root's fields are advisory
+ * as decided, a pending root-reset loss, the occupancy cross-check finding a pair the root lacked or not running
+ * (`shards-occupancy-cross-check`: bucketed environments before slice 6b′ are experimental), a quarantined name, or a pinned
+ * version without bucket support. In the `global` layout the root's fields are advisory
  * (X-m1): an unreachable root is a note, never a gap. A runtime without the endpoint is in the `global` layout with no
  * root (W3).
  */
@@ -562,14 +563,28 @@ async function catalogGaps(o: PreflightOptions, support: { features?: string[]; 
   }
   if (!s) return [];
   const out: Array<{ shard: string; error: string }> = [];
+  // A reset root whose layouts disagree refuses every call (§4.5): a gap in any layout it is reported in.
+  if (s.mismatch) out.push({ shard: "*", error: `the directory root refuses every call: ${s.mismatch}` });
   if (s.layout === "global") {
     if (s.root === "unknown") log("  note: e2ee deploy guard: directory root unreachable: restore records not checked");
   } else {
     if (s.root !== "decided") out.push({ shard: "*", error: `the directory root answered "${s.root}", not decided` });
-    if (!(support.features ?? []).includes("shards-occupancy-check")) out.push({ shard: "*", error: "this runtime cannot cross-check the bucketed catalog's occupancy (shards-occupancy-check): a bucketed environment is not checked complete before it" });
+    else if (s.rootLayout === false) out.push({ shard: "*", error: "the directory root holds no layout (it lost it): the catalog may miss shards" });
+    if (s.losses?.pending?.length) out.push({ shard: "*", error: `a root-reset loss is pending (${s.losses.pending.join(", ")}): the catalog may miss shards` });
+    // §4.5 V1: a bucket row hidden by a lost occupancy row; the check inserts what it finds, so a re-run can be complete.
+    if (!(support.features ?? []).includes(OCCUPANCY_CHECK_FEATURE)) out.push({ shard: "*", error: "this runtime cannot cross-check the bucketed catalog's occupancy (shards-occupancy-cross-check): a bucketed environment is not checked complete before it" });
+    else {
+      try {
+        const c = await occupancyCheck(t);
+        if (c.missing.length) out.push({ shard: "*", error: `the occupancy cross-check found ${c.missing.length} group(s) the directory root did not list (${c.missing.slice(0, 5).join(", ")}): run again once repaired` });
+        for (const e of c.errors) out.push({ shard: "*", error: `the occupancy cross-check: ${e}` });
+      } catch (e) {
+        out.push({ shard: "*", error: e instanceof DirectoryMismatchError ? e.message : `the occupancy cross-check could not run (${(e as Error).message})` });
+      }
+    }
     if (support.directory?.protocol == null) out.push({ shard: "*", error: "the pinned version reports no bucket support: it would read the legacy table alone" });
     // Readers take the maximum of each counter (§4.4): the registry's, which the root may lag behind, and the root's.
-    let reg: { since: number; acked: number } | null = null;
+    let reg: { since: number; acked: number; quarantined?: readonly string[] } | null = null;
     try {
       reg = (await o.registryLosses?.()) ?? null;
     } catch (e) {
@@ -578,6 +593,8 @@ async function catalogGaps(o: PreflightOptions, support: { features?: string[]; 
     const since = Math.max(s.losses?.since ?? 0, reg?.since ?? 0);
     const acked = Math.max(s.losses?.acked ?? 0, reg?.acked ?? 0);
     if (since > acked) out.push({ shard: "*", error: `the directory records loss ${since}, acknowledged up to ${acked}: the catalog may miss shards` });
+    // §6.3: each name `migrate` quarantined is unchecked (its rows may be in no bucket).
+    for (const q of reg?.quarantined ?? []) out.push({ shard: q, error: "quarantined in the registry by `ember shards directory migrate`" });
   }
   return out;
 }

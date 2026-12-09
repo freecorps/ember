@@ -25,6 +25,12 @@ export interface QuarantinedName {
   registeredAt: number;
 }
 
+/**
+ * The admin API level this CLI's `migrate` speaks, sent with `start` and `open` (review B on #379, nm4): a runtime from
+ * slice 6b′ refuses a `start` or `open` without it (409 `cli_too_old`), so an older CLI fails closed there.
+ */
+const MIGRATE_CLI_LEVEL = 32;
+
 /** `environments.dir_migrate` (catalog §4.1): the migration's progress. Times are D1-stamped ms. */
 export interface MigrateRecord {
   n: number;
@@ -37,6 +43,11 @@ export interface MigrateRecord {
   /** The version deployed before the run (`--abort` deploys it again). */
   previousVersion?: string;
   rootDoId?: string;
+  /**
+   * H8: the root's identity a verify found instead of `rootDoId` (its storage was reset after `start`, so it re-adopted
+   * the layout `open` and records its own root-reset loss). The run then finishes lossy (catalog §9.1 step 6).
+   */
+  rootReset?: string;
   lossy?: boolean;
   cursor?: { after: number; end?: number; done?: number } | null;
   copied?: number;
@@ -106,7 +117,7 @@ const MOD = 1n << 128n;
 const addSum = (a: string, b: string) => ((BigInt(`0x${a}`) + BigInt(`0x${b}`)) % MOD).toString(16).padStart(32, "0");
 const ZERO = "0".repeat(32);
 
-type Status = { layout: string; n: number | null; incarnation: string | null; root: string; dirDoId: string | null; maxRowid: number; state?: string | null; moved?: boolean };
+type Status = { layout: string; n: number | null; incarnation: string | null; root: string; dirDoId: string | null; maxRowid: number; state?: string | null; moved?: boolean; mismatch?: unknown };
 type VerifyPage = { count: number; sum: string; next: number | null; maxRowid?: number; read?: number; invalid?: string[]; held?: number; unoccupied?: string[]; dirDoId?: string; state?: string | null };
 
 export async function readMigrateRecord(exec: RegistryExec, project: string, env: string): Promise<MigrateRecord | null> {
@@ -264,6 +275,7 @@ async function preconditionFailures(deps: MigrateDeps, n: number, paidPlan: bool
   try {
     const s = await adminRequest<Status>(deps.admin, "GET", "/api/_ember/shards/migration");
     if (s.root === "unknown") fails.push("the directory root could not be read");
+    if (typeof s.mismatch === "string" && s.mismatch) fails.push(`the directory root refuses every call: ${s.mismatch}`);
     if (s.layout === "buckets" && s.state !== "closed") fails.push("the runtime already reports the buckets layout");
   } catch (e) {
     fails.push(`global:main and the root could not be read (${(e as Error).message})`);
@@ -279,7 +291,7 @@ async function start(deps: MigrateDeps, lock: DirectoryLock, rec: MigrateRecord,
     const d = await readDirectoryEnv(exec, project, env);
     if (d?.incarnation !== rec.incarnation || d.n !== rec.n) throw new MigrateError(`${project}/${env}: the registry reserved incarnation ${String(d?.incarnation)} (n = ${String(d?.n)}), not this migration's ${rec.incarnation}`);
   }
-  const r = await adminRequest<{ lossy: boolean }>(deps.admin, "POST", "/api/_ember/shards/migration", { start: true, n: rec.n, incarnation: rec.incarnation });
+  const r = await adminRequest<{ lossy: boolean }>(deps.admin, "POST", "/api/_ember/shards/migration", { start: true, n: rec.n, incarnation: rec.incarnation, cli: MIGRATE_CLI_LEVEL });
   const s = await adminRequest<Status>(deps.admin, "GET", "/api/_ember/shards/migration");
   if (!s.dirDoId) throw new MigrateError(`${project}/${env}: the directory root reported no identity after start; re-run`);
   await exec("UPDATE environments SET dir_layout = 'buckets', root_do_id = ? WHERE project = ? AND env = ? AND dir_op = ?", s.dirDoId, project, env, lock.holder);
@@ -321,7 +333,8 @@ async function sumSide(admin: AdminTarget, side: "legacy" | "buckets"): Promise<
 }
 
 /** Step 6: both sides' `{ count, DocSetHash }`, the tail when `max(rowid)` moved, the root's identity and state (H8). */
-async function verify(deps: MigrateDeps, rec: MigrateRecord, o: MigrateOptions, save: (p: Partial<MigrateRecord>) => Promise<MigrateRecord>): Promise<void> {
+async function verify(deps: MigrateDeps, recIn: MigrateRecord, o: MigrateOptions, save: (p: Partial<MigrateRecord>) => Promise<MigrateRecord>): Promise<void> {
+  let rec = recIn;
   const where = `${deps.project}/${deps.env}`;
   const legacy = await sumSide(deps.admin, "legacy");
   const maxRowid = legacy.first.maxRowid ?? 0;
@@ -331,10 +344,21 @@ async function verify(deps: MigrateDeps, rec: MigrateRecord, o: MigrateOptions, 
     return;
   }
   const buckets = await sumSide(deps.admin, "buckets");
-  if (buckets.first.dirDoId !== rec.rootDoId) throw new MigrateError(`${where}: the directory root's identity changed since start (${String(buckets.first.dirDoId)}, recorded ${String(rec.rootDoId)}): its storage was reset and lost the closed state. Run migrate --abort --yes, then migrate again`);
-  if (buckets.first.state !== "closed") throw new MigrateError(`${where}: the directory root is not closed (${String(buckets.first.state)}); run migrate --abort --yes, then migrate again`);
-  if (buckets.unoccupied.length) throw new MigrateError(`${where}: the directory root's occupancy misses ${buckets.unoccupied.length} group(s) the buckets hold (${buckets.unoccupied.slice(0, 10).join(", ")}): the reader would skip them after open. Nothing was opened; run migrate --abort --yes, then migrate again`);
-  if (buckets.count !== legacy.count || buckets.sum !== legacy.sum) {
+  const id = buckets.first.dirDoId;
+  if (typeof id !== "string" || !id) throw new MigrateError(`${where}: the directory root reported no identity; re-run`);
+  if (id !== rec.rootDoId && id !== rec.rootReset) {
+    // H8 (§9.1 step 6): the root's storage was reset after `start`. It re-adopted the layout `open` (so `--abort` is
+    // refused, and its buckets may already hold registrations a wipe would lose) and records its own root-reset loss:
+    // the run finishes lossy. The `flip:` loss is recorded and mirrored before `open`, the tail copied (the copy is
+    // idempotent and never overwrites a registration), and the counts are not compared (registrations since the reset
+    // make them differ by design).
+    deps.log(`  the directory root's storage was reset since start (identity ${id}, recorded ${String(rec.rootDoId)}): it re-adopted the layout open; the migration finishes lossy (flip:${rec.incarnation})`);
+    rec = await save({ lossy: true, rootReset: id });
+  }
+  const reset = rec.rootReset !== undefined;
+  if (!reset && buckets.first.state !== "closed") throw new MigrateError(`${where}: the directory root is not closed (${String(buckets.first.state)}); run migrate --abort --yes, then migrate again`);
+  if (!reset && buckets.unoccupied.length) throw new MigrateError(`${where}: the directory root's occupancy misses ${buckets.unoccupied.length} group(s) the buckets hold (${buckets.unoccupied.slice(0, 10).join(", ")}): the reader would skip them after open. Nothing was opened; run migrate --abort --yes, then migrate again`);
+  if (!reset && (buckets.count !== legacy.count || buckets.sum !== legacy.sum)) {
     throw new MigrateError(`${where}: verify failed: the legacy table holds ${legacy.count} row(s) (DocSetHash ${legacy.sum}), the buckets ${buckets.count} (DocSetHash ${buckets.sum}). Nothing was opened; re-run migrate (the copy is idempotent), or --abort`);
   }
   const q = rec.quarantined ?? [];
@@ -357,7 +381,7 @@ async function open(deps: MigrateDeps, lock: DirectoryLock, rec: MigrateRecord, 
   if (rec.step !== "opening") rec = await save({ step: "opening" });
   let r: { lossy: boolean };
   try {
-    r = await adminRequest<{ lossy: boolean }>(deps.admin, "POST", "/api/_ember/shards/migration", { open: true, incarnation: rec.incarnation, maxRowid: rec.verified!.maxRowid, ...(o.keepLegacy ? { keepLegacy: true } : {}) });
+    r = await adminRequest<{ lossy: boolean }>(deps.admin, "POST", "/api/_ember/shards/migration", { open: true, incarnation: rec.incarnation, maxRowid: rec.verified!.maxRowid, cli: MIGRATE_CLI_LEVEL, ...(o.keepLegacy ? { keepLegacy: true } : {}) });
   } catch (e) {
     if (e instanceof AdminApiError && e.code === "rowid_moved") {
       deps.log("  global:main's legacy table grew after the verify: copying the tail and verifying again");
@@ -404,6 +428,11 @@ async function abort(deps: MigrateDeps, o: MigrateOptions, rec: MigrateRecord | 
   const finish = `; run \`ember shards directory migrate --env ${env} --yes\` to finish it`;
   if (rec.step !== "locked") {
     const s = await adminRequest<Status>(deps.admin, "GET", "/api/_ember/shards/migration");
+    // H8 (§9.1 step 6): a root reset after `start` re-adopted the layout `open`, though nothing opened; `migrate`
+    // finishes such a run lossy (review B on #379, nn2).
+    if (s.moved !== true && s.state === "open" && rec.rootDoId !== undefined && typeof s.dirDoId === "string" && s.dirDoId !== rec.rootDoId) {
+      throw new MigrateError(`${where}: the directory root's storage was reset after start (identity ${s.dirDoId}, start recorded ${rec.rootDoId}): it re-adopted the layout open, so the run cannot be aborted${finish} lossy`);
+    }
     if (s.moved === true || s.state === "open") throw new MigrateError(`${opened}${s.moved === true && rec.step !== "aborting" ? finish : ""}`);
     // The marker is written before the root opens: only a runtime that says `moved: false` proves an `open` did not run.
     if (rec.step === "opening" && s.moved !== false) throw new MigrateError(`${where}: the migration's open was sent and may have run${finish}`);

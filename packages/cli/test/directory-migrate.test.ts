@@ -4,9 +4,14 @@
 // every pair of steps resumes from `dir_migrate`; a verify mismatch, a quarantine and a reset root refuse `open`;
 // `max(rowid)` moving re-copies the tail; `--abort` (resumable) and `--unlock`; the `flip:` loss; `--dry-run` writes
 // nothing; the restore refusal of `--allow-catalog-rollback`; ember.json's `directory` against the environment.
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { DocSetHash } from "@freecorps/ember-server";
+import { DIR_PROTOCOL, DocSetHash } from "@freecorps/ember-server";
+import { runtimeDirectoryProtocol } from "../src/build.ts";
 import { directoryIntent, DirectoryLayoutError } from "../src/config.ts";
 import { migrateCommand, MigrateError, readMigrateRecord, SENTINEL_KEY, type MigrateDeps, type MigrateOptions, type MigrateRecord } from "../src/directory-migrate.ts";
 import { D1_NOW_MS, DIRECTORY_TABLES_DDL, DirectoryLock, migrateDirectoryRegistry, readDirectoryEnv, type RegistryExec } from "../src/directory-registry.ts";
@@ -46,6 +51,10 @@ function runtime(legacy: string[]) {
     failOn: null as string | null,
     /** The root's loss mirror (`POST /shards/losses`, registry bound: records carry their number, acks merge). */
     losses: null as { since: number; acked: number; rows: Array<Record<string, unknown>> } | null,
+    /** A reset root whose layouts disagree (§4.5): pending, every call refused. */
+    mismatch: null as string | null,
+    /** The cross-check's root refusing with a mismatch that began after the status read (409 `directory_mismatch`). */
+    occupancyMismatch: null as string | null,
   };
   const hash = (items: Array<{ shard: string; at: number }>) => {
     const h = new DocSetHash();
@@ -92,10 +101,19 @@ function runtime(legacy: string[]) {
       l.since = Math.max(l.since, ack.loss);
       return answer("losses:ack", { ok: true, since: l.since, acked: l.acked });
     }
+    // A level-32 runtime (slice 6b′): the scrub's occupancy cross-check, here with nothing missing (not counted in calls).
+    if (url.pathname === "/api/_ember/capabilities") return Response.json({ ok: true, level: 32, features: ["shards-occupancy-cross-check"] });
+    if (url.pathname === "/api/_ember/shards/buckets" && url.searchParams.get("check") === "occupancy") {
+      if (s.occupancyMismatch) return Response.json({ ok: false, error: { code: "directory_mismatch", message: s.occupancyMismatch } }, { status: 409 });
+      return Response.json({ ok: true, n: s.rootRecord?.n ?? 0, check: "occupancy", missing: [], errors: [], next: null });
+    }
     if (url.pathname !== "/api/_ember/shards/migration") throw new Error(`unexpected ${url.pathname}`);
     if (init?.method !== "POST") {
+      if (s.mismatch) return answer("status", { ok: true, layout: "buckets", n: 32, incarnation: "inc-secret", root: "pending", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: null, keepLegacy: s.keep, moved: s.marker, losses: null, mismatch: s.mismatch });
       return answer("status", { ok: true, layout: s.rootRecord ? "buckets" : "global", n: s.rootRecord?.n ?? null, incarnation: s.rootRecord?.incarnation ?? null, root: "decided", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: s.state, keepLegacy: s.keep, moved: s.marker, ...(s.rootRecord ? { losses: s.losses } : {}) });
     }
+    // A 6b′ runtime refuses `start` and `open` from a CLI that does not declare level 32 (review B on #379, nm4).
+    if ((body.start || body.open) && body.cli !== 32) return fail(body.start ? "start" : "open", "cli_too_old", 409);
     if (body.start) {
       if (s.rootRecord && s.rootRecord.incarnation !== body.incarnation) return fail("start", "bad_request", 400);
       if (!s.rootRecord) {
@@ -161,7 +179,7 @@ function registry() {
   return { db, clock, exec };
 }
 
-async function setup(o: { legacy?: string[]; hash?: string | null; protocol?: number | null } = {}) {
+async function setup(o: { legacy?: string[]; hash?: string | null; protocol?: number | null; bundle?: () => number | null } = {}) {
   const reg = registry();
   await migrateDirectoryRegistry(reg.exec, { tables: false });
   await reg.exec("INSERT INTO environments (project, env, worker, created_at, updated_at) VALUES (?, ?, ?, 0, 0)", P, E, "ember-chat-prod");
@@ -185,7 +203,7 @@ async function setup(o: { legacy?: string[]; hash?: string | null; protocol?: nu
     },
     versions: async () => ({ ...versions }),
     versionProtocol: async () => (o.protocol === undefined ? 1 : o.protocol),
-    bundleProtocol: () => 1,
+    bundleProtocol: o.bundle ?? (() => 1),
     deploySecret: async ({ holder, bundleHash }) => {
       deploys.push({ holder, bundleHash });
       const d = await readDirectoryEnv(reg.exec, P, E);
@@ -289,7 +307,7 @@ describe("migrate, start to finish (§9.1)", () => {
     expect([...w.rt.s.buckets.keys()].sort()).toEqual(["org:a", "org:b", "org:late1", "org:late2"]);
   });
 
-  it("a verify mismatch refuses open; a reset root (another dir_do_id) refuses open; both leave the root closed", async () => {
+  it("a verify mismatch refuses open; an occupancy gap refuses open; both leave the root closed", async () => {
     const w = await setup({ legacy: ["org:a", "org:b"] });
     const real = w.rt.fetchImpl;
     let drop = true;
@@ -304,10 +322,49 @@ describe("migrate, start to finish (§9.1)", () => {
     w.rt.s.unoccupied = ["org@3"];
     await expect(w.run()).rejects.toThrow(/occupancy misses 1 group\(s\) the buckets hold \(org@3\)/);
     expect(w.rt.s.state).toBe("closed");
-    w.rt.s.unoccupied = [];
+  });
+
+  it("H8 (Opus review A, M1): a root reset after start (another dir_do_id, re-adopted open, a registration since) finishes lossy: the flip: loss recorded and mirrored before open, the tail copied, no count comparison", async () => {
+    const w = await setup({ legacy: ["org:a", "org:b"] });
+    const real = w.rt.fetchImpl;
+    let reset = false;
+    w.deps.admin.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (!reset && new URL(String(input)).searchParams.get("side") === "legacy") {
+        // The root's storage is reset: it re-adopts the layout open (its own root-reset loss aside), its buckets accept a
+        // registration, and an old-code global:main writes one more legacy row.
+        reset = true;
+        w.rt.s.dirDoId = "root-2";
+        w.rt.s.state = "open";
+        w.rt.s.buckets.set("org:since", 9_999);
+        w.rt.s.unoccupied = ["org@3"];
+        w.rt.s.write("org:tail");
+      }
+      return real(input, init);
+    }) as typeof fetch;
+    await w.run();
+    const rec = (await w.record())!;
+    expect(rec).toMatchObject({ step: "done", lossy: true, rootDoId: "root-1", rootReset: "root-2", loss: 1, verified: { count: 3 } });
+    expect([...w.rt.s.buckets.keys()].sort()).toEqual(["org:a", "org:b", "org:since", "org:tail"]);
+    expect(await w.reg.exec("SELECT loss, cause, kind FROM dir_losses")).toEqual([{ loss: 1, cause: `flip:${rec.incarnation}`, kind: "legacy" }]);
+    expect(w.rt.s.losses).toMatchObject({ since: 1, acked: 0, rows: [{ loss: 1, cause: `flip:${rec.incarnation}` }] });
+    // Recorded and mirrored before the open that makes the catalog readable (§4.4).
+    expect(w.rt.s.calls.lastIndexOf("losses:record")).toBeLessThan(w.rt.s.calls.indexOf("open"));
+    expect(w.rt.s.marker).toBe(true);
+    expect(w.log.some((l) => /storage was reset since start \(identity root-2, recorded root-1\)/.test(l))).toBe(true);
+  });
+
+  it("H8 met by --abort (review B on #379, nn2): the refusal names the root's reset and the lossy finish, not an open that never ran", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.failOn = "losses:record";
+    w.rt.s.lossy = true;
+    await expect(w.run()).rejects.toThrow(/crash at losses:record/);
+    // The root's storage is reset meanwhile: it re-adopted the layout open under another identity.
     w.rt.s.dirDoId = "root-2";
-    await expect(w.run()).rejects.toThrow(/identity changed since start/);
-    expect(w.rt.s.state).toBe("closed");
+    w.rt.s.state = "open";
+    await expect(w.run({ abort: true })).rejects.toThrow(
+      /storage was reset after start \(identity root-2, start recorded root-1\): it re-adopted the layout open, so the run cannot be aborted; run `ember shards directory migrate --env prod --yes` to finish it lossy/,
+    );
+    expect(w.deploys.filter((d) => d.version)).toEqual([]);
   });
 
   it("lossy: one `legacy` loss (cause flip:<incarnation>) recorded at open, once, and dir_loss_since raised", async () => {
@@ -402,6 +459,47 @@ describe("preconditions and the lock (§9.1 step 1, §4.1)", () => {
     const w = await setup({ hash: null });
     await expect(w.run()).rejects.toThrow(/recorded no bundle hash for the deployed version v1/);
     expect(w.deploys).toEqual([]);
+  });
+
+  it("the bucket-support marker (II4, slice 6b′): this workspace's runtime declares it, so the bundle precondition holds; a runtime before it is refused", async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const declared = (JSON.parse(readFileSync(join(here, "../../runtime/package.json"), "utf8")) as { ember?: { directoryProtocol?: unknown } }).ember?.directoryProtocol;
+    expect(declared).toBe(DIR_PROTOCOL);
+    const cli = join(here, "..");
+    expect(runtimeDirectoryProtocol(cli)).toBe(DIR_PROTOCOL); // resolved as esbuild resolves the bundle's runtime
+    const ok = await setup({ legacy: ["org:a"], bundle: () => runtimeDirectoryProtocol(cli) });
+    await ok.run();
+    expect((await ok.record())!.n).toBe(32);
+    // A project whose @freecorps/ember-runtime predates the marker (a 6a′ package.json, which W24's flag alone turned on).
+    const old = mkdtempSync(join(tmpdir(), "ember-runtime-6a-"));
+    mkdirSync(join(old, "node_modules", "@freecorps", "ember-runtime"), { recursive: true });
+    writeFileSync(join(old, "node_modules", "@freecorps", "ember-runtime", "package.json"), JSON.stringify({ name: "@freecorps/ember-runtime", version: "0.0.0", ember: { replicasLayout: 1 } }));
+    expect(runtimeDirectoryProtocol(old, old)).toBeNull();
+    const w = await setup({ bundle: () => runtimeDirectoryProtocol(old, old) });
+    await expect(w.run()).rejects.toThrow(/the bundle built here has no bucket support/);
+    expect(w.rt.s.calls.filter((c) => c !== "status")).toEqual([]);
+    expect((await w.env())!.op).toBeNull();
+  });
+
+  it("a root whose layouts disagree (§4.5, Gitar on #379): migrate refuses before anything, and so does the scrub", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.mismatch = "the directory root's storage was reset, and the layouts it could re-adopt disagree (…)";
+    await expect(w.run()).rejects.toThrow(/the directory root refuses every call: the directory root's storage was reset/);
+    expect(w.rt.s.calls.filter((c) => c !== "status")).toEqual([]);
+    expect((await w.env())!.op).toBeNull();
+    // A bucketed environment's scrub (the registry says buckets) refuses on it too.
+    w.rt.s.mismatch = null;
+    await w.run();
+    w.rt.s.mismatch = "the layouts disagree";
+    const { scrubFacts } = await import("../src/directory-losses.ts");
+    await expect(scrubFacts(w.reg.exec, P, E, w.deps.admin)).rejects.toThrow(/^the directory root refuses every call: the layouts disagree$/);
+    // A mismatch the cross-check meets (409 `directory_mismatch`, Mira on #379): the same refusal, never "retry", and
+    // not a finding `--accept-directory-loss` could pass.
+    w.rt.s.mismatch = null;
+    w.rt.s.occupancyMismatch = "the layouts disagree";
+    const e = await scrubFacts(w.reg.exec, P, E, w.deps.admin).then(() => null, (x: unknown) => x as Error);
+    expect(e?.name).toBe("LossError");
+    expect(e?.message).toBe("the directory root refuses every call: the layouts disagree");
   });
 
   it("a deployed version without bucket support, a gradual split, N > 32 without paidPlan: refused, nothing changed, the lock freed", async () => {

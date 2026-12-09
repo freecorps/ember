@@ -5,7 +5,8 @@
 // `bun run test:model` (and `bun run check:changed`) still runs every file in one process.
 //
 // `a1` (A1a, A1b, E: ≈ 11 s on a laptop) is held under JOB_MS, #311's 2-minute ceiling for a model job, so the models
-// of slices 1 and 4a1 cannot grow into it unnoticed. `b` (B1b, B2: slice 5a′) is held under the same ceiling.
+// of slices 1 and 4a1 cannot grow into it unnoticed. `b` (B1b, B2: slice 5a′) and `a2`, `a2-bugs`, `a2-facets` (A2: slice
+// 6b′) are held under the same ceiling.
 import { spawn, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -20,6 +21,11 @@ const JOBS: Record<string, { files: string[]; limitMs: number | null }> = {
   a1: { files: ["a1a.test.ts", "a1b.test.ts", "e.test.ts"], limitMs: JOB_MS },
   // Slice 5a′: losses and acks, the gate and the scrub (≈ 3 s on a laptop).
   b: { files: ["b1b.test.ts", "b2.test.ts"], limitMs: JOB_MS },
+  // Slice 6b′: occupancy and the root's boot check (A2), split in three so each job keeps its margin under the ceiling on
+  // CI (review B on #379, nm2): its four S jobs, its seeded bugs, and its abort and mismatch facets with their seeds.
+  a2: { files: ["a2.test.ts"], limitMs: JOB_MS },
+  "a2-bugs": { files: ["a2-bugs.test.ts"], limitMs: JOB_MS },
+  "a2-facets": { files: ["a2-facets.test.ts"], limitMs: JOB_MS },
 };
 
 const proc = (globalThis as unknown as { process: { argv: string[]; execArgv: string[]; execPath: string; exitCode?: number; stdout: { write(s: string): void }; stderr: { write(s: string): void } } }).process;
