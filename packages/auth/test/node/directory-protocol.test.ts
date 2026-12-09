@@ -317,29 +317,44 @@ describe("the reserve", () => {
 
   it("an import's many keys: at most 16 reserves in flight from one request, each key reserved once and granted", async () => {
     const c = await cluster(2);
-    const keys = Array.from({ length: 80 }, (_, k) => `bulk-${k}@example.com`);
-    const remote: string[] = [];
-    for (const k of keys) if ((await c.dirOf("email", k)) === 1) remote.push(k);
-    let inFlight = 0;
-    let most = 0;
+    // 80 keys whose directory is shard 1, so every one is a remote reserve from shard 0.
+    const keys: string[] = [];
+    for (let k = 0; keys.length < 80; k++) if ((await c.dirOf("email", `bulk-${k}@example.com`)) === 1) keys.push(`bulk-${k}@example.com`);
+    // D holds every reserve until the test releases it by hand: what is in flight is what the home sent, not what a
+    // slow or fast transport let pile up.
+    const held: Array<() => void> = [];
+    let open = false;
+    let started = 0;
     const d = c.shards[1]!.dir;
     const reserve = d.reserve;
     d.reserve = async (m) => {
-      most = Math.max(most, ++inFlight);
-      try {
-        return await reserve(m);
-      } finally {
-        inFlight--;
+      started++;
+      if (!open) await new Promise<void>((r) => held.push(r));
+      return reserve(m);
+    };
+    /** Lets every pending step run (dirOf, the gate, the transport) until no new reserve arrives. */
+    const settle = async () => {
+      for (let seen = -1; seen !== started; ) {
+        seen = started;
+        await sleep(20);
       }
     };
-    c.fault = (call) => (call.op === "reserve" ? { delay: 5 } : undefined);
     // Every key listed twice, as an import of rows sharing a key would list it.
-    const granted = await c.inRequest(0, [...keys, ...keys].map((key) => ({ kind: "email", key })), async (s) =>
+    const run = c.inRequest(0, [...keys, ...keys].map((key) => ({ kind: "email", key })), async (s) =>
       s.store.peek(`SELECT "key" FROM "_ember_auth_req_grants" WHERE "state" = 'g' ORDER BY "key"`).map((g) => g.key),
     );
-    expect(granted).toEqual([...remote].sort());
-    expect(c.log.filter((l) => l.op === "reserve").length).toBe(remote.length);
-    expect(most).toBe(16);
+    await settle();
+    expect([started, held.length]).toEqual([16, 16]);
+    // One answered: its worker sends the next key's reserve, and only that one.
+    held.shift()!();
+    await settle();
+    expect([started, held.length]).toEqual([17, 16]);
+    open = true;
+    for (const r of held.splice(0)) r();
+    const granted = await run;
+    expect(granted).toEqual([...keys].sort());
+    expect(started).toBe(80);
+    expect(c.log.filter((l) => l.op === "reserve").map((l) => l.arg.key).sort()).toEqual([...keys].sort());
   });
 
   it("D refuses a reserve for a key it is not the directory of", async () => {
