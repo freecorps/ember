@@ -1850,7 +1850,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const t = REPLICAS_TEST_FLAG ? replicasTest : {};
     this.publisherMemo =
       bucket && (this.replicasLayout !== null || layoutCommitted(this.driver))
-        ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, graceMs: t.graceMs, debounceMs: t.debounceMs, maxRows: t.maxRows, beforeHeadPut: t.beforeHeadPut ? async () => t.beforeHeadPut?.() : undefined })
+        ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, graceMs: t.graceMs, debounceMs: t.debounceMs, maxRows: t.maxRows, beforeHeadPut: t.beforeHeadPut ? async () => t.beforeHeadPut?.() : undefined, pushRowsLeft: () => (this.pushRowsLeft ??= this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0) })
         : null;
     // The floor broken (§11.2): a committed layout deployed without the bucket publishes nothing, and push's targets are
     // gone. `ember deploy` refuses this; a Worker uploaded by other means says so on every boot of global:main.
@@ -2874,7 +2874,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * `rep_paused` is set. The refusal is counted after the rollback (`refused`: commit attempts, a batch's retry included).
    */
   private refuseIfPaused(): void {
-    if (!this.driver.exec("SELECT 1 FROM _ember_bcast_meta WHERE k = 'rep_paused'").rows.length) return;
+    if (this.pauseMaybe === false) return;
+    this.pauseMaybe = this.driver.exec("SELECT 1 FROM _ember_bcast_meta WHERE k = 'rep_paused'").rows.length > 0;
+    if (!this.pauseMaybe) return;
     queueMicrotask(() => {
       try {
         const p = readPause(this.driver);
@@ -2883,7 +2885,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         console.error("ember: replicated tables: the pause's refusal count was not written", e);
       }
     });
-    throw new EmberError("Unavailable", "ember: replicated tables are paused for `ember replicas migrate` (a short planned pause): nothing was written, retry", { reason: "maintenance", retryAfterMs: PAUSE_RETRY_MS } satisfies UnavailableData);
+    const retryAfterMs = (REPLICAS_TEST_FLAG ? replicasTest.pauseRetryMs : undefined) ?? PAUSE_RETRY_MS;
+    throw new EmberError("Unavailable", "ember: replicated tables are paused for `ember replicas migrate` (a short planned pause): nothing was written, retry", { reason: "maintenance", retryAfterMs } satisfies UnavailableData);
+  }
+
+  /**
+   * Whether `rep_paused` may be set (A-n1): undefined until read, true once the migration's pause wrote it, false once
+   * a commit read it absent. Only this isolate sets the pause (`replicaMigration`), and a restore restarts the object,
+   * so a `false` is never stale; a `true` the publisher's boot check cleared costs one read, which corrects it.
+   */
+  private pauseMaybe: boolean | undefined;
+
+  /**
+   * A scheduled or cron mutation job whose replicated write the pause refused (A-M1): nothing ran, so it goes back to
+   * `pending` uncharged (`attempts` unchanged, as `deferMutationJobs`), due when the refusal said to retry.
+   */
+  private deferPausedJob(job: Record<string, unknown>, e: EmberError): void {
+    const now = Date.now();
+    const wait = (e.data as UnavailableData | undefined)?.retryAfterMs ?? PAUSE_RETRY_MS;
+    this.driver.exec("UPDATE _jobs SET state = 'pending', run_at = ?, last_error = ?, updated_at = ? WHERE id = ?", now + wait, `${e.code}: ${e.message}`, now, job.id as number);
+    this.jobChanged(job.job_id as string | null);
   }
 
   /** The pull layout's paged deletion of the push targets (§11.3 step 6, §7.2's pages of 10,000), one page per alarm. */
@@ -2909,17 +2930,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (pub && !pub.isBooted) await pub.turn();
     const layout = pub?.committed ? "pull" : pub ? "migrating" : "push";
     const fail = (code: string, message: string) => ({ ok: false as const, code, message });
+    // A boot check that could not read R2 leaves the layout unknown (a marked head may be there): only status answers (A-m2).
+    const booted = !pub || pub.isBooted;
+    if (!booted && !("status" in op)) return fail("not_booted", `global:main's boot check has not completed (${pub?.lastError ?? "R2 not read"}): the layout is unknown, retry`);
     if ("status" in op) {
       const m = this.cfg.schema.manifest;
       const sizes = replicatedTableSizes(this.driver, m);
       const groups = replicatedGroups(m).map((g) => ({ g: g.g, kinds: g.kinds, tables: g.tables, rows: g.tables.reduce((n, t) => n + sizes[t]!.rows, 0), bytes: g.tables.reduce((n, t) => n + sizes[t]!.bytes, 0) }));
       const targets = Number(this.driver.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").rows[0]?.n ?? 0);
-      return { ok: true, layout, bound: !!(this.env as EmberEnv).EMBER_REPLICAS, paused: readPause(this.driver), lineage: pub?.head?.tl ?? null, headSeq: pub?.head?.seq ?? null, seq: currentSeq(this.driver), targets, tables: sizes, groups, maxRows: pub?.cap.maxRows ?? GROUP_MAX_ROWS, maxBytes: GROUP_MAX_BYTES };
+      return { ok: true, layout, booted, bound: !!(this.env as EmberEnv).EMBER_REPLICAS, paused: readPause(this.driver), lineage: pub?.head?.tl ?? null, headSeq: pub?.head?.seq ?? null, seq: currentSeq(this.driver), targets, tables: sizes, groups, maxRows: pub?.cap.maxRows ?? GROUP_MAX_ROWS, maxBytes: GROUP_MAX_BYTES };
     }
     if ("pause" in op) {
       if (layout === "pull") return fail("layout_committed", "the pull layout is committed: there is nothing to migrate");
       const p = readPause(this.driver) ?? { at: Date.now(), refused: 0 };
       writePause(this.driver, p);
+      this.pauseMaybe = true;
       return { ok: true, paused: p };
     }
     if ("abort" in op) {
@@ -2938,14 +2963,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.armAlarm();
       return { ok: true, layout, ...v };
     }
-    const head = pub.head;
-    if (op.lineage && !(head && head.tl[0] === op.lineage[0] && head.tl[1] === op.lineage[1])) return fail("lineage_changed", `the head's lineage is ${head ? JSON.stringify(head.tl) : "unknown"}, not the verified ${JSON.stringify(op.lineage)}: verify again`);
+    const lineageMoved = (head: typeof pub.head) => !!op.lineage && !(head && head.tl[0] === op.lineage[0] && head.tl[1] === op.lineage[1]);
+    const moved = (head: typeof pub.head) => fail("lineage_changed", `the head's lineage is ${head ? JSON.stringify(head.tl) : "unknown"}, not the verified ${JSON.stringify(op.lineage)}: verify again`);
+    if (lineageMoved(pub.head)) return moved(pub.head);
     // D-73's order: the commit, then a marked head in R2, then the pause cleared.
     if (!pub.committed) pub.commitLayout();
     // Two turns at most: one the alarm began before the commit (`turn()` joins it) may still write an unmarked head.
     for (let k = 0; k < 2 && pub.head?.layout !== "pull"; k++) await pub.turn();
     this.armAlarm();
     if (pub.head?.layout !== "pull") return fail("not_published", `the layout is committed but no marked head is in R2 yet (${pub.lastError ?? "the turn did not publish"}): retry resume`);
+    // A turn of the wait may have started a new lineage (a loss found, §5.3): the verify was of the old one (A-m3).
+    if (lineageMoved(pub.head)) return moved(pub.head);
     const p: RepPause | null = readPause(this.driver);
     writePause(this.driver, null);
     return { ok: true, layout: "pull", paused: p, resumedAt: Date.now(), lineage: pub.head.tl };
@@ -4583,7 +4611,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         return half > 1 ? this.runMutationJobs(jobs.slice(0, half)) : this.runMutationJob(jobs[0]!);
       }
       this.driver.transaction(() => {
-        for (const job of jobs) this.failJob(job, errInfo(e, "internal"));
+        for (const job of jobs) isPauseError(e) ? this.deferPausedJob(job, e) : this.failJob(job, errInfo(e, "internal"));
       });
     }
     if (points.length) this.emitAfterCommit("job", points);
@@ -4621,7 +4649,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       });
     } catch (e) {
       this.ringPending = null;
-      this.driver.transaction(() => this.failJob(job, errInfo(e, "internal")));
+      this.driver.transaction(() => (isPauseError(e) ? this.deferPausedJob(job, e) : this.failJob(job, errInfo(e, "internal"))));
     }
     if (jobPoint) this.emitAfterCommit("job", [jobPoint]);
     if (committed) this.applyRing();
@@ -6820,7 +6848,9 @@ const BCAST_PENDING = "bcast_pending";
  * A commit refused for its replicated rows alone: the pull layout's cap (replicated-publish.ts `CapCounter`) or
  * `ember replicas migrate`'s pause (`refuseIfPaused`). A batch then runs each item alone, so the others commit.
  */
-const isCapError = (e: unknown): boolean => e instanceof EmberError && (e.code === "LimitExceeded" || (e.code === "Unavailable" && (e.data as UnavailableData | undefined)?.reason === "maintenance"));
+const isCapError = (e: unknown): boolean => e instanceof EmberError && (e.code === "LimitExceeded" || isPauseError(e));
+/** `ember replicas migrate`'s pause refused the commit (`refuseIfPaused`): nothing ran, a job waits uncharged (A-M1). */
+const isPauseError = (e: unknown): e is EmberError => e instanceof EmberError && e.code === "Unavailable" && (e.data as UnavailableData | undefined)?.reason === "maintenance";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
 export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).

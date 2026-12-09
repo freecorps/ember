@@ -182,7 +182,10 @@ describe("global:main publishes under the test flag", () => {
     };
     await perWrite("five-warm");
     const at5 = await perWrite("five");
-    await targets(5, 50);
+    // 45 more, each through the same RPC (review A-n3): `noTarget` is what is under test, so none is inserted directly.
+    for (let k = 5; k < 50; k++) expect(await gm().registerShard(`team:${k}`)).toMatchObject({ registered: true });
+    expect(await sql("SELECT COUNT(*) AS n FROM _ember_shard_directory WHERE kind = 'team'")).toEqual([{ n: 50 }]);
+    expect(await sql("SELECT COUNT(*) AS n FROM _ember_bcast_targets")).toEqual([{ n: 0 }]);
     const at50 = await perWrite("fifty");
     expect(at50).toBe(at5);
     expect(at5).toBe(12); // E1, exact (replicated-snapshots.md Appendix E): a change here changes the per-write cost

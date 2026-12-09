@@ -61,6 +61,8 @@ export const replicasTest: {
    * test sets `"migrating"` or `null` (today's push) to walk `ember replicas migrate`'s steps.
    */
   layout?: "pull" | "migrating" | null | undefined;
+  /** The pause's `retryAfterMs` in place of `PAUSE_RETRY_MS` (a deferred job comes back within a test). */
+  pauseRetryMs?: number | undefined;
   /** `global:main`'s push deliveries (the drain's RPC to a target), counted when set to a number (C1: 0 in the pull layout). */
   pushRpcs?: number | undefined;
 } = {};
@@ -414,7 +416,7 @@ export interface VerifyGroup {
   g: string;
   tables: string[];
   source: { rows: number; hash: string };
-  /** Null: the group is not in the head (above the cap, or its snapshot waits for a later turn). */
+  /** Null: the group is not in the head (above the cap; one whose snapshot waits for a later turn makes the verify not ready). */
   r2: { rows: number; hash: string } | null;
   match: boolean;
 }
@@ -432,6 +434,11 @@ export interface PublisherOptions {
   turnBytes?: number | undefined;
   /** Between the objects' PUTs and the head's: tests only. */
   beforeHeadPut?: (() => Promise<void>) | undefined;
+  /**
+   * Whether push rows remain (`_ember_bcast_targets`, deleted in pages after the commit): the log is not collected
+   * while any does (A-M3), so a push that comes back before they are gone still finds every row it owes.
+   */
+  pushRowsLeft?: (() => boolean) | undefined;
 }
 
 /** What a turn did (tests count it: ≤ groups touched + 1 class A operations without snapshots or merges). */
@@ -487,6 +494,7 @@ export class Publisher {
   readonly cap: CapCounter;
   private groupsMemo: { m: Manifest; groups: GroupDef[] } | null = null;
   private committedMemo: boolean | undefined;
+  private readonly pushRowsLeft: () => boolean;
 
   constructor(o: PublisherOptions) {
     this.bucket = o.bucket;
@@ -497,6 +505,7 @@ export class Publisher {
     this.debounceMs = o.debounceMs ?? PUBLISH_DEBOUNCE_MS;
     this.turnBytes = o.turnBytes ?? SNAPSHOT_TURN_BYTES;
     this.beforeHeadPut = o.beforeHeadPut;
+    this.pushRowsLeft = o.pushRowsLeft ?? (() => false);
     this.cap = new CapCounter(o.maxRows);
   }
 
@@ -951,8 +960,9 @@ export class Publisher {
     this.db.transaction(() => {
       this.reconcile(next, head, this.unsettled);
       // The log's GC (§4.3): up to the head just written, in this incarnation, after its boot check, and only once the
-      // layout is committed (D-73): before it, push still reads the log, and an abort hands it back to push whole.
-      if (this.committed) this.db.exec(`DELETE FROM ${BROADCAST_LOG} WHERE seq <= ?`, next.seq);
+      // layout is committed (D-73) and no push row remains (A-M3): before it, push still reads the log, an abort hands
+      // it back to push whole, and a push deployed again over rows not yet deleted delivers from where each stopped.
+      if (this.committed && !this.pushRowsLeft()) this.db.exec(`DELETE FROM ${BROADCAST_LOG} WHERE seq <= ?`, next.seq);
     });
     this.unsettled.clear();
   }
@@ -975,6 +985,8 @@ export class Publisher {
       const source = { rows: src.count, hash: src.sum };
       const e = h.groups[def.g];
       if (!e) {
+        // Not oversize: its snapshot waits for a later turn (`turnBytes`), so the verify waits with it (A-m1).
+        if (!this.oversize.has(def.g)) return { ready: false, reason: `group ${def.g}'s snapshot is pending (a later turn writes it)`, lineage: h.tl };
         groups.push({ g: def.g, tables: def.tables, source, r2: null, match: false });
         continue;
       }
