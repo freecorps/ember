@@ -1,0 +1,26 @@
+[2026-12-09T13:41:55.014Z] account before the run (counts) {"before":{"totals":{"workers":27,"r2Buckets":9,"doNamespaces":17,"queues":6},"run":{"workers":0,"r2Buckets":0,"doNamespaces":0,"queues":0}}}
+[2026-12-09T13:41:58.321Z]   deploy   replicas: pull layout (new environment (no replicated table deployed: registry)); bucket ember-bench-rr2-r84c21-replicas (created)
+[2026-12-09T13:41:58.322Z]   deploy   note: rates is .replicated() to the "t" shards (pull layout): each write costs one publish in global:main, whatever the number of target shards (0 in the catalog); targets see it within 33 s
+[2026-12-09T13:41:58.322Z]   deploy   note: noise is .replicated() to the "n" shards (pull layout): each write costs one publish in global:main, whatever the number of target shards (0 in the catalog); targets see it within 33 s
+[2026-12-09T13:41:58.324Z]   deploy deploy ember-bench-rr2-r84c21: create (new DO classes: Shard, System)
+[2026-12-09T13:41:58.324Z]   deploy   bundle 651.1 KiB (main module 32.9 KiB + 16 chunks) sha256 66ab6253790e
+[2026-12-09T13:42:01.408Z]   deploy   uploaded ember-bench-rr2-r84c21 (created Shard, System)
+[2026-12-09T13:42:02.360Z]   deploy   cron triggers: none
+[2026-12-09T13:42:04.546Z]   deploy 
+ember-bench-rr2-r84c21 → https://ember-bench-rr2-r84c21.<redacted>.workers.dev
+[2026-12-09T13:42:04.548Z]   deploy waiting for shards to migrate (schema f171ece0c2aa)...
+[2026-12-09T13:42:04.690Z]   deploy   status endpoint answered HTTP 404; retrying
+[2026-12-09T13:42:07.825Z]   deploy   shards ready: global:main
+[2026-12-09T13:43:36.296Z] global:main rows written per write before any target [{"rows":9,"deltasBefore":1,"deltasAfter":2},{"rows":9,"deltasBefore":2,"deltasAfter":3},{"rows":9,"deltasBefore":3,"deltasAfter":4},{"rows":9,"deltasBefore":4,"deltasAfter":5},{"rows":9,"deltasBefore":5,"deltasAfter":6}]
+[2026-12-09T13:54:25.170Z] warmed 10000 targets in 648874 ms (0 failed reads)
+[2026-12-09T13:54:26.097Z] rows written after the warm-up: sampled targets [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] global:main 30392 all targets (projected from the sample) 626292
+[2026-12-09T13:55:38.372Z] noise-only window: rows written per sampled target {"sampled":20,"sameInstance":20,"rowsPerTarget":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ms":55000}
+[2026-12-09T13:55:38.512Z] write 1/5
+[2026-12-09T13:56:23.654Z] write 2/5
+[2026-12-09T13:57:08.802Z] write 3/5
+[2026-12-09T13:57:53.980Z] write 4/5
+[2026-12-09T13:58:39.125Z] write 5/5
+[2026-12-09T14:00:55.865Z] C1/E1 {"rowsWrittenPerWrite":{"beforeTargets":[{"rows":9,"deltasBefore":1,"deltasAfter":2},{"rows":9,"deltasBefore":2,"deltasAfter":3},{"rows":9,"deltasBefore":3,"deltasAfter":4},{"rows":9,"deltasBefore":4,"deltasAfter":5},{"rows":9,"deltasBefore":5,"deltasAfter":6}],"after":[{"rows":9,"deltasBefore":47,"deltasAfter":48},{"rows":9,"deltasBefore":48,"deltasAfter":49},{"rows":9,"deltasBefore":49,"deltasAfter":50},{"rows":9,"deltasBefore":50,"deltasAfter":51},{"rows":9,"deltasBefore":51,"deltasAfter":52}],"plainBefore":[9,9,9,9,9],"plainAfter":[9,9,9,9,9],"mergeBefore":[],"mergeAfter":[],"equal":true},"pushTargets":0,"layout":"pull","lineageDigest":"cec61a05e79433c69a87c5575751e742597d71f4d106809ba0d75b5b94f50b2e"}
+[2026-12-09T14:00:55.865Z] rows {"sampledTargets":20,"noiseOnly":{"sampled":20,"sameInstance":20,"rowsPerTarget":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ms":55000},"perRatesWritePerTarget":{"sameInstance":20,"mean":0,"min":0,"max":0},"sourceAtWarm":30392,"perTargetAtWarm":{"mean":0,"min":0,"max":0},"perTargetAtEnd":{"mean":0,"min":0,"max":0},"sourceAtEnd":33103,"bootRows":59,"allTargetsAtEnd":669403}
+[2026-12-09T14:00:55.865Z] C2 {"boundMs":35000,"pairs":50000,"seen":50000,"missed":0,"failedReads":0,"p50":15694,"p99":27782,"max":42490,"withinBound":49979,"lowerBound":{"p50":0,"p99":3701,"max":12456},"pollContribution":{"p50":15694,"p99":24051,"max":30281},"subscribers":{"pairs":500,"seen":500,"missed":0,"p50":17003,"p99":27886,"max":28184,"withinBound":500},"noiseWrites":260,"warmMs":648874,"warmFailed":0}
+[2026-12-09T14:00:57.899Z] failed: listing the account's Workers failed

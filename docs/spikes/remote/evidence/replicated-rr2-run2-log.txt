@@ -1,0 +1,26 @@
+[2026-12-09T15:35:09.028Z] account before the run (counts) {"before":{"totals":{"workers":28,"r2Buckets":9,"doNamespaces":17,"queues":6},"run":{"workers":0,"r2Buckets":0,"doNamespaces":0,"queues":0}}}
+[2026-12-09T15:35:14.738Z]   deploy   replicas: pull layout (new environment (no replicated table deployed: registry)); bucket ember-bench-rr2-r84c21-replicas (created)
+[2026-12-09T15:35:14.739Z]   deploy   note: rates is .replicated() to the "t" shards (pull layout): each write costs one publish in global:main, whatever the number of target shards (0 in the catalog); targets see it within 33 s
+[2026-12-09T15:35:14.739Z]   deploy   note: noise is .replicated() to the "n" shards (pull layout): each write costs one publish in global:main, whatever the number of target shards (0 in the catalog); targets see it within 33 s
+[2026-12-09T15:35:14.742Z]   deploy deploy ember-bench-rr2-r84c21: create (new DO classes: Shard, System)
+[2026-12-09T15:35:14.742Z]   deploy   bundle 651.2 KiB (main module 32.9 KiB + 16 chunks) sha256 42c7a04e230b
+[2026-12-09T15:35:18.122Z]   deploy   uploaded ember-bench-rr2-r84c21 (created Shard, System)
+[2026-12-09T15:35:19.197Z]   deploy   cron triggers: none
+[2026-12-09T15:35:21.399Z]   deploy 
+ember-bench-rr2-r84c21 → https://ember-bench-rr2-r84c21.<redacted>.workers.dev
+[2026-12-09T15:35:21.399Z]   deploy waiting for shards to migrate (schema f171ece0c2aa)...
+[2026-12-09T15:35:22.720Z]   deploy   shards ready: global:main
+[2026-12-09T15:36:50.912Z] global:main rows written per write before any target [{"rows":9,"deltasBefore":1,"deltasAfter":2},{"rows":9,"deltasBefore":2,"deltasAfter":3},{"rows":9,"deltasBefore":3,"deltasAfter":4},{"rows":9,"deltasBefore":4,"deltasAfter":5},{"rows":9,"deltasBefore":5,"deltasAfter":6}]
+[2026-12-09T15:48:02.971Z] warmed 10000 targets in 672059 ms (0 failed reads)
+[2026-12-09T15:48:04.074Z] rows written after the warm-up: sampled targets [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] global:main 30410 all targets (projected from the sample) 767710
+[2026-12-09T15:54:19.150Z] rows watch gate: analytics rows written so far {"rows":256809,"waitedMs":375075,"analyticsErrors":0,"needed":182500}
+[2026-12-09T15:55:22.528Z] noise-only window: rows written per sampled target {"sampled":20,"sameInstance":20,"rowsPerTarget":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ms":55000}
+[2026-12-09T15:55:22.671Z] write 1/4
+[2026-12-09T15:56:07.862Z] write 2/4
+[2026-12-09T15:56:25.201Z] run stopped: budget stop: projected rows written 2234127 pass 1000000
+[2026-12-09T15:56:39.761Z]   destroy   deleted worker ember-bench-rr2-r84c21
+[2026-12-09T15:56:39.762Z]   destroy   deleted registry catalog of bench-rr2/r84c21 (0 shard rows)
+[2026-12-09T15:56:39.762Z]   destroy   warning: bucket ember-bench-rr2-r84c21-replicas was kept (The bucket you tried to delete (ember-bench-rr2-r84c21-replicas) is not empty (account <redacted>).): empty it, then delete it
+[2026-12-09T15:58:36.591Z] replicas bucket: 111 objects deleted, 0 left; bucket DELETE ok
+[2026-12-09T15:58:37.914Z] teardown {"deleted":2,"warnings":1,"bucketObjectsDeleted":111,"workersLeft":0,"bucketsLeft":0,"doNamespacesLeft":0,"queuesLeft":0} account after (counts) {"workers":28,"r2Buckets":9,"doNamespaces":17,"queues":6}
+[2026-12-09T15:58:41.355Z] outcome {"outcome":"stopped","teardownClean":true} usage (analytics) {"note":"GraphQL Analytics API, account-level datasets, one minute window around the run; an answer carrying any error is a failed read, never partial totals. R2 classes per https://developers.cloudflare.com/r2/pricing/ (DeleteObject, DeleteBucket and AbortMultipartUpload are free).","window":{"s":"2026-12-09T15:34:00Z","e":"2026-12-09T15:58:00Z"},"namespaces":{"matched":2,"perNamespace":{"System":{"rowsWritten":8,"rowsRead":5,"activeS":0,"requests":1,"errors":0},"Shard":{"rowsWritten":828669,"rowsRead":5006623,"activeS":28161,"requests":217284,"errors":3}}},"rowsWrittenPerMinute":[{"minute":0,"rows":141},{"minute":1,"rows":11621},{"minute":2,"rows":65754},{"minute":3,"rows":66883},{"minute":4,"rows":66813},{"minute":5,"rows":63017},{"minute":6,"rows":67064},{"minute":7,"rows":66806},{"minute":8,"rows":65060},{"minute":9,"rows":65155},{"minute":10,"rows":65769},{"minute":11,"rows":66238},{"minute":12,"rows":66048},{"minute":13,"rows":10420},{"minute":14,"rows":0},{"minute":15,"rows":0},{"minute":16,"rows":0},{"minute":17,"rows":0},{"minute":18,"rows":0},{"minute":19,"rows":508},{"minute":20,"rows":80885},{"minute":21,"rows":495}],"doRequests":217285,"doErrors":3,"activeS":28161,"gbS":3520,"rowsWritten":828677,"rowsRead":5006628,"workerRequests":0,"workerSubrequests":0,"r2":{"classA":227,"classB":4899,"free":24,"unknown":0,"byAction":{"PutObject":226,"DeleteObject":24,"GetObject":4889,"HeadObject":8,"PutBucket":1,"HeadBucket":2}},"usdListPrice":0.91}

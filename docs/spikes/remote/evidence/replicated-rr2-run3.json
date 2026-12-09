@@ -1,0 +1,394 @@
+{
+  "tag": "replicated-rr2",
+  "mode": "run",
+  "params": {
+    "TARGETS": 10000,
+    "SUBS": 100,
+    "WRITES": 2,
+    "WRITE_GAP_MS": 45000,
+    "ACTIVE_MS": 5000,
+    "NOISE_MS": 1000,
+    "POLL_CHUNK": 200,
+    "NOISE_ONLY_MS": 55000
+  },
+  "startedAt": "2026-12-09T16:14:21.642Z",
+  "account": {
+    "before": {
+      "totals": {
+        "workers": 28,
+        "r2Buckets": 9,
+        "doNamespaces": 17,
+        "queues": 6
+      },
+      "run": {
+        "workers": 0,
+        "r2Buckets": 0,
+        "doNamespaces": 0,
+        "queues": 0
+      }
+    },
+    "after": {
+      "totals": {
+        "workers": 28,
+        "r2Buckets": 9,
+        "doNamespaces": 17,
+        "queues": 6
+      },
+      "run": {
+        "workers": 0,
+        "r2Buckets": 0,
+        "doNamespaces": 0,
+        "queues": 0
+      }
+    }
+  },
+  "deploy": {
+    "replicas": {
+      "layout": "pull",
+      "fresh": true,
+      "reason": "new environment (no replicated table deployed: registry)",
+      "bucket": "ember-bench-rr2-r84c21-replicas",
+      "created": true
+    }
+  },
+  "namespaces": {
+    "count": 2,
+    "labels": [
+      "System",
+      "Shard"
+    ]
+  },
+  "gate": {
+    "rows": 768616,
+    "waitedMs": 126499,
+    "analyticsErrors": 0,
+    "caughtUp": true,
+    "minutesShown": 15
+  },
+  "fit": {
+    "measuredWarm": 768616,
+    "writes": 2,
+    "warmRows": 768616,
+    "perWrite": 80885,
+    "planned": 946563,
+    "fits": true,
+    "marginOnWrites": 0.1,
+    "limit": 950000
+  },
+  "timeline": {
+    "warmMs": 709864,
+    "driveStartMs": 960940,
+    "noiseOnlyStartMs": 969655,
+    "writesMs": [
+      1025224,
+      1070380
+    ],
+    "driveEndMs": 1117732
+  },
+  "budget": {
+    "driveMs": 290000,
+    "polls": 2900,
+    "failedReads": 14501,
+    "rowsWritten": 1000000,
+    "used": {
+      "driveMs": 156792,
+      "polls": 1300,
+      "failedReads": 0
+    },
+    "rowChecks": [
+      {
+        "atMs": 62238,
+        "targetMean": 0,
+        "source": 479,
+        "sampleProjected": 737779,
+        "analytics": 768616,
+        "lagMs": 29569,
+        "driveMinutes": 0,
+        "watchProjected": 946563
+      },
+      {
+        "atMs": 124316,
+        "targetMean": 8,
+        "source": 1086,
+        "sampleProjected": 828497,
+        "analytics": 769484,
+        "lagMs": 31647,
+        "driveMinutes": 0,
+        "watchProjected": 946563
+      }
+    ],
+    "stopped": null
+  },
+  "c2": {
+    "boundMs": 35000,
+    "writes": 2,
+    "pairs": 20000,
+    "seen": 20000,
+    "missed": 0,
+    "failedReads": 0,
+    "p50": 9711,
+    "p99": 29453,
+    "max": 29766,
+    "withinBound": 20000,
+    "lowerBound": {
+      "p50": 3994,
+      "p99": 23928,
+      "max": 23988
+    },
+    "pollContribution": {
+      "p50": 5543,
+      "p99": 6156,
+      "max": 7006
+    },
+    "subscribers": {
+      "pairs": 200,
+      "seen": 200,
+      "missed": 0,
+      "p50": 9705,
+      "p99": 14513,
+      "max": 14631,
+      "withinBound": 200
+    },
+    "noiseWrites": 133,
+    "driver": {
+      "rounds": 26,
+      "roundMs": 6030,
+      "actionMs": {
+        "p50": 4794,
+        "p99": 8182,
+        "max": 22108
+      }
+    },
+    "warmMs": 709864,
+    "warmFailed": 0
+  },
+  "c1": {
+    "rowsWrittenPerWrite": {
+      "beforeTargets": [
+        {
+          "rows": 9,
+          "deltasBefore": 1,
+          "deltasAfter": 2
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 2,
+          "deltasAfter": 3
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 3,
+          "deltasAfter": 4
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 4,
+          "deltasAfter": 5
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 5,
+          "deltasAfter": 6
+        }
+      ],
+      "after": "not measured (D-81: run 1's stand)"
+    },
+    "pushTargets": 0,
+    "layout": "pull",
+    "lineageDigest": "33211ee466105de8895ae491202e0bf33d1dcbcc1d9b001eda7a20ab60a09181"
+  },
+  "rows": {
+    "sampledCounters": "inspect rows.written: per-instance in-memory counters, reset on eviction",
+    "analytics": {
+      "source": "GraphQL Analytics API durableObjectsPeriodicGroups.sum.rowsWritten, the run's namespaces, whole minutes, lags minutes",
+      "atDriveEnd": 820623
+    },
+    "sampledTargets": 20,
+    "noiseOnly": {
+      "sampled": 20,
+      "sameInstance": 20,
+      "rowsPerTarget": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "ms": 55000
+    },
+    "perRatesWritePerTarget": {
+      "sameInstance": 20,
+      "mean": 4,
+      "min": 4,
+      "max": 4
+    },
+    "sourceAtWarm": 30392,
+    "perTargetAtWarm": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "perTargetAtEnd": {
+      "mean": 8,
+      "min": 8,
+      "max": 8
+    },
+    "sourceAtEnd": 1334,
+    "bootRows": 73,
+    "allTargetsAtEnd": 819434
+  },
+  "teardown": {
+    "deleted": 2,
+    "warnings": 1,
+    "bucketObjectsDeleted": 140,
+    "workersLeft": 0,
+    "bucketsLeft": 0,
+    "doNamespacesLeft": 0,
+    "queuesLeft": 0
+  },
+  "outcome": "ok",
+  "teardownClean": true,
+  "usage": {
+    "note": "GraphQL Analytics API, account-level datasets, one minute window around the run; an answer carrying any error is a failed read, never partial totals. R2 classes per https://developers.cloudflare.com/r2/pricing/ (DeleteObject, DeleteBucket and AbortMultipartUpload are free).",
+    "window": {
+      "s": "2026-12-09T16:13:00Z",
+      "e": "2026-12-09T16:35:00Z"
+    },
+    "namespaces": {
+      "matched": 2,
+      "perNamespace": {
+        "System": {
+          "rowsWritten": 8,
+          "rowsRead": 5,
+          "activeS": 0,
+          "requests": 1,
+          "errors": 0
+        },
+        "Shard": {
+          "rowsWritten": 850786,
+          "rowsRead": 6269450,
+          "activeS": 35467,
+          "requests": 281960,
+          "errors": 3
+        }
+      }
+    },
+    "rowsWrittenPerMinute": [
+      {
+        "minute": 1,
+        "rows": 141
+      },
+      {
+        "minute": 2,
+        "rows": 32479
+      },
+      {
+        "minute": 3,
+        "rows": 64442
+      },
+      {
+        "minute": 4,
+        "rows": 64448
+      },
+      {
+        "minute": 5,
+        "rows": 63609
+      },
+      {
+        "minute": 6,
+        "rows": 64296
+      },
+      {
+        "minute": 7,
+        "rows": 64606
+      },
+      {
+        "minute": 8,
+        "rows": 63834
+      },
+      {
+        "minute": 9,
+        "rows": 64144
+      },
+      {
+        "minute": 10,
+        "rows": 66017
+      },
+      {
+        "minute": 11,
+        "rows": 64679
+      },
+      {
+        "minute": 12,
+        "rows": 65293
+      },
+      {
+        "minute": 13,
+        "rows": 63302
+      },
+      {
+        "minute": 14,
+        "rows": 27326
+      },
+      {
+        "minute": 15,
+        "rows": 0
+      },
+      {
+        "minute": 16,
+        "rows": 472
+      },
+      {
+        "minute": 17,
+        "rows": 80971
+      },
+      {
+        "minute": 18,
+        "rows": 735
+      }
+    ],
+    "doRequests": 281961,
+    "doErrors": 3,
+    "activeS": 35467,
+    "gbS": 4433,
+    "rowsWritten": 850794,
+    "rowsRead": 6269455,
+    "workerRequests": 0,
+    "workerSubrequests": 0,
+    "r2": {
+      "classA": 291,
+      "classB": 4143,
+      "free": 41,
+      "unknown": 0,
+      "byAction": {
+        "PutObject": 289,
+        "DeleteObject": 40,
+        "GetObject": 4132,
+        "HeadObject": 8,
+        "PutBucket": 1,
+        "ListObjects": 1,
+        "HeadBucket": 3,
+        "DeleteBucket": 1
+      }
+    },
+    "usdListPrice": 0.96
+  },
+  "ok": true,
+  "endedAt": "2026-12-09T16:36:04.750Z",
+  "logDigest": "8da3b74a25210dfd039149f0a0c0326ed7d2fe813c43e7fbaaa8d0bdbf7226b6"
+}

@@ -1,0 +1,263 @@
+{
+  "tag": "replicated-rr2",
+  "mode": "run",
+  "params": {
+    "TARGETS": 10000,
+    "SUBS": 100,
+    "WRITES": 4,
+    "WRITE_GAP_MS": 45000,
+    "ACTIVE_MS": 5000,
+    "NOISE_MS": 1000,
+    "POLL_CHUNK": 200,
+    "NOISE_ONLY_MS": 55000
+  },
+  "startedAt": "2026-12-09T15:35:00.345Z",
+  "account": {
+    "before": {
+      "totals": {
+        "workers": 28,
+        "r2Buckets": 9,
+        "doNamespaces": 17,
+        "queues": 6
+      },
+      "run": {
+        "workers": 0,
+        "r2Buckets": 0,
+        "doNamespaces": 0,
+        "queues": 0
+      }
+    },
+    "after": {
+      "totals": {
+        "workers": 28,
+        "r2Buckets": 9,
+        "doNamespaces": 17,
+        "queues": 6
+      },
+      "run": {
+        "workers": 0,
+        "r2Buckets": 0,
+        "doNamespaces": 0,
+        "queues": 0
+      }
+    }
+  },
+  "deploy": {
+    "replicas": {
+      "layout": "pull",
+      "fresh": true,
+      "reason": "new environment (no replicated table deployed: registry)",
+      "bucket": "ember-bench-rr2-r84c21-replicas",
+      "created": true
+    }
+  },
+  "namespaces": {
+    "count": 2,
+    "labels": [
+      "System",
+      "Shard"
+    ]
+  },
+  "gate": {
+    "rows": 256809,
+    "waitedMs": 375075,
+    "analyticsErrors": 0,
+    "needed": 182500
+  },
+  "timeline": {
+    "warmMs": 672059,
+    "driveStartMs": 1150124,
+    "noiseOnlyStartMs": 1158123,
+    "writesMs": [
+      1213642,
+      1258833
+    ],
+    "driveEndMs": 1276162
+  },
+  "budget": {
+    "driveMs": 470000,
+    "polls": 4700,
+    "failedReads": 23500,
+    "rowsWritten": 1000000,
+    "used": {
+      "driveMs": 126039,
+      "polls": 1000,
+      "failedReads": 0
+    },
+    "rowChecks": [
+      {
+        "atMs": 62430,
+        "targetMean": 0,
+        "source": 475,
+        "now": 737775,
+        "projected": 737775,
+        "analytics": 336503,
+        "watchProjected": 737775
+      },
+      {
+        "atMs": 125604,
+        "targetMean": 8,
+        "source": 1005,
+        "now": 819105,
+        "projected": 865497,
+        "analytics": 676522,
+        "watchProjected": 2234127
+      }
+    ],
+    "stopped": "projected rows written 2234127 pass 1000000"
+  },
+  "teardown": {
+    "deleted": 2,
+    "warnings": 1,
+    "bucketObjectsDeleted": 111,
+    "workersLeft": 0,
+    "bucketsLeft": 0,
+    "doNamespacesLeft": 0,
+    "queuesLeft": 0
+  },
+  "outcome": "stopped",
+  "error": "budget stop: projected rows written 2234127 pass 1000000",
+  "teardownClean": true,
+  "usage": {
+    "note": "GraphQL Analytics API, account-level datasets, one minute window around the run; an answer carrying any error is a failed read, never partial totals. R2 classes per https://developers.cloudflare.com/r2/pricing/ (DeleteObject, DeleteBucket and AbortMultipartUpload are free).",
+    "window": {
+      "s": "2026-12-09T15:34:00Z",
+      "e": "2026-12-09T15:58:00Z"
+    },
+    "namespaces": {
+      "matched": 2,
+      "perNamespace": {
+        "System": {
+          "rowsWritten": 8,
+          "rowsRead": 5,
+          "activeS": 0,
+          "requests": 1,
+          "errors": 0
+        },
+        "Shard": {
+          "rowsWritten": 828669,
+          "rowsRead": 5006623,
+          "activeS": 28161,
+          "requests": 217284,
+          "errors": 3
+        }
+      }
+    },
+    "rowsWrittenPerMinute": [
+      {
+        "minute": 0,
+        "rows": 141
+      },
+      {
+        "minute": 1,
+        "rows": 11621
+      },
+      {
+        "minute": 2,
+        "rows": 65754
+      },
+      {
+        "minute": 3,
+        "rows": 66883
+      },
+      {
+        "minute": 4,
+        "rows": 66813
+      },
+      {
+        "minute": 5,
+        "rows": 63017
+      },
+      {
+        "minute": 6,
+        "rows": 67064
+      },
+      {
+        "minute": 7,
+        "rows": 66806
+      },
+      {
+        "minute": 8,
+        "rows": 65060
+      },
+      {
+        "minute": 9,
+        "rows": 65155
+      },
+      {
+        "minute": 10,
+        "rows": 65769
+      },
+      {
+        "minute": 11,
+        "rows": 66238
+      },
+      {
+        "minute": 12,
+        "rows": 66048
+      },
+      {
+        "minute": 13,
+        "rows": 10420
+      },
+      {
+        "minute": 14,
+        "rows": 0
+      },
+      {
+        "minute": 15,
+        "rows": 0
+      },
+      {
+        "minute": 16,
+        "rows": 0
+      },
+      {
+        "minute": 17,
+        "rows": 0
+      },
+      {
+        "minute": 18,
+        "rows": 0
+      },
+      {
+        "minute": 19,
+        "rows": 508
+      },
+      {
+        "minute": 20,
+        "rows": 80885
+      },
+      {
+        "minute": 21,
+        "rows": 495
+      }
+    ],
+    "doRequests": 217285,
+    "doErrors": 3,
+    "activeS": 28161,
+    "gbS": 3520,
+    "rowsWritten": 828677,
+    "rowsRead": 5006628,
+    "workerRequests": 0,
+    "workerSubrequests": 0,
+    "r2": {
+      "classA": 227,
+      "classB": 4899,
+      "free": 24,
+      "unknown": 0,
+      "byAction": {
+        "PutObject": 226,
+        "DeleteObject": 24,
+        "GetObject": 4889,
+        "HeadObject": 8,
+        "PutBucket": 1,
+        "HeadBucket": 2
+      }
+    },
+    "usdListPrice": 0.91
+  },
+  "ok": false,
+  "endedAt": "2026-12-09T15:58:41.356Z",
+  "logDigest": "4ac70be97bc2734a2b03389a0c3848d7952323f41a43c50778b7e79176153a28"
+}

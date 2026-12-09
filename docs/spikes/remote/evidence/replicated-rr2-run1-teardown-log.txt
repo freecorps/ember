@@ -1,0 +1,5 @@
+[2026-12-09T14:01:52.860Z]   destroy   deleted worker ember-bench-rr2-r84c21
+[2026-12-09T14:01:52.860Z]   destroy   deleted registry catalog of bench-rr2/r84c21 (0 shard rows)
+[2026-12-09T14:01:52.860Z]   destroy   warning: bucket ember-bench-rr2-r84c21-replicas was kept (The bucket you tried to delete (ember-bench-rr2-r84c21-replicas) is not empty (account <id>).): empty it, then delete it
+[2026-12-09T14:06:11.619Z] replicas bucket: 253 objects deleted, 0 left; bucket DELETE ok
+[2026-12-09T14:06:12.789Z] teardown {"deleted":2,"warnings":1,"bucketObjectsDeleted":253,"workersLeft":0,"bucketsLeft":0,"doNamespacesLeft":0,"queuesLeft":0} account after (counts) {"workers":28,"r2Buckets":9,"doNamespaces":17,"queues":6}

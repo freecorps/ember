@@ -1,0 +1,44 @@
+{
+  "tag": "replicated-rr2-teardown",
+  "mode": "teardown",
+  "params": {
+    "TARGETS": 10000,
+    "SUBS": 100,
+    "WRITES": 5,
+    "WRITE_GAP_MS": 45000,
+    "ACTIVE_MS": 5000,
+    "NOISE_MS": 1000,
+    "POLL_CHUNK": 500,
+    "NOISE_ONLY_MS": 55000
+  },
+  "startedAt": "2026-12-09T14:01:27.140Z",
+  "teardown": {
+    "deleted": 2,
+    "warnings": 1,
+    "bucketObjectsDeleted": 253,
+    "workersLeft": 0,
+    "bucketsLeft": 0,
+    "doNamespacesLeft": 0,
+    "queuesLeft": 0
+  },
+  "account": {
+    "after": {
+      "totals": {
+        "workers": 28,
+        "r2Buckets": 9,
+        "doNamespaces": 17,
+        "queues": 6
+      },
+      "run": {
+        "workers": 0,
+        "r2Buckets": 0,
+        "doNamespaces": 0,
+        "queues": 0
+      }
+    }
+  },
+  "ok": true,
+  "endedAt": "2026-12-09T14:06:12.789Z",
+  "logDigest": "92a74a89f64ef7932de02e684f87f73340ff1a070c78eb966d64c9a2f4989e45",
+  "note": "The teardown mode, run by hand a minute after the run's own teardown failed (an expired token). Written by the script of that time to replicated-rr2.json, moved here and scrubbed (the account id in R2's 'bucket not empty' message, now <id>); logDigest recomputed over the scrubbed log."
+}
