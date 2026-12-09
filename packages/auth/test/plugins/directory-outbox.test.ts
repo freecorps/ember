@@ -6,7 +6,10 @@
  */
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { expect, it, vi } from "vitest";
-import { directoryOutboxAlarms, SHARD } from "./worker.ts";
+import { importPlaceKey, place } from "../../src/routing.ts";
+import { uncountedAuthStub } from "../../src/stub.ts";
+import type { AuthRpc } from "../../src/worker.ts";
+import { directoryOutboxAlarms, HOOK_ALARM_GATE, HOOK_PLACE_KEY, hookAlarms, hookEvents, SHARD } from "./worker.ts";
 
 it.each([
   ["emberAuth", "AUTH_SHARDS_OUTBOX"],
@@ -37,4 +40,55 @@ it.each([
   expect(first.at).not.toBeNull();
   expect(first.at!).toBeLessThanOrEqual(first.endedAt + 1000);
   await vi.waitFor(async () => expect(await runInDurableObject(stub, (_i, state: DurableObjectState) => state.storage.sql.exec(`SELECT COUNT(*) AS n FROM _ember_outbox`).one().n)).toBe(0), { timeout: 5000 });
+});
+
+/**
+ * Gitar r4853775695: a profile hook that sets no alarm, run by a user change while the directory's alarm awaits D's
+ * check, must not cost the directory its re-arm at the end of the handler. A guard: in workerd `getAlarm()` answers
+ * null as a handler starts (measured), so the running alarm's record is null and the hook's old write to it changed
+ * nothing; this passes with or without the fix, which makes the record the alarm's alone.
+ */
+it("a user change while the directory's alarm awaits keeps its re-arm, when the hook sets no alarm", async () => {
+  const stub = (k: number) => uncountedAuthStub<AuthRpc & DurableObjectStub>(env as unknown as Record<string, unknown>, "AUTH_SHARDS_HOOK", "auth", { shard: k });
+  const key = await importPlaceKey(HOOK_PLACE_KEY);
+  let email = "";
+  do email = `hook-${crypto.randomUUID()}@example.com`;
+  while ((await place(key, `email:${email}`)) % 2 !== 0);
+  // A timed-out pending entry at shard 0 whose home is shard 1: D's check asks shard 1, which the gate holds.
+  let release!: () => void;
+  const gate = { started: false, wait: new Promise<void>((r) => (release = r)) };
+  (globalThis as unknown as Record<symbol, unknown>)[HOOK_ALARM_GATE] = gate;
+  try {
+    hookAlarms.length = 0;
+    hookEvents.length = 0;
+    await runInDurableObject(stub(0), async (_i, state: DurableObjectState) => {
+      state.storage.sql.exec(`INSERT INTO "_ember_auth_dir" ("kind", "key", "home", "owner", "state", "req", "disputed", "at") VALUES ('email', 'held@example.com', 1, NULL, 1, 'rgate', 0, ?)`, Date.now() - 60_000);
+      await state.storage.setAlarm(Date.now());
+    });
+    // Workerd fires the alarm on its own.
+    await vi.waitFor(() => expect(gate.started).toBe(true), { timeout: 5000 });
+    // A sign-up on shard 0 (its email's directory shard: no reserve) while the alarm waits: the hook runs.
+    const res = await stub(0).handle(
+      new Request("http://localhost/api/auth/sign-up/email", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "http://localhost", "x-ember-auth-shard": "0" },
+        body: JSON.stringify({ email, password: "password-123456", name: "Hook" }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(hookEvents).toEqual(["create"]);
+    release();
+    await vi.waitFor(() => expect(hookAlarms.length).toBeGreaterThan(0), { timeout: 5000 });
+    // The entry was answered (free), and the directory armed its next time (the daily audit). Inside the handler
+    // `getAlarm()` still names the running alarm (past) unless something set another: that one workerd clears on return.
+    expect(await runInDurableObject(stub(0), (_i, state: DurableObjectState) => state.storage.sql.exec(`SELECT 1 FROM "_ember_auth_dir" WHERE "key" = 'held@example.com'`).toArray())).toEqual([]);
+    // The handler the hook ran in (workerd may run another one around it).
+    const left = hookAlarms.find((a) => a.hooked)!;
+    expect(left, JSON.stringify(hookAlarms)).toBeDefined();
+    expect(left.at, "the alarm the handler leaves is a re-arm, not the running one").not.toBeNull();
+    expect(left.at!).toBeGreaterThan(left.endedAt + 3_600_000);
+  } finally {
+    release();
+    delete (globalThis as unknown as Record<symbol, unknown>)[HOOK_ALARM_GATE];
+  }
 });

@@ -574,15 +574,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       };
       const onUserChange = settings.onUserChange;
       // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync.
-      // The hook may set the alarm (the runtime's outbox does): while the directory's alarm runs, the running alarm's
-      // time is then no longer the stored one's, even when both name the same millisecond (review A-2).
-      const sync: ProfileSyncHook | undefined = onUserChange && (async (event, user, c) => {
-        try {
-          return await onUserChange(event, withoutHidden(user, this.hiddenUser), c);
-        } finally {
-          if (this.#runningAlarm !== undefined) this.#runningAlarm = null;
-        }
-      });
+      const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), c));
       const baseURL = baseURLOf(env);
       // The jwks names, set as soon as the options resolve: `onCreate` never reads `this.options` itself. Only an insert
       // calls it, through the adapter `betterAuth()` builds below, so it is set by then; were it not, the note is skipped
@@ -659,7 +651,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (cur === null || stale || cur > at) await this.ctx.storage.setAlarm(Math.max(at, Date.now()));
     }
 
-    /** While the alarm handler runs: the time of the alarm it runs for (undefined otherwise). */
+    /**
+     * While the alarm handler runs: the time of the alarm it runs for (undefined otherwise). The alarm's alone: set as it
+     * starts, cleared as it ends. A hook that runs meanwhile (a user change's `onUserChange`) does not touch it: one that
+     * sets no alarm must leave the running one recognisable, or the directory's re-arm is lost (Gitar r4853775695).
+     */
     #runningAlarm: number | null | undefined = undefined;
 
     /** The keys a request's body names (§4.2's pre-reservation, c2-1), on an Auth shard only. */

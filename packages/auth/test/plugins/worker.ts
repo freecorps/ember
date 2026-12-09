@@ -51,6 +51,35 @@ const recording = <C extends abstract new (...args: any[]) => { ctx: DurableObje
 export const ShardsOutboxAuth = recording(shardsOutbox.wrap(shardsOutboxAuth.Auth) as unknown as abstract new (...args: any[]) => { ctx: DurableObjectState }) as unknown as typeof shardsOutboxAuth.Auth;
 export const ShardsOutboxLazyAuth = recording(shardsOutbox.wrap(shardsOutboxLazy.Auth) as unknown as abstract new (...args: any[]) => { ctx: DurableObjectState }) as unknown as typeof shardsOutboxLazy.Auth;
 
+/**
+ * Gitar r4853775695: Auth shards (N = 2) whose profile hook records the change and never sets the alarm (an app's own
+ * hook, or the outbox's while it is disabled). A test holds the home's `queryKey` (`globalThis[HOOK_ALARM_GATE]`) so
+ * shard 0's alarm waits in D's check while a user change on shard 0 runs the hook; the alarm each handler leaves is
+ * recorded at its end (`hookAlarms`).
+ */
+export const HOOK_ALARM_GATE = Symbol.for("ember.test.hookAlarmGate");
+export const HOOK_PLACE_KEY = "5a".repeat(32);
+export const hookEvents: string[] = [];
+export const hookAlarms: Array<{ at: number | null; endedAt: number; hooked: boolean }> = [];
+const gateOf = () => (globalThis as unknown as Record<symbol, { started: boolean; wait: Promise<void> } | undefined>)[HOOK_ALARM_GATE];
+const shardsHook = emberAuth({ emailAndPassword: { enabled: true }, baseURL: "http://localhost", trustedOrigins: ["http://localhost"] }, withTestShards({ project: "plug-hook", binding: "AUTH_SHARDS_HOOK", onUserChange: (event) => void hookEvents.push(event) }, { shards: 2, placeKey: HOOK_PLACE_KEY }));
+export class ShardsHookAuth extends shardsHook.Auth {
+  override async queryKey(m: Parameters<InstanceType<typeof shardsHook.Auth>["queryKey"]>[0]) {
+    const gate = gateOf();
+    if (gate) {
+      gate.started = true;
+      await gate.wait;
+    }
+    return super.queryKey(m);
+  }
+  /** Records the alarm each handler leaves, and whether the hook ran during it. */
+  override async alarm(info?: AlarmInvocationInfo): Promise<void> {
+    const events = hookEvents.length;
+    await (super.alarm as (i?: AlarmInvocationInfo) => Promise<void>).call(this, info);
+    hookAlarms.push({ at: await this.ctx.storage.getAlarm(), endedAt: Date.now(), hooked: hookEvents.length > events });
+  }
+}
+
 const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);
 
