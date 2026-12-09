@@ -89,6 +89,8 @@ export const MODEL_PATHS = [
   /^packages\/server\/src\/directory\.ts$/,
   /^packages\/runtime\/src\/shard\.ts$/,
   /^packages\/runtime\/src\/replicated\.ts$/,
+  // Slice 7a′1: G describes the shard's side of the reports (the bucket's is directory.ts, the calls shard.ts).
+  /^packages\/runtime\/src\/directory-report\.ts$/,
 ];
 
 /**
