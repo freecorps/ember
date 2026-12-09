@@ -7,11 +7,16 @@
 // refinement new / reset, its acknowledgement, the `root-reset-evidence:` loss, the rebuild's progress over the buckets
 // and the buckets' evidence, `restores_lost`); the registry (the recorded `root_do_id`: absent / an identity; bound, or
 // unbound in the born jobs: the fresh `ember dev` state of Z2, local only); `global:main` (the identity it remembers, one
-// call in flight, and its refinement answer fixed per job: no reset evidence / reset evidence, Z3); a reader (one
+// call in flight, whether that call is `migrate`'s `adopt` (a non-born fresh environment's only source of the layout),
+// and its refinement answer fixed per job: no reset evidence / reset evidence, Z3); a reader (one
 // occupancy read, a deciding call that carries a `buckets` record, and admin reads, which never decide or write, Y1).
 //
 // Identities are small numbers: the first root is 1, a root recreated after the wipe is 2. The bucketed layout is the
-// only one modeled (a `global` environment's root holds no occupancy; its Y10 path is a workerd test).
+// only one modeled (a `global` environment's root holds no occupancy; its Y10 path is a workerd test). As the code: a
+// reset re-adopts the layout, a `new` adopts it only when born (K6) or by `adopt`, a root without a layout answers a
+// bucket `adopted: false` (the bucket retries) and refuses a reader, and a bucket carrying an older identity, or
+// re-asserting rows it holds, to a root without a layout makes it re-adopt (m2; the secret and the registry always agree
+// here: the mismatch is a workerd test).
 //
 // Faults (each at most once): the root's storage wiped (every in-flight call fails), a root crash (a check in flight
 // is lost: `boot_check = pending` is read as empty at the next call, M4), the registry read failing (rule 4), a root
@@ -32,7 +37,8 @@
 //
 // Seeded bugs (catalog §12.1 list): 10, 11, 13, 14, 24, 26, 32, 33, and one per guard the boot check relies on (gotcha
 // 11): "admin-decides" (Y1), "no-single-flight" (I6), "registry-failure-as-none" (rule 4, AA4), "conservative-no-loss"
-// (M3: the conservative path records a loss).
+// (M3: the conservative path records a loss), "m2-no-layout" (B1 of review A on #379: m2 on a root without a layout
+// only sets restores_lost, so a wrong `new` is never repaired).
 //
 // Bounds (S): one registration waiting per bucket (two under bug 11, whose second one is the point), one `global:main`
 // call, one occupancy read, each fault once; b0 and b1 are symmetric (the canonical state is the smaller of a state and
@@ -47,7 +53,7 @@ export interface A2Scenario {
   /** `global:main`'s answer to the refinement: a restore trace (reset evidence, Z3). */
   gmEvidence: boolean;
 }
-export type A2Bug = 10 | 11 | 13 | 14 | 24 | 26 | 32 | 33 | "admin-decides" | "no-single-flight" | "registry-failure-as-none" | "conservative-no-loss";
+export type A2Bug = 10 | 11 | 13 | 14 | 24 | 26 | 32 | 33 | "admin-decides" | "no-single-flight" | "registry-failure-as-none" | "conservative-no-loss" | "m2-no-layout";
 
 // The root.
 const R_ST = 0; // 0 empty, 1 present
@@ -85,7 +91,8 @@ const RD = 31; // occupancy read: 0 idle, 1 in flight, 2 done
 const FAULT = 32; // bits: 1 wipe, 2 crash, 4 registry failure, 8 row loss
 const EXEMPT = 33; // I9's residuals: 1 a `new` after a wipe (m2 corrects it), 2 a lost occupancy row (V1)
 const GH = 34; // ghosts (two bytes)
-const LEN = 36;
+const GM_ADOPT = 36; // global:main's one call is `migrate`'s `adopt` (a non-born fresh environment: the layout's only source): 1 owed, 2 answered (the secret exists from then on)
+const LEN = 37;
 
 const G_EARLY = 1;
 const G_V8 = 2;
@@ -122,6 +129,8 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
   const carried = (s: State, c: Caller) => (c < 2 ? s[at(c, B_MID)]! : c === 2 ? s[GM_MID]! : 0);
   const lossy = (s: State) => ((s[R_LOSS] === 1 || s[R_LOSS] === 2) && s[R_ACK] === 0) || s[R_EVL] === 1 || s[R_EVL] === 2;
   const wiped = (s: State) => (s[FAULT]! & WIPE) !== 0;
+  /** The layout secret is bound: always, except in a non-born fresh environment until `adopt` was answered. */
+  const secret = (s: State) => s[GM_ADOPT] !== 1;
   /** Every call in flight fails (a wipe or a crash): its caller retries later. */
   const failCalls = (n: State) => {
     for (const i of [0, 1]) n[at(i, B_FL)] = 0;
@@ -138,11 +147,18 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
     n[R_REB] = 0;
     n[R_EVB] = 0;
   };
-  /** The reset path on a decided root (m2, Z3). */
-  const resetPath = (n: State) => {
+  /**
+   * The reset path on a decided root (m2, Z3). A root without a layout re-adopts the record a bucket carries (a bucket
+   * only remembers a root that adopted, so one existed; the secret and the registry agree here): the reset's adoption.
+   * `global:main`'s call on such a root only loses the restore records (Y10).
+   */
+  const resetPath = (n: State, c: Caller) => {
     if (!wiped(n)) ghost(n, G_FALSE_RESET);
     n[R_RL] = 1;
-    if (n[R_LAY] !== 1) return;
+    if (n[R_LAY] !== 1) {
+      if (c >= 2 || bug("m2-no-layout")) return;
+      n[R_LAY] = 1;
+    }
     if (n[R_LOSS] === 0) newLoss(n, false);
     else if (n[R_CONS] === 1 && n[R_REF] !== 2) {
       n[R_REF] = 2;
@@ -174,7 +190,8 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
     if (n[R_BC] === 3) ghost(n, G_I6); // a second decision in one storage lifetime
     n[R_BC] = 3;
     n[R_REAL] = 1;
-    n[R_LAY] = 1;
+    // A reset re-adopts the secret's record; a `new` adopts it only when born (K6): otherwise `adopt` is the only source.
+    if (v !== "new" || sc.born) n[R_LAY] = 1;
     if (v === "new") {
       if (sc.born && !unbound && regOther) ghost(n, G_RULE2);
       if (wiped(n)) n[EXEMPT] = n[EXEMPT]! | 1;
@@ -193,12 +210,32 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
     const other = c !== 3 && m !== 0 && (bug(26) ? true : m !== own);
     // Evidence the refinement did not see, on an acknowledged conservative loss not already refined `reset` (Z3).
     const unseen = n[R_CONS] === 1 && n[R_ACK] === 1 && n[R_REF] !== 2;
-    if (other && !bug(24)) resetPath(n);
+    // A re-assertion carries rows the bucket holds: to a root without a layout, proof a bucketed root existed even when
+    // the bucket remembers no identity (AA5), so it takes the same re-adoption.
+    const heldNoLayout = c < 2 && n[at(c, B_FL)] === 2 && n[R_LAY] !== 1;
+    if ((other || heldNoLayout) && !bug(24)) resetPath(n, c);
     if (c !== 3 && m !== 0 && m !== own) {
       if (n[R_LOSS] === 0) ghost(n, G_M2);
       if (unseen && n[R_EVL] === 0) ghost(n, G_Z3);
     }
-    if (c < 2) {
+    if (c === 2 && n[GM_ADOPT] === 1) {
+      n[R_LAY] = 1; // `adopt`: the record, on a decided root; the deploy binds the secret from then on
+      n[GM_ADOPT] = 2;
+    }
+    // Any other bucket call to a root without a layout, under the root's own matching secret: a non-born secret exists
+    // only once `adopt` was answered, a born root adopts it when it decides, so the root lost it (a wipe before any bucket
+    // held rows, global:main remembering nothing). Rule 4's conservative loss with the re-adoption.
+    if (c < 2 && n[R_LAY] !== 1 && secret(n) && !bug("m2-no-layout")) {
+      if (!wiped(n)) ghost(n, G_FALSE_RESET);
+      n[R_LAY] = 1;
+      n[R_RL] = 1;
+      if (n[R_LOSS] === 0) newLoss(n, true);
+    }
+    if (c < 2 && n[R_LAY] !== 1) {
+      // A root without a layout answers `adopted: false`: the bucket records nothing and its writes retry.
+      n[at(c, B_FL)] = 0;
+      n[at(c, B_MID)] = 0;
+    } else if (c < 2) {
       n[R_OCC] = n[R_OCC]! | (1 << c);
       n[at(c, B_RID)] = own;
       if (n[at(c, B_FL)] === 1) {
@@ -212,8 +249,9 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
       n[GM_FL] = 0;
       n[GM_MID] = 0;
     } else {
-      // The reader's merged read (I9): not lossy, so it must list every bucket holding rows (its residuals excepted).
-      if (!lossy(n) && n[EXEMPT] === 0) for (const i of [0, 1]) if (n[at(i, B_H)] === 1 && !((n[R_OCC]! >> i) & 1)) ghost(n, G_I9);
+      // The reader's merged read (I9): not lossy, so it must list every bucket holding rows (its residuals excepted). A
+      // root without a layout refuses it (`not-adopted`): the reader fails closed.
+      if (n[R_LAY] === 1 && !lossy(n) && n[EXEMPT] === 0) for (const i of [0, 1]) if (n[at(i, B_H)] === 1 && !((n[R_OCC]! >> i) & 1)) ghost(n, G_I9);
       n[RD] = 2;
     }
   };
@@ -235,7 +273,11 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
       const fl = s[at(i, B_FL)]!;
       // A second waiting registration only matters to bug 11 (with single flight it waits on the same first contact).
       if (!h && s[at(i, B_W)]! < (bug(11) ? 2 : 1)) add(`${me}:a registration arrives`, me, "progress", (n) => void (n[at(i, B_W)] = n[at(i, B_W)]! + 1));
-      if (!h && s[at(i, B_W)]! > 0 && fl === 0) {
+      // Before `adopt` (no secret: the bucket calls no root in the deploy's real order) a retry against a decided root
+      // without a layout gets the same `not-adopted` (a stutter, not progress): the first contact is sent again only once
+      // the root could answer otherwise. A registration left waiting for good still fails liveness.
+      const refusing = s[R_ST] === 1 && (s[R_BC] === 3 || s[R_BC] === 4) && s[R_LAY] !== 1 && !secret(s);
+      if (!h && s[at(i, B_W)]! > 0 && fl === 0 && !refusing) {
         add(`${me}:first contact`, me, "progress", (n) => {
           n[at(i, B_FL)] = 1;
           n[at(i, B_MID)] = n[at(i, B_RID)]!;
@@ -411,6 +453,7 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
                 s[R_OCC] = h;
               }
               if (root === "lost") s[FAULT] = WIPE;
+              if (root === "fresh" && !sc.born) s[GM_ADOPT] = 1;
               s[REG] = reg === 1 ? 1 : 0;
               s[REG_UNBOUND] = reg === 2 ? 1 : 0;
               s[GM] = gm;
@@ -461,7 +504,7 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
     show: (s) =>
       `root st ${s[R_ST]} id ${s[R_ID]} bc ${s[R_BC]} dec ${s[R_DEC]} real ${s[R_REAL]} lay ${s[R_LAY]} occ ${s[R_OCC]} loss ${s[R_LOSS]} cons ${s[R_CONS]} ref ${s[R_REF]} ack ${s[R_ACK]} evl ${s[R_EVL]} reb ${s[R_REB]} evb ${s[R_EVB]} rl ${s[R_RL]} | reg ${s[REG]}${s[REG_UNBOUND] ? " unbound" : ""} | ` +
       [0, 1].map((i) => `b${i} h ${s[at(i, B_H)]} rid ${s[at(i, B_RID)]} fl ${s[at(i, B_FL)]}/${s[at(i, B_MID)]} w ${s[at(i, B_W)]}`).join(" | ") +
-      ` | gm ${s[GM]} fl ${s[GM_FL]}/${s[GM_MID]} done ${s[GM_DONE]} | reader ${s[RD]} | faults ${s[FAULT]} exempt ${s[EXEMPT]} ghosts ${s[GH]! | (s[GH + 1]! << 8)}`,
+      ` | gm ${s[GM]} fl ${s[GM_FL]}/${s[GM_MID]} done ${s[GM_DONE]} | reader ${s[RD]} | faults ${s[FAULT]} exempt ${s[EXEMPT]} ghosts ${s[GH]! | (s[GH + 1]! << 8)}${["", " | gm adopts", " | adopted"][s[GM_ADOPT]!]}`,
     invariant(s) {
       const g = s[GH]! | (s[GH + 1]! << 8);
       if (g & G_EARLY) return "I6: the root answered a deciding call before deciding";
@@ -494,6 +537,7 @@ const VECTOR: ReadonlyArray<readonly [string, number]> = [
   ["b0 rows", 2], ["b0 root id", 3], ["b0 in flight", 3], ["b0 carried id", 3], ["b0 waiting", 3],
   ["b1 rows", 2], ["b1 root id", 3], ["b1 in flight", 3], ["b1 carried id", 3], ["b1 waiting", 3],
   ["gm root id", 3], ["gm in flight", 2], ["gm carried id", 3], ["gm called", 2], ["reader", 3], ["faults", 16], ["exempt", 4], ["ghosts lo", 256], ["ghosts hi", 16],
+  ["gm adopts", 3],
 ];
 
 /** `s` with b0 and b1 swapped: their records, and their bits in the occupancy, the rebuild and the checks started. */

@@ -39,6 +39,8 @@ describe("A2 seeded bugs (each must produce a counterexample within 30 s)", () =
     ["no-single-flight", /^I6: two decisions in one root storage lifetime$/],
     ["registry-failure-as-none", /^rule 2: a born root decided new while the registry recorded another identity$/],
     ["conservative-no-loss", /^I9: a read that was not lossy missed a bucket holding rows$/],
+    // B1 (Opus review A on #379): m2 on a root without a layout only sets restores_lost, so a wrong `new` is never repaired.
+    ["m2-no-layout", /^m2: a call with a different root_do_id did not take the reset path$/],
   ];
   test.each(BUGS)("bug %s", (bug, property) => {
     const t0 = performance.now();
