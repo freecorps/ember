@@ -864,14 +864,16 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
       await notice.getByText(/#333/).waitFor();
       expect(await page.getByText("No shard has reported yet.").count()).toBe(0);
       expect(await page.getByRole("table", { name: "Shards" }).count()).toBe(0);
-      // The `global` layout, rows or none: the list as before, no notice.
-      prod.directory("global");
-      clearCapabilities();
-      await page.reload();
-      await page.getByText("No shard has reported yet.").waitFor();
-      expect(await page.getByRole("status", { name: "Bucketed shard catalog" }).count()).toBe(0);
       expect(problems).toEqual([]);
       await close();
+      // The `global` layout with no row: the empty list as before, no notice.
+      prod.directory("global");
+      clearCapabilities();
+      const again = await open("#/p/chat/prod/shards");
+      await again.page.getByText("No shard has reported yet.").waitFor();
+      expect(await again.page.getByRole("status", { name: "Bucketed shard catalog" }).count()).toBe(0);
+      expect(again.problems).toEqual([]);
+      await again.close();
     } finally {
       prod.directory(null);
       clearCapabilities();
