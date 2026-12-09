@@ -17,6 +17,7 @@ import {
   ROUTE_KEY_HEADER,
   ROUTE_REDIRECT_HEADER,
   shardOf,
+  shardOfBucket,
   withRoutedShard,
   type AuthProbeKind,
   type AuthRoute,
@@ -416,7 +417,7 @@ async function withRouteCookies(host: RouteHost, r: Routed, res: Response, shard
   const home = token === null ? undefined : bucketOfTag(token);
   if (home !== undefined) {
     const persists = !forget && /;\s*(?:max-age|expires)=/i.test(tokenCookie!);
-    headers.append("set-cookie", `${name("auth_home")}=${await cookieValue(key, "home", home % host.n, host.n)}; ${attrs}${persists ? `; Max-Age=${HOME_MAX_AGE}` : ""}`);
+    headers.append("set-cookie", `${name("auth_home")}=${await cookieValue(key, "home", shardOfBucket(home, host.n), host.n)}; ${attrs}${persists ? `; Max-Age=${HOME_MAX_AGE}` : ""}`);
   } else if (flow && r.drawn) headers.append("set-cookie", `${name("auth_home")}=${await cookieValue(key, "home", shard, host.n)}; ${attrs}`);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }

@@ -439,6 +439,19 @@ describe("route cookies (§3.1 step 4, gotcha 15, RB12)", () => {
     expect(r2.headers.getSetCookie().some((s) => s.includes("auth_home"))).toBe(false);
   });
 
+  it("auth_home names the token's shard, not its bucket: bucket 7 at N = 4 is shard 3, and the next request reaches it (Mira r4861950105)", async () => {
+    const t = taggedRandom(7);
+    const w = world({ answer: () => new Response("{}", { headers: { "set-cookie": `acme.session_token=${t}.sig; Max-Age=604800; Path=/; HttpOnly` } }) });
+    const res = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/get-session`, { headers: { authorization: `Bearer ${t}` } }), "/get-session", {}, null);
+    expect(w.handled()).toEqual([3]);
+    const home = res.headers.getSetCookie().find((c) => c.startsWith("acme.auth_home="))!.split(";")[0]!;
+    expect(home).toMatch(/^acme\.auth_home=3\.[A-Za-z0-9_-]{22}$/);
+    // Read back: `/sign-in/anonymous` is keyed by the home hint alone, so only the cookie can name shard 3.
+    const next = world();
+    await routedFetch(next.host, new Request(`${ORIGIN}/api/auth/sign-in/anonymous`, { method: "POST", body: "{}", headers: { cookie: home, "content-type": "application/json" } }), "/sign-in/anonymous", {}, null);
+    expect(next.handled()).toEqual([3]);
+  });
+
   it("beside a browser-session session cookie (`dont_remember`), the home hint is a browser-session cookie too (gotcha 15)", async () => {
     const t = onShard(2);
     // Better Auth's answer to a sign-in with `rememberMe: false`: the session cookie without Max-Age, and `dont_remember`.
