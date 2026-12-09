@@ -141,7 +141,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
   const S2 = "2".repeat(64);
   type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending" };
   /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-check`), `protocol` in capabilities. */
-  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean }) {
+  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[] } | null; registry?: { since: number; acked: number } }) {
     const seen: string[] = [];
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
@@ -157,10 +157,12 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
           directory: { layout: o.status === "down" ? "global" : o.status.layout, protocol: o.protocol === undefined ? 1 : o.protocol },
         });
       if (url.pathname === "/api/_ember/shards" && o.listDown) return json({ ok: false, error: { code: "directory_unavailable", message: "the shard catalog could not be read" } }, 503);
-      if (url.pathname === "/api/_ember/shards") return json({ ok: true, shards: [{ shard: "org:a", kind: "org", key: "a", registeredAt: 1 }], next: null });
+      // A lossy catalog (#218 slice 5a′): 503 `directory_lossy` unless `lossy=ok`, which marks the page.
+      if (url.pathname === "/api/_ember/shards" && o.lossy && url.searchParams.get("lossy") !== "ok") return json({ ok: false, error: { code: "directory_lossy", message: "lossy" } }, 503);
+      if (url.pathname === "/api/_ember/shards") return json({ ok: true, shards: [{ shard: "org:a", kind: "org", key: "a", registeredAt: 1 }], next: null, ...(o.lossy ? { lossy: true } : {}) });
       if (url.pathname === "/api/_ember/shards/migration") {
         if (o.status === "down") return json({ ok: false, error: { code: "unavailable", message: "global:main could not be read" } }, 503);
-        return json({ ok: true, n: null, incarnation: null, dirDoId: null, maxRowid: 0, ...o.status });
+        return json({ ok: true, n: null, incarnation: null, dirDoId: null, maxRowid: 0, ...o.status, ...(o.losses !== undefined ? { losses: o.losses } : {}) });
       }
       if (url.pathname === "/api/_ember/preflight") {
         const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string } };
@@ -169,7 +171,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
       return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
     }) as typeof fetch;
     const lines: string[] = [];
-    const run = () => e2eeDeployGuard({ url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: fetchImpl, log: (l) => lines.push(l), catalog: async () => ["org:a"], directory: true, sleep: async () => {} });
+    const run = () => e2eeDeployGuard({ url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: fetchImpl, log: (l) => lines.push(l), catalog: async () => ["org:a"], directory: true, sleep: async () => {}, ...(o.registry ? { registryLosses: async () => o.registry! } : {}) });
     return { run, seen, lines };
   }
   const BUCKETS_OK = { status: { layout: "buckets", root: "decided" } as Status, extra: ["shards-occupancy-check"] };
@@ -198,6 +200,26 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     }
     const noSupport = await guarded({ ...BUCKETS_OK, protocol: null }).run();
     expect(noSupport.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/reports no bucket support/) }]);
+  });
+
+  it("a lossy catalog (#218 slice 5a′): read with lossy=ok when the runtime has shards-losses, never complete; the root's unacknowledged loss is a gap", async () => {
+    const lossy = guarded({ ...BUCKETS_OK, extra: [...BUCKETS_OK.extra, "shards-losses"], lossy: true, losses: { since: 1, acked: 0, rows: [] } });
+    const r = await lossy.run();
+    expect(lossy.seen).toContain("/api/_ember/shards?kinds=all&lossy=ok");
+    expect(r.complete).toBe(false);
+    expect(r.unchecked).toEqual([
+      { shard: "*", error: "the directory records loss 1, acknowledged up to 0: the catalog may miss shards" },
+      { shard: "*", error: expect.stringMatching(/^the bucketed catalog is lossy/) },
+    ]);
+    // Acknowledged: complete again; a runtime without the feature is never sent lossy=ok (its 503 is an unread catalog).
+    const acked = guarded({ ...BUCKETS_OK, extra: [...BUCKETS_OK.extra, "shards-losses"], losses: { since: 1, acked: 1, rows: [] } });
+    expect(await acked.run()).toMatchObject({ unchecked: [], complete: true });
+    // A loss the registry holds and the root was not sent yet still counts: readers take the maximum (review A on #365, m3).
+    const behind = guarded({ ...BUCKETS_OK, extra: [...BUCKETS_OK.extra, "shards-losses"], losses: { since: 1, acked: 1, rows: [] }, registry: { since: 2, acked: 1 } });
+    expect(await behind.run()).toMatchObject({ unchecked: [{ shard: "*", error: "the directory records loss 2, acknowledged up to 1: the catalog may miss shards" }], complete: false });
+    const old = guarded({ ...BUCKETS_OK, lossy: true });
+    expect((await old.run()).complete).toBe(false);
+    expect(old.seen.some((p) => p.includes("lossy="))).toBe(false);
   });
 
   it("an unreadable /shards/migration is never complete", async () => {

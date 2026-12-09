@@ -44,6 +44,8 @@ function runtime(legacy: string[]) {
     calls: [] as string[],
     /** Throws on the call whose label matches (once). */
     failOn: null as string | null,
+    /** The root's loss mirror (`POST /shards/losses`, registry bound: records carry their number, acks merge). */
+    losses: null as { since: number; acked: number; rows: Array<Record<string, unknown>> } | null,
   };
   const hash = (items: Array<{ shard: string; at: number }>) => {
     const h = new DocSetHash();
@@ -72,9 +74,27 @@ function runtime(legacy: string[]) {
       if (!s.rootRecord) return fail("verify:buckets", "not_adopted");
       return answer("verify:buckets", { ok: true, ...hash([...s.buckets].map(([shard, at]) => ({ shard, at }))), held: s.held, unoccupied: s.unoccupied, next: null, dirDoId: s.dirDoId, state: s.state });
     }
+    if (url.pathname === "/api/_ember/shards/losses") {
+      if (!s.rootRecord) return fail("losses", "not_adopted");
+      const l = (s.losses ??= { since: 0, acked: 0, rows: [] });
+      const rec = body.record as Record<string, unknown> | undefined;
+      if (rec) {
+        if (typeof rec.loss !== "number") return fail("losses:record", "registry_allocates");
+        // Keyed as the real root keys it: the number and the cause name one loss; anything else is a conflict.
+        const same = l.rows.find((r) => r.loss === rec.loss || r.cause === rec.cause);
+        if (same && (same.loss !== rec.loss || same.cause !== rec.cause)) return fail("losses:record", "loss_conflict");
+        if (!same) l.rows.push({ ...rec, ackFast: false });
+        l.since = Math.max(l.since, rec.loss);
+        return answer("losses:record", { ok: true, loss: rec.loss, since: l.since, acked: l.acked });
+      }
+      const ack = body.ack as { loss: number; fast?: boolean };
+      l.acked = Math.max(l.acked, ack.loss);
+      l.since = Math.max(l.since, ack.loss);
+      return answer("losses:ack", { ok: true, since: l.since, acked: l.acked });
+    }
     if (url.pathname !== "/api/_ember/shards/migration") throw new Error(`unexpected ${url.pathname}`);
     if (init?.method !== "POST") {
-      return answer("status", { ok: true, layout: s.rootRecord ? "buckets" : "global", n: s.rootRecord?.n ?? null, incarnation: s.rootRecord?.incarnation ?? null, root: "decided", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: s.state, keepLegacy: s.keep, moved: s.marker });
+      return answer("status", { ok: true, layout: s.rootRecord ? "buckets" : "global", n: s.rootRecord?.n ?? null, incarnation: s.rootRecord?.incarnation ?? null, root: "decided", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: s.state, keepLegacy: s.keep, moved: s.marker, ...(s.rootRecord ? { losses: s.losses } : {}) });
     }
     if (body.start) {
       if (s.rootRecord && s.rootRecord.incarnation !== body.incarnation) return fail("start", "bad_request", 400);
@@ -111,6 +131,7 @@ function runtime(legacy: string[]) {
       if (s.rootRecord && s.rootRecord.incarnation !== body.incarnation) return fail("abort", "bad_request", 400);
       s.rootRecord = null;
       s.state = null;
+      s.losses = null; // the runtime's root drops a `flip:` loss recorded before open with its record
       // The buckets in pages of 16 (the runtime's are 32): everything the copy wrote.
       const from = Number(body.from ?? 0);
       const end = Math.min(Number(body.n), from + 16);
@@ -298,6 +319,71 @@ describe("migrate, start to finish (§9.1)", () => {
     const losses = await w.reg.exec("SELECT loss, cause, kind, scope FROM dir_losses");
     expect(losses).toEqual([{ loss: 1, cause: `flip:${rec.incarnation}`, kind: "legacy", scope: "all" }]);
     expect((await w.reg.exec("SELECT dir_loss_since FROM environments"))[0]!.dir_loss_since).toBe(1);
+    // Mirrored to the root (slice 5a′, BB5): its `/shards` answers 503 directory_lossy until `ack-loss 1`.
+    expect(w.rt.s.losses).toMatchObject({ since: 1, acked: 0, rows: [{ loss: 1, cause: `flip:${rec.incarnation}`, kind: "legacy", scope: "all", gen: null }] });
+  });
+
+  it("lossy: the root's answer to the mirror is lost: the run stops before open, the re-run re-sends the same loss (one number, one row)", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.lossy = true;
+    w.rt.s.failOn = "losses:record";
+    await expect(w.run()).rejects.toThrow(/crash at losses:record/);
+    // §4.4: recorded before `open` (review A on #365, M1): the catalog is still closed.
+    expect((await w.record())!.step).toBe("verified");
+    expect(w.rt.s).toMatchObject({ state: "closed", marker: false });
+    expect(await w.reg.exec("SELECT loss FROM dir_losses")).toEqual([{ loss: 1 }]);
+    await w.run();
+    expect((await w.record())!.loss).toBe(1);
+    expect(await w.reg.exec("SELECT loss FROM dir_losses")).toEqual([{ loss: 1 }]);
+    expect(w.rt.s.losses).toMatchObject({ since: 1, rows: [{ loss: 1 }] });
+  });
+
+  it("review A on #365, M1: a lossy migration whose open answer is lost has its loss recorded, and the scrub refuses", async () => {
+    const { scrubFacts, scrubRefusals } = await import("../src/directory-losses.ts");
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.lossy = true;
+    w.rt.s.failOn = "open"; // the fake applies open, then throws: the answer is lost
+    await expect(w.run({ acceptQuarantined: true })).rejects.toThrow(/crash at open/);
+    expect(w.rt.s).toMatchObject({ state: "open" });
+    const rec = (await w.record())!;
+    expect(rec).toMatchObject({ step: "opening", loss: 1 });
+    // The loss was recorded, in the registry and the root, before the root opened.
+    expect(await w.reg.exec("SELECT loss, cause FROM dir_losses")).toEqual([{ loss: 1, cause: `flip:${rec.incarnation}` }]);
+    expect(w.rt.s.losses).toMatchObject({ since: 1, acked: 0, rows: [{ loss: 1, cause: `flip:${rec.incarnation}` }] });
+    // The scrub refuses while the migration is unfinished (no --accept-directory-loss past it) ...
+    await expect(scrubFacts(w.reg.exec, P, E, w.deps.admin)).rejects.toThrow(/a shard catalog migration is unfinished \(step opening\)/);
+    // ... and once it is finished, on the recorded loss.
+    await w.run({ acceptQuarantined: true });
+    const facts = await scrubFacts(w.reg.exec, P, E, w.deps.admin);
+    expect(scrubRefusals({ ...facts, catalog: ["org:a"] })).toEqual([`the directory recorded loss(es) 1 (flip:${rec.incarnation}): shards may be missing from the list, acknowledged or not`]);
+    // A lossy record without its `flip:` row (written by hand, or lost): refused, naming the re-run.
+    await w.reg.exec("DELETE FROM dir_losses");
+    w.rt.s.losses = null;
+    await expect(scrubFacts(w.reg.exec, P, E, w.deps.admin)).rejects.toThrow(/the catalog migration was lossy, but its loss \(flip:.*\) is not recorded: re-run `ember shards directory migrate`/);
+  });
+
+  it("lossy, then --abort before open: the `flip:` loss goes with the layout (registry and root), the environment is global again", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.lossy = true;
+    w.rt.s.failOn = "losses:record";
+    await expect(w.run()).rejects.toThrow(/crash at losses:record/);
+    expect(await w.reg.exec("SELECT dir_loss_since FROM environments")).toEqual([{ dir_loss_since: 1 }]);
+    await w.run({ abort: true });
+    expect(await w.reg.exec("SELECT loss FROM dir_losses")).toEqual([]);
+    expect(await w.reg.exec("SELECT dir_loss_since, dir_loss_acked FROM environments")).toEqual([{ dir_loss_since: 0, dir_loss_acked: 0 }]);
+    expect(w.rt.s.losses).toBeNull();
+    expect(await w.env()).toMatchObject({ layout: "global", incarnation: null });
+  });
+
+  it("lossy, seeded (V9): the root allocated losses before the registry was bound: they are adopted and the flip loss numbers above them", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.lossy = true;
+    w.rt.s.losses = { since: 4, acked: 3, rows: [{ loss: 4, cause: "bump:2", kind: "bump", scope: "all", gen: 2, at: 50, deployedAt: 60, ackFast: false }] };
+    await w.run();
+    expect((await w.record())!.loss).toBe(5);
+    expect(await w.reg.exec("SELECT loss, cause FROM dir_losses ORDER BY loss")).toEqual([{ loss: 4, cause: "bump:2" }, { loss: 5, cause: `flip:${(await w.record())!.incarnation}` }]);
+    expect(await w.reg.exec("SELECT dir_loss_since, dir_loss_acked FROM environments")).toEqual([{ dir_loss_since: 5, dir_loss_acked: 3 }]);
+    expect(w.rt.s.losses).toMatchObject({ since: 5, acked: 3 });
   });
 
   it("--keep-legacy reaches open; --drop-legacy clears it later (only once open)", async () => {

@@ -1,6 +1,8 @@
 // `ember deploy [--env] [--gradual N] [--dry-run]`; `--preflight` is preflight.ts.
 
 import { registryShards } from "../catalog.ts";
+import { registryLosses } from "../directory-losses.ts";
+import { readDirectoryEnv, type RegistryExec } from "../directory-registry.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -621,6 +623,16 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         // The registry's rows (keyset pages, sentinels dropped, catalog §6.2); the guard adds global:main and the
         // runtime's `kinds=all` stream itself, on the pinned version, warning (or failing closed) when it cannot be read.
         ...(reg ? { catalog: () => registryShards((sql, ...p) => reg.exec(sql, ...p), c.project, env.name) } : {}),
+        // A bucketed environment's registry losses, merged with the root's (§4.4; review A on #365, m3).
+        ...(reg
+          ? {
+              registryLosses: async () => {
+                const exec: RegistryExec = (sql, ...p) => reg.exec(sql, ...p);
+                const d = await readDirectoryEnv(exec, c.project, env.name);
+                return d?.layout === "buckets" && d.incarnation !== null ? registryLosses(exec, c.project, env.name, d.incarnation) : null;
+              },
+            }
+          : {}),
         // With a flag, the plans must come from this Worker (the URL can be any `--url`): the capabilities call must
         // answer as one of the script's active versions (Cloudflare API) and each shard is asked on that version.
         ...(relaxing.length ? { bind: { worker, versions: current.activeVersions.map((v) => v.version_id) } } : {}),
@@ -720,6 +732,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   const authJwks = localAuth && !(current.secrets ?? []).includes("EMBER_AUTH_JWKS");
   const { metadata, createdClasses } = buildMetadata({ ...input, ...draining, provisionedClasses: current.provisionedClasses });
   const plan = planDeploy({ worker, current, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
+  // Whether the deploy leaves the new version sharing traffic (a gradual split), not merely whether `--gradual` was
+  // passed: `planDeploy` deploys at 100% when it ignores the flag (a first deploy, an exports change, `--gradual 100`).
+  const splitDeploy = () => plan.steps.some((x) => x.kind === "deploy" && x.versions.length > 1);
   printPlan(plan, build, log, false);
   if (localAuth) log(`  auth: ${authUrl} (EMBER_AUTH_SECRET ${generated ? "generated now" : "kept from the previous deploy"})`);
   if (build.auth?.kind === "local" && build.auth.turnstile && !(current.secrets ?? []).includes("TURNSTILE_SECRET_KEY")) {
@@ -787,6 +802,10 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           return directoryStatus({ url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) }, opts.sleep ? { sleep: opts.sleep } : {});
         },
         shardNamespace: () => listShardNamespace(client, worker),
+        admin: async () => {
+          const base = await dirUrl();
+          return adminToken && base ? { url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) } : null;
+        },
         ...(opts.directory?.secretsOnly ? { secretsOnly: true } : {}),
         log,
       });
@@ -967,6 +986,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           recorded = true;
           // The namespace the instance went to (catalog §7.3, m4); a failure leaves it for the next deploy to record.
           await dir?.delivered().catch((err: unknown) => log(`  warning: the Worker's Shard namespace was not recorded (${(err as Error).message}); the next deploy records it`));
+          // A bucketed environment: the version's `dir_deployments` row and the root's loss re-send (#218 slice 5a′, BB5).
+          await dir?.recorded(versionId, { split: splitDeploy() });
           break;
       }
     }
@@ -977,6 +998,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       await registry
         .recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256 })
         .then(() => registry.databaseId && log(`  registry: recorded ${c.project}/${env.name} (the new version is live; a later step failed)`))
+        // The live version's `dir_deployments` row too (review A on #365, m4): it anchors a loss's holding period.
+        .then(() => dir?.recorded(versionId, { split: splitDeploy() }))
         .catch((err: unknown) => log(`  warning: the new version is live but the registry could not record it (${(err as Error).message}); the next deploy's schema rollback check will not know this schema`));
     }
     throw e;

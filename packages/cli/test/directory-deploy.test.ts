@@ -50,10 +50,13 @@ function world() {
   const caps: string[] = [];
   /** Called on every request before it is answered (a hook can land a "late" API step). */
   const hooks: Array<(path: string, init?: RequestInit) => void> = [];
+  /** The Worker's unpinned admin endpoints (the directory root's `/shards/migration` and `/shards/losses`); null: 503. */
+  const admin = { route: null as ((url: URL, init?: RequestInit) => Response) | null };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     for (const h of hooks) h(url.pathname, init);
     if (url.origin !== BASE) return cf.fetchImpl(input, init);
+    if (admin.route && url.pathname.startsWith("/api/_ember/shards/")) return admin.route(url, init);
     const pin = /^ember-chat-prod="([^"]+)"$/.exec(new Headers(init?.headers).get("cloudflare-workers-version-overrides") ?? "")?.[1];
     const bindings = (pin && (cf.versionsOf.get(W)?.get(pin) as Array<{ type: string; name: string; text?: string }> | undefined)) || null;
     if (!pin || !bindings) return new Response("{}", { status: 503 });
@@ -103,7 +106,7 @@ function world() {
   const deploys = () => cf.calls.filter((c) => c.method === "POST" && c.path === `/workers/scripts/${W}/deployments`).length;
   /** D1 statements sent, in order (the registry's REST calls). */
   const statements = () => cf.calls.filter((c) => /\/d1\/database\/[^/]+\/query$/.test(c.path)).map((c) => String(c.json.sql));
-  return { cf, clock, fetchImpl, protocolOf, caps, hooks, sql, exec, sleep, sleeps, lines, run, envRow, bucketed, lastUpload, uploads, deploys, statements };
+  return { cf, clock, fetchImpl, protocolOf, caps, hooks, admin, sql, exec, sleep, sleeps, lines, run, envRow, bucketed, lastUpload, uploads, deploys, statements };
 }
 
 /** A world whose Worker exists (a first deploy, `global`) and whose registry row is ready. */
@@ -223,6 +226,62 @@ describe("ember deploy against the registry", () => {
     // each pinned to it, and found them as the registry says.
     expect(w.caps).toEqual([before, r.versionId]);
     expect(w.lines.filter((l) => /post-deploy verification/.test(l))).toEqual([]);
+    // #218 slice 5a′: the version's `dir_deployments` row (the holding period's fallback), D1-stamped.
+    expect(w.sql("SELECT incarnation, version_id, at FROM dir_deployments")).toEqual([{ incarnation: "inc-1", version_id: r.versionId, at: w.clock.ms }]);
+  });
+
+  it("a bucketed environment whose root is behind the registry's losses: the losses and the latest ack (its stored flag) re-sent (BB5); a root that fails is a warning", async () => {
+    const w = await deployed();
+    w.bucketed();
+    w.sql("INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at, deployed_at, ack_fast) VALUES ('chat', 'prod', 'inc-1', 1, 'flip:inc-1', 'legacy', 'all', NULL, 5, NULL, 1)");
+    w.sql("UPDATE environments SET dir_loss_since = 1, dir_loss_acked = 1 WHERE project = 'chat' AND env = 'prod'");
+    const posts: unknown[] = [];
+    let losses: { since: number; acked: number; rows: unknown[] } | null = null;
+    let down = true;
+    w.admin.route = (url, init) => {
+      if (url.pathname === "/api/_ember/shards/migration") return Response.json({ ok: true, layout: "buckets", n: 32, incarnation: "inc-1", root: "decided", dirDoId: "r", maxRowid: 0, state: "open", losses });
+      if (down) return Response.json({ ok: false, error: { code: "directory_unavailable", message: "down" } }, { status: 503 });
+      const body = JSON.parse(String(init?.body)) as { record?: { loss: number; cause: string }; ack?: { loss: number } };
+      posts.push(body);
+      losses ??= { since: 0, acked: 0, rows: [] };
+      if (body.record) losses = { ...losses, since: body.record.loss, rows: [...losses.rows, { ...body.record, ackFast: false }] };
+      if (body.ack) losses = { ...losses, acked: body.ack.loss };
+      return Response.json({ ok: true, since: losses.since, acked: losses.acked });
+    };
+    await w.run(w.project);
+    expect(w.lines.some((l) => /^ {2}warning: the directory root's loss re-send did not complete \(.*down.*\); the next deploy or `ember shards directory ack-loss` re-sends$/.test(l))).toBe(true);
+    expect(posts).toEqual([]);
+    down = false;
+    w.lines.length = 0;
+    await w.run(w.project);
+    expect(posts).toEqual([{ record: { loss: 1, cause: "flip:inc-1", kind: "legacy", scope: "all", gen: null, at: 5, deployedAt: null } }, { ack: { loss: 1, fast: true } }]);
+    expect(w.lines).toContain("  directory root: 1 loss record(s) and the ack of loss 1 re-sent (it was behind the registry)");
+    // Level: nothing more is sent.
+    await w.run(w.project);
+    expect(posts).toHaveLength(2);
+  });
+
+  it("a dir_deployments row that cannot be written still re-sends the losses to a root that is behind (Mira on #365); each outcome is reported", async () => {
+    const w = await deployed();
+    w.bucketed();
+    w.sql("INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at, deployed_at, ack_fast) VALUES ('chat', 'prod', 'inc-1', 1, 'flip:inc-1', 'legacy', 'all', NULL, 5, NULL, 0)");
+    w.sql("UPDATE environments SET dir_loss_since = 1 WHERE project = 'chat' AND env = 'prod'");
+    w.sql("CREATE TRIGGER refuse_anchor BEFORE INSERT ON dir_deployments BEGIN SELECT RAISE(ABORT, 'anchor refused'); END");
+    const posts: unknown[] = [];
+    let losses: { since: number; acked: number; rows: unknown[] } | null = null;
+    w.admin.route = (url, init) => {
+      if (url.pathname === "/api/_ember/shards/migration") return Response.json({ ok: true, layout: "buckets", n: 32, incarnation: "inc-1", root: "decided", dirDoId: "r", maxRowid: 0, state: "open", losses });
+      const body = JSON.parse(String(init?.body)) as { record?: { loss: number } };
+      posts.push(body);
+      losses ??= { since: 0, acked: 0, rows: [] };
+      if (body.record) losses = { ...losses, since: body.record.loss, rows: [...losses.rows, { ...body.record, ackFast: false }] };
+      return Response.json({ ok: true, since: losses.since, acked: losses.acked });
+    };
+    await w.run(w.project);
+    expect(w.sql("SELECT version_id FROM dir_deployments")).toEqual([]);
+    expect(w.lines.filter((l) => /dir_deployments row/.test(l))).toEqual([expect.stringMatching(/^ {2}warning: the version's dir_deployments row was not recorded \(.*anchor refused.*\); a loss's holding period reads the deployments history, else the next deploy's row$/)]);
+    expect(posts).toEqual([{ record: { loss: 1, cause: "flip:inc-1", kind: "legacy", scope: "all", gen: null, at: 5, deployedAt: null } }]);
+    expect(w.lines).toContain("  directory root: 1 loss record(s) re-sent (it was behind the registry)");
   });
 
   it("a Script PUT (settings change) carries the secrets too", async () => {
@@ -325,6 +384,8 @@ describe("ember deploy against the registry", () => {
     await w.run(w.project);
     expect(w.statements().slice(from).filter((q) => /^SELECT \* FROM environments WHERE/.test(q))).toHaveLength(1);
     expect(w.statements().slice(from).filter((q) => /dir_op/.test(q))).toEqual([]);
+    // #218 slice 5a′: no loss read, no deployment row, no root call.
+    expect(w.statements().slice(from).filter((q) => !/^CREATE /.test(q) && /dir_losses|dir_deployments|dir_loss_/.test(q))).toEqual([]);
     // The instance the first deploy delivered is kept by `keep_bindings`, never re-sent; nothing is written.
     expect(w.statements().slice(from).filter((q) => /instance_id|shard_ns_id/.test(q))).toEqual([]);
     expect(w.lastUpload().some((b) => b.name.startsWith("EMBER_DIR") || b.name === "EMBER_INSTANCE_ID")).toBe(false);
@@ -412,6 +473,17 @@ describe("bucket support on a bucketed environment (§9.5, W10)", () => {
     await g.run(g.project, { prebuilt: bundle(null) });
   });
 
+  it("the dir_deployments anchor follows what went live, not the flag: --gradual 100 writes it, a split does not (Gitar on #365)", async () => {
+    const w = await deployed();
+    w.bucketed();
+    const full = await w.run(w.project, { gradual: 100 });
+    expect(w.cf.deployments.get(W)!.versions.map((v) => v.version_id)).toEqual([full.versionId]);
+    expect(w.sql("SELECT version_id FROM dir_deployments WHERE version_id = ?", full.versionId)).toEqual([{ version_id: full.versionId }]);
+    const split = await w.run(w.project, { gradual: 10 });
+    expect(w.cf.deployments.get(W)!.versions).toHaveLength(2);
+    expect(w.sql("SELECT version_id FROM dir_deployments WHERE version_id = ?", split.versionId)).toEqual([]);
+  });
+
   it("--gradual is refused only on a bucket-support difference or a common protocol below P_FLOOR, and fail closed", async () => {
     const w = await deployed();
     w.bucketed();
@@ -419,6 +491,8 @@ describe("bucket support on a bucketed environment (§9.5, W10)", () => {
     await w.run(w.project, { gradual: 10 });
     const split = w.cf.deployments.get(W)!.versions.map((v) => v.version_id);
     expect(split).toHaveLength(2);
+    // A split is not a deployment of the new version alone: no `dir_deployments` row (review A on #365, m4).
+    expect(w.sql("SELECT version_id FROM dir_deployments WHERE version_id IN (?, ?)", ...split)).toEqual([]);
     // An active version without bucket support: refused, nothing uploaded.
     for (const v of split) w.protocolOf.set(v, null);
     let uploads = w.uploads();

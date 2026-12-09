@@ -84,6 +84,8 @@ export const MODEL_PATHS = [
   /^packages\/runtime\/src\/directory-gate\.ts$/,
   /^packages\/client\/src\/client\.ts$/,
   /^packages\/client\/src\/multitab\.ts$/,
+  // Slice 5a′: B1b and B2 describe the losses, ack-loss and the scrub's refusals (the root's side is directory.ts).
+  /^packages\/cli\/src\/directory-losses\.ts$/,
   /^packages\/server\/src\/directory\.ts$/,
   /^packages\/runtime\/src\/shard\.ts$/,
   /^packages\/runtime\/src\/replicated\.ts$/,

@@ -108,7 +108,7 @@ import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeE
 import { dirStub, isDirectoryId, rootStub, shardStub, singletonStub } from "./stubs.ts";
 import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type OpenAnswer, type StartAnswer, type VerifyAnswer } from "./directory-legacy.ts";
 import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
-import { directoryRoleAtBoot, dirLayoutOf, DIR_TEST_FLAG, dirTest, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { directoryRoleAtBoot, dirLayoutOf, DIR_TEST_FLAG, dirTest, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
@@ -2439,7 +2439,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** Root RPC `dirOccupancy` (catalog §4.5, §6.1): the occupied buckets of a namespace (and group). */
-  async dirOccupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string }): Promise<DirOccupancyAnswer> {
+  async dirOccupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string; losses?: boolean }): Promise<DirOccupancyAnswer> {
     const d = this.dirFor({ kind: "root" });
     return d instanceof DirRoot ? d.occupancy(a) : d;
   }
@@ -2466,6 +2466,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async dirRootStatus(): Promise<DirAnswer<DirRootStatus>> {
     const d = this.dirFor({ kind: "root" });
     return d instanceof DirRoot ? { ok: true, ...d.status() } : d;
+  }
+
+  /**
+   * Root RPC `dirLosses` (catalog §4.4, slice 5a′): a loss record or an ack, from `POST /shards/losses`. The root
+   * allocates a number only when `EMBER_REGISTRY` is not bound (F8).
+   */
+  async dirLosses(a: DirLossesArgs): Promise<DirAnswer<{ loss?: number; since: number; acked: number }>> {
+    const d = this.dirFor({ kind: "root" });
+    return d instanceof DirRoot ? d.losses(a, this.env.EMBER_REGISTRY !== undefined) : d;
   }
 
   /** Root RPC (catalog §9.1 step 2): the restore records `start`'s lossy decision reads. */
@@ -6345,6 +6354,7 @@ export const SHARD_ENTRY_POINTS = [
   "dirWipe",
   "dirRootStatus",
   "dirStartCheck",
+  "dirLosses",
   "restorePrepared",
   "registerShard",
   "dirStart",
@@ -6420,7 +6430,7 @@ const BCAST_PENDING = "bcast_pending";
 /** The pull layout's cap refused a commit (replicated-publish.ts `CapCounter`). */
 const isCapError = (e: unknown): boolean => e instanceof EmberError && e.code === "LimitExceeded";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
-export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
+export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).
 Shard.guardAppEntryPoints(SHARD_ENTRY_POINTS.filter((n) => !(DIR_ENTRY_POINTS as readonly string[]).includes(n)));
 // Metrics off: no scope (nothing would read its counts).

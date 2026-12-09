@@ -13,9 +13,11 @@
 
 import { DIR_P_FLOOR } from "@freecorps/ember-server";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
-import { DirectoryLockError, layoutSecret, lockedMessage, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "../directory-registry.ts";
+import { D1_NOW_MS, DirectoryLockError, layoutSecret, lockedMessage, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "../directory-registry.ts";
 import { checkInstance, confirmRecreation, INSTANCE_SECRET, instanceHash, recordNamespace, reserveInstance, type LiveWorker } from "../directory-instance.ts";
 import type { MigrationStatus } from "../directory.ts";
+import { syncRootLosses } from "../directory-losses.ts";
+import type { AdminTarget } from "../shards.ts";
 import { directoryIntent, type ResolvedDirectory } from "../config.ts";
 import type { CfClient } from "./cf.ts";
 import { VERSION_OVERRIDE_HEADER } from "./preflight.ts";
@@ -98,6 +100,8 @@ export interface DirectoryDeployOptions {
   shardNamespace?: () => Promise<string | null>;
   /** `reregister --secrets-only` (§4.3): re-sends the instance and fails closed on anything the check cannot tell. */
   secretsOnly?: boolean;
+  /** The deployed Worker's admin endpoints (a bucketed environment's root re-send, BB5); null: none to reach. */
+  admin?: () => Promise<AdminTarget | null>;
 }
 
 /** What `deploy()` does for the directory. */
@@ -108,6 +112,14 @@ export interface DirectoryDeploy {
   verify(): Promise<void>;
   /** After the deploy is recorded: the `Shard` namespace the instance went to, when the registry has none (m4). */
   delivered(): Promise<void>;
+  /**
+   * After the deploy is recorded, on a bucketed environment (#218 slice 5a′): the `dir_deployments` row of the version
+   * (the holding period's fallback, §4.4), then the registry's losses and latest ack re-sent to a root that is behind
+   * (BB5). `split`: the deploy left the version sharing traffic with another (a gradual split): no anchor row then,
+   * since it is not fully live; the next deploy at 100% writes it. It never throws: a failure is a warning, and the
+   * next registry writer re-sends.
+   */
+  recorded(versionId: string | null, o?: { split?: boolean }): Promise<void>;
 }
 
 /** A deploy the recreation check refuses (§7.3): nothing was uploaded, and the message names the fix. */
@@ -115,7 +127,7 @@ export class RecreationError extends Error {
   override name = "RecreationError";
 }
 
-const none: DirectoryDeploy = { secrets: {}, verify: async () => {}, delivered: async () => {} };
+const none: DirectoryDeploy = { secrets: {}, verify: async () => {}, delivered: async () => {}, recorded: async () => {} };
 
 /**
  * Before anything is uploaded: reads the registry row, refuses while the directory lock is held, reserves the instance
@@ -143,7 +155,7 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
       () => undefined,
       (e: unknown) => o.log(`  warning: the post-deploy verification could not run (${(e as Error).message}); the deploy itself is done`),
     );
-  if (d.layout !== "buckets") return { secrets, verify: o.secretsOnly ? verify : async () => {}, delivered };
+  if (d.layout !== "buckets") return { secrets, verify: o.secretsOnly ? verify : async () => {}, delivered, recorded: none.recorded };
   await checkBucketSupport(o);
   const layout = layoutSecret(d);
   if (!layout) throw new Error(`${o.project}/${o.env}: the registry's bucketed layout is incomplete (dir_buckets or dir_incarnation is NULL); re-run the directory operation that left it so`);
@@ -151,7 +163,26 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
   if (d.genMap !== null) secrets.EMBER_DIR_GEN = d.genMap;
   if (d.instanceId !== null) secrets[INSTANCE_SECRET] = d.instanceId;
   o.log(`  directory: re-sending EMBER_DIR_LAYOUT (${layout})${d.genMap !== null ? ", EMBER_DIR_GEN" : ""}${d.instanceId !== null ? ", EMBER_INSTANCE_ID" : ""} from the registry`);
-  return { secrets, verify, delivered };
+  const incarnation = d.incarnation!;
+  const recorded = async (versionId: string | null, r: { split?: boolean } = {}) => {
+    // Two independent steps, each reporting its own failure (Mira on #365): a failed anchor row never skips BB5's re-send.
+    // Only a version fully live is an anchor: a split (the previous version still serves) writes no row, whatever
+    // `--gradual` asked (review A on #365, m4; Gitar on #365: `--gradual` that ends at 100% still writes it).
+    if (versionId && r.split !== true) {
+      try {
+        await o.exec(`INSERT INTO dir_deployments (project, env, incarnation, version_id, at) VALUES (?, ?, ?, ?, ${D1_NOW_MS}) ON CONFLICT DO NOTHING`, o.project, o.env, incarnation, versionId);
+      } catch (e) {
+        o.log(`  warning: the version's dir_deployments row was not recorded (${(e as Error).message}); a loss's holding period reads the deployments history, else the next deploy's row`);
+      }
+    }
+    try {
+      const admin = await o.admin?.();
+      if (admin) await syncRootLosses({ exec: o.exec, project: o.project, env: o.env, incarnation, admin, log: o.log });
+    } catch (e) {
+      o.log(`  warning: the directory root's loss re-send did not complete (${(e as Error).message}); the next deploy or \`ember shards directory ack-loss\` re-sends`);
+    }
+  };
+  return { secrets, verify, delivered, recorded };
 }
 
 /**

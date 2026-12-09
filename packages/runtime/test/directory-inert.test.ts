@@ -66,7 +66,7 @@ describe("the build without the test flag (the one that ships)", () => {
     for (const gone of ["legacy", "legacyFrozenAt", "globalMain", "copy", "quarantined"]) expect(m, gone).not.toHaveProperty(gone);
     // `start` and the copy are not served without the flag: not advertised, and POST stays 405, with or without a body.
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
-    expect(caps.level).toBe(28);
+    expect(caps.level).toBe(29);
     expect(caps.features).not.toContain("shards-migrate");
     expect(caps.features).not.toContain("shards-migration-start");
     expect(caps.features).not.toContain("shards-migration-copy");
@@ -86,6 +86,13 @@ describe("the build without the test flag (the one that ships)", () => {
     expect(await gm().dirVerifyLegacy({ after: 0 })).toMatchObject({ ok: false, code: "unavailable" });
     expect(m).not.toHaveProperty("state");
     expect(m).not.toHaveProperty("keepLegacy");
+    // Level 29 (slice 5a′): no loss facts, `POST /shards/losses` not served (405 like `start`: the path falls to the
+    // per-shard routes, which take no POST), and `lossy=ok` changes nothing (no 503 either).
+    expect(caps.features).not.toContain("shards-losses");
+    expect(m).not.toHaveProperty("losses");
+    expect((await call("/api/_ember/shards/losses", { method: "POST", body: JSON.stringify({ ack: { loss: 1 } }) })).status).toBe(405);
+    const plain = await (await call("/api/_ember/shards?kinds=all")).json();
+    expect(await (await call("/api/_ember/shards?kinds=all&lossy=ok")).json()).toEqual(plain);
     expect(await rowsOf(gm(), "SELECT name FROM sqlite_master WHERE name LIKE '_ember_dir_%'")).toEqual([]);
   });
 });

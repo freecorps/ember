@@ -5,7 +5,7 @@
 // `bun run test:model` (and `bun run check:changed`) still runs every file in one process.
 //
 // `a1` (A1a, A1b, E: ≈ 11 s on a laptop) is held under JOB_MS, #311's 2-minute ceiling for a model job, so the models
-// of slices 1 and 4a1 cannot grow into it unnoticed.
+// of slices 1 and 4a1 cannot grow into it unnoticed. `b` (B1b, B2: slice 5a′) is held under the same ceiling.
 import { spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -17,6 +17,8 @@ const JOB_MS = 120_000;
 
 const JOBS: Record<string, { files: string[]; limitMs: number | null }> = {
   a1: { files: ["a1a.test.ts", "a1b.test.ts", "e.test.ts"], limitMs: JOB_MS },
+  // Slice 5a′: losses and acks, the gate and the scrub (≈ 3 s on a laptop).
+  b: { files: ["b1b.test.ts", "b2.test.ts"], limitMs: JOB_MS },
 };
 
 const proc = (globalThis as unknown as { process: { argv: string[]; execPath: string; exitCode?: number } }).process;

@@ -151,6 +151,42 @@ const BUCKET_DDL = [
 const ROOT_DDL = ["CREATE TABLE IF NOT EXISTS _ember_dir_occupancy (ns TEXT NOT NULL, grp TEXT NOT NULL, bucket INTEGER NOT NULL, PRIMARY KEY (ns, grp, bucket)) WITHOUT ROWID"];
 /** The kinds whose registry sentinel the root still owes (catalog §7.3, K12); created on first use (a root before 4b2′ has none). */
 const SENTINELS_DDL = "CREATE TABLE IF NOT EXISTS _ember_dir_sentinels (kind TEXT PRIMARY KEY, tries INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID";
+/**
+ * The losses the root holds (catalog §4.4, slice 5a′): the registry's, mirrored, or its own without a registry. Created
+ * with the first loss (meta `loss_since` says it exists), so a root that never had one reads only its meta (I9).
+ */
+const LOSSES_DDL =
+  "CREATE TABLE IF NOT EXISTS _ember_dir_losses (loss INTEGER PRIMARY KEY, cause TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, scope TEXT NOT NULL, gen INTEGER, at INTEGER NOT NULL, deployed_at INTEGER, ack_fast INTEGER NOT NULL DEFAULT 0)";
+/** A loss's cause (§4.4): `flip:<incarnation>` (`legacy`), `bump:<g>`, `root-reset:<id>`, `root-reset-evidence:<id>` (`bump`). */
+const LOSS_CAUSE = /^(flip|bump|root-reset|root-reset-evidence):[\w.:-]{1,100}$/;
+/** Loss rows an admin read returns, newest first (a directory records a handful over its life). */
+const LOSS_ROWS_MAX = 100;
+
+/** A loss as the root holds it (catalog §4.4). */
+export interface DirLoss {
+  loss: number;
+  cause: string;
+  kind: "legacy" | "bump";
+  /** `all`, or the bucket numbers in ascending order, comma-separated. */
+  scope: string;
+  /** A `bump`'s generation; null for `legacy`. */
+  gen: number | null;
+  /** When it was recorded (ms; the registry's D1-stamped time when the registry allocated it). */
+  at: number;
+  deployedAt: number | null;
+  /** Its acknowledgement skipped the `2W` wait (BB5); false unless an ack said so. */
+  ackFast: boolean;
+}
+
+/** The loss counters and rows (§4.4): the directory is lossy while `since > acked`. */
+export interface DirLossFacts {
+  since: number;
+  acked: number;
+  rows: DirLoss[];
+}
+
+/** `POST /shards/losses`'s body (§4.4, §15 row 36): one loss record, or one ack. */
+export type DirLossesArgs = { record: { loss?: number; cause: string; kind: string; scope: string; gen?: number | null; at?: number; deployedAt?: number | null } } | { ack: { loss: number; fast?: boolean } };
 
 /** The registry's sentinel row of a kind (catalog §7.3): its key has spaces, so the name fails `isValidShardName`. */
 export const SENTINEL_KEY = "_ember catalog moved, upgrade the ember CLI";
@@ -635,8 +671,11 @@ export interface DirOccupyArgs {
   rootDoId?: string;
 }
 
-/** The root's admin read (§4.5, Y1): "no root" for empty storage, nothing written. `state` is the record's (§9.1). */
-export type DirRootStatus = { root: "none" } | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; occupied: number; state?: DirState | null };
+/**
+ * The root's admin read (§4.5, Y1): "no root" for empty storage, nothing written. `state` is the record's (§9.1);
+ * `losses` (slice 5a′, where `migrate` is served) the loss counters and rows, null when the root never held a loss.
+ */
+export type DirRootStatus = { root: "none" } | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; occupied: number; state?: DirState | null; losses?: DirLossFacts | null };
 
 export class DirRoot extends DirectoryObject {
   /**
@@ -656,8 +695,96 @@ export class DirRoot extends DirectoryObject {
     if (!this.persisted) return { root: "none" };
     const occupied = Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_occupancy")[0]?.n ?? 0);
     const record = this.record();
-    // `state` (slice 4b2′) only where `migrate` is served: the shipped build answers as before.
-    return { root: "decided", dirDoId: this.dirDoId, record, occupied, ...(DIR_TEST_FLAG ? { state: record ? this.state() : null } : {}) };
+    // `state` (slice 4b2′) and `losses` (5a′) only where `migrate` is served: the shipped build answers as before.
+    return { root: "decided", dirDoId: this.dirDoId, record, occupied, ...(DIR_TEST_FLAG ? { state: record ? this.state() : null, losses: this.lossFacts() } : {}) };
+  }
+
+  /** The loss counters and the newest rows (§4.4); null when the root never held a loss (only its meta is read). */
+  private lossFacts(): DirLossFacts | null {
+    const since = this.meta("loss_since");
+    if (since === null) return null;
+    const rows = this.rows(`SELECT loss, cause, kind, scope, gen, at, deployed_at, ack_fast FROM _ember_dir_losses ORDER BY loss DESC LIMIT ${LOSS_ROWS_MAX}`).map(
+      (r): DirLoss => ({ loss: Number(r.loss), cause: String(r.cause), kind: r.kind === "legacy" ? "legacy" : "bump", scope: String(r.scope), gen: r.gen === null ? null : Number(r.gen), at: Number(r.at), deployedAt: r.deployed_at === null ? null : Number(r.deployed_at), ackFast: Number(r.ack_fast) === 1 }),
+    );
+    return { since: Number(since), acked: Number(this.meta("loss_acked") ?? "0"), rows };
+  }
+
+  /** Whether an unacknowledged loss exists (§4.4): two meta reads, no table. */
+  private lossy(): boolean {
+    const since = this.meta("loss_since");
+    return since !== null && Number(since) > Number(this.meta("loss_acked") ?? "0");
+  }
+
+  /**
+   * `POST /shards/losses` (§4.4, §15 row 36; unfenced, D-53). Only a root that adopted a `buckets` layout holds losses:
+   * a `global` environment's root (restore records only) refuses, so no loss exists there.
+   * - `record` with `loss`: a loss the registry allocated (the one allocator when `EMBER_REGISTRY` is bound), merged by
+   *   its number and cause; `since` rises to it. The same cause under another number, or the number under another
+   *   cause, is refused (`loss_conflict`): two allocators never both ran.
+   * - `record` without `loss`: the root allocates, idempotently by the cause, **only without `EMBER_REGISTRY`**; with
+   *   the registry bound it refuses (`registry_allocates`, F8): the runtime never allocates a loss number then.
+   * - `ack`: with the registry bound, the registry's ack (its compare-and-set already ran), merged by maximum with its
+   *   stored `fast` (BB5); without it, the ack is this compare-and-set: `acked = L` only where `since = L`, so an ack
+   *   racing a newer loss is refused (`loss_newer`). Counters never decrease (I7).
+   */
+  losses(a: DirLossesArgs, registry: boolean): DirAnswer<{ loss?: number; since: number; acked: number }> {
+    const bad = (why: string) => refuse("DirectoryMismatch", "bad_request", why);
+    if (!this.persisted || !this.record()) return refuse("DirectoryMismatch", "not-adopted", "the directory root holds no buckets layout: a global environment records no loss");
+    const int = (v: unknown, min: number) => Number.isSafeInteger(v) && (v as number) >= min;
+    const since = () => Number(this.meta("loss_since") ?? "0");
+    const acked = () => Number(this.meta("loss_acked") ?? "0");
+    // Merges by maximum: a counter never moves back (I7).
+    const raise = (k: "loss_since" | "loss_acked", v: number) => {
+      const cur = this.meta(k);
+      if (cur === null || v > Number(cur)) this.setMeta(k, String(Math.max(v, Number(cur ?? "0"))));
+    };
+    if ("ack" in a && a.ack) {
+      const { loss, fast } = a.ack;
+      if (!int(loss, 1) || (fast !== undefined && typeof fast !== "boolean")) return bad("ack takes { loss: L ≥ 1, fast?: boolean }");
+      return this.storage.transactionSync(() => {
+        this.storage.sql.exec(LOSSES_DDL);
+        if (!registry) {
+          if (acked() >= loss) return { ok: true as const, since: since(), acked: acked() };
+          if (since() !== loss) return refuse("DirectoryMismatch", "loss_newer", since() > loss ? `loss ${since()} exists; acknowledge that one` : `no loss ${loss} is recorded (the newest is ${since()})`);
+        }
+        raise("loss_since", loss);
+        raise("loss_acked", loss);
+        if (acked() === loss) {
+          // The flag is kept in the meta too: an ack re-sent before its record reached the root lands on the row when
+          // the record arrives (BB5: re-sent as stored, never recomputed).
+          this.setMeta("loss_ack_fast", fast === true ? "1" : "0");
+          this.storage.sql.exec("UPDATE _ember_dir_losses SET ack_fast = ? WHERE loss = ?", fast === true ? 1 : 0, loss);
+        }
+        return { ok: true as const, since: since(), acked: acked() };
+      });
+    }
+    const r = "record" in a ? a.record : null;
+    if (!r || typeof r.cause !== "string" || !LOSS_CAUSE.test(r.cause)) return bad("record takes { loss?, cause: flip:|bump:|root-reset:|root-reset-evidence:<id>, kind, scope, gen?, at?, deployedAt? }");
+    const kind = r.cause.startsWith("flip:") ? "legacy" : "bump";
+    if (r.kind !== kind) return bad(`a ${r.cause.split(":")[0]}: loss is of kind ${kind}`);
+    const n = this.record()!.n;
+    const scope = typeof r.scope === "string" ? r.scope : "";
+    if (scope !== "all" && !(/^(0|[1-9]\d{0,3})(,(0|[1-9]\d{0,3}))*$/.test(scope) && scope.split(",").every((b, i, all) => Number(b) < n && (i === 0 || Number(b) > Number(all[i - 1]))))) return bad(`scope is all or ascending buckets below ${n}`);
+    const gen = r.gen ?? null;
+    if (kind === "legacy" ? gen !== null : !int(gen, 0)) return bad(kind === "legacy" ? "a legacy loss has no generation" : "a bump loss has a generation ≥ 0");
+    if ((r.at !== undefined && !int(r.at, 0)) || (r.deployedAt !== undefined && r.deployedAt !== null && !int(r.deployedAt, 0))) return bad("at and deployedAt are ms");
+    if (r.loss !== undefined && !int(r.loss, 1)) return bad("loss is an integer ≥ 1");
+    if (r.loss === undefined && registry) return refuse("DirectoryMismatch", "registry_allocates", "EMBER_REGISTRY is bound: the registry allocates loss numbers, the runtime never does (send the registry's number)");
+    return this.storage.transactionSync(() => {
+      this.storage.sql.exec(LOSSES_DDL);
+      const byCause = this.rows("SELECT loss FROM _ember_dir_losses WHERE cause = ?", r.cause)[0];
+      if (byCause && r.loss !== undefined && Number(byCause.loss) !== r.loss) return refuse("DirectoryMismatch", "loss_conflict", `cause ${r.cause} is loss ${String(byCause.loss)} here, not ${r.loss}`);
+      const loss = byCause ? Number(byCause.loss) : (r.loss ?? Math.max(since(), acked()) + 1);
+      if (!byCause) {
+        const taken = this.rows("SELECT cause FROM _ember_dir_losses WHERE loss = ?", loss)[0];
+        if (taken) return refuse("DirectoryMismatch", "loss_conflict", `loss ${loss} is ${String(taken.cause)} here, not ${r.cause}`);
+        const fast = loss === acked() && this.meta("loss_ack_fast") === "1" ? 1 : 0;
+        this.storage.sql.exec("INSERT INTO _ember_dir_losses (loss, cause, kind, scope, gen, at, deployed_at, ack_fast) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", loss, r.cause, kind, scope, gen, r.at ?? Date.now(), r.deployedAt ?? null, fast);
+      }
+      raise("loss_since", loss);
+      if (this.meta("loss_acked") === null) this.setMeta("loss_acked", "0");
+      return { ok: true as const, loss, since: since(), acked: acked() };
+    });
   }
 
   /** The record's migration state (§9.1): `closed` from `start` to `open`; a root that stored none is `open`. */
@@ -703,7 +830,7 @@ export class DirRoot extends DirectoryObject {
 
   /**
    * `migrate --abort`'s step 2 (§9.1 "Abort"): while `closed`, drops the record named by `incarnation`, the occupancy the
-   * copy recorded and the sentinels still owed, so the root is back to "no layout adopted" (the only exception to the
+   * copy recorded, the sentinels still owed and any loss (only a `flip:` loss recorded before `open` can exist then), so the root is back to "no layout adopted" (the only exception to the
    * record's stickiness). Refused once `open`. Idempotent: no record adopted is the aborted state. A sentinel write in
    * flight is awaited first, so none lands after the CLI deletes the registry's sentinels.
    */
@@ -720,6 +847,10 @@ export class DirRoot extends DirectoryObject {
       this.storage.sql.exec(SENTINELS_DDL);
       this.storage.sql.exec("DELETE FROM _ember_dir_sentinels");
       this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'sentinels_owed'");
+      // A `flip:` loss the CLI recorded before `open` (catalog §9.1 step 7): the catalog never opened, nothing was lost.
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('loss_since', 'loss_acked', 'loss_ack_fast')");
+      this.storage.sql.exec(LOSSES_DDL);
+      this.storage.sql.exec("DELETE FROM _ember_dir_losses");
     });
     return { ok: true, aborted: true };
   }
@@ -845,7 +976,7 @@ export class DirRoot extends DirectoryObject {
    * `dirOccupancy` (§4.5, §6.1): one uncached read per reader page. The reader carries the `buckets` record it knows
    * (so it is a deciding caller); a different record, or none adopted, is refused.
    */
-  occupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string }): DirOccupancyAnswer {
+  occupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string; losses?: boolean }): DirOccupancyAnswer {
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
     if (!DIR_NAMESPACES.has(a.ns) || (a.grp !== undefined && (typeof a.grp !== "string" || a.grp.length === 0))) return refuse("DirectoryMismatch", "namespace", "dirOccupancy takes a known namespace and, optionally, a group");
     if (!a.record || a.record.layout !== "buckets") return refuse("DirectoryMismatch", "layout", "dirOccupancy needs the reader's buckets record");
@@ -857,12 +988,13 @@ export class DirRoot extends DirectoryObject {
       a.grp === undefined
         ? this.rows("SELECT ns, grp, bucket FROM _ember_dir_occupancy WHERE ns = ? ORDER BY grp, bucket", a.ns)
         : this.rows("SELECT ns, grp, bucket FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? ORDER BY bucket", a.ns, a.grp);
-    return { ok: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, buckets: rows.map((r) => [String(r.ns), String(r.grp), Number(r.bucket)]) };
+    // The admin reader's loss facts (§6.1, §4.4): asked only by `GET /shards`; `ctx.shards` never reads them.
+    return { ok: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, buckets: rows.map((r) => [String(r.ns), String(r.grp), Number(r.bucket)]), ...(a.losses === true && this.lossy() ? { lossy: true as const } : {}) };
   }
 }
 
-/** `dirOccupancy`'s answer (§6.1): the occupied `[ns, grp, bucket]` triples. */
-export type DirOccupancyAnswer = DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]> }>;
+/** `dirOccupancy`'s answer (§6.1): the occupied `[ns, grp, bucket]` triples; `lossy` when asked and an unacknowledged loss exists. */
+export type DirOccupancyAnswer = DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]>; lossy?: true }>;
 
 /** The directory object for `role` (a bucket runs its first transaction now, a root on its first deciding call). */
 export function openDirectory(storage: DurableObjectStorage, role: DirRole, persisted: boolean, callRoot: OccupyCall): DirBucket | DirRoot {
