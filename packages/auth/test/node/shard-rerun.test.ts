@@ -14,8 +14,8 @@
  *   left on its shard (a seeded `any-write` bug that answers it anyway is caught); a committed transaction that never
  *   reached its write again logs the same;
  * - §4.2's assertion: no Auth RPC starts inside a transaction (the directory's and the router's own calls refused);
- * - a `refAdd` need without c5a's registration is refused, naming c5a; `/update-user`'s username is reserved from the
- *   body.
+ * - a `refAdd` need (#217 c5a1) is registered between the runs and the re-run commits; `/update-user`'s username is
+ *   reserved from the body.
  *
  * `shard-rerun-sites.test.ts` re-runs every audited transaction; `send-sites.test.ts` pins the send call sites.
  */
@@ -228,6 +228,9 @@ describe("the re-run (#217 c3b, §4.2)", () => {
     const c = await two({}, { forceRerun: true });
     const ctx = await c.shards[X]!.auth.$context;
     const org = idOn(X);
+    // A real inviter homed on X (c5a1: an invitation naming a user that does not exist is refused, §6.2).
+    const inviter = (await c.call(X, "signUpEmail", { body: { email: "inviter@rerun.test", password: PASSWORD, name: "Inviter" } })).user.id;
+    expect(shardOf(inviter, 2)).toBe(X);
     const ids: string[] = [];
     let runs = 0;
     const out = await c.shards[X]!.router!.inRequest(() =>
@@ -238,7 +241,7 @@ describe("the re-run (#217 c3b, §4.2)", () => {
         // An invitation created with an id of its own outside its organization's bucket is redrawn (`withId`).
         const inv = (await tx.create({
           model: "invitation",
-          data: { id: "legacy-invitation-id", organizationId: org, email: "invitee@rerun.test", role: "member", status: "pending", expiresAt: new Date(Date.now() + 60_000), inviterId: idOn(X, 9), createdAt: new Date() },
+          data: { id: "legacy-invitation-id", organizationId: org, email: "invitee@rerun.test", role: "member", status: "pending", expiresAt: new Date(Date.now() + 60_000), inviterId: inviter, createdAt: new Date() },
           forceAllowId: true,
         })) as { id: string };
         ids.push(inv.id);
@@ -443,17 +446,24 @@ describe("the re-run (#217 c3b, §4.2)", () => {
     expect(c.inTx).toEqual([]);
   });
 
-  it("a refAdd need without c5a's registration is refused, naming c5a; nothing commits", async () => {
-    const c = await cluster(2, { config: pluginsConfig(), withReferences: false, router: {} });
+  it("a refAdd need inside a transaction (§6.2, #217 c5a1): recorded, rolled back, registered with the user's home between the runs, committed on the re-run", async () => {
+    const c = await cluster(2, { config: pluginsConfig(), withReferences: false, router: { countRuns: true } });
+    const u = (await c.call(H, "signUpEmail", { body: { email: "ref-need@rerun.test", password: PASSWORD, name: "Ref" } })).user.id;
+    expect(shardOf(u, 2)).toBe(H);
     const ctx = await c.shards[X]!.auth.$context;
+    const at = c.transactions.length;
     const out = await c.shards[X]!.router!.inRequest(() =>
       ctx.adapter.transaction(async (tx) => {
         await tx.create({ model: "verification", data: { identifier: "ref", value: "v", expiresAt: new Date(Date.now() + 60_000) } });
-        await c.shards[X]!.router!.refAdd(idOn(H));
+        await c.shards[X]!.router!.refAdd(u);
       }),
     );
-    expect(out.failure).toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("which this shard cannot make yet (#217 c5a)") });
-    expect(c.shards[X]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = 'ref'`)).toEqual([]);
+    expect(out.failure).toBeNull();
+    expect(c.transactions.slice(at).map((t) => t.runs)).toEqual([2]);
+    expect(c.shards[X]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = 'ref'`)).toHaveLength(1);
+    expect(c.shards[X]!.store.peek(`SELECT "home" FROM "_ember_auth_ref_pending" WHERE "userId" = ?`, u)).toEqual([{ home: H }]);
+    expect(c.shards[H]!.store.peek(`SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, u)).toEqual([{ shard: X, live: 1 }]);
+    expect(c.inTx).toEqual([]);
   });
 
   it("/update-user's username is reserved from the body, as sign-up's", () => {

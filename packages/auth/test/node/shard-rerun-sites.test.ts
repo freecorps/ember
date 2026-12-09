@@ -5,7 +5,7 @@
  * `SITES` pins every transaction Better Auth 1.7.28 and its audited plugins open (`runWithTransaction`), read from the
  * installed dist files by path and line: a site that moves, or a new one, fails the audit. One scenario drives a flow
  * through each of them on two Auth shards, twice: once as is (the baseline), once with every transaction re-run (its
- * first run records a `refAdd` need and runs whole, then rolls back; `forceRerun`). A transaction is attributed to its
+ * first run records a need that changes nothing (the router's `probe`) and runs whole, then rolls back; `forceRerun`). A transaction is attributed to its
  * site by the flow that opened it (Better Auth opens it after a `.then`, so no stack names the site). Each transaction
  * of the forced scenario ran again after its first run, nothing was sent from inside a transaction, and the
  * after-commit hooks and the app's send callbacks ran as often as in the baseline: none of them twice.
@@ -347,8 +347,10 @@ describe("a re-run of every audited transaction (§18 c3b)", () => {
     expect(forced.counts).toEqual(base.counts);
     expect(forced.counts["user.create"]).toBeGreaterThan(0);
     expect(forced.counts["send:verification"]).toBeGreaterThan(0);
-    // Each probe registered once, outside the transaction (the refused transaction never satisfied its own).
-    expect(forced.refAdds).toHaveLength(forced.c.transactions.length - refused.size);
+    // The §6.2 registrations (#217 c5a1: the org rows naming a user homed elsewhere): as many as without the re-run
+    // (each kept for the re-run), each user once, none from inside a transaction (`inTx` above).
+    expect(forced.refAdds).toHaveLength(base.refAdds.length);
+    expect(forced.refAdds.length).toBeGreaterThan(0);
     expect(new Set(forced.refAdds).size).toBe(forced.refAdds.length);
   });
 });

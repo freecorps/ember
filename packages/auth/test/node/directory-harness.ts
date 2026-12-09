@@ -26,7 +26,8 @@ import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
 import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
-import { createPlacement, schemaReferencesUser } from "../../src/shards/placement.ts";
+import { createPlacement } from "../../src/shards/placement.ts";
+import { createRefs, refsDDL, type Refs, type RefsRpc } from "../../src/shards/refs.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
 import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router, type RouterHost } from "../../src/shards/router.ts";
@@ -115,7 +116,7 @@ export function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: 
   return { db, sql, peek, executor, tx };
 }
 
-export type Op = "reserve" | "queryKey" | "deliver" | "remote";
+export type Op = "reserve" | "queryKey" | "deliver" | "remote" | "refAdd";
 /** What the transport does with one call: drop it, lose its answer after it ran, run it twice, or hold it. */
 export type Fault = "loss" | "lose-answer" | "duplicate" | { delay: number };
 export interface Call {
@@ -159,6 +160,8 @@ export interface Shard {
   alarmAt: number | null;
   /** The adapter's router (#217 c3a), with `o.router`. */
   router: Router | null;
+  /** The organization tier's references (§6.2–§6.3, #217 c5a1). */
+  refs: Refs;
 }
 
 /** Options of the adapter's router in a cluster (#217 c3a). */
@@ -171,7 +174,10 @@ export interface RouterOptions {
   onUserChange?: (shard: number, event: "create" | "update" | "delete", user: Record<string, unknown>) => void;
   /** A seeded bug: every shard runs the hook for every user it writes, home or not (no `homeUsersOnly`). */
   hooksEverywhere?: boolean;
-  /** §6.2's `refAdd` (#217 c5a's), faked per shard: absent, a recorded `refAdd` need is refused. */
+  /**
+   * Observes each registration of §6.2's `refAdd` (#217 c5a1) as shard `shard` starts it, before it is sent: a throw
+   * fails it (a home that does not answer), and nothing is registered.
+   */
   refAdd?: (shard: number, userId: string) => Promise<void>;
   /** D-77: false as when the app has an `account.create.before` hook. */
   writeFirst?: boolean;
@@ -181,7 +187,7 @@ export interface RouterOptions {
   eagerSends?: boolean;
   /**
    * Every transaction re-runs once (#217 c3b, §18 "a re-run of every audited transaction"): its first run records a
-   * `refAdd` need of a probe id, so it rolls back after running whole and runs again. Needs `refAdd`.
+   * need that changes nothing (the router's `probe`), so it rolls back after running whole and runs again.
    */
   forceRerun?: boolean;
   /** Records every transaction and its runs (`Cluster.transactions`), forcing nothing. */
@@ -201,6 +207,8 @@ export interface Cluster {
   clock: { skew: number[] };
   /** Decides each call's fault (none: delivered as is). */
   fault: (c: Call) => Fault | undefined;
+  /** Holds a call before its delivery until the promise it returns settles (an interleaving, no timing). */
+  hold: (c: Call) => Promise<void> | undefined;
   /** Every call the transport saw, with its outcome. */
   log: Array<Call & { outcome: "ok" | "lost" | "answer-lost" | "down" | "error" }>;
   /**
@@ -239,14 +247,19 @@ export async function cluster(
   o: {
     config?: EmberAuthConfig;
     checkEveryStep?: boolean;
-    /** A seeded bug: rewrites each commit-trigger statement. */
+    /** A seeded bug: rewrites each commit-trigger statement (the directory's and the references', #217 c5a1). */
     mutateTrigger?: (stmt: string) => string;
     /** A seeded bug: rewrites each statement the shards run. */
     mutateSql?: (q: string) => string;
     /** The adapter's router (#217 c3a). */
     router?: RouterOptions;
-    /** Test-only, as c5a will: no foreign key from the org tier to `user` (a member's user lives on another shard). */
+    /**
+     * False: no foreign key at all (as before #217 c5a1, when the org tier's references to `user` had to go by hand).
+     * By default the N > 1 DDL (§6.2), without exactly those references.
+     */
     withReferences?: boolean;
+    /** Leaves the organization hooks' registration out (a seeded bug: the router's check before each create remains). */
+    noRefHooks?: boolean;
   } = {},
 ): Promise<Cluster> {
   const cfg = o.config ?? pluginsConfig();
@@ -258,6 +271,7 @@ export async function cluster(
     keys: [],
     clock: { skew: Array.from({ length: n }, () => 0) },
     fault: () => undefined,
+    hold: () => undefined,
     log: [],
     inTx: [],
     transactions: [],
@@ -343,7 +357,7 @@ export async function cluster(
   };
 
   /** The transport: shard `from`'s stub for `to`, through the fault plan, with structured-clone arguments. */
-  const stub = (from: number, to: number): DirectoryRpc => {
+  const stub = (from: number, to: number): DirectoryRpc & RefsRpc => {
     const via = <A extends object, R>(op: Op, arg: A, handle: (s: Shard, a: A) => Promise<R>): Promise<R> => {
       const call = { from, to, op, arg: structuredClone(arg) as Record<string, unknown> };
       if (c.shards[from]?.router?.inTransaction()) c.inTx.push(call);
@@ -359,6 +373,7 @@ export async function cluster(
         try {
           if (f === "loss") throw new Error("lost in the network");
           if (typeof f === "object") await sleep(f.delay);
+          await c.hold(call);
           const r = await deliver();
           if (f === "duplicate") await deliver().catch(() => undefined);
           if (f === "lose-answer") throw new Error("the answer was lost");
@@ -374,6 +389,7 @@ export async function cluster(
       reserve: (m) => via("reserve", m, (s, a) => s.dir.reserve(a)),
       queryKey: (m) => via("queryKey", m, (s, a) => s.dir.queryKey(a)),
       deliver: (m) => via("deliver", m, (s, a) => s.dir.deliver(a)),
+      refAdd: (m) => via("refAdd", m, (s, a) => s.refs.refAdd(a)),
     };
   };
   /** `Auth.remote` through the same transport and fault plan (#217 c3a). */
@@ -417,7 +433,7 @@ export async function cluster(
       const probe = `probe-${++probes}`;
       return router.transaction(async (check) => {
         // The first run records a need and runs whole; the wrapper rolls it back and runs it again.
-        if (rec.runs++ === 0 && force) await router.refAdd(probe).catch(() => undefined);
+        if (rec.runs++ === 0 && force) router.probe(probe);
         return go(check);
       });
     },
@@ -431,19 +447,16 @@ export async function cluster(
     const ro = o.router;
     // The re-run's pinned ids (#217 c3b), through the router created below.
     let pin: Router["pin"] | undefined;
-    let failOf: Router["fail"] | undefined;
+    let registerOf: Router["refAdd"] | undefined;
+    let refs: Refs | undefined;
     let writeFirst: () => boolean = () => false;
     const placement = createPlacement({
       n,
       self,
       placeKey: () => placeKey,
       pin: (model, v, draw) => (pin ? pin(model, v, draw) : draw()),
-      fail: (e) => (failOf ? failOf(e) : e),
-      // c4a-9 (D-82): this shard's own schema, as the Auth DO reads it.
-      referencesUser: schemaReferencesUser({
-        tables: async () => (await auth!.$context).tables,
-        tableSql: (table) => store.peek(`SELECT "sql" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`, table)[0]?.sql,
-      }),
+      // §6.2 (#217 c5a1): the organization hooks' registration, through the router (as the Auth DO does).
+      ...(o.noRefHooks ? {} : { refAdd: (userId: string) => (registerOf ? registerOf(userId) : refs!.register(userId)) }),
     });
     const router = ro
       ? createRouter({
@@ -457,7 +470,11 @@ export async function cluster(
           reserved: (kind, key) => dir!.reserved(kind, key),
           scoped: (fn) => dir!.scoped(fn),
           ...(ro.classify ? { classify: ro.classify } : {}),
-          ...(ro.refAdd ? { refAdd: (userId: string) => ro.refAdd!(self, userId) } : {}),
+          refAdd: async (userId: string) => {
+            await ro.refAdd?.(self, userId);
+            await refs!.register(userId);
+          },
+          refs: { registered: (u) => refs!.registered(u), registerHere: (u) => refs!.registerHere(u), copied: (ids) => refs!.copied(ids) },
           // D-77: off when asked, else from the hooks, the plugins' included, as the Auth DO decides (`worker.ts`).
           writeFirst: ro.writeFirst === false ? false : () => writeFirst(),
           ...(ro.seeded ? { seeded: ro.seeded } : {}),
@@ -472,7 +489,7 @@ export async function cluster(
         })
       : null;
     if (router) pin = (model, v, draw) => router.pin(model, v, draw);
-    if (router) failOf = (e) => router.fail(e);
+    if (router) registerOf = (userId) => router.refAdd(userId);
     const sync = ro?.onUserChange;
     const options = resolveAuthOptions(cfg, {
       project: "acme",
@@ -502,11 +519,15 @@ export async function cluster(
       },
       genericDuplicates: false,
       ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
+      apply: (msg) => refs!.apply(msg),
+      prune: (now) => refs!.prune(now),
+      nextPrune: () => refs!.nextPrune(),
     });
+    refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs });
     if (!prior) {
-      migrate(store.sql, options, o.withReferences === false ? { withReferences: false } : {});
+      migrate(store.sql, options, o.withReferences === false ? { withReferences: false } : { shards: true });
       store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
-      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(specs, self).map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
+      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self)].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
       // With a profile-sync hook: the user journal's triggers, as the Auth DO's boot installs them.
       if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
     }
@@ -515,7 +536,7 @@ export async function cluster(
     if (router && !ro?.eagerSends) deferSends(options);
     if (router) writeFirst = watchAccountCreateHooks(options);
     auth = betterAuth(options);
-    return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir });
+    return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir, refs: refs! });
   }
 
   for (let i = 0; i < n; i++) c.shards.push(await build(i));
