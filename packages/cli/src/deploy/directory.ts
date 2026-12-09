@@ -115,9 +115,11 @@ export interface DirectoryDeploy {
   /**
    * After the deploy is recorded, on a bucketed environment (#218 slice 5a′): the `dir_deployments` row of the version
    * (the holding period's fallback, §4.4), then the registry's losses and latest ack re-sent to a root that is behind
-   * (BB5). It never throws: a failure is a warning, and the next registry writer re-sends.
+   * (BB5). `split`: the deploy left the version sharing traffic with another (a gradual split): no anchor row then,
+   * since it is not fully live; the next deploy at 100% writes it. It never throws: a failure is a warning, and the
+   * next registry writer re-sends.
    */
-  recorded(versionId: string | null): Promise<void>;
+  recorded(versionId: string | null, o?: { split?: boolean }): Promise<void>;
 }
 
 /** A deploy the recreation check refuses (§7.3): nothing was uploaded, and the message names the fix. */
@@ -162,11 +164,11 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
   if (d.instanceId !== null) secrets[INSTANCE_SECRET] = d.instanceId;
   o.log(`  directory: re-sending EMBER_DIR_LAYOUT (${layout})${d.genMap !== null ? ", EMBER_DIR_GEN" : ""}${d.instanceId !== null ? ", EMBER_INSTANCE_ID" : ""} from the registry`);
   const incarnation = d.incarnation!;
-  const recorded = async (versionId: string | null) => {
+  const recorded = async (versionId: string | null, r: { split?: boolean } = {}) => {
     try {
-      // A gradual split is not a deployment of this version alone (the previous one still serves): no anchor row; the
-      // next 100% deploy writes it (review A on #365, m4).
-      if (versionId && !o.gradual) await o.exec(`INSERT INTO dir_deployments (project, env, incarnation, version_id, at) VALUES (?, ?, ?, ?, ${D1_NOW_MS}) ON CONFLICT DO NOTHING`, o.project, o.env, incarnation, versionId);
+      // Only a version fully live is an anchor: a split (the previous version still serves) writes no row, whatever
+      // `--gradual` asked (review A on #365, m4; Gitar on #365: `--gradual` that ends at 100% still writes it).
+      if (versionId && r.split !== true) await o.exec(`INSERT INTO dir_deployments (project, env, incarnation, version_id, at) VALUES (?, ?, ?, ?, ${D1_NOW_MS}) ON CONFLICT DO NOTHING`, o.project, o.env, incarnation, versionId);
       const admin = await o.admin?.();
       if (admin) await syncRootLosses({ exec: o.exec, project: o.project, env: o.env, incarnation, admin, log: o.log });
     } catch (e) {

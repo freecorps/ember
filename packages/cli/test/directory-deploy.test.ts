@@ -450,6 +450,17 @@ describe("bucket support on a bucketed environment (§9.5, W10)", () => {
     await g.run(g.project, { prebuilt: bundle(null) });
   });
 
+  it("the dir_deployments anchor follows what went live, not the flag: --gradual 100 writes it, a split does not (Gitar on #365)", async () => {
+    const w = await deployed();
+    w.bucketed();
+    const full = await w.run(w.project, { gradual: 100 });
+    expect(w.cf.deployments.get(W)!.versions.map((v) => v.version_id)).toEqual([full.versionId]);
+    expect(w.sql("SELECT version_id FROM dir_deployments WHERE version_id = ?", full.versionId)).toEqual([{ version_id: full.versionId }]);
+    const split = await w.run(w.project, { gradual: 10 });
+    expect(w.cf.deployments.get(W)!.versions).toHaveLength(2);
+    expect(w.sql("SELECT version_id FROM dir_deployments WHERE version_id = ?", split.versionId)).toEqual([]);
+  });
+
   it("--gradual is refused only on a bucket-support difference or a common protocol below P_FLOOR, and fail closed", async () => {
     const w = await deployed();
     w.bucketed();

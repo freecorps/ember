@@ -732,6 +732,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   const authJwks = localAuth && !(current.secrets ?? []).includes("EMBER_AUTH_JWKS");
   const { metadata, createdClasses } = buildMetadata({ ...input, ...draining, provisionedClasses: current.provisionedClasses });
   const plan = planDeploy({ worker, current, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
+  // Whether the deploy leaves the new version sharing traffic (a gradual split), not merely whether `--gradual` was
+  // passed: `planDeploy` deploys at 100% when it ignores the flag (a first deploy, an exports change, `--gradual 100`).
+  const splitDeploy = () => plan.steps.some((x) => x.kind === "deploy" && x.versions.length > 1);
   printPlan(plan, build, log, false);
   if (localAuth) log(`  auth: ${authUrl} (EMBER_AUTH_SECRET ${generated ? "generated now" : "kept from the previous deploy"})`);
   if (build.auth?.kind === "local" && build.auth.turnstile && !(current.secrets ?? []).includes("TURNSTILE_SECRET_KEY")) {
@@ -984,7 +987,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           // The namespace the instance went to (catalog §7.3, m4); a failure leaves it for the next deploy to record.
           await dir?.delivered().catch((err: unknown) => log(`  warning: the Worker's Shard namespace was not recorded (${(err as Error).message}); the next deploy records it`));
           // A bucketed environment: the version's `dir_deployments` row and the root's loss re-send (#218 slice 5a′, BB5).
-          await dir?.recorded(versionId);
+          await dir?.recorded(versionId, { split: splitDeploy() });
           break;
       }
     }
@@ -996,7 +999,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         .recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256 })
         .then(() => registry.databaseId && log(`  registry: recorded ${c.project}/${env.name} (the new version is live; a later step failed)`))
         // The live version's `dir_deployments` row too (review A on #365, m4): it anchors a loss's holding period.
-        .then(() => dir?.recorded(versionId))
+        .then(() => dir?.recorded(versionId, { split: splitDeploy() }))
         .catch((err: unknown) => log(`  warning: the new version is live but the registry could not record it (${(err as Error).message}); the next deploy's schema rollback check will not know this schema`));
     }
     throw e;
