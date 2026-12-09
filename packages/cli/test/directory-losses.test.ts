@@ -223,6 +223,20 @@ describe("ack-loss <L> (§4.4, §15 row 4)", () => {
     expect(w.log).toContain("  loss 1: the deployments history cannot tell when its holding period started; relying on the registry's dir_deployments rows (a rollback made by another tool is not seen)");
   });
 
+  it("the anchor older than the listed versions, and the history showing a rollback past it: t0 is the deployment after it (said out loud)", async () => {
+    const w = await setup();
+    await w.flip();
+    // v1 (the anchor) is not among the listed versions; a deployment of the unlisted v0 (a rollback) at T0 + 10 h, then
+    // the listed v2 at T0 + 20 h. Listed oldest first: the order is not trusted.
+    const history = async () => ({ deployments: [{ at: T0 + 10 * H, versions: ["v0"] }, { at: T0 + 20 * H, versions: ["v2"] }], order: new Map([["v2", 200]]) });
+    const deps = { ...w.deps, history };
+    w.reg.clock.ms = T0 + LEGACY_WAIT_MS;
+    await expect(ackLossCommand(deps, 1)).rejects.toThrow(/re-run after 2027-01-18T04:00:00\.000Z/); // T0 + 20 h + 48 h
+    expect(w.log).toContain("  loss 1: its anchor is older than the listed versions, and the deployments history shows one of an unlisted (older) version: the holding period starts at the deployment after it, 2027-01-16T04:00:00.000Z (the conservative reading)");
+    w.reg.clock.ms = T0 + 20 * H + LEGACY_WAIT_MS;
+    expect(await ackLossCommand(deps, 1)).toBe(1);
+  });
+
   it("no new-CLI deploy recorded and no history: the start is unknown, a time condition --force waives", async () => {
     const w = await setup({ history: false });
     await w.reg.exec("DELETE FROM dir_deployments");
@@ -350,7 +364,11 @@ describe("the bump rules: the shed rule (m10, CR3) and the holding period", () =
 
   it("every scope bucket needs a shed record; each holds max(2W, 90 min) after its last record", () => {
     expect(lossVerdict(bump(), inputs())).toMatchObject({ hard: [], wait: [] });
-    expect(lossVerdict(bump(), inputs({ shed: new Map([[0, { n: 0, lastAt: T0, watch: "running" }]]) })).wait).toEqual(["bucket 1 holds no shed record for generation 1 yet (the progress read started its watch)"]);
+    // A missing record is a hard refusal, not a time condition: `--force` cannot waive it (5a-6, review A on #365, m1).
+    expect(lossVerdict(bump(), inputs({ shed: new Map([[0, { n: 0, lastAt: T0, watch: "running" }]]) }))).toMatchObject({
+      hard: ["bucket 1 holds no shed record for generation 1 yet (the progress read started its watch; re-run once it records one)"],
+      wait: [],
+    });
     // W = 10 min: the 90 min retry ceiling governs.
     const late = new Map<number, ShedRecord>([[0, { n: 2, lastAt: T0 + 9 * H, watch: "running" }], [1, { n: 0, lastAt: T0, watch: "running" }]]);
     const v = lossVerdict(bump(), inputs({ shed: late }));
@@ -380,6 +398,8 @@ describe("the bump rules: the shed rule (m10, CR3) and the holding period", () =
     expect(w.shed.asked).toEqual([{ gen: 1, scope: [0, 1] }]);
     w.shed.records = new Map([[0, { n: 0, lastAt: T0, watch: "running" }]]);
     await expect(ackLossCommand(w.deps, 1)).rejects.toThrow(/bucket 1 holds no shed record/);
+    await expect(ackLossCommand(w.deps, 1, { force: true })).rejects.toThrow(/cannot be acknowledged:\n {2}- loss 1: bucket 1 holds no shed record/);
+    expect((await registryLosses(w.reg.exec, P, E, INC)).acked).toBe(0);
     w.shed.records.set(1, { n: 1, lastAt: T0 + 4 * H, watch: "running" });
     await expect(ackLossCommand(w.deps, 1)).rejects.toThrow(/bucket 1: max\(2W, 90 min\)/);
     w.reg.clock.ms = T0 + 4 * H + RETRY_MAX_MS;
@@ -395,7 +415,14 @@ describe("the bump rules: the shed rule (m10, CR3) and the holding period", () =
   it("holdingStart: the anchor unknown to the history falls back to dir_deployments; no anchor is unknown", () => {
     const history = { deployments: [{ at: 5, versions: ["v3"] }, { at: 3, versions: ["v2"] }, { at: 1, versions: ["v1"] }], order: new Map([["v1", 1], ["v2", 2], ["v3", 3]]) };
     expect(holdingStart({ anchor: { version: "v2", at: 2 }, history })).toEqual({ at: 3, source: "history" });
+    // An anchor older than the listed versions: every listed version carries it; with no deployment of an unlisted one
+    // in the history, the history shows no rollback and dir_deployments' time stands.
     expect(holdingStart({ anchor: { version: "v9", at: 2 }, history })).toEqual({ at: 2, source: "dir_deployments" });
+    // ... but a deployment of an unlisted (older) version is a rollback: t0 is the deployment after it (review A on
+    // #365, m2), whatever order the API lists the deployments in.
+    const rolled = { ...history, deployments: [{ at: 1, versions: ["v1"] }, { at: 7, versions: ["v3"] }, { at: 4, versions: ["v0"] }, { at: 5, versions: ["v2", "v3"] }] };
+    expect(holdingStart({ anchor: { version: "v9", at: 2 }, history: rolled })).toEqual({ at: 5, source: "history-window" });
+    expect(holdingStart({ anchor: { version: "v2", at: 2 }, history: { ...history, deployments: [...history.deployments].reverse() } })).toEqual({ at: 3, source: "history" });
     expect(holdingStart({ anchor: null, history })).toMatchObject({ at: null });
     expect(holdingStart({ anchor: { version: "v3", at: 4 }, history: { ...history, deployments: [{ at: 6, versions: ["v1"] }, ...history.deployments] } })).toMatchObject({ at: null, source: "history" });
   });

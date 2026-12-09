@@ -164,7 +164,9 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
   const incarnation = d.incarnation!;
   const recorded = async (versionId: string | null) => {
     try {
-      if (versionId) await o.exec(`INSERT INTO dir_deployments (project, env, incarnation, version_id, at) VALUES (?, ?, ?, ?, ${D1_NOW_MS}) ON CONFLICT DO NOTHING`, o.project, o.env, incarnation, versionId);
+      // A gradual split is not a deployment of this version alone (the previous one still serves): no anchor row; the
+      // next 100% deploy writes it (review A on #365, m4).
+      if (versionId && !o.gradual) await o.exec(`INSERT INTO dir_deployments (project, env, incarnation, version_id, at) VALUES (?, ?, ?, ?, ${D1_NOW_MS}) ON CONFLICT DO NOTHING`, o.project, o.env, incarnation, versionId);
       const admin = await o.admin?.();
       if (admin) await syncRootLosses({ exec: o.exec, project: o.project, env: o.env, incarnation, admin, log: o.log });
     } catch (e) {

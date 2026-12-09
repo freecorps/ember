@@ -457,6 +457,8 @@ describe("bucket support on a bucketed environment (§9.5, W10)", () => {
     await w.run(w.project, { gradual: 10 });
     const split = w.cf.deployments.get(W)!.versions.map((v) => v.version_id);
     expect(split).toHaveLength(2);
+    // A split is not a deployment of the new version alone: no `dir_deployments` row (review A on #365, m4).
+    expect(w.sql("SELECT version_id FROM dir_deployments WHERE version_id IN (?, ?)", ...split)).toEqual([]);
     // An active version without bucket support: refused, nothing uploaded.
     for (const v of split) w.protocolOf.set(v, null);
     let uploads = w.uploads();

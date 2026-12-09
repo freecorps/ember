@@ -49,6 +49,11 @@ export type PreflightReport = {
 export interface PreflightOptions {
   /** Deployment base URL. */
   url: string;
+  /**
+   * The registry's loss counters of a bucketed environment (#218 slice 5a′), merged with the root's in the guard's
+   * catalog gaps: a loss the root has not been sent yet still counts (review A on #365, m3). Null: none to merge.
+   */
+  registryLosses?: () => Promise<{ since: number; acked: number } | null>;
   adminToken: string;
   /** The schema manifest about to be deployed (`ember codegen`). */
   schema: { version: string };
@@ -187,6 +192,11 @@ export const LOSSES_FEATURE = "shards-losses";
  * (`headers`). `kindsAll` (a runtime with `shards-kinds-all`, catalog §6.2): every kind the catalog holds, the ones
  * dropped from the schema included; else the deployed schema's kinds. Throws when a page cannot be read.
  */
+/** `GET /shards` answered 503 `directory_lossy` (§4.4): the bucketed catalog has an unacknowledged loss. */
+export class CatalogLossyError extends Error {
+  override readonly name = "CatalogLossyError";
+}
+
 export async function directoryShards(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs"> & { headers?: Record<string, string>; kindsAll?: boolean; onLossy?: () => void }): Promise<string[]> {
   const out: string[] = [];
   let cursor: string | null = null;
@@ -199,6 +209,7 @@ export async function directoryShards(o: Pick<PreflightOptions, "url" | "adminTo
     const body = (await getJson(res)) as (Body & { shards?: Array<{ shard?: unknown }>; next?: unknown; lossy?: unknown }) | null;
     const bad = tokenError(res, body);
     if (bad) throw bad;
+    if (res.status === 503 && body?.error?.code === "directory_lossy") throw new CatalogLossyError(`GET /api/_ember/shards answered HTTP 503: ${body.error.message ?? "directory_lossy"}`);
     if (!res.ok || !body?.ok || !Array.isArray(body.shards)) throw new Error(`GET /api/_ember/shards answered HTTP ${res.status}${body?.error?.message ? `: ${body.error.message}` : ""}`);
     if (body.lossy === true) o.onLossy?.();
     for (const x of body.shards) if (typeof x.shard === "string") out.push(x.shard);
@@ -557,7 +568,16 @@ async function catalogGaps(o: PreflightOptions, support: { features?: string[]; 
     if (s.root !== "decided") out.push({ shard: "*", error: `the directory root answered "${s.root}", not decided` });
     if (!(support.features ?? []).includes("shards-occupancy-check")) out.push({ shard: "*", error: "this runtime cannot cross-check the bucketed catalog's occupancy (shards-occupancy-check): a bucketed environment is not checked complete before it" });
     if (support.directory?.protocol == null) out.push({ shard: "*", error: "the pinned version reports no bucket support: it would read the legacy table alone" });
-    if (s.losses && s.losses.since > s.losses.acked) out.push({ shard: "*", error: `the directory root records loss ${s.losses.since}, acknowledged up to ${s.losses.acked}: the catalog may miss shards` });
+    // Readers take the maximum of each counter (§4.4): the registry's, which the root may lag behind, and the root's.
+    let reg: { since: number; acked: number } | null = null;
+    try {
+      reg = (await o.registryLosses?.()) ?? null;
+    } catch (e) {
+      out.push({ shard: "*", error: `the registry's losses could not be read (${(e as Error).message}): the catalog's completeness is unknown` });
+    }
+    const since = Math.max(s.losses?.since ?? 0, reg?.since ?? 0);
+    const acked = Math.max(s.losses?.acked ?? 0, reg?.acked ?? 0);
+    if (since > acked) out.push({ shard: "*", error: `the directory records loss ${since}, acknowledged up to ${acked}: the catalog may miss shards` });
   }
   return out;
 }

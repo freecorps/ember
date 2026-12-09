@@ -141,7 +141,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
   const S2 = "2".repeat(64);
   type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending" };
   /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-check`), `protocol` in capabilities. */
-  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[] } | null }) {
+  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[] } | null; registry?: { since: number; acked: number } }) {
     const seen: string[] = [];
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
@@ -171,7 +171,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
       return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
     }) as typeof fetch;
     const lines: string[] = [];
-    const run = () => e2eeDeployGuard({ url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: fetchImpl, log: (l) => lines.push(l), catalog: async () => ["org:a"], directory: true, sleep: async () => {} });
+    const run = () => e2eeDeployGuard({ url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: fetchImpl, log: (l) => lines.push(l), catalog: async () => ["org:a"], directory: true, sleep: async () => {}, ...(o.registry ? { registryLosses: async () => o.registry! } : {}) });
     return { run, seen, lines };
   }
   const BUCKETS_OK = { status: { layout: "buckets", root: "decided" } as Status, extra: ["shards-occupancy-check"] };
@@ -208,12 +208,15 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     expect(lossy.seen).toContain("/api/_ember/shards?kinds=all&lossy=ok");
     expect(r.complete).toBe(false);
     expect(r.unchecked).toEqual([
-      { shard: "*", error: "the directory root records loss 1, acknowledged up to 0: the catalog may miss shards" },
+      { shard: "*", error: "the directory records loss 1, acknowledged up to 0: the catalog may miss shards" },
       { shard: "*", error: expect.stringMatching(/^the bucketed catalog is lossy/) },
     ]);
     // Acknowledged: complete again; a runtime without the feature is never sent lossy=ok (its 503 is an unread catalog).
     const acked = guarded({ ...BUCKETS_OK, extra: [...BUCKETS_OK.extra, "shards-losses"], losses: { since: 1, acked: 1, rows: [] } });
     expect(await acked.run()).toMatchObject({ unchecked: [], complete: true });
+    // A loss the registry holds and the root was not sent yet still counts: readers take the maximum (review A on #365, m3).
+    const behind = guarded({ ...BUCKETS_OK, extra: [...BUCKETS_OK.extra, "shards-losses"], losses: { since: 1, acked: 1, rows: [] }, registry: { since: 2, acked: 1 } });
+    expect(await behind.run()).toMatchObject({ unchecked: [{ shard: "*", error: "the directory records loss 2, acknowledged up to 1: the catalog may miss shards" }], complete: false });
     const old = guarded({ ...BUCKETS_OK, lossy: true });
     expect((await old.run()).complete).toBe(false);
     expect(old.seen.some((p) => p.includes("lossy="))).toBe(false);

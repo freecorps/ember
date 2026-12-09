@@ -1,6 +1,8 @@
 // `ember deploy [--env] [--gradual N] [--dry-run]`; `--preflight` is preflight.ts.
 
 import { registryShards } from "../catalog.ts";
+import { registryLosses } from "../directory-losses.ts";
+import { readDirectoryEnv, type RegistryExec } from "../directory-registry.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -621,6 +623,16 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         // The registry's rows (keyset pages, sentinels dropped, catalog §6.2); the guard adds global:main and the
         // runtime's `kinds=all` stream itself, on the pinned version, warning (or failing closed) when it cannot be read.
         ...(reg ? { catalog: () => registryShards((sql, ...p) => reg.exec(sql, ...p), c.project, env.name) } : {}),
+        // A bucketed environment's registry losses, merged with the root's (§4.4; review A on #365, m3).
+        ...(reg
+          ? {
+              registryLosses: async () => {
+                const exec: RegistryExec = (sql, ...p) => reg.exec(sql, ...p);
+                const d = await readDirectoryEnv(exec, c.project, env.name);
+                return d?.layout === "buckets" && d.incarnation !== null ? registryLosses(exec, c.project, env.name, d.incarnation) : null;
+              },
+            }
+          : {}),
         // With a flag, the plans must come from this Worker (the URL can be any `--url`): the capabilities call must
         // answer as one of the script's active versions (Cloudflare API) and each shard is asked on that version.
         ...(relaxing.length ? { bind: { worker, versions: current.activeVersions.map((v) => v.version_id) } } : {}),
@@ -983,6 +995,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       await registry
         .recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256 })
         .then(() => registry.databaseId && log(`  registry: recorded ${c.project}/${env.name} (the new version is live; a later step failed)`))
+        // The live version's `dir_deployments` row too (review A on #365, m4): it anchors a loss's holding period.
+        .then(() => dir?.recorded(versionId))
         .catch((err: unknown) => log(`  warning: the new version is live but the registry could not record it (${(err as Error).message}); the next deploy's schema rollback check will not know this schema`));
     }
     throw e;

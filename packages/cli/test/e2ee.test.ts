@@ -318,11 +318,15 @@ describe("ember e2ee", () => {
     let runtimeCatalog: string[] | null = ["org:a", "org:b"];
     /** Whether the runtime has `shards-kinds-all` (#218 slice 3: the catalog read across every kind). */
     let kindsAll = false;
+    /** A lossy bucketed catalog (#218 slice 5a′, a runtime with `shards-losses`): 503 `directory_lossy` unless `lossy=ok`. */
+    let lossyCatalog = false;
     const listed: string[] = [];
     const fetchImpl = (async (input: string, init?: RequestInit) => {
-      if (String(input).includes("/api/_ember/capabilities")) return new Response(JSON.stringify({ ok: true, level: kindsAll ? 23 : 22, features: kindsAll ? ["shards", "shards-kinds-all"] : ["shards"] }), { status: 200 });
+      if (String(input).includes("/api/_ember/capabilities")) return new Response(JSON.stringify({ ok: true, level: kindsAll ? 23 : 22, features: [...(kindsAll ? ["shards", "shards-kinds-all"] : ["shards"]), ...(lossyCatalog ? ["shards-losses"] : [])] }), { status: 200 });
       if (String(input).includes("/api/_ember/shards")) {
         listed.push(String(input));
+        if (lossyCatalog && !String(input).includes("lossy=ok")) return new Response(JSON.stringify({ ok: false, error: { code: "directory_lossy", message: "lossy" } }), { status: 503 });
+        if (lossyCatalog) return new Response(JSON.stringify({ ok: true, shards: (runtimeCatalog ?? []).map((shard) => ({ shard })), next: null, lossy: true }), { status: 200 });
         return runtimeCatalog ? new Response(JSON.stringify({ ok: true, shards: runtimeCatalog.map((shard) => ({ shard })), next: null }), { status: 200 }) : new Response(JSON.stringify({ ok: false, error: { message: "down" } }), { status: 500 });
       }
       const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
@@ -490,6 +494,24 @@ describe("ember e2ee", () => {
       expect(lines.some((l) => l.startsWith(`  warning: --accept-directory-loss: ${why}`))).toBe(true);
       expect(purges.some((x) => x.args.archives)).toBe(true);
     }
+    // An unacknowledged loss: the catalog read fails closed, naming ack-loss; under --accept-directory-loss alone it is
+    // read with lossy=ok and the run warns loudly (catalog 5a-10, review A on #365 m7).
+    runtimeCatalog = ["org:a", "org:b"];
+    lossyCatalog = true;
+    const unacked = async () => ({ layout: "buckets" as const, losses: { since: 1, acked: 0, rows: [loss] }, quarantined: 0 });
+    purges.length = 0;
+    lines.length = 0;
+    expect(e2eeExitCode(await e2eeMigrate({ ...o, directoryFacts: unacked, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" }), "migrate")).toBe(1);
+    expect(purges.some((x) => x.args.archives)).toBe(false);
+    expect(lines.some((l) => l.startsWith("  audit archives (R2): not scrubbed: the bucketed shard catalog has an unacknowledged loss, so its list may miss shards: acknowledge it once recovered (`ember shards directory status`, then `ember shards directory ack-loss <L>`), or pass --accept-directory-loss"))).toBe(true);
+    expect(listed.some((u) => u.includes("lossy=ok"))).toBe(false);
+    lines.length = 0;
+    await e2eeMigrate({ ...o, directoryFacts: unacked, acceptDirectoryLoss: true, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+    expect(listed.some((u) => u.includes("lossy=ok"))).toBe(true);
+    expect(lines).toContain("  WARNING: --accept-directory-loss: the shard catalog has an UNACKNOWLEDGED loss; the list was read with lossy=ok and may miss shards, whose archives keep the table's plaintext");
+    expect(purges.some((x) => x.args.archives)).toBe(true);
+    lossyCatalog = false;
+
     runtimeCatalog = ["org:a", "org:b"];
     purges.length = 0;
     await e2eeMigrate({ ...o, directoryFacts: async () => ({ layout: "global", losses: { since: 1, acked: 0, rows: [loss] }, quarantined: 3 }), table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
