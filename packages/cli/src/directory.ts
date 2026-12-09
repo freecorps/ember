@@ -23,8 +23,15 @@ export interface MigrationStatus {
   state?: "closed" | "open" | null;
   /** Level 27: `global:main` keeps its legacy table after `open` (`migrate --keep-legacy`). */
   keepLegacy?: boolean;
-  /** Level 29 (#218 slice 5a′): the root's loss counters and its newest loss rows; null before any loss, absent before level 29. */
+  /**
+   * Level 29 (#218 slice 5a′): the root's loss counters and its newest loss rows; null before any loss, absent before
+   * level 29. Level 32 (6b′): `pending`, root-reset losses the root decided and the allocator has not numbered yet.
+   */
   losses?: LossFacts | null;
+  /** Level 32 (6b′): a reset of the root's storage lost its restore records (§4.5, m3): a later `migrate` starts lossy. */
+  restoresLost?: boolean;
+  /** Level 32: the layouts a reset root could re-adopt disagree, and the root refuses every call (§4.5). */
+  mismatch?: string;
   note?: string;
 }
 
@@ -39,8 +46,9 @@ const isTime = (v: unknown): v is number => typeof v === "number" && Number.isFi
 function lossesOf(v: unknown, bad: (field: string) => never): LossFacts | null | undefined {
   if (v === undefined) return undefined;
   if (v === null) return null;
-  const o = v as { since?: unknown; acked?: unknown; rows?: unknown };
+  const o = v as { since?: unknown; acked?: unknown; rows?: unknown; pending?: unknown };
   if (typeof v !== "object" || !isCount(o.since) || !isCount(o.acked) || !Array.isArray(o.rows)) return bad("losses");
+  if (o.pending !== undefined && !(Array.isArray(o.pending) && o.pending.every(isText))) return bad("losses");
   const rows: LossRow[] = o.rows.map((x: Record<string, unknown> | null) => {
     if (typeof x !== "object" || x === null || Array.isArray(x)) return bad("losses");
     const kind = x.kind === "legacy" || x.kind === "bump" ? x.kind : bad("losses");
@@ -55,7 +63,7 @@ function lossesOf(v: unknown, bad: (field: string) => never): LossFacts | null |
       ...(x.refined !== undefined ? { refined } : {}),
     };
   });
-  return { since: o.since, acked: o.acked, rows };
+  return { since: o.since, acked: o.acked, rows, ...(Array.isArray(o.pending) && o.pending.length ? { pending: o.pending as string[] } : {}) };
 }
 
 /**
@@ -74,7 +82,15 @@ function migrationStatusOf(raw: Answer): MigrationStatus {
   const maxRowid = isCount(raw.maxRowid) ? raw.maxRowid : isCount(raw.copy?.maxRowid) ? raw.copy.maxRowid : null;
   const state = raw.state === "closed" || raw.state === "open" ? raw.state : raw.state === null ? null : raw.state === undefined ? undefined : bad("state");
   const losses = lossesOf(raw.losses, bad);
-  return { layout, n, incarnation, root, dirDoId, maxRowid, ...(state !== undefined ? { state } : {}), ...(losses !== undefined ? { losses } : {}), ...(typeof raw.keepLegacy === "boolean" ? { keepLegacy: raw.keepLegacy } : {}), ...(isText(raw.note) ? { note: raw.note } : {}) };
+  return {
+    layout, n, incarnation, root, dirDoId, maxRowid,
+    ...(state !== undefined ? { state } : {}),
+    ...(losses !== undefined ? { losses } : {}),
+    ...(typeof raw.keepLegacy === "boolean" ? { keepLegacy: raw.keepLegacy } : {}),
+    ...(typeof raw.restoresLost === "boolean" ? { restoresLost: raw.restoresLost } : {}),
+    ...(isText(raw.mismatch) ? { mismatch: raw.mismatch } : {}),
+    ...(isText(raw.note) ? { note: raw.note } : {}),
+  };
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -107,7 +123,42 @@ export function formatDirectoryStatus(s: MigrationStatus | null): string {
     `legacy      ${s.maxRowid === null ? "unknown" : `max rowid ${s.maxRowid}`} (global:main's catalog table${s.keepLegacy ? ", kept: --keep-legacy" : ""})`,
   ];
   if (s.state) lines.push(`state       ${s.state}${s.state === "closed" ? " (a migration pauses shard registrations: `ember shards directory migrate` resumes it)" : ""}`);
-  if (s.losses) lines.push(`losses      ${s.losses.since > s.losses.acked ? `LOSSY: loss ${s.losses.since} recorded, acknowledged up to ${s.losses.acked} (\`ember shards directory ack-loss ${s.losses.since}\`)` : `${s.losses.since} recorded, all acknowledged`}`, ...s.losses.rows.map((r) => `  ${String(r.loss).padStart(4)}  ${r.cause}  scope ${r.scope}  ${new Date(r.at).toISOString()}${r.loss <= s.losses!.acked ? `  acknowledged${r.ackFast ? " (fast)" : ""}` : ""}`));
+  if (s.root === "pending") lines.push("            the root's boot check has not decided yet (a reset of its storage is decided on its next deciding call, catalog §4.5)");
+  if (s.losses) {
+    const rowLine = (r: LossRow) => {
+      const root = /^root-reset/.test(r.cause) ? `  ${r.rebuilt ? "rebuilt" : "rebuilding"}${r.conservative ? `, conservative${r.refined ? `, refined ${r.refined}` : ", unrefined"}` : ""}` : "";
+      return `  ${String(r.loss).padStart(4)}  ${r.cause}  scope ${r.scope}  ${new Date(r.at).toISOString()}${root}${r.loss <= s.losses!.acked ? `  acknowledged${r.ackFast ? " (fast)" : ""}` : ""}`;
+    };
+    lines.push(`losses      ${s.losses.since > s.losses.acked ? `LOSSY: loss ${s.losses.since} recorded, acknowledged up to ${s.losses.acked} (\`ember shards directory ack-loss ${s.losses.since}\`)` : `${s.losses.since} recorded, all acknowledged`}`, ...s.losses.rows.map(rowLine));
+    if (s.losses.pending?.length) lines.push(`            LOSSY: root-reset loss pending allocation: ${s.losses.pending.join(", ")} (the root's alarm records it)`);
+  }
+  if (s.restoresLost) lines.push("restores    a reset of the directory root lost its restore records: a later `migrate` starts lossy");
+  if (s.mismatch) lines.push(`MISMATCH    ${s.mismatch}`);
   if (s.note) lines.push(`note        ${s.note}`);
   return lines.join("\n");
+}
+
+/** Level 32: the occupancy cross-check (§4.5, V1). */
+export const OCCUPANCY_CHECK_FEATURE = "shards-occupancy-check";
+
+/**
+ * The occupancy cross-check over every bucket (catalog §4.5 "Cross-check on admin paths", V1): `GET
+ * /shards/buckets?check=occupancy` in pages of 64 buckets. `missing`: each `kind@bucket` (or `ns:group@bucket`) a
+ * bucket held while the root's occupancy lacked it (the runtime inserted it: a re-run can be complete); `errors`: the
+ * buckets that could not be read. Either makes a run that needs completeness (the #203 guard, the scrub) not complete.
+ */
+export async function occupancyCheck(t: AdminTarget): Promise<{ missing: string[]; errors: string[] }> {
+  const missing: string[] = [];
+  const errors: string[] = [];
+  for (let from: number | null = 0; from !== null; ) {
+    const page: { missing?: unknown; errors?: unknown; next?: unknown } = await adminRequest(t, "GET", `/api/_ember/shards/buckets?check=occupancy&from=${from}&limit=64`);
+    if (!Array.isArray(page.missing) || !Array.isArray(page.errors) || !(page.next === null || (isCount(page.next) && page.next > from))) throw new Error(`GET /api/_ember/shards/buckets?check=occupancy answered an unexpected page: ${JSON.stringify(page).slice(0, 200)}`);
+    for (const m of page.missing as unknown[]) {
+      const [ns, grp, b] = Array.isArray(m) ? m : [];
+      missing.push(`${ns === "shards" ? String(grp) : `${String(ns)}:${String(grp)}`}@${String(b)}`);
+    }
+    for (const e of page.errors as Array<{ b?: unknown; error?: unknown }>) errors.push(`bucket ${String(e?.b)}: ${String(e?.error)}`);
+    from = page.next as number | null;
+  }
+  return { missing, errors };
 }

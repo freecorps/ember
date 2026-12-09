@@ -1,7 +1,7 @@
 // `ember deploy [--env] [--gradual N] [--dry-run]`; `--preflight` is preflight.ts.
 
 import { registryShards } from "../catalog.ts";
-import { registryLosses } from "../directory-losses.ts";
+import { registryLosses, registryQuarantine } from "../directory-losses.ts";
 import { readDirectoryEnv, type RegistryExec } from "../directory-registry.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -636,7 +636,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
               registryLosses: async () => {
                 const exec: RegistryExec = (sql, ...p) => reg.exec(sql, ...p);
                 const d = await readDirectoryEnv(exec, c.project, env.name);
-                return d?.layout === "buckets" && d.incarnation !== null ? registryLosses(exec, c.project, env.name, d.incarnation) : null;
+                if (d?.layout !== "buckets" || d.incarnation === null) return null;
+                return { ...(await registryLosses(exec, c.project, env.name, d.incarnation)), quarantined: await registryQuarantine(exec, c.project, env.name) };
               },
             }
           : {}),

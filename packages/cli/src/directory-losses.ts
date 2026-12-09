@@ -15,7 +15,7 @@
 //   silently: every refusal names what is missing. No fence, lease or freeze (D-53).
 
 import { D1_NOW_MS, DirectoryLock, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "./directory-registry.ts";
-import { directoryStatus, type MigrationStatus } from "./directory.ts";
+import { directoryStatus, OCCUPANCY_CHECK_FEATURE, occupancyCheck, type MigrationStatus } from "./directory.ts";
 import type { CfClient } from "./deploy/cf.ts";
 import type { VersionDirectory } from "./deploy/directory.ts";
 import { adminRequest, type AdminTarget } from "./shards.ts";
@@ -46,6 +46,8 @@ export interface LossFacts {
   since: number;
   acked: number;
   rows: LossRow[];
+  /** The root's root-reset losses not numbered yet (level 32, §4.5): lossy until the allocator records them. */
+  pending?: string[];
 }
 
 export class LossError extends Error {
@@ -78,7 +80,9 @@ export function mergeLosses(a: LossFacts, b: LossFacts | null | undefined): Loss
   const rows = new Map(a.rows.map((r) => [r.cause, r]));
   // The root's state of a root-reset loss (rebuild, refinement) rides on the registry's row of the same cause.
   for (const r of b.rows) rows.set(r.cause, rows.has(r.cause) ? { ...r, ...rows.get(r.cause)!, ...pickRoot(r) } : r);
-  return { since: Math.max(a.since, b.since), acked: Math.max(a.acked, b.acked), rows: [...rows.values()].sort((x, y) => x.loss - y.loss) };
+  // A pending reference is the root's own until the allocator numbers it: one the registry recorded meanwhile is a row.
+  const pending = [...(a.pending ?? []), ...(b.pending ?? [])].filter((c, i, all) => all.indexOf(c) === i && !rows.has(c));
+  return { since: Math.max(a.since, b.since), acked: Math.max(a.acked, b.acked), rows: [...rows.values()].sort((x, y) => x.loss - y.loss), ...(pending.length ? { pending } : {}) };
 }
 const pickRoot = (r: LossRow) => ({ ...(r.rebuilt !== undefined ? { rebuilt: r.rebuilt } : {}), ...(r.conservative !== undefined ? { conservative: r.conservative } : {}), ...(r.refined !== undefined ? { refined: r.refined } : {}) });
 
@@ -479,18 +483,23 @@ async function verdictsOf(deps: AckLossDeps, d: DirectoryEnv, status: MigrationS
 /**
  * The archive scrub's directory refusals (§4.4 layer 1, §15 row 8, I8), in the `buckets` layout only (a `global`
  * environment has no loss, quarantine or `unchecked` row, so nothing here applies to it): any recorded loss,
- * acknowledged or not (except a conservative root-reset loss refined `new` by positive evidence and acknowledged, Y5,
- * which needs slice 6b′'s refinement), a pending root-reset loss, a non-empty quarantine in the registry, and an
- * `unchecked` row: a listed name holding U+FFFD, which may be the canonical form of a name that does not route to its
+ * acknowledged or not (except a conservative root-reset loss refined `new` by positive evidence and acknowledged, Y5),
+ * a pending root-reset loss, an occupancy cross-check that found a pair the root lacked or did not run (V1), a
+ * non-empty quarantine in the registry, and an `unchecked` row: a listed name holding U+FFFD, which may be the canonical form of a name that does not route to its
  * shard (F14). `--accept-directory-loss` overrides them. Empty: none.
  */
-export function scrubRefusals(o: { layout: "global" | "buckets"; losses: LossFacts; quarantined: number; catalog: readonly string[]; pending?: string | null }): string[] {
+export function scrubRefusals(o: { layout: "global" | "buckets"; losses: LossFacts; quarantined: number; catalog: readonly string[]; pending?: string | null; occupancy?: OccupancyFinding }): string[] {
   if (o.layout !== "buckets") return [];
   const out: string[] = [];
   const counted = o.losses.rows.filter((r) => !(r.conservative === true && r.refined === "new" && r.loss <= o.losses.acked && /^root-reset:/.test(r.cause)));
   const unrowed = o.losses.since > Math.max(0, ...o.losses.rows.map((r) => r.loss));
   if (counted.length || unrowed) out.push(`the directory recorded loss(es) ${[...counted.map((r) => `${r.loss} (${r.cause})`), ...(unrowed ? [`${o.losses.since}`] : [])].join(", ")}: shards may be missing from the list, acknowledged or not`);
-  if (o.pending) out.push(`a root-reset loss is pending (${o.pending})`);
+  const pending = o.pending ?? (o.losses.pending?.length ? o.losses.pending.join(", ") : null);
+  if (pending) out.push(`a root-reset loss is pending (${pending})`);
+  // §4.5 V1: a bucket holding a group the root lacked (repaired by the check: a re-run can pass), or a check that did not run.
+  if (o.occupancy && "error" in o.occupancy) out.push(`the occupancy cross-check did not run (${o.occupancy.error})`);
+  else if (o.occupancy?.missing.length) out.push(`the occupancy cross-check found ${o.occupancy.missing.length} group(s) the directory root did not list (${o.occupancy.missing.slice(0, 5).join(", ")}): the list may have missed their shards; run again`);
+  else if (o.occupancy?.errors.length) out.push(`the occupancy cross-check could not read ${o.occupancy.errors.length} bucket(s) (${o.occupancy.errors.slice(0, 3).join("; ")})`);
   if (o.quarantined > 0) out.push(`${o.quarantined} name(s) are quarantined in the registry (\`ember shards directory status --quarantine\`)`);
   const unchecked = o.catalog.filter((s) => s.includes("�"));
   if (unchecked.length) out.push(`${unchecked.length} listed shard name(s) are unchecked (a lone surrogate canonicalized to U+FFFD may not route to its shard): ${unchecked.slice(0, 5).map((s) => JSON.stringify(s)).join(", ")}`);
@@ -504,7 +513,7 @@ export function scrubRefusals(o: { layout: "global" | "buckets"; losses: LossFac
  * migration is unfinished, or when it was lossy and its `flip:` loss is not recorded (review A on #365, M1): the
  * catalog's facts are not settled then, and a lossy migration's loss must be on record before any scrub.
  */
-export async function scrubFacts(exec: RegistryExec, project: string, env: string, admin: AdminTarget): Promise<{ layout: "global" | "buckets"; losses: LossFacts; quarantined: number }> {
+export async function scrubFacts(exec: RegistryExec, project: string, env: string, admin: AdminTarget): Promise<{ layout: "global" | "buckets"; losses: LossFacts; quarantined: number; occupancy?: OccupancyFinding }> {
   const d = await readDirectoryEnv(exec, project, env);
   const none = { since: 0, acked: 0, rows: [] };
   const [m] = await exec("SELECT dir_migrate FROM environments WHERE project = ? AND env = ?", project, env);
@@ -521,7 +530,29 @@ export async function scrubFacts(exec: RegistryExec, project: string, env: strin
   if (rec?.lossy === true && !losses.rows.some((r) => r.cause === `flip:${d.incarnation}`)) {
     throw new LossError(`the catalog migration was lossy, but its loss (flip:${d.incarnation}) is not recorded: re-run \`ember shards directory migrate\` to record it, then scrub`);
   }
-  return { layout: "buckets", losses, quarantined: q.length };
+  return { layout: "buckets", losses, quarantined: q.length, occupancy: await occupancyFinding(admin) };
+}
+
+/** The registry's quarantine list (`dir_migrate.quarantined`, §9.1): names `migrate` could not place; throws when it is not a list. */
+export async function registryQuarantine(exec: RegistryExec, project: string, env: string): Promise<string[]> {
+  const [m] = await exec("SELECT dir_migrate FROM environments WHERE project = ? AND env = ?", project, env);
+  const q = typeof m?.dir_migrate === "string" ? ((JSON.parse(m.dir_migrate) as { quarantined?: unknown }).quarantined ?? []) : [];
+  if (!Array.isArray(q)) throw new LossError("the registry's quarantine list (dir_migrate.quarantined) is not a list");
+  return q.map((x: { shard?: unknown }) => String(x?.shard));
+}
+
+/** The occupancy cross-check's outcome for a reader that needs completeness (§4.5, V1); `error`: it could not run. */
+export type OccupancyFinding = { missing: string[]; errors: string[] } | { error: string };
+
+/** Runs the occupancy cross-check (level 32); a runtime without `shards-occupancy-check` cannot show completeness. */
+async function occupancyFinding(admin: AdminTarget): Promise<OccupancyFinding> {
+  try {
+    const f = ((await adminRequest(admin, "GET", "/api/_ember/capabilities")) as { features?: unknown }).features;
+    if (!Array.isArray(f) || !f.includes(OCCUPANCY_CHECK_FEATURE)) return { error: "this runtime does not serve shards-occupancy-check (admin API level 32)" };
+    return await occupancyCheck(admin);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
 }
 
 /**
