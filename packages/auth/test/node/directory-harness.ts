@@ -431,12 +431,14 @@ export async function cluster(
     const ro = o.router;
     // The re-run's pinned ids (#217 c3b), through the router created below.
     let pin: Router["pin"] | undefined;
+    let failOf: Router["fail"] | undefined;
     let writeFirst: () => boolean = () => false;
     const placement = createPlacement({
       n,
       self,
       placeKey: () => placeKey,
       pin: (model, v, draw) => (pin ? pin(model, v, draw) : draw()),
+      fail: (e) => (failOf ? failOf(e) : e),
       // c4a-9 (D-82): this shard's own schema, as the Auth DO reads it.
       referencesUser: schemaReferencesUser({
         tables: async () => (await auth!.$context).tables,
@@ -470,6 +472,7 @@ export async function cluster(
         })
       : null;
     if (router) pin = (model, v, draw) => router.pin(model, v, draw);
+    if (router) failOf = (e) => router.fail(e);
     const sync = ro?.onUserChange;
     const options = resolveAuthOptions(cfg, {
       project: "acme",

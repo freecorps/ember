@@ -9,7 +9,7 @@
  * of this shard.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { apiKeySuffix, bucketOfTag, keepHighBits, place, randomBucketOf, taggedRandom, type PlaceKey } from "../routing.ts";
+import { apiKeySuffix, AUTH_NOT_ROUTABLE, bucketOfTag, keepHighBits, notRoutable, place, randomBucketOf, taggedRandom, type PlaceKey } from "../routing.ts";
 
 /** What the Auth DO's options install at N > 1 (`ResolveOptions.shards`). */
 export interface ShardHooks {
@@ -30,9 +30,15 @@ export interface ShardHooks {
    * #217 c4a-9 (D-82): why a `member` or `teamMember` row for `userId` in `organizationId` cannot be written yet, or
    * undefined. Refused while the user is homed on another shard than the organization (each by its id's tag, a legacy
    * id on shard 0) and this shard's schema still has those rows reference the user table: the home's `refAdd` and the
-   * N > 1 DDL (§6.2) land with c5a, which removes this. Called by the organization hooks before any write.
+   * N > 1 DDL (§6.2) land with c5a, which removes this. Called by the organization hooks before any write, and by
+   * `aroundCreate` for every `member` and `teamMember` create, whatever path writes it (review B-2 on #381).
    */
   refUser?(userId: unknown, organizationId: unknown, models: readonly string[]): Promise<string | undefined>;
+  /**
+   * `refUser` for an organization this shard is about to create (its id takes a bucket of this shard): the creator's
+   * member row, checked by `beforeCreateOrganization` before the organization row is written (review B-4 on #381).
+   */
+  refUserHere?(userId: unknown, models: readonly string[]): Promise<string | undefined>;
 }
 
 /** Whether a row of one of `models` references the user table in this shard's schema (true when it cannot tell). */
@@ -98,6 +104,11 @@ export function createPlacement(o: {
   pin?: (model: string, v: number, draw: () => string) => string;
   /** This shard's schema (`schemaReferencesUser`), for `refUser`; absent: no refusal. */
   referencesUser?: ReferencesUser;
+  /**
+   * Records a refusal in the running request (the router's `fail`): its transaction rolls back and the request answers
+   * the refusal's code, whatever Better Auth makes of the error thrown. Absent: the error is only thrown.
+   */
+  fail?: (e: Error) => Error;
 }): ShardHooks {
   const { n } = o;
   // One scope per create, around the factory's create only: what `generateId` reads is that row's bucket.
@@ -165,11 +176,30 @@ export function createPlacement(o: {
     throw new Error(`auth: a ${model} row created with its own id on Auth shards: only Ember draws ids there (the row's bucket is ${v}, #217 c1)`);
   }
 
+  const refusal = async (userId: unknown, at: number, models: readonly string[]): Promise<string | undefined> => {
+    const home = ofOwner(userId) % n;
+    if (home === at || !(await o.referencesUser!(models))) return undefined;
+    return `a ${models.join(" or ")} row for a user homed on Auth shard ${home} in an organization on shard ${at} needs the home's refAdd and the N > 1 DDL (§6.2), which land with #217 c5a`;
+  };
+  const refUser = o.referencesUser ? (userId: unknown, organizationId: unknown, models: readonly string[]) => refusal(userId, ofOwner(organizationId) % n, models) : undefined;
+
   return {
     generateId({ model }) {
       return drawn(model, scope.getStore() ?? randomBucketOf(self(), n));
     },
     async aroundCreate(model, data, run) {
+      // c4a-9's backstop (review B-2 on #381): a member or team member row reaches the adapter on paths the
+      // organization hooks never see (SSO's organization provisioning, `adapter.create` from a plugin, an app hook that
+      // rewrote the row after the check). Refused here, before the insert, as the hooks refuse it. A team's id carries
+      // its organization's bucket (`team` is placed by `organizationId`).
+      if (refUser && (model === "member" || model === "teamMember")) {
+        const why = await refUser(data.userId, model === "member" ? data.organizationId : data.teamId, [model]);
+        if (why !== undefined) {
+          console.error(`ember: auth ${AUTH_NOT_ROUTABLE}: ${why}`);
+          const e = notRoutable(why);
+          throw o.fail ? o.fail(e) : e;
+        }
+      }
       const v = await bucketOf(model, data);
       return scope.run(v, () => run(withId(model, data, v)));
     },
@@ -179,15 +209,6 @@ export function createPlacement(o: {
     },
     magicLinkToken: () => taggedRandom(self()),
     apiKeySuffix: (owner) => apiKeySuffix(owner === undefined || owner === null ? randomBucketOf(self(), n) : ofOwner(owner)),
-    ...(o.referencesUser
-      ? {
-          async refUser(userId, organizationId, models) {
-            const home = ofOwner(userId) % n;
-            const at = ofOwner(organizationId) % n;
-            if (home === at || !(await o.referencesUser!(models))) return undefined;
-            return `a ${models.join(" or ")} row for a user homed on Auth shard ${home} in an organization on shard ${at} needs the home's refAdd and the N > 1 DDL (§6.2), which land with #217 c5a`;
-          },
-        }
-      : {}),
+    ...(refUser ? { refUser, refUserHere: (userId: unknown, models: readonly string[]) => refusal(userId, self(), models) } : {}),
   };
 }

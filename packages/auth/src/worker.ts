@@ -597,6 +597,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             self: this.#shard ?? null,
             placeKey: () => placeKeyOf(layout.placeKey),
             pin: (model, v, draw) => (this.#adapterRouter ? this.#adapterRouter.pin(model, v, draw) : draw()),
+            fail: (e) => (this.#adapterRouter ? this.#adapterRouter.fail(e) : e),
             // c4a-9 (D-82): this shard's own schema, read once per instance.
             referencesUser: schemaReferencesUser({
               tables: async () => (await this.auth.$context).tables,
