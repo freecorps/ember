@@ -2198,4 +2198,4 @@ c3a ships §17's row under the internal `testShards` flag, with no always-on cha
   - the profile-sync hook on every shard (hook locality: an executing-shard outbox row).
 - **Models:** none added. The committing shard's reservation is the reservation model's `remote` scenario, with the committing shard as the home; c3a adds no message or state to the protocol. The seeded reserve that skips is the code-level counterpart of the model's seeds.
 
-**Size.** 742 non-test lines added and 25 removed (`shards/router.ts` 562, `adapter.ts` 73, `worker.ts` 66, `shards/reservations.ts` 28, `routing.ts` 10, `lazy.ts` 3), against §17's ≈ 1,020. `scripts/bench-hot-path.ts` imports nothing from `packages/auth`, so it was not re-run.
+**Size.** 769 non-test lines added and 40 removed (`shards/router.ts` 562, `adapter.ts` 73, `worker.ts` 71, `shards/reservations.ts` 47, `routing.ts` 10, `lazy.ts` 6), against §17's ≈ 1,020. `scripts/bench-hot-path.ts` imports nothing from `packages/auth`, so it was not re-run.
