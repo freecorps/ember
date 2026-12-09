@@ -7,18 +7,21 @@
  * isolate holds 268 pages and ≈ 32.9 MB at N = 64 with every window full (shard 0 its 16 at every N).
  */
 import { beforeEach, describe, expect, it } from "vitest";
-import { randomBucketOf, shardOf, tag, taggedRandom, TAGGED_LENGTH } from "../../src/routing.ts";
+import { randomBucketOf, requestCredential, shardOf, tag, taggedRandom, TAGGED_LENGTH } from "../../src/routing.ts";
 import { feedPagesOf, filterBytesOf } from "../../src/refresh/feed.ts";
-import { b64url, FILTER_BYTES, PAGE_SIZE, ROW_BYTES } from "../../src/refresh/wire.ts";
+import { b64url, FILTER_BYTES, filterIndex, hashRowKey, PAGE_SIZE, ROW_BYTES } from "../../src/refresh/wire.ts";
 import { RefreshPath, shardedRefresh, type ShardedRefresh } from "../../src/refresh/worker-path.ts";
-import { FakeAuth, FakeCache, ISSUER, PROJECT, A, T0, pathOptions, refresh, tokenRequest, type Clock } from "./refresh-fake-do.ts";
+import { authCookiesOf } from "../../src/refresh/cookie.ts";
+import { keyOfOp, type RemoteOp } from "../../src/shards/router.ts";
+import { serializeSignedCookie } from "better-call";
+import { FakeAuth, FakeCache, ISSUER, PROJECT, A, SECRET, T0, pathOptions, refresh, tokenRequest, type Clock } from "./refresh-fake-do.ts";
 
 let worlds = 0;
 const tokenOn = (k: number, n: number) => taggedRandom(randomBucketOf(k, n));
 const kcUnder = async (fake: FakeAuth, token: string) => b64url(new Uint8Array(await crypto.subtle.sign("HMAC", fake.subkeys.cache, new TextEncoder().encode(token))));
 
 /** `n` fake shards, a colo cache, and isolates (`shardedRefresh` over them); every world has its own binding name. */
-async function world(n: number) {
+async function world(n: number, settings: Record<string, unknown> = {}) {
   const clock: Clock = { t: T0 };
   const fakes = await Promise.all(Array.from({ length: n }, () => new FakeAuth(clock).init()));
   const cache = new FakeCache(clock);
@@ -27,7 +30,7 @@ async function world(n: number) {
     // `sharedRefreshPath` keeps one path per module and key: another isolate is one more (unread) settings field, so it
     // gets its own paths over the same colo keys.
     const { stub: _stub, ...o } = pathOptions(fakes[0]!, clock, { cache: () => cache });
-    return shardedRefresh({ binding, instance: "auth" }, n, { ...o, settings: { ...o.settings, isolate: ++worlds } as typeof o.settings, stub: (_env, k) => fakes[k]! });
+    return shardedRefresh({ binding, instance: "auth" }, n, { ...o, settings: { ...o.settings, ...settings, isolate: ++worlds } as typeof o.settings, stub: (_env, k) => fakes[k]! });
   };
   return { clock, fakes, cache, isolate };
 }
@@ -179,6 +182,105 @@ describe("a remote write's reset (§7.2, D-77, D-84)", () => {
     expect((await send(w.isolate(), H, tokenRequest({ token }))).minted).toBe(true);
     expect(w.fakes[H]!.calls.handle).toBe(handles);
   });
+
+  it("a bad bearer that routes to X beside a valid session cookie of H: the reset lands on H's entry (review A m1)", async () => {
+    const c = await world(N, { cookie: {} });
+    for (const f of c.fakes) f.answerHeaders = async (req) => (new URL(req.url).pathname.endsWith("/token") ? { "x-ember-refresh": await f.grant(token) } : {});
+    w = c;
+    const a = c.isolate();
+    // The session's colo grant on H, as a /token without a grant leaves it.
+    await send(a, H, tokenRequest({ token }));
+    const key = await grantKeyIn(H, token);
+    expect(c.cache.entries.has(key)).toBe(true);
+    // The bearer is tagged for X and does not verify; the DO and the refresh path read the cookie's token instead.
+    const bad = `${tokenOn(X, N)}.${"A".repeat(43)}=`;
+    const name = authCookiesOf({}, { prefix: PROJECT, issuer: ISSUER, basePath: "/api/auth", cookieCacheMaxAge: undefined }).sessionToken.name;
+    const cookie = (await serializeSignedCookie(name, token, SECRET)).split(";")[0]!;
+    const headers = { authorization: `Bearer ${bad}`, cookie };
+    expect(shardOf(requestCredential(new Headers(headers), PROJECT).session!, N)).toBe(X);
+    // X's DO answers what O's would after the remote write to H: H's Kc(token).
+    c.fakes[X]!.answerHeaders = async () => ({ "x-ember-grant-reset": await kcUnder(c.fakes[H]!, token) });
+    for (const route of ["/token", "/get-session"]) {
+      await send(a, H, tokenRequest({ token }));
+      expect(c.cache.entries.has(key), route).toBe(true);
+      const r = await send(a, X, new Request(`${ISSUER}/api/auth${route}`, { headers }));
+      expect(r.grant, route).toBe("");
+      expect(c.cache.entries.has(key), route).toBe(false);
+    }
+  });
+
+  it("the refused colo grants are an isolate's 10,000: 10,000 / N per shard's path, one shard's never another's (review A m4)", async () => {
+    const n = 64;
+    const cap = Math.floor(10_000 / n);
+    const c = await world(n);
+    const granting = (f: FakeAuth) => (f.answerHeaders = async (req) => (new URL(req.url).pathname.endsWith("/token") ? { "x-ember-refresh": await f.grant(new Headers(req.headers).get("authorization")!.slice(7)) } : {}));
+    c.fakes.forEach(granting);
+    const a = c.isolate();
+    const random = () => b64url(crypto.getRandomValues(new Uint8Array(32)));
+    /** A session on shard `k` with a colo grant, whose reset's delete fails: refused by `k`'s path, or not. */
+    const refusedOn = async (k: number) => {
+      const t = tokenOn(k, n);
+      expect((await send(a, k, tokenRequest({ token: t }))).grant).toMatch(/^eg1\./);
+      c.fakes[k]!.answerHeaders = async () => ({ "x-ember-grant-reset": await kcUnder(c.fakes[k]!, t) });
+      c.cache.failing = true;
+      await send(a, k, write(k, t));
+      c.cache.failing = false;
+      granting(c.fakes[k]!);
+      return (await send(a, k, tokenRequest({ token: t }))).minted === false;
+    };
+    /** `count` failed deletes on shard `k`'s path of entries no session holds. */
+    const fill = async (k: number, count: number) => {
+      const t = tokenOn(k, n);
+      c.cache.failing = true;
+      for (let i = 0; i < count; i++) {
+        const kc = random();
+        c.fakes[k]!.answerHeaders = async () => ({ "x-ember-grant-reset": kc });
+        await send(a, k, write(k, t));
+      }
+      c.cache.failing = false;
+      granting(c.fakes[k]!);
+    };
+    expect(cap).toBe(156);
+    await fill(1, cap - 1);
+    // The path's last slot: refused.
+    expect(await refusedOn(1)).toBe(true);
+    // Past it, the colo grant serves until the snapshot covers the write (b6-22's bound, as at N = 1's 10,001st).
+    expect(await refusedOn(1)).toBe(false);
+    // Shard 2's path has its own slots.
+    expect(await refusedOn(2)).toBe(true);
+  }, 60_000);
+});
+
+describe("one isolate's paths (review A m3)", () => {
+  it("emberAuthLazy and the emberAuth it loads share one ShardedRefresh: its counters are every shard's", async () => {
+    const N = 4;
+    const clock: Clock = { t: T0 };
+    const fakes = await Promise.all(Array.from({ length: N }, () => new FakeAuth(clock).init()));
+    const { stub: _stub, ...o } = pathOptions(fakes[0]!, clock);
+    const key = { binding: `AUTH_SHARED_${++worlds}`, instance: "auth" };
+    const lazy = shardedRefresh(key, N, { ...o, stub: (_env, k) => fakes[k]! });
+    const full = shardedRefresh(key, N, { ...o, stub: (_env, k) => fakes[k]! });
+    expect(full).toBe(lazy);
+    // The lazy Worker serves shard 0, the full one shards 1 … 3: the lazy Worker's counters hold all four.
+    for (let k = 0; k < N; k++) {
+      const token = tokenOn(k, N);
+      expect((await send(k === 0 ? lazy : full, k, tokenRequest({ token, grant: await fakes[k]!.grant(token) }))).minted).toBe(true);
+    }
+    expect(lazy.stats().refreshes).toBe(N);
+    // Another key (an N, settings) is another isolate's set of paths.
+    expect(shardedRefresh(key, 8, { ...o, stub: (_env, k) => fakes[k % N]! })).not.toBe(lazy);
+  });
+});
+
+describe("the caller's token on RemoteOp (Mira 4862857205)", () => {
+  it("a read's cache key never holds it", () => {
+    const op: RemoteOp = { op: "findOne", args: { model: "session", modelKey: "session", where: [{ field: "id", value: "s1", operator: "eq", connector: "AND" }] } };
+    const secret = tokenOn(1, 4);
+    expect(keyOfOp({ ...op, reset: secret })).toBe(keyOfOp(op));
+    expect(keyOfOp({ ...op, reset: secret })).not.toContain(secret);
+    // A `reset` field inside the arguments is data, kept.
+    expect(keyOfOp({ ...op, args: { ...op.args, update: { reset: "x" } } })).toContain("reset");
+  });
 });
 
 /** The colo grant key of `kc` in shard `k`'s entries (the instance `<project>/<binding>/auth[:k]` any world uses). */
@@ -230,7 +332,6 @@ describe("window sizes (§7.2, D-c15)", () => {
     // Both tiers are exercised on the small window.
     expect(tiers.spill).toBeGreaterThan(10);
     expect(tiers.exact).toBeGreaterThan(0);
-    void fill;
   });
 
   it("a filter of 2¹⁹·P bits is read at its own width; (b)'s path at N = 1 and any other width refuse it", async () => {
@@ -246,15 +347,18 @@ describe("window sizes (§7.2, D-c15)", () => {
       fill(fake, 4);
       fake.write("s:other");
       fake.floor = PAGE_SIZE;
-      fake.spill = { from: 0, keys: ["s:other", "u:revoked"] };
+      // The revoked user's key has its unmasked 23-bit index past this width (Mira 4862857071): found only masked.
+      let revoked = "revoked";
+      for (let x = 0; bytes < FILTER_BYTES && filterIndex(await hashRowKey(fake.subkeys.feed, `u:${revoked}`)) < bytes * 8; x++) revoked = `revoked-${x}`;
+      fake.spill = { from: 0, keys: ["s:other", `u:${revoked}`] };
       fake.filterBytes = bytes;
       const path = new RefreshPath({ ...pathOptions(fake, clock), ...(compact ? { compact: true } : {}) });
       const clean = await refresh(path, tokenRequest({ grant: await fake.grant("tok0123456789abcdefghijklmnopqrstu", { seq: 100 }) }));
       expect(clean.minted, `${bytes} ${compact}`).toBe(ok);
       if (!ok) continue;
       // The revoked user's key, folded into the spill, is found at that width.
-      const revoked = await refresh(path, tokenRequest({ grant: await fake.grant("tok0123456789abcdefghijklmnopqrstu", { seq: 100, sub: "revoked" }) }));
-      expect(revoked.minted).toBe(false);
+      const refused = await refresh(path, tokenRequest({ grant: await fake.grant("tok0123456789abcdefghijklmnopqrstu", { seq: 100, sub: revoked }) }));
+      expect(refused).toMatchObject({ minted: false, reason: "spilled" });
     }
   });
 });

@@ -461,7 +461,8 @@ export async function routedFetch(
             return h;
           })
         : { request: req, plan: undefined };
-      return deliver ? await deliver(forward, k, plan) : withoutInternalHeaders(await stub.handle(forward, plan));
+      // The refresh path's `answer` strips them itself; stripped again here, so no delivery can leak them (Mira 4862857192).
+      return withoutInternalHeaders(deliver ? await deliver(forward, k, plan) : await stub.handle(forward, plan));
     } catch (e) {
       if (e instanceof HomeRedirect) return redirectTo(e.home);
       throw e;

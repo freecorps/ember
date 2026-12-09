@@ -115,7 +115,7 @@ describe("compact index (D-84)", () => {
 
   it("an empty page holds nothing and merges into a later copy", () => {
     const empty = compactRows(new Uint8Array(0));
-    expect(empty).toEqual({ rows: new Uint8Array(0), last: -1 });
+    expect(empty).toMatchObject({ rows: new Uint8Array(0), last: -1 });
     const h = hashOf(rng(7));
     expect(compactHit(empty, 3, 3 * PAGE_SIZE - 1, 4 * PAGE_SIZE, [h])).toBe(false);
     const later = wire([0, PAGE_SIZE - 1], [h, h]);
@@ -139,6 +139,8 @@ describe("compact index (D-84)", () => {
       wellFormed(merged, rows);
       expect(merged.last).toBe(offsets.length ? offsets[offsets.length - 1] : -1);
       if (cut === offsets.length) expect(merged).toBe(older);
+      // The merged copy's digest is the whole copy's: a third copy checks its prefix against the rows it holds.
+      expect(merged.digest).toBe(compactRows(rows).digest);
       for (let q = 0; q < 30; q++) {
         const from = bound(r, 5);
         const head = bound(r, 5);
@@ -159,6 +161,23 @@ describe("compact index (D-84)", () => {
       const c = compactRows(rows, older);
       wellFormed(c, rows);
     }
+  });
+
+  it("a copy with the older one's length and last offset but other rows is sorted again (Mira 4862857145)", () => {
+    const r = rng(43);
+    const keys = pool(r, 8);
+    const a = page(r, 50, keys);
+    const older = compactRows(wire(a.offsets.slice(0, 30), a.keys.slice(0, 30)));
+    // Row 10 holds another key in the newer copy: same row count below `older.last`, same last offset.
+    const stranger = hashOf(r);
+    const ks = a.keys.map((k, i) => (i === 10 ? stranger : k));
+    const rows = wire(a.offsets, ks);
+    const c = compactRows(rows, older);
+    wellFormed(c, rows);
+    const all = { from: -1, head: PAGE_SIZE * 6 };
+    expect(compactHit(c, 5, all.from + 5 * PAGE_SIZE, all.head, [stranger])).toBe(true);
+    expect(compactHit(c, 5, all.from + 5 * PAGE_SIZE, all.head, [stranger])).toBe(rowsHit({ n: 5, closed: false, at: 0, rows }, all.from + 5 * PAGE_SIZE, all.head, [stranger]));
+    expect(c.digest).toBe(compactRows(rows).digest);
   });
 
   it("holds a full page in the bytes the scan holds (57,344)", () => {

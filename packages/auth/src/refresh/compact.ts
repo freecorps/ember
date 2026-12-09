@@ -15,11 +15,18 @@ export interface CompactRows {
   rows: Uint8Array;
   /** The highest `seq − 4096n` among them (−1 when empty): a newer copy's rows above it are its suffix. */
   last: number;
+  /** FNV-1a (32 bits) of the copy's wire rows, in `seq` order: a newer copy merges only when its first rows hash the same. */
+  digest: number;
 }
 
 /** The first 32 bits of the 12-byte key at `o` in `a`, big-endian, as an unsigned integer. */
 const prefix = (a: Uint8Array, o: number): number => ((a[o]! << 24) >>> 0) + (a[o + 1]! << 16) + (a[o + 2]! << 8) + a[o + 3]!;
 const offsetAt = (a: Uint8Array, r: number): number => (a[r * ROW_BYTES]! << 8) | a[r * ROW_BYTES + 1]!;
+/** FNV-1a over bytes `[from, to)` of `a`, continued from `h`. */
+function fnv(a: Uint8Array, from: number, to: number, h = 0x811c9dc5): number {
+  for (let i = from; i < to; i++) h = Math.imul(h ^ a[i]!, 0x01000193) >>> 0;
+  return h;
+}
 
 /** Rows `from` … `to − 1` of `src` (in `seq` order), sorted by key prefix. */
 function sorted(src: Uint8Array, from: number, to: number): Uint8Array {
@@ -38,14 +45,16 @@ function sorted(src: Uint8Array, from: number, to: number): Uint8Array {
 /**
  * The compact index of a page's wire rows (`rows`, in `seq` order, as the DO sends them). With `prev`, the index of an
  * older copy of the same page under the same epoch and grant key, only the rows above `prev.last` are sorted, then
- * merged: a copy's rows at or below its safe head never change (§3.2), so the older copy's rows are the newer one's
- * prefix. When they are not (the newer copy ends below `prev.last`), the whole copy is sorted again.
+ * merged: a copy's rows at or below its safe head never change (§3.2, R2), and a new epoch or grant key clears the
+ * pages, so the older copy's rows are the newer one's prefix. That is checked all the same (its last offset and the
+ * hash of its rows, Mira 4862857145): a copy that does not start with them is sorted again, whole.
  */
 export function compactRows(rows: Uint8Array, prev?: CompactRows): CompactRows {
   const m = rows.length / ROW_BYTES;
   const last = m ? offsetAt(rows, m - 1) : -1;
   const k = prev ? prev.rows.length / ROW_BYTES : 0;
-  if (!prev || k > m || (k > 0 && offsetAt(rows, k - 1) !== prev.last)) return { rows: sorted(rows, 0, m), last };
+  const head = prev && k <= m && (k === 0 || offsetAt(rows, k - 1) === prev.last) ? fnv(rows, 0, k * ROW_BYTES) : -1;
+  if (!prev || head !== prev.digest) return { rows: sorted(rows, 0, m), last, digest: fnv(rows, 0, rows.length) };
   if (k === m) return prev;
   const add = sorted(rows, k, m);
   const a = prev.rows;
@@ -60,7 +69,7 @@ export function compactRows(rows: Uint8Array, prev?: CompactRows): CompactRows {
     else j += ROW_BYTES;
     o += ROW_BYTES;
   }
-  return { rows: out, last };
+  return { rows: out, last, digest: fnv(rows, k * ROW_BYTES, rows.length, head) };
 }
 
 /**
