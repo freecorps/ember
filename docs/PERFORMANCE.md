@@ -281,6 +281,20 @@ cd bench/megatenant && RUNS=3 bun run bench    # the baseline above: 3 runs per 
 
 Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with your shell's pid in it). `run.ts` warns when no lock is held, and refuses to start while the lock is held by a process that is not one of its ancestors.
 
+## Auth shards: Worker routing (#217 c4a, local)
+
+> Local Miniflare (one workerd process: every shard shares this laptop's cores), commit `8cc9bb84` plus the bench's own fixes, one run per configuration under the heavy lock, 16 requests in flight, 6 s per operation, Better Auth's limiter on (database storage; at N > 1 each client's key counted on its own shard, D-c9), each request from its own address. Rates are completions per second; the median and range are over the run's 1-second windows. These measure the routing's cost on one machine, not a deployment's scale-out. Command: `bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards.ts`.
+
+| Operation | N = 1 | N = 4 | N = 16 |
+|---|---|---|---|
+| sign-up | 27/s (32, 18–32), p50 545 ms | 27/s (32, 16–32), p50 553 ms | 27/s (32, 17–32), p50 551 ms |
+| sign-in | 29/s (32, 17–32), p50 543 ms | 27/s (32, 17–32), p50 552 ms | 27/s (32, 16–32), p50 547 ms |
+| `sensitive` check | 2,872/s (2,880, 2,817–2,960), p50 4.9 ms | 2,502/s (2,496, 2,465–2,576), p50 5.6 ms | 2,520/s (2,534, 2,400–2,624), p50 5.6 ms |
+
+- Sign-up and sign-in are bound by the Worker's password hash (scrypt, one per request, on the same cores as every shard), so N does not move them; a sign-in at N > 1 adds the credential lookup on the email's directory shard (one DO call, or three when the user's home is another shard), invisible next to the hash.
+- The `sensitive` check (a session lookup on the token's shard) costs ≈ 13 % more throughput at N = 4 and 16 than at N = 1 here, the same at 4 and at 16.
+- N = 1 (Q12, `bun run bench:get-session` in `packages/auth`, main `806b006b` → this branch, µs per request): Worker `/get-session` and Worker `/token` (refresh) unchanged within noise in every cookie cache mode and request shape (e.g. cache off, bearer: 254 → 254 and 154 → 152; JWE, cookie: 317 → 316 and 340 → 346), Better Auth's own `/get-session` 424 → 423.
+
 ## Reproducing
 
 ```sh
@@ -294,6 +308,8 @@ bun packages/client/bench/bundle-size.ts            # client bundle (esbuild --m
 bun --conditions=@freecorps/ember-source packages/offline/bench/cold.ts
 # actions out of startup (prints bundle sizes)
 bun run --cwd packages/cli vitest run test/lazy-actions.test.ts --disableConsoleIntercept
+# Auth shards (#217 c4a): sign-up, sign-in and sensitive rates at N = 1, 4, 16 (env: SHARDS, CONCURRENCY, SECONDS, OUT)
+bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards.ts
 # scale harness (#233): writes bench/megatenant/evidence/; env in the header of bench/megatenant/run.ts (RUNS, SCALE, MODES, MIX_RATES, STEP_RATES, ...)
 (cd bench/megatenant && bun run bench)            # RUNS=1; the baseline is RUNS=3 (see "Scale harness")
 ```
