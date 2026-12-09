@@ -107,7 +107,7 @@ import {
 } from "./protocol.ts";
 import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
-import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
+import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, singletonScope, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
 import { dirStub, isDirectoryId, replicasCacheScope, rootStub, shardStub, singletonStub } from "./stubs.ts";
 import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type OpenAnswer, type StartAnswer, type VerifyAnswer } from "./directory-legacy.ts";
 import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
@@ -1040,6 +1040,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private dir: DirBucket | DirRoot | null = null;
   private dirDeferred = false;
+  /** This boot's re-assertion (a bucket only; tests await it through `runInDurableObject`). */
+  reasserting: Promise<void> | null = null;
   private notApp = false;
   private appBooting: Promise<void> | null = null;
   /**
@@ -1193,12 +1195,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async bucketBooted(): Promise<void> {
     if (!(this.dir instanceof DirBucket)) return;
     const bucket = this.dir;
-    // Re-assertion (catalog §4.5, V1): once per boot, off every ack path.
-    this.ctx.waitUntil(bucket.reassert().catch((e: unknown) => console.error(`ember: bucket ${bucket.b}'s re-assertion failed`, e)));
+    // Re-assertion (catalog §4.5, V1): once per boot, off every ack path, in a counting scope of its own (the bucket's
+    // `_dir.reassert` point carries its `root.dirOccupy`, never the scope of the call that woke the bucket: #218 slice 8,
+    // D-87). `reasserting` lets a test await it.
+    this.reasserting = singletonScope(() => this.reassertCounted(bucket), true, metricsEnabled(this.env));
+    this.ctx.waitUntil(this.reasserting);
     await this.armDirAlarm(bucket.bootWatch(dirNeed(dirGenOf(this.env), bucket.b), dirNow()));
     // The aggregates' duty (review A M2): owed with no alarm after a reset between its commit and `setAlarm`, during its
     // write, or an alarm an older runtime consumed.
     await this.armDirAlarm(bucket.aggDue());
+  }
+
+  /** The re-assertion and its `_dir.reassert` point (when it called the root); never throws. */
+  private async reassertCounted(bucket: DirBucket): Promise<void> {
+    const t0 = performance.now();
+    try {
+      if ((await bucket.reassert()) && metricsEnabled(this.env)) this.recordDirectory("reassert", t0, null);
+    } catch (e) {
+      console.error(`ember: bucket ${bucket.b}'s re-assertion failed`, e);
+      if (metricsEnabled(this.env)) this.recordDirectory("reassert", t0, "Error");
+    }
   }
 
   /** Arms a directory object's alarm at `at` unless one is due sooner (a call never postpones the watch's firing). */
