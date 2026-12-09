@@ -21,21 +21,22 @@ import { betterAuth } from "better-auth";
 import { admin, anonymous, organization, phoneNumber, siwe, username } from "better-auth/plugins";
 import Stripe from "stripe";
 import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adapter.ts";
-import { migrate, tableSpecs, type SqlLike } from "../../src/ddl.ts";
+import { migrate, tableSpecs, userJournalDDL, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
-import { importPlaceKey, place } from "../../src/routing.ts";
+import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
+import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router, type RouterHost } from "../../src/shards/router.ts";
 
 export const KEY = "0f".repeat(32);
 const SECRET = "directory-secret-directory-secret-directory-0123456789";
 export const ORIGIN = "https://app.example";
 
 /** A per-shard async mutex: the DO's input gate as far as these tests need it (D-b7). */
-class Gate {
+export class Gate {
   #tail: Promise<unknown> = Promise.resolve();
   run<R>(fn: () => R | Promise<R>): Promise<R> {
     const next = this.#tail.then(fn);
@@ -50,7 +51,7 @@ export class Crashed extends Error {
   }
 }
 
-function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: (q: string) => string = (q) => q) {
+export function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: (q: string) => string = (q) => q) {
   const db = new DatabaseSync(":memory:");
   const bind = (v: unknown): SQLInputValue => (v instanceof ArrayBuffer ? new Uint8Array(v) : typeof v === "boolean" ? (v ? 1 : 0) : v instanceof Date ? v.getTime() : v === undefined ? null : (v as SQLInputValue));
   const run = (q: string, params: unknown[]) => {
@@ -112,7 +113,7 @@ function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: (q: str
   return { db, sql, peek, executor, tx };
 }
 
-export type Op = "reserve" | "queryKey" | "deliver";
+export type Op = "reserve" | "queryKey" | "deliver" | "remote";
 /** What the transport does with one call: drop it, lose its answer after it ran, run it twice, or hold it. */
 export type Fault = "loss" | "lose-answer" | "duplicate" | { delay: number };
 export interface Call {
@@ -154,6 +155,20 @@ export interface Shard {
   store: ReturnType<typeof sqlite>;
   /** The alarm the directory asked for, or null. */
   alarmAt: number | null;
+  /** The adapter's router (#217 c3a), with `o.router`. */
+  router: Router | null;
+}
+
+/** Options of the adapter's router in a cluster (#217 c3a). */
+export interface RouterOptions {
+  /** A seeded bug: replaces the classifier. */
+  classify?: RouterHost["classify"];
+  /** A seeded bug: replaces the committing shard's reservation of a remote write's keys. */
+  reserve?: (dir: Directory) => RouterHost["reserve"];
+  /** Ember's profile-sync hook, per shard (hook locality, §4.2). */
+  onUserChange?: (shard: number, event: "create" | "update" | "delete", user: Record<string, unknown>) => void;
+  /** A seeded bug: every shard runs the hook for every user it writes, home or not (no `homeUsersOnly`). */
+  hooksEverywhere?: boolean;
 }
 
 export interface Cluster {
@@ -168,8 +183,14 @@ export interface Cluster {
   down: Set<number>;
   /** The directory shard of a key. */
   dirOf(kind: string, key: string): Promise<number>;
-  /** Calls endpoint `name` on shard `i` as `Auth.api` does: its body's keys reserved first (§4.2, c2-1). */
+  /**
+   * Calls endpoint `name` on shard `i` as `Auth.api` does: its body's keys reserved first (§4.2, c2-1). With the router,
+   * a failure it recorded (`AuthNotRoutable`, `AuthPartialCommit`, `AuthRemoteUnavailable`) is thrown, as the DO answers
+   * it with a 500 whatever Better Auth made of it.
+   */
   call(i: number, name: string, input: unknown): Promise<any>;
+  /** A request to shard `i`'s Better Auth handler, as `Auth.handle` serves it (the router's failure: a 500 `{ code }`). */
+  handle(i: number, request: Request): Promise<Response>;
   /** Runs `fn` on shard `i` in a reservation scope for `wanted` (the import's path). */
   inRequest<R>(i: number, wanted: Array<{ kind: string; key: string; owner?: string }>, fn: (s: Shard) => Promise<R>): Promise<R>;
   /** Runs every shard's alarm that is due (or all of them), as many rounds as asked. */
@@ -183,7 +204,21 @@ export interface Cluster {
   now(i: number): number;
 }
 
-export async function cluster(n: number, o: { config?: EmberAuthConfig; checkEveryStep?: boolean; /** A seeded bug: rewrites each commit-trigger statement. */ mutateTrigger?: (stmt: string) => string; /** A seeded bug: rewrites each statement the shards run. */ mutateSql?: (q: string) => string } = {}): Promise<Cluster> {
+export async function cluster(
+  n: number,
+  o: {
+    config?: EmberAuthConfig;
+    checkEveryStep?: boolean;
+    /** A seeded bug: rewrites each commit-trigger statement. */
+    mutateTrigger?: (stmt: string) => string;
+    /** A seeded bug: rewrites each statement the shards run. */
+    mutateSql?: (q: string) => string;
+    /** The adapter's router (#217 c3a). */
+    router?: RouterOptions;
+    /** Test-only, as c5a will: no foreign key from the org tier to `user` (a member's user lives on another shard). */
+    withReferences?: boolean;
+  } = {},
+): Promise<Cluster> {
   const cfg = o.config ?? pluginsConfig();
   const placeKey = importPlaceKey(KEY);
   const k = await placeKey;
@@ -202,7 +237,30 @@ export async function cluster(n: number, o: { config?: EmberAuthConfig; checkEve
       if (!fn) throw new Error(`no endpoint ${name}`);
       const body = (input as { body?: unknown } | undefined)?.body;
       try {
-        return await s.dir.inRequest(typeof fn.path === "string" ? bodyKeys(fn.path, body) : [], () => fn(input));
+        const headers = new Headers((input as { headers?: HeadersInit } | undefined)?.headers);
+        return await routed(
+          s,
+          () => s.dir.inRequest(typeof fn.path === "string" ? bodyKeys(fn.path, body) : [], () => fn(input)),
+          (f) => {
+            throw f;
+          },
+          apiKeyShardOf({ headers, body, n, apiKeyHeader: "x-api-key" }),
+        );
+      } finally {
+        step();
+      }
+    },
+    handle: async (i, request) => {
+      const s = live(i);
+      const path = new URL(request.url).pathname.replace(/^\/api\/auth/, "");
+      const body = request.method === "POST" ? await request.clone().json().catch(() => null) : null;
+      try {
+        return await routed(
+          s,
+          () => s.dir.inRequest(bodyKeys(path, body), () => s.auth.handler(request)),
+          (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
+          apiKeyShardOf({ headers: request.headers, n, apiKeyHeader: "x-api-key" }),
+        );
       } finally {
         step();
       }
@@ -238,6 +296,14 @@ export async function cluster(n: number, o: { config?: EmberAuthConfig; checkEve
   };
   const step = () => {
     if (o.checkEveryStep !== false) c.invariants();
+  };
+  /** The DO's `#routed`: a failure the router recorded answers `answer(failure)`, whatever Better Auth made of it. */
+  const routed = async <R>(s: Shard, fn: () => Promise<R>, answer: (f: Error) => R, apiKeyShard: number | undefined): Promise<R> => {
+    if (!s.router) return fn();
+    const out = await s.router.inRequest(fn, { apiKeyShard });
+    if (out.failure) return answer(out.failure);
+    if ("error" in out) throw out.error;
+    return out.value;
   };
   const live = (i: number) => {
     if (c.down.has(i)) throw new Crashed(i);
@@ -277,12 +343,65 @@ export async function cluster(n: number, o: { config?: EmberAuthConfig; checkEve
       deliver: (m) => via("deliver", m, (s, a) => s.dir.deliver(a)),
     };
   };
+  /** `Auth.remote` through the same transport and fault plan (#217 c3a). */
+  const viaRemote = (from: number, to: number, m: RemoteOp): Promise<RemoteAnswer> => {
+    const call = { from, to, op: "remote" as const, arg: structuredClone(m) as unknown as Record<string, unknown> };
+    const f = c.fault(call);
+    const record = (outcome: Cluster["log"][number]["outcome"]) => void c.log.push({ ...call, outcome });
+    const deliver = async () => {
+      if (c.down.has(to) || c.down.has(from)) throw new Crashed(c.down.has(to) ? to : from);
+      const target = c.shards[to]!;
+      if (!target.router) throw new Error(`shard ${to} has no router`);
+      await target.auth.$context;
+      const r = await target.router.serve(structuredClone(m));
+      step();
+      return structuredClone(r);
+    };
+    return (async () => {
+      try {
+        if (f === "loss") throw new Error("lost in the network");
+        if (typeof f === "object") await sleep(f.delay);
+        const r = await deliver();
+        if (f === "duplicate") await deliver().catch(() => undefined);
+        if (f === "lose-answer") throw new Error("the answer was lost");
+        record("ok");
+        return r;
+      } catch (e) {
+        record(f === "loss" ? "lost" : f === "lose-answer" ? "answer-lost" : e instanceof Crashed ? "down" : "error");
+        throw e;
+      }
+    })();
+  };
 
   async function build(self: number, prior?: ReturnType<typeof sqlite>): Promise<Shard> {
     const gate = new Gate();
     const store = prior ?? sqlite(() => c.down.has(self), self, gate, o.mutateSql);
     const placement = createPlacement({ n, self, placeKey: () => placeKey });
     let dir: Directory | undefined;
+    let auth: ReturnType<typeof betterAuth> | undefined;
+    const ro = o.router;
+    const router = ro
+      ? createRouter({
+          n,
+          self,
+          placeKey: () => placeKey,
+          sql: store.sql,
+          keys: () => dir!.keys,
+          remote: (to, m) => viaRemote(self, to, m),
+          reserve: ro.reserve ? (w, fn) => ro.reserve!(dir!)(w, fn) : (w, fn) => dir!.withKeys(w, fn),
+          reserved: (kind, key) => dir!.reserved(kind, key),
+          ...(ro.classify ? { classify: ro.classify } : {}),
+          ...(ro.onUserChange
+            ? {
+                profileSync: {
+                  read: async (id: string) => (await (await auth!.$context).internalAdapter.findUserById(id)) as Record<string, unknown> | null,
+                  written: (event: "create" | "update" | "delete", user: Record<string, unknown>) => ro.onUserChange!(self, event, user),
+                },
+              }
+            : {}),
+        })
+      : null;
+    const sync = ro?.onUserChange;
     const options = resolveAuthOptions(cfg, {
       project: "acme",
       secret: SECRET,
@@ -290,11 +409,13 @@ export async function cluster(n: number, o: { config?: EmberAuthConfig; checkEve
       database: doSqliteAdapter(store.executor, {
         placement,
         directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) },
+        ...(router ? { router } : {}),
       }),
       shards: placement,
+      ...(sync ? { onUserChange: ro?.hooksEverywhere ? (event, user) => sync(self, event, user) : homeUsersOnly(n, self, (event, user) => sync(self, event, user)) } : {}),
     });
     const specs = tableSpecs(options);
-    const shard = { self, store, alarmAt: null } as Shard;
+    const shard = { self, store, alarmAt: null, router } as Shard;
     dir = createDirectory({
       n,
       self,
@@ -310,12 +431,14 @@ export async function cluster(n: number, o: { config?: EmberAuthConfig; checkEve
       genericDuplicates: false,
     });
     if (!prior) {
-      migrate(store.sql, options);
+      migrate(store.sql, options, o.withReferences === false ? { withReferences: false } : {});
       store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
       for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(specs, self).map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
+      // With a profile-sync hook: the user journal's triggers, as the Auth DO's boot installs them.
+      if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
     }
     if (!c.keys.length) c.keys = keySpecsOf(specs);
-    const auth = betterAuth(options);
+    auth = betterAuth(options);
     return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir });
   }
 

@@ -149,18 +149,28 @@ export function createDirectory(h: DirectoryHost) {
 
   /** §5.2 steps 2 and 5 for one key: up to three request ids, each re-sent until answered. */
   async function reserveKey(s: Scope, kind: string, key: string, owner: string | null, dir: number): Promise<void> {
+    const k = kk(kind, key);
     let last: ReserveAnswer | "unavailable" = "unavailable";
-    for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
-      if (attempt) await sleep(RETRY_MS[attempt - 1]!);
-      const r = newRequestId();
-      s.sent.set(r, { kind, key, dir });
-      last = await send(dir, { kind, key, home: self, r, owner, sentAt: h.now() });
-      if (last === "grant") {
-        if (await h.tx(() => recordGrant(sql, r, kind, key, h.now()))) return void s.got.set(kk(kind, key), { answer: "grant", r });
-        last = "stale"; // fenced meanwhile (D's check asked about it): a new id
-      } else if (last === "unavailable") break;
+    try {
+      for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
+        if (attempt) await sleep(RETRY_MS[attempt - 1]!);
+        const r = newRequestId();
+        s.sent.set(r, { kind, key, dir });
+        last = await send(dir, { kind, key, home: self, r, owner, sentAt: h.now() });
+        if (last === "grant") {
+          if (await h.tx(() => recordGrant(sql, r, kind, key, h.now()))) return void s.got.set(k, { answer: "grant", r });
+          last = "stale"; // fenced meanwhile (D's check asked about it): a new id
+        } else if (last === "unavailable") break;
+      }
+      s.got.set(k, { answer: last });
+    } catch (e) {
+      // A throw (the grant's transaction failed) decides nothing: a write of the key is refused AUTH_BUSY, and an id
+      // D may have granted is in `s.sent`, so the request's end fences and cancels it.
+      s.got.set(k, { answer: "unavailable" });
+      throw e;
+    } finally {
+      s.pending.delete(k);
     }
-    s.got.set(kk(kind, key), { answer: last });
   }
 
   /** The queue's AUTOINCREMENT sequence: it only grows, so an unchanged value means nothing was queued meanwhile. */
@@ -214,6 +224,33 @@ export function createDirectory(h: DirectoryHost) {
       } finally {
         await end(s);
       }
+    },
+    /**
+     * Runs `fn` (one write, outside any transaction) with `wanted` reserved by this shard, the one that commits the row
+     * (§4.2, RB3-3; #217 c3a): in the running request's scope, the keys it has not reserved yet (its end fences what no
+     * commit used, as for the body's keys); with no request scope (a write another shard routed here), in a scope of its
+     * own (`inRequest`).
+     */
+    async withKeys<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner: string }>, fn: () => Promise<R>): Promise<R> {
+      const s = scope.getStore();
+      if (!s) return this.inRequest(wanted, fn);
+      for (const w of wanted) {
+        const k = kk(w.kind, w.key);
+        if (s.got.has(k) || s.pending.has(k)) continue;
+        const dir = await dirOf(w.kind, w.key);
+        if (dir === self) continue;
+        s.pending.add(k);
+        await reserveKey(s, w.kind, w.key, w.owner, dir);
+      }
+      return fn();
+    },
+    /**
+     * Whether the running request finished reserving this key (§4.2's pre-reservation, any outcome): the write's binding
+     * step decides it from that outcome (a grant binds, a conflict refuses as a duplicate, anything else AUTH_BUSY), so
+     * the router answers the request's lookup of it from this shard (#217 c3a). A reserve still in flight is not one.
+     */
+    reserved(kind: string, key: string): boolean {
+      return scope.getStore()?.got.has(kk(kind, key)) ?? false;
     },
     /** The columns of `table` that hold a directory key (an update that sets none needs no check). */
     keyColumns(table: string): ReadonlySet<string> {

@@ -264,26 +264,51 @@ function credentialShard(c: { session?: string; apiKey?: string }, n: number): n
   return v === undefined ? 0 : v % n;
 }
 
+/**
+ * The shard the API keys of a request name (§8, review A-1 on #374): the key header's suffix, an untagged bearer's (a
+ * session token is tagged), an `api()` body's `key`; a legacy key (no suffix) is shard 0's, as `credentialShard` routes
+ * it. None, or keys naming two shards: undefined. The adapter's router answers an API key's lookup by its hash from
+ * this shard's rows only when it is the one named here (a hash names no shard).
+ */
+export function apiKeyShardOf(o: { headers: Headers; body?: unknown; n: number; apiKeyHeader?: string | null }): number | undefined {
+  const keys: string[] = [];
+  const header = o.apiKeyHeader ? o.headers.get(o.apiKeyHeader) : null;
+  if (header) keys.push(header.trim());
+  const auth = o.headers.get("authorization");
+  if (auth && /^bearer /i.test(auth)) {
+    const t = tokenPart(auth.slice(7));
+    if (bucketOfTag(t) === undefined) keys.push(t);
+  }
+  const body = o.body;
+  if (typeof body === "object" && body !== null && typeof (body as { key?: unknown }).key === "string" && (body as { key: string }).key) keys.push((body as { key: string }).key);
+  const shards = new Set(keys.map((k) => (bucketOfApiKey(k) ?? 0) % o.n));
+  return shards.size === 1 ? [...shards][0] : undefined;
+}
+
 /** The fields of a server-side `api()` input that name an owner by its tagged id (§4.1's owner rule). */
 const API_OWNER_FIELDS = ["userId", "organizationId", "teamId", "sessionId", "referenceId"] as const;
 
 /**
- * The shard of a server-side `AuthRpc.api` call under c1: the shard of the credential its headers carry and of every
- * owner id its body or query names (`userId`, `organizationId`, `teamId`, `sessionId`, `referenceId`; a `sessionToken`
- * by its tag), which must all agree; none of them: shard 0 (a keyed call, as `routeShard` sends one). Null when they
- * name two shards: a cross-shard call is c3a's remote write, refused until then (`AuthNotRoutable`).
+ * The shard of a server-side `AuthRpc.api` call: the shard of the credential its headers carry, else of a suffixed API
+ * key in its body (`verifyApiKey`), else of the first owner id its body or query names (`userId`, `organizationId`, `teamId`, `sessionId`, `referenceId`, then a `sessionToken`
+ * by its tag; body before query); none of them: shard 0 (a keyed call, as `routeShard` sends one). Under c1 ids naming
+ * two shards were refused; since c3a the shard serving the call reaches the other's rows through the adapter's router
+ * (§4.1), so the credential's shard serves it: its session is read there.
  */
-export function apiShard(input: { body?: unknown; query?: Record<string, unknown>; headers?: [string, string][] }, o: { n: number; project: string; apiKeyHeader?: string | null }): number | null {
-  const shards = new Set<number>();
+export function apiShard(input: { body?: unknown; query?: Record<string, unknown>; headers?: [string, string][] }, o: { n: number; project: string; apiKeyHeader?: string | null }): number {
   const c = requestCredential(new Headers(input.headers ?? []), o.project, o.apiKeyHeader);
-  if (c.session !== undefined || c.apiKey !== undefined) shards.add(credentialShard(c, o.n));
+  if (c.session !== undefined || c.apiKey !== undefined) return credentialShard(c, o.n);
+  // An API key in the body (`verifyApiKey`, server-only): its suffix's shard, the one holding its row (§8, review A-1).
+  // A legacy key (no suffix) routes as before: by an owner id, else shard 0.
+  const key = bucketOfApiKey(typeof input.body === "object" && input.body !== null ? (input.body as { key?: unknown }).key : undefined);
+  if (key !== undefined) return key % o.n;
   for (const src of [input.body, input.query]) {
     if (typeof src !== "object" || src === null) continue;
     const r = src as Record<string, unknown>;
-    for (const f of API_OWNER_FIELDS) if (typeof r[f] === "string" && r[f]) shards.add(shardOf(r[f], o.n));
-    if (typeof r.sessionToken === "string" && r.sessionToken) shards.add(shardOf(tokenPart(r.sessionToken), o.n));
+    for (const f of API_OWNER_FIELDS) if (typeof r[f] === "string" && r[f]) return shardOf(r[f], o.n);
+    if (typeof r.sessionToken === "string" && r.sessionToken) return shardOf(tokenPart(r.sessionToken), o.n);
   }
-  return shards.size > 1 ? null : (shards.values().next().value ?? 0);
+  return 0;
 }
 
 /**

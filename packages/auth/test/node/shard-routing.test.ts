@@ -190,7 +190,7 @@ describe("request routing (§3.1 step 1b, step 6)", () => {
     expect(at("/api-key/list", { authorization: `Bearer ak_abc${apiKeySuffix(13)}` })).toBe(5);
   });
 
-  it("routes a server-side api() call by its credential and the owner ids it names, refusing two shards (review A F1)", () => {
+  it("routes a server-side api() call by its credential, else the first owner id it names (review A F1; c3a: two shards are served)", () => {
     const o = { n, project, apiKeyHeader: "x-api-key" };
     const t2 = taggedRandom(10); // shard 2
     expect(apiShard({}, o)).toBe(0);
@@ -201,8 +201,11 @@ describe("request routing (§3.1 step 1b, step 6)", () => {
     expect(apiShard({ body: { sessionToken: `${t5}.sig` } }, o)).toBe(5);
     expect(apiShard({ headers: [["x-api-key", `ak_x${apiKeySuffix(10)}`]], body: { userId: t2 } }, o)).toBe(2);
     expect(apiShard({ headers: [["authorization", `Bearer ${t5}`]], body: { userId: t5 } }, o)).toBe(5);
-    expect(apiShard({ headers: [["authorization", `Bearer ${t5}`]], body: { userId: t2 } }, o)).toBeNull();
-    expect(apiShard({ body: { userId: t2, organizationId: legacy() } }, o)).toBeNull();
+    // Since c3a the credential's shard serves a call naming another shard's rows, reached through the router (§4.1).
+    expect(apiShard({ headers: [["authorization", `Bearer ${t5}`]], body: { userId: t2 } }, o)).toBe(5);
+    expect(apiShard({ headers: [["authorization", `Bearer ${t5}`]], body: { organizationId: t2 } }, o)).toBe(5);
+    expect(apiShard({ body: { userId: t2, organizationId: legacy() } }, o)).toBe(2);
+    expect(apiShard({ body: { organizationId: legacy() }, query: { userId: t2 } }, o)).toBe(0);
   });
 
   it("routes a session lookup by the sid, the token's tag or suffix, or the headers", () => {

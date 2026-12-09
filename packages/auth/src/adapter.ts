@@ -11,11 +11,12 @@
  *   - from a test harness: `exec` = RPC/runInDurableObject (async)
  */
 import { createAdapterFactory, type DBAdapterDebugLogOption } from "@better-auth/core/db/adapter";
-import type { CleanedWhere, JoinConfig } from "@better-auth/core/db/adapter";
+import type { CleanedWhere, CustomAdapter, JoinConfig } from "@better-auth/core/db/adapter";
 import type { BetterAuthOptions } from "better-auth";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { tableSpecs, usesNumericIds } from "./ddl.ts";
 import { notRoutable } from "./routing.ts";
+import type { InnerAdapter, Router } from "./shards/router.ts";
 
 export type SqlValue = string | number | null | ArrayBuffer;
 export type ExecResult = {
@@ -89,6 +90,12 @@ export type DOSqliteAdapterConfig = {
     /** `o.inTransaction`: the write runs inside a transaction (no cross-shard call may run before it, D-c4). */
     prepareWrite(table: string, row: Record<string, unknown>, prev?: Record<string, unknown>, o?: { inTransaction?: boolean }): Promise<((current?: Record<string, unknown> | null) => void) | null>;
   };
+  /**
+   * The adapter's router at N > 1 (`shards/router.ts`, #217 c3a); absent: none of it. It wraps the methods of every
+   * adapter the factory makes (so the factory's fallback joins go through it too), the joins `applyJoins` reads, and
+   * each transaction Better Auth opens (its deferred writes are sent after the commit).
+   */
+  router?: Pick<Router, "wrap" | "transaction">;
 };
 
 /**
@@ -133,6 +140,45 @@ const toSqlValue = (v: unknown): SqlValue => {
   return v as SqlValue;
 };
 
+/**
+ * `applyJoins` at N > 1 (#217 c3a): the joined rows read through the router, so each lookup goes to its rows' shard
+ * (one-to-one: `on.to IN (…)`, split by tag; one-to-many: `on.to = ?` per row, bounded by its `LIMIT`).
+ */
+async function routedJoins(rows: Record<string, unknown>[], join: JoinConfig, routed: InnerAdapter): Promise<Record<string, unknown>[]> {
+  for (const [joinModel, j] of Object.entries(join)) {
+    const modelKey = (j as { modelKey?: string }).modelKey ?? joinModel;
+    if (j.relation === "one-to-one") {
+      const keyOf = (v: unknown) => `${typeof v}:${String(v)}`;
+      const keys = new Map<string, SqlValue>();
+      for (const row of rows) {
+        const v = toSqlValue(row[j.on.from]);
+        if (v !== null) keys.set(keyOf(v), v);
+      }
+      const found = new Map<string, Record<string, unknown>>();
+      const values = [...keys.values()];
+      for (let i = 0; i < values.length; i += MAX_IN) {
+        const part = values.slice(i, i + MAX_IN);
+        const joined = (await routed.findMany({ model: joinModel, modelKey, where: [{ field: j.on.to, operator: "in", value: part, connector: "AND" }] })) as Record<string, unknown>[];
+        for (const r of joined) {
+          const k = keyOf(r[j.on.to]);
+          if (!found.has(k)) found.set(k, r);
+        }
+      }
+      for (const row of rows) {
+        const v = toSqlValue(row[j.on.from]);
+        row[joinModel] = v === null ? null : (found.get(keyOf(v)) ?? null);
+      }
+      continue;
+    }
+    const limit = j.limit ?? 100;
+    for (const row of rows) {
+      const v = toSqlValue(row[j.on.from]);
+      row[joinModel] = v === null ? [] : await routed.findMany({ model: joinModel, modelKey, where: [{ field: j.on.to, operator: "eq", value: v, connector: "AND" }], limit });
+    }
+  }
+  return rows;
+}
+
 export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterConfig = {}) => {
   let lazyOptions: BetterAuthOptions | null = null;
   // The `WHOLE_TABLE_MODELS` tables whose rows `create` inserts first (text ids; a numeric id is the rowid itself).
@@ -171,10 +217,16 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         ...(config.placement ? { customIdGenerator: config.placement.generateId } : {}),
         transaction:
           !inTransaction && exec.transaction
-            ? (cb) => exec.transaction!((tx): Promise<any> => cb(txAdapter(tx)))
+            ? config.router
+              ? (cb) => config.router!.transaction((check) => exec.transaction!(async (tx) => {
+                  const r = await cb(txAdapter(tx));
+                  check();
+                  return r;
+                }))
+              : (cb) => exec.transaction!((tx): Promise<any> => cb(txAdapter(tx)))
             : false,
       },
-      adapter: ({ getFieldName }) => {
+      adapter: ({ getFieldName, getDefaultFieldName }) => {
         const run = async (sql: string, params: SqlValue[], o?: { changes?: boolean }) => (o ? exec.exec(sql, params, o) : exec.exec(sql, params));
         const dir = config.directory;
         /** The write `w` after the directory's binding step `bind`, atomically: inside Better Auth's transaction, or in one of its own. */
@@ -265,6 +317,9 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         const selectList = (modelKey: string, select?: string[]) =>
           select && select.length ? select.map((f) => col(modelKey, f)).join(", ") : "*";
 
+        // The routed methods (N > 1): `applyJoins` reads the joined rows through them, so a join follows its rows' shards.
+        let routed: InnerAdapter | null = null;
+
         /**
          * Joins (Better Auth passes them only with `advanced.database.joins`). One-to-one: one `IN (...)` lookup per
          * join for all base rows (the target is unique: one row per key, the first in rowid order as `LIMIT 1` gave).
@@ -272,6 +327,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
          */
         const applyJoins = async (rows: Record<string, unknown>[], join?: JoinConfig) => {
           if (!join || !rows.length) return rows;
+          if (routed) return routedJoins(rows, join, routed);
           for (const [joinModel, j] of Object.entries(join)) {
             if (j.relation === "one-to-one") {
               // Keys by type and value: SQLite compares TEXT and INTEGER as different values here too.
@@ -318,7 +374,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
           return `rowid = (SELECT rowid FROM ${q(model)}${w.sql} LIMIT 1)`;
         };
 
-        return {
+        const methods: CustomAdapter = {
           async create({ model, data }) {
             const entries = Object.entries(data as Record<string, unknown>).filter(([, v]) => v !== undefined);
             // A `jwks` key with a text id gets the table's lowest rowid (#298): a version before #298 (a rollback) reads
@@ -446,6 +502,19 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             return (rows[0] ?? null) as any;
           },
         };
+        const names = {
+          logical: (model: string, field: string) => getDefaultFieldName({ model, field }),
+          physical: (model: string, field: string) => getFieldName({ model, field }),
+          has: (model: string, field: string) => {
+            try {
+              return getDefaultFieldName({ model, field }) === field;
+            } catch {
+              return false;
+            }
+          },
+        };
+        routed = config.router ? config.router.wrap(methods as unknown as InnerAdapter, names, inTransaction) : null;
+        return routed ? (routed as unknown as CustomAdapter) : methods;
       },
     });
     return (o) => {

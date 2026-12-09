@@ -25,6 +25,10 @@ const bindings = env as unknown as Record<string, unknown>;
 const shardStub = (k: number) => authStub<AuthRpc>(bindings, "AUTH_SHARDS", "auth", { shard: k });
 
 /** A sign-up run on shard `k` directly (c1 routes keyed requests to shard 0; c4 routes them by their key). */
+/** How many sessions of `userId` shard `k` holds. */
+const sessionsOn = async (k: number, userId: string) =>
+  runInDurableObject(uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, "AUTH_SHARDS", "auth", { shard: k }), (_i, state) => Number(state.storage.sql.exec(`SELECT COUNT(*) AS "n" FROM "session" WHERE "userId" = ?`, userId).one().n));
+
 async function signUpOn(k: number, email = `${rnd()}@shards.test`) {
   const request = new Request(`${ORIGIN}/api/auth/sign-up/email`, {
     method: "POST",
@@ -161,14 +165,30 @@ describe("per-user admin and server-side api() at N = 4 (§9, review A F1)", () 
     }
   });
 
-  it("api() routes by its credential and the owner ids it names; two shards are refused, and a shard checks it again", async () => {
+  it("api() routes by its credential, then the owner ids it names (#217 c3a lifts the two-shard refusal), and a shard checks it again", async () => {
     const s = await signUpOn(2);
     const other = await signUpOn(1);
     const headers: [string, string][] = [["authorization", `Bearer ${s.token}`]];
     for (const auth of [shardsAuth, shardsLazy]) {
       expect(await auth.api("getSession", { headers })).toMatchObject({ ok: true, value: { user: { id: s.user.id } } });
-      expect(await auth.api("listSessions", { headers, body: { userId: other.user.id } })).toMatchObject({ ok: false, error: { status: 500, code: "AuthNotRoutable" } });
+      // The credential names shard 2 and the body another shard's user: the credential's shard serves it (c3a-1).
+      const listed = await auth.api("listSessions", { headers, body: { userId: other.user.id } });
+      expect(listed).toMatchObject({ ok: true });
+      expect((listed as { value: Array<{ userId: string }> }).value.map((x) => x.userId)).toEqual([s.user.id]);
+      // A write naming another shard's row (gotcha 23: never answered from the serving shard's own rows): shard 2 serves
+      // it, the router reads the other user's session on shard 1, and Better Auth's owner check leaves it there.
+      const revoked = await auth.api("revokeSession", { headers, body: { token: other.token } });
+      expect(revoked).toEqual({ ok: true, value: { status: true } });
+      expect(await sessionsOn(1, other.user.id)).toBe(1);
+      expect(await sessionsOn(2, other.user.id)).toBe(0);
+      expect(await sessionsOn(2, s.user.id)).toBe(1);
     }
+    // The same call with the token of the caller's own second session, signed in on shard 2: deleted there.
+    const second = await shardsAuth.api("signInEmail", { body: { email: s.email, password: "password-123456" } });
+    const token2 = (second as { value: { token: string } }).value.token;
+    expect(await sessionsOn(2, s.user.id)).toBe(2);
+    expect(await shardsAuth.api("revokeSession", { headers, body: { token: token2 } })).toEqual({ ok: true, value: { status: true } });
+    expect(await sessionsOn(2, s.user.id)).toBe(1);
     expect(await shardStub(0).api("getSession", { headers })).toMatchObject({ ok: false, error: { status: 500, code: "AuthMisrouted" } });
   });
 });
@@ -188,6 +208,15 @@ describe("API keys at N = 4 (D-71)", () => {
       expect(res.status).toBe(200);
       expect(((await res.json()) as { user: { id: string } }).user.id).toBe(s.user.id);
     }
+    // `verifyApiKey` (server-only, `api()`'s alone): routed by the body's key to its suffix's shard (review A-1 on #374).
+    for (const a of [shardsAuth, shardsLazy]) {
+      expect(await a.api("verifyApiKey", { body: { key } })).toMatchObject({ ok: true, value: { valid: true, key: { referenceId: s.user.id } } });
+    }
+    // Shard 0 holds no row of it: a call or a request that reaches it is refused, never answered "not found".
+    expect(await shardStub(0).api("verifyApiKey", { body: { key } })).toMatchObject({ ok: false, error: { status: 500, code: "AuthMisrouted" } });
+    const onZero = await shardStub(0).handle(new Request(`${ORIGIN}/api/auth/get-session`, { headers: { origin: ORIGIN, "x-api-key": key, "x-ember-auth-shard": "0" } }));
+    expect(onZero.status).toBe(500);
+    expect(await onZero.json()).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("not routed here by that API key") });
   });
 
   it("at N = 1 an apiKey from @better-auth/api-key is accepted, and keys and tokens keep today's shape (review A F9)", async () => {
