@@ -302,6 +302,23 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 - The `sensitive` check (a session lookup on the token's shard) costs ≈ 13 % more throughput at N = 4 and 16 than at N = 1 here, the same at 4 and at 16.
 - N = 1 (Q12, `bun run bench:get-session` in `packages/auth`, main `806b006b` → this branch, µs per request): Worker `/get-session` and Worker `/token` (refresh) unchanged within noise in every cookie cache mode and request shape (e.g. cache off, bearer: 254 → 254 and 154 → 152; JWE, cookie: 317 → 316 and 340 → 346), Better Auth's own `/get-session` 424 → 423.
 
+## Auth shards: per-shard refresh (#217 c4b, local)
+
+> Plain Node 24 (V8, the engine workerd runs), one isolate's refresh paths over fake Auth shards serving MACed pages and filters byte for byte as the DO does (`packages/auth/test/node/refresh-fake-do.ts`), every window full (shard 0: 16 pages; shard k > 0: P = min(16, 256 / N) pages, each with its filter of 2¹⁹·P bits), each path having read its whole window and its filter. One run under the heavy lock. Heap: the V8 heap and array buffers the paths retain after a full GC (the heap with them, less the heap once they are dropped). `/token`: one Worker refresh whose grant sits at the window's floor (every page checked), median (range) of 5 rounds of 2,000. Command: `bun run bench:refresh-shards` in `packages/auth`.
+
+| N | P (k > 0) | Pages held | Rows + filters | Heap retained | `/token`, shard 0 | `/token`, shard N − 1 |
+|---|---|---|---|---|---|---|
+| 1 | — | 16 | 1,966,080 B (2.0 MB) | 2.0 MB | 1,733 µs (1,723–1,807), scan | — |
+| 4 | 16 | 64 | 7,864,320 B (7.9 MB) | 8.0 MB | 117 µs (116–126) | 116 µs (115–118) |
+| 16 | 16 | 256 | 31,457,280 B (31.5 MB) | 31.7 MB | 116 µs (114–122) | 114 µs (113–116) |
+| 32 | 8 | 264 | 32,440,320 B (32.4 MB) | 32.8 MB | 117 µs (114–131) | 112 µs (111–114) |
+| 64 | 4 | 268 | 32,931,840 B (32.9 MB) | 33.6 MB | 118 µs (117–123) | 110 µs (108–113) |
+
+- **Measured limit (D-47): isolate memory at N = 64 with every window full is 33.6 MB**, 32.9 MB of it the pages' rows and filters (auth-sharding.md §7.2's 268 × 122,880 B), ≈ 26 % of the isolate's 128 MB. Past N = 16 it stays flat (P = 256 / N), so **the Worker refresh's window stops growing at N = 16**: each shard k > 0 covers N·P / (3.37·f) times the #217 target, ≈ 9.5× at f = 8 for every N ≥ 16 (§7.2). Refresh throughput keeps growing with N past that, a growing share of it on the shards' DO paths (spill filter at its cap, then `feed-floor`).
+- A Worker refresh costs the same at every N and on every shard (≈ 110–118 µs with the grant at the floor), since the compact index makes a page check a bisection.
+- **N = 1 keeps (b)'s scan** (D-84): the same 2.0 MB, but a grant at the bottom of a full 16-page window costs ≈ 1.7 ms. On a loaded feed the scan takes 45–59 µs for 1 page, 113–121 µs for 2 and 924–1,026 µs for 16, against 0.2–0.8 µs and 1.3–7.9 µs by bisection; building the index costs 0.77–0.83 ms per full page, once per page copy (a microbench of `rowsHit` against `compactHit`, 3 runs). Moving N = 1 to the index is #384.
+- N = 1 unchanged (Q12, `bun run bench:get-session` in `packages/auth`, main `fb5a531a` → this branch, µs per request): Worker `/get-session` and Worker `/token` within noise in every cookie cache mode and request shape (cache off, bearer: 254 → 252 and 153 → 153; compact, cookie: 267 → 265 and 212 → 210; JWE, cookie: 319 → 317 and 340 → 339), Better Auth's own `/get-session` 430 → 428.
+
 ## Reproducing
 
 ```sh
@@ -317,6 +334,8 @@ bun --conditions=@freecorps/ember-source packages/offline/bench/cold.ts
 bun run --cwd packages/cli vitest run test/lazy-actions.test.ts --disableConsoleIntercept
 # Auth shards (#217 c4a): sign-up, sign-in and sensitive rates at N = 1, 4, 16 (env: SHARDS, CONCURRENCY, SECONDS, OUT)
 bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards.ts
+# Auth shards (#217 c4b): isolate memory and Worker refresh at N = 1 … 64 with every window full (env: REFRESH_BENCH_N)
+(cd packages/auth && bun run bench:refresh-shards)
 # scale harness (#233): writes bench/megatenant/evidence/; env in the header of bench/megatenant/run.ts (RUNS, SCALE, MODES, MIX_RATES, STEP_RATES, ...)
 (cd bench/megatenant && bun run bench)            # RUNS=1; the baseline is RUNS=3 (see "Scale harness")
 ```
