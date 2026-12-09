@@ -1,0 +1,84 @@
+[2026-12-08T23:11:11.790Z] R-r1 cloudflare run rr1-bfc29f: Worker ember-bench-rr1-bfc29f, bucket ember-bench-rr1-bfc29f, host ember-bench-rr1-bfc29f.freecorps.com.br
+[2026-12-08T23:11:11.790Z] heavy lock held by pid 79986; retrying in 30 s
+[2026-12-08T23:11:41.792Z] heavy lock held by pid 79986; retrying in 30 s
+[2026-12-08T23:12:11.795Z] heavy lock held by pid 79986; retrying in 30 s
+[2026-12-08T23:12:41.798Z] heavy lock held by pid 79986; retrying in 30 s
+[2026-12-08T23:13:11.800Z] heavy lock held by pid 79986; retrying in 30 s
+[2026-12-08T23:13:41.803Z] heavy lock held by pid 79986; retrying in 30 s
+[2026-12-08T23:14:11.805Z] heavy lock held by pid 79986; retrying in 30 s
+[2026-12-08T23:14:41.808Z] heavy lock held by pid 61813; retrying in 30 s
+[2026-12-08T23:15:11.810Z] heavy lock held by pid 61813; retrying in 30 s
+[2026-12-08T23:15:41.812Z] heavy lock held by pid 61813; retrying in 30 s
+[2026-12-08T23:16:11.818Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:16:41.821Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:17:11.832Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:17:41.850Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:18:11.857Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:18:41.860Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:19:11.864Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:19:41.871Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:20:11.873Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:20:41.877Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:21:11.878Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:21:41.879Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:22:11.881Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:22:41.882Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:23:11.883Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:23:41.885Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:24:11.888Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:24:41.889Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:25:11.891Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:25:41.893Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:26:11.896Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:26:41.898Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:27:11.900Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:27:41.903Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:28:11.905Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:28:41.907Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:29:11.910Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:29:41.912Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:30:11.914Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:30:41.916Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:31:11.918Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:31:41.920Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:32:11.923Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:32:41.925Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:33:11.928Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:33:41.930Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:34:11.932Z] heavy lock held by pid 19390; retrying in 30 s
+[2026-12-08T23:34:41.934Z] heavy lock held by pid 91517; retrying in 30 s
+[2026-12-08T23:35:11.934Z] heavy lock held by pid 91517; retrying in 30 s
+[2026-12-08T23:35:41.935Z] heavy lock held by pid 90579; retrying in 30 s
+[2026-12-08T23:36:11.937Z] heavy lock held by pid 46998; retrying in 30 s
+[2026-12-08T23:36:41.938Z] heavy lock held by pid 47948; retrying in 30 s
+[2026-12-08T23:37:11.941Z] heavy lock taken (pid 17063)
+[2026-12-08T23:37:25.844Z] preflight: ember-bench-rr1-bfc29f.freecorps.com.br is free (72 DNS records in the zone); account totals {"workers":27,"r2Buckets":9,"doNamespaces":17,"queues":6,"d1":6}
+[2026-12-08T23:37:27.579Z] created R2 bucket ember-bench-rr1-bfc29f
+[2026-12-08T23:37:28.939Z] created Worker ember-bench-rr1-bfc29f
+[2026-12-08T23:37:36.237Z] workers.dev healthy after 5146 ms (entry colo VCP)
+[2026-12-08T23:37:39.935Z] created Custom Domain ember-bench-rr1-bfc29f.freecorps.com.br
+[2026-12-08T23:37:40.854Z] DNS records that appeared after the attach: [{"name":"ember-bench-rr1-bfc29f.freecorps.com.br","type":"AAAA"}]
+[2026-12-08T23:37:48.203Z] custom domain healthy after 7349 ms (entry colo VCP)
+[2026-12-08T23:37:58.651Z] fixed-host probes custom: WORKS {"url":"https://ember-replicas.invalid/<scope>/head","doColos":["MIA","EWR"],"putColo":"MIA","doPutOk":true,"doPutError":null,"coldMiss":true,"doSameRequest":true,"doAcrossRequests":true,"doSameColoInstances":6,"doSameColoHits":6,"doOtherColoInstances":6,"doOtherColoHits":0,"isolates":12,"scopes":{"bMissWhileAPresent":true,"bPutOk":true,"matches":14,"eachReadsItsOwn":14,"wrongValue":0},"object":{"putOk":true,"sameColoHits":6,"sameColoInstances":6,"otherColoHits":0}}
+[2026-12-08T23:38:04.671Z] fixed-host probes workersDev: WORKS {"url":"https://ember-replicas.invalid/<scope>/head","doColos":["MIA","EWR"],"putColo":"MIA","doPutOk":true,"doPutError":null,"coldMiss":true,"doSameRequest":true,"doAcrossRequests":true,"doSameColoInstances":6,"doSameColoHits":6,"doOtherColoInstances":6,"doOtherColoHits":0,"isolates":12,"scopes":{"bMissWhileAPresent":true,"bPutOk":true,"matches":14,"eachReadsItsOwn":14,"wrongValue":0},"object":{"putOk":true,"sameColoHits":6,"sameColoInstances":6,"otherColoHits":0},"otherHostEntrySeen":false,"otherHostColo":"MIA"}
+[2026-12-08T23:38:14.109Z] fixed-host custom staggered #0: R2 GETs 6, colos 2, isolates 89, max/colo 5, after the fill 0, max/isolate 1, sources {"r2":6,"cache":83,"memo":11}, per colo {"EWR":"1/59 fill 75 ms, after 0/58","MIA":"5/41 fill 134 ms, after 0/36"}, foreign entries rejected 0, cache errors [], errors 0
+[2026-12-08T23:38:21.610Z] fixed-host custom staggered #1: R2 GETs 3, colos 2, isolates 89, max/colo 2, after the fill 0, max/isolate 1, sources {"r2":3,"cache":86,"memo":11}, per colo {"EWR":"1/59 fill 65 ms, after 0/58","MIA":"2/41 fill 129 ms, after 0/39"}, foreign entries rejected 0, cache errors [], errors 0
+[2026-12-08T23:38:29.616Z] fixed-host custom staggered #2: R2 GETs 3, colos 2, isolates 89, max/colo 2, after the fill 0, max/isolate 1, sources {"r2":3,"cache":86,"memo":11}, per colo {"EWR":"1/59 fill 92 ms, after 0/58","MIA":"2/41 fill 133 ms, after 0/39"}, foreign entries rejected 0, cache errors [], errors 0
+[2026-12-08T23:38:37.163Z] fixed-host custom staggered #3: R2 GETs 3, colos 2, isolates 89, max/colo 2, after the fill 0, max/isolate 1, sources {"r2":3,"cache":86,"memo":11}, per colo {"MIA":"1/41 fill 152 ms, after 0/40","EWR":"2/59 fill 65 ms, after 0/57"}, foreign entries rejected 0, cache errors [], errors 0
+[2026-12-08T23:38:45.008Z] fixed-host custom staggered #4: R2 GETs 5, colos 2, isolates 89, max/colo 4, after the fill 0, max/isolate 1, sources {"r2":5,"cache":84,"memo":11}, per colo {"EWR":"1/59 fill 71 ms, after 0/58","MIA":"4/41 fill 124 ms, after 0/36"}, foreign entries rejected 0, cache errors [], errors 0
+[2026-12-08T23:38:55.002Z] fixed-host workersDev staggered #0: R2 GETs 6, colos 2, isolates 89, max/colo 5, after the fill 0, max/isolate 1, sources {"r2":6,"cache":83,"memo":11}, per colo {"EWR":"1/59 fill 93 ms, after 0/58","MIA":"5/41 fill 140 ms, after 0/35"}, foreign entries rejected 0, cache errors [], errors 0
+[2026-12-08T23:39:02.329Z] fixed-host workersDev staggered #1: R2 GETs 3, colos 2, isolates 89, max/colo 2, after the fill 0, max/isolate 1, sources {"r2":3,"cache":86,"memo":11}, per colo {"EWR":"1/59 fill 73 ms, after 0/58","MIA":"2/41 fill 129 ms, after 0/39"}, foreign entries rejected 0, cache errors [], errors 0
+[2026-12-08T23:39:09.663Z] fixed-host workersDev staggered #2: R2 GETs 3, colos 2, isolates 89, max/colo 2, after the fill 0, max/isolate 1, sources {"r2":3,"cache":86,"memo":11}, per colo {"EWR":"1/59 fill 84 ms, after 0/58","MIA":"2/41 fill 120 ms, after 0/39"}, foreign entries rejected 0, cache errors [], errors 0
+[2026-12-08T23:39:17.426Z] fixed-host workersDev staggered #3: R2 GETs 2, colos 2, isolates 89, max/colo 1, after the fill 0, max/isolate 1, sources {"r2":2,"cache":87,"memo":11}, per colo {"MIA":"1/41 fill 124 ms, after 0/40","EWR":"1/59 fill 49 ms, after 0/58"}, foreign entries rejected 0, cache errors [], errors 0
+[2026-12-08T23:39:24.825Z] fixed-host workersDev staggered #4: R2 GETs 6, colos 2, isolates 89, max/colo 5, after the fill 0, max/isolate 1, sources {"r2":6,"cache":83,"memo":11}, per colo {"EWR":"1/59 fill 93 ms, after 0/58","MIA":"5/41 fill 140 ms, after 0/36"}, foreign entries rejected 0, cache errors [], errors 0
+[2026-12-08T23:39:31.638Z] teardown wipe objects through the Worker: ok {"ok":true,"deleted":10}
+[2026-12-08T23:39:33.516Z] teardown detach the Custom Domain: ok {"detached":1}
+[2026-12-08T23:39:34.390Z] teardown the bench DNS record is gone: ok {"gone":true,"waitedMs":0}
+[2026-12-08T23:39:35.466Z] teardown delete the Worker: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T23:39:36.477Z] teardown delete the R2 bucket: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T23:39:42.871Z] teardown verify by listing: ok {"left":[]}
+[2026-12-08T23:39:42.871Z] teardown verified: no Worker, DO namespace, R2 bucket, Custom Domain or DNS record of this run remains; the DNS listing matches the one before
+[2026-12-08T23:39:42.878Z] VERDICT: fixed `.invalid` host: works (custom domain: works; workers.dev: works)
+[2026-12-08T23:39:42.882Z] analytics: waiting 2 minutes for R2 and DO analytics to land
+[2026-12-08T23:42:45.783Z] analytics: {"window":{"start":"2026-12-08T23:10:11.789Z","end":"2026-12-08T23:40:42.871Z"},"workerCountedGets":40,"r2":{"settled":true,"byObject":true,"getObjectTotal":40,"putObjectTotal":10,"perKey":"10 keys","mismatches":0},"durableObjects":[],"durableObjectsBilled":{"rowsWritten":0,"rowsRead":0,"cpuMs":0}}
+[2026-12-08T23:42:45.793Z] exit 0
