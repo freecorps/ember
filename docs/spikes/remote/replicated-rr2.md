@@ -53,4 +53,18 @@ subdomain, token, shard id or document; the admin token is random per process an
 purpose is to show the script works end to end before it spends anything; its timings are a laptop's and say nothing
 about Cloudflare.
 
-⟨DRY_RUN⟩
+Result (`bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicated-rr2.ts --fake`, 2026-12-09,
+2 min 7 s; `evidence/replicated-rr2-fake.json` and `-log.txt`):
+
+| | |
+|---|---|
+| C1/E1: `global:main` rows written per write, before any target / with 40 | 9 / 9 (equal) |
+| Push targets, push deliveries | 0, 0 (layout `pull`) |
+| C2: (target, write) pairs seen / missed / failed reads | 120 / 0 / 0 |
+| C2: staleness p50 / p99 / max | 15.1 s / 25.2 s / 30.0 s (all 120 within the 33 s bound) |
+| Subscribers: pairs seen / missed, p50 / max | 12 / 0, 20.1 s / 25.2 s |
+| Noise writes on unrelated keys | 119 |
+
+The shape is §6.7's: a target sees a write at its first check after the publish, and checks are at most `S` = 25 s
+apart, so the staleness spreads up to `S` plus the head's age, the debounce and the publish (the bound's 33 s); the
+subscribers' come through their live query the same way.

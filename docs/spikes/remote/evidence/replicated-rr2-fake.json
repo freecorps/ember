@@ -1,0 +1,47 @@
+{
+  "tag": "replicated-rr2-fake",
+  "mode": "fake",
+  "params": {
+    "TARGETS": 40,
+    "SUBS": 4,
+    "WRITES": 3,
+    "WRITE_GAP_MS": 40000,
+    "ACTIVE_MS": 5000,
+    "NOISE_MS": 1000,
+    "POLL_CHUNK": 20
+  },
+  "startedAt": "2026-12-09T07:14:56.696Z",
+  "c1": {
+    "rowsWrittenPerWrite": {
+      "beforeTargets": 9,
+      "after": 9,
+      "equal": true
+    },
+    "pushTargets": 0,
+    "pushDeliveries": 0,
+    "layout": "pull",
+    "lineageDigest": "4c0a7919e55fbed22279622af248e9e20238601d421384758f4e7bf2ac8d1eb2"
+  },
+  "c2": {
+    "pairs": 120,
+    "seen": 120,
+    "missed": 0,
+    "failedReads": 0,
+    "p50": 15106,
+    "p99": 25163,
+    "max": 30030,
+    "withinBound": 120,
+    "subscribers": {
+      "pairs": 12,
+      "seen": 12,
+      "missed": 0,
+      "p50": 20087,
+      "p99": 25217,
+      "max": 25217
+    },
+    "noiseWrites": 119
+  },
+  "ok": true,
+  "endedAt": "2026-12-09T07:17:03.092Z",
+  "logDigest": "e981f0b7aaacaf4db742cc24eb39185bcb720b6bcb49669c3e934e3fa2626e19"
+}

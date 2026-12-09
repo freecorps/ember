@@ -169,7 +169,7 @@ const pct = (xs: number[], p: number) => {
 };
 
 async function measure(url: string): Promise<void> {
-  const http = new EmberClient({ url, connectivity: null, idleTimeoutMs: 600_000 });
+  const http = new EmberClient({ url, connectivity: null, idleTimeoutMs: 600_000, defaultShard: "global:main" });
   const admin = async <T>(path: string): Promise<T> => {
     const r = await fetch(`${url}${path}`, { headers: { authorization: `Bearer ${ADMIN}` } });
     if (!r.ok) throw new Error(`${path}: ${r.status}`);
