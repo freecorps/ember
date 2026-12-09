@@ -1867,7 +1867,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         for (const ks of this.#directory?.keys ?? []) {
           if (ks.table !== spec.name) continue;
           for (const row of list) {
-            const key = keyOf(ks, Object.fromEntries(spec.columns.map((c) => [c.name, row[c.field]])));
+            // The row as the import writes it (`convert`), so the key is the one the commit trigger will compare.
+            const written = convert(spec, row);
+            const key = keyOf(ks, Object.fromEntries(spec.columns.map((c) => [c.name, written[c.field]])));
             if (key !== null) wanted.push({ kind: ks.kind, key, owner: String(row.id) });
           }
         }

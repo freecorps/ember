@@ -83,11 +83,12 @@ export async function drainQueues(o: {
       } catch (e) {
         const at = o.now();
         const head = batch[0]!.seq;
-        const attempts = Number(sql.exec(`SELECT "attempts" FROM "${QUEUE_TABLE}" WHERE "seq" = ?`, head).toArray()[0]?.attempts ?? 0) + 1;
+        const error = (e instanceof Error ? e.message : String(e)).slice(0, 500);
         await o.tx(() => {
+          const attempts = Number(sql.exec(`SELECT "attempts" FROM "${QUEUE_TABLE}" WHERE "seq" = ?`, head).toArray()[0]?.attempts ?? 0) + 1;
           sql.exec(
             `UPDATE "${QUEUE_TABLE}" SET "attempts" = ?, "next_at" = ?, "failing_since" = COALESCE("failing_since", ?), "error" = ? WHERE "seq" = ?`,
-            attempts, at + backoff(attempts), at, (e instanceof Error ? e.message : String(e)).slice(0, 500), head,
+            attempts, at + backoff(attempts), at, error, head,
           );
         });
       }

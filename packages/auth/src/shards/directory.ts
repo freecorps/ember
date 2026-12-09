@@ -167,7 +167,11 @@ interface Entry {
 const entryOf = (sql: SqlLike, kind: string, key: string): Entry | undefined =>
   sql.exec(`SELECT "home", "owner", "state", "req", "disputed", "at" FROM "${DIR}" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray()[0] as Entry | undefined;
 
-/** §5.2 step 2.2, D's answer to a reserve, in this order: duplicate, stale, new (grant or conflict). */
+/**
+ * §5.2 step 2.2, D's answer to a reserve, in this order: duplicate, stale, new (grant or conflict). A duplicate of the
+ * entry's own request is granted whatever its age: it changes nothing (no tombstone, the entry and its `at` stay), so
+ * the pending timeout still runs from the first answer, and only the call that sent it can record its grant.
+ */
 export function dirReserve(sql: SqlLike, m: ReserveMsg, now: number): ReserveAnswer {
   const e = entryOf(sql, m.kind, m.key);
   if (e && e.home === m.home && e.req === m.r) return "grant";
@@ -178,7 +182,7 @@ export function dirReserve(sql: SqlLike, m: ReserveMsg, now: number): ReserveAns
     return "grant";
   }
   // Only an active entry is disputed: a pending one is asked after its timeout (B14).
-  if (e.state === 2) sql.exec(`UPDATE "${DIR}" SET "disputed" = 1 WHERE "kind" = ? AND "key" = ?`, m.kind, m.key);
+  if (e.state === 2) sql.exec(`UPDATE "${DIR}" SET "disputed" = 1 WHERE "kind" = ? AND "key" = ? AND "state" = 2`, m.kind, m.key);
   return "conflict";
 }
 
@@ -187,8 +191,9 @@ export function dirApply(sql: SqlLike, m: QueueMsg, now: number): boolean {
   const kind = String(m.kind);
   const key = String(m.key);
   if (m.t === "confirm") {
-    // Only the pending entry of this very request becomes active, with the committed row as its owner.
-    sql.exec(`UPDATE "${DIR}" SET "state" = 2, "owner" = ?, "at" = ? WHERE "kind" = ? AND "key" = ? AND "home" = ? AND "req" = ? AND "state" = 1`, String(m.owner), now, kind, key, Number(m.home), String(m.r));
+    // Only the pending entry of this very request becomes active, with the committed row as its owner. A pending entry
+    // is never disputed (only an active one is); clearing the flag keeps that true of every active entry it makes.
+    sql.exec(`UPDATE "${DIR}" SET "state" = 2, "disputed" = 0, "owner" = ?, "at" = ? WHERE "kind" = ? AND "key" = ? AND "home" = ? AND "req" = ? AND "state" = 1`, String(m.owner), now, kind, key, Number(m.home), String(m.r));
   } else if (m.t === "cancel") {
     sql.exec(`DELETE FROM "${DIR}" WHERE "kind" = ? AND "key" = ? AND "home" = ? AND "req" = ? AND "state" = 1`, kind, key, Number(m.home), String(m.r));
   } else if (m.t === "release") {

@@ -112,10 +112,13 @@ describe("the uniqueness directory at N = 4 (§5.2)", () => {
     expect(await sql(h, `SELECT "state" FROM "_ember_auth_req_grants" WHERE "key" = ?`, email)).toEqual([{ state: "g" }]);
     const pending = (await entry(email))!;
     expect(pending).toMatchObject({ home: h, state: 1 });
-    // The grant armed D's check for the entry's timeout.
+    // The grant armed D's check for the entry's timeout: D's alarm is exactly its next due work (the oldest pending
+    // entry's timeout, this one's included, or a queue head; no dispute), not earlier.
     const armed = await runInDurableObject(stub(d), (_i, state) => state.storage.getAlarm());
-    expect(armed).not.toBeNull();
-    expect(armed!).toBeLessThanOrEqual(Number(pending.at) + 30_000);
+    const [pendingDue] = await sql(d, `SELECT MIN("at") + 30000 AS at FROM "_ember_auth_dir" WHERE "state" = 1`);
+    const [queueDue] = await sql(d, `SELECT MIN("next_at") AS at FROM "_ember_auth_queue"`);
+    expect(await sql(d, `SELECT 1 FROM "_ember_auth_dir" WHERE "disputed" = 1`)).toEqual([]);
+    expect(armed).toBe(Math.min(...[pendingDue?.at, queueDue?.at].filter((x) => x !== null && x !== undefined).map(Number)));
     // Another sign-up meanwhile is refused: a pending entry is not disputed (B14).
     expect((await signUp(1, email)).status).toBe(422);
     // 30 s later D asks the holder (the entry's age and running the alarm now stand in for the wait); the holder fences

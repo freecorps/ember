@@ -24,12 +24,9 @@ const now = () => new Date();
 
 /** A user on shard `i` (its email unique to the test), for the rows that need an owner there. */
 async function userOn(c: Cluster, i: number, tag: string): Promise<string> {
-  for (let n = 0; ; n++) {
-    const email = `owner-${tag}-${n}@example.com`;
-    // A user lives on the shard it signs up on; any shard may be its email's directory shard.
-    const r = await c.call(i, "signUpEmail", { body: { email, password: PASSWORD, name: tag } });
-    return r.user.id as string;
-  }
+  // A user lives on the shard it signs up on; any shard may be its email's directory shard.
+  const r = await c.call(i, "signUpEmail", { body: { email: `owner-${tag}@example.com`, password: PASSWORD, name: tag } });
+  return r.user.id as string;
 }
 
 const ctxOf = async (s: Shard) => (await s.auth.$context) as unknown as {
@@ -174,6 +171,10 @@ describe("two racers per key, every kind (U1 and U2 after each step)", () => {
         expect(left.entries.map((e) => [e.home, e.state, e.owner])).toEqual([[h.shard, 2, h.id]]);
         expect(left.unusedGrants).toEqual([]);
         expect(left.queued).toEqual([]);
+        // Every other key the racers reserved settled too (the phone creator's email, the SSO creators' other key):
+        // no pending entry and no unused grant anywhere.
+        expect(c.shards.flatMap((s) => s.store.peek(`SELECT "kind", "key" FROM "_ember_auth_dir" WHERE "state" = 1`))).toEqual([]);
+        expect(c.shards.flatMap((s) => s.store.peek(`SELECT "kind", "key" FROM "_ember_auth_req_grants" WHERE "state" = 'g'`))).toEqual([]);
       }
     });
   }
@@ -245,6 +246,29 @@ describe("updates, key changes and deletes", () => {
     expect(binding()).toEqual([]);
   });
 
+  it("an update's binding step takes the row as the write's transaction reads it: a key column changed meanwhile is AUTH_BUSY", async () => {
+    const c = await cluster(2);
+    let key = "";
+    for (let t = 0; !key; t++) if ((await c.dirOf("stripeCustomer", `cus_toctou${t}`)) === 0) key = `cus_toctou${t}`;
+    const id = await userOn(c, 0, "toctou");
+    const prev = c.shards[0]!.store.peek(`SELECT * FROM "user" WHERE "id" = ?`, id)[0]!;
+    // Co-located (D is the home): the step writes the entry and the binding, unless the row changed since `prev`.
+    const step = (await c.shards[0]!.dir.prepareWrite("user", { ...prev, stripeCustomerId: key }, prev))!;
+    const busy = (() => {
+      try {
+        step({ ...prev, stripeCustomerId: "cus_set_meanwhile" });
+      } catch (e) {
+        return e;
+      }
+    })() as APIError;
+    expect(busy).toBeInstanceOf(APIError);
+    expect([busy.statusCode, busy.body?.code]).toEqual([503, "AUTH_BUSY"]);
+    // The row is gone: the update writes nothing, and nothing is bound.
+    step(null);
+    expect(await c.entry("stripeCustomer", key)).toBeUndefined();
+    expect(c.shards[0]!.store.peek(`SELECT * FROM "_ember_auth_bindings" WHERE "key" = ?`, key)).toEqual([]);
+  });
+
   it("an update of a key outside a reservation scope is refused, not written (c3b reserves it)", async () => {
     const c = await cluster(3);
     const email = "scope@example.com";
@@ -291,6 +315,33 @@ describe("the reserve", () => {
     expect(await c.shards[d]!.dir.reserve({ ...(m as object), r: "another" } as never)).toBe("stale");
   });
 
+  it("an import's many keys: at most 16 reserves in flight from one request, each key reserved once and granted", async () => {
+    const c = await cluster(2);
+    const keys = Array.from({ length: 80 }, (_, k) => `bulk-${k}@example.com`);
+    const remote: string[] = [];
+    for (const k of keys) if ((await c.dirOf("email", k)) === 1) remote.push(k);
+    let inFlight = 0;
+    let most = 0;
+    const d = c.shards[1]!.dir;
+    const reserve = d.reserve;
+    d.reserve = async (m) => {
+      most = Math.max(most, ++inFlight);
+      try {
+        return await reserve(m);
+      } finally {
+        inFlight--;
+      }
+    };
+    c.fault = (call) => (call.op === "reserve" ? { delay: 5 } : undefined);
+    // Every key listed twice, as an import of rows sharing a key would list it.
+    const granted = await c.inRequest(0, [...keys, ...keys].map((key) => ({ kind: "email", key })), async (s) =>
+      s.store.peek(`SELECT "key" FROM "_ember_auth_req_grants" WHERE "state" = 'g' ORDER BY "key"`).map((g) => g.key),
+    );
+    expect(granted).toEqual([...remote].sort());
+    expect(c.log.filter((l) => l.op === "reserve").length).toBe(remote.length);
+    expect(most).toBe(16);
+  });
+
   it("D refuses a reserve for a key it is not the directory of", async () => {
     const c = await cluster(3);
     const key = "x@example.com";
@@ -322,13 +373,25 @@ describe("faults: loss, duplicate, delay, abort, crash", () => {
       const x = rnd();
       return x < 0.2 ? "loss" : x < 0.4 ? "duplicate" : x < 0.5 ? "lose-answer" : x < 0.6 ? { delay: 20 } : undefined;
     };
+    let winners = 0;
     for (let k = 0; k < 4; k++) {
       const email = `faulty-${k}@example.com`;
       const results = await Promise.allSettled([0, 1, 2].map((i) => c.call(i, "signUpEmail", { body: { email, password: PASSWORD, name: "F" } })));
+      const won = results.filter((r) => r.status === "fulfilled").length;
       const busy = results.filter((r) => r.status === "rejected" && r.reason?.body?.code === "AUTH_BUSY").length;
-      expect(results.filter((r) => r.status === "fulfilled").length).toBeLessThanOrEqual(1);
-      expect(results.filter((r) => r.status === "fulfilled").length + busy).toBeGreaterThanOrEqual(1);
+      // At most one winner; a loser is the conflict or AUTH_BUSY, nothing else; and the race is resolved (a winner,
+      // or a racer told to retry), never three conflicts.
+      expect(won).toBeLessThanOrEqual(1);
+      for (const r of results) {
+        if (r.status === "fulfilled") continue;
+        expect(r.reason).toBeInstanceOf(APIError);
+        expect(["AUTH_BUSY", "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL"]).toContain(r.reason.body?.code);
+      }
+      expect(won + busy).toBeGreaterThanOrEqual(1);
+      winners += won;
     }
+    // The faults leave the success path exercised: retries and duplicates still let a racer commit.
+    expect(winners).toBeGreaterThanOrEqual(1);
     c.fault = () => undefined;
     // Past D's check: every pending entry is asked about, every queue drains.
     for (const s of c.shards) c.clock.skew[s.self] = 31_000;

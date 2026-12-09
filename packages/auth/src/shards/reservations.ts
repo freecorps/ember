@@ -54,6 +54,8 @@ const RETRY_MS = [200, 800];
 const AUDIT_EVERY_MS = 86_400_000;
 const AUDIT_SAMPLE = 16;
 const AUDIT_META = "dir_audit_at";
+/** Reserves in flight per request: an import of many rows does not queue them all at its directory shards at once. */
+const RESERVE_CONCURRENCY = 16;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 function within<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -100,6 +102,8 @@ interface Scope {
   got: Map<string, { answer: ReserveAnswer | "unavailable"; r?: string }>;
   /** Co-located conflicts with another home's active entry: disputed once the request's transaction is over. */
   disputes: Array<[string, string]>;
+  /** The keys a reserve was started for (a key listed twice is reserved once). */
+  pending: Set<string>;
 }
 
 export type Directory = ReturnType<typeof createDirectory>;
@@ -171,12 +175,19 @@ export function createDirectory(h: DirectoryHost) {
      * transaction; when `fn` ends, by an answer or a throw, every grant no commit used is fenced and cancelled.
      */
     async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string }>, fn: () => Promise<R>): Promise<R> {
-      const s: Scope = { sent: new Map(), got: new Map(), disputes: [] };
+      const s: Scope = { sent: new Map(), got: new Map(), disputes: [], pending: new Set() };
       try {
+        // A few workers over the list: each reserve's deadline starts when it is sent, not when the request began.
+        let i = 0;
         await Promise.all(
-          wanted.map(async (w) => {
-            const dir = await dirOf(w.kind, w.key);
-            if (dir !== self && !s.got.has(kk(w.kind, w.key))) await reserveKey(s, w.kind, w.key, w.owner ?? null, dir);
+          Array.from({ length: Math.min(RESERVE_CONCURRENCY, wanted.length) }, async () => {
+            for (let w = wanted[i++]; w; w = wanted[i++]) {
+              const dir = await dirOf(w.kind, w.key);
+              const k = kk(w.kind, w.key);
+              if (dir === self || s.got.has(k) || s.pending.has(k)) continue;
+              s.pending.add(k);
+              await reserveKey(s, w.kind, w.key, w.owner ?? null, dir);
+            }
           }),
         );
         return await scope.run(s, fn);
@@ -190,11 +201,13 @@ export function createDirectory(h: DirectoryHost) {
     },
     /**
      * The adapter's check before it writes `row` (physical columns, its id included) to `table`; `prev` is the row an
-     * update changes. Null when the write sets no key. Otherwise the answer runs, synchronously and in the same
-     * transaction as the write, the binding of each key the write sets: co-located, with its entry (§5.2 step 1);
-     * remote, under the request's own grant, with the confirm (step 3). A key without either is refused.
+     * update changes, as read before the transaction. Null when the write sets no key. Otherwise the answer runs,
+     * synchronously and in the same transaction as the write, the binding of each key the write sets: co-located, with
+     * its entry (§5.2 step 1); remote, under the request's own grant, with the confirm (step 3). A key without either is
+     * refused. For an update it takes the row as the transaction reads it: when the columns this check used changed
+     * meanwhile, the write is refused with AUTH_BUSY (the commit triggers would refuse a binding of another key anyway).
      */
-    async prepareWrite(table: string, row: Record<string, unknown>, prev?: Record<string, unknown>): Promise<(() => void) | null> {
+    async prepareWrite(table: string, row: Record<string, unknown>, prev?: Record<string, unknown>): Promise<((current?: Record<string, unknown> | null) => void) | null> {
       const steps: Array<() => void> = [];
       for (const spec of keys) {
         if (spec.table !== table) continue;
@@ -224,7 +237,15 @@ export function createDirectory(h: DirectoryHost) {
           if (!bind(sql, { self, kind: spec.kind, key, owner, bid: g.r!, dir, now: h.now() })) throw conflict(spec.kind);
         });
       }
-      return steps.length ? () => steps.forEach((f) => f()) : null;
+      if (!steps.length) return null;
+      const used = [...new Set([...keys.filter((k) => k.table === table).flatMap((k) => k.columns), ...(user?.name === table ? [emailCol, anonCol] : [])])].filter((c): c is string => !!c);
+      return (current) => {
+        if (prev) {
+          if (!current) return; // the row is gone: the update writes nothing, and nothing is bound
+          if (used.some((c) => String(current[c] ?? null) !== String(prev[c] ?? null))) throw authBusy(`the ${table} row changed while its keys were checked`);
+        }
+        steps.forEach((f) => f());
+      };
     },
     /** D's answer to a reserve (§5.2 step 2.2), one atomic step. */
     async reserve(m: ReserveMsg): Promise<ReserveAnswer> {
@@ -257,7 +278,8 @@ export function createDirectory(h: DirectoryHost) {
       }
       const now = h.now();
       const last = Number(sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, AUDIT_META).toArray()[0]?.value ?? 0);
-      if (now - last >= AUDIT_EVERY_MS) {
+      const auditDue = now - last >= AUDIT_EVERY_MS;
+      if (auditDue) {
         await h.tx(() => sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, AUDIT_META, String(now)));
         for (const e of dirSample(sql, AUDIT_SAMPLE)) {
           try {
@@ -270,7 +292,7 @@ export function createDirectory(h: DirectoryHost) {
       }
       await h.tx(() => pruneDirectory(sql, now));
       for (const st of stuckQueues(sql, now)) console.warn(`ember: auth stuckQueues: the queue from shard ${self} to shard ${st.target} has failed since ${new Date(st.since).toISOString()} (${st.attempts} attempts): ${st.error}`);
-      next = [next, nextQueueDue(sql), dirNextCheck(sql, now), now - last >= AUDIT_EVERY_MS ? now + AUDIT_EVERY_MS : last + AUDIT_EVERY_MS]
+      next = [next, nextQueueDue(sql), dirNextCheck(sql, now), auditDue ? now + AUDIT_EVERY_MS : last + AUDIT_EVERY_MS]
         .filter((x): x is number => x !== null)
         .reduce((a, b) => Math.min(a, b));
       const oldest = sql.exec(`SELECT MIN("at") AS at FROM (SELECT "at" FROM "_ember_auth_dir_seen" UNION ALL SELECT "at" FROM "_ember_auth_req_grants")`).toArray()[0]?.at;

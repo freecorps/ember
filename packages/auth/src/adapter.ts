@@ -84,7 +84,8 @@ export type DOSqliteAdapterConfig = {
    */
   directory?: {
     keyColumns(table: string): ReadonlySet<string>;
-    prepareWrite(table: string, row: Record<string, unknown>, prev?: Record<string, unknown>): Promise<(() => void) | null>;
+    /** The binding step takes the updated row as the write's transaction reads it (null: gone), for an update. */
+    prepareWrite(table: string, row: Record<string, unknown>, prev?: Record<string, unknown>): Promise<((current?: Record<string, unknown> | null) => void) | null>;
   };
 };
 
@@ -175,14 +176,14 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         const run = async (sql: string, params: SqlValue[], o?: { changes?: boolean }) => (o ? exec.exec(sql, params, o) : exec.exec(sql, params));
         const dir = config.directory;
         /** The write `w` after the directory's binding step `bind`, atomically: inside Better Auth's transaction, or in one of its own. */
-        const keyed = async <R>(bind: (() => void) | null, w: (x: SqlExecutor) => Promise<R>): Promise<R> => {
+        const keyed = async <R>(bind: ((x: SqlExecutor) => Promise<void>) | null, w: (x: SqlExecutor) => Promise<R>): Promise<R> => {
           if (!bind) return w(exec);
           if (inTransaction || !exec.transaction) {
-            bind();
+            await bind(exec);
             return w(exec);
           }
           return exec.transaction(async (tx) => {
-            bind();
+            await bind(tx);
             return w(tx);
           });
         };
@@ -330,8 +331,8 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               : entries.length
                 ? `INSERT INTO ${q(model)} (${entries.map(([k]) => q(k)).join(", ")}) VALUES (${entries.map(() => "?").join(", ")}) RETURNING *`
                 : `INSERT INTO ${q(model)} DEFAULT VALUES RETURNING *`;
-            const bind = dir ? await dir.prepareWrite(model, Object.fromEntries(entries)) : null;
-            const { rows } = await keyed(bind, async (x) => x.exec(sql, [...(floor !== null ? [floor] : []), ...entries.map(([, v]) => toSqlValue(v))]));
+            const step = dir ? await dir.prepareWrite(model, Object.fromEntries(entries)) : null;
+            const { rows } = await keyed(step && (async () => step()), async (x) => x.exec(sql, [...(floor !== null ? [floor] : []), ...entries.map(([, v]) => toSqlValue(v))]));
             if (rows[0]) config.onCreate?.(model, rows[0]);
             return rows[0] as any;
           },
@@ -367,10 +368,13 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               const { rows } = await run(`SELECT * FROM ${q(model)}${w.sql} LIMIT 1`, w.params);
               return (rows[0] ?? null) as any;
             }
-            let bind: (() => void) | null = null;
+            let bind: ((x: SqlExecutor) => Promise<void>) | null = null;
             if (setsKey(model, update as Record<string, unknown>)) {
-              const { rows: [prev] } = await run(`SELECT * FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)}`, w.params);
-              if (prev) bind = await dir!.prepareWrite(model, { ...prev, ...Object.fromEntries(entries) }, prev);
+              const read = async (x: SqlExecutor) => (await x.exec(`SELECT * FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)}`, w.params)).rows[0] ?? null;
+              const prev = await read(exec);
+              const step = prev ? await dir!.prepareWrite(model, { ...prev, ...Object.fromEntries(entries) }, prev) : null;
+              // The step checks the row as the write's transaction reads it: prepareWrite awaited outside it.
+              if (step) bind = async (x) => step(await read(x));
             }
             const { rows } = await keyed(bind, async (x) =>
               x.exec(`UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")} WHERE ${oneRow(model, modelKey, where, w)} RETURNING *`, [...entries.map(([, v]) => toSqlValue(v)), ...w.params]),
