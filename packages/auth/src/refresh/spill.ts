@@ -93,12 +93,19 @@ export async function buildSpillFilter(o: {
   safe: SafePoint;
   now: number;
   transaction: (fn: () => void) => void;
+  /**
+   * The filter's bytes: `FILTER_BYTES` (2²³ bits) by default; 2¹⁶·P on a shard k > 0 with a window of P pages (#217
+   * c4b, §7.2), whose index is the low `19 + log₂ P` bits of the 23-bit one.
+   */
+  bytes?: number;
 }): Promise<AuthFeedSpill | null> {
+  const bytes = o.bytes ?? FILTER_BYTES;
+  const mask = bytes * 8 - 1;
   for (let attempt = 0; attempt < 8; attempt++) {
     await fillIndexes(o.sql, o.kf, o.kid, o.transaction);
     const p = readFeedPoint(o.sql, o.safe, o.now);
     if (!p.spill) return null;
-    const bits = new Uint8Array(FILTER_BYTES);
+    const bits = new Uint8Array(bytes);
     let missing = false;
     for (const r of o.sql.exec(`SELECT ix, kid FROM ${q(FOLDED_TABLE)} WHERE n >= ?`, p.spill.from / PAGE_SIZE).toArray()) {
       if (r.ix === null || r.kid !== o.kid) {
@@ -107,7 +114,7 @@ export async function buildSpillFilter(o: {
       }
       const ix = new Uint8Array(r.ix as ArrayBuffer);
       for (let j = 0; j < ix.length; j += 3) {
-        const i = (ix[j]! << 16) | (ix[j + 1]! << 8) | ix[j + 2]!;
+        const i = ((ix[j]! << 16) | (ix[j + 1]! << 8) | ix[j + 2]!) & mask;
         bits[i >> 3] = bits[i >> 3]! | (0x80 >> (i & 7));
       }
     }
