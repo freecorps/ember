@@ -1,8 +1,8 @@
-[2026-12-09T07:14:57.275Z] fake: the CLI's build served by Miniflare (33 KiB), pull layout bound
-[2026-12-09T07:15:00.332Z] global:main rows written per write before any target: 9
-[2026-12-09T07:15:00.494Z] warmed 40 targets in 162 ms
-[2026-12-09T07:15:00.506Z] write 1/3
-[2026-12-09T07:15:40.519Z] write 2/3
-[2026-12-09T07:16:20.523Z] write 3/3
-[2026-12-09T07:17:03.049Z] C1/E1 {"rowsWrittenPerWrite":{"beforeTargets":9,"after":9,"equal":true},"pushTargets":0,"pushDeliveries":0,"layout":"pull","lineageDigest":"4c0a7919e55fbed22279622af248e9e20238601d421384758f4e7bf2ac8d1eb2"}
-[2026-12-09T07:17:03.049Z] C2 {"pairs":120,"seen":120,"missed":0,"failedReads":0,"p50":15106,"p99":25163,"max":30030,"withinBound":120,"subscribers":{"pairs":12,"seen":12,"missed":0,"p50":20087,"p99":25217,"max":25217},"noiseWrites":119}
+[2026-12-09T09:23:41.110Z] fake: the CLI's build served by Miniflare (33 KiB), pull layout bound
+[2026-12-09T09:23:44.167Z] global:main rows written per write before any target: 9
+[2026-12-09T09:23:44.330Z] warmed 40 targets in 163 ms
+[2026-12-09T09:23:44.342Z] write 1/3
+[2026-12-09T09:24:24.348Z] write 2/3
+[2026-12-09T09:25:04.355Z] write 3/3
+[2026-12-09T09:25:46.829Z] C1/E1 {"rowsWrittenPerWrite":{"beforeTargets":9,"after":9,"equal":true},"pushTargets":0,"layout":"pull","lineageDigest":"508a2c464174c2c1944691949ea2f273acda26a6165fc104045eae29d9e4522d"}
+[2026-12-09T09:25:46.829Z] C2 {"pairs":120,"seen":120,"missed":0,"failedReads":0,"p50":20127,"p99":25194,"max":25194,"withinBound":120,"subscribers":{"pairs":12,"seen":12,"missed":0,"p50":20095,"p99":25192,"max":25192},"noiseWrites":119}

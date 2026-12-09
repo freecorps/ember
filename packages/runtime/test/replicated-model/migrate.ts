@@ -15,7 +15,8 @@
 // What is checked:
 //   I1 (no divergence): whatever T applies by push leaves it holding exactly S's rows at that seq.
 //   I2 (convergence): from every reachable state, a fault-free schedule (the publisher, push, T's checks, and the CLI
-//       finishing what it started, or its abort; after an abort, the operator's `--abort` again) ends with S's
+//       finishing what it started, or its abort; after an abort, the operator's `--abort` again; after a Worker without
+//       the bucket was deployed past the migration, the next `ember deploy`, which sends `pull`) ends with S's
 //       replicated writes not paused and T holding S's rows: by pull from a marked head of S's lineage once the layout
 //       is committed, by push otherwise.
 //   I5 (abort safety, §11.3): before `pub_layout` was ever written, T's copy stays push's: an abort or a crash before
@@ -362,6 +363,10 @@ function settle(cfg: MConfig, st0: MSt): void {
       // The operator's `--abort` again after a restore brought the pause back (replicas-migrate.ts; the runtime cannot
       // tell it from step 3's pause).
       if (!moved && st.cli === "aborted" && st.s.paused) moved = offer("operator: --abort --yes again", () => ((st.s.paused = false), true));
+      // A Worker without the bucket deployed after the migration runs no publisher, so no boot check clears a pause a
+      // restore brought back; the next `ember deploy` sends `pull` (the layout floor) and its boot does (ember deploy
+      // warns about the pause meanwhile, review A-m6).
+      if (!moved && st.cli === "done" && st.deploy === "push") moved = offer("operator: ember deploy (the floor sends pull)", () => ((st.deploy = "pull"), (st.booted = false), true));
       if (!moved) break;
     }
     settleCheck(st);
@@ -376,7 +381,9 @@ function settleCheck(st: MSt): void {
   if (s.paused) throw new MViolation("I2", `replicated writes stay paused (cli ${st.cli}, committed ${s.committed}, head ${JSON.stringify(st.head && { ...st.head, rows: undefined })})`);
   const want = rowsAt(s.hist, s.seq);
   const t = st.t;
-  const ok = pullOn(st) ? t.src === "pull" && tlEq(t.tl, s.tl) && t.seq === s.seq && rowsEq(t.rows, want) : t.src === "push" && t.seq === s.seq && rowsEq(t.rows, want);
+  // Push (never migrated, aborted, or deployed again without the bucket): T holds S's rows, by push, or by the pull copy
+  // it switched to before a push came back when no write happened since (push resyncs it at the next one).
+  const ok = pullOn(st) ? t.src === "pull" && tlEq(t.tl, s.tl) && t.seq === s.seq && rowsEq(t.rows, want) : (t.src === "push" || st.pushedBack) && t.seq === s.seq && rowsEq(t.rows, want);
   if (!ok) throw new MViolation("I2", `T does not converge: ${JSON.stringify(t)}, S at ${s.seq} (${pullOn(st) ? "pull" : "push"}) with ${JSON.stringify(want)}`);
 }
 

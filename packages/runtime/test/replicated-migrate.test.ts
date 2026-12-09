@@ -307,11 +307,11 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
       expect(during).toEqual([{ state: "pending", attempts: 0, last_error: expect.stringMatching(/^Unavailable: ember: replicated tables are paused/) }]);
       expect(((await admin("migration")).body.paused as { refused: number }).refused).toBeGreaterThan(3);
       expect((await admin("migration", { abort: true })).body.ok).toBe(true);
-      for (let k = 0; k < 40 && (await job()).length; k++) {
+      for (let k = 0; k < 40 && (await job())[0]?.state !== "success"; k++) {
         await runDurableObjectAlarm(gm()).catch(() => undefined);
         await sleep(30);
       }
-      expect(await job()).toEqual([]); // ran once, succeeded (not retained)
+      expect(await job()).toEqual([{ state: "success", attempts: 1, last_error: null }]); // ran once, on its first charged attempt
       expect(await q<string[]>("global:main", "t:rates")).toEqual(["EUR=1", "JOB=9"]);
     } finally {
       delete replicasTest.pauseRetryMs;
@@ -340,30 +340,38 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     expect((await admin("migration", { pause: true })).body.ok).toBe(true);
     await deploy("migrating", shards);
     const h0 = await published();
-    // More push rows than one page of the deletion (10,000): they outlive the commit by several alarm turns.
+    // Many more push rows than one page of the deletion (10,000 per alarm): they outlive the commit by several alarms.
     await runInDurableObject(gm(), (_i: Shard, st) => {
-      for (let k = 0; k < 25_000; k++) st.storage.sql.exec("INSERT OR IGNORE INTO _ember_bcast_targets (target, kind, last_seq, scan_seq, snapshot, next_at) VALUES (?, 'team', 1, 1, 0, 0)", `team:x${k}`);
+      for (let k = 0; k < 50_000; k++) st.storage.sql.exec("INSERT OR IGNORE INTO _ember_bcast_targets (target, kind, last_seq, scan_seq, snapshot, next_at) VALUES (?, 'team', 1, 1, 0, 0)", `team:x${k}`);
     });
     expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull" });
-    expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
-    const counts = () =>
-      runInDurableObject(gm(), (_i: Shard, st) => ({
-        push: Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").one().n),
-        log: Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log").one().n),
-        min: Number(st.storage.sql.exec("SELECT MIN(seq) AS n FROM _ember_bcast_log").one().n),
-      }));
-    const h1 = await published(); // a publish turn past the commit, no alarm yet: every push row is still there
-    const before = await counts();
-    expect(before.push).toBe(25_000 + shards.length);
-    expect(before.min).toBe(1); // every row a push row with last_seq 1 would read next
-    expect(before.log).toBe(h1.seq);
-    // The paged deletion (one page per alarm), then a publish: the log is collected up to the head.
-    for (let k = 0; k < 5 && (await counts()).push > 0; k++) await runDurableObjectAlarm(gm());
-    expect((await counts()).push).toBe(0);
+    // Whenever a push row is left, the log holds every entry above the lowest push cursor up to the head (a push
+    // deployed again would read them); observed after a publish turn each time, while the alarm deletes the pages.
+    let observed = 0;
+    for (let k = 0; k < 40; k++) {
+      expect((await write("t:setRate", { base: `W${k}`, rate: k })).ok).toBe(true);
+      const o = await runInDurableObject(gm(), async (i: Shard, st) => {
+        await (i as unknown as { publisher: Publisher }).publisher.turn();
+        const head = JSON.parse(await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text()) as Head;
+        const push = Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").one().n);
+        const need = Number(st.storage.sql.exec("SELECT COALESCE(MIN(last_seq), 0) AS n FROM _ember_bcast_targets").one().n);
+        const held = Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log WHERE seq > ? AND seq <= ?", need, head.seq).one().n);
+        return { push, need, held, seq: head.seq, layout: head.layout };
+      });
+      expect(o.layout).toBe("pull");
+      if (o.push === 0) break;
+      observed++;
+      expect(o.held, JSON.stringify(o)).toBe(o.seq - o.need);
+      await runDurableObjectAlarm(gm()); // one page of the deletion (the alarm also runs on its own)
+    }
+    expect(observed).toBeGreaterThan(0);
+    for (let k = 0; k < 10 && Number((await runInDurableObject(gm(), (_i: Shard, st) => st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").one().n))) > 0; k++) await runDurableObjectAlarm(gm());
+    // No push row left: the next publish collects the log up to the head.
     expect((await write("t:setRate", { base: "GBP", rate: 3 })).ok).toBe(true);
     await published();
-    expect((await counts()).log).toBe(0);
+    expect(await runInDurableObject(gm(), (_i: Shard, st) => Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log").one().n))).toBe(0);
   });
+
   it("a boot check that could not read R2: status says `booted: false`, every other migration op refuses `not_booted` (review A-m2)", async () => {
     const shards = await pushEnvironment();
     expect((await admin("migration", { pause: true })).body.ok).toBe(true);

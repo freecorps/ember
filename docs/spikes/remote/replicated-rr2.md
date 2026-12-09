@@ -62,15 +62,16 @@ purpose is to show the script works end to end before it spends anything; its ti
 about Cloudflare.
 
 Result (`bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicated-rr2.ts --fake`, 2026-12-09,
-2 min 7 s; `evidence/replicated-rr2-fake.json` and `-log.txt`):
+2 min 6 s; `evidence/replicated-rr2-fake.json` and `-log.txt`):
 
 | | |
 |---|---|
 | C1/E1: `global:main` rows written per write, before any target / with 40 | 9 / 9 (equal) |
 | Push targets (push deliveries: 0 by construction, no target row) | 0 (layout `pull`) |
 | C2: (target, write) pairs seen / missed / failed reads | 120 / 0 / 0 |
-| C2: staleness p50 / p99 / max | 15.1 s / 25.2 s / 30.0 s (all 120 within the 33 s bound) |
+| C2: staleness p50 / p99 / max | 20.1 s / 25.2 s / 25.2 s (all 120 within the 33 s bound) |
 | Subscribers: pairs seen / missed, p50 / max | 12 / 0, 20.1 s / 25.2 s |
+| Budget used (caps) | 121 s of 240 s, 48 of 96 poll actions, 0 of 49 failed reads |
 | Noise writes on unrelated keys | 119 |
 
 The shape is §6.7's: a target sees a write at its first check after the publish, and checks are at most `S` = 25 s
