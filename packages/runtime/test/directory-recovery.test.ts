@@ -192,12 +192,12 @@ describe("re-registration after a bump (m10, §4.3)", () => {
     const old = nameIn(b);
     expect(await bucket(b).dirRegister({ ...L, b, shard: old })).toMatchObject({ ok: true });
     // In the bucket's own object (a throw across the RPC would surface as workerd's uncaught exception).
-    const failing = (a: { shard: string; gen?: number }) =>
+    const failing = (a: { shard: string; gen?: number; rereg?: boolean }) =>
       runInDurableObject(bucket(b), async (i: Shard) => {
         dirTest.failBucket = 1;
         return inner(i).dir.register({ ...L, b, ...a }).then(() => "registered", (e: Error) => e.message);
       });
-    // A first registration that fails inside the bucket records nothing.
+    // A first registration (the gate's call: no row and no `rereg`) that fails inside the bucket records nothing (EE17).
     expect(await failing({ shard: nameIn(b), gen: 4 })).toMatch(/failed inside its code/);
     expect(await shedOf(b)).toEqual([]);
     // Nor a re-registration without a generation (a legacy shard's: no bump to watch).
@@ -206,6 +206,54 @@ describe("re-registration after a bump (m10, §4.3)", () => {
     // A re-registration carrying g: n + 1 in its own transaction.
     expect(await failing({ shard: old, gen: 4 })).toMatch(/failed inside its code/);
     expect(await shedOf(b)).toEqual([{ gen: 4, n: 1, lastAt: clock, watch: "running", watchAt: clock, startedAt: clock }]);
+  });
+
+  it("review A B2 (probe W1): a registered shard whose row the bucket lost re-registers as a re-registration: its failure and its late retry are recorded", async () => {
+    const b = 17;
+    const name = nameIn(b);
+    expect(await bucket(b).dirRegister({ ...L, b, shard: name })).toMatchObject({ ok: true });
+    // The incident the bump recovers: the bucket lost this shard's row.
+    await runInDurableObject(bucket(b), (_i: Shard, s) => {
+      s.storage.sql.exec("DELETE FROM _ember_dir_shards WHERE key = ?", name.slice(name.indexOf(":") + 1));
+    });
+    expect(await bucket(b).dirGet({ b, shard: name })).toMatchObject({ ok: true, row: null });
+    const before = (await shedOf(b)).filter((r) => r.gen === 7);
+    expect(before).toEqual([]);
+    // The shard (registered) re-registers for generation 7 (`rereg`); the call fails inside the bucket's code: n + 1.
+    const failed = await runInDurableObject(bucket(b), async (i: Shard) => {
+      dirTest.failBucket = 1;
+      return inner(i).dir.register({ ...L, b, shard: name, gen: 7, rereg: true }).then(() => "registered", (e: Error) => e.message);
+    });
+    expect(failed).toMatch(/failed inside its code/);
+    expect((await shedOf(b)).filter((r) => r.gen === 7)).toEqual([{ gen: 7, n: 1, lastAt: clock, watch: "running", watchAt: clock, startedAt: clock }]);
+    // Its retry carries `late` and succeeds: n + 1 again, last_at = now (ack-loss's max(2W, 90 min) moves with it);
+    // watch_at stays the watch's own last firing.
+    clock += 120_000;
+    expect(await bucket(b).dirRegister({ ...L, b, shard: name, gen: 7, late: true, rereg: true })).toMatchObject({ ok: true, gen: 7 });
+    expect((await shedOf(b)).filter((r) => r.gen === 7)).toEqual([{ gen: 7, n: 2, lastAt: clock, watch: "running", watchAt: clock - 120_000, startedAt: clock - 120_000 }]);
+    expect(await bucket(b).dirGet({ b, shard: name })).toMatchObject({ ok: true, row: { gen: 7 } });
+  });
+
+  it("review A B2 through the shard: a registered shard whose row was lost is shed at the re-registration threshold (not admitted as a first registration) and recorded", async () => {
+    const b = 10;
+    const name = nameIn(b);
+    await registered(name);
+    await runInDurableObject(bucket(b), (_i: Shard, s) => {
+      s.storage.sql.exec("DELETE FROM _ember_dir_shards WHERE key = ?", name.slice(name.indexOf(":") + 1));
+    });
+    dirTest.gen = JSON.stringify({ all: [1, 600] });
+    await runInDurableObject(byName(name), (i: Shard) => inner(i).setMeta("dir_rereg_at", String(clock)));
+    // At 800/s: a first registration would still be admitted (950); the shard's re-registration is shed and counted.
+    await reads(b, ADMISSION_LIMITS.rereg);
+    await runInDurableObject(byName(name), (i: Shard) => inner(i).registerInCatalog(false));
+    expect(await meta(name, "dir_gen", "dir_rereg_at")).toEqual({ dir_gen: "0", dir_rereg_at: String(clock + 1000) });
+    expect((await shedOf(b)).filter((r) => r.gen === 1)).toEqual([{ gen: 1, n: 1, lastAt: clock, watch: "running", watchAt: clock, startedAt: clock }]);
+    expect(await bucket(b).dirGet({ b, shard: name })).toMatchObject({ ok: true, row: null });
+    // The retry a second later is admitted: the row is back at generation 1.
+    clock += 1000;
+    await runInDurableObject(byName(name), (i: Shard) => inner(i).registerInCatalog(false));
+    expect(await meta(name, "dir_gen", "dir_rereg_at")).toEqual({ dir_gen: "1", dir_rereg_at: null });
+    expect(await bucket(b).dirGet({ b, shard: name })).toMatchObject({ ok: true, row: { gen: 1 } });
   });
 
   it("a legacy shard (catalog_registered, no dir_registered) re-registers once at now + hash(name) mod 24 h", async () => {

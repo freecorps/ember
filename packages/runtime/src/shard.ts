@@ -2215,7 +2215,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // The generation it saw (§4.3): the secret's `need(b)`, never below the one it recorded (a rollback lowers neither).
       const gen = Math.max(dirNeed(dirGenOf(this.env), b), Number(this.getMeta("dir_gen") ?? "0"));
       const late = this.getMeta("dir_rereg_fail") !== null;
-      const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard: name, ...(gen > 0 ? { gen } : {}), ...(late ? { late: true } : {}) });
+      // A registered shard's call is a re-registration whether or not its bucket still holds its row (review A B2); the
+      // gate's first registration (neither key set) never says so (EE17).
+      const rereg = this.getMeta("dir_registered") !== null || this.getMeta("catalog_registered") !== null;
+      const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard: name, ...(gen > 0 ? { gen } : {}), ...(late ? { late: true } : {}), ...(rereg ? { rereg: true } : {}) });
       if (r.ok) {
         this.persistDirAck(r);
         // The target a receiving kind's first registration created in `global:main` (catalog §8): owed, sent in the

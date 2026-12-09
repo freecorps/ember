@@ -318,6 +318,12 @@ export interface DirRegisterArgs extends DirLayoutArgs {
   forward?: boolean;
   /** A re-registration sent while the shard's earlier one failed (`dir_rereg_fail ≥ 1`, CR3): counted like a shed. */
   late?: boolean;
+  /**
+   * Sent by a registered shard re-registering (`dir_registered` or `catalog_registered` set), never by the gate's first
+   * registration: a re-registration even when the bucket lost its row, the population a bump exists to recover
+   * (review A B2 on #367). Test flag only.
+   */
+  rereg?: boolean;
 }
 export interface DirImportArgs extends DirLayoutArgs {
   rows: Array<{ shard: string; registeredAt: number }>;
@@ -698,9 +704,10 @@ export class DirBucket extends DirectoryObject {
 
   /**
    * `dirRegister` (catalog §5): the shard's row, after its group's occupancy; the bucket's clock stamps it. Slice 6a′:
-   * admission (V16) sheds a re-registration (a row that exists) above its limit and a first registration only at the
-   * hard ceiling (`DirectoryBusy`, retryable); a re-registration carrying a generation `g ≥ 1` is the one call whose
-   * shed, `late` flag or failure inside this code goes into `g`'s shed record (m10, CR3, DD9, EE17).
+   * admission (V16) sheds a re-registration (a row that exists, or a registered shard's call, `rereg`) above its limit
+   * and a first registration only at the hard ceiling (`DirectoryBusy`, retryable); a re-registration carrying a
+   * generation `g ≥ 1` is the one call whose shed, `late` flag or failure inside this code goes into `g`'s shed record
+   * (m10, CR3, DD9, EE17).
    */
   async register(a: DirRegisterArgs): Promise<DirAnswer<DirRegistered>> {
     const bad = this.check(a, [a.shard]);
@@ -708,14 +715,15 @@ export class DirBucket extends DirectoryObject {
     const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
     if (!DIR_TEST_FLAG) return this.registerAdmitted(a, gen, false);
     const now = dirNow();
-    // A row that exists makes this a re-registration (a bump's, a legacy shard's); none, a first registration.
-    const exists = this.rows("SELECT 1 FROM _ember_dir_shards WHERE kind = ? AND key = ?", ...canonicalId(a.shard)).length > 0;
-    const watched = exists && gen >= 1;
+    // A re-registration (a bump's, a legacy shard's): a row that exists, or a registered shard saying so (`rereg`: the
+    // bucket lost its row, which is what a bump recovers). Neither: a first registration (the gate's, EE17).
+    const rereg = a.rereg === true || this.rows("SELECT 1 FROM _ember_dir_shards WHERE kind = ? AND key = ?", ...canonicalId(a.shard)).length > 0;
+    const watched = rereg && gen >= 1;
     this.storage.transactionSync(() => this.touchWatches(now));
-    const wait = this.admission.admit(exists ? "rereg" : "first", now, dirRandom());
+    const wait = this.admission.admit(rereg ? "rereg" : "first", now, dirRandom());
     if (wait !== null) {
       if (watched) this.storage.transactionSync(() => this.recordShed(gen, now));
-      return { ...refuse("DirectoryBusy", "admission", `bucket ${this.b} is above its ${exists ? "re-registration" : "first-registration"} threshold; retry in ${wait} ms`), retryAfterMs: wait };
+      return { ...refuse("DirectoryBusy", "admission", `bucket ${this.b} is above its ${rereg ? "re-registration" : "first-registration"} threshold; retry in ${wait} ms`), retryAfterMs: wait };
     }
     let out: DirAnswer<DirRegistered>;
     try {

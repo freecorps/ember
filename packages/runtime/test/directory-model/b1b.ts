@@ -12,7 +12,11 @@
 // the deployed versions (a rollback is a fault, the forward deploy progress), two shards S1, S2 of one scope bucket
 // (active: re-registration due after the bump; idle: may stay missing until its next activity; a failed
 // re-registration with its retry pending), the bucket (up / down / back up with its gap not yet recorded) and its shed
-// record for the bump's generation: none / running (a record 0, 1 or ≥ 2 ticks old) / stopped.
+// record for the bump's generation: none / running (a record 0, 1 or ≥ 2 ticks old) / stopped. S1 may start with its
+// row lost by the bucket (the incident the bump recovers, review A B2 on #367): the bucket classifies a call as a
+// re-registration by the shard's `rereg` flag (a registered shard always sends it) or by its row, so a lost-row
+// shard's failed call and its `late` retry are recorded like any other's; bug 63 drops the flag, making them a first
+// registration's, which records nothing (EE17).
 //
 // Time is explicit: one `tick` ages every timer by one step of `max(2W, 90 min) / 2` (so "2 ticks" is each rule's
 // window: `2 × 24 h` for a legacy loss, `t0 + 2W` for a bump, `at + 2W` for a root reset, `max(2W, 90 min)` after a
@@ -36,7 +40,8 @@
 // ignores the shed rule), 31 (the late re-assertion leaves an acknowledged conservative loss refined `new`), 36 (no
 // pull of a registry ack the root has not received), 38 (a failed re-registration and its later success leave no
 // record), 41 (a call after the watch stopped restarts it), 52 (the progress read without `t0`: a rollback's restart
-// leaves a stopped watch stopped), 53 (the watch's firing runs its stop check before its gap check).
+// leaves a stopped watch stopped), 53 (the watch's firing runs its stop check before its gap check), 63 (a registered
+// shard re-registering without `rereg`: the bucket that lost its row takes it for a first registration).
 //
 // Bounds (S): ≤ 3 loss numbers (4 causes: `flip:`, `bump:`, `root-reset:`, `root-reset-evidence:`), one fault of each
 // kind (a crash between the allocator's statements, a rollback, a failed call, a lost ack POST, a bucket outage), two
@@ -53,7 +58,7 @@ export interface B1bScenario {
   /** DD12's unseen-failure jobs: a failed call may leave the bucket's record unchanged. */
   unseen?: boolean;
 }
-export type B1bBug = 3 | 5 | 9 | 21 | 31 | 36 | 38 | 41 | 52 | 53;
+export type B1bBug = 3 | 5 | 9 | 21 | 31 | 36 | 38 | 41 | 52 | 53 | 63;
 
 // Causes (one slot each in the registry's and the root's rows: the loss number, 0 = none).
 const FLIP = 0;
@@ -90,7 +95,8 @@ const FAULTS = 32; // faults used (bits)
 const GHOST = 33; // ghosts (bits)
 const SEED = 34; // migrate's read of the root's counter (V9)
 const STALE = 35; // the watch started before the holding period's current t0 (a rollback's forward restarted it, EE9)
-const LEN = 36;
+const LOST = 36; // bits: the bucket lost shard i's row (S1 only, initially); its successful re-registration restores it
+const LEN = 37;
 
 // Shards.
 const L = 0; // listed (re-registered under the bump's generation, or before any bump)
@@ -377,19 +383,25 @@ export function b1bModel(sc: B1bScenario, bugs: ReadonlySet<B1bBug> = new Set(),
       if (s[REC] === 4 && bug(41)) add("bucket:call after the stop", "bucket", "progress", (n) => void (n[REC] = 1));
     }
 
-    // The shards (after the bump's deploy).
+    // The shards (after the bump's deploy). A call is the bucket's re-registration (recorded on failure and when late)
+    // when its row exists or the shard says so (`rereg`); bug 63: a lost-row shard's call without the flag is a first
+    // registration's, which the bucket never records (EE17).
     if (s[HP] !== 3) {
       for (const i of [0, 1]) {
         const x = s[SH + i]!;
         const me = `s${i + 1}`;
+        const seenByBucket = !bug(38) && !(bug(63) && (s[LOST]! & (1 << i)) !== 0);
         if (x === IDLE && s[HP] === 0) add(`${me}:activity`, me, "progress", (n) => void (n[SH + i] = ST));
         const due = x === ST || x === ST1;
-        if (due && s[BD] !== 1) add(`${me}:re-register`, me, "progress", (n) => void (n[SH + i] = L));
+        if (due && s[BD] !== 1) add(`${me}:re-register`, me, "progress", (n) => {
+          n[SH + i] = L;
+          n[LOST] = n[LOST]! & ~(1 << i);
+        });
         if (due && fault(F_FAIL)) {
           const running = s[REC]! >= 1 && s[REC]! <= 3 && s[BD] === 0;
           add(`${me}:re-registration fails`, me, "fault", (n) => {
             n[SH + i] = F0;
-            if (running && !bug(38)) n[REC] = 1; // a failure the bucket saw (EE17)
+            if (running && seenByBucket) n[REC] = 1; // a failure the bucket saw (EE17)
             n[FAULTS] = n[FAULTS]! | F_FAIL;
           });
           if (sc.unseen && running) add(`${me}:re-registration fails unseen`, me, "fault", (n) => {
@@ -400,7 +412,8 @@ export function b1bModel(sc: B1bScenario, bugs: ReadonlySet<B1bBug> = new Set(),
         if ((x === F0 || x === F1 || x === U0 || x === U1) && s[BD] !== 1) {
           add(`${me}:retry succeeds`, me, "progress", (n) => {
             n[SH + i] = L;
-            if (!bug(38)) n[REC] = 1; // a late re-registration (CR3)
+            n[LOST] = n[LOST]! & ~(1 << i);
+            if (seenByBucket) n[REC] = 1; // a late re-registration (CR3)
           });
         }
       }
@@ -468,11 +481,12 @@ export function b1bModel(sc: B1bScenario, bugs: ReadonlySet<B1bBug> = new Set(),
     base[LG] = 3;
     const out: State[] = [];
     if (bumpScript) {
-      // Each shard active (listed before the bump) or idle, symmetric: S1 ≤ S2.
-      for (const [a, b] of [[L, L], [L, IDLE_OLD], [IDLE_OLD, IDLE_OLD]]) {
+      // Each shard active (listed before the bump) or idle, symmetric: S1 ≤ S2; and S1 active with its row lost.
+      for (const [a, b, lost] of [[L, L, 0], [L, IDLE_OLD, 0], [IDLE_OLD, IDLE_OLD, 0], [L, L, 1], [L, IDLE_OLD, 1]]) {
         const s = copy(base);
         s[SH] = a!;
         s[SH + 1] = b!;
+        s[LOST] = lost!;
         out.push(s);
       }
     } else if (conservative) {
@@ -497,7 +511,7 @@ export function b1bModel(sc: B1bScenario, bugs: ReadonlySet<B1bBug> = new Set(),
     canonical: (s) => ({ bytes: s, rename: (l) => l }),
     decode: (b) => Uint8Array.from(b),
     show: (s) =>
-      `reg{since ${s[RS]} acked ${s[RA]}${s[RFAST] ? " fast" : ""} rows ${[0, 1, 2, 3].map((c) => s[RN + c]).join("/")}${s[BOUND] ? "" : " unbound"}} root{since ${s[MS]} acked ${s[MA]} rows ${[0, 1, 2, 3].map((c) => s[MN + c]).join("/")}} sp ${s[SP]} alloc ${s[ALLOC]} ver ${s[VER]} hp ${s[HP]} lg ${s[LG]} rec ${s[REC]} bd ${s[BD]} shards ${SHOW_SH[s[SH]!]},${SHOW_SH[s[SH + 1]!]} ak ${s[AK]}/${s[AKL]} rb ${s[RB]},${s[RB + 1]} age ${s[AGE]},${s[AGE + 1]} ref ${s[REF]} truth ${s[TRUTH]} late ${s[LATE]} faults ${s[FAULTS]} ghost ${s[GHOST]}${s[STALE] ? " stale" : ""}`,
+      `reg{since ${s[RS]} acked ${s[RA]}${s[RFAST] ? " fast" : ""} rows ${[0, 1, 2, 3].map((c) => s[RN + c]).join("/")}${s[BOUND] ? "" : " unbound"}} root{since ${s[MS]} acked ${s[MA]} rows ${[0, 1, 2, 3].map((c) => s[MN + c]).join("/")}} sp ${s[SP]} alloc ${s[ALLOC]} ver ${s[VER]} hp ${s[HP]} lg ${s[LG]} rec ${s[REC]} bd ${s[BD]} shards ${SHOW_SH[s[SH]!]},${SHOW_SH[s[SH + 1]!]} ak ${s[AK]}/${s[AKL]} rb ${s[RB]},${s[RB + 1]} age ${s[AGE]},${s[AGE + 1]} ref ${s[REF]} truth ${s[TRUTH]} late ${s[LATE]} faults ${s[FAULTS]} ghost ${s[GHOST]}${s[STALE] ? " stale" : ""}${s[LOST] ? ` lost ${s[LOST]}` : ""}`,
     invariant,
     outside(s) {
       for (const [i, [name, size]] of VECTOR.entries()) if (s[i]! >= size) return `${name} = ${s[i]}`;
@@ -515,7 +529,7 @@ const VECTOR: ReadonlyArray<readonly [string, number]> = [
   ["root since", 4], ["root acked", 4], ["root row flip", 4], ["root row bump", 4], ["root row root-reset", 4], ["root row evidence", 4],
   ["allocation", 3], ["script", 5], ["versions", 2], ["holding period", 4], ["legacy window", 4], ["shed record", 5], ["bucket", 3],
   ["S1", 9], ["S2", 9], ["ack-loss", 4], ["ack-loss L", 4], ["rebuild", 3], ["evidence rebuild", 3], ["reset age", 3], ["evidence age", 3],
-  ["refined", 3], ["truth", 2], ["late re-assertion", 3], ["faults", 32], ["ghosts", 32], ["seed", 4], ["stale watch", 2],
+  ["refined", 3], ["truth", 2], ["late re-assertion", 3], ["faults", 32], ["ghosts", 32], ["seed", 4], ["stale watch", 2], ["lost rows", 4],
 ];
 
 /** The S jobs (§12.1): every loss script, and the two bump scripts again as unseen-failure jobs (DD12). */
