@@ -10,7 +10,9 @@ import { authStaticSettings, staticSettingsOfResolved } from "../src/settings.ts
 import { apiKey } from "@better-auth/api-key";
 import { apiKey as emberApiKey } from "../src/plugins.ts";
 import { createAuthMiddleware, dispatchAuthEndpoint, getSession } from "better-auth/api";
-import config from "./auth.config.ts";
+import { sso } from "@better-auth/sso";
+import { organization } from "better-auth/plugins";
+import config, { mailbox } from "./auth.config.ts";
 import passwordsConfig from "./passwords.config.ts";
 
 export const userEvents: { event: string; email: unknown }[] = [];
@@ -407,6 +409,25 @@ export const shardsLazy = emberAuthLazy(async () => ({ default: shardsConfig }),
 export const shardsN1Auth = emberAuth(config, withTestShards({ project: "acme", binding: "AUTH_SHARDS_N1" }, { shards: 1 }));
 export const ShardsN1Auth = shardsN1Auth.Auth;
 
+/**
+ * #217 c3b's re-run in workerd (test/rerun.test.ts): 2 shards of `AUTH_RERUN` (requests with `x-auth: rerun`), the test
+ * config with organization teams and SSO (IdP-initiated SAML; the test adds its providers to `RERUN_SSO`, the plugin's
+ * `defaultSSO`, before the shards boot).
+ */
+export const RERUN_PLACE_KEY = "7c".repeat(32);
+export const RERUN_SSO: Array<Record<string, unknown>> = [];
+const rerunConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(config, e as Record<string, unknown>) as EmberAuthConfig;
+  const plugins = (c.plugins ?? []).map((p) =>
+    p.id === "api-key" ? emberApiKey({ enableSessionForAPIKeys: true })
+    : p.id === "organization" ? organization({ teams: { enabled: true }, async sendInvitationEmail(data) { mailbox.push({ kind: "invite", email: data.email, token: data.id }); } })
+    : p,
+  );
+  return { ...c, plugins: [...plugins, sso({ defaultSSO: RERUN_SSO as never, saml: { allowIdpInitiated: true } })] } as EmberAuthConfig;
+});
+export const rerunAuth = emberAuth(rerunConfig, withTestShards({ project: "acme", binding: "AUTH_RERUN", apiKeys: true }, { shards: 2, placeKey: RERUN_PLACE_KEY, locationHint: "weur" }));
+export const RerunAuth = rerunAuth.Auth;
+
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */
 export const pwUserEvents: { event: string; user: Record<string, unknown> }[] = [];
 
@@ -484,6 +505,7 @@ export default {
       : which === "rl-lazy" ? rlLazyAuth
       : which === "shards" ? shardsAuth
       : which === "shards-lazy" ? shardsLazy
+      : which === "rerun" ? rerunAuth
       : request.headers.get("x-lazy") === "1" ? lazyAuth
       : auth;
     const handled = await a.fetch(request);

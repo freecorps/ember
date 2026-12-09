@@ -40,6 +40,8 @@ function bundleSamlify(): string {
 // test/node runs in plain Node (vitest.node.config.ts): neither project includes it.
 // `bun run test` runs the two projects one after the other (package.json): two workerd processes at once, next to every
 // other package's suite in `bun run check`, starved the CI runner and timed out unrelated tests.
+const samlify = bundleSamlify();
+
 export default defineConfig({
   ...workerdSourceResolve,
   test: {
@@ -51,12 +53,14 @@ export default defineConfig({
         extends: true,
         // `EMBER_FEED_COUNT_ROWS=12960000`: the feed's live count at its full limit (refresh-live-count.test.ts).
         plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "" } } })],
-        test: { name: "auth", include: ["test/*.test.ts"] },
+        // samlify for the sso plugin of `AUTH_RERUN` (#217 c3b's SAML sign-in across shards, test/rerun.test.ts).
+        resolve: { alias: { samlify } },
+        test: { name: "auth", include: ["test/*.test.ts"], server: { deps: { inline: ["@better-auth/sso"] } } },
       },
       {
         extends: true,
         plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.plugins.jsonc" } })],
-        resolve: { alias: { samlify: bundleSamlify() } },
+        resolve: { alias: { samlify } },
         test: { name: "plugins", include: ["test/plugins/*.test.ts"], server: { deps: { inline: ["@better-auth/sso"] } } },
       },
     ],
