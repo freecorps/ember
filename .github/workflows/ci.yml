@@ -224,6 +224,7 @@ jobs:
           - { name: "auth directory model, d3", run: "bun run --cwd packages/auth test:model:directory d3" }
           - { name: "auth directory model, d4", run: "bun run --cwd packages/auth test:model:directory d4" }
           - { name: "auth directory model, d5", run: "bun run --cwd packages/auth test:model:directory d5" }
+          - { name: "auth directory model, d6", run: "bun run --cwd packages/auth test:model:directory d6" }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
