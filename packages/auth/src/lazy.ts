@@ -41,7 +41,8 @@ import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { OWN_ALARM } from "./own-alarm.ts";
-import { apiShard, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf } from "./routing.ts";
+import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type PlaceKey } from "./routing.ts";
+import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -91,8 +92,11 @@ export interface EmberAuthLazy {
   /** See `EmberAuth.jwks`. */
   jwks(env?: AuthEnv): Promise<OrderedJwks>;
   admin: EmberAuth["admin"];
-  /** This isolate's `/token` refresh counters (`EmberAuth.workerStats()`'s refresh part, shared with the loaded `emberAuth`). */
-  workerStats(): RefreshWorkerStats;
+  /**
+   * This isolate's `/token` refresh counters (`EmberAuth.workerStats()`'s refresh part, shared with the loaded
+   * `emberAuth`); on Auth shards (N > 1) also the timing pad's failed lookups routed by this entry point.
+   */
+  workerStats(): RefreshWorkerStats & { shardPadFailures?: number };
   /** The full `emberAuth` (loads Better Auth and the config). */
   load(): Promise<EmberAuth>;
   /** Whether `load()` has run in this isolate (tests, diagnostics). */
@@ -120,7 +124,12 @@ export function emberAuthLazy(
   const layout = shardLayoutOf(settings);
   if (layout && known?.refresh) throw new Error("auth: ember.refresh mode \"worker\" on Auth shards needs per-shard keys and feeds (#217 c4)");
   const stubOf = (env: AuthEnv, shard = 0): AuthRpc =>
-    authStub<AuthRpc>(env, bindingName, instance, layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}) } : undefined);
+    authStub<AuthRpc>(
+      env,
+      bindingName,
+      instance,
+      layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}), ...(layout.observeRpc ? { observe: (m: string) => layout.observeRpc!(shard, m) } : {}) } : undefined,
+    );
   const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
   // Routed as `emberAuth` routes them (`worker.ts`): per-user admin by the user id's tag, `api()` by `apiShard`, and
@@ -130,13 +139,29 @@ export function emberAuthLazy(
   const wholeTier = (what: string, slice: string): void => {
     if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
   };
+  /** The Worker's routing at N > 1, the one `emberAuth` uses (`shards/route.ts`, review A-1 on #374). */
+  let placeKey: Promise<PlaceKey> | null = null;
+  const routeHost: RouteHost | null = layout
+    ? {
+        n: layout.n,
+        project: settings.project,
+        apiKeyHeader,
+        // Imported once per isolate; a failure is not cached (gotcha 2).
+        placeKey: () =>
+          (placeKey ??= importPlaceKey(layout.placeKey).catch((e: unknown) => {
+            placeKey = null;
+            throw e;
+          })),
+        secret: (env) => secretOf(settings, env as AuthEnv),
+        stub: (env, k) => stubOf(env as AuthEnv, k),
+        stats: { padFailures: 0 },
+      }
+    : null;
   /** The shard of a `<basePath>/*` request (§3), named on the request for the shard's self-check; 0 without shards. */
   const routed = (request: Request, route: string): { request: Request; shard: number } => {
     if (!layout) return { request, shard: 0 };
     const shard = routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader });
-    const headers = new Headers(request.headers);
-    headers.set(ROUTED_SHARD_HEADER, String(shard));
-    return { request: new Request(request, { headers }), shard };
+    return { request: withRoutedShard(request, shard), shard };
   };
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */
@@ -209,7 +234,7 @@ export function emberAuthLazy(
   const send = async (request: Request, env: AuthEnv, ctx: WaitUntil | undefined, plan?: Parameters<AuthRpc["handle"]>[1], shard = 0): Promise<Response> => {
     const s = active;
     if (s?.refresh) return (await pathOf(s)).send(request, env, ctx, plan);
-    return withoutInternalHeaders(await stubOf(env, shard).handle(request, plan));
+    return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(request, plan)));
   };
 
   const getVerifier = async (): Promise<Verifier> => {
@@ -220,6 +245,7 @@ export function emberAuthLazy(
       config: active,
       env: getEnv(),
       stub: (q) => stubOf(getEnv(), layout && q ? queryShard(q, { n: layout.n, project: settings.project, apiKeyHeader }) : 0),
+      ...(layout ? { shards: { n: layout.n, stub: (k: number) => stubOf(getEnv(), k) } } : {}),
     }));
   };
 
@@ -256,6 +282,12 @@ export function emberAuthLazy(
     }
     credentialHash(...args: Parameters<AuthRpc["credentialHash"]>) {
       return this.inner.credentialHash(...args);
+    }
+    ownsVerification(...args: Parameters<AuthRpc["ownsVerification"]>) {
+      return this.inner.ownsVerification(...args);
+    }
+    consume(...args: Parameters<AuthRpc["consume"]>) {
+      return this.inner.consume(...args);
     }
     lookupSession(...args: Parameters<AuthRpc["lookupSession"]>) {
       return this.inner.lookupSession(...args);
@@ -331,12 +363,14 @@ export function emberAuthLazy(
       if (!active || isLoaded) return (await loadOnce()).fetch(request, env, ctx);
       const path = new URL(request.url).pathname;
       if (!isAuthPath(path, active)) return null;
+      // Never a client's routing headers, on any path (§2.1, review A-1).
+      request = withoutRoutingHeaders(request);
       // #358: as the full `fetch` does, a path Better Auth's `disabledPaths` lists goes straight to the DO (its 404),
       // never through the refresh path (which serves `/token` only, and is not built when `/token` is listed).
       const route = path.startsWith(active.basePath) ? path.slice(active.basePath.length) || "/" : path;
       if (isDisabledAuthPath(path, active)) {
         const r = routed(request, route);
-        return withoutInternalHeaders(await stubOf(env, r.shard).handle(r.request));
+        return noRouteRedirect(withoutInternalHeaders(await stubOf(env, r.shard).handle(r.request)));
       }
       // What the full `fetch` does, in the same order, without evaluating Better Auth in this isolate: the JWKS from
       // the verifier's cache, the Turnstile gate, the password plan, then the DO.
@@ -347,6 +381,7 @@ export function emberAuthLazy(
       if (rulesFor?.s !== active) rulesFor = { s: active, rules: rulesOf(active) };
       const rules = rulesFor.rules;
       const passwordWork = needsPasswordPlan(request.method, route, rules);
+      if (routeHost && !settings.turnstile && !passwordWork) return routedFetch(routeHost, request, route, env, null);
       if (!settings.turnstile && !passwordWork) {
         const r = routed(request, route);
         return send(r.request, env, ctx, undefined, r.shard);
@@ -359,6 +394,7 @@ export function emberAuthLazy(
         const rejected = await gate(request, env);
         if (rejected) return rejected;
       }
+      if (routeHost && !passwordWork) return routedFetch(routeHost, request, route, env, null);
       if (!passwordWork) {
         const r = routed(request, route);
         return send(r.request, env, ctx, undefined, r.shard);
@@ -369,9 +405,10 @@ export function emberAuthLazy(
       // A load during the gate (or that import) may have found a divergence (`active` is then null): the runtime
       // config's hasher, past the gate already (no second gate, the token is spent).
       if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
+      if (routeHost) return routedFetch(routeHost, request, route, env, (req, lookup) => preparePasswordPlan(req, route, defaultHasher, lookup, rules));
       const r = routed(request, route);
       const stub = stubOf(env, r.shard);
-      const { request: forward, plan } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by), rules);
+      const { request: forward, plan } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules);
       // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
       // hooks. `forward` still carries the body; past the gate already.
       if (!active) return (await loadOnce()).fetchGated(forward, env, ctx);
@@ -427,11 +464,14 @@ export function emberAuthLazy(
         return stubOf(env, ownerShard(o.userId)).adminRevoke(o);
       },
     },
-    workerStats: (): RefreshWorkerStats => {
-      if (refreshStats) return structuredClone(refreshStats);
+    workerStats: (): RefreshWorkerStats & { shardPadFailures?: number } => {
+      const full = loaded?.workerStats();
+      // The pad's failures of both routers: this one's, and the loaded `emberAuth`'s when it served a request.
+      const pad = routeHost?.stats ? { shardPadFailures: routeHost.stats.padFailures + (full?.shardPadFailures ?? 0) } : {};
+      if (refreshStats) return { ...structuredClone(refreshStats), ...pad };
       // The loaded `emberAuth` served every request (no static settings, or a divergence): its path, the same instance.
-      const { workerHashes: _h, workerVerifies: _v, ...r } = loaded?.workerStats() ?? { workerHashes: 0, workerVerifies: 0, ...emptyRefreshStats() };
-      return r;
+      const { workerHashes: _h, workerVerifies: _v, shardPadFailures: _p, ...r } = full ?? { workerHashes: 0, workerVerifies: 0, ...emptyRefreshStats() };
+      return { ...r, ...pad };
     },
     load: loadOnce,
     loaded: () => isLoaded,

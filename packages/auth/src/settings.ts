@@ -15,6 +15,8 @@ import { getSessionStaticOf, type GetSessionStatic } from "./refresh/get-session
 import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
 import { DEFAULT_BASE_PATH } from "./types.ts";
 import { createVerifier, type SessionInfo, type SessionQuery, type Verifier } from "./verify.ts";
+import { JwksUnavailable } from "./verify-core.ts";
+import { bucketOfTag } from "./routing.ts";
 
 export { DEFAULT_BASE_PATH } from "./types.ts";
 export { authDurationMs, jwtTtlSeconds } from "./refresh/options.ts";
@@ -354,7 +356,10 @@ export function makeVerifier(o: {
   env: AuthEnv;
   /** The Auth DO stub; for a session lookup, the one for that query (its Auth shard at N > 1, #217 c1). */
   stub: (q?: SessionQuery) => VerifierStub;
+  /** Auth shards (#217 c4a): one key cache per shard, the one a token's `kid` tag names (`verify-core.ts`). */
+  shards?: { n: number; stub: (shard: number) => VerifierStub };
 }): Verifier {
+  const shards = o.shards;
   const issuer = staticIssuer({ baseURL: o.settings.baseURL, env: o.env, config: o.config });
   return createVerifier({
     issuer,
@@ -362,6 +367,7 @@ export function makeVerifier(o: {
     jwks: {
       static: o.settings.jwks ?? parseJwksEnv(o.env.EMBER_AUTH_JWKS),
       fetch: () => o.stub().getJwks(),
+      ...(shards ? { shards: { n: shards.n, fetch: (k: number) => shards.stub(k).getJwks(), shardOfKid: (kid: string | undefined) => (bucketOfTag(kid) ?? 0) % shards.n } } : {}),
     },
     cookie: { secret: secretOf(o.settings, o.env), prefix: o.project, strategy: o.config.cookieStrategy },
     lookup: (q) => o.stub(q).lookupSession(q),
@@ -382,7 +388,14 @@ export const isJwksRequest = (request: Request, route: string) => route === "/jw
  */
 export async function jwksFromVerifier(request: Request, route: string, verifier: () => Promise<Verifier> | Verifier): Promise<Response | null> {
   if (!isJwksRequest(request, route)) return null;
-  const jwks = await (await verifier()).publicJwks();
+  let jwks: JSONWebKeySet | null;
+  try {
+    jwks = await (await verifier()).publicJwks();
+  } catch (e) {
+    // Auth shards (#217 c4a): a shard's keys could not be fetched; the union is never answered without them.
+    if (!(e instanceof JwksUnavailable)) throw e;
+    return Response.json({ code: "AuthRemoteUnavailable", message: `AuthRemoteUnavailable: ${e.message}` }, { status: 503, headers: { "retry-after": "1", "cache-control": "no-store" } });
+  }
   if (!jwks) return null;
   return new Response(JSON.stringify(jwks), { headers: { "content-type": "application/json", "cache-control": JWKS_CACHE_CONTROL } });
 }

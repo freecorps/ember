@@ -159,24 +159,18 @@ export function requestCredential(headers: Headers, project: string, apiKeyHeade
   return v === null ? {} : { session: tokenPart(v) };
 }
 
-/**
- * The route keys of §3.1, in the order they are tried. c1 acts on the session tag only (`session`, and `apiKey` for
- * a suffixed key); the directory keys, the verification JWT, the route cookies and the probe are c4's, and until then
- * such a request goes to shard 0 (§3.1 step 6).
- */
+/** The route keys of §3.1, in the order a rule lists them (`shards/route.ts` resolves them in the Worker). */
 export type AuthRouteKey =
   | "session"
   | "id"
   | "email"
   | "username"
   | "phone"
-  | "wallet"
   | "slug"
   | "sso"
   | "verifyEmailJwt"
   | "flowCookie"
   | "homeHint"
-  | "orgCookie"
   | "probe"
   | "stripe"
   | "shard0";
@@ -184,22 +178,61 @@ export type AuthRouteKey =
 /** The directory kinds a route pre-reserves (§4.2), named as `_ember_auth_dir.kind` (§5.1). */
 export type AuthDirectoryKind = "email" | "username" | "phone" | "account" | "passkey" | "wallet" | "slug" | "ssoProvider" | "ssoDomain";
 
-/** One endpoint's rule (§3.2): its route keys, tried in order, and the keys it may create (pre-reserved by c3b). */
+/**
+ * What the fan-out probe asks every shard about (§3.1 step 5): the verification row a token-only link names, by the
+ * identifier Better Auth stores for it (`Auth.ownsVerification`).
+ */
+export type AuthProbeKind = "reset" | "deleteUser" | "state" | "expo" | "oneTimeToken" | "magicLink" | "siwe";
+
+/** One endpoint's rule (§3.2): its route keys, tried in order, and what the Worker does around it. */
 export interface AuthRoute {
   by: readonly AuthRouteKey[];
-  /** The ids the endpoint's rule names (§3.1 step 1a), read from the path, query or body. */
+  /**
+   * The ids the endpoint's rule names (§3.1 step 1a), in this order: from the path, then the query of a GET or the body of
+   * any other method (never the query of a POST, which the endpoint does not read). A value with `@` is no id (an email).
+   */
   ids?: readonly string[];
+  /** The keys the endpoint may create (pre-reserved, §4.2). */
   reserves?: readonly AuthDirectoryKind[];
+  /** A directory key's field when it is not the kind's usual one (`email`, `username`, `phoneNumber`, `slug`). */
+  field?: string;
+  /** The key's directory shard answers `x-ember-auth-route` when its holder lives elsewhere (§3: one redirect). */
+  redirect?: true;
+  /** The answer sets the flow cookie `auth_route` (§3.1 step 4.1). */
+  flow?: true;
+  probe?: AuthProbeKind;
+  /** A route that needs every shard (§9): the Worker refuses it at N > 1, `AuthNotRoutable` naming the slice that builds it. */
+  pending?: string;
 }
 
 const SESSION: AuthRoute = { by: ["session"] };
+const EMAIL: AuthRoute = { by: ["email"], redirect: true };
+const PHONE: AuthRoute = { by: ["phone"], redirect: true };
+/**
+ * An organization route (§3.2) by the ids its endpoint reads in Better Auth 1.7.28, in the endpoint's own precedence
+ * (each names O by its tag), then the session; `slug` only where the endpoint reads `organizationSlug`. Never by an id
+ * the endpoint does not read (gotcha 23: a client's extra `organizationId` steered accept-invitation, review A-2).
+ */
+const org = (ids: readonly string[], slug?: "slug"): AuthRoute =>
+  slug ? { by: ["id", "slug", "session"], ids, field: "organizationSlug", redirect: true } : { by: ["id", "session"], ids };
+const ORG = org(["organizationId"]);
+const ORG_OR_SLUG = org(["organizationId"], "slug");
+const INVITATION = org(["invitationId"]);
+const TEAM = org(["teamId"]);
+const ORG_TEAM = org(["organizationId", "teamId"]);
+const BY_USER: AuthRoute = { by: ["id", "session"], ids: ["userId"] };
+const OAUTH_START: AuthRoute = { by: ["session", "homeHint"], flow: true, reserves: ["email", "account"] };
+const OAUTH_CALLBACK: AuthRoute = { by: ["flowCookie", "probe"], probe: "state" };
+const SSO_PROVIDER: AuthRoute = { by: ["sso"], field: "providerId", redirect: true };
+const SSO_ADMIN: AuthRoute = { by: ["id", "session"], ids: ["organizationId"] };
 
 /**
- * The route table (§3.2), keyed by path relative to `basePath`: Better Auth core and the audited plugins. c1 ships
- * the skeleton: every session-tagged endpoint of §3.2's first row and the keyed entry points; c4 completes it with a
- * test against Better Auth's endpoint list. A path not listed routes by the session tag, else to shard 0.
+ * The route table (§3.2), keyed by path relative to `basePath` (`:name` is a path parameter): Better Auth core and every
+ * plugin §8 audits. A test checks it against Better Auth's endpoint list (`test/node/shard-route-audit.test.ts`). A
+ * path not listed routes by the session tag, else to shard 0.
  */
 export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
+  // Core: the caller's session (§3.2's first row).
   "/get-session": SESSION,
   "/token": SESSION,
   "/sign-out": SESSION,
@@ -214,43 +247,209 @@ export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
   "/delete-user": SESSION,
   "/list-accounts": SESSION,
   "/unlink-account": SESSION,
-  "/link-social": { by: ["session"], reserves: ["account"] },
+  "/link-social": { by: ["session"], flow: true, reserves: ["account"] },
   "/get-access-token": SESSION,
   "/refresh-token": SESSION,
   "/account-info": SESSION,
   "/change-email": { by: ["session"], reserves: ["email"] },
+  // Core: keyed by an email, and the token-only links.
   "/sign-up/email": { by: ["email"], reserves: ["email", "username"] },
-  "/sign-in/email": { by: ["email"] },
-  "/request-password-reset": { by: ["email"] },
-  "/send-verification-email": { by: ["email"] },
-  "/reset-password": { by: ["probe"] },
-  "/delete-user/callback": { by: ["probe"] },
-  "/verify-email": { by: ["verifyEmailJwt", "email"], reserves: ["email"] },
-  "/sign-in/social": { by: ["session", "homeHint"], reserves: ["email", "account"] },
-  "/sign-in/username": { by: ["username"] },
-  "/sign-in/magic-link": { by: ["email"] },
-  "/magic-link/verify": { by: ["id", "probe"], ids: ["token"], reserves: ["email"] },
-  "/sign-in/anonymous": { by: ["homeHint"] },
-  "/organization/create": { by: ["session"], reserves: ["slug"] },
-  "/organization/check-slug": { by: ["slug"] },
-  "/admin/create-user": { by: ["email"], reserves: ["email"] },
+  "/sign-in/email": EMAIL,
+  "/request-password-reset": EMAIL,
+  "/send-verification-email": EMAIL,
+  "/reset-password": { by: ["probe"], probe: "reset" },
+  "/reset-password/:token": { by: ["probe"], probe: "reset" },
+  "/delete-user/callback": { by: ["probe"], probe: "deleteUser" },
+  "/verify-email": { by: ["verifyEmailJwt"], redirect: true, reserves: ["email"] },
+  "/sign-in/social": OAUTH_START,
+  "/callback/:id": OAUTH_CALLBACK,
   "/jwks": { by: ["shard0"] },
   "/ok": { by: ["shard0"] },
   "/error": { by: ["shard0"] },
+  // admin: the user an action names, else the admin's own session; the user list is §9's scatter (c6).
+  "/admin/create-user": { by: ["email"], reserves: ["email"] },
+  "/admin/list-users": { by: ["shard0"], pending: "c6" },
+  "/admin/get-user": { by: ["id", "session"], ids: ["id"] },
+  "/admin/set-role": BY_USER,
+  "/admin/ban-user": BY_USER,
+  "/admin/unban-user": BY_USER,
+  "/admin/impersonate-user": BY_USER,
+  "/admin/list-user-sessions": BY_USER,
+  // Its body is `{ sessionToken }` (1.7.28 `admin/routes.mjs:664`): the session's tag names its user's home (review B-3).
+  "/admin/revoke-user-session": { by: ["id", "session"], ids: ["sessionToken"] },
+  "/admin/revoke-user-sessions": BY_USER,
+  "/admin/remove-user": BY_USER,
+  "/admin/set-user-password": BY_USER,
+  "/admin/update-user": BY_USER,
+  "/admin/stop-impersonating": SESSION,
+  "/admin/has-permission": SESSION,
+  // anonymous
+  "/sign-in/anonymous": { by: ["homeHint"] },
+  "/delete-anonymous-user": SESSION,
+  // emailOTP: the send and the check meet on the email's home.
+  "/email-otp/send-verification-otp": EMAIL,
+  "/email-otp/check-verification-otp": EMAIL,
+  "/email-otp/verify-email": EMAIL,
+  "/sign-in/email-otp": EMAIL,
+  "/email-otp/request-password-reset": EMAIL,
+  "/email-otp/reset-password": EMAIL,
+  "/forget-password/email-otp": EMAIL,
+  "/email-otp/request-email-change": SESSION,
+  "/email-otp/change-email": { by: ["session"], reserves: ["email"] },
+  // magicLink: Ember's tokens carry the tag; a legacy token is probed.
+  "/sign-in/magic-link": EMAIL,
+  "/magic-link/verify": { by: ["id", "probe"], ids: ["token"], probe: "magicLink", reserves: ["email"] },
+  // multiSession: the active session; the other cookies are read by tag (§4.4).
+  "/multi-session/list-device-sessions": SESSION,
+  "/multi-session/set-active": SESSION,
+  "/multi-session/revoke": SESSION,
+  // oneTap: an ID token, no session yet.
+  "/one-tap/callback": { by: ["session", "homeHint"], reserves: ["email", "account"] },
+  // oneTimeToken
+  "/one-time-token/generate": SESSION,
+  "/one-time-token/verify": { by: ["probe"], probe: "oneTimeToken" },
+  // openAPI
+  "/open-api/generate-schema": { by: ["shard0"] },
+  "/reference": { by: ["shard0"] },
+  // organization (§6.9): the org, team or invitation an endpoint names, else the slug through the directory, else the
+  // session; until c5b the active org is the session's home's to resolve.
+  "/organization/create": { by: ["session"], reserves: ["slug"] },
+  "/organization/check-slug": { by: ["slug"] },
+  "/organization/get-full-organization": ORG_OR_SLUG,
+  "/organization/get-organization": ORG_OR_SLUG,
+  "/organization/update": ORG,
+  "/organization/delete": ORG,
+  // §3.2: by the session (H); the member row is read at O by the organization's tag.
+  "/organization/set-active": SESSION,
+  "/organization/get-active-member": SESSION,
+  "/organization/get-active-member-role": ORG_OR_SLUG,
+  "/organization/has-permission": ORG,
+  "/organization/leave": ORG,
+  "/organization/list-members": ORG_OR_SLUG,
+  "/organization/remove-member": org(["organizationId", "memberIdOrEmail"]),
+  "/organization/update-member-role": org(["organizationId", "memberId"]),
+  "/organization/invite-member": ORG,
+  "/organization/list-invitations": ORG,
+  "/organization/get-invitation": { by: ["id", "session"], ids: ["id"] },
+  "/organization/accept-invitation": INVITATION,
+  "/organization/reject-invitation": INVITATION,
+  "/organization/cancel-invitation": INVITATION,
+  "/organization/create-team": ORG,
+  "/organization/update-team": TEAM,
+  "/organization/remove-team": ORG_TEAM,
+  "/organization/list-teams": ORG,
+  "/organization/list-team-members": TEAM,
+  "/organization/add-team-member": ORG_TEAM,
+  "/organization/remove-team-member": ORG_TEAM,
+  "/organization/set-active-team": TEAM,
+  // Dynamic access control (`dynamicAccessControl`): roles are the organization's rows.
+  "/organization/create-role": ORG,
+  "/organization/delete-role": ORG,
+  "/organization/get-role": ORG,
+  "/organization/list-roles": ORG,
+  "/organization/update-role": ORG,
+  "/organization/list": SESSION,
+  "/organization/list-user-teams": SESSION,
+  "/organization/list-user-invitations": { by: ["session"] },
+  // phoneNumber: every endpoint by the phone, so the code's send and check meet.
+  "/phone-number/send-otp": PHONE,
+  "/phone-number/verify": PHONE,
+  "/sign-in/phone-number": PHONE,
+  "/phone-number/request-password-reset": PHONE,
+  "/phone-number/reset-password": PHONE,
+  // siwe (1.7.28): the nonce request names no wallet, so the nonce row is found by the flow cookie, else probed by the
+  // nonce the signed message carries (c4a as built).
+  "/siwe/nonce": { by: ["session", "homeHint"], flow: true },
+  "/siwe/get-nonce": { by: ["session", "homeHint"], flow: true },
+  "/siwe/verify": { by: ["flowCookie", "probe"], probe: "siwe" },
+  // twoFactor: the session, else the flow cookie of the sign-in that answered `twoFactorRedirect`.
+  "/two-factor/enable": SESSION,
+  "/two-factor/disable": SESSION,
+  "/two-factor/get-totp-uri": SESSION,
+  "/two-factor/generate-backup-codes": SESSION,
+  "/two-factor/send-otp": { by: ["session", "flowCookie"] },
+  "/two-factor/verify-otp": { by: ["session", "flowCookie"] },
+  "/two-factor/verify-totp": { by: ["session", "flowCookie"] },
+  "/two-factor/verify-backup-code": { by: ["session", "flowCookie"] },
+  // username
+  "/sign-in/username": { by: ["username"], redirect: true },
+  "/is-username-available": { by: ["username"], redirect: true },
+  // passkey
+  "/passkey/generate-register-options": SESSION,
+  "/passkey/verify-registration": SESSION,
+  "/passkey/list-user-passkeys": SESSION,
+  "/passkey/delete-passkey": SESSION,
+  "/passkey/update-passkey": SESSION,
+  "/passkey/generate-authenticate-options": { by: ["session", "homeHint"], flow: true },
+  // §3.1 4.1: a session present wins over the flow cookie.
+  "/passkey/verify-authentication": { by: ["session", "flowCookie"] },
+  // apiKey: the session, or the org a key belongs to; a verify by the key's suffix (`apiKeyShardOf`).
+  "/api-key/create": { by: ["id", "session"], ids: ["organizationId"] },
+  "/api-key/get": { by: ["id", "session"], ids: ["id"] },
+  "/api-key/update": { by: ["id", "session"], ids: ["keyId"] },
+  "/api-key/delete": { by: ["id", "session"], ids: ["keyId"] },
+  "/api-key/list": { by: ["id", "session"], ids: ["organizationId"] },
+  // sso (§6.6): the start by the session, the email or the provider; the callbacks by the flow cookie, else the
+  // provider through the directory (IdP-initiated SAML) or the state's probe.
+  "/sign-in/sso": { by: ["session", "email", "sso"], flow: true, redirect: true },
+  "/sso/callback": OAUTH_CALLBACK,
+  "/sso/callback/:providerId": OAUTH_CALLBACK,
+  "/sso/saml2/sp/acs/:providerId": { by: ["flowCookie", "sso"], field: "providerId", redirect: true },
+  "/sso/saml2/sp/slo/:providerId": SSO_PROVIDER,
+  "/sso/saml2/logout/:providerId": SSO_PROVIDER,
+  "/sso/saml2/sp/metadata": SSO_PROVIDER,
+  "/sso/get-provider": SSO_PROVIDER,
+  "/sso/register": SSO_ADMIN,
+  "/sso/providers": SESSION,
+  "/sso/update-provider": SSO_PROVIDER,
+  "/sso/delete-provider": SSO_PROVIDER,
+  "/sso/request-domain-verification": SSO_PROVIDER,
+  "/sso/verify-domain": SSO_PROVIDER,
+  // expo (A7): the proxy opens in the system browser, with no cookie and no session.
+  "/expo-authorization-proxy": { by: ["probe"], probe: "expo", flow: true },
+  // stripe: the webhook by the customer through the directory; subscriptions by their reference.
+  "/stripe/webhook": { by: ["stripe"], redirect: true },
+  "/subscription/upgrade": { by: ["id", "session"], ids: ["referenceId"] },
+  "/subscription/cancel": { by: ["id", "session"], ids: ["referenceId"] },
+  "/subscription/restore": { by: ["id", "session"], ids: ["referenceId"] },
+  "/subscription/list": { by: ["id", "session"], ids: ["referenceId"] },
+  "/subscription/billing-portal": { by: ["id", "session"], ids: ["referenceId"] },
+  "/subscription/success": SESSION,
+  // genericOAuth
 };
 
-/** The rule of `route` (a path relative to `basePath`, trailing slashes ignored), or undefined. */
-export function authRouteOf(route: string): AuthRoute | undefined {
+const PATTERNS = Object.keys(AUTH_ROUTES)
+  .filter((p) => p.includes("/:"))
+  .map((p) => ({ p, parts: p.split("/") }));
+
+/** The rule of `route` (a path relative to `basePath`, trailing slashes ignored) and its path parameters, or undefined. */
+export function authRouteMatch(route: string): { rule: AuthRoute; params: Record<string, string> } | undefined {
   const r = route.replace(/\/+$/, "") || "/";
-  return Object.hasOwn(AUTH_ROUTES, r) ? AUTH_ROUTES[r] : undefined;
+  if (Object.hasOwn(AUTH_ROUTES, r)) return { rule: AUTH_ROUTES[r]!, params: {} };
+  const parts = r.split("/");
+  for (const { p, parts: want } of PATTERNS) {
+    if (want.length !== parts.length) continue;
+    const params: Record<string, string> = {};
+    if (want.every((w, i) => (w.startsWith(":") ? !!parts[i] && ((params[w.slice(1)] = safeDecode(parts[i]!)), true) : w === parts[i]))) return { rule: AUTH_ROUTES[p]!, params };
+  }
+  return undefined;
 }
 
+const safeDecode = (s: string): string => {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+};
+
+/** The rule of `route` (`authRouteMatch` without its parameters), or undefined. */
+export const authRouteOf = (route: string): AuthRoute | undefined => authRouteMatch(route)?.rule;
+
 /**
- * The shard a `<basePath>/*` request goes to under c1 (§3.1): for a route the table routes by the session (or one it
- * does not list), the shard of the caller's credential (a session token's tag, or an API key's suffix, also as a
- * bearer); every other listed route (keyed by an email, a username, a slug, the probe, or shard 0) goes to shard 0
- * whatever credential it carries, until c4 routes it by its key (§3.1 step 6). An unverified tag never picks the shard
- * of a keyed route.
+ * The shard of a route that names the caller's session first (§3.1 step 1b): the credential's tag, else its API-key
+ * suffix; none or legacy: shard 0. A rule that does not list `session` never follows an unverified tag (review A F4):
+ * the Worker resolves its keys (`shards/route.ts`); here it answers shard 0, the fallback of a session lookup.
  */
 export function routeShard(o: { route: string; headers: Headers; project: string; n: number; apiKeyHeader?: string | null }): number {
   const rule = authRouteOf(o.route);
@@ -259,7 +458,7 @@ export function routeShard(o: { route: string; headers: Headers; project: string
 }
 
 /** The shard of a credential (`requestCredential`): its tag, else its API-key suffix; none or legacy: shard 0. */
-function credentialShard(c: { session?: string; apiKey?: string }, n: number): number {
+export function credentialShard(c: { session?: string; apiKey?: string }, n: number): number {
   const v = c.session !== undefined ? (bucketOfTag(c.session) ?? bucketOfApiKey(c.session)) : c.apiKey !== undefined ? bucketOfApiKey(c.apiKey) : undefined;
   return v === undefined ? 0 : v % n;
 }
@@ -342,3 +541,71 @@ export function notRoutable(message: string): Error {
   e.name = AUTH_NOT_ROUTABLE;
   return e;
 }
+
+/** The DO's answer naming the shard a keyed request belongs to (§3): the Worker re-sends there, once. Internal. */
+export const ROUTE_REDIRECT_HEADER = "x-ember-auth-route";
+/**
+ * The directory key the Worker routed a keyed request by (`kind:key`, the key URI-encoded), for that shard's redirect
+ * check (§3). Set or removed by the Worker on every routed request, never a client's.
+ */
+export const ROUTE_KEY_HEADER = "x-ember-auth-route-key";
+
+/**
+ * A client's request without the internal routing headers (§2.1, §3): both entry points strip them first, before any
+ * branch, so no path forwards a client's (review A-1). The request itself when it carries neither.
+ */
+export function withoutRoutingHeaders(request: Request): Request {
+  if (!request.headers.has(ROUTED_SHARD_HEADER) && !request.headers.has(ROUTE_KEY_HEADER)) return request;
+  const headers = new Headers(request.headers);
+  headers.delete(ROUTED_SHARD_HEADER);
+  headers.delete(ROUTE_KEY_HEADER);
+  return new Request(request, { headers });
+}
+
+/**
+ * A shard's answer on a path the Worker does not route by a directory key: one naming a home (`x-ember-auth-route`, a
+ * redirect only `sendRouted` follows) is never forwarded to the client, but answered `AuthRouteLoop` (500, logged).
+ */
+export function noRouteRedirect(res: Response): Response {
+  const to = res.headers.get(ROUTE_REDIRECT_HEADER);
+  if (to === null) return res;
+  void res.body?.cancel().catch(() => {});
+  console.error(`ember: auth ${AUTH_ROUTE_LOOP}: an Auth shard answered a redirect to ${to} on a path the Worker does not route by a key`);
+  return Response.json({ code: AUTH_ROUTE_LOOP, message: `${AUTH_ROUTE_LOOP}: an internal redirect is never forwarded` }, { status: 500 });
+}
+
+/** The directory kinds the Worker names in `x-ember-auth-route-key` (`shards/route.ts` `routeRequest`). */
+const ROUTE_KEY_KINDS = new Set(["email", "username", "phone", "slug", "ssoProvider", "ssoDomain", "stripeCustomer"]);
+
+/** `x-ember-auth-route-key`'s `kind:key`, or null when it is malformed (no kind the Worker names, an empty key, a bad escape). */
+export function parseRouteKey(header: string): { kind: string; key: string } | null {
+  const sep = header.indexOf(":");
+  if (sep <= 0 || !ROUTE_KEY_KINDS.has(header.slice(0, sep))) return null;
+  try {
+    const key = decodeURIComponent(header.slice(sep + 1));
+    return key ? { kind: header.slice(0, sep), key } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `request` naming the Auth shard it is routed to (§2.1) and the directory key it was routed by, or none: the routing
+ * headers a client sent are replaced or removed, never kept (gotcha 23). Every send to a shard at N > 1 goes through it.
+ */
+export function withRoutedShard(request: Request, shard: number, dirKey?: string): Request {
+  const headers = new Headers(request.headers);
+  headers.set(ROUTED_SHARD_HEADER, String(shard));
+  if (dirKey === undefined) headers.delete(ROUTE_KEY_HEADER);
+  else headers.set(ROUTE_KEY_HEADER, dirKey);
+  return new Request(request, { headers });
+}
+
+/** The error code of a malformed `x-ember-auth-route-key` (400): refused before anything runs. */
+export const AUTH_BAD_ROUTE_KEY = "AuthBadRouteKey";
+
+/** The error code of a routed body over Better Auth's 1 MiB limit (413): refused before the Worker buffers more. */
+export const AUTH_BODY_TOO_LARGE = "AuthBodyTooLarge";
+
+/** The error code of a second redirect (§3, §15 row 24): the Worker follows one and never more. */
+export const AUTH_ROUTE_LOOP = "AuthRouteLoop";

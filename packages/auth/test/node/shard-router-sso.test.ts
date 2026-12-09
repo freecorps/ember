@@ -62,14 +62,17 @@ class Browser {
   }
 }
 
-/** Two shards with the sso plugin, and the `defaultSSO` list its plugin holds (this cluster's own). */
-async function ssoCluster(extra: Parameters<typeof pluginsConfig>[0] = {}, router: RouterOptions = {}) {
+/**
+ * Two shards with the sso plugin, and the `defaultSSO` list its plugin holds (this cluster's own). `withReferences`:
+ * the member tables' foreign key to the user table kept (the DDL before c5a); dropped by default (c3b's model).
+ */
+async function ssoCluster(extra: Parameters<typeof pluginsConfig>[0] = {}, router: RouterOptions = {}, withReferences = false) {
   const providers: Array<Record<string, unknown>> = [];
   const config = pluginsConfig({
     plugins: [organization({ async sendInvitationEmail() {} }), sso({ defaultSSO: providers as never, saml: { allowIdpInitiated: true } })],
     ...extra,
   });
-  return { c: await cluster(2, { config, router, withReferences: false }), providers };
+  return { c: await cluster(2, { config, router, withReferences }), providers };
 }
 
 /** A `defaultSSO` SAML provider (bound to `organizationId` when given) and the fake IdP that signs its responses. */
@@ -164,6 +167,38 @@ describe("SSO on two Auth shards", () => {
       "D(email)=X, D(account)=H": { runs: [5], kept: [] },
       "D(email)=X, D(account)=X": { runs: [4], kept: [] },
     });
+  });
+
+  it("LATER (#217 c5a): SSO's organization provisioning for a user homed off the organization's shard, foreign key in place: the sign-in commits on H, the member row is refused (AuthNotRoutable naming c5a), never SQLite's error (review B-2)", async () => {
+    const { c, providers } = await ssoCluster({}, {}, true);
+    const H = 1;
+    const O = 0;
+    const owner = await c.call(O, "signUpEmail", { body: { email: "corp-owner@example.com", password: PASSWORD, name: "Owner" }, returnHeaders: true });
+    const cookie = owner.headers.getSetCookie().map((s: string) => s.split(";")[0]).join("; ");
+    const org = (await c.call(O, "createOrganization", { body: { name: "Corp", slug: "corp-sso-later" }, headers: new Headers({ cookie }) })) as { id: string };
+    expect(shardOf(org.id, 2)).toBe(O);
+    expect(c.shards[O]!.store.peek(`SELECT "sql" FROM "sqlite_master" WHERE "name" = 'member'`)[0]!.sql).toMatch(/REFERENCES "user"/);
+    // A user homed on H, signing in through the provider bound to the organization on O, at the ACS on O.
+    const email = "saml-later@corp.test";
+    const existing = await c.call(H, "signUpEmail", { body: { email, password: PASSWORD, name: "Existing" } });
+    const { idp: idpEntity, sp, acs } = await samlParties(providers, "corp-saml-later", org.id);
+    providers[providers.length - 1]!.domainVerified = true;
+    c.shards[H]!.store.sql.exec(`UPDATE "user" SET "emailVerified" = 1 WHERE "id" = ?`, existing.user.id);
+    const members = () => [O, H].map((k) => c.shards[k]!.store.peek(`SELECT "userId" FROM "member" ORDER BY "id"`));
+    const before = members();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const response = await idpEntity.createLoginResponse(sp, { extract: { request: { id: "" } } } as never, "post", { email });
+    const done = await new Browser(c, O).req(acs, { form: { SAMLResponse: response.context } });
+    errors.mockRestore();
+    // The exact outcome until c5a: the provisioning runs after the sign-in committed (sso 1.7.28 `assignOrganization`,
+    // `adapter.create({ model: "member" })`), so the answer is a 500 naming c5a, while the SAML account and the session
+    // stay committed on H; no member row anywhere. c5a's refAdd serves it.
+    expect(done.status, done.text).toBe(500);
+    expect(done.json).toMatchObject({ code: "AuthNotRoutable", message: expect.stringMatching(/member row for a user homed on Auth shard 1 in an organization on shard 0.*#217 c5a/) });
+    expect(done.text).not.toMatch(/FOREIGN KEY/);
+    expect(members()).toEqual(before);
+    expect(c.shards[H]!.store.peek(`SELECT "providerId" FROM "account" WHERE "userId" = ? ORDER BY "providerId"`, existing.user.id)).toEqual([{ providerId: "corp-saml-later" }, { providerId: "credential" }]);
+    expect(c.shards[H]!.store.peek(`SELECT COUNT(*) AS n FROM "session" WHERE "userId" = ?`, existing.user.id)).toEqual([{ n: 2 }]);
   });
 
   it("IdP-initiated SAML for an existing user homed on another shard signs in (#217 c3b): the account linked on H, written first (D-77), the session on H, a second sign-in finds them", async () => {

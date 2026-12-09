@@ -996,6 +996,11 @@ export function createRouter(h: RouterHost) {
     inRequest,
     /** Whether a transaction of this shard is open in this context (the no-RPC-in-transaction assertion, §4.2). */
     inTransaction: (): boolean => tx.getStore() !== undefined,
+    /**
+     * Records a refusal made outside the router (the placement's c4a-9 backstop, review B-2 on #381) in the request and
+     * its open transaction, as the router's own: the transaction rolls back and the request answers its code.
+     */
+    fail,
     /** Asserts that no transaction is open before an Auth RPC starts (D-c4): a call made inside one is refused. */
     assertNoTx,
     /**

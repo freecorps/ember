@@ -19,7 +19,14 @@ export interface TestShards {
   locationHint?: string;
   /** Test observer: every transaction a shard's router ran, with its runs (#217 c3b's workerd load, review A2 on #376). */
   observeTransactions?: TransactionObserver;
+  /**
+   * Test observer: every Auth RPC by method and the shard it reached, from every stub the package makes (the Worker's,
+   * and a shard's to another), next to the runtime's count per operation (#217 c4a, review A2 on #376).
+   */
+  observeRpc?: RpcObserver;
 }
+
+export type RpcObserver = (shard: number, method: string) => void;
 
 /** What a shard's router reports of each transaction it ran (`RouterHost.onTransaction`), with the shard's index. */
 export type TransactionObserver = (shard: number, t: { flow: string | undefined; runs: number; committed: boolean }) => void;
@@ -35,6 +42,7 @@ export interface ShardLayout {
   placeKey: string;
   locationHint?: string;
   observeTransactions?: TransactionObserver;
+  observeRpc?: RpcObserver;
 }
 
 /**
@@ -44,10 +52,10 @@ export interface ShardLayout {
 export function shardLayoutOf(settings: object): ShardLayout | null {
   const f = (settings as { [TEST_SHARDS]?: unknown })[TEST_SHARDS];
   if (f === undefined) return null;
-  const { shards, placeKey, locationHint, observeTransactions } = (f ?? {}) as Partial<TestShards>;
+  const { shards, placeKey, locationHint, observeTransactions, observeRpc } = (f ?? {}) as Partial<TestShards>;
   if (!isAuthShardCount(shards)) throw new Error(`auth: testShards.shards must be a power of two from 1 to 64 (got ${String(shards)})`);
   if (shards === 1) return null;
   if (typeof placeKey !== "string" || !placeKey) throw new Error("auth: testShards with shards > 1 needs placeKey (K_place, 32 bytes)");
   if (locationHint !== undefined && (typeof locationHint !== "string" || !locationHint)) throw new Error("auth: testShards.locationHint must be a Cloudflare location hint");
-  return { n: shards, placeKey, ...(locationHint ? { locationHint } : {}), ...(typeof observeTransactions === "function" ? { observeTransactions } : {}) };
+  return { n: shards, placeKey, ...(locationHint ? { locationHint } : {}), ...(typeof observeTransactions === "function" ? { observeTransactions } : {}), ...(typeof observeRpc === "function" ? { observeRpc } : {}) };
 }

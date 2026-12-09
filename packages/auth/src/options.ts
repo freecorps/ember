@@ -6,14 +6,15 @@
  * plugin adds `jwks`, `rateLimit.storage: "database"` adds `rateLimit`).
  */
 import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
-import { createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
-import { bearer, jwt, magicLink } from "better-auth/plugins";
+import { APIError, createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
+import { bearer, jwt, magicLink, organization } from "better-auth/plugins";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
 import { withoutReservedClaims } from "./refresh/claims.ts";
 import { rebuildApiKey } from "./shards/api-key.ts";
 import type { ShardHooks } from "./shards/placement.ts";
+import { AUTH_NOT_ROUTABLE } from "./routing.ts";
 
 import { DEFAULT_BASE_PATH, jwtIssuer } from "./settings.ts";
 
@@ -73,6 +74,11 @@ export interface ResolveOptions {
    * (N = 1): none of it, and the options are exactly today's.
    */
   shards?: ShardHooks;
+  /**
+   * Auth shards (#217 c4a, D-c9): the limiter's storage when it is Better Auth's database one (no `customStorage` of
+   * the app's): each key counted on its own shard (`shards/rate-limit.ts`).
+   */
+  rateLimitStorage?: { consume(key: string, rule: { window: number; max: number }): Promise<{ allowed: boolean; retryAfter: number | null }> };
 }
 
 export interface SessionCapture {
@@ -386,6 +392,7 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
       enabled: options.rateLimit?.enabled ?? !r.local,
       storage: options.rateLimit?.storage ?? "database",
       customRules: rateLimitRules(options.rateLimit?.customRules, r.routable),
+      ...(r.rateLimitStorage && !options.rateLimit?.customStorage && (options.rateLimit?.storage ?? "database") === "database" ? { customStorage: r.rateLimitStorage } : {}),
     },
   };
   if (baseURL) out.baseURL = baseURL;
@@ -399,6 +406,54 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
     out.emailAndPassword = { ...options.emailAndPassword, enabled: options.emailAndPassword?.enabled ?? false, password: r.password };
   }
   return r.shards ? withShardHooks(out, r.shards) : out;
+}
+
+type OrganizationOptions = NonNullable<Parameters<typeof organization>[0]>;
+type OrgHooks = NonNullable<OrganizationOptions["organizationHooks"]>;
+
+/**
+ * #217 c4a-9 (D-82): the organization plugin rebuilt so that a member or team-member row for a user homed on another
+ * shard than the organization is refused (`AuthNotRoutable`, naming c5a) before anything is written. Better Auth
+ * 1.7.28 runs `beforeAcceptInvitation`, `beforeAddMember` and `beforeAddTeamMember` after its checks and before its
+ * first write, with the session's user (or the user row) and the organization row: every organization endpoint meets
+ * there (HTTP, JSON or form, and `api()`), whatever shard serves it; `beforeCreateOrganization` refuses a creator homed
+ * elsewhere before the organization row (review B-4). The app's own hooks run after the check. A row written by any
+ * other path (SSO's provisioning, a plugin's `adapter.create`) meets the placement's backstop in `aroundCreate`
+ * (review B-2). c5a removes this.
+ */
+function withRefCheck(p: BetterAuthPlugin, refUser: NonNullable<ShardHooks["refUser"]>, refUserHere: NonNullable<ShardHooks["refUserHere"]>): BetterAuthPlugin {
+  const o: OrganizationOptions = (p as unknown as { options?: OrganizationOptions }).options ?? {};
+  const app: OrgHooks = o.organizationHooks ?? {};
+  const refuse = (why: string | undefined) => {
+    if (why === undefined) return;
+    console.error(`ember: auth ${AUTH_NOT_ROUTABLE}: ${why}`);
+    throw new APIError("INTERNAL_SERVER_ERROR", { code: AUTH_NOT_ROUTABLE, message: `${AUTH_NOT_ROUTABLE}: ${why}` });
+  };
+  const check = async (userId: unknown, organizationId: unknown, models: readonly string[]) => refuse(await refUser(userId, organizationId, models));
+  const hooks: OrgHooks = {
+    ...app,
+    // The creator's member row (and the default team's) is on this shard: refused before the organization row is
+    // written (review B-4 on #381; `beforeAddMember` runs only after it). The app's hook runs after the check.
+    beforeCreateOrganization: async (d) => {
+      refuse(await refUserHere(d.user.id, ["member", "teamMember"]));
+      return app.beforeCreateOrganization?.(d);
+    },
+    beforeAcceptInvitation: async (d) => {
+      await check(d.user.id, d.organization.id, ["member", "teamMember"]);
+      return app.beforeAcceptInvitation?.(d);
+    },
+    beforeAddMember: async (d) => {
+      await check(d.member.userId, d.organization.id, ["member", "teamMember"]);
+      return app.beforeAddMember?.(d);
+    },
+    beforeAddTeamMember: async (d) => {
+      await check(d.user.id, d.organization.id, ["teamMember"]);
+      return app.beforeAddTeamMember?.(d);
+    },
+  };
+  // Only the endpoints read `organizationHooks` (a closure over the options): the rest of the plugin object is kept.
+  const rebuilt = organization({ ...o, organizationHooks: hooks } as OrganizationOptions) as unknown as BetterAuthPlugin & { options: unknown };
+  return { ...p, endpoints: rebuilt.endpoints, options: rebuilt.options } as unknown as BetterAuthPlugin;
 }
 
 type SessionCreateBefore = NonNullable<NonNullable<NonNullable<NonNullable<BetterAuthOptions["databaseHooks"]>["session"]>["create"]>["before"]>;
@@ -430,6 +485,7 @@ function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthO
   const plugins = (out.plugins ?? []).map((p) => {
     // API keys carry their owner's shard suffix (D-71); a plugin not built by Ember's `apiKey` is refused there.
     if (p.id === "api-key") return rebuildApiKey(p, (owner) => shards.apiKeySuffix(owner));
+    if (p.id === "organization" && shards.refUser && shards.refUserHere) return withRefCheck(p, shards.refUser, shards.refUserHere);
     if (p.id !== "magic-link") return p;
     const o = (p as unknown as { options?: Parameters<typeof magicLink>[0] }).options;
     if (!o) throw new Error("auth: the magic-link plugin's options could not be read: Auth shards cannot tag its tokens");
