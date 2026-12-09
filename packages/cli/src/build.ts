@@ -560,6 +560,11 @@ export interface WorkerBuild {
    * package predates `authRefreshOptions`, or the build was made without codegen's evaluated project (`loaded`).
    */
   authRefreshMissing?: "auth-package" | "not-evaluated";
+  /**
+   * #358: what codegen warns about local auth's `ember.refresh` (`authRefreshNotes`: the mode off because of
+   * `disabledPaths`, an entry that matches nothing), carried so a `--prebuilt` deploy, which runs no codegen, says it too.
+   */
+  authRefreshNotes?: string[];
   /** The bundled runtime's directory protocol (`runtimeDirectoryProtocol`); null or absent: no bucket support. */
   directoryProtocol?: number | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
@@ -668,6 +673,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
   const local = auth?.kind === "local" && lazy ? await localAuthStatic(project, files, auth, loaded) : null;
   const authRefresh = auth?.kind === "local" && loaded ? await refreshDeployOptions(loaded.authConfig) : undefined;
   const authRefreshMissing = auth?.kind !== "local" || authRefresh !== undefined ? undefined : loaded ? "auth-package" : "not-evaluated";
+  const authRefreshNotes = auth?.kind === "local" && loaded ? await refreshNotes(loaded.authConfig) : [];
   // From `outDir`: esbuild resolves the entry's `@freecorps/ember-auth/remote` import from there, so both see one copy.
   const authStatic = auth?.kind === "remote" ? (authHasRemote(outDir) ? null : "eager") : auth?.kind !== "local" ? null : local ? local.settings : "eager";
   const runtime = runtimeHasWorkerEntry(project.dir) ? RUNTIME_WORKER_ENTRY : "@freecorps/ember-runtime";
@@ -728,9 +734,17 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     auth,
     ...(authRefresh !== undefined ? { authRefresh } : {}),
     ...(authRefreshMissing ? { authRefreshMissing } : {}),
+    ...(authRefreshNotes.length ? { authRefreshNotes } : {}),
     directoryProtocol: runtimeDirectoryProtocol(project.dir),
     metafile: result.metafile,
   };
+}
+
+/** `authRefreshNotes` of an evaluated ember/auth.config.ts; none from an auth package without it. */
+async function refreshNotes(cfg: unknown): Promise<string[]> {
+  const mod = await import("@freecorps/ember-auth");
+  if (!("authRefreshNotes" in mod) || typeof mod.authRefreshNotes !== "function" || cfg === undefined || cfg === null) return [];
+  return mod.authRefreshNotes(cfg as Parameters<typeof mod.authRefreshNotes>[0]);
 }
 
 /** `authRefreshOptions` of an evaluated ember/auth.config.ts; undefined from an auth package without it. */

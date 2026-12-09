@@ -329,6 +329,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     prepared = { build, hasCrons: gen.manifest.crons.length > 0, crons: gen.manifest.crons, schemaVersion: gen.manifest.schema.version, schema: gen.manifest.schema as unknown as SchemaManifestLike, env: gen.manifest.env ?? [] };
   }
   const { build, hasCrons, schemaVersion } = prepared;
+  // A `--prebuilt` deploy runs no codegen: the build's own copy of its auth refresh warnings (#358).
+  if (opts.prebuilt) for (const w of build.authRefreshNotes ?? []) log(`warning: ${w}`);
   // External indexes: resources derived from the schema; prune when this env had (or has) some.
   const ai = planAiResources(prepared.schema ?? { tables: {} }, c.project, env.name);
   const hasAi = ai.vectorize.length + ai.aiSearch.length > 0;
