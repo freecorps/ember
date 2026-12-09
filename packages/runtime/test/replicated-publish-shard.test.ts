@@ -310,7 +310,7 @@ describe("global:main publishes under the test flag", () => {
     }
   });
 
-  it("the admin status answers `publish`, and capabilities advertise it (level 27, current level 31)", async () => {
+  it("the admin status answers `publish`, and capabilities advertise it (level 27; level 31 lists it without the flag)", async () => {
     // Through the Worker's admin route, which reaches the object named global:main.
     source = named();
     await restart(v1);

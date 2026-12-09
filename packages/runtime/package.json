@@ -47,6 +47,7 @@
     "access": "public"
   },
   "ember": {
+    "directoryProtocol": 1,
     "replicasLayout": 1
   },
   "scripts": {

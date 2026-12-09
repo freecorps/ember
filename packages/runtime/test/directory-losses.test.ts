@@ -4,7 +4,7 @@
 // `EMBER_REGISTRY`; the root's compare-and-set ack without it), `GET /shards` answering 503 `directory_lossy` while a
 // loss is unacknowledged unless `lossy=ok`, which marks the page, `GET /shards/migration`'s `losses`, and a `global`
 // environment reaching none of it (no layout secret: the root is never asked; a root without a layout refuses every
-// loss). The flag-off build is test/directory-inert.test.ts.
+// loss). The build that ships is test/directory-shipped.test.ts.
 import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { bucketOf, defineSchema, defineShard, DIR_PROTOCOL, v, type DirLayoutRecord } from "@freecorps/ember-server";

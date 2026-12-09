@@ -17,18 +17,18 @@ describe("GET /api/_ember/capabilities", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { ok: boolean; level: number; features: string[]; system: boolean };
     expect(body).toMatchObject({ ok: true, level: ADMIN_API_LEVEL, system: true });
-    // Every feature but `start`, the copy and the rest of `migrate`, served only under the bucketed catalog's test flag
-    // (slices 4a1, R, 4b2′, 5a′, 6a′). `replicas/publish` is listed since level 31 (#220 slice 3: the layout decides, not a flag).
-    expect(body.features).toEqual(ADMIN_FEATURES.filter((f) => f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate" && f !== "shards-losses" && f !== "shards-buckets"));
+    // Every feature: since slice 6b′ (#218) the bucketed catalog's endpoints (`start`, the copy, `migrate`, losses,
+    // buckets, the occupancy check) are served by the build that ships, not only under its test flag (II4).
+    // `replicas/publish` is listed since level 31 (#220 slice 3: the layout decides, not a flag).
+    expect(body.features).toEqual(ADMIN_FEATURES);
     // The test Worker's EMBER_VERSION (vitest.config.ts).
     expect((body as { version?: unknown }).version).toBe("test-version-1");
     expect((await call("/api/_ember/capabilities", { method: "POST", body: "{}" })).status).toBe(405);
   });
 
   it("leaves metrics/singletons out when the Worker has no AsyncLocalStorage (nothing counted: never a 0 nobody measured)", () => {
-    const served = ADMIN_FEATURES.filter((f) => f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate" && f !== "shards-losses" && f !== "shards-buckets");
-    expect(advertisedFeatures(true)).toEqual(served);
-    expect(advertisedFeatures(false)).toEqual(served.filter((f) => f !== "metrics/singletons"));
+    expect(advertisedFeatures(true)).toEqual(ADMIN_FEATURES);
+    expect(advertisedFeatures(false)).toEqual(ADMIN_FEATURES.filter((f) => f !== "metrics/singletons"));
   });
 
   it("says which Worker version answered (EMBER_VERSION), for callers that pin their next requests to it", async () => {

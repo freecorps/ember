@@ -6,7 +6,7 @@
 // not firing (DD1, its gap check before its stop check, EE10, `started_at` and `t0`, EE9), the legacy spread, no 24 h
 // path in the `buckets` layout, the root's occupancy rebuild after a recorded `bump` loss, `GET /shards/buckets` and
 // `capabilities.directory.gens`. Time is driven (`dirTest.now`, a clock years ahead so no alarm fires by itself) and
-// jitter fixed (`dirTest.random`); no test waits on the wall clock. The flag-off build is test/directory-inert.test.ts.
+// jitter fixed (`dirTest.random`); no test waits on the wall clock. The build that ships is test/directory-shipped.test.ts.
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, stableHash, type DirLayoutRecord } from "@freecorps/ember-server";
@@ -370,10 +370,10 @@ describe("the availability watch (DD1, EE9, EE10)", () => {
     expect(typeof x.bytes).toBe("number");
   });
 
-  it("capabilities: level 30 lists shards-buckets and reports the generations per bucket (the current level is 31, #220)", async () => {
+  it("capabilities: level 30 lists shards-buckets and reports the generations per bucket (the current level is 32, 6b′)", async () => {
     dirTest.gen = JSON.stringify({ all: [2, 600], b: { "4": [5, 900] } });
     const c = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[]; directory: Record<string, unknown> };
-    expect(c.level).toBe(31);
+    expect(c.level).toBe(32);
     expect(c.features).toContain("shards-buckets");
     expect(c.directory).toMatchObject({ layout: "buckets", gen: 5, gens: { all: 2, b: { "4": 5 } } });
   });

@@ -414,7 +414,7 @@ describe("the root's registry sentinels (§7.3, K12)", () => {
   it("a kind occupied for the first time owes its sentinel; the alarm writes it once, and retries with a backoff when D1 fails", async () => {
     const out = await runInDurableObject(root(), async (i: Shard) => {
       const dir = inner(i).dir as DirRoot;
-      dir.occupy({ p: DIR_PROTOCOL, b: 3, pairs: [["shards", "sentinelkind"]], layout: { n: N, incarnation: REC.incarnation } });
+      expect(await dir.occupy({ p: DIR_PROTOCOL, b: 3, pairs: [["shards", "sentinelkind"]], layout: { n: N, incarnation: REC.incarnation } })).toMatchObject({ ok: true, adopted: true });
       const failing = sink(true);
       const t0 = Date.now();
       const retryAt = await dir.alarm(failing.s);
