@@ -8,9 +8,10 @@ import { authStub } from "../src/stub.ts";
 import { defineAuth, resolveAuthConfig, type EmberAuthConfig } from "../src/define.ts";
 import { authStaticSettings, secretOf, staticIssuer, staticSettingsOfResolved } from "../src/settings.ts";
 import { shardedRefresh } from "../src/refresh/worker-path.ts";
+import type { RemoteAnswer, RemoteOp } from "../src/shards/router.ts";
 import { apiKey } from "@better-auth/api-key";
 import { apiKey as emberApiKey } from "../src/plugins.ts";
-import { createAuthMiddleware, dispatchAuthEndpoint, getSession } from "better-auth/api";
+import { createAuthEndpoint, createAuthMiddleware, dispatchAuthEndpoint, getSession, sessionMiddleware } from "better-auth/api";
 import { sso } from "@better-auth/sso";
 import { expo } from "@better-auth/expo";
 import type { BetterAuthPlugin } from "better-auth";
@@ -480,17 +481,45 @@ export class ShardsRateLimitAuth extends shardsRlAuth.Auth {
 /**
  * #217 c4b: Worker refresh on 4 Auth shards (`AUTH_SHARDS_REFRESH`, `x-auth: shards-refresh` and `shards-refresh-lazy`,
  * test/refresh-shards.test.ts): `AUTH_SHARDS`' config with `ember.refresh` mode "worker" (feedMaxAge 2 s), every RPC
- * counted with the shard it reached in `SHARDS_REFRESH_RPCS`.
+ * counted with the shard it reached in `SHARDS_REFRESH_RPCS`, every `remote` op a shard received recorded in
+ * `SHARDS_REFRESH_REMOTES` (with the token it carried), and `POST /test/touch`, a session's endpoint that writes another
+ * user's row (`{ userId }`) and the session's own.
  */
 export const SHARDS_REFRESH_PLACE_KEY = "4e".repeat(32);
 export const SHARDS_REFRESH_RPCS: Array<[shard: number, method: string]> = [];
+export const SHARDS_REFRESH_REMOTES: Array<{ to: number; op: string; reset: string | null }> = [];
+/** Shards whose answer to a write that carries a token is lost after the write commits (review A m2). */
+export const SHARDS_REFRESH_LOSE = new Set<number>();
 const shardsRefreshFlag = { shards: 4, placeKey: SHARDS_REFRESH_PLACE_KEY, locationHint: "weur", observeRpc: (shard: number, method: string) => void SHARDS_REFRESH_RPCS.push([shard, method]) };
+const touch = {
+  id: "test-touch",
+  endpoints: {
+    touch: createAuthEndpoint("/test/touch", { method: "POST", use: [sessionMiddleware] }, async (c) => {
+      const { userId } = c.body as { userId: string };
+      await c.context.internalAdapter.updateUser(userId, { name: `T ${Date.now()}` });
+      await c.context.internalAdapter.updateSession(c.context.session.session.token, { activeTeamId: `touch-${Date.now()}` });
+      return c.json({ ok: true });
+    }),
+  },
+} satisfies BetterAuthPlugin;
 const shardsRefreshConfig = defineAuth((e) => {
   const c = resolveAuthConfig(shardsConfig, e as Record<string, unknown>) as EmberAuthConfig;
-  return { ...c, ember: { ...c.ember, refresh: { mode: "worker" as const, feedMaxAge: "2s" } } } as EmberAuthConfig;
+  return { ...c, plugins: [...(c.plugins ?? []), touch], ember: { ...c.ember, refresh: { mode: "worker" as const, feedMaxAge: "2s" } } } as EmberAuthConfig;
 });
 export const shardsRefreshAuth = emberAuth(shardsRefreshConfig, withTestShards({ project: "acme", binding: "AUTH_SHARDS_REFRESH", apiKeys: true }, shardsRefreshFlag));
-export const ShardsRefreshAuth = shardsRefreshAuth.Auth;
+export class ShardsRefreshAuth extends shardsRefreshAuth.Auth {
+  readonly #k: number | undefined;
+  constructor(ctx: DurableObjectState, e: Record<string, unknown>) {
+    super(ctx, e as never);
+    this.#k = shardIndex(ctx, e.AUTH_SHARDS_REFRESH as DurableObjectNamespace);
+  }
+  override async remote(m: RemoteOp): Promise<RemoteAnswer> {
+    SHARDS_REFRESH_REMOTES.push({ to: this.#k ?? -1, op: m.op, reset: typeof m.reset === "string" ? m.reset : null });
+    const a = await super.remote(m);
+    if (typeof m.reset === "string" && this.#k !== undefined && SHARDS_REFRESH_LOSE.has(this.#k)) throw new Error(`test: the answer of Auth shard ${this.#k} is lost`);
+    return a;
+  }
+}
 /**
  * The Worker's per-shard refresh paths of `AUTH_SHARDS_REFRESH` (the same objects `shardsRefreshAuth` uses: one path
  * per isolate and key), or with `isolate` another isolate's (its own paths, no key fetched yet, over the same colo
@@ -653,7 +682,9 @@ export default {
       // `?shard=k[&isolate=name]`, the request's own path and method in `x-deliver-path` and `x-deliver-method` (#217 c4b).
       const k = Number(url.searchParams.get("shard"));
       const method = request.headers.get("x-deliver-method") ?? "POST";
-      const forward = new Request(new URL(request.headers.get("x-deliver-path")!, url), { method, headers: request.headers, body: method === "GET" ? null : await request.arrayBuffer() });
+      const to = request.headers.get("x-deliver-path");
+      if (!to?.startsWith("/") || !Number.isInteger(k)) return new Response("x-deliver-path (a path) and ?shard=k are required", { status: 400 });
+      const forward = new Request(new URL(to, url), { method, headers: request.headers, body: method === "GET" ? null : await request.arrayBuffer() });
       forward.headers.delete("x-deliver-path");
       forward.headers.delete("x-deliver-method");
       forward.headers.set("x-ember-auth-shard", String(k));

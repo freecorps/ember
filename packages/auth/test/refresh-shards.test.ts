@@ -8,6 +8,9 @@
  * - the grant reset after a remote write (D-77): accept-invitation on the organization's shard O for a member homed on
  *   H answers H's `Kc(token)`, the Worker deletes H's colo grant (a warm and a cold isolate), read-your-writes holds,
  *   and the old grant is refused once the snapshot holds the row; `"1"` when H's grant key is unreadable;
+ * - the token travels only with writes and only to its session's shard: a request on O that reads on H and writes on H
+ *   and on X sends it with H's writes alone (review A m5);
+ * - H's answer lost after its write commits: O answers `"1"`, and a warm isolate deletes H's colo grant (review A m2);
  * - no oracle: H answers a reset only for a live session of its own whose rows the write produced; an unknown token,
  *   another session's write, an expired session, a read answer exactly as no token does.
  */
@@ -15,11 +18,11 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { importPlaceKey, place, shardOf, taggedRandom } from "../src/routing.ts";
-import type { RemoteOp } from "../src/shards/router.ts";
+import { isRemoteRead, type RemoteOp } from "../src/shards/router.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { Client, ORIGIN, rnd, worker } from "./helpers.ts";
-import { SHARDS_REFRESH_PLACE_KEY, SHARDS_REFRESH_RPCS, shardsRefreshAuth, shardsRefreshLazy } from "./worker.ts";
+import { SHARDS_REFRESH_LOSE, SHARDS_REFRESH_PLACE_KEY, SHARDS_REFRESH_REMOTES, SHARDS_REFRESH_RPCS, shardsRefreshAuth, shardsRefreshLazy } from "./worker.ts";
 
 const N = 4;
 const PASSWORD = "password-123456";
@@ -106,6 +109,8 @@ async function dropUserReferences(k: number, tables: string[]) {
 
 beforeEach(() => {
   SHARDS_REFRESH_RPCS.length = 0;
+  SHARDS_REFRESH_REMOTES.length = 0;
+  SHARDS_REFRESH_LOSE.clear();
 });
 
 describe("mode \"worker\" at N = 4 (c1-9 lifted)", () => {
@@ -220,6 +225,51 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
       expect(calls("handle")).toBe(0);
     });
   }
+
+  it("the caller's token travels only with writes, only to its session's shard (review A m5)", async () => {
+    const X = 2;
+    const member = await userOn(H);
+    const other = await userOn(X);
+    SHARDS_REFRESH_REMOTES.length = 0;
+    // On O, a session homed on H: its reads on H, then a write to another user's row on X and one to the session on H.
+    const r = await deliver(O, "/test/touch", { bearer: member.token, body: { userId: other.id } });
+    expect(r.status, r.text).toBe(200);
+    const sent = SHARDS_REFRESH_REMOTES.slice();
+    expect(sent.some((x) => x.to === H && isRemoteRead(x.op as RemoteOp["op"]))).toBe(true);
+    expect(sent.some((x) => x.to === H && !isRemoteRead(x.op as RemoteOp["op"]))).toBe(true);
+    expect(sent.some((x) => x.to === X && !isRemoteRead(x.op as RemoteOp["op"]))).toBe(true);
+    for (const x of sent) expect(x.reset, `${x.op} to shard ${x.to}`).toBe(x.to === H && !isRemoteRead(x.op as RemoteOp["op"]) ? member.token : null);
+    // H's write answered the reset, which reached the Worker's path (stripped for the client).
+    expect(r.grant).toBe("");
+    expect(r.reset).toBeNull();
+    // The same endpoint on the session's own shard sends nothing remote with a token: its reset is H's own check.
+    SHARDS_REFRESH_REMOTES.length = 0;
+    expect((await deliver(H, "/test/touch", { bearer: member.token, body: { userId: other.id } })).status).toBe(200);
+    expect(SHARDS_REFRESH_REMOTES.length).toBeGreaterThan(0);
+    expect(SHARDS_REFRESH_REMOTES.every((x) => x.reset === null)).toBe(true);
+  });
+
+  it("H's answer lost after its write commits: O answers \"1\", and a warm isolate deletes H's colo grant (review A m2)", async () => {
+    const { team, member, inv } = await invited();
+    expect((await viaWorker("/token", { bearer: member.token })).headers.get("set-auth-grant")).toMatch(/^eg1\./);
+    SHARDS_REFRESH_RPCS.length = 0;
+    expect((await viaWorker("/token", { bearer: member.token })).status).toBe(200);
+    expect(calls("handle", H)).toBe(0);
+    SHARDS_REFRESH_LOSE.add(H);
+    const accepted = await deliver(O, "/organization/accept-invitation", { bearer: member.token, body: { invitationId: inv.id } });
+    SHARDS_REFRESH_LOSE.clear();
+    // The first session write (its active team) committed on H, its answer lost: O answers the partial commit (500),
+    // its grant reset all the same.
+    expect(accepted.status, accepted.text).toBe(500);
+    expect(await sql(H, `SELECT "activeTeamId" FROM "session" WHERE "token" = ?`, member.token)).toEqual([{ activeTeamId: team.id }]);
+    expect(accepted.grant).toBe("");
+    expect(accepted.reset).toBeNull();
+    // The colo grant is gone: the next /token takes H's DO path, which sees the write.
+    SHARDS_REFRESH_RPCS.length = 0;
+    const after = await viaWorker("/token", { bearer: member.token });
+    expect(after.status).toBe(200);
+    expect(calls("handle", H)).toBe(1);
+  });
 
   it("O's answer names H's Kc(token), the value H answers for an own write; \"1\" while H's grant key is unreadable", async () => {
     const { org, member, inv } = await invited();

@@ -422,6 +422,16 @@ export type EmberAuthWorkerStats = {
 
 /** A 200 of `route` that carries a JWT: `/token`, or `/get-session` with Better Auth's `set-auth-jwt`. */
 const mintsJwt = (route: string, response: Response) => route === "/token" || (route === "/get-session" && response.headers.has("set-auth-jwt"));
+/**
+ * #217 c4b (review A m2): the final check's rerun answer, with the reset a remote write of the first run answered (the
+ * rerun runs outside the remote-reset scope, and its write already committed).
+ */
+function withReset(r: Response, reset: string | null | undefined): Response {
+  if (!reset) return r;
+  const headers = new Headers(r.headers);
+  headers.set(RESET_HEADER, reset);
+  return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
+}
 
 /**
  * Whether the journal triggers in the database are exactly the ones `ddl` creates (same SQL text) and none it drops is
@@ -664,12 +674,21 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               remote: async (k, op) => {
                 // #217 c4b (§7.2, D-77): a write sent while this shard serves a refresh-path request for a session it
                 // does not hold carries that session's token, to that session's shard only (its tag; legacy: shard 0); the
-                // target answers the caller's reset, kept for the answer.
+                // target answers the caller's reset, kept for the answer. A write that carried it and failed (refused, or
+                // its answer lost: it may have committed) keeps `"1"` unless a value came (review A m2, fail-closed).
                 const scope = remoteReset.getStore();
-                const a = await authStub<AuthRpc>(env, bindingName, instance, at(k)).remote(scope && !isRemoteRead(op.op) && shardOf(scope.token, layout.n) === k ? { ...op, reset: scope.token } : op);
+                const sent = !!scope && !isRemoteRead(op.op) && shardOf(scope.token, layout.n) === k;
+                let a: RemoteAnswer;
+                try {
+                  a = await authStub<AuthRpc>(env, bindingName, instance, at(k)).remote(sent ? { ...op, reset: scope!.token } : op);
+                } catch (e) {
+                  if (sent) scope!.reset ??= "1";
+                  throw e;
+                }
+                if (sent && !a.ok) scope!.reset ??= "1";
                 if (!a.ok || !("value" in a) || a.reset === undefined) return a;
                 const { reset, ...answer } = a;
-                if (scope && typeof reset === "string") scope.reset ??= reset;
+                if (scope && typeof reset === "string" && (scope.reset === null || scope.reset === "1")) scope.reset = reset;
                 return answer;
               },
               reserve: (wanted, fn) => this.#dir().withKeys(wanted, fn),
@@ -818,8 +837,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Errors are data on every path (the caller reads a `RemoteAnswer`): `serve` answers its own, and a context that
       // fails to resolve (the factory builds the router's base methods as it does) is this shard being unavailable.
       // #217 c4b (D-84): the caller's token is read here and goes no further: never served, logged or answered.
-      const { reset: token, ...op } = m;
       try {
+        const { reset: token, ...op } = m;
         await bounded(() => this.auth.$context);
         const watch = typeof token === "string" ? this.#resetWatch(token) : null;
         const a = await bounded(() => router.serve(op));
@@ -827,7 +846,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const reset = await watch();
         return reset ? { ...a, reset } : a;
       } catch (e) {
-        return { ok: false, error: { kind: "ember", code: AUTH_REMOTE_UNAVAILABLE, message: `${AUTH_REMOTE_UNAVAILABLE}: Auth shard ${this.#shard} could not serve ${m.op}: ${e instanceof Error ? e.message : String(e)}` } };
+        return { ok: false, error: { kind: "ember", code: AUTH_REMOTE_UNAVAILABLE, message: `${AUTH_REMOTE_UNAVAILABLE}: Auth shard ${this.#shard} could not serve ${String(m?.op)}: ${e instanceof Error ? e.message : String(e)}` } };
       }
     }
 
@@ -835,24 +854,29 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * #217 c4b (§7.2, D-77, D-84): before a remote write that carries the caller's token, the safe point and the live
      * session that token holds here, in one synchronous step; after it, `Kc(token)` under this shard's grant key when a
      * feed row of that session or its user committed since (`"1"` when the key is unreadable), else null. A token of no
-     * live session here, or a write that wrote none of its rows, answers null: the same as no token.
+     * live session here, or a write that wrote none of its rows, answers null: the same as no token. A read that fails
+     * (the safe point, the session, the feed after the write) never fails the write and never drops the reset: `"1"`,
+     * which the Worker turns into the caller's own `Kc(token)` when it holds the key (Mira 4862857179).
      */
-    #resetWatch(token: string): (() => Promise<string | null>) | null {
-      if (!this.#refresh || !this.#serving) return null;
+    #resetWatch(token: string): () => Promise<string | null> {
+      if (!this.#refresh || !this.#serving) return async () => null;
       let point: FeedPoint;
+      let own: { sid: string; sub: string } | null;
       try {
         point = this.#point();
+        own = this.#identityOf(token);
+        if (own && !this.#liveSession(own.sid)) own = null;
       } catch {
-        return null;
+        return async () => "1";
       }
-      const own = this.#identityOf(token);
-      if (!own || !this.#liveSession(own.sid)) return null;
+      if (!own) return async () => null;
+      const { sid, sub } = own;
       return async () => {
-        if (!this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) return null;
         try {
+          if (!this.#wroteRow([`s:${sid}`, `u:${sub}`], point.head)) return null;
           return await kcOf((await this.#feed()).kc, token);
         } catch {
-          // No readable grant key: the Worker computes it when it holds the key, as at N = 1.
+          // No readable feed or grant key: the Worker computes it when it holds the key, as at N = 1.
           return "1";
         }
       };
@@ -861,14 +885,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /**
      * Runs one request in the router's scope (#217 c3a): a refusal, a partial commit or an unavailable shard recorded in
      * it answers 500 with its code, whatever Better Auth made of it (a `catch` that swallowed it, a fallback join that
-     * logged it). At N = 1, `fn` as is.
+     * logged it), given what `fn` answered when it answered. At N = 1, `fn` as is.
      */
-    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error) => R, routed: { apiKeyShard?: number; flow?: string } = {}): Promise<R> {
+    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error, answered?: R) => R, routed: { apiKeyShard?: number; flow?: string } = {}): Promise<R> {
       if (!this.#adapterRouter) return fn();
       const out = await this.#adapterRouter.inRequest(fn, routed);
       if (out.failure) {
         console.error(`ember: auth ${out.failure.message}`);
-        return answer(out.failure);
+        return answer(out.failure, "value" in out ? out.value : undefined);
       }
       if ("error" in out) throw out.error;
       return out.value;
@@ -1459,7 +1483,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const keys = await this.#bodyKeys(request, route);
         return this.#routed(
           () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts)),
-          (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
+          // A partial commit's answer keeps the reset the refresh path set (#217 c4b, review A m2: its writes committed).
+          (f, r) => withReset(Response.json({ code: f.name, message: f.message }, { status: 500 }), r?.headers.get(RESET_HEADER)),
           // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
           { ...keyShardOf(request.headers), flow: `${request.method} ${path}` },
         );
@@ -1514,8 +1539,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // #217 c4b (D-77, D-84): a session this shard does not hold (its home is another shard) gets its reset from the
       // remote writes the request sends there; on its own shard, the check below, as at N = 1.
       const scope = layout && point && ownToken !== null && !own ? { token: ownToken, reset: null as string | null } : null;
-      const run = () => captureStore.run(box, () => planStore.run(plan, () => this.#authHandler(handled)));
-      let response = await bounded(() => (scope ? remoteReset.run(scope, run) : run()));
+      let response = await bounded(() =>
+        scope ? remoteReset.run(scope, () => captureStore.run(box, () => planStore.run(plan, () => this.#authHandler(handled)))) : captureStore.run(box, () => planStore.run(plan, () => this.#authHandler(handled))),
+      );
       if (request.method === "GET" && route === "/jwks") response = await this.#ordered(response);
       const caps = mints && response.status === 200 ? box.sessions : [];
       // A grant only for one session; two (a conflict) block the grant, never the final check.
@@ -1561,7 +1587,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         for (const { c, synthetic } of caps) {
           if (!synthetic && !this.#live(c)) {
             void response.body?.cancel().catch(() => {});
-            return this.#rerun(replay!, route, point);
+            return withReset(await this.#rerun(replay!, route, point), scope?.reset);
           }
         }
         if (cap && grant && this.#live(cap)) headers.set(REFRESH_HEADER, grant);
@@ -1575,7 +1601,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const ended = minted ? this.#wroteRow([`s:${minted.sid}`, `u:${minted.sub}`], point.head) : this.#identityRowSince(point.head);
         if (ended || !this.#keptSince(point)) {
           void response.body?.cancel().catch(() => {});
-          return this.#rerun(replay!, route, point);
+          return withReset(await this.#rerun(replay!, route, point), scope?.reset);
         }
       }
       if (point && own && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) headers.set(RESET_HEADER, ownKc ?? "1");
@@ -1633,7 +1659,6 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       );
     }
 
-    /** §5.1: the `(sid, sub)` of the session row holding `token`, or null. One SQL read. */
     /** Whether session `sid` is here and not expired (#217 c4b, D-84: a remote reset only for a live session). */
     #liveSession(sid: string): boolean {
       const t = this.names()?.session;
@@ -1643,6 +1668,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return !!row && new Date(row.e as string).getTime() > this.#now();
     }
 
+    /** §5.1: the `(sid, sub)` of the session row holding `token`, or null. One SQL read. */
     #identityOf(token: string): { sid: string; sub: string } | null {
       const t = this.names()?.session;
       const tok = t?.col("token");
