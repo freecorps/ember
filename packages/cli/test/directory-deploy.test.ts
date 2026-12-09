@@ -249,7 +249,7 @@ describe("ember deploy against the registry", () => {
       return Response.json({ ok: true, since: losses.since, acked: losses.acked });
     };
     await w.run(w.project);
-    expect(w.lines.some((l) => /warning: the directory's deployment record or loss re-send did not complete/.test(l))).toBe(true);
+    expect(w.lines.some((l) => /^ {2}warning: the directory root's loss re-send did not complete \(.*down.*\); the next deploy or `ember shards directory ack-loss` re-sends$/.test(l))).toBe(true);
     expect(posts).toEqual([]);
     down = false;
     w.lines.length = 0;
@@ -259,6 +259,29 @@ describe("ember deploy against the registry", () => {
     // Level: nothing more is sent.
     await w.run(w.project);
     expect(posts).toHaveLength(2);
+  });
+
+  it("a dir_deployments row that cannot be written still re-sends the losses to a root that is behind (Mira on #365); each outcome is reported", async () => {
+    const w = await deployed();
+    w.bucketed();
+    w.sql("INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at, deployed_at, ack_fast) VALUES ('chat', 'prod', 'inc-1', 1, 'flip:inc-1', 'legacy', 'all', NULL, 5, NULL, 0)");
+    w.sql("UPDATE environments SET dir_loss_since = 1 WHERE project = 'chat' AND env = 'prod'");
+    w.sql("CREATE TRIGGER refuse_anchor BEFORE INSERT ON dir_deployments BEGIN SELECT RAISE(ABORT, 'anchor refused'); END");
+    const posts: unknown[] = [];
+    let losses: { since: number; acked: number; rows: unknown[] } | null = null;
+    w.admin.route = (url, init) => {
+      if (url.pathname === "/api/_ember/shards/migration") return Response.json({ ok: true, layout: "buckets", n: 32, incarnation: "inc-1", root: "decided", dirDoId: "r", maxRowid: 0, state: "open", losses });
+      const body = JSON.parse(String(init?.body)) as { record?: { loss: number } };
+      posts.push(body);
+      losses ??= { since: 0, acked: 0, rows: [] };
+      if (body.record) losses = { ...losses, since: body.record.loss, rows: [...losses.rows, { ...body.record, ackFast: false }] };
+      return Response.json({ ok: true, since: losses.since, acked: losses.acked });
+    };
+    await w.run(w.project);
+    expect(w.sql("SELECT version_id FROM dir_deployments")).toEqual([]);
+    expect(w.lines.filter((l) => /dir_deployments row/.test(l))).toEqual([expect.stringMatching(/^ {2}warning: the version's dir_deployments row was not recorded \(.*anchor refused.*\); a loss's holding period reads the deployments history, else the next deploy's row$/)]);
+    expect(posts).toEqual([{ record: { loss: 1, cause: "flip:inc-1", kind: "legacy", scope: "all", gen: null, at: 5, deployedAt: null } }]);
+    expect(w.lines).toContain("  directory root: 1 loss record(s) re-sent (it was behind the registry)");
   });
 
   it("a Script PUT (settings change) carries the secrets too", async () => {

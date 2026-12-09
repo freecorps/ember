@@ -165,14 +165,21 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
   o.log(`  directory: re-sending EMBER_DIR_LAYOUT (${layout})${d.genMap !== null ? ", EMBER_DIR_GEN" : ""}${d.instanceId !== null ? ", EMBER_INSTANCE_ID" : ""} from the registry`);
   const incarnation = d.incarnation!;
   const recorded = async (versionId: string | null, r: { split?: boolean } = {}) => {
+    // Two independent steps, each reporting its own failure (Mira on #365): a failed anchor row never skips BB5's re-send.
+    // Only a version fully live is an anchor: a split (the previous version still serves) writes no row, whatever
+    // `--gradual` asked (review A on #365, m4; Gitar on #365: `--gradual` that ends at 100% still writes it).
+    if (versionId && r.split !== true) {
+      try {
+        await o.exec(`INSERT INTO dir_deployments (project, env, incarnation, version_id, at) VALUES (?, ?, ?, ?, ${D1_NOW_MS}) ON CONFLICT DO NOTHING`, o.project, o.env, incarnation, versionId);
+      } catch (e) {
+        o.log(`  warning: the version's dir_deployments row was not recorded (${(e as Error).message}); a loss's holding period reads the deployments history, else the next deploy's row`);
+      }
+    }
     try {
-      // Only a version fully live is an anchor: a split (the previous version still serves) writes no row, whatever
-      // `--gradual` asked (review A on #365, m4; Gitar on #365: `--gradual` that ends at 100% still writes it).
-      if (versionId && r.split !== true) await o.exec(`INSERT INTO dir_deployments (project, env, incarnation, version_id, at) VALUES (?, ?, ?, ?, ${D1_NOW_MS}) ON CONFLICT DO NOTHING`, o.project, o.env, incarnation, versionId);
       const admin = await o.admin?.();
       if (admin) await syncRootLosses({ exec: o.exec, project: o.project, env: o.env, incarnation, admin, log: o.log });
     } catch (e) {
-      o.log(`  warning: the directory's deployment record or loss re-send did not complete (${(e as Error).message}); the next deploy or \`ember shards directory ack-loss\` re-sends`);
+      o.log(`  warning: the directory root's loss re-send did not complete (${(e as Error).message}); the next deploy or \`ember shards directory ack-loss\` re-sends`);
     }
   };
   return { secrets, verify, delivered, recorded };
