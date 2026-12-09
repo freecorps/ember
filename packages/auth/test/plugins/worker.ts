@@ -4,6 +4,7 @@ import { env } from "cloudflare:workers";
 import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
 import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
+import { withTestShards } from "../../src/shards/flag.ts";
 import { emberAuth } from "../../src/worker.ts";
 import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN } from "./auth.config.ts";
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
@@ -23,6 +24,22 @@ const outbox = authOutbox({ shard: SHARD, fn: "users:sync", journalGraceMs: 500,
 // The feed (#217 b2) on, behind the internal test flag: `feed.test.ts` runs the plugins' rows of §3.1's table.
 export const auth = emberAuth(authConfig, withInternalRefreshForTests({ project: "plug", strictHashing: true, apiKeys: true, onUserChange: outbox.onUserChange }));
 export const Auth = outbox.wrap(auth.Auth);
+
+/**
+ * #217 c2, review A-2: Auth shards (N = 2, the `testShards` flag) wrapped by `authOutbox`, as D-c16 runs them with
+ * profile sync on. The outbox's drain moves the alarm first, then the uniqueness directory's alarm runs: the alarm the
+ * handler leaves is recorded at its end (`directoryOutboxAlarms`), before workerd can fire the next one.
+ */
+export const shardsOutbox = authOutbox({ shard: SHARD, fn: "users:sync", batch: 2, journalGraceMs: 500, backoffBaseMs: 20, backoffMaxMs: 100 });
+const shardsOutboxAuth = emberAuth({ emailAndPassword: { enabled: true } }, withTestShards({ project: "plug-shards", binding: "AUTH_SHARDS_OUTBOX", onUserChange: shardsOutbox.onUserChange }, { shards: 2, placeKey: "5a".repeat(32) }));
+export const directoryOutboxAlarms: Array<{ at: number | null; endedAt: number }> = [];
+export class ShardsOutboxAuth extends (shardsOutbox.wrap(shardsOutboxAuth.Auth) as unknown as typeof shardsOutboxAuth.Auth) {
+  override async alarm(info?: AlarmInvocationInfo): Promise<void> {
+    // The outbox wrap's alarm (it calls the Auth class's own after its drain).
+    await (super.alarm as (i?: AlarmInvocationInfo) => Promise<void>).call(this, info);
+    directoryOutboxAlarms.push({ at: await this.ctx.storage.getAlarm(), endedAt: Date.now() });
+  }
+}
 
 const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);

@@ -7,6 +7,7 @@ declare module "*?raw" {
 declare namespace Cloudflare {
   interface Env {
     AUTH: DurableObjectNamespace;
+    AUTH_SHARDS_OUTBOX: DurableObjectNamespace;
     SHARD: DurableObjectNamespace;
     SYSTEM: DurableObjectNamespace;
     EMBER_AUTH_SECRET: string;

@@ -573,7 +573,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       };
       const onUserChange = settings.onUserChange;
       // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync.
-      const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), c));
+      // The hook may set the alarm (the runtime's outbox does): while the directory's alarm runs, the running alarm's
+      // time is then no longer the stored one's, even when both name the same millisecond (review A-2).
+      const sync: ProfileSyncHook | undefined = onUserChange && (async (event, user, c) => {
+        try {
+          return await onUserChange(event, withoutHidden(user, this.hiddenUser), c);
+        } finally {
+          if (this.#runningAlarm !== undefined) this.#runningAlarm = null;
+        }
+      });
       const baseURL = baseURLOf(env);
       // The jwks names, set as soon as the options resolve: `onCreate` never reads `this.options` itself. Only an insert
       // calls it, through the adapter `betterAuth()` builds below, so it is set by then; were it not, the note is skipped
@@ -643,11 +651,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Moves the alarm to `at`, never later than one already set (the runtime's outbox shares it). */
     async #armAt(at: number): Promise<void> {
       const cur = await this.ctx.storage.getAlarm();
-      // Inside the alarm handler `getAlarm()` still names the running alarm, which is cleared when the handler ends.
-      if (cur === null || cur > at || (this.#inAlarm && cur <= Date.now())) await this.ctx.storage.setAlarm(Math.max(at, Date.now()));
+      // Inside the alarm handler `getAlarm()` names the running alarm until something sets another, and the running one
+      // is cleared when the handler ends: only that value is stale. An alarm another step set meanwhile (the outbox's
+      // drain, a hook) is kept when it is earlier (review A-2).
+      const stale = this.#runningAlarm !== undefined && cur !== null && cur === this.#runningAlarm;
+      if (cur === null || stale || cur > at) await this.ctx.storage.setAlarm(Math.max(at, Date.now()));
     }
 
-    #inAlarm = false;
+    /** While the alarm handler runs: the time of the alarm it runs for (undefined otherwise). */
+    #runningAlarm: number | null | undefined = undefined;
 
     /** The keys a request's body names (§4.2's pre-reservation, c2-1), on an Auth shard only. */
     async #bodyKeys(request: Request, route: string | null): Promise<Array<{ kind: string; key: string }>> {
@@ -667,14 +679,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.#dir().deliver(m);
     }
 
-    /** The directory's alarm (§5.2, §5.3) on an Auth shard; nothing at N = 1. The runtime's outbox calls it from its own. */
-    override async alarm(): Promise<void> {
+    /**
+     * The directory's alarm (§5.2, §5.3) on an Auth shard; nothing at N = 1. The runtime's outbox calls it from its own,
+     * after its drain, with `running`: the alarm's time as the handler began, or `null` when the drain set the alarm
+     * since (then nothing stored is stale, even at the same millisecond).
+     */
+    override async alarm(_info?: AlarmInvocationInfo, running?: number | null): Promise<void> {
       if (!this.#directory) return;
-      this.#inAlarm = true;
+      this.#runningAlarm = running !== undefined ? running : await this.ctx.storage.getAlarm();
       try {
         await this.#directory.alarm();
       } finally {
-        this.#inAlarm = false;
+        this.#runningAlarm = undefined;
       }
     }
 
