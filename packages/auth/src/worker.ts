@@ -488,6 +488,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #noCaptureLogged = false;
     /** `signingKey()`'s decrypted material, by the stored ciphertexts it came from (§4.1). */
     #keyMemo: SigningKeyMemo | null = null;
+    /** #358: the one read of Better Auth's resolved `disabledPaths` (`#tokenServed`), once it ran or while it runs. */
+    #pathsRead: Promise<void> | null = null;
     #grantUnreadableLogged = false;
     /** D-b22: reconfirmation renewals over a rolling 10 minutes (loaded at boot), and its warning, once per wake. */
     readonly #reconfirm = new ReconfirmRate();
@@ -671,26 +673,6 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // The boot does not initialize Better Auth: the secret config is recomputed with Better Auth's rules, inside the
       // re-wrap's try (a malformed `BETTER_AUTH_SECRETS` is logged and the re-wrap skipped, never a failed boot).
       await this.#rewrapKeys("boot", () => secretConfigOf(this.options));
-      // #358: the routes Better Auth serves come from its resolved options, where a plugin's `init` may have added
-      // `disabledPaths` (merged with `defu`) that the config alone does not show (the Worker's static settings read the
-      // config). Read only in mode "worker", where Better Auth then initializes here rather than at the first request.
-      // `/token` disabled there: the mode is off as a mode-off boot is (D-b8): the feed dropped, no grant,
-      // `signingKey()` and `invalidations()` refused, so a Worker that built its refresh path takes the DO path (Better
-      // Auth's 404) once its snapshot ages past A, paced as any `RefreshDisabled` answer. An init that fails here is
-      // logged and leaves the mode as the config says: `signingKey()` needs the same context (`#keyContext`), so no
-      // Worker gets a key to mint with while it fails, and a transient failure does not cost the feed its epoch.
-      if (this.#refresh) {
-        let off: string | null = null;
-        try {
-          off = workerRefreshOffReason(((await bounded(() => this.auth.$context)) as { options: BetterAuthOptions }).options.disabledPaths, "/token");
-        } catch (e) {
-          console.error(`ember: auth refresh (boot): Better Auth's options could not be read: ${e instanceof Error ? e.message : String(e)}`);
-        }
-        if (off !== null) {
-          console.warn(`ember: auth refresh mode "worker" is off (${off}): every /token goes to Better Auth, which issues no grant`);
-          this.#refresh = null;
-        }
-      }
       await this.#bootFeed(ddl, gap);
       // Profile sync: journal user writes atomically (triggers), so a change whose after-hook never ran (the DO died
       // in between) is recovered by the outbox alarm. A table rebuild drops triggers and an added column or a kind
@@ -784,6 +766,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async invalidations(q: { from: number } | { spill: number }): Promise<AuthFeedPage[] | AuthFeedSpill | null> {
+      await this.#tokenServed();
       return bounded(() => this.#invalidations(q));
     }
 
@@ -954,6 +937,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async signingKey(): Promise<AuthSigningKey> {
+      await this.#tokenServed();
       return bounded(() => this.#signingKey());
     }
 
@@ -1057,6 +1041,33 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return e;
     }
 
+    /**
+     * #358: the routes Better Auth serves come from its resolved options, where a plugin's `init` may have added
+     * `disabledPaths` (merged with `defu`) that the config alone does not show (the Worker's static settings read the
+     * config). Read once, before this DO serves its first signing key, feed page or grant (each needs Better Auth's
+     * context anyway), never in the boot: initializing Better Auth there would start a plugin's background I/O (a
+     * genericOAuth discovery) under the boot. `/token` disabled there: the mode goes off as a mode-off boot turns it
+     * off (D-b8): the feed dropped with its epoch, no grant, `signingKey()` and `invalidations()` refused, so no Worker
+     * gets a key to mint with and a Worker that built its refresh path takes the DO path (Better Auth's 404), paced as
+     * any `RefreshDisabled` answer. A read that fails is retried by the next caller; meanwhile the caller fails as
+     * Better Auth's own init does.
+     */
+    #tokenServed(): Promise<void> {
+      if (!this.#refresh) return Promise.resolve();
+      return (this.#pathsRead ??= (async () => {
+        const { options } = (await bounded(() => this.auth.$context)) as { options: BetterAuthOptions };
+        const off = workerRefreshOffReason(options.disabledPaths, "/token");
+        if (off === null || !this.#refresh) return;
+        console.warn(`ember: auth refresh mode "worker" is off (${off}): every /token goes to Better Auth, which issues no grant`);
+        this.#refresh = null;
+        this.#serving = false;
+        dropFeed(this.ctx.storage.sql, (fn) => this.ctx.storage.transactionSync(fn));
+      })().catch((e: unknown) => {
+        this.#pathsRead = null;
+        throw e;
+      }));
+    }
+
     async handle(request: Request, plan?: PasswordPlan, opts?: AuthHandleOptions) {
       if (this.#shard !== undefined) {
         const h = request.headers.get(ROUTED_SHARD_HEADER);
@@ -1071,7 +1082,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
       this.#drainSome();
       // §2.2: only with the option (an older Worker never passes it) and only while this DO serves the mode.
-      if (typeof opts === "object" && opts !== null && this.#refresh && this.#serving) return this.#handleRefresh(request, plan, opts);
+      if (typeof opts === "object" && opts !== null && this.#refresh && this.#serving) {
+        // A failed read leaves the mode as it is: the handler below fails the same way (Better Auth's init).
+        await this.#tokenServed().catch(() => undefined);
+        if (this.#refresh && this.#serving) return this.#handleRefresh(request, plan, opts);
+      }
       const response = await bounded(() => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath))));
       // Better Auth's own `<basePath>/jwks` (the Worker's cache could not answer): Better Auth answers it (its hooks and
       // headers), and its set comes in this DO's order, marked (#298).
