@@ -23,9 +23,15 @@
 // recorded loss (Y5's acknowledged conservative loss refined `new` excepted), a quarantine, an `unchecked` name or a
 // cross-check finding, unless `--accept-directory-loss`. Liveness: every mutation of a shard that can register settles.
 //
+// The migrate window (review A on #365, M1): a lossy migration starts with its `flip:` loss unrecorded and the catalog
+// closed; `migrate` records the loss, then opens, then finishes (a crash may stop it anywhere in between). A reader of
+// the open catalog while the loss is unrecorded is a lossy read presented as complete (§4.4), and the scrub refuses
+// while the migration is unfinished. Registrations are not held while closed (an over-approximation: more behaviors).
+//
 // Seeded bugs: 1 (the gate limited to `.e2ee()` schemas: an unregistered shard commits), 2 (a gate failure answered
-// with a final result), and "scrub-refusal" (this slice's guard: the scrub ignores an acknowledged loss and the
-// quarantine, so a shard whose row was lost keeps archiving plaintext after it).
+// with a final result), "scrub-refusal" (this slice's guard: the scrub ignores an acknowledged loss and the
+// quarantine, so a shard whose row was lost keeps archiving plaintext after it), "open-before-record" (`migrate`
+// opens before recording the `flip:` loss) and "scrub-migration" (`scrubFacts` ignores an unfinished migration).
 //
 // Bounds (S): one mutation per shard, one failed registration, one scrub run. Every step names channel `*`.
 
@@ -37,9 +43,11 @@ export interface B2Scenario {
   preflipNoD1: boolean;
   s2PreBucket: boolean;
 }
-export type B2Bug = 1 | 2 | "scrub-refusal";
+export type B2Bug = 1 | 2 | "scrub-refusal" | "open-before-record" | "scrub-migration";
 
-const LO = 0; // 0 none, 1 recorded, 2 acknowledged, 3 conservative refined new unacknowledged, 4 the same acknowledged
+// 0 none, 1 recorded, 2 acknowledged, 3 conservative refined new unacknowledged, 4 the same acknowledged, 5 a lossy
+// migration whose `flip:` loss is not recorded yet (the migrate window, review A on #365 M1)
+const LO = 0;
 const Q = 1; // S1's name quarantined / unchecked / missing in the cross-check
 const SC = 2; // scrub: 0 not run, 1 catalog read, 2 shards purged, 3 archives scrubbed, 4 refused
 const SET = 3; // the scrub's set (bit per shard)
@@ -51,11 +59,13 @@ const EXEMPT = 12; // bit per shard: residual (a) or (b)
 const UNGATED = 13; // bit per shard: pre-bucket code (V11)
 const FAULTS = 14;
 const GHOST = 15;
-const LEN = 16;
+const MS = 16; // the migration: 0 settled (done, or none), 1 closed (before open), 2 open, the run unfinished
+const LEN = 17;
 
 const G_I1 = 1;
 const G_I12 = 2;
 const G_I8 = 4;
+const G_LIST = 8;
 
 type State = Uint8Array;
 
@@ -111,9 +121,22 @@ export function b2Model(sc: B2Scenario, bugs: ReadonlySet<B2Bug> = new Set()): M
         });
       }
     }
+    // The migrate window (§9.1 step 7): the `flip:` loss is recorded (registry and root) before `open` (bug
+    // open-before-record: after it); a crash leaves the run unfinished until a re-run finishes it.
+    if (s[LO] === 5 && s[MS] !== 0) add("migrate:record the flip: loss", "migrate", "progress", (n) => void (n[LO] = 1));
+    if (s[MS] === 1 && (s[LO] !== 5 || bug("open-before-record"))) add("migrate:open", "migrate", "progress", (n) => void (n[MS] = 2));
+    if (s[MS] === 2 && s[LO] !== 5) add("migrate:finish", "migrate", "progress", (n) => void (n[MS] = 0));
+    // A reader of the open catalog (`GET /shards`): a lossy migration's catalog with no loss on record answers 200
+    // unmarked, a lossy read presented as complete.
+    if (s[MS] !== 1 && s[LO] === 5) add("reader:list the catalog", "reader", "progress", (n) => void (n[GHOST] = n[GHOST]! | G_LIST));
     // The scrub CLI.
     if (s[SC] === 0) {
       add("scrub:read the catalog", "cli", "progress", (n) => {
+        // `scrubFacts` refuses while the migration is unfinished (bug scrub-migration: it ignores `dir_migrate`).
+        if (n[MS] !== 0 && !bug("scrub-migration")) {
+          n[SC] = 4;
+          return;
+        }
         // Unacknowledged: GET /shards answers 503 directory_lossy and the scrub does not send lossy=ok (fail closed).
         if (n[LO] === 1 || n[LO] === 3) {
           n[SC] = 4;
@@ -147,14 +170,15 @@ export function b2Model(sc: B2Scenario, bugs: ReadonlySet<B2Bug> = new Set()): M
 
   const initial = (): State[] => {
     const out: State[] = [];
-    for (const lo of [0, 1, 2, 3, 4]) {
+    for (const lo of [0, 1, 2, 3, 4, 5]) {
       for (const q of [0, 1]) {
         // Which rows the loss dropped (none for a conservative loss refined `new`).
-        const drops = lo === 1 || lo === 2 ? [0, 1, 2, 3] : [0];
+        const drops = lo === 1 || lo === 2 || lo === 5 ? [0, 1, 2, 3] : [0];
         for (const drop of drops) {
           for (const d1 of sc.s2PreBucket ? [0, 1] : [1]) {
             const s = new Uint8Array(LEN);
             s[LO] = lo;
+            s[MS] = lo === 5 ? 1 : 0;
             s[Q] = q;
             for (const i of [0, 1]) {
               s[REG + i] = (drop >> i) & 1 ? 0 : 1;
@@ -188,12 +212,13 @@ export function b2Model(sc: B2Scenario, bugs: ReadonlySet<B2Bug> = new Set()): M
     canonical: (s) => ({ bytes: s, rename: (l) => l }),
     decode: (b) => Uint8Array.from(b),
     show: (s) =>
-      `loss ${s[LO]} q ${s[Q]} scrub ${s[SC]} set ${s[SET]} reg ${s[REG]},${s[REG + 1]} mut ${s[MUT]},${s[MUT + 1]} audit ${s[AU]},${s[AU + 1]} r2 ${s[AR]},${s[AR + 1]} exempt ${s[EXEMPT]} ungated ${s[UNGATED]} faults ${s[FAULTS]} ghost ${s[GHOST]}`,
+      `loss ${s[LO]} migration ${s[MS]} q ${s[Q]} scrub ${s[SC]} set ${s[SET]} reg ${s[REG]},${s[REG + 1]} mut ${s[MUT]},${s[MUT + 1]} audit ${s[AU]},${s[AU + 1]} r2 ${s[AR]},${s[AR + 1]} exempt ${s[EXEMPT]} ungated ${s[UNGATED]} faults ${s[FAULTS]} ghost ${s[GHOST]}`,
     invariant(s) {
       const g = s[GHOST]!;
       if (g & G_I1) return "I1: an unregistered shard committed";
       if (g & G_I12) return "I12: a gate failure answered a mutation with a final result";
       if (g & G_I8) return "I8: a shard archived plaintext after the scrub without --accept-directory-loss or a residual";
+      if (g & G_LIST) return "§4.4: the catalog opened with a lossy migration's loss unrecorded (a lossy read looked complete)";
       return null;
     },
     outside(s) {
@@ -206,9 +231,9 @@ export function b2Model(sc: B2Scenario, bugs: ReadonlySet<B2Bug> = new Set()): M
 }
 
 const VECTOR: ReadonlyArray<readonly [string, number]> = [
-  ["losses", 5], ["quarantine", 2], ["scrub", 5], ["scrub set", 4], ["S1 registration", 3], ["S2 registration", 3],
+  ["losses", 6], ["quarantine", 2], ["scrub", 5], ["scrub set", 4], ["S1 registration", 3], ["S2 registration", 3],
   ["S1 mutation", 4], ["S2 mutation", 4], ["S1 audit", 3], ["S2 audit", 3], ["S1 R2", 2], ["S2 R2", 2],
-  ["exempt", 4], ["ungated", 4], ["faults", 2], ["ghosts", 8],
+  ["exempt", 4], ["ungated", 4], ["faults", 2], ["ghosts", 16], ["migration", 3],
 ];
 
 /** The S jobs (§12.1): every combination of the four scenario dimensions. */

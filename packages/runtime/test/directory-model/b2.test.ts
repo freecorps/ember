@@ -22,6 +22,9 @@ describe("B2 seeded bugs (each must produce a counterexample within 30 s)", () =
     [2, /^I12: a gate failure answered a mutation with a final result$/],
     // Slice 5a′'s refusals (§4.4 layer 1): the scrub ignores an acknowledged loss and the quarantine.
     ["scrub-refusal", /^I8: a shard archived plaintext after the scrub without --accept-directory-loss or a residual$/],
+    // Review A on #365, M1: the flip: loss recorded before open (§4.4, §9.1 step 7), and the scrub's migration refusal.
+    ["open-before-record", /^§4\.4: the catalog opened with a lossy migration's loss unrecorded/],
+    ["scrub-migration", /^I8: a shard archived plaintext after the scrub without --accept-directory-loss or a residual$/],
   ];
   test.each(BUGS)("bug %s", (bug, property) => {
     const t0 = performance.now();
