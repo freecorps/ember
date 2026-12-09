@@ -16,12 +16,22 @@ const byName = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
 const gm = () => byName("global:main");
 const call = (path: string, init: RequestInit = {}) => SELF.fetch(`http://ember${path}`, { ...init, headers: { authorization: "Bearer admin-secret" } });
 
-type Inner = { hasE2eeTablesMemo: boolean | undefined; registerInCatalog(resync: boolean): Promise<void>; setShardName(name: string): void; getMeta(k: string): string | null };
+type Inner = {
+  hasE2eeTablesMemo: boolean | undefined;
+  registerInCatalog(resync: boolean): Promise<void>;
+  setShardName(name: string): void;
+  getMeta(k: string): string | null;
+  setMeta(k: string, v: string): void;
+  registrationDue(): boolean;
+  dir: { get(a: { b: number; shard: string }): unknown } | null;
+};
 const inner = (i: Shard) => i as unknown as Inner;
 const rowsOf = (stub: DurableObjectStub<Shard>, sql: string, ...params: SqlStorageValue[]) => runInDurableObject(stub, (_i: Shard, state) => state.storage.sql.exec(sql, ...params).toArray());
 
 afterEach(() => {
   delete dirTest.layout;
+  delete dirTest.gen;
+  delete dirTest.now;
 });
 
 describe("the build without the test flag (the one that ships)", () => {
@@ -48,6 +58,23 @@ describe("the build without the test flag (the one that ships)", () => {
     expect(await rowsOf(gm(), "SELECT k FROM _ember_rt_meta WHERE k LIKE 'dir_%'")).toEqual([]);
   });
 
+  it("slice 6a′: a generation bump in the secret changes nothing; the daily re-registration stays (24 h on catalog_registered)", async () => {
+    dirTest.layout = SECRET;
+    dirTest.gen = JSON.stringify({ all: [3, 600] });
+    dirTest.now = () => Date.now() + 365 * 86_400_000; // ignored without the flag: Date.now() stays the clock
+    const name = `inertg:${crypto.randomUUID().slice(0, 8)}`;
+    const due = await runInDurableObject(byName(name), async (i: Shard) => {
+      inner(i).setShardName(name);
+      await inner(i).registerInCatalog(false);
+      const fresh = inner(i).registrationDue();
+      inner(i).setMeta("catalog_registered", String(Date.now() - 24 * 3_600_000 - 1));
+      return { fresh, stale: inner(i).registrationDue(), rereg: inner(i).getMeta("dir_rereg_at"), gen: inner(i).getMeta("dir_gen") };
+    });
+    expect(due).toEqual({ fresh: false, stale: true, rereg: null, gen: null });
+    const b = byName(`_dir:${bucketOf(name, N)}`);
+    expect(await rowsOf(b, "SELECT name FROM sqlite_master WHERE name = '_ember_dir_shed'")).toEqual([]);
+  });
+
   it("global:main's migration RPCs (start, the copy) refuse and write nothing", async () => {
     await runInDurableObject(gm(), (_i: Shard, state) => {
       state.storage.sql.exec("CREATE TABLE IF NOT EXISTS _ember_shard_directory (shard TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, registered_at INTEGER NOT NULL)");
@@ -66,7 +93,7 @@ describe("the build without the test flag (the one that ships)", () => {
     for (const gone of ["legacy", "legacyFrozenAt", "globalMain", "copy", "quarantined"]) expect(m, gone).not.toHaveProperty(gone);
     // `start` and the copy are not served without the flag: not advertised, and POST stays 405, with or without a body.
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
-    expect(caps.level).toBe(29);
+    expect(caps.level).toBe(30);
     expect(caps.features).not.toContain("shards-migrate");
     expect(caps.features).not.toContain("shards-migration-start");
     expect(caps.features).not.toContain("shards-migration-copy");
@@ -94,6 +121,12 @@ describe("the build without the test flag (the one that ships)", () => {
     const plain = await (await call("/api/_ember/shards?kinds=all")).json();
     expect(await (await call("/api/_ember/shards?kinds=all&lossy=ok")).json()).toEqual(plain);
     expect(await rowsOf(gm(), "SELECT name FROM sqlite_master WHERE name LIKE '_ember_dir_%'")).toEqual([]);
+    // Level 30 (slice 6a′): `GET /shards/buckets` is neither advertised nor served (the path falls to the per-shard
+    // routes, which refuse it as a shard name).
+    expect(caps.features).not.toContain("shards-buckets");
+    const buckets = await call("/api/_ember/shards/buckets");
+    expect(buckets.status).not.toBe(200);
+    expect(await buckets.text()).not.toMatch(/"buckets"/);
   });
 });
 
@@ -137,6 +170,7 @@ describe("slice 3's readers without the test flag (catalog §13 rows 3a/3b, the 
 
   it("capabilities.directory: layout global, no protocol, no instance without the secret", async () => {
     dirTest.layout = SECRET;
+    dirTest.gen = JSON.stringify({ all: [3, 600] }); // slice 6a′: no `gens`, and `gen` stays 0
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { features: string[]; directory: Record<string, unknown> };
     expect(caps.features).toEqual(expect.arrayContaining(["shards-kinds-all", "capabilities-directory"]));
     expect(caps.directory).toEqual({ layout: "global", n: null, protocol: null, gen: 0, born: false, instance: null });
@@ -211,6 +245,30 @@ describe("slice 2's directory paths without the test flag (CodeRabbit r483216775
     expect(await bucket.dirRegister({ p: DIR_PROTOCOL, n: N, incarnation: REC.incarnation, b, shard: name })).toMatchObject({ ok: true });
     expect(await rowsOf(bucket, "SELECT key FROM _ember_dir_shards WHERE kind = 'inertq'")).toHaveLength(1);
     expect(await runInDurableObject(bucket, (_i: Shard, state) => state.storage.getAlarm())).toBeNull();
+  });
+
+  it("slice 6a′: a bucket admits every call (no admission control), records no shed and arms no watch", async () => {
+    expect(await root().adopt({ record: REC })).toMatchObject({ ok: true });
+    dirTest.gen = JSON.stringify({ all: [3, 600] });
+    const name = `inerts:${crypto.randomUUID().slice(0, 8)}`;
+    const b = bucketOf(name, N);
+    const bucket = byName(`_dir:${b}`);
+    const L = { p: DIR_PROTOCOL, n: N, incarnation: REC.incarnation, b };
+    expect(await bucket.dirRegister({ ...L, shard: name })).toMatchObject({ ok: true });
+    // Above every admission threshold within the second (1,000 reads): a re-registration carrying g and `late`, and a
+    // first registration, are admitted.
+    await runInDurableObject(bucket, (i: Shard) => {
+      for (let k = 0; k < 1_000; k++) inner(i).dir!.get({ b, shard: name });
+    });
+    expect(await bucket.dirRegister({ ...L, shard: name, gen: 3, late: true })).toMatchObject({ ok: true, gen: 3 });
+    let other = name;
+    while (other === name || bucketOf(other, N) !== b) other = `inerts:${crypto.randomUUID().slice(0, 8)}`;
+    expect(await bucket.dirRegister({ ...L, shard: other })).toMatchObject({ ok: true });
+    expect(await rowsOf(bucket, "SELECT name FROM sqlite_master WHERE name = '_ember_dir_shed'")).toEqual([]);
+    expect(await rowsOf(bucket, "SELECT k FROM _ember_rt_meta WHERE k = 'dir_boot_gen'")).toEqual([]);
+    expect(await runInDurableObject(bucket, (_i: Shard, state) => state.storage.getAlarm())).toBeNull();
+    // No status RPC either: `dirBucketStatus` refuses.
+    expect(await bucket.dirBucketStatus({ b, gens: [3], t0: null })).toMatchObject({ ok: false, code: "DirectoryMismatch" });
   });
 
   it("the root refuses `start`'s check and answers its status without a migration phase", async () => {

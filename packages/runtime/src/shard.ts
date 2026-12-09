@@ -109,8 +109,9 @@ import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeE
 import { dirStub, isDirectoryId, replicasCacheScope, rootStub, shardStub, singletonStub } from "./stubs.ts";
 import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type OpenAnswer, type StartAnswer, type VerifyAnswer } from "./directory-legacy.ts";
 import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
-import { directoryRoleAtBoot, dirLayoutOf, DIR_TEST_FLAG, dirTest, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
+import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
+import { directoryRoleAtBoot, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { bucketOf, DIR_PROTOCOL, dirNeed, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -914,6 +915,16 @@ const errInfo = (e: unknown, fallback: string): WireError => errorInfo(e, fallba
 const CATALOG_REREGISTER_MS = 24 * HOUR;
 /** Due mutation jobs of a `.e2ee()` shard whose catalog registration failed wait this long before it is tried again. */
 const CATALOG_JOB_RETRY_MS = 30_000;
+
+/** A bucket's admission control shed a registration (`DirectoryBusy`, catalog §2 V16): retry after `retryAfterMs`. */
+class DirBusy extends Error {
+  constructor(
+    message: string,
+    readonly retryAfterMs: number,
+  ) {
+    super(message);
+  }
+}
 /** `Shard.restoring` between a `restorePrepare`'s reservation and its schedule (catalog §4.6, F6): never a nonce. */
 const RESTORE_RESERVED = "\u0000reserved";
 
@@ -1139,10 +1150,29 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (dir !== null) {
       this.notApp = true;
       if (dir === "deferred") this.dirDeferred = true;
-      else this.dir = this.openDir(dir.role, dir.persisted);
+      else {
+        this.dir = this.openDir(dir.role, dir.persisted);
+        await this.bucketBooted();
+      }
       return;
     }
     await this.bootApp(stored);
+  }
+
+  /**
+   * A bucket's boot (slice 6a′, DD1): the generation its secret carries starts or restarts the availability watch, and
+   * a running watch keeps its alarm. Nothing on a root, nor before a bump.
+   */
+  private async bucketBooted(): Promise<void> {
+    if (!DIR_TEST_FLAG || !(this.dir instanceof DirBucket)) return;
+    await this.armDirAlarm(this.dir.bootWatch(dirNeed(dirGenOf(this.env), this.dir.b), dirNow()));
+  }
+
+  /** Arms a directory object's alarm at `at` unless one is due sooner (a call never postpones the watch's firing). */
+  private async armDirAlarm(at: number | null): Promise<void> {
+    if (at === null) return;
+    const cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
   }
 
   /** A directory role's object; a bucket reaches the root through the counted `rootStub` (its first contacts). */
@@ -1935,15 +1965,46 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * Never registered, or not in the last day: registering again is how the catalog heals after a restore of
-   * global:main (shards registered after its bookmark come back, and get their copy, within a day of activity). In the
-   * `buckets` layout the day counts from the last ack, a bucket's (`dir_reg_at`) or a `global`-mode `global:main`'s
-   * (`catalog_registered`, during the flip), until the recovery slice replaces it (§5).
+   * Layout `global`: never registered, or not in the last day: registering again is how the catalog heals after a
+   * restore of global:main (shards registered after its bookmark come back, and get their copy, within a day of
+   * activity). Layout `buckets` (catalog §4.3, §9.3, slice 6a′): no 24 h path; an unregistered shard registers (the
+   * gate), a registered one only at its persisted `dir_rereg_at` (`reregDue`).
    */
   private registrationDue(): boolean {
-    const keys = DIR_TEST_FLAG && this.bucketLayout() ? ["dir_reg_at", "catalog_registered"] : ["catalog_registered"];
-    const at = Math.max(...keys.map((k) => Number(this.getMeta(k) ?? -Infinity)));
+    if (DIR_TEST_FLAG && this.bucketLayout()) return this.gatedOnCatalog() || this.reregDue();
+    const at = Number(this.getMeta("catalog_registered") ?? -Infinity);
     return !Number.isFinite(at) || Date.now() - at > CATALOG_REREGISTER_MS;
+  }
+
+  /**
+   * A registered shard's re-registration in the `buckets` layout (catalog §4.3, §9.3): due at `dir_rereg_at`. With
+   * none set, it sets one (absolute, persisted, armed on the alarm) when the bucket's `need(b)` from `EMBER_DIR_GEN` is
+   * above the generation it recorded (`dir_gen`: a lower one, a rollback's, is ignored), at `now + hash(name) mod W`;
+   * or, for a legacy shard (`catalog_registered` and no `dir_registered`), once at `now + hash(name) mod 24 h` (the
+   * fixed spread, D-53). The successful re-registration deletes it in the same meta write (`persistDirAck`).
+   */
+  private reregDue(): boolean {
+    const rec = this.bucketLayout();
+    const name = this.shardName;
+    if (!rec || !name) return false;
+    const now = dirNow();
+    const at = this.getMeta("dir_rereg_at");
+    if (at !== null) return now >= Number(at);
+    const b = bucketOf(name, rec.n);
+    const gen = dirGenOf(this.env);
+    const spread = dirNeed(gen, b) > Number(this.getMeta("dir_gen") ?? "0") ? dirWindowS(gen, b) * 1000 : this.getMeta("dir_registered") === null ? LEGACY_SPREAD_MS : null;
+    if (spread === null) return false;
+    const due = now + (stableHash(`ember-rereg:${name}`) % spread);
+    this.setMeta("dir_rereg_at", String(due));
+    this.armAlarm();
+    return now >= due;
+  }
+
+  /** `dir_rereg_at` when it is set (`armAlarm`'s candidate and the alarm's trigger, catalog §4.3). */
+  private reregAt(): number | null {
+    if (!DIR_TEST_FLAG || !this.bucketLayout() || this.gatedOnCatalog()) return null;
+    const at = this.getMeta("dir_rereg_at");
+    return at === null ? null : Number(at);
   }
 
   /** Whether the deployed schema has a `.e2ee()` table (the catalog gate applies). */
@@ -2070,7 +2131,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (!(await this.regGate.run().catch(() => ({ ok: false }))).ok) return;
     } else if (!resync || this.registrationDue()) {
       this.registering ??= this.registerOnce(name)
-        .catch((e: unknown) => console.error(`ember: shard catalog: ${name} could not re-register in its bucket (retried daily)`, e))
+        .catch((e: unknown) => this.reregFailed(name, e))
         .finally(() => (this.registering = null));
       await this.registering;
     }
@@ -2110,6 +2171,23 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     })());
   }
 
+  /**
+   * A failed re-registration (catalog §4.3, m10): a bucket that shed it (`DirectoryBusy`) moves `dir_rereg_at` to its
+   * `retry-after` plus up to 50% jitter; any other failure is the k-th consecutive one (`dir_rereg_fail = k`, which
+   * makes the next attempt carry `late`) and moves it to `now + min(1 h, 60 s · 2^k)` plus jitter. Armed on the alarm.
+   */
+  private reregFailed(name: string, e: unknown): void {
+    const now = dirNow();
+    const busy = e instanceof DirBusy;
+    const k = busy ? null : Number(this.getMeta("dir_rereg_fail") ?? "0") + 1;
+    console.error(`ember: shard catalog: ${name} could not re-register in its bucket (${busy ? "shed by its admission control" : `failure ${k}`}; retried)`, busy ? e.message : e);
+    this.driver.transaction(() => {
+      this.setMeta("dir_rereg_at", String(busy ? reregAfterShed(now, e.retryAfterMs, dirRandom()) : reregAfterFailure(now, k!, dirRandom())));
+      if (k !== null) this.setMeta("dir_rereg_fail", String(k));
+    });
+    this.armAlarm();
+  }
+
   /** The layout this shard knows (catalog §5): the persisted `dir_layout` from an ack, else the secret. Test flag only. */
   private bucketLayout(): DirLayoutRecord | null {
     if (!DIR_TEST_FLAG || this.notApp) return null;
@@ -2134,8 +2212,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const rec = this.bucketLayout();
     if (rec) {
       const b = bucketOf(name, rec.n);
-      const gen = this.getMeta("dir_gen");
-      const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard: name, ...(gen !== null ? { gen: Number(gen) } : {}) });
+      // The generation it saw (§4.3): the secret's `need(b)`, never below the one it recorded (a rollback lowers neither).
+      const gen = Math.max(dirNeed(dirGenOf(this.env), b), Number(this.getMeta("dir_gen") ?? "0"));
+      const late = this.getMeta("dir_rereg_fail") !== null;
+      const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard: name, ...(gen > 0 ? { gen } : {}), ...(late ? { late: true } : {}) });
       if (r.ok) {
         this.persistDirAck(r);
         // The target a receiving kind's first registration created in `global:main` (catalog §8): owed, sent in the
@@ -2146,6 +2226,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (this.getMeta(BCAST_PENDING) !== null) this.ctx.waitUntil(this.announcePending(name));
         return;
       }
+      if (r.code === "DirectoryBusy") throw new DirBusy(`bucket ${b} shed ${name}'s registration: ${r.message}`, r.retryAfterMs ?? 1000);
       if (r.code !== "DirectoryMismatch") throw new Error(`bucket ${b} refused ${name}: ${r.code} (${r.reason}) ${r.message}`);
       console.warn(`ember: shard catalog: bucket ${b} refused ${name} (${r.reason}): ${r.message}; ${REPLICATED_SOURCE} forwards it`);
     }
@@ -2174,8 +2255,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.driver.transaction(() => {
       this.setMeta("dir_registered", String(a.registeredAt));
       this.setMeta("dir_layout", stringify({ layout: "buckets", n: a.layout.n, incarnation: a.layout.incarnation }));
-      this.setMeta("dir_gen", String(a.gen));
+      this.setMeta("dir_gen", String(Math.max(a.gen, Number(this.getMeta("dir_gen") ?? "0"))));
       this.setMeta("dir_reg_at", String(Date.now()));
+      // The re-registration happened (§4.3, m10): its time and its failure count go in the same write.
+      this.deleteMeta("dir_rereg_at");
+      this.deleteMeta("dir_rereg_fail");
     });
     this.dirLayoutMemo = undefined;
   }
@@ -2398,7 +2482,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let dir: ForwardAck | undefined;
     if (layout && !opts.dir) {
       const b = bucketOf(shard, layout.n);
-      const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: layout.n, incarnation: layout.incarnation, shard, forward: true });
+      const gen = dirNeed(dirGenOf(this.env), b);
+      const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: layout.n, incarnation: layout.incarnation, shard, forward: true, ...(gen > 0 ? { gen } : {}) });
       if (!r.ok) throw new EmberError("Unavailable", `ember: ${REPLICATED_SOURCE} could not forward ${shard}'s registration to its bucket: ${r.code} (${r.reason}) ${r.message}; retry`, { reason: r.code === "DirectoryClosed" ? "registration" : "directory" } satisfies UnavailableData);
       dir = { registeredAt: r.registeredAt, gen: r.gen, layout: r.layout };
     }
@@ -2470,6 +2555,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.dirDeferred && !this.appBooting && isDirectoryId(this.env, this.ctx.id, want)) {
       this.dirDeferred = false;
       this.dir = this.openDir(want, false);
+      this.ctx.waitUntil(this.bucketBooted());
     }
     const d = this.dir;
     if (!d) return refuse("DirectoryRole", "app", "a directory call reached an app shard");
@@ -2517,6 +2603,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async dirKinds(b: number): Promise<DirAnswer<{ pairs: Array<[string, string]> }>> {
     const d = this.dirFor({ kind: "bucket", b });
     return d instanceof DirBucket ? d.kinds() : d;
+  }
+
+  /**
+   * Bucket RPC (admin `GET /shards/buckets`, catalog §6.2, slice 6a′): the bucket's counts and shed records. Starts the
+   * watch of each unacknowledged bump generation `gens` it holds no row for, and with `t0` restarts a stopped watch
+   * that started before it (DD9, EE9).
+   */
+  async dirBucketStatus(a: { b: number; gens: number[]; t0: number | null }): Promise<DirAnswer<{ status: DirBucketStatus }>> {
+    const d = this.dirFor({ kind: "bucket", b: a.b });
+    if (!(d instanceof DirBucket)) return d;
+    if (!DIR_TEST_FLAG) return refuse("DirectoryMismatch", "protocol", "this runtime's buckets report no shed record");
+    const gens = Array.isArray(a.gens) ? a.gens.filter((g) => Number.isSafeInteger(g) && g >= 1) : [];
+    const r = d.status({ gens, t0: Number.isSafeInteger(a.t0) ? a.t0 : null, need: dirNeed(dirGenOf(this.env), d.b) }, dirNow());
+    await this.armDirAlarm(r.alarmAt);
+    return { ok: true, status: r.status };
   }
 
   /** Root RPC `dirOccupy` (catalog §4.5): a bucket's first contact for its groups. */
@@ -2655,21 +2756,42 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async rootAlarm(root: DirRoot): Promise<void> {
     const raw = this.env as unknown as Record<string, unknown>;
     const str = (v: unknown) => (typeof v === "string" && v ? v : "unknown");
+    let next: number | null = null;
     try {
-      const next = await root.alarm({ db: raw.EMBER_REGISTRY as Parameters<DirRoot["alarm"]>[0]["db"], project: str(raw.EMBER_PROJECT), env: str(raw.EMBER_ENV) });
-      if (next !== null) await this.ctx.storage.setAlarm(next);
+      next = await root.alarm({ db: raw.EMBER_REGISTRY as Parameters<DirRoot["alarm"]>[0]["db"], project: str(raw.EMBER_PROJECT), env: str(raw.EMBER_ENV) });
     } catch (e) {
       console.error("ember: the directory root's alarm failed", e);
+    }
+    try {
+      // The occupancy rebuild a recorded `bump` loss owes (catalog §4.5, slice 6a′).
+      const rebuild = await root.rebuildStep((b) => (dirStub(this.env, b) as unknown as Shard).dirKinds(b));
+      if (rebuild !== null) next = next === null ? rebuild : Math.min(next, rebuild);
+    } catch (e) {
+      console.error("ember: the directory root's occupancy rebuild failed", e);
+      next = next ?? Date.now() + 60_000;
+    }
+    if (next !== null) await this.ctx.storage.setAlarm(next);
+  }
+
+  /** A bucket's alarm (slice 6a′): the availability watch's firing (DD1, EE10); the next one while a watch runs. */
+  private async bucketAlarm(bucket: DirBucket): Promise<void> {
+    try {
+      const next = bucket.fireWatch(dirNow(), dirWindowS(dirGenOf(this.env), bucket.b) * 1000);
+      if (next !== null) await this.ctx.storage.setAlarm(next);
+    } catch (e) {
+      console.error(`ember: bucket ${bucket.b}'s watch alarm failed`, e);
+      await this.ctx.storage.setAlarm(Date.now() + 60_000);
     }
   }
 
   /** The app side of `notApp`: whether to run the entry point (false: an alarm on a directory object). */
   private async enterApp(name: string): Promise<boolean> {
     if (this.dir) {
-      // The root's alarm writes the registry sentinels it owes (catalog §7.3, K12); a bucket arms none, and one left by
-      // an earlier version (a bucket's legacy mirror) is dropped.
+      // The root's alarm writes the registry sentinels it owes (catalog §7.3, K12) and runs the occupancy rebuilds; a
+      // bucket's fires its availability watch (slice 6a′; without the flag it arms none, and one left is dropped).
       if (name === "alarm") {
         if (this.dir instanceof DirRoot) await this.rootAlarm(this.dir);
+        else if (DIR_TEST_FLAG) await this.bucketAlarm(this.dir);
         return false;
       }
       throw new EmberError<string>("DirectoryRole", `ember: an app request (${name}) reached the shard catalog's ${this.dir.role.kind === "root" ? "directory root" : `bucket ${this.dir.role.b}`}`);
@@ -4143,6 +4265,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (DIR_TEST_FLAG && this.catalogMoved && this.isReplicatedSource && (this.legacyDeleteDue ??= this.getMeta("keep_legacy") === null)) candidates.push(now);
     const gateAt = DIR_TEST_FLAG ? this.gateAlarmAt() : null;
     if (gateAt !== null) candidates.push(Math.max(gateAt, now));
+    const reregAt = DIR_TEST_FLAG ? this.reregAt() : null;
+    if (reregAt !== null) candidates.push(Math.max(reregAt, now));
     if (this.nextFilesAt === undefined) {
       this.nextFilesAt = this.files.nextGcAt();
       this.alarmStats.alarmFileReads++;
@@ -4710,6 +4834,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         else if (at !== null && at !== undefined && at <= Date.now()) await pub.turn();
       }
       if (DIR_TEST_FLAG) await this.gateAlarm();
+      // A registered shard's re-registration at its `dir_rereg_at` (catalog §4.3), even while idle.
+      if (DIR_TEST_FLAG && this.shardName && !this.isReplicatedSource && this.reregAt() !== null && this.reregDue()) await this.registerInCatalog(false);
       if (DIR_TEST_FLAG && this.catalogMoved && this.isReplicatedSource) this.legacyDeleteDue = this.legacy.deleteBatch();
     } catch (e) {
       console.error("ember: alarm failed", e);
@@ -6455,6 +6581,7 @@ export const SHARD_ENTRY_POINTS = [
   "dirPage",
   "dirGet",
   "dirKinds",
+  "dirBucketStatus",
   "dirOccupy",
   "dirOccupancy",
   "adopt",
@@ -6540,7 +6667,7 @@ const BCAST_PENDING = "bcast_pending";
 /** The pull layout's cap refused a commit (replicated-publish.ts `CapCounter`). */
 const isCapError = (e: unknown): boolean => e instanceof EmberError && e.code === "LimitExceeded";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
-export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
+export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).
 Shard.guardAppEntryPoints(SHARD_ENTRY_POINTS.filter((n) => !(DIR_ENTRY_POINTS as readonly string[]).includes(n)));
 // Metrics off: no scope (nothing would read its counts).

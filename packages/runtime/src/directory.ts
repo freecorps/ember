@@ -9,8 +9,9 @@
 // Refusals are answers, not exceptions (`DirRefusal`): they cross RPC intact. `DirectoryMismatch` is the internal
 // refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
 
-import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirGen, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirGen, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
+import { Admission, shedRecord, watchFire, watchStart, watchTouch, WATCH_PERIOD_MS, type AdmitClass, type ShedRow } from "./directory-recovery.ts";
 
 /** The root's instance name, and each bucket's (`b` decimal, unpadded). */
 export const DIR_ROOT = "_dir:root";
@@ -55,7 +56,26 @@ export const dirTest: {
   deleteBatch?: number | undefined;
   /** When set, `global:main.registerShard` records each call it receives (its shard and options). */
   registerShardCalls?: Array<{ shard: string; opts: { resync?: boolean; dir?: { registeredAt: number } } }> | undefined;
+  /** `EMBER_DIR_GEN` as a Worker would carry it (slice 6a′; the pool shares one env). */
+  gen?: string | undefined;
+  /** The directory's clock and jitter in place of `Date.now()` and `Math.random()` (slice 6a′: tests drive time). */
+  now?: (() => number) | undefined;
+  random?: (() => number) | undefined;
+  /** The next `failBucket` registrations a bucket admits fail inside its code (DD9: a call that reached it). */
+  failBucket?: number | undefined;
 } = {};
+
+/** The directory's clock (slice 6a′): `dirTest.now` under the test flag, else `Date.now()`. */
+export const dirNow = (): number => (DIR_TEST_FLAG && dirTest.now ? dirTest.now() : Date.now());
+/** The directory's jitter source: `dirTest.random` under the test flag, else `Math.random()`. */
+export const dirRandom = (): number => (DIR_TEST_FLAG && dirTest.random ? dirTest.random() : Math.random());
+
+/** `EMBER_DIR_GEN` (catalog §4.3, slice 6a′): null without the flag, without the secret, or unreadable (generation 0). */
+export function dirGenOf(env: object): DirGen | null {
+  if (!DIR_TEST_FLAG) return null;
+  const p = parseDirGen(dirTest.gen ?? (env as { EMBER_DIR_GEN?: unknown }).EMBER_DIR_GEN);
+  return p && "gen" in p ? p.gen : null;
+}
 
 /** A page of `global:main`'s legacy catalog (`shardDirectory`, `legacyPage`): the `global` layout's catalog. */
 export interface LegacyDirectoryPage {
@@ -75,13 +95,17 @@ export type DirRole = { kind: "bucket"; b: number } | { kind: "root" };
  * `DirectoryClosed`: a bucket refuses a registration while the root says `closed` (`migrate`'s pause, catalog §9.1
  * step 3). Retryable: the shard's gate holds its first commits and tries again; it never forwards on it.
  */
-export type DirRefusalCode = "DirectoryMismatch" | "DirectoryRole" | "DirectoryClosed";
-/** A directory RPC's refusal: nothing changed. */
+export type DirRefusalCode = "DirectoryMismatch" | "DirectoryRole" | "DirectoryClosed" | "DirectoryBusy";
+/**
+ * A directory RPC's refusal: nothing changed. `DirectoryBusy` (slice 6a′): the bucket's admission control shed the
+ * call (§2, V16), retryable after `retryAfterMs`.
+ */
 export interface DirRefusal {
   ok: false;
   code: DirRefusalCode;
   reason: string;
   message: string;
+  retryAfterMs?: number;
 }
 export type DirAnswer<T> = ({ ok: true } & T) | DirRefusal;
 
@@ -148,6 +172,11 @@ const BUCKET_DDL = [
   // Groups held (§2, V7): the (namespace, group) pairs whose occupancy the root acknowledged.
   "CREATE TABLE IF NOT EXISTS _ember_dir_kinds (ns TEXT NOT NULL, grp TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (ns, grp)) WITHOUT ROWID",
 ];
+/**
+ * The shed record per generation (§4.3, m10, CR3, DD1; slice 6a′): created at every bucket boot (a bucket of an
+ * earlier slice has none), written only after a bump.
+ */
+const SHED_DDL = "CREATE TABLE IF NOT EXISTS _ember_dir_shed (gen INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at INTEGER NOT NULL, watch TEXT NOT NULL, watch_at INTEGER NOT NULL, started_at INTEGER NOT NULL)";
 const ROOT_DDL = ["CREATE TABLE IF NOT EXISTS _ember_dir_occupancy (ns TEXT NOT NULL, grp TEXT NOT NULL, bucket INTEGER NOT NULL, PRIMARY KEY (ns, grp, bucket)) WITHOUT ROWID"];
 /** The kinds whose registry sentinel the root still owes (catalog §7.3, K12); created on first use (a root before 4b2′ has none). */
 const SENTINELS_DDL = "CREATE TABLE IF NOT EXISTS _ember_dir_sentinels (kind TEXT PRIMARY KEY, tries INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID";
@@ -157,6 +186,16 @@ const SENTINELS_DDL = "CREATE TABLE IF NOT EXISTS _ember_dir_sentinels (kind TEX
  */
 const LOSSES_DDL =
   "CREATE TABLE IF NOT EXISTS _ember_dir_losses (loss INTEGER PRIMARY KEY, cause TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, scope TEXT NOT NULL, gen INTEGER, at INTEGER NOT NULL, deployed_at INTEGER, ack_fast INTEGER NOT NULL DEFAULT 0)";
+/**
+ * The occupancy rebuilds the root owes (§4.5 "Rebuild, only after a loss", slice 6a′): one per recorded `bump`-kind
+ * loss, `next` the index of the next scope bucket to read. Created with the first one (meta `rebuild_owed`).
+ */
+const REBUILDS_DDL = "CREATE TABLE IF NOT EXISTS _ember_dir_rebuilds (loss INTEGER PRIMARY KEY, scope TEXT NOT NULL, next INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0)";
+/** One alarm invocation's bucket calls for the rebuild (EE18): ≥ 18 of Free's 50 subrequests stay for the registry. */
+export const REBUILD_CALLS_MAX = 32;
+/** A rebuild whose bucket call failed retries after this. */
+const REBUILD_RETRY_MS = 60_000;
+
 /** A loss's cause (§4.4): `flip:<incarnation>` (`legacy`), `bump:<g>`, `root-reset:<id>`, `root-reset-evidence:<id>` (`bump`). */
 const LOSS_CAUSE = /^(flip|bump|root-reset|root-reset-evidence):[\w.:-]{1,100}$/;
 /** Loss rows an admin read returns, newest first (a directory records a handful over its life). */
@@ -176,6 +215,8 @@ export interface DirLoss {
   deployedAt: number | null;
   /** Its acknowledgement skipped the `2W` wait (BB5); false unless an ack said so. */
   ackFast: boolean;
+  /** A `bump:` loss's occupancy rebuild finished (slice 6a′; root-reset losses report it from 6b′). */
+  rebuilt?: boolean;
 }
 
 /** The loss counters and rows (§4.4): the directory is lossy while `since > acked`. */
@@ -275,6 +316,8 @@ export interface DirRegisterArgs extends DirLayoutArgs {
   gen?: number;
   /** `global:main`'s forward of a shard that does not know the layout (§4.2); informational. */
   forward?: boolean;
+  /** A re-registration sent while the shard's earlier one failed (`dir_rereg_fail ≥ 1`, CR3): counted like a shed. */
+  late?: boolean;
 }
 export interface DirImportArgs extends DirLayoutArgs {
   rows: Array<{ shard: string; registeredAt: number }>;
@@ -320,9 +363,23 @@ export interface DirSum {
   kinds: string[];
 }
 
+/** A bucket's answer to `GET /shards/buckets` (§6.2, DD9, EE9; slice 6a′). */
+export interface DirBucketStatus {
+  b: number;
+  /** Catalog rows, and those at or above the generation the bucket's secret carries, and those still `origin = legacy`. */
+  rows: number;
+  atGen: { gen: number; rows: number };
+  legacy: number;
+  /** The bucket's database size (bytes): its share of the 70% alert is `bytes / (0.7 × 10 GB)`. */
+  bytes: number;
+  shed: ShedRow[];
+}
+
 export class DirBucket extends DirectoryObject {
   /** Single flight per (ns, grp) (V8): the root's first contact in flight, or done, for this instance. */
   private readonly occupying = new Map<string, Promise<DirOccupied>>();
+  /** Admission control (§2, V16; slice 6a′). */
+  private readonly admission = new Admission();
   /** When this instance last heard `closed` from the root (0: never): a refusal before +1 s asks nothing (§9.1). */
   private closedAt = 0;
 
@@ -335,6 +392,106 @@ export class DirBucket extends DirectoryObject {
     super(storage, role, persisted);
     // A bucket is persisted before anything else runs (§2.1): its first transaction runs at boot.
     this.firstTransaction(BUCKET_DDL);
+    if (DIR_TEST_FLAG) this.storage.sql.exec(SHED_DDL);
+  }
+
+  /** Admission (V16) of a call that is neither a registration nor an import: reads and fences are counted, never shed. */
+  private admitted(cls: AdmitClass): void {
+    if (DIR_TEST_FLAG) this.admission.admit(cls, dirNow(), 0);
+  }
+
+  // ---------------------------------------------------------------- the shed record and the availability watch (§4.3)
+
+  private shedRows(where = "", ...args: SqlStorageValue[]): ShedRow[] {
+    return this.rows(`SELECT gen, n, last_at, watch, watch_at, started_at FROM _ember_dir_shed ${where} ORDER BY gen`, ...args).map((r) => ({
+      gen: Number(r.gen),
+      n: Number(r.n),
+      lastAt: Number(r.last_at),
+      watch: r.watch === "stopped" ? "stopped" : "running",
+      watchAt: Number(r.watch_at),
+      startedAt: Number(r.started_at),
+    }));
+  }
+
+  private putShed(r: ShedRow): void {
+    this.storage.sql.exec(
+      "INSERT INTO _ember_dir_shed (gen, n, last_at, watch, watch_at, started_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (gen) DO UPDATE SET n = excluded.n, last_at = excluded.last_at, watch = excluded.watch, watch_at = excluded.watch_at, started_at = excluded.started_at",
+      r.gen, r.n, r.lastAt, r.watch, r.watchAt, r.startedAt,
+    );
+  }
+
+  /** Every running watch's gap check (a boot or a call, DD1): `last_at = now` when the bucket did not run for 120 s. */
+  private touchWatches(now: number): void {
+    for (const r of this.shedRows("WHERE watch = 'running'")) {
+      const t = watchTouch(r, now);
+      if (t !== r) this.putShed(t);
+    }
+  }
+
+  /** When the watch's alarm should fire (null: no watch runs). */
+  private watchAlarmAt(now: number): number | null {
+    return this.rows("SELECT 1 FROM _ember_dir_shed WHERE watch = 'running' LIMIT 1").length ? now + WATCH_PERIOD_MS : null;
+  }
+
+  /** A shed, `late` or failed re-registration of `gen` (m10, CR3, DD9): the record, in its own transaction unless inside one. */
+  private recordShed(gen: number, now: number): void {
+    this.putShed(shedRecord(this.shedRows("WHERE gen = ?", gen)[0] ?? null, gen, now));
+  }
+
+  /**
+   * At boot (DD1): `need` is the generation the bucket's secret carries. A generation it holds no row for starts its
+   * watch, and so does the first boot carrying it after a boot that did not (a rollback and its undo: the generation
+   * each boot carried is persisted, `dir_boot_gen`); running watches get their gap check. Returns when the watch's
+   * alarm should fire (null: none runs). Nothing before a bump (`need` 0, no row).
+   */
+  bootWatch(need: number, now: number): number | null {
+    if (!DIR_TEST_FLAG) return null;
+    const prev = Number(this.meta("dir_boot_gen") ?? "0");
+    if (need < 1 && prev < 1 && !this.rows("SELECT 1 FROM _ember_dir_shed LIMIT 1").length) return null;
+    this.storage.transactionSync(() => {
+      this.touchWatches(now);
+      const r = need >= 1 ? (this.shedRows("WHERE gen = ?", need)[0] ?? null) : null;
+      if (need >= 1 && (r === null || prev < need)) this.putShed(watchStart(r, need, now));
+      if (String(need) !== this.meta("dir_boot_gen")) this.setMeta("dir_boot_gen", String(need));
+    });
+    return this.watchAlarmAt(now);
+  }
+
+  /** The watch's alarm firing (DD1, EE10): each running watch's gap check, then its stop check. Returns the next firing. */
+  fireWatch(now: number, wMs: number): number | null {
+    if (!DIR_TEST_FLAG) return null;
+    this.storage.transactionSync(() => {
+      for (const r of this.shedRows("WHERE watch = 'running'")) this.putShed(watchFire(r, now, wMs));
+    });
+    return this.watchAlarmAt(now);
+  }
+
+  /**
+   * `GET /shards/buckets` (§6.2, DD9, EE9): this bucket's counts and shed records. Not read-only: each generation of
+   * `gens` (the unacknowledged bumps whose scope holds this bucket) with no row starts its watch, and with `t0` (the
+   * progress read of `ack-loss`) a stopped watch that started before `t0` restarts. `need`: the generation the
+   * bucket's secret carries. Returns the status and when the watch's alarm should fire.
+   */
+  status(a: { gens: readonly number[]; t0: number | null; need: number }, now: number): { status: DirBucketStatus; alarmAt: number | null } {
+    this.storage.transactionSync(() => {
+      this.touchWatches(now);
+      for (const g of a.gens) {
+        const r = this.shedRows("WHERE gen = ?", g)[0] ?? null;
+        if (r === null || (a.t0 !== null && r.watch === "stopped" && r.startedAt < a.t0)) this.putShed(watchStart(r, g, now));
+      }
+    });
+    const count = (sql: string, ...v: SqlStorageValue[]) => Number(this.rows(sql, ...v)[0]?.n ?? 0);
+    return {
+      status: {
+        b: this.b,
+        rows: count("SELECT COALESCE(SUM(n), 0) AS n FROM _ember_dir_origin_counts"),
+        atGen: { gen: a.need, rows: count("SELECT COALESCE(SUM(n), 0) AS n FROM _ember_dir_gen_counts WHERE gen >= ?", a.need) },
+        legacy: count("SELECT COALESCE(SUM(n), 0) AS n FROM _ember_dir_origin_counts WHERE origin = 'legacy'"),
+        bytes: this.storage.sql.databaseSize,
+        shed: this.shedRows(),
+      },
+      alarmAt: this.watchAlarmAt(now),
+    };
   }
 
   get b(): number {
@@ -539,11 +696,49 @@ export class DirBucket extends DirectoryObject {
     for (const k of new Set(kinds)) this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_kinds (ns, grp, at) VALUES (?, ?, ?)", SHARDS, k, now);
   }
 
-  /** `dirRegister` (catalog §5): the shard's row, after its group's occupancy; the bucket's clock stamps it. */
+  /**
+   * `dirRegister` (catalog §5): the shard's row, after its group's occupancy; the bucket's clock stamps it. Slice 6a′:
+   * admission (V16) sheds a re-registration (a row that exists) above its limit and a first registration only at the
+   * hard ceiling (`DirectoryBusy`, retryable); a re-registration carrying a generation `g ≥ 1` is the one call whose
+   * shed, `late` flag or failure inside this code goes into `g`'s shed record (m10, CR3, DD9, EE17).
+   */
   async register(a: DirRegisterArgs): Promise<DirAnswer<DirRegistered>> {
     const bad = this.check(a, [a.shard]);
     if (bad) return bad;
     const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
+    if (!DIR_TEST_FLAG) return this.registerAdmitted(a, gen, false);
+    const now = dirNow();
+    // A row that exists makes this a re-registration (a bump's, a legacy shard's); none, a first registration.
+    const exists = this.rows("SELECT 1 FROM _ember_dir_shards WHERE kind = ? AND key = ?", ...canonicalId(a.shard)).length > 0;
+    const watched = exists && gen >= 1;
+    this.storage.transactionSync(() => this.touchWatches(now));
+    const wait = this.admission.admit(exists ? "rereg" : "first", now, dirRandom());
+    if (wait !== null) {
+      if (watched) this.storage.transactionSync(() => this.recordShed(gen, now));
+      return { ...refuse("DirectoryBusy", "admission", `bucket ${this.b} is above its ${exists ? "re-registration" : "first-registration"} threshold; retry in ${wait} ms`), retryAfterMs: wait };
+    }
+    let out: DirAnswer<DirRegistered>;
+    try {
+      out = await this.registerAdmitted(a, gen, watched);
+    } catch (e) {
+      if (watched) this.failureSeen(gen);
+      throw e;
+    }
+    if (watched && !out.ok) this.failureSeen(gen);
+    return out;
+  }
+
+  /** A failed re-registration that reached this code (DD9): recorded best-effort in its own transaction, a failure ignored. */
+  private failureSeen(gen: number): void {
+    try {
+      this.storage.transactionSync(() => this.recordShed(gen, dirNow()));
+    } catch (e) {
+      console.error(`ember: bucket ${this.b} could not record a failed re-registration of generation ${gen}`, e);
+    }
+  }
+
+  private async registerAdmitted(a: DirRegisterArgs, gen: number, watched: boolean): Promise<DirAnswer<DirRegistered>> {
+    if (DIR_TEST_FLAG && dirTest.failBucket && dirTest.failBucket-- > 0) throw new Error("test: the bucket failed inside its code");
     const kind = a.shard.slice(0, a.shard.indexOf(":"));
     // Paced while closed (§9.1 step 3): within a second of hearing `closed`, no registration reaches the root, whatever its kind.
     if (this.meta("dir_state") === "closed" && Date.now() - this.closedAt < DIR_CLOSED_REASK_MS) return this.held();
@@ -551,10 +746,12 @@ export class DirBucket extends DirectoryObject {
     if (!Array.isArray(acks)) return acks;
     const closed = await this.closedRefusal(acks, a);
     if (closed) return closed;
-    const now = Date.now();
+    const now = DIR_TEST_FLAG ? dirNow() : Date.now();
     const r = this.storage.transactionSync(() => {
       this.commitOccupied(acks);
       this.holdKinds([kind], now);
+      // A late re-registration (CR3) counts exactly like a shed, in the registration's transaction.
+      if (watched && a.late === true) this.recordShed(gen, now);
       return this.upsert(a.shard, now, gen, "shard");
     });
     return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p: DIR_PROTOCOL, layout: this.record()! };
@@ -569,6 +766,10 @@ export class DirBucket extends DirectoryObject {
     );
     if (bad) return bad;
     if (a.rows.some((r) => !Number.isSafeInteger(r.registeredAt) || r.registeredAt < 0)) return refuse("DirectoryMismatch", "batch", "dirImport needs an integer registeredAt (ms) per row");
+    if (DIR_TEST_FLAG) {
+      const wait = this.admission.admit("import", dirNow(), dirRandom());
+      if (wait !== null) return { ...refuse("DirectoryBusy", "admission", `bucket ${this.b} is above its import threshold; retry in ${wait} ms`), retryAfterMs: wait };
+    }
     const kinds = a.rows.map((r) => r.shard.slice(0, r.shard.indexOf(":")));
     const acks = await this.occupyAll(a, kinds);
     if (!Array.isArray(acks)) return acks;
@@ -590,6 +791,7 @@ export class DirBucket extends DirectoryObject {
   page(a: DirPageArgs): DirAnswer<{ p: number; rows: DirShardRow[]; more: boolean }> {
     const bad = this.check(a, []);
     if (bad) return bad;
+    this.admitted("read");
     if (a.ns !== SHARDS || (typeof a.range !== "string" && a.all !== true)) return refuse("DirectoryMismatch", "namespace", `bucket ${this.b} pages the shards namespace by kind`);
     const limit = Math.min(DIR_PAGE_MAX, Math.max(1, Math.floor(Number(a.limit ?? DIR_PAGE_MAX)) || 1));
     const after = typeof a.after === "string" ? a.after : "";
@@ -617,6 +819,7 @@ export class DirBucket extends DirectoryObject {
   /** `dirGet` (§3): one shard's row, or null. */
   get(a: { b: number; shard: string }): DirAnswer<{ row: DirShardRow | null }> {
     if (typeof a.shard !== "string" || !isValidShardName(a.shard)) return refuse("DirectoryMismatch", "shard", `not a shard name: ${JSON.stringify(a.shard)}`);
+    this.admitted("read");
     const mine = this.record();
     if (mine && bucketOf(a.shard, mine.n) !== this.b) return refuse("DirectoryMismatch", "route", `${a.shard} belongs to bucket ${bucketOf(a.shard, mine.n)}, not ${this.b}`);
     const row = this.rows("SELECT kind, key, registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key = ?", ...canonicalId(a.shard))[0];
@@ -703,8 +906,20 @@ export class DirRoot extends DirectoryObject {
   private lossFacts(): DirLossFacts | null {
     const since = this.meta("loss_since");
     if (since === null) return null;
+    const rebuilt = new Map<number, boolean>();
+    if (this.rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_ember_dir_rebuilds'").length) for (const r of this.rows("SELECT loss, done FROM _ember_dir_rebuilds")) rebuilt.set(Number(r.loss), Number(r.done) === 1);
     const rows = this.rows(`SELECT loss, cause, kind, scope, gen, at, deployed_at, ack_fast FROM _ember_dir_losses ORDER BY loss DESC LIMIT ${LOSS_ROWS_MAX}`).map(
-      (r): DirLoss => ({ loss: Number(r.loss), cause: String(r.cause), kind: r.kind === "legacy" ? "legacy" : "bump", scope: String(r.scope), gen: r.gen === null ? null : Number(r.gen), at: Number(r.at), deployedAt: r.deployed_at === null ? null : Number(r.deployed_at), ackFast: Number(r.ack_fast) === 1 }),
+      (r): DirLoss => ({
+        loss: Number(r.loss),
+        cause: String(r.cause),
+        kind: r.kind === "legacy" ? "legacy" : "bump",
+        scope: String(r.scope),
+        gen: r.gen === null ? null : Number(r.gen),
+        at: Number(r.at),
+        deployedAt: r.deployed_at === null ? null : Number(r.deployed_at),
+        ackFast: Number(r.ack_fast) === 1,
+        ...(String(r.cause).startsWith("bump:") && rebuilt.has(Number(r.loss)) ? { rebuilt: rebuilt.get(Number(r.loss))! } : {}),
+      }),
     );
     return { since: Number(since), acked: Number(this.meta("loss_acked") ?? "0"), rows };
   }
@@ -775,11 +990,20 @@ export class DirRoot extends DirectoryObject {
       const byCause = this.rows("SELECT loss FROM _ember_dir_losses WHERE cause = ?", r.cause)[0];
       if (byCause && r.loss !== undefined && Number(byCause.loss) !== r.loss) return refuse("DirectoryMismatch", "loss_conflict", `cause ${r.cause} is loss ${String(byCause.loss)} here, not ${r.loss}`);
       const loss = byCause ? Number(byCause.loss) : (r.loss ?? Math.max(since(), acked()) + 1);
+      // A re-sent record carrying the bump's deployment (`reregister` step 4, slice 6a′) completes the row.
+      if (byCause && typeof r.deployedAt === "number") this.storage.sql.exec("UPDATE _ember_dir_losses SET deployed_at = ? WHERE loss = ? AND deployed_at IS NULL", r.deployedAt, loss);
       if (!byCause) {
         const taken = this.rows("SELECT cause FROM _ember_dir_losses WHERE loss = ?", loss)[0];
         if (taken) return refuse("DirectoryMismatch", "loss_conflict", `loss ${loss} is ${String(taken.cause)} here, not ${r.cause}`);
         const fast = loss === acked() && this.meta("loss_ack_fast") === "1" ? 1 : 0;
         this.storage.sql.exec("INSERT INTO _ember_dir_losses (loss, cause, kind, scope, gen, at, deployed_at, ack_fast) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", loss, r.cause, kind, scope, gen, r.at ?? Date.now(), r.deployedAt ?? null, fast);
+        // Recording a `bump` loss starts the occupancy rebuild over its scope (§4.3 step 3, §4.5), from the alarm.
+        if (kind === "bump" && DIR_TEST_FLAG) {
+          this.storage.sql.exec(REBUILDS_DDL);
+          this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_rebuilds (loss, scope) VALUES (?, ?)", loss, scope);
+          this.setMeta("rebuild_owed", "1");
+          void this.storage.setAlarm(Date.now());
+        }
       }
       raise("loss_since", loss);
       if (this.meta("loss_acked") === null) this.setMeta("loss_acked", "0");
@@ -941,6 +1165,50 @@ export class DirRoot extends DirectoryObject {
     });
   }
 
+  /**
+   * The occupancy rebuild (§4.5, slice 6a′), from the alarm: for each owed rebuild, `dirKinds(b)` of its scope buckets
+   * in order, each answer's pairs inserted (insert-only, never deleting) with the cursor in one transaction, at most
+   * `REBUILD_CALLS_MAX` calls per invocation (EE18). A failed call keeps the cursor and retries in a minute. Returns
+   * when the next step is due (null: nothing owed).
+   */
+  async rebuildStep(kinds: (b: number) => Promise<DirAnswer<{ pairs: Array<[string, string]> }>>): Promise<number | null> {
+    if (!this.persisted || this.meta("rebuild_owed") === null) return null;
+    const n = this.record()?.n ?? 0;
+    let calls = 0;
+    for (const r of this.rows("SELECT loss, scope, next FROM _ember_dir_rebuilds WHERE done = 0 ORDER BY loss")) {
+      const scope = String(r.scope) === "all" ? Array.from({ length: n }, (_, b) => b) : String(r.scope).split(",").map(Number);
+      for (let i = Number(r.next); i < scope.length; i++) {
+        if (calls++ >= REBUILD_CALLS_MAX) return Date.now();
+        const b = scope[i]!;
+        const ans = await kinds(b).catch((e: unknown) => {
+          console.error(`ember: the directory root's occupancy rebuild could not read bucket ${b} (retrying)`, e);
+          return null;
+        });
+        if (!ans?.ok) return Date.now() + REBUILD_RETRY_MS;
+        let owed = false;
+        this.storage.transactionSync(() => {
+          for (const [ns, grp] of ans.pairs) if (DIR_NAMESPACES.has(ns) && typeof grp === "string" && grp) owed = this.insertPair(ns, grp, b) || owed;
+          this.storage.sql.exec("UPDATE _ember_dir_rebuilds SET next = ?, done = ? WHERE loss = ?", i + 1, i + 1 >= scope.length ? 1 : 0, Number(r.loss));
+        });
+        if (owed) void this.storage.setAlarm(Date.now());
+      }
+      if (scope.length === 0) this.storage.sql.exec("UPDATE _ember_dir_rebuilds SET done = 1 WHERE loss = ?", Number(r.loss));
+    }
+    this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'rebuild_owed'");
+    return null;
+  }
+
+  /** Inserts one occupancy triple (insert-only); true when it is a kind's first, whose registry sentinel is now owed (K12). */
+  private insertPair(ns: string, grp: string, b: number): boolean {
+    const first = DIR_TEST_FLAG && ns === SHARDS && !this.rows("SELECT 1 FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? LIMIT 1", ns, grp).length;
+    this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, b);
+    if (!first) return false;
+    this.storage.sql.exec(SENTINELS_DDL);
+    this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_sentinels (kind) VALUES (?)", grp);
+    this.setMeta("sentinels_owed", "1");
+    return true;
+  }
+
   /** `dirOccupy` (§4.5): inserts the pairs of bucket `b` (insert-only), answers the record and `dir_do_id`. */
   occupy(a: DirOccupyArgs): DirOccupied {
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
@@ -956,17 +1224,8 @@ export class DirRoot extends DirectoryObject {
     }
     let owed = false;
     this.storage.transactionSync(() => {
-      for (const [ns, grp] of a.pairs) {
-        // A kind no bucket held before: its registry sentinel is owed (K12), written by the alarm, never on this path.
-        const first = DIR_TEST_FLAG && ns === SHARDS && !this.rows("SELECT 1 FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? LIMIT 1", ns, grp).length;
-        this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, a.b);
-        if (first) {
-          this.storage.sql.exec(SENTINELS_DDL);
-          this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_sentinels (kind) VALUES (?)", grp);
-          this.setMeta("sentinels_owed", "1");
-          owed = true;
-        }
-      }
+      // A kind no bucket held before: its registry sentinel is owed (K12), written by the alarm, never on this path.
+      for (const [ns, grp] of a.pairs) owed = this.insertPair(ns, grp, a.b) || owed;
     });
     if (owed) void this.storage.setAlarm(Date.now());
     return { ok: true, adopted: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, ...(DIR_TEST_FLAG ? { state: this.state() } : {}) };
