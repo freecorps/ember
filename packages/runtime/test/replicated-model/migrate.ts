@@ -26,7 +26,9 @@
 //   I6 (verified resume, Gitar on #370): resume commits a lineage, and once committed the pause is cleared on a marked
 //       head, only when a verify checked that lineage against S's rows as they are then (same seq, same rows). The boot clears it on a marked head
 //       of `rep_verified` only, the lineage S recorded; a fresh pause and the abort drop that record (a verify belongs to
-//       its run: writes may follow an abort).
+//       its run: writes may follow an abort). Resume acts on that record only: the CLI's lineage (its record, `vtl`)
+//       asserts it and never stands in for it, so a CLI record behind S's (a crash between its steps, the operator's
+//       pause by hand) is refused `not_verified` and verified again (Gitar on #370).
 // Push after the commit (review A-M3): a Worker deployed without the bucket after the migration (an older CLI, a
 // dashboard rollback, §11.2) runs no publisher, so push drains again from the push row if the alarm has not deleted it
 // yet (`drop`); I1 then needs the log to still hold every entry above that row, which the GC's gate on push rows gives.
@@ -60,7 +62,7 @@ interface Store {
   row: { last: number } | null;
   committed: boolean;
   paused: boolean;
-  /** `rep_verified`: the lineage the last matching verify (or the resume) recorded; the boot unpauses on it only. */
+  /** `rep_verified`: the lineage the last matching verify recorded; the boot and resume unpause on it only. */
   rv: Tl | null;
 }
 type Cli = "start" | "paused" | "deployed" | "verified" | "resuming" | "done" | "aborting" | "aborted";
@@ -96,6 +98,11 @@ export interface MSt {
   reruns: number;
   /** The operator's `POST …/migration { resume: true }` without a lineage, left (bounded). */
   manual: number;
+  /** The CLI in memory (not its record): after `not_paused` it saved `deployed` and is about to pause again. A crash
+   * of the CLI here loses it; the next run continues from the record (Gitar on #370). */
+  repause: boolean;
+  /** The operator's `POST …/migration { pause: true }` by hand during a run, left (bounded). */
+  mpause: number;
 }
 export interface MConfig {
   name: string;
@@ -112,6 +119,10 @@ export interface MConfig {
   /** New runs after an abort, and the operator's resumes without a lineage (the manager's review on #370). */
   reruns: number;
   manualResumes: number;
+  /** The operator's pauses by hand during a run (a fresh one drops `rep_verified` behind the CLI's record). */
+  manualPauses: number;
+  /** The CLI may crash between its steps where it writes the runtime after its record (bounded by the steps). */
+  cliCrashes: boolean;
 }
 
 const tlEq = (a: Tl | null, b: Tl | null) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
@@ -145,6 +156,8 @@ function initial(cfg: MConfig): MSt {
     checked: [],
     reruns: cfg.reruns,
     manual: cfg.manualResumes,
+    repause: false,
+    mpause: cfg.manualPauses,
   };
 }
 
@@ -288,6 +301,14 @@ function cliForward(cfg: MConfig, st: MSt): string | null {
       st.cli = "deployed";
       return "cli deploy migrating";
     case "deployed": {
+      // The pause again after `not_paused`, once the step went back to `deployed` (its record first: a crash before this
+      // pause verifies again from the record; bug 37's hole needs a record still at `verified` here).
+      if (st.repause) {
+        if (!s.paused && !cfg.bugs.has(35)) s.rv = null; // a fresh pause
+        s.paused = true;
+        st.repause = false;
+        return "cli pause again";
+      }
       // Verify: the head names S's last seq, in S's lineage, with S's rows.
       const h = st.head;
       if (!st.booted || !h || !tlEq(h.tl, s.tl) || h.seq !== s.seq || !rowsEq(h.rows, rowsAt(s.hist, s.seq))) return null;
@@ -310,14 +331,20 @@ function cliForward(cfg: MConfig, st: MSt): string | null {
         st.cli = "done";
         return "cli resume (unpause at once)";
       }
+      // Resume's first check (shard.ts), before the commit and after it: S's record is the verified lineage, the CLI's
+      // only asserts it; none or another one: `not_verified`, verify again (bug 37: the CLI's lineage stands in for it).
+      if (!cfg.bugs.has(37) && !tlEq(s.rv, st.vtl)) {
+        st.cli = "deployed";
+        return "cli resume: not_verified (verify again)";
+      }
       if (!s.committed) {
         // A restore of S to before the pause dropped it: writes since are in no verify. Resume refuses (`not_paused`),
-        // the CLI pauses again and verifies again (bug 36: no check, the commit on rows no verify checked).
+        // the CLI steps back to `deployed`, then pauses again and verifies again (bug 36: no check, the commit on rows
+        // no verify checked).
         if (!s.paused && !cfg.bugs.has(36)) {
-          if (!cfg.bugs.has(35)) s.rv = null; // a fresh pause
-          s.paused = true;
           st.cli = "deployed";
-          return "cli resume: not_paused (pause again, verify again)";
+          st.repause = true;
+          return "cli resume: not_paused (step back, then pause again)";
         }
         // Resume's first check (shard.ts): the head's lineage is not the verified one: verify again, nothing committed.
         // The code's boot PUTs a head of its lineage at once (the model's waits for the publish): S's lineage counts too.
@@ -325,7 +352,7 @@ function cliForward(cfg: MConfig, st: MSt): string | null {
           st.cli = "deployed";
           return "cli resume: lineage_changed (verify again)";
         }
-        s.rv = [...st.vtl!]; // the resume records the verified lineage before its commit
+        if (cfg.bugs.has(37)) s.rv = [...st.vtl!]; // bug 37: the CLI's lineage recorded as the verified one
         commitChecked(st, st.vtl!, "resume");
         s.committed = true;
         st.ever = true;
@@ -339,7 +366,7 @@ function cliForward(cfg: MConfig, st: MSt): string | null {
         st.cli = "deployed";
         return "cli resume: committed, lineage_changed (verify again)";
       }
-      s.rv = [...st.vtl!];
+      if (cfg.bugs.has(37)) s.rv = [...st.vtl!];
       unpause(st, "resume");
       st.cli = "done";
       return "cli resume: marked head, unpause";
@@ -388,6 +415,7 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
   // head re-commits and the abort is refused; then the previous version deployed, then the pause cleared.
   if (cfg.abort && ["paused", "deployed", "verified", "resuming"].includes(st.cli) && !st.s.committed && (!publisherRuns(st) || st.booted)) {
     tryStep("cli abort: deploy the previous version", (n) => {
+      n.repause = false; // the abort is its own run of the CLI
       n.deploy = "push";
       n.booted = false;
       n.cli = "aborting";
@@ -408,6 +436,18 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
       n.vtl = [...n.s.rv!];
       n.cli = "resuming";
       n.manual--;
+      return true;
+    });
+  }
+  // The CLI dies between stepping back to `deployed` and pausing again: the next run continues from its record.
+  if (cfg.cliCrashes && st.repause) tryStep("cli crash (before the pause again)", (n) => ((n.repause = false), true));
+  // The operator pauses by hand during a run, before the commit (the admin RPC; a fresh pause drops `rep_verified`
+  // while the CLI's record still says `verified`): the CLI's resume of its lineage must not stand on the dropped verify.
+  if (st.mpause > 0 && ["paused", "deployed", "verified"].includes(st.cli) && !st.s.paused && !st.s.committed && (!publisherRuns(st) || st.booted)) {
+    tryStep("operator: POST …/migration { pause: true } by hand", (n) => {
+      if (!cfg.bugs.has(35)) n.s.rv = null;
+      n.s.paused = true;
+      n.mpause--;
       return true;
     });
   }
@@ -553,18 +593,20 @@ export const MIGRATE_FACETS: Record<string, Omit<MConfig, "name" | "bugs">> = {
    * The whole migration with writes around the pause, two crashes of S at any step, the abort, one restore of S, and a
    * Worker without the bucket deployed once after the migration (review A-M3).
    */
-  migrate: { writes: 2, restores: 1, restarts: 2, abort: true, pushBack: true, headLosses: 0, reruns: 0, manualResumes: 0 },
+  migrate: { writes: 2, restores: 1, restarts: 2, abort: true, pushBack: true, headLosses: 0, reruns: 0, manualResumes: 0, manualPauses: 0, cliCrashes: false },
   /**
    * R2 losing the head once, before or after the commit (Mira on #370: a new lineage during resume's wait, which the CLI
    * verifies again), with a write, a crash, the abort and one restore of S; its own facet, since with every fault of
    * `migrate` the search grows thirtyfold.
    */
-  "migrate-lineage": { writes: 1, restores: 1, restarts: 1, abort: true, pushBack: false, headLosses: 1, reruns: 0, manualResumes: 0 },
+  "migrate-lineage": { writes: 1, restores: 1, restarts: 1, abort: true, pushBack: false, headLosses: 1, reruns: 0, manualResumes: 0, manualPauses: 0, cliCrashes: false },
   /**
    * A second run after an abort, with writes in between, and the operator's resume without a lineage (the manager's
    * review on #370): a verify belongs to its run, so the second run's resume never stands on the first run's verify.
+   * Also the CLI's record behind S's (Gitar on #370): a crash of the CLI between stepping back and pausing again, and
+   * the operator's pause by hand while the record says `verified`.
    */
-  "migrate-rerun": { writes: 1, restores: 1, restarts: 0, abort: true, pushBack: false, headLosses: 0, reruns: 1, manualResumes: 1 },
+  "migrate-rerun": { writes: 1, restores: 1, restarts: 0, abort: true, pushBack: false, headLosses: 0, reruns: 1, manualResumes: 1, manualPauses: 1, cliCrashes: true },
 };
 export const MIGRATE_BUGS: Array<{ n: number; facet: string; breaks: MInv[]; what: string }> = [
   { n: 28, facet: "migrate", breaks: ["I5"], what: "D-73: a target acts on an unmarked head (it leaves push before the commit; an abort would not leave it as it was)" },
@@ -574,8 +616,9 @@ export const MIGRATE_BUGS: Array<{ n: number; facet: string; breaks: MInv[]; wha
   { n: 32, facet: "migrate", breaks: ["I1"], what: "review A-M3: the publisher collects the log while a push row is left (a push deployed again after the commit sends past the hole)" },
   { n: 33, facet: "migrate-lineage", breaks: ["I2"], what: "Mira on #370: verify refused once committed (a lineage that moves after the commit is never verified again: paused for good)" },
   { n: 34, facet: "migrate-lineage", breaks: ["I6"], what: "Gitar on #370: the boot unpauses on any marked head (a lineage that moved after the commit, then a restart: writes resume on a lineage nobody verified)" },
-  { n: 35, facet: "migrate-rerun", breaks: ["I6"], what: "manager's review on #370: a fresh pause and the abort keep rep_verified (a new run's resume without a lineage stands on the aborted run's verify)" },
+  { n: 35, facet: "migrate-rerun", breaks: ["I6"], what: "manager's review on #370: a fresh pause and the abort keep rep_verified (a resume stands on a verify of rows that changed since: an aborted run's, or one before a pause by hand)" },
   { n: 36, facet: "migrate", breaks: ["I6"], what: "model I6 on #370: resume commits without the pause held (a restore to before the pause dropped it; writes since are in no verify)" },
+  { n: 37, facet: "migrate-rerun", breaks: ["I6"], what: "Gitar on #370: resume trusts the CLI's lineage without S's record (a fresh pause dropped the verify, writes before it are in none: the commit stands on the old one)" },
 ];
 export const migrateConfigOf = (facet: string, bugs: number[] = []): MConfig => ({ name: facet, bugs: new Set(bugs), ...MIGRATE_FACETS[facet]! });
 
