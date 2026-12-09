@@ -593,6 +593,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               keys: () => this.#dir().keys,
               remote: (k, op) => authStub<AuthRpc>(env, bindingName, instance, at(k)).remote(op),
               reserve: (wanted, fn) => this.#dir().inRequest(wanted, fn),
+              reserved: (kind, key) => this.#dir().reserved(kind, key),
               ...(sync
                 ? {
                     profileSync: {

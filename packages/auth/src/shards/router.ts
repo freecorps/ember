@@ -217,6 +217,11 @@ export interface RouterHost {
   keys(): readonly KeySpec[];
   /** Shard `shard`'s `remote` (through `authStub`, counted per operation, §12). */
   remote(shard: number, op: RemoteOp): Promise<RemoteAnswer>;
+  /**
+   * Whether the running request reserved this key (the directory's `reserved`): its lookup is then answered from this
+   * shard, the one that will commit it (§4.2's pre-reservation decided its uniqueness for the request).
+   */
+  reserved?(kind: string, key: string): boolean;
   /** Runs `fn` with these keys reserved by this shard, as the committing home (§4.2, RB3-3): the directory's `inRequest`. */
   reserve<R>(wanted: Array<{ kind: string; key: string; owner: string }>, fn: () => Promise<R>): Promise<R>;
   /**
@@ -344,6 +349,10 @@ export function createRouter(h: RouterHost) {
       case "split":
         return split(op, args, target, local, names, inTx);
       case "directory": {
+        // A key the request reserved before Better Auth ran (sign-up's email, an organization's slug): a grant means no
+        // other home holds it, a refusal is enforced by the write's binding step (c2's duplicate answers), so this
+        // shard's rows answer (sign-up looks the email up inside its transaction). D-76: no read cache, no remote call.
+        if (h.reserved?.(target.kind, target.key)) return local[op](args);
         const r = await resolveDirectory(target.kind, target.key);
         if (r === "here") return local[op](args);
         if (r === "none") return emptyAnswer(op);

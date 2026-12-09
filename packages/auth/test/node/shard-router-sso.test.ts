@@ -1,0 +1,146 @@
+/**
+ * #217 c3a, SSO on two Auth shards (docs/design/auth-sharding.md §4.2, §18 c3a row as amended by D-76 Q1):
+ *
+ * - an SSO sign-in (IdP-initiated SAML, a new user) whose provider provisions an organization on another shard: the
+ *   provisioning write runs after the sign-in's transaction committed; when it fails, the answer is a 500
+ *   `AuthRemoteUnavailable`, the user and account stay committed, and a retried sign-in provisions the member. (Not
+ *   OIDC: sso 1.7.28 refuses a `defaultSSO` OIDC provider bound to an organization at its callback, since the start
+ *   leaves `organizationId` out of the provider's fingerprint, and a registered provider's row lives on O, which the
+ *   callback's transaction reads: c3b.)
+ * - IdP-initiated SAML for an existing user homed on another shard is refused cleanly (nothing commits, the 500 names
+ *   c3b): its transaction would read the user's shard, which c3b's re-run serves (the full test moves to c3b, D-76).
+ */
+import { readFileSync } from "node:fs";
+import { sso } from "@better-auth/sso";
+import { organization } from "better-auth/plugins";
+import { describe, expect, it } from "vitest";
+import { shardOf } from "../../src/routing.ts";
+import { IDP } from "../plugins/fakes.ts";
+import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
+
+const PASSWORD = "password-1234";
+const SAML_CERT = readFileSync(new URL("../plugins/fixtures/saml-idp.crt", import.meta.url), "utf8");
+const SAML_KEY = readFileSync(new URL("../plugins/fixtures/saml-idp.key", import.meta.url), "utf8");
+const SAML_IDP = `${IDP}/saml`;
+const SAML_ENTRY = `${IDP}/saml/sso`;
+
+/** A browser against one shard: its cookies, and its requests through the shard's handler (`Auth.handle`). */
+class Browser {
+  jar = new Map<string, string>();
+  constructor(
+    readonly c: Cluster,
+    readonly shard: number,
+  ) {}
+  async req(path: string, o: { body?: unknown; form?: Record<string, string> } = {}) {
+    const headers = new Headers({ origin: ORIGIN });
+    if (this.jar.size) headers.set("cookie", [...this.jar].map(([k, v]) => `${k}=${v}`).join("; "));
+    let body: BodyInit | undefined;
+    if (o.form) {
+      headers.set("content-type", "application/x-www-form-urlencoded");
+      body = new URLSearchParams(o.form).toString();
+    } else if (o.body !== undefined) {
+      headers.set("content-type", "application/json");
+      body = JSON.stringify(o.body);
+    }
+    const res = await this.c.handle(this.shard, new Request(new URL(path, ORIGIN), { method: body === undefined ? "GET" : "POST", headers, ...(body === undefined ? {} : { body }), redirect: "manual" }));
+    for (const s of res.headers.getSetCookie()) {
+      const [pair] = s.split(";");
+      const at = pair!.indexOf("=");
+      const v = pair!.slice(at + 1);
+      if (v) this.jar.set(pair!.slice(0, at), v);
+      else this.jar.delete(pair!.slice(0, at));
+    }
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { status: res.status, headers: res.headers, text, json };
+  }
+}
+
+const providers: Array<Record<string, unknown>> = [];
+
+async function ssoCluster() {
+  const config = pluginsConfig({
+    plugins: [organization({ async sendInvitationEmail() {} }), sso({ defaultSSO: providers as never, saml: { allowIdpInitiated: true } })],
+  });
+  return cluster(2, { config, router: {}, withReferences: false });
+}
+
+/** A `defaultSSO` SAML provider (bound to `organizationId` when given) and the fake IdP that signs its responses. */
+async function samlParties(providerId: string, organizationId?: string) {
+  const mod = await import("samlify");
+  const samlify = (mod as unknown as { default?: typeof mod }).default ?? mod;
+  const acs = `${ORIGIN}/api/auth/sso/saml2/sp/acs/${providerId}`;
+  const spEntity = `${ORIGIN}/api/auth/sso/saml2/sp/metadata?providerId=${providerId}`;
+  providers.length = 0;
+  providers.push({
+    providerId,
+    domain: "corp.test",
+    ...(organizationId ? { organizationId } : {}),
+    samlConfig: { issuer: spEntity, entryPoint: SAML_ENTRY, cert: SAML_CERT, callbackUrl: "/home", idpMetadata: { entityID: SAML_IDP }, spMetadata: {}, wantAssertionsSigned: true },
+  });
+  const sp = samlify.ServiceProvider({ entityID: spEntity, assertionConsumerService: [{ Binding: samlify.Constants.namespace.binding.post, Location: acs }], wantAssertionsSigned: true });
+  const idp = samlify.IdentityProvider({ entityID: SAML_IDP, privateKey: SAML_KEY, signingCert: SAML_CERT, singleSignOnService: [{ Binding: samlify.Constants.namespace.binding.redirect, Location: SAML_ENTRY }] });
+  return { sp, idp, acs: new URL(acs).pathname };
+}
+
+describe("SSO on two Auth shards", () => {
+  it("SSO provisioning on another shard fails after the commit: 500 AuthRemoteUnavailable, user and account kept; a retry provisions", async () => {
+    const c = await ssoCluster();
+    const H = 1; // the ACS shard, where the new user is created
+    const O = 0; // the organization's
+    const owner = await c.call(O, "signUpEmail", { body: { email: "corp-owner@example.com", password: PASSWORD, name: "Owner" }, returnHeaders: true });
+    const cookie = owner.headers.getSetCookie().map((s: string) => s.split(";")[0]).join("; ");
+    const org = (await c.call(O, "createOrganization", { body: { name: "Corp", slug: "corp-sso-org" }, headers: new Headers({ cookie }) })) as { id: string };
+    expect(shardOf(org.id, 2)).toBe(O);
+    const providerId = "corp-saml-provisioned";
+    const { idp: idpEntity, sp, acs } = await samlParties(providerId, org.id);
+    // Both keys of the sign-in (the email, the SAML account: its NameID, here the email) are directory-local on H, so
+    // the sign-in's transaction reads only H; the provisioning on O runs after it, outside any transaction.
+    let email = "";
+    for (let i = 0; ; i++) {
+      email = `emp-${i}-${Math.random().toString(36).slice(2, 8)}@corp.test`;
+      if ((await c.dirOf("email", email)) === H && (await c.dirOf("account", `${providerId}\u001f${email}`)) === H) break;
+    }
+    const signIn = async () => {
+      const response = await idpEntity.createLoginResponse(sp, { extract: { request: { id: "" } } } as never, "post", { email });
+      return new Browser(c, H).req(acs, { form: { SAMLResponse: response.context } });
+    };
+
+    c.fault = (call) => (call.op === "remote" && call.to === O ? "loss" : undefined);
+    const failed = await signIn();
+    c.fault = () => undefined;
+    expect(failed.status, failed.text).toBe(500);
+    expect(failed.json).toMatchObject({ code: "AuthRemoteUnavailable" });
+    const users = c.shards[H]!.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, email) as Array<{ id: string }>;
+    expect(users).toHaveLength(1);
+    expect(c.shards[H]!.store.peek(`SELECT "userId" FROM "account" WHERE "providerId" = ? AND "accountId" = ?`, providerId, email)).toEqual([{ userId: users[0]!.id }]);
+    expect(c.shards[O]!.store.peek(`SELECT 1 FROM "member" WHERE "userId" = ?`, users[0]!.id)).toEqual([]);
+
+    const retried = await signIn();
+    expect(retried.status, retried.text).toBe(302);
+    expect(c.shards[O]!.store.peek(`SELECT "organizationId", "role" FROM "member" WHERE "userId" = ?`, users[0]!.id)).toEqual([{ organizationId: org.id, role: "member" }]);
+    expect(c.shards[H]!.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, email)).toEqual(users);
+  });
+
+  it("IdP-initiated SAML for an existing user homed on another shard is refused cleanly until c3b: nothing commits", async () => {
+    const c = await ssoCluster();
+    const H = 1;
+    const X = 0;
+    const email = `saml-${Math.random().toString(36).slice(2, 8)}@corp.test`;
+    const existing = await c.call(H, "signUpEmail", { body: { email, password: PASSWORD, name: "Existing" } });
+    const { idp: idpEntity, sp, acs } = await samlParties("corp-saml");
+    // IdP-initiated: no AuthnRequest, so no InResponseTo.
+    const response = await idpEntity.createLoginResponse(sp, { extract: { request: { id: "" } } } as never, "post", { email });
+    const tables = ["user", "account", "session"];
+    const count = (s: number) => tables.map((t) => c.shards[s]!.store.peek(`SELECT COUNT(*) AS n FROM "${t}"`)[0]!.n);
+    const before = [count(X), count(H)];
+    const done = await new Browser(c, X).req(acs, { form: { SAMLResponse: response.context } });
+    expect(done.status, done.text).toBe(500);
+    expect(done.json).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("#217 c3b") });
+    expect([count(X), count(H)]).toEqual(before);
+    expect(c.shards[H]!.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, email)).toEqual([{ id: existing.user.id }]);
+  });
+});

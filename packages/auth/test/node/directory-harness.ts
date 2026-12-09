@@ -376,6 +376,7 @@ export async function cluster(
           keys: () => dir!.keys,
           remote: (to, m) => viaRemote(self, to, m),
           reserve: ro.reserve ? (w, fn) => ro.reserve!(dir!)(w, fn) : (w, fn) => dir!.inRequest(w, fn),
+          reserved: (kind, key) => dir!.reserved(kind, key),
           ...(ro.classify ? { classify: ro.classify } : {}),
           ...(ro.onUserChange
             ? {

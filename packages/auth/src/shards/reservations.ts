@@ -215,6 +215,15 @@ export function createDirectory(h: DirectoryHost) {
         await end(s);
       }
     },
+    /**
+     * Whether the running request reserved this key (§4.2's pre-reservation, any outcome): its uniqueness is decided for
+     * the request, by the grant (no other home holds it) or the refusal, which the write's binding step enforces. The
+     * router answers the request's lookup of it from this shard (#217 c3a).
+     */
+    reserved(kind: string, key: string): boolean {
+      const s = scope.getStore();
+      return !!s && (s.got.has(kk(kind, key)) || s.pending.has(kk(kind, key)));
+    },
     /** The columns of `table` that hold a directory key (an update that sets none needs no check). */
     keyColumns(table: string): ReadonlySet<string> {
       return new Set(keys.filter((k) => k.table === table).flatMap((k) => k.columns));
