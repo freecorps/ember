@@ -1,0 +1,121 @@
+[2026-12-08T22:10:57.729Z] R-r1 cloudflare run rr1-9922bd: Worker ember-bench-rr1-9922bd, bucket ember-bench-rr1-9922bd, host ember-bench-rr1-9922bd.freecorps.com.br
+[2026-12-08T22:10:57.730Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:11:27.734Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:11:57.738Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:12:27.744Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:12:57.746Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:13:27.747Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:13:57.748Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:14:27.749Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:14:57.752Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:15:27.755Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:15:57.755Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:16:27.757Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:16:57.758Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:17:27.758Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:17:57.761Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:18:27.763Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:18:57.766Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:19:27.768Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:19:57.770Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:20:27.773Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:20:57.775Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:21:27.778Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:21:57.780Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:22:27.782Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:22:57.785Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:23:27.787Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:23:57.790Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:24:27.791Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:24:57.793Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:25:27.796Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:25:57.797Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:26:27.799Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:26:57.801Z] heavy lock held by pid 37079; retrying in 30 s
+[2026-12-08T22:27:27.804Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:27:57.812Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:28:27.829Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:28:57.835Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:29:27.841Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:29:57.846Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:30:27.850Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:30:57.850Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:31:27.852Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:31:57.854Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:32:27.855Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:32:57.858Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:33:27.861Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:33:57.863Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:34:27.866Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:34:57.866Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:35:27.867Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:35:57.870Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:36:27.872Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:36:57.874Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:37:27.877Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:37:57.877Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:38:27.880Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:38:57.882Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:39:27.884Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:39:57.887Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:40:27.889Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:40:57.891Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:41:27.894Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:41:57.896Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:42:27.899Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:42:57.901Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:43:27.903Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:43:57.905Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:44:27.908Z] heavy lock held by pid 37092; retrying in 30 s
+[2026-12-08T22:44:57.910Z] heavy lock held by pid 50601; retrying in 30 s
+[2026-12-08T22:45:27.912Z] heavy lock held by pid 63701; retrying in 30 s
+[2026-12-08T22:45:57.914Z] heavy lock held by pid 83528; retrying in 30 s
+[2026-12-08T22:46:27.918Z] heavy lock taken (pid 42376)
+[2026-12-08T22:46:39.253Z] preflight: ember-bench-rr1-9922bd.freecorps.com.br is free (72 DNS records in the zone); account totals {"workers":27,"r2Buckets":9,"doNamespaces":17,"queues":6,"d1":6}
+[2026-12-08T22:46:40.594Z] created R2 bucket ember-bench-rr1-9922bd
+[2026-12-08T22:46:42.044Z] created Worker ember-bench-rr1-9922bd
+[2026-12-08T22:46:44.082Z] workers.dev healthy after 107 ms (entry colo VCP)
+[2026-12-08T22:46:47.778Z] created Custom Domain ember-bench-rr1-9922bd.freecorps.com.br
+[2026-12-08T22:46:48.724Z] DNS records that appeared after the attach: [{"name":"ember-bench-rr1-9922bd.freecorps.com.br","type":"AAAA"}]
+[2026-12-08T22:46:56.080Z] custom domain healthy after 7355 ms (entry colo VCP)
+[2026-12-08T22:47:02.990Z] probes custom: Cache API in a DO WORKS {"doColos":["MIA","EWR","ORD"],"doPutOk":true,"doPutError":null,"doSameRequest":true,"doAcrossRequests":true,"doAcrossInstances":6,"doAcrossInstancesOf":12,"doSameColoInstances":6,"doSameColoHits":6,"doOtherColoHits":0,"putColo":"MIA","entryColo":"VCP","doAcrossInstancesIsolates":12,"probeAIsolate":"88662b40","entryPutOk":true,"entrySameRequest":true,"entrySeesDoEntry":false,"doSeesEntryEntry":false}
+[2026-12-08T22:47:05.363Z] probes workersDev: Cache API in a DO WORKS {"doColos":["MIA","EWR","ORD"],"doPutOk":true,"doPutError":null,"doSameRequest":true,"doAcrossRequests":true,"doAcrossInstances":6,"doAcrossInstancesOf":12,"doSameColoInstances":6,"doSameColoHits":6,"doOtherColoHits":0,"putColo":"MIA","entryColo":"VCP","doAcrossInstancesIsolates":12,"probeAIsolate":"88662b40","entryPutOk":true,"entrySameRequest":true,"entrySeesDoEntry":false,"doSeesEntryEntry":false}
+[2026-12-08T22:47:14.789Z] c4 custom staggered #0: R2 GETs 6 (in TTL; 6 all), colos 3, isolates 88, max/colo 3, after the fill 0 (max/colo 0), max/isolate 1, start spread 2420 ms, sources {"r2":6,"cache":82,"memo":12}, per colo {"MIA":"1/47 fill 191 ms, after 0/46","EWR":"3/32 fill 80 ms, after 0/29","ORD":"2/21 fill 107 ms, after 0/19"}, errors 0, outside TTL 0
+[2026-12-08T22:47:18.954Z] c4 custom staggered #1: R2 GETs 9 (in TTL; 9 all), colos 3, isolates 88, max/colo 5, after the fill 0 (max/colo 0), max/isolate 1, start spread 2378 ms, sources {"r2":9,"cache":79,"memo":12}, per colo {"MIA":"1/47 fill 196 ms, after 0/46","EWR":"5/32 fill 86 ms, after 0/27","ORD":"3/21 fill 94 ms, after 0/18"}, errors 0, outside TTL 0
+[2026-12-08T22:47:23.048Z] c4 custom staggered #2: R2 GETs 5 (in TTL; 5 all), colos 3, isolates 88, max/colo 3, after the fill 0 (max/colo 0), max/isolate 1, start spread 2325 ms, sources {"r2":5,"cache":83,"memo":12}, per colo {"MIA":"1/47 fill 136 ms, after 0/46","EWR":"1/32 fill 65 ms, after 0/30","ORD":"3/21 fill 107 ms, after 0/18"}, errors 0, outside TTL 0
+[2026-12-08T22:47:27.511Z] c4 custom staggered #3: R2 GETs 6 (in TTL; 6 all), colos 3, isolates 88, max/colo 3, after the fill 0 (max/colo 0), max/isolate 1, start spread 2319 ms, sources {"r2":6,"cache":82,"memo":12}, per colo {"MIA":"1/47 fill 159 ms, after 0/46","ORD":"3/21 fill 157 ms, after 0/18","EWR":"2/32 fill 54 ms, after 0/30"}, errors 0, outside TTL 0
+[2026-12-08T22:47:31.984Z] c4 custom staggered #4: R2 GETs 6 (in TTL; 6 all), colos 3, isolates 88, max/colo 3, after the fill 0 (max/colo 0), max/isolate 1, start spread 2285 ms, sources {"r2":6,"cache":82,"memo":12}, per colo {"MIA":"1/47 fill 146 ms, after 0/46","EWR":"2/32 fill 68 ms, after 0/30","ORD":"3/21 fill 146 ms, after 0/18"}, errors 0, outside TTL 0
+[2026-12-08T22:47:33.963Z] c4 custom burst #0: R2 GETs 88 (in TTL; 88 all), colos 3, isolates 88, max/colo 40, after the fill 0 (max/colo 0), max/isolate 1, start spread 54 ms, sources {"r2":88,"inflight":12}, per colo {"MIA":"40/47 fill 109 ms, after 0/0","EWR":"28/32 fill 64 ms, after 0/0","ORD":"20/21 fill 97 ms, after 0/0"}, errors 0, outside TTL 0
+[2026-12-08T22:47:36.479Z] c4 custom burst #1: R2 GETs 88 (in TTL; 88 all), colos 3, isolates 88, max/colo 40, after the fill 0 (max/colo 0), max/isolate 1, start spread 36 ms, sources {"r2":88,"inflight":12}, per colo {"MIA":"40/47 fill 138 ms, after 0/0","EWR":"28/32 fill 68 ms, after 0/0","ORD":"20/21 fill 77 ms, after 0/0"}, errors 0, outside TTL 0
+[2026-12-08T22:47:38.419Z] c4 custom burst #2: R2 GETs 88 (in TTL; 88 all), colos 3, isolates 88, max/colo 40, after the fill 0 (max/colo 0), max/isolate 1, start spread 38 ms, sources {"r2":88,"inflight":12}, per colo {"MIA":"40/47 fill 92 ms, after 0/0","EWR":"28/32 fill 58 ms, after 0/0","ORD":"20/21 fill 87 ms, after 0/0"}, errors 0, outside TTL 0
+[2026-12-08T22:47:40.450Z] c4 custom burst #3: R2 GETs 88 (in TTL; 88 all), colos 3, isolates 88, max/colo 40, after the fill 0 (max/colo 0), max/isolate 1, start spread 46 ms, sources {"r2":88,"inflight":12}, per colo {"MIA":"40/47 fill 122 ms, after 0/0","ORD":"20/21 fill 94 ms, after 0/0","EWR":"28/32 fill 41 ms, after 0/0"}, errors 0, outside TTL 0
+[2026-12-08T22:47:42.883Z] c4 custom burst #4: R2 GETs 88 (in TTL; 88 all), colos 3, isolates 88, max/colo 40, after the fill 0 (max/colo 0), max/isolate 1, start spread 41 ms, sources {"r2":88,"inflight":12}, per colo {"MIA":"40/47 fill 129 ms, after 0/0","EWR":"28/32 fill 60 ms, after 0/0","ORD":"20/21 fill 77 ms, after 0/0"}, errors 0, outside TTL 0
+[2026-12-08T22:47:47.292Z] c4 custom memo-only staggered #0: R2 GETs 88, isolates 88, max/isolate 1
+[2026-12-08T22:47:51.444Z] c4 custom memo-only staggered #1: R2 GETs 88, isolates 88, max/isolate 1
+[2026-12-08T22:47:53.436Z] c4 custom memo-only burst #0: R2 GETs 88, isolates 88, max/isolate 1
+[2026-12-08T22:47:55.357Z] c4 custom memo-only burst #1: R2 GETs 88, isolates 88, max/isolate 1
+[2026-12-08T22:48:02.588Z] c4 custom expiry: after headTtl [{"source":"r2","stale":false,"ageMs":84},{"source":"r2","stale":false,"ageMs":120},{"source":"r2","stale":false,"ageMs":102}]
+[2026-12-08T22:48:10.088Z] c4 workersDev staggered #0: R2 GETs 6 (in TTL; 6 all), colos 3, isolates 88, max/colo 3, after the fill 0 (max/colo 0), max/isolate 1, start spread 2398 ms, sources {"r2":6,"cache":82,"memo":12}, per colo {"MIA":"1/47 fill 220 ms, after 0/46","EWR":"3/32 fill 78 ms, after 0/29","ORD":"2/21 fill 126 ms, after 0/19"}, errors 0, outside TTL 0
+[2026-12-08T22:48:14.134Z] c4 workersDev staggered #1: R2 GETs 9 (in TTL; 9 all), colos 3, isolates 88, max/colo 5, after the fill 0 (max/colo 0), max/isolate 1, start spread 2337 ms, sources {"r2":9,"cache":79,"memo":12}, per colo {"MIA":"1/47 fill 174 ms, after 0/46","EWR":"5/32 fill 60 ms, after 0/27","ORD":"3/21 fill 121 ms, after 0/18"}, errors 0, outside TTL 0
+[2026-12-08T22:48:18.360Z] c4 workersDev staggered #2: R2 GETs 5 (in TTL; 5 all), colos 3, isolates 88, max/colo 3, after the fill 0 (max/colo 0), max/isolate 1, start spread 2550 ms, sources {"r2":5,"cache":83,"memo":12}, per colo {"MIA":"1/47 fill 146 ms, after 0/46","EWR":"1/32 fill 60 ms, after 0/31","ORD":"3/21 fill 96 ms, after 0/18"}, errors 0, outside TTL 0
+[2026-12-08T22:48:22.433Z] c4 workersDev staggered #3: R2 GETs 7 (in TTL; 7 all), colos 3, isolates 88, max/colo 4, after the fill 0 (max/colo 0), max/isolate 1, start spread 2351 ms, sources {"r2":7,"cache":81,"memo":12}, per colo {"MIA":"1/47 fill 173 ms, after 0/46","ORD":"2/21 fill 132 ms, after 0/18","EWR":"4/32 fill 84 ms, after 0/28"}, errors 0, outside TTL 0
+[2026-12-08T22:48:26.389Z] c4 workersDev staggered #4: R2 GETs 7 (in TTL; 7 all), colos 3, isolates 88, max/colo 3, after the fill 0 (max/colo 0), max/isolate 1, start spread 2286 ms, sources {"r2":7,"cache":81,"memo":12}, per colo {"MIA":"1/47 fill 148 ms, after 0/46","EWR":"3/32 fill 102 ms, after 0/29","ORD":"3/21 fill 100 ms, after 0/18"}, errors 0, outside TTL 0
+[2026-12-08T22:48:28.379Z] c4 workersDev burst #0: R2 GETs 79 (in TTL; 79 all), colos 3, isolates 88, max/colo 37, after the fill 0 (max/colo 0), max/isolate 1, start spread 237 ms, sources {"r2":79,"cache":9,"inflight":10,"memo":2}, per colo {"MIA":"37/47 fill 107 ms, after 0/4","EWR":"23/32 fill 95 ms, after 0/6","ORD":"19/21 fill 79 ms, after 0/1"}, errors 0, outside TTL 0
+[2026-12-08T22:48:30.276Z] c4 workersDev burst #1: R2 GETs 88 (in TTL; 88 all), colos 3, isolates 88, max/colo 40, after the fill 0 (max/colo 0), max/isolate 1, start spread 38 ms, sources {"r2":88,"inflight":12}, per colo {"MIA":"40/47 fill 105 ms, after 0/0","EWR":"28/32 fill 74 ms, after 0/0","ORD":"20/21 fill 90 ms, after 0/0"}, errors 0, outside TTL 0
+[2026-12-08T22:48:32.538Z] c4 workersDev burst #2: R2 GETs 88 (in TTL; 88 all), colos 3, isolates 88, max/colo 40, after the fill 0 (max/colo 0), max/isolate 1, start spread 31 ms, sources {"r2":88,"inflight":12}, per colo {"MIA":"40/47 fill 115 ms, after 0/0","EWR":"28/32 fill 58 ms, after 0/0","ORD":"20/21 fill 104 ms, after 0/0"}, errors 0, outside TTL 0
+[2026-12-08T22:48:34.463Z] c4 workersDev burst #3: R2 GETs 88 (in TTL; 88 all), colos 3, isolates 88, max/colo 40, after the fill 0 (max/colo 0), max/isolate 1, start spread 27 ms, sources {"r2":88,"inflight":12}, per colo {"MIA":"40/47 fill 111 ms, after 0/0","ORD":"20/21 fill 96 ms, after 0/0","EWR":"28/32 fill 71 ms, after 0/0"}, errors 0, outside TTL 0
+[2026-12-08T22:48:36.418Z] c4 workersDev burst #4: R2 GETs 88 (in TTL; 88 all), colos 3, isolates 88, max/colo 40, after the fill 0 (max/colo 0), max/isolate 1, start spread 30 ms, sources {"r2":88,"inflight":12}, per colo {"MIA":"40/47 fill 152 ms, after 0/0","EWR":"28/32 fill 140 ms, after 0/0","ORD":"20/21 fill 92 ms, after 0/0"}, errors 0, outside TTL 0
+[2026-12-08T22:48:43.920Z] c4 workersDev expiry: after headTtl [{"source":"r2","stale":false,"ageMs":97},{"source":"r2","stale":false,"ageMs":140},{"source":"r2","stale":false,"ageMs":119}]
+[2026-12-08T22:49:01.233Z] isolates: 1000 DOs pinged on 498 isolates, colos ["MIA","IAD","EWR","ORD"]; idle 180000 ms
+[2026-12-08T22:52:04.367Z] isolates after idle: {"dos":1000,"idleMs":180000,"isolatesBefore":498,"isolatesAfter":496,"isolatesReused":159,"dosPerIsolate":{"min":1,"median":2,"max":8},"memoOnlyR2Gets":496,"activationWindowMs":2420,"readsWithinTtlOfFirst":1000,"r2GetsPerIsolate":{"1":496},"dosPerIsolateHistogram":{"1":218,"2":152,"3":73,"4":27,"5":12,"6":9,"7":3,"8":2},"isolatesPerColo":{"MIA":201,"IAD":72,"EWR":174,"ORD":49},"maxR2PerIsolate":1,"colos":{"MIA":{"reads":410,"r2Gets":201,"isolates":201,"fillMs":103,"afterFillReads":368,"afterFillR2Gets":163,"duringFillR2Gets":38},"IAD":{"reads":102,"r2Gets":72,"isolates":72,"fillMs":47,"afterFillReads":98,"afterFillR2Gets":68,"duringFillR2Gets":4},"EWR":{"reads":427,"r2Gets":174,"isolates":174,"fillMs":72,"afterFillReads":389,"afterFillR2Gets":138,"duringFillR2Gets":36},"ORD":{"reads":61,"r2Gets":49,"isolates":49,"fillMs":73,"afterFillReads":48,"afterFillR2Gets":37,"duringFillR2Gets":12}},"errors":0,"errorSamples":[],"sources":{"r2":496,"inflight":74,"memo":430}}
+[2026-12-08T22:52:07.172Z] teardown wipe objects through the Worker: ok {"ok":true,"deleted":27}
+[2026-12-08T22:52:09.022Z] teardown detach the Custom Domain: ok {"detached":1}
+[2026-12-08T22:52:10.160Z] teardown the bench DNS record is gone: ok {"gone":true,"waitedMs":0}
+[2026-12-08T22:52:11.224Z] teardown delete the Worker: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T22:52:12.291Z] teardown delete the R2 bucket: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T22:52:18.520Z] teardown verify by listing: ok {"left":[]}
+[2026-12-08T22:52:18.520Z] teardown verified: no Worker, DO namespace, R2 bucket, Custom Domain or DNS record of this run remains; the DNS listing matches the one before
+[2026-12-08T22:52:18.531Z] VERDICT: Cache API in DOs: yes on custom domain, yes on workers.dev; C4 per colo: met; slice 2 uses D-r8 as written: the Cache API entry by read time, the isolate memo and single-flight.
+[2026-12-08T22:52:18.537Z] analytics: waiting 2 minutes for R2 and DO analytics to land
+[2026-12-08T22:56:21.364Z] analytics: {"window":{"start":"2026-12-08T22:09:57.729Z","end":"2026-12-08T22:53:18.520Z"},"workerCountedGets":1795,"r2":{"settled":true,"byObject":true,"getObjectTotal":1795,"putObjectTotal":27,"perKey":"27 keys","mismatches":17},"durableObjects":[{"colo":"MIA","requests":149,"errors":0},{"colo":"EWR","requests":87,"errors":0},{"colo":"IAD","requests":8,"errors":0},{"colo":"ORD","requests":51,"errors":0}],"durableObjectsBilled":{"rowsWritten":0,"rowsRead":0,"cpuMs":229}}
+[2026-12-08T22:56:21.381Z] exit 0

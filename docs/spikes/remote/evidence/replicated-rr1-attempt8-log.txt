@@ -1,0 +1,64 @@
+[2026-12-08T21:37:01.511Z] R-r1 cloudflare run rr1-70c6e7: Worker ember-bench-rr1-70c6e7, bucket ember-bench-rr1-70c6e7, host ember-bench-rr1-70c6e7.freecorps.com.br
+[2026-12-08T21:37:01.512Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:37:31.514Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:38:01.517Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:38:31.520Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:39:01.523Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:39:31.525Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:40:01.528Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:40:31.530Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:41:01.533Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:41:31.536Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:42:01.539Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:42:31.540Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:43:01.542Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:43:31.545Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:44:01.547Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:44:31.549Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:45:01.551Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:45:31.553Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:46:01.554Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:46:31.555Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:47:01.558Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:47:31.559Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:48:01.561Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:48:31.564Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:49:01.565Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:49:31.567Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:50:01.571Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:50:31.571Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:51:01.574Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:51:31.576Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:52:01.577Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:52:31.579Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:53:01.582Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:53:31.582Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:54:01.585Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:54:31.587Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:55:01.590Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:55:31.592Z] heavy lock held by pid 86515; retrying in 30 s
+[2026-12-08T21:56:01.594Z] heavy lock held by pid 2019; retrying in 30 s
+[2026-12-08T21:56:31.597Z] heavy lock held by pid 2019; retrying in 30 s
+[2026-12-08T21:57:01.599Z] heavy lock held by pid 2019; retrying in 30 s
+[2026-12-08T21:57:31.602Z] heavy lock held by pid 2019; retrying in 30 s
+[2026-12-08T21:58:01.604Z] heavy lock held by pid 2019; retrying in 30 s
+[2026-12-08T21:58:31.606Z] heavy lock held by pid 2019; retrying in 30 s
+[2026-12-08T21:59:01.609Z] heavy lock held by pid 2019; retrying in 30 s
+[2026-12-08T21:59:31.611Z] heavy lock held by pid 2019; retrying in 30 s
+[2026-12-08T22:00:01.613Z] heavy lock held by pid 13820; retrying in 30 s
+[2026-12-08T22:00:31.614Z] heavy lock held by pid 13820; retrying in 30 s
+[2026-12-08T22:01:01.616Z] heavy lock held by pid 13820; retrying in 30 s
+[2026-12-08T22:01:31.617Z] heavy lock held by pid 13718; retrying in 30 s
+[2026-12-08T22:02:01.618Z] heavy lock held by pid 91314; retrying in 30 s
+[2026-12-08T22:02:31.622Z] heavy lock taken (pid 855)
+[2026-12-08T22:02:32.282Z] FAILED: CloudflareApiError: GET /zones?name=freecorps.com.br&account.id=<redacted> → 403: [9109] Invalid access token
+    at call (<path>
+    at async zone (<path>
+[2026-12-08T22:02:37.238Z] teardown delete the Worker: ok {"ok":false,"detail":"404 [{\"code\":10007,\"message\":\"This Worker does not exist on your account.\"}]"}
+[2026-12-08T22:02:38.147Z] teardown delete the R2 bucket: ok {"ok":false,"detail":"404 [{\"code\":10006,\"message\":\"The specified bucket does not exist.\"}]"}
+[2026-12-08T22:02:42.658Z] teardown verify by listing: ok {"left":[]}
+[2026-12-08T22:02:42.658Z] teardown verified: no Worker, DO namespace, R2 bucket, Custom Domain or DNS record of this run remains; the DNS listing matches the one before
+[2026-12-08T22:02:42.661Z] VERDICT: Cache API in DOs: unmeasured on custom domain, unmeasured on workers.dev; C4 per colo: unmeasured; slice 2 uses the isolate memo and single-flight only, with the Worker-entry fallback F11 (#347).
+[2026-12-08T22:02:42.661Z] analytics: waiting 2 minutes for R2 and DO analytics to land
+[2026-12-08T22:05:12.672Z] analytics: {"window":{"start":"2026-12-08T21:36:01.511Z","end":"2026-12-08T22:03:42.658Z"},"workerCountedGets":0,"r2":{"error":"getaddrinfo ENOTFOUND api.cloudflare.com"}}
+[2026-12-08T22:05:12.675Z] exit 1

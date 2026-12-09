@@ -1,0 +1,50 @@
+[2026-12-08T20:07:56.264Z] R-r1 cloudflare run rr1-c58a08: Worker ember-bench-rr1-c58a08, bucket ember-bench-rr1-c58a08, host ember-bench-rr1-c58a08.freecorps.com.br
+[2026-12-08T20:07:56.267Z] heavy lock taken (pid 74561)
+[2026-12-08T20:08:05.043Z] preflight: ember-bench-rr1-c58a08.freecorps.com.br is free (72 DNS records in the zone); account totals {"workers":27,"r2Buckets":9,"doNamespaces":17,"queues":6,"d1":6}
+[2026-12-08T20:08:06.806Z] created R2 bucket ember-bench-rr1-c58a08
+[2026-12-08T20:08:08.654Z] created Worker ember-bench-rr1-c58a08
+[2026-12-08T20:08:25.978Z] workers.dev healthy after 15294 ms (entry colo VCP)
+[2026-12-08T20:08:29.934Z] created Custom Domain ember-bench-rr1-c58a08.freecorps.com.br
+[2026-12-08T20:08:30.829Z] DNS records that appeared after the attach: [{"name":"ember-bench-rr1-c58a08.freecorps.com.br","type":"AAAA"}]
+[2026-12-08T20:08:38.150Z] custom domain healthy after 7320 ms (entry colo VCP)
+[2026-12-08T20:08:48.583Z] probes custom: Cache API in a DO does not work {"doColos":["MIA","EWR","ORD"],"doPutOk":true,"doPutError":null,"doSameRequest":true,"doAcrossRequests":true,"doAcrossInstances":2,"doAcrossInstancesOf":5,"doAcrossInstancesIsolates":5,"probeAIsolate":"d5739679","entryPutOk":true,"entrySameRequest":true,"entrySeesDoEntry":false,"doSeesEntryEntry":false}
+[2026-12-08T20:08:50.037Z] probes workersDev: Cache API in a DO does not work {"doColos":["MIA","EWR","ORD"],"doPutOk":true,"doPutError":null,"doSameRequest":true,"doAcrossRequests":true,"doAcrossInstances":2,"doAcrossInstancesOf":5,"doAcrossInstancesIsolates":5,"probeAIsolate":"d5739679","entryPutOk":true,"entrySameRequest":true,"entrySeesDoEntry":false,"doSeesEntryEntry":false}
+[2026-12-08T20:09:03.632Z] c4 custom staggered #0: R2 GETs 9 (in TTL; 9 all), colos 3, isolates 88, max/colo 5, max/isolate 1, sources {"r2":9,"cache":79,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:09:10.660Z] c4 custom staggered #1: R2 GETs 8 (in TTL; 8 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":8,"cache":80,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:09:17.542Z] c4 custom staggered #2: R2 GETs 11 (in TTL; 11 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":11,"cache":77,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:09:24.489Z] c4 custom staggered #3: R2 GETs 10 (in TTL; 10 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":10,"cache":78,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:09:30.941Z] c4 custom staggered #4: R2 GETs 7 (in TTL; 7 all), colos 3, isolates 88, max/colo 3, max/isolate 1, sources {"r2":7,"cache":81,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:09:37.225Z] c4 custom burst #0: R2 GETs 10 (in TTL; 10 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":10,"cache":78,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:09:43.667Z] c4 custom burst #1: R2 GETs 14 (in TTL; 14 all), colos 3, isolates 88, max/colo 6, max/isolate 1, sources {"r2":14,"cache":74,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:09:50.307Z] c4 custom burst #2: R2 GETs 10 (in TTL; 10 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":10,"cache":78,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:09:56.571Z] c4 custom burst #3: R2 GETs 12 (in TTL; 12 all), colos 3, isolates 88, max/colo 6, max/isolate 1, sources {"r2":12,"cache":76,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:10:02.694Z] c4 custom burst #4: R2 GETs 13 (in TTL; 13 all), colos 3, isolates 88, max/colo 8, max/isolate 1, sources {"r2":13,"cache":75,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:10:09.313Z] c4 custom memo-only staggered #0: R2 GETs 88, isolates 88, max/isolate 1
+[2026-12-08T20:10:15.792Z] c4 custom memo-only staggered #1: R2 GETs 88, isolates 88, max/isolate 1
+[2026-12-08T20:10:22.306Z] c4 custom memo-only burst #0: R2 GETs 88, isolates 88, max/isolate 1
+[2026-12-08T20:10:28.502Z] c4 custom memo-only burst #1: R2 GETs 88, isolates 88, max/isolate 1
+[2026-12-08T20:10:39.233Z] c4 custom expiry: after headTtl [{"source":"r2","stale":false,"ageMs":137},{"source":"r2","stale":false,"ageMs":130},{"source":"cache","stale":false,"ageMs":326}]
+[2026-12-08T20:10:48.374Z] c4 workersDev staggered #0: R2 GETs 7 (in TTL; 7 all), colos 3, isolates 88, max/colo 3, max/isolate 1, sources {"r2":7,"cache":81,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:10:52.555Z] c4 workersDev staggered #1: R2 GETs 9 (in TTL; 9 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":9,"cache":79,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:10:56.730Z] c4 workersDev staggered #2: R2 GETs 8 (in TTL; 8 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":8,"cache":80,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:11:00.922Z] c4 workersDev staggered #3: R2 GETs 8 (in TTL; 8 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":8,"cache":80,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:11:05.570Z] c4 workersDev staggered #4: R2 GETs 5 (in TTL; 5 all), colos 3, isolates 88, max/colo 3, max/isolate 1, sources {"r2":5,"cache":83,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:11:10.874Z] c4 workersDev burst #0: R2 GETs 9 (in TTL; 9 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":9,"cache":79,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:11:14.864Z] c4 workersDev burst #1: R2 GETs 14 (in TTL; 14 all), colos 3, isolates 88, max/colo 7, max/isolate 1, sources {"r2":14,"cache":74,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:11:18.984Z] c4 workersDev burst #2: R2 GETs 9 (in TTL; 9 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":9,"cache":79,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:11:22.723Z] c4 workersDev burst #3: R2 GETs 13 (in TTL; 13 all), colos 3, isolates 88, max/colo 6, max/isolate 1, sources {"r2":13,"cache":75,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:11:26.489Z] c4 workersDev burst #4: R2 GETs 8 (in TTL; 8 all), colos 3, isolates 88, max/colo 4, max/isolate 1, sources {"r2":8,"cache":80,"memo":12}, errors 0, outside TTL 0
+[2026-12-08T20:11:33.910Z] c4 workersDev expiry: after headTtl [{"source":"r2","stale":false,"ageMs":129},{"source":"r2","stale":false,"ageMs":146},{"source":"cache","stale":false,"ageMs":296}]
+[2026-12-08T20:11:54.167Z] isolates: 1000 DOs pinged on 473 isolates, colos ["EWR","MIA","ORD"]; idle 180000 ms
+[2026-12-08T20:15:06.397Z] isolates after idle: {"dos":1000,"idleMs":180000,"isolatesBefore":473,"isolatesAfter":467,"isolatesReused":204,"dosPerIsolate":{"min":1,"median":1,"max":5},"memoOnlyR2Gets":674,"maxR2PerIsolate":1,"colos":{"EWR":{"reads":138,"r2Gets":87,"isolates":87},"MIA":{"reads":173,"r2Gets":131,"isolates":131},"ORD":{"reads":73,"r2Gets":53,"isolates":53}},"errors":0,"errorSamples":[],"sources":{"r2":674,"memo":317,"inflight":9}}
+[2026-12-08T20:15:10.537Z] teardown wipe objects through the Worker: ok {"ok":true,"deleted":27}
+[2026-12-08T20:15:13.681Z] teardown detach the Custom Domain: ok {"detached":1}
+[2026-12-08T20:15:15.435Z] teardown the bench DNS record is gone: ok {"gone":true,"waitedMs":0}
+[2026-12-08T20:15:17.356Z] teardown delete the Worker: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T20:15:18.816Z] teardown delete the R2 bucket: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T20:15:25.542Z] teardown verify by listing: ok {"left":[]}
+[2026-12-08T20:15:25.542Z] teardown verified: no Worker, DO namespace, R2 bucket, Custom Domain or DNS record of this run remains; the DNS listing matches the one before
+[2026-12-08T20:15:25.545Z] VERDICT: Cache API in DOs: no on custom domain, no on workers.dev; C4 per colo: not met; slice 2 uses the isolate memo and single-flight only, with the Worker-entry fallback F11 (#347).
+[2026-12-08T20:15:25.547Z] analytics: waiting 2 minutes for R2 and DO analytics to land
+[2026-12-08T20:27:34.556Z] analytics: {"window":{"start":"2026-12-08T20:06:56.264Z","end":"2026-12-08T20:16:25.542Z"},"workerCountedGets":1228,"r2":{"settled":false,"byObject":true,"getObjectTotal":1226,"putObjectTotal":29,"perKey":"27 keys","mismatches":3},"durableObjects":[{"colo":"MIA","requests":686,"errors":0},{"colo":"EWR","requests":673,"errors":0},{"colo":"ORD","requests":322,"errors":0}],"durableObjectsBilled":{"rowsWritten":0,"rowsRead":0,"cpuMs":1312}}
+[2026-12-08T20:27:34.566Z] exit 0

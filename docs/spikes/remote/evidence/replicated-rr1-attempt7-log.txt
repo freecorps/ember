@@ -1,0 +1,54 @@
+[2026-12-08T21:16:23.808Z] R-r1 cloudflare run rr1-f22be3: Worker ember-bench-rr1-f22be3, bucket ember-bench-rr1-f22be3, host ember-bench-rr1-f22be3.freecorps.com.br
+[2026-12-08T21:16:23.808Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:16:53.811Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:17:23.814Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:17:53.818Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:18:23.820Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:18:53.822Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:19:23.825Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:19:53.827Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:20:23.828Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:20:53.829Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:21:23.832Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:21:53.835Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:22:23.837Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:22:53.840Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:23:23.840Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:23:53.842Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:24:23.846Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:24:53.847Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:25:23.849Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:25:53.851Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:26:23.854Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:26:53.855Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:27:23.857Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:27:53.859Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:28:23.862Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:28:53.864Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:29:23.867Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:29:53.869Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:30:23.871Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:30:53.874Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:31:23.875Z] heavy lock held by pid 88227; retrying in 30 s
+[2026-12-08T21:31:53.878Z] heavy lock taken (pid 98429)
+[2026-12-08T21:32:03.405Z] preflight: ember-bench-rr1-f22be3.freecorps.com.br is free (72 DNS records in the zone); account totals {"workers":27,"r2Buckets":9,"doNamespaces":17,"queues":6,"d1":6}
+[2026-12-08T21:32:05.286Z] created R2 bucket ember-bench-rr1-f22be3
+[2026-12-08T21:32:06.823Z] created Worker ember-bench-rr1-f22be3
+[2026-12-08T21:32:08.817Z] workers.dev healthy after 142 ms (entry colo VCP)
+[2026-12-08T21:32:12.760Z] created Custom Domain ember-bench-rr1-f22be3.freecorps.com.br
+[2026-12-08T21:32:13.712Z] DNS records that appeared after the attach: [{"name":"ember-bench-rr1-f22be3.freecorps.com.br","type":"AAAA"}]
+[2026-12-08T21:32:21.241Z] custom domain healthy after 7529 ms (entry colo VCP)
+[2026-12-08T21:32:21.899Z] FAILED: Error: POST /drive: 500 {"error":"Error: internal error; reference = bo9gk0rvha3b1rbj1jm4k4af\n    at async drive (rr1.js:249:25)\n    at async Object.fetch (rr1.js:273:50)"}
+    at post (<path>
+    at processTicksAndRejections (native:7:39)
+[2026-12-08T21:32:24.172Z] teardown wipe objects through the Worker: ok {"ok":true,"deleted":0}
+[2026-12-08T21:32:26.048Z] teardown detach the Custom Domain: ok {"detached":1}
+[2026-12-08T21:32:27.048Z] teardown the bench DNS record is gone: ok {"gone":true,"waitedMs":0}
+[2026-12-08T21:32:28.132Z] teardown delete the Worker: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T21:32:29.044Z] teardown delete the R2 bucket: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T21:32:35.855Z] teardown verify by listing: ok {"left":[]}
+[2026-12-08T21:32:35.855Z] teardown verified: no Worker, DO namespace, R2 bucket, Custom Domain or DNS record of this run remains; the DNS listing matches the one before
+[2026-12-08T21:32:35.856Z] VERDICT: Cache API in DOs: unmeasured on custom domain, unmeasured on workers.dev; C4 per colo: unmeasured; slice 2 uses the isolate memo and single-flight only, with the Worker-entry fallback F11 (#347).
+[2026-12-08T21:32:35.857Z] analytics: waiting 2 minutes for R2 and DO analytics to land
+[2026-12-08T21:35:38.056Z] analytics: {"window":{"start":"2026-12-08T21:15:23.808Z","end":"2026-12-08T21:33:35.855Z"},"workerCountedGets":0,"r2":{"settled":true,"byObject":true,"getObjectTotal":0,"putObjectTotal":0,"perKey":"0 keys","mismatches":0},"durableObjects":[],"durableObjectsBilled":{"rowsWritten":0,"rowsRead":0,"cpuMs":0}}
+[2026-12-08T21:35:38.060Z] exit 1

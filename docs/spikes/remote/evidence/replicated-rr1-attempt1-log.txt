@@ -1,0 +1,22 @@
+[2026-12-08T19:52:22.977Z] R-r1 cloudflare run rr1-8f284b: Worker ember-bench-rr1-8f284b, bucket ember-bench-rr1-8f284b, host ember-bench-rr1-8f284b.freecorps.com.br
+[2026-12-08T19:52:22.979Z] heavy lock taken (pid 58739)
+[2026-12-08T19:52:30.635Z] preflight: ember-bench-rr1-8f284b.freecorps.com.br is free (72 DNS records in the zone); account totals {"workers":27,"r2Buckets":9,"doNamespaces":17,"queues":6,"d1":6}
+[2026-12-08T19:52:32.085Z] created R2 bucket ember-bench-rr1-8f284b
+[2026-12-08T19:52:33.699Z] created Worker ember-bench-rr1-8f284b
+[2026-12-08T19:52:36.348Z] workers.dev healthy after 447 ms (entry colo VCP)
+[2026-12-08T19:52:40.024Z] created Custom Domain ember-bench-rr1-8f284b.freecorps.com.br
+[2026-12-08T19:52:40.974Z] DNS records that appeared after the attach: [{"name":"ember-bench-rr1-8f284b.freecorps.com.br","type":"AAAA"}]
+[2026-12-08T20:02:41.611Z] FAILED: Error: custom domain not healthy after 600000 ms (getaddrinfo ENOTFOUND ember-bench-rr1-8f284b.freecorps.com.br)
+    at waitHealthy (<path>
+    at async deployAll (<path>
+[2026-12-08T20:02:43.562Z] teardown wipe objects through the Worker: ok {"ok":true,"deleted":0}
+[2026-12-08T20:02:44.749Z] teardown detach the Custom Domain: FAILED DELETE /workers/domains/<id> → 204: [0] 
+[2026-12-08T20:02:45.986Z] teardown the bench DNS record is gone: ok {"gone":true,"waitedMs":0}
+[2026-12-08T20:02:46.581Z] teardown delete the Worker: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T20:02:47.756Z] teardown delete the R2 bucket: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T20:02:51.653Z] teardown verify by listing: ok {"left":[]}
+[2026-12-08T20:02:51.653Z] teardown verified: no Worker, DO namespace, R2 bucket, Custom Domain or DNS record of this run remains; the DNS listing matches the one before
+[2026-12-08T20:02:51.655Z] VERDICT: Cache API in DOs: unmeasured on custom domain, unmeasured on workers.dev; C4 per colo: unmeasured; slice 2 uses the isolate memo and single-flight only, with the Worker-entry fallback F11 (#347).
+[2026-12-08T20:02:51.656Z] analytics: waiting 2 minutes for R2 and DO analytics to land
+[2026-12-08T20:05:54.406Z] analytics: {"window":{"start":"2026-12-08T19:51:22.976Z","end":"2026-12-08T20:03:51.654Z"},"workerCountedGets":0,"r2":{"settled":true,"byObject":true,"getObjectTotal":0,"putObjectTotal":0,"perKey":"0 keys","mismatches":0},"durableObjects":[],"durableObjectsBilled":{"rowsWritten":0,"rowsRead":0,"cpuMs":0}}
+[2026-12-08T20:05:54.410Z] exit 1

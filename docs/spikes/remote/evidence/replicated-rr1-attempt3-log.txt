@@ -1,0 +1,27 @@
+[2026-12-08T20:27:48.765Z] R-r1 cloudflare run rr1-7ece1f: Worker ember-bench-rr1-7ece1f, bucket ember-bench-rr1-7ece1f, host ember-bench-rr1-7ece1f.freecorps.com.br
+[2026-12-08T20:27:48.768Z] heavy lock taken (pid 19254)
+[2026-12-08T20:27:57.201Z] preflight: ember-bench-rr1-7ece1f.freecorps.com.br is free (72 DNS records in the zone); account totals {"workers":27,"r2Buckets":9,"doNamespaces":17,"queues":6,"d1":6}
+[2026-12-08T20:27:58.972Z] created R2 bucket ember-bench-rr1-7ece1f
+[2026-12-08T20:28:00.505Z] created Worker ember-bench-rr1-7ece1f
+[2026-12-08T20:28:07.720Z] workers.dev healthy after 5193 ms (entry colo VCP)
+[2026-12-08T20:28:11.343Z] created Custom Domain ember-bench-rr1-7ece1f.freecorps.com.br
+[2026-12-08T20:28:12.486Z] DNS records that appeared after the attach: [{"name":"ember-bench-rr1-7ece1f.freecorps.com.br","type":"AAAA"}]
+[2026-12-08T20:29:21.114Z] custom domain healthy after 68628 ms (entry colo VCP)
+[2026-12-08T20:29:22.209Z] FAILED: Error: curl: curl: (6) Couldn't resolve host name
+    at <anonymous> (<path>
+    at exitHandler (node:child_process:121:27)
+    at emit (node:events:124:23)
+    at #maybeClose (node:child_process:827:16)
+    at #handleOnExit (node:child_process:570:72)
+    at processTicksAndRejections (native:7:39)
+[2026-12-08T20:29:24.464Z] teardown wipe objects through the Worker: ok {"ok":true,"deleted":0}
+[2026-12-08T20:29:26.511Z] teardown detach the Custom Domain: ok {"detached":1}
+[2026-12-08T20:29:27.417Z] teardown the bench DNS record is gone: ok {"gone":true,"waitedMs":0}
+[2026-12-08T20:29:28.461Z] teardown delete the Worker: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T20:29:29.670Z] teardown delete the R2 bucket: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T20:29:36.220Z] teardown verify by listing: ok {"left":[]}
+[2026-12-08T20:29:36.220Z] teardown verified: no Worker, DO namespace, R2 bucket, Custom Domain or DNS record of this run remains; the DNS listing matches the one before
+[2026-12-08T20:29:36.223Z] VERDICT: Cache API in DOs: unmeasured on custom domain, unmeasured on workers.dev; C4 per colo: unmeasured; slice 2 uses the isolate memo and single-flight only, with the Worker-entry fallback F11 (#347).
+[2026-12-08T20:29:36.223Z] analytics: waiting 2 minutes for R2 and DO analytics to land
+[2026-12-08T20:32:38.617Z] analytics: {"window":{"start":"2026-12-08T20:26:48.765Z","end":"2026-12-08T20:30:36.220Z"},"workerCountedGets":0,"r2":{"settled":true,"byObject":true,"getObjectTotal":0,"putObjectTotal":0,"perKey":"0 keys","mismatches":0},"durableObjects":[],"durableObjectsBilled":{"rowsWritten":0,"rowsRead":0,"cpuMs":0}}
+[2026-12-08T20:32:38.618Z] exit 1

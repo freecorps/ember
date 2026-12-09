@@ -1,0 +1,7 @@
+[2026-12-08T20:47:19.720Z] teardown wipe objects through the Worker: FAILED HTTP 403
+[2026-12-08T20:47:21.581Z] teardown detach the Custom Domain: ok {"detached":1}
+[2026-12-08T20:47:22.704Z] teardown the bench DNS record is gone: ok {"gone":true,"waitedMs":0}
+[2026-12-08T20:47:23.700Z] teardown delete the Worker: ok {"ok":true,"detail":"deleted"}
+[2026-12-08T20:48:04.780Z] teardown delete the R2 bucket: ok {"ok":false,"detail":"404 [{\"code\":10006,\"message\":\"The specified bucket does not exist.\"}]"}
+[2026-12-08T20:48:11.179Z] teardown verify by listing: ok {"left":[]}
+[2026-12-08T20:48:11.179Z] teardown verified: no Worker, DO namespace, R2 bucket, Custom Domain or DNS record of this run remains; the DNS listing matches the one before
