@@ -71,7 +71,7 @@ describe("ember shards directory status", () => {
     expect(formatDirectoryStatus(s)).toMatch(/losses\s+LOSSY: loss 2 recorded, acknowledged up to 1 \(`ember shards directory ack-loss 2`\)\n\s+2  flip:inc  scope all  2027-01-01T00:00:00.000Z$/);
     expect(formatDirectoryStatus({ ...BUCKETS, losses: { since: 2, acked: 2, rows: [{ ...row, ackFast: true }] } })).toMatch(/losses\s+2 recorded, all acknowledged\n.*acknowledged \(fast\)$/);
     expect(await directoryStatus(fakeWorker({ status: [{ ...BUCKETS, losses: null }] }).target)).toEqual({ ...BUCKETS, losses: null });
-    for (const bad of [{ since: -1, acked: 0, rows: [] }, { since: 1, acked: 0 }, { since: 1, acked: 0, rows: [{ ...row, kind: "other" }] }, { since: 1, acked: 0, rows: [{ ...row, at: "x" }] }, "lossy"]) {
+    for (const bad of [{ since: -1, acked: 0, rows: [] }, { since: 1, acked: 0 }, { since: 1, acked: 0, rows: [{ ...row, kind: "other" }] }, { since: 1, acked: 0, rows: [{ ...row, at: "x" }] }, { since: 1, acked: 0, rows: [null] }, { since: 1, acked: 0, rows: ["row"] }, "lossy"]) {
       await expect(directoryStatus(fakeWorker({ status: [{ ...BUCKETS, losses: bad }] }).target), JSON.stringify(bad)).rejects.toThrow(/answered an unexpected losses/);
     }
   });

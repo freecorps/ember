@@ -41,8 +41,9 @@ function lossesOf(v: unknown, bad: (field: string) => never): LossFacts | null |
   if (v === null) return null;
   const o = v as { since?: unknown; acked?: unknown; rows?: unknown };
   if (typeof v !== "object" || !isCount(o.since) || !isCount(o.acked) || !Array.isArray(o.rows)) return bad("losses");
-  const rows: LossRow[] = o.rows.map((x: Record<string, unknown>) => {
-    const kind = x?.kind === "legacy" || x?.kind === "bump" ? x.kind : bad("losses");
+  const rows: LossRow[] = o.rows.map((x: Record<string, unknown> | null) => {
+    if (typeof x !== "object" || x === null || Array.isArray(x)) return bad("losses");
+    const kind = x.kind === "legacy" || x.kind === "bump" ? x.kind : bad("losses");
     if (!isCount(x.loss) || !isText(x.cause) || !isText(x.scope) || !isTime(x.at)) return bad("losses");
     const gen = x.gen === null || x.gen === undefined ? null : isCount(x.gen) ? x.gen : bad("losses");
     const deployedAt = x.deployedAt === null || x.deployedAt === undefined ? null : isTime(x.deployedAt) ? x.deployedAt : bad("losses");

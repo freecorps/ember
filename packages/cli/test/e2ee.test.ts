@@ -487,7 +487,7 @@ describe("ember e2ee", () => {
       purges.length = 0;
       lines.length = 0;
       await e2eeMigrate({ ...o, directoryFacts, acceptDirectoryLoss: true, ...(catalog ? { catalog: async () => [...catalog] } : {}), table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
-      expect(lines.some((l) => l.startsWith(`  warning: --accept-directory-loss: ${why.slice(0, 20)}`))).toBe(true);
+      expect(lines.some((l) => l.startsWith(`  warning: --accept-directory-loss: ${why}`))).toBe(true);
       expect(purges.some((x) => x.args.archives)).toBe(true);
     }
     runtimeCatalog = ["org:a", "org:b"];

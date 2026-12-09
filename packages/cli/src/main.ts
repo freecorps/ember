@@ -439,7 +439,8 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
   }
   if (sub === "ack-loss") {
     // §4.4, §15 row 4: acknowledges loss <L> once it is recovered (or with --force, its time conditions waived).
-    const L = /^[1-9]\d{0,14}$/.test(args[1]!) ? Number(args[1]) : NaN;
+    if (!/^[1-9]\d{0,14}$/.test(args[1] ?? "")) throw new Error(`ack-loss takes a loss number ≥ 1 (see \`ember shards directory status\`)\n${DIRECTORY_USAGE}`);
+    const L = Number(args[1]);
     const client = accountClient(project, undefined, env);
     const reg = await registry(env);
     const worker = workerName(project.config.project, env);

@@ -250,6 +250,7 @@ describe("ember deploy against the registry", () => {
     };
     await w.run(w.project);
     expect(w.lines.some((l) => /warning: the directory's deployment record or loss re-send did not complete/.test(l))).toBe(true);
+    expect(posts).toEqual([]);
     down = false;
     w.lines.length = 0;
     await w.run(w.project);

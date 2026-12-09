@@ -80,7 +80,10 @@ function runtime(legacy: string[]) {
       const rec = body.record as Record<string, unknown> | undefined;
       if (rec) {
         if (typeof rec.loss !== "number") return fail("losses:record", "registry_allocates");
-        if (!l.rows.some((r) => r.cause === rec.cause)) l.rows.push({ ...rec, ackFast: false });
+        // Keyed as the real root keys it: the number and the cause name one loss; anything else is a conflict.
+        const same = l.rows.find((r) => r.loss === rec.loss || r.cause === rec.cause);
+        if (same && (same.loss !== rec.loss || same.cause !== rec.cause)) return fail("losses:record", "loss_conflict");
+        if (!same) l.rows.push({ ...rec, ackFast: false });
         l.since = Math.max(l.since, rec.loss);
         return answer("losses:record", { ok: true, loss: rec.loss, since: l.since, acked: l.acked });
       }
