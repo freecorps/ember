@@ -271,7 +271,9 @@ describe("isolate memory (§7.2, D-47)", () => {
       f.floor = PAGE_SIZE;
       f.spill = { from: 0, keys: ["s:other"] };
       f.filterBytes = filterBytesOf(pages);
-      const token = tokenOn(k, n);
+      // Shard 0 serves legacy (untagged) sessions, which every N routes there.
+      const token = k === 0 ? `legacy-${k}-0123456789abcdefghijklmnopqrstuvwxyz` : tokenOn(k, n);
+      expect(shardOf(token, n)).toBe(k);
       expect((await send(s, k, tokenRequest({ token, grant: await f.grant(token, { seq: 100 }) }))).minted).toBe(true);
     }
     const paths = Array.from({ length: n }, (_, k) => s.pathOf(k));
@@ -294,7 +296,7 @@ describe("isolate memory (§7.2, D-47)", () => {
     expect(m.rows + m.filters).toBe(32_931_840);
   }, 120_000);
 
-  it("shard 0 keeps its 16 pages at N = 16, beside 15 shards of 16", async () => {
+  it("shard 0 keeps its 16 pages at N = 16 with legacy traffic, beside 15 shards of 16", async () => {
     const m = await full(16);
     expect(m.pages).toEqual(Array(16).fill(16));
     expect(m.filters).toBe(16 * FILTER_BYTES);

@@ -1,8 +1,11 @@
 import { defineConfig } from "vitest/config";
 import { sourceResolve } from "../../../vitest.shared.mjs";
 
-/** `bun run bench:get-session`: Q12's local rates (bench/get-session.ts), plain Node, never part of `bun run check`. */
+/**
+ * `bun run bench:get-session`: Q12's local rates (bench/get-session.ts); `bun run bench:refresh-shards`: #217 c4b's
+ * isolate memory and refresh cost (bench/refresh-shards.ts). Plain Node, never part of `bun run check`.
+ */
 export default defineConfig({
   ...sourceResolve,
-  test: { environment: "node", root: new URL("..", import.meta.url).pathname, include: ["bench/get-session.ts"], testTimeout: 600_000 },
+  test: { environment: "node", root: new URL("..", import.meta.url).pathname, include: [process.env.AUTH_BENCH ?? "bench/get-session.ts"], testTimeout: 600_000 },
 });
