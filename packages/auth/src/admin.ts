@@ -109,3 +109,34 @@ export async function revokeSessions(adapter: AdminAdapter, o: { userId: string;
   const where = [{ field: "userId", value: o.userId }, ...(o.sessionId ? [{ field: "id", value: o.sessionId }] : [])];
   return { revoked: await adapter.deleteMany({ model: "session", where }) };
 }
+
+/** The most rows of one kind `revokeClaims` reads: a user with more is answered without that claim (not known). */
+export const REVOKE_CLAIM_ROWS = 1_000;
+
+/**
+ * What the runtime derives "sign out everywhere"'s shards from (`POST /api/_ember/auth/revoke`, catalog §7.2, W22):
+ * per claim name Ember's own tokens carry (`definePayload`), the values this Auth DO knows for `userId`. Read before
+ * the sessions are deleted. `email` and `name` from the user row, `emailVerified` (a boolean: never a shard key), and,
+ * when `orgs` (the `organization` plugin on one Auth DO), `org`: every organization the user is a member of plus every
+ * session's active one (a member removed since keeps a token naming it until it expires). A claim left out is not
+ * known: its `fromAuth` kinds are reported `underived` (`sid`, which is per session, and `ember.claims`' custom
+ * claims, which only a token carries). Undefined when the user row is not found: nothing is derived.
+ */
+export async function revokeClaims(adapter: AdminAdapter, userId: string, o: { orgs: boolean }): Promise<Record<string, string[]> | undefined> {
+  const [user] = (await adapter.findMany({ model: "user", where: [{ field: "id", value: userId }], limit: 1 })) as Array<Record<string, unknown>>;
+  if (!user) return undefined;
+  const one = (v: unknown) => (typeof v === "string" && v ? [v] : []);
+  const claims: Record<string, string[]> = { email: one(user.email), name: one(user.name), emailVerified: [] };
+  if (!o.orgs) return claims;
+  try {
+    const members = (await adapter.findMany({ model: "member", where: [{ field: "userId", value: userId }], limit: REVOKE_CLAIM_ROWS })) as Array<Record<string, unknown>>;
+    const sessions = (await adapter.findMany({ model: "session", where: [{ field: "userId", value: userId }], limit: REVOKE_CLAIM_ROWS })) as Array<Record<string, unknown>>;
+    // A full page may not be all of them: the claim is then not known, never a partial list taken as complete.
+    if (members.length < REVOKE_CLAIM_ROWS && sessions.length < REVOKE_CLAIM_ROWS) {
+      claims.org = [...new Set([...members.map((m) => m.organizationId), ...sessions.map((s) => s.activeOrganizationId)].flatMap(one))].sort();
+    }
+  } catch {
+    // No `member` model (the plugin's tables are not there): `org` is not known.
+  }
+  return claims;
+}

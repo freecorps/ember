@@ -1,7 +1,7 @@
 // Users and sessions for the dashboard (admin.ts): what leaves the Auth DO never includes a session token,
 // credentials or account rows; search, pages and revocation go through Better Auth's adapter.
 import { describe, expect, it } from "vitest";
-import { listSessions, listUsers, revokeSessions, toAdminSession, type AdminAdapter } from "../src/admin.ts";
+import { listSessions, listUsers, REVOKE_CLAIM_ROWS, revokeClaims, revokeSessions, toAdminSession, type AdminAdapter } from "../src/admin.ts";
 
 function fakeAdapter(rows: Record<string, Array<Record<string, unknown>>>) {
   const calls: Array<{ op: string; o: unknown }> = [];
@@ -91,5 +91,32 @@ describe("dashboard users and sessions", () => {
     expect(await revokeSessions(adapter, { userId: "u1", sessionId: "s1" })).toEqual({ revoked: 1 });
     expect(await revokeSessions(adapter, { userId: "u1" })).toEqual({ revoked: 1 });
     expect((await listSessions(adapter, "u2")).map((s) => s.id)).toEqual(["s3"]);
+  });
+});
+
+describe("revokeClaims: what the runtime derives revoke targets from (catalog §7.2, W22)", () => {
+  const member = (userId: string, organizationId: string) => ({ id: `m-${userId}-${organizationId}`, userId, organizationId, role: "member" });
+  const withOrg = (s: ReturnType<typeof session>, org: string | null) => ({ ...s, activeOrganizationId: org });
+
+  it("the user row's email and name, emailVerified known without a key, org from memberships and every session's active org", async () => {
+    const { adapter } = fakeAdapter({
+      user: [user("u1", "ana@x.test", "Ana"), user("u2", "bo@x.test", "Bo")],
+      member: [member("u1", "o2"), member("u1", "o1"), member("u2", "o9")],
+      // A session still naming an org the user left (its token may carry it until it expires).
+      session: [withOrg(session("s1", "u1", 1), "o3"), withOrg(session("s2", "u1", 1), "o1"), withOrg(session("s3", "u1", 1), null), withOrg(session("s4", "u2", 1), "o8")],
+    });
+    expect(await revokeClaims(adapter, "u1", { orgs: true })).toEqual({ email: ["ana@x.test"], name: ["Ana"], emailVerified: [], org: ["o1", "o2", "o3"] });
+    // Without the organization plugin (or on Auth shards): `org` is not known, so its kinds are reported underived.
+    expect(await revokeClaims(adapter, "u1", { orgs: false })).toEqual({ email: ["ana@x.test"], name: ["Ana"], emailVerified: [] });
+  });
+
+  it("no user row: undefined (nothing derived); no member model, or a full page: org not known, never partial", async () => {
+    const { adapter } = fakeAdapter({ user: [user("u1", "ana@x.test", "")], session: [] });
+    expect(await revokeClaims(adapter, "ghost", { orgs: true })).toBeUndefined();
+    // `rows.member` absent: the fake's findMany answers [], so make it throw as a missing model does.
+    const missing: AdminAdapter = { ...adapter, findMany: async (o) => (o.model === "member" ? Promise.reject(new Error("Model member not found")) : adapter.findMany(o)) };
+    expect(await revokeClaims(missing, "u1", { orgs: true })).toEqual({ email: ["ana@x.test"], name: [], emailVerified: [] });
+    const many = fakeAdapter({ user: [user("u1", "a@x.test", "A")], member: Array.from({ length: REVOKE_CLAIM_ROWS }, (_, i) => member("u1", `o${i}`)), session: [] });
+    expect(await revokeClaims(many.adapter, "u1", { orgs: true })).not.toHaveProperty("org");
   });
 });

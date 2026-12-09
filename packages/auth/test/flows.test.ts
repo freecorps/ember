@@ -319,6 +319,21 @@ describe("plugins", () => {
     expect((await auth.verify(token))?.claims?.org).toBe(org.json.id);
   });
 
+  it("adminRevoke answers the claims the runtime derives revoke targets from, read before the delete (catalog §7.2, W22)", async () => {
+    const owner = new Client();
+    const email = `rv-${rnd()}@x.test`;
+    expect((await signUp(owner, email, "Revoked")).status).toBe(200);
+    const a = await owner.req("/api/auth/organization/create", { body: { name: "A", slug: `rv-a-${rnd()}` } });
+    const b = await owner.req("/api/auth/organization/create", { body: { name: "B", slug: `rv-b-${rnd()}` } });
+    expect([a.status, b.status]).toEqual([200, 200]);
+    const userId = (await owner.req("/api/auth/get-session")).json.user.id as string;
+    const r = await auth.stub().adminRevoke({ userId });
+    expect(r).toEqual({ revoked: 1, claims: { email: [email], name: ["Revoked"], emailVerified: [], org: [a.json.id, b.json.id].sort() } });
+    // Revoked: the sessions are gone; the user row (and so the claims) stays.
+    expect((await auth.stub().adminRevoke({ userId })).revoked).toBe(0);
+    expect(await auth.stub().adminRevoke({ userId: `usr_${rnd()}` })).toEqual({ revoked: 0 });
+  });
+
   it("two-factor TOTP: enable (password checked in the Worker), sign-in requires TOTP", async () => {
     const c = new Client();
     const email = `tf-${rnd()}@x.test`;

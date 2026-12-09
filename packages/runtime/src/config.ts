@@ -128,7 +128,13 @@ export interface EmberAuthHook {
   admin?: {
     users(env: EmberEnv, q?: { q?: string; cursor?: number; limit?: number }): Promise<{ users: unknown[]; total: number; next: number | null }>;
     sessions(env: EmberEnv, userId: string): Promise<unknown[]>;
-    revoke(env: EmberEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number }>;
+    /**
+     * `claims` (catalog §7.2, W22; absent from an older `@freecorps/ember-auth`, or when the user row is not found):
+     * per claim name, the values the Auth DO knows that the user's tokens may carry, read before the sessions are
+     * deleted. A claim it lists is known (an empty list: no value); one it does not list is not known. The runtime
+     * derives the `fromAuth` shards to cut from it (`POST auth/revoke`).
+     */
+    revoke(env: EmberEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]> }>;
   };
 }
 

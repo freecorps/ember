@@ -149,7 +149,7 @@ import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, typ
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
-import { listSessions, listUsers, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type UserQuery } from "./admin.ts";
+import { listSessions, listUsers, revokeClaims, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type UserQuery } from "./admin.ts";
 
 export type { AuthEnv };
 
@@ -286,8 +286,8 @@ export interface AuthRpc {
   adminUsers(q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
   /** Dashboard: a user's sessions, never their tokens. */
   adminSessions(userId: string): Promise<AdminSession[]>;
-  /** Dashboard: ends one session or all of a user's. */
-  adminRevoke(o: { userId: string; sessionId?: string }): Promise<{ revoked: number }>;
+  /** Dashboard: ends one session or all of a user's; `claims`: what the runtime derives its revoke targets from (`revokeClaims`). */
+  adminRevoke(o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]> }>;
   /** Auth shards (#217 c2, §5.2): D's answer to a reserve. Refused (`AuthNotRoutable`) where there is no directory. */
   reserve(m: ReserveMsg): Promise<ReserveAnswer>;
   /** Auth shards: the holder's answer to D's query about a key it may hold (§5.2 step 7). */
@@ -398,7 +398,7 @@ export interface EmberAuth {
   admin: {
     users(env: AuthEnv, q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
     sessions(env: AuthEnv, userId: string): Promise<AdminSession[]>;
-    revoke(env: AuthEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number }>;
+    revoke(env: AuthEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]> }>;
   };
   verifier(): Verifier;
   /** This isolate's counters: password work done in the Worker, and the `/token` refresh path (`ember.refresh`). */
@@ -2267,7 +2267,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async adminRevoke(o: { userId: string; sessionId?: string }) {
       const refused = this.#misrouted(ownerShard(o.userId), "adminRevoke") ?? (o.sessionId === undefined ? null : this.#misrouted(ownerShard(o.sessionId), "adminRevoke"));
       if (refused) throw refused;
-      return revokeSessions((await this.auth.$context).adapter as unknown as AdminAdapter, o);
+      const adapter = (await this.auth.$context).adapter as unknown as AdminAdapter;
+      // Read before the delete (catalog §7.2, W22): the values the user's tokens may carry, for the runtime's derived
+      // revoke targets. `org` only on one Auth DO: at N > 1 a user's memberships live on their organizations' shards.
+      const claims = await revokeClaims(adapter, o.userId, { orgs: !layout && (this.options.plugins ?? []).some((p) => p.id === "organization") });
+      return { ...(await revokeSessions(adapter, o)), ...(claims ? { claims } : {}) };
     }
 
     async stats(): Promise<AuthStats> {
