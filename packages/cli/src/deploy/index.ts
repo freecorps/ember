@@ -525,6 +525,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     return schemaCheck(registry, worker);
   };
 
+  const schemaTables = ((prepared.schema as { tables?: Record<string, TableManifest> } | undefined)?.tables ?? {}) as Record<string, TableManifest>;
+  const schemaReplicated = Object.values(schemaTables).some((t) => t.replicated);
+
   if (opts.dryRun) {
     // No API calls: the plan assumes the Worker does not exist yet (the real run fetches the current state).
     const none: CurrentState = { exists: false, provisionedClasses: [], activeVersions: [], secrets: [] };
@@ -535,6 +538,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     printPlan(plan, build, log, true);
     const notVars = missingEnv(prepared.env ?? [], Object.keys(metaInput.vars ?? {}));
     if (notVars.length) log(`  env: ${notVars.join(", ")} (defineApp({ env })) not in ember.json vars; a real deploy checks the Worker's secrets for ${notVars.length === 1 ? "it" : "them"}`);
+    // `.replicated()` tables: the layout, its bucket and the floor need global:main's status and R2, which a dry run does
+    // not touch: the real deploy decides them (and refuses there, before uploading, when the floor says so).
+    if (schemaReplicated) log("  replicas: the layout is decided by the real deploy (it reads the registry and global:main, and creates the R2 bucket)");
     const schemaHistory = await dryRunSchemaHistory();
     reportSchemaHistory(schemaHistory, true);
     return { plan, versionId: null, url: null, dryRun: true, ...(schemaHistory ? { schemaHistory } : {}) };
@@ -563,8 +569,6 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     }
   }
 
-  const schemaTables = ((prepared.schema as { tables?: Record<string, TableManifest> } | undefined)?.tables ?? {}) as Record<string, TableManifest>;
-  const schemaReplicated = Object.values(schemaTables).some((t) => t.replicated);
 
   const current = await fetchCurrentState(client, worker, managesSettings ? { settings: true } : {});
   // `ember env`: a name is a secret (on the Worker) or a var (ember.json), never both.
@@ -754,7 +758,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         const got = await ensureReplicasBucket(client, bucket);
         if (typeof got === "object") {
           // A new environment without R2 stays on push (D-73 Q3); a committed layout or migrate's deploy cannot.
-          if (replicas.layout === "pull" && !registryLayout && replicas.reason.startsWith("new environment")) {
+          if (replicas.fresh) {
             log(`  warning: R2 is not available to this token (${got.unavailable}): .replicated() tables stay on push; enable R2 and run \`ember replicas migrate --env ${env.name} --yes\``);
             replicas = { layout: null, reason: "push (no R2)" };
           } else throw new Error(`the R2 bucket ${bucket} (.replicated() tables, ${replicas.reason}) could not be created: ${got.unavailable}; nothing was uploaded`);

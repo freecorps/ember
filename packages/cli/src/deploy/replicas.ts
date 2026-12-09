@@ -41,7 +41,8 @@ export interface ReplicasFacts {
   workerExists: boolean;
 }
 
-export type ReplicasDecision = { layout: ReplicasLayout; reason: string; note?: string };
+/** `fresh`: a new environment (D-73 Q3), the one case that may fall back to push without R2. `reason` is prose. */
+export type ReplicasDecision = { layout: ReplicasLayout; reason: string; note?: string; fresh?: true };
 
 /** A deploy the layout floor refuses (§11.2): nothing was uploaded. */
 export class ReplicasFloorError extends Error {
@@ -68,7 +69,7 @@ export function decideReplicasLayout(f: ReplicasFacts, env: string): ReplicasDec
   if (!f.schemaReplicated) return { layout: null, reason: "no .replicated() tables" };
   if (!f.runtimeSupports) return { layout: null, reason: "push", note: "the bundled runtime predates the pull layout: .replicated() tables stay on push" };
   const fresh = f.previous === false || f.status?.enabled === false || (f.previous === null && f.status === null && !f.workerExists);
-  if (fresh) return { layout: "pull", reason: f.previous === false ? "new environment (no replicated table deployed: registry)" : f.status?.enabled === false ? "new environment (global:main has no replicated table)" : "new environment (a Worker-creating deploy)" };
+  if (fresh) return { layout: "pull", fresh: true, reason: f.previous === false ? "new environment (no replicated table deployed: registry)" : f.status?.enabled === false ? "new environment (global:main has no replicated table)" : "new environment (a Worker-creating deploy)" };
   const known = f.previous === true || f.status?.enabled === true;
   return {
     layout: null,

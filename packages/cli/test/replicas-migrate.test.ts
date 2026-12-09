@@ -5,7 +5,7 @@
 // set; `--abort` before the resume deploys the previous version and clears the pause (resumably), and is refused after
 // it; the lineage re-verified when it changed; the measured pause and the refused count recorded; `--dry-run` and
 // `--unlock`. The runtime's own side of these steps (a real Shard and R2): packages/runtime/test/replicated-migrate.test.ts.
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { D1_NOW_MS, DIRECTORY_TABLES_DDL, DirectoryLock, migrateDirectoryRegistry, readDirectoryEnv, type RegistryExec } from "../src/directory-registry.ts";
 import { REGISTRY_DDL } from "../src/registry.ts";
@@ -35,6 +35,8 @@ function runtime() {
     calls: [] as Step[],
     /** Resume answers `lineage_changed` this many times (global:main started another lineage). */
     lineageChanges: 0,
+    /** Resume commits, then answers `not_published` this many times (no marked head in R2 yet; the pause stays). */
+    notPublished: 0,
   };
   const g = { g: "g1", source: { rows: 3, hash: "h-src" } };
   const step = <T>(name: Step, fn: () => T): T => {
@@ -89,6 +91,10 @@ function runtime() {
         const tl = body.lineage as [number, string] | undefined;
         if (tl && (tl[0] !== s.lineage![0] || tl[1] !== s.lineage![1])) return refuse("lineage_changed");
         s.layout = "pull";
+        if (s.notPublished > 0) {
+          s.notPublished--;
+          return refuse("not_published");
+        }
         s.now += 25_000; // the pause lasted from the pause's time to here
         const was = s.paused;
         s.paused = null;
@@ -103,9 +109,11 @@ function runtime() {
 function registry() {
   const db = new DatabaseSync(":memory:");
   const clock = { ms: 1_800_000_000_000 };
+  const stmts = new Map<string, StatementSync>(); // one prepared statement per SQL text, for the test's lifetime
   const exec: RegistryExec = async (sql, ...params) => {
     const q = sql.replaceAll(D1_NOW_MS, String(clock.ms));
-    const stmt = db.prepare(q);
+    let stmt = stmts.get(q);
+    if (!stmt) stmts.set(q, (stmt = db.prepare(q)));
     return /RETURNING|^\s*SELECT/i.test(q) ? (stmt.all(...(params as Array<string | number | null>)) as Array<Record<string, unknown>>) : (stmt.run(...(params as Array<string | number | null>)), []);
   };
   for (const q of [...REGISTRY_DDL, ...DIRECTORY_TABLES_DDL]) db.exec(q);
@@ -171,6 +179,24 @@ const expectDone = async (w: Awaited<ReturnType<typeof setup>>) => {
 };
 
 describe("ember replicas migrate, start to finish (§11.3)", () => {
+  it("a resume answering not_published (committed, no marked head in R2 yet) is asked again until it lands; past the bound the pause stays (Mira)", async () => {
+    const w = await setup();
+    w.rt.s.notPublished = 2;
+    await w.run();
+    await expectDone(w);
+    expect(w.rt.s.calls.filter((c) => c === "resume")).toHaveLength(3);
+    expect(w.sleeps).toEqual([1_000, 2_000, 2_000]); // one verify not ready yet, then two resume retries
+    // Never landing: 15 attempts, then the error; committed, the pause kept, the lock held, the record at `verified`.
+    const x = await setup();
+    x.rt.s.notPublished = 99;
+    await expect(x.run()).rejects.toThrow(/not_published|no marked head/);
+    expect(x.rt.s.calls.filter((c) => c === "resume")).toHaveLength(15);
+    expect(x.rt.s).toMatchObject({ layout: "pull", paused: { at: 5_000 } });
+    expect(await x.record()).toMatchObject({ step: "verified" });
+    expect((await x.env()).dir_op).toMatch(/^replicas-migrate:/);
+  });
+
+
   it("refuses without --yes and prints the consequences; nothing changes", async () => {
     const w = await setup();
     await expect(w.run({ yes: false })).rejects.toThrow(/re-run with --yes/);

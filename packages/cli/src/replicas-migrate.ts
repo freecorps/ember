@@ -78,6 +78,9 @@ export class ReplicasMigrateError extends Error {
 const BOOKMARK_MAX_AGE_MS = 29 * 86_400_000;
 /** Verify attempts while the publisher writes the first snapshot (each runs one publish turn). */
 const VERIFY_ATTEMPTS = 20;
+/** Resume answering `not_published` (the marked head not in R2 yet) is asked again this many times, 2 s apart. */
+const RESUME_ATTEMPTS = 15;
+const RESUME_RETRY_MS = 2_000;
 const OPERATION = "replicas-migrate";
 const PATH = "/api/_ember/replicas/migration";
 
@@ -177,7 +180,19 @@ export async function replicasMigrateCommand(deps: ReplicasMigrateDeps, o: Repli
         if (s.paused) await save({ pause: s.paused });
         let r: { paused: Pause | null; resumedAt: number; lineage: Lineage };
         try {
-          r = await adminRequest<typeof r>(deps.admin, "POST", PATH, { resume: true, lineage: rec.lineage });
+          // `not_published`: committed, and the marked head is not in R2 yet (a turn that deferred a group, an R2 error;
+          // the publisher keeps publishing on its own): asked again, a bounded number of times, so the pause does not
+          // wait on the operator. Each call commits nothing new and runs at most two turns.
+          for (let k = 0; ; k++) {
+            try {
+              r = await adminRequest<typeof r>(deps.admin, "POST", PATH, { resume: true, lineage: rec.lineage });
+              break;
+            } catch (e) {
+              if (!(e instanceof AdminApiError && e.code === "not_published") || k + 1 >= RESUME_ATTEMPTS) throw e;
+              log(`  ${e.message} (attempt ${k + 1} of ${RESUME_ATTEMPTS})`);
+              await deps.sleep(RESUME_RETRY_MS);
+            }
+          }
         } catch (e) {
           if (!(e instanceof AdminApiError && e.code === "lineage_changed")) throw e;
           log(`  ${e.message}: verifying again`);

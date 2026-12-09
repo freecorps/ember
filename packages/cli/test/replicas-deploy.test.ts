@@ -4,13 +4,16 @@
 // already runs replicated tables on push stays on push with the note to run `ember replicas migrate`; the layout floor
 // refuses a runtime without the layout (registry or global:main's status); no R2: a warning and push. Against the fake
 // Cloudflare account (versions as the API keeps them) and its node:sqlite D1.
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { projectFrom, validateConfig, type EmberConfigFile, type Project } from "../src/config.ts";
 import { decideReplicasLayout, deploy, ReplicasFloorError, type DeployOptions, type ReplicasFacts } from "../src/deploy/index.ts";
 import { destroy } from "../src/destroy.ts";
 import { DirectoryLock, type RegistryExec } from "../src/directory-registry.ts";
+import { REGISTRY_DDL } from "../src/registry.ts";
+import { runtimeReplicasLayout } from "../src/build.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { TMP } from "./helpers.ts";
 
@@ -96,6 +99,38 @@ describe("ember deploy: a new environment starts in the pull layout", () => {
     expect(w.cf.r2.buckets.has(BUCKET)).toBe(false);
   });
 
+  it("a registry that never ran the directory migration (no `replicated`, `bundle_hash` or `rep_*` columns): the deploy's open adds them, then records (Mira)", async () => {
+    const w = world();
+    const p = repo();
+    // The registry as a CLI before #218 slice 4b1 left it: the base tables only.
+    const { uuid } = await w.cf.client.call<{ uuid: string }>("POST", "/d1/database", { name: "ember-registry" });
+    const db = w.cf.dbs.get(uuid)!.db;
+    for (const ddl of REGISTRY_DDL) db.exec(ddl);
+    const cols = (t: string) => (db.prepare(`PRAGMA table_info(${t})`).all() as Array<{ name: string }>).map((c) => c.name);
+    expect(cols("deployments")).not.toContain("replicated");
+    expect(cols("environments")).not.toContain("rep_layout");
+    const r = await w.run(p);
+    expect(r.replicas).toMatchObject({ layout: "pull", fresh: true });
+    expect(w.replicatedCol()).toEqual([1]);
+    expect(w.envRow()).toEqual({ rep_layout: "pull" });
+  });
+
+  it("a dry run writes nothing, reads nothing live and refuses nothing: no bucket, no status read, no upload, even past the floor (Mira)", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p); // committed: pull
+    const calls = w.cf.calls.length;
+    const bucketsBefore = w.bucketPosts();
+    w.status.body = { enabled: true, publish: { layout: "pull" } };
+    // A runtime without the layout: a real deploy refuses it (the floor); a dry run reports a plan and uploads nothing.
+    const dry = await w.run(p, { dryRun: true, prebuilt: bundle({ layout: null }) });
+    expect(dry).toMatchObject({ dryRun: true, versionId: null });
+    expect(w.status.reads).toBe(0);
+    expect(w.bucketPosts()).toBe(bucketsBefore);
+    expect(w.cf.calls.slice(calls).filter((c) => c.method !== "GET" && !/\/d1\/database\/[^/]+\/query$/.test(c.path))).toEqual([]);
+    expect(w.lines.join("\n")).toMatch(/replicas: the layout is decided by the real deploy/);
+  });
+
   it("an environment whose deploys never had .replicated() tables adding one is new: pull", async () => {
     const w = world();
     const p = repo();
@@ -160,6 +195,14 @@ describe("ember deploy: a new environment starts in the pull layout", () => {
 });
 
 describe("the layout floor (§11.2) and the reserved names", () => {
+  it("the workspace's @freecorps/ember-runtime declares the layout the floor and migrate read: ember.replicasLayout 1 (Mira)", () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const declared = (JSON.parse(readFileSync(join(here, "../../runtime/package.json"), "utf8")) as { ember?: { replicasLayout?: number } }).ember?.replicasLayout;
+    expect(declared).toBe(1);
+    expect(runtimeReplicasLayout(join(here, ".."))).toBe(1); // resolved as esbuild resolves the bundle's runtime
+  });
+
+
   it("refuses a runtime without the layout once the environment committed it (registry), before anything is uploaded", async () => {
     const w = world();
     const p = repo();
