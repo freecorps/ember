@@ -303,6 +303,15 @@ describe("DDL (§2.1, §18 c1 row)", () => {
       expect(shard.filter((r) => r.type === "table" && refs(r)).map((r) => r.name).sort()).toEqual(
         ["_ember_auth_member_users", "_ember_auth_ref_pending", "_ember_auth_ref_tombs", "_ember_auth_ref_v", "_ember_auth_refs"],
       );
+      // c5a1's triggers and indexes, by name, per table of §6.2 this config has (review A F4), each naming this shard.
+      const present = orgUser.filter((t) => off.some((r) => r.type === "table" && r.name === t));
+      expect(present.length).toBeGreaterThan(2);
+      expect(shard.filter((r) => r.type === "index" && refs(r)).map((r) => r.name).sort()).toEqual(["_ember_auth_refs_dead", ...present.map((t) => `_ember_auth_refs_${t}_user`)].sort());
+      expect(shard.filter((r) => r.type === "trigger" && refs(r)).map((r) => r.name).sort()).toEqual(
+        ["_ember_auth_refs_user_d", ...present.flatMap((t) => [...["c", "d", "i", "u"].map((x) => `_ember_auth_refs_${t}_${x}`), `${t}__ember_user_cascade`])].sort(),
+      );
+      for (const t of present) expect(shard.find((r) => r.name === `_ember_auth_refs_${t}_d`)!.sql, t).toContain(`'o', ${k}, 'v'`);
+      expect(shard.find((r) => r.name === "_ember_auth_refs_user_d")!.sql).toContain(`"shard" <> ${k};`);
       const triggers = shard.filter((r) => r.type === "trigger" && directory(r));
       // Four triggers per directory key of this config (insert, key change, delete, release on change), naming this shard.
       expect(triggers.length % 4).toBe(0);

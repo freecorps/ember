@@ -20,7 +20,7 @@ import { APIError } from "better-auth/api";
 import { ORG_USER_REFS, type SqlLike } from "../ddl.ts";
 import { AUTH_NOT_ROUTABLE, bucketOfTag, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
 import { keyOf, type KeySpec } from "./directory.ts";
-import { refusalOf } from "./refs.ts";
+import { COPY_FIELDS, refusalOf } from "./refs.ts";
 import { AUTH_BUSY, authBusy } from "./reservations.ts";
 import { sendScope } from "./sends.ts";
 
@@ -656,6 +656,8 @@ export function createRouter(h: RouterHost) {
     const c = where[0];
     if (!h.refs || where.length !== 1 || !c || c.operator !== "in" || c.connector === "OR" || c.mode === "insensitive" || !Array.isArray(c.value)) return undefined;
     if (logicalOf(names, "user", c.field) !== "id" || args.sortBy !== undefined || args.join !== undefined) return undefined;
+    // The copy holds §6.3's fields only: a read naming another field goes to the user's home.
+    if (Array.isArray(args.select) && (args.select as string[]).some((f) => !(COPY_FIELDS as readonly string[]).includes(f))) return undefined;
     const values = c.value as unknown[];
     const elsewhere = values.filter((v) => nonEmpty(v) && shardOf(v, n) !== self).map(String);
     const hits = elsewhere.length ? h.refs.copied(elsewhere) : new Map<string, Record<string, unknown>>();

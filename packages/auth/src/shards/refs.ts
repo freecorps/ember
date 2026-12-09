@@ -21,7 +21,15 @@
  *   c5a1 writes it at the add only: a later profile change reaches it with c5a2's `uver` feed.
  *
  * Commit triggers enforce the rule whatever path writes a row: a row naming a tombstoned user, or one with neither a
- * copy nor a registration, is refused (fail closed). Installed only on Auth shards (the `testShards` flag with N > 1).
+ * copy nor a registration of the last 60 s (on the database's clock), is refused (fail closed). Installed only on Auth
+ * shards (the `testShards` flag with N > 1).
+ *
+ * **An answer older than O's own `refDel`** (review A F1). H may answer `refAdd(v1)` before O's `refDel(v3)` for the
+ * same user reaches it: H then drops O, so a row committed on that answer would miss the user's delete. O keeps the
+ * `v` of its last `refDel` per user (its own row in `_ember_auth_refs`, dead, pruned after 10 minutes), and
+ * `register()` takes an answer older than it as `stale`, like H's own `stale`: one more registration with a fresh `v`.
+ * A `refDel` after the registration deletes it (`_d`), so the commit is refused. Every order of these messages is
+ * enumerated in `test/node/shard-refs-orders.test.ts`.
  */
 import { APIError } from "better-auth/api";
 import { ORG_USER_REFS, type SqlLike, type TableSpec } from "../ddl.ts";
@@ -45,6 +53,14 @@ export const REF_TOMBSTONE_MS = 600_000;
 const DEADLINE_MS = 2000;
 /** The prefix of the commit triggers' refusals (`refusalOf`). */
 const REFUSAL = "AuthRefs";
+/**
+ * The member-user copy's fields (§6.3): what Better Auth's organization reads take from a user (`id`, `name`, `email`,
+ * `image`: `listMembers`, `findFullOrganization`, the member → user joins) and the user schema's other required fields,
+ * so a row served from the copy parses as a user (`emailVerified`, `createdAt`, `updatedAt`). c5a2 adds `uver`.
+ */
+export const COPY_FIELDS = ["id", "name", "email", "image", "emailVerified", "createdAt", "updatedAt"] as const;
+/** A trigger's refusal, as SQLite reports it with or without a prefix and a result code after it. */
+const REFUSAL_RE = new RegExp(`(?:^|: )${REFUSAL}: (deleted|unregistered|changed)(?=$|:)`);
 
 export const REFS_TABLES_DDL = [
   // H: the shards that hold a row naming one of its users; `live` 0 is a `refDel` tombstone keeping its `v` (D-85).
@@ -100,7 +116,7 @@ export function refsDDL(specs: readonly TableSpec[], self: number): string[] {
       `${name}_i`,
       `BEFORE INSERT ON ${t} WHEN NEW.${c} IS NOT NULL BEGIN ` +
         `SELECT RAISE(ABORT, '${REFUSAL}: deleted') WHERE EXISTS (SELECT 1 FROM "${TOMBS}" WHERE "userId" = NEW.${c}); ` +
-        `SELECT RAISE(ABORT, '${REFUSAL}: unregistered') WHERE NOT EXISTS (SELECT 1 FROM "${COPY}" WHERE "id" = NEW.${c}) AND NOT EXISTS (SELECT 1 FROM "${PENDING}" WHERE "userId" = NEW.${c}); END`,
+        `SELECT RAISE(ABORT, '${REFUSAL}: unregistered') WHERE NOT EXISTS (SELECT 1 FROM "${COPY}" WHERE "id" = NEW.${c}) AND NOT EXISTS (SELECT 1 FROM "${PENDING}" WHERE "userId" = NEW.${c} AND "at" >= ${SQL_NOW_MS} - ${REGISTRATION_MS}); END`,
     );
     // The registration is used up by the row it let in: from here the copy says O references U.
     trigger(
@@ -113,7 +129,9 @@ export function refsDDL(specs: readonly TableSpec[], self: number): string[] {
       `AFTER DELETE ON ${t} WHEN OLD.${c} IS NOT NULL AND ${noneLeft(`OLD.${c}`)} BEGIN ` +
         `UPDATE "${COUNTER}" SET "v" = "v" + 1 WHERE "k" = 0; ` +
         `INSERT INTO "${QUEUE_TABLE}" ("target", "msg", "at") SELECT "home", json_object('t', 'refDel', 'u', "id", 'o', ${self}, 'v', ${v}), ${SQL_NOW_MS} FROM "${COPY}" WHERE "id" = OLD.${c} AND "home" <> ${self}; ` +
-        `UPDATE "${REFS}" SET "live" = 0, "v" = ${v}, "at" = ${SQL_NOW_MS} WHERE "userId" = OLD.${c} AND "shard" = ${self}; ` +
+        // O's own row in its refs: dead, with this `refDel`'s `v`. For a user homed here it is H's entry for O; for one
+        // homed elsewhere, the mark `register()` checks an answer against (an answer older than it is stale, F1).
+        `INSERT INTO "${REFS}" ("userId", "shard", "v", "live", "at") VALUES (OLD.${c}, ${self}, ${v}, 0, ${SQL_NOW_MS}) ON CONFLICT ("userId", "shard") DO UPDATE SET "v" = excluded."v", "live" = 0, "at" = excluded."at"; ` +
         // A registration still pending predates this `refDel`: H no longer lists O for it (c5a1-3).
         `DELETE FROM "${PENDING}" WHERE "userId" = OLD.${c}; ` +
         `DELETE FROM "${COPY}" WHERE "id" = OLD.${c}; END`,
@@ -173,10 +191,10 @@ export const userGone = (): APIError => new APIError("BAD_REQUEST", { code: "USE
  * user reference changed in place is refused.
  */
 export function refusalOf(e: unknown): Error | null {
-  const m = e instanceof Error ? e.message : "";
-  if (!m.includes(`${REFUSAL}: `)) return null;
-  if (m.includes(`${REFUSAL}: deleted`)) return userGone();
-  if (m.includes(`${REFUSAL}: unregistered`)) return authBusy("a row naming a user commits only after its home registered this shard (§6.2): retry");
+  const kind = REFUSAL_RE.exec(e instanceof Error ? e.message : "")?.[1];
+  if (kind === undefined) return null;
+  if (kind === "deleted") return userGone();
+  if (kind === "unregistered") return authBusy("a row naming a user commits only after its home registered this shard (§6.2): retry");
   return notRoutable("a row's user reference never changes on Auth shards (§6.2)");
 }
 
@@ -194,7 +212,9 @@ export function createRefs(h: RefsHost) {
   const uid = (user && columnOf(user, "id")) ?? "id";
   const refTables = refTablesOf(h.specs);
   const nextV = (): number => Number(sql.exec(`UPDATE "${COUNTER}" SET "v" = "v" + 1 WHERE "k" = 0 RETURNING "v"`).toArray()[0]?.v ?? 0);
-  const userRow = (id: string) => (user ? sql.exec(`SELECT * FROM ${q(user.name)} WHERE ${q(uid)} = ?`, id).toArray()[0] : undefined);
+  // §6.3: the columns Better Auth's reads of the copy use, nothing else (no role, ban, or app field leaves H, F5).
+  const copyColumns = user ? COPY_FIELDS.map((f) => columnOf(user, f)).filter((c): c is string => c !== undefined) : [];
+  const userRow = (id: string) => (user ? sql.exec(`SELECT ${copyColumns.map(q).join(", ")} FROM ${q(user.name)} WHERE ${q(uid)} = ?`, id).toArray()[0] : undefined);
   const tombstone = (userId: string, at: number) => sql.exec(`INSERT OR REPLACE INTO "${TOMBS}" ("userId", "at") VALUES (?, ?)`, userId, at);
   const pending = (userId: string, home: number, row: Record<string, unknown>, at: number) =>
     sql.exec(`INSERT OR REPLACE INTO "${PENDING}" ("userId", "home", "row", "at") VALUES (?, ?, ?, ?)`, userId, home, JSON.stringify(row), at);
@@ -212,14 +232,14 @@ export function createRefs(h: RefsHost) {
     return Number(live) === 1 ? { user: row } : { stale: true };
   }
 
-  /** The registration of a user homed here (H = O): no RPC, in the caller's transaction. */
+  /**
+   * The registration of a user homed here (H = O): no RPC, in the caller's transaction. A user gone writes no
+   * tombstone: the throw rolls the caller's transaction back, and the user's delete here already wrote one.
+   */
   function registerHere(userId: string): void {
     const now = h.now();
     const a = answer({ userId, o: self, v: nextV() });
-    if ("deleted" in a) {
-      tombstone(userId, now);
-      throw userGone();
-    }
+    if ("deleted" in a) throw userGone();
     // A fresh `v` is newer than every `refDel` this shard wrote: never stale here.
     if (!("user" in a)) throw new Error("auth: a local refAdd was answered stale");
     pending(userId, self, a.user, now);
@@ -240,24 +260,33 @@ export function createRefs(h: RefsHost) {
       if (sql.exec(`SELECT 1 FROM "${TOMBS}" WHERE "userId" = ?`, userId).toArray().length) throw userGone();
       const home = shardOf(userId, n);
       if (home === self) return void (await h.tx(() => registerHere(userId)));
-      let a: RefAddAnswer = { stale: true };
-      // A `stale` answer is asked again once with a fresh `v` (newer than the `refDel` that overtook the first).
-      for (let attempt = 0; attempt < 2 && "stale" in a; attempt++) {
+      // A `stale` answer (H's, or one older than this shard's last `refDel` for the user, F1) is asked again once with
+      // a fresh `v`, newer than the `refDel` that overtook the first; a second one fails closed.
+      for (let attempt = 0; attempt < 2; attempt++) {
         const v = await h.tx(() => nextV());
+        let a: RefAddAnswer;
         try {
           a = await within(h.stub(home).refAdd({ userId, o: self, v }), DEADLINE_MS);
         } catch (e) {
           console.error(`ember: auth refAdd of a user homed on Auth shard ${home} failed on shard ${self}: ${e instanceof Error ? e.message : String(e)}`);
           throw authBusy(`the home of user ${userId} (Auth shard ${home}) did not register this shard (§6.2)`);
         }
+        if ("stale" in a) continue;
+        const now = h.now();
+        if ("deleted" in a) {
+          await h.tx(() => tombstone(userId, now));
+          throw userGone();
+        }
+        const row = a.user;
+        // The check and the registration in one transaction: a `refDel` after it deletes the registration (`_d`).
+        const kept = await h.tx(() => {
+          const dropped = sql.exec(`SELECT 1 FROM "${REFS}" WHERE "userId" = ? AND "shard" = ? AND "live" = 0 AND "v" > ?`, userId, self, v).toArray().length > 0;
+          if (!dropped) pending(userId, home, row, now);
+          return !dropped;
+        });
+        if (kept) return;
       }
-      if ("stale" in a) throw authBusy(`the home of user ${userId} (Auth shard ${home}) answered a registration stale twice (§6.2)`);
-      const now = h.now();
-      if ("deleted" in a) {
-        await h.tx(() => tombstone(userId, now));
-        throw userGone();
-      }
-      await h.tx(() => pending(userId, home, a.user, now));
+      throw authBusy(`the home of user ${userId} (Auth shard ${home}) answered a registration stale twice (§6.2)`);
     },
     registerHere,
     /** Whether a row naming `userId` may commit here without registering: a copy (O references U), or a fresh registration. */

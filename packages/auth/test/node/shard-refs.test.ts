@@ -24,7 +24,8 @@ import { describe, expect, it } from "vitest";
 import { AuthMigrationError, migrate, planMigration, schemaDDL, type SqlLike } from "../../src/ddl.ts";
 import { importPlaceKey, shardOf, taggedRandom } from "../../src/routing.ts";
 import { routeRequest, type RouteHost } from "../../src/shards/route.ts";
-import { REGISTRATION_MS, REF_TOMBSTONE_MS, USER_TOMBSTONE_MS } from "../../src/shards/refs.ts";
+import { SQL_NOW_MS } from "../../src/shards/queues.ts";
+import { COPY_FIELDS, REGISTRATION_MS, REF_TOMBSTONE_MS, USER_TOMBSTONE_MS } from "../../src/shards/refs.ts";
 import { cluster, KEY, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
 
 const O = 0;
@@ -97,6 +98,29 @@ async function deleteInvitee(w: World, deliver = true) {
   expect(res.status, await res.clone().text()).toBe(200);
   expect(w.c.shards[H]!.store.peek(`SELECT 1 FROM "${w.userTable}" WHERE "id" = ?`, w.invitee.id)).toEqual([]);
   if (deliver) await w.c.alarms({ all: true });
+}
+
+/** An SSO provider of the organization registered by the invitee, written through the adapter on O (SSO's own path). */
+async function ssoProvider(w: World) {
+  const ctx = await w.c.shards[O]!.auth.$context;
+  return w.c.shards[O]!.router!.inRequest(() =>
+    ctx.adapter.create({ model: "ssoProvider", data: { providerId: "refs-sso", issuer: "https://idp.example", domain: "refs-sso.test", organizationId: w.org.id, userId: w.invitee.id } }),
+  );
+}
+
+/** The invitee (homed on H) accepts, is made an admin, invites a third user (an invitation naming them as inviter), and registers an SSO provider. */
+async function inviterAndProvider(w: World) {
+  expect((await accept(w)).status).toBe(200);
+  const memberId = w.c.shards[O]!.store.peek(`SELECT "id" FROM "member" WHERE "userId" = ?`, w.invitee.id)[0]!.id;
+  await w.c.call(O, "updateMemberRole", { body: { memberId, role: "admin", organizationId: w.org.id }, headers: w.owner.headers });
+  const res = await w.c.handle(O, post("/organization/invite-member", { email: "third@example.com", role: "member", organizationId: w.org.id }, w.invitee.headers));
+  expect(res.status, await res.clone().text()).toBe(200);
+  expect((await ssoProvider(w)).failure).toBeNull();
+  const p = w.c.shards[O]!.store.peek;
+  return {
+    invitations: () => p(`SELECT COUNT(*) AS n FROM "invitation" WHERE "inviterId" = ?`, w.invitee.id),
+    providers: () => p(`SELECT COUNT(*) AS n FROM "ssoProvider" WHERE "userId" = ?`, w.invitee.id),
+  };
 }
 
 /**
@@ -219,14 +243,49 @@ describe("c5a1: rows for a user homed elsewhere are served (§6.2)", () => {
     expect(state(w.c, H, w.invitee.id).refs).toEqual([{ shard: O, live: 1 }]);
   });
 
-  it("an invitation by an inviter homed elsewhere registers the inviter", async () => {
+  /** The organization plugin's `beforeCreateInvitation` on O, as Better Auth calls it (`crud-invites.mjs`), in a request. */
+  const inviteHook = (w: World, inviterId: string) => {
+    const hooks = (w.c.shards[O]!.auth.options.plugins ?? []).find((p) => p.id === "organization") as unknown as {
+      options: { organizationHooks: { beforeCreateInvitation?: (d: unknown) => Promise<unknown> } };
+    };
+    const d = { invitation: { email: "third@example.com", role: "member", organizationId: w.org.id, inviterId }, inviter: { id: inviterId }, organization: { id: w.org.id } };
+    return w.c.shards[O]!.router!.inRequest(async () => hooks.options.organizationHooks.beforeCreateInvitation?.(d));
+  };
+
+  it("an invitation by an inviter homed elsewhere who is already a member: no refAdd (the member row's copy already registers O), the row commits naming the inviter", async () => {
     const w = await world();
-    // The invitee becomes an admin of the organization, then invites someone from H's side of the request (on O).
+    // The inviter (homed on H) is an admin of the organization: their member row's registration made the copy.
     await w.c.call(O, "addMember", { body: { userId: w.invitee.id, organizationId: w.org.id, role: "admin" } });
-    // Drop the copy's reason: a fresh pair, so the invitation's own registration shows.
+    expect(state(w.c, H, w.invitee.id).refs).toEqual([{ shard: O, live: 1 }]);
+    const at = w.c.log.length;
     const res = await w.c.handle(O, post("/organization/invite-member", { email: "third@example.com", role: "member", organizationId: w.org.id }, w.invitee.headers));
     expect(res.status, await res.clone().text()).toBe(200);
     expect(w.c.shards[O]!.store.peek(`SELECT "inviterId" FROM "invitation" WHERE "email" = 'third@example.com'`)).toEqual([{ inviterId: w.invitee.id }]);
+    expect(refAdds(w.c, at)).toEqual([]);
+    expect(state(w.c, O, w.invitee.id).copy).toEqual([{ home: H }]);
+  });
+
+  it("the invitation hook registers an inviter O does not reference yet: exactly one refAdd from O to the inviter's home H, H lists O, the registration pending on O", async () => {
+    const w = await world();
+    const at = w.c.log.length;
+    const out = await inviteHook(w, w.invitee.id);
+    expect(out.failure).toBeNull();
+    expect(refAdds(w.c, at).map((l) => [l.from, l.to, (l.arg as { userId: string; o: number }).userId, (l.arg as { o: number }).o, l.outcome])).toEqual([[O, H, w.invitee.id, O, "ok"]]);
+    expect(state(w.c, H, w.invitee.id).refs).toEqual([{ shard: O, live: 1 }]);
+    expect(state(w.c, O, w.invitee.id).pending).toEqual([{ home: H }]);
+    // The owner, homed on O: registered here, no RPC.
+    const at2 = w.c.log.length;
+    expect((await inviteHook(w, w.owner.id)).failure).toBeNull();
+    expect(refAdds(w.c, at2)).toEqual([]);
+  });
+
+  it("seeded (the organization hooks' registration skipped, `noRefHooks`): the invitation hook registers no inviter, caught", async () => {
+    const w = await world({ noRefHooks: true });
+    const at = w.c.log.length;
+    await inviteHook(w, w.invitee.id);
+    expect(refAdds(w.c, at)).toEqual([]);
+    expect(state(w.c, O, w.invitee.id).pending).toEqual([]);
+    expect(state(w.c, H, w.invitee.id).refs).toEqual([]);
   });
 });
 
@@ -312,7 +371,7 @@ describe("c5a1: a user delete racing a row naming the user (each interleaving)",
     expect(state(w.c, O, w.invitee.id)).toMatchObject({ member: [], teamMember: [], copy: [], tomb: [{ t: 1 }] });
   });
 
-  it("delete after the commit: H's userDeleted cascades on O (member, team member, invitation by the user, the copy), O keeps a tombstone", async () => {
+  it("delete after the commit: H's userDeleted cascades on O (member, team member, the copy), O keeps a tombstone", async () => {
     const w = await world();
     expect((await accept(w)).status).toBe(200);
     const team = (await w.c.call(O, "createTeam", { body: { name: "t", organizationId: w.org.id }, headers: w.owner.headers })) as { id: string };
@@ -324,6 +383,33 @@ describe("c5a1: a user delete racing a row naming the user (each interleaving)",
     // Better Auth's reads of the organization find no member whose user is missing ("User not found for member").
     const full = await w.c.call(O, "getFullOrganization", { query: { organizationId: w.org.id }, headers: w.owner.headers });
     expect((full as { members: Array<{ userId: string }> }).members.map((m) => m.userId)).toEqual([w.owner.id]);
+  });
+
+  it("delete after the commit: H's userDeleted cascades on O to an invitation by the user (its inviterId) and to an SSO provider the user registered there", async () => {
+    const w = await world();
+    const { invitations, providers } = await inviterAndProvider(w);
+    expect([invitations(), providers()]).toEqual([[{ n: 1 }], [{ n: 1 }]]);
+    await deleteInvitee(w);
+    expect([invitations(), providers()]).toEqual([[{ n: 0 }], [{ n: 0 }]]);
+    expect(state(w.c, O, w.invitee.id)).toMatchObject({ member: [], copy: [], tomb: [{ t: 1 }] });
+  });
+
+  it("an SSO provider is the only row naming a user homed elsewhere: its create registers (one refAdd), and the user's delete removes it", async () => {
+    const w = await world();
+    const at = w.c.log.length;
+    expect((await ssoProvider(w)).failure).toBeNull();
+    expect(refAdds(w.c, at).map((l) => [l.from, l.to])).toEqual([[O, H]]);
+    expect(state(w.c, O, w.invitee.id)).toMatchObject({ member: [], copy: [{ home: H }] });
+    await deleteInvitee(w);
+    expect(w.c.shards[O]!.store.peek(`SELECT COUNT(*) AS n FROM "ssoProvider" WHERE "userId" = ?`, w.invitee.id)).toEqual([{ n: 0 }]);
+    expect(state(w.c, O, w.invitee.id)).toMatchObject({ copy: [], tomb: [{ t: 1 }] });
+  });
+
+  it("seeded (userDeleted's apply skips `invitation`, review A F2): the invitation by the deleted user stays on O", async () => {
+    const w = await world({ mutateSql: (q) => (q === `DELETE FROM "invitation" WHERE "inviterId" = ?` ? `DELETE FROM "invitation" WHERE 0 AND "inviterId" = ?` : q) });
+    const { invitations, providers } = await inviterAndProvider(w);
+    await deleteInvitee(w);
+    expect([invitations(), providers()]).toEqual([[{ n: 1 }], [{ n: 0 }]]);
   });
 
   it("the cascade with O down: the queue keeps userDeleted and retries; nothing parks; delivered once O is back", async () => {
@@ -451,6 +537,22 @@ describe("c5a1: the member-user copy (§6.3)", () => {
     expect(w.c.log.slice(at).filter((l) => l.op === "remote" && l.to === H)).toEqual([]);
   });
 
+  it("the copy holds §6.3's fields only (review A F5): no role, ban or plugin field leaves H; a read naming another field goes to H", async () => {
+    const w = await world();
+    expect((await accept(w)).status).toBe(200);
+    const row = JSON.parse(String(w.c.shards[O]!.store.peek(`SELECT "row" FROM "_ember_auth_member_users" WHERE "id" = ?`, w.invitee.id)[0]!.row)) as Record<string, unknown>;
+    expect(Object.keys(row).sort()).toEqual([...COPY_FIELDS].sort());
+    expect(w.c.shards[H]!.store.peek(`SELECT "role" FROM "user" WHERE "id" = ?`, w.invitee.id)).toEqual([{ role: "user" }]);
+    const ctx = await w.c.shards[O]!.auth.$context;
+    const read = async (select: string[]) => {
+      const at = w.c.log.length;
+      const out = await w.c.shards[O]!.router!.inRequest(() => ctx.adapter.findMany({ model: "user", where: [{ field: "id", operator: "in", value: [w.invitee.id] }], select }));
+      return { rows: "value" in out ? out.value : out.error, remote: w.c.log.slice(at).filter((l) => l.op === "remote" && l.to === H).length };
+    };
+    expect(await read(["name", "email"])).toEqual({ rows: [{ name: "invitee", email: "invitee@example.com" }], remote: 0 });
+    expect(await read(["name", "role"])).toEqual({ rows: [{ name: "invitee", role: "user" }], remote: 1 });
+  });
+
   it("LATER (#217 c5a2): a profile change on H does not reach O's copy yet; only display fields are stale", async () => {
     const w = await world();
     expect((await accept(w)).status).toBe(200);
@@ -499,6 +601,23 @@ describe("c5a1: the layers behind the hooks (D-85 answer 1)", () => {
     expect(c.shards[O]!.store.peek(`SELECT COUNT(*) AS n FROM "member"`)).toEqual([{ n: 0 }]);
   });
 
+  it("the commit trigger holds the 60 s window itself, on the database's clock (review A F3): a registration older than it lets no row in", async () => {
+    for (const [seeded, at, refused] of [
+      [false, -REGISTRATION_MS - 1000, true],
+      [false, -1000, false],
+      [true, -REGISTRATION_MS - 1000, false],
+    ] as const) {
+      // Seeded: the trigger's window removed, so only the router (skipped here: raw SQL) would check it.
+      const w = await world(seeded ? { mutateTrigger: (s) => s.replaceAll(` AND "at" >= ${SQL_NOW_MS} - ${REGISTRATION_MS}`, "") } : {});
+      const s = w.c.shards[O]!.store;
+      await s.tx(() => s.sql.exec(`INSERT INTO "_ember_auth_ref_pending" ("userId", "home", "row", "at") VALUES (?, ?, '{}', ?)`, w.invitee.id, H, Date.now() + at));
+      const insert = s.tx(() => s.sql.exec(`INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") VALUES ('m-raw', ?, ?, 'member', 0)`, w.org.id, w.invitee.id));
+      if (refused) await expect(insert, String(at)).rejects.toThrow(/AuthRefs: unregistered/);
+      else await insert;
+      expect(state(w.c, O, w.invitee.id).member, `${seeded} ${at}`).toEqual(refused ? [] : [{ organizationId: w.org.id }]);
+    }
+  });
+
   it("a user reference changed in place is refused (the reference never moves)", async () => {
     const w = await world();
     expect((await accept(w)).status).toBe(200);
@@ -542,8 +661,9 @@ describe("c5a1: seeded code bugs, each caught", () => {
     expect(state(w.c, H, w.invitee.id).refs).toEqual([{ shard: O, live: 0 }]);
   });
 
-  it("seeded (refAdd answered as registered whatever H holds, no `stale`): the overtaken registration leaves O's row out of the cascade", async () => {
-    const w = await world({ mutateSql: (q) => q.replace(`SELECT "live" FROM "_ember_auth_refs"`, `SELECT 1 AS "live" FROM "_ember_auth_refs"`) });
+  it("seeded (the registration before c5a1-2: any answer taken, no `stale` from H and no check of O's last refDel): the overtaken registration leaves O's row out of the cascade", async () => {
+    // Either check alone catches it (test/node/shard-refs-orders.test.ts): both removed here.
+    const w = await world({ mutateSql: (q) => q.replace(`SELECT "live" FROM "_ember_auth_refs"`, `SELECT 1 AS "live" FROM "_ember_auth_refs"`).replace(`AND "live" = 0 AND "v" > ?`, `AND "live" = 0 AND "v" > ? AND 0`) });
     const { team, out } = await overtaken(w);
     expect(out.failure).toBeNull();
     await deleteInvitee(w);
