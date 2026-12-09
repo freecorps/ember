@@ -1374,7 +1374,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         // §6.2: a row on O referencing a user homed elsewhere needs that home's `refAdd` first (#217 c5a): refused here,
         // before the endpoint runs and anything commits (D-80), never left to the foreign key.
         const ref = route && typeof this.#shard === "number" && layout ? await refUserElsewhere(request, route, { n: layout.n, self: this.#shard, project: settings.project }) : undefined;
-        if (ref !== undefined && (await this.#referencesUser(ref.model))) {
+        if (ref !== undefined && (await this.#referencesUser(ref.models))) {
           const message = `${AUTH_NOT_ROUTABLE}: ${route} for a user homed on Auth shard ${ref.shard} needs its home's refAdd and the N > 1 DDL (§6.2), which land with #217 c5a`;
           console.error(`ember: auth ${message}`);
           return Response.json({ code: AUTH_NOT_ROUTABLE, message }, { status: 500 });
@@ -1390,11 +1390,34 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.#serve(request, plan, opts);
     }
 
-    /** Whether `model`'s table still references `user` (the DDL before c5a's omission, §6.2). */
-    async #referencesUser(model: string): Promise<boolean> {
-      const table = (await this.auth.$context).tables[model]?.modelName ?? model;
-      const row = this.ctx.storage.sql.exec(`SELECT "sql" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`, table).toArray()[0];
-      return /\sREFERENCES\s+"user"\s*\(/i.test(String(row?.sql ?? ""));
+    /** Per model, whether this shard's own table references `user` (read once per instance, D-82). */
+    readonly #userRefs = new Map<string, boolean>();
+
+    /**
+     * Whether a row of `models` would hit a foreign key to `user` here: this shard's own schema, the DDL before c5a's
+     * omission (§6.2). A model Better Auth does not have is no row (its route answers 404); a table that cannot be read
+     * or is missing is unknown, and unknown refuses (D-82: a refusal is safe, a foreign key failing after a write is not).
+     */
+    async #referencesUser(models: readonly string[]): Promise<boolean> {
+      try {
+        const tables = (await this.auth.$context).tables;
+        for (const model of models) {
+          const table = tables[model]?.modelName;
+          if (!table) continue;
+          let refs = this.#userRefs.get(model);
+          if (refs === undefined) {
+            const row = this.ctx.storage.sql.exec(`SELECT "sql" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`, table).toArray()[0];
+            if (typeof row?.sql !== "string") return true;
+            refs = /\sREFERENCES\s+"user"\s*\(/i.test(row.sql);
+            this.#userRefs.set(model, refs);
+          }
+          if (refs) return true;
+        }
+        return false;
+      } catch (e) {
+        console.error(`ember: auth could not read whether ${models.join(", ")} reference user: ${e instanceof Error ? e.message : String(e)}`);
+        return true;
+      }
     }
 
     /** Better Auth's handler; the routed limiter's `AUTH_BUSY` (thrown in its `onRequest`, N > 1 only) answered. */

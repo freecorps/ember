@@ -317,21 +317,24 @@ async function withRouteCookies(host: RouteHost, r: Routed, res: Response, shard
   const set = res.headers.getSetCookie();
   const ok = res.status < 400;
   const flow = ok && (r.route?.flow || set.some((c) => new RegExp(`^(?:__Secure-)?${host.project}\\.two_factor=[^;]`).test(c)));
-  const token = set.map((c) => sessionSet(c, host.project)).find((t) => t !== null);
+  const tokenCookie = set.find((c) => sessionSet(c, host.project) !== null);
+  const token = tokenCookie === undefined ? null : sessionSet(tokenCookie, host.project);
   if (!flow && !token) return res;
   const headers = new Headers(res.headers);
   const secure = new URL(r.request.url).protocol === "https:";
   const name = (n: string) => `${secure ? "__Secure-" : ""}${host.project}.${n}`;
   const attrs = `Path=/; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
   const key = await cookieKey(host.secret(env));
-  if (flow) {
-    // Gotcha 15: a user who asked not to be remembered gets a browser-session flow cookie (no Max-Age). It holds only a
-    // shard index and its MAC.
-    const forget = named(r.request.headers, host.project, "dont_remember") !== null || set.some((c) => new RegExp(`^(?:__Secure-)?${host.project}\\.dont_remember=[^;]`).test(c));
-    headers.append("set-cookie", `${name("auth_route")}=${await cookieValue(key, "route", shard)}; ${attrs}${forget ? "" : `; Max-Age=${FLOW_MAX_AGE}`}`);
+  // Gotcha 15: a user who asked not to be remembered gets browser-session route cookies (no Max-Age), as their session
+  // cookie is. Each holds only a shard index and its MAC.
+  const forget = named(r.request.headers, host.project, "dont_remember") !== null || set.some((c) => new RegExp(`^(?:__Secure-)?${host.project}\\.dont_remember=[^;]`).test(c));
+  if (flow) headers.append("set-cookie", `${name("auth_route")}=${await cookieValue(key, "route", shard)}; ${attrs}${forget ? "" : `; Max-Age=${FLOW_MAX_AGE}`}`);
+  // The home hint: the shard the session token's tag names, kept at sign-out (RB12), for 400 days only beside a session
+  // cookie that persists itself (a `Max-Age` or `Expires`); beside a browser-session one, a browser-session hint.
+  if (token) {
+    const persists = !forget && /;\s*(?:max-age|expires)=/i.test(tokenCookie!);
+    headers.append("set-cookie", `${name("auth_home")}=${await cookieValue(key, "home", shardOf(token, host.n))}; ${attrs}${persists ? `; Max-Age=${HOME_MAX_AGE}` : ""}`);
   }
-  // The home hint: the shard the session token's tag names, kept at sign-out (RB12). A shard index and a MAC only.
-  if (token) headers.append("set-cookie", `${name("auth_home")}=${await cookieValue(key, "home", shardOf(token, host.n))}; ${attrs}; Max-Age=${HOME_MAX_AGE}`);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
@@ -373,20 +376,19 @@ export async function routedFetch(host: RouteHost, request: Request, route: stri
 }
 
 /**
- * The routes that add a row on O referencing a user (§6.2, the "accept-invitation, add-member, add-team-member" row of
- * §4.2's table): the user is the session's (accept-invitation) or the body's `userId`, the row the model's. The route
- * registers that user with its home (`refAdd`) before the endpoint runs, and the N > 1 DDL omits the row's foreign key
- * to `user`: both land with #217 c5a. Until then the shard refuses a user homed elsewhere there, before anything
- * commits (D-80), while the model's table still references `user`.
+ * The routes that add rows on O referencing a user (§6.2, §4.2's "accept-invitation, add-member, add-team-member" row;
+ * add-member is server-only in Better Auth 1.7.28, no route): the user is the session's (accept-invitation) or the
+ * body's `userId`, the rows those of `models`. The route registers that user with its home (`refAdd`) before the
+ * endpoint runs, and the N > 1 DDL omits the rows' foreign key to `user`: both land with #217 c5a, which removes the
+ * refusal this names (D-82). Until then the shard refuses a user homed elsewhere, before anything commits (D-80).
  */
-const REF_ROUTES: Readonly<Record<string, { by: "session" | "userId"; model: "member" | "teamMember" }>> = {
-  "/organization/accept-invitation": { by: "session", model: "member" },
-  "/organization/add-member": { by: "userId", model: "member" },
-  "/organization/add-team-member": { by: "userId", model: "teamMember" },
+const REF_ROUTES: Readonly<Record<string, { by: "session" | "userId"; models: readonly string[] }>> = {
+  "/organization/accept-invitation": { by: "session", models: ["member", "teamMember"] },
+  "/organization/add-team-member": { by: "userId", models: ["teamMember"] },
 };
 
-/** The shard of the user `route` adds a row for and that row's model, when that shard is not `self` (§6.2). */
-export async function refUserElsewhere(request: Request, route: string, o: { n: number; self: number; project: string }): Promise<{ shard: number; model: string } | undefined> {
+/** The shard of the user `route` adds rows for and those rows' models, when that shard is not `self` (§6.2). */
+export async function refUserElsewhere(request: Request, route: string, o: { n: number; self: number; project: string }): Promise<{ shard: number; models: readonly string[] } | undefined> {
   const r = REF_ROUTES[route];
   if (!r || request.method !== "POST") return undefined;
   const id =
@@ -394,5 +396,5 @@ export async function refUserElsewhere(request: Request, route: string, o: { n: 
       ? requestCredential(request.headers, o.project).session
       : ((await request.clone().json().catch(() => null)) as { userId?: unknown } | null)?.userId;
   const b = bucketOfTag(id);
-  return b === undefined || b % o.n === o.self ? undefined : { shard: b % o.n, model: r.model };
+  return b === undefined || b % o.n === o.self ? undefined : { shard: b % o.n, models: r.models };
 }

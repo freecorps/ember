@@ -20,6 +20,7 @@ import { SHARDS_PLACE_KEY, SHARDS_RPCS } from "./worker.ts";
 const N = 4;
 const bindings = env as unknown as Record<string, unknown>;
 const raw = (k: number) => uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, "AUTH_SHARDS", "auth", { shard: k });
+const sql = (k: number, q: string, ...p: unknown[]) => runInDurableObject(raw(k), (_i, st) => st.storage.sql.exec(q, ...p).toArray());
 
 /**
  * Rows a later slice completes at N > 1, with that slice: the walk asserts their clean refusal. Remove a row when its
@@ -32,13 +33,21 @@ const LATER: Record<string, "c5a" | "c5b" | "c6"> = {
   "invitee /organization/accept-invitation": "c5a",
 };
 
-/** Every table's row count on every shard (the walk's "nothing committed"). */
+/** The organization tier's rows, whole: a status changed in place changes no count (D-82). */
+const ORG_ROWS = ["member", "invitation", "teamMember"];
+
+/** Every table's row count on every shard, and the organization tier's rows themselves (the walk's "nothing committed"). */
 async function snapshot(): Promise<string> {
   const per = await Promise.all(
     [0, 1, 2, 3].map((k) =>
       runInDurableObject(raw(k), (_i, st) => {
         const tables = st.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_ember_auth_queue%'`).toArray();
-        return tables.map((t) => `${k}:${String(t.name)}=${String(st.storage.sql.exec(`SELECT COUNT(*) AS n FROM "${String(t.name)}"`).one().n)}`).join(",");
+        const counts = tables.map((t) => `${k}:${String(t.name)}=${String(st.storage.sql.exec(`SELECT COUNT(*) AS n FROM "${String(t.name)}"`).one().n)}`).join(",");
+        const rows = tables
+          .filter((t) => ORG_ROWS.includes(String(t.name)))
+          .map((t) => `${k}:${String(t.name)}:${JSON.stringify(st.storage.sql.exec(`SELECT * FROM "${String(t.name)}" ORDER BY "id"`).toArray())}`)
+          .join(",");
+        return `${counts};${rows}`;
       }),
     ),
   );
@@ -158,6 +167,12 @@ describe("§3.2's walk at N = 4", () => {
       if (/\/(delete|leave|reject-invitation|cancel-invitation|remove-member|remove-team|remove-team-member|delete-role)$/.test(route)) continue;
       await walk(route, rule, "invitee", other.token, { organizationId: org.id, invitationId: invitation.id!, id: invitation.id!, email: other.email, userId: other.id, role: "member", name: "I", slug: `walk-${rnd()}` });
     }
+    // c5a's row, by name (D-82): the invitation is still pending on the organization's shard, and no shard holds a
+    // member or team member row for the invitee. With the reference dropped, the same accept commits: c3b's
+    // test/rerun.test.ts, "accept-invitation to a team … for a user homed on the other".
+    expect(await sql(1, `SELECT "status" FROM "invitation" WHERE "id" = ?`, invitation.id)).toEqual([{ status: "pending" }]);
+    // (The invitee's own organization, from the walk's `invitee /organization/create`, has its member row on shard 2.)
+    for (const k of [0, 1, 2, 3]) expect(await sql(k, `SELECT 1 FROM "member" WHERE "userId" = ? AND "organizationId" = ?`, other.id, org.id), `member on ${k}`).toEqual([]);
     // The walk ran the config's rows, not only 404s.
     expect(Object.values(outcomes).filter((o) => !o.startsWith("404")).length).toBeGreaterThanOrEqual(90);
   });

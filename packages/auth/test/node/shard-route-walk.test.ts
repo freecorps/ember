@@ -181,16 +181,17 @@ describe("a row on O for a user homed elsewhere (§6.2, #217 c5a)", () => {
   const post = (path: string, headers: Record<string, string>, body?: unknown) =>
     new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body ?? {}) });
   const o = { n: N, self: 1, project: "acme" };
-  it("names the session's user for accept-invitation and the body's userId for add-member and add-team-member", async () => {
-    expect(await refUserElsewhere(post("/organization/accept-invitation", { authorization: `Bearer ${onShard(2)}` }), "/organization/accept-invitation", o)).toEqual({ shard: 2, model: "member" });
-    expect(await refUserElsewhere(post("/organization/accept-invitation", { cookie: `acme.session_token=${onShard(3)}.sig` }), "/organization/accept-invitation", o)).toEqual({ shard: 3, model: "member" });
-    expect(await refUserElsewhere(post("/organization/add-team-member", {}, { userId: onShard(0), teamId: onShard(1) }), "/organization/add-team-member", o)).toEqual({ shard: 0, model: "teamMember" });
-    expect(await refUserElsewhere(post("/organization/add-member", {}, { userId: onShard(2) }), "/organization/add-member", o)).toEqual({ shard: 2, model: "member" });
+  it("names the session's user for accept-invitation and the body's userId for add-team-member", async () => {
+    expect(await refUserElsewhere(post("/organization/accept-invitation", { authorization: `Bearer ${onShard(2)}` }), "/organization/accept-invitation", o)).toEqual({ shard: 2, models: ["member", "teamMember"] });
+    expect(await refUserElsewhere(post("/organization/accept-invitation", { cookie: `acme.session_token=${onShard(3)}.sig` }), "/organization/accept-invitation", o)).toEqual({ shard: 3, models: ["member", "teamMember"] });
+    expect(await refUserElsewhere(post("/organization/add-team-member", {}, { userId: onShard(0), teamId: onShard(1) }), "/organization/add-team-member", o)).toEqual({ shard: 0, models: ["teamMember"] });
   });
   it("a user homed here, an untagged id, another route: nothing to refuse", async () => {
     expect(await refUserElsewhere(post("/organization/accept-invitation", { authorization: `Bearer ${onShard(1)}` }), "/organization/accept-invitation", o)).toBeUndefined();
     expect(await refUserElsewhere(post("/organization/add-team-member", {}, { userId: "legacy-user-id" }), "/organization/add-team-member", o)).toBeUndefined();
     expect(await refUserElsewhere(post("/organization/invite-member", { authorization: `Bearer ${onShard(2)}` }), "/organization/invite-member", o)).toBeUndefined();
+    // add-member is server-only in Better Auth 1.7.28: no route, nothing for the Worker or the shard to refuse.
+    expect(await refUserElsewhere(post("/organization/add-member", {}, { userId: onShard(2) }), "/organization/add-member", o)).toBeUndefined();
   });
 });
 
@@ -294,7 +295,7 @@ describe("route cookies (§3.1 step 4, gotcha 15, RB12)", () => {
 
   it("a session cookie set brings auth_home (400 days), on https with the __Secure- prefix and Secure", async () => {
     const t = onShard(3);
-    const w = world({ answer: () => new Response("{}", { headers: { "set-cookie": `__Secure-acme.session_token=${t}.sig; Path=/; HttpOnly; Secure` } }) });
+    const w = world({ answer: () => new Response("{}", { headers: { "set-cookie": `__Secure-acme.session_token=${t}.sig; Max-Age=604800; Path=/; HttpOnly; Secure` } }) });
     const res = await routedFetch(w.host, new Request(`https://app.test/api/auth/get-session`, { headers: { authorization: `Bearer ${t}` } }), "/get-session", {}, null);
     const home = res.headers.getSetCookie().find((s) => s.includes("auth_home"))!;
     expect(home).toMatch(/^__Secure-acme\.auth_home=3\.[A-Za-z0-9_-]{22}; Path=\/; HttpOnly; SameSite=Lax; Secure; Max-Age=34560000$/);
@@ -302,6 +303,23 @@ describe("route cookies (§3.1 step 4, gotcha 15, RB12)", () => {
     const out = world({ answer: () => new Response("{}", { headers: { "set-cookie": `acme.session_token=; Max-Age=0; Path=/` } }) });
     const r2 = await routedFetch(out.host, new Request(`${ORIGIN}/api/auth/sign-out`, { method: "POST", headers: { authorization: `Bearer ${t}` } }), "/sign-out", {}, null);
     expect(r2.headers.getSetCookie().some((s) => s.includes("auth_home"))).toBe(false);
+  });
+
+  it("beside a browser-session session cookie (`dont_remember`), the home hint is a browser-session cookie too (gotcha 15)", async () => {
+    const t = onShard(2);
+    // Better Auth's answer to a sign-in with `rememberMe: false`: the session cookie without Max-Age, and `dont_remember`.
+    const w = world({ answer: () => new Response("{}", { headers: [["set-cookie", `acme.session_token=${t}.sig; Path=/; HttpOnly; SameSite=Lax`], ["set-cookie", "acme.dont_remember=true.sig; Path=/; HttpOnly"]] }) });
+    const res = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST" }), "/sign-in/email", {}, null);
+    const home = res.headers.getSetCookie().find((c) => c.includes("auth_home"))!;
+    expect(home).toMatch(/^acme\.auth_home=2\.[A-Za-z0-9_-]{22}; Path=\/; HttpOnly; SameSite=Lax$/);
+    // A later answer on a request that carries `dont_remember` and a persistent hint from an earlier remembered sign-in:
+    // the hint is re-set without Max-Age, so the browser keeps it only for the session; never refreshed for 400 days.
+    const earlier = (await (await routeCookies()).home(2)).split("=")[1]!;
+    const again = world({ answer: () => new Response("{}", { headers: { "set-cookie": `acme.session_token=${t}.sig; Max-Age=604800; Path=/` } }) });
+    const r2 = await routedFetch(again.host, new Request(`${ORIGIN}/api/auth/get-session`, { headers: { cookie: `acme.dont_remember=true.sig; acme.auth_home=${earlier}` } }), "/get-session", {}, null);
+    const rehome = r2.headers.getSetCookie().filter((c) => c.includes("auth_home"));
+    expect(rehome).toHaveLength(1);
+    expect(rehome[0]).toMatch(/^acme\.auth_home=2\.[A-Za-z0-9_-]{22}; Path=\/; HttpOnly; SameSite=Lax$/);
   });
 
   it("a forged or another kind's cookie is ignored: the next key decides", async () => {
