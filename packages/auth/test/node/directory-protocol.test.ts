@@ -209,12 +209,43 @@ describe("the commit triggers", () => {
     await expect(triggerRefusals(seeded)).rejects.toThrow(/a grant in state f/);
   });
 
-  it("an anonymous user's generated email needs no reservation", async () => {
-    const c = await cluster(2);
+  it("an anonymous user's generated email is reserved like any email (D-75): co-located or remote, and the trigger refuses it unbound", async () => {
+    const c = await cluster(4);
+    const seen = { colocated: 0, remote: 0 };
+    for (let i = 0; i < 4 || !seen.colocated || !seen.remote; i++) {
+      const home = i % 4;
+      const r = await c.call(home, "signInAnonymous", { headers: new Headers() });
+      const email = String(r.user.email);
+      seen[(await c.dirOf("email", email)) === home ? "colocated" : "remote"]++;
+      await c.alarms({ rounds: 2 });
+      expect(await c.entry("email", email)).toMatchObject({ home, state: 2, owner: r.user.id });
+    }
+    // Raw SQL with a generated address and no binding: refused like any email.
     const h = c.shards[0]!;
     const email = `temp-${"a".repeat(32)}@example.com`;
-    h.store.sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "isAnonymous", "createdAt", "updatedAt") VALUES ('anon', 'x', ?, 0, 1, 0, 0)`, email);
-    expect(leftovers(c, "email", email).entries).toEqual([]);
+    expect(() => h.store.sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "isAnonymous", "createdAt", "updatedAt") VALUES ('anon', 'x', ?, 0, 1, 0, 0)`, email)).toThrow(/AuthDirectory: email set without a grant/);
+  });
+
+  it("U1: a real sign-up cannot take an anonymous user's generated email on another shard (review A-1)", async () => {
+    const c = await cluster(4);
+    // An anonymous user on a shard that is not its email's directory shard.
+    let email = "";
+    let a = -1;
+    for (let i = 0; a < 0; i++) {
+      const r = await c.call(i % 4, "signInAnonymous", { headers: new Headers() });
+      email = String(r.user.email);
+      if ((await c.dirOf("email", email)) !== i % 4) a = i % 4;
+    }
+    const d = await c.dirOf("email", email);
+    // Anyone who knows the address signs up with it, at its directory shard and on a third shard.
+    for (const at of [d, homeOtherThan(4, d, [a])]) {
+      const e = await c.call(at, "signUpEmail", { body: { email, password: PASSWORD, name: "Real" } }).catch((x) => x);
+      expect(e).toBeInstanceOf(APIError);
+      expect(e.body?.code).toBe("USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL");
+    }
+    await c.alarms({ rounds: 2 });
+    const rows = c.shards.flatMap((s) => s.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, email).map((r) => ({ shard: s.self, id: r.id })));
+    expect(rows.map((r) => r.shard)).toEqual([a]);
   });
 });
 
@@ -278,6 +309,21 @@ describe("updates, key changes and deletes", () => {
     const ctx = await ctxOf(c.shards[h]!);
     await expect(ctx.adapter.update({ model: "user", where: [{ field: "id", value: user.id }], update: { email } })).rejects.toMatchObject({ name: "AuthNotRoutable" });
     expect(holder(c, "email", "first-" + email)?.id).toBe(user.id);
+  });
+
+  it("updateMany may clear a key but not set one: AuthNotRoutable (review A-6)", async () => {
+    const c = await cluster(2);
+    const { user } = await c.call(0, "signUpEmail", { body: { email: "many@example.com", password: PASSWORD, name: "M", username: "many_user" } });
+    await c.alarms({ rounds: 2, all: true });
+    expect((await c.entry("username", "many_user"))?.state).toBe(2);
+    const ctx = (await c.shards[0]!.auth.$context) as unknown as { adapter: { updateMany(o: { model: string; where: Array<{ field: string; value: unknown }>; update: Record<string, unknown> }): Promise<number> } };
+    const where = [{ field: "id", value: user.id }];
+    await expect(c.inRequest(0, [], () => ctx.adapter.updateMany({ model: "user", where, update: { username: "other_user" } }))).rejects.toMatchObject({ name: "AuthNotRoutable" });
+    await c.inRequest(0, [], () => ctx.adapter.updateMany({ model: "user", where, update: { name: "N" } }));
+    await c.inRequest(0, [], () => ctx.adapter.updateMany({ model: "user", where, update: { username: null, displayUsername: null } }));
+    await c.alarms({ rounds: 2, all: true });
+    expect(await c.entry("username", "many_user")).toBeUndefined();
+    expect(c.shards[0]!.store.peek(`SELECT "name", "username" FROM "user" WHERE "id" = ?`, user.id)).toEqual([{ name: "N", username: null }]);
   });
 });
 

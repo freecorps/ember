@@ -13,9 +13,9 @@ import type { SqlLike, TableSpec } from "../ddl.ts";
 import { notRoutable, place, type PlaceKey } from "../routing.ts";
 import {
   activeElsewhere, answerQuery, bind, colocate, dirAnswer, dirApply, dirDue, dirNextCheck, dirReserve, dirSample, dispute, fence,
-  isAnonymousEmail, keyOf, keySpecsOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
+  keyOf, keySpecsOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
 } from "./directory.ts";
-import { drainQueues, enqueue, nextQueueDue, receive, stuckQueues, type QueuedMsg } from "./queues.ts";
+import { drainQueues, enqueue, nextQueueDue, QUEUE_TABLE, receive, stuckQueues, type QueuedMsg } from "./queues.ts";
 
 /** D-c14, §15 row 7: HTTP 503 with `Retry-After: 1`. */
 export const AUTH_BUSY = "AUTH_BUSY";
@@ -104,6 +104,8 @@ interface Scope {
   disputes: Array<[string, string]>;
   /** The keys a reserve was started for (a key listed twice is reserved once). */
   pending: Set<string>;
+  /** The queue's sequence when the request began: a commit trigger's `release` moves it. */
+  queued: number;
 }
 
 export type Directory = ReturnType<typeof createDirectory>;
@@ -114,7 +116,6 @@ export function createDirectory(h: DirectoryHost) {
   const scope = new AsyncLocalStorage<Scope>();
   const user = h.specs.find((t) => t.key === "user");
   const col = (field: string) => user?.columns.find((c) => c.field === field)?.name;
-  const emailCol = col("email");
   const anonCol = col("isAnonymous");
   const dirOf = async (kind: string, key: string) => (await place(await h.placeKey(), `${kind}:${key}`)) % h.n;
 
@@ -153,8 +154,14 @@ export function createDirectory(h: DirectoryHost) {
     s.got.set(kk(kind, key), { answer: last });
   }
 
+  /** The queue's AUTOINCREMENT sequence: it only grows, so an unchanged value means nothing was queued meanwhile. */
+  const queueSeq = (): number => Number(sql.exec(`SELECT "seq" FROM sqlite_sequence WHERE "name" = ?`, QUEUE_TABLE).toArray()[0]?.seq ?? 0);
+
   /** §5.2 step 4: every request id no commit used is fenced and cancelled at D; co-located conflicts are disputed. */
   async function end(s: Scope): Promise<void> {
+    // A request that reserved nothing, disputed nothing and queued nothing (most of them: `/get-session`, `/token`)
+    // ends here: no transaction, no alarm read. A delete or a key change queues its release in the commit trigger.
+    if (!s.sent.size && !s.disputes.length && queueSeq() === s.queued) return;
     const now = h.now();
     await h.tx(() => {
       for (const [r, { kind, key, dir }] of s.sent) if (fence(sql, r, kind, key, now)) enqueue(sql, dir, { t: "cancel", kind, key, home: self, r }, now);
@@ -175,11 +182,13 @@ export function createDirectory(h: DirectoryHost) {
      * transaction; when `fn` ends, by an answer or a throw, every grant no commit used is fenced and cancelled.
      */
     async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string }>, fn: () => Promise<R>): Promise<R> {
-      const s: Scope = { sent: new Map(), got: new Map(), disputes: [], pending: new Set() };
+      const s: Scope = { sent: new Map(), got: new Map(), disputes: [], pending: new Set(), queued: queueSeq() };
       try {
-        // A few workers over the list: each reserve's deadline starts when it is sent, not when the request began.
+        // A few workers over the list: each reserve's deadline starts when it is sent, not when the request began. Every
+        // worker is done before the request runs or ends: a failed one does not leave the others recording grants
+        // after `end` fenced the request's ids.
         let i = 0;
-        await Promise.all(
+        const settled = await Promise.allSettled(
           Array.from({ length: Math.min(RESERVE_CONCURRENCY, wanted.length) }, async () => {
             for (let w = wanted[i++]; w; w = wanted[i++]) {
               const dir = await dirOf(w.kind, w.key);
@@ -190,6 +199,8 @@ export function createDirectory(h: DirectoryHost) {
             }
           }),
         );
+        const failed = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+        if (failed) throw failed.reason;
         return await scope.run(s, fn);
       } finally {
         await end(s);
@@ -206,14 +217,22 @@ export function createDirectory(h: DirectoryHost) {
      * its entry (§5.2 step 1); remote, under the request's own grant, with the confirm (step 3). A key without either is
      * refused. For an update it takes the row as the transaction reads it: when the columns this check used changed
      * meanwhile, the write is refused with AUTH_BUSY (the commit triggers would refuse a binding of another key anyway).
+     *
+     * An anonymous user's email (D-75) is a key like any other. Its address is drawn inside Better Auth's
+     * `/sign-in/anonymous`, so no pre-reservation can name it: the anonymous plugin's create, which runs outside any
+     * transaction (`o.inTransaction` false), reserves it here, before the write, as the request's pre-reservation would.
      */
-    async prepareWrite(table: string, row: Record<string, unknown>, prev?: Record<string, unknown>): Promise<((current?: Record<string, unknown> | null) => void) | null> {
+    async prepareWrite(
+      table: string,
+      row: Record<string, unknown>,
+      prev?: Record<string, unknown>,
+      o?: { inTransaction?: boolean },
+    ): Promise<((current?: Record<string, unknown> | null) => void) | null> {
       const steps: Array<() => void> = [];
       for (const spec of keys) {
         if (spec.table !== table) continue;
         const key = keyOf(spec, row);
         if (key === null || (prev && keyOf(spec, prev) === key)) continue;
-        if (spec.kind === "email" && emailCol && anonCol && isAnonymousEmail(row, emailCol, anonCol)) continue;
         if (row.id === undefined || row.id === null) throw notRoutable(`a ${spec.kind} written without its row id`);
         const owner = String(row.id);
         const dir = await dirOf(spec.kind, key);
@@ -229,7 +248,13 @@ export function createDirectory(h: DirectoryHost) {
           });
           continue;
         }
-        const g = s?.got.get(kk(spec.kind, key));
+        const k = kk(spec.kind, key);
+        const anonymousCreate = !prev && !o?.inTransaction && table === user?.name && !!anonCol && (row[anonCol] === true || row[anonCol] === 1);
+        if (s && anonymousCreate && spec.kind === "email" && !s.got.has(k) && !s.pending.has(k)) {
+          s.pending.add(k);
+          await reserveKey(s, spec.kind, key, owner, dir);
+        }
+        const g = s?.got.get(k);
         if (!g) throw notRoutable(`a ${spec.kind} set on Auth shard ${self} needs its reservation at shard ${dir} before the transaction (#217 c3b)`);
         if (g.answer === "conflict") throw conflict(spec.kind);
         if (g.answer !== "grant") throw authBusy(`the ${spec.kind} could not be reserved (${g.answer})`);
@@ -238,7 +263,7 @@ export function createDirectory(h: DirectoryHost) {
         });
       }
       if (!steps.length) return null;
-      const used = [...new Set([...keys.filter((k) => k.table === table).flatMap((k) => k.columns), ...(user?.name === table ? [emailCol, anonCol] : [])])].filter((c): c is string => !!c);
+      const used = [...new Set(keys.filter((k) => k.table === table).flatMap((k) => k.columns))];
       return (current) => {
         if (prev) {
           if (!current) return; // the row is gone: the update writes nothing, and nothing is bound

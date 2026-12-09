@@ -79,29 +79,18 @@ export function keySpecsOf(specs: readonly TableSpec[]): KeySpec[] {
   return out;
 }
 
-/** The key a row (physical column names) holds for `spec`, or null (a column unset, or the kind's condition false). */
+/**
+ * The key a row (physical column names) holds for `spec`, or null (a column unset, or the kind's condition false). An
+ * empty string is a key, as for the trigger's `keyExpr` and for SQL `UNIQUE` at N = 1.
+ */
 export function keyOf(spec: KeySpec, row: Record<string, unknown>): string | null {
   const values = spec.columns.map((c) => row[c]);
-  if (values.some((v) => v === undefined || v === null || v === "")) return null;
+  if (values.some((v) => v === undefined || v === null)) return null;
   if (spec.kind === "account" && row[spec.columns[0]!] === "credential") return null;
   return values.map((v) => String(v)).join("\u001f");
 }
 
 const keyExpr = (spec: KeySpec, alias: string) => spec.columns.map((c) => `${alias}.${q(c)}`).join(" || char(31) || ");
-
-/**
- * §5.1's exemption: an anonymous user's generated email (Better Auth 1.7.28: `temp-<32>@<emailDomainName>` or
- * `<32>@anonymous.<placeholder domain>`, the 32 characters drawn by `generateId()`), unique by construction (c2-4).
- */
-const ANON_ID = "[A-Za-z0-9]".repeat(32);
-export const isAnonymousEmail = (row: Record<string, unknown>, emailColumn: string, anonColumn: string): boolean =>
-  (row[anonColumn] === true || row[anonColumn] === 1) && typeof row[emailColumn] === "string" && /^(temp-)?[A-Za-z0-9]{32}@/.test(row[emailColumn] as string);
-const anonExempt = (spec: KeySpec, specs: readonly TableSpec[], alias: string): string | null => {
-  const anon = spec.kind === "email" ? specs.find((s) => s.name === spec.table)?.columns.find((c) => c.field === "isAnonymous")?.name : undefined;
-  if (!anon) return null;
-  const e = `${alias}.${q(spec.columns[0]!)}`;
-  return `(${alias}.${q(anon)} = 1 AND (${e} GLOB '${ANON_ID}@*' OR ${e} GLOB 'temp-${ANON_ID}@*'))`;
-};
 
 /**
  * The commit triggers (§5.1) of shard `self`, per key: an insert or a key change refuses (`RAISE(ABORT)`) unless a
@@ -116,8 +105,8 @@ export function directoryTriggersDDL(specs: readonly TableSpec[], self: number):
     const name = `_ember_auth_dir_${ident(spec.kind)}_${ident(spec.table)}`;
     const t = q(spec.table);
     const kind = lit(spec.kind);
-    const exempt = (a: string) => anonExempt(spec, specs, a);
-    const sets = (a: string) => [`${keyExpr(spec, a)} IS NOT NULL`, spec.when?.(a), exempt(a) && `NOT ${exempt(a)}`].filter(Boolean).join(" AND ");
+    // No exemption (D-75): an anonymous user's generated email is a key like any other email.
+    const sets = (a: string) => [`${keyExpr(spec, a)} IS NOT NULL`, spec.when?.(a)].filter(Boolean).join(" AND ");
     const binding = `"kind" = ${kind} AND "key" = ${keyExpr(spec, "NEW")} AND "owner" = NEW."id"`;
     const check = [
       `SELECT RAISE(ABORT, 'AuthDirectory: ${spec.kind} set without a grant of its own request') WHERE NOT EXISTS (SELECT 1 FROM "${BINDINGS}" b WHERE b."kind" = ${kind} AND b."key" = ${keyExpr(spec, "NEW")} AND b."owner" = NEW."id" AND (`,

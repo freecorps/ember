@@ -289,7 +289,7 @@ export async function cluster(n: number, o: { config?: EmberAuthConfig; checkEve
       baseURL: ORIGIN,
       database: doSqliteAdapter(store.executor, {
         placement,
-        directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev) => dir!.prepareWrite(t, row, prev) },
+        directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) },
       }),
       shards: placement,
     });
@@ -337,7 +337,6 @@ export function invariants(c: Cluster): void {
       for (const row of s.store.peek(`SELECT * FROM "${spec.table}"`)) {
         const key = keyOf(spec, row);
         if (key === null) continue;
-        if (spec.kind === "email" && row.isAnonymous === 1) continue;
         const b = s.store.peek(`SELECT "owner", "bid" FROM "_ember_auth_bindings" WHERE "kind" = ? AND "key" = ?`, spec.kind, key)[0];
         if (!b || b.owner !== row.id) throw new Error(`shard ${s.self}: ${spec.kind} ${JSON.stringify(key)} of row ${String(row.id)} has no binding of its own`);
         const k = `${spec.kind}\u0000${key}`;

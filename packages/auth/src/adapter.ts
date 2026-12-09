@@ -15,6 +15,7 @@ import type { CleanedWhere, JoinConfig } from "@better-auth/core/db/adapter";
 import type { BetterAuthOptions } from "better-auth";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { tableSpecs, usesNumericIds } from "./ddl.ts";
+import { notRoutable } from "./routing.ts";
 
 export type SqlValue = string | number | null | ArrayBuffer;
 export type ExecResult = {
@@ -85,7 +86,8 @@ export type DOSqliteAdapterConfig = {
   directory?: {
     keyColumns(table: string): ReadonlySet<string>;
     /** The binding step takes the updated row as the write's transaction reads it (null: gone), for an update. */
-    prepareWrite(table: string, row: Record<string, unknown>, prev?: Record<string, unknown>): Promise<((current?: Record<string, unknown> | null) => void) | null>;
+    /** `o.inTransaction`: the write runs inside a transaction (no cross-shard call may run before it, D-c4). */
+    prepareWrite(table: string, row: Record<string, unknown>, prev?: Record<string, unknown>, o?: { inTransaction?: boolean }): Promise<((current?: Record<string, unknown> | null) => void) | null>;
   };
 };
 
@@ -331,7 +333,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               : entries.length
                 ? `INSERT INTO ${q(model)} (${entries.map(([k]) => q(k)).join(", ")}) VALUES (${entries.map(() => "?").join(", ")}) RETURNING *`
                 : `INSERT INTO ${q(model)} DEFAULT VALUES RETURNING *`;
-            const step = dir ? await dir.prepareWrite(model, Object.fromEntries(entries)) : null;
+            const step = dir ? await dir.prepareWrite(model, Object.fromEntries(entries), undefined, { inTransaction }) : null;
             const { rows } = await keyed(step && (async () => step()), async (x) => x.exec(sql, [...(floor !== null ? [floor] : []), ...entries.map(([, v]) => toSqlValue(v))]));
             if (rows[0]) config.onCreate?.(model, rows[0]);
             return rows[0] as any;
@@ -372,7 +374,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             if (setsKey(model, update as Record<string, unknown>)) {
               const read = async (x: SqlExecutor) => (await x.exec(`SELECT * FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)}`, w.params)).rows[0] ?? null;
               const prev = await read(exec);
-              const step = prev ? await dir!.prepareWrite(model, { ...prev, ...Object.fromEntries(entries) }, prev) : null;
+              const step = prev ? await dir!.prepareWrite(model, { ...prev, ...Object.fromEntries(entries) }, prev, { inTransaction }) : null;
               // The step checks the row as the write's transaction reads it: prepareWrite awaited outside it.
               if (step) bind = async (x) => step(await read(x));
             }
@@ -384,8 +386,10 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
           async updateMany({ model, modelKey = model, where, update }) {
             const entries = Object.entries(update).filter(([, v]) => v !== undefined);
             if (!entries.length) return 0;
-            // A unique key is one row's: no write sets it on many rows (the commit triggers would refuse it anyway).
-            if (setsKey(model, update)) throw new Error(`ember auth: updateMany sets a directory key of ${model} on Auth shards`);
+            // A unique key is one row's: no write sets it on many rows, since each row needs its own binding step (the
+            // commit triggers would refuse it anyway). Clearing a key is fine: the release trigger handles each row.
+            const sets = Object.entries(update).some(([k, v]) => v !== null && v !== undefined && !!dir && dir.keyColumns(model).has(k));
+            if (sets) throw notRoutable(`updateMany sets a directory key of ${model} on Auth shards; set it row by row with update`);
             const w = whereSql(modelKey, where);
             const { rowsWritten } = await run(
               `UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")}${w.sql}`,

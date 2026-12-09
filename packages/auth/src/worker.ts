@@ -596,7 +596,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           },
           ...(placement ? { placement } : {}),
           // Read when a write runs, after the directory exists (it needs the resolved options' tables).
-          ...(placement ? { directory: { keyColumns: (t: string) => this.#dir().keyColumns(t), prepareWrite: (t: string, row: Record<string, unknown>, prev?: Record<string, unknown>) => this.#dir().prepareWrite(t, row, prev) } } : {}),
+          ...(placement ? { directory: { keyColumns: (t: string) => this.#dir().keyColumns(t), prepareWrite: (t: string, row: Record<string, unknown>, prev?: Record<string, unknown>, o?: { inTransaction?: boolean }) => this.#dir().prepareWrite(t, row, prev, o) } } : {}),
         }),
         password,
         ...(sync ? { onUserChange: (event, user) => sync(event, user, { storage: ctx.storage, env }) } : {}),

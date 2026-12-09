@@ -102,6 +102,10 @@ export async function drainQueues(o: {
  * from that source is applied in order, and the mark moves with it, all in the caller's one transaction (`tx`).
  * Answers the mark, which the sender takes as its acknowledgement. A message whose `apply` throws rolls the batch back,
  * and the sender retries it: nothing is skipped.
+ *
+ * So a message of a kind the receiver does not know (a newer sender during a gradual deploy) blocks its pair, and
+ * only that pair, until the receiver's code learns it (review A-7): the pair is reported as stuck, the others drain.
+ * A slice that adds a kind (c3+) checks first that every receiver knows it, rather than letting it block the pair.
  */
 export async function receive(sql: SqlLike, tx: (fn: () => void) => void | Promise<void>, source: number, batch: readonly QueuedMsg[], apply: (msg: QueueMsg) => void): Promise<number> {
   let mark = 0;
