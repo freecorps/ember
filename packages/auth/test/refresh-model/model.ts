@@ -573,24 +573,10 @@ export function hashState(cfg: Config, s: St, sameSkew: boolean): [number, numbe
   _rh2 = 0x41c6ce57;
   rmix(s.t);
   rmix(s.w);
-  const sec = s.sec;
-  if (sec) {
-    rmix(99);
-    rmix(sec.gens.length);
-    for (let i = 0; i < sec.gens.length; i++) rmix(sec.gens[i]!);
-    if (sec.kr) {
-      rmix(1);
-      rmix(sec.kr.w);
-      rmix(sec.kr.prev);
-    } else rmix(0);
-    rmix(sec.jw);
-    rmix(sec.ph);
-    rmix(sec.n);
-    rmix(sec.rot);
-    return rfinish();
-  }
   const d = s.d;
-  rmix(d.ss.length);
+  if (d) {
+    rmix(1);
+    rmix(d.ss.length);
   for (let i = 0; i < d.ss.length; i++) {
     const x = d.ss[i];
     if (x) {
@@ -674,7 +660,8 @@ export function hashState(cfg: Config, s: St, sameSkew: boolean): [number, numbe
   for (let i = 0; i < d.held.length; i++) rmixGrant(d.held[i]!);
   rmix(d.vis === undefined ? -999 : d.vis);
   rmix(d.off === undefined ? -999 : d.off);
-  rmix(d.bep === undefined ? -999 : d.bep);
+    rmix(d.bep === undefined ? -999 : d.bep);
+  } else rmix(0);
   if (sameSkew) mixUnordered(s.iso, rmixIso);
   else {
     rmix(s.iso.length);
@@ -683,7 +670,9 @@ export function hashState(cfg: Config, s: St, sameSkew: boolean): [number, numbe
   mixUnordered(s.colo, rmixResp);
   mixUnordered(s.gs, rmixGrant);
   const g = s.g;
-  rmix(g.reg);
+  if (g) {
+    rmix(1);
+    rmix(g.reg);
   rmix(g.regEnds.length);
   for (let i = 0; i < g.regEnds.length; i++) {
     rmix(g.regEnds[i]![0]);
@@ -748,10 +737,26 @@ export function hashState(cfg: Config, s: St, sameSkew: boolean): [number, numbe
     }
   } else rmix(0);
   rmix(g.era === undefined ? -999 : g.era);
-  if (g.cvh) {
+    if (g.cvh) {
+      rmix(1);
+      rmix(g.cvh.length);
+      for (let i = 0; i < g.cvh.length; i++) rmixCv(g.cvh[i]!);
+    } else rmix(0);
+  } else rmix(0);
+  const sec = s.sec;
+  if (sec) {
     rmix(1);
-    rmix(g.cvh.length);
-    for (let i = 0; i < g.cvh.length; i++) rmixCv(g.cvh[i]!);
+    rmix(sec.gens.length);
+    for (let i = 0; i < sec.gens.length; i++) rmix(sec.gens[i]!);
+    if (sec.kr) {
+      rmix(1);
+      rmix(sec.kr.w);
+      rmix(sec.kr.prev);
+    } else rmix(0);
+    rmix(sec.jw);
+    rmix(sec.ph);
+    rmix(sec.n);
+    rmix(sec.rot);
   } else rmix(0);
   void cfg;
   return rfinish();
@@ -1443,35 +1448,40 @@ function cloneResp(r: Resp): Resp {
 function clone(s: St): St {
   const d = s.d;
   const g = s.g;
-  const d2: DOS = {
-    ss: d.ss.map((x) => (x ? { ...x } : null)),
-    gen: d.gen.slice(),
-    uv: d.uv,
-    rows: d.rows.map((r) => ({ s: r.s, k: r.k, at: r.at, c: r.c })),
-    head: d.head,
-    floor: d.floor,
-    sp: d.sp
-      ? {
-          from: d.sp.from,
-          keys: d.sp.keys.map((k): [string, number] => [k[0], k[1]]),
-          folded: d.sp.folded.map((f): [number, number] => [f[0], f[1]]),
-        }
-      : null,
-    ep: d.ep,
-    mode: d.mode,
-    trig: d.trig,
-    zombie: d.zombie,
-    keys: d.keys.map((k): [number, number] => [k[0], k[1]]),
-    nk: d.nk,
-    kr: d.kr,
-    cv: { ...d.cv },
-    tx: d.tx ? { h: d.tx.h, t: d.tx.t, op: d.tx.op, slot: d.tx.slot, seqs: d.tx.seqs.slice() } : null,
-    tk: d.tk ? { slot: d.tk.slot, sid: d.tk.sid, fresh: d.tk.fresh, h0: d.tk.h0, at0: d.tk.at0, ph: d.tk.ph, b: d.tk.b ? { ...d.tk.b } : null } : null,
-    held: d.held.map((x) => (x.bd ? { ...x, bd: { ...x.bd } } : { ...x })),
-  };
-  if (d.vis !== undefined) d2.vis = d.vis;
-  if (d.off !== undefined) d2.off = d.off;
-  if (d.bep !== undefined) d2.bep = d.bep;
+  let d2: DOS;
+  if (d) {
+    d2 = {
+      ss: d.ss.map((x) => (x ? { ...x } : null)),
+      gen: d.gen.slice(),
+      uv: d.uv,
+      rows: d.rows.map((r) => ({ s: r.s, k: r.k, at: r.at, c: r.c })),
+      head: d.head,
+      floor: d.floor,
+      sp: d.sp
+        ? {
+            from: d.sp.from,
+            keys: d.sp.keys.map((k): [string, number] => [k[0], k[1]]),
+            folded: d.sp.folded.map((f): [number, number] => [f[0], f[1]]),
+          }
+        : null,
+      ep: d.ep,
+      mode: d.mode,
+      trig: d.trig,
+      zombie: d.zombie,
+      keys: d.keys.map((k): [number, number] => [k[0], k[1]]),
+      nk: d.nk,
+      kr: d.kr,
+      cv: { ...d.cv },
+      tx: d.tx ? { h: d.tx.h, t: d.tx.t, op: d.tx.op, slot: d.tx.slot, seqs: d.tx.seqs.slice() } : null,
+      tk: d.tk ? { slot: d.tk.slot, sid: d.tk.sid, fresh: d.tk.fresh, h0: d.tk.h0, at0: d.tk.at0, ph: d.tk.ph, b: d.tk.b ? { ...d.tk.b } : null } : null,
+      held: d.held.map((x) => (x.bd ? { ...x, bd: { ...x.bd } } : { ...x })),
+    };
+    if (d.vis !== undefined) d2.vis = d.vis;
+    if (d.off !== undefined) d2.off = d.off;
+    if (d.bep !== undefined) d2.bep = d.bep;
+  } else {
+    d2 = null as unknown as DOS;
+  }
   const iso2: Iso[] = new Array(s.iso.length);
   for (let i = 0; i < s.iso.length; i++) {
     const x = s.iso[i]!;
@@ -1503,23 +1513,38 @@ function clone(s: St): St {
     const gr = s.gs[i]!;
     gs2[i] = gr.bd ? { ...gr, bd: { ...gr.bd } } : { ...gr };
   }
-  const g2: Ghost = {
-    reg: g.reg,
-    regEnds: g.regEnds.map((e): [number, number] => [e[0], e[1]]),
-    sh: cloneRecord(g.sh),
-    uh: g.uh.map((e): [number, number] => [e[0], e[1]]),
-    log: g.log.map((e): [number, string, number] => [e[0], e[1], e[2]]),
-    floors: g.floors,
-    kEnds: g.kEnds.map((e): [number, number] => [e[0], e[1]]),
-    fault: g.fault,
-    pend8: g.pend8.slice(),
-    rev: g.rev,
-  };
-  if (g.sx) g2.sx = cloneRecord(g.sx);
-  if (g.vh) g2.vh = g.vh.map((e): [number, number, number] => [e[0], e[1], e[2]]);
-  if (g.era !== undefined) g2.era = g.era;
-  if (g.cvh) g2.cvh = g.cvh.map((c) => ({ ...c }));
-  return { t: s.t, w: s.w, d: d2, iso: iso2, colo: s.colo.map(cloneResp), gs: gs2, g: g2, sec: null };
+  let g2: Ghost;
+  if (g) {
+    g2 = {
+      reg: g.reg,
+      regEnds: g.regEnds.map((e): [number, number] => [e[0], e[1]]),
+      sh: cloneRecord(g.sh),
+      uh: g.uh.map((e): [number, number] => [e[0], e[1]]),
+      log: g.log.map((e): [number, string, number] => [e[0], e[1], e[2]]),
+      floors: g.floors,
+      kEnds: g.kEnds.map((e): [number, number] => [e[0], e[1]]),
+      fault: g.fault,
+      pend8: g.pend8.slice(),
+      rev: g.rev,
+    };
+    if (g.sx) g2.sx = cloneRecord(g.sx);
+    if (g.vh) g2.vh = g.vh.map((e): [number, number, number] => [e[0], e[1], e[2]]);
+    if (g.era !== undefined) g2.era = g.era;
+    if (g.cvh) g2.cvh = g.cvh.map((c) => ({ ...c }));
+  } else {
+    g2 = null as unknown as Ghost;
+  }
+  const sec2: Sec | null = s.sec
+    ? {
+        gens: s.sec.gens.slice(),
+        kr: s.sec.kr ? { w: s.sec.kr.w, prev: s.sec.kr.prev } : null,
+        jw: s.sec.jw,
+        ph: s.sec.ph,
+        n: s.sec.n,
+        rot: s.sec.rot,
+      }
+    : null;
+  return { t: s.t, w: s.w, d: d2, iso: iso2, colo: s.colo.map(cloneResp), gs: gs2, g: g2, sec: sec2 };
 }
 
 function cmpStr(a: string, b: string): number {

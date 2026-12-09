@@ -67,10 +67,10 @@ if (plan.test_directory_model) {
 if (plan.test_replicated_model) {
   testTasks.push({ label: "test:model:replicated (@freecorps/ember-runtime, replicated model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:replicated", "all"], weight: 15, slots: 2 });
 }
-if (plan.test_auth_model) {
+if (plan.test_auth || plan.test_auth_model) {
   testTasks.push({ label: "test:model (@freecorps/ember-auth, refresh model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model"], weight: 12, slots: 2 });
 }
-if (plan.test_auth_directory_model) {
+if (plan.test_auth || plan.test_auth_directory_model) {
   testTasks.push({ label: "test:model:directory (@freecorps/ember-auth, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:directory", "ci"], weight: 18, slots: 2 });
 }
 

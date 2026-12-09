@@ -9,28 +9,8 @@ const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-reader
 // default layout only, D-73): the same kind of
 // build-time constant, of the `replicas` project only.
 const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replicated-pull-shard.test.ts", "test/replicated-pull.test.ts", "test/singleton-guard-pull.test.ts", "test/replicated-migrate.test.ts"];
-// Files that mutate `global:main` schema/state, check warn-once module singletons, or assert exact SQL row-read deltas
-// and therefore require a fresh isolate.
-const ISOLATED_RUNTIME = [
-  "test/admin-ops.test.ts",
-  "test/auth-renewal.test.ts",
-  "test/components.test.ts",
-  "test/crons.test.ts",
-  "test/dedup-ring.test.ts",
-  "test/directory-inert.test.ts",
-  "test/ephemeral.test.ts",
-  "test/group-commit.test.ts",
-  "test/hooks.test.ts",
-  "test/http-cache.test.ts",
-  "test/http-typed.test.ts",
-  "test/metrics.test.ts",
-  "test/ops.test.ts",
-  "test/queue-partitions.test.ts",
-  "test/replicated-publish-inert.test.ts",
-];
-// Recorded CI durations (seconds, including cold-import cost for isolated projects) for balanced `--shard=i/n` packing.
+// Recorded CI durations (seconds, including cold-import cost) for balanced `--shard=i/n` packing.
 const RUNTIME_WEIGHTS: Record<string, number> = {
-  ...Object.fromEntries([...ISOLATED_RUNTIME, ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON].map((f) => [f, 5.5])),
   "test/queue-partitions.test.ts": 38,
   "test/singleton-guard.test.ts": 28,
   "test/rows-written.test.ts": 26,
@@ -66,12 +46,11 @@ export default defineConfig({
     testTimeout: 20_000,
     hookTimeout: 20_000,
     fileParallelism: false,
-    sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 0.6) },
+    sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 4) },
     projects: [
-      { extends: true, test: { name: "runtime", isolate: false, exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...ISOLATED_RUNTIME, ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON] } },
-      { extends: true, test: { name: "runtime-isolated", isolate: true, include: ISOLATED_RUNTIME } },
-      { extends: true, define: { __EMBER_DIR_TEST__: "true" }, test: { name: "catalog", isolate: true, include: CATALOG_FLAG_ON } },
-      { extends: true, define: { __EMBER_REPLICAS_TEST__: "true" }, test: { name: "replicas", isolate: true, include: REPLICAS_FLAG_ON } },
+      { extends: true, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON] } },
+      { extends: true, define: { __EMBER_DIR_TEST__: "true" }, test: { name: "catalog", include: CATALOG_FLAG_ON } },
+      { extends: true, define: { __EMBER_REPLICAS_TEST__: "true" }, test: { name: "replicas", include: REPLICAS_FLAG_ON } },
     ],
   },
 });
