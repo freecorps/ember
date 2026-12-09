@@ -11,6 +11,8 @@ import { admin, anonymous, captcha, customSession, emailOTP, lastLoginMethod, mu
 import { decodeJwt, decodeProtectedHeader } from "jose";
 import { describe, expect, it } from "vitest";
 import { decodeSessionData, sessionDataDigest } from "../../src/refresh/cookie.ts";
+import { resolvedGetSessionOffReason } from "../../src/refresh/body-version.ts";
+import { openBody } from "../../src/refresh/body.ts";
 import { openGrant } from "../../src/refresh/grant.ts";
 import { BASE, cookieHeader, jarOf, turnstileVerified, world, type CacheMode, type World, type WorldOptions } from "./get-session-world.ts";
 import { ISSUER, makePath, SECRET } from "./refresh-fake-do.ts";
@@ -225,11 +227,13 @@ describe("/get-session: the Worker answers what Better Auth answers (differentia
       user: { additionalFields: { hiddenScore: { type: "number", required: false, returned: false, defaultValue: 7 }, phone: { type: "string", required: false, defaultValue: "+1 555" } } },
       plugins: [hiddenPlugin],
       ember: { hiddenUserFields: ["phone"] },
+      // The plugin field has a value in the row (a defaultValue alone is not written): `h` is exercised (review A of #364, m1).
+      databaseHooks: { session: { create: { before: async (s: Record<string, unknown>) => ({ data: { ...s, pluginSecret: "plugin-secret" } }) } } },
     };
     for (const cache of CACHES) await servedLikeBetterAuth({ config, cache }, `${cache} hidden fields`);
     // The body drops what Better Auth's answer drops; the cc body keeps the plugin field for session_data (`h`).
     const w = await world({ config });
-    const { req, grant } = await seeded(w, cookie);
+    const { req, grant, s } = await seeded(w, cookie);
     const { worker } = await expectSame(w, req, grant, "hidden");
     const body = (await worker.json()) as { session: Record<string, unknown>; user: Record<string, unknown> };
     expect(Object.keys(body.session)).not.toContain("secretNote");
@@ -237,6 +241,15 @@ describe("/get-session: the Worker answers what Better Auth answers (differentia
     expect(body.session.shownNote).toBe("shown");
     expect(Object.keys(body.user)).not.toContain("hiddenScore");
     expect(body.user.phone).toBe("+1 555");
+    // The row holds the plugin field, and Better Auth 1.7.28 still sets none in session_data: `findSession` applies
+    // `parseSessionOutput` (every `returned: false` field, plugins' included) before `setCookieCache`, on `/get-session`
+    // and `/token` alike. So the cc body's `h` is empty, and the answers above are compared with the field populated.
+    // A Better Auth that starts carrying it in session_data fails here, and then `h` is compared end to end.
+    const row = w.store.sql.exec(`SELECT "pluginSecret" FROM "session" WHERE "token" = ?`, s.token).toArray()[0];
+    expect(row).toEqual({ pluginSecret: "plugin-secret" });
+    const g = (await openGrant(grant, () => w.fake.subkeys.grant))!.payload;
+    const b = (await openBody(w.fake.subkeys.body, { sid: g.sid, th: g.th }, g.b!))!;
+    expect({ k: b.k, h: b.h, has: "pluginSecret" in b.s }).toEqual({ k: "cc", h: [], has: false });
   });
 
   it("the claims are the issuing route's (§1.3): a claims reading a returned: false field", async () => {
@@ -292,6 +305,9 @@ describe("/get-session with plugins (differential)", () => {
     const config = { plugins: Object.values(SERVED).flat() };
     await servedLikeBetterAuth({ config }, "all plugins");
     const w = await world({ config });
+    // The Auth DO's boot check (review A of #364, B2): no official plugin's init disables /get-session or changes its
+    // output schema, so none turns Q12 off at the DO.
+    expect(resolvedGetSessionOffReason(w.ctx.options, w.options)).toBeNull();
     const { req, grant } = await seeded(w, cookie);
     const { worker } = await expectSame(w, req, grant, "all plugins");
     const body = (await worker.json()) as { session: Record<string, unknown> };
