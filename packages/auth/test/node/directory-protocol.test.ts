@@ -1,0 +1,520 @@
+/**
+ * #217 c2 (docs/design/auth-sharding.md §5.1–§5.3, §18 c2 row): the uniqueness directory's protocol over N in-process
+ * Auth shards on `node:sqlite` (`directory-harness.ts`), each a real `betterAuth` with c1's placement and c2's
+ * directory, through a transport that loses, duplicates, delays and crashes RPCs. U1 and U2 are asserted after every
+ * delivered RPC, every request and every alarm round.
+ *
+ * - every Better Auth flow that creates a unique key, two racers per key: sign-up (email, username), the admin's
+ *   create-user, organization create (slug), and, for the kinds whose flows reserve with c3b (phone, account, passkey,
+ *   wallet, SSO provider and domain, Stripe customer and subscription), the adapter's own create or update in a
+ *   reservation scope, as the import runs them;
+ * - a commit without its own grant is refused by the trigger (and a seeded copy of the trigger without its grant check
+ *   lets it through);
+ * - a profile update leaves the binding alone; a key change and a delete release the entry;
+ * - the confirm sets the owner; a re-send keeps `sentAt`;
+ * - loss, duplicate, lost answers, delay, abort and a crash between grant and commit;
+ * - `AUTH_BUSY` when D does not answer; the daily audit.
+ */
+import { APIError } from "better-auth/api";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cluster, Crashed, homeOtherThan, sleep, type Cluster, type Shard } from "./directory-harness.ts";
+
+const PASSWORD = "password-1234";
+const now = () => new Date();
+
+/** A user on shard `i` (its email unique to the test), for the rows that need an owner there. */
+async function userOn(c: Cluster, i: number, tag: string): Promise<string> {
+  for (let n = 0; ; n++) {
+    const email = `owner-${tag}-${n}@example.com`;
+    // A user lives on the shard it signs up on; any shard may be its email's directory shard.
+    const r = await c.call(i, "signUpEmail", { body: { email, password: PASSWORD, name: tag } });
+    return r.user.id as string;
+  }
+}
+
+const ctxOf = async (s: Shard) => (await s.auth.$context) as unknown as {
+  adapter: {
+    create(o: { model: string; data: Record<string, unknown>; forceAllowId?: boolean }): Promise<Record<string, unknown>>;
+    update(o: { model: string; where: Array<{ field: string; value: unknown }>; update: Record<string, unknown> }): Promise<Record<string, unknown> | null>;
+    delete(o: { model: string; where: Array<{ field: string; value: unknown }> }): Promise<void>;
+  };
+};
+
+/**
+ * One creator per directory kind: the Better Auth flow that writes it where c2 reserves it (§4.2's pre-reservation of
+ * the body's keys), else the adapter's write in a reservation scope (the import's path; c3b reserves these flows').
+ */
+type Creator = { kind: string; key: (tag: string) => string; setup?: (c: Cluster, i: number, tag: string) => Promise<string>; create: (c: Cluster, i: number, key: string, owner: string) => Promise<unknown> };
+const adapterCreate = (model: string, kind: string, data: (key: string, owner: string) => Record<string, unknown>) => (c: Cluster, i: number, key: string, owner: string) =>
+  c.inRequest(i, [{ kind, key }], async (s) => (await ctxOf(s)).adapter.create({ model, data: data(key, owner) }));
+
+const CREATORS: Creator[] = [
+  { kind: "email", key: (t) => `racer-${t}@example.com`, create: (c, i, key) => c.call(i, "signUpEmail", { body: { email: key, password: PASSWORD, name: "Racer" } }) },
+  {
+    kind: "username",
+    key: (t) => `racer_${t}`,
+    create: (c, i, key) => c.call(i, "signUpEmail", { body: { email: `${key}-${i}-${Math.random().toString(36).slice(2)}@example.com`, username: key, password: PASSWORD, name: "Racer" } }),
+  },
+  { kind: "email", key: (t) => `admin-${t}@example.com`, create: (c, i, key) => c.call(i, "createUser", { body: { email: key, password: PASSWORD, name: "Created" } }) },
+  {
+    kind: "slug",
+    key: (t) => `org-${t}`,
+    setup: (c, i, t) => userOn(c, i, `slug-${t}-${i}`),
+    create: (c, i, key, owner) => c.call(i, "createOrganization", { body: { name: key, slug: key, userId: owner } }),
+  },
+  {
+    kind: "phone",
+    key: (t) => `+1555${String([...t].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) % 10_000_000, 7)).padStart(7, "0")}`,
+    create: (c, i, key) => {
+      const email = `phone-${i}-${Math.random().toString(36).slice(2)}@example.com`;
+      return c.inRequest(i, [{ kind: "email", key: email }, { kind: "phone", key }], async (s) =>
+        (await ctxOf(s)).adapter.create({ model: "user", data: { email, name: "Phone", emailVerified: false, phoneNumber: key, phoneNumberVerified: false, createdAt: now(), updatedAt: now() } }),
+      );
+    },
+  },
+  {
+    kind: "account",
+    key: (t) => `github\u001f${t}`,
+    setup: (c, i, t) => userOn(c, i, `acct-${t}-${i}`),
+    create: adapterCreate("account", "account", (key, owner) => ({ providerId: "github", accountId: key.split("\u001f")[1], userId: owner, createdAt: now(), updatedAt: now() })),
+  },
+  {
+    kind: "passkey",
+    key: (t) => `cred-${t}`,
+    setup: (c, i, t) => userOn(c, i, `pk-${t}-${i}`),
+    create: adapterCreate("passkey", "passkey", (key, owner) => ({ name: "key", publicKey: "pk", userId: owner, credentialID: key, counter: 0, deviceType: "singleDevice", backedUp: false, createdAt: now() })),
+  },
+  {
+    kind: "wallet",
+    key: (t) => `0x${t.padStart(40, "0").slice(-40)}\u001f1`,
+    setup: (c, i, t) => userOn(c, i, `w-${t}-${i}`),
+    create: adapterCreate("walletAddress", "wallet", (key, owner) => ({ userId: owner, address: key.split("\u001f")[0], chainId: 1, isPrimary: true, createdAt: now() })),
+  },
+  {
+    kind: "ssoProvider",
+    key: (t) => `sso-${t}`,
+    setup: (c, i, t) => userOn(c, i, `sso-${t}-${i}`),
+    create: (c, i, key, owner) => {
+      const domain = `${key}-${i}-${Math.random().toString(36).slice(2)}.example`;
+      return c.inRequest(i, [{ kind: "ssoProvider", key }, { kind: "ssoDomain", key: domain }], async (s) =>
+        (await ctxOf(s)).adapter.create({ model: "ssoProvider", data: { issuer: "https://idp.example", userId: owner, providerId: key, domain } }),
+      );
+    },
+  },
+  {
+    kind: "ssoDomain",
+    key: (t) => `${t}.example`,
+    setup: (c, i, t) => userOn(c, i, `ssod-${t}-${i}`),
+    create: (c, i, key, owner) => {
+      const providerId = `p-${i}-${Math.random().toString(36).slice(2)}`;
+      return c.inRequest(i, [{ kind: "ssoProvider", key: providerId }, { kind: "ssoDomain", key }], async (s) =>
+        (await ctxOf(s)).adapter.create({ model: "ssoProvider", data: { issuer: "https://idp.example", userId: owner, providerId, domain: key } }),
+      );
+    },
+  },
+  {
+    kind: "stripeCustomer",
+    key: (t) => `cus_${t}`,
+    setup: (c, i, t) => userOn(c, i, `cus-${t}-${i}`),
+    // An update sets this key: the commit trigger's update half.
+    create: (c, i, key, owner) =>
+      c.inRequest(i, [{ kind: "stripeCustomer", key }], async (s) => (await ctxOf(s)).adapter.update({ model: "user", where: [{ field: "id", value: owner }], update: { stripeCustomerId: key } })),
+  },
+  {
+    kind: "stripeSubscription",
+    key: (t) => `sub_${t}`,
+    setup: (c, i, t) => userOn(c, i, `sub-${t}-${i}`),
+    create: adapterCreate("subscription", "stripeSubscription", (key, owner) => ({ plan: "pro", referenceId: owner, stripeSubscriptionId: key, status: "active" })),
+  },
+];
+
+/** The entries and grants a key left behind once the queues and checks have run. */
+function leftovers(c: Cluster, kind: string, key: string) {
+  return {
+    entries: c.shards.flatMap((s) => s.store.peek(`SELECT * FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key)),
+    unusedGrants: c.shards.flatMap((s) => s.store.peek(`SELECT * FROM "_ember_auth_req_grants" WHERE "kind" = ? AND "key" = ? AND "state" = 'g'`, kind, key)),
+    queued: c.shards.flatMap((s) => s.store.peek(`SELECT * FROM "_ember_auth_queue"`)),
+  };
+}
+
+/** The row that holds `key` for `kind`, on whichever shard holds it. */
+function holder(c: Cluster, kind: string, key: string) {
+  const spec = c.keys.filter((k) => k.kind === kind);
+  for (const s of c.shards)
+    for (const k of spec)
+      for (const row of s.store.peek(`SELECT * FROM "${k.table}"`)) if (k.columns.map((col) => String(row[col])).join("\u001f") === key) return { shard: s.self, id: String(row.id) };
+  return null;
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("two racers per key, every kind (U1 and U2 after each step)", () => {
+  for (const cr of CREATORS) {
+    it(`${cr.kind} (${cr.create.toString().includes("call(i, \"") ? cr.create.toString().match(/call\(i, "(\w+)"/)![1] : "adapter"})`, async () => {
+      const c = await cluster(3);
+      let round = 0;
+      for (const pair of ["colocated-vs-remote", "remote-vs-remote", "same-home"] as const) {
+        const tag = `${cr.kind}${round++}x${Math.random().toString(36).slice(2, 8)}`;
+        const key = cr.key(tag);
+        const d = await c.dirOf(cr.kind, key);
+        const other = homeOtherThan(3, d);
+        const [a, b] = pair === "colocated-vs-remote" ? [d, other] : pair === "remote-vs-remote" ? [other, homeOtherThan(3, d, [other])] : [other, other];
+        const owners = [cr.setup ? await cr.setup(c, a, tag + "a") : "", cr.setup ? await cr.setup(c, b, tag + "b") : ""];
+        const results = await Promise.allSettled([cr.create(c, a, key, owners[0]!), cr.create(c, b, key, owners[1]!)]);
+        const won = results.filter((r) => r.status === "fulfilled");
+        expect(won.length, `${pair}: ${results.map((r) => (r.status === "rejected" ? String(r.reason?.body?.code ?? r.reason) : "ok")).join(" / ")}`).toBe(1);
+        const lost = results.find((r) => r.status === "rejected") as PromiseRejectedResult;
+        expect(lost.reason).toBeInstanceOf(APIError);
+        expect(lost.reason.status).not.toBe("SERVICE_UNAVAILABLE");
+        await c.alarms({ rounds: 2 });
+        const h = holder(c, cr.kind, key)!;
+        expect(h.shard).toBe(results[0]!.status === "fulfilled" ? a : b);
+        const left = leftovers(c, cr.kind, key);
+        // The confirm set the owner: one active entry, naming the committed row.
+        expect(left.entries.map((e) => [e.home, e.state, e.owner])).toEqual([[h.shard, 2, h.id]]);
+        expect(left.unusedGrants).toEqual([]);
+        expect(left.queued).toEqual([]);
+      }
+    });
+  }
+});
+
+/** The commit trigger's refusals (§5.1): no binding, a fenced or used grant, another row's binding; then a commit under its own grant. */
+async function triggerRefusals(c: Cluster): Promise<void> {
+  const email = "raw@example.com";
+  const d = await c.dirOf("email", email);
+  const h = c.shards[homeOtherThan(2, d)]!;
+  const insert = (id: string) => h.store.sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (?, 'x', ?, 0, 0, 0)`, id, email);
+  expect(() => insert("u1")).toThrow(/AuthDirectory: email set without a grant of its own request/);
+  for (const state of ["f", "u"]) {
+    h.store.sql.exec(`DELETE FROM "_ember_auth_bindings"`);
+    h.store.sql.exec(`INSERT OR REPLACE INTO "_ember_auth_req_grants" VALUES ('r1', 'email', ?, ?, 0)`, email, state);
+    h.store.sql.exec(`INSERT INTO "_ember_auth_bindings" VALUES ('email', ?, 'u1', 'r1', ?)`, email, d);
+    expect(() => insert("u1"), `a grant in state ${state}`).toThrow(/AuthDirectory/);
+  }
+  h.store.sql.exec(`UPDATE "_ember_auth_req_grants" SET "state" = 'g'`);
+  expect(() => insert("u2"), "another row's binding").toThrow(/AuthDirectory/);
+  insert("u1");
+  expect(h.store.peek(`SELECT "state" FROM "_ember_auth_req_grants" WHERE "req" = 'r1'`)).toEqual([{ state: "u" }]);
+}
+
+describe("the commit triggers", () => {
+  it("refuse a key written without a grant of its own request, and accept it under one", async () => {
+    await triggerRefusals(await cluster(2));
+  });
+
+  it("seeded in the code: the trigger without its grant check is caught", async () => {
+    const seeded = await cluster(2, { mutateTrigger: (stmt) => stmt.replaceAll(`g."state" = 'g'`, "1") });
+    await expect(triggerRefusals(seeded)).rejects.toThrow(/a grant in state f/);
+  });
+
+  it("an anonymous user's generated email needs no reservation", async () => {
+    const c = await cluster(2);
+    const h = c.shards[0]!;
+    const email = `temp-${"a".repeat(32)}@example.com`;
+    h.store.sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "isAnonymous", "createdAt", "updatedAt") VALUES ('anon', 'x', ?, 0, 1, 0, 0)`, email);
+    expect(leftovers(c, "email", email).entries).toEqual([]);
+  });
+});
+
+describe("updates, key changes and deletes", () => {
+  it("a profile update leaves the binding alone; a key change releases the old key; a delete releases the new one", async () => {
+    const c = await cluster(3);
+    const email = "change@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(3, d);
+    const { user } = await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "Before" } });
+    await c.alarms({ rounds: 2 });
+    const binding = () => c.shards[h]!.store.peek(`SELECT * FROM "_ember_auth_bindings" WHERE "owner" = ?`, user.id);
+    const before = binding();
+    const entry = await c.entry("email", email);
+    await c.inRequest(h, [], async (s) => (await ctxOf(s)).adapter.update({ model: "user", where: [{ field: "id", value: user.id }], update: { name: "After", updatedAt: now() } }));
+    expect(binding()).toEqual(before);
+    expect(await c.entry("email", email)).toEqual(entry);
+    // The key changes: the new one is reserved, the old one released through the queue.
+    const next = "changed@example.com";
+    await c.inRequest(h, [{ kind: "email", key: next }], async (s) => (await ctxOf(s)).adapter.update({ model: "user", where: [{ field: "id", value: user.id }], update: { email: next } }));
+    await c.alarms({ rounds: 2 });
+    expect(await c.entry("email", email)).toBeUndefined();
+    expect((await c.entry("email", next))?.owner).toBe(user.id);
+    // Another user may take the old email now.
+    await c.call(homeOtherThan(3, d, [h]), "signUpEmail", { body: { email, password: PASSWORD, name: "Second" } });
+    await c.inRequest(h, [], async (s) => (await ctxOf(s)).adapter.delete({ model: "user", where: [{ field: "id", value: user.id }] }));
+    await c.alarms({ rounds: 2 });
+    expect(await c.entry("email", next)).toBeUndefined();
+    expect(binding()).toEqual([]);
+  });
+
+  it("an update of a key outside a reservation scope is refused, not written (c3b reserves it)", async () => {
+    const c = await cluster(3);
+    const email = "scope@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(3, d);
+    const { user } = await c.call(h, "signUpEmail", { body: { email: "first-" + email, password: PASSWORD, name: "A" } });
+    const ctx = await ctxOf(c.shards[h]!);
+    await expect(ctx.adapter.update({ model: "user", where: [{ field: "id", value: user.id }], update: { email } })).rejects.toMatchObject({ name: "AuthNotRoutable" });
+    expect(holder(c, "email", "first-" + email)?.id).toBe(user.id);
+  });
+});
+
+describe("the reserve", () => {
+  it("the confirm sets the owner, whatever the reserve named", async () => {
+    const c = await cluster(2);
+    const email = "owner@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(2, d);
+    const created = await c.inRequest(h, [{ kind: "email", key: email, owner: "not-the-row" }], async (s) =>
+      (await ctxOf(s)).adapter.create({ model: "user", data: { email, name: "O", emailVerified: false, createdAt: now(), updatedAt: now() } }),
+    );
+    expect((await c.entry("email", email))?.owner).toBe("not-the-row");
+    await c.alarms({ rounds: 2 });
+    expect(await c.entry("email", email)).toMatchObject({ state: 2, owner: created.id });
+  });
+
+  it("a re-send keeps the id and its sentAt (lost answers, then a late duplicate refused as stale)", async () => {
+    const c = await cluster(2);
+    const email = "resend@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(2, d);
+    let n = 0;
+    c.fault = (call) => (call.op === "reserve" && n++ < 2 ? "lose-answer" : undefined);
+    await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "R" } });
+    const sent = c.log.filter((l) => l.op === "reserve").map((l) => [l.arg.r, l.arg.sentAt, l.outcome]);
+    expect(sent.length).toBe(3);
+    expect(new Set(sent.map((s) => s[0])).size).toBe(1);
+    expect(new Set(sent.map((s) => s[1])).size).toBe(1);
+    // The same reserve, late: a duplicate of the entry's own request is granted again; once its sentAt is past 60 s on
+    // D's clock (and the entry gone), it is stale.
+    const m = c.log.find((l) => l.op === "reserve")!.arg as never;
+    expect(await c.shards[d]!.dir.reserve(m)).toBe("grant");
+    c.clock.skew[d] = 61_000;
+    expect(await c.shards[d]!.dir.reserve({ ...(m as object), r: "another" } as never)).toBe("stale");
+  });
+
+  it("D refuses a reserve for a key it is not the directory of", async () => {
+    const c = await cluster(3);
+    const key = "x@example.com";
+    const d = await c.dirOf("email", key);
+    await expect(c.shards[homeOtherThan(3, d)]!.dir.reserve({ kind: "email", key, home: 0, r: "r", owner: null, sentAt: Date.now() })).rejects.toMatchObject({ name: "AuthNotRoutable" });
+  });
+
+  it("D unreachable: AUTH_BUSY with Retry-After, nothing written", async () => {
+    const c = await cluster(2);
+    const email = "busy@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(2, d);
+    c.crash(d);
+    const e = await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "B" } }).catch((x) => x);
+    expect(e).toBeInstanceOf(APIError);
+    expect(e.statusCode).toBe(503);
+    expect(e.body.code).toBe("AUTH_BUSY");
+    expect(new Headers(e.headers).get("retry-after")).toBe("1");
+    expect(holder(c, "email", email)).toBeNull();
+  });
+});
+
+describe("faults: loss, duplicate, delay, abort, crash", () => {
+  it("loss and duplicates of every RPC: one winner, entries settle, nothing left over", async () => {
+    const c = await cluster(3);
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+    c.fault = () => {
+      const x = rnd();
+      return x < 0.2 ? "loss" : x < 0.4 ? "duplicate" : x < 0.5 ? "lose-answer" : x < 0.6 ? { delay: 20 } : undefined;
+    };
+    for (let k = 0; k < 4; k++) {
+      const email = `faulty-${k}@example.com`;
+      const results = await Promise.allSettled([0, 1, 2].map((i) => c.call(i, "signUpEmail", { body: { email, password: PASSWORD, name: "F" } })));
+      const busy = results.filter((r) => r.status === "rejected" && r.reason?.body?.code === "AUTH_BUSY").length;
+      expect(results.filter((r) => r.status === "fulfilled").length).toBeLessThanOrEqual(1);
+      expect(results.filter((r) => r.status === "fulfilled").length + busy).toBeGreaterThanOrEqual(1);
+    }
+    c.fault = () => undefined;
+    // Past D's check: every pending entry is asked about, every queue drains.
+    for (const s of c.shards) c.clock.skew[s.self] = 31_000;
+    await c.alarms({ rounds: 3, all: true });
+    for (let k = 0; k < 4; k++) {
+      const email = `faulty-${k}@example.com`;
+      const h = holder(c, "email", email);
+      const left = leftovers(c, "email", email);
+      expect(left.entries.map((e) => [e.home, e.state, e.owner])).toEqual(h ? [[h.shard, 2, h.id]] : []);
+      expect(left.unusedGrants).toEqual([]);
+    }
+    expect(leftovers(c, "email", "").queued).toEqual([]);
+  });
+
+  it("an abort releases at once: the request's end fences and cancels its grant", async () => {
+    const c = await cluster(2);
+    const email = "abort@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(2, d);
+    const e = await c.inRequest(h, [{ kind: "email", key: email }], async () => {
+      expect((await c.entry("email", email))?.state).toBe(1);
+      throw new Error("the client went away");
+    }).catch((x) => x);
+    expect(e.message).toBe("the client went away");
+    expect(c.shards[h]!.store.peek(`SELECT "state" FROM "_ember_auth_req_grants"`)).toEqual([{ state: "f" }]);
+    await c.alarms(); // the home's queue, due now: no 30 s wait
+    expect(await c.entry("email", email)).toBeUndefined();
+    await c.call(d, "signUpEmail", { body: { email, password: PASSWORD, name: "Next" } });
+  });
+
+  it("a crash between grant and commit leaves a pending entry that D's check clears", async () => {
+    const c = await cluster(2);
+    const email = "crash@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(2, d);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const inFlight = c.inRequest(h, [{ kind: "email", key: email }], async () => {
+      await held;
+      return c.shards[h]!.api.signUpEmail!({ body: { email, password: PASSWORD, name: "C" } });
+    });
+    await vi.waitFor(async () => expect((await c.entry("email", email))?.state).toBe(1));
+    c.crash(h);
+    release();
+    await expect(inFlight).rejects.toBeInstanceOf(Crashed);
+    await c.restart(h);
+    expect(c.shards[h]!.store.peek(`SELECT "state" FROM "_ember_auth_req_grants"`)).toEqual([{ state: "g" }]); // the end never ran
+    // The grant armed D's check for the pending entry's timeout: no other event is needed to clear it.
+    const pending = (await c.entry("email", email))!;
+    expect(c.shards[d]!.alarmAt).toBe(Number(pending.at) + 30_000);
+    // A competitor meanwhile: conflict (a pending entry is not disputed).
+    await expect(c.call(d, "signUpEmail", { body: { email, password: PASSWORD, name: "Rival" } })).rejects.toMatchObject({ statusCode: 422 });
+    c.clock.skew[d] = 31_000;
+    await c.alarms(); // only the alarms that are due
+    expect(await c.entry("email", email)).toBeUndefined();
+    // The holder fenced the grant as it answered free: the request could never commit with it now.
+    expect(c.shards[h]!.store.peek(`SELECT "state" FROM "_ember_auth_req_grants"`)).toEqual([{ state: "f" }]);
+    c.clock.skew[d] = 0;
+    await c.call(d, "signUpEmail", { body: { email, password: PASSWORD, name: "Rival" } });
+  });
+
+  /** A request slowed between its grant and its commit while D's check asks about the grant (§5.2 step 7). */
+  async function slowCommit(c: Cluster) {
+    const email = "slow@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(2, d);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const slow = c.inRequest(h, [{ kind: "email", key: email }], async (s) => {
+      await held;
+      return s.api.signUpEmail!({ body: { email, password: PASSWORD, name: "Slow" } });
+    });
+    await vi.waitFor(async () => expect((await c.entry("email", email))?.state).toBe(1));
+    c.clock.skew[d] = 31_000;
+    await c.alarms(); // D's check is due: the grant armed it
+    expect(await c.entry("email", email)).toBeUndefined();
+    release();
+    return { slow, email };
+  }
+
+  it("a check during a slow request fences its grant: the commit is refused", async () => {
+    const c = await cluster(2);
+    const { slow, email } = await slowCommit(c);
+    await expect(slow).rejects.toBeInstanceOf(APIError);
+    expect(holder(c, "email", email)).toBeNull();
+  });
+
+  it("seeded in the code: the holder answers free without fencing, and U2 catches the commit", async () => {
+    const seeded = await cluster(2, { mutateSql: (q) => (q.includes(`'f', ?) ON CONFLICT ("req") DO UPDATE SET "state" = 'f'`) ? "SELECT ?, ?, ?, ? WHERE 0" : q) });
+    const { slow } = await slowCommit(seeded);
+    await expect(slow).rejects.toThrow(/^U2: shard \d holds email "slow@example.com" with binding \w+, the entry names nothing$/);
+  });
+
+  it("a co-located create against another home's active entry disputes it, and D's check resolves it", async () => {
+    const c = await cluster(2);
+    const email = "dispute@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(2, d);
+    const { user } = await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "Holder" } });
+    await c.alarms({ rounds: 2 });
+    // The holder's row goes without its release reaching D (the queue to D is down for now).
+    c.fault = (call) => (call.op === "deliver" ? "loss" : undefined);
+    await c.inRequest(h, [], async (s) => (await ctxOf(s)).adapter.delete({ model: "user", where: [{ field: "id", value: user.id }] }));
+    await c.alarms({ all: true });
+    expect((await c.entry("email", email))?.state).toBe(2);
+    await expect(c.call(d, "signUpEmail", { body: { email, password: PASSWORD, name: "New" } })).rejects.toMatchObject({ statusCode: 422 });
+    expect((await c.entry("email", email))?.disputed).toBe(1);
+    c.fault = () => undefined;
+    await c.alarms({ all: true }); // D asks: the holder answers free (its release is in flight)
+    expect(await c.entry("email", email)).toBeUndefined();
+    await c.call(d, "signUpEmail", { body: { email, password: PASSWORD, name: "New" } });
+    await c.alarms({ rounds: 2, all: true }); // the late release names the old binding: the new entry stays
+    expect((await c.entry("email", email))?.home).toBe(d);
+  });
+});
+
+describe("per-pair queues", () => {
+  it("one stuck target does not block another, nothing parks, and a stuck pair is reported", async () => {
+    const c = await cluster(3);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const src = c.shards[0]!;
+    const { enqueue } = await import("../../src/shards/queues.ts");
+    // Messages D ignores harmlessly (a cancel of nothing) to targets 1 and 2.
+    for (let i = 0; i < 3; i++) for (const t of [1, 2]) enqueue(src.store.sql, t, { t: "cancel", kind: "email", key: `q${i}`, home: 0, r: `r${i}` }, c.now(0));
+    c.crash(1);
+    await src.dir.alarm();
+    const left = () => src.store.peek(`SELECT "target", "attempts", "next_at" FROM "_ember_auth_queue" ORDER BY "seq"`);
+    expect(left().map((r) => r.target)).toEqual([1, 1, 1]);
+    // Thirty failures later the rows are all there, backed off at most 5 minutes.
+    for (let k = 0; k < 30; k++) {
+      c.clock.skew[0]! += 300_000;
+      await src.dir.alarm();
+    }
+    expect(left().length).toBe(3);
+    expect(Number(left()[0]!.attempts)).toBe(31);
+    expect(Number(left()[0]!.next_at) - c.now(0)).toBeLessThanOrEqual(300_000);
+    expect(warn.mock.calls.some(([m]) => String(m).includes("stuckQueues: the queue from shard 0 to shard 1"))).toBe(true);
+    await c.restart(1);
+    c.clock.skew[0]! += 300_000;
+    await src.dir.alarm();
+    expect(left()).toEqual([]);
+  });
+
+  it("the receiver applies each message once (a duplicated delivery and a lost acknowledgement)", async () => {
+    const c = await cluster(2);
+    const email = "dedup@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(2, d);
+    c.fault = (call) => (call.op === "deliver" ? "lose-answer" : undefined);
+    await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "D" } });
+    await c.alarms({ all: true });
+    expect((await c.entry("email", email))?.state).toBe(2); // applied, its acknowledgement lost
+    c.fault = (call) => (call.op === "deliver" ? "duplicate" : undefined);
+    c.clock.skew[h] = 10_000;
+    await c.alarms({ all: true });
+    expect(leftovers(c, "email", email).queued).toEqual([]);
+    expect(c.shards[d]!.store.peek(`SELECT "seq" FROM "_ember_auth_queue_in"`)).toEqual([{ seq: 1 }]);
+  });
+
+  it("an unknown message stays at the head and is retried, never skipped", async () => {
+    const c = await cluster(2);
+    const { enqueue } = await import("../../src/shards/queues.ts");
+    enqueue(c.shards[0]!.store.sql, 1, { t: "fromTheFuture" }, c.now(0));
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await c.alarms({ all: true });
+    expect(c.shards[0]!.store.peek(`SELECT "attempts", "error" FROM "_ember_auth_queue"`)).toEqual([{ attempts: 1, error: `auth: unknown queue message "fromTheFuture"` }]);
+  });
+});
+
+describe("the daily audit", () => {
+  it("reports an active entry its holder does not confirm, once a day", async () => {
+    const c = await cluster(2, { checkEveryStep: false });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const email = "audit@example.com";
+    const d = await c.dirOf("email", email);
+    const h = homeOtherThan(2, d);
+    await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "A" } });
+    await c.alarms({ rounds: 2, all: true });
+    expect(error).not.toHaveBeenCalled();
+    c.shards[d]!.store.sql.exec(`UPDATE "_ember_auth_dir" SET "owner" = 'someone-else'`);
+    await c.alarms({ all: true });
+    expect(error).not.toHaveBeenCalled(); // the last audit ran less than a day ago
+    c.clock.skew[d] = 86_400_000;
+    await c.alarms({ all: true });
+    expect(error.mock.calls.map(([m]) => String(m))).toEqual([expect.stringContaining("AuthDirectoryMismatch: the active email entry names shard")]);
+  });
+});
+
+void sleep;
