@@ -47,8 +47,11 @@ const JOBS: Record<string, Case[]> = {
   "masked-14": [masked(14)],
   "masked-17": [masked(17)],
   "masked-22": [masked(22)],
-  // migrate.ts (slice 3): the migration's facet and D-73's seeded bugs.
-  migrate: [mfacet("migrate"), mfacet("migrate-lineage"), mfacet("migrate-rerun"), ...[28, 29, 30, 31, 32, 33, 34, 35, 36, 37].map(mbug)],
+  // migrate.ts (slice 3): the migration's main facet alone (≈ 44 s on a laptop, 84 s on a CI runner). It cannot be split.
+  migrate: [mfacet("migrate")],
+  // ≈ 19 s (≈ 37 s on a CI runner): the facets with R2's lost head and a second migration, and every seeded bug of
+  // migrate.ts. Split from `migrate` after the two together took 120.6 s on a CI runner (#379's CI).
+  "migrate-faults": [mfacet("migrate-lineage"), mfacet("migrate-rerun"), ...[28, 29, 30, 31, 32, 33, 34, 35, 36, 37].map(mbug)],
 };
 
 const id = (c: Case) =>
