@@ -37,7 +37,7 @@ import type { OrderedJwks } from "./refresh/keys.ts";
 import { isDisabledAuthPath } from "./disabled-paths.ts";
 import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
 import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } from "./refresh/wire.ts";
-import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
+import type { RefreshPath, ShardedRefresh, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { OWN_ALARM } from "./own-alarm.ts";
@@ -122,7 +122,6 @@ export function emberAuthLazy(
   const instance = settings.instance ?? "auth";
   // Auth shards (#217 c1, only under the internal `testShards` flag with N > 1): routed as `emberAuth` routes them.
   const layout = shardLayoutOf(settings);
-  if (layout && known?.refresh) throw new Error("auth: ember.refresh mode \"worker\" on Auth shards needs per-shard keys and feeds (#217 c4)");
   const stubOf = (env: AuthEnv, shard = 0): AuthRpc =>
     authStub<AuthRpc>(
       env,
@@ -229,6 +228,36 @@ export function emberAuthLazy(
       if (refresh === entry) refresh = null;
     });
     return path;
+  };
+  /** At N > 1 (#217 c4b): one path per Auth shard, the same instances `emberAuth` builds once it loads. */
+  let sharded: { s: AuthStaticSettings; p: Promise<ShardedRefresh> } | null = null;
+  let shardedLive: ShardedRefresh | null = null;
+  const shardedOf = (s: AuthStaticSettings, n: number): Promise<ShardedRefresh> => {
+    if (sharded?.s === s) return sharded.p;
+    const r = s.refresh!;
+    const p = import("./refresh/worker-path.ts").then((m) =>
+      (shardedLive = m.shardedRefresh({ binding: bindingName, instance }, n, {
+        project: settings.project,
+        basePath: s.basePath,
+        settings: r,
+        issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: s }),
+        secret: (env) => secretOf(settings, env),
+        stub: (env, k) => stubOf(env, k),
+      })),
+    );
+    const entry = { s, p };
+    sharded = entry;
+    // Not cached when it fails (gotcha 2): the next request imports again.
+    p.catch(() => {
+      if (sharded === entry) sharded = null;
+    });
+    return p;
+  };
+  /** `routedFetch`'s delivery in `worker` mode at N > 1: the shard's refresh path; undefined otherwise. */
+  const deliverOf = (env: AuthEnv, ctx: WaitUntil | undefined) => {
+    const s = active;
+    if (!layout || !s?.refresh) return undefined;
+    return async (req: Request, k: number, plan: Parameters<AuthRpc["handle"]>[1]) => (await shardedOf(s, layout.n)).send(req, k, env, ctx, plan);
   };
   /** The DO path for a request past the gate and the password plan: the refresh path in `worker` mode. */
   const send = async (request: Request, env: AuthEnv, ctx: WaitUntil | undefined, plan?: Parameters<AuthRpc["handle"]>[1], shard = 0): Promise<Response> => {
@@ -381,7 +410,7 @@ export function emberAuthLazy(
       if (rulesFor?.s !== active) rulesFor = { s: active, rules: rulesOf(active) };
       const rules = rulesFor.rules;
       const passwordWork = needsPasswordPlan(request.method, route, rules);
-      if (routeHost && !settings.turnstile && !passwordWork) return routedFetch(routeHost, request, route, env, null);
+      if (routeHost && !settings.turnstile && !passwordWork) return routedFetch(routeHost, request, route, env, null, deliverOf(env, ctx));
       if (!settings.turnstile && !passwordWork) {
         const r = routed(request, route);
         return send(r.request, env, ctx, undefined, r.shard);
@@ -394,7 +423,7 @@ export function emberAuthLazy(
         const rejected = await gate(request, env);
         if (rejected) return rejected;
       }
-      if (routeHost && !passwordWork) return routedFetch(routeHost, request, route, env, null);
+      if (routeHost && !passwordWork) return routedFetch(routeHost, request, route, env, null, deliverOf(env, ctx));
       if (!passwordWork) {
         const r = routed(request, route);
         return send(r.request, env, ctx, undefined, r.shard);
@@ -405,7 +434,7 @@ export function emberAuthLazy(
       // A load during the gate (or that import) may have found a divergence (`active` is then null): the runtime
       // config's hasher, past the gate already (no second gate, the token is spent).
       if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
-      if (routeHost) return routedFetch(routeHost, request, route, env, (req, lookup) => preparePasswordPlan(req, route, defaultHasher, lookup, rules));
+      if (routeHost) return routedFetch(routeHost, request, route, env, (req, lookup) => preparePasswordPlan(req, route, defaultHasher, lookup, rules), deliverOf(env, ctx));
       const r = routed(request, route);
       const stub = stubOf(env, r.shard);
       const { request: forward, plan } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules);
@@ -469,6 +498,7 @@ export function emberAuthLazy(
       // The pad's failures of both routers: this one's, and the loaded `emberAuth`'s when it served a request.
       const pad = routeHost?.stats ? { shardPadFailures: routeHost.stats.padFailures + (full?.shardPadFailures ?? 0) } : {};
       if (refreshStats) return { ...structuredClone(refreshStats), ...pad };
+      if (shardedLive) return { ...shardedLive.stats(), ...pad };
       // The loaded `emberAuth` served every request (no static settings, or a divergence): its path, the same instance.
       const { workerHashes: _h, workerVerifies: _v, shardPadFailures: _p, ...r } = full ?? { workerHashes: 0, workerVerifies: 0, ...emptyRefreshStats() };
       return { ...r, ...pad };

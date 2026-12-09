@@ -90,9 +90,19 @@ export interface RemoteOp {
   args: OpArgs;
   /** Sent to a key's home after its directory shard named it: served only where its binding is. */
   home?: true;
+  /**
+   * #217 c4b (§7.2, D-77, D-84): the caller's session token, added by the executing shard's host (never by the router)
+   * to a write it sends while it serves a request in `ember.refresh` mode `"worker"` and that session is not its own.
+   * The target answers `reset` when the write committed a feed row of that session or its user. Never logged, stored
+   * or echoed.
+   */
+  reset?: string;
 }
 export type RemoteError = { kind: "api"; status: string | number; body: unknown; headers?: Record<string, string> } | { kind: "ember"; code: string; message: string } | { kind: "error"; message: string };
-export type RemoteAnswer = { ok: true; value: unknown } | { ok: true; home: number } | { ok: false; error: RemoteError };
+/** `reset` (#217 c4b): the target's `Kc(token)` for the caller's colo grant, or `"1"` when its grant key is unreadable. */
+export type RemoteAnswer = { ok: true; value: unknown; reset?: string } | { ok: true; home: number } | { ok: false; error: RemoteError };
+/** Whether a remote operation only reads (it commits no feed row: no `reset` is asked of it). */
+export const isRemoteRead = (op: AdapterOp): boolean => READS.has(op);
 
 /** Where an operation goes (§4.1's classifier). */
 export type Target =

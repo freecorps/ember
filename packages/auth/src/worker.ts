@@ -81,6 +81,8 @@ import {
   feedCurrent,
   feedDDL,
   feedGap,
+  feedPagesOf,
+  filterBytesOf,
   FeedIndex,
   feedHead,
   installFeed,
@@ -98,6 +100,7 @@ import {
   FEED_TABLE,
   SPILL_TABLE,
   SafePoint,
+  WINDOW_PAGES,
   type AuthFeedPage,
   type AuthFeedSpill,
   type FeedPoint,
@@ -106,7 +109,7 @@ import { grantSubkeys } from "./refresh/mint.ts";
 import { buildSpillFilter } from "./refresh/spill.ts";
 import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
 import { DRIFT_HEADER, kcOf, withoutInternalHeaders } from "./refresh/wire.ts";
-import { emptyRefreshStats, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
+import { emptyRefreshStats, shardedRefresh, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
 import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, setSessionData, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { sessionDataDigest } from "./refresh/cookie.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
@@ -142,7 +145,7 @@ import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
 import { watchAccountCreateHooks } from "./shards/write-first.ts";
-import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
+import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
@@ -483,7 +486,6 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   // Auth shards (#217 c1): only under the internal `testShards` flag with N > 1; null otherwise, and then every stub,
   // option and hook below is exactly today's.
   const layout = shardLayoutOf(settings);
-  if (layout && staticSettings.refresh) throw new Error("auth: ember.refresh mode \"worker\" on Auth shards needs per-shard keys and feeds (#217 c4)");
   const at = (shard: number): AuthShardAt | undefined =>
     layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}), ...(layout.observeRpc ? { observe: (m: string) => layout.observeRpc!(shard, m) } : {}) } : undefined;
   const stubOf = (env: AuthEnv, shard = 0): AuthRpc => authStub<AuthRpc>(env, bindingName, instance, at(shard));
@@ -528,6 +530,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   type Captured = { c: CapturedSession; synthetic: boolean };
   type CaptureBox = { request: Request; classify: ((c: CapturedSession) => boolean) | null; sessions: Captured[] };
   const captureStore = new AsyncLocalStorage<CaptureBox>();
+  /**
+   * #217 c4b (§7.2, D-77, D-84): the caller's session token while a shard serves a refresh-path request for a session
+   * another shard holds, and the reset a remote write answered for it (`Kc(token)` under the session's shard's key).
+   */
+  const remoteReset = new AsyncLocalStorage<{ token: string; reset: string | null }>();
   const captureInto = (c: CapturedSession, request: Request | undefined) => {
     const box = captureStore.getStore();
     if (!box || request !== box.request) return;
@@ -654,7 +661,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               placeKey: () => placeKeyOf(layout.placeKey),
               sql: ctx.storage.sql,
               keys: () => this.#dir().keys,
-              remote: (k, op) => authStub<AuthRpc>(env, bindingName, instance, at(k)).remote(op),
+              remote: async (k, op) => {
+                // #217 c4b (§7.2, D-77): a write sent while this shard serves a refresh-path request for a session it
+                // does not hold carries that session's token, to that session's shard only (its tag; legacy: shard 0); the
+                // target answers the caller's reset, kept for the answer.
+                const scope = remoteReset.getStore();
+                const a = await authStub<AuthRpc>(env, bindingName, instance, at(k)).remote(scope && !isRemoteRead(op.op) && shardOf(scope.token, layout.n) === k ? { ...op, reset: scope.token } : op);
+                if (!a.ok || !("value" in a) || a.reset === undefined) return a;
+                const { reset, ...answer } = a;
+                if (scope && typeof reset === "string") scope.reset ??= reset;
+                return answer;
+              },
               reserve: (wanted, fn) => this.#dir().withKeys(wanted, fn),
               reserved: (kind, key) => this.#dir().reserved(kind, key),
               scoped: (fn) => this.#dir().scoped(fn),
@@ -800,12 +817,45 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (!router) return { ok: false, error: { kind: "ember", code: AUTH_NOT_ROUTABLE, message: `${AUTH_NOT_ROUTABLE}: remote reached an object that is no Auth shard` } };
       // Errors are data on every path (the caller reads a `RemoteAnswer`): `serve` answers its own, and a context that
       // fails to resolve (the factory builds the router's base methods as it does) is this shard being unavailable.
+      // #217 c4b (D-84): the caller's token is read here and goes no further: never served, logged or answered.
+      const { reset: token, ...op } = m;
       try {
         await bounded(() => this.auth.$context);
-        return await bounded(() => router.serve(m));
+        const watch = typeof token === "string" ? this.#resetWatch(token) : null;
+        const a = await bounded(() => router.serve(op));
+        if (!watch || !a.ok || !("value" in a)) return a;
+        const reset = await watch();
+        return reset ? { ...a, reset } : a;
       } catch (e) {
         return { ok: false, error: { kind: "ember", code: AUTH_REMOTE_UNAVAILABLE, message: `${AUTH_REMOTE_UNAVAILABLE}: Auth shard ${this.#shard} could not serve ${m.op}: ${e instanceof Error ? e.message : String(e)}` } };
       }
+    }
+
+    /**
+     * #217 c4b (§7.2, D-77, D-84): before a remote write that carries the caller's token, the safe point and the live
+     * session that token holds here, in one synchronous step; after it, `Kc(token)` under this shard's grant key when a
+     * feed row of that session or its user committed since (`"1"` when the key is unreadable), else null. A token of no
+     * live session here, or a write that wrote none of its rows, answers null: the same as no token.
+     */
+    #resetWatch(token: string): (() => Promise<string | null>) | null {
+      if (!this.#refresh || !this.#serving) return null;
+      let point: FeedPoint;
+      try {
+        point = this.#point();
+      } catch {
+        return null;
+      }
+      const own = this.#identityOf(token);
+      if (!own) return null;
+      return async () => {
+        if (!this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) return null;
+        try {
+          return await kcOf((await this.#feed()).kc, token);
+        } catch {
+          // No readable grant key: the Worker computes it when it holds the key, as at N = 1.
+          return "1";
+        }
+      };
     }
 
     /**
@@ -893,7 +943,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       let ddl: ReturnType<typeof feedDDL> | null = null;
       if (this.#refresh) {
         try {
-          ddl = feedDDL(this.options, this.#refresh.ignoreColumns);
+          // A shard k > 0 at N > 16 keeps a window of P < 16 pages (#217 c4b, §7.2); every other feed keeps (b)'s 16.
+          ddl = feedDDL(this.options, this.#refresh.ignoreColumns, this.#feedPages());
           gap = feedGap(this.ctx.storage.sql, ddl);
         } catch (e) {
           console.error(`ember: auth refresh feed (boot) failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -1009,6 +1060,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return run;
     }
 
+    /** This feed's window in pages (§7.2, D-c15): 16 at N = 1 and on shard 0; P = min(16, 256 / N) on shard k > 0. */
+    #feedPages(): number {
+      return layout ? feedPagesOf(layout.n, this.#shard) : WINDOW_PAGES;
+    }
+
     /** `Kf` of the current grant key (§2.1), derived once per stored key. */
     async #feed(): Promise<{ kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey; kb: CryptoKey }> {
       const raw = readGrantKey(this.ctx.storage.sql)?.raw;
@@ -1086,7 +1142,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const idOf = (f: { ep: string; kid: string; from: number; to: number }) => `${f.ep} ${f.kid} ${f.from} ${f.to}`;
       const id = idOf({ ep: point.ep, kid, ...point.spill });
       if (this.#filter?.id === id) return this.#filter.value;
-      const value = buildSpillFilter({ sql: this.ctx.storage.sql, kf, kid, safe: this.#safe, now: this.#now(), transaction: (fn) => this.ctx.storage.transactionSync(fn) });
+      const pages = this.#feedPages();
+      const value = buildSpillFilter({ sql: this.ctx.storage.sql, kf, kid, safe: this.#safe, now: this.#now(), transaction: (fn) => this.ctx.storage.transactionSync(fn), ...(pages === WINDOW_PAGES ? {} : { bytes: filterBytesOf(pages) }) });
       this.#filter = { id, value };
       const built = await value.catch((e: unknown) => {
         this.#filter = null;
@@ -1454,7 +1511,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const handled = strictSessionRequest(request, basePath);
       const at = point;
       const box: CaptureBox = { request: handled, classify: at ? (c) => this.#syntheticAt(c, at) : null, sessions: [] };
-      let response = await bounded(() => captureStore.run(box, () => planStore.run(plan, () => this.#authHandler(handled))));
+      // #217 c4b (D-77, D-84): a session this shard does not hold (its home is another shard) gets its reset from the
+      // remote writes the request sends there; on its own shard, the check below, as at N = 1.
+      const scope = layout && point && ownToken !== null && !own ? { token: ownToken, reset: null as string | null } : null;
+      const run = () => captureStore.run(box, () => planStore.run(plan, () => this.#authHandler(handled)));
+      let response = await bounded(() => (scope ? remoteReset.run(scope, run) : run()));
       if (request.method === "GET" && route === "/jwks") response = await this.#ordered(response);
       const caps = mints && response.status === 200 ? box.sessions : [];
       // A grant only for one session; two (a conflict) block the grant, never the final check.
@@ -1518,6 +1579,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         }
       }
       if (point && own && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) headers.set(RESET_HEADER, ownKc ?? "1");
+      else if (scope?.reset) headers.set(RESET_HEADER, scope.reset);
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     }
 
@@ -2197,7 +2259,19 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
    * here, in the Worker, before the request reaches the DO.
    */
   /** `ember.refresh` mode `"worker"` (static settings): `/token` tries the Worker first (`refresh/worker-path.ts`). */
-  const refreshPath = staticSettings.refresh
+  // At N > 1 one path per Auth shard (#217 c4b, §7.2); at N = 1 the one path below, as before.
+  const shardedPaths =
+    layout && staticSettings.refresh
+      ? shardedRefresh({ binding: bindingName, instance }, layout.n, {
+          project: settings.project,
+          basePath,
+          settings: staticSettings.refresh,
+          issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: staticSettings }),
+          secret: (env) => secretOf(settings, env),
+          stub: (env, k) => stubOf(env, k),
+        })
+      : null;
+  const refreshPath = staticSettings.refresh && !layout
     ? sharedRefreshPath(
         { binding: bindingName, instance },
         {
@@ -2233,7 +2307,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     const rejected = gate && !gated && !isJwksRequest(request, route) ? await gate(request, env) : null;
     if (rejected) return rejected;
     // Auth shards (§3): the shard the route names, which the request also names so that shard can check it (§2.1).
-    if (routeHost) return routedFetch(routeHost, request, route, env, (req, lookup) => preparePasswordPlan(req, route, countingHasher, lookup, rules));
+    if (routeHost) {
+      const deliver = shardedPaths ? (req: Request, k: number, plan: PasswordPlan | undefined) => shardedPaths.send(req, k, env, ctx, plan) : undefined;
+      return routedFetch(routeHost, request, route, env, (req, lookup) => preparePasswordPlan(req, route, countingHasher, lookup, rules), deliver);
+    }
     const stub = stubOf(env);
     // At N = 1 no answer names a home (`credentialHash` answers `{ home }` only on an Auth shard).
     const { request: forward, plan } = await preparePasswordPlan(request, route, countingHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules);
@@ -2294,7 +2371,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     verifier: getVerifier,
     workerStats: (): EmberAuthWorkerStats => ({
       ...workerStats,
-      ...structuredClone(refreshPath?.stats ?? emptyRefreshStats()),
+      ...structuredClone(refreshPath?.stats ?? shardedPaths?.stats() ?? emptyRefreshStats()),
       ...(routeHost?.stats ? { shardPadFailures: routeHost.stats.padFailures } : {}),
     }),
     staticSettings,
