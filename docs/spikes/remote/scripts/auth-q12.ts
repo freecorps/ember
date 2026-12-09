@@ -406,7 +406,9 @@ function revocation(signOuts: Array<{ status: number; answeredAt: number }>, res
   return Array.from({ length: REVOKED }, (_, k) => {
     const out = signOuts[k]!;
     const ws = results.map((r) => r.watch?.[k]).filter(Boolean);
-    const lastOk = Math.max(0, ...ws.map((w: any) => w.lastOk ?? 0)) || null;
+    // No agent saw a session answer for it: null (an epoch-ms time is never 0).
+    const oks = ws.map((w: any) => w.lastOk).filter((t: unknown): t is number => typeof t === "number");
+    const lastOk = oks.length ? Math.max(...oks) : null;
     const firsts = ws.map((w: any) => w.firstNull).filter((t: number | null): t is number => t !== null);
     const firstNull = firsts.length ? Math.min(...firsts) : null;
     return {
@@ -432,6 +434,8 @@ async function runPhase() {
   if (Object.values(ev.inventoryBeforeRun.emberBench).flat().length) throw new Error("ember-bench-* resources already on the account; refusing to start");
   say(`envelope: ≈ ${PLANNED} Worker requests ≤ ${ENVELOPE}; cost bound $${COST_BOUND.toFixed(3)} ≤ $${COST_CAP_USD}`);
   flush();
+  // The load generator first: its readiness probe runs no task (`tasks: []`), so it never reaches the app, and a broken
+  // load generator stops the run before the app is deployed.
   await deployLoadgen();
   await doDeploy();
   await smoke(run);
@@ -476,6 +480,9 @@ async function runPhase() {
     s.revocation = revocation(signOuts, rekeyed);
     const ends = out.results.map((r) => r.endedAt).filter((t): t is number => typeof t === "number");
     const lastAnswer = Math.max(...signOuts.map((o: any) => o.answeredAt));
+    // The earliest agent's end on purpose: each revoked session has its own watch agent, so the claim "no session
+    // answer after B" holds for all of them only as far as the shortest watch reached; the latest end would call a step
+    // valid in which one session's agent stopped watching before B.
     s.windowAfterLastSignOutMs = ends.length ? Math.min(...ends) - lastAnswer : null;
     const late = s.revocation.filter((r: any) => r.lastSessionAfterSignOutMs !== null && r.lastSessionAfterSignOutMs > B_MS);
     const unseen = s.revocation.filter((r: any) => r.firstNullAfterSignOutMs === null || r.firstNullAfterSignOutMs > B_MS);
