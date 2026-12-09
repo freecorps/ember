@@ -140,8 +140,9 @@ export async function revokeClaims(adapter: AdminAdapter, userId: string, o: { o
   type Row = Record<string, unknown>;
   const read = async (model: string, field = "userId") => {
     try {
-      const rows = (await adapter.findMany({ model, where: [{ field, value: userId }], limit: REVOKE_CLAIM_ROWS })) as Row[];
-      return { rows, whole: rows.length < REVOKE_CLAIM_ROWS };
+      // One row past the cap tells a source of exactly REVOKE_CLAIM_ROWS rows (whole) from a longer one (cut there).
+      const rows = (await adapter.findMany({ model, where: [{ field, value: userId }], limit: REVOKE_CLAIM_ROWS + 1 })) as Row[];
+      return { rows: rows.slice(0, REVOKE_CLAIM_ROWS), whole: rows.length <= REVOKE_CLAIM_ROWS };
     } catch {
       return null; // a model that is not there (the organization plugin's `member`), or a failed read
     }

@@ -119,9 +119,12 @@ describe("revokeClaims: what the runtime derives revoke targets from (catalog §
     // No session read: neither `sid` nor the sessions' orgs; the memberships alone are partial.
     expect(await revokeClaims(failing(adapter, "session"), "u1", { orgs: true })).toEqual({ claims: { email: ["ana@x.test"], name: [], emailVerified: [], org: ["o1"] }, partial: ["org"] });
     expect((await revokeClaims(failing(failing(adapter, "session"), "member"), "u1", { orgs: true }))?.claims).not.toHaveProperty("org");
-    const many = fakeAdapter({ user: [user("u1", "a@x.test", "A")], member: Array.from({ length: REVOKE_CLAIM_ROWS }, (_, i) => member("u1", `o${i}`)), session: [] });
-    const r = await revokeClaims(many.adapter, "u1", { orgs: true });
-    expect([r?.claims.org?.length, r?.partial]).toEqual([REVOKE_CLAIM_ROWS, ["org"]]);
+    // The cap's edges: exactly REVOKE_CLAIM_ROWS rows is the whole source; one more is cut at the cap and partial.
+    const members = (n: number) => fakeAdapter({ user: [user("u1", "a@x.test", "A")], member: Array.from({ length: n }, (_, i) => member("u1", `o${i}`)), session: [] }).adapter;
+    const exact = await revokeClaims(members(REVOKE_CLAIM_ROWS), "u1", { orgs: true });
+    expect([exact?.claims.org?.length, exact?.partial]).toEqual([REVOKE_CLAIM_ROWS, []]);
+    const over = await revokeClaims(members(REVOKE_CLAIM_ROWS + 1), "u1", { orgs: true });
+    expect([over?.claims.org?.length, over?.claims.org?.includes(`o${REVOKE_CLAIM_ROWS}`), over?.partial]).toEqual([REVOKE_CLAIM_ROWS, false, ["org"]]);
   });
 
   it("ember.claims runs over the same session rows: overrides and custom claims are derived as minted; it throwing, or sessions not read whole, is nothing known", async () => {
