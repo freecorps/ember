@@ -1373,7 +1373,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (g) out.drift = await this.#checkDrift(g, cap, th, jwt.p, point);
       // D-b22: a renewal of this session's grant that its age or its slide sent here (check 5 or 6).
       const r = this.#refresh;
-      if (r && route === "/token" && g?.sid === cap.session.id && (point.at - g.conf > r.reconfirmAfterMs || (g.slide !== 0 && g.slide <= point.at + SKEW_MS))) {
+      if (r && (route === "/token" || route === "/get-session") && g?.sid === cap.session.id && (point.at - g.conf > r.reconfirmAfterMs || (g.slide !== 0 && g.slide <= point.at + SKEW_MS))) {
         if (this.#reconfirm.note(this.ctx.storage.sql, point.at) > SUPPORTED_RECONFIRM_RATE && !this.#scaleLogged) {
           this.#scaleLogged = true;
           console.warn(
