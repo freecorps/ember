@@ -116,10 +116,13 @@ describe("a bucketed environment", () => {
     // An older ack re-sent later changes nothing.
     expect(await json(await losses({ ack: { loss: 1 } }))).toEqual({ status: 200, body: { ok: true, since: 3, acked: 3 } });
     expect(await json(await losses({ record: { loss: 2, cause: "bump:1", kind: "bump", scope: "0,5", gen: 1, at: 2_000, deployedAt: 2_500 } }))).toEqual({ status: 200, body: { ok: true, loss: 2, since: 3, acked: 3 } });
+    // Loss 3's record arriving after its fast ack: the stored flag lands on the row (BB5, Mira on #365).
+    expect(await json(await losses({ record: { loss: 3, cause: "root-reset:r1", kind: "bump", scope: "all", gen: 1, at: 3_000 } }))).toEqual({ status: 200, body: { ok: true, loss: 3, since: 3, acked: 3 } });
     expect((await migration()).losses).toEqual({
       since: 3,
       acked: 3,
       rows: [
+        { loss: 3, cause: "root-reset:r1", kind: "bump", scope: "all", gen: 1, at: 3_000, deployedAt: null, ackFast: true },
         { loss: 2, cause: "bump:1", kind: "bump", scope: "0,5", gen: 1, at: 2_000, deployedAt: 2_500, ackFast: false },
         { loss: 1, cause: FLIP.cause, kind: "legacy", scope: "all", gen: null, at: 1_000, deployedAt: null, ackFast: false },
       ],

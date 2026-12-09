@@ -787,7 +787,9 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
   const layout = dirLayoutOf(deps.env);
   // Only a reader that knows `buckets` asks the root for loss facts (catalog §4.4): the `global` layout has none.
   let lossy = false;
+  let readAny = false;
   const read = async (range: CatalogRange, after: string | null, n: number) => {
+    readAny = true;
     const page = await readCatalogPage(deps.env, layout, deps.stub(REPLICATED_SOURCE), range, { after, limit: n, budget, losses: true });
     if (page.lossy) lossy = true;
     return page;
@@ -829,8 +831,9 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
         inner = null;
       }
     }
-    // A schema without app kinds reads no page: the root is still asked once, so an empty answer never looks complete.
-    if (!kinds.length && layout) {
+    // A response that read no page (a schema without app kinds) still asks the root once, so an empty answer never
+    // looks complete.
+    if (!readAny && layout) {
       await read({ all: true }, null, 1);
       if (lossy && lossyOk === null) return lossyRefusal();
     }

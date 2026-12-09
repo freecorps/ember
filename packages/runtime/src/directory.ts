@@ -749,7 +749,12 @@ export class DirRoot extends DirectoryObject {
         }
         raise("loss_since", loss);
         raise("loss_acked", loss);
-        if (acked() === loss) this.storage.sql.exec("UPDATE _ember_dir_losses SET ack_fast = ? WHERE loss = ?", fast === true ? 1 : 0, loss);
+        if (acked() === loss) {
+          // The flag is kept in the meta too: an ack re-sent before its record reached the root lands on the row when
+          // the record arrives (BB5: re-sent as stored, never recomputed).
+          this.setMeta("loss_ack_fast", fast === true ? "1" : "0");
+          this.storage.sql.exec("UPDATE _ember_dir_losses SET ack_fast = ? WHERE loss = ?", fast === true ? 1 : 0, loss);
+        }
         return { ok: true as const, since: since(), acked: acked() };
       });
     }
@@ -773,7 +778,8 @@ export class DirRoot extends DirectoryObject {
       if (!byCause) {
         const taken = this.rows("SELECT cause FROM _ember_dir_losses WHERE loss = ?", loss)[0];
         if (taken) return refuse("DirectoryMismatch", "loss_conflict", `loss ${loss} is ${String(taken.cause)} here, not ${r.cause}`);
-        this.storage.sql.exec("INSERT INTO _ember_dir_losses (loss, cause, kind, scope, gen, at, deployed_at) VALUES (?, ?, ?, ?, ?, ?, ?)", loss, r.cause, kind, scope, gen, r.at ?? Date.now(), r.deployedAt ?? null);
+        const fast = loss === acked() && this.meta("loss_ack_fast") === "1" ? 1 : 0;
+        this.storage.sql.exec("INSERT INTO _ember_dir_losses (loss, cause, kind, scope, gen, at, deployed_at, ack_fast) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", loss, r.cause, kind, scope, gen, r.at ?? Date.now(), r.deployedAt ?? null, fast);
       }
       raise("loss_since", loss);
       if (this.meta("loss_acked") === null) this.setMeta("loss_acked", "0");

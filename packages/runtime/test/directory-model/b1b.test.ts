@@ -56,7 +56,10 @@ describe("B1b seeded bugs (each must produce a counterexample within 30 s)", () 
     let found: Violation | null = null;
     for (const sc of b1bSJobs()) {
       try {
-        check(b1bModel(sc, new Set([bug])), { budget: S_BUDGET, timeLimitMs: 30_000 - (performance.now() - t0) });
+        // A positive time budget per scenario (Mira on #365): past the 30 s the loop stops, and the assertion below names it.
+        const left = 30_000 - (performance.now() - t0);
+        if (left <= 0) break;
+        check(b1bModel(sc, new Set([bug])), { budget: S_BUDGET, timeLimitMs: Math.max(1_000, left) });
       } catch (e) {
         if (!(e instanceof Violation)) throw e;
         found = e;
