@@ -6,12 +6,12 @@
 //   bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards.ts
 //
 // Env: SHARDS (default "1,4,16"), CONCURRENCY (in-flight requests, 16), SECONDS (per operation, 6), OUT (append the
-// summary there). Each request comes from its own address (`cf-connecting-ip`), so the limiter counts every request and
+// summary there). Each request comes from its own address (`x-bench-ip`, the limiter's IP header here), so the limiter counts every request and
 // refuses none. Reported per operation: requests/s, the median and range of its 1-second windows, and the p50 latency.
 import { appendFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import * as esbuild from "../../../packages/cli/node_modules/esbuild/lib/main.js";
-import { Miniflare } from "../../../packages/cli/node_modules/miniflare/dist/src/index.js";
+import { convertV4MiniflareOptions, Miniflare } from "../../../packages/cli/node_modules/miniflare/dist/src/index.js";
 
 const REPO = resolve(import.meta.dir, "../../..");
 const SHARDS = (process.env.SHARDS ?? "1,4,16").split(",").map(Number);
@@ -75,16 +75,28 @@ const fmt = (r: Awaited<ReturnType<typeof load>>) =>
 
 say(`auth-shards bench ${new Date().toISOString()}: CONCURRENCY ${C}, ${SECONDS} s per operation, limiter on (database storage)`);
 for (const n of SHARDS) {
-  const mf = new Miniflare({
-    modules: [{ type: "ESModule", path: "worker.mjs", contents: await bundle(n) }],
-    compatibilityDate: "2026-10-01",
-    compatibilityFlags: ["nodejs_compat"],
-    durableObjects: { AUTH: { className: "Auth", useSQLite: true } },
-    bindings: { EMBER_AUTH_SECRET: "bench-secret-bench-secret-bench-secret-0123456789", EMBER_AUTH_URL: "http://localhost:8787" },
-  } as never);
+  // Miniflare 5's config shape, from the v4 options as the CLI builds them (`packages/cli/src/local.ts`).
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      workers: [
+        {
+          name: "auth-shards-bench",
+          modules: [{ type: "ESModule", path: "worker.mjs", contents: await bundle(n) }],
+          compatibilityDate: "2026-10-01",
+          compatibilityFlags: ["nodejs_compat"],
+          durableObjects: { AUTH: { className: "Auth", useSQLite: true } },
+          bindings: { EMBER_AUTH_SECRET: "bench-secret-bench-secret-bench-secret-0123456789", EMBER_AUTH_URL: "http://localhost:8787" },
+        },
+      ],
+      host: "127.0.0.1",
+      port: 0,
+    } as never),
+  );
+  // The issuer the shards were given; requests go to the address Miniflare listens on.
   const url = "http://localhost:8787";
+  const base = (await mf.ready).href.replace(/\/$/, "");
   const post = (path: string, body: unknown) =>
-    mf.dispatchFetch(`${url}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", origin: url, "cf-connecting-ip": ip() }, body: JSON.stringify(body) }) as unknown as Promise<Response>;
+    fetch(`${base}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", origin: url, "x-bench-ip": ip() }, body: JSON.stringify(body) });
   const users: Array<{ email: string; token: string }> = [];
   const run = `${n}-${Date.now()}`;
   // Warm-up: every shard started (its Better Auth and migration), outside the windows.
@@ -100,7 +112,7 @@ for (const n of SHARDS) {
   });
   const signIn = await load((i) => post("/sign-in/email", { email: users[i % users.length]!.email, password: "password-123456" }));
   const sensitive = await load(
-    (i) => mf.dispatchFetch(`${url}/whoami?sensitive`, { headers: { authorization: `Bearer ${users[i % users.length]!.token}` } }) as unknown as Promise<Response>,
+    (i) => fetch(`${base}/whoami?sensitive`, { headers: { authorization: `Bearer ${users[i % users.length]!.token}` } }),
   );
   say(`N = ${n}: sign-up ${fmt(signUp)}`);
   say(`N = ${n}: sign-in ${fmt(signIn)}`);

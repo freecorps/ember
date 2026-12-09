@@ -8,7 +8,8 @@ import { emberAuth } from "../../../packages/auth/src/worker.ts";
 declare const __AUTH_SHARDS__: number;
 const N = __AUTH_SHARDS__;
 const auth = emberAuth(
-  defineAuth({ emailAndPassword: { enabled: true } }),
+  // The client's address from `x-bench-ip` (Miniflare's HTTP entry sets `cf-connecting-ip` to the loopback itself).
+  defineAuth({ emailAndPassword: { enabled: true }, advanced: { ipAddress: { ipAddressHeaders: ["x-bench-ip"] } } }),
   withTestShards({ project: "bench", binding: "AUTH" }, N > 1 ? { shards: N, placeKey: "5a".repeat(32) } : { shards: 1 }),
 );
 export class Auth extends auth.Auth {}
