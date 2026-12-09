@@ -186,6 +186,29 @@ describe("codegen and entry with ember/auth.config.ts", () => {
     return expect(buildWorker(p)).rejects.toThrow(/mutually exclusive/);
   });
 
+  it("#358: ember.refresh mode \"worker\" with /token in disabledPaths: one warning line (what ember dev and ember deploy print)", async () => {
+    const file = join(project.dir, "auth.config.ts");
+    const orig = readFileSync(file, "utf8");
+    const withPaths = (paths: string) => orig.replace("emailAndPassword: { enabled: true },", `emailAndPassword: { enabled: true },\n  disabledPaths: ${paths},\n  ember: { refresh: { mode: "worker" } },`);
+    try {
+      writeFileSync(file, withPaths(`["/token"]`));
+      const gen = await codegen(project);
+      const off = gen.warnings.filter((w) => w.includes("ember.refresh") || w.includes("disabledPaths"));
+      expect(off).toEqual([
+        'auth: ember.refresh mode "worker" is off (Better Auth\'s disabledPaths lists "/token", so Better Auth answers it 404 and the Worker must not serve it): every /token goes to the Auth DO, which issues no grant',
+      ]);
+      // The build carries the same line, for a `--prebuilt` deploy (no codegen) to print.
+      const build = await buildWorker(project, { outDir: join(project.stateDir, "build", "notes-358"), loaded: gen.loaded });
+      expect({ notes: build.authRefreshNotes, refresh: build.authRefresh }).toEqual({ notes: off, refresh: null });
+      writeFileSync(file, withPaths(`["/sign-in/email"]`));
+      const on = await codegen(project);
+      expect(on.warnings.filter((w) => w.includes("ember.refresh") || w.includes("disabledPaths"))).toEqual([]);
+      expect((await buildWorker(project, { outDir: join(project.stateDir, "build", "notes-358"), loaded: on.loaded })).authRefreshNotes).toBeUndefined();
+    } finally {
+      writeFileSync(file, orig);
+    }
+  });
+
   it("refuses user tables with reserved auth names", async () => {
     const schema = join(project.dir, "schema.ts");
     const orig = readFileSync(schema, "utf8");

@@ -94,7 +94,7 @@ const CODE = "export default {}";
 let n = 0;
 
 /** A project deployed once (so the Worker exists), then deployed with `build`'s claims version against a fake status. */
-async function deployed(build: { auth: AuthMode; authRefresh?: { claimsVersion: string; claimsRollout: number | "auto" } | null; authRefreshMissing?: "auth-package" | "not-evaluated" }) {
+async function deployed(build: { auth: AuthMode; authRefresh?: { claimsVersion: string; claimsRollout: number | "auto" } | null; authRefreshMissing?: "auth-package" | "not-evaluated"; authRefreshNotes?: string[] }) {
   const cf = fakeAccount();
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
@@ -132,6 +132,16 @@ describe("ember deploy: the claims version check", () => {
     await t.go({ adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" });
     expect(t.asked).toEqual([{ url: "https://app.example.com/api/_ember/auth/status", auth: "Bearer t0ken" }]);
     expect(t.lines).toContainEqual(expect.stringMatching(/^ {2}warning: auth claimsVersion 1 → 2 with claimsRollout 1000 ms: 15000 live sessions/));
+  });
+
+  it("a --prebuilt deploy prints the build's auth refresh notes (#358: codegen, which says them otherwise, does not run)", async () => {
+    const note = 'auth: ember.refresh mode "worker" is off (Better Auth\'s disabledPaths lists "/token", so Better Auth answers it 404 and the Worker must not serve it): every /token goes to the Auth DO, which issues no grant';
+    const t = await deployed({ auth: null, authRefresh: null, authRefreshNotes: [note] });
+    await t.go();
+    expect(t.lines.filter((l) => l.includes("ember.refresh"))).toEqual([`warning: ${note}`]);
+    const quiet = await deployed({ auth: null, authRefresh: null });
+    await quiet.go();
+    expect(quiet.lines.filter((l) => l.includes("ember.refresh"))).toEqual([]);
   });
 
   it("the deploy URL through checkCredentialUrl: --url http://<another host> never gets the admin token", async () => {

@@ -34,6 +34,7 @@ import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import type { OrderedJwks } from "./refresh/keys.ts";
+import { isDisabledAuthPath } from "./disabled-paths.ts";
 import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
 import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } from "./refresh/wire.ts";
 import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
@@ -156,10 +157,16 @@ export function emberAuthLazy(
         if (!sameStaticSettings(s, known)) {
           active = null;
           verifier = null;
+          // A build from a CLI older than #358 carries no `disabledPaths`: the only difference, not an env read.
+          const { disabledPaths: _d, ...withoutPaths } = s;
           console.error(
-            `ember: auth.config.ts resolved differently at runtime than at build (${JSON.stringify(s)} vs ${JSON.stringify(known)}): ` +
-              "this isolate now uses the runtime values, but isolates that only verify tokens keep the build-time ones. " +
-              "Read env-dependent auth options in defineAuth((env) => ...) and redeploy",
+            known.disabledPaths === undefined && s.disabledPaths !== undefined && sameStaticSettings(withoutPaths, known)
+              ? `ember: the build's auth settings carry no disabledPaths (an ember CLI older than #358 built them), but the config lists ${JSON.stringify(s.disabledPaths)}: ` +
+                  "this isolate now uses the runtime values, but isolates that only verify tokens keep the build-time ones. " +
+                  "Rebuild and redeploy with the current CLI"
+              : `ember: auth.config.ts resolved differently at runtime than at build (${JSON.stringify(s)} vs ${JSON.stringify(known)}): ` +
+                  "this isolate now uses the runtime values, but isolates that only verify tokens keep the build-time ones. " +
+                  "Read env-dependent auth options in defineAuth((env) => ...) and redeploy",
           );
         }
       }
@@ -304,7 +311,13 @@ export function emberAuthLazy(
       if (!active || isLoaded) return (await loadOnce()).fetch(request, env, ctx);
       const path = new URL(request.url).pathname;
       if (!isAuthPath(path, active)) return null;
+      // #358: as the full `fetch` does, a path Better Auth's `disabledPaths` lists goes straight to the DO (its 404),
+      // never through the refresh path (which serves `/token` only, and is not built when `/token` is listed).
       const route = path.startsWith(active.basePath) ? path.slice(active.basePath.length) || "/" : path;
+      if (isDisabledAuthPath(path, active)) {
+        const r = routed(request, route);
+        return withoutInternalHeaders(await stubOf(env, r.shard).handle(r.request));
+      }
       // What the full `fetch` does, in the same order, without evaluating Better Auth in this isolate: the JWKS from
       // the verifier's cache, the Turnstile gate, the password plan, then the DO.
       const jwks = await jwksFromVerifier(request, route, getVerifier);

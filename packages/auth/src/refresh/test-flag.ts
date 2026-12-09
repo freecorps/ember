@@ -5,6 +5,7 @@
  * `auth.config.ts` can carry it, and only the repo's tests (from source) set it.
  */
 import type { FeedSettings } from "./feed.ts";
+import { workerRefreshOffReason } from "../disabled-paths.ts";
 import { claimsVersionOf, refreshOptionsOf } from "./options.ts";
 
 const INTERNAL_REFRESH = Symbol("ember.auth.internalRefreshForTests");
@@ -56,8 +57,11 @@ export function internalRefreshSettings(settings: object): (FeedSettings & { now
 /**
  * The feed settings the Auth DO boots with: the test flag's when it is set (`on: false` included, so a test turns the
  * mode off under any config), else `ember.refresh` when its mode is `"worker"`; null: the DO does not serve the mode.
+ * Null as well, flag or not, when the config's `disabledPaths` disables `/token` (#358, `workerRefreshOffReason`): no
+ * feed, no grant, and `signingKey()` refuses, so even a Worker that built its refresh path never mints.
  */
 export function refreshSettingsOf(settings: object, config: unknown): ReturnType<typeof internalRefreshSettings> {
+  if (workerRefreshOffReason((config as { disabledPaths?: unknown } | null)?.disabledPaths, "/token") !== null) return null;
   if (flagOf(settings)) return internalRefreshSettings(settings);
   const r = refreshOptionsOf((config as { ember?: { refresh?: unknown; jwtTtl?: unknown } } | null)?.ember, "auth");
   if (r?.mode !== "worker") return null;

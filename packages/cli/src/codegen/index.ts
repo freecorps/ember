@@ -187,7 +187,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const manifest = buildManifest(loaded);
   const errorCodes = errorsOf(loaded.modules);
   if (errorCodes.length) manifest.errors = errorCodes;
-  const auth = await authManifest(project, loaded, Object.keys(manifest.schema.tables));
+  const auth = await authManifest(project, loaded, Object.keys(manifest.schema.tables), warnings);
   if (auth) manifest.auth = auth;
   // Triggers may watch replica tables too (their changes fire them): checked once those are known.
   const replicaNames = auth?.mode === "local" ? (auth.replicas ?? []).map((r) => r.name) : [];
@@ -448,7 +448,7 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
  * Auth part of the manifest (PLAN §9): with `ember/auth.config.ts`, the tables the Auth DO will create (from
  * `getAuthTables`), and a check that no user table takes a reserved auth name.
  */
-async function authManifest(project: Project, loaded: LoadedProject, userTables: string[]): Promise<EmberManifest["auth"] | undefined> {
+async function authManifest(project: Project, loaded: LoadedProject, userTables: string[], warnings: string[]): Promise<EmberManifest["auth"] | undefined> {
   const mode = authModeOf(project, loaded.files);
   if (!mode) return undefined;
   if (mode.kind === "remote") return { mode: "remote", from: mode.from };
@@ -458,6 +458,8 @@ async function authManifest(project: Project, loaded: LoadedProject, userTables:
   if (!isEmberAuthConfig(cfg)) throw new Error("ember/auth.config.ts must `export default defineAuth({...})` from @freecorps/ember-auth");
   assertNoReservedTables(userTables, cfg);
   // An older @freecorps/ember-auth has no replication.
+  // #358: `ember.refresh` mode "worker" against Better Auth's `disabledPaths` (an older @freecorps/ember-auth says nothing).
+  if ("authRefreshNotes" in mod && typeof mod.authRefreshNotes === "function") warnings.push(...(mod.authRefreshNotes(cfg) as string[]));
   const replicas = "authReplicaTables" in mod && typeof mod.authReplicaTables === "function" ? (mod.authReplicaTables(cfg, { project: mode.project }) as ReplicaTableManifest[]) : [];
   return { mode: "local", tables: authTablesManifest(cfg, { project: mode.project }), ...(replicas.length ? { replicas } : {}) };
 }

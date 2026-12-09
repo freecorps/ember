@@ -24,6 +24,7 @@ export {
   assertNoReservedTables,
   authSchemaSQL,
   authReplicaSpec,
+  authRefreshNotes,
   authRefreshOptions,
   authReplicaTables,
   authTablesManifest,
