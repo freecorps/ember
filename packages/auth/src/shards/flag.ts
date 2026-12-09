@@ -24,6 +24,11 @@ export interface TestShards {
    * and a shard's to another), next to the runtime's count per operation (#217 c4a, review A2 on #376).
    */
   observeRpc?: RpcObserver;
+  /**
+   * Test knob: the Worker refresh paths' waits on a fetch (`RefreshPathOptions.waits`, #217 c4b), so a test drives them
+   * instead of its machine's load.
+   */
+  refreshWaits?: { tierMs: number; coldMs: number };
 }
 
 export type RpcObserver = (shard: number, method: string) => void;
@@ -43,6 +48,7 @@ export interface ShardLayout {
   locationHint?: string;
   observeTransactions?: TransactionObserver;
   observeRpc?: RpcObserver;
+  refreshWaits?: { tierMs: number; coldMs: number };
 }
 
 /**
@@ -52,10 +58,18 @@ export interface ShardLayout {
 export function shardLayoutOf(settings: object): ShardLayout | null {
   const f = (settings as { [TEST_SHARDS]?: unknown })[TEST_SHARDS];
   if (f === undefined) return null;
-  const { shards, placeKey, locationHint, observeTransactions, observeRpc } = (f ?? {}) as Partial<TestShards>;
+  const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits } = (f ?? {}) as Partial<TestShards>;
   if (!isAuthShardCount(shards)) throw new Error(`auth: testShards.shards must be a power of two from 1 to 64 (got ${String(shards)})`);
   if (shards === 1) return null;
   if (typeof placeKey !== "string" || !placeKey) throw new Error("auth: testShards with shards > 1 needs placeKey (K_place, 32 bytes)");
   if (locationHint !== undefined && (typeof locationHint !== "string" || !locationHint)) throw new Error("auth: testShards.locationHint must be a Cloudflare location hint");
-  return { n: shards, placeKey, ...(locationHint ? { locationHint } : {}), ...(typeof observeTransactions === "function" ? { observeTransactions } : {}), ...(typeof observeRpc === "function" ? { observeRpc } : {}) };
+  if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs } in ms");
+  return {
+    n: shards,
+    placeKey,
+    ...(locationHint ? { locationHint } : {}),
+    ...(typeof observeTransactions === "function" ? { observeTransactions } : {}),
+    ...(typeof observeRpc === "function" ? { observeRpc } : {}),
+    ...(refreshWaits ? { refreshWaits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs } } : {}),
+  };
 }

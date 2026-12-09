@@ -86,6 +86,18 @@ export interface RefreshPathOptions {
    * gives each of its N paths 10,000 / N (#217 c4b, review A m4).
    */
   refusedColoCap?: number;
+  /**
+   * Tests only (the internal `testShards` flag's `refreshWaits`, or a Node test's options): how long a request waits
+   * on a fetch it needs, per tier and for a cold request's whole wait, so a test drives them instead of its machine's
+   * load. Absent in production at every N: 250 ms and 500 ms (§3.6, D-b11).
+   */
+  waits?: RefreshWaits;
+}
+
+/** A request's waits on a fetch (`RefreshPathOptions.waits`), in ms. */
+export interface RefreshWaits {
+  tierMs: number;
+  coldMs: number;
 }
 
 /** The refused colo grants an isolate keeps (b6-22), whatever its number of Auth shards. */
@@ -243,6 +255,10 @@ export class RefreshPath {
 
   get #A() {
     return this.#o.settings.feedMaxAgeMs;
+  }
+
+  get #tierMs() {
+    return this.#o.waits?.tierMs ?? TIER_WAIT_MS;
   }
 
   /**
@@ -482,7 +498,7 @@ export class RefreshPath {
     // Cold isolate (D-b11): checks 1–2 ran first; now the key, whose answer is a snapshot by itself.
     // A grant under a kid the isolate does not know refetches the key too (§4.2), at most once per A/2 (anyone can
     // send one), and so does a key fetch that left no usable key.
-    const deadline = Date.now() + COLD_WAIT_MS;
+    const deadline = Date.now() + (this.#o.waits?.coldMs ?? COLD_WAIT_MS);
     // Only a grant of the grant's shape names a kid: anything else is `bad-grant` below, with no key fetch.
     const kid = sent ? (GRANT_SHAPE.exec(sent)?.[1] ?? null) : null;
     const t0 = this.#now();
@@ -571,7 +587,7 @@ export class RefreshPath {
       };
       if (ctx) this.#background(this.#feedFlight, job, ctx);
       else {
-        await this.#ensure(() => false, this.#feedFlight, job, Date.now() + TIER_WAIT_MS);
+        await this.#ensure(() => false, this.#feedFlight, job, Date.now() + this.#tierMs);
         P = this.P;
       }
     }
@@ -614,7 +630,7 @@ export class RefreshPath {
     let k = this.#keyCheck(this.P ?? P, now);
     if (k.refetch && this.#keyFetchable()) {
       if (ctx) this.#background(this.#keyFlight, () => this.#fetchKey(env), ctx);
-      else await this.#ensure(() => false, this.#keyFlight, () => this.#fetchKey(env), Date.now() + TIER_WAIT_MS);
+      else await this.#ensure(() => false, this.#keyFlight, () => this.#fetchKey(env), Date.now() + this.#tierMs);
     }
     if (!k.key) {
       if (this.#keyFetchable()) await this.#ensure(() => !!this.P && this.#keyCheck(this.P, this.#now()).key !== null, this.#keyFlight, () => this.#fetchKey(env), deadline);
@@ -658,7 +674,7 @@ export class RefreshPath {
    */
   async #ensure(done: () => boolean, flight: Flight, job: () => Promise<unknown>, deadline: number): Promise<void> {
     for (let i = 0; i < 2 && !done(); i++) {
-      const left = Math.min(TIER_WAIT_MS, deadline - Date.now());
+      const left = Math.min(this.#tierMs, deadline - Date.now());
       if (left <= 0) return;
       const t = flight.run(job);
       await flight.wait(t, left);
@@ -1108,7 +1124,7 @@ const paths = new Map<string, RefreshPath>();
  * set of counters per isolate), keyed by everything the path reads.
  */
 export function sharedRefreshPath(key: { binding: string; instance: string }, o: RefreshPathOptions): RefreshPath {
-  const id = JSON.stringify([key.binding, key.instance, o.project, o.basePath, o.settings, ...(o.compact ? ["compact", o.refusedColoCap ?? REFUSED_COLO_CAP] : [])]);
+  const id = JSON.stringify([key.binding, key.instance, o.project, o.basePath, o.settings, ...(o.compact ? ["compact", o.refusedColoCap ?? REFUSED_COLO_CAP] : []), ...(o.waits ? ["waits", o.waits] : [])]);
   let p = paths.get(id);
   // The colo keys name the binding too: two Auth namespaces of one app with the same instance name never share entries.
   if (!p) paths.set(id, (p = new RefreshPath({ instance: `${key.binding}/${key.instance}`, ...o })));
@@ -1140,7 +1156,7 @@ export interface ShardedRefresh {
  * `sharedRefreshPath`: `emberAuthLazy` and the `emberAuth` it loads count every shard's path (review A m3).
  */
 export function shardedRefresh(key: { binding: string; instance: string }, n: number, o: ShardedRefreshOptions): ShardedRefresh {
-  const id = JSON.stringify([key.binding, key.instance, n, o.project, o.basePath, o.settings]);
+  const id = JSON.stringify([key.binding, key.instance, n, o.project, o.basePath, o.settings, ...(o.waits ? [o.waits] : [])]);
   let s = sharded.get(id);
   if (!s) sharded.set(id, (s = buildSharded(key, n, o)));
   return s;

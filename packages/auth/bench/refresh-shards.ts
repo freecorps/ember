@@ -49,7 +49,9 @@ async function shards(n: number) {
   const deep = await Promise.all(fakes.map((f, k) => f.grant(tokens[k]!, { seq: 100, sid: "live", sub: "live" })));
   const request = (k: number, warm = false) => tokenRequest({ token: tokens[k]!, grant: (warm ? deep : grants)[k]! });
   const isolate = () => {
-    const { stub: _s, ...o } = pathOptions(fakes[0]!, clock, { cache: () => null });
+    // The warm-up's cold reads wait until they settle (`waits`), never racing the machine's load; the timed rounds
+    // fetch nothing, so no wait is ever taken there.
+    const { stub: _s, ...o } = pathOptions(fakes[0]!, clock, { cache: () => null, waits: { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1 } });
     if (n === 1) {
       const p = new RefreshPath({ ...o, stub: () => fakes[0]! });
       return { send: (k: number, warm = false) => p.send(request(k, warm), {}, undefined, undefined), paths: () => [p], refreshes: () => p.stats.refreshes };

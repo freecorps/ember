@@ -2304,6 +2304,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: staticSettings }),
           secret: (env) => secretOf(settings, env),
           stub: (env, k) => stubOf(env, k),
+          ...(layout.refreshWaits ? { waits: layout.refreshWaits } : {}),
         })
       : null;
   const refreshPath = staticSettings.refresh && !layout

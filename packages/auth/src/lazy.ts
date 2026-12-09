@@ -243,6 +243,7 @@ export function emberAuthLazy(
         issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: s }),
         secret: (env) => secretOf(settings, env),
         stub: (env, k) => stubOf(env, k),
+        ...(layout?.refreshWaits ? { waits: layout.refreshWaits } : {}),
       })),
     );
     const entry = { s, p };

@@ -490,7 +490,15 @@ export const SHARDS_REFRESH_RPCS: Array<[shard: number, method: string]> = [];
 export const SHARDS_REFRESH_REMOTES: Array<{ to: number; op: string; reset: string | null }> = [];
 /** Shards whose answer to a write that carries a token is lost after the write commits (review A m2). */
 export const SHARDS_REFRESH_LOSE = new Set<number>();
-const shardsRefreshFlag = { shards: 4, placeKey: SHARDS_REFRESH_PLACE_KEY, locationHint: "weur", observeRpc: (shard: number, method: string) => void SHARDS_REFRESH_RPCS.push([shard, method]) };
+/** The Worker's refresh paths wait on their fetches until those settle: a cold read never races the machine's load. */
+const SHARDS_REFRESH_WAITS = { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1 };
+const shardsRefreshFlag = {
+  shards: 4,
+  placeKey: SHARDS_REFRESH_PLACE_KEY,
+  locationHint: "weur",
+  observeRpc: (shard: number, method: string) => void SHARDS_REFRESH_RPCS.push([shard, method]),
+  refreshWaits: SHARDS_REFRESH_WAITS,
+};
 const touch = {
   id: "test-touch",
   endpoints: {
@@ -535,6 +543,7 @@ export function shardsRefreshPaths(isolate?: string) {
     issuer: (e) => staticIssuer({ env: e, config: shardsRefreshAuth.staticSettings }),
     secret: (e) => secretOf({}, e),
     stub: (e, k) => authStub<AuthRpc>(e, "AUTH_SHARDS_REFRESH", "auth", { shard: k, observe: (m) => shardsRefreshFlag.observeRpc(k, m) }),
+    waits: SHARDS_REFRESH_WAITS,
   });
 }
 export const shardsRefreshLazy = emberAuthLazy(

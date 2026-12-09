@@ -14,9 +14,14 @@ import { RefreshPath, shardedRefresh, type ShardedRefresh } from "../../src/refr
 import { authCookiesOf } from "../../src/refresh/cookie.ts";
 import { keyOfOp, type RemoteOp } from "../../src/shards/router.ts";
 import { serializeSignedCookie } from "better-call";
-import { FakeAuth, FakeCache, ISSUER, PROJECT, A, SECRET, T0, pathOptions, refresh, tokenRequest, type Clock } from "./refresh-fake-do.ts";
+import { FakeAuth, FakeCache, gate, ISSUER, PROJECT, A, SECRET, T0, pathOptions, refresh, tokenRequest, type Clock } from "./refresh-fake-do.ts";
 
 let worlds = 0;
+/**
+ * Every new test's paths wait on their fetches until those settle (`RefreshPathOptions.waits`): a cold read decides by
+ * what the shard serves, never by how fast a loaded machine reads it (the 250 ms and 500 ms waits are wall-clock).
+ */
+const SETTLED = { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1 };
 const tokenOn = (k: number, n: number) => taggedRandom(randomBucketOf(k, n));
 const kcUnder = async (fake: FakeAuth, token: string) => b64url(new Uint8Array(await crypto.subtle.sign("HMAC", fake.subkeys.cache, new TextEncoder().encode(token))));
 
@@ -29,7 +34,7 @@ async function world(n: number, settings: Record<string, unknown> = {}) {
   const isolate = (): ShardedRefresh => {
     // `sharedRefreshPath` keeps one path per module and key: another isolate is one more (unread) settings field, so it
     // gets its own paths over the same colo keys.
-    const { stub: _stub, ...o } = pathOptions(fakes[0]!, clock, { cache: () => cache });
+    const { stub: _stub, ...o } = pathOptions(fakes[0]!, clock, { cache: () => cache, waits: SETTLED });
     return shardedRefresh({ binding, instance: "auth" }, n, { ...o, settings: { ...o.settings, ...settings, isolate: ++worlds } as typeof o.settings, stub: (_env, k) => fakes[k]! });
   };
   return { clock, fakes, cache, isolate };
@@ -251,12 +256,34 @@ describe("a remote write's reset (§7.2, D-77, D-84)", () => {
   }, 60_000);
 });
 
+describe("a cold read's waits (RefreshPathOptions.waits, the tests' seam)", () => {
+  it("production's waits: a key read held past them takes the DO path; the tests' waits: it mints once the read answers", async () => {
+    for (const waits of [undefined, SETTLED]) {
+      const clock: Clock = { t: T0 };
+      const fake = await new FakeAuth(clock).init();
+      const path = new RefreshPath({ ...pathOptions(fake, clock, waits ? { waits } : {}), compact: true });
+      const held = gate<void>();
+      fake.keyGate = held.p;
+      const pending = refresh(path, tokenRequest({ grant: await fake.grant("tok0123456789abcdefghijklmnopqrstu") }));
+      if (waits) {
+        // Released while the request waits: it decides by what the shard serves.
+        held.resolve();
+        expect(await pending).toMatchObject({ minted: true });
+      } else {
+        // Released only after the answer: the 500 ms cold wait has run out with the read still held.
+        expect(await pending).toMatchObject({ minted: false, reason: "no-key" });
+        held.resolve();
+      }
+    }
+  });
+});
+
 describe("one isolate's paths (review A m3)", () => {
   it("emberAuthLazy and the emberAuth it loads share one ShardedRefresh: its counters are every shard's", async () => {
     const N = 4;
     const clock: Clock = { t: T0 };
     const fakes = await Promise.all(Array.from({ length: N }, () => new FakeAuth(clock).init()));
-    const { stub: _stub, ...o } = pathOptions(fakes[0]!, clock);
+    const { stub: _stub, ...o } = pathOptions(fakes[0]!, clock, { waits: SETTLED });
     const key = { binding: `AUTH_SHARED_${++worlds}`, instance: "auth" };
     const lazy = shardedRefresh(key, N, { ...o, stub: (_env, k) => fakes[k]! });
     const full = shardedRefresh(key, N, { ...o, stub: (_env, k) => fakes[k]! });
@@ -352,7 +379,7 @@ describe("window sizes (§7.2, D-c15)", () => {
       for (let x = 0; bytes < FILTER_BYTES && filterIndex(await hashRowKey(fake.subkeys.feed, `u:${revoked}`)) < bytes * 8; x++) revoked = `revoked-${x}`;
       fake.spill = { from: 0, keys: ["s:other", `u:${revoked}`] };
       fake.filterBytes = bytes;
-      const path = new RefreshPath({ ...pathOptions(fake, clock), ...(compact ? { compact: true } : {}) });
+      const path = new RefreshPath({ ...pathOptions(fake, clock, { waits: SETTLED }), ...(compact ? { compact: true } : {}) });
       const clean = await refresh(path, tokenRequest({ grant: await fake.grant("tok0123456789abcdefghijklmnopqrstu", { seq: 100 }) }));
       expect(clean.minted, `${bytes} ${compact}`).toBe(ok);
       if (!ok) continue;
@@ -378,12 +405,8 @@ describe("isolate memory (§7.2, D-47)", () => {
       // Shard 0 serves legacy (untagged) sessions, which every N routes there.
       const token = k === 0 ? `legacy-${k}-0123456789abcdefghijklmnopqrstuvwxyz` : tokenOn(k, n);
       expect(shardOf(token, n)).toBe(k);
-      // The path's first refresh reads its whole window and filter cold, under wall-clock waits (500 ms cold, the tier
-      // waits): on a loaded machine (check:changed's parallel suites) it may take the DO path once while the reads finish.
-      const grant = await f.grant(token, { seq: 100 });
-      let r = await send(s, k, tokenRequest({ token, grant }));
-      for (let i = 0; i < 3 && !r.minted; i++) r = await send(s, k, tokenRequest({ token, grant }));
-      expect(r, `N = ${n}, shard ${k}`).toMatchObject({ minted: true });
+      // The path's first refresh reads its whole window and filter cold, and mints from them.
+      expect(await send(s, k, tokenRequest({ token, grant: await f.grant(token, { seq: 100 }) })), `N = ${n}, shard ${k}`).toMatchObject({ minted: true });
     }
     const paths = Array.from({ length: n }, (_, k) => s.pathOf(k));
     return {
