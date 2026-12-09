@@ -742,7 +742,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * it answers 500 with its code, whatever Better Auth made of it (a `catch` that swallowed it, a fallback join that
      * logged it). At N = 1, `fn` as is.
      */
-    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error) => R, routed: { apiKeyShard?: number } = {}): Promise<R> {
+    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error) => R, routed: { apiKeyShard?: number; flow?: string } = {}): Promise<R> {
       if (!this.#adapterRouter) return fn();
       const out = await this.#adapterRouter.inRequest(fn, routed);
       if (out.failure) {
@@ -1314,7 +1314,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return this.#routed(
           () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts)),
           (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
-          keyShardOf(request.headers),
+          // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
+          { ...keyShardOf(request.headers), flow: `${request.method} ${path}` },
         );
       }
       return this.#serve(request, plan, opts);
@@ -1896,7 +1897,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         this.#routed(
           () => this.#api(endpoint, input),
           (f) => ({ ok: false, error: { status: 500, code: f.name, message: f.message } }),
-          keyShardOf(new Headers(input.headers ?? []), input.body),
+          { ...keyShardOf(new Headers(input.headers ?? []), input.body), flow: `api ${endpoint}` },
         ),
       );
     }
