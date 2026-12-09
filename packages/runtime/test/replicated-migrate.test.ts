@@ -16,6 +16,7 @@ import { HEAD_KEY, Publisher, replicasTest, type Head } from "../src/replicated-
 import { resetPullHeads, STALENESS_MS } from "../src/replicated-pull.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { appWithoutScreens } from "./components-app.ts";
+import { type BroadcastStatus } from "../src/replicated.ts";
 import { sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -88,17 +89,38 @@ async function deploy(layout: "migrating" | "pull" | null, shards: string[]): Pr
   }
   resetPullHeads();
 }
-/** Push delivers until every target holds `want` (global:main's alarm run by the test), bounded by time, not tries. */
+/**
+ * Push delivers until every target holds `want`, driven, never waited on. A step runs global:main's alarm, then awaits
+ * any drain turn in flight (Miniflare may have fired the alarm itself, so `runDurableObjectAlarm` found none) and runs
+ * one more drain turn, so each step completes at least one turn that read every committed row. A target applies a
+ * delivery inside the source's RPC (`replica:apply` is a mutation), so its own alarm is not on the path.
+ * The bound is a count of steps derived from what is left to deliver: a turn serves every due target (50 per turn)
+ * with its snapshot and up to 10 batches of 100 log rows (`drainBroadcast`'s defaults), so the sum over due targets of
+ * `max(1, ⌈pending / 1000⌉)` turns is enough. A failed delivery (backed off by wall time) fails at once, with the state.
+ */
 async function pushed(shards: string[], want: string[]): Promise<void> {
+  const status = async () => (await gm().replicaStatus()) as BroadcastStatus;
+  const before = await status();
+  const missing = shards.filter((s) => !before.targets.some((t) => t.target === s));
+  if (missing.length) throw new Error(`push has no target for ${JSON.stringify(missing)}: ${JSON.stringify(before)}`);
+  const due = before.targets.filter((t) => !t.dead && (t.snapshot || t.pending > 0));
+  const steps = due.reduce((n, t) => n + Math.max(1, Math.ceil(t.pending / 1_000)), 0);
   let seen: string[][] = [];
-  for (const deadline = Date.now() + 10_000; Date.now() < deadline; ) {
-    await runDurableObjectAlarm(gm());
+  for (let k = 0; ; k++) {
     seen = [];
     for (const s of shards) seen.push(await q<string[]>(s, "t:rates"));
     if (seen.every((x) => JSON.stringify(x) === JSON.stringify(want))) return;
-    await sleep(10);
+    const now = await status();
+    const failed = now.targets.filter((t) => t.attempts > 0 || t.dead);
+    if (k === steps || failed.length) throw new Error(`push never delivered ${JSON.stringify(want)} in ${k} of ${steps} driven steps: ${JSON.stringify(seen)}; ${JSON.stringify(now)}`);
+    await runDurableObjectAlarm(gm());
+    await runInDurableObject(gm(), async (i: Shard) => {
+      const s = i as unknown as { publisher: Publisher | null; bcastDraining: Promise<void> | null; drainReplicated(): Promise<void> };
+      if (s.bcastDraining) await s.bcastDraining;
+      const pub = s.publisher;
+      if (!pub || (!pub.committed && pub.isBooted)) await s.drainReplicated(); // the alarm's own push condition
+    });
   }
-  throw new Error(`push never delivered ${JSON.stringify(want)}: ${JSON.stringify(seen)}`);
 }
 /** global:main's publisher driven until it has published everything it holds; the head in R2. */
 async function published(): Promise<Head> {
