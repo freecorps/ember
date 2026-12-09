@@ -1,6 +1,6 @@
 // `bun test docs/spikes/remote/scripts/replicated-rr2-lib.test.ts`: R-r2's pure helpers (replicated-rr2-lib.ts).
 import { describe, expect, test } from "bun:test";
-import { c1Rows, emptyBucket, listBuckets, listNamespaces, listWorkers, pairLatencies, pct, projectRows, sampleIndices, subscriberLatencies, TargetReads, type CfRequest } from "./replicated-rr2-lib.ts";
+import { c1Rows, emptyBucket, RowsGrowth, listBuckets, listNamespaces, listWorkers, pairLatencies, pct, projectRows, sampleIndices, subscriberLatencies, TargetReads, type CfRequest } from "./replicated-rr2-lib.ts";
 
 describe("latencies", () => {
   test("nearest-rank percentiles", () => {
@@ -146,5 +146,17 @@ describe("emptying the replicas bucket", () => {
 
   test("a failed listing throws", async () => {
     await expect(emptyBucket((async () => ({ success: false })) as unknown as CfRequest, async () => ({ success: true, status: 200 }), "b", { perSecond: 4, deadlineMs: 1_000 })).rejects.toThrow(/failed/);
+  });
+});
+
+describe("rows growth across evictions", () => {
+  test("before start: 0; then increments; a restart (counter below its last reading) counts its new rows", () => {
+    const g = new RowsGrowth();
+    expect(g.read([59, 59])).toEqual([0, 0]);
+    g.start([59, 59]);
+    expect(g.read([63, 59])).toEqual([4, 0]);
+    expect(g.read([63, 59])).toEqual([4, 0]); // the same reading again adds nothing
+    expect(g.read([2, 63])).toEqual([6, 4]); // object 0 restarted and wrote 2 rows since
+    expect(g.read([6, 67])).toEqual([10, 8]);
   });
 });

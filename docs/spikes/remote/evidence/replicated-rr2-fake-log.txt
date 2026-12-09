@@ -1,10 +1,11 @@
-[2026-12-09T13:06:35.682Z] fake: the CLI's build served by Miniflare (33 KiB), pull layout bound
-[2026-12-09T13:06:50.817Z] global:main rows written per write before any target [{"rows":9,"deltasBefore":1,"deltasAfter":2},{"rows":9,"deltasBefore":2,"deltasAfter":3},{"rows":9,"deltasBefore":3,"deltasAfter":4}]
-[2026-12-09T13:06:50.976Z] warmed 40 targets in 159 ms (0 failed reads)
-[2026-12-09T13:06:51.000Z] rows written after the warm-up: sampled targets [59,59,59,59,0,59,59,59] global:main 247 all targets (projected from the sample) 2519
-[2026-12-09T13:06:51.002Z] write 1/3
-[2026-12-09T13:07:31.007Z] write 2/3
-[2026-12-09T13:08:11.014Z] write 3/3
-[2026-12-09T13:09:05.450Z] C1/E1 {"rowsWrittenPerWrite":{"beforeTargets":[{"rows":9,"deltasBefore":1,"deltasAfter":2},{"rows":9,"deltasBefore":2,"deltasAfter":3},{"rows":9,"deltasBefore":3,"deltasAfter":4}],"after":[{"rows":9,"deltasBefore":56,"deltasAfter":57},{"rows":9,"deltasBefore":57,"deltasAfter":58},{"rows":9,"deltasBefore":58,"deltasAfter":59}],"plainBefore":[9,9,9],"plainAfter":[9,9,9],"mergeBefore":[],"mergeAfter":[],"equal":true},"pushTargets":0,"layout":"pull","lineageDigest":"60fe533f9d07d4725063348f071b13c84eea54f1d7fcf6dd625174473f1ad9ef"}
-[2026-12-09T13:09:05.450Z] rows {"sampledTargets":8,"sourceAtWarm":247,"perTargetAtWarm":{"mean":51.6,"min":0,"max":59},"perTargetAtEnd":{"mean":73.6,"min":22,"max":81},"sourceAtEnd":1459,"allTargetsAtEnd":4699}
-[2026-12-09T13:09:05.450Z] C2 {"boundMs":35000,"pairs":120,"seen":120,"missed":0,"failedReads":0,"p50":25113,"p99":25143,"max":25143,"withinBound":120,"lowerBound":{"p50":20013,"p99":20029,"max":20029},"pollContribution":{"p50":5114,"p99":5126,"max":5126},"subscribers":{"pairs":12,"seen":12,"missed":0,"p50":20073,"p99":25169,"max":25169,"withinBound":12},"noiseWrites":119,"warmMs":159,"warmFailed":0}
+[2026-12-09T13:15:38.423Z] fake: the CLI's build served by Miniflare (33 KiB), pull layout bound
+[2026-12-09T13:15:53.557Z] global:main rows written per write before any target [{"rows":9,"deltasBefore":1,"deltasAfter":2},{"rows":9,"deltasBefore":2,"deltasAfter":3},{"rows":9,"deltasBefore":3,"deltasAfter":4}]
+[2026-12-09T13:15:53.743Z] warmed 40 targets in 186 ms (0 failed reads)
+[2026-12-09T13:15:53.768Z] rows written after the warm-up: sampled targets [59,59,59,59,0,59,59,59] global:main 251 all targets (projected from the sample) 2847
+[2026-12-09T13:16:48.788Z] noise-only window: rows written per sampled target {"sampled":8,"sameInstance":8,"rowsPerTarget":[0,0,0,0,0,0,0,0],"ms":55000}
+[2026-12-09T13:16:48.791Z] write 1/3
+[2026-12-09T13:17:28.798Z] write 2/3
+[2026-12-09T13:18:08.837Z] write 3/3
+[2026-12-09T13:19:03.137Z] C1/E1 {"rowsWrittenPerWrite":{"beforeTargets":[{"rows":9,"deltasBefore":1,"deltasAfter":2},{"rows":9,"deltasBefore":2,"deltasAfter":3},{"rows":9,"deltasBefore":3,"deltasAfter":4}],"after":[{"rows":9,"deltasBefore":48,"deltasAfter":49},{"rows":9,"deltasBefore":49,"deltasAfter":50},{"rows":9,"deltasBefore":50,"deltasAfter":51}],"plainBefore":[9,9,9],"plainAfter":[9,9,9],"mergeBefore":[],"mergeAfter":[],"equal":true},"pushTargets":0,"layout":"pull","lineageDigest":"9db3ca6e2b3a9d9c630acef70f72c9a01ae341481552c018caeb3329117b8585"}
+[2026-12-09T13:19:03.137Z] rows {"sampledTargets":8,"noiseOnly":{"sampled":8,"sameInstance":8,"rowsPerTarget":[0,0,0,0,0,0,0,0],"ms":55000},"perRatesWritePerTarget":{"sameInstance":8,"mean":4,"min":4,"max":4},"sourceAtWarm":251,"perTargetAtWarm":{"mean":51.6,"min":0,"max":59},"perTargetAtEnd":{"mean":63.6,"min":12,"max":71},"sourceAtEnd":2090,"bootRows":59,"allTargetsAtEnd":5214}
+[2026-12-09T13:19:03.137Z] C2 {"boundMs":35000,"pairs":120,"seen":120,"missed":0,"failedReads":0,"p50":15022,"p99":20039,"max":20039,"withinBound":120,"lowerBound":{"p50":10000,"p99":15017,"max":15017},"pollContribution":{"p50":5022,"p99":5023,"max":5023},"subscribers":{"pairs":12,"seen":12,"missed":0,"p50":14986,"p99":20184,"max":20184,"withinBound":12},"noiseWrites":173,"warmMs":186,"warmFailed":0}

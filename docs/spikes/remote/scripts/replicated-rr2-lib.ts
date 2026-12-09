@@ -208,3 +208,29 @@ export async function listQueues(request: CfRequest): Promise<string[]> {
   }
   throw new Error("listing the account's queues did not end");
 }
+
+/**
+ * Rows written by sampled objects since a base reading, across instance restarts: `inspect`'s counter belongs to the
+ * object's instance, and an object idle for a minute or two is evicted on Cloudflare, so a counter below its last
+ * reading is a new instance, every row of which is new. Reading the same values twice adds nothing.
+ */
+export class RowsGrowth {
+  private last: number[] | null = null;
+  private acc: number[] = [];
+
+  start(base: number[]): void {
+    this.last = [...base];
+    this.acc = base.map(() => 0);
+  }
+
+  /** The growth of each object since `start` (all 0 before it). */
+  read(now: number[]): number[] {
+    const last = this.last;
+    if (!last) return now.map(() => 0);
+    now.forEach((x, i) => {
+      this.acc[i]! += x >= last[i]! ? x - last[i]! : x;
+      last[i] = x;
+    });
+    return [...this.acc];
+  }
+}

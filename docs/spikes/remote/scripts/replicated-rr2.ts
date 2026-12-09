@@ -47,7 +47,7 @@ import { destroy } from "../../../../packages/cli/src/destroy.ts";
 import { CfClient, resolveToken } from "../../../../packages/cli/src/deploy/cf.ts";
 import { EmberClient } from "../../../../packages/client/src/index.ts";
 import { unsafeRef } from "../../../../packages/server/src/index.ts";
-import { c1Rows, emptyBucket, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
+import { c1Rows, emptyBucket, RowsGrowth, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
 
 const argv = process.argv.slice(2);
 const FAKE = argv.includes("--fake");
@@ -60,16 +60,17 @@ if (!["fake", "run", "teardown"].includes(MODE)) {
 // ------------------------------------------------------------------ parameters (remote, then the dry run's)
 
 const P = FAKE
-  ? { TARGETS: 40, SUBS: 4, WRITES: 3, WRITE_GAP_MS: 40_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 20 }
-  : { TARGETS: 10_000, SUBS: 100, WRITES: 20, WRITE_GAP_MS: 45_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 500 };
+  ? { TARGETS: 40, SUBS: 4, WRITES: 3, WRITE_GAP_MS: 40_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 20, NOISE_ONLY_MS: 55_000 }
+  : { TARGETS: 10_000, SUBS: 100, WRITES: 5, WRITE_GAP_MS: 45_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 500, NOISE_ONLY_MS: 55_000 };
 const BOUND_MS = 35_000; // C2
 /**
  * The budget stop (review A-m4): the drive's wall time and poll actions at twice what the parameters plan (WRITES ×
  * WRITE_GAP_MS; one action per POLL_CHUNK targets per ACTIVE_MS), failed reads at 5% of the planned reads.
  */
-const PLANNED_ROUNDS = Math.ceil((P.WRITES * P.WRITE_GAP_MS) / P.ACTIVE_MS);
+const PLANNED_MS = P.NOISE_ONLY_MS + P.WRITES * P.WRITE_GAP_MS;
+const PLANNED_ROUNDS = Math.ceil(PLANNED_MS / P.ACTIVE_MS);
 const BUDGET = {
-  driveMs: 2 * P.WRITES * P.WRITE_GAP_MS,
+  driveMs: 2 * PLANNED_MS,
   polls: 2 * PLANNED_ROUNDS * Math.ceil(P.TARGETS / P.POLL_CHUNK),
   failedReads: Math.ceil(0.05 * PLANNED_ROUNDS * P.TARGETS),
   /** The bench envelope (≤ ≈ 1M rows written): the drive stops once its projection to the planned end passes it. */
@@ -77,6 +78,8 @@ const BUDGET = {
 };
 /** Targets whose rows written `inspect` reads (evenly spaced), for the envelope's projection and the evidence. */
 const ROW_SAMPLE = FAKE ? 8 : 20;
+/** Rows a target writes at its first boot (schema and snapshot), measured by the dry run: the envelope's floor. */
+const BOOT_ROWS_DRY_RUN = 59;
 /** Single writes measured at each end for C1 (each between two quiescent reads of `global:main`). */
 const C1_SAMPLES = FAKE ? 3 : 5;
 const ROOT = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2");
@@ -117,10 +120,12 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const SCHEMA = `import { defineSchema, defineShard, defineTable, v } from "@freecorps/ember-server";
 
 export default defineSchema({
-  shards: { t: defineShard({ key: v.string() }) },
+  // Kind \`n\` has no shard: \`noise\` is its own group (D-78), so its publishes keep the publisher busy while the
+  // targets (kind \`t\`) catch up only on \`rates\`.
+  shards: { t: defineShard({ key: v.string() }), n: defineShard({ key: v.string() }) },
   tables: {
-    rates: defineTable({ k: v.string(), n: v.number() }).index("by_k", ["k"]).replicated(),
-    noise: defineTable({ k: v.string(), n: v.number() }).index("by_k", ["k"]).replicated(),
+    rates: defineTable({ k: v.string(), n: v.number() }).index("by_k", ["k"]).replicated({ to: ["t"] }),
+    noise: defineTable({ k: v.string(), n: v.number() }).index("by_k", ["k"]).replicated({ to: ["n"] }),
   },
 });
 `;
@@ -257,9 +262,15 @@ async function measure(url: string): Promise<void> {
   }
   const rowsAtWarm = await targetRows();
   const sourceAtWarm = await written();
-  const plannedMs = P.WRITES * P.WRITE_GAP_MS;
-  const rowsNowAtWarm = projectRows({ sample: rowsAtWarm, targets: P.TARGETS + P.SUBS, source: sourceAtWarm, atDriveStart: 0, elapsedMs: 0, plannedMs }).now;
-  const projection = (sample: number[], source: number, elapsedMs: number) => projectRows({ sample, targets: P.TARGETS + P.SUBS, source, atDriveStart: rowsNowAtWarm, elapsedMs, plannedMs });
+  const plannedMs = PLANNED_MS;
+  // Per target: its boot rows (the most a sampled fresh instance shows, at least the dry run's 59), then the growth of
+  // each sampled object since the drive's first round. An object idle for a minute or two is evicted on Cloudflare and
+  // its counter starts again at 0: a counter below its last reading is a new instance, all of whose rows are new.
+  const bootRows = Math.max(BOOT_ROWS_DRY_RUN, ...rowsAtWarm);
+  const rowsGrowth = new RowsGrowth();
+  const growth = (now: number[]) => rowsGrowth.read(now);
+  const rowsNowAtWarm = projectRows({ sample: rowsAtWarm.map(() => bootRows), targets: P.TARGETS + P.SUBS, source: sourceAtWarm, atDriveStart: 0, elapsedMs: 0, plannedMs }).now;
+  const projection = (sample: number[], source: number, elapsedMs: number) => projectRows({ sample: growth(sample).map((g) => bootRows + g), targets: P.TARGETS + P.SUBS, source, atDriveStart: rowsNowAtWarm, elapsedMs, plannedMs });
   say("rows written after the warm-up: sampled targets", rowsAtWarm, "global:main", sourceAtWarm, "all targets (projected from the sample)", rowsNowAtWarm);
 
   // Drive: active targets polled every ACTIVE_MS, noise every NOISE_MS, WRITES writes of `rates`.
@@ -277,9 +288,11 @@ async function measure(url: string): Promise<void> {
     else if (failedReads > BUDGET.failedReads) overBudget = `failed reads passed ${BUDGET.failedReads}`;
     return overBudget !== null;
   };
+  let firstRound: () => void = () => undefined;
+  const firstRoundDone = new Promise<void>((r) => (firstRound = r));
   const driver = (async () => {
-    while (driving && !budget()) {
-      const round = Date.now();
+    for (let round = 0; driving && !budget(); round++) {
+      const roundStart = Date.now();
       await Promise.all(
         Array.from({ length: Math.ceil(P.TARGETS / P.POLL_CHUNK) }, async (_, k) => {
           const from = k * P.POLL_CHUNK;
@@ -294,8 +307,10 @@ async function measure(url: string): Promise<void> {
           });
         }),
       );
-      await sleep(Math.max(0, P.ACTIVE_MS - (Date.now() - round)));
+      if (round === 0) firstRound();
+      await sleep(Math.max(0, P.ACTIVE_MS - (Date.now() - roundStart)));
     }
+    firstRound();
   })();
   let noiseN = 0;
   let noisy = true;
@@ -321,6 +336,16 @@ async function measure(url: string): Promise<void> {
       }
     }
   })();
+  // The noise-only window (D-78): every target polled and checked (≥ 2 S) while only `noise` changes; its group is not
+  // theirs, so their rows must not move. Counted per sampled object whose instance lasted the window.
+  await firstRoundDone;
+  const s0 = await targetRows();
+  rowsGrowth.start(s0);
+  for (const until = Date.now() + P.NOISE_ONLY_MS; Date.now() < until && !budget(); ) await sleep(Math.min(1_000, until - Date.now()));
+  const s1 = await targetRows();
+  const kept = s0.map((x, i) => [x, s1[i]!] as const).filter(([a, b]) => b >= a);
+  const noiseOnly = { sampled: s0.length, sameInstance: kept.length, rowsPerTarget: kept.map(([a, b]) => b - a), ms: P.NOISE_ONLY_MS };
+  say("noise-only window: rows written per sampled target", noiseOnly);
   const acks: Array<{ n: number; at: number }> = [];
   for (let w = 0; w < P.WRITES && !budget(); w++) {
     const n = 1_000 + w;
@@ -357,12 +382,16 @@ async function measure(url: string): Promise<void> {
     layout: src.publish?.layout ?? null,
     lineageDigest: src.publish?.lineage ? digest(src.publish.lineage) : null,
   };
+  const per = rowsAtEnd.map((x, i) => [s1[i]!, x] as const).filter(([a, b]) => b >= a).map(([a, b]) => (b - a) / Math.max(1, acks.length));
   ev.rows = {
     sampledTargets: sampleIdx.length,
+    noiseOnly,
+    perRatesWritePerTarget: { sameInstance: per.length, mean: mean(per), min: per.length ? Math.min(...per) : null, max: per.length ? Math.max(...per) : null },
     sourceAtWarm,
     perTargetAtWarm: { mean: mean(rowsAtWarm), min: Math.min(...rowsAtWarm), max: Math.max(...rowsAtWarm) },
     perTargetAtEnd: { mean: mean(rowsAtEnd), min: Math.min(...rowsAtEnd), max: Math.max(...rowsAtEnd) },
     sourceAtEnd,
+    bootRows,
     allTargetsAtEnd: projection(rowsAtEnd, sourceAtEnd, plannedMs).now,
   };
   ev.c2 = {
