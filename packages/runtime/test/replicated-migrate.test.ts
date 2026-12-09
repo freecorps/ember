@@ -494,4 +494,69 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
     expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
   });
+  it("a restore of global:main to before the pause, after the verify: resume refuses `not_paused`, nothing committed; a pause, verify and resume again finish (model I6 on #370)", async () => {
+    const shards = await pushEnvironment();
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    await deploy("migrating", shards);
+    const h0 = await published();
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
+    // The restored database: before the pause (no pause, no verified lineage); a replicated write lands meanwhile.
+    await runInDurableObject(gm(), (_i: Shard, st) => void st.storage.sql.exec("DELETE FROM _ember_bcast_meta WHERE k IN ('rep_paused', 'rep_verified')"));
+    await deploy("migrating", shards);
+    expect(await published()).toMatchObject({ tl: h0.tl });
+    expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
+    expect(await published()).toMatchObject({ tl: h0.tl }); // same lineage, a later seq: the CLI's lineage still matches
+    expect(await admin("migration", { resume: true, lineage: h0.tl })).toMatchObject({ status: 409, body: { error: { code: "not_paused" } } });
+    expect(await meta()).toEqual([]);
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
+    expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull", lineage: h0.tl });
+    expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
+  });
+  it("a verify does not outlive its run: the abort and a fresh pause drop `rep_verified`, a pause again while paused keeps it; a restore into the new run's pause before its verify keeps the pause (manager review and Gitar on #370)", async () => {
+    const shards = await pushEnvironment();
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    await deploy("migrating", shards);
+    const h0 = await published();
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true); // already paused: the record stays
+    expect((await admin("migration")).body).toMatchObject({ paused: { at: expect.any(Number) }, verified: h0.tl });
+    expect((await admin("migration", { abort: true })).body.ok).toBe(true);
+    expect((await admin("migration")).body).toMatchObject({ paused: null, verified: null });
+    // The abort's redeploy (push), writes for a while, then a new run's pause and deploy: the lineage has not moved.
+    await deploy(null, shards);
+    expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
+    await pushed(shards, ["EUR=1", "USD=2"]);
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    expect((await admin("migration")).body).toMatchObject({ paused: { at: expect.any(Number) }, verified: null });
+    // The restore point used below: global:main's migration meta right after the new run's pause, before its verify.
+    const metaRows = (st: DurableObjectState) => st.storage.sql.exec("SELECT k, v FROM _ember_bcast_meta WHERE k IN ('pub_layout', 'rep_paused', 'rep_verified') ORDER BY k").toArray();
+    const point = await runInDurableObject(gm(), (_i: Shard, st) => metaRows(st));
+    expect(point).toEqual([{ k: "rep_paused", v: expect.any(String) }]);
+    await deploy("migrating", shards);
+    expect(await published()).toMatchObject({ tl: h0.tl });
+    // A resume without a lineage has no verify of this run to resume on: refused, nothing committed.
+    expect(await admin("migration", { resume: true })).toMatchObject({ status: 409, body: { error: { code: "not_verified" } } });
+    expect(await meta()).toEqual([{ k: "rep_paused", v: expect.any(String) }]);
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
+    expect((await admin("migration", { resume: true })).body).toMatchObject({ ok: true, layout: "pull", lineage: h0.tl });
+    expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
+    // A restore of global:main to that point after the commit: the aborted run's verify does not come back with it,
+    // so the boot re-commits on the marked head and keeps the pause until a verify and a resume.
+    await runInDurableObject(gm(), (_i: Shard, st) => {
+      st.storage.sql.exec("DELETE FROM _ember_bcast_meta WHERE k IN ('pub_layout', 'rep_paused', 'rep_verified')");
+      for (const r of point) st.storage.sql.exec("INSERT INTO _ember_bcast_meta (k, v) VALUES (?, ?)", r.k, r.v);
+    });
+    await deploy("migrating", shards);
+    expect(await published()).toMatchObject({ layout: "pull", tl: h0.tl });
+    expect(await meta()).toEqual([
+      { k: "pub_layout", v: "pull" },
+      { k: "rep_paused", v: expect.any(String) },
+    ]);
+    expect((await admin("migration")).body).toMatchObject({ layout: "pull", verified: null });
+    expect(await admin("migration", { resume: true })).toMatchObject({ status: 409, body: { error: { code: "not_verified" } } });
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
+    expect((await admin("migration", { resume: true })).body).toMatchObject({ ok: true, layout: "pull", lineage: h0.tl });
+    expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
+  });
 });

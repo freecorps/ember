@@ -311,15 +311,19 @@ export function writePause(db: Db, p: RepPause | null): void {
  * `rep_verified` (Gitar on #370): the lineage the migration last verified, written by a verify that matched and by the
  * resume before its commit. Only a marked head of this lineage clears the pause at boot (D-73), so writes resume on a
  * verified lineage only. Kept after the resume: a restore into the pause after the verify brings both back together.
+ * Deleted by a fresh pause and by the abort, so a verify from an earlier, aborted run is never resumed on (no writes
+ * since it were verified).
  */
 export function readVerified(db: Db): Lineage | null {
   ensureBroadcastTables(db);
   const r = rows(db, `SELECT v FROM ${META} WHERE k = 'rep_verified'`)[0];
   return r ? (JSON.parse(String(r.v)) as Lineage) : null;
 }
-export function writeVerified(db: Db, tl: Lineage): void {
+/** `null` deletes it: a fresh pause and the abort do (a verify belongs to the pause it ran in). */
+export function writeVerified(db: Db, tl: Lineage | null): void {
   ensureBroadcastTables(db);
-  db.exec(`INSERT INTO ${META} (k, v) VALUES ('rep_verified', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, JSON.stringify(tl));
+  if (tl) db.exec(`INSERT INTO ${META} (k, v) VALUES ('rep_verified', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, JSON.stringify(tl));
+  else db.exec(`DELETE FROM ${META} WHERE k = 'rep_verified'`);
 }
 /** Whether `pub_layout` is committed (the pull layout, D-73). */
 export function layoutCommitted(db: Db): boolean {

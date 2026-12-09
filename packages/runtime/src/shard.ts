@@ -2942,15 +2942,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if ("pause" in op) {
       if (layout === "pull") return fail("layout_committed", "the pull layout is committed: there is nothing to migrate");
-      const p = readPause(this.driver) ?? { at: Date.now(), refused: 0 };
-      writePause(this.driver, p);
+      const prev = readPause(this.driver);
+      const p = prev ?? { at: Date.now(), refused: 0 };
+      // A fresh pause drops the verified lineage of an earlier, aborted run (writes went on since it); a pause again
+      // while paused keeps it, as it keeps the pause's own time.
+      this.driver.transaction(() => {
+        writePause(this.driver, p);
+        if (!prev) writeVerified(this.driver, null);
+      });
       this.pauseMaybe = true;
       return { ok: true, paused: p };
     }
     if ("abort" in op) {
       if (layout === "pull") return fail("layout_committed", "the pull layout is committed: a migration cannot be aborted after its commit (D-56)");
       const p = readPause(this.driver);
-      writePause(this.driver, null);
+      this.driver.transaction(() => {
+        writePause(this.driver, null);
+        writeVerified(this.driver, null); // the run ended: its verify does not carry over to the next one
+      });
       return { ok: true, paused: p, resumedAt: Date.now() };
     }
     if (!pub) return fail("not_bound", "global:main runs no publisher: deploy with EMBER_REPLICAS bound (ember replicas migrate's step 4) first");
@@ -2969,6 +2978,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // verify then resume, which `ember deploy`'s warning names); none: refused, never a resume on an unverified one.
     const want = op.lineage ?? readVerified(this.driver);
     if (!want) return fail("not_verified", "no verified lineage is recorded: run POST /api/_ember/replicas/migration/verify first");
+    // The verify covers the rows only while replicated writes stay paused: a restore of global:main to before the pause
+    // drops it, and writes since are in no verify. Refused before the commit: pause again, verify again, then resume.
+    if (!pub.committed && !readPause(this.driver)) return fail("not_paused", "replicated writes are not paused (a restore of global:main to before the pause?): pause again, verify again, then resume");
     const lineageMoved = (head: typeof pub.head) => !(head && head.tl[0] === want[0] && head.tl[1] === want[1]);
     // After the commit the pause stays too: only a resume of a verified lineage clears it, and verify is answered in the
     // committed layout as before it (pause and abort are refused there), so the CLI verifies again and resumes (Mira).

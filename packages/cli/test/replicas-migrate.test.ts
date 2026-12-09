@@ -40,6 +40,8 @@ function runtime() {
     /** Resume commits, then answers `lineage_changed` this many times: a turn of its wait started a new lineage (R2 lost
      * the head; review A-m3). The pause stays; verify is answered after the commit too, as global:main does. */
     lineageAfterCommit: 0,
+    /** A verify answer after which the pause is gone this many times (a restore of global:main to before it). */
+    pauseLost: 0,
   };
   const g = { g: "g1", source: { rows: 3, hash: "h-src" } };
   const step = <T>(name: Step, fn: () => T): T => {
@@ -64,6 +66,10 @@ function runtime() {
       return step("verify", () => {
         if (s.layout === "push") return refuse("not_bound");
         if (s.notReady-- > 0) return json({ ok: true, ready: false, reason: "the head is behind", lineage: s.lineage });
+        if (s.pauseLost > 0) {
+          s.pauseLost--;
+          s.paused = null;
+        }
         return json({ ok: true, ready: true, lineage: s.lineage, seq: 7, match: !s.mismatch, groups: [{ ...g, r2: s.mismatch ? { rows: 2, hash: "h-other" } : g.source, match: !s.mismatch }] });
       });
     }
@@ -93,6 +99,7 @@ function runtime() {
         }
         const tl = body.lineage as [number, string] | undefined;
         if (tl && (tl[0] !== s.lineage![0] || tl[1] !== s.lineage![1])) return refuse("lineage_changed");
+        if (s.layout !== "pull" && !s.paused) return refuse("not_paused");
         s.layout = "pull";
         if (s.lineageAfterCommit > 0) {
           s.lineageAfterCommit--;
@@ -308,6 +315,19 @@ describe("ember replicas migrate, start to finish (§11.3)", () => {
     expect(rec2.lineage).toEqual(x.rt.s.lineage);
     expect(x.rt.s.calls.filter((c) => c === "verify")).toHaveLength(2);
     expect(x.rt.s.calls.filter((c) => c === "pause")).toHaveLength(1);
+  });
+
+  it("a pause lost before the resume (a restore of global:main to before it): paused again, verified again, then resumed (model I6 on #370)", async () => {
+    const w = await setup();
+    w.rt.s.pauseLost = 1;
+    w.rt.s.notReady = 0;
+    await w.run();
+    const rec = await expectDone(w);
+    expect(w.rt.s.calls.filter((c) => c === "pause")).toHaveLength(2);
+    expect(w.rt.s.calls.filter((c) => c === "verify")).toHaveLength(2);
+    expect(w.rt.s.calls.filter((c) => c === "resume")).toHaveLength(2);
+    expect(rec.pause).toEqual({ at: 25_000, refused: 0 }); // the second pause, the one the resume ended
+    expect(w.log.some((l) => /not_paused: pausing again/.test(l))).toBe(true);
   });
 
   it("verify keeps answering not ready: stops after its attempts with the pause set", async () => {

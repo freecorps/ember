@@ -202,6 +202,14 @@ export async function replicasMigrateCommand(deps: ReplicasMigrateDeps, o: Repli
             }
           }
         } catch (e) {
+          if (e instanceof AdminApiError && e.code === "not_paused") {
+            // The pause is gone (a restore of global:main to before it): writes since are in no verify. Pause again
+            // (the deploy with `migrating` is still in place), then verify again.
+            log(`  ${e.message}: pausing again`);
+            const p = await adminRequest<{ paused: Pause }>(deps.admin, "POST", PATH, { pause: true });
+            await save({ step: "deployed", pause: p.paused }, "pausedAt");
+            continue;
+          }
           if (!(e instanceof AdminApiError && e.code === "lineage_changed")) throw e;
           log(`  ${e.message}: verifying again`);
           await save({ step: "deployed" });
