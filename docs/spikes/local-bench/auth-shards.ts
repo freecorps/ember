@@ -22,7 +22,9 @@ const say = (s: string) => {
   if (process.env.OUT) appendFileSync(process.env.OUT, s + "\n");
 };
 const sorted = (xs: number[]) => [...xs].sort((a, b) => a - b);
-const median = (xs: number[]) => sorted(xs)[Math.floor(xs.length / 2)]!;
+const median = (xs: number[]) => (xs.length ? sorted(xs)[Math.floor(xs.length / 2)]! : NaN);
+/** Failed requests across the run: reported per operation, and the exit status is 1 when there is any. */
+let failures = 0;
 let ipSeq = 0;
 const ip = () => `10.${(ipSeq >> 16) & 255}.${(ipSeq >> 8) & 255}.${ipSeq++ & 255}`;
 
@@ -56,11 +58,17 @@ async function load(op: (i: number) => Promise<Response>): Promise<{ windows: nu
     Array.from({ length: C }, async () => {
       while (performance.now() < end) {
         const t = performance.now();
-        const res = await op(i++);
-        await res.arrayBuffer();
+        // A request that throws (a reset connection, a restarted workerd) is a failure counted as `error`, never the
+        // end of the run: the windows measured so far are kept.
+        const status = await op(i++).then(
+          async (res) => (await res.arrayBuffer(), res.status),
+          () => "error",
+        );
         const done = performance.now();
-        if (res.status >= 400) failed[res.status] = (failed[res.status] ?? 0) + 1;
-        else if (done < end) {
+        if (status === "error" || status >= 400) {
+          failed[status] = (failed[status] ?? 0) + 1;
+          failures++;
+        } else if (done < end) {
           windows[Math.floor((done - start) / 1000)]!++;
           lat.push(done - t);
         }
@@ -100,7 +108,7 @@ for (const n of SHARDS) {
   const users: Array<{ email: string; token: string }> = [];
   const run = `${n}-${Date.now()}`;
   // Warm-up: every shard started (its Better Auth and migration), outside the windows.
-  await Promise.all(Array.from({ length: 4 * n }, (_, i) => post("/sign-up/email", { email: `warm-${run}-${i}@bench.test`, password: "password-123456", name: "W" })));
+  await Promise.allSettled(Array.from({ length: 4 * n }, (_, i) => post("/sign-up/email", { email: `warm-${run}-${i}@bench.test`, password: "password-123456", name: "W" })));
   const signUp = await load(async (i) => {
     const email = `u-${run}-${i}@bench.test`;
     const res = await post("/sign-up/email", { email, password: "password-123456", name: "U" });
@@ -110,12 +118,23 @@ for (const n of SHARDS) {
     }
     return res;
   });
+  say(`N = ${n}: sign-up ${fmt(signUp)}`);
+  // No user signed up: nothing to sign in or check; reported, and the next N runs.
+  if (users.length === 0) {
+    say(`N = ${n}: sign-in and sensitive not run: no sign-up succeeded`);
+    failures++;
+    await mf.dispose();
+    continue;
+  }
   const signIn = await load((i) => post("/sign-in/email", { email: users[i % users.length]!.email, password: "password-123456" }));
   const sensitive = await load(
     (i) => fetch(`${base}/whoami?sensitive`, { headers: { authorization: `Bearer ${users[i % users.length]!.token}` } }),
   );
-  say(`N = ${n}: sign-up ${fmt(signUp)}`);
   say(`N = ${n}: sign-in ${fmt(signIn)}`);
   say(`N = ${n}: sensitive ${fmt(sensitive)}`);
   await mf.dispose();
+}
+if (failures > 0) {
+  say(`auth-shards bench: ${failures} failed request(s) or skipped operation(s), see above`);
+  process.exitCode = 1;
 }
