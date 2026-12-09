@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { EPHEMERAL_BURST, EPHEMERAL_MAX_PAYLOAD_CHARS, EPHEMERAL_TTL_CLOSE, EPHEMERAL_TTL_MS } from "../src/ephemeral.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import type { Shard } from "../src/shard.ts";
-import { connect, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
+import { connect, expiryGuard, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
 
 type Joined = Extract<ServerMessage, { t: "joined" }>;
 type Msg = Extract<ServerMessage, { t: "msg" }>;
@@ -220,8 +220,11 @@ describe("ephemeral channels", () => {
     const b = await member(shard, "good:bia");
     await join(a, "room:e");
     await join(b, "room:e");
-    a.send({ t: "auth", token: "soon:ana:300" });
+    const SHORT = "soon:ana:300";
+    a.send({ t: "auth", token: SHORT });
+    const overdue = expiryGuard(SHORT, "authExpired in place of a message after the token's expiry");
     for (let i = 0; ; i++) {
+      overdue();
       b.send({ t: "pub", ch: "room:e", data: `late ${i}` });
       const m = await a.waitFor((f) => (f.t === "msg" && (f as Msg).data === `late ${i}`) || f.t === "authExpired");
       expect(a.frames.filter((f) => f.t === "err" || f.t === "left")).toEqual([]); // the renewal was accepted

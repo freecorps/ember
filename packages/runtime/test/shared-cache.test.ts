@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import { getEmberConfig } from "../src/config.ts";
-import { connect, hello, shardStub, sleep, type Client } from "./helpers.ts";
+import { connect, expiryGuard, hello, shardStub, sleep, type Client } from "./helpers.ts";
 
 type Held = { value: unknown } | { error: string };
 
@@ -258,8 +258,11 @@ describe("shared query results", () => {
     soon.sub("g", "shared:gated", { room: "r" });
     await soon.settle();
     expect(soon.held.get("g")).toMatchObject({ value: [expect.objectContaining({ body: "members only" })] });
-    soon.c.send({ t: "auth", token: "soon:a:300" });
+    const SHORT = "soon:a:300";
+    soon.c.send({ t: "auth", token: SHORT });
+    const overdue = expiryGuard(SHORT, "a query refused with auth_expired after the token's expiry");
     for (let i = 0; ; i++) {
+      overdue();
       soon.c.send({ t: "q", qid: `probe-${i}`, fn: "shared:failing", args: { room: "__none__" } });
       const r = await soon.c.waitFor<Extract<ServerMessage, { t: "qres" }>>((m) => m.t === "qres" && m.qid === `probe-${i}`);
       expect(soon.c.frames.filter((m) => m.t === "err")).toEqual([]); // the renewal was accepted

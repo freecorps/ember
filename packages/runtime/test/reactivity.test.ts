@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { EmberConfig } from "../src/config.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import type { Shard } from "../src/shard.ts";
-import { connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { connect, expiryGuard, hello, is, shardStub, sleep } from "./helpers.ts";
 
 type Patch = Extract<ServerMessage, { t: "patch" }>;
 type Err = Extract<ServerMessage, { t: "err" }>;
@@ -129,11 +129,14 @@ describe("reactivity", () => {
     await a.waitFor(is("snap"));
     b.send({ t: "mut", mid: 1, fn: "messages:send", args: { channel: "e", body: "before" } });
     await a.waitFor(is("patch"));
-    a.send({ t: "auth", token: "soon:eve:300" });
+    const SHORT = "soon:eve:300";
+    a.send({ t: "auth", token: SHORT });
+    const overdue = expiryGuard(SHORT, "authExpired in place of a patch after the token's expiry");
     // The expiry, observed rather than slept through: each commit reaches `a` as its patch while the token lives, and
     // the first one after it expires as `authExpired` instead.
     const written: string[] = [];
     for (let i = 0; ; i++) {
+      overdue();
       const body = `after 1.${i}`;
       b.send({ t: "mut", mid: `live-${i}`, fn: "messages:send", args: { channel: "e", body } });
       written.push(body);

@@ -2,7 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { Shard } from "../src/shard.ts";
 import type { ServerMessage } from "../src/protocol.ts";
-import { connect, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
+import { connect, expiryGuard, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
 
 type QRes = Extract<ServerMessage, { t: "qres" }>;
 const query = async (c: Client, qid: string | number, fn = "messages:list", args: Record<string, unknown> = { channel: "x" }) => {
@@ -63,9 +63,12 @@ describe("one-shot socket queries", () => {
     for (const [fn, code] of [["missing:query", "FunctionNotFound"], ["messages:echo", "FunctionNotFound"], ["messages:send", "InvalidFunction"]] as const) {
       expect(await query(c, fn, fn, {})).toMatchObject({ ok: false, error: { code } });
     }
-    c.send({ t: "auth", token: "soon:alice:300" });
+    const SHORT = "soon:alice:300";
+    c.send({ t: "auth", token: SHORT });
+    const overdue = expiryGuard(SHORT, "a query refused with auth_expired after the token's expiry");
     // The expiry, observed rather than slept through: the query answers until the token expires, then is refused.
     for (let i = 0; ; i++) {
+      overdue();
       const r = await query(c, `expired-${i}`, "auth:whoami", {});
       expect(c.frames.filter((m) => m.t === "err")).toEqual([]); // the renewal was accepted
       if (!r.ok) {

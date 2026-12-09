@@ -2,7 +2,7 @@
 // sockets of that session at once, and an unexpired token issued before the revocation is refused meanwhile.
 import { env, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { api, connect, expiryGuard, hello, is, shardStub, sleep } from "./helpers.ts";
 import worker from "./worker.ts";
 
 const nowS = () => Math.floor(Date.now() / 1000);
@@ -145,8 +145,11 @@ describe("revokeSockets", () => {
     // (#330). The expiry is observed: each `sub` answers its snap while the token lives, the first one after it
     // `authExpired`.
     const soon = await subscribed(shard, "good:ana");
-    soon.send({ t: "auth", token: "soon:ana:300" });
+    const SHORT = "soon:ana:300";
+    soon.send({ t: "auth", token: SHORT });
+    const overdue = expiryGuard(SHORT, "authExpired for a sub sent after the token's expiry");
     for (let i = 0; ; i++) {
+      overdue();
       soon.send({ t: "sub", qid: `probe-${i}`, fn: "messages:list", args: { channel: "e" } });
       const m = await soon.waitFor((f) => (f.t === "snap" && f.qid === `probe-${i}`) || f.t === "authExpired");
       expect(soon.frames.filter((f) => f.t === "err")).toEqual([]); // the renewal was accepted
