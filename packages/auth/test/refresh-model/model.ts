@@ -14,8 +14,13 @@
  * The `get-session` facet (docs/design/get-session-worker.md §7, #217 Q12) gives each grant the body `b` (the session
  * and user rows the DO answered with, its `expiresAt` and the visible names) and its slide time, slides the session on
  * a DO answer once due (no feed row, as Better Auth's `updateSession`), and adds `hide`, a boot whose output config
- * hides a name (a claims-version bump whose W is 0, G11). I17 is checked at every Worker `/get-session` 200. Outside
- * that facet none of these fields exist, so the other facets' states are unchanged.
+ * hides a name (a claims-version bump whose W is 0, G11), and `q12`, a boot that turns Q12's effective state at the DO
+ * off or back on (a G5 condition, a plugin's `init`, a rollback) while the Worker's static settings stay on (D-70). The
+ * claims version is the string `<base>~b<bv>[.<epoch>]`, so in these facets a version id names it: `sfx(vis, epoch)`
+ * with a suffix, `BARE` without one. I17 is checked at every Worker `/get-session` 200, against the names in force and
+ * the Q12 era they belong to (a ghost: one per off→on), none (−1) while Q12 is off at the DO (Better Auth answers 404,
+ * or the DO alone answers): no body from before a change of Q12's effective state. Outside those facets none of these
+ * fields exist, so the other facets' states are unchanged.
  */
 
 export const U = 4;
@@ -40,6 +45,11 @@ export const UPD = 4;
 export const EXPIN = 40;
 /** Bug 41's W: a rollout's, long enough that a turn passes B. */
 const HIDE_BUG_W = 2 * R;
+/** `get-session`: the claims version without the `~b<bv>` suffix (Q12 off at the DO); suffixed ones are even. */
+export const BARE = 1;
+/** `get-session`: the id of `<base>~b<bv of vis>[.<epoch>]` (`vis` < 10). */
+const sfx = (vis: number, epoch: number) => 2 * (10 * epoch + vis);
+const suffixed = (v: number | null) => v !== null && v % 2 === 0;
 
 export type Inv = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I7" | "I8" | "I9" | "I12" | "I13" | "I14" | "I15" | "I16" | "I17";
 export type Act =
@@ -72,7 +82,9 @@ export type Act =
   /** Worker `/get-session` answers (the same decision as `refresh`, answered from `b`). */
   | "gs"
   /** A boot whose output config hides a name (G11). */
-  | "hide";
+  | "hide"
+  /** A boot that turns Q12's effective state at the DO off, or back on (G11, review A of #364: B1, B2). */
+  | "q12";
 
 export interface Config {
   name: string;
@@ -114,6 +126,8 @@ interface Body {
   uv: number;
   exp: number;
   vis: number;
+  /** The ghost Q12 era it was sealed in. */
+  era: number;
 }
 interface Row {
   s: number;
@@ -258,6 +272,10 @@ interface DOS {
   held: Grant[];
   /** `get-session`: the output config's visible names, by generation. */
   vis?: number;
+  /** `get-session`: Q12 off at the DO (1): no body issued, the claims version `BARE`. */
+  off?: number;
+  /** `get-session`: the epoch folded into the suffix (`body_epoch`), bumped by an off→on while older bodies can pass. */
+  bep?: number;
 }
 interface Sec {
   gens: number[];
@@ -279,9 +297,16 @@ interface Ghost {
   pend8: number[];
   /** Shard time of a `{ subject }` revocation, or −1. */
   rev: number;
-  /** `get-session`: each session's `[t, expiresAt, slide time]`, and the visible names in force `[t, generation]`. */
+  /** `get-session`: each session's `[t, expiresAt, slide time]`, and the visible names in force `[t, generation, era]`. */
   sx?: Record<string, Array<[number, number, number]>>;
-  vh?: Array<[number, number]>;
+  vh?: Array<[number, number, number]>;
+  /** `get-session`: the Q12 era, one per off→on at the DO. */
+  era?: number;
+  /**
+   * `get-session`: the claims-version records `hide` and `q12` superseded, oldest first. Their boots can follow one
+   * another within B, past the three versions one record keeps, and I2 reads the record in force at each τ.
+   */
+  cvh?: Cv[];
 }
 export interface St {
   t: number;
@@ -325,7 +350,7 @@ export function initial(cfg: Config): St[] {
       const upd = cfg.updateAge ?? UPD;
       ss.push({ id, ver: 0, exp: EXPIN, org: 0, sl: upd });
       sx[id] = [[0, EXPIN, upd]];
-      gs.push({ ...g, exp: EXPIN, bd: { ver: 0, uv: 0, exp: EXPIN, vis: 0 }, sl: upd });
+      gs.push({ ...g, exp: EXPIN, bd: { ver: 0, uv: 0, exp: EXPIN, vis: 0, era: 0 }, sl: upd });
     } else {
       ss.push({ id, ver: 0, exp: BIG, org: 0 });
       gs.push(g);
@@ -338,8 +363,12 @@ export function initial(cfg: Config): St[] {
   const g: Ghost = { reg: 0, regEnds: [], sh, uh: [[0, 0]], log: [], floors: 0, kEnds: [], fault: 0, pend8: [], rev: -1 };
   if (gsOn(cfg)) {
     d.vis = 0;
+    d.off = 0;
+    d.bep = 0;
     g.sx = sx;
-    g.vh = [[0, 0]];
+    g.vh = [[0, 0, 0]];
+    g.era = 0;
+    g.cvh = [];
   }
   return [{ t: 0, w: 0, d, iso, colo: [], gs, g, sec: null }];
 }
@@ -642,19 +671,55 @@ function boot(cfg: Config, s: St, kind: Boot) {
   }
 }
 
+/** `get-session`: a new claims-version record, the one it replaces kept for I2 (`cvh`). */
+function record(s: St, next: Cv) {
+  s.g.cvh?.push(s.d.cv);
+  s.d.cv = next;
+}
+
 function bump(s: St) {
   const d = s.d;
   const c = d.cv;
   d.cv = { v: c.v + 1, at: s.t, w: ROLLOUT, v1: c.v, at1: c.at, w1: c.w, v2: c.v1 };
 }
 
-/** `get-session`: a boot whose output config hides a name: `bv` changes, so the claims version, with W = 0 (G11). */
+/**
+ * `get-session`: a boot whose output config hides a name. Q12 on: `bv` changes, so the claims version, with W = 0
+ * (G11). Q12 off at the DO: the version has no suffix, so it is unchanged and nothing is recorded (`q12` on decides).
+ */
 function hide(cfg: Config, s: St) {
   const d = s.d;
   const c = d.cv;
-  d.cv = { v: c.v + 1, at: s.t, w: has(cfg, 41) ? HIDE_BUG_W : 0, v1: c.v, at1: c.at, w1: c.w, v2: c.v1 };
   d.vis = d.vis! + 1;
-  s.g.vh!.push([s.t, d.vis]);
+  if (d.off) return;
+  record(s, { v: sfx(d.vis, d.bep!), at: s.t, w: has(cfg, 41) ? HIDE_BUG_W : 0, v1: c.v, at1: c.at, w1: c.w, v2: c.v1 });
+  s.g.vh!.push([s.t, d.vis, s.g.era!]);
+}
+
+/**
+ * `get-session`: a boot that turns Q12's effective state at the DO off or back on (D-70). Off: the version loses its
+ * suffix (bug 44 keeps it: B2), W null, and no body is served under a `BARE` snapshot (the Worker's rule). On, while
+ * grants with a body from before it was off can still pass check 7 (the last suffixed record's: `cv1` of the off
+ * record until its window closes): a new epoch in the suffix, so their version is no longer current, and W = 0 (bug 42
+ * does neither: the toggle rule first, B1). Otherwise W null: no older body exists.
+ */
+function q12(cfg: Config, s: St) {
+  const d = s.d;
+  const c = d.cv;
+  if (!d.off) {
+    d.off = 1;
+    s.g.vh!.push([s.t, -1, s.g.era!]);
+    if (has(cfg, 44)) return;
+    record(s, { v: BARE, at: s.t, w: null, v1: c.v, at1: c.at, w1: c.w, v2: c.v1 });
+    return;
+  }
+  d.off = 0;
+  s.g.era! += 1;
+  const priorBodies = suffixed(c.v1) && s.t < c.at + Math.min(c.w ?? Infinity, R) && !has(cfg, 42);
+  if (priorBodies) d.bep! += 1;
+  const v = sfx(d.vis!, d.bep!);
+  if (c.v !== v) record(s, { v, at: s.t, w: priorBodies ? 0 : null, v1: c.v, at1: c.at, w1: c.w, v2: c.v1 });
+  s.g.vh!.push([s.t, d.vis!, s.g.era!]);
 }
 
 /**
@@ -682,10 +747,10 @@ function checkBody(s: St, g: Grant, t: number) {
     const uv = holding(s.g.uh, tau).some((e) => e[1] === b.uv);
     const exp = holding(s.g.sx![g.sid], tau).some((e) => (tau >= e[2] ? tau + EXPIN : e[1]) === b.exp);
     if (ver && uv && exp) rows = true;
-    if (holding(s.g.vh, tau).some((e) => e[1] === b.vis)) names = true;
+    if (holding(s.g.vh, tau).some((e) => e[1] === b.vis && e[2] === b.era)) names = true;
   }
   if (!rows) throw new Violation("I17", `Worker /get-session at ${t} for ${g.sid} answered rows (ver ${b.ver}, uv ${b.uv}, expiresAt ${b.exp}) the DO did not hold after ${t - B}`);
-  if (!names) throw new Violation("I17", `Worker /get-session at ${t} for ${g.sid} answered visible names ${b.vis}, hidden before ${t - B}`);
+  if (!names) throw new Violation("I17", `Worker /get-session at ${t} for ${g.sid} answered visible names ${b.vis} of Q12 era ${b.era}, not in force after ${t - B}`);
 }
 
 // ———————————————————————————————————————— invariants at a mint
@@ -696,6 +761,12 @@ const ivOf = (h: Array<[number, number]> | undefined, v: number): Array<[number,
   for (let i = 0; i < h.length; i++) if (h[i]![1] === v) out.push([h[i]![0], i + 1 < h.length ? h[i + 1]![0] : Infinity]);
   return out;
 };
+/** `versionOk` against the record in force at `tau`: the current one, or one `hide`/`q12` superseded at or after `tau`. */
+function cvOk(s: St, gcv: number, tau: number, slot: number): boolean {
+  const recs = s.g.cvh ? [...s.g.cvh, s.d.cv] : [s.d.cv];
+  for (let k = 0; k < recs.length; k++) if ((k + 1 === recs.length || recs[k + 1]!.at >= tau) && versionOk(recs[k]!, gcv, tau, slot)) return true;
+  return false;
+}
 function versionOk(cv: Cv, gcv: number, tau: number, slot: number): boolean {
   if (gcv === cv.v && tau >= cv.at) return true;
   if (cv.v1 !== null && gcv === cv.v1 && tau <= cv.at) return true;
@@ -717,7 +788,7 @@ function checkToken(s: St, sid: string, slot: number, b: { ver: number; uv: numb
       const to = Math.min(t, e1, e2);
       if (from > to) continue;
       valuesFound = true;
-      for (let tau = from; tau <= to; tau++) if (versionOk(s.d.cv, b.cv, tau, slot)) found = true;
+      for (let tau = from; tau <= to; tau++) if (cvOk(s, b.cv, tau, slot)) found = true;
     }
   }
   if (!valuesFound) throw new Violation("I1", `${who} minted at ${t} for ${sid} from a state superseded more than B earlier (ver ${b.ver}, uv ${b.uv})`);
@@ -884,6 +955,9 @@ export function workerRefresh(cfg: Config, s: St, i: number, g: Grant, fresh: bo
       (g.cv === cv.v2 && (has(cfg, 33) || now < turn(cv.at1, cv.w1, g.slot)) && now < turn(cv.at, cv.w, g.slot));
     if (!pass) return fb("claims-version");
   }
+  // `get-session`: no body is served under a snapshot whose claims version has no suffix (Q12 off at the DO); bug 43
+  // serves it.
+  if (gs && P.cv.v === BARE && !has(cfg, 43)) return fb("no-body");
   const watch = has(cfg, 1) ? [`s:${g.sid}`] : [`s:${g.sid}`, "u:u"];
   // Check 8; bug 38 skips it on `/get-session`.
   if (!(gs && has(cfg, 38))) {
@@ -1011,7 +1085,8 @@ function tokenEnd(cfg: Config, s: St, tk: Tok) {
   if (gsOn(cfg)) {
     // `b` from the rows this answer read; bug 39 keeps the one of the grant the request carried (the newest).
     const prev = s.gs.filter((x) => x.sid === tk.sid).sort(byAge).at(-1);
-    g.bd = has(cfg, 39) && prev?.bd ? prev.bd : { ver: b.ver, uv: b.uv, exp: b.exp, vis: d.vis! };
+    // Q12 off at the DO: no body.
+    if (!d.off) g.bd = has(cfg, 39) && prev?.bd ? prev.bd : { ver: b.ver, uv: b.uv, exp: b.exp, vis: d.vis!, era: s.g.era! };
     g.sl = b.sl!;
   }
   if (d.tx) holdGrant(cfg, s, g);
@@ -1095,7 +1170,10 @@ export function successors(cfg: Config, s0: St): Next[] {
   if (on(cfg, "rotate") && d0.mode === 1) write("rotate", (s) => applyOp(cfg, s, "rotate", 0));
   if (on(cfg, "emergency") && d0.mode === 1) write("emergency", (s) => applyOp(cfg, s, "emergency", 0));
   if (on(cfg, "bump")) write("bump", (s) => (crash(s), (s.g.fault = s0.g.fault), bump(s)));
-  if (on(cfg, "hide")) write("hide", (s) => (crash(s), (s.g.fault = s0.g.fault), hide(cfg, s)));
+  // With `q12`: one hide and one off→on per trace (each order of the three), within the facet's bounds.
+  const q = on(cfg, "q12");
+  if (on(cfg, "hide") && (!q || d0.vis === 0)) write("hide", (s) => (crash(s), (s.g.fault = s0.g.fault), hide(cfg, s)));
+  if (q && (d0.off || !s0.g.vh!.some((e) => e[1] === -1))) write(d0.off ? "q12:on" : "q12:off", (s) => (crash(s), (s.g.fault = s0.g.fault), q12(cfg, s)));
   if (on(cfg, "boot")) for (const k of cfg.boots ?? []) write(`boot:${k}`, (s) => (boot(cfg, s, k), (s.g.fault = s0.g.fault)));
   if (on(cfg, "member") && s0.g.rev < 0) step("memberRemoved", (s) => void (s.g.rev = s.t + S));
 

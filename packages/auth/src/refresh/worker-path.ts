@@ -6,7 +6,7 @@
  * refusal (§3.6). `GET /get-session` takes the same decision and answers from the grant's body
  * (docs/design/get-session-worker.md, #217 Q12). Light: WebCrypto and `jose` (the minter), no Better Auth.
  */
-import { cacheContentOf, openBody, sessionAnswerOf, type GrantBody } from "./body.ts";
+import { cacheContentOf, hasBodyVersion, openBody, sessionAnswerOf, type GrantBody } from "./body.ts";
 import { ColoTier, defaultColoCache, type ColoCache } from "./colo.ts";
 import { authCookiesOf, chunkedCookie, cleanSetCookies, decodeSessionData, expires, MAX_GRANT_COOKIE, parseCookies, reissueSessionData, serializeCookie, sessionDataDigest, signedCookie, type AuthCookies } from "./cookie.ts";
 import type { AuthFeedPage, AuthFeedSpill } from "./feed.ts";
@@ -543,6 +543,9 @@ export class RefreshPath {
     const E = g.seq > P.head ? { head: g.seq, at: g.at } : { head: P.head, at: Math.max(g.at, P.at) };
     if (now - E.at > this.#A) return fb("feed-stale");
     if (!(await this.#cvPasses(g, P, now, feed))) return fb("claims-version");
+    // A claims version without `~b<bv>`: Q12 is off at the Auth DO (a G5 condition only it sees, a plugin's `init`, a
+    // rollback): no body is used, not even one an older grant carries (review A of #364, B2).
+    if ((gs || missing) && !hasBodyVersion(P.cv)) return fb(gs ? "no-body" : "cookie-cache-missing");
     // 8. Invalidations.
     if (cov === "exact") return fb("invalidated");
     if (cov === "spill") return fb("spilled");

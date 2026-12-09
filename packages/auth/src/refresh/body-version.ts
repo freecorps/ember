@@ -10,6 +10,7 @@ import type { BetterAuthOptions } from "better-auth";
 import { getAuthTables } from "better-auth/db";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { b64url } from "./wire.ts";
+import { getSessionDisabledReason } from "./get-session-static.ts";
 
 type Fields = Record<string, { returned?: unknown } | undefined>;
 
@@ -50,6 +51,19 @@ export const withBodyVersion = (cv: string, schema: OutputSchema): string => `${
 export function visibleNamesOf([session, user, sessionHidden, sessionCcHidden, userHidden]: OutputSchema): VisibleNames {
   const minus = (all: string[], hidden: string[]) => all.filter((n) => !hidden.includes(n));
   return [minus(session, sessionHidden), minus(session, sessionCcHidden), minus(user, userHidden)];
+}
+
+/**
+ * Why the Auth DO serves no grant body although the static probe turned the path on (G5 with #358's rule; review A of
+ * #364, B2): Better Auth's resolved options (`(await auth.$context).options`, a plugin's `init` merged in) disable
+ * `/get-session`, or give it another output schema than the config's, which `bv` and the body's guard were computed
+ * from. Null: none.
+ */
+export function resolvedGetSessionOffReason(resolved: BetterAuthOptions, options: BetterAuthOptions): string | null {
+  return (
+    getSessionDisabledReason(resolved.disabledPaths) ??
+    (JSON.stringify(outputSchemaOf(resolved)) !== JSON.stringify(outputSchemaOf(options)) ? "a plugin's init changes /get-session's output schema" : null)
+  );
 }
 
 /** The names a change hides or removes (§1.2): visible in `before`, missing from the same list `after`. */

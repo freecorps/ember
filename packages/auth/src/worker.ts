@@ -70,9 +70,9 @@ import {
 } from "./refresh/keys.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import { refreshOnOf, refreshSettingsOf, rotationDelayForTests } from "./refresh/test-flag.ts";
-import { outputSchemaOf, visibleNamesOf } from "./refresh/body-version.ts";
+import { outputSchemaOf, resolvedGetSessionOffReason, visibleNamesOf } from "./refresh/body-version.ts";
+import { withoutBodyVersion } from "./refresh/body.ts";
 import { MAX_GRANT_COOKIE } from "./refresh/cookie.ts";
-import { getSessionDisabledReason } from "./refresh/get-session-static.ts";
 import {
   buildPages,
   dropFeed,
@@ -630,18 +630,20 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async boot(): Promise<void> {
       this.#refresh = refreshSettingsOf(settings, config, this.options);
       this.#body = this.#refresh?.getSession ? { hidden: new Set(outputSchemaOf(this.options)[2]) } : null;
-      // get-session-worker.md G5 with #358's rule: Better Auth's resolved `disabledPaths` (a plugin's `init` adds to the
-      // config's, which is all the static probe reads). Listed, or not an array: no grant body, so a Worker that still
-      // serves `/get-session` finds none (`no-body`) and the request reaches Better Auth's 404, one paced call.
-      if (this.#body) {
+      // get-session-worker.md G5 with #358's rule: Better Auth's resolved options (a plugin's `init` adds to the
+      // config's, which is all the static probe reads) disable `/get-session` or change its output. Then Q12 is off at
+      // this DO: no grant body, and the claims version loses its `~b<bv>` suffix, under which no Worker serves a body,
+      // not even an older grant's (review A of #364, B2). Such a request reaches Better Auth's 404, one paced call.
+      if (this.#body && this.#refresh) {
         let why: string | null;
         try {
-          why = getSessionDisabledReason(((await this.auth.$context) as { options: BetterAuthOptions }).options.disabledPaths);
+          why = resolvedGetSessionOffReason(((await this.auth.$context) as { options: BetterAuthOptions }).options, this.options);
         } catch (e) {
           why = `Better Auth's options could not be read (${e instanceof Error ? e.message : String(e)})`;
         }
         if (why) {
           this.#body = null;
+          this.#refresh = { ...this.#refresh, getSession: false, claimsVersion: withoutBodyVersion(this.#refresh.claimsVersion) };
           console.warn(`ember: auth refresh mode "worker": the Auth DO issues no /get-session body (${why}): every /get-session takes the Auth DO`);
         }
       }

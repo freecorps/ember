@@ -63,7 +63,7 @@ describe("claimsVersionWarnings", () => {
     const on = { claimsVersion: `3~b${A}`, claimsRollout: 1_000 };
     expect((await warn(body("3"), on)).w).toEqual([
       `auth claimsVersion 3 → 3~b${A}: /get-session served in the Worker turned on, no rollout (grants renew at their reconfirmation), ` +
-        "unless its output hid a field since it was last on, within reconfirmAfter: then every grant renews at the Auth DO at once (docs/design/get-session-worker.md G11)",
+        "unless it was last on within reconfirmAfter: then every grant renews at the Auth DO at once, so no body from before is served (docs/design/get-session-worker.md, Q12 as built, q12-2)",
     ]);
     expect((await warn(body(`3~b${A}`), { claimsVersion: "3", claimsRollout: 1_000 })).w).toEqual([expect.stringMatching(/turned off, no rollout/)]);
     // A third version still drops the oldest: said for a toggle too.
@@ -75,6 +75,8 @@ describe("claimsVersionWarnings", () => {
     ]);
     // A version that only looks like it carries a suffix (a configured "~b", not 22 characters after it) is no toggle.
     expect((await warn(body("3~b"), { claimsVersion: "3", claimsRollout: 1_000 })).w).toEqual([expect.stringMatching(/with claimsRollout 1000 ms/)]);
+    // The DO's epoch (Q12 back on retired older bodies) is not a change of the configured version.
+    expect((await warn(body(`3~b${A}.2`), { claimsVersion: `3~b${A}`, claimsRollout: 1_000 })).w).toEqual([]);
     // A changed base with the suffix on both sides is a plain bump.
     expect((await warn(body(`3~b${A}`), { claimsVersion: `4~b${A}`, claimsRollout: "auto" })).w).toEqual([]);
   });

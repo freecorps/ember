@@ -14,6 +14,7 @@ import { recordClaimsVersion, type FeedSettings } from "../../src/refresh/feed.t
 import { getSessionDisabledReason, getSessionStaticOf, wildcardMatches } from "../../src/refresh/get-session-static.ts";
 import { grantBodyFor } from "../../src/refresh/issue.ts";
 import { grantSubkeys } from "../../src/refresh/mint.ts";
+import { refreshSettingsOf } from "../../src/refresh/test-flag.ts";
 import { b64url } from "../../src/refresh/wire.ts";
 import { FakeAuth, ISSUER, makePath, pathOptions, T0, TOKEN } from "./refresh-fake-do.ts";
 import { hash16 } from "../../src/refresh/grant.ts";
@@ -134,6 +135,16 @@ describe("the body version bv (§1.2, G11)", () => {
     expect(plugin[2]).toContain("secret");
     expect(plugin[3]).not.toContain("secret");
   });
+
+  it("bv does not depend on the project: ember deploy's (no options, project \"ember\") is the Auth DO's (its own project)", () => {
+    const config = defineAuth({ emailAndPassword: { enabled: true }, user: { additionalFields: { plan: { type: "string", required: false, returned: false } } }, ember: { refresh: { mode: "worker", getSession: true } } } as never);
+    const deploy = refreshSettingsOf({}, config)!.claimsVersion;
+    for (const project of ["acme", "zz-other"]) {
+      const o = resolveAuthOptions(config, { project, secret: "s".repeat(40), baseURL: "https://app.example", local: true });
+      expect(refreshSettingsOf({}, config, o)!.claimsVersion).toBe(deploy);
+    }
+    expect(deploy).toMatch(/~b[\w-]{22}$/);
+  });
 });
 
 function feedDb() {
@@ -170,8 +181,13 @@ describe("the claims-version record with bv (G11)", () => {
     expect(hid.warnings.join("\n")).toMatch(/no longer shows user\.plan.*at once, not spread/);
     // Off: the suffix dropped, no rollout.
     expect(rec("0", null, 4).record).toMatchObject({ cv: "0", cvW: null });
-    // A claims bump with the suffix: the ordinary rollout ("auto": 0 live sessions, W 0).
-    expect(rec(withBodyVersion("1", hs), visibleNamesOf(hs), 5).record).toMatchObject({ cv: withBodyVersion("1", hs), cvW: 0 });
+    // On again (with a claims bump) within reconfirmAfter of the off: the grants with a body from before (cv1 of the off
+    // record) could still pass check 7, so a new epoch in the suffix, and W = 0 (D-70).
+    const back = rec(withBodyVersion("1", hs), visibleNamesOf(hs), 5);
+    expect(back.record).toMatchObject({ cv: `${withBodyVersion("1", hs)}.1`, cvW: 0, cv1: "0", cv2: withBodyVersion("0", hs) });
+    expect(back.warnings.join("\n")).toMatch(/served in the Worker again within reconfirmAfter of turning it off: .* at once, so no body from before is served/);
+    // A restart: the epoch stays folded in, nothing recorded.
+    expect(rec(withBodyVersion("1", hs), visibleNamesOf(hs), 6)).toMatchObject({ record: { cvAt: 5 }, warnings: [] });
   });
 
   it("a hide always changes cv: bv hashes each hidden list, and a removal changes the names", () => {
@@ -201,7 +217,7 @@ describe("the claims-version record with bv (G11)", () => {
     };
     // Within reconfirmAfter of turning it off: the grants on the on-era cv (now cv2) still carry user.plan in b.
     const back = run(R / 2);
-    expect(back.record).toMatchObject({ cv: withBodyVersion("0", hs), cvAt: T0, cvW: 0, cv1: "0", cv2: withBodyVersion("0", vs) });
+    expect(back.record).toMatchObject({ cv: `${withBodyVersion("0", hs)}.1`, cvAt: T0, cvW: 0, cv1: "0", cv2: withBodyVersion("0", vs) });
     expect(back.warnings.join("\n")).toMatch(new RegExp(`no longer shows user\\.plan: every grant on claims version 0 or ${withBodyVersion("0", vs)} .*at once, not spread`));
     // The Worker under that record: such a grant's body is not served, at once (check 7), and the DO answers.
     const clock = { t: T0 };
@@ -222,8 +238,37 @@ describe("the claims-version record with bv (G11)", () => {
     expect(path.stats.getSessionFallbacks["claims-version"]).toBe(1);
     expect(fake.calls.handle).toBe(1);
     expect(await r.text()).not.toContain("pro");
-    // Past it, no grant with a body on the old names passes check 7 any more: the toggle takes no rollout.
+    // Past it, no grant with a body on the old names passes check 7 any more: the toggle takes no rollout, no epoch.
     expect(run(R).record).toMatchObject({ cv: withBodyVersion("0", hs), cvW: null });
+  });
+
+  it("Q12 on, off, then on again with the same output (D-70): a new epoch, so a grant whose body predates the off is not current, W = 0", async () => {
+    const R = 86_400_000;
+    const o = options({});
+    const vs = outputSchemaOf(o);
+    const sql = feedDb();
+    migrate(sql, o);
+    sql.exec(`CREATE TABLE "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
+    const rec = (cv: string, visible: ReturnType<typeof visibleNamesOf> | null, now: number) => recordClaimsVersion(sql, o, settings(cv), now, visible);
+    const on = withBodyVersion("0", vs);
+    rec(on, visibleNamesOf(vs), T0 - 2);
+    rec("0", null, T0 - 1);
+    const back = rec(on, visibleNamesOf(vs), T0);
+    // Without the epoch the cv would be `on` again: the grants from before the off would be current.
+    expect(back.record).toMatchObject({ cv: `${on}.1`, cvW: 0, cv1: "0", cv2: on });
+    const clock = { t: T0 };
+    const fake = await new FakeAuth(clock).init();
+    fake.cv = back.record;
+    const path = makePath(fake, clock, { settings: { ...pathOptions(fake, clock).settings, getSession: { on: true } } });
+    const ISO = "2027-01-01T00:00:00.000Z";
+    const body: GrantBody = { k: "out", s: { expiresAt: ISO, token: "", createdAt: ISO, updatedAt: ISO, ipAddress: "", userAgent: "", userId: "u1", id: "s1" }, u: { name: "A", email: "a@example.com", emailVerified: false, image: null, createdAt: ISO, updatedAt: ISO, id: "u1" }, h: [] };
+    const b = await sealBody(fake.subkeys.body, { sid: "s1", th: await hash16(TOKEN) }, body);
+    const send = async (cv: string) => path.send(new Request(`${ISSUER}/api/auth/get-session`, { headers: { authorization: `Bearer ${TOKEN}`, "x-ember-grant": await fake.grant(TOKEN, { cv, b, bk: "out" }) } }), {}, undefined, undefined);
+    await send(on);
+    expect({ served: path.stats.getSessions, refused: path.stats.getSessionFallbacks["claims-version"], handle: fake.calls.handle }).toEqual({ served: 0, refused: 1, handle: 1 });
+    // A grant the DO issues now, on the new cv, is served.
+    await send(`${on}.1`);
+    expect(path.stats.getSessions).toBe(1);
   });
 });
 

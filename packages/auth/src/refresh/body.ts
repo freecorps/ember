@@ -10,6 +10,16 @@ import type { SessionData } from "./cookie.ts";
 import { b64url, fromB64url } from "./wire.ts";
 
 /**
+ * The output schema's version folded into a claims version (`~b<bv>`, G11), with the Auth DO's epoch when it has one
+ * (`.<epoch>`, D-70: Q12 back on retires the bodies from before it was off): `bv` is 22 base64url characters.
+ */
+const BODY_VERSION = /~b[A-Za-z0-9_-]{22}(?:\.[1-9]\d*)?$/;
+/** Whether claims version `cv` carries `~b<bv>`: Q12 on at the Auth DO that recorded it. */
+export const hasBodyVersion = (cv: string): boolean => BODY_VERSION.test(cv);
+/** `cv` without its `~b<bv>[.<epoch>]`. */
+export const withoutBodyVersion = (cv: string): string => cv.replace(BODY_VERSION, "");
+
+/**
  * `k`: `"cc"`, the content of the `session_data` the answer set (`s` and `u` as `setCookieCache` filtered them, `v`
  * its version, `h` the session fields the body drops); `"out"`, the session Better Auth answered with (no
  * `session_data`: the cookie cache off, or a `dont_remember` request). `s.token` is always `""` (its key kept in place).

@@ -10,6 +10,7 @@
  */
 import type { BetterAuthOptions } from "better-auth";
 import { tableSpecs, type SqlLike, type TableSpec } from "../ddl.ts";
+import { hasBodyVersion, withoutBodyVersion } from "./body.ts";
 import { hiddenSince, type VisibleNames } from "./body-version.ts";
 import { b64url, hashRowKey, MAX_PAGES, PAGE_SIZE, pageMacInput, pageOf, ROW_BYTES } from "./wire.ts";
 
@@ -33,6 +34,7 @@ export const FLOOR_META = "feed_floor";
 export const CLAIMS_VERSION_META = "claims_version";
 /** The names `/get-session` shows, per output, as of the recorded claims version (get-session-worker.md §1.2, G11). */
 const BODY_VISIBLE_META = "body_visible";
+const BODY_EPOCH_META = "body_epoch";
 /** Feed triggers share this prefix; the boot drops any of them it does not create (a column list changed, a model gone). */
 const TRIGGER_PREFIX = "_ember_feed_";
 /** `session(expiresAt)`, for the bounded live count of `claimsRollout: "auto"` (§2.6, D-b21). Created with the feed. */
@@ -431,27 +433,31 @@ function readVisible(sql: SqlLike): VisibleNames | null {
 /** A rollout is open for `min(W, reconfirmAfter)` after its start (§2.6). */
 export const openUntil = (at: number | null, w: number | null, reconfirmAfterMs: number) => (at === null ? -Infinity : at + Math.min(w ?? Infinity, reconfirmAfterMs));
 
-/** The output schema's version folded into `cv` (`~b<bv>`, get-session-worker.md G11): `bv` is 22 base64url characters. */
-const BODY_VERSION = /~b[A-Za-z0-9_-]{22}$/;
-const withoutBodyVersion = (cv: string) => cv.replace(BODY_VERSION, "");
-const hasBodyVersion = (cv: string) => BODY_VERSION.test(cv);
 
 /**
  * Records the configured claims version at boot (§2.6): unchanged, nothing; absent, the first record; otherwise a bump,
  * with W from the bounded live count for `"auto"` (`n / 150 s⁻¹`; null when the count reaches `150 · reconfirmAfter`).
- * The caller runs it in one transaction. Answers the record and what to log.
+ * The caller runs it in one transaction. Answers the record (its `cv` is the one grants carry) and what to log.
  *
  * `visible` (get-session-worker.md §1.2, G11): the names `/get-session` shows per output when the Worker serves it, kept
- * beside the record, and kept while Q12 is off. A bump that makes a name visible before invisible now (a field hidden or
- * removed) takes W = 0 whenever grants with a body on the old names can still pass check 7: the old `cv`'s, or, when Q12
- * is turned back on, those of the `cv` before it until its rollout closes (it becomes `cv2`). A privacy change is not
- * spread. Otherwise a bump that only adds or drops the `~b<bv>` suffix (Q12 turned on, or off) takes no turns (W null):
- * old grants renew at their reconfirmation, as before. `bv` hashes the hidden lists, so a hide always changes `cv`.
+ * beside the record, and kept while Q12 is off. No body issued under one effective Q12 state is served after it changes
+ * (D-70; review A of #364, B1 and B2): off drops the `~b<bv>` suffix, under which no Worker serves a body; back on while
+ * grants with a body from before can still pass check 7 (the last suffixed version's: `cv1` of the off record until its
+ * window closes) folds a new epoch into the suffix (`~b<bv>.<epoch>`, `body_epoch`), so their version is no longer the
+ * current one, and takes W = 0. A bump that makes a name visible before invisible now (a field hidden or removed) takes
+ * W = 0 too, checked first: a privacy change is not spread. Otherwise a bump that only adds or drops the suffix takes no
+ * turns (W null): no body exists to retire. `bv` hashes the hidden lists, so a hide always changes `cv`.
  */
 export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s: FeedSettings, now: number, visible: VisibleNames | null = null): { record: ClaimsVersionRecord; warnings: string[] } {
   const old = readClaimsVersion(sql);
   const before = readVisible(sql);
-  if (old?.cv === s.claimsVersion) {
+  const epoch = Number(readMeta(sql, BODY_EPOCH_META) ?? "0") || 0;
+  const on = hasBodyVersion(s.claimsVersion);
+  // Q12 back on while grants with a body from its last on-era can still pass check 7 once the old version is `cv2`.
+  const priorBodies = !!old && on && !hasBodyVersion(old.cv) && old.cv1 !== null && hasBodyVersion(old.cv1) && now < openUntil(old.cvAt, old.cvW, s.reconfirmAfterMs);
+  const e = priorBodies ? epoch + 1 : epoch;
+  const cv = on && e > 0 ? `${s.claimsVersion}.${e}` : s.claimsVersion;
+  if (old?.cv === cv) {
     // The same cv, so the same schema (`bv` hashes it): only a missing record of its names is written.
     if (visible && !before) writeMeta(sql, BODY_VISIBLE_META, JSON.stringify(visible));
     return { record: old, warnings: [] };
@@ -459,20 +465,25 @@ export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s:
   const warnings: string[] = [];
   let record: ClaimsVersionRecord;
   if (!old) {
-    record = { cv: s.claimsVersion, cvAt: now, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null };
+    record = { cv, cvAt: now, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null };
   } else {
     const { n, limit } = boundedLiveSessions(sql, options, now, s.reconfirmAfterMs);
     const auto = n >= limit ? null : Math.ceil((n * 1000) / ROLLOUT_RATE);
-    // Grants that can carry a body on `before`'s names and still pass check 7 after this bump.
-    const oldBodies = hasBodyVersion(old.cv) || (old.cv1 !== null && hasBodyVersion(old.cv1) && now < openUntil(old.cvAt, old.cvW, s.reconfirmAfterMs));
-    const hidden = before && visible && oldBodies ? hiddenSince(before, visible) : [];
-    const toggled = withoutBodyVersion(old.cv) === withoutBodyVersion(s.claimsVersion) && hasBodyVersion(old.cv) !== hasBodyVersion(s.claimsVersion);
+    const live = `up to ${n}${n >= limit ? "+" : ""} live sessions`;
+    const hidden = before && visible && (hasBodyVersion(old.cv) || priorBodies) ? hiddenSince(before, visible) : [];
+    const toggled = withoutBodyVersion(old.cv) === withoutBodyVersion(cv) && hasBodyVersion(old.cv) !== on;
     let w = auto;
     if (hidden.length) {
       w = 0;
       warnings.push(
-        `ember: auth /get-session's output no longer shows ${hidden.join(", ")}: every grant on claims version ${hasBodyVersion(old.cv) ? old.cv : `${old.cv} or ${old.cv1}`} (up to ${n}${n >= limit ? "+" : ""} live sessions) ` +
+        `ember: auth /get-session's output no longer shows ${hidden.join(", ")}: every grant on claims version ${priorBodies ? `${old.cv} or ${old.cv1}` : old.cv} (${live}) ` +
           "renews at the Auth DO on its next request, at once, not spread (docs/design/get-session-worker.md G11); ship such a change off-peak",
+      );
+    } else if (priorBodies) {
+      w = 0;
+      warnings.push(
+        `ember: auth /get-session served in the Worker again within reconfirmAfter of turning it off: every grant on claims version ${old.cv} or ${old.cv1} (${live}) ` +
+          "renews at the Auth DO on its next request, at once, so no body from before is served (docs/design/get-session-worker.md, Q12 as built, q12-2); ship such a change off-peak",
       );
     } else if (toggled) w = null;
     else if (s.claimsRollout !== "auto") {
@@ -489,19 +500,20 @@ export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s:
     // becomes `cv2`, valid until the earlier of its turns): logged without that claim.
     if (old.cv2 !== null && now < openUntil(old.cvAt1, old.cvW1, s.reconfirmAfterMs)) {
       warnings.push(
-        `ember: auth claimsVersion ${s.claimsVersion} while the rollout that replaced ${old.cv2} is still open: grants still on ` +
+        `ember: auth claimsVersion ${cv} while the rollout that replaced ${old.cv2} is still open: grants still on ` +
           `${old.cv2} whose turn has not come renew at the Auth DO at once`,
       );
     } else if (old.cv1 !== null && now < openUntil(old.cvAt, old.cvW, s.reconfirmAfterMs)) {
       warnings.push(
-        `ember: auth claimsVersion ${s.claimsVersion} while the rollout of ${old.cv} is still open: grants on ${old.cv1} keep ` +
+        `ember: auth claimsVersion ${cv} while the rollout of ${old.cv} is still open: grants on ${old.cv1} keep ` +
           "their deadlines (the earlier of their turns in both rollouts)",
       );
     }
-    record = { cv: s.claimsVersion, cvAt: now, cvW: w, cv1: old.cv, cvAt1: old.cvAt, cvW1: old.cvW, cv2: old.cv1 };
+    record = { cv, cvAt: now, cvW: w, cv1: old.cv, cvAt1: old.cvAt, cvW1: old.cvW, cv2: old.cv1 };
   }
   writeMeta(sql, CLAIMS_VERSION_META, JSON.stringify(record));
   if (visible) writeMeta(sql, BODY_VISIBLE_META, JSON.stringify(visible));
+  if (e !== epoch) writeMeta(sql, BODY_EPOCH_META, String(e));
   return { record, warnings };
 }
 

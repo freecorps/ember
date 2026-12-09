@@ -91,6 +91,8 @@ export function refreshSettingsOf(settings: object, config: unknown, options?: B
     getSession: getSessionStaticOf(config as Parameters<typeof getSessionStaticOf>[0]).on,
   };
   if (!out.getSession) return out;
+  // Without the DO's own options (`ember deploy`, codegen): any project name gives the same `bv`, since the project only
+  // sets the cookie prefix, which no output schema reads (get-session-units: "bv does not depend on the project").
   const o = options ?? resolveAuthOptions(config as BetterAuthOptions, { project: "ember" });
   return { ...out, claimsVersion: withBodyVersion(out.claimsVersion, outputSchemaOf(o)) };
 }

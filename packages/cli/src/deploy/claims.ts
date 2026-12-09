@@ -14,8 +14,13 @@ export type RefreshDeployOptions = {
   ignoreColumns?: { user?: string[]; session?: string[] };
 };
 
-/** The `~b<bv>` suffix Q12 folds into the claims version (docs/design/get-session-worker.md G11): `bv` is 22 base64url characters. */
-const BODY_VERSION = /~b[A-Za-z0-9_-]{22}$/;
+/**
+ * The `~b<bv>` suffix Q12 folds into the claims version (docs/design/get-session-worker.md G11): `bv` is 22 base64url
+ * characters, then the Auth DO's epoch when it has one (`.<epoch>`: Q12 back on retired older bodies, D-70).
+ */
+const BODY_VERSION = /~b[A-Za-z0-9_-]{22}(?:\.[1-9]\d*)?$/;
+/** The DO's cv without its epoch: what the config computes. */
+const withoutEpoch = (cv: string) => cv.replace(/(~b[A-Za-z0-9_-]{22})\.[1-9]\d*$/, "$1");
 const withoutBodyVersion = (cv: string) => cv.replace(BODY_VERSION, "");
 const hasBodyVersion = (cv: string) => BODY_VERSION.test(cv);
 
@@ -65,7 +70,7 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
   const cv = body.claimsVersion?.cv;
   // An older auth package or a DO that does not serve the mode yet reports no record: nothing to compare. An unchanged
   // version makes no new one: no rollout to size and no third version, so `previousOpen` matters only for a bump.
-  if (typeof cv === "string" && cv !== o.refresh.claimsVersion) {
+  if (typeof cv === "string" && withoutEpoch(cv) !== o.refresh.claimsVersion) {
     const n = typeof body.sessions === "number" ? body.sessions : null;
     // Both sides in ms: claimsRollout against ceil(n · 1000 / ROLLOUT_RATE), the time n live sessions take at that rate.
     const w = o.refresh.claimsRollout;
@@ -76,7 +81,7 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
     } else if (toggled) {
       out.push(
         `auth claimsVersion ${cv} → ${o.refresh.claimsVersion}: /get-session served in the Worker turned on, no rollout (grants renew at their reconfirmation), ` +
-          "unless its output hid a field since it was last on, within reconfirmAfter: then every grant renews at the Auth DO at once (docs/design/get-session-worker.md G11)",
+          "unless it was last on within reconfirmAfter: then every grant renews at the Auth DO at once, so no body from before is served (docs/design/get-session-worker.md, Q12 as built, q12-2)",
       );
     } else if (hasBodyVersion(cv) && hasBodyVersion(o.refresh.claimsVersion) && withoutBodyVersion(cv) === withoutBodyVersion(o.refresh.claimsVersion)) {
       out.push(
