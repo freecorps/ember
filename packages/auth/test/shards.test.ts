@@ -14,7 +14,7 @@
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { bucketOfApiKey, bucketOfTag, place, importPlaceKey, keepHighBits, shardOf, TAGGED_LENGTH } from "../src/routing.ts";
+import { bucketOfApiKey, bucketOfTag, place, importPlaceKey, keepHighBits, shardOf, taggedRandom, TAGGED_LENGTH } from "../src/routing.ts";
 import { authStub, uncountedAuthStub } from "../src/stub.ts";
 import { isSessionTokenShape, type AuthRpc } from "../src/worker.ts";
 import { Client, ORIGIN, rnd, worker } from "./helpers.ts";
@@ -200,6 +200,30 @@ describe("API keys at N = 4 (D-71)", () => {
     const created = (await shardsN1Auth.api("createApiKey", { headers: [["authorization", `Bearer ${r.value.token}`]], body: {} })) as { ok: true; value: { key: string } };
     expect(created.value.key).toMatch(/^[A-Za-z]{64}$/);
     expect(bucketOfApiKey(created.value.key)).toBeUndefined();
+  });
+});
+
+describe("an import of existing rows (Gitar on #361)", () => {
+  const at = "2026-01-02T03:04:05.000Z";
+  const rows = (id = `usr_${rnd()}`) => ({
+    users: [{ id, email: `imported-${rnd()}@shards.test`, name: "I", emailVerified: 1, image: null, createdAt: at, updatedAt: at }],
+    accounts: [{ id: `acc_${rnd()}`, accountId: id, providerId: "github", userId: id, createdAt: at, updatedAt: at }],
+  });
+  const idsIn = (stub: unknown, table: string, id: string) =>
+    runInDurableObject(stub as DurableObjectStub, (_i, state) => state.storage.sql.exec(`SELECT id FROM "${table}" WHERE id = ?`, id).toArray().map((r) => r.id));
+
+  it("keeps legacy ids at N = 1 and on shard 0 at N = 4; another shard, or a tagged id of another bucket, is refused", async () => {
+    for (const stub of [uncountedAuthStub<AuthRpc>(bindings, "AUTH_SHARDS_N1", "auth"), uncountedAuthStub<AuthRpc>(bindings, "AUTH_SHARDS", "auth", { shard: 0 })]) {
+      const r = rows();
+      expect(await stub.importUsers(r)).toEqual({ ok: true, users: 1, accounts: 1, skipped: 0 });
+      expect(await idsIn(stub, "user", r.users[0]!.id)).toEqual([r.users[0]!.id]);
+      expect(await idsIn(stub, "account", r.accounts[0]!.id)).toEqual([r.accounts[0]!.id]);
+    }
+    // Legacy ids route to shard 0: another shard does not take them, and a tagged id must be in its row's bucket.
+    expect(await uncountedAuthStub<AuthRpc>(bindings, "AUTH_SHARDS", "auth", { shard: 2 }).importUsers(rows())).toMatchObject({ ok: false });
+    const tagged = rows(taggedRandom(1));
+    expect(await uncountedAuthStub<AuthRpc>(bindings, "AUTH_SHARDS", "auth", { shard: 0 }).importUsers(tagged)).toMatchObject({ ok: false });
+    expect(await idsIn(uncountedAuthStub(bindings, "AUTH_SHARDS", "auth", { shard: 0 }), "user", tagged.users[0]!.id)).toEqual([]);
   });
 });
 

@@ -329,6 +329,13 @@ describe("placement on shard X of N (§2.3)", () => {
     // Any other id (an app hook's own, F11) would route its row elsewhere: refused.
     await expect(p.aroundCreate("user", { id: randomAlnum(32), email: "a@b.c" }, run)).rejects.toThrow(/its own id on Auth shards/);
     await expect(p.aroundCreate("session", { id: "e001" + randomAlnum(29), userId: owner }, run)).rejects.toThrow(/its own id/);
+    // On shard 0 a legacy (untagged) id is kept, where legacy ids route (an import of existing rows); a tagged id naming
+    // another bucket is still refused there.
+    const zero = createPlacement({ n, self: 0, placeKey: () => importPlaceKey(KEY) });
+    const legacyId = randomAlnum(32);
+    expect(await zero.aroundCreate("user", { id: legacyId, email: "imported@x.test" }, run)).toBe(legacyId);
+    expect(await zero.aroundCreate("account", { id: legacyId, userId: randomAlnum(32) }, run)).toBe(legacyId);
+    await expect(zero.aroundCreate("account", { id: "e00a" + randomAlnum(29), userId: randomAlnum(32) }, run)).rejects.toThrow(/its own id/);
     const cfg = defineAuth({
       emailAndPassword: { enabled: true },
       databaseHooks: { user: { create: { before: async (u: Record<string, unknown>) => ({ data: { ...u, id: randomAlnum(32) } }) } } },

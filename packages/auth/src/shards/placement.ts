@@ -90,13 +90,16 @@ export function createPlacement(o: { n: number; self: number | null; placeKey: (
    * A create that carries its own id (`forceAllowId`). A `verification` row keeps it: Better Auth derives one id per
    * identifier there, its one-row-per-identifier guard (`db/verification.mjs`), and the row is local. An invitation's
    * id was drawn by Better Auth before the create, outside the scope (`organization/adapter.mjs`): it is drawn again in
-   * the invitation's bucket. Any other id must already be in the row's bucket (Ember's session hook sets the session's
-   * so); one that is not, such as an app hook's own id, is refused: its row would route to another shard.
+   * the invitation's bucket. A legacy (untagged) id is kept on shard 0, where legacy ids route (§2.2, c1-5): an
+   * import of existing rows (`importAuthTables`) keeps its ids there. Any other id must already be in the row's bucket
+   * (Ember's session hook sets the session's so); one that is not, such as an app hook's own id on another shard or a
+   * tagged id naming another bucket, is refused: its row would route to another shard.
    */
   function withId(model: string, data: Record<string, unknown>, v: number): Record<string, unknown> {
     const id = data.id;
     if (id === undefined || id === null || model === "verification" || bucketOfTag(id) === v) return data;
     if (model === "invitation") return { ...data, id: taggedRandom(v) };
+    if (bucketOfTag(id) === undefined && self() === 0) return data;
     throw new Error(`auth: a ${model} row created with its own id on Auth shards: only Ember draws ids there (the row's bucket is ${v}, #217 c1)`);
   }
 
