@@ -461,10 +461,11 @@ async function runPhase() {
     const label = "sign-out";
     say(`${label}: start ${new Date(startAt).toISOString()}, sign-out of sessions 0–${REVOKED - 1} at +${SIGN_OUT_AT_MS} ms`);
     await sleep(Math.max(0, startAt - 6_000 - Date.now()));
-    // The background: the other sessions at the step's rate, their grants kept. Each watched session has an agent of
-    // its own at WATCH_RATE, so its last session answer and first null are resolved to 1 / WATCH_RATE.
+    // The background: the other sessions at the step's rate, their grants kept; nothing signs them out, so a `null` for
+    // one is a wrong answer (a failure). Each signed-out session has an agent of its own at WATCH_RATE, so its last
+    // session answer and first null are resolved to 1 / WATCH_RATE, and its nulls are outcomes (`signedOut`).
     const tasks: any[] = Array.from({ length: AGENTS }, (_, a) => ({ kind: "getSession", sessions: owned(sessions.slice(REVOKED), a), ratePerSec: RATE / AGENTS, L: 0, durationMs: SIGN_OUT_STEP_MS, maxRequests: perAgent(SIGN_OUT_STEP_MS), startAt }));
-    for (let k = 0; k < REVOKED; k++) tasks.push({ kind: "getSession", sessions: [sessions[k]], ratePerSec: WATCH_RATE, L: 0, durationMs: SIGN_OUT_STEP_MS, maxRequests: Math.ceil((WATCH_RATE * SIGN_OUT_STEP_MS) / 1000), startAt, watch: [0] });
+    for (let k = 0; k < REVOKED; k++) tasks.push({ kind: "getSession", sessions: [sessions[k]], ratePerSec: WATCH_RATE, L: 0, durationMs: SIGN_OUT_STEP_MS, maxRequests: Math.ceil((WATCH_RATE * SIGN_OUT_STEP_MS) / 1000), startAt, watch: [0], signedOut: [0] });
     tasks.push({ kind: "signOut", sessions: sessions.slice(0, REVOKED).map((s) => ({ token: s.token, ip: s.ip })), at: startAt + SIGN_OUT_AT_MS });
     const out = await runTasks(label, tasks);
     const signOuts = out.results.pop()?.signOuts ?? [];
