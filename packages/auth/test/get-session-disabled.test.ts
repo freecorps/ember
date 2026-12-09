@@ -7,8 +7,8 @@
  *
  * Review A of #364 (B2, D-70): a grant issued with a body before the plugin, on the same object, is not served either:
  * the DO records the claims version without its `~b<bv>` suffix, under which no Worker uses a body. Turned back on
- * within reconfirmAfter, a new epoch in the suffix retires that body for good (W = 0). And m2: a `/get-session` renewal
- * that its grant's age sent to the DO counts in the reconfirmation rate (D-b22).
+ * within reconfirmAfter, a new epoch in the suffix retires that body for good (W = 0). And m2: a `/get-session` that reaches
+ * the DO with a grant older than its reconfirmAfter is a renewal, counted in the reconfirmation rate (D-b22).
  */
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
@@ -136,14 +136,20 @@ describe("/get-session disabled by a plugin's init (#217 Q12, #358)", () => {
     expect(w.full.workerStats().getSessions).toBe(again.getSessions + 1);
   });
 
-  it("m2: a /get-session renewal that the grant's age sent to the DO counts in the reconfirmation rate (D-b22)", async () => {
+  it("m2: a /get-session renewal at the DO, its grant older than reconfirmAfter, counts in the reconfirmation rate (D-b22)", async () => {
+    // The DO's reconfirmAfter is 1 s; the Worker's static one stays 24 h, so a claims-version bump with no rollout is
+    // what sends the grant to the DO (as `prev`), past the DO's reconfirmAfter: a renewal by D-b22's rule.
     feedSwitch.reconfirmAfterMs = 1_000;
-    const { name, session, grant } = await world("base");
+    const { name, session, grant, w } = await world("base");
+    Object.assign(feedSwitch, { claimsVersion: 1, claimsRollout: 0 });
+    await reboot(name);
     expect((await stubOf(name).authStatus()).reconfirmRate).toBe(0);
-    await new Promise((r) => setTimeout(r, 1_100));
+    await pastA();
+    const before = w.full.workerStats();
     const r = await call(name, "feed-worker", "/get-session", { session, grant });
     expect(r.status).toBe(200);
     await r.text();
+    expect(w.full.workerStats().getSessionFallbacks["claims-version"]).toBe(before.getSessionFallbacks["claims-version"] + 1);
     expect((await stubOf(name).authStatus()).reconfirmRate).toBeGreaterThan(0);
   });
 });
