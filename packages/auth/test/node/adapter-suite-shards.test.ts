@@ -5,9 +5,13 @@
  * shard 0's router, and every directory key it writes is reserved by shard 0, the committing shard (RB3-3), with the
  * directory of either shard. N = 1 runs the same suite unchanged in workerd (`test/adapter.test.ts`, all 460).
  *
- * The tests the router refuses are disabled by name (`DISABLED`), each with the clause kind that makes it unroutable;
- * `adapter-suite-disabled.test.ts`... no: the list is pinned below, and `shard-router.test.ts` asserts `AuthNotRoutable`
- * for each kind.
+ * The tests the router refuses are disabled by name (`DISABLED`, `adapter-suite-disabled.ts`), each with the clause kind
+ * that makes it unroutable; `shard-router.test.ts` pins the list and asserts `AuthNotRoutable` for each kind.
+ *
+ * Deterministic placement: the suite builds a user's email from an id it draws (`user-<id>@email.com`, through
+ * `customIdGenerator`), so the generator below draws only ids whose email's directory shard is not `EXEC`. Every
+ * sign-up's lookup of its email inside its transaction then reads another shard, which c3b's re-run serves: refused,
+ * every run (`transaction-read`), never by the luck of a random email landing on `EXEC`.
  */
 import {
   authFlowTestSuite,
@@ -22,7 +26,8 @@ import {
 import type { BetterAuthOptions } from "better-auth";
 import { doSqliteAdapter } from "../../src/adapter.ts";
 import { migrate, tableSpecs } from "../../src/ddl.ts";
-import { importPlaceKey } from "../../src/routing.ts";
+import { generateId } from "@better-auth/core/utils/id";
+import { importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL } from "../../src/shards/directory.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
@@ -95,7 +100,16 @@ function wipe(model: string) {
   }
 }
 
+/** The suite's id generator: Better Auth's own, keeping only ids whose `user-<id>@email.com` has its directory shard off `EXEC`. */
+async function idOffExec(): Promise<string> {
+  for (;;) {
+    const id = generateId();
+    if ((await place(await placeKey, `email:user-${id}@email.com`.toLowerCase())) % N !== EXEC) return id;
+  }
+}
+
 const { execute } = await testAdapter({
+  customIdGenerator: idOffExec,
   adapter: async (options) => {
     const make = build(options);
     return (o: BetterAuthOptions) => {

@@ -390,7 +390,7 @@ export function createRouter(h: RouterHost) {
         const r = await resolveDirectory(target.kind, target.key);
         if (r === "here") return here(op, args, local, inTx);
         if (r === "none") return emptyAnswer(op);
-        if (inTx) throw refuse(`a ${target.kind} lookup on another Auth shard inside a transaction needs the re-run (#217 c3b)`);
+        if (inTx) throw refuse(`the ${target.kind} lookup on another Auth shard inside a transaction needs the re-run (#217 c3b)`);
         if ("home" in r) return value(r.home, { op, args, home: true });
         const a = await call(r.dir, { op, args });
         return "home" in a ? value(a.home, { op, args, home: true }) : a.value;
