@@ -69,7 +69,7 @@ export class FakeAccount implements Account {
   async attachDomain(host: string, service: string, zoneId: string) {
     this.tick();
     if (!this.scripts.has(service)) throw new Error(`fake: no Worker ${service}`);
-    if (this.domains.some((d) => d.hostname === host)) throw new Error(`fake: ${host} already attached`);
+    if (this.domains.some((d) => d.hostname.toLowerCase() === host.toLowerCase())) throw new Error(`fake: ${host} already attached`);
     const id = `dom-${++this.seq}`;
     this.domains.push({ id, hostname: host, service, zoneId });
     this.dns.push({ id: `dns-${++this.seq}`, name: host, type: "AAAA", content: "100::" });
@@ -81,7 +81,7 @@ export class FakeAccount implements Account {
     if (i < 0) throw new Error(`fake: no Custom Domain ${id}`);
     const [d] = this.domains.splice(i, 1);
     if (!this.opts.leaveDnsAfterDetach) {
-      const j = this.dns.findIndex((r) => r.name === d!.hostname);
+      const j = this.dns.findIndex((r) => r.name.toLowerCase() === d!.hostname.toLowerCase());
       if (j >= 0) this.dns.splice(j, 1);
     }
   }
@@ -90,15 +90,19 @@ export class FakeAccount implements Account {
     if (this.buckets.has(name)) throw new Error(`fake: bucket ${name} exists`);
     this.buckets.add(name);
   }
-  async bucketKeys() {
-    this.tick();
-    if (!this.mf) return [];
+  /** The bucket's keys; null when Miniflare is gone, so its (in-memory) objects cannot be listed. */
+  private async listKeys(): Promise<string[] | null> {
+    if (!this.mf) return null;
     try {
       const b = await this.mf.getR2Bucket("BUCKET");
       return (await b.list({ limit: 1000 })).objects.map((o) => o.key);
     } catch {
-      return []; // workerd is gone (killed with the process group): its in-memory objects went with it
+      return null; // workerd is gone (killed with the process group)
     }
+  }
+  async bucketKeys() {
+    this.tick();
+    return (await this.listKeys()) ?? [];
   }
   async deleteObject(_bucket: string, key: string) {
     this.tick();
@@ -107,34 +111,41 @@ export class FakeAccount implements Account {
   async deleteBucket(name: string) {
     this.tick();
     if (!this.buckets.has(name)) return { ok: false, detail: "not found" };
-    if ((await this.bucketKeys()).length) return { ok: false, detail: "bucket not empty" };
+    const keys = await this.listKeys();
+    if (keys?.length) return { ok: false, detail: "bucket not empty" };
     this.buckets.delete(name);
-    return { ok: true, detail: "deleted" };
+    // Unlisted: Miniflare keeps R2 in memory, so its objects went with workerd. Said so, not reported as checked.
+    return { ok: true, detail: keys ? "deleted" : "deleted (Miniflare gone: its in-memory objects went with it, emptiness not listed)" };
   }
   async uploadWorker(name: string, source: string, o: { bucket: string; benchToken: string }) {
     this.tick();
     if (!this.buckets.has(o.bucket)) throw new Error(`fake: no bucket ${o.bucket}`);
     const { Miniflare, convertV4MiniflareOptions } = (await import(require.resolve("miniflare"))) as { Miniflare: new (o: unknown) => Mf; convertV4MiniflareOptions: (o: unknown) => unknown };
     await this.mf?.dispose();
+    this.mf = null; // a failed upload below leaves no disposed instance behind
     // Miniflare installs exit hooks on SIGINT/SIGTERM that exit at once; the script's own handler (teardown first)
     // must stay the only one, as in the real run, so the listeners Miniflare adds are removed again.
     const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
     const before = Object.fromEntries(signals.map((s) => [s, new Set(process.listeners(s))]));
     // Miniflare 5 takes a new config shape; the v4 options are converted by Miniflare itself (as packages/cli/src/local.ts).
-    this.mf = new Miniflare(convertV4MiniflareOptions({
-      workers: [
-        {
-          name,
-          modules: [{ type: "ESModule", path: "rr1.js", contents: source }],
-          compatibilityDate: "2026-10-01",
-          durableObjects: { TARGET: { className: "Target", useSQLite: true } },
-          r2Buckets: { BUCKET: o.bucket },
-          bindings: { BENCH_TOKEN: o.benchToken, RR1_LOCAL: "1" },
-        },
-      ],
-    }));
-    this.url = (await this.mf.ready).toString().replace(/\/$/, "");
-    for (const s of signals) for (const l of process.listeners(s)) if (!before[s]!.has(l)) process.off(s, l as () => void);
+    try {
+      this.mf = new Miniflare(convertV4MiniflareOptions({
+        workers: [
+          {
+            name,
+            modules: [{ type: "ESModule", path: "rr1.js", contents: source }],
+            compatibilityDate: "2026-10-01",
+            durableObjects: { TARGET: { className: "Target", useSQLite: true } },
+            r2Buckets: { BUCKET: o.bucket },
+            bindings: { BENCH_TOKEN: o.benchToken, RR1_LOCAL: "1" },
+          },
+        ],
+      }));
+      this.url = (await this.mf.ready).toString().replace(/\/$/, "");
+    } finally {
+      // Also when Miniflare fails to start: its listeners never outlive this call.
+      for (const s of signals) for (const l of process.listeners(s)) if (!before[s]!.has(l)) process.off(s, l as () => void);
+    }
     this.scripts.add(name);
     if (!this.namespaces.some((n) => n.script === name)) this.namespaces.push({ id: `ns-${++this.seq}`, name: "Target", script: name });
   }
@@ -154,6 +165,8 @@ export class FakeAccount implements Account {
     if (!this.scripts.has(name)) return { ok: false, detail: "not found" };
     if (this.domains.some((d) => d.service === name)) return { ok: false, detail: "fake: a Custom Domain still points at it" };
     this.scripts.delete(name);
+    // As on Cloudflare: the real runs listed the account's DO namespaces back at their total right after deleting
+    // the Worker (17 before and after every run), so its namespace goes with it and teardown needs no step for it.
     for (let i = this.namespaces.length - 1; i >= 0; i--) if (this.namespaces[i]!.script === name) this.namespaces.splice(i, 1);
     // The bucket's objects outlive the script on Cloudflare; the fake keeps Miniflare up until dispose() for them.
     return { ok: true, detail: "deleted" };
