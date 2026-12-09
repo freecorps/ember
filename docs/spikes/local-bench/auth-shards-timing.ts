@@ -133,7 +133,18 @@ try {
   }
   // Warm-up outside the samples: every shard's isolate and every path once more.
   const CLASSES = N === 1 ? (["here", "unknown"] as const) : (["here", "elsewhere", "unknown"] as const);
-  for (let i = 0; i < 30; i++) await (await signIn(classes[CLASSES[i % CLASSES.length]!][i % USERS]!, "wrong-password-0")).arrayBuffer();
+  // A sign-in that throws (a reset connection, a restarted workerd), on its send or while its body is read, answers
+  // `undefined`: counted as a failure, never the end of the run.
+  const attempt = async (email: string): Promise<number | undefined> => {
+    try {
+      const res = await signIn(email, "wrong-password-0");
+      await res.arrayBuffer();
+      return res.status;
+    } catch {
+      return undefined;
+    }
+  };
+  for (let i = 0; i < 30; i++) if ((await attempt(classes[CLASSES[i % CLASSES.length]!][i % USERS]!)) === undefined) failed++;
   const order = CLASSES.flatMap((c) => Array.from({ length: SAMPLES }, (_, i) => ({ c, i })));
   for (let i = order.length - 1; i > 0; i--) {
     const j = Math.floor(rand() * (i + 1));
@@ -143,13 +154,12 @@ try {
   for (const { c, i } of order) {
     const email = classes[c][i % USERS]!;
     const t = performance.now();
-    const res = await signIn(email, "wrong-password-0");
-    await res.arrayBuffer();
+    const status = await attempt(email);
     const dt = performance.now() - t;
-    if (res.status !== 401) failed++;
+    if (status !== 401) failed++;
     else ms[c].push(dt);
   }
-  say(`auth-shards timing ${new Date().toISOString()}: N = ${N}, ${USERS} users per registered class, ${SAMPLES} wrong-password sign-ins per class, interleaved; ${failed} not 401`);
+  say(`auth-shards timing ${new Date().toISOString()}: N = ${N}, ${USERS} users per registered class, ${SAMPLES} wrong-password sign-ins per class, interleaved; ${failed} not 401 (an error or another status, warm-up included)`);
   for (const c of CLASSES) {
     const xs = ms[c];
     say(`  ${c.padEnd(9)} n ${xs.length}  p25 ${q(xs, 0.25).toFixed(2)}  median ${q(xs, 0.5).toFixed(2)}  p75 ${q(xs, 0.75).toFixed(2)}  p95 ${q(xs, 0.95).toFixed(2)} ms`);

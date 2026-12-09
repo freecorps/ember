@@ -58,10 +58,17 @@ async function load(op: (i: number) => Promise<Response>): Promise<{ windows: nu
     Array.from({ length: C }, async () => {
       while (performance.now() < end) {
         const t = performance.now();
-        // A request that throws (a reset connection, a restarted workerd) is a failure counted as `error`, never the
-        // end of the run: the windows measured so far are kept.
+        // A request that throws (a reset connection, a restarted workerd), on its send or while its body is read, is a
+        // failure counted as `error`, never the end of the run: the windows measured so far are kept.
         const status = await op(i++).then(
-          async (res) => (await res.arrayBuffer(), res.status),
+          async (res) => {
+            try {
+              await res.arrayBuffer();
+              return res.status;
+            } catch {
+              return "error";
+            }
+          },
           () => "error",
         );
         const done = performance.now();
