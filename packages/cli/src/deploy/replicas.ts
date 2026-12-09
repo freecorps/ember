@@ -105,6 +105,25 @@ export async function readReplicasLayout(exec: (sql: string, ...p: unknown[]) =>
   }
 }
 
+/**
+ * The step of an `ember replicas migrate` that has not finished (`environments.rep_migrate`), null when none is on record
+ * or it ended (`done`, `aborted`). Read by the deploy: after `--unlock`, a migration's resume may have committed the
+ * layout in `global:main` without the registry knowing (its `rep_layout` write comes after the resume's answer).
+ */
+export async function readUnfinishedMigration(exec: (sql: string, ...p: unknown[]) => Promise<Array<Record<string, unknown>>>, project: string, env: string): Promise<string | null> {
+  let raw: unknown;
+  try {
+    raw = (await exec("SELECT rep_migrate FROM environments WHERE project = ? AND env = ?", project, env))[0]?.rep_migrate;
+  } catch (e) {
+    if (/no such column: rep_migrate/.test((e as Error).message)) return null;
+    throw e;
+  }
+  if (typeof raw !== "string") return null;
+  const step = (JSON.parse(raw) as { step?: unknown }).step;
+  if (step === "done" || step === "aborted") return null;
+  return typeof step === "string" ? step : "unknown";
+}
+
 /** `deployments.replicated` over this environment's recorded deploys (`ReplicasFacts.previous`). */
 export async function readPreviousReplicated(exec: (sql: string, ...p: unknown[]) => Promise<Array<Record<string, unknown>>>, project: string, env: string, workerExists: boolean): Promise<boolean | null> {
   let rows: Array<Record<string, unknown>>;

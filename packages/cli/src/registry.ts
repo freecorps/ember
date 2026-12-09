@@ -155,12 +155,15 @@ export class D1Registry implements ProjectRegistry {
 
   async recordDeploy(d: DeployRecord): Promise<void> {
     const now = this.now();
+    // The floor first (§11.2): a deploy that carried `pull` records it before its row, so a failure between the two
+    // leaves the registry erring on `pull`, never a recorded replicated deploy with no layout (which reads as push).
+    if (d.replicasLayout === "pull") await this.exec("UPDATE environments SET rep_layout = 'pull' WHERE project = ? AND env = ?", d.project, d.env);
     await this.exec(
       "INSERT INTO deployments (project, env, worker, version_id, schema_version, url, message, strategy, at, bundle_hash, replicated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       d.project, d.env, d.worker, d.versionId, d.schemaVersion, d.url, d.message ?? null, d.strategy ?? null, now, d.bundleHash ?? null, d.replicated === undefined ? null : d.replicated ? 1 : 0,
     );
     await this.exec(
-      `UPDATE environments SET url = COALESCE(?, url), schema_version = ?, version_id = ?, updated_at = ?${d.replicasLayout === "pull" ? ", rep_layout = 'pull'" : ""} WHERE project = ? AND env = ?`,
+      "UPDATE environments SET url = COALESCE(?, url), schema_version = ?, version_id = ?, updated_at = ? WHERE project = ? AND env = ?",
       d.url, d.schemaVersion, d.versionId, now, d.project, d.env,
     );
     await this.exec("UPDATE projects SET updated_at = ? WHERE name = ?", now, d.project);

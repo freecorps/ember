@@ -183,6 +183,42 @@ describe("the layout floor (§11.2) and the reserved names", () => {
     await expect(w.run(p, { prebuilt: bundle({ layout: null }) })).rejects.toThrow(ReplicasFloorError);
   });
 
+  it("a commit the registry missed (deploys recorded with replicated tables, no rep_layout): global:main's status is the floor (Gitar r4853751211)", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, { prebuilt: bundle({ layout: null }) }); // push: `deployments.replicated` = 1, no rep_layout
+    expect(w.replicatedCol()).toEqual([1]);
+    // `ember replicas migrate`'s resume committed `pub_layout`, and its `rep_layout` write never landed.
+    w.status.body = { enabled: true, publish: { layout: "pull" } };
+    const uploads = w.uploads();
+    await expect(w.run(p, { prebuilt: bundle({ layout: null }) })).rejects.toThrow(/predates it \(no pull support\).*nothing was uploaded/);
+    expect(w.uploads()).toBe(uploads);
+    const r = await w.run(p);
+    expect(r.replicas).toMatchObject({ layout: "pull", reason: "committed (global:main reports it)", bucket: BUCKET });
+    expect(sorted(w.replicaBindings())).toEqual(PULL);
+    expect(w.envRow()).toEqual({ rep_layout: "pull" }); // recorded now: the next deploy asks global:main nothing
+    const reads = w.status.reads;
+    await w.run(p);
+    expect(w.status.reads).toBe(reads);
+  });
+
+  it("an ember replicas migrate left unfinished (its lock broken with --unlock) refuses an ordinary deploy; done or aborted does not", async () => {
+    for (const [step, refused] of [["verified", true], ["deployed", true], ["aborting", true], ["aborted", false], ["done", false]] as const) {
+      const w = world();
+      const p = repo();
+      await w.run(p, { prebuilt: bundle({ layout: null }) });
+      w.sql("UPDATE environments SET rep_migrate = ? WHERE project = 'chat' AND env = 'prod'", JSON.stringify({ step }));
+      const uploads = w.uploads();
+      if (refused) {
+        await expect(w.run(p), step).rejects.toThrow(new RegExp(`ember replicas migrate did not finish \\(step ${step}\\).*nothing was uploaded`));
+        expect(w.uploads(), step).toBe(uploads);
+      } else {
+        expect((await w.run(p)).replicas, step).toMatchObject({ layout: null, reason: "push" });
+        expect(w.uploads(), step).toBe(uploads + 1);
+      }
+    }
+  });
+
   it("ember.json vars may not name EMBER_REPLICAS or EMBER_REPLICAS_LAYOUT", async () => {
     const w = world();
     for (const name of ["EMBER_REPLICAS", "EMBER_REPLICAS_LAYOUT"]) {

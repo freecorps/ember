@@ -1852,6 +1852,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       bucket && (this.replicasLayout !== null || layoutCommitted(this.driver))
         ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, graceMs: t.graceMs, debounceMs: t.debounceMs, maxRows: t.maxRows, beforeHeadPut: t.beforeHeadPut ? async () => t.beforeHeadPut?.() : undefined })
         : null;
+    // The floor broken (§11.2): a committed layout deployed without the bucket publishes nothing, and push's targets are
+    // gone. `ember deploy` refuses this; a Worker uploaded by other means says so on every boot of global:main.
+    if (!bucket && layoutCommitted(this.driver)) console.error("ember: replicated tables: global:main committed the pull layout, but this Worker has no EMBER_REPLICAS binding: replicated writes reach no shard; deploy with `ember deploy` (the layout floor, docs/design/replicated-snapshots.md §11.2)");
     return this.publisherMemo;
   }
 

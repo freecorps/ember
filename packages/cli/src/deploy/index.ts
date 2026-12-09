@@ -29,7 +29,7 @@ export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
 import { E2eeCoverageError, e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
 import { claimsVersionWarnings, getSessionLines } from "./claims.ts";
 import { checkCredentialUrl } from "../secure-url.ts";
-import { decideReplicasLayout, ensureReplicasBucket, isReplicasReserved, readPreviousReplicated, readReplicasLayout, readReplicasStatus, replicasBucketName, type ReplicasDecision } from "./replicas.ts";
+import { decideReplicasLayout, ensureReplicasBucket, isReplicasReserved, readPreviousReplicated, readReplicasLayout, readReplicasStatus, readUnfinishedMigration, replicasBucketName, ReplicasFloorError, type ReplicasDecision } from "./replicas.ts";
 
 export * from "./plan.ts";
 export { waitForShards, MigrationRefusedError, type WaitOptions, type ShardStatus } from "./wait.ts";
@@ -740,8 +740,13 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     const registryLayout = rexec ? await readReplicasLayout(rexec, c.project, env.name) : null;
     if (schemaReplicated || opts.replicas || registryLayout) {
       const previous = rexec ? await readPreviousReplicated(rexec, c.project, env.name, current.exists) : current.exists ? null : false;
-      // global:main's status: only when the registry cannot tell (an existing Worker), with a token and a URL.
-      const statusUrl = current.exists && (previous === null || !rexec) && adminToken ? (opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain())) : null;
+      // The floor (§11.2) when the registry may lag global:main: an `ember replicas migrate` left unfinished (its lock
+      // broken with --unlock) may have committed the layout before recording it, so an ordinary deploy waits for it.
+      const unfinished = rexec && !opts.replicas && registryLayout !== "pull" ? await readUnfinishedMigration(rexec, c.project, env.name) : null;
+      if (unfinished) throw new ReplicasFloorError(`${env.name}: ember replicas migrate did not finish (step ${unfinished}): finish it with \`ember replicas migrate --env ${env.name} --yes\` or undo it with \`--abort --yes\` before deploying; nothing was uploaded`);
+      // global:main's status on an existing Worker unless the registry records the committed layout or that no deploy
+      // had replicated tables: it reports a commit the registry missed (the floor) and tells an older CLI's deploys.
+      const statusUrl = current.exists && registryLayout !== "pull" && (previous !== false || !rexec) && adminToken ? (opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain())) : null;
       const status = statusUrl && adminToken ? await readReplicasStatus({ url: statusUrl, adminToken, env: env.name, ...(opts.fetch ? { fetch: opts.fetch } : {}) }) : null;
       replicas = decideReplicasLayout({ schemaReplicated, registryLayout, runtimeSupports: (build.replicasLayout ?? 0) >= 1, ...(opts.replicas ? { migrate: { layout: opts.replicas.layout } } : {}), previous, status, workerExists: current.exists }, env.name);
       if (replicas.layout) {
