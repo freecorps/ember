@@ -10,8 +10,9 @@
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { importPlaceKey, place } from "../src/routing.ts";
+import { importPlaceKey, place, taggedRandom } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
+import type { RemoteOp } from "../src/shards/router.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { GOOGLE_APIS, google, interceptFetch } from "./plugins/fakes.ts";
 import { ORIGIN, rnd, worker } from "./helpers.ts";
@@ -25,12 +26,16 @@ const sql = <T = Record<string, unknown>>(k: number, q: string, ...params: unkno
 const eventually = (check: () => Promise<void>) => vi.waitFor(check, { timeout: 5000, interval: 50 });
 
 const dirOf = async (kind: string, key: string) => (await place(await importPlaceKey(SHARDS_PLACE_KEY), `${kind}:${key}`)) % N;
-/** A value from `make` whose directory shard for `kind` is `d`. */
-async function drawAt(kind: string, d: number, make: () => string, key = (v: string) => v): Promise<string> {
-  for (;;) {
-    const v = make();
+/**
+ * The first of `make(0)`, `make(1)`, … whose directory shard for `kind` is `d`: deterministic (the place key is fixed),
+ * and bounded, so a changed key, N or `place` fails here instead of hanging the run.
+ */
+async function drawAt(kind: string, d: number, make: (i: number) => string, key = (v: string) => v): Promise<string> {
+  for (let i = 0; i < 256; i++) {
+    const v = make(i);
     if ((await dirOf(kind, key(v))) === d) return v;
   }
+  throw new Error(`router.test: no ${kind} among 256 candidates has its directory shard at ${d} (check SHARDS_PLACE_KEY and N)`);
 }
 const accountKey = (sub: string) => `google\u001f${sub}`;
 
@@ -89,8 +94,8 @@ describe("the adapter router on 4 Auth shards (#217 c3a)", () => {
     const H = 1;
     const X = 2;
     // A Google user created on H: its email and account keys are reserved by H's own transaction (D = H for both).
-    const email = await drawAt("email", H, () => `oauth-${rnd()}@router.test`);
-    const sub = await drawAt("account", H, () => `g-${rnd()}`, accountKey);
+    const email = await drawAt("email", H, (i) => `oauth-${i}@router.test`);
+    const sub = await drawAt("account", H, (i) => `g-oauth-${i}`, accountKey);
     const who = { sub, email, name: "OAuth" };
     const first = new Browser();
     expect((await first.google(H, H, who)).status).toBe(302);
@@ -113,8 +118,8 @@ describe("the adapter router on 4 Auth shards (#217 c3a)", () => {
     const H = 1;
     const X = 2;
     const D = 3;
-    const email = `rb33-${rnd()}@router.test`;
-    const sub = await drawAt("account", D, () => `g-${rnd()}`, accountKey);
+    const email = "rb33@router.test";
+    const sub = await drawAt("account", D, (i) => `g-rb33-${i}`, accountKey);
     const signUp = await new Browser().req(H, "/api/auth/sign-up/email", { email, password: "password-123456", name: "RB" });
     expect(signUp.status).toBe(200);
     const { user } = (await signUp.json()) as { user: { id: string } };
@@ -144,5 +149,16 @@ describe("the adapter router on 4 Auth shards (#217 c3a)", () => {
     expect(await count(H, "session", `"userId" = ?`, user.id)).toBe(3);
     expect(await count(0, "session", `"userId" = ?`, user.id)).toBe(0);
     expect((await again.session())?.user.id).toBe(user.id);
+  });
+
+  it("Auth.remote answers errors as data: an operation that throws on its shard, and one routed to the wrong shard", async () => {
+    const byId = (model: string, id: string): RemoteOp => ({ op: "findOne", args: { model, modelKey: "user", where: [{ field: "id", value: id, operator: "eq", connector: "AND" }] } });
+    // Routes to shard 1 (the id's tag) and throws there: the inner adapter has no such table.
+    expect(await stub(1).remote(byId("no_such_table", taggedRandom(1)))).toEqual({ ok: false, error: { kind: "error", message: expect.stringContaining("no_such_table") } });
+    // Routes to shard 2, sent to shard 1: refused there, as data.
+    expect(await stub(1).remote(byId("user", taggedRandom(2)))).toEqual({
+      ok: false,
+      error: { kind: "ember", code: "AuthNotRoutable", message: expect.stringContaining("reached Auth shard 1: its id names shard 2") },
+    });
   });
 });

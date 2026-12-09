@@ -116,7 +116,7 @@ import { createPlacement } from "./shards/placement.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
-import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
+import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
@@ -710,9 +710,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async remote(m: RemoteOp): Promise<RemoteAnswer> {
       const router = this.#adapterRouter;
       if (!router) return { ok: false, error: { kind: "ember", code: AUTH_NOT_ROUTABLE, message: `${AUTH_NOT_ROUTABLE}: remote reached an object that is no Auth shard` } };
-      // The factory builds the adapter (and the router's base methods) as Better Auth's context resolves.
-      await bounded(() => this.auth.$context);
-      return bounded(() => router.serve(m));
+      // Errors are data on every path (the caller reads a `RemoteAnswer`): `serve` answers its own, and a context that
+      // fails to resolve (the factory builds the router's base methods as it does) is this shard being unavailable.
+      try {
+        await bounded(() => this.auth.$context);
+        return await bounded(() => router.serve(m));
+      } catch (e) {
+        return { ok: false, error: { kind: "ember", code: AUTH_REMOTE_UNAVAILABLE, message: `${AUTH_REMOTE_UNAVAILABLE}: Auth shard ${this.#shard} could not serve ${m.op}: ${e instanceof Error ? e.message : String(e)}` } };
+      }
     }
 
     /**
