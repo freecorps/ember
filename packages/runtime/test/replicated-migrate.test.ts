@@ -1,0 +1,286 @@
+// `ember replicas migrate` against a real runtime (#220 slice 3, docs/design/replicated-snapshots.md §11.3, D-73), in
+// the `replicas` project (vitest.config.ts) with Miniflare's R2 as `EMBER_REPLICAS`: an environment on push (no
+// `EMBER_REPLICAS_LAYOUT`) walks the runtime side of the steps through the admin endpoints the CLI drives: the pause
+// (step 3), the deploy with `migrating` (step 4: the publisher runs beside push, its heads unmarked), the verify (step 5)
+// and the resume (step 6: the commit, a marked head, the pause cleared). The test knob `replicasTest.layout` stands in
+// for the var the CLI's deploys set; a deploy restarts every object (`evictDurableObject`). Also the two edges D-73
+// names: an abort before step 6 (targets ignore unmarked heads, push keeps delivering every row) and a restore of
+// global:main to before step 6 after the commit (the boot re-commits pull and clears the pause). The CLI's side
+// (preconditions, record, crash and resume): packages/cli/test/replicas-migrate.test.ts.
+import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { defineSchema, defineShard, defineTable, mutation, query, v, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
+import { setEmberConfig } from "../src/config.ts";
+import { HEAD_KEY, replicasTest, type Head, type Publisher } from "../src/replicated-publish.ts";
+import { resetPullHeads, STALENESS_MS } from "../src/replicated-pull.ts";
+import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
+import { appWithoutScreens } from "./components-app.ts";
+import { sleep } from "./helpers.ts";
+import { config } from "./worker.ts";
+
+const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
+type Doc = Record<string, unknown> & { _id: string };
+type Db = { insert(t: string, d: Record<string, unknown>): string; patch(id: string, d: Record<string, unknown>): void; query(t: string): { collect(): Doc[] }; replicaStatus(t: string): ReplicaStatus };
+const db = (ctx: QueryCtx | MutationCtx) => ctx.db as unknown as Db;
+const cfg: EmberConfig = {
+  ...base,
+  app: appWithoutScreens,
+  schema: defineSchema({
+    shards: { team: defineShard({ key: v.string() }) },
+    tables: { rates: defineTable({ base: v.string(), rate: v.number() }).replicated(), notes: defineTable({ body: v.string() }) },
+  }),
+  functions: {
+    t: {
+      setRate: mutation({
+        args: { base: v.string(), rate: v.number() },
+        handler: (ctx: MutationCtx, a: { base: string; rate: number }) => {
+          const cur = db(ctx).query("rates").collect().find((r) => r.base === a.base);
+          if (cur) db(ctx).patch(cur._id, { rate: a.rate });
+          else db(ctx).insert("rates", a);
+        },
+      }),
+      note: mutation({ args: { body: v.string() }, handler: (ctx: MutationCtx, a: { body: string }) => db(ctx).insert("notes", a) }),
+      rates: query({ handler: (ctx: QueryCtx) => db(ctx).query("rates").collect().map((r) => `${String(r.base)}=${String(r.rate)}`).sort() }),
+      notes: query({ handler: (ctx: QueryCtx) => db(ctx).query("notes").collect().length }),
+    },
+  },
+};
+
+let worker: ReturnType<typeof createEmberWorker>;
+const stub = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
+const gm = () => stub("global:main");
+let n = 0;
+const target = () => `team:mig-${Date.now()}-${n++}`;
+let fake = Date.now() + 86_400_000;
+
+type Out = { ok: boolean; value?: unknown; error?: { code: string; message: string; data?: Record<string, unknown> } };
+const write = async (fn: string, args: unknown): Promise<Out> => (await gm().mutation("global:main", fn, args, null)) as Out;
+const q = async <T>(shard: string, fn: string): Promise<T> => {
+  const out = (await stub(shard).query(shard, fn, {}, null)) as Out;
+  expect(out.ok, JSON.stringify(out)).toBe(true);
+  return out.value as T;
+};
+async function admin(path: string, body?: unknown): Promise<{ status: number; body: Record<string, unknown> & { error?: { code: string } } }> {
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(
+    new Request(`http://ember/api/_ember/replicas/${path}`, { method: body === undefined ? "GET" : "POST", headers: { "content-type": "application/json", authorization: "Bearer admin-secret" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
+    env as never,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return { status: res.status, body: (await res.json()) as Record<string, unknown> & { error?: { code: string } } };
+}
+/** A deploy: every object restarts with the layout the deploy's var names (the knob stands in for the var). */
+async function deploy(layout: "migrating" | "pull" | null, shards: string[]): Promise<void> {
+  replicasTest.layout = layout;
+  worker = createEmberWorker(cfg);
+  for (const s of ["global:main", ...shards]) {
+    await evictDurableObject(stub(s)).catch((e: unknown) => {
+      if (!/not currently running/.test(String(e))) throw e;
+    });
+  }
+  resetPullHeads();
+}
+/** Push delivers until every target holds `want` (global:main's alarm run by the test). */
+async function pushed(shards: string[], want: string[]): Promise<void> {
+  let seen: string[][] = [];
+  for (let k = 0; k < 300; k++) {
+    await runDurableObjectAlarm(gm());
+    seen = [];
+    for (const s of shards) seen.push(await q<string[]>(s, "t:rates"));
+    if (seen.every((x) => JSON.stringify(x) === JSON.stringify(want))) return;
+    await sleep(10);
+  }
+  throw new Error(`push never delivered ${JSON.stringify(want)}: ${JSON.stringify(seen)}`);
+}
+/** global:main's publisher driven until it has published everything it holds; the head in R2. */
+async function published(): Promise<Head> {
+  let last: unknown = null;
+  for (let k = 0; k < 10; k++) {
+    last = await runInDurableObject(gm(), async (i: Shard) => {
+      const p = (i as unknown as { publisher: Publisher | null }).publisher;
+      if (!p) return { publisher: false };
+      await p.turn();
+      return { publisher: true, nextAt: p.nextAt(), lastError: p.lastError, booted: p.isBooted };
+    });
+    const l = last as { publisher: boolean; nextAt: number | null; lastError: string | null; booted: boolean };
+    if (l.publisher && l.booted && l.lastError === null && (l.nextAt === null || l.nextAt > Date.now() + 1_000)) {
+      const o = await env.EMBER_REPLICAS.get(HEAD_KEY);
+      if (o) return JSON.parse(await o.text()) as Head;
+    }
+  }
+  throw new Error(`global:main never settled: ${JSON.stringify(last)}`);
+}
+const held = (shard: string) => runInDurableObject(stub(shard), (_i: Shard, st) => st.storage.sql.exec("SELECT source, seq FROM _ember_replicas ORDER BY source").toArray());
+const meta = () => runInDurableObject(gm(), (_i: Shard, st) => st.storage.sql.exec("SELECT k, v FROM _ember_bcast_meta WHERE k IN ('pub_layout', 'rep_paused') ORDER BY k").toArray());
+
+/** A new environment on push: global:main wiped, the bucket empty, every object restarted without the layout. */
+async function pushEnvironment(): Promise<string[]> {
+  await runInDurableObject(gm(), async (_i: Shard, st) => {
+    await st.storage.deleteAlarm();
+    await st.storage.deleteAll();
+  });
+  await evictDurableObject(gm()).catch((e: unknown) => {
+    if (!/not currently running/.test(String(e))) throw e;
+  }); // its memory (tables ensured, the publisher) went with the storage
+  let page: R2Objects | null = null;
+  do {
+    page = await env.EMBER_REPLICAS.list(page?.truncated ? { cursor: page.cursor } : {});
+    if (page.objects.length) await env.EMBER_REPLICAS.delete(page.objects.map((o) => o.key));
+  } while (page.truncated);
+  const shards = [target(), target()];
+  await deploy(null, shards);
+  expect((await write("t:setRate", { base: "EUR", rate: 1 })).ok).toBe(true);
+  for (const s of shards) await q(s, "t:rates"); // the first call registers: push creates its target
+  await pushed(shards, ["EUR=1"]);
+  return shards;
+}
+
+beforeAll(() => {
+  replicasTest.debounceMs = 0;
+  replicasTest.pullNow = () => fake;
+  replicasTest.waitMs = 10_000;
+});
+beforeEach(() => {
+  fake += 10 * STALENESS_MS;
+  delete replicasTest.pushRpcs;
+});
+afterAll(async () => {
+  for (const k of Object.keys(replicasTest)) delete replicasTest[k as keyof typeof replicasTest];
+  resetPullHeads();
+  setEmberConfig(config);
+  await evictDurableObject(gm()).catch(() => undefined);
+});
+
+describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
+  it("push → pause → migrating → verify → resume: every target switches to the lineage; the pause refused only replicated writes", async () => {
+    const shards = await pushEnvironment();
+    expect((await admin("migration")).body).toMatchObject({ ok: true, layout: "push", bound: true, paused: null, lineage: null, targets: 2, groups: [{ rows: 1 }] });
+    // Before step 4 there is no publisher to verify or resume with.
+    expect(await admin("migration/verify", {})).toMatchObject({ status: 409, body: { error: { code: "not_bound" } } });
+    expect(await admin("migration", { resume: true })).toMatchObject({ status: 409, body: { error: { code: "not_bound" } } });
+    expect((await admin("migration", { pause: true, lineage: [1, "x"] })).status).toBe(400);
+
+    // Step 3: the pause. Replicated writes are refused (Unavailable, maintenance); other writes and every read go on.
+    const paused = await admin("migration", { pause: true });
+    expect(paused.body).toMatchObject({ ok: true, paused: { at: expect.any(Number), refused: 0 } });
+    expect((await admin("migration", { pause: true })).body).toEqual(paused.body); // idempotent: the first pause's time
+    const refused = await write("t:setRate", { base: "USD", rate: 2 });
+    expect(refused).toMatchObject({ ok: false, error: { code: "Unavailable", data: { reason: "maintenance", retryAfterMs: 30_000 } } });
+    expect((await write("t:note", { body: "kept" })).ok).toBe(true);
+    expect(await q<number>("global:main", "t:notes")).toBe(1);
+    // In one group-commit batch: the note commits, the replicated write alone is refused (each item runs alone).
+    const batch = await runInDurableObject(gm(), (i: Shard) => Promise.all([i.mutation("global:main", "t:note", { body: "batched" }, null), i.mutation("global:main", "t:setRate", { base: "CHF", rate: 5 }, null)]));
+    expect(batch[0]).toMatchObject({ ok: true });
+    expect(batch[1]).toMatchObject({ ok: false, error: { code: "Unavailable", data: { reason: "maintenance" } } });
+    expect(await q<number>("global:main", "t:notes")).toBe(2);
+    expect(await q<string[]>("global:main", "t:rates")).toEqual(["EUR=1"]);
+    for (const s of shards) expect(await q<string[]>(s, "t:rates")).toEqual(["EUR=1"]);
+
+    // Step 4: the deploy with the binding and `migrating`. The publisher snapshots; its head is unmarked, so targets
+    // keep push's copy (they act only on a marked head); the pause survives the deploy (durable).
+    await deploy("migrating", shards);
+    const h0 = await published();
+    expect(h0.layout).toBeUndefined();
+    expect((await write("t:setRate", { base: "USD", rate: 2 })).error?.code).toBe("Unavailable");
+    fake += STALENESS_MS;
+    for (const s of shards) {
+      expect(await q<string[]>(s, "t:rates")).toEqual(["EUR=1"]);
+      expect(await held(s)).toEqual([{ source: "global:main", seq: expect.any(Number) }]);
+    }
+    // Refused commit attempts: the single write, the batch and its replicated item alone, the write after the deploy.
+    expect((await admin("migration")).body).toMatchObject({ layout: "migrating", paused: { refused: 4 }, lineage: h0.tl });
+
+    // Step 5: the verify, per group, source against R2.
+    const ver = await admin("migration/verify", {});
+    expect(ver.body).toMatchObject({ ok: true, layout: "migrating", ready: true, lineage: h0.tl, match: true });
+    const groups = ver.body.groups as Array<{ source: { rows: number; hash: string }; r2: { rows: number; hash: string } | null; match: boolean }>;
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.r2).toEqual(groups[0]!.source);
+    expect(groups[0]!.source.rows).toBe(1);
+
+    // Step 6: the resume with the verified lineage; another lineage is refused.
+    expect(await admin("migration", { resume: true, lineage: [h0.tl[0] + 7, h0.tl[1]] })).toMatchObject({ status: 409, body: { error: { code: "lineage_changed" } } });
+    const resumed = await admin("migration", { resume: true, lineage: h0.tl });
+    expect(resumed.body).toMatchObject({ ok: true, layout: "pull", lineage: h0.tl, paused: { at: (paused.body.paused as { at: number }).at, refused: 4 }, resumedAt: expect.any(Number) });
+    expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
+    const h1 = JSON.parse(await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text()) as Head;
+    expect(h1).toMatchObject({ layout: "pull", tl: h0.tl });
+    // A committed layout refuses another pause and the abort.
+    expect(await admin("migration", { pause: true })).toMatchObject({ status: 409, body: { error: { code: "layout_committed" } } });
+    expect(await admin("migration", { abort: true })).toMatchObject({ status: 409, body: { error: { code: "layout_committed" } } });
+
+    // Replicated writes again, published, never pushed; every target switches to the lineage and pulls.
+    replicasTest.pushRpcs = 0;
+    expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
+    const h2 = await published();
+    fake += STALENESS_MS;
+    for (const s of shards) {
+      expect(await q<string[]>(s, "t:rates")).toEqual(["EUR=1", "USD=2"]);
+      expect(await held(s)).toEqual([
+        { source: "global:main", seq: expect.any(Number) },
+        { source: "global:main#pull", seq: Object.values(h2.groups)[0]!.seq },
+      ]);
+    }
+    for (let k = 0; k < 3; k++) await runDurableObjectAlarm(gm());
+    expect(replicasTest.pushRpcs).toBe(0);
+    // Push's rows are gone (paged deletion in the alarm); the status shows no target.
+    expect((await admin("migration")).body).toMatchObject({ layout: "pull", paused: null, targets: 0 });
+    // Admin resync in the pull layout: `{ all }` snapshots every group in the same lineage; `{ shard }` is not supported.
+    const all = await (async () => {
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(new Request("http://ember/api/_ember/replicas/resync", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer admin-secret" }, body: JSON.stringify({ all: true, source: "global:main" }) }), env as never, ctx);
+      await waitOnExecutionContext(ctx);
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    })();
+    expect(all.status).toBe(200);
+    const h3 = await published();
+    expect(h3.tl).toEqual(h2.tl);
+    expect(Object.values(h3.groups)[0]!.base).toBeGreaterThan(Object.values(h2.groups)[0]!.base);
+  });
+
+  it("abort before step 6: targets ignore the unmarked heads, push keeps delivering every row, nothing is collected", async () => {
+    const shards = await pushEnvironment();
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    await deploy("migrating", shards);
+    const h0 = await published();
+    expect(h0.layout).toBeUndefined();
+    expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true });
+    const aborted = await admin("migration", { abort: true });
+    expect(aborted.body).toMatchObject({ ok: true, paused: { refused: 0 }, resumedAt: expect.any(Number) });
+    expect(await meta()).toEqual([]);
+    // Writes go on, published unmarked beside push; push delivers them (the publisher has booted: its fence is done).
+    expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
+    expect((await write("t:setRate", { base: "EUR", rate: 3 })).ok).toBe(true);
+    await published();
+    await pushed(shards, ["EUR=3", "USD=2"]);
+    fake += STALENESS_MS;
+    for (const s of shards) expect((await held(s)).map((r) => r.source)).toEqual(["global:main"]); // never pulled
+    expect(JSON.parse(await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text())).not.toHaveProperty("layout");
+    // Back on push (the CLI's abort deploys without the layout): targets unchanged, push still delivers.
+    await deploy(null, shards);
+    expect((await write("t:setRate", { base: "GBP", rate: 4 })).ok).toBe(true);
+    await pushed(shards, ["EUR=3", "GBP=4", "USD=2"]);
+  });
+
+  it("a restore of global:main to before step 6, after the commit: the boot finds a marked head, re-commits pull, clears the pause", async () => {
+    const shards = await pushEnvironment();
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    await deploy("migrating", shards);
+    const h0 = await published();
+    expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull" });
+    // The restored database: as before step 6 (no commit, the pause set), the object restarted.
+    await runInDurableObject(gm(), (_i: Shard, st) => {
+      st.storage.sql.exec("DELETE FROM _ember_bcast_meta WHERE k = 'pub_layout'");
+      st.storage.sql.exec("INSERT INTO _ember_bcast_meta (k, v) VALUES ('rep_paused', ?)", JSON.stringify({ at: 1, refused: 0 }));
+    });
+    await deploy("migrating", shards);
+    await published(); // the boot check reads the marked head: the forward witness (D-73)
+    expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
+    expect((await write("t:setRate", { base: "USD", rate: 2 })).ok).toBe(true);
+    const h = await published();
+    expect(h).toMatchObject({ layout: "pull", tl: h0.tl });
+    fake += STALENESS_MS;
+    for (const s of shards) expect(await q<string[]>(s, "t:rates")).toEqual(["EUR=1", "USD=2"]);
+  });
+});
