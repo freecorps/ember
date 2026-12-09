@@ -2839,15 +2839,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * RPC (to `global:main`) `legacyHas` (catalog §7.2, W22; slice 7a′2): which of `shards` (at most
    * {@link LEGACY_HAS_MAX}) the legacy catalog holds, the point lookup that lets `POST auth/revoke` cut a derived shard
-   * only once it exists. Refused like `legacyPage` once the catalog moved (W5).
+   * only once it exists. Once the catalog moved (W5) it answers `{ moved: true }` as data (the caller's "holds none"),
+   * not an error a caller would have to recognize by its text.
    */
-  async legacyHas(shards: string[]): Promise<string[]> {
+  async legacyHas(shards: string[]): Promise<{ shards: string[] } | { moved: true }> {
+    if (!Array.isArray(shards) || shards.length > LEGACY_HAS_MAX || !shards.every((s) => typeof s === "string")) throw new EmberError("InvalidArgument", `legacyHas takes at most ${LEGACY_HAS_MAX} shard names`);
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
-    this.assertCatalogHere();
-    if (!Array.isArray(shards) || shards.length > LEGACY_HAS_MAX || !shards.every((s) => typeof s === "string")) throw new EmberError("InvalidArgument", `legacyHas takes at most ${LEGACY_HAS_MAX} shard names`);
+    if (this.catalogMoved) return { moved: true };
     ensureBroadcastTables(this.driver);
-    return this.driver.exec(`SELECT shard FROM ${DIRECTORY_TABLE} WHERE shard IN (SELECT value FROM json_each(?)) ORDER BY shard`, JSON.stringify(shards)).rows.map((r) => String(r.shard));
+    return { shards: this.driver.exec(`SELECT shard FROM ${DIRECTORY_TABLE} WHERE shard IN (SELECT value FROM json_each(?)) ORDER BY shard`, JSON.stringify(shards)).rows.map((r) => String(r.shard)) };
   }
 
   /**
@@ -3565,10 +3566,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async reportCatalog(force: boolean): Promise<void> {
     if (!this.env.EMBER_REGISTRY) return;
     if (!this.d1Catalog()) {
-      // The `buckets` layout: no D1 write. The last write is still persisted here, which the bucket report carries
-      // (`reportData`). `catalog_due` is left as it is: a report owed to D1 stays owed if the layout ever goes back to
-      // `global` (`migrate --abort`), and nothing re-arms the tick for it here (`maintenance`).
-      if (this.lastWrite !== null) this.setMeta("last_write", String(this.lastWrite));
+      // The `buckets` layout: no D1 write. The last write is still persisted here (when it moved), which the bucket
+      // report carries (`reportData`). A forced report stays owed (`catalog_due`, never cleared here): if the layout
+      // goes back to `global` (`migrate --abort`) the shard reports then; nothing re-arms the tick for it meanwhile.
+      if (this.lastWrite !== null && this.getMeta("last_write") !== String(this.lastWrite)) this.setMeta("last_write", String(this.lastWrite));
+      if (force && this.getMeta("catalog_due") === null) this.setMeta("catalog_due", "1");
       return;
     }
     if (!this.shardName) {

@@ -96,7 +96,9 @@ describe("#218's criterion: D1 writes per hour ≤ N + kinds, 0 per-shard upsert
     for (let h = 0; h < 3; h++) {
       await resetWrites();
       for (const s of names) await write(s);
-      for (const s of names) await tick(s);
+      // global:main too (7a2-1): active every hour, its own D1 upsert would show here.
+      expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: "global:main" })).status).toBe(200);
+      for (const s of [...names, "global:main"]) await tick(s);
       clock += HOUR;
       for (const b of buckets) await runDurableObjectAlarm(bucket(b));
       await runDurableObjectAlarm(root());
@@ -112,15 +114,15 @@ describe("#218's criterion: D1 writes per hour ≤ N + kinds, 0 per-shard upsert
       expect(hour.aggregates + hour.sentinels).toBeLessThanOrEqual(N + kinds.length);
     }
     expect(perHour.reduce((a, h) => a + h.sentinels, 0)).toBeLessThanOrEqual(kinds.length);
-    // No registry row for any of these shards; each one's last write stays in its meta, for its bucket report.
-    const rows = await db().prepare("SELECT shard FROM shards WHERE project = 'test' AND env = 'test' AND (shard LIKE ? OR shard LIKE ?) AND shard NOT LIKE '% %'").bind(`${kinds[0]}:%`, `${kinds[1]}:%`).all();
+    // No registry row for any of these shards, nor global:main; each one's last write stays in its meta, for its bucket report.
+    const rows = await db().prepare("SELECT shard FROM shards WHERE project = 'test' AND env = 'test' AND (shard LIKE ? OR shard LIKE ? OR shard = 'global:main') AND shard NOT LIKE '% %'").bind(`${kinds[0]}:%`, `${kinds[1]}:%`).all();
     expect(rows.results).toEqual([]);
     expect((await meta(names[0]!, "last_write")).last_write).not.toBeNull();
     // Idle for two hours: no D1 write at all.
     await resetWrites();
     clock += 2 * HOUR;
     for (const b of buckets) await runDurableObjectAlarm(bucket(b));
-    for (const s of names) await tick(s);
+    for (const s of [...names, "global:main"]) await tick(s);
     expect(await writes()).toEqual([]);
   });
 
@@ -171,20 +173,39 @@ describe("derived revoke targets in the `buckets` layout (§7.2, W22)", () => {
     for (const s of [`org:o1-${id}`, `org:o2-${id}`, `inbox:${ana}@x.test`]) expect(pick).not.toContain(s);
     const r = await revoke({ userId: ana, shards: pick });
     const value = r.value;
-    expect({ derived: value.derived, underived: value.underived, failed: value.failed, unresolved: value.unresolved, lossy: value.lossy }).toEqual({
+    expect({ derived: value.derived, underived: value.underived, uncataloged: value.uncataloged, failed: value.failed, unresolved: value.unresolved, lossy: value.lossy }).toEqual({
       derived: { org: 3, inbox: 1, persona: 0 },
       underived: ["plan", "sess"],
+      uncataloged: { org: 1 },
       failed: [`org:ahead-${id}`],
       unresolved: undefined,
       lossy: undefined,
     });
     expect(value.sockets).toBe(3);
     for (const c of mine) await c.waitFor(is("authExpired"));
-    await sleep(50);
+    // A query round trip: frames on one socket are ordered, so a cut sent before its answer would be in by now.
+    plan.send({ t: "q", qid: 999, fn: "messages:list", args: { channel: "c" } });
+    await plan.waitFor((f) => f.t === "qres" && f.qid === 999);
     expect(plan.frames.some((f) => f.t === "authExpired")).toBe(false);
     // `org:never` does not exist: its bucket holds no row after the revocation either.
     const b = bucketOf(`org:never-${id}`, N);
     expect(await (bucket(b) as unknown as { dirGet(a: unknown): Promise<unknown> }).dirGet({ b, shard: `org:never-${id}` })).toEqual({ ok: true, row: null });
     for (const c of [...mine, plan]) c.close();
+  });
+
+  it("once the catalog moved (W5), global:main answers `moved` as data: a candidate no bucket holds is absent, never unresolved", async () => {
+    const id = crypto.randomUUID().slice(0, 8);
+    (config.auth as { admin?: unknown }).admin = {
+      users: async () => ({ users: [], total: 0, next: null }),
+      sessions: async () => [],
+      revoke: async () => ({ revoked: 1, claims: { org: [`gone-${id}`] } }),
+    };
+    const gm = byName("global:main");
+    await runInDurableObject(gm, (_i: Shard, state) => void state.storage.sql.exec("UPDATE _ember_rt_meta SET v = v || '+catalog' WHERE k = 'rt_schema' AND v NOT LIKE '%+catalog'"));
+    await evictDurableObject(gm);
+    expect(await (gm as unknown as { legacyHas(s: string[]): Promise<unknown> }).legacyHas([`org:gone-${id}`])).toEqual({ moved: true });
+    const { value } = await revoke({ userId: `ana-${id}` });
+    expect(value).toMatchObject({ shards: 0, derived: { org: 0 }, uncataloged: { org: 1 } });
+    expect(value).not.toHaveProperty("unresolved");
   });
 });
