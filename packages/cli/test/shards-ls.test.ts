@@ -20,7 +20,7 @@ const LIVE: Live[] = [
 ];
 
 /** The Worker's admin endpoints: capabilities (a layout, features) and `GET /shards` pages of `page` rows. */
-function worker(o: { layout?: "buckets" | "global"; features?: string[]; caps?: number; shards?: number; lossy?: boolean; page?: number } = {}) {
+function worker(o: { layout?: "buckets" | "global"; features?: string[]; caps?: number; shards?: number; lossy?: boolean; page?: number; stray?: Live } = {}) {
   const seen: string[] = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -38,7 +38,8 @@ function worker(o: { layout?: "buckets" | "global"; features?: string[]; caps?: 
       const after = url.searchParams.get("cursor") ?? "";
       const rest = LIVE.filter((r) => r.shard > after);
       const n = o.page ?? 1000;
-      const rows = rest.slice(0, n).map((r) => ({ ...r, kind: r.shard.split(":")[0], key: r.shard.split(":")[1], registeredAt: 1 }));
+      // `stray`: a row of a kind sorting before the cursor at the head of the page (a runtime answering more than asked).
+      const rows = [...(o.stray ? [o.stray] : []), ...rest.slice(0, n)].map((r) => ({ ...r, kind: r.shard.split(":")[0], key: r.shard.split(":")[1], registeredAt: 1 }));
       return json({ ok: true, shards: rows, next: rest.length > n ? rows.at(-1)!.shard : null, ...(o.lossy ? { lossy: true } : {}) });
     }
     return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
@@ -70,10 +71,13 @@ describe("ember shards ls (slice 7a′2)", () => {
     expect(text).toMatch(/5 shards, .*~$/);
   });
 
-  it("--kind reads that kind's rows only, from just before its first name", async () => {
-    const w = worker({ layout: "buckets" });
-    expect((await list(w.admin, "org")).shards.map((s) => s.shard)).toEqual(["org:a", "org:new", "org:old"]);
+  it("--kind reads that kind's rows only, from just before its first name; never another kind's row, live or registry", async () => {
+    const w = worker({ layout: "buckets", stray: { shard: "inbox:x", schemaVersion: null, dbSize: null, lastWrite: null, reportedAt: null } });
+    // The registry read unfiltered: shardListing itself keeps the kind (Mira, #386).
+    const l = await shardListing({ registry: async () => [...REGISTRY, row("room:r2")], admin: w.admin, kind: "org" });
+    expect(l.shards.map((s) => s.shard)).toEqual(["org:a", "org:new", "org:old"]);
     expect(w.seen.find((p) => p.startsWith("/api/_ember/shards"))).toContain(`cursor=${encodeURIComponent("org:")}`);
+    for (const admin of [null, worker({ layout: "global" }).admin]) expect((await shardListing({ registry: async () => [...REGISTRY, row("room:r2")], admin, kind: "room" })).shards.map((s) => s.shard)).toEqual(["room:r2"]);
   });
 
   it("lossy: the rows and a note that the listing may miss shards", async () => {
@@ -105,5 +109,17 @@ describe("ember shards ls (slice 7a′2)", () => {
       expect(w.seen).toEqual(["/api/_ember/capabilities"]);
     }
     expect(formatShardListing({ shards: [] })).toBe(formatShardList([]));
+  });
+
+  it("the registry records `buckets` but the runtime says `global` or has no capabilities: the labeled snapshot, never the frozen rows unlabeled (review A, A-m5)", async () => {
+    for (const w of [worker({ layout: "global" }), worker({ features: [] })]) {
+      const l = await shardListing({ registry: async () => REGISTRY, registryLayout: async () => "buckets", admin: w.admin });
+      expect(l.snapshot).toMatch(/registry records the buckets layout but the runtime reports none/);
+      expect(l.shards.every((s) => s.source === "registry")).toBe(true);
+    }
+    // A registry that records `global` (or cannot say): today's listing.
+    for (const registryLayout of [async () => "global" as const, async () => Promise.reject(new Error("D1 down"))]) {
+      expect((await shardListing({ registry: async () => REGISTRY, registryLayout, admin: worker({ layout: "global" }).admin })).snapshot).toBeUndefined();
+    }
   });
 });

@@ -68,7 +68,8 @@ async function capabilities(t: AdminTarget): Promise<{ features: string[]; layou
 async function liveRows(t: AdminTarget, kind: string | undefined): Promise<{ rows: LiveRow[]; lossy: boolean }> {
   const rows: LiveRow[] = [];
   let lossy = false;
-  // One kind: from just before its first name, until a row of another kind (names sort by kind first).
+  // One kind: from just before its first name, until a row past its range (names sort by kind first, in code points:
+  // `<kind>:` precedes every one of its names, and a row of another kind sorts either before it, skipped, or after it).
   let cursor: string | null = kind ? `${kind}:` : null;
   for (let pages = 0; pages < 100_000; pages++) {
     const q = ["kinds=all", "fields=report", "lossy=ok", ...(cursor ? [`cursor=${encodeURIComponent(cursor)}`] : [])].join("&");
@@ -78,7 +79,10 @@ async function liveRows(t: AdminTarget, kind: string | undefined): Promise<{ row
     for (const x of body.shards as Array<Record<string, unknown>>) {
       const shard = str(x.shard);
       if (shard === null) continue;
-      if (kind && !shard.startsWith(`${kind}:`)) return { rows, lossy };
+      if (kind && !shard.startsWith(`${kind}:`)) {
+        if (compareCodePoints(shard, `${kind}:`) < 0) continue;
+        return { rows, lossy };
+      }
       rows.push({ shard, kind: str(x.kind) ?? shard.slice(0, shard.indexOf(":")), key: str(x.key) ?? shard.slice(shard.indexOf(":") + 1), schemaVersion: str(x.schemaVersion), dbSize: num(x.dbSize), lastWrite: num(x.lastWrite), reportedAt: num(x.reportedAt) });
     }
     if (body.next === null || body.next === undefined) return { rows, lossy };
@@ -95,11 +99,12 @@ const marked = (s: Omit<ListedShard, "approx" | "source">): ListedShard => {
 const maxOf = (a: number | null, b: number | null) => (a === null ? b : b === null ? a : Math.max(a, b));
 
 /**
- * `ember shards ls`'s rows: `registry` reads the registry's rows (sentinels dropped, catalog §7.3), `admin` is the
- * environment's Worker with the admin token (null: none given, so the snapshot), `kind` one kind only.
+ * `ember shards ls`'s rows: `registry` reads the registry's rows (sentinels dropped, catalog §7.3), `registryLayout`
+ * the layout the registry records for the environment, `admin` is the environment's Worker with the admin token (null:
+ * none given, so the snapshot), `kind` one kind only.
  */
-export async function shardListing(o: { registry: () => Promise<CatalogShard[]>; admin: (() => AdminTarget) | null; kind?: string }): Promise<ShardListing> {
-  const registry = (await o.registry()).filter((s) => isShardName(s.shard));
+export async function shardListing(o: { registry: () => Promise<CatalogShard[]>; registryLayout?: () => Promise<"buckets" | "global" | null>; admin: (() => AdminTarget) | null; kind?: string }): Promise<ShardListing> {
+  const registry = (await o.registry()).filter((s) => isShardName(s.shard) && (!o.kind || s.kind === o.kind));
   const snapshot = (why: string): ShardListing => ({ shards: registry.map((s) => ({ ...s, source: "registry" as const })), snapshot: why });
   if (!o.admin) return snapshot("no admin token: set EMBER_ADMIN_TOKEN or pass --admin-token to list the live catalog");
   let target: AdminTarget;
@@ -110,8 +115,13 @@ export async function shardListing(o: { registry: () => Promise<CatalogShard[]>;
   } catch (e) {
     return snapshot(`the runtime could not be read: ${message(e)}`);
   }
-  // `global`: every shard upserts its registry row, so the registry is the catalog (today's listing).
-  if (caps.layout !== "buckets") return { shards: registry.map((s) => ({ ...s })) };
+  // `global`: every shard upserts its registry row, so the registry is the catalog (today's listing). Unless the
+  // registry itself records `buckets` (a URL that reaches another Worker, a runtime that does not say): never the
+  // frozen rows unlabeled (review A, A-m5).
+  if (caps.layout !== "buckets") {
+    if ((await o.registryLayout?.().catch(() => null)) === "buckets") return snapshot("the registry records the buckets layout but the runtime reports none: check --env and the Worker's URL");
+    return { shards: registry.map((s) => ({ ...s })) };
+  }
   if (!caps.features.includes(REPORT_FEATURE) || !caps.features.includes(KINDS_ALL_FEATURE)) return snapshot(`the runtime predates ${REPORT_FEATURE} (admin level 33): deploy a newer runtime to list the live catalog`);
   let live: { rows: LiveRow[]; lossy: boolean };
   try {

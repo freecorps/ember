@@ -39,7 +39,8 @@ import { exportEmber, importEmber } from "./export.ts";
 import { keysStatus, rotateKeys, type RotateKind } from "./keys.ts";
 import { filesOrphans, parseDuration } from "./files.ts";
 import { destroy } from "./destroy.ts";
-import { catalogShards, CatalogUnavailableError, formatShardReport, inspectShard } from "./shards.ts";
+import { catalogShards, formatShardReport, inspectShard } from "./shards.ts";
+import { readDirectoryEnv } from "./directory-registry.ts";
 import { formatShardListing, LOSSY_NOTE, shardListing, snapshotLabel, type ShardListing } from "./shards-ls.ts";
 import { directoryStatus, formatDirectoryStatus } from "./directory.ts";
 import { checkEnvArgs, DEV_VARS_FILE, envGet, envList, envRm, envSet, loadDevVars, readSecretValue, type EnvTarget } from "./env.ts";
@@ -912,20 +913,18 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const kind = "kind" in values && typeof values.kind === "string" && values.kind ? values.kind : undefined;
         const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
         let listing: ShardListing;
+        let opened: ReturnType<typeof D1Registry.open> | null = null;
+        const open = () => (opened ??= D1Registry.open(accountClient(project, undefined, env.name), registryName(values.registry), { create: false, ddl: false }));
         try {
           // A bucketed environment's registry rows are a snapshot (catalog §7.2): with the admin token, the live catalog.
           listing = await shardListing({
-            registry: () =>
-              catalogShards(() => D1Registry.open(accountClient(project, undefined, env.name), registryName(values.registry), { create: false, ddl: false }), project.config.project, env.name, {
-                registry: registryName(values.registry),
-                ...(kind ? { kind } : {}),
-              }),
+            registry: () => catalogShards(open, project.config.project, env.name, { registry: registryName(values.registry), ...(kind ? { kind } : {}) }),
+            registryLayout: async () => (await readDirectoryEnv(async (sql, ...p) => (await open()).exec(sql, ...p), project.config.project, env.name))?.layout ?? null,
             admin: adminToken ? () => ({ url: resolveBaseUrl(project, { env: env.name }), adminToken, headers: { "x-ember-env": env.name } }) : null,
             ...(kind ? { kind } : {}),
           });
         } catch (e) {
-          if (!(e instanceof CatalogUnavailableError)) throw e;
-          console.error(`ember shards ls: ${e.message}`);
+          console.error(`ember shards ls: ${(e as Error)?.message ?? String(e)}`);
           return 1;
         }
         if (values.json) {
