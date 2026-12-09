@@ -53,6 +53,8 @@ describe("auth key status (admin)", () => {
       sessions: 0,
       reconfirmRate: 0,
       beyondSupportedScale: false,
+      // #217 Q12: the Auth DO issues grant bodies (no plugin's init turns it off here).
+      getSession: { on: true },
     });
   });
 

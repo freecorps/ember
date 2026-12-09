@@ -36,6 +36,8 @@ const refreshStatus = (grantKey: "ok" | "unreadable", wrappedUnder: number | nul
   sessions: 0,
   reconfirmRate: 0,
   beyondSupportedScale: false,
+  // #217 Q12 off in these objects (`feedSwitch.getSession` false): no grant body, and no boot reason.
+  getSession: { on: false },
 });
 const grantRow = async (stub: DurableObjectStub) =>
   runInDurableObject(stub, (_i, state) => {
