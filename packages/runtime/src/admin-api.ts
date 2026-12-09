@@ -15,6 +15,7 @@ import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirGenOf, dirLayoutOf, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogPage, type CatalogRange } from "./directory-reader.ts";
+import { deriveRevokeTargets, eachLimited, fromAuthKinds, knownClaims, LegacyMoved, REVOKE_IN_FLIGHT, type RevokeCatalog } from "./revoke-targets.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
@@ -22,7 +23,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 33;
+export const ADMIN_API_LEVEL = 34;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -181,6 +182,11 @@ export const ADMIN_FEATURES = [
   // `dbSize`, `lastWrite`, `reportedAt`; null where none was applied, and always null in the `global` layout, whose
   // reports are the registry's) (catalog §6.2, §15 row 39)
   "shards-report",
+  // level 34 (#218 slice 7a′2): `POST auth/revoke` also cuts the shards it derives per `fromAuth` kind from the Auth
+  // DO's claims (memberships for `org`, the user row's `email` and `name`), each only once the catalog holds it, in
+  // both layouts; the answer gains `derived` (per kind, the shards found), `underived` (the kinds whose claim the Auth
+  // DO cannot know), and `failed`, `unresolved` and `lossy` when they apply (catalog §7.2, K19, W22, §15 row 40)
+  "auth-revoke-derived",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -1304,6 +1310,32 @@ async function revokeSocketsEndpoint(request: Request, deps: AdminDeps): Promise
   return deps.json({ ok: true, value: { sockets, shards: unique.length, ...(failed.length ? { failed } : {}) } });
 }
 
+/** `POST auth/revoke`'s catalog lookups (catalog §7.2): the layout this Worker knows, read as `GET shards` reads it. */
+function revokeCatalog(deps: AdminDeps): RevokeCatalog {
+  const layout = dirLayoutOf(deps.env);
+  return {
+    layout,
+    async legacy(shards) {
+      try {
+        return await (deps.stub(REPLICATED_SOURCE) as unknown as { legacyHas(s: string[]): Promise<string[]> }).legacyHas(shards);
+      } catch (e) {
+        if (/shard catalog (moved into|was retired into) the bucketed directory/.test(String((e as Error)?.message ?? e))) throw new LegacyMoved();
+        throw e;
+      }
+    },
+    async bucket(b, shard) {
+      const r = await (dirStub(deps.env, b) as unknown as { dirGet(a: { b: number; shard: string }): Promise<DirAnswer<{ row: unknown }>> }).dirGet({ b, shard });
+      if (!r.ok) throw new Error(`bucket ${b} refused dirGet: ${r.code} (${r.reason})`);
+      return r.row !== null;
+    },
+    async lossy(grp) {
+      const occ = await (rootStub(deps.env) as unknown as { dirOccupancy(a: unknown): Promise<DirOccupancyAnswer> }).dirOccupancy({ p: DIR_PROTOCOL, record: { layout: "buckets", n: layout!.n, incarnation: layout!.incarnation }, ns: "shards", grp, losses: true });
+      if (!occ.ok) throw new Error(`the directory root refused: ${occ.code} (${occ.reason})`);
+      return occ.lossy === true;
+    },
+  };
+}
+
 async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
   try {
     const b = parse(await request.text());
@@ -1615,9 +1647,37 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
       // Every session: by subject, which is this user whatever the delete found.
       const match = sessionId ? ({ claim: "sid", value: sessionId } as const) : { subject: userId };
       const cut = sessionId ? r.revoked > 0 : true;
+      if (!cut) return deps.json({ ok: true, value: { revoked: r.revoked, sockets: 0, shards: shards.length } });
+      // Level 34 (`auth-revoke-derived`, catalog §7.2, W22): the caller's shards plus the ones the runtime derives
+      // from the Auth DO's claims and finds in the catalog, so the fan-out reaches every shard it can derive whatever
+      // list a dashboard sends. A shard that cannot be reached is reported (`failed`), never dropped in silence.
+      const budget = invocationBudget();
+      const d = await deriveRevokeTargets({ kinds: fromAuthKinds(functionListing(deps.config)), claims: knownClaims(r.claims), valid: deps.validShard, catalog: revokeCatalog(deps), budget });
+      const targets = [...new Set([...shards, ...d.shards])];
       let sockets = 0;
-      if (cut) for (const s of shards) sockets += (await deps.revokeSockets(s, match).catch(() => ({ sockets: 0 }))).sockets;
-      return deps.json({ ok: true, value: { revoked: r.revoked, sockets, shards: shards.length } });
+      const failed: string[] = [];
+      await eachLimited(targets, REVOKE_IN_FLIGHT, async (s) => {
+        if (!budget.take()) return void failed.push(s);
+        try {
+          const n = (await deps.revokeSockets(s, match)).sockets; // read after the await: concurrent cuts all count
+          sockets += n;
+        } catch {
+          failed.push(s);
+        }
+      });
+      return deps.json({
+        ok: true,
+        value: {
+          revoked: r.revoked,
+          sockets,
+          shards: targets.length,
+          derived: d.derived,
+          underived: d.underived,
+          ...(failed.length ? { failed: failed.sort() } : {}),
+          ...(d.unresolved.length ? { unresolved: d.unresolved } : {}),
+          ...(d.lossy ? { lossy: true } : {}),
+        },
+      });
     }
   } catch (e) {
     return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);

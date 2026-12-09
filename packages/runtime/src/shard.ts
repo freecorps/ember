@@ -139,6 +139,7 @@ import { reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
 import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
 import { parse, stableStringify, stringify } from "./wire.ts";
+import { LEGACY_HAS_MAX } from "./revoke-targets.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
@@ -2836,6 +2837,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
+   * RPC (to `global:main`) `legacyHas` (catalog §7.2, W22; slice 7a′2): which of `shards` (at most
+   * {@link LEGACY_HAS_MAX}) the legacy catalog holds, the point lookup that lets `POST auth/revoke` cut a derived shard
+   * only once it exists. Refused like `legacyPage` once the catalog moved (W5).
+   */
+  async legacyHas(shards: string[]): Promise<string[]> {
+    this.setShardName(REPLICATED_SOURCE);
+    this.assertNotAhead();
+    this.assertCatalogHere();
+    if (!Array.isArray(shards) || shards.length > LEGACY_HAS_MAX || !shards.every((s) => typeof s === "string")) throw new EmberError("InvalidArgument", `legacyHas takes at most ${LEGACY_HAS_MAX} shard names`);
+    ensureBroadcastTables(this.driver);
+    return this.driver.exec(`SELECT shard FROM ${DIRECTORY_TABLE} WHERE shard IN (SELECT value FROM json_each(?)) ORDER BY shard`, JSON.stringify(shards)).rows.map((r) => String(r.shard));
+  }
+
+  /**
    * W5 (docs/design/catalog.md §9.2): once slice 4b2′'s `open` writes the marker (`"<n>+catalog"`), `global:main`'s
    * legacy table is a partial catalog that no longer grows, so a runtime refuses to serve it or to add to it. App traffic
    * is served. Kept for that `open`; nothing in this runtime writes the marker.
@@ -3537,9 +3552,25 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     );
   }
 
+  /**
+   * Whether this shard upserts its row into the registry's D1 `shards` table. Not in the `buckets` layout (catalog
+   * §7.1, slice 7a′2: the #218 bound "D1 writes per hour ≤ N + kinds"): the bucket holds the row and its report, and
+   * the bucket's hourly aggregate is the environment's only per-bucket D1 write. A `global` environment is unchanged.
+   */
+  private d1Catalog(): boolean {
+    return !!this.env.EMBER_REGISTRY && this.bucketLayout() === null;
+  }
+
   /** Upsert this shard into the registry catalog (after a migration, and hourly from maintenance). */
   private async reportCatalog(force: boolean): Promise<void> {
     if (!this.env.EMBER_REGISTRY) return;
+    if (!this.d1Catalog()) {
+      // The `buckets` layout: no D1 write. The last write is still persisted here, which the bucket report carries
+      // (`reportData`). `catalog_due` is left as it is: a report owed to D1 stays owed if the layout ever goes back to
+      // `global` (`migrate --abort`), and nothing re-arms the tick for it here (`maintenance`).
+      if (this.lastWrite !== null) this.setMeta("last_write", String(this.lastWrite));
+      return;
+    }
     if (!this.shardName) {
       if (force) this.setMeta("catalog_due", "1");
       return;
@@ -5518,7 +5549,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       await this.reportCatalog(false);
       // The size tick (catalog §7.1): a bucket report when the size doubled or quartered, at most once a day.
       if (this.reportsLive() && this.reports.sizeTick(this.ctx.storage.sql.databaseSize, dirNow())) await this.sendDirReport();
-    } else if (this.env.EMBER_REGISTRY && this.getMeta("catalog_due") !== null) {
+    } else if (this.getMeta("catalog_due") !== null && this.d1Catalog()) {
       await this.reportCatalog(false);
       // Failed again: retried by a tick an hour later (one that finds nothing committed records no bookmark either).
       if (this.getMeta("catalog_due") !== null && this.getMeta("next_maint") === null) {
@@ -7229,6 +7260,7 @@ export const SHARD_ENTRY_POINTS = [
   "dirMigrationStatus",
   "shardDirectory",
   "legacyPage",
+  "legacyHas",
   "replicaResync",
   "replicaStatus",
   "replicaMigration",
