@@ -1,0 +1,227 @@
+// `ember deploy` and `.replicated()` tables' pull layout (#220 slice 3, docs/design/replicated-snapshots.md §11, D-73
+// Q3): a new environment (no replicated table deployed yet) gets the R2 bucket, the `EMBER_REPLICAS` binding and
+// `EMBER_REPLICAS_LAYOUT=pull`, and the registry records the layout; a re-deploy changes nothing; an environment that
+// already runs replicated tables on push stays on push with the note to run `ember replicas migrate`; the layout floor
+// refuses a runtime without the layout (registry or global:main's status); no R2: a warning and push. Against the fake
+// Cloudflare account (versions as the API keeps them) and its node:sqlite D1.
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import { projectFrom, validateConfig, type EmberConfigFile, type Project } from "../src/config.ts";
+import { decideReplicasLayout, deploy, ReplicasFloorError, type DeployOptions, type ReplicasFacts } from "../src/deploy/index.ts";
+import { destroy } from "../src/destroy.ts";
+import { DirectoryLock, type RegistryExec } from "../src/directory-registry.ts";
+import { fakeAccount } from "./fake-account.ts";
+import { TMP } from "./helpers.ts";
+
+const root = join(TMP, `replicas-deploy-${process.pid}`);
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+let n = 0;
+function repo(extra: Partial<EmberConfigFile> = {}): Project {
+  const dir = join(root, `p${n++}`);
+  mkdirSync(dir, { recursive: true });
+  const config = validateConfig({ project: "chat", compatibilityDate: "2026-10-01", environments: { prod: {} }, ...extra });
+  writeFileSync(join(dir, "ember.json"), JSON.stringify(config, null, 2));
+  return projectFrom(dir, config);
+}
+
+const CODE = "export default { fetch() { return new Response('ok') } }";
+const W = "ember-chat-prod";
+const BASE = `https://${W}.acme.workers.dev`;
+const BUCKET = "ember-chat-prod-replicas";
+const rates = { name: "rates", fields: {}, indexes: [], replicated: {} };
+/** A prebuilt input: `replicated` puts a `.replicated()` table in its schema; `layout` is the runtime's marker. */
+const bundle = (o: { replicated?: boolean; layout?: number | null; sha?: string } = {}): NonNullable<DeployOptions["prebuilt"]> => ({
+  build: { code: CODE, entry: "entry.mjs", outFile: "index.js", bytes: CODE.length, sha256: o.sha ?? "f".repeat(64), auth: null, replicasLayout: o.layout === undefined ? 1 : o.layout },
+  hasCrons: false,
+  schemaVersion: "a".repeat(64),
+  schema: { tables: o.replicated === false ? {} : { rates } } as never,
+});
+
+function world() {
+  const cf = fakeAccount({ namespaces: true, versions: true });
+  /** global:main's answer to `GET /api/_ember/replicas?source=global:main` (null: 503). */
+  const status = { body: null as Record<string, unknown> | null, reads: 0 };
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.origin !== BASE) return cf.fetchImpl(input, init);
+    if (url.pathname === "/api/_ember/replicas") {
+      status.reads++;
+      return status.body ? Response.json({ ok: true, sources: { "global:main": status.body } }) : new Response("{}", { status: 503 });
+    }
+    return new Response("{}", { status: 503 });
+  }) as typeof fetch;
+  const db = () => [...cf.dbs.values()][0]!.db;
+  const sql = (q: string, ...p: Array<string | number | null>) => db().prepare(q).all(...p) as Array<Record<string, unknown>>;
+  const exec: RegistryExec = async (q, ...p) => sql(q, ...(p as Array<string | number | null>));
+  const lines: string[] = [];
+  const run = (project: Project, extra: Partial<DeployOptions> = {}) => deploy(project, { env: "prod", token: "t", accountId: "acc", fetch: fetchImpl, sleep: async () => {}, adminToken: "admin", prebuilt: bundle(), log: (l) => lines.push(l), ...extra });
+  const lastUpload = () => cf.calls.findLast((c) => c.metadata)!.metadata.bindings as Array<{ type: string; name: string; text?: string; bucket_name?: string }>;
+  const replicaBindings = () => lastUpload().filter((b) => b.name.startsWith("EMBER_REPLICAS"));
+  const uploads = () => cf.calls.filter((c) => c.metadata).length;
+  const bucketPosts = () => cf.calls.filter((c) => c.method === "POST" && c.path === "/r2/buckets").length;
+  const envRow = () => sql("SELECT rep_layout FROM environments WHERE project = 'chat' AND env = 'prod'")[0]!;
+  const replicatedCol = () => sql("SELECT replicated FROM deployments WHERE project = 'chat' AND env = 'prod' ORDER BY id").map((r) => r.replicated);
+  return { cf, status, sql, exec, lines, run, lastUpload, replicaBindings, uploads, bucketPosts, envRow, replicatedCol, fetchImpl };
+}
+const PULL = [
+  { type: "r2_bucket", name: "EMBER_REPLICAS", bucket_name: BUCKET },
+  { type: "plain_text", name: "EMBER_REPLICAS_LAYOUT", text: "pull" },
+];
+const sorted = (b: Array<{ name: string; type: string }>) => [...b].sort((x, y) => x.name.localeCompare(y.name));
+
+describe("ember deploy: a new environment starts in the pull layout", () => {
+  it("a first deploy with .replicated() tables provisions and binds the bucket and records the layout; a re-deploy is a no-op", async () => {
+    const w = world();
+    const p = repo();
+    const r = await w.run(p);
+    expect(r.replicas).toMatchObject({ layout: "pull", bucket: BUCKET, created: true, reason: "new environment (no replicated table deployed: registry)" });
+    expect(w.cf.r2.buckets.has(BUCKET)).toBe(true);
+    expect(sorted(w.replicaBindings())).toEqual(PULL);
+    expect(w.envRow()).toEqual({ rep_layout: "pull" });
+    expect(w.replicatedCol()).toEqual([1]);
+    expect(w.lines.join("\n")).toMatch(/replicas: pull layout .*bucket ember-chat-prod-replicas \(created\)/);
+    expect(w.lines.join("\n")).toMatch(/rates is \.replicated\(\) to every shard \(pull layout\): each write costs one publish/);
+    // Re-deploy: the bucket is found (no creation), the same bindings, the same layout.
+    const before = w.bucketPosts();
+    const again = await w.run(p);
+    expect(again.replicas).toMatchObject({ layout: "pull", created: false, reason: "committed (registry)" });
+    expect(w.bucketPosts()).toBe(before);
+    expect(sorted(w.replicaBindings())).toEqual(PULL);
+    expect(w.status.reads).toBe(0); // the registry told: global:main was never asked
+    // `ember destroy` deletes the bucket with the Worker.
+    const out = await destroy(p, { env: "prod", yes: true, token: "t", accountId: "acc", fetch: w.fetchImpl, sleep: async () => {}, log: () => {} });
+    expect(out.deleted).toContain(`bucket ${BUCKET}`);
+    expect(w.cf.r2.buckets.has(BUCKET)).toBe(false);
+  });
+
+  it("an environment whose deploys never had .replicated() tables adding one is new: pull", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, { prebuilt: bundle({ replicated: false }) });
+    expect(w.replicaBindings()).toEqual([]);
+    expect(w.bucketPosts()).toBe(0);
+    expect(w.replicatedCol()).toEqual([0]);
+    const r = await w.run(p);
+    expect(r.replicas).toMatchObject({ layout: "pull", created: true });
+    expect(sorted(w.replicaBindings())).toEqual(PULL);
+  });
+
+  it("an environment already running .replicated() tables on push stays on push, with the migrate note; no bucket", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, { prebuilt: bundle({ layout: null }) }); // an older runtime: push
+    expect(w.replicaBindings()).toEqual([]);
+    expect(w.lines.join("\n")).toMatch(/the bundled runtime predates the pull layout/);
+    w.lines.length = 0;
+    const r = await w.run(p);
+    expect(r.replicas).toMatchObject({ layout: null, reason: "push" });
+    expect(w.replicaBindings()).toEqual([]);
+    expect(w.bucketPosts()).toBe(0);
+    expect(w.envRow()).toEqual({ rep_layout: null });
+    expect(w.lines.join("\n")).toMatch(/stay on push in prod; move them to the pull layout with `ember replicas migrate --env prod --yes`/);
+    expect(w.lines.join("\n")).toMatch(/costs 0 deliveries/); // push's cost note
+  });
+
+  it("deploys an older CLI recorded (replicated unknown): global:main's status decides; unreadable on an existing Worker: push", async () => {
+    for (const [answer, layout] of [[{ enabled: false }, "pull"], [{ enabled: true }, null], [null, null]] as const) {
+      const w = world();
+      const p = repo();
+      await w.run(p, { prebuilt: bundle({ replicated: false }) });
+      w.sql("UPDATE deployments SET replicated = NULL");
+      w.status.body = answer;
+      const r = await w.run(p);
+      expect(r.replicas?.layout, JSON.stringify(answer)).toBe(layout);
+      expect(w.status.reads).toBe(1);
+      if (answer === null) expect(r.replicas?.note).toMatch(/could not be told/);
+    }
+  });
+
+  it("no R2 on the account: a warning, and push (no binding); the next deploy with R2 stays push (the note)", async () => {
+    const w = world();
+    w.cf.r2.disabled = true;
+    const p = repo();
+    const r = await w.run(p);
+    expect(r.replicas).toMatchObject({ layout: null, reason: "push (no R2)" });
+    expect(w.replicaBindings()).toEqual([]);
+    expect(w.envRow()).toEqual({ rep_layout: null });
+    expect(w.lines.join("\n")).toMatch(/warning: R2 is not available to this token .*stay on push; enable R2 and run `ember replicas migrate --env prod --yes`/);
+    w.cf.r2.disabled = false;
+    expect((await w.run(p)).replicas).toMatchObject({ layout: null, reason: "push" });
+  });
+
+  it("a schema without .replicated() tables binds nothing and makes no R2 call", async () => {
+    const w = world();
+    const r = await w.run(repo(), { prebuilt: bundle({ replicated: false }) });
+    expect(r.replicas).toBeUndefined();
+    expect(w.cf.calls.some((c) => c.path.startsWith("/r2/"))).toBe(false);
+  });
+});
+
+describe("the layout floor (§11.2) and the reserved names", () => {
+  it("refuses a runtime without the layout once the environment committed it (registry), before anything is uploaded", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p);
+    const uploads = w.uploads();
+    await expect(w.run(p, { prebuilt: bundle({ layout: null }) })).rejects.toThrow(ReplicasFloorError);
+    await expect(w.run(p, { prebuilt: bundle({ layout: null }) })).rejects.toThrow(/predates it \(no pull support\).*nothing was uploaded/);
+    expect(w.uploads()).toBe(uploads);
+    // The floor holds even when the schema dropped its replicated tables: the binding stays.
+    const r = await w.run(p, { prebuilt: bundle({ replicated: false }) });
+    expect(r.replicas).toMatchObject({ layout: "pull" });
+    expect(sorted(w.replicaBindings())).toEqual(PULL);
+  });
+
+  it("global:main reporting publish.layout pull refuses it too when the registry did not record the layout", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, { prebuilt: bundle({ replicated: false }) });
+    w.sql("UPDATE deployments SET replicated = NULL");
+    w.status.body = { enabled: true, publish: { layout: "pull" } };
+    await expect(w.run(p, { prebuilt: bundle({ layout: null }) })).rejects.toThrow(ReplicasFloorError);
+  });
+
+  it("ember.json vars may not name EMBER_REPLICAS or EMBER_REPLICAS_LAYOUT", async () => {
+    const w = world();
+    for (const name of ["EMBER_REPLICAS", "EMBER_REPLICAS_LAYOUT"]) {
+      await expect(w.run(repo({ environments: { prod: { vars: { [name]: "pull" } } } }))).rejects.toThrow(new RegExp(`${name} is a name ember deploy sets for \\.replicated\\(\\) tables`));
+    }
+  });
+
+  it("an ordinary deploy refuses while ember replicas migrate holds the registry lock", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, { prebuilt: bundle({ layout: null }) });
+    await DirectoryLock.acquire(w.exec, "chat", "prod", "replicas-migrate");
+    await expect(w.run(p)).rejects.toThrow(/replicas-migrate holds the directory lock/);
+  });
+
+  it("migrate's step-4 deploy sends `migrating` under its lock, of the deployed bundle", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, { prebuilt: bundle({ layout: null, sha: "e".repeat(64) }) });
+    const lock = await DirectoryLock.acquire(w.exec, "chat", "prod", "replicas-migrate");
+    await expect(w.run(p, { prebuilt: bundle({ sha: "e".repeat(64) }), replicas: { holder: lock.holder, bundleHash: "d".repeat(64), layout: "migrating" } })).rejects.toThrow(/is not the deployed version's/);
+    const r = await w.run(p, { prebuilt: bundle({ sha: "e".repeat(64) }), replicas: { holder: lock.holder, bundleHash: "e".repeat(64), layout: "migrating" } });
+    expect(r.replicas).toMatchObject({ layout: "migrating", reason: "ember replicas migrate, step 4", bucket: BUCKET });
+    expect(sorted(w.replicaBindings())).toEqual([PULL[0], { type: "plain_text", name: "EMBER_REPLICAS_LAYOUT", text: "migrating" }]);
+    expect(w.envRow()).toEqual({ rep_layout: null }); // only the resume commits it
+  });
+});
+
+describe("decideReplicasLayout (D-73 Q3)", () => {
+  const base: ReplicasFacts = { schemaReplicated: true, registryLayout: null, runtimeSupports: true, previous: null, status: null, workerExists: true };
+  it("decides from the registry, then global:main's status, then a Worker-creating deploy", () => {
+    expect(decideReplicasLayout({ ...base, previous: false }, "prod").layout).toBe("pull");
+    expect(decideReplicasLayout({ ...base, previous: true }, "prod").layout).toBeNull();
+    expect(decideReplicasLayout({ ...base, status: { enabled: false, layout: null } }, "prod").layout).toBe("pull");
+    expect(decideReplicasLayout({ ...base, status: { enabled: true, layout: null } }, "prod").layout).toBeNull();
+    expect(decideReplicasLayout({ ...base, workerExists: false }, "prod")).toMatchObject({ layout: "pull", reason: "new environment (a Worker-creating deploy)" });
+    expect(decideReplicasLayout({ ...base }, "prod").note).toMatch(/could not be told/);
+    expect(decideReplicasLayout({ ...base, schemaReplicated: false, previous: false }, "prod").layout).toBeNull();
+    expect(() => decideReplicasLayout({ ...base, registryLayout: "pull", migrate: { layout: "migrating" } }, "prod")).toThrow(/nothing to deploy/);
+    expect(() => decideReplicasLayout({ ...base, runtimeSupports: false, migrate: { layout: "migrating" } }, "prod")).toThrow(ReplicasFloorError);
+  });
+});

@@ -14,6 +14,8 @@ export interface LocalOptions {
   persist?: boolean;
   /** Extra plain-text vars. */
   vars?: Record<string, string>;
+  /** The replicated tables' pull layout (#220): a local `EMBER_REPLICAS` bucket and `EMBER_REPLICAS_LAYOUT=pull`, as a new environment's deploy binds them. */
+  replicas?: boolean;
   /** `manifest.components` of the composed app: component queues, `send_email` and `analytics_engine` bindings run locally too. */
   components?: Record<string, { queues?: Array<{ queue: string; binding: string }>; bindings?: Array<{ type: string; name: string } & Record<string, unknown>> }>;
   /** `ember dev --remote`: bindings proxied to real Cloudflare resources (remote.ts). */
@@ -105,8 +107,9 @@ export function miniflareOptions(project: Project, build: WorkerBuild, opts: Loc
           EMBER_AI_INDEXES: "local",
           // Files (resources.files): local R2 in proxy mode; download URLs absolute when the port is known.
           ...(c.resources?.files && opts.port ? { EMBER_PUBLIC_URL: `http://${host}:${opts.port}` } : {}),
+          ...(opts.replicas ? { EMBER_REPLICAS_LAYOUT: "pull" } : {}),
           ...opts.vars },
-        ...(c.resources?.files ? { r2Buckets: ["EMBER_FILES"] } : {}),
+        ...(c.resources?.files || opts.replicas ? { r2Buckets: [...(c.resources?.files ? ["EMBER_FILES"] : []), ...(opts.replicas ? ["EMBER_REPLICAS"] : [])] } : {}),
         ...(opts.registry ? { d1Databases: DEV_REGISTRY_D1 } : {}),
         ...componentLocal(c.project, opts.components),
         ...(opts.remote ? remoteBindingOptions(opts.remote) : {}),

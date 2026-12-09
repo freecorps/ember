@@ -23,6 +23,7 @@ import { CfClient, resolveToken } from "./deploy/cf.ts";
 import { detachQueueConsumer, findQueue, indexingQueueName, pruneAiResources } from "./deploy/ai.ts";
 import { clearAiState } from "./deploy/index.ts";
 import { filesBucketName, filesQueueName } from "./deploy/files.ts";
+import { replicasBucketName } from "./deploy/replicas.ts";
 import { deleteComponentQueues, loadComponentQueueState, saveComponentQueueState } from "./deploy/queues.ts";
 import { deleteEnvQueue, detachConsumer, envPartitionQueues } from "./deploy/partitions.ts";
 import { unlinkDashboard } from "./dashboard-link.ts";
@@ -136,6 +137,11 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
     if (b.success) deleted.push(`bucket ${bucket}`);
     else if (b.status !== 404) warnings.push(`bucket ${bucket} was kept (${b.errors.map((e) => e.message).join("; ") || b.status}): empty it, then delete it`);
   }
+  // The replicated tables' bucket (#220 slice 3), when a deploy created it: derived data, re-published from global:main.
+  const replicas = replicasBucketName(c.project, env.name);
+  const r = await client.request("DELETE", `/r2/buckets/${replicas}`);
+  if (r.success) deleted.push(`bucket ${replicas}`);
+  else if (r.status !== 404) warnings.push(`bucket ${replicas} was kept (${r.errors.map((e) => e.message).join("; ") || r.status}): empty it, then delete it`);
   for (const d of deleted) log(`  deleted ${d}`);
   for (const x of warnings) log(`  warning: ${x}`);
   return { deleted, warnings, kept };

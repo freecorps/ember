@@ -108,6 +108,11 @@ export interface MetadataInput {
    * EMBER_QUEUE_DRAINING, so the next deploy looks for them even when it manages no queue any more.
    */
   queueDraining?: string;
+  /**
+   * `.replicated()` tables' layout (deploy/replicas.ts, D-73): the R2 bucket `ember-<project>-<env>-replicas` as
+   * EMBER_REPLICAS and the var EMBER_REPLICAS_LAYOUT (`pull`, or `migrating` for `ember replicas migrate`'s step 4).
+   */
+  replicas?: "pull" | "migrating";
   /** Cloudflare account (R2 S3 endpoint for presigned URLs). */
   accountId?: string;
   /** Uploaded as `secret_text` bindings (e.g. EMBER_ADMIN_TOKEN); redacted when the plan is printed. */
@@ -172,6 +177,8 @@ const PLATFORM_BINDINGS = new Set([
   QUEUE_PARTITIONS_VAR,
   QUEUE_DRAINING_VAR,
   LOCAL_DEV_VAR,
+  "EMBER_REPLICAS",
+  "EMBER_REPLICAS_LAYOUT",
 ]);
 const PLATFORM_PREFIXES = ["EMBER_VEC__", "EMBER_AIS__"];
 
@@ -336,6 +343,10 @@ export function buildMetadata(i: MetadataInput): { metadata: WorkerMetadata; cre
   if (i.aiIndexes) bindings.push(...aiBindings(i.aiIndexes));
   if ((i.queuePartitions ?? 1) > 1) bindings.push(...partitionBindings({ partitions: i.queuePartitions!, actions: !!i.resources?.actions, indexing: !!i.aiIndexes?.queue }, i.project, i.env));
   if (i.queueDraining) bindings.push({ type: "plain_text", name: QUEUE_DRAINING_VAR, text: i.queueDraining });
+  if (i.replicas) {
+    bindings.push({ type: "r2_bucket", name: "EMBER_REPLICAS", bucket_name: `${prefix}-replicas` });
+    bindings.push({ type: "plain_text", name: "EMBER_REPLICAS_LAYOUT", text: i.replicas });
+  }
   if (i.componentBindings) bindings.push(...i.componentBindings.filter((b) => b.type !== "ai" || !bindings.some((x) => x.type === "ai")));
   const metadata: WorkerMetadata = {
     main_module: "index.js",
