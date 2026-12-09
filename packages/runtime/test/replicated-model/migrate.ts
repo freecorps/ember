@@ -10,13 +10,15 @@
 // Actors: the source S (`global:main`: its tables as a log of writes, the log's GC mark, one push row for the one
 // target, `pub_layout` and `rep_paused`, its lineage), the Worker's deployed layout var (absent = push, `migrating`
 // = step 4, `pull` = a deploy after the migration), the CLI (its steps and the abort, each one an RPC or a deploy),
-// R2's head (lineage, seq, the `layout: "pull"` marker and the rows), and one target T (a copy from push or pull).
+// R2's head (lineage, seq, the `layout: "pull"` marker and the rows; R2 may lose it once, before or after the commit),
+// and one target T (a copy from push or pull).
 // A point-in-time restore of S rolls back S's storage only: the deployed var, R2, T and the CLI's record stay.
 // What is checked:
 //   I1 (no divergence): whatever T applies by push leaves it holding exactly S's rows at that seq.
 //   I2 (convergence): from every reachable state, a fault-free schedule (the publisher, push, T's checks, and the CLI
 //       finishing what it started, or its abort; after an abort, the operator's `--abort` again; after a Worker without
-//       the bucket was deployed past the migration, the next `ember deploy`, which sends `pull`) ends with S's
+//       the bucket was deployed past the migration, the next `ember deploy`, which sends `pull`; after R2 lost a marked
+//       head and a restore brought the pause back, that deploy and the resume its warning names) ends with S's
 //       replicated writes not paused and T holding S's rows: by pull from a marked head of S's lineage once the layout
 //       is committed, by push otherwise.
 //   I5 (abort safety, §11.3): before `pub_layout` was ever written, T's copy stays push's: an abort or a crash before
@@ -75,6 +77,12 @@ export interface MSt {
   ever: boolean;
   /** A deploy without the bucket after the migration happened (bounded to one). */
   pushedBack: boolean;
+  /** The CLI's record: the lineage its last verify was of (resume sends it; `lineage_changed` when the head's is another). */
+  vtl: Tl | null;
+  /** R2 losing `head.json` left (bounded): the publisher's next CAS fails and its boot check starts a new lineage. */
+  headLosses: number;
+  /** Ghost: R2 lost a marked head (the boot check's evidence that the layout was committed). */
+  markLost: boolean;
 }
 export interface MConfig {
   name: string;
@@ -86,6 +94,8 @@ export interface MConfig {
   abort: boolean;
   /** After the migration, a Worker without the bucket may be deployed once (an older CLI, a rollback; §11.2). */
   pushBack: boolean;
+  /** Times R2 may lose `head.json` (a new lineage at the next boot check, also after the commit: Mira on #370). */
+  headLosses: number;
 }
 
 const tlEq = (a: Tl | null, b: Tl | null) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
@@ -113,6 +123,9 @@ function initial(cfg: MConfig): MSt {
     t: { src: "push", tl: null, seq: 0, rows: [] },
     ever: false,
     pushedBack: false,
+    vtl: null,
+    headLosses: cfg.headLosses,
+    markLost: false,
   };
 }
 
@@ -132,9 +145,9 @@ function boot(cfg: MConfig, st: MSt): boolean {
     st.s.committed = st.ever = true;
     st.s.paused = false;
   }
-  // The lineage (slice 1's boot check, reduced): a head of another lineage, or past what S's `pub_intent` covers (a
-  // restore rolled the intent back with the log), starts a new one.
-  if (st.head && (!tlEq(st.head.tl, st.s.tl) || st.head.seq > st.s.intent)) st.s.tl = [Math.max(st.head.tl[0], st.s.tl[0]) + 1, ++st.nonce];
+  // The lineage (slice 1's boot check, reduced): no head (R2 lost it), a head of another lineage, or one past what S's
+  // `pub_intent` covers (a restore rolled the intent back with the log), starts a new one.
+  if (!st.head || !tlEq(st.head.tl, st.s.tl) || st.head.seq > st.s.intent) st.s.tl = [Math.max(st.head?.tl[0] ?? 0, st.s.tl[0]) + 1, ++st.nonce];
   st.booted = true;
   return true;
 }
@@ -228,6 +241,10 @@ function cliForward(cfg: MConfig, st: MSt): string | null {
       // Verify: the head names S's last seq, in S's lineage, with S's rows.
       const h = st.head;
       if (!st.booted || !h || !tlEq(h.tl, s.tl) || h.seq !== s.seq || !rowsEq(h.rows, rowsAt(s.hist, s.seq))) return null;
+      // Bug 33: verify refused once the layout is committed (`layout_committed`, as pause and abort): a lineage that
+      // moved after the commit can never be verified again, and the pause, which only a verified resume clears, stays.
+      if (cfg.bugs.has(33) && s.committed) return null;
+      st.vtl = [...h.tl];
       st.cli = "verified";
       return "cli verify";
     }
@@ -243,12 +260,23 @@ function cliForward(cfg: MConfig, st: MSt): string | null {
         return "cli resume (unpause at once)";
       }
       if (!s.committed) {
+        // Resume's first check (shard.ts): the head's lineage is not the verified one: verify again, nothing committed.
+        if (st.head && !tlEq(st.head.tl, st.vtl)) {
+          st.cli = "deployed";
+          return "cli resume: lineage_changed (verify again)";
+        }
         s.committed = true;
         st.ever = true;
         st.cli = "resuming";
         return "cli resume: commit";
       }
       if (!st.head?.marked || !tlEq(st.head.tl, s.tl)) return null;
+      // After the wait (review A-m3): a marked head of another lineage than the verified one: committed, the pause kept,
+      // verify again (the verify is answered after the commit too), then resume with that lineage.
+      if (!tlEq(st.head.tl, st.vtl)) {
+        st.cli = "deployed";
+        return "cli resume: committed, lineage_changed (verify again)";
+      }
       s.paused = false;
       st.cli = "done";
       return "cli resume: marked head, unpause";
@@ -332,6 +360,8 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
       return true;
     });
   }
+  // R2 loses `head.json` (an operator's delete, a bucket restore): the publisher's next CAS fails, its boot check again.
+  if (st.headLosses > 0 && st.head && publisherRuns(st)) tryStep("R2 loses the head", (n) => ((n.markLost ||= !!n.head?.marked), (n.head = null), (n.booted = false), n.headLosses--, true));
   // A restart of global:main (eviction, a crash): the boot check again.
   if (publisherRuns(st) && st.booted && st.restarts > 0) tryStep("restart S", (n) => ((n.booted = false), n.restarts--, true));
   return out;
@@ -367,6 +397,13 @@ function settle(cfg: MConfig, st0: MSt): void {
       // restore brought back; the next `ember deploy` sends `pull` (the layout floor) and its boot does (ember deploy
       // warns about the pause meanwhile, review A-m6).
       if (!moved && st.cli === "done" && st.deploy === "push") moved = offer("operator: ember deploy (the floor sends pull)", () => ((st.deploy = "pull"), (st.booted = false), true));
+      // Two faults after the migration: R2 lost the marked head, and a restore of S into the pause (before or after the
+      // commit) brought it back. The boot check's evidence is gone, so nothing clears it on its own (clearing it on the
+      // boot's own new head would also clear it under a resume whose lineage moved, before a verify of that lineage:
+      // Mira on #370). The operator's next `ember deploy` sends `pull` and warns about the pause (A-m6), naming the
+      // resume RPC, which clears it once a marked head is in R2. Only after a marked head was lost: bug 30 stays found.
+      if (!moved && st.cli === "done" && st.markLost && st.s.paused && st.deploy !== "pull") moved = offer("operator: ember deploy (warns about the pause)", () => ((st.deploy = "pull"), (st.booted = false), true));
+      if (!moved && st.cli === "done" && st.markLost && st.s.paused && st.booted && st.s.committed && st.head?.marked && tlEq(st.head.tl, st.s.tl)) moved = offer("operator: POST …/migration { resume: true } (the warning's advice)", () => ((st.s.paused = false), true));
       if (!moved) break;
     }
     settleCheck(st);
@@ -431,7 +468,13 @@ export const MIGRATE_FACETS: Record<string, Omit<MConfig, "name" | "bugs">> = {
    * The whole migration with writes around the pause, two crashes of S at any step, the abort, one restore of S, and a
    * Worker without the bucket deployed once after the migration (review A-M3).
    */
-  migrate: { writes: 2, restores: 1, restarts: 2, abort: true, pushBack: true },
+  migrate: { writes: 2, restores: 1, restarts: 2, abort: true, pushBack: true, headLosses: 0 },
+  /**
+   * R2 losing the head once, before or after the commit (Mira on #370: a new lineage during resume's wait, which the CLI
+   * verifies again), with a write, a crash, the abort and one restore of S; its own facet, since with every fault of
+   * `migrate` the search grows thirtyfold.
+   */
+  "migrate-lineage": { writes: 1, restores: 1, restarts: 1, abort: true, pushBack: false, headLosses: 1 },
 };
 export const MIGRATE_BUGS: Array<{ n: number; facet: string; breaks: MInv[]; what: string }> = [
   { n: 28, facet: "migrate", breaks: ["I5"], what: "D-73: a target acts on an unmarked head (it leaves push before the commit; an abort would not leave it as it was)" },
@@ -439,6 +482,7 @@ export const MIGRATE_BUGS: Array<{ n: number; facet: string; breaks: MInv[]; wha
   { n: 30, facet: "migrate", breaks: ["I2"], what: "D-73: the boot does not re-commit on a marked head (a restore to before step 6 leaves the pause on for good)" },
   { n: 31, facet: "migrate", breaks: ["I2"], what: "D-73: resume clears the pause before a marked head is in R2 (a restore then finds no marker: paused for good)" },
   { n: 32, facet: "migrate", breaks: ["I1"], what: "review A-M3: the publisher collects the log while a push row is left (a push deployed again after the commit sends past the hole)" },
+  { n: 33, facet: "migrate-lineage", breaks: ["I2"], what: "Mira on #370: verify refused once committed (a lineage that moves after the commit is never verified again: paused for good)" },
 ];
 export const migrateConfigOf = (facet: string, bugs: number[] = []): MConfig => ({ name: facet, bugs: new Set(bugs), ...MIGRATE_FACETS[facet]! });
 
