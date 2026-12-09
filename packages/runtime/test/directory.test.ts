@@ -4,7 +4,7 @@
 // tables and counters, single-flight dirOccupy), the root (adopt, sticky and validated, dirOccupy refusing b >= n,
 // dirOccupancy), crash injection between their steps, and the `"<n>+catalog"` marker on global:main. No caller
 // reaches any of it in a `global` environment: the tests call the objects directly.
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { action, bucketOf, DIR_PROTOCOL, type ActionCtx, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirRoleOfName } from "../src/directory.ts";
@@ -280,6 +280,9 @@ describe("the root (catalog §4.5, §9.1)", () => {
 
   it("a restart keeps the root's identity and record (dir_do_id is drawn once)", async () => {
     await adopted();
+    // The root's owed work is its alarm's, off every ack path (K12's sentinels, §4.5's identity record): settled first,
+    // so the comparison sees a restart and never an alarm that lands between the two reads (CI on #379).
+    for (let k = 0; k < 20 && (await runDurableObjectAlarm(root())); k++);
     const meta = await metaOf(root());
     await evictDurableObject(root());
     expect(await metaOf(root())).toEqual(meta); // the identity survives a restart (never re-drawn)
