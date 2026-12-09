@@ -268,12 +268,14 @@ describe("the rows watch (D-81: the drive's own minutes, the lag measured)", () 
     expect(caughtUp([...warm, { minute: "2026-12-09T15:49:00Z", rows: 0 }], end)).toBe(true);
   });
 
-  test("the fit before the drive: run 2's warm-up and 2 writes at the worse of 80,885 rows or 8 per target", () => {
-    const writes = driveFits({ warmRows: 746_789, writes: 2, targets: 10_000, margin: 0.1, marginOf: "writes", limit: 950_000 });
-    expect(writes).toEqual({ perWrite: 80_885, planned: 924_736, fits: true });
-    const total = driveFits({ warmRows: 746_789, writes: 2, targets: 10_000, margin: 0.1, marginOf: "total", limit: 950_000 });
-    expect(total).toEqual({ perWrite: 80_885, planned: 999_415, fits: false });
-    expect(driveFits({ warmRows: 790_000, writes: 2, targets: 10_000, margin: 0.1, marginOf: "writes", limit: 950_000 }).fits).toBe(false);
+  test("the fit before the drive: run 2's warm-up and 2 writes fit; a warm-up 30k higher is refused", () => {
+    // run 2: 746,789 measured after the lag settled; the floor 73 × 10,100 = 737,300; writes 2 × 80,885 × 1.1
+    expect(driveFits({ measuredWarm: 746_789, bootFloor: 73, targets: 10_100, writes: 2, margin: 0.1, limit: 950_000 })).toEqual({ warmRows: 746_789, perWrite: 80_885, planned: 924_736, fits: true });
+    expect(driveFits({ measuredWarm: 776_789, bootFloor: 73, targets: 10_100, writes: 2, margin: 0.1, limit: 950_000 })).toEqual({ warmRows: 776_789, perWrite: 80_885, planned: 954_736, fits: false });
+    // a measured warm-up below the floor (the analytics still short) counts as the floor
+    expect(driveFits({ measuredWarm: 500_000, bootFloor: 73, targets: 10_100, writes: 2, margin: 0.1, limit: 950_000 })).toEqual({ warmRows: 737_300, perWrite: 80_885, planned: 915_247, fits: true });
+    // more targets: 8 per target passes run 2's write
+    expect(driveFits({ measuredWarm: 0, bootFloor: 73, targets: 12_000, writes: 2, margin: 0.1, limit: 950_000 }).perWrite).toBe(96_000);
   });
 
   test("a stop still records the latencies of the writes already made, then throws", () => {
@@ -285,8 +287,10 @@ describe("the rows watch (D-81: the drive's own minutes, the lag measured)", () 
     expect(saved[1]!.partial).toBe(false);
   });
 
-  test("the gate's old floor (D-79) is still a necessary condition: a quarter of the warm-up's known rows", () => {
+  test("the gate's floor (D-79), still a necessary condition next to `caughtUp`: a quarter of the warm-up's known rows", () => {
     expect(analyticsSeesWarm(null, 10_000, 73)).toBe(false);
+    expect(analyticsSeesWarm(0, 10_000, 73)).toBe(false); // the first run's sampled counters: blind
+    expect(analyticsSeesWarm(182_499, 10_000, 73)).toBe(false);
     expect(analyticsSeesWarm(182_500, 10_000, 73)).toBe(true);
   });
 });

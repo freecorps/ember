@@ -34,9 +34,10 @@
 //               ember-bench-rr2-<run>* is left; account totals (counts) before and after. Then the run's usage is
 //               read from the account's analytics (account-level datasets, no zone), whatever the outcome.
 // The envelope (D-78, D-81; ≤ 1M rows written): run 3 drives 2 writes. After the warm-up, the gate waits until the
-// analytics have caught up with it (a minute after its last present; run 2's lagged ≈ 8 min), and the fit: warm-up
-// rows + 2 × the worse of 80,885 (run 2's first write) or 8 per target, + 10 %, must stay ≤ 0.95M, else the run stops
-// before driving. The budget stop (`BUDGET`): the drive stops when its time or its poll actions pass twice the plan, its
+// analytics have caught up with it (a minute after its last present; run 2's lagged ≈ 8 min), and the fit: the warm-up
+// (the larger of the measured rows and 73 × every target) + 2 × the worse of 80,885 (run 2's first write) or 8 per
+// target, with a 10 % margin on the writes, must stay ≤ 0.95M (run 2's numbers: 924,736), else the run stops before
+// driving; the 1M hard stop stays above it. The budget stop (`BUDGET`): the drive stops when its time or its poll actions pass twice the plan, its
 // failed reads 5% of the planned reads, or the rows watch (`RowsWatch`: the drive's rate from its own analytics
 // minutes, the lag measured, its estimate held until a drive minute is visible; fail closed) projects past 1M. A stop
 // still records the latencies of the writes made (`endDrive`).
@@ -98,11 +99,9 @@ const BOOT_ROWS_FLOOR = FAKE ? 59 : 73;
  * applies). The 0-target samples before any target stay: they write only `global:main`'s rows. The dry run keeps both.
  */
 const C1_AFTER = FAKE;
-/** D-81's fit before the drive: the planned rows (warm-up + writes + margin) must stay within this. */
+/** D-81's fit before the drive: warm-up + writes × (1 + FIT_MARGIN) must stay within FIT_LIMIT (the margin on the writes). */
 const FIT_LIMIT = 950_000;
 const FIT_MARGIN = 0.1;
-/** What D-81's 10 % margin applies to: the writes' cost, or the whole planned total (see the write-up). */
-const FIT_MARGIN_OF: "writes" | "total" = "total";
 /** Single writes measured at each end for C1 (each between two quiescent reads of `global:main`). */
 const C1_SAMPLES = FAKE ? 3 : 5;
 const ROOT = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2");
@@ -311,8 +310,8 @@ async function measure(url: string): Promise<void> {
 
   // The gate (D-81): before the drive, the analytics must have caught up with the warm-up (a minute after its last one
   // present; run 2's lagged ≈ 8 min), so its rows are known, not projected; up to 15 min, else the run stops here
-  // rather than drive blind. Then the fit: warm-up + 2 writes at the worst cost seen + 10 % must stay ≤ 0.95M, else the
-  // run stops before driving (the teardown follows, `runLifecycle`).
+  // rather than drive blind. Then the fit: warm-up + 2 writes at the worst cost seen, with 10 % on the writes, must stay
+  // ≤ 0.95M, else the run stops before driving (the teardown follows, `runLifecycle`).
   const warmEnd = Date.now();
   let warmRows: number;
   if (analyticsMinutes) {
@@ -335,8 +334,9 @@ async function measure(url: string): Promise<void> {
     }
     warmRows = total!;
   } else warmRows = rowsNowAtWarm; // the dry run: no analytics; the sampled counters work on Miniflare
-  const fit = driveFits({ warmRows, writes: P.WRITES, targets: P.TARGETS, margin: FIT_MARGIN, marginOf: FIT_MARGIN_OF, limit: FAKE ? BUDGET.rowsWritten : FIT_LIMIT });
-  ev.fit = { warmRows, writes: P.WRITES, ...fit, margin: FIT_MARGIN, marginOf: FIT_MARGIN_OF, limit: FAKE ? BUDGET.rowsWritten : FIT_LIMIT };
+  // The warm-up term is the larger of the measured rows and the boot floor × every target (subscribers included).
+  const fit = driveFits({ measuredWarm: warmRows, bootFloor: BOOT_ROWS_FLOOR, targets: P.TARGETS + P.SUBS, writes: P.WRITES, margin: FIT_MARGIN, limit: FAKE ? BUDGET.rowsWritten : FIT_LIMIT });
+  ev.fit = { measuredWarm: warmRows, writes: P.WRITES, ...fit, marginOnWrites: FIT_MARGIN, limit: FAKE ? BUDGET.rowsWritten : FIT_LIMIT };
   say("fit before the drive", ev.fit);
   if (!fit.fits) {
     for (const c of subs) c.close();

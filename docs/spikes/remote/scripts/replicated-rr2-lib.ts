@@ -410,15 +410,17 @@ export class RowsWatch {
 export const caughtUp = (minutes: MinuteRows | null, warmEnd: number): boolean => !!minutes && minutes.some((m) => Date.parse(m.minute) > Date.parse(toMinute(warmEnd)));
 
 /**
- * Does the drive fit (D-81)? The warm-up's rows, plus `writes` times the worse of run 2's first write (80,885 rows)
- * and 8 per target, plus `marginOf` × that write cost (D-81's 10 %; see `marginOf`'s note in the write-up), against
- * `limit` (0.95M). Checked after the gate; the run tears down without driving when it does not fit.
+ * Does the drive fit (D-81)? The warm-up's rows, the larger of the lag-settled measured figure and `bootFloor` ×
+ * `targets`, plus `writes` times the worse of run 2's first write (80,885 rows) and 8 per target, with the 10 %
+ * `margin` on the writes only (the warm-up is measured; the writes' cost is the uncertain part), against `limit`
+ * (0.95M; the 1M hard stop stays above it). Checked after the gate; the run tears down without driving when it does
+ * not fit.
  */
-export function driveFits(o: { warmRows: number; writes: number; targets: number; margin: number; marginOf: "writes" | "total"; limit: number }): { perWrite: number; planned: number; fits: boolean } {
+export function driveFits(o: { measuredWarm: number; bootFloor: number; targets: number; writes: number; margin: number; limit: number }): { warmRows: number; perWrite: number; planned: number; fits: boolean } {
+  const warmRows = Math.max(o.measuredWarm, o.bootFloor * o.targets);
   const perWrite = Math.max(80_885, 8 * o.targets);
-  const writes = o.writes * perWrite;
-  const planned = Math.round(o.marginOf === "writes" ? o.warmRows + writes * (1 + o.margin) : (o.warmRows + writes) * (1 + o.margin));
-  return { perWrite, planned, fits: planned <= o.limit };
+  const planned = Math.round(warmRows + o.writes * perWrite * (1 + o.margin));
+  return { warmRows, perWrite, planned, fits: planned <= o.limit };
 }
 
 /**
