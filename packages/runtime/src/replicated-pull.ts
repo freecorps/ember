@@ -14,7 +14,7 @@
 // - **Failures** (§6.5): the copy is kept; the next check comes after `min(staleness, backoff)`, backoff 1 s → 60 s.
 
 import { coalesceReplicaRows, readReplicaPull, REPLICATED_SOURCE, type ReplicaApplyResult, type ReplicaPull, type ReplicaRow, type ReplicaSnapshotRow, type ReplicatedGroup, type SqlDriver } from "@freecorps/ember-server";
-import { decodeObjectSized, HEAD_KEY, parseHead, type DeltaRef, type Head, type HeadGroup, type Lineage, type ObjectLine, type ObjectRef, type ReplicaBucket } from "./replicated-publish.ts";
+import { chainFrom, decodeObjectSized, HEAD_KEY, parseHead, type DeltaRef, type Head, type HeadGroup, type Lineage, type ObjectLine, type ObjectRef, type ReplicaBucket } from "./replicated-publish.ts";
 
 /** A check at most once per this, on a request or the live-subscription alarm (§6.1; 25 s keeps §6.7's 2 s of slack). */
 export const STALENESS_MS = 25_000;
@@ -337,19 +337,6 @@ export type PullPlan =
   | { kind: "reread" }
   | { kind: "apply"; tl: Lineage; g: string; snapshot: HeadGroup["snap"] | null; deltas: DeltaRef[]; from: number; to: number };
 
-/** The deltas of `e` that chain from `from` up to its version, or null (a hole: `from` is below what is retained). */
-function chainFrom(e: HeadGroup, from: number): DeltaRef[] | null {
-  if (from < e.retainFrom) return null;
-  const out: DeltaRef[] = [];
-  let cur = from;
-  for (const d of from >= e.base ? e.deltas : [...e.older, ...e.deltas]) {
-    if (d.to <= cur) continue;
-    if (d.from > cur) return null;
-    out.push(d);
-    cur = d.to;
-  }
-  return cur >= e.seq ? out : null;
-}
 
 /** The decision table of §6.2 for the group `g` this target's manifest computes. */
 export function decide(read: HeadRead, held: Held | null, g: string): PullPlan {

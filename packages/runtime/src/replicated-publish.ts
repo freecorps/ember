@@ -134,6 +134,23 @@ export interface HeadGroup {
   retainFrom: number;
   older: DeltaRef[];
 }
+/**
+ * The deltas of `e` that chain from `from` up to its version, or null (a hole: `from` is below what is retained).
+ * A target's switch (replicated-pull.ts) and `verify` read a group through it, so the two never replay different chains.
+ */
+export function chainFrom(e: HeadGroup, from: number): DeltaRef[] | null {
+  if (from < e.retainFrom) return null;
+  const out: DeltaRef[] = [];
+  let cur = from;
+  for (const d of from >= e.base ? e.deltas : [...e.older, ...e.deltas]) {
+    if (d.to <= cur) continue;
+    if (d.from > cur) return null;
+    out.push(d);
+    cur = d.to;
+  }
+  return cur >= e.seq ? out : null;
+}
+
 export interface Head {
   v: 1;
   tl: Lineage;
@@ -961,8 +978,14 @@ export class Publisher {
         groups.push({ g: def.g, tables: def.tables, source, r2: null, match: false });
         continue;
       }
+      // What a target's switch applies: the snapshot, then the chain from its seq (replicated-pull.ts `decide`).
+      const chain = chainFrom(e, e.snap.seq);
+      if (!chain) {
+        groups.push({ g: def.g, tables: def.tables, source, r2: null, match: false });
+        continue;
+      }
       const docs = new Map<string, ObjectLine>();
-      for (const ref of [...e.snap.chunks, ...e.deltas]) {
+      for (const ref of [...e.snap.chunks, ...chain]) {
         const obj = await this.bucket.get(ref.key);
         if (!obj) throw new Error(`replicated tables: ${ref.key}, named by the head, is missing from R2`);
         for (const l of await decodeObject(await obj.arrayBuffer(), ref.sha256)) {
