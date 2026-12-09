@@ -33,9 +33,11 @@
 //               Workers, R2 buckets, DO namespaces and queues listed (every page): nothing named
 //               ember-bench-rr2-<run>* is left; account totals (counts) before and after. Then the run's usage is
 //               read from the account's analytics (account-level datasets, no zone).
-// The envelope (D-78, ≤ 1M rows written): 10,100 targets × (59 boot rows + 5 writes × 4) ≈ 0.80M, plus global:main's.
-// The budget stop (`BUDGET`): the drive stops, the run fails and tears down when its time or its poll actions pass
-// twice the plan, its failed reads 5% of the planned reads, or the rows projected to the planned end pass 1M.
+// The envelope (D-78, D-79; ≤ 1M rows written): 10,100 targets × (73 boot rows, measured on Cloudflare by run 1, + 4
+// writes × 4) + global:main's ≈ 33k (most of it the shard catalog's registrations) ≈ 0.93M. The budget stop (`BUDGET`):
+// the drive stops, the run fails and tears down when its time or its poll actions pass twice the plan, its failed reads
+// 5% of the planned reads, or the rows projected to the planned end pass 1M. The projection is fed by the account's
+// analytics (`RowsWatch`, fail closed), and the drive does not start until they show the warm-up's rows (the gate).
 // Evidence holds counts, timings and SHA-256 digests only: no account id, subdomain, token, shard id or document. The
 // admin token is random per run and never printed.
 // Exit: 0 ok, 1 failure or incomplete teardown, 130 aborted.
@@ -53,7 +55,7 @@ import { destroy } from "../../../../packages/cli/src/destroy.ts";
 import { CfClient, resolveToken } from "../../../../packages/cli/src/deploy/cf.ts";
 import { EmberClient } from "../../../../packages/client/src/index.ts";
 import { unsafeRef } from "../../../../packages/server/src/index.ts";
-import { c1Rows, emptyBucket, readWindow, RowsGrowth, scrub, withFreshToken, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
+import { analyticsRowsWritten, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
 
 const argv = process.argv.slice(2);
 const FAKE = argv.includes("--fake");
@@ -67,7 +69,7 @@ if (!["fake", "run", "teardown"].includes(MODE)) {
 
 const P = FAKE
   ? { TARGETS: 40, SUBS: 4, WRITES: 3, WRITE_GAP_MS: 40_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 20, NOISE_ONLY_MS: 55_000 }
-  : { TARGETS: 10_000, SUBS: 100, WRITES: 5, WRITE_GAP_MS: 45_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 500, NOISE_ONLY_MS: 55_000 };
+  : { TARGETS: 10_000, SUBS: 100, WRITES: 4, WRITE_GAP_MS: 45_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 200, NOISE_ONLY_MS: 55_000 };
 const BOUND_MS = 35_000; // C2
 /**
  * The budget stop (review A-m4): the drive's wall time and poll actions at twice what the parameters plan (WRITES ×
@@ -94,7 +96,7 @@ const C1_SAMPLES = FAKE ? 3 : 5;
 const ROOT = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2");
 const STATE = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2-state.json");
 const EVIDENCE = join(import.meta.dir, "../evidence");
-// The \`teardown\` mode writes its own files: it never overwrites the run's evidence.
+// The `teardown` mode writes its own files: it never overwrites the run's evidence.
 const TAG = FAKE ? "replicated-rr2-fake" : MODE === "teardown" ? "replicated-rr2-teardown" : "replicated-rr2";
 const LOCK = "/tmp/ember-heavy.lock";
 
@@ -295,6 +297,29 @@ async function measure(url: string): Promise<void> {
   const projection = (sample: number[], source: number, elapsedMs: number) => projectRows({ sample: growth(sample).map((g) => bootRows + g), targets: P.TARGETS + P.SUBS, source, atDriveStart: rowsNowAtWarm, elapsedMs, plannedMs });
   say("rows written after the warm-up: sampled targets", rowsAtWarm, "global:main", sourceAtWarm, "all targets (projected from the sample)", rowsNowAtWarm);
 
+  // The gate (D-79): the analytics-fed watch must see the warm-up's rows before the drive starts, or the run stops here
+  // (the first run's watch was blind: its sampled counters read 0 on Cloudflare). Up to 6 min for the analytics' lag.
+  let gate: { rows: number | null; waitedMs: number; analyticsErrors: number } | null = null;
+  if (analyticsRows) {
+    const g0 = Date.now();
+    let rows: number | null = null;
+    let analyticsErrors = 0;
+    for (;;) {
+      // A failed read (a GraphQL answer with any error included) is no reading: counted, never a number.
+      rows = await analyticsRows().catch((e: unknown) => (analyticsErrors++, say(`analytics read failed: ${(e as Error).message}`), null));
+      if (analyticsSeesWarm(rows, P.TARGETS, BOOT_ROWS_FLOOR) || Date.now() - g0 > 6 * 60_000) break;
+      await sleep(30_000);
+    }
+    gate = { rows, waitedMs: Date.now() - g0, analyticsErrors };
+    ev.gate = { ...gate, needed: Math.ceil(0.25 * P.TARGETS * BOOT_ROWS_FLOOR) };
+    say("rows watch gate: analytics rows written so far", ev.gate);
+    if (!analyticsSeesWarm(rows, P.TARGETS, BOOT_ROWS_FLOOR)) {
+      for (const c of subs) c.close();
+      http.close();
+      throw new Error("budget stop: the analytics-fed rows watch cannot see the warm-up's rows: not driving blind");
+    }
+  }
+
   // Drive: active targets polled every ACTIVE_MS, noise every NOISE_MS, WRITES writes of `rates`.
   const reads = Array.from({ length: P.TARGETS }, () => new TargetReads());
   const actionMs: number[] = [];
@@ -304,18 +329,10 @@ async function measure(url: string): Promise<void> {
   let driving = true;
   let overBudget: string | null = null;
   const driveStart = Date.now();
-  const rowChecks: Array<{ atMs: number; targetMean: number; source: number; now: number; projected: number; analytics?: number | null; analyticsProjected?: number | null }> = [];
-  let lastAnalytics: { rows: number; at: number } | null = null;
-  /** The analytics' rows, projected to the planned end at their own rate plus 3 min of lag; null when unavailable. */
-  const fromAnalytics = async (elapsedMs: number) => {
-    if (!analyticsRows) return { rows: null, projected: null };
-    const rows = await analyticsRows().catch(() => null);
-    if (rows === null) return { rows: null, projected: null };
-    const at = Date.now();
-    const rate = lastAnalytics && at > lastAnalytics.at ? Math.max(0, rows - lastAnalytics.rows) / (at - lastAnalytics.at) : 0;
-    lastAnalytics = { rows, at };
-    return { rows, projected: Math.round(rows + rate * (Math.max(0, plannedMs - elapsedMs) + 180_000)) };
-  };
+  const rowChecks: Array<{ atMs: number; targetMean: number; source: number; now: number; projected: number; analytics: number | null; analyticsError?: string; watchProjected: number }> = [];
+  // Fed by the analytics on the remote run (fail closed: 2 checks in a row without them stop the drive); the sampled
+  // targets' projection alone on the dry run, which has no analytics.
+  const watch = new RowsWatch({ cap: BUDGET.rowsWritten, lagMs: 180_000, maxMisses: analyticsRows ? 2 : Number.POSITIVE_INFINITY });
   const budget = () => {
     if (overBudget) return true;
     if (Date.now() - driveStart > BUDGET.driveMs) overBudget = `the drive passed ${BUDGET.driveMs} ms`;
@@ -364,18 +381,23 @@ async function measure(url: string): Promise<void> {
         const sample = await targetRows();
         const source = await written();
         const p = projection(sample, source, Date.now() - driveStart);
-        const a = await fromAnalytics(Date.now() - driveStart);
-        rowChecks.push({ atMs: Date.now() - driveStart, targetMean: Math.round((sample.reduce((x, y) => x + y, 0) / sample.length) * 10) / 10, source, ...p, analytics: a.rows, analyticsProjected: a.projected });
-        const worst = Math.max(p.projected, a.projected ?? 0);
-        if (worst > BUDGET.rowsWritten) overBudget = `projected rows written ${worst} pass ${BUDGET.rowsWritten}`;
+        let analyticsError: string | undefined;
+        const analytics = analyticsRows ? await analyticsRows().catch((e: unknown) => ((analyticsError = (e as Error).message.slice(0, 200)), null)) : null;
+        const w = watch.check({ analytics, at: Date.now(), sampleProjected: p.projected, remainingMs: plannedMs - (Date.now() - driveStart) });
+        rowChecks.push({ atMs: Date.now() - driveStart, targetMean: Math.round((sample.reduce((x, y) => x + y, 0) / sample.length) * 10) / 10, source, ...p, analytics, ...(analyticsError ? { analyticsError } : {}), watchProjected: w.projected });
+        if (w.stop) overBudget = w.stop;
       } catch (e) {
         say(`rows check failed: ${(e as Error).message}`);
+        // A check that could not run is a check without analytics: it counts toward the fail-closed stop.
+        const w = watch.check({ analytics: null, at: Date.now(), sampleProjected: 0, remainingMs: plannedMs - (Date.now() - driveStart) });
+        if (w.stop) overBudget = w.stop;
       }
     }
   })();
   // The noise-only window (D-78): every target polled and checked (≥ 2 S) while only `noise` changes; its group is not
   // theirs, so their rows must not move. Counted per sampled object whose instance lasted the window.
   await firstRoundDone;
+  const noiseOnlyStart = Date.now();
   const s0 = await targetRows();
   rowsGrowth.start(s0);
   for (const until = Date.now() + P.NOISE_ONLY_MS; Date.now() < until && !budget(); ) await sleep(Math.min(1_000, until - Date.now()));
@@ -394,6 +416,9 @@ async function measure(url: string): Promise<void> {
   driving = false;
   noisy = false;
   await Promise.all([driver, noiser, watcher]);
+  const driveEnd = Date.now();
+  // The run's phases in ms from the run's start (the deploy's), for the analytics' minutes after the teardown.
+  ev.timeline = { warmMs, driveStartMs: driveStart - runStart, noiseOnlyStartMs: noiseOnlyStart - runStart, writesMs: acks.map((a) => a.at - runStart), driveEndMs: driveEnd - runStart };
   ev.budget = { ...BUDGET, used: { driveMs: Date.now() - driveStart, polls, failedReads }, rowChecks, stopped: overBudget };
   if (overBudget) {
     for (const c of subs) c.close();
@@ -420,7 +445,13 @@ async function measure(url: string): Promise<void> {
     lineageDigest: src.publish?.lineage ? digest(src.publish.lineage) : null,
   };
   const per = rowsAtEnd.map((x, i) => [s1[i]!, x] as const).filter(([a, b]) => b >= a).map(([a, b]) => (b - a) / Math.max(1, acks.length));
+  const analyticsAtEnd = analyticsRows ? await analyticsRows().catch((e: unknown) => ({ error: (e as Error).message.slice(0, 200) })) : null;
   ev.rows = {
+    // The sampled figures below are `inspect`'s rows.written: each Durable Object instance's in-memory counter, which
+    // starts again at 0 when the instance is evicted (on Cloudflare they read 0 for the sampled targets in run 1). The
+    // account-wide figure is `analytics`: here at the drive's end, and the whole run in `usage` after the teardown.
+    sampledCounters: "inspect rows.written: per-instance in-memory counters, reset on eviction",
+    analytics: analyticsRows ? { source: "GraphQL Analytics API durableObjectsPeriodicGroups.sum.rowsWritten, the run's namespaces, whole minutes, lags a minute or more", atDriveEnd: analyticsAtEnd } : null,
     sampledTargets: sampleIdx.length,
     noiseOnly,
     perRatesWritePerTarget: { sameInstance: per.length, mean: mean(per), min: per.length ? Math.min(...per) : null, max: per.length ? Math.max(...per) : null },
@@ -515,17 +546,18 @@ function releaseLock(): void {
 }
 
 /** Set once the remote run may have created something: teardown must run on an error, an abort or SIGINT (D-66). */
-let created: { account: string; token: string } | null = null;
+let created: { account: string } | null = null;
 
 /**
  * The account `ember deploy` resolves for the generated project (it names none): CLOUDFLARE_ACCOUNT_ID, else the token's
  * only account. A token with several accounts and no CLOUDFLARE_ACCOUNT_ID is refused (review A-m4): the run never
  * picks whichever Cloudflare lists first.
  */
-async function resolveAccount(token: string): Promise<string> {
+async function resolveAccount(): Promise<string> {
   const id = process.env.CLOUDFLARE_ACCOUNT_ID;
   if (id) return id;
-  const accounts = (await (await fetch("https://api.cloudflare.com/client/v4/accounts", { headers: { authorization: `Bearer ${token}` } })).json()) as { result?: Array<{ id: string }> };
+  const accounts = (await (await api("https://api.cloudflare.com/client/v4/accounts")).json()) as { success?: boolean; result?: Array<{ id: string }> };
+  if (!accounts.success) throw new Error("listing the token's accounts failed");
   const ids = accounts.result ?? [];
   if (ids.length !== 1) throw new Error(`the token reaches ${ids.length} accounts: set CLOUDFLARE_ACCOUNT_ID to the one to run on`);
   return ids[0]!.id;
@@ -541,113 +573,121 @@ async function inventory(cf: CfClient) {
     totals: { workers: workers.length, r2Buckets: buckets.length, doNamespaces: namespaces.length, queues: queues.length },
     run: { workers: workers.filter(mine).length, r2Buckets: buckets.filter(mine).length, doNamespaces: ours.length, queues: queues.filter(mine).length },
     namespaceIds: ours.map((n) => n.id),
+    // Labelled by class for the usage (never the id): the Shard and the System namespaces.
+    namespaces: ours.map((n, i) => ({ id: n.id, label: n.class ?? `namespace ${i + 1}` })),
   };
 }
 
 /**
  * The rows the run's namespaces have written so far, from the account's analytics (they lag by a minute or more). Set by
- * the remote run; the rows watch uses it next to the sampled targets, whose \`inspect\` counters read 0 on Cloudflare in
+ * the remote run; the rows watch uses it next to the sampled targets, whose `inspect` counters read 0 on Cloudflare in
  * the first run (the watch then saw only the boot floor).
  */
 let analyticsRows: (() => Promise<number>) | null = null;
-async function runRowsWritten(account: string, ids: string[], from: number): Promise<number> {
-  const token = resolveToken();
-  const r = await fetch("https://api.cloudflare.com/client/v4/graphql", {
-    method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({
-      query: `query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){sum{rowsWritten}}}}}`,
-      variables: { a: account, s: new Date(from - 60_000).toISOString(), e: new Date(Date.now() + 60_000).toISOString(), n: ids },
-    }),
-  });
-  const j = (await r.json()) as { data?: { viewer?: { accounts?: Array<{ durableObjectsPeriodicGroups: Array<{ sum: { rowsWritten: number } }> }> } } };
-  const g = j.data?.viewer?.accounts?.[0]?.durableObjectsPeriodicGroups;
-  if (!g) throw new Error("analytics: no rows");
-  return g.reduce((n, x) => n + x.sum.rowsWritten, 0);
-}
+/**
+ * The one place the remote run's token comes from (Mira on #377): every Cloudflare request after the deploy goes
+ * through `api`, which takes the current token at the moment of the request (`tokenFetch`); the token is resolved again
+ * once a minute (`wrangler auth token` refreshes the OAuth token, which lives an hour, once it has expired) and right
+ * after a 401/403. Run 1's teardown failed on a token resolved at the run's start.
+ */
+const tokens = new TokenSource({
+  resolve: () => {
+    const t = resolveToken();
+    if (!secrets.includes(t)) secrets = [...secrets, t];
+    return t;
+  },
+  maxAgeMs: 60_000,
+});
+const api = tokenFetch(tokens, fetch);
+/** A Cloudflare client whose token is `api`'s, taken at each request (the one given here is replaced). */
+const cfFor = (account: string) => new CfClient({ accountId: account, token: "replaced-per-request", fetch: api });
+const runRowsWritten = (account: string, ids: string[], from: number) => analyticsRowsWritten({ fetch: api, token: "replaced-per-request", account, namespaceIds: ids, from, now: Date.now() });
+/** The run's start (the deploy's): the timeline's zero. */
+let runStart = Date.now();
 
 /** The run's window and DO namespaces, kept in memory for the analytics read after the teardown (never in evidence). */
-let usage: { from: number; to: number; namespaceIds: string[] } | null = null;
+let usage: { from: number; to: number; namespaces: Array<{ id: string; label: string }> } | null = null;
 
 async function remote(): Promise<void> {
   takeLock();
-  const token = resolveToken();
-  const account = await resolveAccount(token);
-  const cf = new CfClient({ accountId: account, token });
+  const account = await resolveAccount();
+  const cf = cfFor(account);
   const subdomain = ((await cf.request<{ subdomain?: string }>("GET", "/workers/subdomain")).result?.subdomain ?? "") as string;
-  secrets = [...secrets, account, subdomain, token];
+  secrets = [...secrets, account, subdomain];
   const before = await inventory(cf);
   ev.account = { before: { totals: before.totals, run: before.run } };
   say("account before the run (counts)", ev.account);
   if (Object.values(before.run).some((n) => n > 0)) throw new Error(`resources named ${WORKER}* exist before the run: run \`teardown\` first`);
   let ok = false;
-  created = { account, token };
+  created = { account };
   const from = Date.now();
+  runStart = from;
   try {
     writeProject(account);
-    const r = await deploy(loadProject(ROOT), { env: RUN, adminToken: ADMIN, registry: false, token, wait: { timeoutMs: 180_000 }, message: "R-r2", log: (l) => say(`  deploy ${l}`) });
+    // `deploy` takes a token, not a fetch: the current one, a minute old at most; it runs for a few minutes.
+    const r = await deploy(loadProject(ROOT), { env: RUN, adminToken: ADMIN, registry: false, token: tokens.get(), wait: { timeoutMs: 180_000 }, message: "R-r2", log: (l) => say(`  deploy ${l}`) });
     ev.deploy = { replicas: r.replicas ?? null };
-    usage = { from, to: from, namespaceIds: (await inventory(cf)).namespaceIds };
-    const ids = usage.namespaceIds;
+    const inv = await inventory(cf);
+    usage = { from, to: from, namespaces: inv.namespaces };
+    ev.namespaces = { count: inv.namespaces.length, labels: inv.namespaces.map((n) => n.label) };
+    const ids = inv.namespaceIds;
     analyticsRows = () => runRowsWritten(account, ids, from);
     if (r.replicas?.layout !== "pull") throw new Error(`the deploy did not choose the pull layout: ${JSON.stringify(r.replicas)}`);
     await measure(`https://${WORKER}.${subdomain}.workers.dev`);
     ok = true;
   } finally {
     if (usage) usage.to = Date.now();
-    ok =
-      (await teardown(account, token).catch((e: unknown) => {
-        say(`teardown failed: ${(e as Error).message} (run \`teardown\`)`);
+    // A teardown that did not verify clean is tried once more a minute later.
+    const down = () =>
+      teardown(account).catch((e: unknown) => {
+        say(`teardown failed: ${(e as Error).message}`);
         return false;
-      })) && ok;
+      });
+    let clean = await down();
+    if (!clean) {
+      say("teardown not verified clean: trying again in 60 s");
+      await sleep(60_000);
+      clean = await down();
+      if (!clean) say("teardown still not clean: run `teardown`");
+    }
+    ok = clean && ok;
     created = null;
   }
   // Analytics after the teardown (nothing of the run is up while it waits for them): what the run actually used.
-  if (usage) ev.usage = await readUsage(account, token, usage).catch((e: unknown) => ({ error: (e as Error).message }));
+  if (usage) ev.usage = await readUsage(account, usage).catch((e: unknown) => ({ error: (e as Error).message.slice(0, 300) }));
   say("usage (analytics)", ev.usage ?? null);
   if (!ok) process.exitCode = 1;
 }
 
-async function teardown(account?: string, token?: string): Promise<boolean> {
-  // A token resolved at the run's start may have expired since (the wrangler OAuth token lives an hour: the first run's
-  // teardown failed so): resolved again here, and each step retried once with a fresh one.
-  token = resolveToken();
-  account ??= await resolveAccount(token);
-  secrets = [...secrets, account, token];
+async function teardown(account?: string): Promise<boolean> {
+  // Every request below takes the current token at its own moment (`api`): an expiry during the teardown costs one
+  // refused request, then the refreshed token (run 1's teardown failed on a token resolved at the run's start).
+  account ??= await resolveAccount();
+  secrets = [...secrets, account];
   if (!existsSync(join(ROOT, "ember.json"))) writeProject(account);
-  const acct = account;
-  let cf = new CfClient({ accountId: acct, token });
-  const fresh = () => {
-    const t = resolveToken();
-    secrets = [...secrets, t];
-    cf = new CfClient({ accountId: acct, token: t });
-    return t;
-  };
-  const out = await withFreshToken(token, fresh, async (t) => {
-    const r = await destroy(loadProject(ROOT), { env: RUN, yes: true, token: t, log: (l) => say(`  destroy ${l}`) });
-    return r;
-  }).catch((e: unknown) => ({ deleted: [], warnings: [String(e)], kept: [] }));
+  const cf = cfFor(account);
+  const once = () => destroy(loadProject(ROOT), { env: RUN, yes: true, token: "replaced-per-request", fetch: api, log: (l) => say(`  destroy ${l}`) });
+  const out = await once().catch((e: unknown) => ({ deleted: [] as string[], warnings: [String(e)], kept: [] as string[] }));
   // `ember destroy` sends only the replicas bucket's DELETE, which R2 refuses while it holds objects (the pull layout's
-  // bucket always does): with the Worker gone, the objects are deleted here, then the bucket.
+  // bucket always does: #375): with the Worker gone, the objects are deleted here, then the bucket. Only this run's
+  // bucket (Gitar on #377: `emptyBucket` itself refuses any other name before a request).
   const bucket = `${WORKER}-replicas`;
-  let emptied: { deleted: number; left: number } | null = null;
+  if (bucket !== `ember-bench-rr2-${RUN}-replicas`) throw new Error("the replicas bucket is not this run's");
+  let emptied: { deleted: number; left: number | null } | null = null;
   if ((await cf.request("GET", `/r2/buckets/${bucket}`)).success) {
-    emptied = await withFreshToken(token, fresh, () => {
-      const request = cf.request.bind(cf) as unknown as CfRequest;
-      return emptyBucket(request, request as unknown as CfDelete, bucket, { perSecond: 3, deadlineMs: 30 * 60_000 });
-    }).catch((e: unknown) => {
+    const request = cf.request.bind(cf) as unknown as CfRequest;
+    emptied = await emptyBucket(request, request as unknown as CfDelete, bucket, { perSecond: 3, deadlineMs: 30 * 60_000 }).catch((e: unknown) => {
       say(`emptying the replicas bucket failed: ${(e as Error).message}`);
       return null;
     });
     const d = await cf.request("DELETE", `/r2/buckets/${bucket}`);
-    say(`replicas bucket: ${emptied ? `${emptied.deleted} objects deleted, ${emptied.left} left` : "not emptied"}; bucket DELETE ${d.success ? "ok" : d.status}`);
+    say(`replicas bucket: ${emptied ? `${emptied.deleted} objects deleted, ${emptied.left ?? "unknown"} left` : "not emptied"}; bucket DELETE ${d.success ? "ok" : d.status}`);
   }
   // A deleted script's namespaces may take a moment to go: listed again for up to a minute while only they remain.
-  const list = () => withFreshToken(token, fresh, () => inventory(cf));
-  let after = await list();
+  let after = await inventory(cf);
   for (let i = 0; i < 4 && after.run.doNamespaces && !after.run.workers; i++) {
     await sleep(15_000);
-    after = await list();
+    after = await inventory(cf);
   }
   ev.teardown = { deleted: out.deleted.length, warnings: out.warnings.length, bucketObjectsDeleted: emptied?.deleted ?? 0, workersLeft: after.run.workers, bucketsLeft: after.run.r2Buckets, doNamespacesLeft: after.run.doNamespaces, queuesLeft: after.run.queues };
   ev.account = { ...((ev.account as object | undefined) ?? {}), after: { totals: after.totals, run: after.run } };
@@ -658,49 +698,88 @@ async function teardown(account?: string, token?: string): Promise<boolean> {
 /**
  * The run's usage from the account's analytics (GraphQL, account-level datasets only: no zone), read after the
  * teardown once the last minute has landed (they lag by minutes): DO requests, active time, rows written and read for
- * the run's namespaces, the Worker's requests and the replicas bucket's operations. The list-price cost is computed as
- * if no monthly allowance were left (PLAN §18's prices).
+ * the run's namespaces (per namespace, by class, and per minute of the run), the Worker's requests and the replicas
+ * bucket's operations by R2 class. A GraphQL answer carrying any error is a failed read (`gqlAccount`), never partial
+ * totals: retried, then the usage records the error. One minute window for every query (`minuteWindow`). The
+ * list-price cost is computed as if no monthly allowance were left (PLAN §18's prices; R2 classes per
+ * https://developers.cloudflare.com/r2/pricing/, deletes free).
  */
-async function readUsage(account: string, _token: string, u: { from: number; to: number; namespaceIds: string[] }) {
-  const gql = async (query: string, variables: Record<string, unknown>) => {
+async function readUsage(account: string, u: { from: number; to: number; namespaces: Array<{ id: string; label: string }> }) {
+  type Groups = Record<string, any[]>;
+  const gql = async (query: string, variables: Record<string, unknown>): Promise<Groups> => {
     for (let attempt = 0; ; attempt++) {
-      const token = resolveToken(); // fresh: this read comes after the teardown, up to 15 min later
-      const r = await fetch("https://api.cloudflare.com/client/v4/graphql", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ query, variables: { a: account, ...variables } }) });
-      const j = (await r.json()) as { data?: { viewer?: { accounts?: Array<Record<string, unknown[]>> } }; errors?: unknown };
-      if (j.data?.viewer?.accounts?.[0]) return j.data.viewer.accounts[0];
-      if (attempt >= 3) throw new Error(`graphql: ${JSON.stringify(j.errors).slice(0, 300)}`);
-      await sleep(5_000);
+      try {
+        const r = await api("https://api.cloudflare.com/client/v4/graphql", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query, variables: { a: account, ...variables } }) });
+        return gqlAccount<Groups>((await r.json()) as never);
+      } catch (e) {
+        if (attempt >= 3) throw e;
+        await sleep(20_000); // past the token source's minute, so a refused token is resolved again
+      }
     }
   };
-  const s = new Date(u.from - 60_000).toISOString();
-  const e = new Date(u.to + 120_000).toISOString();
-  const lastMinute = new Date(u.to - 60_000).toISOString().slice(0, 16);
+  const w = minuteWindow(u.from, u.to);
+  const ids = u.namespaces.map((n) => n.id);
+  const lastMinute = toMinute(u.to - 60_000);
   // Wait (≤ 15 min) until the DO dataset holds the drive's last minute.
   for (const until = Date.now() + 15 * 60_000; ; ) {
-    const a = await gql(`query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){dimensions{datetimeMinute}}}}}`, { s, e, n: u.namespaceIds });
-    const minutes = (a.durableObjectsPeriodicGroups as Array<{ dimensions: { datetimeMinute: string } }>).map((g) => g.dimensions.datetimeMinute.slice(0, 16));
-    if (minutes.some((m) => m >= lastMinute) || Date.now() > until) break;
+    const a = await gql(`query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){dimensions{datetimeMinute}}}}}`, { s: w.s, e: w.e, n: ids });
+    if ((a.durableObjectsPeriodicGroups ?? []).some((g) => toMinute(g.dimensions.datetimeMinute) >= lastMinute) || Date.now() > until) break;
     await sleep(30_000);
   }
-  const doP = await gql(`query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){sum{activeTime cpuTime rowsRead rowsWritten} dimensions{datetimeMinute}}}}}`, { s, e, n: u.namespaceIds });
-  const doI = await gql(`query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsInvocationsAdaptiveGroups(limit:10000,filter:{namespaceId_in:$n,datetime_geq:$s,datetime_leq:$e}){sum{requests errors} dimensions{datetimeMinute}}}}}`, { s, e, n: u.namespaceIds });
-  const wk = await gql(`query($a:String!,$s:Time!,$e:Time!,$w:[String!]){viewer{accounts(filter:{accountTag:$a}){workersInvocationsAdaptive(limit:10000,filter:{scriptName_in:$w,datetime_geq:$s,datetime_leq:$e}){sum{requests errors subrequests} dimensions{datetimeMinute}}}}}`, { s, e, w: [WORKER] });
-  const r2 = await gql(`query($a:String!,$s:Time!,$e:Time!,$b:String!){viewer{accounts(filter:{accountTag:$a}){r2OperationsAdaptiveGroups(limit:10000,filter:{bucketName:$b,datetime_geq:$s,datetime_leq:$e}){sum{requests} dimensions{actionType}}}}}`, { s, e, b: `${WORKER}-replicas` }).catch((x: unknown) => ({ error: (x as Error).message }) as unknown as Record<string, unknown[]>);
-  const sum = (xs: unknown[] | undefined, f: (x: any) => number) => (xs ?? []).reduce((n: number, x) => n + f(x), 0);
-  const activeS = sum(doP.durableObjectsPeriodicGroups, (g) => g.sum.activeTime) / 1e6;
-  const rowsWritten = sum(doP.durableObjectsPeriodicGroups, (g) => g.sum.rowsWritten);
-  const rowsRead = sum(doP.durableObjectsPeriodicGroups, (g) => g.sum.rowsRead);
-  const doRequests = sum(doI.durableObjectsInvocationsAdaptiveGroups, (g) => g.sum.requests);
-  const doErrors = sum(doI.durableObjectsInvocationsAdaptiveGroups, (g) => g.sum.errors);
-  const workerRequests = sum(wk.workersInvocationsAdaptive, (g) => g.sum.requests);
-  const workerSubrequests = sum(wk.workersInvocationsAdaptive, (g) => g.sum.subrequests);
-  const ops = Array.isArray(r2.r2OperationsAdaptiveGroups) ? (r2.r2OperationsAdaptiveGroups as Array<{ sum: { requests: number }; dimensions: { actionType: string } }>) : null;
-  // Class B: reads of objects and their metadata; deletes are free; every other operation is class A.
-  const classB = ops ? ops.filter((o) => /^(GetObject|HeadObject|HeadBucket|UsageSummary|GetBucket)/.test(o.dimensions.actionType)).reduce((n, o) => n + o.sum.requests, 0) : null;
-  const classA = ops ? ops.filter((o) => !/^(GetObject|HeadObject|HeadBucket|UsageSummary|GetBucket|DeleteObject|DeleteBucket)/.test(o.dimensions.actionType)).reduce((n, o) => n + o.sum.requests, 0) : null;
+  const doP = await gql(`query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){sum{activeTime cpuTime rowsRead rowsWritten} dimensions{datetimeMinute namespaceId}}}}}`, { s: w.s, e: w.e, n: ids });
+  const doI = await gql(`query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsInvocationsAdaptiveGroups(limit:10000,filter:{namespaceId_in:$n,datetime_geq:$s,datetime_leq:$e}){sum{requests errors} dimensions{namespaceId}}}}}`, { s: w.s, e: w.e, n: ids });
+  const wk = await gql(`query($a:String!,$s:Time!,$e:Time!,$w:[String!]){viewer{accounts(filter:{accountTag:$a}){workersInvocationsAdaptive(limit:10000,filter:{scriptName_in:$w,datetime_geq:$s,datetime_leq:$e}){sum{requests errors subrequests}}}}}`, { s: w.s, e: w.e, w: [WORKER] });
+  const r2 = await gql(`query($a:String!,$s:Time!,$e:Time!,$b:String!){viewer{accounts(filter:{accountTag:$a}){r2OperationsAdaptiveGroups(limit:10000,filter:{bucketName:$b,datetime_geq:$s,datetime_leq:$e}){sum{requests} dimensions{actionType}}}}}`, { s: w.s, e: w.e, b: `${WORKER}-replicas` }).catch((x: unknown) => ({ error: (x as Error).message.slice(0, 300) }));
+  const label = (id: string) => u.namespaces.find((n) => n.id === id)?.label ?? "unlisted";
+  const p = doP.durableObjectsPeriodicGroups ?? [];
+  const inv = doI.durableObjectsInvocationsAdaptiveGroups ?? [];
+  const sum = <T>(xs: T[], f: (x: T) => number) => xs.reduce((n, x) => n + f(x), 0);
+  const perNamespace: Record<string, { rowsWritten: number; rowsRead: number; activeS: number; requests: number; errors: number }> = {};
+  for (const n of u.namespaces) perNamespace[n.label] = { rowsWritten: 0, rowsRead: 0, activeS: 0, requests: 0, errors: 0 };
+  for (const g of p) {
+    const x = (perNamespace[label(g.dimensions.namespaceId)] ??= { rowsWritten: 0, rowsRead: 0, activeS: 0, requests: 0, errors: 0 });
+    x.rowsWritten += g.sum.rowsWritten;
+    x.rowsRead += g.sum.rowsRead;
+    x.activeS += g.sum.activeTime / 1e6;
+  }
+  for (const g of inv) {
+    const x = (perNamespace[label(g.dimensions.namespaceId)] ??= { rowsWritten: 0, rowsRead: 0, activeS: 0, requests: 0, errors: 0 });
+    x.requests += g.sum.requests;
+    x.errors += g.sum.errors;
+  }
+  for (const x of Object.values(perNamespace)) x.activeS = Math.round(x.activeS);
+  // Rows written per minute of the run, all namespaces, keyed by the minute's offset from the run's start minute.
+  const start = Date.parse(toMinute(u.from));
+  const perMinute = new Map<number, number>();
+  for (const g of p) {
+    const m = Math.round((Date.parse(toMinute(g.dimensions.datetimeMinute)) - start) / 60_000);
+    perMinute.set(m, (perMinute.get(m) ?? 0) + g.sum.rowsWritten);
+  }
+  const activeS = sum(p, (g) => g.sum.activeTime) / 1e6;
+  const rowsWritten = sum(p, (g) => g.sum.rowsWritten);
+  const rowsRead = sum(p, (g) => g.sum.rowsRead);
+  const doRequests = sum(inv, (g) => g.sum.requests);
+  const workerRequests = sum(wk.workersInvocationsAdaptive ?? [], (g) => g.sum.requests);
+  const byAction = "error" in r2 ? null : Object.fromEntries((r2.r2OperationsAdaptiveGroups ?? []).map((o) => [o.dimensions.actionType as string, o.sum.requests as number]));
+  const classes = byAction ? r2Classes(byAction) : null;
   const gbS = activeS * 0.125;
-  const usd = rowsWritten * 1e-6 + doRequests * 0.15e-6 + gbS * 12.5e-6 + rowsRead * 0.001e-6 + workerRequests * 0.3e-6 + (classA ?? 0) * 4.5e-6 + (classB ?? 0) * 0.36e-6;
-  return { doRequests, doErrors, activeS: Math.round(activeS), gbS: Math.round(gbS), rowsWritten, rowsRead, workerRequests, workerSubrequests, r2: { classA, classB, byAction: ops ? Object.fromEntries(ops.map((o) => [o.dimensions.actionType, o.sum.requests])) : null }, usdListPrice: +usd.toFixed(2) };
+  const usd = rowsWritten * 1e-6 + doRequests * 0.15e-6 + gbS * 12.5e-6 + rowsRead * 0.001e-6 + workerRequests * 0.3e-6 + (classes?.A ?? 0) * 4.5e-6 + (classes?.B ?? 0) * 0.36e-6;
+  return {
+    note: "GraphQL Analytics API, account-level datasets, one minute window around the run; an answer carrying any error is a failed read, never partial totals. R2 classes per https://developers.cloudflare.com/r2/pricing/ (DeleteObject, DeleteBucket and AbortMultipartUpload are free).",
+    window: { s: w.s, e: w.e },
+    namespaces: { matched: u.namespaces.length, perNamespace },
+    rowsWrittenPerMinute: [...perMinute.entries()].sort((a, b) => a[0] - b[0]).map(([minute, rows]) => ({ minute, rows })),
+    doRequests,
+    doErrors: sum(inv, (g) => g.sum.errors),
+    activeS: Math.round(activeS),
+    gbS: Math.round(gbS),
+    rowsWritten,
+    rowsRead,
+    workerRequests,
+    workerSubrequests: sum(wk.workersInvocationsAdaptive ?? [], (g) => g.sum.subrequests),
+    r2: "error" in r2 ? { error: r2.error } : { classA: classes!.A, classB: classes!.B, free: classes!.free, unknown: classes!.unknown, byAction },
+    usdListPrice: +usd.toFixed(2),
+  };
 }
 
 let finished = false;
@@ -713,7 +792,7 @@ process.on("SIGINT", () => {
   say("SIGINT: tearing down (press again to exit at once; `teardown` then recovers what is left)");
   void (async () => {
     try {
-      if (created) ev.aborted = { teardownClean: await teardown(created.account, created.token) };
+      if (created) ev.aborted = { teardownClean: await teardown(created.account) };
     } catch (e) {
       ev.aborted = { teardownClean: false };
       say(`teardown after SIGINT failed: ${(e as Error).message}`);

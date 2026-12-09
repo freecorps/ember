@@ -1,0 +1,3 @@
+R-r2 run 1 (r84c21), account totals: 27 Workers before, 28 after. Checked after the run by listing the account's
+Workers with their creation times: 1 Worker created by another party during the window (13:42 UTC), not this run's
+(its name does not start with ember-bench-); left untouched. This run's own count was 0 after its teardown.

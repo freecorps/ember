@@ -110,10 +110,10 @@ export async function listWorkers(request: CfRequest): Promise<string[]> {
 }
 
 /** Every Durable Object namespace of the account (`page`/`total_pages`); throws on a failed page. */
-export async function listNamespaces(request: CfRequest): Promise<Array<{ id: string; name?: string; script?: string }>> {
-  const out: Array<{ id: string; name?: string; script?: string }> = [];
+export async function listNamespaces(request: CfRequest): Promise<Array<{ id: string; name?: string; script?: string; class?: string }>> {
+  const out: Array<{ id: string; name?: string; script?: string; class?: string }> = [];
   for (let page = 1; page < 1_000; page++) {
-    const r = await request<Array<{ id: string; name?: string; script?: string }>>("GET", `/workers/durable_objects/namespaces?per_page=1000&page=${page}`);
+    const r = await request<Array<{ id: string; name?: string; script?: string; class?: string }>>("GET", `/workers/durable_objects/namespaces?per_page=1000&page=${page}`);
     if (!r.success) throw new Error("listing the account's Durable Object namespaces failed");
     out.push(...(r.result ?? []));
     if (!(r.result ?? []).length || page >= (r.resultInfo?.total_pages ?? 1)) return out;
@@ -166,35 +166,137 @@ export function c1Rows(before: C1Sample[], after: C1Sample[]): { plainBefore: nu
 /** The subset of `CfClient.request` that sends no body (DELETE). */
 export type CfDelete = (method: string, path: string) => Promise<{ success: boolean; status: number }>;
 
+/** The only buckets `emptyBucket` may touch: an R-r2 run's own replicas bucket (Gitar on #377). */
+export const RR2_BUCKET = /^ember-bench-rr2-[a-z0-9]+-replicas$/;
+
 /**
  * Empties an R2 bucket through the REST API so it can be deleted (R2 refuses to delete a bucket that holds objects,
- * and `ember destroy` sends only the bucket's DELETE: the pull layout's bucket always holds the head and its objects).
- * Deletes one object at a time at `perSecond` (the API's 1,200 requests per 5 min), re-listing after each page and
- * after failures, until the listing is empty or `deadlineMs` passes; `left` is what the last listing still held.
+ * and `ember destroy` sends only the bucket's DELETE: #375). Refuses, before any request, a name that is not an R-r2
+ * run's replicas bucket (`RR2_BUCKET`). Deletes one object at a time at `perSecond` (the API's 1,200 requests per
+ * 5 min); after each listed page, lists again from the start (deleted objects are gone from it, so no cursor is
+ * needed), until a listing is empty or `deadlineMs` passes, checked before each listing and each delete; `left` is
+ * what the last listing still held (null when the deadline passed before a new listing).
  */
 export async function emptyBucket(
   list: CfRequest,
   del: CfDelete,
   bucket: string,
   o: { perSecond: number; deadlineMs: number; sleep?: (ms: number) => Promise<void>; now?: () => number },
-): Promise<{ deleted: number; left: number }> {
+): Promise<{ deleted: number; left: number | null }> {
+  if (!RR2_BUCKET.test(bucket)) throw new Error(`refusing to empty a bucket that is not an R-r2 run's replicas bucket: ${bucket}`);
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = o.now ?? Date.now;
   const end = now() + o.deadlineMs;
   let deleted = 0;
+  let left: number | null = null;
   for (;;) {
+    if (now() > end) return { deleted, left };
     const r = await list<Array<{ key: string }> | { objects?: Array<{ key: string }> }>("GET", `/r2/buckets/${bucket}/objects?per_page=1000`);
     if (!r.success) throw new Error("listing the bucket's objects failed");
     const keys = (Array.isArray(r.result) ? r.result : (r.result?.objects ?? [])).map((x) => x.key);
+    left = keys.length;
     if (!keys.length) return { deleted, left: 0 };
-    if (now() > end) return { deleted, left: keys.length };
     for (const key of keys) {
-      if (now() > end) break;
+      if (now() > end) return { deleted, left };
       const d = await del("DELETE", `/r2/buckets/${bucket}/objects/${encodeURIComponent(key)}`);
-      if (d.success || d.status === 404) deleted++;
+      if (d.success || d.status === 404) {
+        deleted++;
+        left--;
+      }
       await sleep(1_000 / o.perSecond);
     }
   }
+}
+
+/**
+ * The one place every Cloudflare call takes its token from, at the moment of the call (Mira on #377; R-r2 run 1's
+ * teardown failed on a token resolved at the run's start). `get` resolves again once the cached token is `maxAgeMs` old
+ * (the wrangler OAuth token lives an hour; `wrangler auth token` refreshes it when expired), and `invalidate` drops a
+ * token the API refused, so the next `get` resolves a new one.
+ */
+export class TokenSource {
+  private cur: { token: string; at: number } | null = null;
+  constructor(private readonly o: { resolve: () => string; maxAgeMs: number; now?: () => number }) {}
+
+  get(): string {
+    const now = (this.o.now ?? Date.now)();
+    if (!this.cur || now - this.cur.at >= this.o.maxAgeMs) this.cur = { token: this.o.resolve(), at: now };
+    return this.cur.token;
+  }
+
+  invalidate(token: string): void {
+    if (this.cur?.token === token) this.cur = null;
+  }
+}
+
+/**
+ * A `fetch` that sends every request to the Cloudflare API with the token `tokens` holds at that moment (it replaces any
+ * authorization header; a request elsewhere, such as the Worker's own URL, goes as it is): the one way R-r2 reaches
+ * Cloudflare after its deploy (CfClient's and `destroy`'s `fetch`, the analytics). A 401 or
+ * 403 invalidates that token and the request is sent once more with the next one: an expiry between two requests
+ * costs one refused request, never the rest of the teardown.
+ */
+const CF_API_ORIGIN = "https://api.cloudflare.com/";
+
+export function tokenFetch(tokens: TokenSource, base: typeof fetch): typeof fetch {
+  const f = async (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (!url.startsWith(CF_API_ORIGIN)) return base(input, init);
+    const send = (t: string) => {
+      const headers = new Headers(init?.headers);
+      headers.set("authorization", `Bearer ${t}`);
+      return base(input, { ...init, headers });
+    };
+    const t = tokens.get();
+    const r = await send(t);
+    if (r.status !== 401 && r.status !== 403) return r;
+    tokens.invalidate(t);
+    return send(tokens.get());
+  };
+  return f as typeof fetch;
+}
+
+/**
+ * R2's operation classes, as https://developers.cloudflare.com/r2/pricing/ lists them (read 2026-12-09): class A
+ * (ListBuckets, PutBucket, ListObjects, PutObject, CopyObject, the multipart writes, ListParts, the bucket config
+ * writes), class B (HeadBucket, HeadObject, GetObject, UsageSummary, the bucket config reads), and free
+ * (DeleteObject, DeleteBucket, AbortMultipartUpload). An action the page does not list is "unknown", never dropped.
+ */
+export function r2Class(action: string): "A" | "B" | "free" | "unknown" {
+  if (["DeleteObject", "DeleteBucket", "AbortMultipartUpload"].includes(action)) return "free";
+  if (["HeadBucket", "HeadObject", "GetObject", "UsageSummary", "GetBucketEncryption", "GetBucketLocation", "GetBucketCors", "GetBucketLifecycleConfiguration"].includes(action)) return "B";
+  if (["ListBuckets", "PutBucket", "ListObjects", "PutObject", "CopyObject", "CompleteMultipartUpload", "CreateMultipartUpload", "LifecycleStorageTierTransition", "ListMultipartUploads", "UploadPart", "UploadPartCopy", "ListParts", "PutBucketEncryption", "PutBucketCors", "PutBucketLifecycleConfiguration"].includes(action)) return "A";
+  return "unknown";
+}
+
+export function r2Classes(ops: Record<string, number>): { A: number; B: number; free: number; unknown: number } {
+  const out = { A: 0, B: 0, free: 0, unknown: 0 };
+  for (const [k, v] of Object.entries(ops)) out[r2Class(k)] += v;
+  return out;
+}
+
+/** A timestamp floored to its minute, as the analytics' minute stamps are written (`…T13:41:00Z`). */
+export const toMinute = (x: string | number): string => new Date(Math.floor((typeof x === "number" ? x : Date.parse(x)) / 60_000) * 60_000).toISOString().replace(".000Z", "Z");
+
+/**
+ * One window for every analytics read of a run (Mira on #377): its minutes, floored, padded a minute before `from` and
+ * two after `to`; `fromMinute` is the minute `from` falls in, compared against dataset minutes through `toMinute`.
+ */
+export function minuteWindow(from: string | number, to: string | number): { s: string; e: string; fromMinute: string } {
+  const f = typeof from === "number" ? from : Date.parse(from);
+  const t = typeof to === "number" ? to : Date.parse(to);
+  return { s: toMinute(f - 60_000), e: toMinute(t + 120_000), fromMinute: toMinute(f) };
+}
+
+/**
+ * A GraphQL answer's account: any `errors` fails the read, even next to `data` (a partial answer must not pass for
+ * complete totals), and so does an answer without the account.
+ */
+export function gqlAccount<T>(j: { data?: { viewer?: { accounts?: T[] } } | null; errors?: unknown }): T {
+  if (Array.isArray(j.errors) && j.errors.length) throw new Error(`analytics: the answer carried errors: ${JSON.stringify(j.errors).slice(0, 300)}`);
+  const a = j.data?.viewer?.accounts?.[0];
+  if (!a) throw new Error("analytics: no account in the answer");
+  return a;
 }
 
 /** Every queue name of the account (`page`/`total_pages`); throws on a failed page. */
@@ -248,22 +350,62 @@ export function readWindow(sent: number, received: number, d: number, s: number,
   return { start, end };
 }
 
-/**
- * Runs `fn` with `token`; when it throws, once more with a freshly resolved token. The cached wrangler OAuth token
- * lives an hour: R-r2's first run resolved one with ≈ 19 min left, and every API call of its teardown failed.
- */
-export async function withFreshToken<T>(token: string, resolve: () => string, fn: (token: string) => Promise<T>): Promise<T> {
-  try {
-    return await fn(token);
-  } catch {
-    return await fn(resolve());
-  }
-}
-
 /** Evidence scrub: every given secret, home paths, and any 32-hex identifier (account, namespace ids; digests are 64). */
 export function scrub(s: string, secrets: string[]): string {
   return secrets
     .reduce((out, x) => (x ? out.split(x).join("<redacted>") : out), s)
     .replace(/\/Users\/[^\s"']+/g, "<path>")
     .replace(/(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])/g, "<id>");
+}
+
+/**
+ * The rows envelope's watch, fed by the account's analytics (D-79): each check takes the analytics' rows written so far
+ * (null when the read failed), projects them to the plan's end at their own rate plus `lagMs` (the analytics lag), and
+ * takes the larger of that and the sampled targets' projection. It stops the drive once the projection passes `cap`,
+ * and fails closed: `maxMisses` checks in a row without analytics stop it too (never a drive with a blind watch).
+ */
+export class RowsWatch {
+  private last: { rows: number; at: number } | null = null;
+  private misses = 0;
+  constructor(private readonly o: { cap: number; lagMs: number; maxMisses: number }) {}
+
+  check(c: { analytics: number | null; at: number; sampleProjected: number; remainingMs: number }): { projected: number; stop: string | null } {
+    if (c.analytics === null) {
+      this.misses++;
+      const stop = this.misses >= this.o.maxMisses ? `the rows watch had no analytics for ${this.misses} checks in a row` : null;
+      return { projected: c.sampleProjected, stop: stop ?? (c.sampleProjected > this.o.cap ? `projected rows written ${c.sampleProjected} pass ${this.o.cap}` : null) };
+    }
+    this.misses = 0;
+    const rate = this.last && c.at > this.last.at ? Math.max(0, c.analytics - this.last.rows) / (c.at - this.last.at) : 0;
+    this.last = { rows: c.analytics, at: c.at };
+    const projected = Math.round(Math.max(c.sampleProjected, c.analytics + rate * (Math.max(0, c.remainingMs) + this.o.lagMs)));
+    return { projected, stop: projected > this.o.cap ? `projected rows written ${projected} pass ${this.o.cap}` : null };
+  }
+}
+
+/**
+ * The gate before the drive (D-79): the analytics must already show at least `fraction` of the rows the warm-up is
+ * known to write (targets × boot rows), or the watch would be blind; the run then stops before driving.
+ */
+export const analyticsSeesWarm = (rows: number | null, targets: number, bootRows: number, fraction = 0.25): boolean => rows !== null && rows >= fraction * targets * bootRows;
+
+/**
+ * Rows written so far by the given DO namespaces, from the account's analytics (`durableObjectsPeriodicGroups`, an
+ * account-level dataset: no zone), from a minute before `from` to a minute after `now`. Throws when the answer holds no
+ * dataset (an error, or a token without analytics access): the watch then counts a miss.
+ */
+export async function analyticsRowsWritten(o: { fetch: typeof fetch; token: string; account: string; namespaceIds: string[]; from: number; now: number }): Promise<number> {
+  const w = minuteWindow(o.from, o.now - 60_000);
+  const r = await o.fetch("https://api.cloudflare.com/client/v4/graphql", {
+    method: "POST",
+    headers: { authorization: `Bearer ${o.token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      query: `query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){sum{rowsWritten}}}}}`,
+      variables: { a: o.account, s: w.s, e: w.e, n: o.namespaceIds },
+    }),
+  });
+  const a = gqlAccount<{ durableObjectsPeriodicGroups?: Array<{ sum: { rowsWritten: number } }> }>((await r.json()) as never);
+  const g = a.durableObjectsPeriodicGroups;
+  if (!Array.isArray(g)) throw new Error("analytics: no dataset in the answer");
+  return g.reduce((n, x) => n + x.sum.rowsWritten, 0);
 }

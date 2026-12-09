@@ -1,6 +1,6 @@
 // `bun test docs/spikes/remote/scripts/replicated-rr2-lib.test.ts`: R-r2's pure helpers (replicated-rr2-lib.ts).
 import { describe, expect, test } from "bun:test";
-import { c1Rows, emptyBucket, readWindow, RowsGrowth, scrub, withFreshToken, listBuckets, listNamespaces, listWorkers, pairLatencies, pct, projectRows, sampleIndices, subscriberLatencies, TargetReads, type CfRequest } from "./replicated-rr2-lib.ts";
+import { analyticsRowsWritten, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listWorkers, pairLatencies, pct, projectRows, sampleIndices, subscriberLatencies, TargetReads, type CfRequest } from "./replicated-rr2-lib.ts";
 
 describe("latencies", () => {
   test("nearest-rank percentiles", () => {
@@ -113,26 +113,54 @@ describe("emptying the replicas bucket", () => {
   const fakeBucket = (n: number, failEvery = 0) => {
     const objects = new Set(Array.from({ length: n }, (_, i) => `o/${i}`));
     let calls = 0;
-    const list = (async () => ({ success: true, result: [...objects].slice(0, 1000).map((key) => ({ key })) })) as unknown as CfRequest;
+    const listings: number[] = [];
+    // Each listing is the bucket's first page as it stands (no cursor: deleted objects are gone from it).
+    const list = (async () => {
+      const page = [...objects].slice(0, 1000).map((key) => ({ key }));
+      listings.push(page.length);
+      return { success: true, result: page };
+    }) as unknown as CfRequest;
     const del = async (_m: string, path: string) => {
       calls++;
       if (failEvery && calls % failEvery === 0) return { success: false, status: 429 };
       objects.delete(decodeURIComponent(path.split("/objects/")[1]!));
       return { success: true, status: 200 };
     };
-    return { objects, list, del };
+    return { objects, list, del, listings };
   };
   const clock = () => {
     let t = 0;
     return { sleep: async (ms: number) => void (t += ms), now: () => t };
   };
 
-  test("more than one page, with failed deletes re-listed: empty at the end", async () => {
+  test("2,500 objects (three 1,000-object pages), every 7th delete refused: the first page is listed again until empty", async () => {
     const b = fakeBucket(2_500, 7);
     const c = clock();
     const r = await emptyBucket(b.list, b.del, "ember-bench-rr2-x-replicas", { perSecond: 4, deadlineMs: 3_600_000, ...c });
     expect(r).toEqual({ deleted: 2_500, left: 0 });
     expect(b.objects.size).toBe(0);
+    // full pages while more than 1,000 remain, the refused deletes' leftovers after, then the empty listing
+    expect(b.listings.slice(0, 2)).toEqual([1_000, 1_000]);
+    expect(b.listings.at(-1)).toBe(0);
+    expect(b.listings.length).toBeGreaterThan(4);
+  });
+
+  test("Gitar: a bucket that is not an R-r2 run's replicas bucket is refused before any request", async () => {
+    let requests = 0;
+    const list = (async () => (requests++, { success: true, result: [] })) as unknown as CfRequest;
+    const del = async () => (requests++, { success: true, status: 200 });
+    for (const name of ["ember-myapp-prod-replicas", "ember-bench-rr2-x-replicas-old", "ember-bench-rr2--replicas", "Ember-bench-rr2-x-replicas", "ember-bench-rr2-x/y-replicas"]) {
+      await expect(emptyBucket(list, del, name, { perSecond: 4, deadlineMs: 1_000 })).rejects.toThrow(/refusing/);
+    }
+    expect(requests).toBe(0);
+  });
+
+  test("the deadline is checked before the first listing: a spent deadline sends nothing", async () => {
+    const b = fakeBucket(10);
+    let t = 0;
+    const r = await emptyBucket(b.list, b.del, "ember-bench-rr2-x-replicas", { perSecond: 4, deadlineMs: -1, sleep: async () => {}, now: () => t++ });
+    expect(r).toEqual({ deleted: 0, left: null });
+    expect(b.listings).toEqual([]);
   });
 
   test("the deadline stops it and says what is left", async () => {
@@ -145,7 +173,7 @@ describe("emptying the replicas bucket", () => {
   });
 
   test("a failed listing throws", async () => {
-    await expect(emptyBucket((async () => ({ success: false })) as unknown as CfRequest, async () => ({ success: true, status: 200 }), "b", { perSecond: 4, deadlineMs: 1_000 })).rejects.toThrow(/failed/);
+    await expect(emptyBucket((async () => ({ success: false })) as unknown as CfRequest, async () => ({ success: true, status: 200 }), "ember-bench-rr2-x-replicas", { perSecond: 4, deadlineMs: 1_000 })).rejects.toThrow(/failed/);
   });
 });
 
@@ -171,21 +199,123 @@ describe("the first run's harness findings", () => {
     expect(readWindow(0, 100, 50, 80, 90)).toEqual({ start: 80, end: 100 });
   });
 
-  test("a failing call is retried once with a fresh token", async () => {
-    const seen: string[] = [];
-    const r = await withFreshToken("old", () => "new", async (t) => {
-      seen.push(t);
-      if (t === "old") throw new Error("401");
-      return 7;
-    });
-    expect(r).toBe(7);
-    expect(seen).toEqual(["old", "new"]);
-    await expect(withFreshToken("a", () => "b", async () => Promise.reject(new Error("down")))).rejects.toThrow("down");
-  });
-
   test("scrub: secrets, paths, 32-hex ids; 64-hex digests kept", () => {
     const id = "ceccd0000000000000000000000000ff";
     const digest = "a".repeat(64);
     expect(scrub(`account ${id} tok sekret at /Users/x/y digest ${digest}`, ["sekret"])).toBe(`account <id> tok <redacted> at <path> digest ${digest}`);
+  });
+});
+
+describe("the analytics-fed rows watch (D-79)", () => {
+  const cap = 1_000_000;
+  test("it sees the rows and projects them at their own rate plus the lag", () => {
+    const w = new RowsWatch({ cap, lagMs: 180_000, maxMisses: 2 });
+    expect(w.check({ analytics: 740_000, at: 0, sampleProjected: 0, remainingMs: 240_000 })).toEqual({ projected: 740_000, stop: null });
+    // +20k in 60 s: 1/3 row per ms over 180 s left + 180 s of lag = +120k
+    expect(w.check({ analytics: 760_000, at: 60_000, sampleProjected: 0, remainingMs: 180_000 })).toEqual({ projected: 880_000, stop: null });
+  });
+
+  test("a projection past the cap stops the drive (run 1's 974k would have been seen)", () => {
+    const w = new RowsWatch({ cap, lagMs: 180_000, maxMisses: 2 });
+    w.check({ analytics: 760_000, at: 0, sampleProjected: 0, remainingMs: 240_000 });
+    const r = w.check({ analytics: 840_000, at: 60_000, sampleProjected: 0, remainingMs: 180_000 });
+    expect(r.projected).toBe(1_320_000);
+    expect(r.stop).toMatch(/pass 1000000/);
+  });
+
+  test("fails closed: two checks in a row without analytics stop it; one does not", () => {
+    const w = new RowsWatch({ cap, lagMs: 180_000, maxMisses: 2 });
+    expect(w.check({ analytics: null, at: 0, sampleProjected: 700_000, remainingMs: 1 }).stop).toBeNull();
+    expect(w.check({ analytics: 700_000, at: 1, sampleProjected: 700_000, remainingMs: 1 }).stop).toBeNull();
+    expect(w.check({ analytics: null, at: 2, sampleProjected: 700_000, remainingMs: 1 }).stop).toBeNull();
+    expect(w.check({ analytics: null, at: 3, sampleProjected: 700_000, remainingMs: 1 }).stop).toMatch(/no analytics for 2 checks/);
+  });
+
+  test("the gate before the drive: the analytics must show a quarter of the warm-up's known rows", () => {
+    expect(analyticsSeesWarm(null, 10_000, 73)).toBe(false);
+    expect(analyticsSeesWarm(0, 10_000, 73)).toBe(false); // the first run's sampled counters: blind
+    expect(analyticsSeesWarm(182_499, 10_000, 73)).toBe(false);
+    expect(analyticsSeesWarm(182_500, 10_000, 73)).toBe(true);
+  });
+});
+
+describe("the analytics read", () => {
+  test("sums the namespaces' rows over whole minutes around the window; no dataset throws", async () => {
+    let body: { variables: Record<string, unknown> } | null = null;
+    const ok = (async (_u: unknown, init?: RequestInit) => {
+      body = JSON.parse(String(init!.body));
+      return new Response(JSON.stringify({ data: { viewer: { accounts: [{ durableObjectsPeriodicGroups: [{ sum: { rowsWritten: 700_000 } }, { sum: { rowsWritten: 37_000 } }] }] } } }));
+    }) as typeof fetch;
+    const from = Date.parse("2026-12-09T13:41:55Z");
+    const now = Date.parse("2026-12-09T13:55:10Z");
+    expect(await analyticsRowsWritten({ fetch: ok, token: "t", account: "a", namespaceIds: ["n1", "n2"], from, now })).toBe(737_000);
+    expect(body!.variables).toEqual({ a: "a", s: "2026-12-09T13:40:00Z", e: "2026-12-09T13:56:00Z", n: ["n1", "n2"] });
+    const none = (async () => new Response(JSON.stringify({ data: { viewer: { accounts: [{}] } } }))) as unknown as typeof fetch;
+    await expect(analyticsRowsWritten({ fetch: none, token: "t", account: "a", namespaceIds: ["n1"], from, now })).rejects.toThrow(/no dataset/);
+    const partial = (async () => new Response(JSON.stringify({ data: { viewer: { accounts: [{ durableObjectsPeriodicGroups: [] }] } }, errors: [{ message: "not authorized" }] }))) as unknown as typeof fetch;
+    await expect(analyticsRowsWritten({ fetch: partial, token: "t", account: "a", namespaceIds: ["n1"], from, now })).rejects.toThrow(/errors/);
+  });
+});
+
+describe("Mira's review: tokens, R2 classes, minutes, GraphQL errors", () => {
+  test("a token that expires mid-teardown: every request after the expiry succeeds with the fresh one", async () => {
+    // wrangler's behaviour: `auth token` hands out t1 until it expires at 30 min, then refreshes to t2.
+    let now = 0;
+    const EXPIRY = 30 * 60_000;
+    let resolves = 0;
+    const tokens = new TokenSource({ resolve: () => (resolves++, now < EXPIRY ? "t1" : "t2"), maxAgeMs: 60 * 60_000, now: () => now });
+    const log: Array<{ at: number; token: string; status: number }> = [];
+    const api = (async (_u: unknown, init?: RequestInit) => {
+      const token = new Headers(init?.headers).get("authorization")!.slice(7);
+      const status = token === "t2" || (token === "t1" && now < EXPIRY) ? 200 : 401;
+      log.push({ at: now, token, status });
+      return new Response(JSON.stringify({ success: status === 200 }), { status });
+    }) as typeof fetch;
+    const f = tokenFetch(tokens, api);
+    const statuses: number[] = [];
+    for (let i = 0; i < 12; i++) {
+      statuses.push((await f("https://api.cloudflare.com/client/v4/x", { headers: { authorization: "Bearer stale" } })).status);
+      now += 5 * 60_000; // the requests span the expiry
+    }
+    expect(statuses.every((s) => s === 200)).toBe(true);
+    // one refused request at the expiry, every later one with t2; the caller's own header never reaches the API
+    expect(log.filter((l) => l.status === 401)).toHaveLength(1);
+    expect(log.filter((l) => l.at >= EXPIRY && l.status === 200).every((l) => l.token === "t2")).toBe(true);
+    expect(log.some((l) => l.token === "stale")).toBe(false);
+    expect(resolves).toBe(2);
+    // a request elsewhere (the Worker's own URL, with its admin token) is sent untouched
+    await f("https://w.example.workers.dev/api/_ember/status", { headers: { authorization: "Bearer admin" } });
+    expect(log.at(-1)!.token).toBe("admin");
+  });
+
+  test("the token is resolved again once it is maxAgeMs old, without waiting for a refusal", () => {
+    let now = 0;
+    let n = 0;
+    const tokens = new TokenSource({ resolve: () => `t${++n}`, maxAgeMs: 60_000, now: () => now });
+    expect(tokens.get()).toBe("t1");
+    now = 59_999;
+    expect(tokens.get()).toBe("t1");
+    now = 60_000;
+    expect(tokens.get()).toBe("t2");
+    tokens.invalidate("t1"); // an older token's refusal does not drop the current one
+    expect(tokens.get()).toBe("t2");
+  });
+
+  test("R2 classes per the pricing page: deletes are free, reads B, writes and listings A, anything else unknown", () => {
+    expect(r2Classes({ PutObject: 525, ListObjects: 3, GetObject: 10_000, HeadObject: 370, DeleteObject: 253, DeleteBucket: 1, AbortMultipartUpload: 2, ListBuckets: 4, SomethingNew: 9 })).toEqual({ A: 532, B: 10_370, free: 256, unknown: 9 });
+  });
+
+  test("one minute window: floored minutes, one before the start, two after the end; the start's own minute", () => {
+    const w = minuteWindow("2026-12-09T13:41:55.300Z", Date.parse("2026-12-09T14:02:10Z"));
+    expect(w).toEqual({ s: "2026-12-09T13:40:00Z", e: "2026-12-09T14:04:00Z", fromMinute: "2026-12-09T13:41:00Z" });
+    // a dataset minute compares through toMinute, whatever its format
+    expect(toMinute("2026-12-09T13:41:00Z") >= w.fromMinute).toBe(true);
+    expect(toMinute("2026-12-09T13:40:59.999Z") >= w.fromMinute).toBe(false);
+  });
+
+  test("GraphQL: errors fail the read even next to data; an answer without the account fails", () => {
+    expect(gqlAccount({ data: { viewer: { accounts: [{ x: 1 }] } } })).toEqual({ x: 1 });
+    expect(() => gqlAccount({ data: { viewer: { accounts: [{ x: 1 }] } }, errors: [{ message: "limit exceeded" }] })).toThrow(/errors/);
+    expect(() => gqlAccount({ data: { viewer: { accounts: [] } } })).toThrow(/no account/);
   });
 });
