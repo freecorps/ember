@@ -11,7 +11,9 @@ import { bucketOf, DIR_PROTOCOL, DocSetHash, type DirLayoutRecord } from "@freec
 import { DIR_TEST_FLAG, dirTest, SENTINEL_KEY, type DirRoot, type SentinelSink } from "../src/directory.ts";
 import { GATE_META } from "../src/directory-gate.ts";
 import { BROADCAST_DDL } from "../src/replicated.ts";
+import { SHARDS_TABLE_DDL } from "../src/metrics.ts";
 import type { Shard } from "../src/shard.ts";
+import { api } from "./helpers.ts";
 
 const N = 32;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "mig-1" };
@@ -27,7 +29,7 @@ const call = (path: string, init: RequestInit = {}) => SELF.fetch(`http://ember$
 const getJson = async <T = Record<string, unknown>>(path: string) => (await call(path)).json() as Promise<T>;
 const post = (body: unknown) => call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify(body) });
 
-type Inner = { registerInCatalog(resync: boolean): Promise<void>; setShardName(name: string): void; getMeta(k: string): string | null; setMeta(k: string, v: string): void; dir: unknown };
+type Inner = { registerInCatalog(resync: boolean): Promise<void>; setShardName(name: string): void; getMeta(k: string): string | null; setMeta(k: string, v: string): void; maintenance(): Promise<void>; dir: unknown };
 const inner = (i: Shard) => i as unknown as Inner;
 
 async function rowsOf(stub: DurableObjectStub<Shard>, sql: string, ...params: SqlStorageValue[]): Promise<Array<Record<string, unknown>>> {
@@ -177,6 +179,17 @@ describe("`--abort` before `open` (§9.1 Abort): back to the state before the mi
     await oldCodeWrites(EXTRA.map((shard) => ({ shard, at: 7 })));
     await copyAll(); // occupancy, sentinels and bucket rows exist, as after a copy
     expect(Number((await rowsOf(root(), "SELECT COUNT(*) AS n FROM _ember_dir_occupancy"))[0]!.n)).toBeGreaterThan(0);
+    // A shard created in the pause (review A's A-m1 on #386, slice 7a′2): its first request's forced registry report is
+    // skipped in the `buckets` layout but stays owed (`catalog_due`), through a tick, until `global` again.
+    await env.EMBER_REGISTRY.prepare(SHARDS_TABLE_DDL).run();
+    const registryRow = async (s: string) => (await env.EMBER_REGISTRY.prepare("SELECT shard FROM shards WHERE shard = ?").bind(s).all()).results;
+    const [late] = names("pausenew", 1);
+    // Its first request boots it (the migration's forced report); the gate holds it, its registration refused (503).
+    expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: late! })).status).toBe(503);
+    const tickLate = () => runInDurableObject(byName(late!), (i: Shard) => inner(i).maintenance());
+    await tickLate();
+    expect(await runInDurableObject(byName(late!), (i: Shard) => inner(i).getMeta("catalog_due"))).toBe("1");
+    expect(await registryRow(late!)).toEqual([]);
     expect((await abortAll("other", N)).status).toBe(400);
     const res = await abortAll(REC.incarnation, N);
     expect(res.status, await res.clone().text()).toBe(200);
@@ -194,6 +207,10 @@ describe("`--abort` before `open` (§9.1 Abort): back to the state before the mi
       expect(await bucket(b).dirKinds(b)).toEqual({ ok: true, pairs: [] });
       expect(await rowsOf(bucket(b), "SELECT k FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'root_do_id')")).toEqual([]);
     }
+    // The pause's shard, idle since (nothing committed after its last tick): the tick pays only what is owed, and the
+    // shard has its registry row.
+    await tickLate();
+    expect(await registryRow(late!)).toEqual([{ shard: late }]);
     // Idempotent; the previous version (no secret) registers through global:main, as before the migration.
     expect((await abortAll(REC.incarnation, N)).status).toBe(200);
     const [plain] = names("afterabort", 1);

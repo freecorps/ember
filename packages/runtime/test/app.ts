@@ -640,7 +640,18 @@ const cached = {
   keys: query({ args: { data: v.record(v.string()) }, cache: { maxAge: 60 }, handler: (_ctx: Q, { data }: { data: Record<string, string> }) => Object.keys(data) }),
 };
 
-export const functionsV1 = { messages, runs, jobs, auth, misc, actions, users, files, wide, typed, shared, tallies, tenant, cached };
+/**
+ * One `fromAuth` kind per claim (revoke-derived.test.ts, catalog §7.2 W22): `inbox` from the user row's `email`,
+ * `persona` from its `name`, `plan` from a custom claim (only a token carries it) and `sess` from `sid` (per session).
+ */
+const claimed = {
+  inbox: query({ shard: { inbox: fromAuth("email") }, handler: () => "inbox" }),
+  persona: query({ shard: { persona: fromAuth("name") }, handler: () => "persona" }),
+  plan: query({ shard: { plan: fromAuth("plan") }, handler: () => "plan" }),
+  sess: query({ shard: { sess: fromAuth("sid") }, handler: () => "sess" }),
+};
+
+export const functionsV1 = { messages, runs, jobs, auth, misc, actions, users, files, wide, typed, shared, tallies, tenant, cached, claimed };
 
 export const functionsV2 = {
   ...functionsV1,

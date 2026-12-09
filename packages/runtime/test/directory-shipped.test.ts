@@ -53,11 +53,11 @@ describe("the build that ships: the secret, not the test flag, turns the layout 
     expect(dirGenOf({ EMBER_DIR_LAYOUT: SECRET, EMBER_DIR_GEN: JSON.stringify({ all: [2, 600] }) })?.all).toEqual([2, 600]);
   });
 
-  it("capabilities: level 33, every catalog feature, and the bucket-support marker (protocol) with or without the secret", async () => {
+  it("capabilities: level 34, every catalog feature, and the bucket-support marker (protocol) with or without the secret", async () => {
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[]; directory: Record<string, unknown> };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(ADMIN_API_LEVEL).toBe(33);
-    expect(caps.features).toEqual(expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy", "shards-migrate", "shards-losses", "shards-buckets", "shards-occupancy-cross-check", "shards-report", "capabilities-directory"]));
+    expect(ADMIN_API_LEVEL).toBe(34);
+    expect(caps.features).toEqual(expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy", "shards-migrate", "shards-losses", "shards-buckets", "shards-occupancy-cross-check", "shards-report", "auth-revoke-derived", "capabilities-directory"]));
     // Never the name the 4b2′–6a′ guards read as "checked" without running the check (Opus review A on #379, M2): a CLI
     // that knows only that name finds it absent here, keeps its "cannot cross-check" gap and fails closed.
     expect(caps.features).not.toContain("shards-occupancy-check");
