@@ -199,12 +199,20 @@ const requiredConfig = defineAuth((e) => {
   return { ...c, session: { ...c.session, additionalFields: { deviceLabel: { type: "string", required: true } } } };
 });
 /**
- * #358: Better Auth's `disabledPaths` with `/token` and `/jwks`, as an app that turns them off after grants were issued
- * (`noToken` variant of the feed object; the same list on `feedWorkerOf(name, true)`).
+ * #358: Better Auth's `disabledPaths` with `/token`, `/jwks` and `/sign-in/email`, as an app that turns them off after
+ * grants were issued (`noToken` variant of the feed object; the same list on `feedWorkerOf(name, { disabled: true })`).
  */
-export const DISABLED_PATHS = ["/token", "/jwks"];
+export const DISABLED_PATHS = ["/token", "/jwks", "/sign-in/email"];
 const disabledConfig = defineAuth((e) => ({ ...resolveAuthConfig(feedConfig, e as Record<string, unknown>), disabledPaths: DISABLED_PATHS }));
-type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested" | "replacer" | "apikeyReplacer" | "noToken";
+/** #358 B1: a plugin whose `init` adds `/token` to `disabledPaths` (Better Auth merges it with `defu`); the config shows none. */
+const disablingPlugin = { id: "disable-token", init: () => ({ options: { disabledPaths: ["/token"] } }) };
+const withDisablingPlugin = (base: ReturnType<typeof defineAuth>) =>
+  defineAuth((e) => {
+    const c = resolveAuthConfig(base, e as Record<string, unknown>);
+    return { ...c, plugins: [...(c.plugins ?? []), disablingPlugin as never] };
+  });
+const pluginNoTokenConfig = withDisablingPlugin(feedConfig);
+type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested" | "replacer" | "apikeyReplacer" | "noToken" | "pluginNoToken";
 /** #320: a plugin whose `onRequest` replaces the `Request` (better-call hands the hooks the new one: nothing is captured). */
 const replacing = (base: ReturnType<typeof defineAuth>) =>
   defineAuth((e) => {
@@ -247,6 +255,7 @@ const VARIANT_CONFIGS: Record<Variant, ReturnType<typeof defineAuth>> = {
   /** #320 with api keys: the replacing plugin next to the api-key plugin. */
   apikeyReplacer: replacing(apiKeyConfig),
   noToken: disabledConfig,
+  pluginNoToken: pluginNoTokenConfig,
 };
 const feedFactories = new Map<string, EmberAuth>();
 /** The `emberAuth` serving the feed object `name` (its Worker side: `fetch` routes to that object). */
@@ -270,14 +279,19 @@ const workerFeedConfig = defineAuth((e) => {
   return { ...c, ember: { ...c.ember, refresh: { mode: "worker" as const, feedMaxAge: "2s" } } };
 });
 const disabledWorkerFeedConfig = defineAuth((e) => ({ ...resolveAuthConfig(workerFeedConfig, e as Record<string, unknown>), disabledPaths: DISABLED_PATHS }));
+const pluginWorkerFeedConfig = withDisablingPlugin(workerFeedConfig);
 const feedWorkers = new Map<string, { full: EmberAuth; lazy: EmberAuthLazy }>();
-/** `disabled`: the Workers of a config whose `disabledPaths` lists `/token` and `/jwks` (#358). */
-export function feedWorkerOf(name: string, disabled = false): { full: EmberAuth; lazy: EmberAuthLazy } {
-  const key = `${name}:${disabled}`;
+/**
+ * #358: `disabled`: the Workers of a config whose `disabledPaths` lists `DISABLED_PATHS`; `plugin`: of a config whose
+ * plugin's `init` adds `/token` (the static settings cannot see it); `turnstile`: with `auth.turnstile` on (no secret
+ * bound: a gated path answers the gate's 500 without a network call).
+ */
+export function feedWorkerOf(name: string, o: { disabled?: boolean; plugin?: boolean; turnstile?: boolean } = {}): { full: EmberAuth; lazy: EmberAuthLazy } {
+  const key = JSON.stringify([name, !!o.disabled, !!o.plugin, !!o.turnstile]);
   let w = feedWorkers.get(key);
   if (!w) {
-    const cfg = disabled ? disabledWorkerFeedConfig : workerFeedConfig;
-    const base = { project: "acme", binding: "AUTH_FEED", instance: name, strictHashing: true };
+    const cfg = o.plugin ? pluginWorkerFeedConfig : o.disabled ? disabledWorkerFeedConfig : workerFeedConfig;
+    const base = { project: "acme", binding: "AUTH_FEED", instance: name, strictHashing: true, ...(o.turnstile ? { turnstile: true as const } : {}) };
     const known = staticSettingsOfResolved(resolveAuthConfig(cfg, env as unknown as Record<string, unknown>));
     w = {
       full: emberAuth(cfg, withInternalRefreshForTests(base, feedFlag)),

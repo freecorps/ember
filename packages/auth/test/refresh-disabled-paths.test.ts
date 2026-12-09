@@ -11,7 +11,7 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { ORIGIN, rnd, worker } from "./helpers.ts";
-import { feedDefaults, feedSwitch, feedWorkerOf } from "./worker.ts";
+import { feedAuthOf, feedDefaults, feedSwitch, feedWorkerOf } from "./worker.ts";
 
 const JWT = /^[\w-]+\.[\w-]+\.[\w-]+$/;
 const GRANT = /^eg1\./;
@@ -19,7 +19,11 @@ const HOOK = Symbol.for("ember.singletonStub");
 const g = globalThis as unknown as Record<symbol, unknown>;
 
 type Form = "full" | "lazy";
-type Answer = { status: number; body: string; grant: string | null; cookies: string[] };
+/** Which Worker (`feedWorkerOf`): `BASE` serves /token, `OFF` lists `DISABLED_PATHS`. */
+type Kind = { disabled?: boolean; plugin?: boolean; turnstile?: boolean };
+const BASE: Kind = {};
+const OFF: Kind = { disabled: true };
+type Answer = { status: number; body: string; grant: string | null; jwt: string | null; cookies: string[] };
 
 const request = (path: string, headers: Record<string, string>, body?: unknown) =>
   new Request(`${ORIGIN}/api/auth${path}`, {
@@ -28,14 +32,14 @@ const request = (path: string, headers: Record<string, string>, body?: unknown) 
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 
-const answer = async (r: Response): Promise<Answer> => ({ status: r.status, body: await r.text(), grant: r.headers.get("set-auth-grant"), cookies: r.headers.getSetCookie() });
+const answer = async (r: Response): Promise<Answer> => ({ status: r.status, body: await r.text(), grant: r.headers.get("set-auth-grant"), jwt: r.headers.get("set-auth-jwt"), cookies: r.headers.getSetCookie() });
 
 /** `path` through a Worker of the feed object `name`, and the Auth DO RPCs it made (the runtime's count-only hook). */
-async function through(name: string, disabled: boolean, form: Form, path: string, headers: Record<string, string>, body?: unknown) {
+async function through(name: string, kind: Kind, form: Form, path: string, headers: Record<string, string>, body?: unknown) {
   const calls: string[] = [];
   Object.defineProperty(g, HOOK, { value: (_kind: string, method: string) => void calls.push(method), configurable: true, writable: true });
   try {
-    const w = feedWorkerOf(name, disabled)[form];
+    const w = feedWorkerOf(name, kind)[form];
     const r = await w.fetch(request(path, headers, body));
     return { ...(await answer(r!)), calls };
   } finally {
@@ -46,12 +50,23 @@ async function through(name: string, disabled: boolean, form: Form, path: string
 const stubOf = (name: string) => env.AUTH_FEED.get(env.AUTH_FEED.idFromName(name));
 
 /** What the Auth DO's own Better Auth answers to `path` (no Ember code in between). */
-async function betterAuth(name: string, path: string, headers: Record<string, string>): Promise<Answer> {
+async function betterAuth(name: string, path: string, headers: Record<string, string>, body?: unknown): Promise<Answer> {
   return runInDurableObject(stubOf(name), async (instance) => {
     const inner = (instance as unknown as { inner: { auth: { handler(r: Request): Promise<Response> } } }).inner;
-    return answer(await inner.auth.handler(request(path, headers)));
+    return answer(await inner.auth.handler(request(path, headers, body)));
   });
 }
+
+/** The object `name` booted again under the config variant `variant` (a deploy). */
+async function reboot(name: string, variant: NonNullable<typeof feedSwitch.variant>) {
+  feedSwitch.variant = variant;
+  await runInDurableObject(stubOf(name), () => undefined);
+  await evictDurableObject(stubOf(name));
+  await runInDurableObject(stubOf(name), () => undefined);
+}
+
+/** `signingKey()` as a Worker sees it across the RPC boundary. */
+const signingKey = async (name: string) => (await (await worker.fetch(`${ORIGIN}/__test/signing-key?ns=AUTH_FEED&name=${name}`)).json()) as { ok: boolean; name?: string };
 
 const pair = (setCookie: string) => setCookie.split(";")[0]!;
 const cookieNamed = (cookies: string[], name: string) => cookies.map(pair).find((c) => c.startsWith(`${name}=`)) ?? null;
@@ -62,17 +77,17 @@ describe("Worker refresh and Better Auth's disabledPaths (#358)", () => {
   it("bearer, cookie and colo grants to a disabled /token: Better Auth's 404, one DO call, no mint (full and lazy)", async () => {
     const name = `disabled-${rnd()}`;
     // The app as it was: /token served, grants issued for each transport.
-    const up = await through(name, false, "full", "/sign-up/email", {}, { email: `d-${rnd()}@example.com`, password: "correct horse battery staple", name: "D" });
+    const up = await through(name, BASE, "full", "/sign-up/email", {}, { email: `d-${rnd()}@example.com`, password: "correct horse battery staple", name: "D" });
     expect(up.status).toBe(200);
     const sessionCookie = cookieNamed(up.cookies, "acme.session_token")!;
     expect(sessionCookie).not.toBeNull();
     const session = decodeURIComponent(sessionCookie.slice(sessionCookie.indexOf("=") + 1));
     // A bearer request that sends no grant: the DO path, its grant handed back and put in the colo cache.
-    const bearerFirst = await through(name, false, "full", "/token", { authorization: `Bearer ${session}` });
+    const bearerFirst = await through(name, BASE, "full", "/token", { authorization: `Bearer ${session}` });
     expect(bearerFirst).toMatchObject({ status: 200, grant: expect.stringMatching(GRANT) });
     const grant = bearerFirst.grant!;
     // A cookie request: the grant cookie.
-    const cookieFirst = await through(name, false, "full", "/token", { cookie: sessionCookie });
+    const cookieFirst = await through(name, BASE, "full", "/token", { cookie: sessionCookie });
     expect(cookieFirst.status).toBe(200);
     expect(cookieNamed(cookieFirst.cookies, "acme.session_grant")).toMatch(/^acme\.session_grant=eg1\./);
     // The browser's jar after both answers: the session cookie, `session_data`, the grant cookie.
@@ -86,10 +101,10 @@ describe("Worker refresh and Better Auth's disabledPaths (#358)", () => {
       "bearer + colo grant": { authorization: `Bearer ${session}` },
     };
     // Controls: each leg minted in the Worker (no DO call but the feed's own) while /token was served.
-    const base = feedWorkerOf(name, false).full;
+    const base = feedWorkerOf(name, BASE).full;
     for (const [leg, headers] of Object.entries(legs)) {
       const before = base.workerStats();
-      const r = await through(name, false, "full", "/token", headers);
+      const r = await through(name, BASE, "full", "/token", headers);
       expect(r.status, leg).toBe(200);
       expect(JSON.parse(r.body).token, leg).toMatch(JWT);
       const after = base.workerStats();
@@ -99,23 +114,21 @@ describe("Worker refresh and Better Auth's disabledPaths (#358)", () => {
     }
 
     // The deploy that lists /token and /jwks in disabledPaths: the object boots under that config.
-    feedSwitch.variant = "noToken";
-    await evictDurableObject(stubOf(name));
-    await runInDurableObject(stubOf(name), () => undefined);
+    await reboot(name, "noToken");
     // The DO serves no feed: `signingKey()` refuses, so no Worker can mint from it either.
-    const key = (await (await worker.fetch(`${ORIGIN}/__test/signing-key?ns=AUTH_FEED&name=${name}`)).json()) as { ok: boolean; name?: string };
+    const key = await signingKey(name);
     expect(key).toEqual(expect.objectContaining({ ok: false }));
     expect(JSON.stringify(key)).toContain("RefreshDisabled");
 
-    const off = feedWorkerOf(name, true);
+    const off = feedWorkerOf(name, OFF);
     for (const form of ["full", "lazy"] as const) {
       for (const [leg, headers] of Object.entries(legs)) {
         for (const path of ["/token", "/token/"]) {
           const label = `${form}, ${leg}, ${path}`;
           const ba = await betterAuth(name, path, headers);
-          expect(ba, label).toEqual({ status: 404, body: "Not Found", grant: null, cookies: [] });
-          const r = await through(name, true, form, path, headers);
-          expect({ status: r.status, body: r.body, grant: r.grant, cookies: r.cookies }, label).toEqual(ba);
+          expect(ba, label).toEqual({ status: 404, body: "Not Found", grant: null, jwt: null, cookies: [] });
+          const r = await through(name, OFF, form, path, headers);
+          expect({ status: r.status, body: r.body, grant: r.grant, jwt: r.jwt, cookies: r.cookies }, label).toEqual(ba);
           expect(r.calls, label).toEqual(["handle"]);
         }
       }
@@ -129,19 +142,69 @@ describe("Worker refresh and Better Auth's disabledPaths (#358)", () => {
   it("a disabled /jwks: Better Auth's 404 through the Auth DO, never the Worker's cached key set", async () => {
     const name = `disabled-jwks-${rnd()}`;
     // Control: the Worker answers /jwks from its verifier's cache.
-    const served = await through(name, false, "full", "/jwks", {});
+    const served = await through(name, BASE, "full", "/jwks", {});
     expect(served.status).toBe(200);
     expect(Array.isArray(JSON.parse(served.body).keys)).toBe(true);
-    feedSwitch.variant = "noToken";
-    await evictDurableObject(stubOf(name));
-    await runInDurableObject(stubOf(name), () => undefined);
+    await reboot(name, "noToken");
     const ba = await betterAuth(name, "/jwks", {});
-    expect(ba).toEqual({ status: 404, body: "Not Found", grant: null, cookies: [] });
+    expect(ba).toEqual({ status: 404, body: "Not Found", grant: null, jwt: null, cookies: [] });
     for (const form of ["full", "lazy"] as const) {
-      const r = await through(name, true, form, "/jwks", {});
-      expect({ status: r.status, body: r.body, grant: r.grant, cookies: r.cookies }, form).toEqual(ba);
+      const r = await through(name, OFF, form, "/jwks", {});
+      expect({ status: r.status, body: r.body, grant: r.grant, jwt: r.jwt, cookies: r.cookies }, form).toEqual(ba);
       expect(r.calls, form).toEqual(["handle"]);
     }
-    expect(feedWorkerOf(name, true).lazy.loaded()).toBe(false);
+    expect(feedWorkerOf(name, OFF).lazy.loaded()).toBe(false);
+  });
+
+  it("a plugin's init disables /token (B1): the DO issues no grant and refuses the key, so the Worker's /token is Better Auth's 404", async () => {
+    const name = `disabled-plugin-${rnd()}`;
+    // The app as it was: a session, and a grant the DO path issued.
+    const up = await through(name, BASE, "full", "/sign-up/email", {}, { email: `p-${rnd()}@example.com`, password: "correct horse battery staple", name: "P" });
+    expect(up.status).toBe(200);
+    const sessionCookie = cookieNamed(up.cookies, "acme.session_token")!;
+    const session = decodeURIComponent(sessionCookie.slice(sessionCookie.indexOf("=") + 1));
+    // The reviewer's probe: /get-session (never disabled) hands out a grant from the DO path, and this isolate fetched
+    // no key for it (it holds no snapshot: a Worker of the version that adds the plugin starts in a new isolate).
+    const issued = await through(name, BASE, "full", "/get-session", { authorization: `Bearer ${session}` });
+    expect({ status: issued.status, calls: issued.calls }).toEqual({ status: 200, calls: ["handle"] });
+    expect(issued.grant).toMatch(GRANT);
+    const grant = issued.grant!;
+    expect((await signingKey(name)).ok).toBe(true);
+
+    // The deploy that adds the plugin: the config shows no disabledPaths, so the Worker still builds its refresh path.
+    await reboot(name, "pluginNoToken");
+    const PLUGIN: Kind = { plugin: true };
+    const w = feedWorkerOf(name, PLUGIN);
+    expect(w.full.staticSettings.refresh?.mode).toBe("worker");
+    // The DO read Better Auth's resolved options at boot: the mode is off there.
+    const key = await signingKey(name);
+    expect(key.ok).toBe(false);
+    expect(JSON.stringify(key)).toContain("RefreshDisabled");
+    const ba = await betterAuth(name, "/token", { authorization: `Bearer ${session}` });
+    expect(ba).toEqual({ status: 404, body: "Not Found", grant: null, jwt: null, cookies: [] });
+
+    // /token with that grant: the cold isolate asks for the key once, the DO refuses it (`RefreshDisabled`:
+    // `do-disabled`, no key call for A/2), and the DO path answers Better Auth's 404; the lazy form shares the path,
+    // inside the pacing: the DO path only. The grant issued before the boot is redeemable nowhere (D-70).
+    const headers = { authorization: `Bearer ${session}`, "x-ember-grant": grant };
+    const before = w.full.workerStats();
+    const expected = { full: ["signingKey", "handle"], lazy: ["handle"] };
+    for (const form of ["full", "lazy"] as const) {
+      const r = await through(name, PLUGIN, form, "/token", headers);
+      expect({ status: r.status, body: r.body, grant: r.grant, jwt: r.jwt, cookies: r.cookies }, form).toEqual(ba);
+      expect(r.calls, form).toEqual(expected[form]);
+    }
+    const after = w.full.workerStats();
+    expect({ minted: after.refreshes - before.refreshes, disabled: after.refreshFallbacks["do-disabled"] - before.refreshFallbacks["do-disabled"] }).toEqual({ minted: 0, disabled: 2 });
+    // /get-session (not disabled): Better Auth's answer, with no grant and no Ember JWT (a `set-auth-jwt` header is
+    // Better Auth's own jwt plugin on a path the app left enabled: present exactly when Better Auth's is).
+    const baSession = await betterAuth(name, "/get-session", { authorization: `Bearer ${session}` });
+    expect(baSession.status).toBe(200);
+    for (const form of ["full", "lazy"] as const) {
+      const r = await through(name, PLUGIN, form, "/get-session", { authorization: `Bearer ${session}` });
+      expect({ status: r.status, grant: r.grant, jwt: r.jwt !== null, calls: r.calls }, form).toEqual({ status: 200, grant: null, jwt: baSession.jwt !== null, calls: ["handle"] });
+      expect(JSON.parse(r.body).session.token, form).toBe(JSON.parse(baSession.body).session.token);
+    }
+    expect(w.lazy.loaded()).toBe(false);
   });
 });

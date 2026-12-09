@@ -671,6 +671,26 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // The boot does not initialize Better Auth: the secret config is recomputed with Better Auth's rules, inside the
       // re-wrap's try (a malformed `BETTER_AUTH_SECRETS` is logged and the re-wrap skipped, never a failed boot).
       await this.#rewrapKeys("boot", () => secretConfigOf(this.options));
+      // #358: the routes Better Auth serves come from its resolved options, where a plugin's `init` may have added
+      // `disabledPaths` (merged with `defu`) that the config alone does not show (the Worker's static settings read the
+      // config). Read only in mode "worker", where Better Auth then initializes here rather than at the first request.
+      // `/token` disabled there: the mode is off as a mode-off boot is (D-b8): the feed dropped, no grant,
+      // `signingKey()` and `invalidations()` refused, so a Worker that built its refresh path takes the DO path (Better
+      // Auth's 404) once its snapshot ages past A, paced as any `RefreshDisabled` answer. An init that fails here is
+      // logged and leaves the mode as the config says: `signingKey()` needs the same context (`#keyContext`), so no
+      // Worker gets a key to mint with while it fails, and a transient failure does not cost the feed its epoch.
+      if (this.#refresh) {
+        let off: string | null = null;
+        try {
+          off = workerRefreshOffReason(((await bounded(() => this.auth.$context)) as { options: BetterAuthOptions }).options.disabledPaths, "/token");
+        } catch (e) {
+          console.error(`ember: auth refresh (boot): Better Auth's options could not be read: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        if (off !== null) {
+          console.warn(`ember: auth refresh mode "worker" is off (${off}): every /token goes to Better Auth, which issues no grant`);
+          this.#refresh = null;
+        }
+      }
       await this.#bootFeed(ddl, gap);
       // Profile sync: journal user writes atomically (triggers), so a change whose after-hook never ran (the DO died
       // in between) is recovered by the outbox alarm. A table rebuild drops triggers and an added column or a kind
