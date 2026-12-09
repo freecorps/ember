@@ -278,6 +278,119 @@ describe("a slow or failed registry read (rule 4, AA4): the conservative path, n
   });
 });
 
+describe("a reset whose layouts disagree (§4.5: the mismatch, Gitar and Mira on #379)", () => {
+  const errorOf = async (r: Response) => [r.status, ((await r.json()) as { error?: { code?: string } }).error?.code];
+
+  it("stays undecided and is reported as such, every reader refuses it, and a secret that matches again ends it", async () => {
+    const id0 = await before();
+    await wipe(root());
+    // The secret names another incarnation than bucket 1's record: rule 1 decides reset, and the records disagree.
+    dirTest.layout = `buckets:${N}:inc-elsewhere`;
+    await reassert(1);
+    expect(await meta(root(), "boot_check")).toBe("pending");
+    expect(JSON.parse((await meta(root(), "dir_mismatch"))!)).toMatchObject({ message: expect.stringMatching(/incarnation inc-rootloss; n = 16, incarnation inc-elsewhere/) });
+    // Nothing else committed: no layout, no loss, no restores_lost (the decision is still open).
+    for (const k of ["dir_layout", "reset_loss", "restores_lost", "id_owed"]) expect(await meta(root(), k)).toBeNull();
+    // Reported as a mismatch, never as `global` (the #203 guard, the scrub and `migrate` read this).
+    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "pending", dirDoId: expect.any(String), mismatch: expect.stringMatching(/disagree/) });
+    expect(await migration()).toMatchObject({ layout: "buckets", root: "pending", mismatch: expect.stringMatching(/disagree/) });
+    expect(await errorOf(await call("/api/_ember/shards/buckets"))).toEqual([409, "directory_mismatch"]);
+    expect(await errorOf(await call("/api/_ember/shards/buckets?check=occupancy"))).toEqual([409, "directory_mismatch"]);
+    expect(await errorOf(await call("/api/_ember/shards/losses", { method: "POST", body: JSON.stringify({ ack: { loss: 1, fast: false } }) }))).toEqual([409, "directory_mismatch"]);
+    expect(await root().dirCheckOccupancy([{ b: 1, pairs: [["shards", "held"]] }])).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "mismatch" });
+    // A bucket's first contact and a reader are refused with it; the listing is not served.
+    expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "mismatch" });
+    expect(await root().dirOccupancy({ p: DIR_PROTOCOL, record: REC, ns: "shards" })).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "mismatch" });
+    expect((await call("/api/_ember/shards?kinds=all")).status).not.toBe(200);
+    expect(await meta(root(), "boot_check")).toBe("pending");
+    // The secret matches again (`ember deploy` re-sends it from the registry): the next deciding call decides.
+    dirTest.layout = SECRET;
+    await reassert(1);
+    const id1 = (await meta(root(), "dir_do_id"))!;
+    expect(id1).not.toBe(id0);
+    expect(await meta(root(), "boot_check")).toBe("done");
+    expect(await meta(root(), "dir_mismatch")).toBeNull();
+    expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: false });
+    expect(await meta(root(), "restores_lost")).toBe("1");
+    const m = await migration();
+    expect(m).toMatchObject({ layout: "buckets", root: "decided", incarnation: REC.incarnation, restoresLost: true });
+    expect(m).not.toHaveProperty("mismatch");
+  });
+
+  it("decided again from the stored registry read: D1 is read once per root storage lifetime", async () => {
+    await before();
+    await wipe(root());
+    // The registry names another incarnation (and no root of it): a fresh bucket's call (no identity) reads it.
+    await DB().prepare("UPDATE environments SET dir_incarnation = 'inc-registry', root_do_id = NULL").run();
+    let reads = 0;
+    dirTest.registryRead = () => {
+      reads++;
+      return DB().prepare("SELECT root_do_id, dir_buckets, dir_incarnation FROM environments WHERE project = 'test' AND env = 'test'").first();
+    };
+    for (const b of [2, 3]) expect(await bucket(b).dirRegister({ ...L, b, shard: nameIn("fresh", b) })).toMatchObject({ ok: false, reason: "mismatch" });
+    expect(reads).toBe(1);
+    expect(await root().dirRootStatus()).toMatchObject({ root: "pending", mismatch: expect.stringMatching(/incarnation inc-registry/) });
+  });
+});
+
+describe("evidence that throws (Mira on #379): rule 4's conservative reset, recorded, never re-run", () => {
+  it("a secret that cannot be read: the decision is conservative and committed, and the next call does not decide again", async () => {
+    await before();
+    await wipe(root());
+    let reads = 0;
+    Object.defineProperty(dirTest, "layout", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        reads++;
+        throw new Error("test: the layout secret cannot be read");
+      },
+    });
+    try {
+      expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
+      const id1 = (await meta(root(), "dir_do_id"))!;
+      expect(await meta(root(), "boot_check")).toBe("done");
+      // Re-adopted from the caller's record (the secret unknown), conservative, with its loss and restores_lost.
+      expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: true });
+      expect(await meta(root(), "restores_lost")).toBe("1");
+      expect(await meta(root(), "dir_layout")).toBe(JSON.stringify(REC));
+      const after = reads;
+      expect(await bucket(3).dirRegister({ ...L, b: 3, shard: nameIn("fresh", 3) })).toMatchObject({ ok: true });
+      expect(reads).toBe(after); // no second decision
+      expect(await meta(root(), "dir_do_id")).toBe(id1);
+    } finally {
+      Object.defineProperty(dirTest, "layout", { configurable: true, enumerable: true, writable: true, value: undefined });
+    }
+  });
+});
+
+describe("BB5's pull applies the newest ack with its own flag (Mira on #379)", () => {
+  it("a fast ack of a newer loss crossing a conservative loss refined reset owes the evidence loss (AA5)", async () => {
+    await before();
+    await wipe(root());
+    await registry(null);
+    expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
+    const id1 = (await meta(root(), "dir_do_id"))!;
+    // Bucket 1 remembers the older root: the rebuild refines the conservative loss 1 `reset`.
+    await alarmUntil(async () => (await resetLoss())?.refined === "reset" && (await registryLosses()).length === 1);
+    // The operator acknowledged a newer loss 2 before the 2 W wait (`ack_fast`); the root has applied no ack yet.
+    await DB().batch([
+      DB().prepare("INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at, ack_fast) VALUES ('test', 'test', ?, 2, 'bump:test', 'bump', 'all', 0, 1, 1)").bind(REC.incarnation),
+      DB().prepare("UPDATE environments SET dir_loss_since = 2, dir_loss_acked = 2"),
+    ]);
+    expect(Number((await meta(root(), "loss_acked")) ?? 0)).toBe(0);
+    // Five minutes pass: BB5's pull is due (the root found no ack at its last pull).
+    await runInDurableObject(root(), (_i: Shard, state) => void state.storage.sql.exec("UPDATE _ember_rt_meta SET v = json_set(v, '$.pullAt', 0) WHERE k = 'reset_loss'"));
+    await alarmUntil(async () => (await registryLosses()).some((r) => r.cause === `root-reset-evidence:${id1}`));
+    expect(await registryLosses()).toEqual([
+      { loss: 1, cause: `root-reset:${id1}` },
+      { loss: 2, cause: "bump:test" },
+      { loss: 3, cause: `root-reset-evidence:${id1}` },
+    ]);
+    expect((await migration()).losses).toMatchObject({ since: 3, acked: 2 });
+  });
+});
+
 describe("a root of earlier code (Y2, the upgrade row)", () => {
   it("a root created by 6a′ code (no boot_check) is read as decided: no loss, no restores_lost; a different identity still resets (m2)", async () => {
     const id0 = await before();
@@ -309,6 +422,25 @@ describe("the occupancy cross-check (V1, level 32)", () => {
     expect(again).toMatchObject({ ok: true, missing: [], errors: [], next: null });
     expect((await call("/api/_ember/shards/buckets?check=other")).status).toBe(400);
     expect((await call("/api/_ember/shards/buckets?check=occupancy&t0=1")).status).toBe(400);
+  });
+
+  it("refuses a malformed body with `pairs` (Mira on #379), and a rolled-back repair reports nothing", async () => {
+    await before();
+    for (const items of [[{ b: 1 }], [{ b: 1, pairs: null }], [null], null, [{ b: N, pairs: [] }]]) {
+      expect(await root().dirCheckOccupancy(items as never)).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "pairs" });
+    }
+    await runInDurableObject(root(), (_i: Shard, state) => {
+      state.storage.sql.exec("DELETE FROM _ember_dir_occupancy");
+      state.storage.sql.exec("CREATE TRIGGER fail_held BEFORE INSERT ON _ember_dir_occupancy BEGIN SELECT RAISE(ABORT, 'injected'); END");
+    });
+    try {
+      const r = await call("/api/_ember/shards/buckets?check=occupancy");
+      expect(r.status).toBe(503);
+      expect(await rowsOf(root(), "SELECT * FROM _ember_dir_occupancy")).toEqual([]);
+    } finally {
+      await runInDurableObject(root(), (_i: Shard, state) => void state.storage.sql.exec("DROP TRIGGER fail_held"));
+    }
+    expect(await (await call("/api/_ember/shards/buckets?check=occupancy")).json()).toMatchObject({ ok: true, missing: [["shards", "held", 1]] });
   });
 
   it("an empty root refuses it and stays empty (an admin read never decides, Y1)", async () => {

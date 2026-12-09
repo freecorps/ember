@@ -914,12 +914,14 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
   }
   // With the root unreadable or pending, the layout is the secret's, or `buckets` once `open` wrote the marker here
   // (#348 N1): never `global` for an environment that is bucketed (the #203 guard reads it); n and incarnation are then
-  // the secret's. A root that does not exist yet ("none") has no layout of its own.
+  // the secret's. A root that does not exist yet ("none") has no layout of its own. A mismatch (§4.5) is a bucketed
+  // root's reset that could not re-adopt its layout: `buckets`, with `mismatch`, whatever the secret says.
   const record = root?.root === "decided" ? root.record : root?.root === "none" ? null : (dirLayoutOf(deps.env) ?? null);
+  const mismatch = root?.root === "pending" ? root.mismatch : undefined;
   const state: DirState | null = root?.root === "decided" ? root.state ?? (root.record ? "open" : null) : null;
   return deps.json({
     ok: true,
-    layout: record || (!root && gm.moved) ? "buckets" : "global",
+    layout: record || mismatch || (!root && gm.moved) ? "buckets" : "global",
     n: record?.n ?? null,
     incarnation: record?.incarnation ?? null,
     root: root ? root.root : "unknown",
@@ -929,7 +931,8 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
     keepLegacy: gm.keepLegacy,
     moved: gm.moved,
     losses: root?.root === "decided" ? (root.losses ?? null) : null,
-    ...(root?.root === "decided" ? { restoresLost: root.restoresLost === true, ...(root.mismatch ? { mismatch: root.mismatch } : {}) } : {}),
+    ...(root?.root === "decided" ? { restoresLost: root.restoresLost === true } : {}),
+    ...(mismatch ? { mismatch } : {}),
     ...(root ? {} : { note: "the directory root could not be read: the layout is unknown (advisory in the global layout); retry" }),
     ...(root && dirLayoutOf(deps.env)?.born && !gm.moved && gm.maxRowid > 0 ? { note: "the layout secret says born bucketed, but global:main holds a legacy catalog: run `ember shards directory migrate`" } : {}),
   });
@@ -1045,6 +1048,7 @@ const LOSS_STATUS: Record<string, [number, string]> = {
   loss_newer: [409, "loss_newer"],
   registry_allocates: [409, "registry_allocates"],
   pending: [503, "directory_pending"],
+  mismatch: [409, "directory_mismatch"],
 };
 
 /**
@@ -1103,6 +1107,8 @@ async function handleShardsBuckets(url: URL, request: Request, deps: AdminDeps):
     return deps.error(503, "directory_unavailable", `the directory root could not be read: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
   }
   if (!st.ok) return deps.error(503, "directory_unavailable", `the directory root could not be read: ${st.code} (${st.reason}) ${st.message}; retry`);
+  if (st.root === "pending" && st.mismatch) return deps.error(409, "directory_mismatch", st.mismatch);
+  if (st.root === "pending") return deps.error(503, "directory_pending", "the directory root's boot check has not decided yet; retry");
   if (st.root !== "decided" || !st.record) return deps.error(409, "not_adopted", "the directory root holds no buckets layout");
   const n = st.record.n;
   const end = Math.min(n, from + Math.min(limit, BUCKETS_PAGE_MAX));
