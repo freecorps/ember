@@ -1,0 +1,203 @@
+{
+  "note": "DO figures: the account's analytics read at 14:07-14:09 UTC (an ad-hoc read like replicated-rr2-usage.ts, made after the run's own usage read was skipped by its failed teardown), transcribed from that read's output. The analytics stopped returning the deleted namespaces' rows some minutes later, so it cannot be repeated. R2 figures: replicated-rr2-usage.ts, by bucket name, read later (they include the teardown's deletes). The run's namespaces: the two with analytics first seen at 13:42 and no longer listed by the account (Shard, System); counts only, no id. Workers invocations: the dataset returned no row for the deleted script; \u2248 1,000 requests by the client's count (500 poll actions, \u2248 290 mutations, \u2248 200 admin reads), under $0.001.",
+  "window": {
+    "from": "2026-12-09T13:41:55Z",
+    "to": "2026-12-09T14:06:13Z"
+  },
+  "namespaces": {
+    "shard": {
+      "rowsWritten": 974259,
+      "rowsRead": 30682934,
+      "activeS": 35006,
+      "cpuS": 850,
+      "requests": 262863,
+      "errors": 4
+    },
+    "system": {
+      "rowsWritten": 8,
+      "rowsRead": 5,
+      "activeS": 0,
+      "cpuS": 0,
+      "requests": 1,
+      "errors": 0
+    }
+  },
+  "totals": {
+    "rowsWritten": 974267,
+    "rowsRead": 30682939,
+    "doRequests": 262864,
+    "doErrors": 4,
+    "activeS": 35006,
+    "gbS": 4376,
+    "cpuS": 850,
+    "r2": {
+      "classA": 528,
+      "classB": 10370,
+      "byAction": {
+        "PutObject": 525,
+        "DeleteObject": 253,
+        "GetObject": 10367,
+        "PutBucket": 1,
+        "ListObjects": 2,
+        "HeadBucket": 3,
+        "DeleteBucket": 2
+      }
+    }
+  },
+  "costUsdListPrice": {
+    "rowsWritten": 0.9743,
+    "rowsRead": 0.0307,
+    "doRequests": 0.0394,
+    "duration": 0.0547,
+    "r2ClassA": 0.0024,
+    "r2ClassB": 0.0037,
+    "total": 1.11
+  },
+  "shardPerMinute": [
+    {
+      "minute": "13:42",
+      "rowsWritten": 133,
+      "activeS": 6,
+      "requests": 31,
+      "errors": 0
+    },
+    {
+      "minute": "13:43",
+      "rowsWritten": 27203,
+      "activeS": 125,
+      "requests": 728,
+      "errors": 0
+    },
+    {
+      "minute": "13:44",
+      "rowsWritten": 72635,
+      "activeS": 298,
+      "requests": 1909,
+      "errors": 0
+    },
+    {
+      "minute": "13:45",
+      "rowsWritten": 69966,
+      "activeS": 295,
+      "requests": 1830,
+      "errors": 0
+    },
+    {
+      "minute": "13:46",
+      "rowsWritten": 69257,
+      "activeS": 288,
+      "requests": 1822,
+      "errors": 0
+    },
+    {
+      "minute": "13:47",
+      "rowsWritten": 63901,
+      "activeS": 273,
+      "requests": 1673,
+      "errors": 0
+    },
+    {
+      "minute": "13:48",
+      "rowsWritten": 71431,
+      "activeS": 296,
+      "requests": 1886,
+      "errors": 0
+    },
+    {
+      "minute": "13:49",
+      "rowsWritten": 71847,
+      "activeS": 296,
+      "requests": 1895,
+      "errors": 0
+    },
+    {
+      "minute": "13:50",
+      "rowsWritten": 70221,
+      "activeS": 291,
+      "requests": 1856,
+      "errors": 0
+    },
+    {
+      "minute": "13:51",
+      "rowsWritten": 70084,
+      "activeS": 292,
+      "requests": 1846,
+      "errors": 0
+    },
+    {
+      "minute": "13:52",
+      "rowsWritten": 71984,
+      "activeS": 298,
+      "requests": 1894,
+      "errors": 0
+    },
+    {
+      "minute": "13:53",
+      "rowsWritten": 72045,
+      "activeS": 292,
+      "requests": 1904,
+      "errors": 0
+    },
+    {
+      "minute": "13:54",
+      "rowsWritten": 37483,
+      "activeS": 3494,
+      "requests": 24435,
+      "errors": 0
+    },
+    {
+      "minute": "13:55",
+      "rowsWritten": 40492,
+      "activeS": 6152,
+      "requests": 47307,
+      "errors": 1
+    },
+    {
+      "minute": "13:56",
+      "rowsWritten": 41363,
+      "activeS": 5877,
+      "requests": 45387,
+      "errors": 1
+    },
+    {
+      "minute": "13:57",
+      "rowsWritten": 45486,
+      "activeS": 6141,
+      "requests": 47249,
+      "errors": 1
+    },
+    {
+      "minute": "13:58",
+      "rowsWritten": 76484,
+      "activeS": 6574,
+      "requests": 49046,
+      "errors": 0
+    },
+    {
+      "minute": "13:59",
+      "rowsWritten": 1006,
+      "activeS": 3643,
+      "requests": 29757,
+      "errors": 1
+    },
+    {
+      "minute": "14:00",
+      "rowsWritten": 1167,
+      "activeS": 80,
+      "requests": 333,
+      "errors": 0
+    },
+    {
+      "minute": "14:01",
+      "rowsWritten": 60,
+      "activeS": 3,
+      "requests": 100,
+      "errors": 0
+    }
+  ],
+  "phases": {
+    "warm (13:43-13:54:26), \u2248 10,000 first boots": "\u2248 731k rows (\u2248 73 per target)",
+    "noise-only window (13:54:26-13:55:38)": "\u2248 0 per target (the 13:54 minute also holds the warm's tail and the 100 subscribers' boots)",
+    "5 rates writes (13:55:38-13:59)": "\u2248 203k rows (\u2248 40.6k per write \u2248 4 per target)"
+  }
+}

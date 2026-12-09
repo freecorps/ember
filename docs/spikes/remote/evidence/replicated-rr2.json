@@ -1,0 +1,246 @@
+{
+  "tag": "replicated-rr2",
+  "mode": "run",
+  "params": {
+    "TARGETS": 10000,
+    "SUBS": 100,
+    "WRITES": 5,
+    "WRITE_GAP_MS": 45000,
+    "ACTIVE_MS": 5000,
+    "NOISE_MS": 1000,
+    "POLL_CHUNK": 500,
+    "NOISE_ONLY_MS": 55000
+  },
+  "startedAt": "2026-12-09T13:41:50.407Z",
+  "account": {
+    "before": {
+      "totals": {
+        "workers": 27,
+        "r2Buckets": 9,
+        "doNamespaces": 17,
+        "queues": 6
+      },
+      "run": {
+        "workers": 0,
+        "r2Buckets": 0,
+        "doNamespaces": 0,
+        "queues": 0
+      }
+    }
+  },
+  "deploy": {
+    "replicas": {
+      "layout": "pull",
+      "fresh": true,
+      "reason": "new environment (no replicated table deployed: registry)",
+      "bucket": "ember-bench-rr2-r84c21-replicas",
+      "created": true
+    }
+  },
+  "budget": {
+    "driveMs": 560000,
+    "polls": 2240,
+    "failedReads": 28001,
+    "rowsWritten": 1000000,
+    "used": {
+      "driveMs": 308174,
+      "polls": 480,
+      "failedReads": 0
+    },
+    "rowChecks": [
+      {
+        "atMs": 60598,
+        "targetMean": 0,
+        "source": 30907,
+        "now": 626807,
+        "projected": 628672
+      },
+      {
+        "atMs": 121162,
+        "targetMean": 0,
+        "source": 31441,
+        "now": 627341,
+        "projected": 628716
+      },
+      {
+        "atMs": 181734,
+        "targetMean": 4,
+        "source": 32027,
+        "now": 668327,
+        "projected": 691056
+      },
+      {
+        "atMs": 242366,
+        "targetMean": 0,
+        "source": 32560,
+        "now": 668860,
+        "projected": 675470
+      }
+    ],
+    "stopped": null
+  },
+  "c1": {
+    "rowsWrittenPerWrite": {
+      "beforeTargets": [
+        {
+          "rows": 9,
+          "deltasBefore": 1,
+          "deltasAfter": 2
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 2,
+          "deltasAfter": 3
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 3,
+          "deltasAfter": 4
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 4,
+          "deltasAfter": 5
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 5,
+          "deltasAfter": 6
+        }
+      ],
+      "after": [
+        {
+          "rows": 9,
+          "deltasBefore": 47,
+          "deltasAfter": 48
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 48,
+          "deltasAfter": 49
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 49,
+          "deltasAfter": 50
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 50,
+          "deltasAfter": 51
+        },
+        {
+          "rows": 9,
+          "deltasBefore": 51,
+          "deltasAfter": 52
+        }
+      ],
+      "plainBefore": [
+        9,
+        9,
+        9,
+        9,
+        9
+      ],
+      "plainAfter": [
+        9,
+        9,
+        9,
+        9,
+        9
+      ],
+      "mergeBefore": [],
+      "mergeAfter": [],
+      "equal": true
+    },
+    "pushTargets": 0,
+    "layout": "pull",
+    "lineageDigest": "cec61a05e79433c69a87c5575751e742597d71f4d106809ba0d75b5b94f50b2e"
+  },
+  "rows": {
+    "sampledTargets": 20,
+    "noiseOnly": {
+      "sampled": 20,
+      "sameInstance": 20,
+      "rowsPerTarget": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "ms": 55000
+    },
+    "perRatesWritePerTarget": {
+      "sameInstance": 20,
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "sourceAtWarm": 30392,
+    "perTargetAtWarm": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "perTargetAtEnd": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "sourceAtEnd": 33103,
+    "bootRows": 59,
+    "allTargetsAtEnd": 669403
+  },
+  "c2": {
+    "boundMs": 35000,
+    "pairs": 50000,
+    "seen": 50000,
+    "missed": 0,
+    "failedReads": 0,
+    "p50": 15694,
+    "p99": 27782,
+    "max": 42490,
+    "withinBound": 49979,
+    "lowerBound": {
+      "p50": 0,
+      "p99": 3701,
+      "max": 12456
+    },
+    "pollContribution": {
+      "p50": 15694,
+      "p99": 24051,
+      "max": 30281
+    },
+    "subscribers": {
+      "pairs": 500,
+      "seen": 500,
+      "missed": 0,
+      "p50": 17003,
+      "p99": 27886,
+      "max": 28184,
+      "withinBound": 500
+    },
+    "noiseWrites": 260,
+    "warmMs": 648874,
+    "warmFailed": 0
+  },
+  "ok": false,
+  "endedAt": "2026-12-09T14:00:57.900Z",
+  "logDigest": "ffedca2c2111a3ae2d976681d8e7137996c102e9f355c1b0936d95d4fc7e9cef"
+}

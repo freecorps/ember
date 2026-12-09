@@ -1,6 +1,6 @@
 // `bun test docs/spikes/remote/scripts/replicated-rr2-lib.test.ts`: R-r2's pure helpers (replicated-rr2-lib.ts).
 import { describe, expect, test } from "bun:test";
-import { c1Rows, emptyBucket, RowsGrowth, listBuckets, listNamespaces, listWorkers, pairLatencies, pct, projectRows, sampleIndices, subscriberLatencies, TargetReads, type CfRequest } from "./replicated-rr2-lib.ts";
+import { c1Rows, emptyBucket, readWindow, RowsGrowth, scrub, withFreshToken, listBuckets, listNamespaces, listWorkers, pairLatencies, pct, projectRows, sampleIndices, subscriberLatencies, TargetReads, type CfRequest } from "./replicated-rr2-lib.ts";
 
 describe("latencies", () => {
   test("nearest-rank percentiles", () => {
@@ -158,5 +158,34 @@ describe("rows growth across evictions", () => {
     expect(g.read([63, 59])).toEqual([4, 0]); // the same reading again adds nothing
     expect(g.read([2, 63])).toEqual([6, 4]); // object 0 restarted and wrote 2 rows since
     expect(g.read([6, 67])).toEqual([10, 8]);
+  });
+});
+
+describe("the first run's harness findings", () => {
+  test("a read's window: inside the action, on the client's clock, whatever the skew", () => {
+    // sent at 1,000, answered at 31,000; the action ran 29,000 ms; the read ran 2,000–2,300 ms into it.
+    expect(readWindow(1_000, 31_000, 29_000, 2_000, 2_300)).toEqual({ start: 3_000, end: 4_300 });
+    // a read at the very end of the action ends at the answer
+    expect(readWindow(1_000, 31_000, 29_000, 28_700, 29_000)).toEqual({ start: 29_700, end: 31_000 });
+    // offsets past the duration (a skewed report) never place the end before the start
+    expect(readWindow(0, 100, 50, 80, 90)).toEqual({ start: 80, end: 100 });
+  });
+
+  test("a failing call is retried once with a fresh token", async () => {
+    const seen: string[] = [];
+    const r = await withFreshToken("old", () => "new", async (t) => {
+      seen.push(t);
+      if (t === "old") throw new Error("401");
+      return 7;
+    });
+    expect(r).toBe(7);
+    expect(seen).toEqual(["old", "new"]);
+    await expect(withFreshToken("a", () => "b", async () => Promise.reject(new Error("down")))).rejects.toThrow("down");
+  });
+
+  test("scrub: secrets, paths, 32-hex ids; 64-hex digests kept", () => {
+    const id = "ceccd0000000000000000000000000ff";
+    const digest = "a".repeat(64);
+    expect(scrub(`account ${id} tok sekret at /Users/x/y digest ${digest}`, ["sekret"])).toBe(`account <id> tok <redacted> at <path> digest ${digest}`);
   });
 });

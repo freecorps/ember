@@ -234,3 +234,36 @@ export class RowsGrowth {
     return [...this.acc];
   }
 }
+
+/**
+ * One target's read inside a poll action, placed on the client's clock without trusting the server's: the action
+ * reports its own duration `d` and the read's start and end offsets `s`, `e` from its own start. The action began no
+ * earlier than the client sent it and ended no later than its answer arrived, so the read started at or after
+ * `sent + s` and ended at or before `received − (d − e)`, whatever the clocks' skew. A bound per read, not per action
+ * (R-r2's first run used the action's end for all 500 reads, so up to ≈ 30 s of the action counted as latency).
+ */
+export function readWindow(sent: number, received: number, d: number, s: number, e: number): { start: number; end: number } {
+  const start = sent + Math.max(0, s);
+  const end = Math.max(start, received - Math.max(0, d - e));
+  return { start, end };
+}
+
+/**
+ * Runs `fn` with `token`; when it throws, once more with a freshly resolved token. The cached wrangler OAuth token
+ * lives an hour: R-r2's first run resolved one with ≈ 19 min left, and every API call of its teardown failed.
+ */
+export async function withFreshToken<T>(token: string, resolve: () => string, fn: (token: string) => Promise<T>): Promise<T> {
+  try {
+    return await fn(token);
+  } catch {
+    return await fn(resolve());
+  }
+}
+
+/** Evidence scrub: every given secret, home paths, and any 32-hex identifier (account, namespace ids; digests are 64). */
+export function scrub(s: string, secrets: string[]): string {
+  return secrets
+    .reduce((out, x) => (x ? out.split(x).join("<redacted>") : out), s)
+    .replace(/\/Users\/[^\s"']+/g, "<path>")
+    .replace(/(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])/g, "<id>");
+}

@@ -1,9 +1,22 @@
 # Replicated snapshots R-r2: the pull layout at 10,000 targets (issue #220)
 
-**Status: the script is ready and its Miniflare dry run passed; the remote run has not been done** (#220 slice 3 ships
-the script, not the run). Dry-run evidence: [`evidence/replicated-rr2-fake.json`](evidence/replicated-rr2-fake.json),
-log [`evidence/replicated-rr2-fake-log.txt`](evidence/replicated-rr2-fake-log.txt). The remote run writes
-`evidence/replicated-rr2.json` and `-log.txt`.
+**Status: run once on Cloudflare (2026-12-09), in D-78's shape.** **Verdict:**
+
+> R-r2: **C1 met** (0 push targets, so 0 RPCs from `global:main` to targets; `global:main` wrote 9 rows per write at
+> 0 targets and at 10,100, on 5 of 5 plain turns each); **C2 not met (not shown for polled targets)** (polled p50 /
+> p99 / max 15.7 / 27.8 / **42.5 s**, upper bounds, 49,979 of 50,000 pairs within 35 s; subscribers p50 / p99 / max
+> 17.0 / 27.9 / 28.2 s, 500 of 500 within 35 s); **E1 met** (9 rows per write and 525 R2 PUTs for ≈ 277 writes, at any target
+> count).
+
+C2's 21 polled pairs over 35 s are a limit of the measurement, not an observed late read: the upper bound used the
+end of the poll **action** (500 reads, up to ≈ 30 s), and every such pair's lower bound is ≤ 12.5 s. The harness now
+times each read inside the action (below, "Harness findings"); a second run, if the manager approves it, decides C2.
+
+Evidence (counts, timings and SHA-256 digests only):
+- the run: [`evidence/replicated-rr2.json`](evidence/replicated-rr2.json), log [`evidence/replicated-rr2-log.txt`](evidence/replicated-rr2-log.txt);
+- its teardown: [`evidence/replicated-rr2-teardown.json`](evidence/replicated-rr2-teardown.json), log [`evidence/replicated-rr2-teardown-log.txt`](evidence/replicated-rr2-teardown-log.txt);
+- its usage from the account's analytics: [`evidence/replicated-rr2-usage.json`](evidence/replicated-rr2-usage.json);
+- the dry run (Miniflare): [`evidence/replicated-rr2-fake.json`](evidence/replicated-rr2-fake.json), log [`evidence/replicated-rr2-fake-log.txt`](evidence/replicated-rr2-fake-log.txt).
 
 R-r2 is the remote measurement that [`docs/design/replicated-snapshots.md`](../../design/replicated-snapshots.md)
 §16 asks for once the pull layout is deployable (slice 3). It measures, on Cloudflare, what the workerd tests measure
@@ -13,67 +26,159 @@ at 5 and 50 targets:
 - **C2:** an active target sees a write within 35 s (p50, p99 and max), while a second writer keeps the publisher busy;
 - **E1:** a write to a replicated table costs O(1) at the source.
 
+## Change from the §16 plan (D-78)
+
+§16 planned 20 writes with the second writer on the same group as the measured table. Measured on the dry run, that
+shape writes ≈ 2.3M rows: every target's check (one per 25 s) became a catch-up of the noise writer's row (≈ 5 rows),
+on top of ≈ 59 rows per target at its first boot. The bench envelope is ≈ 1M rows (the owner's rule; larger runs go to
+#283), so the manager decided **D-78** (on #250):
+- **`noise` is its own group:** replicated to a kind `n` that has no shard. The publisher still runs a turn every
+  second (a delta PUT and a head CAS for `noise`'s group), which is what the second writer is for: the publish path's
+  contention behind C2. Targets (kind `t`) catch up only on `rates`. A 55 s noise-only window before the first write
+  checks that the noise group writes no row on targets.
+- **5 `rates` writes**, 45 s apart, instead of 20: 50,000 polled latency samples and 500 from subscribers.
+- 10,000 targets and 100 subscribers, as planned (C1 is stated at 10k). The caps follow the new plan (twice it).
+
 ## Run it
 
 ```sh
 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicated-rr2.ts --fake     # Miniflare, no account call
 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicated-rr2.ts run        # remote: heavy lock, deploy, drive, destroy
-bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicated-rr2.ts teardown   # tears down the run in the state file
+bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicated-rr2.ts teardown   # tears down the run in the state file (own evidence files)
+bun test docs/spikes/remote/scripts/replicated-rr2-lib.test.ts                                     # the harness's pure helpers
 ```
 
 ## What it does
 
-1. **Deploy.** A tiny app (shard kind `t`; `.replicated()` tables `rates` and `noise`, one row each) deployed with the
-   CLI's own `deploy()`, registry off. A Worker-creating deploy with replicated tables is a new environment, so the
-   deploy itself creates the bucket `ember-bench-rr2-<run>-replicas` and binds it with `EMBER_REPLICAS_LAYOUT=pull`:
-   the run also exercises slice 3's new-environment path. The dry run serves the CLI's build on Miniflare with a
-   local bucket and the same two bindings (`miniflareOptions(…, { replicas: true })`).
+1. **Deploy.** A tiny app (shard kinds `t` and `n`; `.replicated()` tables `rates` to `t` and `noise` to `n`, one row
+   each) deployed with the CLI's own `deploy()`, registry off. A Worker-creating deploy with replicated tables is a new
+   environment, so the deploy itself creates the bucket `ember-bench-rr2-<run>-replicas` and binds it with
+   `EMBER_REPLICAS_LAYOUT=pull`: the run also exercises slice 3's new-environment path (it did: "pull layout (new
+   environment)", bucket created). The dry run serves the CLI's build on Miniflare with a local bucket and the same
+   two bindings.
 2. **Warm.** Every target `t:0` … `t:9999` is read once (its first check loads the snapshot). 100 more targets each
    get a live WebSocket subscription to `rr2:sub` and nothing else (D-55: their alarm keeps them checking).
-3. **Drive.** 20 writes of `rates`, 45 s apart. A driver reads every active target once per 5 s through `rr2:poll`
-   actions (500 targets per action, 32 `ctx.onShard(t).runQuery` at a time: under the platform's 1,000 RPCs per
-   invocation), and a second writer writes `noise` once per second, so the publisher always has a turn in flight.
-   A target's latency for a write is the end of the first poll answer holding it, less the write's acknowledgement:
-   an upper bound, since the read began before its answer ended. A subscriber's is the arrival of the first result
-   holding it.
-4. **Costs.** `global:main`'s rows written per `rates` write (the admin `inspect` counters around a single write with
-   no noise and nothing else running), before the targets exist and again at the end with 10,100 of them: equal is
-   C1's second half. The push targets `global:main` holds (`GET /api/_ember/replicas`): 0, so there is nothing to deliver to (the runtime counts deliveries only in tests: the evidence reports targets, not deliveries).
-5. **Teardown** in `finally` (on an error too), and on SIGINT before the script exits 130 (a second SIGINT exits at once; `teardown` recovers what is left). The heavy lock is taken with the script's pid (a dead pid's lock is taken over) and released on every exit. Teardown: `ember destroy` (the Worker and the replicas bucket), then
-   the account's Workers and R2 buckets listed; nothing named `ember-bench-rr2-<run>*` may remain.
-
-**Envelope.** 10,000 targets × (1 snapshot + 20 catch-ups) ≈ 210k replica rows written, plus the writes in
-`global:main`: under the bench envelope's ≈ 1M rows. The driver issues ≈ 2,000 target reads per second from 20
-actions per round. **Budget stop:** the drive stops, and the run fails and tears down, once its wall time passes twice
-the planned 15 min, its poll actions twice the planned 3,600, or its failed reads 5% of the planned 1.8M reads
-(`BUDGET` in the script; the evidence's `budget` holds the caps and what was used).
+3. **Drive.** A driver reads every active target through `rr2:poll` actions (500 targets per action, 32
+   `ctx.onShard(t).runQuery` at a time), all 20 actions of a round at once, a round every 5 s at most; a second writer
+   writes `noise` once per second. First the noise-only window (55 s), then 5 writes of `rates`, 45 s apart.
+4. **Latency.** A polled target's latency for a write is an **upper bound**: the end of the first read holding it,
+   less the write's acknowledgement. The first run took the end of the poll action that read it (the action's answer
+   arriving at the client); the harness now has each read's own end (`readWindow`). The **lower bound** is the start
+   of the read before it (which did not hold the write), less the acknowledgement; the gap between the two is what the
+   polling adds (the poll period plus, in the first run, the action's own duration). A subscriber's latency is the
+   arrival of the first result holding the write: its own push, with no poll term.
+5. **Costs.** `global:main`'s rows written per `rates` write: single writes between quiet reads of the admin
+   `inspect` counters, 5 at 0 targets and 5 at the end with 10,100; a turn that merged (past 64 deltas) is told apart
+   from a plain one by the group's delta count and reported apart (`c1Rows`). The push targets `global:main` holds
+   (`GET /api/_ember/replicas`): 0, so there is nothing to deliver to (the runtime counts deliveries only in tests).
+6. **Rows envelope.** A watch every minute projects the rows written to the planned end and stops the drive past 1M.
+7. **Teardown** in `finally` (and on SIGINT): `ember destroy`, then the replicas bucket emptied and deleted (`ember
+   destroy` sends only the bucket's DELETE, which R2 refuses while it holds objects: #375), then the account's Workers,
+   R2 buckets, DO namespaces and queues listed (every page): nothing named `ember-bench-rr2-<run>*` may remain, and
+   the account totals (counts) are recorded before and after. Then the usage, from the account's analytics.
 
 **Account and scope.** The run uses the account `ember deploy` resolves for the generated project, which names none:
-`CLOUDFLARE_ACCOUNT_ID`, else the token's only account; a token that reaches several accounts without
-`CLOUDFLARE_ACCOUNT_ID` is refused. It deploys to `*.workers.dev` only: it reads or writes no zone, DNS record, route
-or custom domain, so no hostname check or zone listing applies (D-66). It creates only resources named
-`ember-bench-rr2-<run>*` (the Worker, its Durable Objects and the replicas bucket). **Evidence** holds counts, timings and SHA-256 digests only (the lineage, the log): no account id,
-subdomain, token, shard id or document; the admin token is random per process and never printed.
+`CLOUDFLARE_ACCOUNT_ID`, else the token's only account (one, checked before the run); a token that reaches several
+accounts without `CLOUDFLARE_ACCOUNT_ID` is refused. It deploys to `*.workers.dev` only: it reads or writes no zone,
+DNS record, route or custom domain (D-66). It creates only resources named `ember-bench-rr2-<run>*` (the Worker, its
+Durable Objects and the replicas bucket). The analytics reads use account-level datasets.
 
-## The dry run (Miniflare)
-
-40 active targets, 4 subscribers, 3 writes 40 s apart, noise once per second; same code path as the remote run. Its
-purpose is to show the script works end to end before it spends anything; its timings are a laptop's and say nothing
-about Cloudflare.
-
-Result (`bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicated-rr2.ts --fake`, 2026-12-09,
-2 min 6 s; `evidence/replicated-rr2-fake.json` and `-log.txt`):
+## Results (remote, 2026-12-09, run `r84c21`, 13:41:50–14:00:58 UTC, then the teardown until 14:06:13)
 
 | | |
 |---|---|
-| C1/E1: `global:main` rows written per write, before any target / with 40 | 9 / 9 (equal) |
-| Push targets (push deliveries: 0 by construction, no target row) | 0 (layout `pull`) |
-| C2: (target, write) pairs seen / missed / failed reads | 120 / 0 / 0 |
-| C2: staleness p50 / p99 / max | 20.1 s / 25.2 s / 25.2 s (all 120 within the 33 s bound) |
-| Subscribers: pairs seen / missed, p50 / max | 12 / 0, 20.1 s / 25.2 s |
-| Budget used (caps) | 121 s of 240 s, 48 of 96 poll actions, 0 of 49 failed reads |
-| Noise writes on unrelated keys | 119 |
+| Deploy | new environment, pull layout chosen, bucket created by the deploy |
+| Warm-up | 10,000 targets in 649 s (0 failed reads) |
+| **C1:** push targets in `global:main` | **0** (layout `pull`): 0 RPCs from `global:main` to targets |
+| **C1/E1:** `global:main` rows written per write, 0 targets / 10,100 | **9, 9, 9, 9, 9 / 9, 9, 9, 9, 9** (all plain turns; equal) |
+| Noise-only window (55 s, every target checked ≥ twice) | **0** rows on targets (analytics: ≈ 0 for the window; the sampled counters below) |
+| Rows on targets per `rates` write | ≈ 40,600 (≈ 4 per target, as the dry run's 4) |
+| **C2, polled:** pairs seen / missed / failed reads | 50,000 / 0 / 0 |
+| C2, polled, upper bound p50 / p99 / max | 15.7 s / 27.8 s / **42.5 s**; 49,979 of 50,000 within 35 s |
+| C2, polled, lower bound p50 / p99 / max | 0 s / 3.7 s / 12.5 s |
+| Polling's share (upper − lower) p50 / p99 / max | 15.7 s / 24.1 s / 30.3 s |
+| **C2, subscribers:** pairs seen / missed; p50 / p99 / max | 500 / 0; 17.0 s / 27.9 s / **28.2 s** (500 of 500 within 35 s) |
+| Noise writes (one per second) | 260 |
+| Driver cadence | 480 poll actions in 308 s: a round every ≈ 12.8 s, not 5 s (each 500-read action took up to ≈ 30 s) |
+| Budget used (caps) | 308 s of 560 s, 480 of 2,240 poll actions, 0 of 28,001 failed reads; rows: see below |
+| Teardown | 0 Workers, 0 R2 buckets, 0 DO namespaces, 0 queues named `ember-bench-rr2-r84c21*` left; 253 bucket objects deleted |
+| Account totals before / after (Workers, R2 buckets, DO namespaces, queues) | 27, 9, 17, 6 / 28, 9, 17, 6 (the extra Worker is not this run's: its own count is 0; other sessions use the account) |
 
-The shape is §6.7's: a target sees a write at its first check after the publish, and checks are at most `S` = 25 s
-apart, so the staleness spreads up to `S` plus the head's age, the debounce and the publish (the bound's 33 s); the
-subscribers' come through their live query the same way.
+**Rows written and cost** ([`evidence/replicated-rr2-usage.json`](evidence/replicated-rr2-usage.json), the account's
+analytics for the run's two DO namespaces, at list price with no monthly allowance left):
+
+| | Estimate (before the run) | Actual |
+|---|---|---|
+| Rows written | ≈ 0.80M ($0.80) | **974,267** ($0.97): ≈ 731k at the targets' first boots (≈ 73 each), ≈ 203k for the 5 writes, ≈ 33k in `global:main`, ≈ 7k subscribers' boots |
+| DO requests | ≈ 0.58M ($0.09) | 262,864 ($0.04): the driver ran a round every ≈ 12.8 s, not 5 s |
+| DO duration | ≈ 1.4k–13k GB-s ($0.02–0.17) | 35,006 active s ≈ 4,376 GB-s ($0.05) |
+| Rows read | n/a | 30.7M ($0.03) |
+| R2 class A / class B | ≈ 700 / ≤ 0.7M ($0.25 at most) | 528 / 10,370 ($0.006): the Cache API served the heads and deltas (R-r1) |
+| Workers requests | ≈ 2k | ≈ 1,000 by the client's count (the dataset returned no row for the deleted script) |
+| **Total** | **≈ $1.0–1.3** | **≈ $1.11** |
+
+The rows came in at 974k, inside the ≈ 1M envelope but over the 0.80M estimate: a target's first boot writes ≈ 73 rows
+on Cloudflare against 59 on Miniflare. `global:main`'s ≈ 30k rows during the warm-up are the shard catalog's
+registrations (each new target's `registerShard`, a target-to-`global:main` RPC, O(1) per shard lifetime, #218), not
+replication; its rows per replicated write stayed at 9 throughout.
+
+**C2's reading.** The subscribers' latencies, exact (their own push arrives), stay under 28.2 s: the bound's shape
+(§6.7: a check at most `S` = 25 s after the publish, plus the head's age, the debounce and the publish) under a
+publisher running a turn every second. The polled targets' upper bounds include the poll: a round every ≈ 12.8 s and,
+in this run, the whole action's duration (up to ≈ 30 s), since each of an action's 500 reads was given the action's
+end. Their lower bounds never pass 12.5 s. So no read was seen late, but the run cannot show the 21 pairs whose upper
+bound passed 35 s were within it: C2 is **not met as measured** for polled targets.
+
+## Harness findings (fixed in the PR, with tests in `replicated-rr2-lib.test.ts`)
+
+Before the run (dry runs on main):
+- **C1's comparison was confounded by merges.** Main's dry run read 9 rows per write at 0 targets and 13 at the end:
+  past 64 deltas the publisher merges the oldest in some turns, so a single write's rows depend on where the merge
+  cadence falls. Now 5 samples per end between quiet reads, merge turns told apart (`c1Rows`).
+- **The teardown could not delete the replicas bucket** (R2 refuses a non-empty bucket, and `ember destroy` sends only
+  its DELETE: #375). The teardown empties it, then deletes it.
+- **Listings followed only the first page**, and nothing recorded the account's totals: every page now, counts before
+  and after.
+- **A rows-envelope stop**, the dry run holding the heavy lock, no run id or admin token shared between runs, polled
+  lower bounds, usage from the analytics.
+
+From the run:
+- **An expired token failed the in-run teardown.** The run resolved the cached wrangler OAuth token (valid an hour)
+  with ≈ 19 min left; it expired at ≈ 14:00, and every API call of the teardown failed ("listing the account's Workers
+  failed"), so the script stopped before its usage read. The `teardown` mode, a minute later with a fresh token,
+  removed everything (verified). Now the teardown and the usage read resolve a fresh token and retry once
+  (`withFreshToken`).
+- **The `teardown` mode overwrote the run's evidence** and did not redact the account id (R2's "bucket not empty"
+  message carries it). It writes its own files now, and the scrub removes any 32-hex id (`scrub`); the run's files
+  were restored from a copy, the teardown's scrubbed.
+- **The polled upper bound was per action, not per read** (C2 above). The action now returns each read's start and end
+  offsets and its own duration; the client places each read without trusting the server's clock (`readWindow`).
+- **The rows watch was blind on Cloudflare.** The sampled targets' `inspect` counters read 0 there (in-memory, per
+  instance; the Miniflare dry run read them), so the watch projected only the boot floor and `global:main`'s rows, ≤
+  691k, while the run wrote 974k. It now also reads the run's namespaces' rows from the analytics every minute
+  (with 3 min of lag allowance), and the boot floor is Cloudflare's 73.
+- **The analytics drop a deleted namespace's rows** some minutes after its deletion (there 6 min after, gone 20 min
+  after). The usage here comes from a read at 14:07–14:09 UTC; `replicated-rr2-usage.ts` says to run it at once.
+
+## Next step (proposed; a second run needs the manager's approval)
+
+One more run with the fixed harness decides C2 for polled targets: each read timed inside its action, so the bound no
+longer includes the action's duration. In the same shape it would write ≈ 0.97M rows (731k boot + 203k + 40k), under
+1M but over the 0.95M line D-78 set; with 4 writes ≈ 0.93M (40,000 polled samples, 400 from subscribers), ≈ $1.1. A
+smaller `POLL_CHUNK` (200: 50 actions per round) would bring the round near 5 s; it adds DO requests (≈ $0.05), no
+rows.
+
+## The dry run (Miniflare)
+
+40 active targets, 4 subscribers, 3 writes 40 s apart after the 55 s noise-only window, noise once per second; same
+code path as the remote run. Its timings are a laptop's and say nothing about Cloudflare. Result (2026-12-09,
+`evidence/replicated-rr2-fake.json`):
+
+| | |
+|---|---|
+| C1/E1: `global:main` rows written per write, 0 targets / 40 | 9, 9, 9 / 9, 9, 9 (plain turns, equal) |
+| Noise-only window: rows per sampled target | 0 (8 of 8) |
+| Rows per `rates` write per target | 4 |
+| C2: pairs seen / missed / failed reads | 120 / 0 / 0 |
+| C2: polled upper bound p50 / p99 / max | 15.0 s / 20.0 s / 20.0 s (lower bound max 15.0 s) |
+| Subscribers: pairs seen / missed, p50 / max | 12 / 0, 15.0 s / 20.2 s |

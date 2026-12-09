@@ -69,6 +69,11 @@ DO rows read and written, jobs, and requests, measured in each PR's counter test
   - Rows written: 12 per seeded user (15 with profile sync's journal triggers); a sign-in 9 and a sign-up 22, each plus ≈ 3 for its limiter bucket, deleted later; a limiter `consume` ≈ 5; `/get-session`, refresh and a `sensitive` check 0.
   - Cost: 12.7M rows written, ≈ $13.34.
   - Details in `spikes/remote/auth-b1.md`.
+- **Replicated tables, pull layout at 10,000 targets (R-r2, #220, remote, D-78's shape: 5 writes, the second writer on its own group):**
+  - `global:main` rows written per replicated write: 9 at 0 targets and 9 at 10,100 (5 plain turns each); 0 push targets, so 0 RPCs from `global:main` to targets; 525 R2 PUTs for ≈ 277 writes.
+  - Targets: ≈ 73 rows at a target's first boot (schema, catalog and snapshot), ≈ 4 per replicated write it receives, 0 for writes to another group; R2: 10,370 GETs for 10,100 targets (the Cache API served the rest).
+  - Write → visible: subscribers p50 / p99 / max 17.0 / 27.9 / 28.2 s; polled targets 15.7 / 27.8 / 42.5 s as upper bounds (the bound included the poll action's duration; the harness now times each read).
+  - Cost: 974k rows written, ≈ $1.11. Details in `spikes/remote/replicated-rr2.md`.
 
 ## Post-0.9.0: sparse indexes and one write per document (0.10 PR 3a)
 

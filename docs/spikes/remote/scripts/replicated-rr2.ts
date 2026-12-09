@@ -10,28 +10,34 @@
 // What a run does (the remote run on the account `ember deploy` resolves for this generated project, which names none:
 // CLOUDFLARE_ACCOUNT_ID, or the token's only account; a token with several and no CLOUDFLARE_ACCOUNT_ID is refused; only
 // resources named ember-bench-rr2-*, on *.workers.dev: no zone, no DNS record, no route is read or written):
-//   1. deploy   `ember deploy` of a tiny app (kind `t`; `.replicated()` tables `rates` and `noise`) with the CLI's own
-//               `deploy()`, registry off: a Worker-creating deploy with replicated tables is a new environment, so
-//               the deploy creates the bucket ember-bench-rr2-<run>-replicas and binds it with the pull layout
-//               (the slice-3 path under test). With --fake: the CLI's build, served by Miniflare with a local bucket
-//               and the same two bindings.
+//   1. deploy   `ember deploy` of a tiny app (kinds `t` and `n`; `.replicated()` tables `rates` to `t` and `noise` to
+//               `n`, a kind with no shard, so `noise` is its own group: D-78) with the CLI's own `deploy()`, registry
+//               off: a Worker-creating deploy with replicated tables is a new environment, so the deploy creates the
+//               bucket ember-bench-rr2-<run>-replicas and binds it with the pull layout (the slice-3 path under
+//               test). With --fake: the CLI's build, served by Miniflare with a local bucket and the same two bindings.
 //   2. warm     every target (`t:0` … `t:<TARGETS-1>`) is read once (its first check loads the snapshot), and SUBS
 //               more targets each get a live WebSocket subscription to `rr2:sub`, then nothing else.
-//   3. drive    for WRITES writes of `rates` (WRITE_GAP_MS apart): a driver reads every active target once per
-//               ACTIVE_MS through `rr2:poll` actions (POLL_CHUNK targets per action, each `ctx.onShard(t).runQuery`),
-//               and a second writer writes `noise` every NOISE_MS. A target's latency for write w is the end of the
-//               first poll answer holding w, less the write's acknowledgement (an upper bound: the request began
-//               before its answer ended); a subscriber's is the arrival of the first result holding w.
-//   4. costs    global:main's rows written per `rates` write (the admin `inspect` counters around single writes with
-//               no noise, at the start and at the end: equal at any target count), the push targets the source
-//               holds (`GET /api/_ember/replicas`: 0, so nothing push could deliver to; the runtime counts no deliveries
-//               outside tests, so none is reported).
-//   5. teardown (in `finally`, on an error, and on SIGINT before exiting 130) `ember destroy` (the Worker and the bucket), then the
-//               account's Workers and R2 buckets listed: nothing named ember-bench-rr2-<run>* is left.
-// The envelope: 10,000 targets × (1 snapshot + 20 catch-ups) ≈ 210k replica rows written, plus 20 + noise writes in
-// global:main, far under the bench envelope's 1M rows. The budget stop (`BUDGET`): the drive stops, the run fails and
-// tears down when its time, its poll actions (each POLL_CHUNK target reads) or its failed reads pass their caps. Evidence holds counts, timings and SHA-256 digests only: no
-// account id, subdomain, token, shard id or document. The admin token is random per process and never printed.
+//   3. drive    a driver reads every active target once per ACTIVE_MS through `rr2:poll` actions (POLL_CHUNK targets
+//               per action, each `ctx.onShard(t).runQuery`), and a second writer writes `noise` every NOISE_MS, so the
+//               publisher runs a turn every second. First a noise-only window (NOISE_ONLY_MS, ≥ 2 checks per target):
+//               the sampled targets' rows must not move. Then WRITES writes of `rates`, WRITE_GAP_MS apart. A target's
+//               latency for write w is the end of the first poll answer holding w, less the write's acknowledgement
+//               (an upper bound; the lower bound is the start of the read before it); a subscriber's is the arrival
+//               of the first result holding w.
+//   4. costs    global:main's rows written per `rates` write (`inspect` around single writes between quiet reads, at
+//               0 targets and at the end; merge turns told apart: replicated-rr2-lib.ts `c1Rows`), the push targets
+//               the source holds (`GET /api/_ember/replicas`: 0, so nothing push could deliver to; the runtime counts
+//               no deliveries outside tests, so none is reported), the sampled targets' rows (boot, per write).
+//   5. teardown (in `finally`, on an error, and on SIGINT before exiting 130) `ember destroy`, then the replicas bucket
+//               emptied and deleted (destroy cannot delete it while it holds objects: #375), then the account's
+//               Workers, R2 buckets, DO namespaces and queues listed (every page): nothing named
+//               ember-bench-rr2-<run>* is left; account totals (counts) before and after. Then the run's usage is
+//               read from the account's analytics (account-level datasets, no zone).
+// The envelope (D-78, ≤ 1M rows written): 10,100 targets × (59 boot rows + 5 writes × 4) ≈ 0.80M, plus global:main's.
+// The budget stop (`BUDGET`): the drive stops, the run fails and tears down when its time or its poll actions pass
+// twice the plan, its failed reads 5% of the planned reads, or the rows projected to the planned end pass 1M.
+// Evidence holds counts, timings and SHA-256 digests only: no account id, subdomain, token, shard id or document. The
+// admin token is random per run and never printed.
 // Exit: 0 ok, 1 failure or incomplete teardown, 130 aborted.
 
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -47,7 +53,7 @@ import { destroy } from "../../../../packages/cli/src/destroy.ts";
 import { CfClient, resolveToken } from "../../../../packages/cli/src/deploy/cf.ts";
 import { EmberClient } from "../../../../packages/client/src/index.ts";
 import { unsafeRef } from "../../../../packages/server/src/index.ts";
-import { c1Rows, emptyBucket, RowsGrowth, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
+import { c1Rows, emptyBucket, readWindow, RowsGrowth, scrub, withFreshToken, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
 
 const argv = process.argv.slice(2);
 const FAKE = argv.includes("--fake");
@@ -78,14 +84,18 @@ const BUDGET = {
 };
 /** Targets whose rows written `inspect` reads (evenly spaced), for the envelope's projection and the evidence. */
 const ROW_SAMPLE = FAKE ? 8 : 20;
-/** Rows a target writes at its first boot (schema and snapshot), measured by the dry run: the envelope's floor. */
-const BOOT_ROWS_DRY_RUN = 59;
+/**
+ * Rows a target writes at its first boot (schema, catalog and snapshot): the envelope's floor. 59 on Miniflare; ≈ 73 on
+ * Cloudflare (R-r2's first run: ≈ 731k rows over the warm-up of 10,000 targets, from the account's analytics).
+ */
+const BOOT_ROWS_FLOOR = FAKE ? 59 : 73;
 /** Single writes measured at each end for C1 (each between two quiescent reads of `global:main`). */
 const C1_SAMPLES = FAKE ? 3 : 5;
 const ROOT = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2");
 const STATE = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2-state.json");
 const EVIDENCE = join(import.meta.dir, "../evidence");
-const TAG = FAKE ? "replicated-rr2-fake" : "replicated-rr2";
+// The \`teardown\` mode writes its own files: it never overwrites the run's evidence.
+const TAG = FAKE ? "replicated-rr2-fake" : MODE === "teardown" ? "replicated-rr2-teardown" : "replicated-rr2";
 const LOCK = "/tmp/ember-heavy.lock";
 
 type State = { run?: string; adminToken?: string };
@@ -107,7 +117,7 @@ process.env.EMBER_ADMIN_TOKEN = ADMIN;
 const digest = (x: unknown) => createHash("sha256").update(typeof x === "string" ? x : JSON.stringify(x)).digest("hex");
 const lines: string[] = [];
 let secrets: string[] = [ADMIN, ROOT];
-const redact = (s: string) => secrets.reduce((out, x) => (x ? out.split(x).join("<redacted>") : out), s).replace(/\/Users\/[^\s"']+/g, "<path>");
+const redact = (s: string) => scrub(s, secrets);
 const say = (...xs: unknown[]) => {
   const line = redact(`[${new Date().toISOString()}] ${xs.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")}`);
   lines.push(line);
@@ -153,21 +163,28 @@ const read = (ctx: { db: { query(t: "rates"): { withIndex(i: "by_k", f: (q: { eq
 export const probe = internalQuery({ shard: "t", args: {}, handler: (ctx) => read(ctx as never) });
 export const sub = query({ shard: "t", args: {}, handler: (ctx) => read(ctx as never) });
 
-/** Reads targets t:<from> … t:<to - 1>, 32 at a time; -1 for a failed read. */
+/**
+ * Reads targets t:<from> … t:<to - 1>, 32 at a time: per target [value (-1 for a failed read), start, end] in ms from
+ * the action's start, and the action's duration \`d\` (the client places each read: replicated-rr2-lib.ts \`readWindow\`).
+ */
 export const poll = action({
   args: { from: v.number(), to: v.number() },
   handler: async (ctx, { from, to }) => {
-    const out: number[] = new Array(to - from).fill(-1);
+    const t0 = Date.now();
+    const r: Array<[number, number, number]> = [];
     for (let i = from; i < to; i += 32) {
       await Promise.all(Array.from({ length: Math.min(32, to - i) }, async (_, j) => {
+        const s = Date.now() - t0;
+        let n = -1;
         try {
-          out[i + j - from] = (await ctx.onShard(\`t:\${i + j}\`).runQuery(internal.rr2.probe, {})).n;
+          n = (await ctx.onShard(\`t:\${i + j}\`).runQuery(internal.rr2.probe, {})).n;
         } catch {
-          out[i + j - from] = -1;
+          n = -1;
         }
+        r[i + j - from] = [n, s, Date.now() - t0];
       }));
     }
-    return out;
+    return { d: Date.now() - t0, r };
   },
 });
 `;
@@ -204,7 +221,12 @@ async function measure(url: string): Promise<void> {
   const deltas = async () => (await status()).sources["global:main"]?.publish?.groups?.reduce((n, g) => n + g.deltas, 0) ?? 0;
   const set = (n: number) => http.mutation(unsafeRef<"mutation">("rr2:set"), { n });
   const noise = (n: number) => http.mutation(unsafeRef<"mutation">("rr2:noise"), { n });
-  const poll = async (from: number, to: number) => (await http.action(unsafeRef<"action">("rr2:poll"), { from, to })) as number[];
+  type Polled = { sent: number; received: number; d: number; r: Array<[number, number, number]> };
+  const poll = async (from: number, to: number): Promise<Polled> => {
+    const sent = Date.now();
+    const out = (await http.action(unsafeRef<"action">("rr2:poll"), { from, to })) as { d: number; r: Array<[number, number, number]> };
+    return { sent, received: Date.now(), ...out };
+  };
   const settle = () => sleep(FAKE ? 1_500 : 5_000); // the publisher's debounce and turn
 
   /** Waits until `global:main`'s rows written stop moving (two equal reads a settle apart); its last read. */
@@ -245,7 +267,7 @@ async function measure(url: string): Promise<void> {
   // Warm: every target's first check; the subscribers on their own targets.
   const t0 = Date.now();
   let warmFailed = 0;
-  for (let i = 0; i < P.TARGETS; i += P.POLL_CHUNK) warmFailed += (await poll(i, Math.min(P.TARGETS, i + P.POLL_CHUNK))).filter((n) => n < 0).length;
+  for (let i = 0; i < P.TARGETS; i += P.POLL_CHUNK) warmFailed += (await poll(i, Math.min(P.TARGETS, i + P.POLL_CHUNK))).r.filter(([n]) => n < 0).length;
   const warmMs = Date.now() - t0;
   say(`warmed ${P.TARGETS} targets in ${warmMs} ms (${warmFailed} failed reads)`);
   const subSeen: Array<Map<number, number>> = [];
@@ -266,7 +288,7 @@ async function measure(url: string): Promise<void> {
   // Per target: its boot rows (the most a sampled fresh instance shows, at least the dry run's 59), then the growth of
   // each sampled object since the drive's first round. An object idle for a minute or two is evicted on Cloudflare and
   // its counter starts again at 0: a counter below its last reading is a new instance, all of whose rows are new.
-  const bootRows = Math.max(BOOT_ROWS_DRY_RUN, ...rowsAtWarm);
+  const bootRows = Math.max(BOOT_ROWS_FLOOR, ...rowsAtWarm);
   const rowsGrowth = new RowsGrowth();
   const growth = (now: number[]) => rowsGrowth.read(now);
   const rowsNowAtWarm = projectRows({ sample: rowsAtWarm.map(() => bootRows), targets: P.TARGETS + P.SUBS, source: sourceAtWarm, atDriveStart: 0, elapsedMs: 0, plannedMs }).now;
@@ -275,12 +297,25 @@ async function measure(url: string): Promise<void> {
 
   // Drive: active targets polled every ACTIVE_MS, noise every NOISE_MS, WRITES writes of `rates`.
   const reads = Array.from({ length: P.TARGETS }, () => new TargetReads());
+  const actionMs: number[] = [];
+  let rounds = 0;
   let failedReads = 0;
   let polls = 0;
   let driving = true;
   let overBudget: string | null = null;
   const driveStart = Date.now();
-  const rowChecks: Array<{ atMs: number; targetMean: number; source: number; now: number; projected: number }> = [];
+  const rowChecks: Array<{ atMs: number; targetMean: number; source: number; now: number; projected: number; analytics?: number | null; analyticsProjected?: number | null }> = [];
+  let lastAnalytics: { rows: number; at: number } | null = null;
+  /** The analytics' rows, projected to the planned end at their own rate plus 3 min of lag; null when unavailable. */
+  const fromAnalytics = async (elapsedMs: number) => {
+    if (!analyticsRows) return { rows: null, projected: null };
+    const rows = await analyticsRows().catch(() => null);
+    if (rows === null) return { rows: null, projected: null };
+    const at = Date.now();
+    const rate = lastAnalytics && at > lastAnalytics.at ? Math.max(0, rows - lastAnalytics.rows) / (at - lastAnalytics.at) : 0;
+    lastAnalytics = { rows, at };
+    return { rows, projected: Math.round(rows + rate * (Math.max(0, plannedMs - elapsedMs) + 180_000)) };
+  };
   const budget = () => {
     if (overBudget) return true;
     if (Date.now() - driveStart > BUDGET.driveMs) overBudget = `the drive passed ${BUDGET.driveMs} ms`;
@@ -297,16 +332,16 @@ async function measure(url: string): Promise<void> {
         Array.from({ length: Math.ceil(P.TARGETS / P.POLL_CHUNK) }, async (_, k) => {
           const from = k * P.POLL_CHUNK;
           polls++;
-          const start = Date.now();
           const got = await poll(from, Math.min(P.TARGETS, from + P.POLL_CHUNK)).catch(() => null);
-          const end = Date.now();
           if (!got) return void (failedReads += Math.min(P.POLL_CHUNK, P.TARGETS - from));
-          got.forEach((n, j) => {
+          actionMs.push(got.received - got.sent);
+          got.r.forEach(([n, s, e], j) => {
             if (n < 0) failedReads++;
-            else reads[from + j]!.add({ n, start, end });
+            else reads[from + j]!.add({ n, ...readWindow(got.sent, got.received, got.d, s, e) });
           });
         }),
       );
+      rounds++;
       if (round === 0) firstRound();
       await sleep(Math.max(0, P.ACTIVE_MS - (Date.now() - roundStart)));
     }
@@ -329,8 +364,10 @@ async function measure(url: string): Promise<void> {
         const sample = await targetRows();
         const source = await written();
         const p = projection(sample, source, Date.now() - driveStart);
-        rowChecks.push({ atMs: Date.now() - driveStart, targetMean: Math.round((sample.reduce((a, b) => a + b, 0) / sample.length) * 10) / 10, source, ...p });
-        if (p.projected > BUDGET.rowsWritten) overBudget = `projected rows written ${p.projected} pass ${BUDGET.rowsWritten}`;
+        const a = await fromAnalytics(Date.now() - driveStart);
+        rowChecks.push({ atMs: Date.now() - driveStart, targetMean: Math.round((sample.reduce((x, y) => x + y, 0) / sample.length) * 10) / 10, source, ...p, analytics: a.rows, analyticsProjected: a.projected });
+        const worst = Math.max(p.projected, a.projected ?? 0);
+        if (worst > BUDGET.rowsWritten) overBudget = `projected rows written ${worst} pass ${BUDGET.rowsWritten}`;
       } catch (e) {
         say(`rows check failed: ${(e as Error).message}`);
       }
@@ -408,6 +445,8 @@ async function measure(url: string): Promise<void> {
     pollContribution: summary(polled.poll),
     subscribers: { pairs: acks.length * P.SUBS, seen: subbed.lat.length, missed: subbed.missed, ...summary(subbed.lat), withinBound: subbed.lat.filter((x) => x <= BOUND_MS).length },
     noiseWrites: noiseN,
+    // The driver's cadence: rounds (every target once) and the poll actions' durations as the client saw them.
+    driver: { rounds, roundMs: Math.round((Date.now() - driveStart) / Math.max(1, rounds)), actionMs: summary(actionMs) },
     warmMs,
     warmFailed,
   };
@@ -505,6 +544,28 @@ async function inventory(cf: CfClient) {
   };
 }
 
+/**
+ * The rows the run's namespaces have written so far, from the account's analytics (they lag by a minute or more). Set by
+ * the remote run; the rows watch uses it next to the sampled targets, whose \`inspect\` counters read 0 on Cloudflare in
+ * the first run (the watch then saw only the boot floor).
+ */
+let analyticsRows: (() => Promise<number>) | null = null;
+async function runRowsWritten(account: string, ids: string[], from: number): Promise<number> {
+  const token = resolveToken();
+  const r = await fetch("https://api.cloudflare.com/client/v4/graphql", {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      query: `query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){sum{rowsWritten}}}}}`,
+      variables: { a: account, s: new Date(from - 60_000).toISOString(), e: new Date(Date.now() + 60_000).toISOString(), n: ids },
+    }),
+  });
+  const j = (await r.json()) as { data?: { viewer?: { accounts?: Array<{ durableObjectsPeriodicGroups: Array<{ sum: { rowsWritten: number } }> }> } } };
+  const g = j.data?.viewer?.accounts?.[0]?.durableObjectsPeriodicGroups;
+  if (!g) throw new Error("analytics: no rows");
+  return g.reduce((n, x) => n + x.sum.rowsWritten, 0);
+}
+
 /** The run's window and DO namespaces, kept in memory for the analytics read after the teardown (never in evidence). */
 let usage: { from: number; to: number; namespaceIds: string[] } | null = null;
 
@@ -527,12 +588,18 @@ async function remote(): Promise<void> {
     const r = await deploy(loadProject(ROOT), { env: RUN, adminToken: ADMIN, registry: false, token, wait: { timeoutMs: 180_000 }, message: "R-r2", log: (l) => say(`  deploy ${l}`) });
     ev.deploy = { replicas: r.replicas ?? null };
     usage = { from, to: from, namespaceIds: (await inventory(cf)).namespaceIds };
+    const ids = usage.namespaceIds;
+    analyticsRows = () => runRowsWritten(account, ids, from);
     if (r.replicas?.layout !== "pull") throw new Error(`the deploy did not choose the pull layout: ${JSON.stringify(r.replicas)}`);
     await measure(`https://${WORKER}.${subdomain}.workers.dev`);
     ok = true;
   } finally {
     if (usage) usage.to = Date.now();
-    ok = (await teardown(account, token)) && ok;
+    ok =
+      (await teardown(account, token).catch((e: unknown) => {
+        say(`teardown failed: ${(e as Error).message} (run \`teardown\`)`);
+        return false;
+      })) && ok;
     created = null;
   }
   // Analytics after the teardown (nothing of the run is up while it waits for them): what the run actually used.
@@ -542,18 +609,33 @@ async function remote(): Promise<void> {
 }
 
 async function teardown(account?: string, token?: string): Promise<boolean> {
-  token ??= resolveToken();
+  // A token resolved at the run's start may have expired since (the wrangler OAuth token lives an hour: the first run's
+  // teardown failed so): resolved again here, and each step retried once with a fresh one.
+  token = resolveToken();
   account ??= await resolveAccount(token);
+  secrets = [...secrets, account, token];
   if (!existsSync(join(ROOT, "ember.json"))) writeProject(account);
-  const out = await destroy(loadProject(ROOT), { env: RUN, yes: true, token, log: (l) => say(`  destroy ${l}`) }).catch((e: unknown) => ({ deleted: [], warnings: [String(e)], kept: [] }));
-  const cf = new CfClient({ accountId: account, token });
+  const acct = account;
+  let cf = new CfClient({ accountId: acct, token });
+  const fresh = () => {
+    const t = resolveToken();
+    secrets = [...secrets, t];
+    cf = new CfClient({ accountId: acct, token: t });
+    return t;
+  };
+  const out = await withFreshToken(token, fresh, async (t) => {
+    const r = await destroy(loadProject(ROOT), { env: RUN, yes: true, token: t, log: (l) => say(`  destroy ${l}`) });
+    return r;
+  }).catch((e: unknown) => ({ deleted: [], warnings: [String(e)], kept: [] }));
   // `ember destroy` sends only the replicas bucket's DELETE, which R2 refuses while it holds objects (the pull layout's
   // bucket always does): with the Worker gone, the objects are deleted here, then the bucket.
   const bucket = `${WORKER}-replicas`;
   let emptied: { deleted: number; left: number } | null = null;
   if ((await cf.request("GET", `/r2/buckets/${bucket}`)).success) {
-    const request = cf.request.bind(cf) as unknown as CfRequest;
-    emptied = await emptyBucket(request, request as unknown as CfDelete, bucket, { perSecond: 3, deadlineMs: 30 * 60_000 }).catch((e: unknown) => {
+    emptied = await withFreshToken(token, fresh, () => {
+      const request = cf.request.bind(cf) as unknown as CfRequest;
+      return emptyBucket(request, request as unknown as CfDelete, bucket, { perSecond: 3, deadlineMs: 30 * 60_000 });
+    }).catch((e: unknown) => {
       say(`emptying the replicas bucket failed: ${(e as Error).message}`);
       return null;
     });
@@ -561,10 +643,11 @@ async function teardown(account?: string, token?: string): Promise<boolean> {
     say(`replicas bucket: ${emptied ? `${emptied.deleted} objects deleted, ${emptied.left} left` : "not emptied"}; bucket DELETE ${d.success ? "ok" : d.status}`);
   }
   // A deleted script's namespaces may take a moment to go: listed again for up to a minute while only they remain.
-  let after = await inventory(cf);
+  const list = () => withFreshToken(token, fresh, () => inventory(cf));
+  let after = await list();
   for (let i = 0; i < 4 && after.run.doNamespaces && !after.run.workers; i++) {
     await sleep(15_000);
-    after = await inventory(cf);
+    after = await list();
   }
   ev.teardown = { deleted: out.deleted.length, warnings: out.warnings.length, bucketObjectsDeleted: emptied?.deleted ?? 0, workersLeft: after.run.workers, bucketsLeft: after.run.r2Buckets, doNamespacesLeft: after.run.doNamespaces, queuesLeft: after.run.queues };
   ev.account = { ...((ev.account as object | undefined) ?? {}), after: { totals: after.totals, run: after.run } };
@@ -578,9 +661,10 @@ async function teardown(account?: string, token?: string): Promise<boolean> {
  * the run's namespaces, the Worker's requests and the replicas bucket's operations. The list-price cost is computed as
  * if no monthly allowance were left (PLAN §18's prices).
  */
-async function readUsage(account: string, token: string, u: { from: number; to: number; namespaceIds: string[] }) {
+async function readUsage(account: string, _token: string, u: { from: number; to: number; namespaceIds: string[] }) {
   const gql = async (query: string, variables: Record<string, unknown>) => {
     for (let attempt = 0; ; attempt++) {
+      const token = resolveToken(); // fresh: this read comes after the teardown, up to 15 min later
       const r = await fetch("https://api.cloudflare.com/client/v4/graphql", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ query, variables: { a: account, ...variables } }) });
       const j = (await r.json()) as { data?: { viewer?: { accounts?: Array<Record<string, unknown[]>> } }; errors?: unknown };
       if (j.data?.viewer?.accounts?.[0]) return j.data.viewer.accounts[0];
