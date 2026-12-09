@@ -2,7 +2,8 @@
 // call class, with admission control lifted, so that `ADMISSION_LIMITS` sits below it with the classes in their fixed
 // order. Callers keep `CONCURRENCY` RPCs in flight for `SECONDS`; the rate is completed calls over wall time. A bench,
 // never a threshold: its numbers are recorded in contracts.md "Shard catalog: recovery (slice 6a′)".
-// Opt-in: RUN_LONG=1 bunx vitest run --project catalog --silent=false test/directory-admission-bench.test.ts
+// Opt-in: RUN_LONG=1 bunx vitest run --project catalog --reporter=json --outputFile=v16.json test/directory-admission-bench.test.ts
+// (the rates are in the test's `meta.v16`)
 import { env } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
@@ -53,7 +54,7 @@ describe.skipIf(env.RUN_LONG !== "1")("V16: one bucket's sustained rate per call
     delete dirTest.layout;
   });
 
-  it("first registrations, re-registrations carrying g, imports, reads", { timeout: 120_000 }, async () => {
+  it("first registrations, re-registrations carrying g, imports, reads", { timeout: 120_000 }, async ({ task }) => {
     const names: string[] = [];
     const first = await rate(async () => {
       const shard = nameIn();
@@ -65,6 +66,8 @@ describe.skipIf(env.RUN_LONG !== "1")("V16: one bucket's sustained rate per call
     const imp = await rate(() => bucket().dirImport({ ...L, rows: [{ shard: nameIn(), registeredAt: 1 }] }));
     let j = 0;
     const read = await rate(() => bucket().dirGet({ b: B, shard: names[j++ % names.length]! }));
-    console.log(`V16 local workerd, one bucket, ${CONCURRENCY} in flight for ${SECONDS} s: first registrations ${first}/s, re-registrations ${rereg}/s, imports (1 row) ${imp}/s, reads ${read}/s; limits ${JSON.stringify(saved)}`);
+    // Also in the JSON reporter's `meta` (`--reporter=json`): a passing test's console output may not reach the terminal.
+    Object.assign(task.meta, { v16: { first, rereg, import: imp, read } });
+    console.warn(`V16 local workerd, one bucket, ${CONCURRENCY} in flight for ${SECONDS} s: first registrations ${first}/s, re-registrations ${rereg}/s, imports (1 row) ${imp}/s, reads ${read}/s; limits ${JSON.stringify(saved)}`);
   });
 });
