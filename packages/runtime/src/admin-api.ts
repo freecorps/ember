@@ -5,7 +5,7 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, fileKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
+import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, fileKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
@@ -15,7 +15,7 @@ import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirGenOf, dirLayoutOf, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogPage, type CatalogRange } from "./directory-reader.ts";
-import { deriveRevokeTargets, eachLimited, fromAuthKinds, knownClaims, LegacyMoved, REVOKE_IN_FLIGHT, type RevokeCatalog } from "./revoke-targets.ts";
+import { deriveRevokeTargets, eachLimited, fromAuthKinds, knownClaims, REVOKE_IN_FLIGHT, type DerivedTargets, type RevokeCatalog } from "./revoke-targets.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
@@ -1316,22 +1316,18 @@ function revokeCatalog(deps: AdminDeps): RevokeCatalog {
   return {
     layout,
     async legacy(shards) {
-      try {
-        return await (deps.stub(REPLICATED_SOURCE) as unknown as { legacyHas(s: string[]): Promise<string[]> }).legacyHas(shards);
-      } catch (e) {
-        if (/shard catalog (moved into|was retired into) the bucketed directory/.test(String((e as Error)?.message ?? e))) throw new LegacyMoved();
-        throw e;
-      }
+      const r = await (deps.stub(REPLICATED_SOURCE) as unknown as { legacyHas(s: string[]): Promise<{ shards: string[] } | { moved: true }> }).legacyHas(shards);
+      return "moved" in r ? "moved" : r.shards;
     },
     async bucket(b, shard) {
       const r = await (dirStub(deps.env, b) as unknown as { dirGet(a: { b: number; shard: string }): Promise<DirAnswer<{ row: unknown }>> }).dirGet({ b, shard });
       if (!r.ok) throw new Error(`bucket ${b} refused dirGet: ${r.code} (${r.reason})`);
       return r.row !== null;
     },
-    async lossy(grp) {
+    async occupancy(grp) {
       const occ = await (rootStub(deps.env) as unknown as { dirOccupancy(a: unknown): Promise<DirOccupancyAnswer> }).dirOccupancy({ p: DIR_PROTOCOL, record: { layout: "buckets", n: layout!.n, incarnation: layout!.incarnation }, ns: "shards", grp, losses: true });
       if (!occ.ok) throw new Error(`the directory root refused: ${occ.code} (${occ.reason})`);
-      return occ.lossy === true;
+      return { lossy: occ.lossy === true, buckets: new Set(occ.buckets.filter(([, g]) => g === grp).map(([, , b]) => b)) };
     },
   };
 }
@@ -1648,15 +1644,17 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
       const match = sessionId ? ({ claim: "sid", value: sessionId } as const) : { subject: userId };
       const cut = sessionId ? r.revoked > 0 : true;
       if (!cut) return deps.json({ ok: true, value: { revoked: r.revoked, sockets: 0, shards: shards.length } });
-      // Level 34 (`auth-revoke-derived`, catalog §7.2, W22): the caller's shards plus the ones the runtime derives
-      // from the Auth DO's claims and finds in the catalog, so the fan-out reaches every shard it can derive whatever
-      // list a dashboard sends. A shard that cannot be reached is reported (`failed`), never dropped in silence.
+      // Level 34 (`auth-revoke-derived`, catalog §7.2, W22): the caller's shards (first, so the derivation's lookups
+      // never starve them) plus the ones the runtime derives from the Auth DO's claims and finds in the catalog, each
+      // cut as soon as it is found, so the fan-out reaches every shard it can derive whatever list a dashboard sends.
+      // What it cannot reach or check is reported, never dropped in silence.
       const budget = invocationBudget();
-      const d = await deriveRevokeTargets({ kinds: fromAuthKinds(functionListing(deps.config)), claims: knownClaims(r.claims), valid: deps.validShard, catalog: revokeCatalog(deps), budget });
-      const targets = [...new Set([...shards, ...d.shards])];
+      const tried = new Set<string>();
       let sockets = 0;
       const failed: string[] = [];
-      await eachLimited(targets, REVOKE_IN_FLIGHT, async (s) => {
+      const cutOne = async (s: string) => {
+        if (tried.has(s)) return;
+        tried.add(s);
         if (!budget.take()) return void failed.push(s);
         try {
           const n = (await deps.revokeSockets(s, match)).sockets; // read after the await: concurrent cuts all count
@@ -1664,16 +1662,27 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
         } catch {
           failed.push(s);
         }
-      });
+      };
+      await eachLimited(shards, REVOKE_IN_FLIGHT, cutOne);
+      const kinds = fromAuthKinds(functionListing(deps.config));
+      let d: DerivedTargets;
+      try {
+        d = await deriveRevokeTargets({ kinds, claims: knownClaims(r.claims), partial: Array.isArray(r.partial) ? r.partial : [], valid: deps.validShard, catalog: revokeCatalog(deps), budget, cut: cutOne });
+      } catch {
+        // Never expected (every catalog call is caught): what was cut stays cut, and nothing is claimed as derived.
+        d = { shards: [], derived: {}, underived: [...new Set([...kinds.values()].flat())].sort(), partial: [], uncataloged: {}, unresolved: [] };
+      }
       return deps.json({
         ok: true,
         value: {
           revoked: r.revoked,
           sockets,
-          shards: targets.length,
+          shards: tried.size,
           derived: d.derived,
           underived: d.underived,
-          ...(failed.length ? { failed: failed.sort() } : {}),
+          ...(d.partial.length ? { partial: d.partial } : {}),
+          ...(Object.keys(d.uncataloged).length ? { uncataloged: d.uncataloged } : {}),
+          ...(failed.length ? { failed: failed.sort(compareCodePoints) } : {}),
           ...(d.unresolved.length ? { unresolved: d.unresolved } : {}),
           ...(d.lossy ? { lossy: true } : {}),
         },
