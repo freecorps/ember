@@ -29,6 +29,8 @@ function count(method: string): void {
 export interface AuthShardAt {
   shard?: number;
   locationHint?: string;
+  /** Test observer (the internal `testShards` flag's `observeRpc`): each RPC's method, on this shard. */
+  observe?: (method: string) => void;
 }
 
 /** The `idFromName` of Auth shard `shard` (§2.1). */
@@ -83,6 +85,7 @@ export function authStub<T>(env: Record<string, unknown>, bindingName: string, i
       const method = new Proxy(v as (...a: unknown[]) => unknown, {
         apply(f, self, args) {
           count(prop);
+          at?.observe?.(prop);
           return Reflect.apply(f, self === outer ? target : self, args);
         },
         get: (f, p) => Reflect.get(f, p),

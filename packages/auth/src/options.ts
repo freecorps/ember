@@ -73,6 +73,11 @@ export interface ResolveOptions {
    * (N = 1): none of it, and the options are exactly today's.
    */
   shards?: ShardHooks;
+  /**
+   * Auth shards (#217 c4a, D-c9): the limiter's storage when it is Better Auth's database one (no `customStorage` of
+   * the app's): each key counted on its own shard (`shards/rate-limit.ts`).
+   */
+  rateLimitStorage?: { consume(key: string, rule: { window: number; max: number }): Promise<{ allowed: boolean; retryAfter: number | null }> };
 }
 
 export interface SessionCapture {
@@ -386,6 +391,7 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
       enabled: options.rateLimit?.enabled ?? !r.local,
       storage: options.rateLimit?.storage ?? "database",
       customRules: rateLimitRules(options.rateLimit?.customRules, r.routable),
+      ...(r.rateLimitStorage && !options.rateLimit?.customStorage && (options.rateLimit?.storage ?? "database") === "database" ? { customStorage: r.rateLimitStorage } : {}),
     },
   };
   if (baseURL) out.baseURL = baseURL;

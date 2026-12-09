@@ -1,0 +1,377 @@
+/**
+ * #217 c4a (docs/design/auth-sharding.md §3, §18 c4a row): the Worker's routing at N > 1 (`shards/route.ts`) against fake
+ * shards that record which shard each call reached.
+ *
+ * - the walk: every row of `AUTH_ROUTES`, each of its route keys alone, reaches the shard that key names, in the
+ *   rule's order (§3.1);
+ * - one redirect, never two (`AuthRouteLoop`), and the credential lookup's `{ home }` followed as that redirect;
+ * - the probe: one owner, none, two, a shard that does not answer;
+ * - the route cookies (gotcha 15, RB12), the Worker's refusal of a whole-tier route, a client's routing headers dropped;
+ * - the limiter's routing (D-c9) and its unreachable shard (D-c14);
+ * - the verifier's per-shard key caches and the `/jwks` union.
+ */
+import { exportJWK, generateKeyPair, SignJWT, type JSONWebKeySet } from "jose";
+import { describe, expect, it } from "vitest";
+import { AUTH_ROUTES, importPlaceKey, place, ROUTE_KEY_HEADER, ROUTE_REDIRECT_HEADER, ROUTED_SHARD_HEADER, taggedRandom, type AuthRoute, type AuthRouteKey } from "../../src/routing.ts";
+import type { CredentialLookup } from "../../src/password.ts";
+import { routedFetch, routeRequest, sendRouted, type RouteHost, type RouteStub } from "../../src/shards/route.ts";
+import { routedRateLimit } from "../../src/shards/rate-limit.ts";
+import { createVerifier, JwksUnavailable } from "../../src/verify-core.ts";
+
+const N = 4;
+const KEY = "5a".repeat(32);
+const SECRET = "test-secret-test-secret-test-secret-0123456789";
+const ORIGIN = "http://localhost:8787";
+const placeKey = importPlaceKey(KEY);
+const dirShard = async (kind: string, key: string) => (await place(await placeKey, `${kind}:${key}`)) % N;
+/** A tagged id (or token) of a bucket of shard `k`. */
+const onShard = (k: number) => taggedRandom(k + N * 7);
+
+type Call = { shard: number; method: string; request?: Request; arg?: unknown };
+/** N fake shards: `handle` answers what `answer` says (200 by default), every call recorded with its shard. */
+function world(o: { answer?: (shard: number, r: Request) => Response | Promise<Response>; owns?: (shard: number) => boolean | Promise<boolean>; hash?: (shard: number, by: CredentialLookup) => string | null | { home: number } } = {}) {
+  const calls: Call[] = [];
+  const stub = (k: number): RouteStub => ({
+    async handle(request: Request) {
+      calls.push({ shard: k, method: "handle", request });
+      return o.answer ? o.answer(k, request) : new Response("{}", { status: 200 });
+    },
+    async credentialHash(by: CredentialLookup) {
+      calls.push({ shard: k, method: "credentialHash", arg: by });
+      return o.hash ? o.hash(k, by) : null;
+    },
+    async ownsVerification(kind, token) {
+      calls.push({ shard: k, method: "ownsVerification", arg: [kind, token] });
+      return o.owns ? o.owns(k) : false;
+    },
+  });
+  const host: RouteHost = { n: N, project: "acme", apiKeyHeader: "x-api-key", placeKey: () => placeKey, secret: () => SECRET, stub: (_e, k) => stub(k) };
+  const handled = () => calls.filter((c) => c.method === "handle").map((c) => c.shard);
+  return { host, calls, handled };
+}
+
+/** A route cookie the Worker sets, as a browser sends it back: through a request the Worker answers. */
+async function routeCookies(): Promise<{ flow: (k: number) => Promise<string>; home: (k: number) => Promise<string> }> {
+  const flow = async (k: number) => {
+    const w = world();
+    const r = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/sign-in/social`, { method: "POST", headers: { authorization: `Bearer ${onShard(k)}` } }), "/sign-in/social", {}, null);
+    return r.headers.getSetCookie().find((c) => c.startsWith("acme.auth_route="))!.split(";")[0]!;
+  };
+  const home = async (k: number) => {
+    const w = world({ answer: () => new Response("{}", { headers: { "set-cookie": `acme.session_token=${onShard(k)}.sig; Path=/; HttpOnly` } }) });
+    const r = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/get-session`), "/get-session", {}, null);
+    return r.headers.getSetCookie().find((c) => c.startsWith("acme.auth_home="))!.split(";")[0]!;
+  };
+  return { flow, home };
+}
+
+/** A path for a route (its `:param`s filled) and the param values. */
+const pathOf = (route: string) => route.replace(/:([A-Za-z]+)/g, (_m, p: string) => `param-${p}`);
+const params = (route: string) => [...route.matchAll(/:([A-Za-z]+)/g)].map((m) => m[1]!);
+
+const unsignedJwt = (payload: object) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.x`;
+
+describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", () => {
+  /** Each route key, put on a request alone, and the shard it names. */
+  async function keyed(path: string, rule: AuthRoute, by: AuthRouteKey, cookies: Awaited<ReturnType<typeof routeCookies>>) {
+    const headers = new Headers({ "content-type": "application/json" });
+    const body: Record<string, unknown> = {};
+    switch (by) {
+      case "session":
+        headers.set("authorization", `Bearer ${onShard(1)}`);
+        return { headers, body, shard: 1 };
+      case "id":
+        body[rule.ids![0]!] = onShard(2);
+        return { headers, body, shard: 2 };
+      case "email":
+        body.email = "Walk@Example.test";
+        return { headers, body, shard: await dirShard("email", "walk@example.test") };
+      case "username":
+        body[rule.field ?? "username"] = "Walker";
+        return { headers, body, shard: await dirShard("username", "walker") };
+      case "phone":
+        body[rule.field ?? "phoneNumber"] = "+15550001111";
+        return { headers, body, shard: await dirShard("phone", "+15550001111") };
+      case "slug":
+        body[rule.field ?? "slug"] = "walk-org";
+        return { headers, body, shard: await dirShard("slug", "walk-org") };
+      case "sso":
+        if (!path.includes("param-providerId")) body[rule.field ?? "providerId"] = "walk-idp";
+        return { headers, body, shard: await dirShard("ssoProvider", path.includes("param-providerId") ? "param-providerId" : "walk-idp") };
+      case "verifyEmailJwt":
+        body.token = unsignedJwt({ userId: onShard(3), email: "x@y.test" });
+        return { headers, body, shard: 3 };
+      case "flowCookie":
+        headers.set("cookie", await cookies.flow(2));
+        return { headers, body, shard: 2 };
+      case "homeHint":
+        headers.set("cookie", await cookies.home(3));
+        return { headers, body, shard: 3 };
+      case "stripe":
+        body.data = { object: { customer: "cus_walk" } };
+        return { headers, body, shard: await dirShard("stripeCustomer", "cus_walk") };
+      case "probe": {
+        const token = "probe-token";
+        if (rule.probe === "state") body.state = token;
+        else if (rule.probe === "expo") body.authorizationURL = `https://idp.test/authorize?state=${token}`;
+        else if (rule.probe === "siwe") body.message = `example.test wants you to sign in\n\nNonce: abcdef123456\nIssued At: now`;
+        else if (!path.includes("param-token")) body.token = token;
+        // The owner the fake shards report: shard 3.
+        return { headers, body, shard: 3 };
+      }
+      case "shard0":
+        return { headers, body, shard: 0 };
+    }
+  }
+
+  it("reaches the shard the first key present names, for every row and every key of its rule", async () => {
+    const cookies = await routeCookies();
+    let rows = 0;
+    for (const [route, rule] of Object.entries(AUTH_ROUTES)) {
+      if (rule.pending) continue;
+      rows++;
+      const path = pathOf(route);
+      for (const by of rule.by) {
+        const k = await keyed(path, rule, by, cookies);
+        // A key the path itself carries (a `:token` probe, a `:providerId`) is present for every key after it.
+        const w = world({ owns: (s) => s === 3 });
+        const request = new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: k.headers, body: JSON.stringify(k.body) });
+        const res = await routedFetch(w.host, request, route.includes(":") ? path : route, {}, null);
+        expect(res.status, `${route} by ${by}`).toBe(200);
+        // Every key before `by` is absent, so `by` decides, unless the path carries an earlier one.
+        const earlier = rule.by.slice(0, rule.by.indexOf(by));
+        if (earlier.some((e) => (e === "sso" && params(route).includes("providerId")) || (e === "probe" && params(route).includes("token")))) continue;
+        expect(w.handled(), `${route} by ${by}`).toEqual([k.shard]);
+        // The shard is named on the request for its self-check (§2.1).
+        expect(w.calls.at(-1)!.request!.headers.get(ROUTED_SHARD_HEADER)).toBe(String(k.shard));
+      }
+    }
+    expect(rows).toBeGreaterThan(140);
+  });
+
+  it("no key at all: shard 0 (§3.1 step 6), and an unlisted path by its session", async () => {
+    const w = world();
+    await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", body: "{}", headers: { "content-type": "application/json" } }), "/sign-in/email", {}, null);
+    await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/some-plugin/endpoint`, { headers: { authorization: `Bearer ${onShard(2)}` } }), "/some-plugin/endpoint", {}, null);
+    expect(w.handled()).toEqual([0, 2]);
+  });
+
+  it("a legacy (untagged) id routes to shard 0; a client's routing headers never reach a shard", async () => {
+    const w = world();
+    const r = new Request(`${ORIGIN}/api/auth/organization/get-full-organization?organizationId=${"a".repeat(32)}`, {
+      headers: { [ROUTED_SHARD_HEADER]: "3", [ROUTE_KEY_HEADER]: "email:victim%40x.test" },
+    });
+    await routedFetch(w.host, r, "/organization/get-full-organization", {}, null);
+    expect(w.handled()).toEqual([0]);
+    const sent = w.calls[0]!.request!;
+    expect(sent.headers.get(ROUTED_SHARD_HEADER)).toBe("0");
+    expect(sent.headers.get(ROUTE_KEY_HEADER)).toBeNull();
+  });
+
+  it("a whole-tier route is refused, naming its slice, and reaches no shard (gotcha 23)", async () => {
+    const w = world();
+    const res = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/admin/list-users`), "/admin/list-users", {}, null);
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("#217 c6") });
+    expect(w.calls).toEqual([]);
+  });
+});
+
+describe("one redirect (§3)", () => {
+  const signIn = () => new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "a@b.test", password: "pw" }) });
+  const redirect = (k: number) => new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(k) } });
+
+  it("the key's directory shard names its home: re-sent there once, body and key header intact", async () => {
+    const d = await dirShard("email", "a@b.test");
+    const home = (d + 1) % N;
+    const w = world({ answer: (k) => (k === d ? redirect(home) : new Response("ok")) });
+    const res = await routedFetch(w.host, signIn(), "/sign-in/email", {}, null);
+    expect(await res.text()).toBe("ok");
+    expect(w.handled()).toEqual([d, home]);
+    const again = w.calls[1]!.request!;
+    expect(await again.json()).toEqual({ email: "a@b.test", password: "pw" });
+    expect(again.headers.get(ROUTED_SHARD_HEADER)).toBe(String(home));
+    expect(again.headers.get(ROUTE_KEY_HEADER)).toBe("email:a%40b.test");
+  });
+
+  it("a second redirect is never followed: 500 AuthRouteLoop", async () => {
+    const d = await dirShard("email", "a@b.test");
+    const w = world({ answer: (k) => redirect((k + 1) % N) });
+    const res = await routedFetch(w.host, signIn(), "/sign-in/email", {}, null);
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ code: "AuthRouteLoop" });
+    expect(w.handled()).toEqual([d, (d + 1) % N]);
+    // A redirect to itself or out of range is a loop too.
+    for (const to of [String(d), "9", "x"]) {
+      const v = world({ answer: () => new Response(null, { headers: { [ROUTE_REDIRECT_HEADER]: to } }) });
+      expect((await routedFetch(v.host, signIn(), "/sign-in/email", {}, null)).status).toBe(500);
+      expect(v.handled()).toEqual([d]);
+    }
+  });
+
+  it("the password plan's lookup answered { home }: credentialHash at the home, then handle there (3 DO calls)", async () => {
+    const d = await dirShard("email", "a@b.test");
+    const home = (d + 2) % N;
+    const w = world({ hash: (k) => (k === d ? { home } : "$hash") });
+    const res = await routedFetch(w.host, signIn(), "/sign-in/email", {}, async (req, lookup) => {
+      const by = { email: ((await req.clone().json()) as { email: string }).email };
+      const hash = await lookup(by);
+      return { request: req, plan: { hashes: [], verdicts: hash ? [{ hash, password: "pw", ok: true }] : [] } as never };
+    });
+    expect(res.status).toBe(200);
+    expect(w.calls.map((c) => [c.method, c.shard])).toEqual([["credentialHash", d], ["credentialHash", home], ["handle", home]]);
+  });
+});
+
+describe("the probe (§3.1 step 5)", () => {
+  const reset = () => new Request(`${ORIGIN}/api/auth/reset-password`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: "t0k", newPassword: "x" }) });
+
+  it("asks every shard, then sends once to the one owner", async () => {
+    const w = world({ owns: (k) => k === 2 });
+    await routedFetch(w.host, reset(), "/reset-password", {}, null);
+    expect(w.calls.filter((c) => c.method === "ownsVerification").map((c) => c.shard).sort()).toEqual([0, 1, 2, 3]);
+    expect(w.calls.find((c) => c.method === "ownsVerification")!.arg).toEqual(["reset", "t0k"]);
+    expect(w.handled()).toEqual([2]);
+  });
+
+  it("no owner or two owners: shard 0 (Better Auth's INVALID_TOKEN)", async () => {
+    for (const owns of [() => false, (k: number) => k === 1 || k === 3]) {
+      const w = world({ owns });
+      await routedFetch(w.host, reset(), "/reset-password", {}, null);
+      expect(w.handled()).toEqual([0]);
+    }
+  });
+
+  it("a shard that does not answer: the owner found elsewhere still serves; none found answers 503, nothing sent", async () => {
+    const found = world({ owns: (k) => (k === 1 ? Promise.reject(new Error("down")) : k === 3) });
+    await routedFetch(found.host, reset(), "/reset-password", {}, null);
+    expect(found.handled()).toEqual([3]);
+    const lost = world({ owns: (k) => (k === 1 ? Promise.reject(new Error("down")) : false) });
+    const res = await routedFetch(lost.host, reset(), "/reset-password", {}, null);
+    expect(res.status).toBe(503);
+    expect(res.headers.get("retry-after")).toBe("1");
+    expect(await res.json()).toMatchObject({ code: "AuthRemoteUnavailable" });
+    expect(lost.handled()).toEqual([]);
+  });
+});
+
+describe("route cookies (§3.1 step 4, gotcha 15, RB12)", () => {
+  it("a flow route sets auth_route for 10 minutes, HttpOnly and SameSite=Lax; a shard index and its MAC only", async () => {
+    const w = world();
+    const res = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/sign-in/social`, { method: "POST", headers: { authorization: `Bearer ${onShard(1)}` } }), "/sign-in/social", {}, null);
+    const c = res.headers.getSetCookie();
+    expect(c).toHaveLength(1);
+    expect(c[0]).toMatch(/^acme\.auth_route=1\.[A-Za-z0-9_-]{22}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=600$/);
+  });
+
+  it("a user who asked not to be remembered gets a browser-session flow cookie (no Max-Age)", async () => {
+    const w = world();
+    const res = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/sign-in/social`, { method: "POST", headers: { cookie: "acme.dont_remember=true" } }), "/sign-in/social", {}, null);
+    expect(res.headers.getSetCookie()[0]).not.toMatch(/Max-Age/);
+    // So does an answer that sets it (a sign-in with rememberMe: false that continues with two-factor).
+    const tf = world({ answer: () => new Response("{}", { headers: [["set-cookie", "acme.two_factor=x; Path=/"], ["set-cookie", "acme.dont_remember=true; Path=/"]] }) });
+    const r2 = await routedFetch(tf.host, new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", body: "{}", headers: { "content-type": "application/json" } }), "/sign-in/email", {}, null);
+    const flow = r2.headers.getSetCookie().find((s) => s.startsWith("acme.auth_route="))!;
+    expect(flow).not.toMatch(/Max-Age/);
+  });
+
+  it("a session cookie set brings auth_home (400 days), on https with the __Secure- prefix and Secure", async () => {
+    const t = onShard(3);
+    const w = world({ answer: () => new Response("{}", { headers: { "set-cookie": `__Secure-acme.session_token=${t}.sig; Path=/; HttpOnly; Secure` } }) });
+    const res = await routedFetch(w.host, new Request(`https://app.test/api/auth/get-session`, { headers: { authorization: `Bearer ${t}` } }), "/get-session", {}, null);
+    const home = res.headers.getSetCookie().find((s) => s.includes("auth_home"))!;
+    expect(home).toMatch(/^__Secure-acme\.auth_home=3\.[A-Za-z0-9_-]{22}; Path=\/; HttpOnly; SameSite=Lax; Secure; Max-Age=34560000$/);
+    // A sign-out's expiring session cookie sets no hint (the old one is kept, RB12).
+    const out = world({ answer: () => new Response("{}", { headers: { "set-cookie": `acme.session_token=; Max-Age=0; Path=/` } }) });
+    const r2 = await routedFetch(out.host, new Request(`${ORIGIN}/api/auth/sign-out`, { method: "POST", headers: { authorization: `Bearer ${t}` } }), "/sign-out", {}, null);
+    expect(r2.headers.getSetCookie().some((s) => s.includes("auth_home"))).toBe(false);
+  });
+
+  it("a forged or another kind's cookie is ignored: the next key decides", async () => {
+    const { flow, home } = await routeCookies();
+    const f = await flow(2);
+    const forged = f.replace(/^acme\.auth_route=2\./, "acme.auth_route=3.");
+    const asHome = f.replace("auth_route", "auth_home");
+    for (const cookie of [forged, `acme.auth_route=${(await home(2)).split("=")[1]}`]) {
+      const w = world();
+      await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/two-factor/verify-totp`, { method: "POST", body: "{}", headers: { cookie, "content-type": "application/json" } }), "/two-factor/verify-totp", {}, null);
+      expect(w.handled()).toEqual([0]);
+    }
+    const w = world();
+    await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/two-factor/verify-totp`, { method: "POST", body: "{}", headers: { cookie: f, "content-type": "application/json" } }), "/two-factor/verify-totp", {}, null);
+    expect(w.handled()).toEqual([2]);
+    expect(asHome).toContain("auth_home");
+  });
+
+  it("an error answer sets no flow cookie", async () => {
+    const w = world({ answer: () => new Response("{}", { status: 400 }) });
+    const r = await routeRequest(w.host, new Request(`${ORIGIN}/api/auth/sign-in/social`, { method: "POST" }), "/sign-in/social", {});
+    const res = await sendRouted(w.host, r, {}, (req, k) => w.host.stub({}, k).handle(req));
+    expect(res.headers.getSetCookie()).toEqual([]);
+  });
+});
+
+describe("the limiter's shard (D-c9, D-c14)", () => {
+  const rule = { window: 10, max: 3 };
+  it("counts a key on place(rl:key) mod N: here locally, elsewhere by the consume RPC", async () => {
+    for (let i = 0; i < 8; i++) {
+      const key = `203.0.113.${i}|/sign-in/email`;
+      const own = (await place(await placeKey, `rl:${key}`)) % N;
+      const seen: string[] = [];
+      for (const self of [0, 1, 2, 3]) {
+        const rl = routedRateLimit({
+          n: N,
+          self,
+          placeKey: () => placeKey,
+          local: async () => (seen.push(`local@${self}`), { allowed: true, retryAfter: null }),
+          remote: async (k) => (seen.push(`remote@${k}`), { allowed: false, retryAfter: 7 }),
+        });
+        const a = await rl.consume(key, rule);
+        expect(a).toEqual(self === own ? { allowed: true, retryAfter: null } : { allowed: false, retryAfter: 7 });
+      }
+      expect(seen.sort()).toEqual([`local@${own}`, ...[0, 1, 2].map(() => `remote@${own}`)].sort());
+    }
+  });
+
+  it("an unreachable shard fails the request closed: AUTH_BUSY (503, Retry-After: 1), never let through", async () => {
+    const key = "198.51.100.9|/sign-in/email";
+    const own = (await place(await placeKey, `rl:${key}`)) % N;
+    const rl = routedRateLimit({ n: N, self: (own + 1) % N, placeKey: () => placeKey, local: async () => ({ allowed: true, retryAfter: null }), remote: () => Promise.reject(new Error("down")) });
+    await expect(rl.consume(key, rule)).rejects.toMatchObject({ statusCode: 503, body: { code: "AUTH_BUSY" } });
+  });
+});
+
+describe("the verifier's per-shard keys and the /jwks union (§15 row 10)", () => {
+  async function keyOn(shard: number) {
+    const { privateKey, publicKey } = await generateKeyPair("EdDSA", { extractable: true });
+    const kid = onShard(shard);
+    return { kid, privateKey, jwk: { ...(await exportJWK(publicKey)), kid, alg: "EdDSA" } };
+  }
+  const sign = (k: { kid: string; privateKey: CryptoKey }) =>
+    new SignJWT({ sub: "u" }).setProtectedHeader({ alg: "EdDSA", kid: k.kid }).setIssuedAt().setExpirationTime("5m").sign(k.privateKey);
+
+  it("a token signed on shard 3 verifies against shard 3's keys, fetched from shard 3 alone", async () => {
+    const keys = await Promise.all([0, 1, 2, 3].map(keyOn));
+    const fetched: number[] = [];
+    const v = createVerifier({
+      jwks: { fetch: () => Promise.reject(new Error("unused at N > 1")), shards: { n: N, fetch: async (k) => (fetched.push(k), { keys: [keys[k]!.jwk] }), shardOfKid: (kid) => Number(kid ? (parseInt(kid.slice(1, 4), 36) % N) : 0) } },
+      lookup: async () => null,
+    });
+    expect(await v.verify(await sign(keys[3]!))).toMatchObject({ subject: "u" });
+    expect(fetched).toEqual([3]);
+    expect(await v.verify(await sign(keys[1]!))).toMatchObject({ subject: "u" });
+    expect(fetched).toEqual([3, 1]);
+    // The union: every shard's set, fetched over its own cache.
+    const union = (await v.publicJwks()) as JSONWebKeySet;
+    expect(union.keys.map((k) => k.kid).sort()).toEqual(keys.map((k) => k.kid).sort());
+  });
+
+  it("one shard's set cannot be fetched: JwksUnavailable, never a partial set; an empty shard adds none", async () => {
+    const keys = await Promise.all([0, 1, 2].map(keyOn));
+    const shardOfKid = (kid: string | undefined) => (kid ? parseInt(kid.slice(1, 4), 36) % N : 0);
+    const down = createVerifier({ jwks: { fetch: () => Promise.reject(new Error("unused")), shards: { n: N, fetch: async (k) => (k === 2 ? Promise.reject(new Error("down")) : { keys: k < 3 ? [keys[k]!.jwk] : [] }), shardOfKid } }, lookup: async () => null });
+    await expect(down.publicJwks()).rejects.toBeInstanceOf(JwksUnavailable);
+    const empty = createVerifier({ jwks: { fetch: () => Promise.reject(new Error("unused")), shards: { n: N, fetch: async (k) => ({ keys: k < 3 ? [keys[k]!.jwk] : [] }), shardOfKid } }, lookup: async () => null });
+    expect(((await empty.publicJwks()) as JSONWebKeySet).keys).toHaveLength(3);
+  });
+});

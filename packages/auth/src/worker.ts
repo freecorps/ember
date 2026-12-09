@@ -110,10 +110,29 @@ import { emptyRefreshStats, sharedRefreshPath, type RefreshWorkerStats, type Wai
 import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, setSessionData, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { sessionDataDigest } from "./refresh/cookie.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
-import { apiKeyShardOf, apiShard, AUTH_MISROUTED, AUTH_NOT_ROUTABLE, importPlaceKey, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf, type PlaceKey } from "./routing.ts";
+import {
+  apiKeyShardOf,
+  apiShard,
+  AUTH_MISROUTED,
+  AUTH_NOT_ROUTABLE,
+  importPlaceKey,
+  notRoutable,
+  place,
+  queryShard,
+  ROUTE_KEY_HEADER,
+  ROUTE_REDIRECT_HEADER,
+  ROUTED_SHARD_HEADER,
+  routeShard,
+  shardOf,
+  type AuthProbeKind,
+  type PlaceKey,
+} from "./routing.ts";
+import { routedFetch, type RouteHost } from "./shards/route.ts";
+import { ownsVerification } from "./shards/probe.ts";
+import { localConsume, routedRateLimit, type ConsumeAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
-import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
+import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
@@ -191,7 +210,15 @@ export interface AuthHandleOptions {
 
 export interface AuthRpc {
   handle(request: Request, plan?: PasswordPlan, opts?: AuthHandleOptions): Promise<Response>;
-  credentialHash(lookup: CredentialLookup): Promise<string | null>;
+  /**
+   * The stored password hash of the user a lookup names, or null. Auth shards (#217 c4a, §3.1 step 2): on the key's
+   * directory shard, `{ home }` when another shard holds the user (the Worker asks there, and sends the request there).
+   */
+  credentialHash(lookup: CredentialLookup): Promise<string | null | { home: number }>;
+  /** Auth shards (#217 c4a, §3.1 step 5): whether this shard holds a live verification row for a token-only link. */
+  ownsVerification(kind: AuthProbeKind, token: string): Promise<boolean>;
+  /** Auth shards (#217 c4a, D-c9): one rate-limit consume on the shard `place("rl:" + key)` names. */
+  consume(m: RateLimitConsume): Promise<ConsumeAnswer>;
   lookupSession(q: SessionQuery): Promise<SessionInfo | null>;
   /** Newest first, marked `order: "newest-first"` (#298). */
   getJwks(): Promise<OrderedJwks>;
@@ -406,6 +433,8 @@ function triggersCurrent(sql: SqlStorage, ddl: string[]): boolean {
 
 let tokenHooksWarned = false;
 
+
+
 /** `request` naming the Auth shard it is routed to (§2.1): the header a client sent is replaced, never kept. */
 export function withRoutedShard(request: Request, shard: number): Request {
   const headers = new Headers(request.headers);
@@ -448,7 +477,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   // option and hook below is exactly today's.
   const layout = shardLayoutOf(settings);
   if (layout && staticSettings.refresh) throw new Error("auth: ember.refresh mode \"worker\" on Auth shards needs per-shard keys and feeds (#217 c4)");
-  const at = (shard: number): AuthShardAt | undefined => (layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}) } : undefined);
+  const at = (shard: number): AuthShardAt | undefined =>
+    layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}), ...(layout.observeRpc ? { observe: (m: string) => layout.observeRpc!(shard, m) } : {}) } : undefined;
   const stubOf = (env: AuthEnv, shard = 0): AuthRpc => authStub<AuthRpc>(env, bindingName, instance, at(shard));
   const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
   let placeKey: Promise<PlaceKey> | null = null;
@@ -471,6 +501,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     const k = layout ? apiKeyShardOf({ headers, body, n: layout.n, apiKeyHeader }) : undefined;
     return k === undefined ? {} : { apiKeyShard: k };
   };
+  /** The Worker's routing of `<basePath>/*` at N > 1 (`shards/route.ts`, shared with `emberAuthLazy`). */
+  const routeHost: RouteHost | null = layout
+    ? { n: layout.n, project: settings.project, apiKeyHeader, placeKey: () => placeKeyOf(layout.placeKey), secret: (env) => secretOf(settings, env as AuthEnv), stub: (env, k) => stubOf(env as AuthEnv, k) }
+    : null;
   /** A Worker-side call that needs every shard (§7.3, §9): refused at N > 1 until its slice, never answered by one. */
   const wholeTier = (what: string, slice: string): void => {
     if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
@@ -655,6 +689,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         // Only with the refresh on: an app without `ember.refresh` adds no hook.
         ...(refreshOnOf(settings, config) ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: captureInto } } : {}),
         ...(placement ? { shards: placement } : {}),
+        ...(layout && typeof self === "number"
+          ? {
+              rateLimitStorage: routedRateLimit({
+                n: layout.n,
+                self,
+                placeKey: () => placeKeyOf(layout.placeKey),
+                local: (m) => this.#consumeLocal(m),
+                remote: (k, m) => authStub<AuthRpc>(env, bindingName, instance, at(k)).consume(m),
+              }),
+            }
+          : {}),
       });
       jwksTable = jwksNames(this.options);
       if (layout && typeof self === "number") {
@@ -1308,11 +1353,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const routed = h === null ? null : /^\d{1,2}$/.test(h) ? Number(h) : -1;
         const refused = this.#misrouted(routed, `${request.method} ${new URL(request.url).pathname}`);
         if (refused) return Response.json({ code: AUTH_MISROUTED, message: refused.message }, { status: 500 });
-        if (h !== null) {
+        const dirKey = request.headers.get(ROUTE_KEY_HEADER);
+        if (h !== null || dirKey !== null) {
           const headers = new Headers(request.headers);
           headers.delete(ROUTED_SHARD_HEADER);
+          headers.delete(ROUTE_KEY_HEADER);
           request = new Request(request, { headers });
         }
+        // §3: the Worker routed a keyed request by its directory key to this shard, the key's directory shard; when
+        // the key's active entry names another home, the answer is the redirect the Worker follows once.
+        const sep = dirKey?.indexOf(":") ?? -1;
+        const home = dirKey && sep > 0 ? await this.#homeOf(dirKey.slice(0, sep), decodeURIComponent(dirKey.slice(sep + 1))).catch(() => undefined) : undefined;
+        if (home !== undefined) return new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(home) } });
       }
       this.#drainSome();
       // Auth shards (§5.2): the request's reservations first, and fence-and-cancel of the unused ones at its end.
@@ -1741,15 +1793,27 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
     #names: DirectNames | null | undefined;
 
-    async credentialHash(lookup: CredentialLookup): Promise<string | null> {
+    async credentialHash(lookup: CredentialLookup): Promise<string | null | { home: number }> {
       return bounded(() => this.#credentialHash(lookup));
     }
 
-    async #credentialHash(lookup: CredentialLookup): Promise<string | null> {
+    /**
+     * Auth shards (§3.1 step 2): the home of a directory key when this shard is its directory shard and its active
+     * entry names another shard, the one the Worker re-sends a keyed request to; otherwise undefined (serve here).
+     */
+    async #homeOf(kind: string, key: string): Promise<number | undefined> {
+      if (!layout || typeof this.#shard !== "number") return undefined;
+      if ((await place(await placeKeyOf(layout.placeKey), `${kind}:${key}`)) % layout.n !== this.#shard) return undefined;
+      return dirHome(this.ctx.storage.sql, this.#shard, kind, key);
+    }
+
+    async #credentialHash(lookup: CredentialLookup): Promise<string | null | { home: number }> {
       const ctx = await this.auth.$context;
       let userId: string | undefined;
       if ("email" in lookup) {
         const email = lookup.email.toLowerCase();
+        const home = await this.#homeOf("email", email);
+        if (home !== undefined) return { home };
         const n = this.names();
         if (n) {
           // `findUserByEmail(email, { includeAccounts })` and the credential account among them, in one statement.
@@ -1792,6 +1856,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           where = { field: "phoneNumber", value: lookup.phoneNumber };
         }
         if (!where) return null;
+        const home = await this.#homeOf(where.field === "username" ? "username" : "phone", where.value);
+        if (home !== undefined) return { home };
         const user = (await ctx.adapter.findOne({ model: "user", where: [where] })) as { id: string } | null;
         if (!user) return null;
         const acc = await ctx.internalAdapter.findCredentialAccount(user.id);
@@ -1802,6 +1868,30 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (!userId) return null;
       const acc = await ctx.internalAdapter.findCredentialAccount(userId);
       return acc?.password ?? null;
+    }
+
+    /**
+     * Auth shards (§3.1 step 5): whether this shard holds a live verification row for a token-only link, the identifier
+     * computed as the endpoint computes it (the plugins' `storeToken`, then `verification.storeIdentifier` inside
+     * `findVerificationValue`). A probe reads, never consumes.
+     */
+    async ownsVerification(kind: AuthProbeKind, token: string): Promise<boolean> {
+      if (typeof this.#shard !== "number") throw notRoutable("ownsVerification reached an object that is no Auth shard");
+      return bounded(async () => ownsVerification((await this.auth.$context) as never, this.options.plugins ?? [], kind, token));
+    }
+
+    /** Auth shards (D-c9): one rate-limit consume, on the shard `place("rl:" + key) mod N` names (`shards/rate-limit.ts`). */
+    async consume(m: RateLimitConsume): Promise<ConsumeAnswer> {
+      if (!layout || typeof this.#shard !== "number") throw notRoutable("consume reached an object that is no Auth shard");
+      const refused = this.#misrouted((await place(await placeKeyOf(layout.placeKey), `rl:${m.key}`)) % layout.n, "consume");
+      if (refused) throw refused;
+      return bounded(() => this.#consumeLocal(m));
+    }
+
+    #consumer: ((key: string, rule: RateLimitConsume["rule"]) => Promise<ConsumeAnswer>) | null = null;
+    async #consumeLocal(m: RateLimitConsume): Promise<ConsumeAnswer> {
+      this.#consumer ??= localConsume((await this.auth.$context) as unknown as RateLimitContext);
+      return this.#consumer(m.key, m.rule);
     }
 
     async lookupSession(q: SessionQuery): Promise<SessionInfo | null> {
@@ -2055,7 +2145,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   let verifier: Verifier | null = null;
   const getVerifier = () => {
     if (verifier) return verifier;
-    verifier = makeVerifier({ project: settings.project, settings, config: staticSettings, env: getEnv(), stub: (q) => stubOf(getEnv(), lookupShard(q)) });
+    verifier = makeVerifier({
+      project: settings.project,
+      settings,
+      config: staticSettings,
+      env: getEnv(),
+      stub: (q) => stubOf(getEnv(), lookupShard(q)),
+      ...(layout ? { shards: { n: layout.n, stub: (k: number) => stubOf(getEnv(), k) } } : {}),
+    });
     return verifier;
   };
 
@@ -2098,10 +2195,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     const rejected = gate && !gated && !isJwksRequest(request, route) ? await gate(request, env) : null;
     if (rejected) return rejected;
     // Auth shards (§3): the shard the route names, which the request also names so that shard can check it (§2.1).
-    const shard = layout ? routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader }) : 0;
-    if (layout) request = withRoutedShard(request, shard);
-    const stub = stubOf(env, shard);
-    const { request: forward, plan } = await preparePasswordPlan(request, route, countingHasher, (by) => stub.credentialHash(by), rules);
+    if (routeHost) return routedFetch(routeHost, request, route, env, (req, lookup) => preparePasswordPlan(req, route, countingHasher, lookup, rules));
+    const stub = stubOf(env);
+    // At N = 1 no answer names a home (`credentialHash` answers `{ home }` only on an Auth shard).
+    const { request: forward, plan } = await preparePasswordPlan(request, route, countingHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules);
     if (refreshPath) return refreshPath.send(forward, env, ctx, plan);
     return withoutInternalHeaders(await stub.handle(forward, plan));
   }

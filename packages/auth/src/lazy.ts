@@ -41,7 +41,8 @@ import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { OWN_ALARM } from "./own-alarm.ts";
-import { apiShard, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf } from "./routing.ts";
+import { apiShard, importPlaceKey, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf, type PlaceKey } from "./routing.ts";
+import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -120,7 +121,12 @@ export function emberAuthLazy(
   const layout = shardLayoutOf(settings);
   if (layout && known?.refresh) throw new Error("auth: ember.refresh mode \"worker\" on Auth shards needs per-shard keys and feeds (#217 c4)");
   const stubOf = (env: AuthEnv, shard = 0): AuthRpc =>
-    authStub<AuthRpc>(env, bindingName, instance, layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}) } : undefined);
+    authStub<AuthRpc>(
+      env,
+      bindingName,
+      instance,
+      layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}), ...(layout.observeRpc ? { observe: (m: string) => layout.observeRpc!(shard, m) } : {}) } : undefined,
+    );
   const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
   // Routed as `emberAuth` routes them (`worker.ts`): per-user admin by the user id's tag, `api()` by `apiShard`, and
@@ -130,6 +136,23 @@ export function emberAuthLazy(
   const wholeTier = (what: string, slice: string): void => {
     if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
   };
+  /** The Worker's routing at N > 1, the one `emberAuth` uses (`shards/route.ts`, review A-1 on #374). */
+  let placeKey: Promise<PlaceKey> | null = null;
+  const routeHost: RouteHost | null = layout
+    ? {
+        n: layout.n,
+        project: settings.project,
+        apiKeyHeader,
+        // Imported once per isolate; a failure is not cached (gotcha 2).
+        placeKey: () =>
+          (placeKey ??= importPlaceKey(layout.placeKey).catch((e: unknown) => {
+            placeKey = null;
+            throw e;
+          })),
+        secret: (env) => secretOf(settings, env as AuthEnv),
+        stub: (env, k) => stubOf(env as AuthEnv, k),
+      }
+    : null;
   /** The shard of a `<basePath>/*` request (§3), named on the request for the shard's self-check; 0 without shards. */
   const routed = (request: Request, route: string): { request: Request; shard: number } => {
     if (!layout) return { request, shard: 0 };
@@ -220,6 +243,7 @@ export function emberAuthLazy(
       config: active,
       env: getEnv(),
       stub: (q) => stubOf(getEnv(), layout && q ? queryShard(q, { n: layout.n, project: settings.project, apiKeyHeader }) : 0),
+      ...(layout ? { shards: { n: layout.n, stub: (k: number) => stubOf(getEnv(), k) } } : {}),
     }));
   };
 
@@ -256,6 +280,12 @@ export function emberAuthLazy(
     }
     credentialHash(...args: Parameters<AuthRpc["credentialHash"]>) {
       return this.inner.credentialHash(...args);
+    }
+    ownsVerification(...args: Parameters<AuthRpc["ownsVerification"]>) {
+      return this.inner.ownsVerification(...args);
+    }
+    consume(...args: Parameters<AuthRpc["consume"]>) {
+      return this.inner.consume(...args);
     }
     lookupSession(...args: Parameters<AuthRpc["lookupSession"]>) {
       return this.inner.lookupSession(...args);
@@ -347,6 +377,7 @@ export function emberAuthLazy(
       if (rulesFor?.s !== active) rulesFor = { s: active, rules: rulesOf(active) };
       const rules = rulesFor.rules;
       const passwordWork = needsPasswordPlan(request.method, route, rules);
+      if (routeHost && !settings.turnstile && !passwordWork) return routedFetch(routeHost, request, route, env, null);
       if (!settings.turnstile && !passwordWork) {
         const r = routed(request, route);
         return send(r.request, env, ctx, undefined, r.shard);
@@ -359,6 +390,7 @@ export function emberAuthLazy(
         const rejected = await gate(request, env);
         if (rejected) return rejected;
       }
+      if (routeHost && !passwordWork) return routedFetch(routeHost, request, route, env, null);
       if (!passwordWork) {
         const r = routed(request, route);
         return send(r.request, env, ctx, undefined, r.shard);
@@ -369,9 +401,10 @@ export function emberAuthLazy(
       // A load during the gate (or that import) may have found a divergence (`active` is then null): the runtime
       // config's hasher, past the gate already (no second gate, the token is spent).
       if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
+      if (routeHost) return routedFetch(routeHost, request, route, env, (req, lookup) => preparePasswordPlan(req, route, defaultHasher, lookup, rules));
       const r = routed(request, route);
       const stub = stubOf(env, r.shard);
-      const { request: forward, plan } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by), rules);
+      const { request: forward, plan } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules);
       // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
       // hooks. `forward` still carries the body; past the gate already.
       if (!active) return (await loadOnce()).fetchGated(forward, env, ctx);

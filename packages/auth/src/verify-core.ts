@@ -74,6 +74,11 @@ export interface VerifierConfig {
     ttlMs?: number;
     /** Minimum gap between fetches triggered by unknown kids (default 30 s). */
     cooldownMs?: number;
+    /**
+     * Auth shards (#217 c4a): one key cache per shard, fetched from that shard; a token's `kid` names its shard
+     * (`shardOfKid`: the kid's tag mod N, untagged 0). `fetch` is then unused.
+     */
+    shards?: { n: number; fetch: (shard: number) => Promise<JSONWebKeySet>; shardOfKid: (kid: string | undefined) => number };
   };
   /** (b) cookie cache; null when not available (SSO). */
   cookie?: { secret: string; prefix: string; strategy: "compact" | "jwe" } | null;
@@ -175,11 +180,13 @@ function until(done: () => boolean, ms: number): Promise<void> {
   });
 }
 
-export function createVerifier(cfg: VerifierConfig) {
-  const now = cfg.now ?? Date.now;
-  const ttl = cfg.jwks.ttlMs ?? 15 * 60_000;
-  const cooldown = cfg.jwks.cooldownMs ?? 30_000;
-  let raw: JSONWebKeySet | null = cfg.jwks.static ?? null;
+/**
+ * One issuer's key cache: its set (embedded, then fetched), the unknown-kid and TTL refreshes, `publicJwks`. The
+ * verifier holds one; on Auth shards (#217 c4a) one per shard, each fetching from its own shard.
+ */
+function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySet | null, o: { now: () => number; ttl: number; cooldown: number; stats: { jwksFetches: number } }) {
+  const { now, ttl, cooldown, stats } = o;
+  let raw: JSONWebKeySet | null = initial;
   let set = raw ? createLocalJWKSet(raw) : null;
   let fetchedAt = raw ? now() : 0;
   /** `raw` came from `jwks.fetch` (the issuer's current set), not from the deploy-time copy. */
@@ -191,7 +198,6 @@ export function createVerifier(cfg: VerifierConfig) {
   let inflightAt = 0;
   /** Bumped by every fetch and by `reset()`: only the newest fetch publishes its set and clears `inflight`. */
   let gen = 0;
-  const stats = { jwksFetches: 0 };
 
   /**
    * The fetch under way, unless it started over `STUCK_REFRESH_MS` ago: one started by a request that has ended may
@@ -219,7 +225,7 @@ export function createVerifier(cfg: VerifierConfig) {
     const p: Promise<void> = (async () => {
       stats.jwksFetches++;
       try {
-        const next = await cfg.jwks.fetch();
+        const next = await fetchKeys();
         // Superseded (taken as lost and a newer fetch started, or a `reset()` since): its older set is not published.
         if (next && Array.isArray(next.keys) && mine === gen) {
           // Built first: a malformed set throws here and replaces nothing.
@@ -254,7 +260,7 @@ export function createVerifier(cfg: VerifierConfig) {
     }
   };
 
-  async function verifyJwt(token: string, waitUntil?: (p: Promise<unknown>) => void): Promise<JWTPayload | null> {
+  async function verifyJwt(token: string, opts: { issuer?: string; audience?: string }, waitUntil?: (p: Promise<unknown>) => void): Promise<JWTPayload | null> {
     if (!set) {
       // No keys yet: the fetch is awaited here, and handed to `waitUntil` too, so that one outliving this request's
       // wait (or the response) still lands instead of being cancelled with it.
@@ -272,9 +278,6 @@ export function createVerifier(cfg: VerifierConfig) {
     // for its grace period, so the old set is never wrong, only possibly missing a new kid (handled below).
     else refreshInBackground(waitUntil);
     if (!set) return null;
-    const opts: { issuer?: string; audience?: string } = {};
-    if (cfg.issuer) opts.issuer = cfg.issuer;
-    if (cfg.audience) opts.audience = cfg.audience;
     const used = set;
     try {
       return (await jwtVerify(token, used, opts)).payload;
@@ -302,6 +305,67 @@ export function createVerifier(cfg: VerifierConfig) {
       }
     }
   }
+
+  return {
+    verifyJwt,
+    raw: () => raw,
+    /**
+     * The fetched set, fetched now when missing or older than `maxAge`, or when empty and `emptyStale` (a shard that has
+     * minted no key yet publishes its first at once, as the Auth DO's own `/jwks` does at N = 1); null when that fetch
+     * failed.
+     */
+    async current(maxAge: number, emptyStale = false): Promise<JSONWebKeySet | null> {
+      if (!fetched || now() - fetchedAt > maxAge || (emptyStale && raw?.keys.length === 0)) await settledWithin(refresh(false), STUCK_REFRESH_MS);
+      return fetched && raw && now() - fetchedAt <= maxAge ? raw : null;
+    },
+    reset(staticKeys: JSONWebKeySet | null) {
+      raw = staticKeys;
+      set = raw ? createLocalJWKSet(raw) : null;
+      fetchedAt = raw ? now() : 0;
+      fetched = false;
+      lastAttempt = 0;
+      lastStale = -Infinity;
+      // A fetch in flight from before the reset neither publishes its set nor holds the next refresh.
+      gen++;
+      inflight = null;
+    },
+  };
+}
+
+/** `/jwks` on Auth shards (#217 c4a): a shard's set could not be fetched, so no union is answered (never a partial one). */
+export class JwksUnavailable extends Error {
+  constructor(readonly shards: number[]) {
+    super(`the JWKS of Auth shard(s) ${shards.join(", ")} could not be fetched`);
+    this.name = "JwksUnavailable";
+  }
+}
+
+export function createVerifier(cfg: VerifierConfig) {
+  const now = cfg.now ?? Date.now;
+  const ttl = cfg.jwks.ttlMs ?? 15 * 60_000;
+  const cooldown = cfg.jwks.cooldownMs ?? 30_000;
+  const stats = { jwksFetches: 0 };
+  const shards = cfg.jwks.shards;
+  const opts = { now, ttl, cooldown, stats };
+  /** The embedded keys a cache starts from: at N > 1, the ones whose `kid` names its shard. */
+  const initial = (k: number, keys: JSONWebKeySet | null | undefined): JSONWebKeySet | null =>
+    !keys ? null : !shards ? keys : { ...keys, keys: keys.keys.filter((j) => shards.shardOfKid(j.kid) === k) };
+  const caches = shards ? Array.from({ length: shards.n }, (_, k) => keyCache(() => shards.fetch(k), initial(k, cfg.jwks.static), opts)) : [keyCache(cfg.jwks.fetch, cfg.jwks.static ?? null, opts)];
+  /** A token's cache: the shard its `kid` names (untagged: shard 0), checked against that shard's keys only. */
+  const cacheOf = (token: string) => {
+    if (!shards) return caches[0]!;
+    let kid: string | undefined;
+    try {
+      kid = decodeProtectedHeader(token).kid;
+    } catch {
+      kid = undefined;
+    }
+    return caches[shards.shardOfKid(kid)] ?? caches[0]!;
+  };
+  const verifyOpts: { issuer?: string; audience?: string } = {};
+  if (cfg.issuer) verifyOpts.issuer = cfg.issuer;
+  if (cfg.audience) verifyOpts.audience = cfg.audience;
+  const verifyJwt = (token: string, waitUntil?: (p: Promise<unknown>) => void) => cacheOf(token).verifyJwt(token, verifyOpts, waitUntil);
 
   async function fromSession(q: SessionQuery, expectUser?: string): Promise<VerifyResult | null> {
     const s = await cfg.lookup(q);
@@ -411,8 +475,12 @@ export function createVerifier(cfg: VerifierConfig) {
     async verifyRequest(request: Request, o?: VerifyOptions): Promise<Identity | null> {
       return (await verifyRequestDetailed(request, o))?.identity ?? null;
     },
-    /** Current JWKS (for tests and `ember deploy` embedding). */
-    jwks: () => raw,
+    /** Current JWKS (for tests and `ember deploy` embedding); on Auth shards the caches' union, shard by shard. */
+    jwks: (): JSONWebKeySet | null => {
+      if (!shards) return caches[0]!.raw();
+      const all = caches.map((c) => c.raw());
+      return all.some((r) => r) ? { keys: all.flatMap((r) => r?.keys ?? []) } : null;
+    },
     /**
      * The issuer's JWKS as last fetched, fetched now when missing or older than `maxAgeMs` (default 60 s, so a
      * rotation in another isolate shows within a minute): what `<basePath>/jwks` answers in the Worker without a
@@ -420,22 +488,22 @@ export function createVerifier(cfg: VerifierConfig) {
      */
     async publicJwks(maxAgeMs = 60_000): Promise<JSONWebKeySet | null> {
       const maxAge = Math.min(maxAgeMs, ttl);
-      if (!fetched || now() - fetchedAt > maxAge) await settledWithin(refresh(false), STUCK_REFRESH_MS);
-      // Still too old (the fetch failed): Better Auth answers, never a set that may miss a rotated-in key.
-      return fetched && raw && raw.keys.length > 0 && now() - fetchedAt <= maxAge ? raw : null;
+      if (!shards) {
+        const raw = await caches[0]!.current(maxAge);
+        // Still too old (the fetch failed): Better Auth answers, never a set that may miss a rotated-in key.
+        return raw && raw.keys.length > 0 ? raw : null;
+      }
+      // Auth shards: every shard's set, fetched in parallel over its own cache; one that cannot be fetched fails the
+      // whole answer (`JwksUnavailable`). A shard with no key yet signs nothing and adds none.
+      const sets = await Promise.all(caches.map((c) => c.current(maxAge, true)));
+      const missing = sets.flatMap((r, k) => (r ? [] : [k]));
+      if (missing.length) throw new JwksUnavailable(missing);
+      return { keys: sets.flatMap((r) => r!.keys) };
     },
     stats: () => ({ ...stats }),
     /** Drop cached keys (tests / forced rotation). */
     reset(staticKeys?: JSONWebKeySet | null) {
-      raw = staticKeys ?? null;
-      set = raw ? createLocalJWKSet(raw) : null;
-      fetchedAt = raw ? now() : 0;
-      fetched = false;
-      lastAttempt = 0;
-      lastStale = -Infinity;
-      // A fetch in flight from before the reset neither publishes its set nor holds the next refresh.
-      gen++;
-      inflight = null;
+      caches.forEach((c, k) => c.reset(initial(k, staticKeys)));
       stats.jwksFetches = 0;
     },
   };
