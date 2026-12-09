@@ -218,6 +218,44 @@ describe("one isolate's reads (review A)", () => {
     expect(a.puller.alarmAt(true)).toBe(now + STALENESS_MS);
   });
 
+  it("a head GET slower than headTtl: the check takes the read it made (one GET), still the check's own uncached read", async () => {
+    // Gitar on #362: `readAt` is stamped before the GET, so a GET taking ≥ headTtl lands already older than headTtl;
+    // the read must not loop on back-to-back GETs. Each GET here moves the clock 4 s (> HEAD_TTL_MS) before answering.
+    const { r, bucket, gets } = fakeR2();
+    r.objects.set(HEAD_KEY, JSON.stringify(head([1, "a"], group({ seq: 6, base: 6, retainFrom: 6, deltas: [], older: [] }))));
+    let now = 1_000_000;
+    const clock = () => now;
+    const slow: ReplicaBucket = { ...bucket, get: async (k) => ((now += 4_000), bucket.get(k)) };
+    const src = new HeadSource(slow);
+    const t0 = now;
+    expect(await src.read(clock, HEAD_TTL_MS, t0)).toMatchObject({ readAt: t0, uncached: true });
+    expect(gets(HEAD_KEY)).toBe(1);
+    // A re-read in the same check (fresh): the read this check made already is one, 4 s old or not: no GET.
+    expect(await src.read(clock, HEAD_TTL_MS, t0, true)).toMatchObject({ readAt: t0, uncached: true });
+    expect(gets(HEAD_KEY)).toBe(1);
+    // A check joining a slow read begun before it: takes it (a cached read, not uncached), no GET of its own; with
+    // `fresh` it makes exactly one of its own.
+    const first = src.read(clock, HEAD_TTL_MS, now);
+    const late = now + 1;
+    const [a, b] = await Promise.all([first, src.read(clock, HEAD_TTL_MS, late)]);
+    expect([a.uncached, b.uncached, b.readAt]).toEqual([true, false, a.readAt]);
+    expect(gets(HEAD_KEY)).toBe(2);
+    const c0 = now + 1;
+    const joined = src.read(clock, HEAD_TTL_MS, now);
+    const own = await src.read(clock, HEAD_TTL_MS, c0, true);
+    await joined;
+    expect(own).toMatchObject({ uncached: true });
+    expect(own.readAt).toBeGreaterThanOrEqual(c0);
+    expect(gets(HEAD_KEY)).toBe(4);
+    // A Puller's check over the slow bucket (a group the head does not carry: it waits): one GET, then it completes.
+    const t = bareTarget(src, "other", clock, applied);
+    const before = gets(HEAD_KEY);
+    now += 10_000;
+    await t.puller.check();
+    expect(gets(HEAD_KEY) - before).toBe(1);
+    expect(t.puller.stats).toMatchObject({ checks: 1, failures: 0 });
+  });
+
   it("A2: an object GET that never answers times out: the check fails, the next one GETs it again", async () => {
     const { r, bucket, gets } = fakeR2();
     const { head: h, objects } = await snapshotHead([1, "x"], { g: { seq: 4, key: "snap/g", rows: [{ t: "rates", id: "a", op: "upsert", doc: { rate: 1 } }] } });

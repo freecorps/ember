@@ -161,7 +161,9 @@ export class HeadSource {
    * The head for a check that began at `t0`: one no older than `ttl` (the memo, then the cache layer, then R2), or with
    * `fresh` one read from R2 at or after `t0`. **`uncached` only for an R2 read begun at or after `t0`** (review A1): a
    * memo hit from an earlier read (another check's, up to `ttl` old) and a Cache API hit are cached reads, so a lower
-   * gen they show is re-read before it is adopted, and a head below the copy counts no split (§6.2).
+   * gen they show is re-read before it is adopted, and a head below the copy counts no split (§6.2). One call makes at
+   * most one head GET: the read it waited for is taken whatever its age (a slow GET lands older than `ttl`, its age
+   * counted from before the GET), except a joined read begun before `t0` when `fresh` asks for one of this check.
    */
   async read(now: () => number, ttl: number, t0: number, fresh = false): Promise<HeadRead> {
     const usable = (f: Flight) => (fresh ? f.r2 && f.readAt >= t0 : now() - f.readAt < ttl);
@@ -170,7 +172,7 @@ export class HeadSource {
       if (this.memo && usable(this.memo)) return out(this.memo);
       if (this.inflight) {
         const f = await this.inflight;
-        if (usable(f)) return out(f);
+        if (!fresh || usable(f)) return out(f);
         continue;
       }
       const viaCache = !fresh && !!this.cache;
@@ -180,8 +182,8 @@ export class HeadSource {
         if (this.inflight === p) this.inflight = null;
       });
       this.inflight = p;
-      const f = await p;
-      if (usable(f)) return out(f);
+      // This call's own read (begun at or after `t0`): taken as it is, never read again in this call.
+      return out(await p);
     }
   }
 
