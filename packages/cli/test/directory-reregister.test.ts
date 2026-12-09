@@ -56,10 +56,16 @@ function runtime() {
     broken: new Set<number>(),
     /** Not served (a runtime before level 30). */
     noBuckets: false,
+    /** `/shards/migration` answers 503 this many times (the root briefly unreadable). */
+    rootDown: 0,
   };
   const json = (body: unknown, status = 200) => Response.json(body, { status });
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
+    if (url.pathname === "/api/_ember/shards/migration" && s.rootDown > 0) {
+      s.rootDown--;
+      return json({ ok: false, error: { code: "directory_unavailable", message: "the root could not be read" } }, 503);
+    }
     if (url.pathname === "/api/_ember/shards/migration") {
       return json({ ok: true, layout: "buckets", n: N, incarnation: INC, root: "decided", dirDoId: "root-1", maxRowid: 0, state: "open", losses: s.losses });
     }
@@ -116,8 +122,8 @@ async function setup(o: { layout?: "global" | "buckets" } = {}) {
   const rt = runtime();
   const log: string[] = [];
   const deploys: Array<{ holder: string; bundleHash: string; gen: number; map: string | null }> = [];
-  /** The deploy fails once before uploading (the K16 redeploy crashed). */
-  const deployFails = { next: false };
+  /** The deploy fails once before uploading (the K16 redeploy crashed), or after uploading a version it never deployed. */
+  const deployFails = { next: false, afterUpload: false };
   const deps: ReregisterDeps = {
     exec: reg.exec,
     project: P,
@@ -136,6 +142,13 @@ async function setup(o: { layout?: "global" | "buckets" } = {}) {
       if (deployFails.next) {
         deployFails.next = false;
         throw new Error("deploy: the upload failed");
+      }
+      if (deployFails.afterUpload) {
+        deployFails.afterUpload = false;
+        reg.clock.ms += 10_000;
+        const up = cf.addVersion(WORKER, []);
+        await reg.exec("INSERT INTO deployments (project, env, worker, version_id, at, bundle_hash) VALUES (?, ?, ?, ?, ?, ?)", P, E, WORKER, up, reg.clock.ms, bundleHash);
+        throw new Error("deploy: the version was uploaded, then the deployment failed");
       }
       reg.clock.ms += 30_000;
       const v = cf.addVersion(WORKER, []);
@@ -256,6 +269,39 @@ describe("reregister: a crash at each step and the resume (one bump, never two)"
       expect(await reregisterCommand(w.deps, { yes: true, buckets: [1] })).toEqual({ gen: 2, loss: 2 });
     });
   }
+});
+
+describe("reregister: a resume whose pre-checks fail (Gitar r4851941372)", () => {
+  it("the crashed deploy left a newer upload: the resume does not require the latest version at 100%, and finishes the bump", async () => {
+    const w = await setup();
+    w.deployFails.afterUpload = true;
+    await expect(reregisterCommand(w.deps, { yes: true, buckets: [1] })).rejects.toThrow(/uploaded, then the deployment failed/);
+    expect(await w.deps.versions()).toEqual({ deployed: "v1", latest: "v2" });
+    expect(await w.env()).toMatchObject({ dir_gen: 1, dir_op: expect.stringMatching(/^reregister:/) });
+    // The resume re-deploys the recorded build (K16) without asking for an `ember deploy` first.
+    expect(await reregisterCommand(w.deps, { yes: true })).toEqual({ gen: 1, loss: 1 });
+    expect(w.deploys.map((d) => [d.gen, d.bundleHash])).toEqual([
+      [1, HASH],
+      [1, HASH],
+    ]);
+    expect(await w.deps.versions()).toEqual({ deployed: "v3", latest: "v3" });
+    expect(await w.env()).toMatchObject({ dir_gen: 1, dir_op: null });
+    expect((await w.facts()).rows).toMatchObject([{ loss: 1, cause: "bump:1", scope: "1", deployedAt: T0 + 10_000 + 30_000 }]);
+  });
+
+  it("the root unreadable on the resume: the re-run fails and the lock stays held, so `ember deploy` keeps refusing", async () => {
+    const w = await setup();
+    w.reg.crash.on = /INSERT INTO dir_losses/;
+    await expect(reregisterCommand(w.deps, { yes: true, buckets: [1] })).rejects.toThrow(/crash/);
+    w.rt.s.rootDown = 1;
+    await expect(reregisterCommand(w.deps, { yes: true })).rejects.toThrow(/directory_unavailable|could not be read/);
+    expect(await w.env()).toMatchObject({ dir_gen: 1, dir_op: expect.stringMatching(/^reregister:/) });
+    expect((await w.facts()).rows).toEqual([]);
+    expect(w.deploys).toEqual([]);
+    // The next re-run finishes it.
+    expect(await reregisterCommand(w.deps, { yes: true })).toEqual({ gen: 1, loss: 1 });
+    expect(await w.env()).toMatchObject({ dir_gen: 1, dir_op: null });
+  });
 });
 
 describe("GET /shards/buckets on the CLI side (§6.2) and ack-loss's shed rule against it", () => {

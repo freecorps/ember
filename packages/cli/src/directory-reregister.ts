@@ -125,20 +125,32 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
   try {
     const d = (await readDirectoryEnv(exec, project, env))!;
     const inc = d.incarnation!;
-    const { deployed, latest } = await deps.versions();
-    if (!deployed || deployed !== latest) throw new Error(`${where}: the latest uploaded version is not the one deployed to 100% (a gradual split or a newer upload): deploy, then re-run`);
-    const [row] = await exec("SELECT bundle_hash FROM deployments WHERE project = ? AND env = ? AND version_id = ? AND bundle_hash IS NOT NULL ORDER BY id DESC LIMIT 1", project, env, deployed);
-    if (typeof row?.bundle_hash !== "string") throw new Error(`${where}: the deployed version ${deployed} was not uploaded by this CLI, so its build cannot be re-deployed (K16); run \`ember deploy --env ${env}\` first, then re-run`);
-    const status = await directoryStatus(deps.admin);
-    if (!status || status.layout !== "buckets" || status.root !== "decided") throw new Error(`${where}: the directory root answered ${status ? `"${status.root}" (layout ${status.layout})` : "nothing"}; retry once it answers`);
     const bumpRow = async (g: number) => (await exec("SELECT loss, scope, deployed_at FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?", project, env, inc, `bump:${g}`))[0];
     let g = d.gen;
     let prior = g > 0 ? await bumpRow(g) : undefined;
+    // A bump a crashed run left (its generation allocated, its loss unrecorded or undeployed) is owed from here on,
+    // before any other check can fail: the lock is kept whatever fails next (gotcha 25).
+    const resuming = g > 0 && (prior === undefined || prior.deployed_at === null);
+    owed = resuming;
+    const { deployed, latest } = await deps.versions();
+    // A new bump re-deploys the version at 100%, which must be the latest upload. A resume does not ask that: the
+    // crashed run's own deploy may have left a newer upload or a split, and `ember deploy` must not run before it.
+    if (!resuming && (!deployed || deployed !== latest)) throw new Error(`${where}: the latest uploaded version is not the one deployed to 100% (a gradual split or a newer upload): deploy, then re-run`);
+    const hashOf = async (sql: string, ...p: unknown[]) => {
+      const v = (await exec(sql, ...p))[0]?.bundle_hash;
+      return typeof v === "string" ? v : null;
+    };
+    // The build to deploy again (K16): the deployed version's; on a resume without one, the newest build this CLI recorded.
+    const bundleHash =
+      (deployed ? await hashOf("SELECT bundle_hash FROM deployments WHERE project = ? AND env = ? AND version_id = ? AND bundle_hash IS NOT NULL ORDER BY id DESC LIMIT 1", project, env, deployed) : null) ??
+      (resuming ? await hashOf("SELECT bundle_hash FROM deployments WHERE project = ? AND env = ? AND bundle_hash IS NOT NULL ORDER BY id DESC LIMIT 1", project, env) : null);
+    if (bundleHash === null) throw new Error(`${where}: the deployed version ${deployed ?? "(none at 100%)"} was not uploaded by this CLI, so its build cannot be re-deployed (K16); run \`ember deploy --env ${env}\` first, then re-run`);
+    const status = await directoryStatus(deps.admin);
+    if (!status || status.layout !== "buckets" || status.root !== "decided") throw new Error(`${where}: the directory root answered ${status ? `"${status.root}" (layout ${status.layout})` : "nothing"}; retry once it answers`);
     let scope: string;
-    if (g > 0 && (prior === undefined || prior.deployed_at === null)) {
+    if (resuming) {
       // A bump a crashed run left: its scope is the loss's, else the map's entries at g.
       scope = prior ? String(prior.scope) : scopeOfMap(d.genMap, g);
-      owed = true;
       log(`${where}: resuming the bump to generation ${g} (scope ${scope})${asked ? "; the buckets asked now are ignored" : ""}`);
     } else {
       scope = asked ? asked.join(",") : "all";
@@ -155,7 +167,7 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
     // The root's copy of the loss starts its occupancy rebuild (§4.3 step 3).
     await syncRootLosses({ exec, project, env, incarnation: inc, admin: deps.admin, log });
     log(`${where}: loss ${loss} (bump:${g}) recorded and sent to the directory root (its occupancy rebuild starts)`);
-    await deps.deployBump({ holder: lock.holder, bundleHash: row.bundle_hash });
+    await deps.deployBump({ holder: lock.holder, bundleHash });
     // Its deployment time: the deployed version's `dir_deployments` row (the holding period's anchor, §4.4), else D1's now.
     const v = (await deps.versions()).deployed;
     await exec(
