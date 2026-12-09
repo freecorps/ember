@@ -7,7 +7,9 @@
 //   bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicated-rr2.ts run      the remote run (heavy lock, then teardown)
 //   bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicated-rr2.ts teardown tears down the run in the state file
 //
-// What a run does (the remote run on the account `ember deploy` resolves, only resources named ember-bench-rr2-*):
+// What a run does (the remote run on the account `ember deploy` resolves for this generated project, which names none:
+// CLOUDFLARE_ACCOUNT_ID, or the token's only account; a token with several and no CLOUDFLARE_ACCOUNT_ID is refused; only
+// resources named ember-bench-rr2-*, on *.workers.dev: no zone, no DNS record, no route is read or written):
 //   1. deploy   `ember deploy` of a tiny app (kind `t`; `.replicated()` tables `rates` and `noise`) with the CLI's own
 //               `deploy()`, registry off: a Worker-creating deploy with replicated tables is a new environment, so
 //               the deploy creates the bucket ember-bench-rr2-<run>-replicas and binds it with the pull layout
@@ -27,7 +29,8 @@
 //   5. teardown (in `finally`, on an error, and on SIGINT before exiting 130) `ember destroy` (the Worker and the bucket), then the
 //               account's Workers and R2 buckets listed: nothing named ember-bench-rr2-<run>* is left.
 // The envelope: 10,000 targets × (1 snapshot + 20 catch-ups) ≈ 210k replica rows written, plus 20 + noise writes in
-// global:main, far under the bench envelope's 1M rows. Evidence holds counts, timings and SHA-256 digests only: no
+// global:main, far under the bench envelope's 1M rows. The budget stop (`BUDGET`): the drive stops, the run fails and
+// tears down when its time, its poll actions (each POLL_CHUNK target reads) or its failed reads pass their caps. Evidence holds counts, timings and SHA-256 digests only: no
 // account id, subdomain, token, shard id or document. The admin token is random per process and never printed.
 // Exit: 0 ok, 1 failure or incomplete teardown, 130 aborted.
 
@@ -59,6 +62,16 @@ const P = FAKE
   ? { TARGETS: 40, SUBS: 4, WRITES: 3, WRITE_GAP_MS: 40_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 20 }
   : { TARGETS: 10_000, SUBS: 100, WRITES: 20, WRITE_GAP_MS: 45_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 500 };
 const BOUND_MS = 35_000; // C2
+/**
+ * The budget stop (review A-m4): the drive's wall time and poll actions at twice what the parameters plan (WRITES ×
+ * WRITE_GAP_MS; one action per POLL_CHUNK targets per ACTIVE_MS), failed reads at 5% of the planned reads.
+ */
+const PLANNED_ROUNDS = Math.ceil((P.WRITES * P.WRITE_GAP_MS) / P.ACTIVE_MS);
+const BUDGET = {
+  driveMs: 2 * P.WRITES * P.WRITE_GAP_MS,
+  polls: 2 * PLANNED_ROUNDS * Math.ceil(P.TARGETS / P.POLL_CHUNK),
+  failedReads: Math.ceil(0.05 * PLANNED_ROUNDS * P.TARGETS),
+};
 const ROOT = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2");
 const STATE = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2-state.json");
 const EVIDENCE = join(import.meta.dir, "../evidence");
@@ -214,13 +227,24 @@ async function measure(url: string): Promise<void> {
   // Drive: active targets polled every ACTIVE_MS, noise every NOISE_MS, WRITES writes of `rates`.
   const seen = Array.from({ length: P.TARGETS }, () => new Map<number, number>());
   let failedReads = 0;
+  let polls = 0;
   let driving = true;
+  let overBudget: string | null = null;
+  const driveStart = Date.now();
+  const budget = () => {
+    if (overBudget) return true;
+    if (Date.now() - driveStart > BUDGET.driveMs) overBudget = `the drive passed ${BUDGET.driveMs} ms`;
+    else if (polls > BUDGET.polls) overBudget = `the drive passed ${BUDGET.polls} poll actions`;
+    else if (failedReads > BUDGET.failedReads) overBudget = `failed reads passed ${BUDGET.failedReads}`;
+    return overBudget !== null;
+  };
   const driver = (async () => {
-    while (driving) {
+    while (driving && !budget()) {
       const round = Date.now();
       await Promise.all(
         Array.from({ length: Math.ceil(P.TARGETS / P.POLL_CHUNK) }, async (_, k) => {
           const from = k * P.POLL_CHUNK;
+          polls++;
           const got = await poll(from, Math.min(P.TARGETS, from + P.POLL_CHUNK)).catch(() => null);
           const at = Date.now();
           if (!got) return void (failedReads += Math.min(P.POLL_CHUNK, P.TARGETS - from));
@@ -242,16 +266,22 @@ async function measure(url: string): Promise<void> {
     }
   })();
   const acks: Array<{ n: number; at: number }> = [];
-  for (let w = 0; w < P.WRITES; w++) {
+  for (let w = 0; w < P.WRITES && !budget(); w++) {
     const n = 1_000 + w;
     await set(n);
     acks.push({ n, at: Date.now() });
     say(`write ${w + 1}/${P.WRITES}`);
-    await sleep(P.WRITE_GAP_MS);
+    for (const until = Date.now() + P.WRITE_GAP_MS; Date.now() < until && !budget(); ) await sleep(Math.min(1_000, until - Date.now()));
   }
   driving = false;
   noisy = false;
   await Promise.all([driver, noiser]);
+  ev.budget = { ...BUDGET, used: { driveMs: Date.now() - driveStart, polls, failedReads }, stopped: overBudget };
+  if (overBudget) {
+    for (const c of subs) c.close();
+    http.close();
+    throw new Error(`budget stop: ${overBudget}`);
+  }
 
   // Latencies: every (target, write) pair, then every (subscriber, write) pair; a pair never seen is a miss.
   const lat: number[] = [];
@@ -358,11 +388,24 @@ function releaseLock(): void {
 /** Set once the remote run may have created something: teardown must run on an error, an abort or SIGINT (D-66). */
 let created: { account: string; token: string } | null = null;
 
+/**
+ * The account `ember deploy` resolves for the generated project (it names none): CLOUDFLARE_ACCOUNT_ID, else the token's
+ * only account. A token with several accounts and no CLOUDFLARE_ACCOUNT_ID is refused (review A-m4): the run never
+ * picks whichever Cloudflare lists first.
+ */
+async function resolveAccount(token: string): Promise<string> {
+  const id = process.env.CLOUDFLARE_ACCOUNT_ID;
+  if (id) return id;
+  const accounts = (await (await fetch("https://api.cloudflare.com/client/v4/accounts", { headers: { authorization: `Bearer ${token}` } })).json()) as { result?: Array<{ id: string }> };
+  const ids = accounts.result ?? [];
+  if (ids.length !== 1) throw new Error(`the token reaches ${ids.length} accounts: set CLOUDFLARE_ACCOUNT_ID to the one to run on`);
+  return ids[0]!.id;
+}
+
 async function remote(): Promise<void> {
   takeLock();
   const token = resolveToken();
-  const accounts = (await (await fetch("https://api.cloudflare.com/client/v4/accounts", { headers: { authorization: `Bearer ${token}` } })).json()) as { result: Array<{ id: string }> };
-  const account = accounts.result[0]!.id;
+  const account = await resolveAccount(token);
   const cf = new CfClient({ accountId: account, token });
   const subdomain = ((await cf.request<{ subdomain?: string }>("GET", "/workers/subdomain")).result?.subdomain ?? "") as string;
   secrets = [...secrets, account, subdomain, token];
@@ -384,7 +427,7 @@ async function remote(): Promise<void> {
 
 async function teardown(account?: string, token?: string): Promise<boolean> {
   token ??= resolveToken();
-  if (!account) account = ((await (await fetch("https://api.cloudflare.com/client/v4/accounts", { headers: { authorization: `Bearer ${token}` } })).json()) as { result: Array<{ id: string }> }).result[0]!.id;
+  account ??= await resolveAccount(token);
   if (!existsSync(join(ROOT, "ember.json"))) writeProject(account);
   const out = await destroy(loadProject(ROOT), { env: RUN, yes: true, token, log: (l) => say(`  destroy ${l}`) }).catch((e: unknown) => ({ deleted: [], warnings: [String(e)], kept: [] }));
   const cf = new CfClient({ accountId: account, token });

@@ -44,7 +44,15 @@ bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/replicat
 
 **Envelope.** 10,000 targets × (1 snapshot + 20 catch-ups) ≈ 210k replica rows written, plus the writes in
 `global:main`: under the bench envelope's ≈ 1M rows. The driver issues ≈ 2,000 target reads per second from 20
-actions per round. **Evidence** holds counts, timings and SHA-256 digests only (the lineage, the log): no account id,
+actions per round. **Budget stop:** the drive stops, and the run fails and tears down, once its wall time passes twice
+the planned 15 min, its poll actions twice the planned 3,600, or its failed reads 5% of the planned 1.8M reads
+(`BUDGET` in the script; the evidence's `budget` holds the caps and what was used).
+
+**Account and scope.** The run uses the account `ember deploy` resolves for the generated project, which names none:
+`CLOUDFLARE_ACCOUNT_ID`, else the token's only account; a token that reaches several accounts without
+`CLOUDFLARE_ACCOUNT_ID` is refused. It deploys to `*.workers.dev` only: it reads or writes no zone, DNS record, route
+or custom domain, so no hostname check or zone listing applies (D-66). It creates only resources named
+`ember-bench-rr2-<run>*` (the Worker, its Durable Objects and the replicas bucket). **Evidence** holds counts, timings and SHA-256 digests only (the lineage, the log): no account id,
 subdomain, token, shard id or document; the admin token is random per process and never printed.
 
 ## The dry run (Miniflare)
@@ -59,7 +67,7 @@ Result (`bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts
 | | |
 |---|---|
 | C1/E1: `global:main` rows written per write, before any target / with 40 | 9 / 9 (equal) |
-| Push targets | 0 (layout `pull`) |
+| Push targets (push deliveries: 0 by construction, no target row) | 0 (layout `pull`) |
 | C2: (target, write) pairs seen / missed / failed reads | 120 / 0 / 0 |
 | C2: staleness p50 / p99 / max | 15.1 s / 25.2 s / 30.0 s (all 120 within the 33 s bound) |
 | Subscribers: pairs seen / missed, p50 / max | 12 / 0, 20.1 s / 25.2 s |
