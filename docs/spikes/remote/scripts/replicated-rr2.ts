@@ -47,6 +47,7 @@ import { destroy } from "../../../../packages/cli/src/destroy.ts";
 import { CfClient, resolveToken } from "../../../../packages/cli/src/deploy/cf.ts";
 import { EmberClient } from "../../../../packages/client/src/index.ts";
 import { unsafeRef } from "../../../../packages/server/src/index.ts";
+import { c1Rows, emptyBucket, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
 
 const argv = process.argv.slice(2);
 const FAKE = argv.includes("--fake");
@@ -71,7 +72,13 @@ const BUDGET = {
   driveMs: 2 * P.WRITES * P.WRITE_GAP_MS,
   polls: 2 * PLANNED_ROUNDS * Math.ceil(P.TARGETS / P.POLL_CHUNK),
   failedReads: Math.ceil(0.05 * PLANNED_ROUNDS * P.TARGETS),
+  /** The bench envelope (≤ ≈ 1M rows written): the drive stops once its projection to the planned end passes it. */
+  rowsWritten: 1_000_000,
 };
+/** Targets whose rows written `inspect` reads (evenly spaced), for the envelope's projection and the evidence. */
+const ROW_SAMPLE = FAKE ? 8 : 20;
+/** Single writes measured at each end for C1 (each between two quiescent reads of `global:main`). */
+const C1_SAMPLES = FAKE ? 3 : 5;
 const ROOT = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2");
 const STATE = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2-state.json");
 const EVIDENCE = join(import.meta.dir, "../evidence");
@@ -84,9 +91,11 @@ const save = (s: State) => {
   mkdirSync(join(STATE, ".."), { recursive: true });
   writeFileSync(STATE, JSON.stringify({ ...state(), ...s }, null, 2));
 };
-if (!state().run) save({ run: `r${randomBytes(3).toString("hex").slice(0, 5)}`, adminToken: randomBytes(24).toString("base64url") });
-const RUN = state().run!;
-const ADMIN = state().adminToken!;
+// The dry run never reads or writes the state file: a remote run gets its own run id and admin token, never the ones a
+// dry run left behind (no shared default between runs).
+const fresh = (): Required<State> => ({ run: `r${randomBytes(3).toString("hex").slice(0, 5)}`, adminToken: randomBytes(24).toString("base64url") });
+if (!FAKE && !state().run) save(fresh());
+const { run: RUN, adminToken: ADMIN } = (FAKE ? fresh() : state()) as Required<State>;
 const PROJECT = "bench-rr2";
 const WORKER = `ember-${PROJECT}-${RUN}`;
 if (!/^ember-bench-[a-z0-9-]+$/.test(WORKER)) throw new Error(`refusing a resource not named ember-bench-*: ${WORKER}`);
@@ -176,11 +185,6 @@ function writeProject(account: string | null) {
 
 type Ev = Record<string, unknown>;
 const ev: Ev = { tag: TAG, mode: MODE, params: P, startedAt: new Date().toISOString() };
-const pct = (xs: number[], p: number) => {
-  if (!xs.length) return null;
-  const s = [...xs].sort((a, b) => a - b);
-  return s[Math.min(s.length - 1, Math.ceil((p / 100) * s.length) - 1)]!;
-};
 
 async function measure(url: string): Promise<void> {
   const http = new EmberClient({ url, connectivity: null, idleTimeoutMs: 600_000, defaultShard: "global:main" });
@@ -189,28 +193,56 @@ async function measure(url: string): Promise<void> {
     if (!r.ok) throw new Error(`${path}: ${r.status}`);
     return (await r.json()) as T;
   };
-  const written = async () => (await admin<{ shard: { rows: { written: number } } }>("/api/_ember/inspect?shard=global%3Amain")).shard.rows.written;
+  const written = async (shard = "global:main") => (await admin<{ shard: { rows: { written: number } } }>(`/api/_ember/inspect?shard=${encodeURIComponent(shard)}`)).shard.rows.written;
+  type Status = { sources: Record<string, { targets?: unknown[]; publish?: { layout?: string; lineage?: unknown; groups?: Array<{ g: string; deltas: number }> } }> };
+  const status = () => admin<Status>("/api/_ember/replicas?source=global%3Amain");
+  const deltas = async () => (await status()).sources["global:main"]?.publish?.groups?.reduce((n, g) => n + g.deltas, 0) ?? 0;
   const set = (n: number) => http.mutation(unsafeRef<"mutation">("rr2:set"), { n });
   const noise = (n: number) => http.mutation(unsafeRef<"mutation">("rr2:noise"), { n });
   const poll = async (from: number, to: number) => (await http.action(unsafeRef<"action">("rr2:poll"), { from, to })) as number[];
   const settle = () => sleep(FAKE ? 1_500 : 5_000); // the publisher's debounce and turn
 
-  // Rows written by global:main per write, with no target active (C1's left side), then again at the end.
-  const perWrite = async (n: number) => {
-    const before = await written();
-    await set(n);
-    await settle();
-    return (await written()) - before;
+  /** Waits until `global:main`'s rows written stop moving (two equal reads a settle apart); its last read. */
+  const quiet = async () => {
+    let last = await written();
+    for (let i = 0; i < 12; i++) {
+      await settle();
+      const now = await written();
+      if (now === last) return now;
+      last = now;
+    }
+    throw new Error("global:main's rows written did not settle");
   };
+  /**
+   * C1's samples: single `rates` writes, each between two quiescent reads, with the group's delta count around it (a
+   * merge turn is told apart: replicated-rr2-lib.ts `c1Rows`).
+   */
+  const perWrite = async (base: number): Promise<C1Sample[]> => {
+    const out: C1Sample[] = [];
+    for (let i = 0; i < C1_SAMPLES; i++) {
+      const before = await quiet();
+      const deltasBefore = await deltas();
+      await set(base + i);
+      const after = await quiet();
+      out.push({ rows: after - before, deltasBefore, deltasAfter: await deltas() });
+    }
+    return out;
+  };
+  /** Rows written by the sampled targets (`inspect`; an object's counter starts with its instance). */
+  const sampleIdx = sampleIndices(P.TARGETS, ROW_SAMPLE);
+  const targetRows = async () => Promise.all(sampleIdx.map((i) => written(`t:${i}`)));
+
   await set(1);
   await settle();
   const cold = await perWrite(2);
-  say(`global:main rows written per write before any target: ${cold}`);
+  say("global:main rows written per write before any target", cold);
 
   // Warm: every target's first check; the subscribers on their own targets.
   const t0 = Date.now();
-  for (let i = 0; i < P.TARGETS; i += P.POLL_CHUNK) await poll(i, Math.min(P.TARGETS, i + P.POLL_CHUNK));
-  say(`warmed ${P.TARGETS} targets in ${Date.now() - t0} ms`);
+  let warmFailed = 0;
+  for (let i = 0; i < P.TARGETS; i += P.POLL_CHUNK) warmFailed += (await poll(i, Math.min(P.TARGETS, i + P.POLL_CHUNK))).filter((n) => n < 0).length;
+  const warmMs = Date.now() - t0;
+  say(`warmed ${P.TARGETS} targets in ${warmMs} ms (${warmFailed} failed reads)`);
   const subSeen: Array<Map<number, number>> = [];
   const subs: EmberClient[] = [];
   for (let s = 0; s < P.SUBS; s++) {
@@ -223,14 +255,21 @@ async function measure(url: string): Promise<void> {
       if (r && !seen.has(r.n)) seen.set(r.n, Date.now());
     });
   }
+  const rowsAtWarm = await targetRows();
+  const sourceAtWarm = await written();
+  const plannedMs = P.WRITES * P.WRITE_GAP_MS;
+  const rowsNowAtWarm = projectRows({ sample: rowsAtWarm, targets: P.TARGETS + P.SUBS, source: sourceAtWarm, atDriveStart: 0, elapsedMs: 0, plannedMs }).now;
+  const projection = (sample: number[], source: number, elapsedMs: number) => projectRows({ sample, targets: P.TARGETS + P.SUBS, source, atDriveStart: rowsNowAtWarm, elapsedMs, plannedMs });
+  say("rows written after the warm-up: sampled targets", rowsAtWarm, "global:main", sourceAtWarm, "all targets (projected from the sample)", rowsNowAtWarm);
 
   // Drive: active targets polled every ACTIVE_MS, noise every NOISE_MS, WRITES writes of `rates`.
-  const seen = Array.from({ length: P.TARGETS }, () => new Map<number, number>());
+  const reads = Array.from({ length: P.TARGETS }, () => new TargetReads());
   let failedReads = 0;
   let polls = 0;
   let driving = true;
   let overBudget: string | null = null;
   const driveStart = Date.now();
+  const rowChecks: Array<{ atMs: number; targetMean: number; source: number; now: number; projected: number }> = [];
   const budget = () => {
     if (overBudget) return true;
     if (Date.now() - driveStart > BUDGET.driveMs) overBudget = `the drive passed ${BUDGET.driveMs} ms`;
@@ -245,12 +284,13 @@ async function measure(url: string): Promise<void> {
         Array.from({ length: Math.ceil(P.TARGETS / P.POLL_CHUNK) }, async (_, k) => {
           const from = k * P.POLL_CHUNK;
           polls++;
+          const start = Date.now();
           const got = await poll(from, Math.min(P.TARGETS, from + P.POLL_CHUNK)).catch(() => null);
-          const at = Date.now();
+          const end = Date.now();
           if (!got) return void (failedReads += Math.min(P.POLL_CHUNK, P.TARGETS - from));
           got.forEach((n, j) => {
             if (n < 0) failedReads++;
-            else if (!seen[from + j]!.has(n)) seen[from + j]!.set(n, at);
+            else reads[from + j]!.add({ n, start, end });
           });
         }),
       );
@@ -265,6 +305,22 @@ async function measure(url: string): Promise<void> {
       await sleep(P.NOISE_MS);
     }
   })();
+  // The envelope's watch: every minute, the sampled targets' rows and global:main's, projected to the planned end.
+  const watcher = (async () => {
+    while (driving && !overBudget) {
+      for (const until = Date.now() + (FAKE ? 20_000 : 60_000); driving && Date.now() < until; ) await sleep(500);
+      if (!driving || overBudget) return;
+      try {
+        const sample = await targetRows();
+        const source = await written();
+        const p = projection(sample, source, Date.now() - driveStart);
+        rowChecks.push({ atMs: Date.now() - driveStart, targetMean: Math.round((sample.reduce((a, b) => a + b, 0) / sample.length) * 10) / 10, source, ...p });
+        if (p.projected > BUDGET.rowsWritten) overBudget = `projected rows written ${p.projected} pass ${BUDGET.rowsWritten}`;
+      } catch (e) {
+        say(`rows check failed: ${(e as Error).message}`);
+      }
+    }
+  })();
   const acks: Array<{ n: number; at: number }> = [];
   for (let w = 0; w < P.WRITES && !budget(); w++) {
     const n = 1_000 + w;
@@ -275,8 +331,8 @@ async function measure(url: string): Promise<void> {
   }
   driving = false;
   noisy = false;
-  await Promise.all([driver, noiser]);
-  ev.budget = { ...BUDGET, used: { driveMs: Date.now() - driveStart, polls, failedReads }, stopped: overBudget };
+  await Promise.all([driver, noiser, watcher]);
+  ev.budget = { ...BUDGET, used: { driveMs: Date.now() - driveStart, polls, failedReads }, rowChecks, stopped: overBudget };
   if (overBudget) {
     for (const c of subs) c.close();
     http.close();
@@ -284,46 +340,50 @@ async function measure(url: string): Promise<void> {
   }
 
   // Latencies: every (target, write) pair, then every (subscriber, write) pair; a pair never seen is a miss.
-  const lat: number[] = [];
-  const subLat: number[] = [];
-  let missed = 0;
-  let subMissed = 0;
-  const firstAtOrAfter = (m: Map<number, number>, n: number) => {
-    let best: number | null = null;
-    for (const [v, at] of m) if (v >= n && (best === null || at < best)) best = at;
-    return best;
-  };
-  for (const a of acks) {
-    for (const m of seen) {
-      const at = firstAtOrAfter(m, a.n);
-      if (at === null) missed++;
-      else lat.push(Math.max(0, at - a.at));
-    }
-    for (const m of subSeen) {
-      const at = firstAtOrAfter(m, a.n);
-      if (at === null) subMissed++;
-      else subLat.push(Math.max(0, at - a.at));
-    }
-  }
+  const polled = pairLatencies(acks, reads);
+  const subbed = subscriberLatencies(acks, subSeen);
+  // Before C1's quiet samples: an object idle for a while is evicted and its counter starts again at 0.
+  const rowsAtEnd = await targetRows();
+  const sourceAtEnd = await written();
   const warm = await perWrite(5_000);
-  const status = await admin<{ sources: Record<string, { targets?: unknown[]; publish?: { layout?: string; lineage?: unknown } }> }>("/api/_ember/replicas?source=global%3Amain");
-  const src = status.sources["global:main"] ?? {};
+  const src = (await status()).sources["global:main"] ?? {};
   for (const c of subs) c.close();
   http.close();
-  ev.c1 = { rowsWrittenPerWrite: { beforeTargets: cold, after: warm, equal: cold === warm }, pushTargets: src.targets?.length ?? null, layout: src.publish?.layout ?? null, lineageDigest: src.publish?.lineage ? digest(src.publish.lineage) : null };
+  const rows = c1Rows(cold, warm);
+  const mean = (xs: number[]) => Math.round((xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length)) * 10) / 10;
+  ev.c1 = {
+    rowsWrittenPerWrite: { beforeTargets: cold, after: warm, ...rows },
+    pushTargets: src.targets?.length ?? null,
+    layout: src.publish?.layout ?? null,
+    lineageDigest: src.publish?.lineage ? digest(src.publish.lineage) : null,
+  };
+  ev.rows = {
+    sampledTargets: sampleIdx.length,
+    sourceAtWarm,
+    perTargetAtWarm: { mean: mean(rowsAtWarm), min: Math.min(...rowsAtWarm), max: Math.max(...rowsAtWarm) },
+    perTargetAtEnd: { mean: mean(rowsAtEnd), min: Math.min(...rowsAtEnd), max: Math.max(...rowsAtEnd) },
+    sourceAtEnd,
+    allTargetsAtEnd: projection(rowsAtEnd, sourceAtEnd, plannedMs).now,
+  };
   ev.c2 = {
+    boundMs: BOUND_MS,
     pairs: acks.length * P.TARGETS,
-    seen: lat.length,
-    missed,
+    seen: polled.upper.length,
+    missed: polled.missed,
     failedReads,
-    p50: pct(lat, 50),
-    p99: pct(lat, 99),
-    max: lat.length ? Math.max(...lat) : null,
-    withinBound: lat.filter((x) => x <= BOUND_MS).length,
-    subscribers: { pairs: acks.length * P.SUBS, seen: subLat.length, missed: subMissed, p50: pct(subLat, 50), p99: pct(subLat, 99), max: subLat.length ? Math.max(...subLat) : null },
+    // Upper bound (C2 is judged on it): the end of the first poll answer holding the write, less its ack.
+    ...summary(polled.upper),
+    withinBound: polled.upper.filter((x) => x <= BOUND_MS).length,
+    // Lower bound: the start of the read before it (which did not hold it), less the ack; and the gap between the two.
+    lowerBound: summary(polled.lower),
+    pollContribution: summary(polled.poll),
+    subscribers: { pairs: acks.length * P.SUBS, seen: subbed.lat.length, missed: subbed.missed, ...summary(subbed.lat), withinBound: subbed.lat.filter((x) => x <= BOUND_MS).length },
     noiseWrites: noiseN,
+    warmMs,
+    warmFailed,
   };
   say("C1/E1", ev.c1);
+  say("rows", ev.rows);
   say("C2", ev.c2);
 }
 
@@ -339,6 +399,7 @@ function flush(ok: boolean) {
 }
 
 async function fake(): Promise<void> {
+  takeLock(); // the dry run holds the heavy lock too (AGENTS.md: one heavy suite at a time)
   writeProject(null);
   const project = { ...loadProject(ROOT), stateDir: join(ROOT, ".ember/state") };
   await codegen(project);
@@ -402,6 +463,22 @@ async function resolveAccount(token: string): Promise<string> {
   return ids[0]!.id;
 }
 
+/** The account's Workers, R2 buckets and DO namespaces: totals, and this run's (`ember-bench-rr2-<run>*`). Counts only. */
+async function inventory(cf: CfClient) {
+  const request = cf.request.bind(cf) as unknown as CfRequest;
+  const [workers, buckets, namespaces, queues] = await Promise.all([listWorkers(request), listBuckets(request), listNamespaces(request), listQueues(request)]);
+  const mine = (n: string | undefined) => !!n && n.startsWith(WORKER);
+  const ours = namespaces.filter((n) => mine(n.script));
+  return {
+    totals: { workers: workers.length, r2Buckets: buckets.length, doNamespaces: namespaces.length, queues: queues.length },
+    run: { workers: workers.filter(mine).length, r2Buckets: buckets.filter(mine).length, doNamespaces: ours.length, queues: queues.filter(mine).length },
+    namespaceIds: ours.map((n) => n.id),
+  };
+}
+
+/** The run's window and DO namespaces, kept in memory for the analytics read after the teardown (never in evidence). */
+let usage: { from: number; to: number; namespaceIds: string[] } | null = null;
+
 async function remote(): Promise<void> {
   takeLock();
   const token = resolveToken();
@@ -409,19 +486,29 @@ async function remote(): Promise<void> {
   const cf = new CfClient({ accountId: account, token });
   const subdomain = ((await cf.request<{ subdomain?: string }>("GET", "/workers/subdomain")).result?.subdomain ?? "") as string;
   secrets = [...secrets, account, subdomain, token];
+  const before = await inventory(cf);
+  ev.account = { before: { totals: before.totals, run: before.run } };
+  say("account before the run (counts)", ev.account);
+  if (Object.values(before.run).some((n) => n > 0)) throw new Error(`resources named ${WORKER}* exist before the run: run \`teardown\` first`);
   let ok = false;
   created = { account, token };
+  const from = Date.now();
   try {
     writeProject(account);
     const r = await deploy(loadProject(ROOT), { env: RUN, adminToken: ADMIN, registry: false, token, wait: { timeoutMs: 180_000 }, message: "R-r2", log: (l) => say(`  deploy ${l}`) });
     ev.deploy = { replicas: r.replicas ?? null };
+    usage = { from, to: from, namespaceIds: (await inventory(cf)).namespaceIds };
     if (r.replicas?.layout !== "pull") throw new Error(`the deploy did not choose the pull layout: ${JSON.stringify(r.replicas)}`);
     await measure(`https://${WORKER}.${subdomain}.workers.dev`);
     ok = true;
   } finally {
+    if (usage) usage.to = Date.now();
     ok = (await teardown(account, token)) && ok;
     created = null;
   }
+  // Analytics after the teardown (nothing of the run is up while it waits for them): what the run actually used.
+  if (usage) ev.usage = await readUsage(account, token, usage).catch((e: unknown) => ({ error: (e as Error).message }));
+  say("usage (analytics)", ev.usage ?? null);
   if (!ok) process.exitCode = 1;
 }
 
@@ -431,11 +518,76 @@ async function teardown(account?: string, token?: string): Promise<boolean> {
   if (!existsSync(join(ROOT, "ember.json"))) writeProject(account);
   const out = await destroy(loadProject(ROOT), { env: RUN, yes: true, token, log: (l) => say(`  destroy ${l}`) }).catch((e: unknown) => ({ deleted: [], warnings: [String(e)], kept: [] }));
   const cf = new CfClient({ accountId: account, token });
-  const workers = ((await cf.request<Array<{ id: string }>>("GET", "/workers/scripts")).result ?? []).filter((w) => w.id.startsWith(WORKER));
-  const buckets = ((await cf.request<{ buckets: Array<{ name: string }> }>("GET", "/r2/buckets")).result?.buckets ?? []).filter((b) => b.name.startsWith(WORKER));
-  ev.teardown = { deleted: out.deleted.length, warnings: out.warnings.length, workersLeft: workers.length, bucketsLeft: buckets.length };
-  say("teardown", ev.teardown);
-  return workers.length === 0 && buckets.length === 0;
+  // `ember destroy` sends only the replicas bucket's DELETE, which R2 refuses while it holds objects (the pull layout's
+  // bucket always does): with the Worker gone, the objects are deleted here, then the bucket.
+  const bucket = `${WORKER}-replicas`;
+  let emptied: { deleted: number; left: number } | null = null;
+  if ((await cf.request("GET", `/r2/buckets/${bucket}`)).success) {
+    const request = cf.request.bind(cf) as unknown as CfRequest;
+    emptied = await emptyBucket(request, request as unknown as CfDelete, bucket, { perSecond: 3, deadlineMs: 30 * 60_000 }).catch((e: unknown) => {
+      say(`emptying the replicas bucket failed: ${(e as Error).message}`);
+      return null;
+    });
+    const d = await cf.request("DELETE", `/r2/buckets/${bucket}`);
+    say(`replicas bucket: ${emptied ? `${emptied.deleted} objects deleted, ${emptied.left} left` : "not emptied"}; bucket DELETE ${d.success ? "ok" : d.status}`);
+  }
+  // A deleted script's namespaces may take a moment to go: listed again for up to a minute while only they remain.
+  let after = await inventory(cf);
+  for (let i = 0; i < 4 && after.run.doNamespaces && !after.run.workers; i++) {
+    await sleep(15_000);
+    after = await inventory(cf);
+  }
+  ev.teardown = { deleted: out.deleted.length, warnings: out.warnings.length, bucketObjectsDeleted: emptied?.deleted ?? 0, workersLeft: after.run.workers, bucketsLeft: after.run.r2Buckets, doNamespacesLeft: after.run.doNamespaces, queuesLeft: after.run.queues };
+  ev.account = { ...((ev.account as object | undefined) ?? {}), after: { totals: after.totals, run: after.run } };
+  say("teardown", ev.teardown, "account after (counts)", after.totals);
+  return Object.values(after.run).every((n) => n === 0);
+}
+
+/**
+ * The run's usage from the account's analytics (GraphQL, account-level datasets only: no zone), read after the
+ * teardown once the last minute has landed (they lag by minutes): DO requests, active time, rows written and read for
+ * the run's namespaces, the Worker's requests and the replicas bucket's operations. The list-price cost is computed as
+ * if no monthly allowance were left (PLAN §18's prices).
+ */
+async function readUsage(account: string, token: string, u: { from: number; to: number; namespaceIds: string[] }) {
+  const gql = async (query: string, variables: Record<string, unknown>) => {
+    for (let attempt = 0; ; attempt++) {
+      const r = await fetch("https://api.cloudflare.com/client/v4/graphql", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ query, variables: { a: account, ...variables } }) });
+      const j = (await r.json()) as { data?: { viewer?: { accounts?: Array<Record<string, unknown[]>> } }; errors?: unknown };
+      if (j.data?.viewer?.accounts?.[0]) return j.data.viewer.accounts[0];
+      if (attempt >= 3) throw new Error(`graphql: ${JSON.stringify(j.errors).slice(0, 300)}`);
+      await sleep(5_000);
+    }
+  };
+  const s = new Date(u.from - 60_000).toISOString();
+  const e = new Date(u.to + 120_000).toISOString();
+  const lastMinute = new Date(u.to - 60_000).toISOString().slice(0, 16);
+  // Wait (≤ 15 min) until the DO dataset holds the drive's last minute.
+  for (const until = Date.now() + 15 * 60_000; ; ) {
+    const a = await gql(`query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){dimensions{datetimeMinute}}}}}`, { s, e, n: u.namespaceIds });
+    const minutes = (a.durableObjectsPeriodicGroups as Array<{ dimensions: { datetimeMinute: string } }>).map((g) => g.dimensions.datetimeMinute.slice(0, 16));
+    if (minutes.some((m) => m >= lastMinute) || Date.now() > until) break;
+    await sleep(30_000);
+  }
+  const doP = await gql(`query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){sum{activeTime cpuTime rowsRead rowsWritten} dimensions{datetimeMinute}}}}}`, { s, e, n: u.namespaceIds });
+  const doI = await gql(`query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsInvocationsAdaptiveGroups(limit:10000,filter:{namespaceId_in:$n,datetime_geq:$s,datetime_leq:$e}){sum{requests errors} dimensions{datetimeMinute}}}}}`, { s, e, n: u.namespaceIds });
+  const wk = await gql(`query($a:String!,$s:Time!,$e:Time!,$w:[String!]){viewer{accounts(filter:{accountTag:$a}){workersInvocationsAdaptive(limit:10000,filter:{scriptName_in:$w,datetime_geq:$s,datetime_leq:$e}){sum{requests errors subrequests} dimensions{datetimeMinute}}}}}`, { s, e, w: [WORKER] });
+  const r2 = await gql(`query($a:String!,$s:Time!,$e:Time!,$b:String!){viewer{accounts(filter:{accountTag:$a}){r2OperationsAdaptiveGroups(limit:10000,filter:{bucketName:$b,datetime_geq:$s,datetime_leq:$e}){sum{requests} dimensions{actionType}}}}}`, { s, e, b: `${WORKER}-replicas` }).catch((x: unknown) => ({ error: (x as Error).message }) as unknown as Record<string, unknown[]>);
+  const sum = (xs: unknown[] | undefined, f: (x: any) => number) => (xs ?? []).reduce((n: number, x) => n + f(x), 0);
+  const activeS = sum(doP.durableObjectsPeriodicGroups, (g) => g.sum.activeTime) / 1e6;
+  const rowsWritten = sum(doP.durableObjectsPeriodicGroups, (g) => g.sum.rowsWritten);
+  const rowsRead = sum(doP.durableObjectsPeriodicGroups, (g) => g.sum.rowsRead);
+  const doRequests = sum(doI.durableObjectsInvocationsAdaptiveGroups, (g) => g.sum.requests);
+  const doErrors = sum(doI.durableObjectsInvocationsAdaptiveGroups, (g) => g.sum.errors);
+  const workerRequests = sum(wk.workersInvocationsAdaptive, (g) => g.sum.requests);
+  const workerSubrequests = sum(wk.workersInvocationsAdaptive, (g) => g.sum.subrequests);
+  const ops = Array.isArray(r2.r2OperationsAdaptiveGroups) ? (r2.r2OperationsAdaptiveGroups as Array<{ sum: { requests: number }; dimensions: { actionType: string } }>) : null;
+  // Class B: reads of objects and their metadata; deletes are free; every other operation is class A.
+  const classB = ops ? ops.filter((o) => /^(GetObject|HeadObject|HeadBucket|UsageSummary|GetBucket)/.test(o.dimensions.actionType)).reduce((n, o) => n + o.sum.requests, 0) : null;
+  const classA = ops ? ops.filter((o) => !/^(GetObject|HeadObject|HeadBucket|UsageSummary|GetBucket|DeleteObject|DeleteBucket)/.test(o.dimensions.actionType)).reduce((n, o) => n + o.sum.requests, 0) : null;
+  const gbS = activeS * 0.125;
+  const usd = rowsWritten * 1e-6 + doRequests * 0.15e-6 + gbS * 12.5e-6 + rowsRead * 0.001e-6 + workerRequests * 0.3e-6 + (classA ?? 0) * 4.5e-6 + (classB ?? 0) * 0.36e-6;
+  return { doRequests, doErrors, activeS: Math.round(activeS), gbS: Math.round(gbS), rowsWritten, rowsRead, workerRequests, workerSubrequests, r2: { classA, classB, byAction: ops ? Object.fromEntries(ops.map((o) => [o.dimensions.actionType, o.sum.requests])) : null }, usdListPrice: +usd.toFixed(2) };
 }
 
 let finished = false;
