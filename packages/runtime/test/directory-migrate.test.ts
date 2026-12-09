@@ -167,6 +167,11 @@ describe("`--abort` before `open` (§9.1 Abort): back to the state before the mi
     expect((await abortAll("other", N)).status).toBe(400);
     const res = await abortAll(REC.incarnation, N);
     expect(res.status, await res.clone().text()).toBe(200);
+    // While the version still carries the secret the environment is bucketed (it routes into buckets), and a root
+    // without a record says so (`rootLayout: false`, never `global`: #348 N1); abort's step 1 deployed the previous
+    // version, which carries none, and from there the environment is global again.
+    expect(await status()).toMatchObject({ layout: "buckets", rootLayout: false, moved: false });
+    delete dirTest.layout;
     expect(await status()).toMatchObject({ layout: "global", moved: false });
     expect(await rowsOf(root(), "SELECT k FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state')")).toEqual([]);
     expect(await rowsOf(root(), "SELECT 1 FROM _ember_dir_occupancy")).toEqual([]);
@@ -178,7 +183,6 @@ describe("`--abort` before `open` (§9.1 Abort): back to the state before the mi
     }
     // Idempotent; the previous version (no secret) registers through global:main, as before the migration.
     expect((await abortAll(REC.incarnation, N)).status).toBe(200);
-    delete dirTest.layout;
     const [plain] = names("afterabort", 1);
     expect(await register(plain!)).not.toBeNull();
     expect(await legacyRow(plain!)).not.toBeNull();

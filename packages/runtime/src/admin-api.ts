@@ -173,8 +173,10 @@ export const ADMIN_FEATURES = [
   // lacks, inserted into it (insert-only). The #203 guard and the `--purge-audit` scrub are not complete while one is
   // found. From this level the catalog's migration features are served in every build (the bucket-support marker, II4),
   // and `GET shards/migration` answers `root: "pending"` while the root's boot check has not decided, `restoresLost`,
-  // and the root's loss references not yet allocated (`losses.pending`)
-  "shards-occupancy-check",
+  // and the root's loss references not yet allocated (`losses.pending`). Named `shards-occupancy-cross-check`, never
+  // `shards-occupancy-check`: the 4b2′–6a′ CLIs read that name's presence as "checked" without running the check, so
+  // they keep their gap (and fail closed) against this runtime
+  "shards-occupancy-cross-check",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -912,18 +914,24 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
   } catch {
     // unknown, below
   }
-  // With the root unreadable or pending, the layout is the secret's, or `buckets` once `open` wrote the marker here
-  // (#348 N1): never `global` for an environment that is bucketed (the #203 guard reads it); n and incarnation are then
-  // the secret's. A root that does not exist yet ("none") has no layout of its own. A mismatch (§4.5) is a bucketed
-  // root's reset that could not re-adopt its layout: `buckets`, with `mismatch`, whatever the secret says.
-  const record = root?.root === "decided" ? root.record : root?.root === "none" ? null : (dirLayoutOf(deps.env) ?? null);
+  // Never `global` for an environment that is bucketed (#348 N1; the #203 guard reads it): the layout secret bound (this
+  // build routes app shards into buckets with it), the marker `open` wrote here, a decided root's record, or a mismatch
+  // (§4.5: a bucketed root's reset that could not re-adopt its layout, whatever the secret says). With the root
+  // unreadable, pending or not created yet ("none", which admin reads never decide), n and incarnation are the
+  // secret's. A decided root without a record in a bucketed environment lost its layout (§4.5 m2: the first bucket
+  // that remembers the older root re-adopts it): `rootLayout: false`, n and incarnation the secret's.
+  const secret = dirLayoutOf(deps.env) ?? null;
+  const decided = root?.root === "decided" ? root : null;
+  const record = decided?.record ?? secret;
   const mismatch = root?.root === "pending" ? root.mismatch : undefined;
-  const state: DirState | null = root?.root === "decided" ? root.state ?? (root.record ? "open" : null) : null;
+  const bucketed = Boolean(record || mismatch || gm.moved);
+  const state: DirState | null = decided ? decided.state ?? (decided.record ? "open" : null) : null;
   return deps.json({
     ok: true,
-    layout: record || mismatch || (!root && gm.moved) ? "buckets" : "global",
+    layout: bucketed ? "buckets" : "global",
     n: record?.n ?? null,
     incarnation: record?.incarnation ?? null,
+    ...(decided && !decided.record && bucketed ? { rootLayout: false } : {}),
     root: root ? root.root : "unknown",
     dirDoId: root && root.root !== "none" ? root.dirDoId : null,
     maxRowid: gm.maxRowid,

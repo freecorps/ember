@@ -710,9 +710,9 @@ describe("`start` waits for a restore of global:main (catalog §4.6, §9.1, F6, 
       body: JSON.stringify({ start: true, n: N, incarnation: REC.incarnation }),
     });
 
-  it("under the test flag, capabilities advertise `shards-migration-start`, `shards-migration-copy` (level 26) `shards-losses` (level 29), `shards-buckets` (level 30), `replicas/migration` (level 31, #220) and `shards-occupancy-check` (level 32, current)", async () => {
+  it("under the test flag, capabilities advertise `shards-migration-start`, `shards-migration-copy` (level 26) `shards-losses` (level 29), `shards-buckets` (level 30), `replicas/migration` (level 31, #220) and `shards-occupancy-cross-check` (level 32, current)", async () => {
     const res = await SELF.fetch("http://ember/api/_ember/capabilities", { headers: { authorization: "Bearer admin-secret" } });
-    expect(await res.json()).toMatchObject({ ok: true, level: 32, features: expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy", "shards-migrate", "shards-losses", "shards-buckets", "replicas/migration", "shards-occupancy-check"]) });
+    expect(await res.json()).toMatchObject({ ok: true, level: 32, features: expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy", "shards-migrate", "shards-losses", "shards-buckets", "replicas/migration", "shards-occupancy-cross-check"]) });
   });
 
   it("while a restore is pending: POST start is 409 directory_busy, and nothing is recorded on global:main", async () => {

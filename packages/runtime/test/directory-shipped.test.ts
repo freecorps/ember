@@ -57,7 +57,10 @@ describe("the build that ships: the secret, not the test flag, turns the layout 
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[]; directory: Record<string, unknown> };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
     expect(ADMIN_API_LEVEL).toBe(32);
-    expect(caps.features).toEqual(expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy", "shards-migrate", "shards-losses", "shards-buckets", "shards-occupancy-check", "capabilities-directory"]));
+    expect(caps.features).toEqual(expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy", "shards-migrate", "shards-losses", "shards-buckets", "shards-occupancy-cross-check", "capabilities-directory"]));
+    // Never the name the 4b2′–6a′ guards read as "checked" without running the check (Opus review A on #379, M2): a CLI
+    // that knows only that name finds it absent here, keeps its "cannot cross-check" gap and fails closed.
+    expect(caps.features).not.toContain("shards-occupancy-check");
     expect(caps.directory).toEqual({ layout: "global", n: null, protocol: DIR_PROTOCOL, gen: 0, born: false, instance: null });
     // The same handler with the secret bound (a bucketed environment), no flag: the layout is the secret's.
     const url = new URL("http://ember/api/_ember/capabilities");
