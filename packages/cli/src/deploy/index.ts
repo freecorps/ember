@@ -27,7 +27,7 @@ import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, replicatedDeploy
 /** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
 export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
 import { E2eeCoverageError, e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
-import { claimsVersionWarnings } from "./claims.ts";
+import { claimsVersionWarnings, getSessionLines } from "./claims.ts";
 import { checkCredentialUrl } from "../secure-url.ts";
 
 export * from "./plan.ts";
@@ -671,6 +671,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // §2.6, D-b22: a changed claimsVersion, read against the deployed Auth DO before anything is uploaded (warnings only).
   // `ember.refresh` mode "worker": the claims version the build carries (a `--prebuilt` one too).
   const refreshOpts = build.authRefresh;
+  // get-session-worker.md G8, §4: whether the Worker answers /get-session, for every deploy in mode "worker".
+  if (refreshOpts) for (const line of getSessionLines(refreshOpts)) log(`  ${line}`);
   if (refreshOpts === undefined && build.auth?.kind === "local" && current.exists) {
     // What to do about it depends on why the build has none (a build from an older CLI says neither).
     const why =

@@ -90,6 +90,8 @@ export const feedSwitch = {
   reconfirmAfterMs: 24 * 3600_000,
   feedRetentionMs: 3600_000,
   ignoreColumns: {} as { user?: string[]; session?: string[] },
+  /** Q12: the object issues grant bodies (`/get-session` served in the Worker). */
+  getSession: false,
   column: false,
   rebuild: false,
   /** Added to `Date.now()` for the feed's clock (prune, safe point). */
@@ -131,6 +133,9 @@ const feedFlag: InternalRefreshForTests = {
   },
   get ignoreColumns() {
     return feedSwitch.ignoreColumns;
+  },
+  get getSession() {
+    return feedSwitch.getSession;
   },
   now: () => Date.now() + feedSwitch.offset,
   beforeKeyPage: () => feedSwitch.beforeKeyPage?.(),
@@ -212,7 +217,15 @@ const withDisablingPlugin = (base: ReturnType<typeof defineAuth>) =>
     return { ...c, plugins: [...(c.plugins ?? []), disablingPlugin as never] };
   });
 const pluginNoTokenConfig = withDisablingPlugin(feedConfig);
-type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested" | "replacer" | "apikeyReplacer" | "noToken" | "pluginNoToken";
+type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested" | "replacer" | "apikeyReplacer" | "noToken" | "pluginNoToken" | "gsDisabledByInit";
+/**
+ * Q12 with #358's rule: a plugin whose `init` disables `/get-session`. Better Auth merges its options into the
+ * context's (`defu`, arrays concatenated), so the config object, all the static probe reads, does not list it.
+ */
+const gsDisabledByInitConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
+  return { ...c, plugins: [...(c.plugins ?? []), { id: "disable-get-session", init: () => ({ options: { disabledPaths: ["/get-session"] } }) }] };
+});
 /** #320: a plugin whose `onRequest` replaces the `Request` (better-call hands the hooks the new one: nothing is captured). */
 const replacing = (base: ReturnType<typeof defineAuth>) =>
   defineAuth((e) => {
@@ -256,6 +269,7 @@ const VARIANT_CONFIGS: Record<Variant, ReturnType<typeof defineAuth>> = {
   apikeyReplacer: replacing(apiKeyConfig),
   noToken: disabledConfig,
   pluginNoToken: pluginNoTokenConfig,
+  gsDisabledByInit: gsDisabledByInitConfig,
 };
 const feedFactories = new Map<string, EmberAuth>();
 /** The `emberAuth` serving the feed object `name` (its Worker side: `fetch` routes to that object). */

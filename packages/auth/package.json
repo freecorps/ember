@@ -74,12 +74,14 @@
     "test:auth": "vitest run --project auth",
     "test:plugins": "vitest run --project plugins",
     "test:node": "vitest run -c vitest.node.config.ts",
-    "test:model": "vitest run -c vitest.model.config.ts"
+    "test:model": "vitest run -c vitest.model.config.ts",
+    "bench:get-session": "vitest run -c bench/vitest.config.ts"
   },
   "dependencies": {
     "@better-auth/api-key": "~1.7.28",
     "@better-auth/core": "~1.7.28",
     "@better-auth/utils": "0.5.1",
+    "@noble/hashes": "2.4.0",
     "better-auth": "~1.7.28",
     "jose": "^6.2.3",
     "rou3": "^0.9.1"

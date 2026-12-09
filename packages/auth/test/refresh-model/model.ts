@@ -10,6 +10,17 @@
  * already claimed (I8), at a fallback the design promises not to take (I13), at a retry after a revocation (I14), and on
  * every state (I15, I16). I1 and I2 are stated over values: a token's claims and liveness must be the DO's committed
  * ones at some DO time in [mint − B, mint].
+ *
+ * The `get-session` facet (docs/design/get-session-worker.md §7, #217 Q12) gives each grant the body `b` (the session
+ * and user rows the DO answered with, its `expiresAt` and the visible names) and its slide time, slides the session on
+ * a DO answer once due (no feed row, as Better Auth's `updateSession`), and adds `hide`, a boot whose output config
+ * hides a name (a claims-version bump whose W is 0, G11), and `q12`, a boot that turns Q12's effective state at the DO
+ * off or back on (a G5 condition, a plugin's `init`, a rollback) while the Worker's static settings stay on (D-70). The
+ * claims version is the string `<base>~b<bv>[.<epoch>]`, so in these facets a version id names it: `sfx(vis, epoch)`
+ * with a suffix, `BARE` without one. I17 is checked at every Worker `/get-session` 200, against the names in force and
+ * the Q12 era they belong to (a ghost: one per off→on), none (−1) while Q12 is off at the DO (Better Auth answers 404,
+ * or the DO alone answers): no body from before a change of Q12's effective state. Outside those facets none of these
+ * fields exist, so the other facets' states are unchanged.
  */
 
 export const U = 4;
@@ -29,8 +40,18 @@ const TURN: readonly number[] = [0.25, 0.75];
 const page = (s: number) => Math.floor(s / PS);
 /** A shortened expiry (§3.1's trigger case): c + B + 1, so a mint at c + B still sees the session live. */
 const shortenedExp = (t: number) => t + B + 1;
+/** The `get-session` facet: Better Auth's `updateAge` (the facet's `updateAge`, else this) and `expiresIn`, in ticks. */
+export const UPD = 4;
+export const EXPIN = 40;
+/** Bug 41's W: a rollout's, long enough that a turn passes B. */
+const HIDE_BUG_W = 2 * R;
+/** `get-session`: the claims version without the `~b<bv>` suffix (Q12 off at the DO); suffixed ones are even. */
+export const BARE = 1;
+/** `get-session`: the id of `<base>~b<bv of vis>[.<epoch>]` (`vis` < 10). */
+const sfx = (vis: number, epoch: number) => 2 * (10 * epoch + vis);
+const suffixed = (v: number | null) => v !== null && v % 2 === 0;
 
-export type Inv = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I7" | "I8" | "I9" | "I12" | "I13" | "I14" | "I15" | "I16";
+export type Inv = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I7" | "I8" | "I9" | "I12" | "I13" | "I14" | "I15" | "I16" | "I17";
 export type Act =
   | "signOut"
   | "userUpdate"
@@ -57,7 +78,13 @@ export type Act =
   | "async"
   | "prune"
   | "member"
-  | "secrets";
+  | "secrets"
+  /** Worker `/get-session` answers (the same decision as `refresh`, answered from `b`). */
+  | "gs"
+  /** A boot whose output config hides a name (G11). */
+  | "hide"
+  /** A boot that turns Q12's effective state at the DO off, or back on (G11, review A of #364: B1, B2). */
+  | "q12";
 
 export interface Config {
   name: string;
@@ -80,6 +107,8 @@ export interface Config {
   quietTx?: boolean;
   /** `Kr` is created only after this many completed secret rotations (bug 26's seed). */
   krAfter?: number;
+  /** `get-session`: `updateAge` in ticks (default `UPD`). */
+  updateAge?: number;
 }
 export type Boot = "recreate" | "off" | "on" | "preKeep" | "preRebuild" | "cov";
 
@@ -88,6 +117,17 @@ interface Sess {
   ver: number;
   exp: number;
   org: number;
+  /** `get-session`: the DO time a slide is due (`expiresAt − expiresIn + updateAge`). */
+  sl?: number;
+}
+/** `get-session`: what `b` holds (the rows, the answer's `expiresAt`, the visible names' generation). */
+interface Body {
+  ver: number;
+  uv: number;
+  exp: number;
+  vis: number;
+  /** The ghost Q12 era it was sealed in. */
+  era: number;
 }
 interface Row {
   s: number;
@@ -124,6 +164,7 @@ interface Basis {
   exp: number;
   cv: number;
   jiat: number;
+  sl?: number;
 }
 interface Tok {
   slot: number;
@@ -155,6 +196,9 @@ export interface Grant {
   rg: number;
   /** 0 authentic, 1 forged, 2 from an answer whose commit was lost, 3 issued before its commit. */
   bad: number;
+  /** `get-session`: the body and the slide time. */
+  bd?: Body;
+  sl?: number;
 }
 type PageResp = {
   kind: "p";
@@ -226,6 +270,12 @@ interface DOS {
   tx: Tx | null;
   tk: Tok | null;
   held: Grant[];
+  /** `get-session`: the output config's visible names, by generation. */
+  vis?: number;
+  /** `get-session`: Q12 off at the DO (1): no body issued, the claims version `BARE`. */
+  off?: number;
+  /** `get-session`: the epoch folded into the suffix (`body_epoch`), bumped by an off→on while older bodies can pass. */
+  bep?: number;
 }
 interface Sec {
   gens: number[];
@@ -247,6 +297,16 @@ interface Ghost {
   pend8: number[];
   /** Shard time of a `{ subject }` revocation, or −1. */
   rev: number;
+  /** `get-session`: each session's `[t, expiresAt, slide time]`, and the visible names in force `[t, generation, era]`. */
+  sx?: Record<string, Array<[number, number, number]>>;
+  vh?: Array<[number, number, number]>;
+  /** `get-session`: the Q12 era, one per off→on at the DO. */
+  era?: number;
+  /**
+   * `get-session`: the claims-version records `hide` and `q12` superseded, oldest first. Their boots can follow one
+   * another within B, past the three versions one record keeps, and I2 reads the record in force at each τ.
+   */
+  cvh?: Cv[];
 }
 export interface St {
   t: number;
@@ -272,6 +332,7 @@ const tokOf = (sid: string) => `t${sid}`;
 const turn = (at: number, w: number | null, slot: number) => (w === null ? Infinity : at + TURN[slot]! * w);
 const has = (cfg: Config, n: number) => cfg.bugs.includes(n);
 const on = (cfg: Config, a: Act) => cfg.actions.includes(a);
+const gsOn = (cfg: Config) => on(cfg, "gs");
 
 export function initial(cfg: Config): St[] {
   if (on(cfg, "secrets")) {
@@ -281,16 +342,34 @@ export function initial(cfg: Config): St[] {
   const ss: Sess[] = [];
   const sh: Record<string, Array<[number, number]>> = {};
   const gs: Grant[] = [];
+  const sx: Record<string, Array<[number, number, number]>> = {};
   for (let slot = 0; slot < cfg.sessions; slot++) {
     const id = `${slot}.0`;
-    ss.push({ id, ver: 0, exp: BIG, org: 0 });
+    const g: Grant = { sid: id, slot, th: tokOf(id), ep: 1, kr: 1, seq: 0, at: 0, conf: 0, iat: Math.floor(-S / U), exp: BIG, cv: 0, ver: 0, uv: 0, org: 0, fr: -1, rg: 0, bad: 0 };
+    if (gsOn(cfg)) {
+      const upd = cfg.updateAge ?? UPD;
+      ss.push({ id, ver: 0, exp: EXPIN, org: 0, sl: upd });
+      sx[id] = [[0, EXPIN, upd]];
+      gs.push({ ...g, exp: EXPIN, bd: { ver: 0, uv: 0, exp: EXPIN, vis: 0, era: 0 }, sl: upd });
+    } else {
+      ss.push({ id, ver: 0, exp: BIG, org: 0 });
+      gs.push(g);
+    }
     sh[id] = [[0, 0]];
-    gs.push({ sid: id, slot, th: tokOf(id), ep: 1, kr: 1, seq: 0, at: 0, conf: 0, iat: Math.floor(-S / U), exp: BIG, cv: 0, ver: 0, uv: 0, org: 0, fr: -1, rg: 0, bad: 0 });
   }
   const d: DOS = { ss, gen: ss.map(() => 1), uv: 0, rows: [], head: 0, floor: 0, sp: null, ep: 1, mode: 1, trig: 1, zombie: 0, keys: [[1, -1]], nk: 2, kr: 1, cv, tx: null, tk: null, held: [] };
   const iso: Iso[] = [];
   for (let i = 0; i < cfg.isolates; i++) iso.push({ P: null, pages: [], filt: null, key: null, q: [] });
   const g: Ghost = { reg: 0, regEnds: [], sh, uh: [[0, 0]], log: [], floors: 0, kEnds: [], fault: 0, pend8: [], rev: -1 };
+  if (gsOn(cfg)) {
+    d.vis = 0;
+    d.off = 0;
+    d.bep = 0;
+    g.sx = sx;
+    g.vh = [[0, 0, 0]];
+    g.era = 0;
+    g.cvh = [];
+  }
   return [{ t: 0, w: 0, d, iso, colo: [], gs, g, sec: null }];
 }
 
@@ -592,10 +671,86 @@ function boot(cfg: Config, s: St, kind: Boot) {
   }
 }
 
+/** `get-session`: a new claims-version record, the one it replaces kept for I2 (`cvh`). */
+function record(s: St, next: Cv) {
+  s.g.cvh?.push(s.d.cv);
+  s.d.cv = next;
+}
+
 function bump(s: St) {
   const d = s.d;
   const c = d.cv;
   d.cv = { v: c.v + 1, at: s.t, w: ROLLOUT, v1: c.v, at1: c.at, w1: c.w, v2: c.v1 };
+}
+
+/**
+ * `get-session`: a boot whose output config hides a name. Q12 on: `bv` changes, so the claims version, with W = 0
+ * (G11). Q12 off at the DO: the version has no suffix, so it is unchanged and nothing is recorded (`q12` on decides).
+ */
+function hide(cfg: Config, s: St) {
+  const d = s.d;
+  const c = d.cv;
+  d.vis = d.vis! + 1;
+  if (d.off) return;
+  record(s, { v: sfx(d.vis, d.bep!), at: s.t, w: has(cfg, 41) ? HIDE_BUG_W : 0, v1: c.v, at1: c.at, w1: c.w, v2: c.v1 });
+  s.g.vh!.push([s.t, d.vis, s.g.era!]);
+}
+
+/**
+ * `get-session`: a boot that turns Q12's effective state at the DO off or back on (D-70). Off: the version loses its
+ * suffix (bug 44 keeps it: B2), W null, and no body is served under a `BARE` snapshot (the Worker's rule). On, while
+ * grants with a body from before it was off can still pass check 7 (the last suffixed record's: `cv1` of the off
+ * record until its window closes): a new epoch in the suffix, so their version is no longer current, and W = 0 (bug 42
+ * does neither: the toggle rule first, B1). Otherwise W null: no older body exists.
+ */
+function q12(cfg: Config, s: St) {
+  const d = s.d;
+  const c = d.cv;
+  if (!d.off) {
+    d.off = 1;
+    s.g.vh!.push([s.t, -1, s.g.era!]);
+    if (has(cfg, 44)) return;
+    record(s, { v: BARE, at: s.t, w: null, v1: c.v, at1: c.at, w1: c.w, v2: c.v1 });
+    return;
+  }
+  d.off = 0;
+  s.g.era! += 1;
+  const priorBodies = suffixed(c.v1) && s.t < c.at + Math.min(c.w ?? Infinity, R) && !has(cfg, 42);
+  if (priorBodies) d.bep! += 1;
+  const v = sfx(d.vis!, d.bep!);
+  if (c.v !== v) record(s, { v, at: s.t, w: priorBodies ? 0 : null, v1: c.v, at1: c.at, w1: c.w, v2: c.v1 });
+  s.g.vh!.push([s.t, d.vis!, s.g.era!]);
+}
+
+/**
+ * The entries of a history (`[t, value, ...]`, by time) that hold at DO time `tau`: each from its time to the next one's,
+ * both ends included, as `ivOf` reads them (a change and the value it replaced both hold at its tick).
+ */
+function holding<T extends [number, ...number[]]>(h: T[] | undefined, tau: number): T[] {
+  const out: T[] = [];
+  const xs = h ?? [];
+  for (let k = 0; k < xs.length; k++) if (xs[k]![0] <= tau && (k + 1 === xs.length || xs[k + 1]![0] >= tau)) out.push(xs[k]!);
+  return out;
+}
+
+/**
+ * I17 (body bound): a Worker `/get-session` 200 at DO time `t` carries rows equal to the DO's answer at some DO time
+ * τ ≥ t − B (the session's and user's versions, and the `expiresAt` the DO would answer then: slid once due), and no
+ * name outside the visible names in force at some τ ≥ t − B.
+ */
+function checkBody(s: St, g: Grant, t: number) {
+  const b = g.bd!;
+  let rows = false;
+  let names = false;
+  for (let tau = Math.max(0, t - B); tau <= t; tau++) {
+    const ver = holding(s.g.sh[g.sid], tau).some((e) => e[1] === b.ver);
+    const uv = holding(s.g.uh, tau).some((e) => e[1] === b.uv);
+    const exp = holding(s.g.sx![g.sid], tau).some((e) => (tau >= e[2] ? tau + EXPIN : e[1]) === b.exp);
+    if (ver && uv && exp) rows = true;
+    if (holding(s.g.vh, tau).some((e) => e[1] === b.vis && e[2] === b.era)) names = true;
+  }
+  if (!rows) throw new Violation("I17", `Worker /get-session at ${t} for ${g.sid} answered rows (ver ${b.ver}, uv ${b.uv}, expiresAt ${b.exp}) the DO did not hold after ${t - B}`);
+  if (!names) throw new Violation("I17", `Worker /get-session at ${t} for ${g.sid} answered visible names ${b.vis} of Q12 era ${b.era}, not in force after ${t - B}`);
 }
 
 // ———————————————————————————————————————— invariants at a mint
@@ -606,6 +761,12 @@ const ivOf = (h: Array<[number, number]> | undefined, v: number): Array<[number,
   for (let i = 0; i < h.length; i++) if (h[i]![1] === v) out.push([h[i]![0], i + 1 < h.length ? h[i + 1]![0] : Infinity]);
   return out;
 };
+/** `versionOk` against the record in force at `tau`: the current one, or one `hide`/`q12` superseded at or after `tau`. */
+function cvOk(s: St, gcv: number, tau: number, slot: number): boolean {
+  const recs = s.g.cvh ? [...s.g.cvh, s.d.cv] : [s.d.cv];
+  for (let k = 0; k < recs.length; k++) if ((k + 1 === recs.length || recs[k + 1]!.at >= tau) && versionOk(recs[k]!, gcv, tau, slot)) return true;
+  return false;
+}
 function versionOk(cv: Cv, gcv: number, tau: number, slot: number): boolean {
   if (gcv === cv.v && tau >= cv.at) return true;
   if (cv.v1 !== null && gcv === cv.v1 && tau <= cv.at) return true;
@@ -627,7 +788,7 @@ function checkToken(s: St, sid: string, slot: number, b: { ver: number; uv: numb
       const to = Math.min(t, e1, e2);
       if (from > to) continue;
       valuesFound = true;
-      for (let tau = from; tau <= to; tau++) if (versionOk(s.d.cv, b.cv, tau, slot)) found = true;
+      for (let tau = from; tau <= to; tau++) if (cvOk(s, b.cv, tau, slot)) found = true;
     }
   }
   if (!valuesFound) throw new Violation("I1", `${who} minted at ${t} for ${sid} from a state superseded more than B earlier (ver ${b.ver}, uv ${b.uv})`);
@@ -744,13 +905,16 @@ function snapshotResp(cfg: Config, s: St, i: number): Resp {
 export type Outcome = { minted: false; why: string } | { minted: true; iat: number; grant: Grant };
 
 /** A Worker refresh of grant `gi` in isolate `i` (all checks of §2.3 in one step). */
-export function workerRefresh(cfg: Config, s: St, i: number, g: Grant, fresh: boolean): Outcome {
+export function workerRefresh(cfg: Config, s: St, i: number, g: Grant, fresh: boolean, gs = false): Outcome {
   const now = s.t + cfg.skews[i]!;
   const iso = s.iso[i]!;
   const fb = (why: string): Outcome => ({ minted: false, why });
   if (fresh && !has(cfg, 20)) return fb("client-fresh");
   if (g.bad === 1 && !has(cfg, 9)) return fb("bad-grant");
   if (!(g.exp > now + S)) return fb("expired");
+  // Check 5's slide (`get-session`): due once `slide ≤ now + S`; bug 40 serves it.
+  if (g.sl !== undefined && !(g.sl > now + S) && !has(cfg, 40)) return fb("slide-due");
+  if (gs && !g.bd) return fb("no-body");
   if (now - g.conf > R) return fb("reconfirm");
   // A cold or stale snapshot, or a grant under a kid the isolate does not know: wait for the refresh.
   if (!iso.P || (now - iso.P.at > A && !has(cfg, 4)) || g.kr !== iso.P.kr || g.ep !== iso.P.ep) {
@@ -791,9 +955,15 @@ export function workerRefresh(cfg: Config, s: St, i: number, g: Grant, fresh: bo
       (g.cv === cv.v2 && (has(cfg, 33) || now < turn(cv.at1, cv.w1, g.slot)) && now < turn(cv.at, cv.w, g.slot));
     if (!pass) return fb("claims-version");
   }
+  // `get-session`: no body is served under a snapshot whose claims version has no suffix (Q12 off at the DO); bug 43
+  // serves it.
+  if (gs && P.cv.v === BARE && !has(cfg, 43)) return fb("no-body");
   const watch = has(cfg, 1) ? [`s:${g.sid}`] : [`s:${g.sid}`, "u:u"];
-  if (rows.some((r) => watch.includes(r[1]))) return fb("invalidated");
-  if (spill && spill.some((k) => watch.includes(k))) return fb("spilled");
+  // Check 8; bug 38 skips it on `/get-session`.
+  if (!(gs && has(cfg, 38))) {
+    if (rows.some((r) => watch.includes(r[1]))) return fb("invalidated");
+    if (spill && spill.some((k) => watch.includes(k))) return fb("spilled");
+  }
   const iat = has(cfg, 2) ? Math.floor(now / U) : has(cfg, 25) ? Math.ceil((E.at - S) / U) : Math.floor((E.at - S) / U);
   if (iat < g.iat && !has(cfg, 10)) return fb("iat-behind");
   if (!keyUsable(cfg, s, i, now)) {
@@ -807,6 +977,7 @@ export function workerRefresh(cfg: Config, s: St, i: number, g: Grant, fresh: bo
   for (const [ep, toff] of s.g.regEnds) if ((ep === P.ep || ep === g.ep) && t > toff + B) throw new Violation("I12", `Worker minted at ${t} under epoch ${ep}, which ended at ${toff}`);
   const kid = iso.key!.kid;
   for (const [k, c] of s.g.kEnds) if (k === kid && t > c + B) throw new Violation("I7", `Worker signed at ${t} with key ${kid}, retired or deleted at ${c}`);
+  if (gs) checkBody(s, g, t);
   checkToken(s, g.sid, g.slot, g, iat, t, "Worker");
   const used = new Set([...rows.map((r) => r[0])]);
   const usedKeys = new Set(spill ?? []);
@@ -826,11 +997,11 @@ export function workerRefresh(cfg: Config, s: St, i: number, g: Grant, fresh: bo
  * One `refresh` step: isolate `i` refreshes grant `gi` of `s` (a clone of `s0`), keeps the grant it mints, and checks
  * I13 against `s0`. Also what b5's conformance replay runs (test/node/refresh-conformance.test.ts).
  */
-export function refreshStep(cfg: Config, s0: St, s: St, i: number, gi: number): Outcome {
+export function refreshStep(cfg: Config, s0: St, s: St, i: number, gi: number, gs = false): Outcome {
   const g = s.gs[gi]!;
-  const o = workerRefresh(cfg, s, i, g, false);
+  const o = workerRefresh(cfg, s, i, g, false, gs);
   if (o.minted) keepGrant(cfg, s, o.grant);
-  else if (mustServe(cfg, s0, i, g)) throw new Violation("I13", `refresh of ${grantLabel(g)} fell back (${o.why}) although nothing changed`);
+  else if (!gs && mustServe(cfg, s0, i, g)) throw new Violation("I13", `refresh of ${grantLabel(g)} fell back (${o.why}) although nothing changed`);
   return o;
 }
 
@@ -911,13 +1082,25 @@ function tokenEnd(cfg: Config, s: St, tk: Tok) {
   checkToken(s, tk.sid, tk.slot, b, b.jiat, s.t, "DO");
   if (!serving(d) || d.zombie) return;
   const g = doGrant(s, tk.slot, tk.sid, tk.h0, tk.at0, b, !!tk.fresh);
+  if (gsOn(cfg)) {
+    // `b` from the rows this answer read; bug 39 keeps the one of the grant the request carried (the newest).
+    const prev = s.gs.filter((x) => x.sid === tk.sid).sort(byAge).at(-1);
+    // Q12 off at the DO: no body.
+    if (!d.off) g.bd = has(cfg, 39) && prev?.bd ? prev.bd : { ver: b.ver, uv: b.uv, exp: b.exp, vis: d.vis!, era: s.g.era! };
+    g.sl = b.sl!;
+  }
   if (d.tx) holdGrant(cfg, s, g);
   else keepGrant(cfg, s, g);
 }
-function sessionRead(s: St, tk: Tok): boolean {
-  const sess = s.d.ss[tk.slot];
+function sessionRead(cfg: Config, s: St, tk: Tok): boolean {
+  let sess = s.d.ss[tk.slot];
   if (!sess || sess.id !== tk.sid || sess.exp <= s.t) return false;
-  tk.b = { ver: sess.ver, uv: s.d.uv, org: sess.org, exp: sess.exp, cv: s.d.cv.v, jiat: Math.floor(s.t / U) };
+  // `get-session`: Better Auth slides a session whose slide is due (`updateSession`: no feed row, `expiresAt` only).
+  if (sess.sl !== undefined && s.t >= sess.sl) {
+    sess = s.d.ss[tk.slot] = { ...sess, exp: s.t + EXPIN, sl: s.t + (cfg.updateAge ?? UPD) };
+    s.g.sx![sess.id]!.push([s.t, sess.exp, sess.sl!]);
+  }
+  tk.b = { ver: sess.ver, uv: s.d.uv, org: sess.org, exp: sess.exp, cv: s.d.cv.v, jiat: Math.floor(s.t / U), ...(sess.sl !== undefined ? { sl: sess.sl } : {}) };
   return true;
 }
 
@@ -987,6 +1170,10 @@ export function successors(cfg: Config, s0: St): Next[] {
   if (on(cfg, "rotate") && d0.mode === 1) write("rotate", (s) => applyOp(cfg, s, "rotate", 0));
   if (on(cfg, "emergency") && d0.mode === 1) write("emergency", (s) => applyOp(cfg, s, "emergency", 0));
   if (on(cfg, "bump")) write("bump", (s) => (crash(s), (s.g.fault = s0.g.fault), bump(s)));
+  // With `q12`: one hide and one off→on per trace (each order of the three), within the facet's bounds.
+  const q = on(cfg, "q12");
+  if (on(cfg, "hide") && (!q || d0.vis === 0)) write("hide", (s) => (crash(s), (s.g.fault = s0.g.fault), hide(cfg, s)));
+  if (q && (d0.off || !s0.g.vh!.some((e) => e[1] === -1))) write(d0.off ? "q12:on" : "q12:off", (s) => (crash(s), (s.g.fault = s0.g.fault), q12(cfg, s)));
   if (on(cfg, "boot")) for (const k of cfg.boots ?? []) write(`boot:${k}`, (s) => (boot(cfg, s, k), (s.g.fault = s0.g.fault)));
   if (on(cfg, "member") && s0.g.rev < 0) step("memberRemoved", (s) => void (s.g.rev = s.t + S));
 
@@ -1048,7 +1235,7 @@ export function successors(cfg: Config, s0: St): Next[] {
         else
           step(`token(${slot}${fresh ? ",fresh" : ""})`, (s) => {
             const t = tk(s);
-            if (!sessionRead(s, t)) return false;
+            if (!sessionRead(cfg, s, t)) return false;
             tokenEnd(cfg, s, t);
           });
       }
@@ -1058,7 +1245,7 @@ export function successors(cfg: Config, s0: St): Next[] {
       if (ph === 1)
         step("token:read", (s) => {
           const t = s.d.tk!;
-          if (!sessionRead(s, t)) s.d.tk = null;
+          if (!sessionRead(cfg, s, t)) s.d.tk = null;
           else {
             t.ph = 2;
           }
@@ -1085,6 +1272,13 @@ export function successors(cfg: Config, s0: St): Next[] {
       }
     }
   }
+  if (on(cfg, "gs") && !(cfg.quietTx && d0.tx)) {
+    for (let i = 0; i < s0.iso.length; i++) {
+      for (let gi = 0; gi < s0.gs.length; gi++) {
+        step(`getSession(iso${i}, ${grantLabel(s0.gs[gi]!)})`, (s) => void refreshStep(cfg, s0, s, i, gi, true));
+      }
+    }
+  }
   if (on(cfg, "member") && s0.g.rev >= 0 && s0.t >= s0.g.rev + U) {
     for (let i = 0; i < s0.iso.length; i++) {
       for (let gi = 0; gi < s0.gs.length; gi++) {
@@ -1103,7 +1297,7 @@ export function successors(cfg: Config, s0: St): Next[] {
             // The fallback is the modeled DO path itself (its safe point, session read and final check), never a stand-in.
             const sp = safePoint(cfg, s.d, s.t);
             const tk: Tok = { slot: g.slot, sid: g.sid, fresh: fresh ? 1 : 0, h0: sp.h, at0: sp.at, ph: 1, b: null };
-            if (!sessionRead(s, tk)) throw new Violation("I14", `the retry of a live session's revoked token got no token from the DO path`);
+            if (!sessionRead(cfg, s, tk)) throw new Violation("I14", `the retry of a live session's revoked token got no token from the DO path`);
             tokenEnd(cfg, s, tk);
             iat = tk.b!.jiat;
           }

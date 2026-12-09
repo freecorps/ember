@@ -23,6 +23,15 @@
 //             GET /api/auth/token in a loop as a browser would: no bearer, a cookie jar per session seeded with the
 //             sign-in's cookies and updated from every answer's Set-Cookie (the cookie transport, #217 b7); counts the
 //             grant cookies and `session_data` re-issues the answers set
+//   getSession { sessions: [{token, ip, grant}], ratePerSec, L, durationMs, maxRequests, watch?, signedOut? }
+//             GET /api/auth/get-session at a fixed rate (an open loop that waits when behind), the agent's own sessions
+//             in turn, each keeping its newest grant (#217 Q12). Every L-th request of a session sends
+//             `x-ember-grant: none`, the client's `fresh`: a DO renewal, as a session's first request of its day; the
+//             others send the grant, which the Worker answers. A 200 carries `{ session, user }`, or `null` once the
+//             session ended: for the sessions in `watch`, the time of the last session answer and of the first null.
+//             `signedOut` (indexes; default `watch`): the sessions the step signs out, whose `null` is an outcome
+//             (`nulls`), never a failure, watched or not; a `null` for any other session (one nothing ended) is one;
+//             `returnGrants`: each session's newest grant (the setup's first grants: one DO-path request each, L = 0)
 // `ip` goes in the `x-bench-ip` header, which the bench project's auth config names as Better Auth's client-IP header:
 // each synthetic user (and each refresh, from a pool of addresses) is its own client for Better Auth's per-IP rate
 // limit, as real clients are. Addresses are from 198.18.0.0/15 (RFC 2544, benchmarking).
@@ -287,6 +296,71 @@ async function runRefresh(target, task) {
   return { ...s.out(), issued, capped: issued >= task.maxRequests, startedAt, endedAt: Date.now(), grantsDropped, watch: Object.fromEntries(watch) };
 }
 
+// /get-session served in the Worker (#217 Q12): see the header. `renewals` counts the `none` requests sent.
+async function runGetSession(target, task) {
+  const s = stats();
+  const startedAt = Date.now();
+  const end = startedAt + task.durationMs;
+  const gap = 1000 / task.ratePerSec;
+  const grants = task.sessions.map((x) => x.grant ?? null);
+  const sent = task.sessions.map(() => 0);
+  const watch = new Map((task.watch ?? []).map((i) => [i, { lastOk: null, firstNull: null, okAfterNull: 0, nulls: 0 }]));
+  // A `null` is Better Auth's answer for a session that ended: an outcome for the sessions the step signs out, whether
+  // an agent watches them or not (Mira on #364); for a session nothing ended it is a wrong answer, so a failure.
+  const signedOut = new Set(task.signedOut ?? task.watch ?? []);
+  let nulls = 0;
+  let issued = 0;
+  let renewals = 0;
+  let grantsDropped = 0;
+  while (Date.now() < end && issued < task.maxRequests) {
+    const due = startedAt + issued * gap;
+    if (due > Date.now()) await sleep(due - Date.now());
+    const k = issued % task.sessions.length;
+    const x = task.sessions[k];
+    issued++;
+    const renew = task.L > 0 && sent[k] % task.L === 0;
+    sent[k]++;
+    const t = Date.now();
+    try {
+      const headers = { authorization: `Bearer ${x.token}`, "x-bench-ip": x.ip };
+      if (renew) {
+        headers["x-ember-grant"] = "none";
+        renewals++;
+      } else if (grants[k]) headers["x-ember-grant"] = grants[k];
+      const r = await fetch(`${target}/api/auth/get-session`, { headers });
+      const done = Date.now();
+      const g = r.headers.get("set-auth-grant");
+      if (g) grants[k] = g;
+      else if (g === "") {
+        grants[k] = null;
+        grantsDropped++;
+      }
+      const w = watch.get(k);
+      if (r.status !== 200) {
+        s.fail(await errKey(r));
+        continue;
+      }
+      const b = await r.json().catch(() => undefined);
+      if (b && typeof b === "object" && b.session && b.user) {
+        s.okAt(done - t);
+        if (w) {
+          w.lastOk = done;
+          if (w.firstNull !== null) w.okAfterNull++;
+        }
+      } else if (b === null && signedOut.has(k)) {
+        nulls++;
+        if (w) {
+          w.nulls++;
+          if (w.firstNull === null) w.firstNull = t;
+        }
+      } else s.fail(b === null ? "200 null for a session nothing signed out" : "200 without { session, user }");
+    } catch (e) {
+      s.fail(String(e).slice(0, 160));
+    }
+  }
+  return { ...s.out(), issued, renewals, nulls, capped: issued >= task.maxRequests, startedAt, endedAt: Date.now(), grantsDropped, watch: Object.fromEntries(watch), ...(task.returnGrants ? { grants } : {}) };
+}
+
 async function runSignOut(target, task) {
   await untilStart(task.at);
   const out = [];
@@ -376,6 +450,7 @@ export class Agent extends DurableObject {
       refresh: runRefresh,
       signOut: runSignOut,
       cookieRefresh: runCookieRefresh,
+      getSession: runGetSession,
     };
     try {
       if (!runners[task.kind]) throw new Error(`unknown task kind ${JSON.stringify(task.kind)}`);

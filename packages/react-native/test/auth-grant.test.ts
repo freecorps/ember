@@ -1,6 +1,6 @@
 // #217 b4: the RN client's grant handling (auth-refresh.md §2.4, §5.1, §11 row 11).
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createEmberAuthClient, memoryGrantStore, type EmberAuthClientOptions, type GrantStore } from "../src/index.ts";
+import { asyncGrantStore, createEmberAuthClient, memoryGrantStore, type EmberAuthClientOptions, type GrantStore } from "../src/index.ts";
 
 const b64url = (o: unknown) => btoa(JSON.stringify(o)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 const NOW = 1_800_000_000_000;
@@ -104,13 +104,65 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     await auth.fetchToken();
     expect(await store.get()).toBe("g2");
     await auth.fetchToken({ fresh: true });
-    // Only /token carries it; `fresh` sends `none` (the DO path) since a grant was received.
+    // The launch's /get-session had none to send; `fresh` sends `none` (the DO path) since a grant was received.
     expect(s.calls.map((c) => [c.path, c.grant])).toEqual([
       ["/get-session", undefined],
       ["/token", "g1"],
       ["/token", "none"],
     ]);
     expect(await store.get()).toBe("g3");
+  });
+
+  it("sends the grant on /get-session too (G9), and takes its answer's; other paths carry none", async () => {
+    const s = server({ grants: true });
+    const store = memoryGrantStore();
+    const auth = client(s, { grantStore: store });
+    await auth.ready();
+    await settle();
+    await auth.request("/get-session");
+    await auth.request("/get-session", { query: { disableRefresh: "true" } });
+    await auth.request("/update-user", { body: { name: "n" } });
+    expect(s.calls.map((c) => [c.path, c.grant])).toEqual([
+      ["/get-session", undefined],
+      ["/get-session", "g1"],
+      ["/get-session", "g2"],
+      ["/update-user", undefined],
+    ]);
+  });
+
+  it("a /get-session answer that issued no grant drops the held one", async () => {
+    const o = { grants: true };
+    const s = server(o);
+    const store = memoryGrantStore();
+    const auth = client(s, { grantStore: store });
+    await auth.ready();
+    await settle();
+    expect(await store.get()).toBe("g1");
+    o.grants = false;
+    await auth.request("/get-session");
+    expect(await store.get()).toBeNull();
+    await auth.request("/get-session");
+    expect(s.calls.map((c) => c.grant)).toEqual([undefined, "g1", undefined]);
+  });
+
+  it("asyncGrantStore keeps the grant in AsyncStorage across launches; a cold launch sends it on /get-session", async () => {
+    const kv = new Map<string, string>();
+    const as = { getItem: async (k: string) => kv.get(k) ?? null, setItem: async (k: string, v: string) => void kv.set(k, v), removeItem: async (k: string) => void kv.delete(k) };
+    const s = server({ grants: true });
+    const first = client(s, { grantStore: asyncGrantStore(as) });
+    await first.ready();
+    await settle();
+    expect(kv.get("ember.grant")).toBe("g1");
+    // A new process: the stored grant goes on the launch's /get-session.
+    const second = client(s, { grantStore: asyncGrantStore(as, "ember.grant") });
+    await second.ready();
+    await settle();
+    expect(s.calls.map((c) => [c.path, c.grant])).toEqual([
+      ["/get-session", undefined],
+      ["/get-session", "g1"],
+    ]);
+    expect(kv.get("ember.grant")).toBe("g2");
+    expect(() => asyncGrantStore(null)).toThrow("asyncGrantStore: install @react-native-async-storage/async-storage or pass a store");
   });
 
   it("loads a stored grant at launch; `grantStore: false` keeps and sends none", async () => {

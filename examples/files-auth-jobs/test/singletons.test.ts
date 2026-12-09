@@ -8,7 +8,7 @@
 // The JWKS entry is measured on fresh verifiers (`emberAuth(...)` made in the test): a new Worker isolate starts with
 // one. The test's own isolate is not restarted (Durable Objects are evicted, the Worker's module state stays).
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { authStaticSettings } from "@freecorps/ember-auth";
+import { authStaticSettings, defineAuth } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
 import { emberAuthLazy } from "@freecorps/ember-auth/lazy";
 import { singletonCallsBetween, singletonTotals, type SingletonCounts } from "@freecorps/ember-runtime";
@@ -60,13 +60,23 @@ const ZERO_REFRESH = {
   admissionHeld: 0,
   claimsDrift: 0,
 };
+/** `/get-session` answered by the Worker and its fallbacks (#217 Q12): `/token`'s reasons and its own four. */
+const ZERO_GET_SESSION = {
+  getSessions: 0,
+  getSessionFallbacks: { ...ZERO_REFRESH.refreshFallbacks, "no-body": 0, off: 0, method: 0, query: 0 },
+};
 type Fallback = keyof typeof ZERO_REFRESH.refreshFallbacks;
+type GetSessionFallback = keyof typeof ZERO_GET_SESSION.getSessionFallbacks;
 /** The refresh counters with these set (everything else 0). */
-const refreshStats = (o: { refreshes?: number; fallbacks?: Partial<Record<Fallback, number>>; feedDo?: number } = {}) => ({
+const refreshStats = (
+  o: { refreshes?: number; fallbacks?: Partial<Record<Fallback, number>>; feedDo?: number; getSessions?: number; gsFallbacks?: Partial<Record<GetSessionFallback, number>> } = {},
+) => ({
   ...ZERO_REFRESH,
   refreshes: o.refreshes ?? 0,
   refreshFallbacks: { ...ZERO_REFRESH.refreshFallbacks, ...o.fallbacks },
   feedReads: { colo: 0, do: o.feedDo ?? 0 },
+  getSessions: o.getSessions ?? 0,
+  getSessionFallbacks: { ...ZERO_GET_SESSION.getSessionFallbacks, ...o.gsFallbacks },
 });
 /** Each numeric counter of `after` less `before` (the same shape): what one step changed. */
 function delta<T>(before: T, after: T): T {
@@ -345,6 +355,147 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
       take(out.res);
       expect([...jar.keys()].filter((k) => k === TOKEN || k === GRANT)).toEqual([]);
       expect(a.loaded(), "the lazy Worker never loaded Better Auth").toBe(false);
+    });
+
+    describe("/get-session served in the Worker (#217 Q12, docs/design/get-session-worker.md §6, scenario getSession)", () => {
+      type A = Parameters<typeof authFetch>[0];
+      /**
+       * A Worker path on Auth object `instance` (`AUTH_LAZY`, its DO config `lazyRefreshConfig`). Paths are shared per
+       * isolate by binding, instance and static settings (`sharedRefreshPath`): another `feedMaxAgeMs` (≥ the DO's 60 s,
+       * so no clock decides inside a measure) is another isolate's path, cold, over the same object and keys.
+       */
+      const lazyOn = (instance: string, o: { feedMaxAgeMs?: number; getSession?: false } = {}) => {
+        const cfg = o.getSession === false ? defineAuth({ ...lazyRefreshConfig, ember: { ...lazyRefreshConfig.ember, refresh: { ...lazyRefreshConfig.ember!.refresh!, getSession: false } } }) : lazyRefreshConfig;
+        const s = authStaticSettings(cfg)!;
+        const settings = o.feedMaxAgeMs ? { ...s, refresh: { ...s.refresh!, feedMaxAgeMs: o.feedMaxAgeMs } } : s;
+        // The same config the static settings came from, though no measure here loads it (`loaded()` stays false). The
+        // Auth DO's own config is the AUTH_LAZY class's (`lazyRefreshConfig`): what is measured is the Worker's dispatch.
+        return emberAuthLazy(async () => ({ default: cfg }), { project: PROJECT, binding: "AUTH_LAZY", instance, static: settings });
+      };
+      /** `GET /get-session` as a bearer client, with a grant or none: the answer, the grant and the JWT it carries. */
+      const getSession = async (a: A, token: string, o: { grant?: string | null; url?: string } = {}) => {
+        const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+        if (o.grant) headers["x-ember-grant"] = o.grant;
+        const res = (await a.fetch(new Request(o.url ?? `${BASE}/api/auth/get-session`, { headers }), env as never, { waitUntil: () => undefined }))!;
+        // Every answer here is JSON (Better Auth's `null` for no session): a body that does not parse fails the test.
+        const text = await res.text();
+        const json = JSON.parse(text) as { session?: { id: string; token: string }; user?: { email: string } } | null;
+        return { status: res.status, text, json, grant: res.headers.get("set-auth-grant"), jwt: res.headers.get("set-auth-jwt") };
+      };
+      const signUpOn = async (a: A, name: string) => {
+        const email = `${name}-${Date.now()}-${n++}@example.test`.toLowerCase();
+        const up = await authFetch(a, "/sign-up/email", { body: { email, password: "correct horse battery staple", name } });
+        expect(up.res.status).toBe(200);
+        return { email, token: up.res.headers.get("set-auth-token")! };
+      };
+      const ONE_HANDLE: Calls = { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.handle"] };
+
+      it("cold or warm, with a grant or none, a colo host or workers.dev, a query string, getSession: false: exact Auth DO calls", async () => {
+        const instance = `gs-${Date.now()}-${n++}`;
+        const a = lazyOn(instance);
+        const ana = await signUpOn(a, "Ana");
+        let r: Awaited<ReturnType<typeof getSession>> | null = null;
+        const as = (fn: () => Promise<Awaited<ReturnType<typeof getSession>>>) => async () => void (r = await fn());
+
+        // Cold, no grant, a host with a colo cache: the key first (the colo grant is looked up under Kc(token)), no
+        // colo grant, the DO path, whose answer carries the grant (and puts it in the colo cache, §3.3).
+        expect(await singletonCalls(as(() => getSession(a, ana.token))), "cold, no grant, colo host").toEqual({ counts: { global: 0, system: 0, auth: 2 }, calls: ["auth.signingKey", "auth.handle"] });
+        expect(r!.json?.user?.email).toBe(ana.email);
+        const grant = r!.grant!;
+        expect(grant).toMatch(/^eg1\./);
+        expect(a.workerStats()).toEqual(refreshStats({ gsFallbacks: { "no-grant": 1 } }));
+
+        // Warm, the grant: the Worker answers, the session the DO answered and a JWT that verifies.
+        const doAnswer = r!.json;
+        expect(await singletonCalls(as(() => getSession(a, ana.token, { grant }))), "warm, the grant").toEqual(NONE);
+        expect(r!.status).toBe(200);
+        expect(r!.json).toEqual(doAnswer);
+        expect(r!.grant).toMatch(/^eg1\./);
+        expect(await a.verify(r!.jwt!)).toMatchObject({ subject: expect.any(String) });
+        expect(a.workerStats()).toEqual(refreshStats({ getSessions: 1, gsFallbacks: { "no-grant": 1 } }));
+        // Warm, no grant: Ana's colo grant (the DO answer put it); another session has none, one DO call, then it has.
+        expect(await singletonCalls(as(() => getSession(a, ana.token))), "warm, no grant, Ana's colo grant").toEqual(NONE);
+        const bo = await signUpOn(a, "Bo");
+        expect(await singletonCalls(as(() => getSession(a, bo.token))), "warm, no grant, no colo grant").toEqual(ONE_HANDLE);
+        expect(r!.json?.user?.email).toBe(bo.email);
+        expect(await singletonCalls(as(() => getSession(a, bo.token))), "warm, no grant, Bo's colo grant").toEqual(NONE);
+        expect(a.workerStats()).toEqual(refreshStats({ getSessions: 3, gsFallbacks: { "no-grant": 2 } }));
+
+        // A query string, a POST: one plain DO call each, no key and no admission (M3).
+        expect(await singletonCalls(as(() => getSession(a, ana.token, { grant, url: `${BASE}/api/auth/get-session?disableCookieCache=true` }))), "query string").toEqual(ONE_HANDLE);
+        expect(r!.json?.user?.email).toBe(ana.email);
+        // Better Auth refuses a POST without deferSessionRefresh (405); the Worker passes it on as is.
+        const post = async () => expect((await authFetch(a, "/get-session", { token: ana.token, grant, body: {} })).res.status).toBe(405);
+        expect(await singletonCalls(post), "POST").toEqual(ONE_HANDLE);
+        expect(a.workerStats()).toEqual(refreshStats({ getSessions: 3, gsFallbacks: { "no-grant": 2, query: 1, method: 1 } }));
+
+        // Cold, the grant: one signingKey (its answer carries the open page, the snapshot), then the Worker answers.
+        const cold = lazyOn(instance, { feedMaxAgeMs: 61_000 });
+        expect(await singletonCalls(as(() => getSession(cold, ana.token, { grant }))), "cold, the grant").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.signingKey"] });
+        expect(r!.json).toEqual(doAnswer);
+        expect(cold.workerStats()).toEqual(refreshStats({ getSessions: 1 }));
+        // Cold, no grant, on workers.dev, where the Cache API stores nothing: no colo tier, so no key wait either.
+        const dev = lazyOn(instance, { feedMaxAgeMs: 62_000 });
+        expect(await singletonCalls(as(() => getSession(dev, ana.token, { url: "https://app.example.workers.dev/api/auth/get-session" }))), "cold, no grant, workers.dev").toEqual(ONE_HANDLE);
+        expect(r!.json?.user?.email).toBe(ana.email);
+        expect(dev.workerStats()).toEqual(refreshStats({ gsFallbacks: { "no-grant": 1 } }));
+        // getSession: false: every /get-session one plain DO call, a grant or none.
+        const off = lazyOn(instance, { getSession: false });
+        // The value form spreads: the off settings are the app's, with only getSession turned off.
+        const { getSession: offGs, ...offRest } = authStaticSettings(defineAuth({ ...lazyRefreshConfig, ember: { ...lazyRefreshConfig.ember, refresh: { ...lazyRefreshConfig.ember!.refresh!, getSession: false } } }))!.refresh!;
+        const { getSession: onGs, ...onRest } = authStaticSettings(lazyRefreshConfig)!.refresh!;
+        expect([offGs, onGs]).toEqual([{ on: false, why: "ember.refresh.getSession is false" }, { on: true }]);
+        expect(offRest).toEqual(onRest);
+        expect(await singletonCalls(as(() => getSession(off, ana.token, { grant }))), "getSession: false").toEqual(ONE_HANDLE);
+        expect(r!.json?.user?.email).toBe(ana.email);
+        expect(off.workerStats()).toEqual(refreshStats({ gsFallbacks: { off: 1 } }));
+        expect(a.loaded() || cold.loaded() || dev.loaded() || off.loaded(), "no lazy Worker loaded Better Auth").toBe(false);
+      });
+
+      it("the launch shape: a stored grant after an idle longer than A, one feed read, then the Worker answers", async () => {
+        const kim = await signUp("Launch");
+        const first = await getSession(workerAuth, kim.token); // the DO path: the grant the app stores
+        const grant = first.grant!;
+        await getSession(workerAuth, kim.token, { grant }); // this isolate's key and snapshot
+        await sleep(2_100); // A = feedMaxAge = 2 s: the open page's colo copy has expired too
+        const before = workerAuth.workerStats();
+        let r: Awaited<ReturnType<typeof getSession>> | null = null;
+        const calls = await singletonCalls(async () => (r = await getSession(workerAuth, kim.token, { grant })));
+        const d = delta(before, workerAuth.workerStats());
+        expect(r!.json).toEqual(first.json);
+        // As /token's idle test: a feed read slower than the wait (a loaded machine) takes the DO path as feed-stale.
+        if (d.getSessions === 1) {
+          expect(calls, "idle past A").toEqual({ counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.invalidations"] });
+          expect(d).toEqual({ ...NO_VERIFY, ...refreshStats({ getSessions: 1, feedDo: 1 }) });
+        } else {
+          expect(calls, "idle past A, the read slower than the wait").toEqual({ counts: { global: 0, system: 0, auth: 2 }, calls: ["auth.invalidations", "auth.handle"] });
+          expect(d).toEqual({ ...NO_VERIFY, ...refreshStats({ gsFallbacks: { "feed-stale": 1 }, feedDo: 1 }) });
+        }
+      });
+
+      it("a sign-out elsewhere: the Worker's last session answer within B, then the DO's null", async () => {
+        const B = 3_000; // feedMaxAge 2 s + S 1 s (test/worker.ts)
+        const lee = await signUp("Elsewhere");
+        const grant = (await getSession(workerAuth, lee.token)).grant!;
+        const served = await getSession(workerAuth, lee.token, { grant });
+        expect(served.json?.session).toBeTruthy();
+        // Another device signs this session out; the client holding the grant keeps asking.
+        expect((await authFetch(workerAuth, "/sign-out", { token: lee.token, body: {} })).res.status).toBe(200);
+        const signedOutAt = Date.now();
+        let lastSession = signedOutAt;
+        let last: Awaited<ReturnType<typeof getSession>>;
+        for (;;) {
+          last = await getSession(workerAuth, lee.token, { grant });
+          if (last.text === "null") break;
+          expect(last.json?.session?.id, "a session answer").toBe(served.json!.session!.id);
+          lastSession = Date.now();
+          expect(Date.now() - signedOutAt, "a session answer past B").toBeLessThan(B + 1_000);
+          await sleep(100);
+        }
+        expect(lastSession - signedOutAt).toBeLessThanOrEqual(B);
+        expect(last.status).toBe(200);
+        expect(last.grant ?? "", "no grant with a null session").toBe("");
+      });
     });
   });
 });

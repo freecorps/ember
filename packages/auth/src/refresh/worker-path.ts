@@ -3,10 +3,12 @@
  * by `emberAuth` and `emberAuthLazy` (which imports it only when its static settings turn the mode on): §2.3's checks
  * in order for bearer requests, the isolate's feed snapshot and pages, its signing key, admission of the requests that
  * fall back, and the transport (`x-ember-grant` in, `set-auth-grant` out). Every failure is the DO path, never a
- * refusal (§3.6). Light: WebCrypto and `jose` (the minter), no Better Auth.
+ * refusal (§3.6). `GET /get-session` takes the same decision and answers from the grant's body
+ * (docs/design/get-session-worker.md, #217 Q12). Light: WebCrypto and `jose` (the minter), no Better Auth.
  */
+import { cacheContentOf, hasBodyVersion, openBody, sessionAnswerOf, type GrantBody } from "./body.ts";
 import { ColoTier, defaultColoCache, type ColoCache } from "./colo.ts";
-import { authCookiesOf, chunkedCookie, decodeSessionData, expires, MAX_GRANT_COOKIE, parseCookies, reissueSessionData, serializeCookie, sessionDataDigest, signedCookie, type AuthCookies } from "./cookie.ts";
+import { authCookiesOf, chunkedCookie, cleanSetCookies, decodeSessionData, expires, MAX_GRANT_COOKIE, parseCookies, reissueSessionData, serializeCookie, sessionDataDigest, signedCookie, type AuthCookies } from "./cookie.ts";
 import type { AuthFeedPage, AuthFeedSpill } from "./feed.ts";
 import { hash16, openGrant, signGrant, type GrantPayload } from "./grant.ts";
 import type { AuthSigningKey } from "./keys.ts";
@@ -35,10 +37,11 @@ import {
   SET_GRANT_HEADER,
   SKEW_MS,
   spillMacInput,
+  type GetSessionFallbackReason,
   type RefreshFallbackReason,
 } from "./wire.ts";
 
-export { emptyRefreshStats, FALLBACK_REASONS, type RefreshFallbackReason, type RefreshWorkerStats } from "./wire.ts";
+export { emptyRefreshStats, FALLBACK_REASONS, GET_SESSION_FALLBACK_REASONS, type GetSessionFallbackReason, type RefreshFallbackReason, type RefreshWorkerStats } from "./wire.ts";
 
 /** What the path calls on the Auth DO (`AuthRpc`'s refresh part). */
 export interface RefreshStub {
@@ -89,9 +92,9 @@ const POLL_MS = 10;
 type Snapshot = Omit<AuthFeedPage, "n" | "closed" | "rows" | "mac">;
 type Copy = { n: number; closed: boolean; at: number; rows: Uint8Array };
 type Coverage = "missing" | "clean" | "exact" | "spill";
-type FeedKeys = { kid: string; kg: CryptoKey; kc: CryptoKey; kf: CryptoKey };
+type FeedKeys = { kid: string; kg: CryptoKey; kc: CryptoKey; kf: CryptoKey; kb: CryptoKey };
 type Key = { imp: ImportedSigningKey; ep: string; seq: number; at: number; p0: number; fetchedAt: number; hk: Uint8Array; hkx: Uint8Array };
-type Fallback = { reason: RefreshFallbackReason; sid?: string };
+type Fallback = { reason: GetSessionFallbackReason; sid?: string };
 /** What a `/token` request carried (check 1): its session token and transport, and whether it sent a grant itself. */
 type Carried = { token: string | null; kind: "bearer" | "cookie" | null; grant: boolean };
 type Filter = { ep: string; kid: string; from: number; to: number; bits: Uint8Array };
@@ -219,17 +222,46 @@ export class RefreshPath {
     return this.#o.settings.feedMaxAgeMs;
   }
 
-  /** Forwards an auth request to the Auth DO: `/token` (GET) first tries the Worker (§2.3). */
+  /**
+   * Forwards an auth request to the Auth DO: `GET /token` first tries the Worker (§2.3), and so does `GET /get-session`
+   * with no query string when the app's static settings allow it (get-session-worker.md G1, G5). A `/get-session` the
+   * Worker can never serve is one plain DO call with no admission (M3): the path off, a `POST`, a query string, no
+   * static issuer, an API key request (one of the api-key plugin's headers, or any request when it has a
+   * `customAPIKeyGetter`: its session has no grant, R8).
+   */
   async send(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined, plan: unknown): Promise<Response> {
-    const path = new URL(request.url).pathname;
-    const route = path.startsWith(this.#o.basePath) ? path.slice(this.#o.basePath.length) : path;
-    if (request.method !== "GET" || route !== "/token") return this.answer(await this.#o.stub(env).handle(request, plan, { refresh: false }), request, env);
+    const url = new URL(request.url);
+    const route = url.pathname.startsWith(this.#o.basePath) ? url.pathname.slice(this.#o.basePath.length) : url.pathname;
+    const gs = route === "/get-session";
+    const s = this.#o.settings;
+    const never: GetSessionFallbackReason | null = !gs
+      ? null
+      : !s.getSession?.on
+        ? "off"
+        : request.method !== "GET"
+          ? "method"
+          : url.search !== ""
+            ? "query"
+            : !this.#o.issuer(env)
+              ? "no-issuer"
+              : s.apiKeyCustomGetter || s.apiKeyHeaders.some((h) => request.headers.has(h))
+                ? "api-key"
+                : null;
+    if (never) {
+      this.stats.getSessionFallbacks[never]++;
+      const why = s.getSession?.why;
+      if (never === "off" && why) this.#logOnce("get-session-off", `ember: auth refresh mode "worker": the Worker does not answer /get-session (${why}): every /get-session takes the Auth DO`);
+      if (never === "no-issuer") this.#logOnce("get-session-no-issuer", 'ember: auth refresh mode "worker" needs a static issuer (EMBER_AUTH_URL or a string baseURL): every /get-session takes the Auth DO');
+      if (never === "api-key" && s.apiKeyCustomGetter) this.#logOnce("get-session-api-key", 'ember: auth refresh mode "worker": the api-key plugin has a customAPIKeyGetter, so the Worker cannot tell an API key request: every /get-session takes the Auth DO');
+    }
+    if (never || request.method !== "GET" || (route !== "/token" && !gs)) return this.answer(await this.#o.stub(env).handle(request, plan, { refresh: false }), request, env);
     let fb: Fallback;
     const carried: Carried = { token: null, kind: null, grant: request.headers.has(GRANT_HEADER) };
     try {
-      const r = await this.#refresh(request, env, ctx, carried);
+      const r = await this.#refresh(request, env, ctx, carried, gs);
       if (r instanceof Response) {
-        this.stats.refreshes++;
+        if (gs) this.stats.getSessions++;
+        else this.stats.refreshes++;
         return r;
       }
       fb = r;
@@ -237,7 +269,8 @@ export class RefreshPath {
       this.#logOnce("error", `ember: auth refresh failed in the Worker (DO path): ${e instanceof Error ? e.message : String(e)}`);
       fb = { reason: "error" };
     }
-    this.stats.refreshFallbacks[fb.reason]++;
+    if (gs) this.stats.getSessionFallbacks[fb.reason]++;
+    else this.stats.refreshFallbacks[fb.reason as RefreshFallbackReason]++;
     const prev = request.headers.get(GRANT_HEADER);
     const opts = { refresh: true, ...(prev && prev !== "none" && prev.length <= 8192 ? { prev } : {}) };
     return this.#admit(fb.sid, async () => this.answer(await this.#o.stub(env).handle(request, plan, opts), request, env, carried));
@@ -275,8 +308,8 @@ export class RefreshPath {
       const kc = resetKc ?? (feed && token ? await kcOf(feed.kc, token) : null);
       if (kc && !(await tier.delete(tier.grantKey(kc)))) this.#refuseColoGrant(kc);
     }
-    // A grant goes to the colo cache only from a `/token` answer to a request that sent none (an older SDK, a jar
-    // that drops the grant cookie).
+    // A grant goes to the colo cache only from a `/token` or `/get-session` answer to a request that sent none (an
+    // older SDK, a jar that drops the grant cookie; get-session-worker.md §3.3).
     const feed = this.feed;
     if (tier && feed && !reset && grant && carried && !carried.grant) {
       const c = await who();
@@ -349,8 +382,11 @@ export class RefreshPath {
 
   readonly #refusedColo = new Map<string, number>();
 
-  /** §2.3's checks in order; a `Response` when the Worker mints. */
-  async #refresh(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined, carried: Carried): Promise<Response | Fallback> {
+  /**
+   * §2.3's checks in order; a `Response` when the Worker answers: `/token`'s, or `/get-session`'s (`gs`) from the grant's
+   * body (get-session-worker.md §1.3), on the same decision.
+   */
+  async #refresh(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined, carried: Carried, gs: boolean): Promise<Response | Fallback> {
     const s = this.#o.settings;
     const S = SKEW_MS;
     const header = request.headers.get(GRANT_HEADER);
@@ -382,14 +418,21 @@ export class RefreshPath {
     const cookieGrant = kind === "cookie" && ck ? (jar.get(ck.grant.name) ?? null) : null;
     carried.grant ||= cookieGrant !== null;
     // `session_data` (§2.4, b7): a cookie request's, or one a bearer request carries next to the session cookie. Not
-    // for a session that is not remembered: the DO path sets none on `/token` then (`dont_remember`, b6-n).
+    // for a session that is not remembered: the DO path sets none then (`dont_remember`, b6-n). `/get-session` never
+    // reads the one carried: its answer creates `session_data` from the grant's body (`wantsData`, get-session-worker.md
+    // §1.1), except for a bearer request without the session cookie, as on `/token` (D-b18; Better Auth sets one, §1.3).
+    // A `/token` request that carries none is served from a `"cc"` body too (G10), decided after check 4.
     const cc = s.cookieCache;
     const forget = !!ck && !!(await signedCookie(jar, ck.dontRemember.name, secret));
+    const wantsData = !!cc && !!ck && (kind === "cookie" || jar.has(ck.sessionToken.name)) && !forget;
     let sd: string | null = null;
-    if (cc && ck && (kind === "cookie" || jar.has(ck.sessionToken.name)) && !forget) {
-      sd = chunkedCookie(jar, ck.sessionData.name);
-      if (!sd) return { reason: "cookie-cache-missing" };
-      if (cc.version === null) {
+    let missing = false;
+    if (!gs && wantsData) {
+      sd = chunkedCookie(jar, ck!.sessionData.name);
+      // G10 serves it from a `"cc"` body, which only a DO with Q12 on issues: otherwise b6's decision, at check 1.
+      if (!sd && (cc!.version === null || !s.getSession?.on)) return { reason: "cookie-cache-missing" };
+      if (!sd) missing = true;
+      else if (cc!.version === null) {
         if (kind === "cookie") return { reason: "cookie-cache" };
         sd = null;
       }
@@ -430,7 +473,14 @@ export class RefreshPath {
     const g = opened.payload;
     // 4. Binding.
     if (g.th !== (await hash16(token))) return { reason: "token-mismatch" };
-    const fb = (reason: RefreshFallbackReason): Fallback => ({ reason, sid: g.sid });
+    const fb = (reason: GetSessionFallbackReason): Fallback => ({ reason, sid: g.sid });
+    // The body (get-session-worker.md §2), decided from the MACed payload before any wait: `/get-session` needs one,
+    // and a `"cc"` one when its answer sets `session_data`; so does a `/token` that carries no `session_data` (G10).
+    // Without cookie settings the Worker cannot tell which cookies a request carries (`session_data` to expire, a
+    // session cookie next to a bearer, `dont_remember`): such a `/get-session` with cookies takes the DO.
+    const create = gs ? wantsData : missing;
+    if (gs && (!g.b || !g.bk || (create && g.bk !== "cc") || (!ck && request.headers.has("cookie")))) return fb("no-body");
+    if (missing && (!g.b || g.bk !== "cc")) return fb("cookie-cache-missing");
     // The `session_data` this answer re-issues: its content must be what the DO set with this grant (`cd`). A cookie
     // request's that does not match takes the DO path (`cookie-cache`, class 2); a bearer request's is left alone.
     let reissue: Awaited<ReturnType<typeof decodeSessionData>> = null;
@@ -511,6 +561,9 @@ export class RefreshPath {
     const E = g.seq > P.head ? { head: g.seq, at: g.at } : { head: P.head, at: Math.max(g.at, P.at) };
     if (now - E.at > this.#A) return fb("feed-stale");
     if (!(await this.#cvPasses(g, P, now, feed))) return fb("claims-version");
+    // A claims version without `~b<bv>`: Q12 is off at the Auth DO (a G5 condition only it sees, a plugin's `init`, a
+    // rollback): no body is used, not even one an older grant carries (review A of #364, B2).
+    if ((gs || missing) && !hasBodyVersion(P.cv)) return fb(gs ? "no-body" : "cookie-cache-missing");
     // 8. Invalidations.
     if (cov === "exact") return fb("invalidated");
     if (cov === "spill") return fb("spilled");
@@ -531,22 +584,34 @@ export class RefreshPath {
       k = this.P ? this.#keyCheck(this.P, this.#now()) : { key: null, refetch: false };
       if (!k.key || this.feed !== feed) return fb("no-key");
     }
-    // The checks above may have waited (the claims version, the key): the mint is at a Worker time when P and E are
-    // still within A (§3.5), never decided on an age read before the wait (M1).
+    // The body, opened only now that the grant passed (§2): one that does not open, or whose ids are not the grant's,
+    // is the DO path (never expected: the grant's MAC covers it).
+    let body: GrantBody | null = null;
+    if (gs || missing) {
+      body = await openBody(feed.kb, { sid: g.sid, th: g.th }, g.b!);
+      if (!body || body.s.id !== g.sid || body.s.userId !== g.sub || body.u.id !== g.sub || (create && body.k !== "cc")) return fb(gs ? "no-body" : "cookie-cache-missing");
+    }
+    // The checks above may have waited (the claims version, the key, the body): the mint is at a Worker time when P and
+    // E are still within A (§3.5), never decided on an age read before the wait (M1).
     now = this.#now();
     if (now - P.at > this.#A || now - E.at > this.#A) return fb("feed-stale");
     const key = k.key;
     const jwt = await mintJwt(key, { p: g.p, sub: g.sub, iat, ttl: s.jwtTtlS, issuer });
     const next: GrantPayload = { ...g, seq: E.head, at: E.at, iat };
     const grant = await signGrant(feed.kg, feed.kid, next);
-    const headers = new Headers({ "content-type": "application/json", [SET_GRANT_HEADER]: grant });
-    // The cookie transport (b7): the grant cookie, and `session_data` re-issued with a fresh `maxAge`.
+    // `/get-session`: Better Auth's non-sliding answer (get-session-worker.md §1.3), its JWT plugin's headers included.
+    const headers = new Headers(gs ? { "content-type": "application/json", "cache-control": "no-store", pragma: "no-cache", "set-auth-jwt": jwt, "access-control-expose-headers": "set-auth-jwt" } : { "content-type": "application/json" });
+    headers.set(SET_GRANT_HEADER, grant);
+    // The cookie transport (b7): the grant cookie, and `session_data` re-issued with a fresh `maxAge`, or created from
+    // the body (G3, G10). With the cookie cache off, a `/get-session` expires the `session_data` it carried.
     if (ck && kind === "cookie") this.#grantCookie(headers, ck, grant, next.exp, forget);
-    if (ck && cc && reissue) for (const c of await reissueSessionData(reissue, { strategy: cc.strategy, secret, spec: ck.sessionData, cookies: jar, now: this.#now() })) headers.append("set-cookie", c);
+    const data = body && create ? cacheContentOf(body, token) : reissue;
+    if (ck && cc && data) for (const c of await reissueSessionData(data, { strategy: cc.strategy, secret, spec: ck.sessionData, cookies: jar, now: this.#now() })) headers.append("set-cookie", c);
+    if (gs && ck && !cc) for (const c of cleanSetCookies(ck.sessionData, jar)) headers.append("set-cookie", c);
     // A colo grant is put again only once its point is in the older half of the feed's retention (§2.4): it stays
     // coverable, without a put per refresh.
     if (fromColo && tier && now - g.at > s.feedRetentionMs / 2) await tier.put(tier.grantKey(await kcOf(feed.kc, token)), grant, Math.min(next.conf + s.reconfirmAfterMs, next.exp) - now);
-    return new Response(JSON.stringify({ token: jwt }), { status: 200, headers });
+    return new Response(gs ? sessionAnswerOf(body!, token) : JSON.stringify({ token: jwt }), { status: 200, headers });
   }
 
   /**
@@ -622,7 +687,7 @@ export class RefreshPath {
       // A new grant key (an emergency rotation): everything under the old `Kf` goes. The kid the isolate held is now
       // a strange one, and asking the DO again within A/2 would answer this same key (N2).
       if (this.feed) this.#unknownKidAt = this.#now();
-      this.feed = { kid: imp.grant.kid, kg: imp.grant.keys.grant, kc: imp.grant.keys.cache, kf: imp.grant.keys.feed };
+      this.feed = { kid: imp.grant.kid, kg: imp.grant.keys.grant, kc: imp.grant.keys.cache, kf: imp.grant.keys.feed, kb: imp.grant.keys.body };
       this.P = null;
       this.pages.clear();
       this.filter = null;

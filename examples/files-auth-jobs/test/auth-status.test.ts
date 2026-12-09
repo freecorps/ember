@@ -2,7 +2,16 @@
 // against this app's real runtime and Auth DO on workerd: what `ember keys status` and `ember keys rotate
 // --auth-secret` read. This app runs with the auth secret's generation 0 only, and Worker-side refresh on (#217 b5).
 import { SELF } from "cloudflare:test";
+import { authRefreshOptions } from "@freecorps/ember-auth";
 import { describe, expect, it } from "vitest";
+import { refreshConfig } from "./worker.ts";
+
+/**
+ * The claims version the Auth DO records: claimsVersion 0 with `/get-session`'s output version folded in (#217 Q12,
+ * get-session-worker.md G11), the string `ember deploy` compares.
+ */
+const CV = authRefreshOptions(refreshConfig)!.claimsVersion;
+if (!/^0~b[\w-]{22}$/.test(CV)) throw new Error(`unexpected claims version ${CV}`);
 
 /** When this file started: the Auth DO it reaches boots after. */
 const T0 = Date.now();
@@ -38,12 +47,14 @@ describe("auth key status (admin)", () => {
       ok: true,
       grantKey: "ok",
       wrappedUnder: 0,
-      // claimsVersion 0, never bumped: its record starts at the Auth DO's first boot, in this file.
-      claimsVersion: { cv: "0", cvAt: since, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null, open: false, previousOpen: false },
+      // claimsVersion 0 (with Q12's `~b<bv>`), never bumped: its record starts at the Auth DO's first boot, in this file.
+      claimsVersion: { cv: CV, cvAt: since, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null, open: false, previousOpen: false },
       // No sign-up in this file: no live session, no reconfirmation renewal.
       sessions: 0,
       reconfirmRate: 0,
       beyondSupportedScale: false,
+      // #217 Q12: the Auth DO issues grant bodies (no plugin's init turns it off here).
+      getSession: { on: true },
     });
   });
 

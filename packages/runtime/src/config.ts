@@ -108,6 +108,8 @@ export interface EmberAuthHook {
     sessions?: number;
     reconfirmRate?: number;
     beyondSupportedScale?: boolean;
+    /** #217 Q12: whether the Auth DO issues grant bodies, and why not when its boot turned it off. */
+    getSession?: { on: boolean; why?: string };
   }>;
   /**
    * `GET /api/_ember/keys/rotate-emergency` (`ember keys rotate --jwt --emergency --resume`): the Auth DO's current

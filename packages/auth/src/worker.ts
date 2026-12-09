@@ -69,7 +69,10 @@ import {
   type SigningKeyMemo,
 } from "./refresh/keys.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
-import { refreshSettingsOf, rotationDelayForTests } from "./refresh/test-flag.ts";
+import { refreshOnOf, refreshSettingsOf, rotationDelayForTests } from "./refresh/test-flag.ts";
+import { outputSchemaOf, resolvedGetSessionOffReason, visibleNamesOf } from "./refresh/body-version.ts";
+import { withoutBodyVersion } from "./refresh/body.ts";
+import { MAX_GRANT_COOKIE } from "./refresh/cookie.ts";
 import {
   buildPages,
   dropFeed,
@@ -103,7 +106,8 @@ import { buildSpillFilter } from "./refresh/spill.ts";
 import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
 import { DRIFT_HEADER, kcOf, withoutInternalHeaders } from "./refresh/wire.ts";
 import { emptyRefreshStats, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
-import { answerIdentity, answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
+import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, setSessionData, SKEW_MS, slideOf } from "./refresh/issue.ts";
+import { sessionDataDigest } from "./refresh/cookie.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
 import { apiShard, AUTH_MISROUTED, AUTH_NOT_ROUTABLE, importPlaceKey, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf, type PlaceKey } from "./routing.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
@@ -508,7 +512,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Feed reads run one at a time (the in-memory index), and so does the prune between them. */
     #feedChain: Promise<unknown> = Promise.resolve();
     #prunedAt = -Infinity;
-    #feedKey: { raw: string; kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey } | null = null;
+    #feedKey: { raw: string; kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey; kb: CryptoKey } | null = null;
+    /** Q12 (get-session-worker.md §1.2): the session fields `/get-session`'s body drops, while grants carry a body. */
+    #body: { hidden: ReadonlySet<string> } | null = null;
+    /** Why this DO's boot turned Q12 off although the static settings ask for it (`authStatus().getSession.why`). */
+    #getSessionOff: string | null = null;
     /** The spill filter of `(ep, kid, from, to)`, built once per spill state (§3.3). */
     #filter: { id: string; value: Promise<AuthFeedSpill | null> } | null = null;
     /** Auth shards (§2.1): this object's index among the N, from its name (null: none of them); undefined at N = 1. */
@@ -583,9 +591,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
         routable: (request) => this.#routable(request),
         // Only with the refresh on: an app without `ember.refresh` adds no hook.
-        ...(refreshSettingsOf(settings, config)
-          ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: captureInto } }
-          : {}),
+        ...(refreshOnOf(settings, config) ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: captureInto } } : {}),
         ...(placement ? { shards: placement } : {}),
       });
       jwksTable = jwksNames(this.options);
@@ -624,7 +630,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
-      this.#refresh = refreshSettingsOf(settings, config);
+      this.#refresh = refreshSettingsOf(settings, config, this.options);
+      this.#body = this.#refresh?.getSession ? { hidden: new Set(outputSchemaOf(this.options)[2]) } : null;
+      // Q12 against Better Auth's resolved options (a plugin's `init`): decided in #358's one read (`#tokenServed`),
+      // never here, and the claims version recorded only then (`#bootFeed`).
+      this.#getSessionOff = null;
+      this.#pathsRead = null;
       // §2.6: `/token` hooks run only on DO renewals. Under `ember dev` only: Better Auth runs `hooks.before`/`after` on
       // every path, so most apps with hooks never act on `/token`, and a production log would only be noise.
       const hooks = (config as { hooks?: { before?: unknown; after?: unknown } }).hooks;
@@ -710,9 +721,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (!ddl) throw new Error("the feed's triggers could not be derived from the auth options");
         if (gap || !feedCurrent(sql, ddl)) tx(() => installFeed(sql, ddl, gap));
         if (!readGrantKey(sql)) storeGrantKey(sql, (await newGrantKey(secretConfigOf(this.options))).row);
-        let warnings: string[] = [];
-        tx(() => (warnings = recordClaimsVersion(sql, this.options, r, r.now()).warnings));
-        for (const w of warnings) console.warn(w);
+        // With Q12 on, the claims version waits for the read of Better Auth's resolved options (`#tokenServed`, before
+        // any key, page or grant), which may turn Q12 off and drop the `~b` suffix: recorded here first, it would flip
+        // on every boot (Gitar on #364). Without Q12, as before.
+        if (!r.getSession) this.#recordClaimsVersion(r);
         this.#serving = true;
       } catch (e) {
         console.error(`ember: auth refresh feed (boot) failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -724,6 +736,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           console.error(`ember: auth refresh feed (drop) failed: ${d instanceof Error ? d.message : String(d)}`);
         }
       }
+    }
+
+    /** The claims version record of `r` (§2.6, G11), and its warnings logged. */
+    #recordClaimsVersion(r: NonNullable<ReturnType<typeof refreshSettingsOf>>): void {
+      const sql = this.ctx.storage.sql;
+      let warnings: string[] = [];
+      const visible = r.getSession ? visibleNamesOf(outputSchemaOf(this.options)) : null;
+      this.ctx.storage.transactionSync(() => (warnings = recordClaimsVersion(sql, this.options, r, r.now(), visible).warnings));
+      for (const w of warnings) console.warn(w);
     }
 
     #now(): number {
@@ -738,7 +759,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /** `Kf` of the current grant key (§2.1), derived once per stored key. */
-    async #feed(): Promise<{ kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey }> {
+    async #feed(): Promise<{ kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey; kb: CryptoKey }> {
       const raw = readGrantKey(this.ctx.storage.sql)?.raw;
       if (this.#feedKey && this.#feedKey.raw === raw) return this.#feedKey;
       const { sql, c } = await this.#keyContext();
@@ -751,7 +772,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
       if (!g) throw new Error("auth: no grant key");
       const sub = await grantSubkeys(g.key, settings.project);
-      this.#feedKey = { raw: g.raw, kid: g.kid, kf: sub.feed, kg: sub.grant, kc: sub.cache };
+      this.#feedKey = { raw: g.raw, kid: g.kid, kf: sub.feed, kg: sub.grant, kc: sub.cache, kb: sub.body };
       return this.#feedKey;
     }
 
@@ -982,6 +1003,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** Reports only: an unreadable grant key is counted where something is refused (`grantKeyUnreadable`). */
     async authStatus(): Promise<AuthKeyStatus> {
+      // With Q12 on, the effective state and the claims version come from the read of Better Auth's resolved options:
+      // what `ember deploy` compares against. A read that fails reports what the boot knew.
+      if (this.#refresh?.getSession) await this.#tokenServed().catch(() => undefined);
       const { sql, n, c } = await this.#keyContext();
       const status = await keyStatus(sql, n, c);
       const r = this.#refresh;
@@ -1000,6 +1024,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         sessions: this.#liveCount.n,
         reconfirmRate: rate,
         beyondSupportedScale: rate > SUPPORTED_RECONFIRM_RATE,
+        getSession: r.getSession ? { on: true } : { on: false, ...(this.#getSessionOff ? { why: this.#getSessionOff } : {}) },
       };
     }
 
@@ -1051,17 +1076,38 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * gets a key to mint with and a Worker that built its refresh path takes the DO path (Better Auth's 404), paced as
      * any `RefreshDisabled` answer. A read that fails is retried by the next caller; meanwhile the caller fails as
      * Better Auth's own init does.
+     *
+     * #217 Q12 in the same read (get-session-worker.md G5, Q12 as built, q12-16): when the resolved options disable
+     * `/get-session` (`workerRefreshOffReason`) or give it another output schema than the config's, from which `bv` and
+     * the body's guard were computed, Q12 is off at this DO: no grant body, and the claims version without its `~b<bv>`
+     * suffix, under which no Worker serves a body, not even an older grant's (review A of #364, B2). Then, with Q12 on
+     * in the static settings, the claims version is recorded (`#bootFeed` left it for this read): the same decision on
+     * every boot, so a deploy that changes nothing changes no claims version.
      */
     #tokenServed(): Promise<void> {
       if (!this.#refresh) return Promise.resolve();
       return (this.#pathsRead ??= (async () => {
         const { options } = (await bounded(() => this.auth.$context)) as { options: BetterAuthOptions };
         const off = workerRefreshOffReason(options.disabledPaths, "/token");
-        if (off === null || !this.#refresh) return;
-        console.warn(`ember: auth refresh mode "worker" is off (${off}): every /token goes to Better Auth, which issues no grant`);
-        this.#refresh = null;
-        this.#serving = false;
-        dropFeed(this.ctx.storage.sql, (fn) => this.ctx.storage.transactionSync(fn));
+        if (off !== null && this.#refresh) {
+          console.warn(`ember: auth refresh mode "worker" is off (${off}): every /token goes to Better Auth, which issues no grant`);
+          this.#refresh = null;
+          this.#serving = false;
+          dropFeed(this.ctx.storage.sql, (fn) => this.ctx.storage.transactionSync(fn));
+          return;
+        }
+        const r = this.#refresh;
+        if (!r?.getSession || !this.#serving) return;
+        const why = resolvedGetSessionOffReason(options, this.options);
+        let next = r;
+        if (why) {
+          this.#body = null;
+          next = { ...r, getSession: false, claimsVersion: withoutBodyVersion(r.claimsVersion) };
+          console.warn(`ember: auth refresh mode "worker": the Auth DO issues no /get-session body (${why}): every /get-session takes the Auth DO`);
+        }
+        this.#recordClaimsVersion(next);
+        this.#getSessionOff = why;
+        this.#refresh = next;
       })().catch((e: unknown) => {
         this.#pathsRead = null;
         throw e;
@@ -1083,9 +1129,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       this.#drainSome();
       // §2.2: only with the option (an older Worker never passes it) and only while this DO serves the mode.
       if (typeof opts === "object" && opts !== null && this.#refresh && this.#serving) {
-        // A failed read leaves the mode as it is: the handler below fails the same way (Better Auth's init).
-        await this.#tokenServed().catch(() => undefined);
-        if (this.#refresh && this.#serving) return this.#handleRefresh(request, plan, opts);
+        // A failed read leaves the mode as it is: the handler below fails the same way (Better Auth's init). With Q12 on,
+        // no grant before the read has decided Q12 and recorded the claims version: Better Auth's own handler answers.
+        const read = await this.#tokenServed().then(() => true, () => false);
+        if (this.#refresh && this.#serving && (read || !this.#refresh.getSession)) return this.#handleRefresh(request, plan, opts);
       }
       const response = await bounded(() => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath))));
       // Better Auth's own `<basePath>/jwks` (the Worker's cache could not answer): Better Auth answers it (its hooks and
@@ -1337,7 +1384,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async #grantFor(request: Request, response: Response, route: string, cap: CapturedSession, point: FeedPoint, prev: string | undefined, out: { drift: boolean }): Promise<string | null> {
       const jwt = await answerJwt(route, response);
       if (!jwt) return null;
-      let keys: { kid: string; kg: CryptoKey };
+      let keys: { kid: string; kg: CryptoKey; kb: CryptoKey };
       try {
         keys = await this.#feed();
       } catch (e) {
@@ -1350,7 +1397,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (g) out.drift = await this.#checkDrift(g, cap, th, jwt.p, point);
       // D-b22: a renewal of this session's grant that its age or its slide sent here (check 5 or 6).
       const r = this.#refresh;
-      if (r && route === "/token" && g?.sid === cap.session.id && (point.at - g.conf > r.reconfirmAfterMs || (g.slide !== 0 && g.slide <= point.at + SKEW_MS))) {
+      if (r && (route === "/token" || route === "/get-session") && g?.sid === cap.session.id && (point.at - g.conf > r.reconfirmAfterMs || (g.slide !== 0 && g.slide <= point.at + SKEW_MS))) {
         if (this.#reconfirm.note(this.ctx.storage.sql, point.at) > SUPPORTED_RECONFIRM_RATE && !this.#scaleLogged) {
           this.#scaleLogged = true;
           console.warn(
@@ -1362,7 +1409,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (!pFits(jwt.p)) return null;
       const fresh = request.headers.get(GRANT_HEADER) === "none";
       const secret = ((await this.auth.$context) as { secretConfig: SecretConfig }).secretConfig;
-      const cd = await cookieDigest(setCookieValue(response.headers.getSetCookie(), cap.sessionDataCookie), cap.cookieStrategy, secret);
+      const content = await setSessionData(setCookieValue(response.headers.getSetCookie(), cap.sessionDataCookie), cap.cookieStrategy, secret);
+      const cd = content ? await sessionDataDigest(content) : undefined;
       const payload: GrantPayload = {
         v: 1,
         sid: cap.session.id,
@@ -1379,7 +1427,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         conf: point.at,
         p: jwt.p,
       };
-      return signGrant(keys.kg, keys.kid, payload);
+      const plain = await signGrant(keys.kg, keys.kid, payload);
+      const expected = this.#body ? (route === "/get-session" ? await response.clone().text() : JSON.stringify(cap.out)) : null;
+      const b = this.#body && expected !== null ? await grantBodyFor({ cap, content, hidden: this.#body.hidden, expected, th, kb: keys.kb }) : null;
+      if (!b) return plain;
+      // A body never costs the grant its cookie (get-session-worker.md §1.2): left out past 3,800 bytes.
+      const withBody = await signGrant(keys.kg, keys.kid, { ...payload, b: b.sealed, bk: b.k });
+      return withBody.length <= MAX_GRANT_COOKIE ? withBody : plain;
     }
 
     /**

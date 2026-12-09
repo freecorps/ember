@@ -10,6 +10,8 @@
  */
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
+import { REFRESH_HEADER } from "../src/refresh/issue.ts";
+import type { AuthRpc } from "../src/worker.ts";
 import { ORIGIN, rnd, worker } from "./helpers.ts";
 import { feedAuthOf, feedDefaults, feedSwitch, feedWorkerOf } from "./worker.ts";
 
@@ -215,12 +217,16 @@ describe("Worker refresh and Better Auth's disabledPaths (#358)", () => {
     expect(up.status).toBe(200);
     const sessionCookie = cookieNamed(up.cookies, "acme.session_token")!;
     const session = decodeURIComponent(sessionCookie.slice(sessionCookie.indexOf("=") + 1));
-    // The reviewer's probe: /get-session (never disabled) hands out a grant from the DO path, and this isolate fetched
-    // no key for it (it holds no snapshot: a Worker of the version that adds the plugin starts in a new isolate).
-    const issued = await through(name, BASE, "full", "/get-session", { authorization: `Bearer ${session}` });
-    expect({ status: issued.status, calls: issued.calls }).toEqual({ status: 200, calls: ["handle"] });
-    expect(issued.grant).toMatch(GRANT);
-    const grant = issued.grant!;
+    // The reviewer's probe: /get-session (never disabled) hands out a grant from the DO path, and no isolate fetched a
+    // key for it (a Worker of the version that adds the plugin starts in a new isolate). Asked of the DO as a Worker's
+    // DO call asks (`refresh: true`): through this test's `BASE` Worker, #217 Q12 (on by default in mode "worker", G1)
+    // would take /token's checks first and leave a key in the isolate's refresh path, which the `PLUGIN` Worker below
+    // shares (the same static settings: they cannot see the plugin) as one isolate would, not as a new version's does.
+    const issued = await (stubOf(name) as unknown as AuthRpc).handle(request("/get-session", { authorization: `Bearer ${session}` }), undefined, { refresh: true });
+    expect(issued.status).toBe(200);
+    await issued.text();
+    const grant = issued.headers.get(REFRESH_HEADER)!;
+    expect(grant).toMatch(GRANT);
     expect((await signingKey(name)).ok).toBe(true);
 
     // The deploy that adds the plugin: the config shows no disabledPaths, so the Worker still builds its refresh path.

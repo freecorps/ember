@@ -5,6 +5,7 @@
  */
 import { symmetricDecodeJWT } from "better-auth/crypto";
 import type { CapturedSession } from "../options.ts";
+import { bodyOf, sealBody, sessionAnswerOf, type GrantBody } from "./body.ts";
 import { withoutRegisteredClaims } from "./claims.ts";
 import { parseCookies, sessionDataDigest, signedCookie, type SessionData } from "./cookie.ts";
 import type { SecretConfig } from "./keys.ts";
@@ -105,22 +106,51 @@ export function setCookieValue(setCookies: string[], name: string): string | nul
 }
 
 /**
- * `cd` (§2.1): the first 16 bytes of SHA-256 of the decoded `session_data` content, JSON `[session, user, version]`,
- * which a re-issue with a fresh `maxAge` keeps (b7 checks it against the cookie it re-issues). Compact: the payload is
- * base64url JSON (`{ session: { session, user, updatedAt, version }, expiresAt, signature }`); JWE: decrypted under the
- * secret config Better Auth encrypted it with. Undefined when the answer sets no `session_data` or it does not decode.
+ * The content of the `session_data` an answer set (`{ session, user, updatedAt, version }`), as the Auth DO hashes it
+ * into `cd` and builds a grant's body from it (get-session-worker.md §1.2). Compact: the payload is base64url JSON
+ * (`{ session: <content>, expiresAt, signature }`); JWE: decrypted under the secret config Better Auth encrypted it
+ * with. Null when the answer sets none or it does not decode.
  */
-export async function cookieDigest(value: string | null, strategy: "compact" | "jwe", secret: SecretConfig): Promise<string | undefined> {
-  if (!value) return undefined;
+export async function setSessionData(value: string | null, strategy: "compact" | "jwe", secret: SecretConfig): Promise<SessionData | null> {
+  if (!value) return null;
   try {
     let data: { session?: unknown; user?: unknown; version?: unknown } | null;
     if (strategy === "jwe") data = (await symmetricDecodeJWT(decodeURIComponent(value), secret as never, "better-auth-session")) as typeof data;
     else data = (JSON.parse(new TextDecoder().decode(fromB64url(decodeURIComponent(value)))) as { session?: typeof data }).session ?? null;
-    if (!data || typeof data.session !== "object" || typeof data.user !== "object") return undefined;
-    return await sessionDataDigest(data as SessionData);
+    if (!data || typeof data.session !== "object" || typeof data.user !== "object") return null;
+    return data as SessionData;
   } catch {
-    return undefined;
+    return null;
   }
+}
+
+/**
+ * `cd` (§2.1): the first 16 bytes of SHA-256 of the decoded `session_data` content (`setSessionData`), JSON
+ * `[session, user, version]`, which a re-issue with a fresh `maxAge` keeps (b7 checks it against the cookie it
+ * re-issues). Undefined when the answer sets no `session_data` or it does not decode.
+ */
+export async function cookieDigest(value: string | null, strategy: "compact" | "jwe", secret: SecretConfig): Promise<string | undefined> {
+  const data = await setSessionData(value, strategy, secret);
+  return data ? sessionDataDigest(data) : undefined;
+}
+
+/**
+ * The grant's body (get-session-worker.md §1.2): from the `session_data` content the answer set (`"cc"`), else from
+ * the session it answered with (`"out"`), sealed under `Kb` for `(sid, th)`. None unless the body answers exactly what
+ * Better Auth did (`expected`): `/get-session`'s own bytes, or on `/token` the session `getSessionFromCtx` resolved,
+ * as `/get-session` would output it (`cap.out`).
+ */
+export async function grantBodyFor(o: {
+  cap: CapturedSession;
+  content: SessionData | null;
+  hidden: ReadonlySet<string>;
+  expected: string;
+  th: string;
+  kb: CryptoKey;
+}): Promise<{ sealed: string; k: GrantBody["k"] } | null> {
+  const body = o.content ? bodyOf({ content: o.content, hidden: o.hidden }) : bodyOf({ out: o.cap.out });
+  if (!body || sessionAnswerOf(body, o.cap.session.token) !== o.expected) return null;
+  return { sealed: await sealBody(o.kb, { sid: o.cap.session.id, th: o.th }, body), k: body.k };
 }
 
 /** The claim names whose values differ between two payloads (JSON-compared), sorted (§2.5). */

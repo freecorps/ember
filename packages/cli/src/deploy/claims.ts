@@ -5,9 +5,44 @@ import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 
 /**
  * What `authRefreshOptions` of `@freecorps/ember-auth` answers for the config being deployed: `claimsRollout` in
- * milliseconds (or "auto").
+ * milliseconds (or "auto"); `getSession` and `ignoreColumns` from an auth package with #217 Q12.
  */
-export type RefreshDeployOptions = { claimsVersion: string; claimsRollout: number | "auto" };
+export type RefreshDeployOptions = {
+  claimsVersion: string;
+  claimsRollout: number | "auto";
+  getSession?: { on: boolean; why?: string; hooks?: string[] };
+  ignoreColumns?: { user?: string[]; session?: string[] };
+};
+
+/**
+ * The `~b<bv>` suffix Q12 folds into the claims version (docs/design/get-session-worker.md G11): `bv` is 22 base64url
+ * characters, then the Auth DO's epoch when it has one (`.<epoch>`: Q12 back on retired older bodies, D-70).
+ */
+const BODY_VERSION = /~b[A-Za-z0-9_-]{22}(?:\.[1-9]\d*)?$/;
+/** The DO's cv without its epoch: what the config computes. */
+const withoutEpoch = (cv: string) => cv.replace(/(~b[A-Za-z0-9_-]{22})\.[1-9]\d*$/, "$1");
+const withoutBodyVersion = (cv: string) => cv.replace(BODY_VERSION, "");
+const hasBodyVersion = (cv: string) => BODY_VERSION.test(cv);
+
+/**
+ * What `ember deploy` prints of `/get-session` for every deploy in mode "worker" (docs/design/get-session-worker.md G8,
+ * §4): served by the Worker or not and why, the app hooks an opt-in skips, and the columns that stay stale in its answer.
+ */
+export function getSessionLines(refresh: RefreshDeployOptions): string[] {
+  const g = refresh.getSession;
+  if (!g) return [];
+  if (!g.on) return [`auth /get-session: answered by the Auth DO, one call each (${g.why ?? "off"})`];
+  const out = [
+    g.hooks?.length
+      ? `auth /get-session: served in the Worker; the app's ${g.hooks.join(" and ")} run only on the Auth DO's answers of /get-session (ember.refresh.getSession: true)`
+      : "auth /get-session: served in the Worker",
+  ];
+  const cols = [...(refresh.ignoreColumns?.user ?? []).map((c) => `user.${c}`), ...(refresh.ignoreColumns?.session ?? []).map((c) => `session.${c}`)];
+  if (cols.length) {
+    out.push(`auth /get-session: ignoreColumns ${cols.join(", ")} can be stale in its answer up to reconfirmAfter (docs/design/get-session-worker.md §3.2)`);
+  }
+  return out;
+}
 
 /** Renewals per second a bump may add (D-b19), as the DO's `ROLLOUT_RATE`. */
 const ROLLOUT_RATE = 150;
@@ -18,6 +53,8 @@ type Status = {
   sessions?: unknown;
   reconfirmRate?: unknown;
   beyondSupportedScale?: unknown;
+  /** #217 Q12: the Auth DO's effective `/get-session` state (an older one reports none). */
+  getSession?: { on?: unknown; why?: unknown };
 };
 
 /** The lines `ember deploy` prints: a claimsRollout too short for the live sessions, a third bump, D-b22's scale. */
@@ -33,21 +70,48 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
   }
   const out: string[] = [];
   const cv = body.claimsVersion?.cv;
+  // Q12 asked for, but the deployed Auth DO's boot turns it off (Better Auth's resolved options, a plugin's `init`,
+  // which the build cannot see): the DO records its claims version without the `~b` suffix on every boot, so that is
+  // what this config gives too. Compared with the suffix, every deploy would read as "turned on" (Gitar on #364).
+  const g = body.getSession;
+  const doOff = o.refresh.getSession?.on !== false && hasBodyVersion(o.refresh.claimsVersion) && g?.on === false && typeof g.why === "string" ? g.why : null;
+  if (doOff) {
+    out.push(
+      `auth /get-session: Q12 requested; the Auth DO turns it off: ${doOff}. Every /get-session takes the Auth DO, one call each; ` +
+        "if this deploy removes the cause, the Auth DO turns it on at its boot (docs/design/get-session-worker.md, Q12 as built, q12-16)",
+    );
+  }
+  const expected = doOff ? withoutBodyVersion(o.refresh.claimsVersion) : o.refresh.claimsVersion;
   // An older auth package or a DO that does not serve the mode yet reports no record: nothing to compare. An unchanged
   // version makes no new one: no rollout to size and no third version, so `previousOpen` matters only for a bump.
-  if (typeof cv === "string" && cv !== o.refresh.claimsVersion) {
+  if (typeof cv === "string" && withoutEpoch(cv) !== expected) {
     const n = typeof body.sessions === "number" ? body.sessions : null;
     // Both sides in ms: claimsRollout against ceil(n · 1000 / ROLLOUT_RATE), the time n live sessions take at that rate.
     const w = o.refresh.claimsRollout;
-    if (w !== "auto" && n !== null && w < Math.ceil((n * 1000) / ROLLOUT_RATE)) {
+    // Q12 turned on or off adds or drops only the `~b` suffix: the Auth DO takes no rollout for it (W null, G11).
+    const toggled = withoutBodyVersion(cv) === withoutBodyVersion(expected) && hasBodyVersion(cv) !== hasBodyVersion(expected);
+    if (toggled && hasBodyVersion(cv)) {
+      out.push(`auth claimsVersion ${cv} → ${expected}: /get-session served in the Worker turned off, no rollout (grants renew at their reconfirmation)`);
+    } else if (toggled) {
       out.push(
-        `warning: auth claimsVersion ${cv} → ${o.refresh.claimsVersion} with claimsRollout ${w} ms: ${n} live sessions renew at the Auth DO within it, ` +
+        `auth claimsVersion ${cv} → ${expected}: /get-session served in the Worker turned on, no rollout (grants renew at their reconfirmation), ` +
+          "unless it was last on within reconfirmAfter: then every grant renews at the Auth DO at once, so no body from before is served (docs/design/get-session-worker.md, Q12 as built, q12-2)",
+      );
+    } else if (hasBodyVersion(cv) && hasBodyVersion(expected) && withoutBodyVersion(cv) === withoutBodyVersion(expected)) {
+      out.push(
+        `auth claimsVersion ${cv} → ${expected}: /get-session's output changed; if it hides a field, every grant renews at the Auth DO at once, ` +
+          "not spread (docs/design/get-session-worker.md G11): ship such a change off-peak",
+      );
+    }
+    if (!toggled && w !== "auto" && n !== null && w < Math.ceil((n * 1000) / ROLLOUT_RATE)) {
+      out.push(
+        `warning: auth claimsVersion ${cv} → ${expected} with claimsRollout ${w} ms: ${n} live sessions renew at the Auth DO within it, ` +
           `more than ${ROLLOUT_RATE}/s on top of the steady load (docs/design/auth-refresh.md §6.3); "auto" spreads them at ${ROLLOUT_RATE}/s`,
       );
     }
     if (body.claimsVersion?.previousOpen === true) {
       out.push(
-        `warning: auth claimsVersion ${cv} → ${o.refresh.claimsVersion} while the rollout before ${cv} is still open: the grants still on the oldest ` +
+        `warning: auth claimsVersion ${cv} → ${expected} while the rollout before ${cv} is still open: the grants still on the oldest ` +
           "version whose turn has not come renew at the Auth DO at once (docs/design/auth-refresh.md §2.6)",
       );
     }

@@ -215,7 +215,7 @@ jobs:
         include:
           - { name: auth, run: "bun run --cwd packages/auth test:auth && bun run --cwd packages/auth test:node" }
           - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins" }
-          # The refresh model check (docs/design/auth-refresh.md §8): Node, pure state machines, all six jobs (each under 2 minutes) and every seeded bug.
+          # The refresh model check (docs/design/auth-refresh.md §8): Node, pure state machines, all seven jobs (each under 2 minutes) and every seeded bug.
           - { name: auth model, run: "bun run --cwd packages/auth test:model" }
     steps:
       - uses: actions/checkout@v7

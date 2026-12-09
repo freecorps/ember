@@ -174,6 +174,15 @@ export const FALLBACK_REASONS = [
 ] as const;
 export type RefreshFallbackReason = (typeof FALLBACK_REASONS)[number];
 
+/**
+ * Why a `/get-session` took the Auth DO (docs/design/get-session-worker.md §2): `/token`'s reasons (never the two
+ * `cookie-cache` ones), `no-body`, and the requests the Worker never serves, which take no admission: the path off for
+ * the app (`off`), a `POST` (`method`), a query string (`query`), an api-key request or app (`api-key`) and no static
+ * issuer (`no-issuer`; review A of #364, M1).
+ */
+export const GET_SESSION_FALLBACK_REASONS = [...FALLBACK_REASONS, "no-body", "off", "method", "query"] as const;
+export type GetSessionFallbackReason = (typeof GET_SESSION_FALLBACK_REASONS)[number];
+
 /** `EmberAuth.workerStats()`' refresh counters (§11 row 9), per isolate. */
 export interface RefreshWorkerStats {
   /** `/token` answers the Worker minted. */
@@ -185,6 +194,9 @@ export interface RefreshWorkerStats {
   admissionHeld: number;
   /** DO renewals whose claims drift check found a difference (§2.5, b3-7). */
   claimsDrift: number;
+  /** `/get-session` answers the Worker served (get-session-worker.md, Q12), and those it sent to the Auth DO, by reason. */
+  getSessions: number;
+  getSessionFallbacks: Record<GetSessionFallbackReason, number>;
 }
 
 export const emptyRefreshStats = (): RefreshWorkerStats => ({
@@ -193,4 +205,6 @@ export const emptyRefreshStats = (): RefreshWorkerStats => ({
   feedReads: { do: 0, colo: 0 },
   admissionHeld: 0,
   claimsDrift: 0,
+  getSessions: 0,
+  getSessionFallbacks: Object.fromEntries(GET_SESSION_FALLBACK_REASONS.map((r) => [r, 0])) as Record<GetSessionFallbackReason, number>,
 });

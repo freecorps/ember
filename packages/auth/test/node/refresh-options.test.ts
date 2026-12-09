@@ -91,6 +91,7 @@ describe("static settings (§11 row 2)", () => {
       feedRetentionMs: 3_600_000,
       cookie: {},
       cookieCache: { maxAge: 300, strategy: "compact", version: "1" },
+      getSession: { on: true },
     });
     expect(authStaticSettings(defineAuth({ plugins: [bearer({ requireSignature: true })], ember: { refresh: { mode: "worker" } } })).refresh?.requireSignature).toBe(true);
   });
@@ -149,10 +150,14 @@ describe("static settings (§11 row 2)", () => {
 
   it("cookieCache.version folds into cv (b7): a string other than the default is `<claimsVersion>:<version>`", () => {
     const cv = (cookieCache?: Record<string, unknown>) => authRefreshOptions(defineAuth({ ...(cookieCache ? { session: { cookieCache } } : {}), ember: { refresh: { mode: "worker", claimsVersion: 3 } } } as never))!.claimsVersion;
-    expect(cv()).toBe("3");
-    expect(cv({ enabled: true, version: "1" })).toBe("3");
+    // `~b<bv>`: the default output schema's version, folded while the Worker serves `/get-session` (get-session-worker.md
+    // §1.2). A golden value: it changes the deployed cv of every app on the default schema. A function version turns
+    // `/get-session` off (G5), so no suffix.
+    const B = "~bYoA6oIjsKXZB3fcuH2kjvQ";
+    expect(cv()).toBe(`3${B}`);
+    expect(cv({ enabled: true, version: "1" })).toBe(`3${B}`);
     expect(cv({ enabled: true, version: () => "2" })).toBe("3");
-    expect(cv({ enabled: true, version: "2" })).toBe("3:2");
+    expect(cv({ enabled: true, version: "2" })).toBe(`3:2${B}`);
     // Anything else Better Auth would read as "1": refused in mode "worker", never ignored; mode "do" is unchanged.
     expect(() => cv({ enabled: true, version: 2 })).toThrow('defineAuth: session.cookieCache.version must be a string or a function (Better Auth reads anything else as "1"), got number');
     expect(() => defineAuth({ session: { cookieCache: { enabled: true, version: 2 } }, ember: { refresh: { mode: "do" } } } as never)).not.toThrow();
@@ -185,6 +190,12 @@ describe("static settings (§11 row 2)", () => {
 
   it("authRefreshOptions: what ember deploy compares with the deployed Auth DO", () => {
     expect(authRefreshOptions(defineAuth({}))).toBeNull();
-    expect(authRefreshOptions(defineAuth({ ember: { refresh: { mode: "worker", claimsVersion: 2, claimsRollout: "1h" } } }))).toEqual({ claimsVersion: "2", claimsRollout: 3_600_000 });
+    expect(authRefreshOptions(defineAuth({ ember: { refresh: { mode: "worker", claimsVersion: 2, claimsRollout: "1h" } } }))).toEqual({ claimsVersion: "2~bYoA6oIjsKXZB3fcuH2kjvQ", claimsRollout: 3_600_000, getSession: { on: true }, ignoreColumns: {} });
+    expect(authRefreshOptions(defineAuth({ ember: { refresh: { mode: "worker", claimsVersion: 2, claimsRollout: "1h", getSession: false } } }))).toEqual({
+      claimsVersion: "2",
+      claimsRollout: 3_600_000,
+      getSession: { on: false, why: "ember.refresh.getSession is false" },
+      ignoreColumns: {},
+    });
   });
 });

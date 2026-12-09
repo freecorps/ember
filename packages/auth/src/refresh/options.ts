@@ -23,6 +23,12 @@ export type RefreshSettings = {
   claimsRollout?: AuthDuration | "auto";
   /** Columns no claim reads and the app writes often: writing them invalidates no grant (§2.6). */
   ignoreColumns?: { user?: string[]; session?: string[] };
+  /**
+   * Whether the Worker also answers `GET /get-session` from the grant (docs/design/get-session-worker.md G8): unset,
+   * on unless the app has `hooks.before`/`hooks.after`; `true`, on even then (the hooks need not run on the answers the
+   * Worker serves); `false`, off (`/get-session` stays an exact read at the Auth DO). Only in mode `"worker"`.
+   */
+  getSession?: boolean;
 };
 
 // Better Auth's `utils/time.mjs`, constant for constant: the result is `Math.round(n * unitMs / 1000)`, and rounding
@@ -92,6 +98,7 @@ export interface RefreshOptions {
   claimsVersion: string;
   claimsRollout: number | "auto";
   ignoreColumns: { user?: string[]; session?: string[] };
+  getSession?: boolean;
 }
 
 /**
@@ -134,13 +141,15 @@ export function refreshOptionsOf(ember: { refresh?: unknown; jwtTtl?: unknown } 
       ignoreColumns[t as "user" | "session"] = [...(cols as string[])];
     }
   }
+  if (o.getSession !== undefined && typeof o.getSession !== "boolean") bad(".getSession must be true or false");
+  if (o.getSession !== undefined && o.mode !== "worker") bad('.getSession needs mode "worker" (only the Worker refresh serves /get-session)');
   if (o.mode === "worker") {
     // A number is an absolute `exp` to Better Auth (§2.6); a Worker token is born up to A + S + 1 s old (§5).
     const ttl = jwtTtlSeconds(ember?.jwtTtl);
     if (ttl === null) bad(' mode "worker" needs ember.jwtTtl as a string duration, like "5m" (Better Auth reads a number as an absolute expiry)');
     if (ttl! * 1000 < 4 * (feedMaxAgeMs + 2_000)) bad(` mode "worker" needs ember.jwtTtl of at least 4 × (feedMaxAge + 2 s), ${(4 * (feedMaxAgeMs + 2_000)) / 1000} s`);
   }
-  return { mode: o.mode as "do" | "worker", feedMaxAgeMs, reconfirmAfterMs, feedRetentionMs, claimsVersion: String(cv), claimsRollout, ignoreColumns };
+  return { mode: o.mode as "do" | "worker", feedMaxAgeMs, reconfirmAfterMs, feedRetentionMs, claimsVersion: String(cv), claimsRollout, ignoreColumns, ...(o.getSession !== undefined ? { getSession: o.getSession as boolean } : {}) };
 }
 
 /**
@@ -159,4 +168,4 @@ export function claimsVersionOf(claimsVersion: string, config: unknown, who = "a
   return typeof v === "string" && v !== "1" ? `${claimsVersion}:${v}` : claimsVersion;
 }
 
-const REFRESH_KEYS = new Set(["mode", "feedMaxAge", "reconfirmAfter", "feedRetention", "claimsVersion", "claimsRollout", "ignoreColumns"]);
+const REFRESH_KEYS = new Set(["mode", "feedMaxAge", "reconfirmAfter", "feedRetention", "claimsVersion", "claimsRollout", "ignoreColumns", "getSession"]);

@@ -31,6 +31,15 @@ export interface GrantPayload {
   conf: number;
   /** The JWT payload the DO signed, minus registered claims (§2.6). */
   p: Record<string, unknown>;
+  /**
+   * The session and user rows of the answer that issued it, encrypted (`body.ts`, get-session-worker.md §1.2), and `bk`,
+   * its kind in the clear: what the Worker answers `/get-session` with. Absent from a DO without Q12, and when the grant
+   * with it would not fit in its cookie. A Worker refresh carries both unchanged. The DO sets both or neither; the
+   * parse here does not tie them (a signed payload with one of them is still a valid grant for `/token`): the Worker
+   * path uses a body only with both, and `b`'s own sealed `k` decides the kind (`bk` is a hint for the routing).
+   */
+  b?: string;
+  bk?: "cc" | "out";
 }
 
 const PREFIX = "eg1";
@@ -78,6 +87,8 @@ function asPayload(v: unknown): GrantPayload | null {
     isStr(g.sub) &&
     isStr(g.th) &&
     (g.cd === undefined || isStr(g.cd)) &&
+    (g.b === undefined || isStr(g.b)) &&
+    (g.bk === undefined || g.bk === "cc" || g.bk === "out") &&
     isStr(g.cv) &&
     isStr(g.ep) &&
     [g.seq, g.at, g.iat, g.exp, g.slide, g.conf].every(isInt) &&

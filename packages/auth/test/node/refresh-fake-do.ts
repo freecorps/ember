@@ -29,6 +29,9 @@ export function gate<T>() {
   return { p, resolve, reject };
 }
 
+/** The fake DO's claims version: `"0"` with an output schema's version (22 base64url characters). */
+export const CV0 = `0~b${"A".repeat(22)}`;
+
 export class FakeAuth implements RefreshStub {
   rows: Array<[number, string]> = [];
   head = 0;
@@ -36,7 +39,8 @@ export class FakeAuth implements RefreshStub {
   /** `[from, floor)` folded, with the keys the filter holds; null: nothing folded. */
   spill: { from: number; keys: string[] } | null = null;
   ep = "ep1";
-  cv: ClaimsVersionRecord = { cv: "0", cvAt: 0, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null };
+  /** With `~b<bv>` (Q12 on at this DO, get-session-worker.md G11): a test of Q12 off at the DO sets one without. */
+  cv: ClaimsVersionRecord = { cv: CV0, cvAt: 0, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null };
   grantKey = { kid: "g1", key: b64url(crypto.getRandomValues(new Uint8Array(32))) };
   jwt!: { kid: string; jwk: JWK; pub: JWK };
   /** DO clock = test clock + skew. */

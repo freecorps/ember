@@ -10,8 +10,10 @@ import { resolveAuthOptions } from "./options.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf } from "./hidden.ts";
 import { feedDDL } from "./refresh/feed.ts";
 import { betterAuthPath, disabledPathsOf, workerRefreshOffReason } from "./disabled-paths.ts";
-import { claimsVersionOf, refreshOptionsOf } from "./refresh/options.ts";
+import { getSessionStaticOf, type GetSessionStatic } from "./refresh/get-session-static.ts";
+import { refreshOptionsOf } from "./refresh/options.ts";
 import { DEFAULT_BASE_PATH } from "./types.ts";
+import { refreshSettingsOf } from "./refresh/test-flag.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
 
 export const AUTH_TABLE_PREFIX = "auth:";
@@ -103,15 +105,35 @@ export const codegenOptions = (config: EmberAuthConfig | EmberAuthFactory | Bett
   // The function form is called with an empty env: the tables must not depend on the environment.
   resolveAuthOptions(resolveAuthConfig(config, {}), { project: o.project ?? "ember" });
 
+/** What `ember deploy` reads of `ember.refresh` (`authRefreshOptions`). */
+export type AuthRefreshDeployOptions = {
+  claimsVersion: string;
+  claimsRollout: number | "auto";
+  /** Whether the Worker answers `/get-session` (G5, G8, #217 Q12), why not, and the app hooks an opt-in skips. */
+  getSession: GetSessionStatic;
+  /** `ember.refresh.ignoreColumns`: stale up to `reconfirmAfter` in `/get-session`'s answer too while Q12 is on (§3.2). */
+  ignoreColumns: { user?: string[]; session?: string[] };
+};
+
 /**
  * `ember.refresh`'s claims version and rollout window as `ember deploy` compares them with the deployed Auth DO's
- * (`GET /api/_ember/auth/status`, §2.6); null unless the mode is `"worker"`, and null when `disabledPaths` turns it off
- * (#358: the Auth DO then serves no feed).
+ * (`GET /api/_ember/auth/status`, §2.6), and the `/get-session` state it prints (docs/design/get-session-worker.md
+ * G8, §4); null unless the mode is `"worker"`, and null when `disabledPaths` turns it off (#358: the Auth DO then
+ * serves no feed).
  */
-export function authRefreshOptions(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions): { claimsVersion: string; claimsRollout: number | "auto" } | null {
+export function authRefreshOptions(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions): AuthRefreshDeployOptions | null {
   const resolved = resolveAuthConfig(config, {});
   const r = refreshOptionsOf((resolved as { ember?: { refresh?: unknown; jwtTtl?: unknown } }).ember, "auth");
-  return r?.mode === "worker" && workerRefreshOffReason((resolved as { disabledPaths?: unknown }).disabledPaths, "/token") === null ? { claimsVersion: claimsVersionOf(r.claimsVersion, resolved), claimsRollout: r.claimsRollout } : null;
+  if (r?.mode !== "worker" || workerRefreshOffReason((resolved as { disabledPaths?: unknown }).disabledPaths, "/token") !== null) return null;
+  // The Auth DO's own computation (`refreshSettingsOf`): with `/get-session` served by the Worker, `bv` folded in (Q12).
+  const settings = refreshSettingsOf({}, resolved);
+  if (!settings) throw new Error('auth: ember.refresh says mode "worker", but the Auth DO would not run it (refreshSettingsOf); please report this');
+  return {
+    claimsVersion: settings.claimsVersion,
+    claimsRollout: r.claimsRollout,
+    getSession: getSessionStaticOf(resolved),
+    ignoreColumns: r.ignoreColumns,
+  };
 }
 
 /** The line `ember dev`/`ember deploy` print when `disabledPaths` turns the Worker refresh off (`reason`: `workerRefreshOffReason`). */

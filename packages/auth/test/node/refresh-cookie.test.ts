@@ -17,7 +17,7 @@ import { resolveAuthOptions, strictSessionRequest } from "../../src/options.ts";
 import { authCookiesOf, chunkSetCookies, decodeSessionData, parseCookies, serializeCookie, signedCookie } from "../../src/refresh/cookie.ts";
 import { cookieDigest, setCookieValue } from "../../src/refresh/issue.ts";
 import type { AuthRefreshCookieSettings, AuthRefreshStaticSettings } from "../../src/settings.ts";
-import { A, FakeAuth, ISSUER, makePath, PROJECT, refresh, SECRET, type Clock } from "./refresh-fake-do.ts";
+import { A, CV0, FakeAuth, ISSUER, makePath, PROJECT, refresh, SECRET, type Clock } from "./refresh-fake-do.ts";
 
 type Strategy = "compact" | "jwe";
 const pairs = (setCookies: string[]) => setCookies.map((c) => c.split(";")[0]!);
@@ -300,8 +300,16 @@ describe("the Worker's cookie transport (b7)", () => {
     fake.answerHeaders = async () => [["x-ember-refresh", grant], ...a.set.filter((c) => c.startsWith(ba.names.sessionData.name)).map((c) => ["set-cookie", c] as [string, string])];
     const jar = new Map(a.jar);
     jar.delete(ba.names.sessionData.name);
+    // Q12 off (these settings have no `getSession`): b6's decision at check 1, before any grant or key (review A of #364,
+    // m3). With Q12 on, G10 decides it after check 4: a request without any grant is `no-grant`, one whose grant carries
+    // no `"cc"` body `cookie-cache-missing`.
+    const gsPath = makePath(fake, clock, { cache: () => null, settings: { ...settingsOf({ maxAge: 300, strategy: "compact", version: "1" }), getSession: { on: true } } });
+    expect(await refresh(gsPath, req(header(jar)))).toMatchObject({ minted: false, reason: "no-grant" });
+    expect(await refresh(gsPath, req(header(new Map([...jar, [GRANT, encodeURIComponent(grant)]]))))).toMatchObject({ minted: false, reason: "cookie-cache-missing" });
+    const calls = fake.calls.signingKey;
     const first = await refresh(path, req(header(jar)));
     expect(first).toMatchObject({ minted: false, reason: "cookie-cache-missing" });
+    expect(fake.calls.signingKey, "decided at check 1: no key fetch").toBe(calls);
     expect(path.stats.refreshFallbacks["cookie-cache-missing"]).toBe(1);
     // The DO answer carried the grant: the grant cookie goes with it, for a cookie request.
     const r = await path.send(req(header(jar)), {}, undefined, undefined);
@@ -439,7 +447,7 @@ describe("the Worker's cookie transport (b7)", () => {
     const ba = await realAuth();
     const a = await ba.session("a@example.com");
     const g = await fake.grant(a.token, { cd: a.cd });
-    fake.cv = { cv: "0:2", cvAt: clock.t - 1, cvW: 3_600_000, cv1: "0", cvAt1: 0, cvW1: 0, cv2: null };
+    fake.cv = { cv: "0:2", cvAt: clock.t - 1, cvW: 3_600_000, cv1: CV0, cvAt1: 0, cvW1: 0, cv2: null };
     const path = pathOf({ maxAge: 300, strategy: "compact", version: "2" });
     // A bearer request: its grant's turn has not come, so the Worker serves it; the old session_data it carries does
     // not decode under "2" and is left alone (never re-issued, never a fallback), as for any cd mismatch.

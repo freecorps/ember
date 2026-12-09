@@ -93,6 +93,11 @@ export interface CapturedSession {
   /** The cookie-cache cookie's name (`session_data`, with its secure prefix), and its strategy. */
   sessionDataCookie: string;
   cookieStrategy: "compact" | "jwe";
+  /**
+   * The session and user Better Auth answered with, as `/get-session` outputs them (`returned: false` fields dropped),
+   * JSON round-tripped: the grant's `"out"` body, and what any body must reproduce (get-session-worker.md §1.2).
+   */
+  out: { session: unknown; user: unknown };
 }
 
 export { RATE_LIMIT_IP_HEADERS };
@@ -220,6 +225,21 @@ function emberSessionPlugin(capture?: SessionCapture): BetterAuthPlugin {
 
 type HookCtx = Parameters<Parameters<typeof createAuthMiddleware>[0]>[0];
 
+/**
+ * `{ session, user }` of a session value, as plain JSON (dates as ISO strings), or null. A value JSON cannot carry (a
+ * BigInt, a cycle) cannot be Better Auth's answer either (`ctx.json` serializes it the same way), so null here only
+ * means "no body": the grant goes without `b`, and `/get-session` takes the DO path, which answers as Better Auth does.
+ */
+const outOf = (v: unknown): CapturedSession["out"] | null => {
+  const o = v as { session?: unknown; user?: unknown } | null | undefined;
+  if (!o || typeof o.session !== "object" || o.session === null || typeof o.user !== "object" || o.user === null) return null;
+  try {
+    return JSON.parse(JSON.stringify({ session: o.session, user: o.user })) as CapturedSession["out"];
+  } catch {
+    return null;
+  }
+};
+
 const sessionRow = (v: unknown): CapturedSession["session"] | null => {
   const s = (v as { session?: Record<string, unknown> } | null | undefined)?.session;
   if (!s || typeof s.id !== "string" || typeof s.token !== "string" || typeof s.userId !== "string") return null;
@@ -242,8 +262,10 @@ async function captureHook(ctx: HookCtx, capture: SessionCapture): Promise<void>
     authCookies: { sessionData: { name: string }; dontRememberToken: { name: string } };
     secret: string;
   };
-  const session = (ctx.path === "/get-session" ? sessionRow(c.returned) : null) ?? sessionRow(c.session);
+  const fromAnswer = ctx.path === "/get-session" && sessionRow(c.returned) !== null;
+  const session = fromAnswer ? sessionRow(c.returned) : sessionRow(c.session);
   if (!session) return;
+  const out = outOf(fromAnswer ? c.returned : c.session) ?? { session: null, user: null };
   const dontRememberMe = await ctx.getSignedCookie(c.authCookies.dontRememberToken.name, c.secret).catch(() => null);
   const o = c.options.session as { disableSessionRefresh?: boolean; deferSessionRefresh?: boolean; cookieCache?: { strategy?: string } } | undefined;
   capture.capture(
@@ -255,6 +277,7 @@ async function captureHook(ctx: HookCtx, capture: SessionCapture): Promise<void>
     updateAge: c.sessionConfig.updateAge,
     sessionDataCookie: c.authCookies.sessionData.name,
     cookieStrategy: o?.cookieCache?.strategy === "jwe" ? "jwe" : "compact",
+    out,
     },
     ctx.request,
   );

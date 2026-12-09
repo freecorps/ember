@@ -36,6 +36,8 @@ const refreshStatus = (grantKey: "ok" | "unreadable", wrappedUnder: number | nul
   sessions: 0,
   reconfirmRate: 0,
   beyondSupportedScale: false,
+  // #217 Q12 off in these objects (`feedSwitch.getSession` false): no grant body, and no boot reason.
+  getSession: { on: false },
 });
 const grantRow = async (stub: DurableObjectStub) =>
   runInDurableObject(stub, (_i, state) => {
@@ -98,10 +100,16 @@ for (const [name, ns, auth] of [
       const imported = await importSigningKey(first, "acme");
       expect(imported.key.extractable).toBe(false);
       expect(imported.key.usages).toEqual(["sign"]);
-      for (const k of Object.values(imported.grant.keys)) {
+      const { body, ...macs } = imported.grant.keys;
+      expect(Object.keys(macs).sort()).toEqual(["cache", "feed", "grant"]);
+      for (const k of Object.values(macs)) {
         expect(k.extractable).toBe(false);
         expect(k.algorithm).toMatchObject({ name: "HMAC" });
       }
+      // `Kb` (#217 Q12, get-session-worker.md §1.2): an HKDF key each grant body derives its own AES-GCM key from.
+      expect(body.extractable).toBe(false);
+      expect(body.algorithm).toMatchObject({ name: "HKDF" });
+      expect(body.usages).toEqual(["deriveKey"]);
     });
 
     it("a JWT rotation while an isolate holds the old key: its tokens verify, the next fetch returns the new key, the grant key unchanged", async () => {
