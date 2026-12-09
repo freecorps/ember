@@ -177,7 +177,8 @@ export type RefreshFallbackReason = (typeof FALLBACK_REASONS)[number];
 /**
  * Why a `/get-session` took the Auth DO (docs/design/get-session-worker.md §2): `/token`'s reasons (never the two
  * `cookie-cache` ones), `no-body`, and the requests the Worker never serves, which take no admission: the path off for
- * the app (`off`), a `POST` (`method`), a query string (`query`).
+ * the app (`off`), a `POST` (`method`), a query string (`query`), an api-key request or app (`api-key`) and no static
+ * issuer (`no-issuer`; review A of #364, M1).
  */
 export const GET_SESSION_FALLBACK_REASONS = [...FALLBACK_REASONS, "no-body", "off", "method", "query"] as const;
 export type GetSessionFallbackReason = (typeof GET_SESSION_FALLBACK_REASONS)[number];

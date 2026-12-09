@@ -225,17 +225,34 @@ export class RefreshPath {
   /**
    * Forwards an auth request to the Auth DO: `GET /token` first tries the Worker (§2.3), and so does `GET /get-session`
    * with no query string when the app's static settings allow it (get-session-worker.md G1, G5). A `/get-session` the
-   * Worker can never serve (the path off, a `POST`, a query string) is one plain DO call with no admission (M3).
+   * Worker can never serve is one plain DO call with no admission (M3): the path off, a `POST`, a query string, no
+   * static issuer, an API key request (one of the api-key plugin's headers, or any request when it has a
+   * `customAPIKeyGetter`: its session has no grant, R8).
    */
   async send(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined, plan: unknown): Promise<Response> {
     const url = new URL(request.url);
     const route = url.pathname.startsWith(this.#o.basePath) ? url.pathname.slice(this.#o.basePath.length) : url.pathname;
     const gs = route === "/get-session";
-    const never: GetSessionFallbackReason | null = !gs ? null : !this.#o.settings.getSession?.on ? "off" : request.method !== "GET" ? "method" : url.search !== "" ? "query" : null;
+    const s = this.#o.settings;
+    const never: GetSessionFallbackReason | null = !gs
+      ? null
+      : !s.getSession?.on
+        ? "off"
+        : request.method !== "GET"
+          ? "method"
+          : url.search !== ""
+            ? "query"
+            : !this.#o.issuer(env)
+              ? "no-issuer"
+              : s.apiKeyCustomGetter || s.apiKeyHeaders.some((h) => request.headers.has(h))
+                ? "api-key"
+                : null;
     if (never) {
       this.stats.getSessionFallbacks[never]++;
-      const why = this.#o.settings.getSession?.why;
+      const why = s.getSession?.why;
       if (never === "off" && why) this.#logOnce("get-session-off", `ember: auth refresh mode "worker": the Worker does not answer /get-session (${why}): every /get-session takes the Auth DO`);
+      if (never === "no-issuer") this.#logOnce("get-session-no-issuer", 'ember: auth refresh mode "worker" needs a static issuer (EMBER_AUTH_URL or a string baseURL): every /get-session takes the Auth DO');
+      if (never === "api-key" && s.apiKeyCustomGetter) this.#logOnce("get-session-api-key", 'ember: auth refresh mode "worker": the api-key plugin has a customAPIKeyGetter, so the Worker cannot tell an API key request: every /get-session takes the Auth DO');
     }
     if (never || request.method !== "GET" || (route !== "/token" && !gs)) return this.answer(await this.#o.stub(env).handle(request, plan, { refresh: false }), request, env);
     let fb: Fallback;
