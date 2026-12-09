@@ -1,6 +1,6 @@
 // `bun test docs/spikes/remote/scripts/replicated-rr2-lib.test.ts`: R-r2's pure helpers (replicated-rr2-lib.ts).
 import { describe, expect, test } from "bun:test";
-import { caughtUp, driveFits, endDrive, type MinuteRows, outcomeOf, runLifecycle, analyticsRowsWritten, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listWorkers, pairLatencies, pct, projectRows, sampleIndices, subscriberLatencies, TargetReads, type CfRequest } from "./replicated-rr2-lib.ts";
+import { caughtUp, driveFits, endDrive, markInterrupted, type MinuteRows, outcomeOf, runLifecycle, analyticsRowsWritten, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listWorkers, pairLatencies, pct, projectRows, sampleIndices, subscriberLatencies, TargetReads, type CfRequest } from "./replicated-rr2-lib.ts";
 
 describe("latencies", () => {
   test("nearest-rank percentiles", () => {
@@ -428,5 +428,22 @@ describe("the run's lifecycle: teardown and usage on every way out (Mira on #377
     const b = harness({ run: async () => undefined, clean: [false, false] });
     const rb = await b.go();
     expect([rb.outcome, rb.teardownClean, rb.exitCode]).toEqual(["ok", false, 1]);
+  });
+});
+
+describe("SIGINT on the evidence (Mira on #377)", () => {
+  test("an outcome already recorded stands; the interrupt is recorded apart", () => {
+    const stopped: { outcome?: unknown; error?: unknown; interrupted?: boolean } = { outcome: "stopped", error: "budget stop: projected rows written 1200000 pass 1000000" };
+    markInterrupted(stopped);
+    expect(stopped).toEqual({ outcome: "stopped", error: "budget stop: projected rows written 1200000 pass 1000000", interrupted: true });
+    const failed: { outcome?: unknown; error?: unknown; interrupted?: boolean } = { outcome: "failed", error: "rr2:poll: 500" };
+    markInterrupted(failed);
+    expect(failed).toEqual({ outcome: "failed", error: "rr2:poll: 500", interrupted: true });
+  });
+
+  test("no outcome yet: the interrupt is the outcome", () => {
+    const ev: { outcome?: unknown; error?: unknown; interrupted?: boolean } = {};
+    markInterrupted(ev);
+    expect(ev).toEqual({ outcome: "stopped", error: "SIGINT", interrupted: true });
   });
 });

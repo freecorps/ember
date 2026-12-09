@@ -518,3 +518,16 @@ export async function runLifecycle<U>(o: {
   }
   return { outcome, error, teardownClean, usage, exitCode: outcome === "ok" && teardownClean ? 0 : 1 };
 }
+
+/**
+ * A SIGINT's mark on the evidence (Mira on #377): the first outcome and error recorded stand (a budget stop or an
+ * error before the interrupt is what ended the run); the interrupt is recorded apart, and becomes the outcome only when
+ * none was recorded yet.
+ */
+export function markInterrupted(ev: { outcome?: unknown; error?: unknown; interrupted?: boolean }): void {
+  ev.interrupted = true;
+  if (ev.outcome === undefined) {
+    ev.outcome = "stopped";
+    ev.error = "SIGINT";
+  }
+}

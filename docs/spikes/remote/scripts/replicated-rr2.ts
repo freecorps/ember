@@ -58,7 +58,7 @@ import { destroy } from "../../../../packages/cli/src/destroy.ts";
 import { CfClient, resolveToken } from "../../../../packages/cli/src/deploy/cf.ts";
 import { EmberClient } from "../../../../packages/client/src/index.ts";
 import { unsafeRef } from "../../../../packages/server/src/index.ts";
-import { caughtUp, driveFits, endDrive, type MinuteRows, outcomeOf, runLifecycle, analyticsRowsByMinute, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
+import { caughtUp, driveFits, endDrive, markInterrupted, type MinuteRows, outcomeOf, runLifecycle, analyticsRowsByMinute, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
 
 const argv = process.argv.slice(2);
 const FAKE = argv.includes("--fake");
@@ -840,8 +840,7 @@ process.on("SIGINT", () => {
       ev.aborted = { teardownClean: false };
       say(`teardown after SIGINT failed: ${(e as Error).message}`);
     }
-    ev.outcome = "stopped";
-    ev.error = "SIGINT";
+    markInterrupted(ev);
     // The usage read after the teardown on this way out too, in its own try/catch (a second SIGINT skips it).
     try {
       if (created && usage) {
