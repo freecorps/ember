@@ -118,6 +118,10 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
   }
   // A resumable operation: a re-run takes over the lock a crashed run left (as 4b3-8), then finishes its bump.
   const lock = await DirectoryLock.acquire(exec, project, env, "reregister", { rerun: true });
+  // Once a generation is allocated (or a crashed run's is being finished), a failure keeps the lock: `ember deploy`
+  // refuses while it is held, so no deploy ships the new EMBER_DIR_GEN before its `bump:<g>` loss is recorded and
+  // the bump finished (record before the observable step); a re-run takes the lock over and finishes it.
+  let owed = false;
   try {
     const d = (await readDirectoryEnv(exec, project, env))!;
     const inc = d.incarnation!;
@@ -134,6 +138,7 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
     if (g > 0 && (prior === undefined || prior.deployed_at === null)) {
       // A bump a crashed run left: its scope is the loss's, else the map's entries at g.
       scope = prior ? String(prior.scope) : scopeOfMap(d.genMap, g);
+      owed = true;
       log(`${where}: resuming the bump to generation ${g} (scope ${scope})${asked ? "; the buckets asked now are ignored" : ""}`);
     } else {
       scope = asked ? asked.join(",") : "all";
@@ -141,6 +146,7 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
       const map = nextGenMap(d.genMap, g + 1, asked, w);
       const [won] = await exec("UPDATE environments SET dir_gen = ?, dir_gen_map = ? WHERE project = ? AND env = ? AND dir_gen = ? AND dir_op = ? RETURNING 1 AS ok", g + 1, map, project, env, g, lock.holder);
       if (!won) throw new Error(`${where}: the registry's generation moved, or the directory lock was broken meanwhile; nothing was bumped (re-run)`);
+      owed = true;
       g += 1;
       prior = undefined;
       log(`${where}: generation ${g} allocated (scope ${scope}; EMBER_DIR_GEN ${map})`);
@@ -158,10 +164,14 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
     );
     const done = await bumpRow(g);
     await adminRequest(deps.admin, "POST", "/api/_ember/shards/losses", { record: { loss, cause: `bump:${g}`, kind: "bump", scope, gen: g, deployedAt: Number(done?.deployed_at) } });
+    owed = false;
     log(`${where}: generation ${g} deployed; acknowledge loss ${loss} with \`ember shards directory ack-loss ${loss}\` once active shards re-registered (\`ember shards directory status\` shows the progress)`);
     return { gen: g, loss };
+  } catch (e) {
+    if (owed) log(`${where}: the bump is unfinished; the directory lock stays held (\`ember deploy\` refuses meanwhile): re-run \`ember shards directory reregister --env ${env} --yes\` to finish it`);
+    throw e;
   } finally {
-    await lock.release().catch(() => {});
+    if (!owed) await lock.release().catch(() => {});
   }
 }
 

@@ -236,8 +236,11 @@ describe("reregister: a crash at each step and the resume (one bump, never two)"
       const w = await setup();
       arm(w);
       await expect(reregisterCommand(w.deps, { yes: true, buckets: [1] })).rejects.toThrow();
-      expect((await w.env()).dir_gen).toBe(1);
-      // A killed process leaves its lock: the re-run takes it over (a resumable operation).
+      // The generation is allocated: the lock stays held, so an ordinary `ember deploy` refuses until the bump is
+      // finished (it would ship EMBER_DIR_GEN before or without its loss record otherwise).
+      expect(await w.env()).toMatchObject({ dir_gen: 1, dir_op: expect.stringMatching(/^reregister:/) });
+      expect(w.log.some((l) => /the bump is unfinished; the directory lock stays held/.test(l))).toBe(true);
+      // A killed process leaves its lock too: the re-run takes either over (a resumable operation).
       await w.reg.exec("UPDATE environments SET dir_op = 'reregister:killed', dir_op_at = 1");
       // The buckets asked now are ignored: the bump left is finished as it was allocated.
       expect(await reregisterCommand(w.deps, { yes: true, buckets: [0, 2] })).toEqual({ gen: 1, loss: 1 });
