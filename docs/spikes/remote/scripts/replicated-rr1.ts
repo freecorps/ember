@@ -62,7 +62,10 @@ const EXPIRY_READS = 3;
 
 const argv = process.argv.slice(2);
 const FAKE = argv.includes("--fake");
-const flag = (name: string) => argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+const flag = (name: string) => {
+  const prefix = `--${name}=`;
+  return argv.find((a) => a.startsWith(prefix))?.slice(prefix.length);
+};
 const ISO_TARGETS = Number(process.env.RR1_ISO_TARGETS ?? (FAKE ? 200 : 1_000));
 const ISO_CHUNK = 250;
 const IDLE_MS = Number(process.env.RR1_IDLE_MS ?? (FAKE ? 2_000 : 180_000));
@@ -75,10 +78,13 @@ const BUDGET = {
   wallMs: 75 * 60_000,
 };
 const FIXED_HOST_MODE = process.argv.includes("--fixed-host");
+// The envelope is a fixed ceiling, not the budget: `--budget-do` may set a smaller budget than the plan, so the
+// budget stop can be exercised (it then fires during the run, exit 3).
+const ENVELOPE_DO = 12_000;
 const PLANNED_DO = FIXED_HOST_MODE
   ? 2 * (TARGETS + ROUNDS * TARGETS + 80)
   : 2 * (TARGETS + 2 * ROUNDS * TARGETS + EXPIRY_READS + 20 + TARGETS) + 2 * MEMO_ROUNDS * TARGETS + 2 * ISO_TARGETS;
-if (TARGETS > 100 || ISO_TARGETS > 1_000 || PLANNED_DO > 12_000 || TTL_MS !== 3_000 || (TARGETS - 1) * SPACING_MS > TTL_MS - 700)
+if (TARGETS > 100 || ISO_TARGETS > 1_000 || PLANNED_DO > ENVELOPE_DO || TTL_MS !== 3_000 || (TARGETS - 1) * SPACING_MS > TTL_MS - 700)
   throw new Error("outside the envelope");
 
 // ------------------------------------------------------------------ the account interface (real and fake)
@@ -517,7 +523,9 @@ async function httpRequest(url: string, method: "GET" | "POST", body: string | u
   if (body !== undefined) args.push("--data-binary", "@-");
   const out = await new Promise<string>((resolve, reject) => {
     const child = execFile("curl", args, { signal, maxBuffer: 64 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`curl: ${String(stderr).trim() || err.message}`)) : resolve(String(stdout))));
-    if (body !== undefined) child.stdin!.end(body);
+    // A curl that already exited (abort, timeout, error) must not turn the body write into an unhandled EPIPE.
+    child.stdin?.on("error", () => {});
+    if (body !== undefined) child.stdin?.end(body);
   });
   const nl = out.lastIndexOf("\n");
   const [code, remoteIp] = out.slice(nl + 1).split(" ");
@@ -576,7 +584,8 @@ type Read = { target: string; isolate: string; colo: string; source: string; joi
 
 function analyzeRound(reads: Read[], ttlMs: number) {
   const ok = reads.filter((r) => !r.error);
-  const fillAt = Math.min(...ok.filter((r) => r.source === "r2").map((r) => r.readAt), ...ok.map((r) => r.readAt));
+  // The round's first read time (an R2 read's, when there is one); a round with no read at all has no window.
+  const fillAt = ok.length ? Math.min(...ok.map((r) => r.readAt)) : 0;
   const inTtl = ok.filter((r) => r.startedAt < fillAt + ttlMs);
   const sources: Record<string, number> = {};
   for (const r of ok) sources[r.source] = (sources[r.source] ?? 0) + 1;
@@ -761,7 +770,8 @@ const newScope = () => randomBytes(32).toString("hex"); // the shape of a Durabl
 /**
  * Per host: is a `caches.default` entry under the fixed `.invalid` host stored and served inside a DO, shared by the
  * DOs of the putter's colo and by no other colo, and are two scopes kept apart? `crossFrom`: a head put through the
- * other host, matched here by the same DO (the DO's cache does not depend on the hostname it was reached through).
+ * other host, matched here by the same DO, to learn whether the DO's store depends on the hostname it was reached
+ * through. (Run 10: it does; the match missed in the same DO, isolate and colo.)
  */
 async function fixedProbes(label: keyof Hosts, base: string, crossFrom?: { scope: string; value: string }) {
   const a = newScope();
@@ -982,11 +992,16 @@ async function doTeardown(st: State): Promise<string[]> {
       say(`teardown ${label}: FAILED ${(e as Error).message}`);
     }
   };
-  const workerUp = await acct.workerExists(st.worker).catch(() => false);
+  // An existence check that fails (auth, 5xx) is not "gone": the wipe is tried anyway. If it fails, the bucket
+  // step below deletes the objects through the API.
+  const workerUp = await acct.workerExists(st.worker).catch((e) => {
+    say(`teardown: the Worker's existence check failed (${(e as Error).message}); trying the wipe anyway`);
+    return true;
+  });
   if (workerUp) {
     await step("wipe objects through the Worker", async () => {
       const base = await acct.enableWorkersDev(st.worker);
-      const r = await fetch(`${base}/wipe`, { method: "POST", headers: { authorization: `Bearer ${benchToken}` } });
+      const r = await fetch(`${base}/wipe`, { method: "POST", headers: { authorization: `Bearer ${benchToken}` }, signal: AbortSignal.timeout(60_000) });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.json();
     });
@@ -1040,9 +1055,15 @@ async function doTeardown(st: State): Promise<string[]> {
       const dom = (await acct.customDomains(st.zoneId)).filter((d) => d.hostname.toLowerCase() === st.host);
       if (dom.length) left.push(`Custom Domain ${st.host}`);
       const dnsAfter = await acct.dnsRecords(st.zoneId);
-      t.dnsBefore = dnsSummary(st.dnsBefore ?? []);
+      const before = st.dnsBefore ?? [];
+      t.dnsBefore = dnsSummary(before);
       t.dnsAfter = dnsSummary(dnsAfter);
-      t.dnsUnchanged = t.dnsBefore.sha256 === t.dnsAfter.sha256;
+      // A state file written before records carried `content` (a recovery teardown of an older run) is compared
+      // without contents, and the evidence says so.
+      const legacy = before.some((r) => r.content === undefined);
+      const noContent = (rs: DnsRecord[]) => rs.map((r) => ({ ...r, content: undefined }));
+      t.dnsUnchanged = legacy ? dnsSummary(noContent(before)).sha256 === dnsSummary(noContent(dnsAfter)).sha256 : t.dnsBefore.sha256 === t.dnsAfter.sha256;
+      if (legacy) t.dnsComparedWithoutContent = true;
       t.benchRecordRemoved = !dnsAfter.some((r) => r.name.toLowerCase() === st.host);
       if (!t.benchRecordRemoved) left.push(`DNS record ${st.host}`);
       if (!t.dnsUnchanged) left.push("the zone's DNS listing differs from before");
@@ -1099,7 +1120,9 @@ async function analytics(st: State) {
     const total = (p: Record<string, Record<string, number>>) => Object.values(p).reduce((a, x) => a + (x.GetObject ?? 0), 0);
     // Waited for, not read early: two readings a minute apart agree and cover at least the GETs the Worker
     // counted (at most 10 readings; otherwise reported as not settled).
+    // The wait between readings is abort-aware (sleep), and there is none after the last reading.
     for (let i = 0; i < 10; i++) {
+      if (i > 0) await sleep(60_000);
       perKey = await r2Query();
       if (!perKey) break;
       const cur = JSON.stringify(perKey);
@@ -1108,41 +1131,49 @@ async function analytics(st: State) {
         break;
       }
       prev = cur;
-      await new Promise((r) => setTimeout(r, 60_000));
     }
-    if (!perKey) out.r2 = { unavailable: acct.kind === "fake" ? "fake account" : "no data" };
+    const pk = perKey;
+    if (!pk) out.r2 = { unavailable: acct.kind === "fake" ? "fake account" : "no data" };
     else {
-      const gets = (k: string) => perKey![k]?.GetObject ?? 0;
-      const keys = Object.keys(st.workerCounts ?? {}).sort();
+      const wc = st.workerCounts ?? {};
+      const gets = (k: string) => pk[k]?.GetObject ?? 0;
+      const keys = Object.keys(wc).sort();
       out.r2 = {
         settled,
         byObject,
-        getObjectTotal: Object.keys(perKey).reduce((a, k) => a + gets(k), 0),
-        putObjectTotal: Object.values(perKey).reduce((a, x) => a + (x.PutObject ?? 0), 0),
-        perKey: byObject ? keys.map((k) => ({ key: k.replace(`rr1/${st.run}/`, ""), worker: st.workerCounts![k], r2: gets(k) })) : [],
-        mismatches: byObject ? keys.filter((k) => st.workerCounts![k] !== gets(k)).length : null,
+        getObjectTotal: Object.keys(pk).reduce((a, k) => a + gets(k), 0),
+        putObjectTotal: Object.values(pk).reduce((a, x) => a + (x.PutObject ?? 0), 0),
+        // Keys without the run's own `rr1/<run>/` prefix (compact; compared with the full keys above).
+        perKeyPrefixStripped: `rr1/${st.run}/`,
+        perKey: byObject ? keys.map((k) => ({ key: k.replace(`rr1/${st.run}/`, ""), worker: wc[k], r2: gets(k) })) : [],
+        mismatches: byObject ? keys.filter((k) => wc[k] !== gets(k)).length : null,
       };
     }
   } catch (e) {
     out.r2 = { error: (e as Error).message };
   }
-  try {
-    const ns = (st.namespaces ?? []).map((n) => n.id);
-    if (ns.length && acct.kind === "cloudflare") {
+  // The two DO queries fail independently: one error never drops the other's measurement.
+  const ns = (st.namespaces ?? []).map((n) => n.id);
+  if (ns.length && acct.kind === "cloudflare") {
+    try {
       const d = await acct.graphql(
         `query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsInvocationsAdaptiveGroups(limit:100,filter:{namespaceId_in:$n,datetime_geq:$s,datetime_leq:$e}){sum{requests errors} dimensions{coloCode}}}}}`,
         { s: start, e: end, n: ns },
       );
       out.durableObjects = (d.durableObjectsInvocationsAdaptiveGroups as any[]).map((x) => ({ colo: x.dimensions.coloCode, requests: x.sum.requests, errors: x.sum.errors }));
+    } catch (e) {
+      out.durableObjects = { error: (e as Error).message };
+    }
+    try {
       const p = await acct.graphql(
         `query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:1000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){sum{rowsWritten rowsRead cpuTime}}}}}`,
         { s: start.slice(0, 16) + ":00Z", e: end.slice(0, 16) + ":00Z", n: ns },
       );
       const rows = p.durableObjectsPeriodicGroups as any[];
       out.durableObjectsBilled = { rowsWritten: rows.reduce((a, r) => a + r.sum.rowsWritten, 0), rowsRead: rows.reduce((a, r) => a + r.sum.rowsRead, 0), cpuMs: Math.round(rows.reduce((a, r) => a + r.sum.cpuTime, 0) / 1000) };
+    } catch (e) {
+      out.durableObjectsBilled = { error: (e as Error).message };
     }
-  } catch (e) {
-    out.durableObjects = { error: (e as Error).message };
   }
   say("analytics:", { ...out, r2: out.r2?.perKey ? { ...out.r2, perKey: `${out.r2.perKey.length} keys` } : out.r2 });
   ev.analytics = out;
