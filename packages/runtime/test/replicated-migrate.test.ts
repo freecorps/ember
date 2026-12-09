@@ -82,10 +82,10 @@ async function deploy(layout: "migrating" | "pull" | null, shards: string[]): Pr
   }
   resetPullHeads();
 }
-/** Push delivers until every target holds `want` (global:main's alarm run by the test). */
+/** Push delivers until every target holds `want` (global:main's alarm run by the test), bounded by time, not tries. */
 async function pushed(shards: string[], want: string[]): Promise<void> {
   let seen: string[][] = [];
-  for (let k = 0; k < 300; k++) {
+  for (const deadline = Date.now() + 10_000; Date.now() < deadline; ) {
     await runDurableObjectAlarm(gm());
     seen = [];
     for (const s of shards) seen.push(await q<string[]>(s, "t:rates"));

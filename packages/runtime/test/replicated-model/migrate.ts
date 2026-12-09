@@ -24,6 +24,8 @@ import { type Result, hash64 } from "./model.ts";
 
 export type MInv = "I1" | "I2" | "I5";
 class MViolation extends Error {
+  /** The steps from the explored state to the violation: the successor that threw, or `settle`'s schedule. */
+  tail: string[] = [];
   constructor(
     readonly inv: MInv,
     msg: string,
@@ -112,10 +114,11 @@ const publisherRuns = (st: MSt) => st.deploy !== "push";
 /** The publisher's boot check (replicated-publish.ts `bootCheck`, shard.ts's commit for the `pull` var). */
 function boot(cfg: MConfig, st: MSt): boolean {
   if (!publisherRuns(st) || st.booted) return false;
-  if (st.deploy === "pull" && !st.s.committed) st.s.committed = true;
+  // `ever` with each write of `pub_layout` (both reach here only after the resume committed, which set it already).
+  if (st.deploy === "pull" && !st.s.committed) st.s.committed = st.ever = true;
   // D-73: a marked head means the layout was committed; a restore to before the commit re-commits and drops the pause.
   if (st.head?.marked && (!st.s.committed || st.s.paused) && !cfg.bugs.has(30)) {
-    st.s.committed = true;
+    st.s.committed = st.ever = true;
     st.s.paused = false;
   }
   // The lineage (slice 1's boot check, reduced): a head of another lineage, or past what S's `pub_intent` covers (a
@@ -237,7 +240,13 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
   const out: Array<[string, MSt]> = [];
   const tryStep = (label: string, f: (n: MSt) => boolean | string | null) => {
     const n = clone(st);
-    const r = f(n);
+    let r: boolean | string | null;
+    try {
+      r = f(n);
+    } catch (e) {
+      if (e instanceof MViolation) e.tail = [label];
+      throw e;
+    }
     if (r) out.push([typeof r === "string" ? r : label, n]);
   };
   if (st.writes > 0 && !st.s.paused) {
@@ -293,19 +302,41 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
   return out;
 }
 
-/** I2: the fault-free schedule from `st0`; throws when it ends paused or with T off S's state. */
+/**
+ * I2: the fault-free schedule from `st0`; throws when it ends paused or with T off S's state. Each pass offers every
+ * step once, in order (no step waits on another's having moved); passes repeat until none moves. A violation carries
+ * the steps it ran (`tail`), so a trace names the step that broke the invariant.
+ */
 function settle(cfg: MConfig, st0: MSt): void {
   const st = clone(st0);
-  for (let n = 0; n < 200; n++) {
-    let moved = boot(cfg, st) || publish(st) || gc(cfg, st) || drain(st) || pull(cfg, st) || cliForward(cfg, st) !== null;
-    // The operator's `--abort` again after a restore brought the pause back (replicas-migrate.ts; the runtime cannot
-    // tell it from step 3's pause).
-    if (!moved && st.cli === "aborted" && st.s.paused) {
-      st.s.paused = false;
-      moved = true;
+  const ran: string[] = [];
+  const offer = (label: string, f: () => boolean | string | null) => {
+    const r = f();
+    if (r) ran.push(typeof r === "string" ? `(settle) cli ${r}` : `(settle) ${label}`);
+    return !!r;
+  };
+  try {
+    for (let n = 0; n < 200; n++) {
+      let moved = false;
+      moved = offer("boot", () => boot(cfg, st)) || moved;
+      moved = offer("publish", () => publish(st)) || moved;
+      moved = offer("gc", () => gc(cfg, st)) || moved;
+      moved = offer("push drain", () => drain(st)) || moved;
+      moved = offer("T check", () => pull(cfg, st)) || moved;
+      moved = offer("cli", () => cliForward(cfg, st)) || moved;
+      // The operator's `--abort` again after a restore brought the pause back (replicas-migrate.ts; the runtime cannot
+      // tell it from step 3's pause).
+      if (!moved && st.cli === "aborted" && st.s.paused) moved = offer("operator: --abort --yes again", () => ((st.s.paused = false), true));
+      if (!moved) break;
     }
-    if (!moved) break;
+    settleCheck(st);
+  } catch (e) {
+    if (e instanceof MViolation) e.tail = ran.length ? ran : ["(settle)"];
+    throw e;
   }
+}
+
+function settleCheck(st: MSt): void {
   const s = st.s;
   if (s.paused) throw new MViolation("I2", `replicated writes stay paused (cli ${st.cli}, committed ${s.committed}, head ${JSON.stringify(st.head && { ...st.head, rows: undefined })})`);
   const want = rowsAt(s.hist, s.seq);
@@ -321,8 +352,9 @@ export function exploreMigrate(cfg: MConfig, maxMs: number): Omit<Result, "viola
   const h0 = hash64(JSON.stringify(s0));
   parent.set(h0, ["", "init"]);
   let frontier: Array<[string, MSt]> = [[h0, s0]];
-  const trace = (h: string, last: string) => {
-    const out = [last];
+  /** The path from the initial state to `h`. */
+  const trace = (h: string) => {
+    const out: string[] = [];
     for (let x = parent.get(h); x && x[0] !== ""; x = parent.get(x[0])) out.push(x[1]);
     return out.reverse();
   };
@@ -336,7 +368,7 @@ export function exploreMigrate(cfg: MConfig, maxMs: number): Omit<Result, "viola
         succ = successors(cfg, st);
       } catch (e) {
         if (!(e instanceof MViolation)) throw e;
-        return { states: parent.size, ms: Date.now() - t0, complete: false, violation: { inv: e.inv, msg: e.message, trace: trace(h, e.inv === "I2" ? "(settle)" : "?") } };
+        return { states: parent.size, ms: Date.now() - t0, complete: false, violation: { inv: e.inv, msg: e.message, trace: [...trace(h), ...e.tail] } };
       }
       for (const [l, n] of succ) {
         const hn = hash64(JSON.stringify(n));
