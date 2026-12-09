@@ -1,0 +1,379 @@
+// `ember replicas migrate` (docs/design/replicated-snapshots.md §11.3, D-73, #220 slice 3), model-checked: an
+// environment on push moved to the pull layout while writes, crashes, an abort and a point-in-time restore of
+// `global:main` interleave with the CLI's steps. Pure state machine over plain JSON states, explored breadth first
+// with model.ts's search; not the code. Slice 1–2's facets (model.ts) check publish, pull and push themselves; this
+// one keeps them small (one head object carrying its rows, no deltas, no cache) and checks what the migration adds:
+// the durable pause, the marked head, the commit, the log's GC and the abort.
+//
+//   node --experimental-transform-types --no-warnings packages/runtime/test/replicated-model/migrate.ts [facet|bugN]
+//
+// Actors: the source S (`global:main`: its tables as a log of writes, the log's GC mark, one push row for the one
+// target, `pub_layout` and `rep_paused`, its lineage), the Worker's deployed layout var (absent = push, `migrating`
+// = step 4, `pull` = a deploy after the migration), the CLI (its steps and the abort, each one an RPC or a deploy),
+// R2's head (lineage, seq, the `layout: "pull"` marker and the rows), and one target T (a copy from push or pull).
+// A point-in-time restore of S rolls back S's storage only: the deployed var, R2, T and the CLI's record stay.
+// What is checked:
+//   I1 (no divergence): whatever T applies by push leaves it holding exactly S's rows at that seq.
+//   I2 (convergence): from every reachable state, a fault-free schedule (the publisher, push, T's checks, and the CLI
+//       finishing what it started, or its abort; after an abort, the operator's `--abort` again) ends with S's
+//       replicated writes not paused and T holding S's rows: by pull from a marked head of S's lineage once the layout
+//       is committed, by push otherwise.
+//   I5 (abort safety, §11.3): before `pub_layout` was ever written, T's copy stays push's: an abort or a crash before
+//       step 6 leaves every target as it was.
+import { type Result, hash64 } from "./model.ts";
+
+export type MInv = "I1" | "I2" | "I5";
+class MViolation extends Error {
+  constructor(
+    readonly inv: MInv,
+    msg: string,
+  ) {
+    super(msg);
+  }
+}
+
+/** [seq, key, value]; values are the write counter, so a write after a restore never repeats one before it. */
+type Entry = [number, string, number];
+type Rows = Array<[string, number]>;
+type Tl = [number, number];
+/** S's storage: what a point-in-time restore rolls back, as a whole. */
+interface Store {
+  seq: number;
+  hist: Entry[];
+  /** The log holds the entries above it (push's and the publisher's GC). */
+  logMin: number;
+  tl: Tl;
+  row: { last: number } | null;
+  committed: boolean;
+  paused: boolean;
+}
+type Cli = "start" | "paused" | "deployed" | "verified" | "resuming" | "done" | "aborting" | "aborted";
+export interface MSt {
+  s: Store;
+  booted: boolean;
+  cp: Store | null;
+  restores: number;
+  writes: number;
+  w: number;
+  nonce: number;
+  deploy: "push" | "migrating" | "pull";
+  cli: Cli;
+  head: { tl: Tl; seq: number; marked: boolean; rows: Rows } | null;
+  t: { src: "push" | "pull"; tl: Tl | null; seq: number; rows: Rows };
+  /** Ghost: `pub_layout` was written at least once (a restore does not undo that it happened). */
+  ever: boolean;
+}
+export interface MConfig {
+  name: string;
+  bugs: Set<number>;
+  writes: number;
+  restores: number;
+  /** The CLI may abort (before the commit). */
+  abort: boolean;
+}
+
+const tlEq = (a: Tl | null, b: Tl | null) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
+function rowsAt(hist: Entry[], seq: number): Rows {
+  const m = new Map<string, number>();
+  for (const [s, k, v] of hist) if (s <= seq) m.set(k, v);
+  return [...m].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+}
+const rowsEq = (a: Rows, b: Rows) => JSON.stringify(a) === JSON.stringify(b);
+const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T;
+
+function initial(cfg: MConfig): MSt {
+  return {
+    s: { seq: 0, hist: [], logMin: 0, tl: [1, 0], row: { last: 0 }, committed: false, paused: false },
+    booted: false,
+    cp: null,
+    restores: cfg.restores,
+    writes: cfg.writes,
+    w: 0,
+    nonce: 0,
+    deploy: "push",
+    cli: "start",
+    head: null,
+    t: { src: "push", tl: null, seq: 0, rows: [] },
+    ever: false,
+  };
+}
+
+// ------------------------------------------------------------------------------------------------ steps
+
+const publisherRuns = (st: MSt) => st.deploy !== "push";
+
+/** The publisher's boot check (replicated-publish.ts `bootCheck`, shard.ts's commit for the `pull` var). */
+function boot(cfg: MConfig, st: MSt): boolean {
+  if (!publisherRuns(st) || st.booted) return false;
+  if (st.deploy === "pull" && !st.s.committed) st.s.committed = true;
+  // D-73: a marked head means the layout was committed; a restore to before the commit re-commits and drops the pause.
+  if (st.head?.marked && (!st.s.committed || st.s.paused) && !cfg.bugs.has(30)) {
+    st.s.committed = true;
+    st.s.paused = false;
+  }
+  // The lineage (slice 1's boot check, reduced): a head of another lineage, or past S's seq, starts a new one.
+  if (st.head && (!tlEq(st.head.tl, st.s.tl) || st.head.seq > st.s.seq)) st.s.tl = [Math.max(st.head.tl[0], st.s.tl[0]) + 1, ++st.nonce];
+  st.booted = true;
+  return true;
+}
+
+/** One publish: the head is S's state, marked iff `pub_layout` is committed. */
+function publish(st: MSt): boolean {
+  if (!publisherRuns(st) || !st.booted) return false;
+  const h = st.head;
+  if (h && tlEq(h.tl, st.s.tl) && h.seq === st.s.seq && h.marked === st.s.committed) return false;
+  st.head = { tl: [...st.s.tl], seq: st.s.seq, marked: st.s.committed, rows: rowsAt(st.s.hist, st.s.seq) };
+  return true;
+}
+
+/** The publisher's log GC: up to the head of its lineage, only once committed (D-73; bug 29: before it too). */
+function gc(cfg: MConfig, st: MSt): boolean {
+  if (!publisherRuns(st) || !st.booted || !st.head || !tlEq(st.head.tl, st.s.tl)) return false;
+  if (!st.s.committed && !cfg.bugs.has(29)) return false;
+  if (st.s.logMin >= st.head.seq) return false;
+  st.s.logMin = st.head.seq;
+  return true;
+}
+
+/** Push's drain (replicated.ts `drainBroadcast`): off once committed, and under a publisher only after its boot check. */
+function drain(st: MSt): boolean {
+  const s = st.s;
+  if (s.committed || (publisherRuns(st) && !st.booted)) return false;
+  if (!s.row) {
+    st.t = { src: "push", tl: null, seq: s.seq, rows: rowsAt(s.hist, s.seq) };
+    s.row = { last: s.seq };
+    s.logMin = Math.max(s.logMin, s.seq);
+    return true;
+  }
+  const prev = s.row.last;
+  // The log page past the push row: what the log still holds (an entry collected under it is simply not there).
+  const ents = s.hist.filter(([q]) => q > prev && q > s.logMin && q <= s.seq);
+  if (!ents.length) return false;
+  if (st.t.src !== "push" || st.t.seq !== prev) {
+    s.row = null; // the applier answers resync: a full copy next
+    return true;
+  }
+  const m = new Map(st.t.rows);
+  for (const [, k, v] of ents) m.set(k, v);
+  const seq = ents[ents.length - 1]![0];
+  st.t = { src: "push", tl: null, seq, rows: [...m].sort((a, b) => (a[0] < b[0] ? -1 : 1)) };
+  if (!rowsEq(st.t.rows, rowsAt(s.hist, seq))) throw new MViolation("I1", `push left T at seq ${seq} with ${JSON.stringify(st.t.rows)}, S had ${JSON.stringify(rowsAt(s.hist, seq))}`);
+  s.row = { last: seq };
+  s.logMin = Math.max(s.logMin, seq); // push's own GC: what its one target has read
+  return true;
+}
+
+/** T's check (replicated-pull.ts `decide`): it acts on a marked head only (D-73; bug 28: on any head). */
+function pull(cfg: MConfig, st: MSt): boolean {
+  const h = st.head;
+  if (!publisherRuns(st) || !h || (!h.marked && !cfg.bugs.has(28))) return false;
+  const t = st.t;
+  if (t.src === "pull" && tlEq(t.tl, h.tl) && t.seq >= h.seq) return false;
+  st.t = { src: "pull", tl: [...h.tl], seq: h.seq, rows: h.rows };
+  if (!st.ever) throw new MViolation("I5", `T switched to pull from an unmarked head (seq ${h.seq}) before the layout was ever committed`);
+  return true;
+}
+
+/** The CLI's next step forward, each an RPC or a deploy (packages/cli/src/replicas-migrate.ts). */
+function cliForward(cfg: MConfig, st: MSt): string | null {
+  const s = st.s;
+  switch (st.cli) {
+    case "start":
+      s.paused = true;
+      st.cli = "paused";
+      return "cli pause";
+    case "paused":
+      st.deploy = "migrating";
+      st.booted = false;
+      st.cli = "deployed";
+      return "cli deploy migrating";
+    case "deployed": {
+      // Verify: the head names S's last seq, in S's lineage, with S's rows.
+      const h = st.head;
+      if (!st.booted || !h || !tlEq(h.tl, s.tl) || h.seq !== s.seq || !rowsEq(h.rows, rowsAt(s.hist, s.seq))) return null;
+      st.cli = "verified";
+      return "cli verify";
+    }
+    case "verified":
+    case "resuming":
+      if (!st.booted) return null; // the RPC's own turn boots first
+      if (cfg.bugs.has(31)) {
+        // Bug 31: the pause cleared with the commit, before a marked head is in R2.
+        s.committed = true;
+        st.ever = true;
+        s.paused = false;
+        st.cli = "done";
+        return "cli resume (unpause at once)";
+      }
+      if (!s.committed) {
+        s.committed = true;
+        st.ever = true;
+        st.cli = "resuming";
+        return "cli resume: commit";
+      }
+      if (!st.head?.marked || !tlEq(st.head.tl, s.tl)) return null;
+      s.paused = false;
+      st.cli = "done";
+      return "cli resume: marked head, unpause";
+    case "aborting":
+      s.paused = false;
+      st.cli = "aborted";
+      return "cli abort: unpause";
+    default:
+      return null;
+  }
+}
+
+function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
+  const out: Array<[string, MSt]> = [];
+  const tryStep = (label: string, f: (n: MSt) => boolean | string | null) => {
+    const n = clone(st);
+    const r = f(n);
+    if (r) out.push([typeof r === "string" ? r : label, n]);
+  };
+  if (st.writes > 0 && !st.s.paused) {
+    for (const k of ["a", "b"]) {
+      tryStep(`write ${k}`, (n) => {
+        n.writes--;
+        n.w++;
+        n.s.seq++;
+        n.s.hist.push([n.s.seq, k, n.w]);
+        return true;
+      });
+    }
+  }
+  tryStep("boot", (n) => boot(cfg, n));
+  tryStep("publish", (n) => publish(n));
+  tryStep("gc", (n) => gc(cfg, n));
+  tryStep("push drain", (n) => drain(n));
+  tryStep("T check", (n) => pull(cfg, n));
+  tryStep("cli", (n) => cliForward(cfg, n));
+  // The abort (before the commit only): the status read and the RPC run the boot check first (shard.ts), so a marked
+  // head re-commits and the abort is refused; then the previous version deployed, then the pause cleared.
+  if (cfg.abort && ["paused", "deployed", "verified", "resuming"].includes(st.cli) && !st.s.committed && (!publisherRuns(st) || st.booted)) {
+    tryStep("cli abort: deploy the previous version", (n) => {
+      n.deploy = "push";
+      n.booted = false;
+      n.cli = "aborting";
+      return true;
+    });
+  }
+  // The next `ember deploy` after the migration writes the `pull` var.
+  if (st.cli === "done" && st.deploy === "migrating") {
+    tryStep("deploy pull", (n) => {
+      n.deploy = "pull";
+      n.booted = false;
+      return true;
+    });
+  }
+  if (st.restores > 0 && !st.cp) tryStep("bookmark S", (n) => ((n.cp = clone(n.s)), true));
+  if (st.restores > 0 && st.cp) {
+    tryStep("restore S to the bookmark", (n) => {
+      n.s = n.cp!;
+      n.cp = null;
+      n.restores--;
+      n.booted = false;
+      // The restore's end (shard.ts `replicatedAfterRestore`): outside the committed layout, every push target resyncs
+      // (the log went back in time). The restored storage decides, as in the code.
+      if (!n.s.committed) n.s.row = null;
+      return true;
+    });
+  }
+  // A restart of global:main (eviction, a crash): the boot check again.
+  if (publisherRuns(st) && st.booted) tryStep("restart S", (n) => ((n.booted = false), true));
+  return out;
+}
+
+/** I2: the fault-free schedule from `st0`; throws when it ends paused or with T off S's state. */
+function settle(cfg: MConfig, st0: MSt): void {
+  const st = clone(st0);
+  for (let n = 0; n < 200; n++) {
+    let moved = boot(cfg, st) || publish(st) || gc(cfg, st) || drain(st) || pull(cfg, st) || cliForward(cfg, st) !== null;
+    // The operator's `--abort` again after a restore brought the pause back (replicas-migrate.ts; the runtime cannot
+    // tell it from step 3's pause).
+    if (!moved && st.cli === "aborted" && st.s.paused) {
+      st.s.paused = false;
+      moved = true;
+    }
+    if (!moved) break;
+  }
+  const s = st.s;
+  if (s.paused) throw new MViolation("I2", `replicated writes stay paused (cli ${st.cli}, committed ${s.committed}, head ${JSON.stringify(st.head && { ...st.head, rows: undefined })})`);
+  const want = rowsAt(s.hist, s.seq);
+  const t = st.t;
+  const ok = s.committed ? t.src === "pull" && tlEq(t.tl, s.tl) && t.seq === s.seq && rowsEq(t.rows, want) : t.src === "push" && t.seq === s.seq && rowsEq(t.rows, want);
+  if (!ok) throw new MViolation("I2", `T does not converge: ${JSON.stringify(t)}, S at ${s.seq} (${s.committed ? "pull" : "push"}) with ${JSON.stringify(want)}`);
+}
+
+export function exploreMigrate(cfg: MConfig, maxMs: number): Result & { violation: { inv: MInv; msg: string; trace: string[] } | null } {
+  const t0 = Date.now();
+  const parent = new Map<string, [string, string]>();
+  const s0 = initial(cfg);
+  const h0 = hash64(JSON.stringify(s0));
+  parent.set(h0, ["", "init"]);
+  let frontier: Array<[string, MSt]> = [[h0, s0]];
+  const trace = (h: string, last: string) => {
+    const out = [last];
+    for (let x = parent.get(h); x && x[0] !== ""; x = parent.get(x[0])) out.push(x[1]);
+    return out.reverse();
+  };
+  while (frontier.length) {
+    const next: Array<[string, MSt]> = [];
+    for (const [h, st] of frontier) {
+      if (Date.now() - t0 > maxMs) return { states: parent.size, ms: Date.now() - t0, complete: false, violation: null };
+      let succ: Array<[string, MSt]>;
+      try {
+        settle(cfg, st);
+        succ = successors(cfg, st);
+      } catch (e) {
+        if (!(e instanceof MViolation)) throw e;
+        return { states: parent.size, ms: Date.now() - t0, complete: false, violation: { inv: e.inv, msg: e.message, trace: trace(h, e.inv === "I2" ? "(settle)" : "?") } };
+      }
+      for (const [l, n] of succ) {
+        const hn = hash64(JSON.stringify(n));
+        if (parent.has(hn)) continue;
+        parent.set(hn, [h, l]);
+        next.push([hn, n]);
+      }
+    }
+    frontier = next;
+  }
+  return { states: parent.size, ms: Date.now() - t0, complete: true, violation: null };
+}
+
+// ------------------------------------------------------------------------------------------------ facets and seeds
+
+export const MIGRATE_FACETS: Record<string, Omit<MConfig, "name" | "bugs">> = {
+  /** The whole migration with writes around the pause, crashes at every step, the abort, and one restore of S. */
+  migrate: { writes: 2, restores: 1, abort: true },
+};
+export const MIGRATE_BUGS: Array<{ n: number; facet: string; breaks: MInv[]; what: string }> = [
+  { n: 28, facet: "migrate", breaks: ["I5"], what: "D-73: a target acts on an unmarked head (it leaves push before the commit; an abort would not leave it as it was)" },
+  { n: 29, facet: "migrate", breaks: ["I1", "I2"], what: "D-73: the publisher collects the log before the commit (push sends past the hole, or never delivers it)" },
+  { n: 30, facet: "migrate", breaks: ["I2"], what: "D-73: the boot does not re-commit on a marked head (a restore to before step 6 leaves the pause on for good)" },
+  { n: 31, facet: "migrate", breaks: ["I2"], what: "D-73: resume clears the pause before a marked head is in R2 (a restore then finds no marker: paused for good)" },
+];
+export const migrateConfigOf = (facet: string, bugs: number[] = []): MConfig => ({ name: facet, bugs: new Set(bugs), ...MIGRATE_FACETS[facet]! });
+
+const isMain = (globalThis as { process?: { argv?: string[] } }).process?.argv?.[1]?.endsWith("migrate.ts");
+if (isMain) {
+  const proc = (globalThis as unknown as { process: { argv: string[]; exitCode?: number } }).process;
+  const only = proc.argv[2];
+  let failed = 0;
+  for (const f of Object.keys(MIGRATE_FACETS)) {
+    if (only && only !== f) continue;
+    const r = exploreMigrate(migrateConfigOf(f), 600_000);
+    const ok = r.complete && !r.violation;
+    if (!ok) failed++;
+    console.log(`${ok ? "ok  " : "FAIL"} facet ${f}: ${r.states} states, ${r.ms} ms${r.violation ? `\n  ${r.violation.inv} ${r.violation.msg}\n    ${r.violation.trace.join("\n    ")}` : ""}`);
+  }
+  for (const b of MIGRATE_BUGS) {
+    if (only && only !== `bug${b.n}`) continue;
+    const r = exploreMigrate(migrateConfigOf(b.facet, [b.n]), 600_000);
+    const ok = !!r.violation && b.breaks.includes(r.violation.inv);
+    if (!ok) failed++;
+    console.log(`${ok ? "ok  " : "FAIL"} bug ${b.n} [${b.facet}] ${b.what}: ${r.violation ? `${r.violation.inv} after ${r.violation.trace.length} steps, ${r.states} states` : "not found"}`);
+    if (r.violation && only) console.log(`  ${r.violation.msg}\n    ${r.violation.trace.join("\n    ")}`);
+  }
+  if (failed) proc.exitCode = 1;
+}

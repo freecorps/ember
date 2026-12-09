@@ -8,6 +8,7 @@
 // an invariant it names, a masked seed finds one, or the job takes longer than JOB_MS on the wall clock (#311's
 // 2-minute ceiling for a model job; the run is never cut short, so the failure says by how much). `all` runs every job
 // in turn (`bun run check`). An unknown job name exits non-zero.
+import { MIGRATE_BUGS, MIGRATE_FACETS, exploreMigrate, migrateConfigOf } from "./migrate.ts";
 import { BUGS, FACETS, MASKED, configOf, explore } from "./model.ts";
 
 /** #311's ceiling for one model job (docs/design/auth-refresh.md §8): 2 minutes. */
@@ -15,10 +16,13 @@ const JOB_MS = 120_000;
 /** One search's own budget: a search past it is reported incomplete (a failure), never a pass. */
 const SEARCH_MS = 600_000;
 
-type Case = { kind: "facet"; name: string } | { kind: "bug"; n: number } | { kind: "masked"; faults: number[] };
+type Case = { kind: "facet"; name: string } | { kind: "bug"; n: number } | { kind: "masked"; faults: number[] } | { kind: "migrate"; name: string } | { kind: "migrate-bug"; n: number };
 const facet = (name: string): Case => ({ kind: "facet", name });
 const bug = (n: number): Case => ({ kind: "bug", n });
 const masked = (...faults: number[]): Case => ({ kind: "masked", faults });
+/** migrate.ts's facet and seeded bugs (slice 3, D-73). */
+const mfacet = (name: string): Case => ({ kind: "migrate", name });
+const mbug = (n: number): Case => ({ kind: "migrate-bug", n });
 
 /**
  * Measured on a laptop (one run of `all`, slice 1). The slowest job is push-restore's one facet, ≈ 63 s, which cannot
@@ -43,10 +47,19 @@ const JOBS: Record<string, Case[]> = {
   "masked-14": [masked(14)],
   "masked-17": [masked(17)],
   "masked-22": [masked(22)],
+  // migrate.ts (slice 3): the migration's facet and D-73's seeded bugs.
+  migrate: [mfacet("migrate"), ...[28, 29, 30, 31].map(mbug)],
 };
 
-const id = (c: Case) => (c.kind === "facet" ? `facet ${c.name}` : c.kind === "bug" ? `bug ${c.n}` : `masked ${c.faults.join("+")}`);
-const all: string[] = [...Object.keys(FACETS).map((f) => `facet ${f}`), ...BUGS.map((b) => `bug ${b.n}`), ...MASKED.map((m) => `masked ${m.faults.join("+")}`)];
+const id = (c: Case) =>
+  c.kind === "facet" ? `facet ${c.name}` : c.kind === "bug" ? `bug ${c.n}` : c.kind === "migrate" ? `migrate facet ${c.name}` : c.kind === "migrate-bug" ? `migrate bug ${c.n}` : `masked ${c.faults.join("+")}`;
+const all: string[] = [
+  ...Object.keys(FACETS).map((f) => `facet ${f}`),
+  ...BUGS.map((b) => `bug ${b.n}`),
+  ...MASKED.map((m) => `masked ${m.faults.join("+")}`),
+  ...Object.keys(MIGRATE_FACETS).map((f) => `migrate facet ${f}`),
+  ...MIGRATE_BUGS.map((b) => `migrate bug ${b.n}`),
+];
 const assigned = Object.values(JOBS).flat().map(id);
 const count = new Map<string, number>();
 for (const c of assigned) count.set(c, (count.get(c) ?? 0) + 1);
@@ -57,6 +70,19 @@ if (unassigned.length || twice.length) throw new Error(`every model case in exac
 
 /** Runs one case; true when it passes. */
 function run(c: Case): boolean {
+  if (c.kind === "migrate") {
+    const r = exploreMigrate(migrateConfigOf(c.name), SEARCH_MS);
+    const ok = r.complete && !r.violation;
+    console.log(`${ok ? "ok  " : "FAIL"} migrate facet ${c.name}: ${r.states} states, ${r.ms} ms${r.complete ? "" : ", incomplete"}${r.violation ? `\n  ${r.violation.inv} ${r.violation.msg}\n    ${r.violation.trace.join("\n    ")}` : ""}`);
+    return ok;
+  }
+  if (c.kind === "migrate-bug") {
+    const b = MIGRATE_BUGS.find((x) => x.n === c.n)!;
+    const r = exploreMigrate(migrateConfigOf(b.facet, [b.n]), SEARCH_MS);
+    const ok = !!r.violation && b.breaks.includes(r.violation.inv);
+    console.log(`${ok ? "ok  " : "FAIL"} migrate bug ${b.n} [${b.facet}] ${b.what}: ${r.violation ? `${r.violation.inv} after ${r.violation.trace.length} steps, ${r.states} states, ${r.ms} ms` : `not found (${r.states} states, ${r.complete ? "complete" : "timed out"})`}`);
+    return ok;
+  }
   if (c.kind === "facet") {
     const r = explore(configOf(c.name), SEARCH_MS);
     const ok = r.complete && !r.violation;
