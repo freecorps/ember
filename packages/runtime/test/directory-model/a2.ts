@@ -15,8 +15,19 @@
 // only one modeled (a `global` environment's root holds no occupancy; its Y10 path is a workerd test). As the code: a
 // reset re-adopts the layout, a `new` adopts it only when born (K6) or by `adopt`, a root without a layout answers a
 // bucket `adopted: false` (the bucket retries) and refuses a reader, and a bucket carrying an older identity, or
-// re-asserting rows it holds, to a root without a layout makes it re-adopt (m2; the secret and the registry always agree
-// here: the mismatch is a workerd test).
+// re-asserting rows it holds, to a root without a layout makes it re-adopt (m2). A first contact and the reader's read
+// carry the layout of a deployed secret, so neither is sent without one (the deploy's real order); `global:main` retries
+// a call that failed. Outside the mismatch facet the secret and the registry agree.
+//
+// Facets (job `a2-facets`). The abort facet: a non-born environment mid-migration runs `migrate --abort`'s steps (step
+// 1 takes the secret away; the root's part drops its record and leaves the tombstone `dir_aborted`, deciding first on
+// an empty or pending root; one wipe per bucket; step 3 clears the registry) while cold buckets re-assert at boot, with
+// two more faults: the migration's secret bound again after step 1 (a rollback, or the steps out of order), and an
+// answer whose registry read fails (together, the tombstone is the only guard).
+// Its stated residual: the secret bound again is never combined with the root's storage loss (the secret is then the
+// only record naming the layout, and only D1 bars it). The mismatch facet: the registry names another layout than the secret
+// (an initial fact), on a root holding its layout or having lost it; safety only, since a root holding `dir_mismatch`
+// refuses every call until the operator repairs it (a workerd test).
 //
 // Faults (each at most once): the root's storage wiped (every in-flight call fails), a root crash (a check in flight
 // is lost: `boot_check = pending` is read as empty at the next call, M4), the registry read failing (rule 4), a root
@@ -38,7 +49,9 @@
 // Seeded bugs (catalog §12.1 list): 10, 11, 13, 14, 24, 26, 32, 33, and one per guard the boot check relies on (gotcha
 // 11): "admin-decides" (Y1), "no-single-flight" (I6), "registry-failure-as-none" (rule 4, AA4), "conservative-no-loss"
 // (M3: the conservative path records a loss), "m2-no-layout" (B1 of review A on #379: m2 on a root without a layout
-// only sets restores_lost, so a wrong `new` is never repaired).
+// only sets restores_lost, so a wrong `new` is never repaired). The facets' seeds: "abort-unguarded" (no abort guard),
+// "abort-no-registry" (the tombstone alone), "abort-ignores-tombstone" (review B on #379, NB1), all caught as "abort";
+// "readopt-ignores-registry" and "decide-ignores-registry" (review B, nm1), caught as "nm1".
 //
 // Bounds (S): one registration waiting per bucket (two under bug 11, whose second one is the point), one `global:main`
 // call, one occupancy read, each fault once; b0 and b1 are symmetric (the canonical state is the smaller of a state and
@@ -52,8 +65,19 @@ export interface A2Scenario {
   born: boolean;
   /** `global:main`'s answer to the refinement: a restore trace (reset evidence, Z3). */
   gmEvidence: boolean;
+  /**
+   * The abort facet (Gitar on #379, job `a2-abort`): a non-born environment mid-migration (the root holds the layout
+   * `closed`, buckets hold the copy's rows) runs `migrate --abort`'s steps while the buckets re-assert and faults hit.
+   */
+  abort?: boolean;
+  /**
+   * The mismatch facet (review B on #379, nm1; job `a2-facets`): the registry names another layout than the deployed
+   * secret and the buckets (an initial fact: neither changes in the run), on a root that holds its layout or lost it. Safety only: a root that refuses every call until
+   * the operator repairs it is not live by design, and that repair is a workerd test.
+   */
+  mismatch?: boolean;
 }
-export type A2Bug = 10 | 11 | 13 | 14 | 24 | 26 | 32 | 33 | "admin-decides" | "no-single-flight" | "registry-failure-as-none" | "conservative-no-loss" | "m2-no-layout";
+export type A2Bug = 10 | 11 | 13 | 14 | 24 | 26 | 32 | 33 | "admin-decides" | "no-single-flight" | "registry-failure-as-none" | "conservative-no-loss" | "m2-no-layout" | "abort-unguarded" | "abort-no-registry" | "abort-ignores-tombstone" | "readopt-ignores-registry" | "decide-ignores-registry";
 
 // The root.
 const R_ST = 0; // 0 empty, 1 present
@@ -92,7 +116,12 @@ const FAULT = 32; // bits: 1 wipe, 2 crash, 4 registry failure, 8 row loss
 const EXEMPT = 33; // I9's residuals: 1 a `new` after a wipe (m2 corrects it), 2 a lost occupancy row (V1)
 const GH = 34; // ghosts (two bytes)
 const GM_ADOPT = 36; // global:main's one call is `migrate`'s `adopt` (a non-born fresh environment: the layout's only source): 1 owed, 2 answered (the secret exists from then on)
-const LEN = 37;
+const ABORT = 37; // `migrate --abort`: 0 none, 1 `aborting` recorded and the secret gone, 2 the root dropped its record, 3 the buckets wiped and the registry cleared
+const R_TOMB = 38; // the root's `dir_aborted` tombstone (root storage: a wipe loses it)
+const AB_F = 39; // abort-facet faults (bits, each once): 1 a rollback re-bound the migration's secret, 2 an answer's registry read failed
+const OFF = 40; // the mismatch facet: 1 the registry names another layout than the secret and the buckets (0: they agree)
+const R_MIS = 41; // the root holds `dir_mismatch` (root storage: a wipe loses it): every call refused, `boot_check` pending
+const LEN = 42;
 
 const G_EARLY = 1;
 const G_V8 = 2;
@@ -106,11 +135,15 @@ const G_I6 = 256;
 const G_RULE2 = 512;
 const G_I9 = 1024;
 const G_Z3 = 2048;
+const G_ABORT = 4096;
+const G_MIS = 8192;
 
 const WIPE = 1;
 const CRASH = 2;
 const REGFAIL = 4;
 const ROWLOSS = 8;
+const REBIND = 1;
+const ANSFAIL = 2;
 
 /** The deciding callers: a bucket's first contact or re-assertion, `global:main`'s call, the reader's occupancy read. */
 type Caller = 0 | 1 | 2 | 3; // b0, b1, gm, reader
@@ -129,14 +162,45 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
   const carried = (s: State, c: Caller) => (c < 2 ? s[at(c, B_MID)]! : c === 2 ? s[GM_MID]! : 0);
   const lossy = (s: State) => ((s[R_LOSS] === 1 || s[R_LOSS] === 2) && s[R_ACK] === 0) || s[R_EVL] === 1 || s[R_EVL] === 2;
   const wiped = (s: State) => (s[FAULT]! & WIPE) !== 0;
-  /** The layout secret is bound: always, except in a non-born fresh environment until `adopt` was answered. */
-  const secret = (s: State) => s[GM_ADOPT] !== 1;
+  /** The layout secret is bound: always, except in a non-born fresh environment until `adopt` was answered, and from `--abort`'s step 1. */
+  const secret = (s: State) => s[GM_ADOPT] !== 1 && (s[ABORT] === 0 || (s[AB_F]! & REBIND) !== 0);
+  /**
+   * Whether a (re-)adoption is barred (Gitar on #379): the root's tombstone; the registry's `dir_migrate` saying the
+   * abort is undoing or undid the layout (read when `regOk`); or nothing but the caller naming it (no secret, and no
+   * registry record, which `--abort`'s step 3 clears, or no registry read).
+   */
+  const barred = (n: State, regOk: boolean) => {
+    if (bug("abort-unguarded")) return false;
+    if (n[R_TOMB] === 1 && !bug("abort-ignores-tombstone")) return true;
+    if (bug("abort-no-registry")) return false;
+    if (regOk && n[ABORT] !== 0) return true;
+    return !secret(n) && !(regOk && n[ABORT]! < 3);
+  };
+  /** One call fails (refused): its caller retries later. */
+  const failCall = (n: State, c: Caller) => {
+    if (c < 2) n[at(c, B_FL)] = 0;
+    else if (c === 2) {
+      n[GM_FL] = 0;
+      n[GM_DONE] = 0; // global:main retries a failed call
+    } else n[RD] = 0;
+  };
   /** Every call in flight fails (a wipe or a crash): its caller retries later. */
   const failCalls = (n: State) => {
     for (const i of [0, 1]) n[at(i, B_FL)] = 0;
+    if (n[GM_FL] === 1) n[GM_DONE] = 0; // global:main retries a failed call
     n[GM_FL] = 0;
     if (n[RD] === 1) n[RD] = 0;
     n[R_DEC] = 0;
+  };
+  /**
+   * Whether an adoption is refused as the mismatch (nm1): the registry names another layout and was read. The root then holds `dir_mismatch` with `boot_check` pending and the caller's call fails.
+   */
+  const mismatched = (n: State, regOk: boolean, ignore: A2Bug) => {
+    if (bug(ignore)) return false;
+    if (n[OFF] !== 1 || !regOk) return false;
+    n[R_MIS] = 1;
+    n[R_BC] = 1;
+    return true;
   };
   /** A new root-reset loss over every bucket (owed until the registry allocates it), its rebuild from scratch. */
   const newLoss = (n: State, conservative: boolean) => {
@@ -152,7 +216,10 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
    * only remembers a root that adopted, so one existed; the secret and the registry agree here): the reset's adoption.
    * `global:main`'s call on such a root only loses the restore records (Y10).
    */
-  const resetPath = (n: State, c: Caller) => {
+  const resetPath = (n: State, c: Caller, regOk: boolean) => {
+    // A bucket's call to a root without a layout that must not re-adopt is answered `not-adopted`, nothing recorded.
+    if (n[R_LAY] !== 1 && c < 2 && !bug("m2-no-layout") && barred(n, regOk)) return;
+    if (n[R_LAY] !== 1 && c < 2 && !bug("m2-no-layout") && mismatched(n, regOk, "readopt-ignores-registry")) return;
     if (!wiped(n)) ghost(n, G_FALSE_RESET);
     n[R_RL] = 1;
     if (n[R_LAY] !== 1) {
@@ -190,21 +257,30 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
     if (n[R_BC] === 3) ghost(n, G_I6); // a second decision in one storage lifetime
     n[R_BC] = 3;
     n[R_REAL] = 1;
-    // A reset re-adopts the secret's record; a `new` adopts it only when born (K6): otherwise `adopt` is the only source.
-    if (v !== "new" || sc.born) n[R_LAY] = 1;
+    // A reset re-adopts the caller's or the secret's record; a `new` adopts it only when born (K6): otherwise `adopt` is
+    // the only source. Never a barred one (an aborted layout, or one nothing but the caller names).
+    const adopts = (v !== "new" || sc.born) && !barred(n, regOk && !unbound);
+    if (adopts && mismatched(n, regOk && !unbound, "decide-ignores-registry")) {
+      // The decision is not committed: `dir_mismatch` instead, with `boot_check` still pending (every later call refused).
+      n[R_REAL] = 0;
+      failCall(n, c);
+      return;
+    }
+    if (adopts) n[R_LAY] = 1;
     if (v === "new") {
       if (sc.born && !unbound && regOther) ghost(n, G_RULE2);
       if (wiped(n)) n[EXEMPT] = n[EXEMPT]! | 1;
     } else {
       if (v === "reset" && !wiped(n)) ghost(n, G_FALSE_RESET);
-      n[R_RL] = 1;
-      if (!(v === "conservative" && bug("conservative-no-loss"))) newLoss(n, v === "conservative");
+      // Without a layout: a reset's `restores_lost` alone, and a conservative one sets nothing (no loss either way).
+      if (v === "reset" || adopts) n[R_RL] = 1;
+      if (adopts && !(v === "conservative" && bug("conservative-no-loss"))) newLoss(n, v === "conservative");
     }
     if (sc.born && unbound && !wiped(n) && n[R_LOSS] !== 0) ghost(n, G_Z2);
   };
 
   /** The answer to a deciding call once decided: the m2 rule on the caller's identity, then the call's effect. */
-  const answer = (n: State, c: Caller) => {
+  const answer = (n: State, c: Caller, regOk = true) => {
     const own = n[R_ID]!;
     const m = carried(n, c);
     const other = c !== 3 && m !== 0 && (bug(26) ? true : m !== own);
@@ -212,10 +288,15 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
     const unseen = n[R_CONS] === 1 && n[R_ACK] === 1 && n[R_REF] !== 2;
     // A re-assertion carries rows the bucket holds: to a root without a layout, proof a bucketed root existed even when
     // the bucket remembers no identity (AA5), so it takes the same re-adoption.
-    const heldNoLayout = c < 2 && n[at(c, B_FL)] === 2 && n[R_LAY] !== 1;
-    if ((other || heldNoLayout) && !bug(24)) resetPath(n, c);
+    const ownGuard = !bug("abort-unguarded");
+    const heldNoLayout = c < 2 && n[at(c, B_FL)] === 2 && n[R_LAY] !== 1 && (m === 0 || !ownGuard || m !== own);
+    if ((other || heldNoLayout) && !bug(24)) resetPath(n, c, regOk);
+    if (n[R_MIS] === 1) return void failCall(n, c); // the mismatch: the caller's call fails
     if (c !== 3 && m !== 0 && m !== own) {
-      if (n[R_LOSS] === 0) ghost(n, G_M2);
+      // Not where no re-adoption may happen: `global:main`'s call to a root without a layout (Y10: restores_lost alone), or
+      // a bucket's to a root that must not re-adopt (barred: `--abort` undid the layout).
+      const exempt = n[R_LAY] !== 1 && (c >= 2 || barred(n, regOk));
+      if (n[R_LOSS] === 0 && !exempt) ghost(n, G_M2);
       if (unseen && n[R_EVL] === 0) ghost(n, G_Z3);
     }
     if (c === 2 && n[GM_ADOPT] === 1) {
@@ -225,7 +306,11 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
     // Any other bucket call to a root without a layout, under the root's own matching secret: a non-born secret exists
     // only once `adopt` was answered, a born root adopts it when it decides, so the root lost it (a wipe before any bucket
     // held rows, global:main remembering nothing). Rule 4's conservative loss with the re-adoption.
-    if (c < 2 && n[R_LAY] !== 1 && secret(n) && !bug("m2-no-layout")) {
+    if (c < 2 && n[R_LAY] !== 1 && secret(n) && !bug("m2-no-layout") && (m === 0 || !ownGuard) && !barred(n, regOk) && mismatched(n, regOk, "readopt-ignores-registry")) {
+      n[at(c, B_FL)] = 0;
+      return;
+    }
+    if (c < 2 && n[R_LAY] !== 1 && secret(n) && !bug("m2-no-layout") && (m === 0 || !ownGuard) && !barred(n, regOk)) {
       if (!wiped(n)) ghost(n, G_FALSE_RESET);
       n[R_LAY] = 1;
       n[R_RL] = 1;
@@ -262,6 +347,10 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
       const n = copy(s);
       if (f(n) === false) return;
       if (n.every((v, i) => v === s[i])) return;
+      // Nothing adopts a layout once `--abort` started (no `adopt` runs then): the root keeps or drops its own.
+      if (n[ABORT] !== 0 && s[R_LAY] !== 1 && n[R_LAY] === 1) ghost(n, G_ABORT);
+      // A layout adopted while the registry names another and was read in this step.
+      if (s[R_LAY] !== 1 && n[R_LAY] === 1 && n[OFF] === 1 && !label.includes("registry read failing")) ghost(n, G_MIS);
       out.push({ label, actor, chans: ["*"], kind, next: n });
     };
 
@@ -272,12 +361,14 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
       const h = s[at(i, B_H)] === 1;
       const fl = s[at(i, B_FL)]!;
       // A second waiting registration only matters to bug 11 (with single flight it waits on the same first contact).
-      if (!h && s[at(i, B_W)]! < (bug(11) ? 2 : 1)) add(`${me}:a registration arrives`, me, "progress", (n) => void (n[at(i, B_W)] = n[at(i, B_W)]! + 1));
+      if (!sc.abort && !h && s[at(i, B_W)]! < (bug(11) ? 2 : 1)) add(`${me}:a registration arrives`, me, "progress", (n) => void (n[at(i, B_W)] = n[at(i, B_W)]! + 1));
       // Before `adopt` (no secret: the bucket calls no root in the deploy's real order) a retry against a decided root
       // without a layout gets the same `not-adopted` (a stutter, not progress): the first contact is sent again only once
       // the root could answer otherwise. A registration left waiting for good still fails liveness.
       const refusing = s[R_ST] === 1 && (s[R_BC] === 3 || s[R_BC] === 4) && s[R_LAY] !== 1 && !secret(s);
-      if (!h && s[at(i, B_W)]! > 0 && fl === 0 && !refusing) {
+      // A first contact carries the layout of the secret this bucket's isolate is bound to: none without one (review B on
+      // #379: the barred rule leans on it; a caller's record only exists where a secret was deployed).
+      if (!h && s[at(i, B_W)]! > 0 && fl === 0 && !refusing && secret(s)) {
         add(`${me}:first contact`, me, "progress", (n) => {
           n[at(i, B_FL)] = 1;
           n[at(i, B_MID)] = n[at(i, B_RID)]!;
@@ -286,7 +377,17 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
       // Bug 11: the second registration sends its own first contact.
       if (bug(11) && !h && s[at(i, B_W)] === 2 && fl === 1) add(`${me}:a second first contact`, me, "progress", (n) => ghost(n, G_V8));
       const lacks = s[R_ST] === 0 || s[at(i, B_RID)] !== s[R_ID] || !((s[R_OCC]! >> i) & 1);
-      if (h && fl === 0 && lacks) {
+      // Once per boot; in the abort facet a re-assertion a decided root would answer without changing anything (refused:
+      // the layout must not come back) is a stutter, so it is not sent again until something changed.
+      const stutter = (): boolean => {
+        if (!sc.abort || s[R_ST] !== 1 || !(s[R_BC] === 3 || s[R_BC] === 4)) return false;
+        const n = copy(s);
+        n[at(i, B_FL)] = 2;
+        n[at(i, B_MID)] = n[at(i, B_RID)]!;
+        answer(n, i as Caller);
+        return n.every((v, k) => v === s[k]);
+      };
+      if (h && fl === 0 && lacks && !stutter()) {
         add(`${me}:re-assertion at boot`, me, "progress", (n) => {
           n[at(i, B_FL)] = 2;
           n[at(i, B_MID)] = n[at(i, B_RID)]!;
@@ -303,7 +404,8 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
     }
     // The reader: one occupancy read (deciding), and admin reads, which never decide or write (Y1): a step that changes
     // nothing, so it only appears in a state when the seeded bug makes it write.
-    if (s[RD] === 0) add("reader:occupancy read", "reader", "progress", (n) => void (n[RD] = 1));
+    // The occupancy read carries the secret's `buckets` record: none without a secret.
+    if (s[RD] === 0 && secret(s)) add("reader:occupancy read", "reader", "progress", (n) => void (n[RD] = 1));
     add("reader:admin read", "reader", "progress", (n) => {
       if (bug("admin-decides") && n[R_ST] === 0) {
         n[R_ST] = 1;
@@ -319,6 +421,11 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
       if (!inFlight(s, c)) continue;
       const who = ["b0", "b1", "gm", "reader"][c]!;
       const bit = 1 << c;
+      if (s[R_MIS] === 1) {
+        // `dir_mismatch`: every call refused until the operator repairs the secret or the registry (not modeled).
+        add(`root:refuse, the mismatch (${who})`, "root", "progress", (n) => void failCall(n, c));
+        continue;
+      }
       if (s[R_ST] === 0) {
         // The first transaction: the marker, a fresh identity, `boot_check = pending` (M4).
         add(`root:first transaction (${who})`, "root", "progress", (n) => {
@@ -354,6 +461,13 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
           if (n[R_REAL] !== 1) ghost(n, G_EARLY);
           answer(n, c);
         });
+        // The abort facet: a bucket's answer whose registry read fails (the tombstone is then the only local guard).
+        if (sc.abort && c < 2 && (s[AB_F]! & ANSFAIL) === 0 && s[REG_UNBOUND] === 0) {
+          add(`root:answer, the registry read failing (${who})`, "root", "fault", (n) => {
+            n[AB_F] = n[AB_F]! | ANSFAIL;
+            answer(n, c, false);
+          });
+        }
       }
     }
 
@@ -393,11 +507,52 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
     if (s[R_ST] === 1 && s[R_EVL] === 2) add("cli:ack-loss (evidence)", "cli", "progress", (n) => void (n[R_EVL] = 3));
     if (s[R_ST] === 1 && s[R_REAL] === 1 && s[R_LAY] === 1 && s[REG_UNBOUND] === 0 && s[REG] !== s[R_ID]) add("root:record its identity in the registry", "root", "progress", (n) => void (n[REG] = n[R_ID]!));
 
+    // `migrate --abort` (the abort facet): step 1 (the record says `aborting`, the previous version has no secret), step
+    // 2's root part (re-sent with every page: it drops the record and leaves the tombstone, or on a root that holds none
+    // leaves the tombstone again; on an empty root its call is `global:main`'s, rule 3, decided first), each bucket's
+    // wipe (refused while the root holds a layout), step 3 once every bucket is wiped. A pending root decides first too.
+    if (sc.abort) {
+      const a = s[ABORT]!;
+      if (a === 0) add("cli:abort step 1 (no secret)", "cli", "progress", (n) => void (n[ABORT] = 1));
+      const decided = s[R_ST] === 1 && (s[R_BC] === 3 || s[R_BC] === 4) && s[R_DEC] === 0;
+      if ((a === 1 || a === 2) && (decided || s[R_ST] === 0 || (s[R_BC] === 1 && s[R_DEC] === 0)) && !(a === 2 && s[R_LAY] === 1) && !(a === 2 && s[R_TOMB] === 1 && s[R_ST] === 1)) {
+        add("cli:abort, the root's part", "cli", "progress", (n) => {
+          if (n[R_ST] === 0 || n[R_BC] === 1) {
+            // An empty or pending root decides first: the call is `global:main`'s (rule 3, `new`: nothing adopted).
+            if (n[R_ST] === 0) n[R_ID] = wiped(n) ? 2 : 1;
+            n[R_ST] = 1;
+            n[R_BC] = 3;
+            n[R_REAL] = 1;
+          }
+          n[R_LAY] = 0;
+          n[R_OCC] = 0;
+          for (let k = R_LOSS; k <= R_EVB; k++) n[k] = 0;
+          n[R_TOMB] = 1;
+          n[ABORT] = 2;
+        });
+      }
+      for (const i of [0, 1]) {
+        if (a === 2 && decided && s[R_LAY] !== 1 && s[at(i, B_FL)] === 0 && (s[at(i, B_H)] === 1 || s[at(i, B_RID)] !== 0)) {
+          add(`cli:abort wipes b${i}`, "cli", "progress", (n) => {
+            n[at(i, B_H)] = 0;
+            n[at(i, B_RID)] = 0;
+            n[at(i, B_W)] = 0;
+          });
+        }
+      }
+      if (a === 2 && [0, 1].every((i) => s[at(i, B_H)] === 0 && s[at(i, B_RID)] === 0 && s[at(i, B_FL)] === 0)) add("cli:abort step 3 (the registry cleared)", "cli", "progress", (n) => void (n[ABORT] = 3));
+      // The secret bound again after step 1 (an operator's rollback to the migration's version, or the root's part sent
+      // before step 1 took effect). Not with the root's storage lost (the residual the header states).
+      if (a >= 1 && (s[AB_F]! & REBIND) === 0 && !wiped(s)) add("fault:a rollback re-binds the migration's secret", "cli", "fault", (n) => void (n[AB_F] = n[AB_F]! | REBIND));
+    }
+
     // Faults.
     const f = s[FAULT]!;
-    if (!(f & WIPE) && s[R_ST] === 1) {
+    if (!(f & WIPE) && s[R_ST] === 1 && (s[AB_F]! & REBIND) === 0) {
       add("fault:the root's storage is wiped", "root", "fault", (n) => {
         for (let k = R_ST; k <= R_RL; k++) n[k] = 0;
+        n[R_TOMB] = 0;
+        n[R_MIS] = 0;
         n[FAULT] = n[FAULT]! | WIPE;
         failCalls(n);
       });
@@ -430,9 +585,39 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
 
   const initial = (): State[] => {
     const out: State[] = [];
+    if (sc.abort) {
+      // Mid-migration, before `open`: the root (identity 1) holds the layout, every holding bucket is in its occupancy and
+      // remembers the root, or nothing (AA5); the registry records the root or not yet; global:main remembers it or not.
+      for (const h of [0, 1, 2, 3]) {
+        const rids = [0, 1].flatMap((a) => [0, 1].map((b) => [a, b] as const)).filter(([a, b]) => (!(h & 1) ? a === 0 : true) && (!(h & 2) ? b === 0 : true));
+        for (const [r0, r1] of rids) {
+          for (const reg of [0, 1]) {
+            for (const gm of [0, 1]) {
+              const s = new Uint8Array(LEN);
+              s[R_ST] = 1;
+              s[R_ID] = 1;
+              s[R_BC] = 3;
+              s[R_REAL] = 1;
+              s[R_LAY] = 1;
+              s[R_OCC] = h;
+              s[REG] = reg;
+              s[GM] = gm;
+              s[at(0, B_H)] = h & 1;
+              s[at(1, B_H)] = (h >> 1) & 1;
+              s[at(0, B_RID)] = r0;
+              s[at(1, B_RID)] = r1;
+              out.push(s);
+            }
+          }
+        }
+      }
+      return out;
+    }
     // The root: present and decided (boot_check done, or absent: a pre-6b′ root, Y2), or empty (a fresh state, or one
     // whose storage was lost before the run: the wipe already happened).
-    for (const root of ["done", "pre", "fresh", "lost"] as const) {
+    // The mismatch facet: a root that holds its layout or lost it (a fresh one's layout comes from `adopt`, which writes the
+    // registry itself).
+    for (const root of sc.mismatch ? (["done", "pre", "lost"] as const) : (["done", "pre", "fresh", "lost"] as const)) {
       const holds = root === "fresh" ? [0] : [0, 1, 2, 3];
       for (const h of holds) {
         // Each holding bucket remembers the root (1), or nothing (rows from before re-assertion code, AA5).
@@ -453,6 +638,7 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
                 s[R_OCC] = h;
               }
               if (root === "lost") s[FAULT] = WIPE;
+              if (sc.mismatch) s[OFF] = 1;
               if (root === "fresh" && !sc.born) s[GM_ADOPT] = 1;
               s[REG] = reg === 1 ? 1 : 0;
               s[REG_UNBOUND] = reg === 2 ? 1 : 0;
@@ -471,6 +657,7 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
   };
 
   const goal = (s: State): boolean => {
+    if (sc.abort && s[ABORT] !== 3) return false;
     for (const c of [0, 1, 2, 3] as const) if (inFlight(s, c)) return false;
     if (s[R_DEC] !== 0) return false;
     for (const i of [0, 1]) {
@@ -504,9 +691,12 @@ export function a2Model(sc: A2Scenario, bugs: ReadonlySet<A2Bug> = new Set()): M
     show: (s) =>
       `root st ${s[R_ST]} id ${s[R_ID]} bc ${s[R_BC]} dec ${s[R_DEC]} real ${s[R_REAL]} lay ${s[R_LAY]} occ ${s[R_OCC]} loss ${s[R_LOSS]} cons ${s[R_CONS]} ref ${s[R_REF]} ack ${s[R_ACK]} evl ${s[R_EVL]} reb ${s[R_REB]} evb ${s[R_EVB]} rl ${s[R_RL]} | reg ${s[REG]}${s[REG_UNBOUND] ? " unbound" : ""} | ` +
       [0, 1].map((i) => `b${i} h ${s[at(i, B_H)]} rid ${s[at(i, B_RID)]} fl ${s[at(i, B_FL)]}/${s[at(i, B_MID)]} w ${s[at(i, B_W)]}`).join(" | ") +
-      ` | gm ${s[GM]} fl ${s[GM_FL]}/${s[GM_MID]} done ${s[GM_DONE]} | reader ${s[RD]} | faults ${s[FAULT]} exempt ${s[EXEMPT]} ghosts ${s[GH]! | (s[GH + 1]! << 8)}${["", " | gm adopts", " | adopted"][s[GM_ADOPT]!]}`,
+      ` | gm ${s[GM]} fl ${s[GM_FL]}/${s[GM_MID]} done ${s[GM_DONE]} | reader ${s[RD]} | faults ${s[FAULT]} exempt ${s[EXEMPT]} ghosts ${s[GH]! | (s[GH + 1]! << 8)}${["", " | gm adopts", " | adopted"][s[GM_ADOPT]!]}${s[ABORT] ? ` | abort ${s[ABORT]}${s[R_TOMB] ? " tomb" : ""}${s[AB_F] ? ` faults ${s[AB_F]}` : ""}` : ""}${s[OFF] ? ` | registry off${s[R_MIS] ? " dir_mismatch" : ""}` : ""}`,
     invariant(s) {
       const g = s[GH]! | (s[GH + 1]! << 8);
+      // The facets' properties first: a seeded guard bug there also re-adopts on a root never wiped (Y2), its consequence.
+      if (g & G_ABORT) return "abort: a layout was adopted while migrate --abort undid it";
+      if (g & G_MIS) return "nm1: a layout was adopted while the registry read named another";
       if (g & G_EARLY) return "I6: the root answered a deciding call before deciding";
       if (g & G_V8) return "V8: two first contacts for one pair";
       if (g & G_AWAIT) return "M3: the boot check awaited global:main on a caller's path";
@@ -536,8 +726,8 @@ const VECTOR: ReadonlyArray<readonly [string, number]> = [
   ["registry id", 3], ["registry unbound", 2],
   ["b0 rows", 2], ["b0 root id", 3], ["b0 in flight", 3], ["b0 carried id", 3], ["b0 waiting", 3],
   ["b1 rows", 2], ["b1 root id", 3], ["b1 in flight", 3], ["b1 carried id", 3], ["b1 waiting", 3],
-  ["gm root id", 3], ["gm in flight", 2], ["gm carried id", 3], ["gm called", 2], ["reader", 3], ["faults", 16], ["exempt", 4], ["ghosts lo", 256], ["ghosts hi", 16],
-  ["gm adopts", 3],
+  ["gm root id", 3], ["gm in flight", 2], ["gm carried id", 3], ["gm called", 2], ["reader", 3], ["faults", 16], ["exempt", 4], ["ghosts lo", 256], ["ghosts hi", 64],
+  ["gm adopts", 3], ["abort", 4], ["tombstone", 2], ["abort faults", 4], ["mismatch", 2], ["dir_mismatch", 2],
 ];
 
 /** `s` with b0 and b1 swapped: their records, and their bits in the occupancy, the rebuild and the checks started. */
@@ -559,4 +749,14 @@ export function a2SJobs(): A2Scenario[] {
   const out: A2Scenario[] = [];
   for (const born of [false, true]) for (const gmEvidence of [false, true]) out.push({ born, gmEvidence });
   return out;
+}
+
+/** The abort facet's S jobs (job `a2-facets`): a non-born environment, `global:main`'s evidence or not. */
+export function a2AbortJobs(): A2Scenario[] {
+  return [false, true].map((gmEvidence) => ({ born: false, gmEvidence, abort: true }));
+}
+
+/** The mismatch facet's jobs (job `a2-facets`, safety only): `born` yes / no, no `global:main` evidence. */
+export function a2MismatchJobs(): A2Scenario[] {
+  return [false, true].map((born) => ({ born, gmEvidence: false, mismatch: true }));
 }

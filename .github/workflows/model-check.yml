@@ -1,6 +1,6 @@
 # The shard catalog's weekly model check (docs/design/catalog.md §12.1, #218): the F-bound jobs (safety only, with
 # partial-order reduction, budget 10⁸ states each), one runner per job, plus the S-bound suite (every scenario, safety
-# and liveness, and the seeded bugs) in the same run. Not per pull request: ci.yml's `test (directory-model, <job>)`
+# and liveness, and the seeded bugs; A2's three jobs `a2`, `a2-bugs` and `a2-facets` among them) in the same run. Not per pull request: ci.yml's `test (directory-model, <job>)`
 # rows run the S suite on the PRs that touch the model or the protocol files. Run it by hand from the Actions tab
 # (workflow_dispatch), for example before merging a change to the checker or to a model. The replicated tables' model
 # (docs/design/replicated-snapshots.md §12, #220) runs every one of its jobs here too, so a drift in the runner's speed
