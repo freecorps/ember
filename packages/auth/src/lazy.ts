@@ -313,8 +313,11 @@ export function emberAuthLazy(
       if (!isAuthPath(path, active)) return null;
       // #358: as the full `fetch` does, a path Better Auth's `disabledPaths` lists goes straight to the DO (its 404),
       // never through the refresh path (which serves `/token` only, and is not built when `/token` is listed).
-      if (isDisabledAuthPath(path, active)) return withoutInternalHeaders(await stubOf(env).handle(request));
       const route = path.startsWith(active.basePath) ? path.slice(active.basePath.length) || "/" : path;
+      if (isDisabledAuthPath(path, active)) {
+        const r = routed(request, route);
+        return withoutInternalHeaders(await stubOf(env, r.shard).handle(r.request));
+      }
       // What the full `fetch` does, in the same order, without evaluating Better Auth in this isolate: the JWKS from
       // the verifier's cache, the Turnstile gate, the password plan, then the DO.
       const jwks = await jwksFromVerifier(request, route, getVerifier);
