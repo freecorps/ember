@@ -77,6 +77,7 @@ const BUCKET_TABLES = [
   "_ember_dir_schemas",
   "_ember_dir_shards",
   "_ember_dir_shards_size",
+  "_ember_dir_shed", // the shed record (slice 6a′), served by the build that ships since 6b′
   "_ember_dir_stats",
   "_ember_rt_meta",
 ];
@@ -96,7 +97,11 @@ describe("directory roles (catalog §2.1)", () => {
     const meta = await metaOf(root());
     expect(meta).toMatchObject({ rt_schema: "dir", dir_role: "root" });
     expect(meta.dir_do_id).toMatch(/^[0-9a-f-]{36}$/);
-    expect(meta).not.toHaveProperty("boot_check"); // slice-1 roots are decided by construction (Y2)
+    // The boot check ran on this deciding call (slice 6b′, §4.5): no evidence (a bucket that never met a root, no
+    // registry row, not born) is rule 4's conservative path, which without a layout sets nothing (Y1).
+    expect(meta.boot_check).toBe("done");
+    expect(meta).not.toHaveProperty("restores_lost");
+    expect(meta).not.toHaveProperty("reset_loss");
     expect(await schemaOf(root())).toEqual(["_ember_dir_occupancy", "_ember_rt_meta"]);
     expect(await rowsOf(root(), "SELECT * FROM _ember_dir_occupancy")).toEqual([]); // nothing occupied before adoption
     // A bucket's first write against a root with no layout is refused, holds nothing, and asks again next time.
@@ -110,10 +115,10 @@ describe("directory roles (catalog §2.1)", () => {
     expect(await metaOf(bucket(b))).toEqual({ rt_schema: "dir", dir_role: "bucket:20" }); // no layout learned
     // Crash between the root's first transaction and adopt: decided, with its identity, and still no layout.
     await evictDurableObject(root());
-    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "decided", dirDoId: meta.dir_do_id, record: null, occupied: 0 });
+    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "decided", dirDoId: meta.dir_do_id, record: null, occupied: 0, state: null, losses: null, restoresLost: false });
     const a = await root().adopt({ record: REC });
-    expect(a).toEqual({ ok: true, record: REC, dirDoId: meta.dir_do_id });
-    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "decided", dirDoId: meta.dir_do_id, record: REC, occupied: 0 });
+    expect(a).toEqual({ ok: true, record: REC, dirDoId: meta.dir_do_id, state: "open" });
+    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "decided", dirDoId: meta.dir_do_id, record: REC, occupied: 0, state: "open", losses: null, restoresLost: false });
     // The refused bucket now registers: the root occupies the pair and the bucket learns the layout and the root's id.
     expect(await bucket(b).dirRegister({ ...L, b, shard })).toMatchObject({ ok: true, layout: REC });
     expect(await metaOf(bucket(b))).toMatchObject({ dir_layout: JSON.stringify(REC), root_do_id: meta.dir_do_id });
@@ -246,7 +251,7 @@ describe("the root (catalog §4.5, §9.1)", () => {
     expect(await root().adopt({ record: { ...REC, n: 24 } })).toMatchObject({ ok: false, reason: "layout" });
     expect(await root().adopt({ record: { ...REC, incarnation: "" } })).toMatchObject({ ok: false, reason: "layout" });
     const s = await root().dirRootStatus();
-    expect(s).toEqual({ ok: true, root: "decided", dirDoId: expect.any(String), record: REC, occupied: expect.any(Number) });
+    expect(s).toEqual({ ok: true, root: "decided", dirDoId: expect.any(String), record: REC, occupied: expect.any(Number), state: "open", losses: null, restoresLost: false });
     expect(await rowsOf(root(), "SELECT k FROM _ember_rt_meta WHERE k IN ('max_fence', 'legacy', 'legacy_frozen_at')")).toEqual([]);
   });
 
@@ -317,7 +322,7 @@ describe("bucket RPCs (catalog §3, §5)", () => {
     });
     expect(await bucket(b).dirImport({ ...L, b, rows: [{ shard: ok, registeredAt: 1 }, { shard: bad, registeredAt: 2 }] })).toEqual({ ok: true, p: DIR_PROTOCOL, inserted: 2, existing: 0 });
     expect(await metaOf(bucket(b))).toMatchObject({ dir_layout: JSON.stringify(REC), root_do_id: (await metaOf(root())).dir_do_id });
-    expect(await bucket(b).dirKinds(b)).toEqual({ ok: true, pairs: [["shards", "kfail"], ["shards", "kok"]] });
+    expect(await bucket(b).dirKinds(b)).toEqual({ ok: true, pairs: [["shards", "kfail"], ["shards", "kok"]], rootDoId: (await metaOf(root())).dir_do_id });
   });
 
   it("dirRegister: the MIN upsert with its counters; the answer carries the layout and the protocol", async () => {
@@ -341,7 +346,7 @@ describe("bucket RPCs (catalog §3, §5)", () => {
       { gen: 2, n: 1 },
     ]);
     expect(await rowsOf(bucket(b), "SELECT origin, n FROM _ember_dir_origin_counts")).toEqual([{ origin: "shard", n: 2 }]);
-    expect(await bucket(b).dirKinds(b)).toEqual({ ok: true, pairs: [["shards", "org"]] });
+    expect(await bucket(b).dirKinds(b)).toEqual({ ok: true, pairs: [["shards", "org"]], rootDoId: (await metaOf(root())).dir_do_id });
     expect(await root().dirOccupancy({ p: DIR_PROTOCOL, record: REC, ns: "shards", grp: "org" })).toMatchObject({ ok: true, buckets: expect.arrayContaining([["shards", "org", b]]) });
     expect((await metaOf(bucket(b))).root_do_id).toBe((await metaOf(root())).dir_do_id);
   });
@@ -452,8 +457,11 @@ describe("bucket RPCs (catalog §3, §5)", () => {
     expect(await rootCalls(() => bucket(b).dirRegister({ ...L, b, shard: namesIn(b, "burst", 13)[12]! }))()).toEqual([]);
     const two = await rootCalls(() => Promise.all([...namesIn(b, "kA", 3), ...namesIn(b, "kB", 3)].map((shard) => bucket(b).dirRegister({ ...L, b, shard }))))();
     expect(two).toEqual(["root.dirOccupy", "root.dirOccupy"]);
-    // A restarted bucket finds the pair in `_ember_dir_kinds`: no root call either.
+    // A restarted bucket re-asserts its held pairs once at boot (V1, slice 6b′: one dirOccupy in waitUntil, started
+    // before the waking call answers, off every ack path)...
     await evictDurableObject(bucket(b));
+    expect(await rootCalls(() => bucket(b).dirKinds(b))()).toEqual(["root.dirOccupy"]);
+    // ...and finds the pair in `_ember_dir_kinds`: its registration makes no root call.
     expect(await rootCalls(() => bucket(b).dirRegister({ ...L, b, shard: namesIn(b, "burst", 14)[13]! }))()).toEqual([]);
   });
 
@@ -489,7 +497,7 @@ describe("bucket RPCs (catalog §3, §5)", () => {
     expect(await rowsOf(bucket(b), "SELECT * FROM _ember_dir_shards")).toEqual([]);
     // The retry asks again (insert-only at the root) and commits the row and the pair together.
     expect(await rootCalls(() => bucket(b).dirRegister({ ...L, b, shard }))()).toEqual(["root.dirOccupy"]);
-    expect(await bucket(b).dirKinds(b)).toEqual({ ok: true, pairs: [["shards", "crash"]] });
+    expect(await bucket(b).dirKinds(b)).toEqual({ ok: true, pairs: [["shards", "crash"]], rootDoId: (await metaOf(root())).dir_do_id });
     expect(await root().dirOccupancy({ p: DIR_PROTOCOL, record: REC, ns: "shards", grp: "crash" })).toMatchObject({ buckets: [["shards", "crash", b]] });
   });
 });
