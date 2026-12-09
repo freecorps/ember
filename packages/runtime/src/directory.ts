@@ -1194,6 +1194,9 @@ export class DirRoot extends DirectoryObject {
       }
       if (scope.length === 0) this.storage.sql.exec("UPDATE _ember_dir_rebuilds SET done = 1 WHERE loss = ?", Number(r.loss));
     }
+    // A loss recorded while a bucket call was in flight (the input gate opens on the RPC) queued a rebuild this pass
+    // never read: the marker stays and the next invocation runs it (Gitar r4851941469).
+    if (this.rows("SELECT 1 FROM _ember_dir_rebuilds WHERE done = 0 LIMIT 1").length) return Date.now();
     this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'rebuild_owed'");
     return null;
   }

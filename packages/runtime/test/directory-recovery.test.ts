@@ -10,7 +10,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, stableHash, type DirLayoutRecord } from "@freecorps/ember-server";
-import { dirTest, type DirBucket } from "../src/directory.ts";
+import { dirTest, type DirBucket, type DirRoot } from "../src/directory.ts";
 import { Admission, ADMISSION_LIMITS, shedRecord, watchFire, watchStart, watchTouch, type ShedRow } from "../src/directory-recovery.ts";
 import type { Shard } from "../src/shard.ts";
 
@@ -341,5 +341,29 @@ describe("the occupancy rebuild after a recorded bump loss (§4.5)", () => {
     expect((await record({ ...rec, deployedAt: 42 })).status).toBe(200);
     const after = (await (await call("/api/_ember/shards/migration")).json()) as typeof st;
     expect(after.losses.rows.find((r) => r.cause === "bump:8")).toMatchObject({ rebuilt: true, deployedAt: 42 });
+  });
+  it("a loss recorded while a bucket call is in flight keeps the marker: the next invocation runs its rebuild (Gitar r4851941469)", async () => {
+    const out = await runInDurableObject(root(), async (i: Shard, state) => {
+      const d = (i as unknown as { dir: DirRoot }).dir;
+      const owed = () => state.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'rebuild_owed'").toArray()[0]?.v ?? null;
+      const rows = () => state.storage.sql.exec("SELECT loss, done FROM _ember_dir_rebuilds WHERE loss IN (3, 4) ORDER BY loss").toArray();
+      expect(d.losses({ record: { loss: 3, cause: "bump:9", kind: "bump", scope: "19", gen: 9 } }, true)).toMatchObject({ ok: true });
+      let queued = false;
+      // Bucket 19's dirKinds: while it is in flight, loss 4 (a bump of bucket 20) is recorded.
+      const first = await d.rebuildStep(async () => {
+        if (!queued) {
+          queued = true;
+          expect(d.losses({ record: { loss: 4, cause: "bump:10", kind: "bump", scope: "20", gen: 10 } }, true)).toMatchObject({ ok: true });
+        }
+        return { ok: true, pairs: [] };
+      });
+      const afterFirst = { next: first, owed: owed(), rows: rows() };
+      const second = await d.rebuildStep(async () => ({ ok: true, pairs: [["shards", "late"]] }));
+      return { afterFirst, afterSecond: { next: second, owed: owed(), rows: rows() } };
+    });
+    expect(out.afterFirst).toEqual({ next: expect.any(Number), owed: "1", rows: [{ loss: 3, done: 1 }, { loss: 4, done: 0 }] });
+    expect(out.afterSecond).toEqual({ next: null, owed: null, rows: [{ loss: 3, done: 1 }, { loss: 4, done: 1 }] });
+    const occ = await runInDurableObject(root(), (_i: Shard, s) => s.storage.sql.exec("SELECT bucket FROM _ember_dir_occupancy WHERE grp = 'late'").toArray());
+    expect(occ).toEqual([{ bucket: 20 }]);
   });
 });
