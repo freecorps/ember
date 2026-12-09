@@ -115,11 +115,19 @@ evaluate(snapshot.find((f) => f.key === "newCheckout"), { unitId }, false);
 
 ## Cost
 
-- **A write** writes 1 row in `global:main`, plus 1 log row, plus 1 delivery and 1 write in every shard that receives
-  replicated tables: writes × shards. `ember deploy` prints that number per table. Flags change rarely; data that
-  changes every minute does not belong here.
+- **A write** writes 1 row in `global:main`, plus 1 log row. What follows depends on the environment's layout for
+  replicated tables (docs/design/contracts.md, "Replicated tables"):
+  - **pull** (new environments, and existing ones after `ember replicas migrate`): one publish to R2 per burst of
+    writes, whatever the number of shards; each shard pulls its copy.
+  - **push** (an existing environment not migrated): 1 delivery and 1 write in every shard that receives replicated
+    tables, writes × shards. `ember deploy` prints that number per table.
+
+  Flags change rarely; data that changes every minute does not belong here.
 - **An evaluation** is one indexed read of the local copy. It writes nothing and calls no other shard.
-- **Staleness** is that of replication: eventual, in order per shard. `ctx.db.replicaStatus` tells how far a shard's
-  copy is. Before a new shard's first copy arrives, it serves the declared defaults.
+- **Staleness** is that of replication: eventual, in order per shard. In the pull layout a change reaches a shard in
+  **up to about 33 s** (a shard checks for a new copy at most every 25 s while it serves requests, and an open
+  subscription to the flags keeps it checking); on push it arrives within seconds. A kill switch that must act faster
+  belongs in a regular table read through an action. `ctx.db.replicaStatus` tells how far a shard's copy is. Before a
+  new shard's first copy arrives, it serves the declared defaults.
 
 Contract: `docs/design/contracts.md`, section "Flags".
