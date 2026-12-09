@@ -178,6 +178,19 @@ export interface RouterOptions {
   seeded?: RouterHost["seeded"];
   /** Seeded: the app's send callbacks are not deferred to the committing run (no `deferSends`). */
   eagerSends?: boolean;
+  /**
+   * Every transaction re-runs once (#217 c3b, §18 "a re-run of every audited transaction"): its first run records a
+   * `refAdd` need of a probe id, so it rolls back after running whole and runs again. Needs `refAdd`.
+   */
+  forceRerun?: boolean;
+  /** Records every transaction and its runs (`Cluster.transactions`), forcing nothing. */
+  countRuns?: boolean;
+}
+
+/** A transaction a shard's adapter opened (with `forceRerun` or `countRuns`), and how many runs it took. */
+export interface TxRecord {
+  shard: number;
+  runs: number;
 }
 
 export interface Cluster {
@@ -194,6 +207,8 @@ export interface Cluster {
    * sender's context. Empty in every test: a call there is refused by the sender before it is sent.
    */
   inTx: Call[];
+  /** Every transaction the shards' adapters opened, with `router.forceRerun` or `router.countRuns`. */
+  transactions: TxRecord[];
   down: Set<number>;
   /** The directory shard of a key. */
   dirOf(kind: string, key: string): Promise<number>;
@@ -244,6 +259,7 @@ export async function cluster(
     fault: () => undefined,
     log: [],
     inTx: [],
+    transactions: [],
     down: new Set(),
     dirOf: async (kind, key) => (await place(k, `${kind}:${key}`)) % n,
     call: async (i, name, input) => {
@@ -390,6 +406,22 @@ export async function cluster(
     })();
   };
 
+  let probes = 0;
+  /** The router the adapter runs its transactions through, each one re-run once (`forceRerun`). */
+  const forcing = (self: number, router: Router, force: boolean): Pick<Router, "wrap" | "transaction"> => ({
+    wrap: router.wrap,
+    transaction: (go) => {
+      const rec: TxRecord = { shard: self, runs: 0 };
+      c.transactions.push(rec);
+      const probe = `probe-${++probes}`;
+      return router.transaction(async (check) => {
+        // The first run records a need and runs whole; the wrapper rolls it back and runs it again.
+        if (rec.runs++ === 0 && force) await router.refAdd(probe).catch(() => undefined);
+        return go(check);
+      });
+    },
+  });
+
   async function build(self: number, prior?: ReturnType<typeof sqlite>): Promise<Shard> {
     const gate = new Gate();
     const store = prior ?? sqlite(() => c.down.has(self), self, gate, o.mutateSql);
@@ -433,7 +465,7 @@ export async function cluster(
       database: doSqliteAdapter(store.executor, {
         placement,
         directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) },
-        ...(router ? { router } : {}),
+        ...(router ? { router: ro?.forceRerun || ro?.countRuns ? forcing(self, router, !!ro.forceRerun) : router } : {}),
       }),
       shards: placement,
       ...(sync ? { onUserChange: ro?.hooksEverywhere ? (event, user) => sync(self, event, user) : homeUsersOnly(n, self, (event, user) => sync(self, event, user)) } : {}),
