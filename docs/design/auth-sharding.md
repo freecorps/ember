@@ -2304,4 +2304,4 @@ c4a ships §17's c4a row (D-80 split c4 into c4a and c4b) under the internal `te
 
 **Benches** (`docs/PERFORMANCE.md`, "Auth shards: Worker routing"; local Miniflare, one run per configuration under the heavy lock, the limiter on). Sign-up 27 / 27 / 27 per second and sign-in 29 / 27 / 27 at N = 1 / 4 / 16, bound by the Worker's password hash; the `sensitive` check 2,872 / 2,502 / 2,520 per second. At N = 1, Q12's Worker `/get-session` and Worker `/token` refresh are unchanged against main within noise. `scripts/bench-hot-path.ts` imports only `packages/server`, which c4a does not touch: not re-run.
 
-**Size.** `packages/auth/src` +1,115 / −84 against main (cap ≈ 1,300, D-80): `shards/route.ts` 398, `routing.ts` +265, `worker.ts` +152, `shards/rate-limit.ts` 135, `verify-core.ts` +118, `shards/probe.ts` 50, `lazy.ts` +39, the rest ≤ 15 each. Tests +1,087.
+**Size.** `packages/auth/src` +1,140 / −84 against main (cap ≈ 1,300, D-80): `shards/route.ts` 400, `routing.ts` +265, `worker.ts` +175, `shards/rate-limit.ts` 135, `verify-core.ts` +118, `shards/probe.ts` 50, `lazy.ts` +39, the rest ≤ 15 each. Tests +1,120.
