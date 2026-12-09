@@ -131,3 +131,57 @@ export function negotiateDirProtocol(theirs: unknown, ours = DIR_PROTOCOL, floor
   const p = Math.min(theirs, ours);
   return p >= floor ? p : null;
 }
+
+/** W's floor (catalog §4.3): 600 s. */
+export const DIR_W_FLOOR_S = 600;
+
+/**
+ * The `EMBER_DIR_GEN` secret, parsed (catalog §4.3): the generation and window `[g, W]` (W in seconds) for every bucket
+ * (`all`) and per bucket (`b`). Absent: generation 0 everywhere.
+ */
+export interface DirGen {
+  all: readonly [number, number] | null;
+  b: ReadonlyMap<number, readonly [number, number]>;
+}
+
+const genPair = (v: unknown): readonly [number, number] | null =>
+  Array.isArray(v) && v.length >= 2 && Number.isSafeInteger(v[0]) && v[0] >= 0 && Number.isSafeInteger(v[1]) && v[1] >= 0 ? [v[0] as number, v[1] as number] : null;
+
+/**
+ * Parses `EMBER_DIR_GEN`, `{"all":[g,W],"b":{"<b>":[g,W]}}` (catalog §4.3; the CLI keeps it ≤ 1 KiB). null when absent
+ * (`undefined`, `null` or empty: generation 0); `{ error }` when set but unreadable (a caller treats that as generation
+ * 0 too: a bump it cannot read is one it does not carry, which `ack-loss` refuses through `capabilities.directory`).
+ * Entries that are not `[g, W]` pairs of non-negative integers, and bucket keys that are not canonical decimals, are
+ * ignored; unknown top-level fields too (additive).
+ */
+export function parseDirGen(raw: unknown): { gen: DirGen } | { error: string } | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw !== "string") return { error: "EMBER_DIR_GEN is not a string" };
+  let m: unknown;
+  try {
+    m = JSON.parse(raw);
+  } catch {
+    return { error: "EMBER_DIR_GEN is not JSON" };
+  }
+  if (!m || typeof m !== "object" || Array.isArray(m)) return { error: "EMBER_DIR_GEN is not an object" };
+  const o = m as { all?: unknown; b?: unknown };
+  const b = new Map<number, readonly [number, number]>();
+  if (o.b && typeof o.b === "object" && !Array.isArray(o.b)) {
+    for (const [k, v] of Object.entries(o.b)) {
+      const pair = genPair(v);
+      if (pair && /^(0|[1-9]\d{0,3})$/.test(k) && Number(k) < DIR_MAX_BUCKETS) b.set(Number(k), pair);
+    }
+  }
+  return { gen: { all: genPair(o.all), b } };
+}
+
+/** `need(b) = max(all.g, b[b].g)` (catalog §4.3): the generation bucket `b` must be registered at. */
+export function dirNeed(gen: DirGen | null, b: number): number {
+  if (!gen) return 0;
+  return Math.max(gen.all?.[0] ?? 0, gen.b.get(b)?.[0] ?? 0);
+}
+
+/** Bucket `b`'s window W in seconds (catalog §4.3): the largest W its entries carry, never below the 600 s floor. */
+export function dirWindowS(gen: DirGen | null, b: number): number {
+  return Math.max(DIR_W_FLOOR_S, gen?.all?.[1] ?? 0, gen?.b.get(b)?.[1] ?? 0);
+}
