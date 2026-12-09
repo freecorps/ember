@@ -49,6 +49,10 @@ function bundleSamlify(): string {
   return outfile;
 }
 
+// Files that exercise the 4-shard AUTH_SHARDS uniqueness directory or evict the default "auth" DO and therefore require
+// fresh DO/storage isolation.
+const ISOLATED_AUTH = ["test/directory.test.ts", "test/flows.test.ts", "test/shards.test.ts", "test/stub.test.ts"];
+
 // Two workerd Workers: the package's own (test/worker.ts, Auth DOs only) and the plugin flows (test/plugins/worker.ts:
 // a whole Ember app, Shard + System + an Auth DO with sso, scim, oauthProvider, passkey, apiKey, stripe and expo, and the
 // first-party plugins of `better-auth/plugins` from anonymous to siwe: test/plugins/auth.config.ts).
@@ -68,7 +72,12 @@ export default defineConfig({
         extends: true,
         // `EMBER_FEED_COUNT_ROWS=12960000`: the feed's live count at its full limit (refresh-live-count.test.ts).
         plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "" } } })],
-        test: { name: "auth", include: ["test/*.test.ts"] },
+        test: { name: "auth", include: ["test/*.test.ts"], exclude: ISOLATED_AUTH },
+      },
+      {
+        extends: true,
+        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "" } } })],
+        test: { name: "auth-isolated", isolate: true, include: ISOLATED_AUTH },
       },
       {
         extends: true,

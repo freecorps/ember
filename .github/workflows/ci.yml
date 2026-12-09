@@ -208,14 +208,16 @@ jobs:
       matrix:
         include:
           - { name: auth, run: "bun run --cwd packages/auth test:auth" }
-          - { name: "auth plugins & node", run: "set -euo pipefail; bun run --cwd packages/auth test:plugins & p1=$!; bun run --cwd packages/auth test:node --maxWorkers=3 & p2=$!; rc=0; wait $p1 || rc=1; wait $p2 || rc=1; exit $rc" }
+          - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins" }
+          - { name: auth node, run: "bun run --cwd packages/auth test:node" }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - run: ${{ matrix.run }}
 
   # Auth model checks: Worker-side refresh (docs/design/auth-refresh.md §8) and uniqueness directory
-  # (docs/design/auth-sharding.md §5.4, d1–d6 each held under 2 minutes), gated on their own paths and run in parallel.
+  # (docs/design/auth-sharding.md §5.4, d1–d6 each held under 2 minutes), gated on their own paths and run
+  # sequentially so each model checker uses all runner cores without oversubscription.
   test_auth_models:
     name: test (auth models)
     needs: changes
@@ -231,20 +233,12 @@ jobs:
           RUN_DIRECTORY: ${{ needs.changes.outputs.test_auth_directory_model }}
         run: |
           set -euo pipefail
-          pids=()
           if [[ "$RUN_REFRESH" != "false" ]]; then
-            bun run --cwd packages/auth test:model &
-            pids+=($!)
+            bun run --cwd packages/auth test:model
           fi
           if [[ "$RUN_DIRECTORY" != "false" ]]; then
-            bun run --cwd packages/auth test:model:directory ci &
-            pids+=($!)
+            bun run --cwd packages/auth test:model:directory ci
           fi
-          rc=0
-          for pid in "${pids[@]}"; do
-            wait "$pid" || rc=1
-          done
-          exit "$rc"
 
   test_e2ee:
     name: test (${{ matrix.name }})
@@ -321,7 +315,7 @@ jobs:
       - name: Run rest workspace tests
         env:
           REST_PACKAGES: ${{ needs.changes.outputs.rest_packages }}
-        run: node scripts/run-rest-tests.mjs --shard=${{ matrix.shard }}/2 --concurrency=2 --packages "$REST_PACKAGES"
+        run: node scripts/run-rest-tests.mjs --shard=${{ matrix.shard }}/2 --concurrency=3 --packages "$REST_PACKAGES"
 
   # Single required check for branch protection (`Check`). Passes only when every job succeeded or was
   # legitimately skipped by `changes`, so adding or resharding jobs never requires updating rulesets.
