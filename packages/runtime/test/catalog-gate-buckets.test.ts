@@ -710,9 +710,9 @@ describe("`start` waits for a restore of global:main (catalog §4.6, §9.1, F6, 
       body: JSON.stringify({ start: true, n: N, incarnation: REC.incarnation }),
     });
 
-  it("under the test flag, capabilities advertise `shards-migration-start`, `shards-migration-copy` (level 26) and `shards-losses` (level 29, current)", async () => {
+  it("under the test flag, capabilities advertise `shards-migration-start`, `shards-migration-copy` (level 26) `shards-losses` (level 29) and `shards-buckets` (level 30, current)", async () => {
     const res = await SELF.fetch("http://ember/api/_ember/capabilities", { headers: { authorization: "Bearer admin-secret" } });
-    expect(await res.json()).toMatchObject({ ok: true, level: 29, features: expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy", "shards-migrate", "shards-losses"]) });
+    expect(await res.json()).toMatchObject({ ok: true, level: 30, features: expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy", "shards-migrate", "shards-losses", "shards-buckets"]) });
   });
 
   it("while a restore is pending: POST start is 409 directory_busy, and nothing is recorded on global:main", async () => {

@@ -150,7 +150,9 @@ describe("a bucketed environment", () => {
       acked: 3,
       rows: [
         { loss: 3, cause: "root-reset:r1", kind: "bump", scope: "all", gen: 1, at: 3_000, deployedAt: null, ackFast: true },
-        { loss: 2, cause: "bump:1", kind: "bump", scope: "0,5", gen: 1, at: 2_000, deployedAt: 2_500, ackFast: false },
+        // `rebuilt` (slice 6a′): its occupancy rebuild runs from the root's alarm on the real clock, so either value here;
+        // test/directory-recovery.test.ts holds it to true once the rebuild ran.
+        { loss: 2, cause: "bump:1", kind: "bump", scope: "0,5", gen: 1, at: 2_000, deployedAt: 2_500, ackFast: false, rebuilt: expect.any(Boolean) },
         { loss: 1, cause: FLIP.cause, kind: "legacy", scope: "all", gen: null, at: 1_000, deployedAt: null, ackFast: false },
       ],
     });

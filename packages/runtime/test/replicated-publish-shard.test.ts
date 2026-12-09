@@ -255,7 +255,7 @@ describe("global:main publishes under the test flag", () => {
     }
   });
 
-  it("the admin status answers `publish`, and capabilities advertise it (level 27, current level 29)", async () => {
+  it("the admin status answers `publish`, and capabilities advertise it (level 27, current level 30)", async () => {
     // Through the Worker's admin route, which reaches the object named global:main.
     source = named();
     await restart(v1);
@@ -276,7 +276,7 @@ describe("global:main publishes under the test flag", () => {
     });
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(caps.level).toBe(29);
+    expect(caps.level).toBe(30);
     expect(caps.features).toContain("replicas/publish");
   });
 });
