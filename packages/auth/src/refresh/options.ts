@@ -168,15 +168,4 @@ export function claimsVersionOf(claimsVersion: string, config: unknown, who = "a
   return typeof v === "string" && v !== "1" ? `${claimsVersion}:${v}` : claimsVersion;
 }
 
-/**
- * Better Auth's `disabledPaths` of a config (#358): the string entries of the array, as its router reads them (`onRequest`
- * in better-auth `api/index.mjs`: `disabledPaths.includes(normalizedPath)`, so an entry that is no string matches
- * nothing). Absent is none. A value that is not an array lists no path here, but is not "none" for `/get-session`:
- * `getSessionDisabledReason` (get-session-static.ts) turns Q12 off for it, since Better Auth's router then matches paths by substring.
- */
-export function disabledPathsOf(config: unknown): string[] {
-  const d = (config as { disabledPaths?: unknown } | null | undefined)?.disabledPaths;
-  return Array.isArray(d) ? d.filter((p): p is string => typeof p === "string") : [];
-}
-
 const REFRESH_KEYS = new Set(["mode", "feedMaxAge", "reconfirmAfter", "feedRetention", "claimsVersion", "claimsRollout", "ignoreColumns", "getSession"]);

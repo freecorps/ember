@@ -148,7 +148,6 @@ export function refreshStaticOf(config: {
   ember?: { refresh?: unknown; jwtTtl?: unknown; cookieCacheMaxAge?: unknown } | undefined;
   advanced?: unknown;
   session?: { cookieCache?: { enabled?: unknown; maxAge?: unknown; strategy?: unknown; version?: unknown } | undefined } | undefined;
-  disabledPaths?: unknown;
   hooks?: unknown;
   account?: unknown;
   rateLimit?: unknown;

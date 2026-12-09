@@ -5,7 +5,7 @@
  * the answer in a way the Worker cannot reproduce. Plugin surfaces that run on every path are probed, except the
  * audited ones, which are inert on a non-sliding `GET /get-session` or reproduced by the Worker (§1.5's table).
  */
-import { disabledPathsOf } from "./options.ts";
+import { workerRefreshOffReason } from "../disabled-paths.ts";
 
 /** `AuthRefreshStaticSettings.getSession`: on or off, why it is off, and the app hooks an opt-in skips (G8). */
 export type GetSessionStatic = { on: boolean; why?: string; hooks?: string[] };
@@ -136,18 +136,6 @@ function limited(rateLimit: unknown): string | null {
 }
 
 /**
- * Why Better Auth's `disabledPaths` turns `/get-session` off (#358's rule for `/token`, per route), or null. Better Auth
- * runs `(disabledPaths || []).includes(path)`: an array lists `"/get-session"` verbatim, and anything else that is set
- * (a string, through an untyped value) matches by substring, which Ember does not reproduce: off. The static probe
- * reads the config; the Auth DO reads Better Auth's resolved options at boot (a plugin's `init` can add to them).
- */
-export function getSessionDisabledReason(disabledPaths: unknown): string | null {
-  if (disabledPaths === undefined || disabledPaths === null) return null;
-  if (!Array.isArray(disabledPaths)) return "Better Auth's disabledPaths is not an array (Better Auth then matches paths by substring)";
-  return disabledPathsOf({ disabledPaths }).includes(ROUTE) ? 'Better Auth\'s disabledPaths lists "/get-session" (Better Auth answers it 404)' : null;
-}
-
-/**
  * `getSession` of the static settings, for a config whose `ember.refresh.mode` is `"worker"` (G5, G8, §1.5): the first
  * reason found turns it off. `getSession: true` keeps it on with app hooks and names them in `hooks`.
  */
@@ -163,7 +151,9 @@ export function getSessionStaticOf(config: {
   const off = (why: string): GetSessionStatic => ({ on: false, why });
   const opt = (config.ember?.refresh as { getSession?: unknown } | undefined)?.getSession;
   if (opt === false) return off("ember.refresh.getSession is false");
-  const disabled = getSessionDisabledReason(config.disabledPaths);
+  // #358's rule, per route (`disabled-paths.ts`): the static probe reads the config; the Auth DO reads Better Auth's
+  // resolved options too (a plugin's `init` can add to them: `resolvedGetSessionOffReason`).
+  const disabled = workerRefreshOffReason(config.disabledPaths, ROUTE);
   if (disabled) return off(disabled);
   for (const p of (config.plugins ?? []) as Plugin[]) {
     const why = pluginOff(p);

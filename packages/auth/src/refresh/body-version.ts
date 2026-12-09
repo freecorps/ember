@@ -10,7 +10,7 @@ import type { BetterAuthOptions } from "better-auth";
 import { getAuthTables } from "better-auth/db";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { b64url } from "./wire.ts";
-import { getSessionDisabledReason } from "./get-session-static.ts";
+import { workerRefreshOffReason } from "../disabled-paths.ts";
 
 type Fields = Record<string, { returned?: unknown } | undefined>;
 
@@ -61,7 +61,7 @@ export function visibleNamesOf([session, user, sessionHidden, sessionCcHidden, u
  */
 export function resolvedGetSessionOffReason(resolved: BetterAuthOptions, options: BetterAuthOptions): string | null {
   return (
-    getSessionDisabledReason(resolved.disabledPaths) ??
+    workerRefreshOffReason(resolved.disabledPaths, "/get-session") ??
     (JSON.stringify(outputSchemaOf(resolved)) !== JSON.stringify(outputSchemaOf(options)) ? "a plugin's init changes /get-session's output schema" : null)
   );
 }
