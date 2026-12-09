@@ -68,6 +68,8 @@ export const dirTest: {
   registryRead?: (() => Promise<Record<string, unknown> | null>) | undefined;
   /** That read's timeout in place of `ROOT_REGISTRY_TIMEOUT_MS`. */
   registryTimeoutMs?: number | undefined;
+  /** The next `failFence` `dirReportFence` calls a shard makes fail before their RPC (slice 7a′1: an unreachable bucket). */
+  failFence?: number | undefined;
 } = {};
 
 /** The directory's clock (slice 6a′): `dirTest.now` under the test flag, else `Date.now()`. */
@@ -94,6 +96,8 @@ export function dirLayoutOf(env: object): DirLayout | null {
 }
 
 export type DirRole = { kind: "bucket"; b: number } | { kind: "root" };
+/** A directory role's object name (`_dir:<b>`, `_dir:root`), for labels such as the metrics' `shard` (slice 7a′1); never a stub. */
+export const dirRoleName = (role: DirRole): string => (role.kind === "root" ? DIR_ROOT : dirName(role.b));
 /**
  * `DirectoryClosed`: a bucket refuses a registration while the root says `closed` (`migrate`'s pause, catalog §9.1
  * step 3). Retryable: the shard's gate holds its first commits and tries again; it never forwards on it.
@@ -237,6 +241,9 @@ export interface DirLossFacts {
 /** `POST /shards/losses`'s body (§4.4, §15 row 36): one loss record, or one ack. */
 export type DirLossesArgs = { record: { loss?: number; cause: string; kind: string; scope: string; gen?: number | null; at?: number; deployedAt?: number | null } } | { ack: { loss: number; fast?: boolean } };
 
+/** D1's clock in ms (catalog §4.1, W2): every registry time the directory writes is stamped by D1, never by a DO. */
+const D1_NOW_MS = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+
 /** The registry's sentinel row of a kind (catalog §7.3): its key has spaces, so the name fails `isValidShardName`. */
 export const SENTINEL_KEY = "_ember catalog moved, upgrade the ember CLI";
 
@@ -297,6 +304,53 @@ export interface DirShardRow {
   gen: number;
   origin: "shard" | "legacy";
   malformed: boolean;
+  /** With `report` (`fields=report`): the row's last applied report; null where none was applied. */
+  schemaVersion?: string | null;
+  dbSize?: number | null;
+  lastWrite?: number | null;
+  reportedAt?: number | null;
+}
+
+/** A row's report fields as `fields=report` answers them (catalog §6.2), null for each the row never received. */
+export type DirReportFields = Required<Pick<DirShardRow, "schemaVersion" | "dbSize" | "lastWrite" | "reportedAt">>;
+
+/** The largest report fields a bucket accepts: a schema version is a 64-char hex hash (§2). */
+const REPORT_VERSION_MAX = 128;
+const isCount = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+
+/** Whether `r` is a report a bucket can store, with its pair (catalog §7.1). */
+export function validReport(r: unknown): r is DirReportData & { epoch: number; seq: number } {
+  if (!r || typeof r !== "object") return false;
+  const x = r as Record<string, unknown>;
+  return (
+    isCount(x.epoch) &&
+    isCount(x.seq) &&
+    isCount(x.dbSize) &&
+    (x.lastWrite === null || isCount(x.lastWrite)) &&
+    (x.schemaVersion === null || (typeof x.schemaVersion === "string" && x.schemaVersion.length > 0 && x.schemaVersion.length <= REPORT_VERSION_MAX))
+  );
+}
+
+/**
+ * The registry table the buckets' aggregates go to (catalog §7.1, §7.4): the CLI creates it with the registry; a bucket
+ * runs this only when its upsert finds no such table (like `SHARDS_TABLE_DDL`, metrics.ts).
+ */
+export const SHARD_BUCKETS_DDL =
+  "CREATE TABLE IF NOT EXISTS shard_buckets (project TEXT NOT NULL, env TEXT NOT NULL, incarnation TEXT NOT NULL, bucket INTEGER NOT NULL, stats TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (project, env, incarnation, bucket))";
+/** A bucket whose counters changed writes its `shard_buckets` row this long after (catalog §7.1: ≤ 1 h, so ≤ N rows per hour). */
+export const AGG_DELAY_MS = 3_600_000;
+/** A failed aggregates write retries after this. */
+const AGG_RETRY_MS = 5 * 60_000;
+
+/** A `shard_buckets.stats` blob (catalog §7.1, DD11): the bucket's counters, by kind, and its per-schema counts. */
+export interface DirBucketStats {
+  v: 1;
+  /** The insert-only totals over the bucket's kinds (`ember shards directory reregister`'s W reads `shards`, 6a-10). */
+  shards: number;
+  bytes: number;
+  kinds: Record<string, { shards: number; bytes: number; newest: number | null }>;
+  /** Rows of each kind on each schema version (`_ember_dir_schema_counts`, CR1): the dashboard's health sums these. */
+  schemas: Record<string, Record<string, number>>;
 }
 
 /**
@@ -332,7 +386,33 @@ export interface DirRegisterArgs extends DirLayoutArgs {
    * (review A B2 on #367). Test flag only.
    */
   rereg?: boolean;
+  /**
+   * The report the registration carries (catalog §7.1, V15): applied by the rule of `dirReport`, its answer in the
+   * registration's (`DirRegistered.report`). Never sent by a reserved shard (rule 2).
+   */
+  report?: DirReportArgs["report"] & { epoch: number; seq: number };
 }
+/** A shard's report (catalog §7.1): what its catalog row carries for the readers (`fields=report`) and the counters. */
+export interface DirReportData {
+  schemaVersion: string | null;
+  dbSize: number;
+  lastWrite: number | null;
+}
+/**
+ * `dirReport` (catalog §7.1, CR8, DD13): ordered by the shard's `(dir_report_epoch, dir_report_seq)`, compared
+ * lexicographically with the row's `(report_epoch, report_seq)` (NULL reads as 0, EE18).
+ */
+export interface DirReportArgs extends DirLayoutArgs {
+  shard: string;
+  epoch: number;
+  seq: number;
+  report: DirReportData;
+}
+/**
+ * A report's answer (§7.1): applied, echoing the report's own pair (FF1); refused, with the row's pair (rule 3); or
+ * `unknown`: the bucket holds no row for the shard, which registers again with the report attached (V15).
+ */
+export type DirReportAnswer = { applied: true; epoch: number; seq: number } | { applied: false; epoch: number; seq: number } | { unknown: true };
 export interface DirImportArgs extends DirLayoutArgs {
   rows: Array<{ shard: string; registeredAt: number }>;
 }
@@ -345,6 +425,8 @@ export interface DirPageArgs extends DirLayoutArgs {
   /** The order key to start after (a key of that kind, or a full shard name with `all`), exclusive. */
   after?: string | null;
   limit?: number;
+  /** Each row with its last applied report (`fields=report`, catalog §6.2; slice 7a′1). */
+  report?: boolean;
 }
 
 /** The `{ registeredAt, gen, p, layout }` of catalog §5. */
@@ -353,6 +435,8 @@ export interface DirRegistered {
   gen: number;
   p: number;
   layout: DirLayoutRecord;
+  /** The answer to the report the registration carried (V15), when it carried one. */
+  report?: { applied: boolean; epoch: number; seq: number };
 }
 
 /** `global:main`'s forward of a registration (§4.2): the bucket's ack, which the shard persists. */
@@ -396,6 +480,8 @@ export class DirBucket extends DirectoryObject {
   private readonly admission = new Admission();
   /** When this instance last heard `closed` from the root (0: never): a refusal before +1 s asks nothing (§9.1). */
   private closedAt = 0;
+  /** The aggregates' write time a change just set (`agg_due`), for the Shard to arm the alarm (`takeAggArm`). */
+  private aggArm: number | null = null;
 
   constructor(
     storage: DurableObjectStorage,
@@ -654,7 +740,7 @@ export class DirBucket extends DirectoryObject {
     const wiped = Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_shards")[0]?.n ?? 0);
     this.storage.transactionSync(() => {
       for (const t of ["_ember_dir_shards", "_ember_dir_schemas", "_ember_dir_stats", "_ember_dir_schema_counts", "_ember_dir_gen_counts", "_ember_dir_origin_counts", "_ember_dir_kinds"]) this.storage.sql.exec(`DELETE FROM ${t}`);
-      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'root_do_id', 'dir_held')");
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'root_do_id', 'dir_held', 'agg_due')");
     });
     this.occupying.clear();
     this.closedAt = 0;
@@ -717,6 +803,7 @@ export class DirBucket extends DirectoryObject {
   async register(a: DirRegisterArgs): Promise<DirAnswer<DirRegistered>> {
     const bad = this.check(a, [a.shard]);
     if (bad) return bad;
+    if (a.report !== undefined && !validReport(a.report)) return refuse("DirectoryMismatch", "report", "a registration's report needs integer epoch, seq and dbSize, and a schema version");
     const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
     const now = dirNow();
     // A re-registration (a bump's, a legacy shard's): a row that exists, or a registered shard saying so (`rereg`: the
@@ -764,9 +851,174 @@ export class DirBucket extends DirectoryObject {
       this.holdKinds([kind], now);
       // A late re-registration (CR3) counts exactly like a shed, in the registration's transaction.
       if (watched && a.late === true) this.recordShed(gen, now);
-      return this.upsert(a.shard, now, gen, "shard");
+      const up = this.upsert(a.shard, now, gen, "shard");
+      if (up.inserted) this.markAggregates(now);
+      // The carried report (V15), by `dirReport`'s rule: a row this registration inserted reads (0, 0) (EE18), so it
+      // takes the report's pair.
+      const rep = a.report ? this.applyReport(a.shard, a.report.epoch, a.report.seq, a.report, now) : null;
+      return { ...up, rep: rep && "applied" in rep ? rep : null };
     });
-    return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p: DIR_PROTOCOL, layout: this.record()! };
+    return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p: DIR_PROTOCOL, layout: this.record()!, ...(r.rep ? { report: r.rep } : {}) };
+  }
+
+  /**
+   * `dirReport` (catalog §7.1, CR8, DD13, FF1): applied only when `(epoch, seq)` is above the row's pair; refused with
+   * the row's pair otherwise (rule 3); `unknown` without a row (the shard registers again with the report attached,
+   * V15). The first class admission sheds (§2, V16). Not refused while `closed`: a report changes no row's identity.
+   */
+  report(a: DirReportArgs): DirAnswer<DirReportAnswer> {
+    const bad = this.check(a, [a.shard]);
+    if (bad) return bad;
+    if (!validReport({ ...a.report, epoch: a.epoch, seq: a.seq })) return refuse("DirectoryMismatch", "report", "a report needs integer epoch, seq and dbSize, and a schema version");
+    const now = dirNow();
+    const wait = this.admission.admit("report", now, dirRandom());
+    if (wait !== null) return { ...refuse("DirectoryBusy", "admission", `bucket ${this.b} is above its report threshold; retry in ${wait} ms`), retryAfterMs: wait };
+    const ans = this.storage.transactionSync(() => this.applyReport(a.shard, a.epoch, a.seq, a.report, now));
+    return { ok: true, ...ans };
+  }
+
+  /**
+   * `dirReportFence` (catalog §7.1 rule 2, DD13, EE13, FF2): the registration upsert of §5 (a row the bucket lacks is
+   * inserted, after its group's occupancy) plus, in the same transaction, `report_epoch + 1` and `report_seq = 0`, so
+   * every report produced before it is refused. Never shed (§2). Refused while `closed`, like a registration (§9.1
+   * step 3: the copy's verify must not see a row it did not copy); the caller's restore then proceeds unfenced (rule 2)
+   * or retries (rule 2a). Answers the new pair.
+   */
+  async fence(a: DirRegisterArgs): Promise<DirAnswer<{ epoch: number; seq: number }>> {
+    const bad = this.check(a, [a.shard]);
+    if (bad) return bad;
+    this.admitted("fence");
+    const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
+    const kind = a.shard.slice(0, a.shard.indexOf(":"));
+    if (this.meta("dir_state") === "closed" && Date.now() - this.closedAt < DIR_CLOSED_REASK_MS) return this.held();
+    const acks = await this.occupyAll(a, [kind]);
+    if (!Array.isArray(acks)) return acks;
+    const closed = await this.closedRefusal(acks, a);
+    if (closed) return closed;
+    const now = dirNow();
+    const epoch = this.storage.transactionSync(() => {
+      this.commitOccupied(acks);
+      this.holdKinds([kind], now);
+      if (this.upsert(a.shard, now, gen, "shard").inserted) this.markAggregates(now);
+      const [k, key] = canonicalId(a.shard);
+      return Number(this.rows("UPDATE _ember_dir_shards SET report_epoch = COALESCE(report_epoch, 0) + 1, report_seq = 0 WHERE kind = ? AND key = ? RETURNING report_epoch", k, key)[0]!.report_epoch);
+    });
+    return { ok: true, epoch, seq: 0 };
+  }
+
+  /** A schema version's id in `_ember_dir_schemas` (§2), inserted on first use. */
+  private schemaId(version: string): number {
+    this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_schemas (version) VALUES (?)", version);
+    return Number(this.rows("SELECT id FROM _ember_dir_schemas WHERE version = ?", version)[0]!.id);
+  }
+
+  /** `_ember_dir_schema_counts(kind, schema_id) += d`, the row deleted at 0 (CR1, DD11: only schemas some row is on). */
+  private schemaCount(kind: string, id: number, d: number): void {
+    this.storage.sql.exec("INSERT INTO _ember_dir_schema_counts (kind, schema_id, n) VALUES (?, ?, ?) ON CONFLICT (kind, schema_id) DO UPDATE SET n = n + excluded.n", kind, id, d);
+    if (d < 0) this.storage.sql.exec("DELETE FROM _ember_dir_schema_counts WHERE kind = ? AND schema_id = ? AND n <= 0", kind, id);
+  }
+
+  /**
+   * The report rule (§7.1 rule 1), inside the caller's transaction: applied when `(epoch, seq)` is lexicographically
+   * above the row's `(report_epoch, report_seq)` (NULL as 0, EE18), with the counters in the same transaction (F13):
+   * `bytes` moves by the size's change, and the row's schema transition moves `_ember_dir_schema_counts` (CR1). A
+   * report without a schema version keeps the row's.
+   */
+  private applyReport(shard: string, epoch: number, seq: number, r: DirReportData, now: number): DirReportAnswer {
+    const [kind, key] = canonicalId(shard);
+    const old = this.rows("SELECT schema_id, db_size, report_epoch, report_seq FROM _ember_dir_shards WHERE kind = ? AND key = ?", kind, key)[0];
+    if (!old) return { unknown: true };
+    const have = { epoch: Number(old.report_epoch ?? 0), seq: Number(old.report_seq ?? 0) };
+    if (!(epoch > have.epoch || (epoch === have.epoch && seq > have.seq))) return { applied: false, ...have };
+    const was = old.schema_id === null ? null : Number(old.schema_id);
+    const sid = r.schemaVersion === null ? was : this.schemaId(r.schemaVersion);
+    this.storage.sql.exec(
+      "UPDATE _ember_dir_shards SET schema_id = ?, db_size = ?, last_write = COALESCE(?, last_write), reported_at = ?, report_epoch = ?, report_seq = ? WHERE kind = ? AND key = ?",
+      sid, r.dbSize, r.lastWrite, now, epoch, seq, kind, key,
+    );
+    const grew = r.dbSize - Number(old.db_size ?? 0);
+    if (grew !== 0) this.storage.sql.exec("UPDATE _ember_dir_stats SET bytes = bytes + ? WHERE kind = ?", grew, kind);
+    if (sid !== was) {
+      if (was !== null) this.schemaCount(kind, was, -1);
+      if (sid !== null) this.schemaCount(kind, sid, 1);
+    }
+    if (grew !== 0 || sid !== was) this.markAggregates(now);
+    return { applied: true, epoch, seq };
+  }
+
+  // ---------------------------------------------------------------- the aggregates' D1 path (§7.1)
+
+  /** A counter changed (inside its transaction): the `shard_buckets` row is due within `AGG_DELAY_MS`, once. */
+  private markAggregates(now: number): void {
+    if (this.meta("agg_due") !== null) return;
+    const at = now + AGG_DELAY_MS;
+    this.setMeta("agg_due", String(at));
+    this.aggArm = at;
+  }
+
+  /** The aggregates' write time a change set since the last call (null: none), for the Shard's alarm. */
+  takeAggArm(): number | null {
+    const at = this.aggArm;
+    this.aggArm = null;
+    return at;
+  }
+
+  /** When the aggregates' write is due (null: nothing changed since the last write). */
+  aggDue(): number | null {
+    const v = this.meta("agg_due");
+    return v === null ? null : Number(v);
+  }
+
+  /** The `shard_buckets.stats` blob (§7.1, DD11): the per-kind counters and the per-schema counts. */
+  stats(): DirBucketStats {
+    const out: DirBucketStats = { v: 1, shards: 0, bytes: 0, kinds: {}, schemas: {} };
+    for (const r of this.rows("SELECT kind, shards, bytes, newest FROM _ember_dir_stats ORDER BY kind")) {
+      const k = { shards: Number(r.shards), bytes: Number(r.bytes), newest: r.newest === null ? null : Number(r.newest) };
+      out.kinds[String(r.kind)] = k;
+      out.shards += k.shards;
+      out.bytes += k.bytes;
+    }
+    for (const r of this.rows("SELECT c.kind, s.version, c.n FROM _ember_dir_schema_counts c JOIN _ember_dir_schemas s ON s.id = c.schema_id ORDER BY c.kind, s.version")) {
+      (out.schemas[String(r.kind)] ??= {})[String(r.version)] = Number(r.n);
+    }
+    return out;
+  }
+
+  /**
+   * The bucket's alarm duty (§7.1): once `agg_due` passed, one upsert of `shard_buckets(project, env, incarnation,
+   * bucket, stats, at)` through `EMBER_REGISTRY` (`at` stamped by D1, W2), creating the table when it is missing (§7.4),
+   * so ≤ 1 row per bucket per hour, none while nothing changes. `agg_due` is taken before the write: a change during it
+   * sets the next one. A failure retries after `AGG_RETRY_MS`; without the binding or a layout there is no reader, and
+   * nothing is owed. Returns when the duty is next due (null: nothing owed).
+   */
+  async flushAggregates(sink: SentinelSink, now: number): Promise<number | null> {
+    const due = this.aggDue();
+    if (due === null || due > now) return due;
+    const rec = this.record();
+    const stats = JSON.stringify(this.stats());
+    this.storage.transactionSync(() => this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'agg_due'"));
+    if (!sink.db || !rec) return null;
+    const db = sink.db;
+    const upsert = () =>
+      db
+        .prepare(`INSERT INTO shard_buckets (project, env, incarnation, bucket, stats, at) VALUES (?, ?, ?, ?, ?, ${D1_NOW_MS}) ON CONFLICT (project, env, incarnation, bucket) DO UPDATE SET stats = excluded.stats, at = excluded.at`)
+        .bind(sink.project, sink.env, rec.incarnation, this.b, stats)
+        .run();
+    try {
+      try {
+        await upsert();
+      } catch (e) {
+        if (!noSchema(e)) throw e;
+        await db.prepare(SHARD_BUCKETS_DDL).bind().run();
+        await upsert();
+      }
+      return this.aggDue();
+    } catch (e) {
+      console.error(`ember: bucket ${this.b} could not write its aggregates to the registry (retrying)`, e);
+      const again = Math.min(this.aggDue() ?? Infinity, dirNow() + AGG_RETRY_MS);
+      this.storage.transactionSync(() => this.setMeta("agg_due", String(again)));
+      return again;
+    }
   }
 
   /** `dirImport` (the legacy copy, §9.2): rows with their `registeredAt`, `origin = legacy`, in one transaction. */
@@ -789,6 +1041,7 @@ export class DirBucket extends DirectoryObject {
       this.commitOccupied(acks);
       this.holdKinds(kinds, now);
       for (const r of a.rows) if (this.upsert(r.shard, r.registeredAt, 0, "legacy").inserted) inserted++;
+      if (inserted) this.markAggregates(dirNow());
     });
     return { ok: true, p: DIR_PROTOCOL, inserted, existing: a.rows.length - inserted };
   }
@@ -806,7 +1059,14 @@ export class DirBucket extends DirectoryObject {
     const limit = Math.min(DIR_PAGE_MAX, Math.max(1, Math.floor(Number(a.limit ?? DIR_PAGE_MAX)) || 1));
     const after = typeof a.after === "string" ? a.after : "";
     const byKind = (kind: string, from: string, n: number) =>
-      this.rows("SELECT kind, key, registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key > ? ORDER BY key LIMIT ?", kind, from, n);
+      a.report === true
+        ? this.rows(
+            "SELECT d.kind, d.key, d.registered_at, d.gen, d.origin, d.malformed, s.version AS schema_version, d.db_size, d.last_write, d.reported_at FROM _ember_dir_shards d LEFT JOIN _ember_dir_schemas s ON s.id = d.schema_id WHERE d.kind = ? AND d.key > ? ORDER BY d.key LIMIT ?",
+            kind,
+            from,
+            n,
+          )
+        : this.rows("SELECT kind, key, registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key > ? ORDER BY key LIMIT ?", kind, from, n);
     let rows: Row[];
     if (a.all === true) {
       // A kind has no ':' (isValidShardName), so its names are exactly [kind + ":", kind + ";") and kinds sorted by
@@ -823,7 +1083,7 @@ export class DirBucket extends DirectoryObject {
       }
     } else rows = byKind(a.range, after, limit + 1);
     const more = rows.length > limit;
-    return { ok: true, p: DIR_PROTOCOL, rows: rows.slice(0, limit).map(toRow), more };
+    return { ok: true, p: DIR_PROTOCOL, rows: rows.slice(0, limit).map((r) => (a.report === true ? { ...toRow(r), ...reportFields(r) } : toRow(r))), more };
   }
 
   /** `dirGet` (§3): one shard's row, or null. */
@@ -888,6 +1148,11 @@ export function canonicalId(shard: string): [string, string] {
   const canon = wellFormed(shard);
   const colon = canon.indexOf(":");
   return [canon.slice(0, colon), canon.slice(colon + 1)];
+}
+
+const numOrNull = (v: SqlStorageValue | undefined): number | null => (v === null || v === undefined ? null : Number(v));
+function reportFields(r: Row): DirReportFields {
+  return { schemaVersion: r.schema_version === null || r.schema_version === undefined ? null : String(r.schema_version), dbSize: numOrNull(r.db_size), lastWrite: numOrNull(r.last_write), reportedAt: numOrNull(r.reported_at) };
 }
 
 function toRow(r: Row): DirShardRow {
