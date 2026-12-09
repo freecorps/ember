@@ -59,6 +59,8 @@ const ISOLATED_AUTH = [
   "test/flows.test.ts",
   "test/rerun.test.ts",
   "test/shards.test.ts",
+  "test/shards-routing.test.ts",
+  "test/shards-walk.test.ts",
   "test/stub.test.ts",
 ];
 
