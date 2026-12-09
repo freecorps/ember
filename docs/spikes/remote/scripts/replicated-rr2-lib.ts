@@ -358,29 +358,78 @@ export function scrub(s: string, secrets: string[]): string {
     .replace(/(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])/g, "<id>");
 }
 
+/** Rows written per minute, as the analytics hold them: `minute` is the minute's start (`toMinute`). */
+export type MinuteRows = Array<{ minute: string; rows: number }>;
+
 /**
- * The rows envelope's watch, fed by the account's analytics (D-79): each check takes the analytics' rows written so far
- * (null when the read failed), projects them to the plan's end at their own rate plus `lagMs` (the analytics lag), and
- * takes the larger of that and the sampled targets' projection. It stops the drive once the projection passes `cap`,
- * and fails closed: `maxMisses` checks in a row without analytics stop it too (never a drive with a blind watch).
+ * The rows envelope's watch (D-81, after run 2's false stop): fed by the analytics' rows per minute.
+ * - The drive's rate comes only from minutes that start at or after the drive's start, without the latest minute
+ *   present (it may still be filling): the warm-up's minutes arriving late can never read as the drive.
+ * - The lag is measured: now, less the end of the latest minute present (run 2's was ≈ 8 min, not the 3 min assumed).
+ * - The projection is every row the analytics show, plus the drive's rate over the time left and the lag.
+ * - Until a whole drive minute is visible the watch holds its last estimate (at first `initial`, the drive's planned
+ *   budget) and never extrapolates; it stops once the projection passes `cap`.
+ * - It fails closed: `maxMisses` checks in a row without analytics stop it.
  */
 export class RowsWatch {
-  private last: { rows: number; at: number } | null = null;
+  private held: number;
   private misses = 0;
-  constructor(private readonly o: { cap: number; lagMs: number; maxMisses: number }) {}
+  constructor(private readonly o: { cap: number; initial: number; driveStart: number; maxMisses: number }) {
+    this.held = o.initial;
+  }
 
-  check(c: { analytics: number | null; at: number; sampleProjected: number; remainingMs: number }): { projected: number; stop: string | null } {
-    if (c.analytics === null) {
+  check(c: { minutes: MinuteRows | null; now: number; remainingMs: number }): { projected: number; total: number | null; lagMs: number | null; driveMinutes: number; stop: string | null } {
+    if (c.minutes === null) {
       this.misses++;
-      const stop = this.misses >= this.o.maxMisses ? `the rows watch had no analytics for ${this.misses} checks in a row` : null;
-      return { projected: c.sampleProjected, stop: stop ?? (c.sampleProjected > this.o.cap ? `projected rows written ${c.sampleProjected} pass ${this.o.cap}` : null) };
+      const stop = this.misses >= this.o.maxMisses ? `the rows watch had no analytics for ${this.misses} checks in a row` : this.held > this.o.cap ? `projected rows written ${this.held} pass ${this.o.cap}` : null;
+      return { projected: this.held, total: null, lagMs: null, driveMinutes: 0, stop };
     }
     this.misses = 0;
-    const rate = this.last && c.at > this.last.at ? Math.max(0, c.analytics - this.last.rows) / (c.at - this.last.at) : 0;
-    this.last = { rows: c.analytics, at: c.at };
-    const projected = Math.round(Math.max(c.sampleProjected, c.analytics + rate * (Math.max(0, c.remainingMs) + this.o.lagMs)));
-    return { projected, stop: projected > this.o.cap ? `projected rows written ${projected} pass ${this.o.cap}` : null };
+    const total = c.minutes.reduce((n, m) => n + m.rows, 0);
+    const starts = c.minutes.map((m) => Date.parse(m.minute));
+    const latest = starts.length ? Math.max(...starts) : null;
+    const lagMs = latest === null ? null : Math.max(0, c.now - (latest + 60_000));
+    const drive = c.minutes.filter((m) => {
+      const t = Date.parse(m.minute);
+      return t >= this.o.driveStart && t !== latest;
+    });
+    if (drive.length && lagMs !== null) {
+      const rate = drive.reduce((n, m) => n + m.rows, 0) / (drive.length * 60_000);
+      this.held = Math.round(total + rate * (Math.max(0, c.remainingMs) + lagMs));
+    }
+    const projected = Math.max(this.held, total);
+    return { projected, total, lagMs, driveMinutes: drive.length, stop: projected > this.o.cap ? `projected rows written ${projected} pass ${this.o.cap}` : null };
   }
+}
+
+/**
+ * The analytics have caught up with the warm-up (D-81): a minute after the one the warm-up ended in is present, so
+ * the warm-up's minutes are complete and their sum is the warm-up's rows (the subscribers' alarms keep a row per
+ * minute in the dataset after it).
+ */
+export const caughtUp = (minutes: MinuteRows | null, warmEnd: number): boolean => !!minutes && minutes.some((m) => Date.parse(m.minute) > Date.parse(toMinute(warmEnd)));
+
+/**
+ * Does the drive fit (D-81)? The warm-up's rows, plus `writes` times the worse of run 2's first write (80,885 rows)
+ * and 8 per target, plus `marginOf` × that write cost (D-81's 10 %; see `marginOf`'s note in the write-up), against
+ * `limit` (0.95M). Checked after the gate; the run tears down without driving when it does not fit.
+ */
+export function driveFits(o: { warmRows: number; writes: number; targets: number; margin: number; marginOf: "writes" | "total"; limit: number }): { perWrite: number; planned: number; fits: boolean } {
+  const perWrite = Math.max(80_885, 8 * o.targets);
+  const writes = o.writes * perWrite;
+  const planned = Math.round(o.marginOf === "writes" ? o.warmRows + writes * (1 + o.margin) : (o.warmRows + writes) * (1 + o.margin));
+  return { perWrite, planned, fits: planned <= o.limit };
+}
+
+/**
+ * The drive's end (D-81): the latencies of the writes already acknowledged are recorded first, then a stop throws.
+ * A stopped run keeps its partial C2.
+ */
+export function endDrive<T>(o: { stopped: string | null; latencies: () => T; record: (c2: T, partial: boolean) => void }): T {
+  const c2 = o.latencies();
+  o.record(c2, o.stopped !== null);
+  if (o.stopped) throw new Error(`budget stop: ${o.stopped}`);
+  return c2;
 }
 
 /**
@@ -394,20 +443,29 @@ export const analyticsSeesWarm = (rows: number | null, targets: number, bootRows
  * account-level dataset: no zone), from a minute before `from` to a minute after `now`. Throws when the answer holds no
  * dataset (an error, or a token without analytics access): the watch then counts a miss.
  */
-export async function analyticsRowsWritten(o: { fetch: typeof fetch; token: string; account: string; namespaceIds: string[]; from: number; now: number }): Promise<number> {
+export async function analyticsRowsByMinute(o: { fetch: typeof fetch; token: string; account: string; namespaceIds: string[]; from: number; now: number }): Promise<MinuteRows> {
   const w = minuteWindow(o.from, o.now - 60_000);
   const r = await o.fetch("https://api.cloudflare.com/client/v4/graphql", {
     method: "POST",
     headers: { authorization: `Bearer ${o.token}`, "content-type": "application/json" },
     body: JSON.stringify({
-      query: `query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){sum{rowsWritten}}}}}`,
+      query: `query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:10000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId_in:$n}){sum{rowsWritten} dimensions{datetimeMinute}}}}}`,
       variables: { a: o.account, s: w.s, e: w.e, n: o.namespaceIds },
     }),
   });
-  const a = gqlAccount<{ durableObjectsPeriodicGroups?: Array<{ sum: { rowsWritten: number } }> }>((await r.json()) as never);
+  const a = gqlAccount<{ durableObjectsPeriodicGroups?: Array<{ sum: { rowsWritten: number }; dimensions: { datetimeMinute: string } }> }>((await r.json()) as never);
   const g = a.durableObjectsPeriodicGroups;
   if (!Array.isArray(g)) throw new Error("analytics: no dataset in the answer");
-  return g.reduce((n, x) => n + x.sum.rowsWritten, 0);
+  const by = new Map<string, number>();
+  for (const x of g) {
+    const m = toMinute(x.dimensions.datetimeMinute);
+    by.set(m, (by.get(m) ?? 0) + x.sum.rowsWritten);
+  }
+  return [...by.entries()].sort(([x], [y]) => x.localeCompare(y)).map(([minute, rows]) => ({ minute, rows }));
+}
+
+export async function analyticsRowsWritten(o: { fetch: typeof fetch; token: string; account: string; namespaceIds: string[]; from: number; now: number }): Promise<number> {
+  return (await analyticsRowsByMinute(o)).reduce((n, m) => n + m.rows, 0);
 }
 
 /** How a run ended: `stopped` by its own budget or rows stop (`budget stop: …`), `failed` on any other error. */

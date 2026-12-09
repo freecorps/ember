@@ -25,19 +25,21 @@
 //               (an upper bound; the lower bound is the start of the read before it); a subscriber's is the arrival
 //               of the first result holding w.
 //   4. costs    global:main's rows written per `rates` write (`inspect` around single writes between quiet reads, at
-//               0 targets and at the end; merge turns told apart: replicated-rr2-lib.ts `c1Rows`), the push targets
-//               the source holds (`GET /api/_ember/replicas`: 0, so nothing push could deliver to; the runtime counts
-//               no deliveries outside tests, so none is reported), the sampled targets' rows (boot, per write).
-//   5. teardown (in `finally`, on an error, and on SIGINT before exiting 130) `ember destroy`, then the replicas bucket
-//               emptied and deleted (destroy cannot delete it while it holds objects: #375), then the account's
-//               Workers, R2 buckets, DO namespaces and queues listed (every page): nothing named
+//               0 targets, and on the dry run also at the end; D-81: run 3 takes no samples at 10,100 targets, run 1's
+//               stand; merge turns told apart: replicated-rr2-lib.ts `c1Rows`), the push targets the source holds
+//               (`GET /api/_ember/replicas`), the sampled targets' rows (boot, per write).
+//   5. teardown (`runLifecycle`: after success, a stop or an error, and on SIGINT before exiting 130) `ember destroy`,
+//               then the replicas bucket emptied and deleted (destroy cannot delete it while it holds objects: #375),
+//               then the account's Workers, R2 buckets, DO namespaces and queues listed (every page): nothing named
 //               ember-bench-rr2-<run>* is left; account totals (counts) before and after. Then the run's usage is
-//               read from the account's analytics (account-level datasets, no zone).
-// The envelope (D-78, D-79; ≤ 1M rows written): 10,100 targets × (73 boot rows, measured on Cloudflare by run 1, + 4
-// writes × 4) + global:main's ≈ 33k (most of it the shard catalog's registrations) ≈ 0.93M. The budget stop (`BUDGET`):
-// the drive stops, the run fails and tears down when its time or its poll actions pass twice the plan, its failed reads
-// 5% of the planned reads, or the rows projected to the planned end pass 1M. The projection is fed by the account's
-// analytics (`RowsWatch`, fail closed), and the drive does not start until they show the warm-up's rows (the gate).
+//               read from the account's analytics (account-level datasets, no zone), whatever the outcome.
+// The envelope (D-78, D-81; ≤ 1M rows written): run 3 drives 2 writes. After the warm-up, the gate waits until the
+// analytics have caught up with it (a minute after its last present; run 2's lagged ≈ 8 min), and the fit: warm-up
+// rows + 2 × the worse of 80,885 (run 2's first write) or 8 per target, + 10 %, must stay ≤ 0.95M, else the run stops
+// before driving. The budget stop (`BUDGET`): the drive stops when its time or its poll actions pass twice the plan, its
+// failed reads 5% of the planned reads, or the rows watch (`RowsWatch`: the drive's rate from its own analytics
+// minutes, the lag measured, its estimate held until a drive minute is visible; fail closed) projects past 1M. A stop
+// still records the latencies of the writes made (`endDrive`).
 // Evidence holds counts, timings and SHA-256 digests only: no account id, subdomain, token, shard id or document. The
 // admin token is random per run and never printed.
 // Exit: 0 ok, 1 failure or incomplete teardown, 130 aborted.
@@ -55,7 +57,7 @@ import { destroy } from "../../../../packages/cli/src/destroy.ts";
 import { CfClient, resolveToken } from "../../../../packages/cli/src/deploy/cf.ts";
 import { EmberClient } from "../../../../packages/client/src/index.ts";
 import { unsafeRef } from "../../../../packages/server/src/index.ts";
-import { outcomeOf, runLifecycle, analyticsRowsWritten, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
+import { caughtUp, driveFits, endDrive, type MinuteRows, outcomeOf, runLifecycle, analyticsRowsByMinute, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
 
 const argv = process.argv.slice(2);
 const FAKE = argv.includes("--fake");
@@ -69,7 +71,7 @@ if (!["fake", "run", "teardown"].includes(MODE)) {
 
 const P = FAKE
   ? { TARGETS: 40, SUBS: 4, WRITES: 3, WRITE_GAP_MS: 40_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 20, NOISE_ONLY_MS: 55_000 }
-  : { TARGETS: 10_000, SUBS: 100, WRITES: 4, WRITE_GAP_MS: 45_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 200, NOISE_ONLY_MS: 55_000 };
+  : { TARGETS: 10_000, SUBS: 100, WRITES: 2, WRITE_GAP_MS: 45_000, ACTIVE_MS: 5_000, NOISE_MS: 1_000, POLL_CHUNK: 200, NOISE_ONLY_MS: 55_000 };
 const BOUND_MS = 35_000; // C2
 /**
  * The budget stop (review A-m4): the drive's wall time and poll actions at twice what the parameters plan (WRITES ×
@@ -91,6 +93,16 @@ const ROW_SAMPLE = FAKE ? 8 : 20;
  * Cloudflare (R-r2's first run: ≈ 731k rows over the warm-up of 10,000 targets, from the account's analytics).
  */
 const BOOT_ROWS_FLOOR = FAKE ? 59 : 73;
+/**
+ * D-81 (run 3 measures C2 only): no C1 samples at 10,100 targets after the drive (run 1 showed them; they cost target
+ * applies). The 0-target samples before any target stay: they write only `global:main`'s rows. The dry run keeps both.
+ */
+const C1_AFTER = FAKE;
+/** D-81's fit before the drive: the planned rows (warm-up + writes + margin) must stay within this. */
+const FIT_LIMIT = 950_000;
+const FIT_MARGIN = 0.1;
+/** What D-81's 10 % margin applies to: the writes' cost, or the whole planned total (see the write-up). */
+const FIT_MARGIN_OF: "writes" | "total" = "total";
 /** Single writes measured at each end for C1 (each between two quiescent reads of `global:main`). */
 const C1_SAMPLES = FAKE ? 3 : 5;
 const ROOT = join(import.meta.dir, "../../../../packages/cli/.tmp/ember-bench-rr2");
@@ -297,27 +309,39 @@ async function measure(url: string): Promise<void> {
   const projection = (sample: number[], source: number, elapsedMs: number) => projectRows({ sample: growth(sample).map((g) => bootRows + g), targets: P.TARGETS + P.SUBS, source, atDriveStart: rowsNowAtWarm, elapsedMs, plannedMs });
   say("rows written after the warm-up: sampled targets", rowsAtWarm, "global:main", sourceAtWarm, "all targets (projected from the sample)", rowsNowAtWarm);
 
-  // The gate (D-79): the analytics-fed watch must see the warm-up's rows before the drive starts, or the run stops here
-  // (the first run's watch was blind: its sampled counters read 0 on Cloudflare). Up to 6 min for the analytics' lag.
-  let gate: { rows: number | null; waitedMs: number; analyticsErrors: number } | null = null;
-  if (analyticsRows) {
+  // The gate (D-81): before the drive, the analytics must have caught up with the warm-up (a minute after its last one
+  // present; run 2's lagged ≈ 8 min), so its rows are known, not projected; up to 15 min, else the run stops here
+  // rather than drive blind. Then the fit: warm-up + 2 writes at the worst cost seen + 10 % must stay ≤ 0.95M, else the
+  // run stops before driving (the teardown follows, `runLifecycle`).
+  const warmEnd = Date.now();
+  let warmRows: number;
+  if (analyticsMinutes) {
     const g0 = Date.now();
-    let rows: number | null = null;
+    let minutes: MinuteRows | null = null;
     let analyticsErrors = 0;
     for (;;) {
       // A failed read (a GraphQL answer with any error included) is no reading: counted, never a number.
-      rows = await analyticsRows().catch((e: unknown) => (analyticsErrors++, say(`analytics read failed: ${(e as Error).message}`), null));
-      if (analyticsSeesWarm(rows, P.TARGETS, BOOT_ROWS_FLOOR) || Date.now() - g0 > 6 * 60_000) break;
+      minutes = await analyticsMinutes().catch((e: unknown) => (analyticsErrors++, say(`analytics read failed: ${(e as Error).message}`), null));
+      if (caughtUp(minutes, warmEnd) || Date.now() - g0 > 15 * 60_000) break;
       await sleep(30_000);
     }
-    gate = { rows, waitedMs: Date.now() - g0, analyticsErrors };
-    ev.gate = { ...gate, needed: Math.ceil(0.25 * P.TARGETS * BOOT_ROWS_FLOOR) };
-    say("rows watch gate: analytics rows written so far", ev.gate);
-    if (!analyticsSeesWarm(rows, P.TARGETS, BOOT_ROWS_FLOOR)) {
+    const total = minutes ? minutes.reduce((n, m) => n + m.rows, 0) : null;
+    ev.gate = { rows: total, waitedMs: Date.now() - g0, analyticsErrors, caughtUp: caughtUp(minutes, warmEnd), minutesShown: minutes?.length ?? 0 };
+    say("gate: the analytics after the warm-up", ev.gate);
+    if (!caughtUp(minutes, warmEnd) || !analyticsSeesWarm(total, P.TARGETS, BOOT_ROWS_FLOOR)) {
       for (const c of subs) c.close();
       http.close();
-      throw new Error("budget stop: the analytics-fed rows watch cannot see the warm-up's rows: not driving blind");
+      throw new Error("budget stop: the analytics have not caught up with the warm-up: not driving blind");
     }
+    warmRows = total!;
+  } else warmRows = rowsNowAtWarm; // the dry run: no analytics; the sampled counters work on Miniflare
+  const fit = driveFits({ warmRows, writes: P.WRITES, targets: P.TARGETS, margin: FIT_MARGIN, marginOf: FIT_MARGIN_OF, limit: FAKE ? BUDGET.rowsWritten : FIT_LIMIT });
+  ev.fit = { warmRows, writes: P.WRITES, ...fit, margin: FIT_MARGIN, marginOf: FIT_MARGIN_OF, limit: FAKE ? BUDGET.rowsWritten : FIT_LIMIT };
+  say("fit before the drive", ev.fit);
+  if (!fit.fits) {
+    for (const c of subs) c.close();
+    http.close();
+    throw new Error(`budget stop: the drive does not fit: ${fit.planned} planned rows pass ${FAKE ? BUDGET.rowsWritten : FIT_LIMIT}`);
   }
 
   // Drive: active targets polled every ACTIVE_MS, noise every NOISE_MS, WRITES writes of `rates`.
@@ -329,10 +353,10 @@ async function measure(url: string): Promise<void> {
   let driving = true;
   let overBudget: string | null = null;
   const driveStart = Date.now();
-  const rowChecks: Array<{ atMs: number; targetMean: number; source: number; now: number; projected: number; analytics: number | null; analyticsError?: string; watchProjected: number }> = [];
-  // Fed by the analytics on the remote run (fail closed: 2 checks in a row without them stop the drive); the sampled
-  // targets' projection alone on the dry run, which has no analytics.
-  const watch = new RowsWatch({ cap: BUDGET.rowsWritten, lagMs: 180_000, maxMisses: analyticsRows ? 2 : Number.POSITIVE_INFINITY });
+  const rowChecks: Array<{ atMs: number; targetMean: number; source: number; sampleProjected: number; analytics: number | null; lagMs: number | null; driveMinutes: number; analyticsError?: string; watchProjected: number }> = [];
+  // Fed by the analytics' minutes on the remote run (fail closed: 2 checks in a row without them stop the drive; the
+  // estimate starts at the fit's planned rows); the sampled targets' projection on the dry run, which has no analytics.
+  const watch = new RowsWatch({ cap: BUDGET.rowsWritten, initial: fit.planned, driveStart, maxMisses: 2 });
   const budget = () => {
     if (overBudget) return true;
     if (Date.now() - driveStart > BUDGET.driveMs) overBudget = `the drive passed ${BUDGET.driveMs} ms`;
@@ -382,15 +406,19 @@ async function measure(url: string): Promise<void> {
         const source = await written();
         const p = projection(sample, source, Date.now() - driveStart);
         let analyticsError: string | undefined;
-        const analytics = analyticsRows ? await analyticsRows().catch((e: unknown) => ((analyticsError = (e as Error).message.slice(0, 200)), null)) : null;
-        const w = watch.check({ analytics, at: Date.now(), sampleProjected: p.projected, remainingMs: plannedMs - (Date.now() - driveStart) });
-        rowChecks.push({ atMs: Date.now() - driveStart, targetMean: Math.round((sample.reduce((x, y) => x + y, 0) / sample.length) * 10) / 10, source, ...p, analytics, ...(analyticsError ? { analyticsError } : {}), watchProjected: w.projected });
+        const remainingMs = plannedMs - (Date.now() - driveStart);
+        const w = analyticsMinutes
+          ? watch.check({ minutes: await analyticsMinutes().catch((e: unknown) => ((analyticsError = (e as Error).message.slice(0, 200)), null)), now: Date.now(), remainingMs })
+          : { projected: p.projected, total: null, lagMs: null, driveMinutes: 0, stop: p.projected > BUDGET.rowsWritten ? `projected rows written ${p.projected} pass ${BUDGET.rowsWritten}` : null };
+        rowChecks.push({ atMs: Date.now() - driveStart, targetMean: Math.round((sample.reduce((x, y) => x + y, 0) / sample.length) * 10) / 10, source, sampleProjected: p.projected, analytics: w.total, lagMs: w.lagMs, driveMinutes: w.driveMinutes, ...(analyticsError ? { analyticsError } : {}), watchProjected: w.projected });
         if (w.stop) overBudget = w.stop;
       } catch (e) {
         say(`rows check failed: ${(e as Error).message}`);
         // A check that could not run is a check without analytics: it counts toward the fail-closed stop.
-        const w = watch.check({ analytics: null, at: Date.now(), sampleProjected: 0, remainingMs: plannedMs - (Date.now() - driveStart) });
-        if (w.stop) overBudget = w.stop;
+        if (analyticsMinutes) {
+          const w = watch.check({ minutes: null, now: Date.now(), remainingMs: plannedMs - (Date.now() - driveStart) });
+          if (w.stop) overBudget = w.stop;
+        }
       }
     }
   })();
@@ -420,38 +448,75 @@ async function measure(url: string): Promise<void> {
   // The run's phases in ms from the run's start (the deploy's), for the analytics' minutes after the teardown.
   ev.timeline = { warmMs, driveStartMs: driveStart - runStart, noiseOnlyStartMs: noiseOnlyStart - runStart, writesMs: acks.map((a) => a.at - runStart), driveEndMs: driveEnd - runStart };
   ev.budget = { ...BUDGET, used: { driveMs: Date.now() - driveStart, polls, failedReads }, rowChecks, stopped: overBudget };
-  if (overBudget) {
-    for (const c of subs) c.close();
-    http.close();
-    throw new Error(`budget stop: ${overBudget}`);
-  }
 
-  // Latencies: every (target, write) pair, then every (subscriber, write) pair; a pair never seen is a miss.
-  const polled = pairLatencies(acks, reads);
-  const subbed = subscriberLatencies(acks, subSeen);
+  // Latencies: every (target, write) pair, then every (subscriber, write) pair; a pair never seen is a miss. Recorded
+  // before a stop throws (D-81, `endDrive`): a stopped run keeps the latencies of the writes it acknowledged.
+  const latencies = () => {
+    const polled = pairLatencies(acks, reads);
+    const subbed = subscriberLatencies(acks, subSeen);
+    return {
+      boundMs: BOUND_MS,
+      writes: acks.length,
+      pairs: acks.length * P.TARGETS,
+      seen: polled.upper.length,
+      missed: polled.missed,
+      failedReads,
+      // Upper bound (C2 is judged on it): the end of the first read holding the write, less its ack.
+      ...summary(polled.upper),
+      withinBound: polled.upper.filter((x) => x <= BOUND_MS).length,
+      // Lower bound: the start of the read before it (which did not hold it), less the ack; and the gap between the two.
+      lowerBound: summary(polled.lower),
+      pollContribution: summary(polled.poll),
+      subscribers: { pairs: acks.length * P.SUBS, seen: subbed.lat.length, missed: subbed.missed, ...summary(subbed.lat), withinBound: subbed.lat.filter((x) => x <= BOUND_MS).length },
+      noiseWrites: noiseN,
+      // The driver's cadence: rounds (every target once) and the poll actions' durations as the client saw them.
+      driver: { rounds, roundMs: Math.round((driveEnd - driveStart) / Math.max(1, rounds)), actionMs: summary(actionMs) },
+      warmMs,
+      warmFailed,
+    };
+  };
+  endDrive({
+    stopped: overBudget,
+    latencies,
+    record: (c2, partial) => {
+      // A stop's latencies: pairs acknowledged late in the drive may not have been read yet (counted as missed).
+      ev.c2 = partial ? { partial: true, ...c2 } : c2;
+      say("C2", ev.c2);
+      if (partial) {
+        for (const c of subs) c.close();
+        http.close();
+      }
+    },
+  });
+
   // Before C1's quiet samples: an object idle for a while is evicted and its counter starts again at 0.
   const rowsAtEnd = await targetRows();
   const sourceAtEnd = await written();
-  const warm = await perWrite(5_000);
+  // D-81: no C1 samples at 10,100 targets on the remote run (run 1's stand); the dry run keeps them.
+  const warm = C1_AFTER ? await perWrite(5_000) : [];
   const src = (await status()).sources["global:main"] ?? {};
   for (const c of subs) c.close();
   http.close();
   const rows = c1Rows(cold, warm);
   const mean = (xs: number[]) => Math.round((xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length)) * 10) / 10;
   ev.c1 = {
-    rowsWrittenPerWrite: { beforeTargets: cold, after: warm, ...rows },
+    rowsWrittenPerWrite: C1_AFTER ? { beforeTargets: cold, after: warm, ...rows } : { beforeTargets: cold, after: "not measured (D-81: run 1's stand)" },
     pushTargets: src.targets?.length ?? null,
     layout: src.publish?.layout ?? null,
     lineageDigest: src.publish?.lineage ? digest(src.publish.lineage) : null,
   };
   const per = rowsAtEnd.map((x, i) => [s1[i]!, x] as const).filter(([a, b]) => b >= a).map(([a, b]) => (b - a) / Math.max(1, acks.length));
-  const analyticsAtEnd = analyticsRows ? await analyticsRows().catch((e: unknown) => ({ error: (e as Error).message.slice(0, 200) })) : null;
+  const analyticsAtEnd = analyticsMinutes
+    ? await analyticsMinutes()
+        .then((m) => m.reduce((n, x) => n + x.rows, 0))
+        .catch((e: unknown) => ({ error: (e as Error).message.slice(0, 200) }))
+    : null;
   ev.rows = {
     // The sampled figures below are `inspect`'s rows.written: each Durable Object instance's in-memory counter, which
     // starts again at 0 when the instance is evicted (on Cloudflare they read 0 for the sampled targets in run 1). The
     // account-wide figure is `analytics`: here at the drive's end, and the whole run in `usage` after the teardown.
     sampledCounters: "inspect rows.written: per-instance in-memory counters, reset on eviction",
-    analytics: analyticsRows ? { source: "GraphQL Analytics API durableObjectsPeriodicGroups.sum.rowsWritten, the run's namespaces, whole minutes, lags a minute or more", atDriveEnd: analyticsAtEnd } : null,
+    analytics: analyticsMinutes ? { source: "GraphQL Analytics API durableObjectsPeriodicGroups.sum.rowsWritten, the run's namespaces, whole minutes, lags minutes", atDriveEnd: analyticsAtEnd } : null,
     sampledTargets: sampleIdx.length,
     noiseOnly,
     perRatesWritePerTarget: { sameInstance: per.length, mean: mean(per), min: per.length ? Math.min(...per) : null, max: per.length ? Math.max(...per) : null },
@@ -462,28 +527,8 @@ async function measure(url: string): Promise<void> {
     bootRows,
     allTargetsAtEnd: projection(rowsAtEnd, sourceAtEnd, plannedMs).now,
   };
-  ev.c2 = {
-    boundMs: BOUND_MS,
-    pairs: acks.length * P.TARGETS,
-    seen: polled.upper.length,
-    missed: polled.missed,
-    failedReads,
-    // Upper bound (C2 is judged on it): the end of the first poll answer holding the write, less its ack.
-    ...summary(polled.upper),
-    withinBound: polled.upper.filter((x) => x <= BOUND_MS).length,
-    // Lower bound: the start of the read before it (which did not hold it), less the ack; and the gap between the two.
-    lowerBound: summary(polled.lower),
-    pollContribution: summary(polled.poll),
-    subscribers: { pairs: acks.length * P.SUBS, seen: subbed.lat.length, missed: subbed.missed, ...summary(subbed.lat), withinBound: subbed.lat.filter((x) => x <= BOUND_MS).length },
-    noiseWrites: noiseN,
-    // The driver's cadence: rounds (every target once) and the poll actions' durations as the client saw them.
-    driver: { rounds, roundMs: Math.round((Date.now() - driveStart) / Math.max(1, rounds)), actionMs: summary(actionMs) },
-    warmMs,
-    warmFailed,
-  };
   say("C1/E1", ev.c1);
   say("rows", ev.rows);
-  say("C2", ev.c2);
 }
 
 // ------------------------------------------------------------------ modes
@@ -583,7 +628,7 @@ async function inventory(cf: CfClient) {
  * the remote run; the rows watch uses it next to the sampled targets, whose `inspect` counters read 0 on Cloudflare in
  * the first run (the watch then saw only the boot floor).
  */
-let analyticsRows: (() => Promise<number>) | null = null;
+let analyticsMinutes: (() => Promise<MinuteRows>) | null = null;
 /**
  * The one place the remote run's token comes from (Mira on #377): every Cloudflare request after the deploy goes
  * through `api`, which takes the current token at the moment of the request (`tokenFetch`); the token is resolved again
@@ -601,7 +646,7 @@ const tokens = new TokenSource({
 const api = tokenFetch(tokens, fetch);
 /** A Cloudflare client whose token is `api`'s, taken at each request (the one given here is replaced). */
 const cfFor = (account: string) => new CfClient({ accountId: account, token: "replaced-per-request", fetch: api });
-const runRowsWritten = (account: string, ids: string[], from: number) => analyticsRowsWritten({ fetch: api, token: "replaced-per-request", account, namespaceIds: ids, from, now: Date.now() });
+const runRowsByMinute = (account: string, ids: string[], from: number) => analyticsRowsByMinute({ fetch: api, token: "replaced-per-request", account, namespaceIds: ids, from, now: Date.now() });
 /** The run's start (the deploy's): the timeline's zero. */
 let runStart = Date.now();
 
@@ -635,7 +680,7 @@ async function remote(): Promise<void> {
         usage = { from, to: from, namespaces: inv.namespaces };
         ev.namespaces = { count: inv.namespaces.length, labels: inv.namespaces.map((n) => n.label) };
         const ids = inv.namespaceIds;
-        analyticsRows = () => runRowsWritten(account, ids, from);
+        analyticsMinutes = () => runRowsByMinute(account, ids, from);
         if (r.replicas?.layout !== "pull") throw new Error(`the deploy did not choose the pull layout: ${JSON.stringify(r.replicas)}`);
         await measure(`https://${WORKER}.${subdomain}.workers.dev`);
       } finally {
