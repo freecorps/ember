@@ -563,6 +563,8 @@ async function catalogGaps(o: PreflightOptions, support: { features?: string[]; 
   }
   if (!s) return [];
   const out: Array<{ shard: string; error: string }> = [];
+  // A reset root whose layouts disagree refuses every call (§4.5): a gap in any layout it is reported in.
+  if (s.mismatch) out.push({ shard: "*", error: `the directory root refuses every call: ${s.mismatch}` });
   if (s.layout === "global") {
     if (s.root === "unknown") log("  note: e2ee deploy guard: directory root unreachable: restore records not checked");
   } else {

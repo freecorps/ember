@@ -139,7 +139,7 @@ describe("wholeCatalog", () => {
 describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => {
   const S1 = "1".repeat(64);
   const S2 = "2".repeat(64);
-  type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending" };
+  type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending"; mismatch?: string };
   /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-check`), `protocol` in capabilities. */
   function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[]; pending?: string[] } | null; registry?: { since: number; acked: number; quarantined?: string[] }; occupancy?: { missing: unknown[]; errors: unknown[] } | "down" }) {
     const seen: string[] = [];
@@ -221,6 +221,19 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     const g = guarded({ status: { layout: "global", root: "decided" }, extra: ["shards-occupancy-check"], occupancy: "down" });
     expect(await g.run()).toMatchObject({ unchecked: [], complete: true });
     expect(g.seen.some((p) => p.includes("check=occupancy"))).toBe(false);
+  });
+
+  it("a root whose layouts disagree (§4.5, Gitar on #379) is a gap, in whatever layout it is reported", async () => {
+    const m = "the directory root's storage was reset, and the layouts it could re-adopt disagree (…)";
+    const bucketed = await guarded({ ...BUCKETS_OK, status: { layout: "buckets", root: "pending", mismatch: m } }).run();
+    expect(bucketed).toMatchObject({ complete: false });
+    expect(bucketed.unchecked).toEqual([
+      { shard: "*", error: `the directory root refuses every call: ${m}` },
+      { shard: "*", error: 'the directory root answered "pending", not decided' },
+    ]);
+    // A runtime that reported such a root as `global` (#379's first head) still fails the guard.
+    const global = await guarded({ status: { layout: "global", root: "decided", mismatch: m } }).run();
+    expect(global).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: `the directory root refuses every call: ${m}` }] });
   });
 
   it("a pending root-reset loss and a quarantined name (§6.3, slice 6b′) are gaps", async () => {

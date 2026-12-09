@@ -106,7 +106,7 @@ const MOD = 1n << 128n;
 const addSum = (a: string, b: string) => ((BigInt(`0x${a}`) + BigInt(`0x${b}`)) % MOD).toString(16).padStart(32, "0");
 const ZERO = "0".repeat(32);
 
-type Status = { layout: string; n: number | null; incarnation: string | null; root: string; dirDoId: string | null; maxRowid: number; state?: string | null; moved?: boolean };
+type Status = { layout: string; n: number | null; incarnation: string | null; root: string; dirDoId: string | null; maxRowid: number; state?: string | null; moved?: boolean; mismatch?: unknown };
 type VerifyPage = { count: number; sum: string; next: number | null; maxRowid?: number; read?: number; invalid?: string[]; held?: number; unoccupied?: string[]; dirDoId?: string; state?: string | null };
 
 export async function readMigrateRecord(exec: RegistryExec, project: string, env: string): Promise<MigrateRecord | null> {
@@ -264,6 +264,7 @@ async function preconditionFailures(deps: MigrateDeps, n: number, paidPlan: bool
   try {
     const s = await adminRequest<Status>(deps.admin, "GET", "/api/_ember/shards/migration");
     if (s.root === "unknown") fails.push("the directory root could not be read");
+    if (typeof s.mismatch === "string" && s.mismatch) fails.push(`the directory root refuses every call: ${s.mismatch}`);
     if (s.layout === "buckets" && s.state !== "closed") fails.push("the runtime already reports the buckets layout");
   } catch (e) {
     fails.push(`global:main and the root could not be read (${(e as Error).message})`);

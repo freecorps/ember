@@ -51,6 +51,8 @@ function runtime(legacy: string[]) {
     failOn: null as string | null,
     /** The root's loss mirror (`POST /shards/losses`, registry bound: records carry their number, acks merge). */
     losses: null as { since: number; acked: number; rows: Array<Record<string, unknown>> } | null,
+    /** A reset root whose layouts disagree (§4.5): pending, every call refused. */
+    mismatch: null as string | null,
   };
   const hash = (items: Array<{ shard: string; at: number }>) => {
     const h = new DocSetHash();
@@ -102,6 +104,7 @@ function runtime(legacy: string[]) {
     if (url.pathname === "/api/_ember/shards/buckets" && url.searchParams.get("check") === "occupancy") return Response.json({ ok: true, n: s.rootRecord?.n ?? 0, check: "occupancy", missing: [], errors: [], next: null });
     if (url.pathname !== "/api/_ember/shards/migration") throw new Error(`unexpected ${url.pathname}`);
     if (init?.method !== "POST") {
+      if (s.mismatch) return answer("status", { ok: true, layout: "buckets", n: 32, incarnation: "inc-secret", root: "pending", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: null, keepLegacy: s.keep, moved: s.marker, losses: null, mismatch: s.mismatch });
       return answer("status", { ok: true, layout: s.rootRecord ? "buckets" : "global", n: s.rootRecord?.n ?? null, incarnation: s.rootRecord?.incarnation ?? null, root: "decided", dirDoId: s.dirDoId, maxRowid: maxRowid(), state: s.state, keepLegacy: s.keep, moved: s.marker, ...(s.rootRecord ? { losses: s.losses } : {}) });
     }
     if (body.start) {
@@ -430,6 +433,20 @@ describe("preconditions and the lock (§9.1 step 1, §4.1)", () => {
     await expect(w.run()).rejects.toThrow(/the bundle built here has no bucket support/);
     expect(w.rt.s.calls.filter((c) => c !== "status")).toEqual([]);
     expect((await w.env())!.op).toBeNull();
+  });
+
+  it("a root whose layouts disagree (§4.5, Gitar on #379): migrate refuses before anything, and so does the scrub", async () => {
+    const w = await setup({ legacy: ["org:a"] });
+    w.rt.s.mismatch = "the directory root's storage was reset, and the layouts it could re-adopt disagree (…)";
+    await expect(w.run()).rejects.toThrow(/the directory root refuses every call: the directory root's storage was reset/);
+    expect(w.rt.s.calls.filter((c) => c !== "status")).toEqual([]);
+    expect((await w.env())!.op).toBeNull();
+    // A bucketed environment's scrub (the registry says buckets) refuses on it too.
+    w.rt.s.mismatch = null;
+    await w.run();
+    w.rt.s.mismatch = "the layouts disagree";
+    const { scrubFacts } = await import("../src/directory-losses.ts");
+    await expect(scrubFacts(w.reg.exec, P, E, w.deps.admin)).rejects.toThrow(/^the directory root refuses every call: the layouts disagree$/);
   });
 
   it("a deployed version without bucket support, a gradual split, N > 32 without paidPlan: refused, nothing changed, the lock freed", async () => {

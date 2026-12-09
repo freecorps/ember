@@ -169,7 +169,7 @@ export async function syncRootLosses(o: { exec: RegistryExec; project: string; e
   if (!o.always && mine.since === 0 && mine.acked === 0) return { records: 0, ack: null };
   const status = o.status ?? (await directoryStatus(o.admin));
   if (!status || status.layout !== "buckets") return { records: 0, ack: null };
-  if (status.root !== "decided") throw new LossError(`the directory root answered "${status.root}": its losses cannot be compared with the registry's`);
+  if (status.root !== "decided") throw new LossError(`the directory root answered "${status.root}"${status.mismatch ? ` (${status.mismatch})` : ""}: its losses cannot be compared with the registry's`);
   const root = status.losses ?? { since: 0, acked: 0, rows: [] };
   await adoptRootLosses(o.exec, o.project, o.env, o.incarnation, root);
   const reg = await registryLosses(o.exec, o.project, o.env, o.incarnation);
@@ -395,7 +395,7 @@ export async function ackLossCommand(deps: AckLossDeps, L: number, o: { force?: 
     const d = (await readDirectoryEnv(exec, project, env)) as DirectoryEnv;
     const inc = d.incarnation!;
     const status = await directoryStatus(deps.admin);
-    if (!status || status.layout !== "buckets" || status.root !== "decided") throw new LossError(`${where}: the directory root answered ${status ? `"${status.root}" (layout ${status.layout})` : "nothing (a runtime without the bucketed catalog)"}; retry once it answers`);
+    if (!status || status.layout !== "buckets" || status.root !== "decided") throw new LossError(`${where}: the directory root answered ${status ? `"${status.root}" (layout ${status.layout})${status.mismatch ? `: ${status.mismatch}` : ""}` : "nothing (a runtime without the bucketed catalog)"}; retry once it answers`);
     await adoptRootLosses(exec, project, env, inc, status.losses ?? { since: 0, acked: 0, rows: [] });
     // A crash between the allocator's statements left a row above the counter: raised here, under the lock.
     await exec(`UPDATE environments SET dir_loss_since = MAX(dir_loss_since, COALESCE((SELECT MAX(loss) FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ?), 0)) WHERE project = ? AND env = ? AND dir_op = ?`, project, env, inc, project, env, lock.holder);
@@ -525,6 +525,7 @@ export async function scrubFacts(exec: RegistryExec, project: string, env: strin
   const q = rec?.quarantined ?? [];
   if (!Array.isArray(q)) throw new LossError("the registry's quarantine list (dir_migrate.quarantined) is not a list");
   const status = await directoryStatus(admin);
+  if (status?.mismatch) throw new LossError(`the directory root refuses every call: ${status.mismatch}`);
   if (!status || status.layout !== "buckets" || status.root !== "decided") throw new LossError(`the directory root answered ${status ? `"${status.root}"` : "nothing"}: its losses cannot be read`);
   const losses = mergeLosses(await registryLosses(exec, project, env, d.incarnation), status.losses);
   if (rec?.lossy === true && !losses.rows.some((r) => r.cause === `flip:${d.incarnation}`)) {
