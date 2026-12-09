@@ -225,7 +225,11 @@ function emberSessionPlugin(capture?: SessionCapture): BetterAuthPlugin {
 
 type HookCtx = Parameters<Parameters<typeof createAuthMiddleware>[0]>[0];
 
-/** `{ session, user }` of a session value, as plain JSON (dates as ISO strings), or null. */
+/**
+ * `{ session, user }` of a session value, as plain JSON (dates as ISO strings), or null. A value JSON cannot carry (a
+ * BigInt, a cycle) cannot be Better Auth's answer either (`ctx.json` serializes it the same way), so null here only
+ * means "no body": the grant goes without `b`, and `/get-session` takes the DO path, which answers as Better Auth does.
+ */
 const outOf = (v: unknown): CapturedSession["out"] | null => {
   const o = v as { session?: unknown; user?: unknown } | null | undefined;
   if (!o || typeof o.session !== "object" || o.session === null || typeof o.user !== "object" || o.user === null) return null;

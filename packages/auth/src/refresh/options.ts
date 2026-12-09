@@ -171,7 +171,8 @@ export function claimsVersionOf(claimsVersion: string, config: unknown, who = "a
 /**
  * Better Auth's `disabledPaths` of a config (#358): the string entries of the array, as its router reads them (`onRequest`
  * in better-auth `api/index.mjs`: `disabledPaths.includes(normalizedPath)`, so an entry that is no string matches
- * nothing). Anything else (absent, not an array) is none.
+ * nothing). Absent is none. A value that is not an array lists no path here, but is not "none" for `/get-session`:
+ * `getSessionDisabledReason` (get-session-static.ts) turns Q12 off for it, since Better Auth's router then matches paths by substring.
  */
 export function disabledPathsOf(config: unknown): string[] {
   const d = (config as { disabledPaths?: unknown } | null | undefined)?.disabledPaths;

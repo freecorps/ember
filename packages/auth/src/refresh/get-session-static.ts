@@ -12,7 +12,12 @@ export type GetSessionStatic = { on: boolean; why?: string; hooks?: string[] };
 
 const ROUTE = "/get-session";
 
-/** §1.5's audited plugins: by id, the surfaces that need no probe (captcha's `onRequest` is resolved from its options). */
+/**
+ * §1.5's audited plugins: by id, the surfaces that need no probe (captcha's `onRequest` is resolved from its options).
+ * The id is trusted: another plugin that reuses one of these ids skips the probe on those surfaces, as Better Auth
+ * itself treats a plugin id as its identity (`hasPlugin`, `getPlugin`). A plugin's own `/get-session` endpoint is
+ * refused whatever its id. (Review A of #364, n1; get-session-worker.md, Q12 as built.)
+ */
 const AUDITED: Record<string, { before?: true; after?: true; onRequest?: true | "endpoints" }> = {
   jwt: { after: true },
   bearer: { before: true, after: true },
@@ -167,6 +172,8 @@ export function getSessionStaticOf(config: {
   const session = config.session as { deferSessionRefresh?: unknown; cookieCache?: { enabled?: unknown; version?: unknown } } | undefined;
   if (session?.deferSessionRefresh) return off("session.deferSessionRefresh moves slides to POST /get-session");
   if ((config.account as { storeAccountCookie?: unknown } | undefined)?.storeAccountCookie) return off("account.storeAccountCookie: the answer re-sets account_data, which only the Auth DO can");
+  // `!== false`, not Better Auth's `=== true`: this reads the config, and Ember turns the cache on when `enabled` is
+  // absent (`resolveAuthOptions`: `enabled: cookieCache?.enabled ?? true`).
   if (session?.cookieCache?.enabled !== false && typeof session?.cookieCache?.version === "function") return off("session.cookieCache.version is a function (computed per session)");
   const limit = limited(config.rateLimit);
   if (limit) return off(limit);

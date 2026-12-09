@@ -126,8 +126,10 @@ export function authRefreshOptions(config: EmberAuthConfig | EmberAuthFactory | 
   const r = refreshOptionsOf((resolved as { ember?: { refresh?: unknown; jwtTtl?: unknown } }).ember, "auth");
   if (r?.mode !== "worker" || workerRefreshOffReason((resolved as { disabledPaths?: unknown }).disabledPaths, "/token") !== null) return null;
   // The Auth DO's own computation (`refreshSettingsOf`): with `/get-session` served by the Worker, `bv` folded in (Q12).
+  const settings = refreshSettingsOf({}, resolved);
+  if (!settings) throw new Error('auth: ember.refresh says mode "worker", but the Auth DO would not run it (refreshSettingsOf); please report this');
   return {
-    claimsVersion: refreshSettingsOf({}, resolved)!.claimsVersion,
+    claimsVersion: settings.claimsVersion,
     claimsRollout: r.claimsRollout,
     getSession: getSessionStaticOf(resolved),
     ignoreColumns: r.ignoreColumns,
