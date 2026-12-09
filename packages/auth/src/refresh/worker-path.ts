@@ -429,7 +429,8 @@ export class RefreshPath {
     let missing = false;
     if (!gs && wantsData) {
       sd = chunkedCookie(jar, ck!.sessionData.name);
-      if (!sd && cc!.version === null) return { reason: "cookie-cache-missing" };
+      // G10 serves it from a `"cc"` body, which only a DO with Q12 on issues: otherwise b6's decision, at check 1.
+      if (!sd && (cc!.version === null || !s.getSession?.on)) return { reason: "cookie-cache-missing" };
       if (!sd) missing = true;
       else if (cc!.version === null) {
         if (kind === "cookie") return { reason: "cookie-cache" };
