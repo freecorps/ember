@@ -11,6 +11,8 @@ import { apiKey } from "@better-auth/api-key";
 import { apiKey as emberApiKey } from "../src/plugins.ts";
 import { createAuthMiddleware, dispatchAuthEndpoint, getSession } from "better-auth/api";
 import { sso } from "@better-auth/sso";
+import { expo } from "@better-auth/expo";
+import type { BetterAuthPlugin } from "better-auth";
 import { organization } from "better-auth/plugins";
 import config, { mailbox } from "./auth.config.ts";
 import passwordsConfig from "./passwords.config.ts";
@@ -364,7 +366,11 @@ for (const v of VARIANTS) {
  * nothing.
  */
 export const SHARDS_PLACE_KEY = "5a".repeat(32);
-const shardsFlag = { shards: 4, placeKey: SHARDS_PLACE_KEY, locationHint: "weur" };
+/** Every Auth RPC of `AUTH_SHARDS` (and `AUTH_SHARDS_RL`), with the shard it reached (#217 c4a: by counter, #376 A2). */
+export const SHARDS_RPCS: Array<[shard: number, method: string]> = [];
+const shardsFlag = { shards: 4, placeKey: SHARDS_PLACE_KEY, locationHint: "weur", observeRpc: (shard: number, method: string) => void SHARDS_RPCS.push([shard, method]) };
+/** Shards whose RPC `getJwks` (or `consume`) throws, as an unreachable shard would (#217 c4a's `/jwks` and limiter tests). */
+export const SHARDS_DOWN: { getJwks: Set<number>; consume: Set<number> } = { getJwks: new Set(), consume: new Set() };
 /** The test config with Ember's `apiKey` (D-71): at N > 1 one imported from `@better-auth/api-key` is refused. */
 /**
  * #217 c2's workerd tests (test/directory.test.ts): a test may set `globalThis[DIRECTORY_USER_HOOK]` (run before a
@@ -380,7 +386,9 @@ const shardsConfig = defineAuth((e) => {
   const create = c.databaseHooks?.user?.create;
   return {
     ...c,
-    plugins: (c.plugins ?? []).map((p) => (p.id === "api-key" ? emberApiKey({ enableSessionForAPIKeys: true }) : p)),
+    // #217 c4a: Expo's authorization proxy across shards (test/shards-routing.test.ts).
+    plugins: [...(c.plugins ?? []).map((p) => (p.id === "api-key" ? emberApiKey({ enableSessionForAPIKeys: true }) : p)), expo()] as BetterAuthPlugin[],
+    trustedOrigins: ["myapp://"],
     // #217 c3a's OAuth callbacks across shards (test/router.test.ts): Google's token endpoint is faked there.
     socialProviders: { ...c.socialProviders, google: { clientId: SHARDS_GOOGLE_CLIENT_ID, clientSecret: "shards-google-secret" } },
     databaseHooks: {
@@ -399,15 +407,40 @@ const shardsConfig = defineAuth((e) => {
   } as EmberAuthConfig;
 });
 export const shardsAuth = emberAuth(shardsConfig, withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true }, shardsFlag));
+/** Which shard of `ns` an Auth DO is (the tests' `SHARDS_DOWN`). */
+const shardIndex = (ctx: DurableObjectState, ns: DurableObjectNamespace) => [0, 1, 2, 3].find((k) => ns.idFromName(k === 0 ? "auth" : `auth:${k}`).equals(ctx.id));
 export class ShardsAuth extends shardsAuth.Auth {
+  readonly #k: number | undefined;
+  constructor(ctx: DurableObjectState, e: Record<string, unknown>) {
+    super(ctx, e as never);
+    this.#k = shardIndex(ctx, e.AUTH_SHARDS as DurableObjectNamespace);
+  }
   override async deliver(m: Parameters<InstanceType<typeof shardsAuth.Auth>["deliver"]>[0]): Promise<number> {
     await testHooks[DIRECTORY_DELIVER_HOOK]?.(m);
     return super.deliver(m);
+  }
+  override async getJwks() {
+    if (this.#k !== undefined && SHARDS_DOWN.getJwks.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);
+    return super.getJwks();
   }
 }
 export const shardsLazy = emberAuthLazy(async () => ({ default: shardsConfig }), withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true, static: knownStatic }, shardsFlag));
 export const shardsN1Auth = emberAuth(config, withTestShards({ project: "acme", binding: "AUTH_SHARDS_N1" }, { shards: 1 }));
 export const ShardsN1Auth = shardsN1Auth.Auth;
+/** #217 c4a: the limiter's defaults (#285) on 4 shards (`AUTH_SHARDS_RL`, `x-auth: shards-rl`): `rl:` keys routed (D-c9). */
+const shardsRlFlag = { ...shardsFlag, placeKey: "3d".repeat(32) };
+export const shardsRlAuth = emberAuth(defineAuth({ emailAndPassword: { enabled: true } }), withTestShards({ project: "rl", binding: "AUTH_SHARDS_RL" }, shardsRlFlag));
+export class ShardsRateLimitAuth extends shardsRlAuth.Auth {
+  readonly #k: number | undefined;
+  constructor(ctx: DurableObjectState, e: Record<string, unknown>) {
+    super(ctx, e as never);
+    this.#k = shardIndex(ctx, e.AUTH_SHARDS_RL as DurableObjectNamespace);
+  }
+  override async consume(m: Parameters<InstanceType<typeof shardsRlAuth.Auth>["consume"]>[0]) {
+    if (this.#k !== undefined && SHARDS_DOWN.consume.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);
+    return super.consume(m);
+  }
+}
 
 /**
  * #217 c3b's re-run in workerd (test/rerun.test.ts): 2 shards of `AUTH_RERUN` (requests with `x-auth: rerun`), the test
@@ -510,6 +543,8 @@ export default {
       : which === "rl-lazy" ? rlLazyAuth
       : which === "shards" ? shardsAuth
       : which === "shards-lazy" ? shardsLazy
+      : which === "shards-n1" ? shardsN1Auth
+      : which === "shards-rl" ? shardsRlAuth
       : which === "rerun" ? rerunAuth
       : request.headers.get("x-lazy") === "1" ? lazyAuth
       : auth;

@@ -22,7 +22,8 @@
       { "name": "AUTH_FEED", "class_name": "FeedAuth" },
       { "name": "AUTH_SHARDS", "class_name": "ShardsAuth" },
       { "name": "AUTH_SHARDS_N1", "class_name": "ShardsN1Auth" },
-      { "name": "AUTH_RERUN", "class_name": "RerunAuth" }
+      { "name": "AUTH_RERUN", "class_name": "RerunAuth" },
+      { "name": "AUTH_SHARDS_RL", "class_name": "ShardsRateLimitAuth" }
     ]
   },
   "migrations": [
@@ -35,7 +36,8 @@
     { "tag": "v7", "new_sqlite_classes": ["PublicFlagAuth"] },
     { "tag": "v8", "new_sqlite_classes": ["FeedAuth"] },
     { "tag": "v9", "new_sqlite_classes": ["ShardsAuth", "ShardsN1Auth"] },
-    { "tag": "v10", "new_sqlite_classes": ["RerunAuth"] }
+    { "tag": "v10", "new_sqlite_classes": ["RerunAuth"] },
+    { "tag": "v11", "new_sqlite_classes": ["ShardsRateLimitAuth"] }
   ],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",
