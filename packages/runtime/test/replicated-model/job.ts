@@ -48,7 +48,7 @@ const JOBS: Record<string, Case[]> = {
   "masked-17": [masked(17)],
   "masked-22": [masked(22)],
   // migrate.ts (slice 3): the migration's facet and D-73's seeded bugs.
-  migrate: [mfacet("migrate"), ...[28, 29, 30, 31].map(mbug)],
+  migrate: [mfacet("migrate"), ...[28, 29, 30, 31, 32].map(mbug)],
 };
 
 const id = (c: Case) =>

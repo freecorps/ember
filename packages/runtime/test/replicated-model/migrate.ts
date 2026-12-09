@@ -20,6 +20,9 @@
 //       is committed, by push otherwise.
 //   I5 (abort safety, §11.3): before `pub_layout` was ever written, T's copy stays push's: an abort or a crash before
 //       step 6 leaves every target as it was.
+// Push after the commit (review A-M3): a Worker deployed without the bucket after the migration (an older CLI, a
+// dashboard rollback, §11.2) runs no publisher, so push drains again from the push row if the alarm has not deleted it
+// yet (`drop`); I1 then needs the log to still hold every entry above that row, which the GC's gate on push rows gives.
 import { type Result, hash64 } from "./model.ts";
 
 export type MInv = "I1" | "I2" | "I5";
@@ -69,6 +72,8 @@ export interface MSt {
   t: { src: "push" | "pull"; tl: Tl | null; seq: number; rows: Rows };
   /** Ghost: `pub_layout` was written at least once (a restore does not undo that it happened). */
   ever: boolean;
+  /** A deploy without the bucket after the migration happened (bounded to one). */
+  pushedBack: boolean;
 }
 export interface MConfig {
   name: string;
@@ -78,6 +83,8 @@ export interface MConfig {
   restarts: number;
   /** The CLI may abort (before the commit). */
   abort: boolean;
+  /** After the migration, a Worker without the bucket may be deployed once (an older CLI, a rollback; §11.2). */
+  pushBack: boolean;
 }
 
 const tlEq = (a: Tl | null, b: Tl | null) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
@@ -104,12 +111,15 @@ function initial(cfg: MConfig): MSt {
     head: null,
     t: { src: "push", tl: null, seq: 0, rows: [] },
     ever: false,
+    pushedBack: false,
   };
 }
 
 // ------------------------------------------------------------------------------------------------ steps
 
 const publisherRuns = (st: MSt) => st.deploy !== "push";
+/** The pull layout is in force: a publisher runs and `pub_layout` is committed (the code's `pullLayout`). */
+const pullOn = (st: MSt) => publisherRuns(st) && st.s.committed;
 
 /** The publisher's boot check (replicated-publish.ts `bootCheck`, shard.ts's commit for the `pull` var). */
 function boot(cfg: MConfig, st: MSt): boolean {
@@ -138,19 +148,26 @@ function publish(st: MSt): boolean {
   return true;
 }
 
-/** The publisher's log GC: up to the head of its lineage, only once committed (D-73; bug 29: before it too). */
+/**
+ * The publisher's log GC: up to the head of its lineage, only once committed (D-73; bug 29: before it too) and no push
+ * row is left (review A-M3; bug 32: while one is).
+ */
 function gc(cfg: MConfig, st: MSt): boolean {
   if (!publisherRuns(st) || !st.booted || !st.head || !tlEq(st.head.tl, st.s.tl)) return false;
   if (!st.s.committed && !cfg.bugs.has(29)) return false;
+  if (st.s.committed && st.s.row && !cfg.bugs.has(32)) return false;
   if (st.s.logMin >= st.head.seq) return false;
   st.s.logMin = st.head.seq;
   return true;
 }
 
-/** Push's drain (replicated.ts `drainBroadcast`): off once committed, and under a publisher only after its boot check. */
+/**
+ * Push's drain (replicated.ts `drainBroadcast`): off in the pull layout, and under a publisher only after its boot
+ * check; with no publisher (push, or a Worker deployed without the bucket after the commit) it runs.
+ */
 function drain(st: MSt): boolean {
   const s = st.s;
-  if (s.committed || (publisherRuns(st) && !st.booted)) return false;
+  if (publisherRuns(st) && (s.committed || !st.booted)) return false;
   if (!s.row) {
     st.t = { src: "push", tl: null, seq: s.seq, rows: rowsAt(s.hist, s.seq) };
     s.row = { last: s.seq };
@@ -172,6 +189,13 @@ function drain(st: MSt): boolean {
   if (!rowsEq(st.t.rows, rowsAt(s.hist, seq))) throw new MViolation("I1", `push left T at seq ${seq} with ${JSON.stringify(st.t.rows)}, S had ${JSON.stringify(rowsAt(s.hist, seq))}`);
   s.row = { last: seq };
   s.logMin = Math.max(s.logMin, seq); // push's own GC: what its one target has read
+  return true;
+}
+
+/** The pull layout's paged deletion of the push row (shard.ts `dropPushRows`, in the alarm). */
+function drop(st: MSt): boolean {
+  if (!pullOn(st) || !st.booted || !st.s.row) return false;
+  st.s.row = null; // a push that comes back finds no target: the shard registers again and gets a full copy
   return true;
 }
 
@@ -264,6 +288,7 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
   tryStep("publish", (n) => publish(n));
   tryStep("gc", (n) => gc(cfg, n));
   tryStep("push drain", (n) => drain(n));
+  tryStep("drop push rows", (n) => drop(n));
   tryStep("T check", (n) => pull(cfg, n));
   tryStep("cli", (n) => cliForward(cfg, n));
   // The abort (before the commit only): the status read and the RPC run the boot check first (shard.ts), so a marked
@@ -276,11 +301,20 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
       return true;
     });
   }
-  // The next `ember deploy` after the migration writes the `pull` var.
-  if (st.cli === "done" && st.deploy === "migrating") {
+  // The next `ember deploy` after the migration writes the `pull` var (also after a push came back).
+  if (st.cli === "done" && st.deploy !== "pull") {
     tryStep("deploy pull", (n) => {
       n.deploy = "pull";
       n.booted = false;
+      return true;
+    });
+  }
+  // A Worker without the bucket deployed after the migration (an older CLI, a dashboard rollback; §11.2): push again.
+  if (cfg.pushBack && st.cli === "done" && st.deploy !== "push" && !st.pushedBack) {
+    tryStep("deploy push (no bucket) after the migration", (n) => {
+      n.deploy = "push";
+      n.booted = false;
+      n.pushedBack = true;
       return true;
     });
   }
@@ -293,7 +327,7 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
       n.booted = false;
       // The restore's end (shard.ts `replicatedAfterRestore`): outside the committed layout, every push target resyncs
       // (the log went back in time). The restored storage decides, as in the code.
-      if (!n.s.committed) n.s.row = null;
+      if (!pullOn(n)) n.s.row = null;
       return true;
     });
   }
@@ -322,6 +356,7 @@ function settle(cfg: MConfig, st0: MSt): void {
       moved = offer("publish", () => publish(st)) || moved;
       moved = offer("gc", () => gc(cfg, st)) || moved;
       moved = offer("push drain", () => drain(st)) || moved;
+      moved = offer("drop push rows", () => drop(st)) || moved;
       moved = offer("T check", () => pull(cfg, st)) || moved;
       moved = offer("cli", () => cliForward(cfg, st)) || moved;
       // The operator's `--abort` again after a restore brought the pause back (replicas-migrate.ts; the runtime cannot
@@ -341,8 +376,8 @@ function settleCheck(st: MSt): void {
   if (s.paused) throw new MViolation("I2", `replicated writes stay paused (cli ${st.cli}, committed ${s.committed}, head ${JSON.stringify(st.head && { ...st.head, rows: undefined })})`);
   const want = rowsAt(s.hist, s.seq);
   const t = st.t;
-  const ok = s.committed ? t.src === "pull" && tlEq(t.tl, s.tl) && t.seq === s.seq && rowsEq(t.rows, want) : t.src === "push" && t.seq === s.seq && rowsEq(t.rows, want);
-  if (!ok) throw new MViolation("I2", `T does not converge: ${JSON.stringify(t)}, S at ${s.seq} (${s.committed ? "pull" : "push"}) with ${JSON.stringify(want)}`);
+  const ok = pullOn(st) ? t.src === "pull" && tlEq(t.tl, s.tl) && t.seq === s.seq && rowsEq(t.rows, want) : t.src === "push" && t.seq === s.seq && rowsEq(t.rows, want);
+  if (!ok) throw new MViolation("I2", `T does not converge: ${JSON.stringify(t)}, S at ${s.seq} (${pullOn(st) ? "pull" : "push"}) with ${JSON.stringify(want)}`);
 }
 
 export function exploreMigrate(cfg: MConfig, maxMs: number): Omit<Result, "violation"> & { violation: { inv: MInv; msg: string; trace: string[] } | null } {
@@ -385,14 +420,18 @@ export function exploreMigrate(cfg: MConfig, maxMs: number): Omit<Result, "viola
 // ------------------------------------------------------------------------------------------------ facets and seeds
 
 export const MIGRATE_FACETS: Record<string, Omit<MConfig, "name" | "bugs">> = {
-  /** The whole migration with writes around the pause, two crashes of S at any step, the abort, and one restore of S. */
-  migrate: { writes: 2, restores: 1, restarts: 2, abort: true },
+  /**
+   * The whole migration with writes around the pause, two crashes of S at any step, the abort, one restore of S, and a
+   * Worker without the bucket deployed once after the migration (review A-M3).
+   */
+  migrate: { writes: 2, restores: 1, restarts: 2, abort: true, pushBack: true },
 };
 export const MIGRATE_BUGS: Array<{ n: number; facet: string; breaks: MInv[]; what: string }> = [
   { n: 28, facet: "migrate", breaks: ["I5"], what: "D-73: a target acts on an unmarked head (it leaves push before the commit; an abort would not leave it as it was)" },
   { n: 29, facet: "migrate", breaks: ["I1", "I2"], what: "D-73: the publisher collects the log before the commit (push sends past the hole, or never delivers it)" },
   { n: 30, facet: "migrate", breaks: ["I2"], what: "D-73: the boot does not re-commit on a marked head (a restore to before step 6 leaves the pause on for good)" },
   { n: 31, facet: "migrate", breaks: ["I2"], what: "D-73: resume clears the pause before a marked head is in R2 (a restore then finds no marker: paused for good)" },
+  { n: 32, facet: "migrate", breaks: ["I1"], what: "review A-M3: the publisher collects the log while a push row is left (a push deployed again after the commit sends past the hole)" },
 ];
 export const migrateConfigOf = (facet: string, bugs: number[] = []): MConfig => ({ name: facet, bugs: new Set(bugs), ...MIGRATE_FACETS[facet]! });
 
