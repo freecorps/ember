@@ -117,6 +117,7 @@ import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, ty
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
+import { watchAccountCreateHooks } from "./shards/write-first.ts";
 import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -590,6 +591,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync.
       const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), c));
       const self = this.#shard;
+      let writeFirst: () => boolean = () => false;
       // Auth shards (#217 c3a): the adapter's router, and hook locality (§4.2): the profile sync runs on the user's home
       // only, which runs it as it applies a write another shard routed there.
       const router =
@@ -604,8 +606,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               reserve: (wanted, fn) => this.#dir().withKeys(wanted, fn),
               reserved: (kind, key) => this.#dir().reserved(kind, key),
               scoped: (fn) => this.#dir().scoped(fn),
-              // D-77: an app hook on account creates could change the row written first after Better Auth checked it.
-              writeFirst: !config.databaseHooks?.account?.create?.before,
+              // D-77: an account create hook (the app's, or one a plugin's `init` returns) could change the row written
+              // first after Better Auth checked it. Off until the options are watched below (fail-closed).
+              writeFirst: () => writeFirst(),
+              ...(layout.observeTransactions ? { onTransaction: (t: { flow: string | undefined; runs: number; committed: boolean }) => layout.observeTransactions!(self, t) } : {}),
               ...(sync
                 ? {
                     profileSync: {
@@ -672,11 +676,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
         });
       }
+      // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
+      // options themselves, before `betterAuth()` reads them, so its context holds the wrappers from the start (a throw
+      // here fails the construction: never unwrapped senders at N > 1).
+      if (router) {
+        deferSends(this.options);
+        writeFirst = watchAccountCreateHooks(this.options);
+      }
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
       this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
-      // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Registered
-      // before any request awaits the context, so no request sees the options unwrapped.
-      if (router) void this.auth.$context.then((c: { options: BetterAuthOptions }) => deferSends(c.options, router), () => undefined);
       const userFields = getAuthTables(this.options).user?.fields ?? {};
       this.hiddenUser = hiddenFieldsOf("user", userFields, hiddenUserFieldsOf(config));
       if (!opts?.deferBoot) void ctx.blockConcurrencyWhile(() => this.boot());
@@ -1897,7 +1905,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         this.#routed(
           () => this.#api(endpoint, input),
           (f) => ({ ok: false, error: { status: 500, code: f.name, message: f.message } }),
-          { ...keyShardOf(new Headers(input.headers ?? []), input.body), flow: `api ${endpoint}` },
+          // Built only on an Auth shard: `#routed` reads it only there (review A8 on #376).
+          this.#adapterRouter ? { ...keyShardOf(new Headers(input.headers ?? []), input.body), flow: `api ${endpoint}` } : {},
         ),
       );
     }

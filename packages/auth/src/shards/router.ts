@@ -21,6 +21,7 @@ import type { SqlLike } from "../ddl.ts";
 import { AUTH_NOT_ROUTABLE, bucketOfTag, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
 import { keyOf, type KeySpec } from "./directory.ts";
 import { AUTH_BUSY, authBusy } from "./reservations.ts";
+import { sendScope } from "./sends.ts";
 
 /** §15 row 24: a deferred write failed after the local commit (the local part stays committed). */
 export const AUTH_PARTIAL_COMMIT = "AuthPartialCommit";
@@ -297,9 +298,10 @@ export interface RouterHost {
   /**
    * Whether the write-first need may run (D-77). False when the app's own `account` create hook could change the row
    * after Better Auth checked the identity it links (`databaseHooks.account.create.before`): the row written first
-   * would then not be the one the successful flow commits, so that write stays refused.
+   * would then not be the one the successful flow commits, so that write stays refused. A function is asked at the
+   * site: the hooks plugins return from `init` are known only once Better Auth's context resolves (`accountHooksOf`).
    */
-  writeFirst?: boolean;
+  writeFirst?: boolean | (() => boolean);
   /**
    * Hook locality (§4.2): a remote write to a `user` row runs Ember's profile-sync hook here, on the user's home, with
    * the user as Better Auth's own hooks get it (`read`, through the factory); the caller's own hook skips the user
@@ -317,6 +319,8 @@ export interface RouterHost {
    * once, in the run that called it. Absent in every deployment.
    */
   seeded?: "unpinned" | "any-write" | "eager-sends";
+  /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
+  onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
 
 /** What went wrong in a request, whatever Better Auth made of it: the Auth DO answers it as a 500. */
@@ -354,6 +358,12 @@ type Kept = { ok: true; value: unknown } | { ok: false; error: unknown };
 interface Span {
   index: number;
   reads: Map<string, Kept>;
+  /**
+   * Directory resolutions (`resolveDirectory`) its runs made, `kind\0key` → the first run's, `"none"` included: a
+   * key the transaction's own write-first need reserved meanwhile is still answered as the first run saw it, so the
+   * re-run takes the same path to its write-first site (review A3 on #376).
+   */
+  dirs: Map<string, Resolution>;
   writes: Map<string, { shard: number; op: RemoteOp; answer: Kept; used: boolean }>;
   /** Every need satisfied so far (the K of K + 1). */
   seen: Set<string>;
@@ -371,7 +381,15 @@ interface Tx {
   ordinals: Map<string, number>;
   /** Write-first sites this run reached, in order. */
   writes: number;
+  /**
+   * Read-your-writes within the run (review A4 on #376): `model\0id` → the columns this run's deferred updates set on
+   * that row, applied to every later answer of the run that holds it (kept reads, lookups, a later update's answer).
+   */
+  overlay: Map<string, Record<string, unknown>>;
 }
+
+/** Where a directory key's row is, as this shard knows it (§4.1). */
+type Resolution = "here" | "none" | { home: number } | { dir: number };
 
 /** A request's state (the scope of `inRequest`): its outcome, and what lives across its transactions' runs. */
 interface RequestState extends RouterOutcome {
@@ -468,12 +486,39 @@ export function createRouter(h: RouterHost) {
     if (!t.needs.some((x) => x.id === nd.id)) t.needs.push(nd);
     return rerunSignal(nd.kind);
   }
-  /** Inside a transaction: the answer a need read outside it, or the need. */
+  /** Inside a transaction: the answer a need read outside it (with the run's own updates, A4), or the need. */
   function kept(t: Tx, nd: Need): unknown {
     const k = t.span.reads.get(nd.id);
     if (!k) throw need(t, nd);
     if (!k.ok) throw k.error;
-    return structuredClone(k.value);
+    const v = structuredClone(k.value);
+    return "op" in nd ? overlaid(t, nd.op.args.modelKey ?? nd.op.args.model, v) : v;
+  }
+  /** The id column of `modelKey`. */
+  const idColumn = (modelKey: string) => (base ? physicalOf(base.names, modelKey, "id") : "id");
+  /** `v` (a row, rows, or anything else) with the run's deferred updates of its rows applied (review A4 on #376). */
+  function overlaid(t: Tx, modelKey: string, v: unknown): unknown {
+    if (!t.overlay.size) return v;
+    const id = idColumn(modelKey);
+    const one = (row: unknown) => {
+      if (!row || typeof row !== "object") return row;
+      const set = t.overlay.get(`${modelKey}\0${String((row as Record<string, unknown>)[id])}`);
+      return set ? { ...(row as Record<string, unknown>), ...set } : row;
+    };
+    return Array.isArray(v) ? v.map(one) : one(v);
+  }
+  /** Records a deferred update of the row `rowId` in the run's overlay (review A4 on #376). */
+  function overlay(t: Tx, modelKey: string, rowId: unknown, update: Record<string, unknown>): void {
+    if (rowId === undefined || rowId === null) return;
+    const k = `${modelKey}\0${String(rowId)}`;
+    const set = Object.fromEntries(Object.entries(update).filter(([, v]) => v !== undefined));
+    t.overlay.set(k, { ...t.overlay.get(k), ...set });
+  }
+  /** The row id an operation's `where` names by equality on `id` alone, if it does. */
+  function whereId(modelKey: string, where: unknown): unknown {
+    const w = (where as Clause[] | undefined) ?? [];
+    const id = idColumn(modelKey);
+    return w.length === 1 && isEq(w[0]!) && (w[0]!.field === id || w[0]!.field === "id") ? w[0]!.value : undefined;
   }
 
   const bound = (kind: string, key: string) => sql.exec(`SELECT 1 FROM "_ember_auth_bindings" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray().length > 0;
@@ -481,13 +526,22 @@ export function createRouter(h: RouterHost) {
    * A directory key's holder, as far as this shard knows without a call (§4.1): here when this shard holds its binding;
    * at D, the entry's home (none: no row holds it); elsewhere, ask D.
    */
-  async function resolveDirectory(kind: string, key: string): Promise<"here" | "none" | { home: number } | { dir: number }> {
+  async function resolveDirectory(kind: string, key: string): Promise<Resolution> {
     if (bound(kind, key)) return "here";
     const d = await dirOf(kind, key);
     if (d !== self) return { dir: d };
     const e = sql.exec(`SELECT "home" FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray()[0];
     if (!e) return "none";
     return Number(e.home) === self ? "here" : { home: Number(e.home) };
+  }
+  /** `resolveDirectory`, the transaction's first answer for the key kept for its later runs (review A3 on #376). */
+  async function resolveIn(span: Span, kind: string, key: string): Promise<Resolution> {
+    const k = `${kind}\0${key}`;
+    const known = span.dirs.get(k);
+    if (known !== undefined) return known;
+    const r = await resolveDirectory(kind, key);
+    span.dirs.set(k, r);
+    return r;
   }
 
   /** One call to shard `shard`, bounded by the deadline; its errors come back as Better Auth's or the router's. */
@@ -548,8 +602,8 @@ export function createRouter(h: RouterHost) {
     if (setsKey) {
       // A key the write sets would be reserved by the target after this shard committed (review A-7 on #374): only the
       // account link is written first, outside the transaction (D-77); anything else stays refused.
-      if (WRITE_FIRST[model] === op.op && h.writeFirst !== false) return writeFirst(t, shard, op);
-      const why = WRITE_FIRST[model] === op.op ? "the app's account create hook could change the row after Better Auth checked it" : "only an account link is written first";
+      if (WRITE_FIRST[model] === op.op && (typeof h.writeFirst === "function" ? h.writeFirst() : h.writeFirst !== false)) return writeFirst(t, shard, op);
+      const why = WRITE_FIRST[model] === op.op ? "an account create hook (the app's or a plugin's) could change the row after Better Auth checked it" : "only an account link is written first";
       throw refuse(`${what} sets a directory key, and ${why} (D-77)`);
     }
     if (!DEFERRABLE.has(op.op)) throw refuse(`${what}: an operation whose answer is the target's (${op.op}) is never deferred (§4.2)`);
@@ -564,6 +618,8 @@ export function createRouter(h: RouterHost) {
         const r = readRow();
         answer = r ? { ...r, ...Object.fromEntries(Object.entries(update).filter(([, v]) => v !== undefined)) } : null;
       }
+      // Later answers of this run see this update (review A4 on #376): the row's id from its read, else its `where`.
+      overlay(t, model, row?.[idColumn(model)] ?? whereId(model, op.args.where), update);
     }
     // §4.2 "Deferred writes": sent right after the local commit, before the answer.
     t.deferred.push({ shard, op });
@@ -583,8 +639,9 @@ export function createRouter(h: RouterHost) {
     if (h.seeded !== "any-write" && (w.shard !== shard || !sameWrite(w.op, op))) {
       throw refuse(`the re-run wrote a different ${op.args.modelKey ?? op.args.model} on Auth shard ${shard} at its write-first site (its model, pinned id or data changed): the kept answer belongs to another write (D-77)`);
     }
-    w.used = true;
+    // An error answer committed nothing on its shard (Better Auth's or the target's refusal): there is nothing to log.
     if (!w.answer.ok) throw w.answer.error;
+    w.used = true;
     return structuredClone(w.answer.value);
   }
   /** The same write: its operation, model and data, every column but the times stamped on each run. */
@@ -641,7 +698,8 @@ export function createRouter(h: RouterHost) {
         // other home holds it, a refusal is enforced by the write's binding step (c2's duplicate answers), so this
         // shard's rows answer (sign-up looks the email up inside its transaction).
         if (h.reserved?.(target.kind, target.key)) return here(op, args, local, inTx);
-        const r = await resolveDirectory(target.kind, target.key);
+        const open = inTx ? tx.getStore() : undefined;
+        const r = open ? await resolveIn(open.span, target.kind, target.key) : await resolveDirectory(target.kind, target.key);
         if (r === "here") return here(op, args, local, inTx);
         if (r === "none") return emptyAnswer(op);
         if (!inTx) return lookup(r, target.kind, target.key, op, args, local, true);
@@ -790,7 +848,7 @@ export function createRouter(h: RouterHost) {
         span.reads.set(
           nd.id,
           await attempt(async () => {
-            const d = await resolveDirectory(nd.target.kind, nd.target.key);
+            const d = await resolveIn(span, nd.target.kind, nd.target.key);
             if (d === "here") return inner[op](args);
             return d === "none" ? emptyAnswer(op) : lookup(d, nd.target.kind, nd.target.key, op, args, inner, false);
           }),
@@ -807,9 +865,21 @@ export function createRouter(h: RouterHost) {
         await h.refAdd(nd.userId);
         r.refs.add(nd.userId);
         return;
-      case "write":
-        span.writes.set(nd.site, { shard: nd.shard, op: nd.op, answer: await attempt(() => value(nd.shard, nd.op)), used: false });
+      case "write": {
+        let answer: Kept;
+        try {
+          answer = await attempt(() => value(nd.shard, nd.op));
+        } catch (e) {
+          // No answer (a lost call, a router failure on the target): the write may be committed there all the same
+          // (review A5 on #376).
+          const model = nd.op.args.modelKey ?? nd.op.args.model;
+          const id = (nd.op.args.data as Record<string, unknown> | undefined)?.[idColumn(model)];
+          console.error(`ember: auth ${AUTH_WRITE_FIRST_KEPT}: the ${model} ${String(id)} written first on Auth shard ${nd.shard} for ${r.flow ?? "a request"} on shard ${self} is possibly committed: its answer was lost (${e instanceof Error ? e.message : String(e)})`);
+          throw e;
+        }
+        span.writes.set(nd.site, { shard: nd.shard, op: nd.op, answer, used: false });
         return;
+      }
     }
   }
 
@@ -826,22 +896,36 @@ export function createRouter(h: RouterHost) {
     const r = request.getStore();
     if (!r) return request.run(newState(), () => transaction(go));
     if (h.scoped && !scopedOnce.getStore()) return scopedOnce.run(true, () => h.scoped!(() => transaction(go)));
-    const span: Span = { index: r.txs++, reads: new Map(), writes: new Map(), seen: new Set() };
+    const span: Span = { index: r.txs++, reads: new Map(), dirs: new Map(), writes: new Map(), seen: new Set() };
     // §4.2's pre-reservation: the keys whose lookups missed earlier in the request, before the transaction opens.
     const missed = [...r.misses.values()].filter((m) => !h.reserved?.(m.kind, m.key));
     r.misses.clear();
     if (missed.length) await h.reserve(missed.map((m) => ({ ...m, owner: null })), async () => undefined);
+    if (!h.onTransaction) return rerunning(r, span, go);
+    const seen = { runs: 0, committed: false };
+    try {
+      return await rerunning(r, span, go, seen);
+    } finally {
+      h.onTransaction({ flow: r.flow, ...seen });
+    }
+  }
+
+  /** The runs of one transaction (§4.2); `seen` counts them for `onTransaction`. */
+  async function rerunning<R>(r: RequestState, span: Span, go: (check: () => void) => Promise<R>, seen?: { runs: number; committed: boolean }): Promise<R> {
     for (;;) {
-      const t: Tx = { span, deferred: [], sends: [], needs: [], failure: null, ordinals: new Map(), writes: 0 };
+      if (seen) seen.runs++;
+      const t: Tx = { span, deferred: [], sends: [], needs: [], failure: null, ordinals: new Map(), writes: 0, overlay: new Map() };
       let result: R;
       try {
-        result = await tx.run(t, () =>
+        const run = () =>
           go(() => {
             if (t.failure) throw t.failure;
             // A recorded need rolls the run back, whatever the callback made of its signal (a swallowed miss included).
             if (t.needs.length) throw rerunSignal(t.needs[0]!.kind);
-          }),
-        );
+          });
+        // RC17: the app's send callbacks called in this run are queued in it (`sendScope`, `sends.ts`).
+        result = await tx.run(t, () => (h.seeded === "eager-sends" ? run() : sendScope.run((send) => t.sends.push(send), run)));
+        if (seen) seen.committed = true;
       } catch (e) {
         if (t.failure || !t.needs.length) {
           keptWrites(r, span, `its transaction failed (${e instanceof Error ? e.message : String(e)})`, true);
@@ -875,16 +959,17 @@ export function createRouter(h: RouterHost) {
         }
       }
       keptWrites(r, span, "the transaction committed without reaching its write-first site again", false);
-      // RC17: the app's send callbacks this run called, once, from the run that committed (and its deferred writes).
-      let first: { e: unknown } | null = null;
+      // RC17: the app's send callbacks this run called, once, from the run that committed (and its deferred writes). A
+      // rejection is logged, never thrown (review A1 on #376): the transaction committed, and Better Auth's after-commit
+      // hooks run only if it answers. The one send a transaction reaches in 1.7.28 (`dispatchVerificationEmail`) is
+      // caught and logged by Better Auth at N = 1 too.
       for (const send of t.sends) {
         try {
           await send();
         } catch (e) {
-          first ??= { e };
+          console.error(`ember: auth: a send callback of ${r.flow ?? "a request"} failed after its transaction committed on Auth shard ${self}: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
-      if (first) throw first.e;
       return result;
     }
   }
@@ -951,16 +1036,6 @@ export function createRouter(h: RouterHost) {
       if (!h.refAdd) throw refuse(`a row referencing user ${userId} needs its home's refAdd (§6.2), which this shard cannot make yet (#217 c5a)`);
       await h.refAdd(userId);
       r?.refs.add(userId);
-    },
-    /**
-     * RC17: an app send callback called inside a transaction run is queued in the run and runs after the run commits;
-     * a run rolled back drops it. False outside a transaction: the caller runs it at once.
-     */
-    afterCommit(send: () => Promise<unknown>): boolean {
-      const t = tx.getStore();
-      if (!t || h.seeded === "eager-sends") return false;
-      t.sends.push(send);
-      return true;
     },
     /** `Auth.remote` (§4.2): runs the operation here, or names the key's home; errors as data. */
     async serve(m: RemoteOp): Promise<RemoteAnswer> {

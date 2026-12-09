@@ -64,7 +64,12 @@ export function createPlacement(o: {
   const ofOwner = (value: unknown): number => bucketOfTag(value) ?? 0;
   /** A key-placed bucket on this shard, with the key's high bits (§2.3: `(v_k − v_k mod N) + X`). */
   const keyed = async (key: string): Promise<number> => keepHighBits(await place(await o.placeKey(), key), self(), n);
-  /** A tagged id in bucket `v`, pinned per (request, transaction, model, ordinal) inside a transaction (§4.2). */
+  /**
+   * A tagged id in bucket `v`, pinned per (request, transaction, model, ordinal) inside a transaction (§4.2). `pin`'s
+   * contract: it calls `draw` lazily, only when it holds no id for the key (or the held one names another bucket), and
+   * at most once per call; a `pin` that drew eagerly would hand every run a fresh id and break RB3-11 (`shard-rerun`
+   * test "pinned ids").
+   */
   const drawn = (model: string, v: number): string => (o.pin ? o.pin(model, v, () => taggedRandom(v)) : taggedRandom(v));
 
   /** §2.3: the row's bucket. */
