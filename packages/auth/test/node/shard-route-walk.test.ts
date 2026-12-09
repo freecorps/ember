@@ -374,4 +374,25 @@ describe("the verifier's per-shard keys and the /jwks union (§15 row 10)", () =
     const empty = createVerifier({ jwks: { fetch: () => Promise.reject(new Error("unused")), shards: { n: N, fetch: async (k) => ({ keys: k < 3 ? [keys[k]!.jwk] : [] }), shardOfKid } }, lookup: async () => null });
     expect(((await empty.publicJwks()) as JSONWebKeySet).keys).toHaveLength(3);
   });
+
+  it("a shard with no key yet is fetched again on the next request; a shard with keys is not, within the TTL", async () => {
+    const keys = await Promise.all([0, 1, 2, 3].map(keyOn));
+    const shardOfKid = (kid: string | undefined) => (kid ? parseInt(kid.slice(1, 4), 36) % N : 0);
+    const fetched: number[] = [];
+    let minted = false;
+    const v = createVerifier({
+      jwks: { fetch: () => Promise.reject(new Error("unused")), shards: { n: N, fetch: async (k) => (fetched.push(k), { keys: k < 3 || minted ? [keys[k]!.jwk] : [] }), shardOfKid } },
+      lookup: async () => null,
+    });
+    expect(((await v.publicJwks()) as JSONWebKeySet).keys).toHaveLength(3);
+    expect(fetched.sort()).toEqual([0, 1, 2, 3]);
+    minted = true; // shard 3 mints its first key
+    fetched.length = 0;
+    const union = (await v.publicJwks()) as JSONWebKeySet;
+    expect(union.keys.map((k) => k.kid).sort()).toEqual(keys.map((k) => k.kid).sort());
+    expect(fetched).toEqual([3]);
+    fetched.length = 0;
+    await v.publicJwks();
+    expect(fetched).toEqual([]);
+  });
 });
