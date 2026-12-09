@@ -275,7 +275,8 @@ export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
   "/admin/unban-user": BY_USER,
   "/admin/impersonate-user": BY_USER,
   "/admin/list-user-sessions": BY_USER,
-  "/admin/revoke-user-session": BY_USER,
+  // Its body is `{ sessionToken }` (1.7.28 `admin/routes.mjs:664`): the session's tag names its user's home (review B-3).
+  "/admin/revoke-user-session": { by: ["id", "session"], ids: ["sessionToken"] },
   "/admin/revoke-user-sessions": BY_USER,
   "/admin/remove-user": BY_USER,
   "/admin/set-user-password": BY_USER,

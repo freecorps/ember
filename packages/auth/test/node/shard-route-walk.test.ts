@@ -333,6 +333,40 @@ describe("one redirect (§3)", () => {
       expect(errors.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringContaining("the timing pad's lookup on Auth shard")]);
       errors.mockRestore();
     }
+    // The pad's shard is the key's as the directory normalizes it (review B-5): an email's case never moves it.
+    const padsOf = async (email: string) => {
+      const w = world();
+      await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email, password: "pw" }) }), "/sign-in/email", {}, plan);
+      return w.calls.filter((c) => c.method === "credentialHash").map((c) => c.shard);
+    };
+    expect(await padsOf("A@B.TEST")).toEqual(await padsOf("a@b.test"));
+    // Every failure of the pad is dropped, logged and counted, never the sign-in's (D-83 (a), Gitar r4861441197, B-5):
+    // its placement throwing (WebCrypto), and its shard not answering within the pad's timeout.
+    for (const [what, fails] of [
+      ["the pad's placement throws", (w: ReturnType<typeof world>): RouteHost => {
+        let n = 0;
+        return { ...w.host, placeKey: () => (n++ === 0 ? placeKey : Promise.reject(new Error("WebCrypto failed"))) };
+      }],
+      ["the pad's shard never answers", (w: ReturnType<typeof world>): RouteHost => ({ ...w.host, padTimeoutMs: 20 })],
+    ] as const) {
+      for (const known of [true, false]) {
+        const w = world({ hash: (k) => (k === d ? (known ? "$hash" : null) : (new Promise<never>(() => {}) as never)) });
+        const stats = { padFailures: 0 };
+        const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+        const plans: unknown[] = [];
+        const res = await routedFetch({ ...fails(w), stats }, signIn(), "/sign-in/email", {}, async (req, lookup) => {
+          const out = await plan(req, lookup);
+          plans.push(out.plan);
+          return out;
+        });
+        expect([what, known, res.status]).toEqual([what, known, 200]);
+        expect(w.handled()).toEqual([d]);
+        expect(plans).toEqual([{ hashes: [], verdicts: known ? [{ hash: "$hash", password: "pw", ok: true }] : [] }]);
+        expect(stats.padFailures).toBe(1);
+        expect(errors.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringMatching(/the timing pad's lookup.* failed \(dropped, the sign-in goes on\): (WebCrypto failed|no answer within 20 ms)$/)]);
+        errors.mockRestore();
+      }
+    }
     // A session's lookup (change-password) has no home to hide: one lookup.
     const s = world();
     const req = new Request(`${ORIGIN}/api/auth/change-password`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${onShard(2)}` }, body: JSON.stringify({ currentPassword: "pw", newPassword: "pw2" }) });
@@ -632,6 +666,31 @@ describe("review A and Mira's third round on #381", () => {
     expect(await via(post("/passkey/verify-authentication", {}, { authorization: `Bearer ${onShard(1)}`, cookie: flow }), "/passkey/verify-authentication")).toEqual([1]);
     // A GET reads its query.
     expect(await via(new Request(`${ORIGIN}/api/auth/organization/list-team-members?teamId=${onShard(3)}`), "/organization/list-team-members")).toEqual([3]);
+  });
+
+  it("a POST's directory keys come from its body, never its query; a GET's from its query, never its body (review B-1)", async () => {
+    const via = async (request: Request, route: string) => {
+      const w = world();
+      await routedFetch(w.host, request, route, {}, null);
+      return { handled: w.handled(), key: w.calls.find((c) => c.method === "handle")!.request!.headers.get(ROUTE_KEY_HEADER) };
+    };
+    const [a, b] = ["a@query.test", "b@body.test"];
+    // A client's `?email=` on a POST names neither the shard nor the route key: the body's email does.
+    expect(await via(post("/sign-in/email", { email: b, password: "x" }, {}, `?email=${a}`), "/sign-in/email")).toEqual({ handled: [await dirShard("email", b)], key: `email:${encodeURIComponent(b)}` });
+    expect(await via(post("/request-password-reset", { email: b }, {}, `?email=${a}`), "/request-password-reset")).toEqual({ handled: [await dirShard("email", b)], key: `email:${encodeURIComponent(b)}` });
+    expect((await via(post("/sign-in/username", { username: "bob", password: "x" }, {}, "?username=alice"), "/sign-in/username")).handled).toEqual([await dirShard("username", "bob")]);
+    expect((await via(post("/organization/check-slug", { slug: "body-slug" }, {}, "?slug=query-slug"), "/organization/check-slug")).handled).toEqual([await dirShard("slug", "body-slug")]);
+    expect((await via(post("/sso/delete-provider", { providerId: "body-p" }, {}, "?providerId=query-p"), "/sso/delete-provider")).handled).toEqual([await dirShard("ssoProvider", "body-p")]);
+    // The query alone on a POST: no key (shard 0 answers Better Auth's validation error, no route key sent).
+    expect(await via(post("/sign-in/email", { password: "x" }, {}, `?email=${a}`), "/sign-in/email")).toEqual({ handled: [0], key: null });
+    // A GET reads its query, never a body.
+    expect((await via(new Request(`${ORIGIN}/api/auth/sso/get-provider?providerId=query-p`), "/sso/get-provider")).handled).toEqual([await dirShard("ssoProvider", "query-p")]);
+    // revoke-user-session by the session token it reads (B-3), never a client's userId.
+    expect((await via(post("/admin/revoke-user-session", { sessionToken: onShard(3), userId: onShard(1) }, { authorization: `Bearer ${onShard(2)}` }), "/admin/revoke-user-session")).handled).toEqual([3]);
+    // /reset-password reads the body's token, then the query's (Better Auth's `ctx.body.token || ctx.query?.token`).
+    const owner = world({ owns: (k) => k === 2 });
+    await routedFetch(owner.host, post("/reset-password", { newPassword: "x" }, {}, `?token=${"A".repeat(24)}`), "/reset-password", {}, null);
+    expect(owner.handled()).toEqual([2]);
   });
 
   it("a token no link of its kind can carry asks no shard (A-8): shard 0 answers", async () => {

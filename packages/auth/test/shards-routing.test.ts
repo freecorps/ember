@@ -140,6 +140,27 @@ describe("keyed requests at N = 4 (§3.1 step 2, §3)", () => {
     }
   });
 
+  it("a POST's ?email= is never read: the DO calls are the body's, whatever the query names (review B-1, probe 381-B)", async () => {
+    const u = await homedOn(3, 0);
+    const stranger = await emailAt(0);
+    const body = await emailAt(2);
+    const padOf = async (email: string) => (2 + 1 + ((await place(await importPlaceKey(SHARDS_PLACE_KEY), `pad:${JSON.stringify({ email })}`)) % (N - 1))) % N;
+    const expected = ["credentialHash@2", `credentialHash@${await padOf(body)}`, "handle@2"];
+    for (const which of ["shards", "shards-lazy"]) {
+      for (const q of [u.email, stranger]) {
+        SHARDS_RPCS.length = 0;
+        const res = await new Client().req(`/api/auth/sign-in/email?email=${encodeURIComponent(q)}`, { headers: { "x-auth": which }, body: { email: body, password: "wrong-password-0" } });
+        expect([which, q, res.status]).toEqual([which, q, 401]);
+        // The body's unknown email, padded, whether the query names a user registered elsewhere or nobody.
+        expect([which, q, routing()]).toEqual([which, q, expected]);
+      }
+      // The pad's own case, the email in the body: three calls either way.
+      SHARDS_RPCS.length = 0;
+      await new Client().req("/api/auth/sign-in/email", { headers: { "x-auth": which }, body: { email: u.email, password: "wrong-password-0" } });
+      expect(routing()).toEqual(["credentialHash@0", "credentialHash@3", "handle@3"]);
+    }
+  });
+
   it("A18's timing pad never changes a sign-in: every other shard down, the sign-in on D is served, the pad dropped, logged and counted (D-83)", async () => {
     // A user homed on its email's directory shard: the lookup there answers itself, so the Worker pads on another shard.
     const u = await homedOn(2, 2);

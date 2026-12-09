@@ -45,6 +45,38 @@ export interface RouteHost {
   stub: (env: Record<string, unknown>, shard: number) => RouteStub;
   /** This isolate's routing counters (`workerStats().shardPadFailures`); absent in tests that do not read them. */
   stats?: { padFailures: number };
+  /** How long A18's pad lookup may take before it is dropped (`PAD_TIMEOUT_MS`; tests shorten it). */
+  padTimeoutMs?: number;
+}
+
+/** A18's pad lookup is dropped after this long (review B-5 on #381): a slow pad shard never holds a sign-in longer. */
+export const PAD_TIMEOUT_MS = 500;
+
+/**
+ * A18 (review A-5 on #381): after a credential lookup by a directory key that its shard `k` answered itself (the user
+ * homed there, or unknown), one more `credentialHash` on another shard fixed per key, as a home is, its answer dropped;
+ * so a sign-in's DO calls do not tell an email registered elsewhere from an unknown one. The key is normalized as the
+ * directory's (`email` and `username` lowercased, review B-5), so its case cannot move the pad. The pad never changes the
+ * sign-in (D-83): any failure (its placement, its call, its timeout) is dropped, logged and counted; it never throws.
+ */
+async function pad(host: RouteHost, env: Record<string, unknown>, k: number, by: Exclude<CredentialLookup, { headers: unknown }>): Promise<void> {
+  let target: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const key = "email" in by ? { email: by.email.toLowerCase() } : "username" in by ? { username: by.username.toLowerCase() } : { phoneNumber: by.phoneNumber };
+    target = (k + 1 + ((await place(await host.placeKey(), `pad:${JSON.stringify(key)}`)) % (host.n - 1))) % host.n;
+    const ms = host.padTimeoutMs ?? PAD_TIMEOUT_MS;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms);
+    });
+    await Promise.race([host.stub(env, target).credentialHash(by), timeout]);
+  } catch (e) {
+    if (host.stats) host.stats.padFailures++;
+    const why = (e instanceof Error ? e.message : String(e)).slice(0, 200);
+    console.error(`ember: auth the timing pad's lookup${target === undefined ? "" : ` on Auth shard ${target}`} failed (dropped, the sign-in goes on): ${why}`);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** A request on its way to a shard: its body buffered (when it has one), and the route it matched. */
@@ -171,16 +203,22 @@ function jwtPayload(token: string | undefined): Record<string, unknown> | null {
   }
 }
 
-/** The token a probe of `kind` asks about, from the request (§3.1 step 5), or undefined. */
-function probeToken(kind: AuthProbeKind, value: (f: string) => string | undefined): string | undefined {
+/**
+ * The token a probe of `kind` asks about, from the request (§3.1 step 5), or undefined. `value` reads where the endpoint
+ * reads (the path, then a GET's query or another method's body); `postQuery` is a non-GET request's query, read only
+ * where Better Auth 1.7.28 reads it too: `/reset-password` takes `ctx.body.token || ctx.query?.token`
+ * (`api/routes/password.mjs:149`), and a POST to `/callback/:id` merges its body under its query (`callback.mjs:36-41`).
+ */
+function probeToken(kind: AuthProbeKind, value: (f: string) => string | undefined, postQuery: (f: string) => string | undefined): string | undefined {
   switch (kind) {
     case "reset":
+      return value("token") ?? postQuery("token");
     case "deleteUser":
     case "oneTimeToken":
     case "magicLink":
       return value("token");
     case "state":
-      return value("state") ?? value("RelayState");
+      return postQuery("state") ?? value("state");
     case "expo": {
       try {
         return str(new URL(value("authorizationURL") ?? "").searchParams.get("state"));
@@ -210,7 +248,13 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
   if (buffered === TOO_LARGE) return { request, shard: 0, tooLarge: true };
   const body = buffered;
   if (body) request = new Request(request, { body: body.text });
-  const value = (f: string): string | undefined => str(m?.params[f]) ?? str(url.searchParams.get(f)) ?? str(body?.fields[f]);
+  // Every key is read where Better Auth 1.7.28 reads it for the endpoint: the path, then a GET's query or another
+  // method's body, never the other one (gotcha 23; review B-1 on #381: a POST's `?email=` chose the directory shard and
+  // the redirect check while the endpoint read the body's email, bypassing A18's pad). The route audit checks the place.
+  const get = request.method === "GET" || request.method === "HEAD";
+  const query = (f: string) => str(url.searchParams.get(f));
+  const field = (f: string) => str(body?.fields[f]);
+  const value = (f: string): string | undefined => str(m?.params[f]) ?? (get ? query(f) : field(f));
   const key = () => cookieKey(host.secret(env));
   const done = (shard: number, extra: Partial<Routed> = {}, dirKey?: string): Routed => ({
     request: withRoutedShard(request, shard, rule.redirect ? dirKey : undefined),
@@ -232,7 +276,7 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
       case "id": {
         for (const f of rule.ids ?? []) {
           // The path, then a GET's query or another method's body: where the endpoint reads it (review A-2).
-          const v = str(m?.params[f]) ?? (request.method === "GET" || request.method === "HEAD" ? str(url.searchParams.get(f)) : str(body?.fields[f]));
+          const v = value(f);
           if (v === undefined || v.includes("@")) continue;
           // A legacy (untagged) id routes to shard 0 (§3.1 step 1), unless the rule probes for it next.
           if (bucketOfTag(v) !== undefined || !rule.by.includes("probe")) return done(shardOf(v, host.n));
@@ -276,7 +320,7 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
         break;
       }
       case "probe": {
-        const token = rule.probe ? probeToken(rule.probe, value) : undefined;
+        const token = rule.probe ? probeToken(rule.probe, value, get ? () => undefined : query) : undefined;
         // A value no link of this kind can carry asks no shard (N calls per request, before any limiter: review A-8):
         // a reset token is Better Auth 1.7.28's `generateId(24)`; any other token at most 256 printable characters.
         if (token === undefined || !(rule.probe === "reset" ? /^[A-Za-z0-9]{24}$/ : /^[\x21-\x7e]{1,256}$/).test(token)) break;
@@ -403,21 +447,8 @@ export async function routedFetch(host: RouteHost, request: Request, route: stri
         ? await planOf(req, async (by) => {
             const h = await stub.credentialHash(by);
             if (h !== null && typeof h === "object") throw new HomeRedirect(h.home);
-            // A18 (review A-5 on #381): a lookup by a directory key that its shard answers itself (the user is homed
-            // there, or unknown) makes the same second `credentialHash` as one homed elsewhere, its answer discarded,
-            // on another shard fixed per key (as a home is); so a sign-in's timing does not tell an email registered
-            // elsewhere from an unknown one. Never on the redirect's re-send, nor for a session's lookup (no home).
-            // The pad never changes the sign-in: its answer is dropped, and its failure is logged, counted and dropped.
-            if (k === r.shard && !("headers" in by)) {
-              const pad = (k + 1 + ((await place(await host.placeKey(), `pad:${JSON.stringify(by)}`)) % (host.n - 1))) % host.n;
-              await host
-                .stub(env, pad)
-                .credentialHash(by)
-                .catch((e: unknown) => {
-                  if (host.stats) host.stats.padFailures++;
-                  console.error(`ember: auth the timing pad's lookup on Auth shard ${pad} failed (dropped, the sign-in goes on): ${e instanceof Error ? e.message : String(e)}`);
-                });
-            }
+            // A18's pad (`pad`): never on the redirect's re-send, nor for a session's lookup (no home).
+            if (k === r.shard && !("headers" in by)) await pad(host, env, k, by);
             return h;
           })
         : { request: req, plan: undefined };

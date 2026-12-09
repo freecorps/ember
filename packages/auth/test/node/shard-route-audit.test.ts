@@ -9,6 +9,13 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { apiKey } from "@better-auth/api-key";
+import { sso } from "@better-auth/sso";
+import { stripe } from "@better-auth/stripe";
+import { betterAuth } from "better-auth";
+import { memoryAdapter } from "better-auth/adapters/memory";
+import { admin, emailOTP, magicLink, organization, phoneNumber, username } from "better-auth/plugins";
+import Stripe from "stripe";
 import { describe, expect, it } from "vitest";
 import { AUTH_ROUTES, authRouteMatch, type AuthRoute } from "../../src/routing.ts";
 
@@ -144,6 +151,85 @@ describe("AUTH_ROUTES covers Better Auth's endpoints (§3.2)", () => {
     expect(fields("/organization/accept-invitation").has("invitationId")).toBe(true);
     expect(fields("/organization/get-invitation").has("id")).toBe(true);
     expect(fields("/organization/accept-invitation").has("organizationId")).toBe(false);
+  });
+
+  /**
+   * Where each endpoint reads a field, from its own schemas at runtime (Better Auth's `auth.api`, every keyed plugin
+   * installed): its path's params, its query schema's keys, its body schema's keys, and its methods.
+   */
+  type Zod = { _zod: { def: { type: string; [k: string]: unknown } } };
+  const keysOf = (z: Zod | undefined): string[] => {
+    if (!z?._zod) return [];
+    const d = z._zod.def;
+    switch (d.type) {
+      case "object":
+        return Object.keys((d.shape as Record<string, unknown>) ?? {});
+      case "intersection":
+        return [...keysOf(d.left as Zod), ...keysOf(d.right as Zod)];
+      case "union":
+        return ((d.options as Zod[]) ?? []).flatMap(keysOf);
+      case "pipe":
+        return keysOf(d.in as Zod);
+      default:
+        return d.innerType ? keysOf(d.innerType as Zod) : [];
+    }
+  };
+  const located = () => {
+    const auth = betterAuth({
+      database: memoryAdapter({}),
+      secret: "audit-secret-audit-secret-audit-secret",
+      emailAndPassword: { enabled: true },
+      plugins: [
+        organization({ teams: { enabled: true }, dynamicAccessControl: { enabled: true } }),
+        admin(),
+        emailOTP({ async sendVerificationOTP() {} }),
+        magicLink({ async sendMagicLink() {} }),
+        username(),
+        phoneNumber({ async sendOTP() {} }),
+        apiKey(),
+        sso({ domainVerification: { enabled: true } }),
+        stripe({ stripeClient: new Stripe("sk_test_ember_fake"), stripeWebhookSecret: "whsec_fake", subscription: { enabled: true, plans: [] } }),
+      ],
+    });
+    type Ep = { path?: string; options?: { method?: string | string[]; body?: Zod; query?: Zod } };
+    return new Map(Object.values(auth.api as unknown as Record<string, Ep>).flatMap((e) => (e?.path ? [[e.path, e] as const] : [])));
+  };
+
+  it("every field a rule routes by is read where the Worker reads it: the path, a GET's query, another method's body (review B-1, B-3)", () => {
+    const eps = located();
+    const wrong: string[] = [];
+    let checked = 0;
+    for (const [route, rule] of Object.entries(AUTH_ROUTES)) {
+      const fields = keyFields(rule).filter((f) => !route.includes(`:${f}`));
+      if (fields.length === 0) continue;
+      const ep = eps.get(route);
+      if (!ep) {
+        wrong.push(`${route}: no endpoint in the audit's config (add its plugin)`);
+        continue;
+      }
+      const m = ep.options?.method ?? "POST";
+      for (const method of Array.isArray(m) ? m : [m]) {
+        const get = method === "GET" || method === "HEAD";
+        const there = new Set(keysOf(get ? ep.options?.query : ep.options?.body));
+        for (const f of fields) {
+          checked++;
+          if (!there.has(f)) wrong.push(`${route} ${method}: ${f} not in its ${get ? "query" : "body"}`);
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+    expect(checked).toBeGreaterThan(80);
+  });
+
+  it("a seeded key read from the wrong place is caught", () => {
+    const eps = located();
+    const ep = eps.get("/sign-in/email")!;
+    // `/sign-in/email` is a POST whose email is in its body: a rule reading a GET's query would not find it there.
+    expect(keysOf(ep.options?.body)).toContain("email");
+    expect(keysOf(ep.options?.query)).not.toContain("email");
+    // `/admin/revoke-user-session` reads `sessionToken`, never `userId` (B-3's row).
+    const revoke = eps.get("/admin/revoke-user-session")!;
+    expect(keysOf(revoke.options?.body)).toEqual(["sessionToken"]);
   });
 
   it("every row of the table is an endpoint of the installed packages (no stale row)", () => {
