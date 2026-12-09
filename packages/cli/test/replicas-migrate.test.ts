@@ -37,6 +37,9 @@ function runtime() {
     lineageChanges: 0,
     /** Resume commits, then answers `not_published` this many times (no marked head in R2 yet; the pause stays). */
     notPublished: 0,
+    /** Resume commits, then answers `lineage_changed` this many times: a turn of its wait started a new lineage (R2 lost
+     * the head; review A-m3). The pause stays; verify is answered after the commit too, as global:main does. */
+    lineageAfterCommit: 0,
   };
   const g = { g: "g1", source: { rows: 3, hash: "h-src" } };
   const step = <T>(name: Step, fn: () => T): T => {
@@ -91,6 +94,11 @@ function runtime() {
         const tl = body.lineage as [number, string] | undefined;
         if (tl && (tl[0] !== s.lineage![0] || tl[1] !== s.lineage![1])) return refuse("lineage_changed");
         s.layout = "pull";
+        if (s.lineageAfterCommit > 0) {
+          s.lineageAfterCommit--;
+          s.lineage = [s.lineage![0] + 1, `c${s.lineage![0] + 1}`];
+          return refuse("lineage_changed");
+        }
         if (s.notPublished > 0) {
           s.notPublished--;
           return refuse("not_published");
@@ -272,6 +280,34 @@ describe("ember replicas migrate, start to finish (§11.3)", () => {
     w2.rt.s.lineageChanges = 5;
     w2.rt.s.notReady = 0;
     await expect(w2.run()).rejects.toThrow(/lineage keeps changing/);
+  });
+
+  it("a lineage that moved after the commit: verified again, resumed with the committed lineage, no pause left; also from --resume after a lost answer (Mira on #370)", async () => {
+    const w = await setup();
+    w.rt.s.lineageAfterCommit = 1;
+    w.rt.s.notReady = 0;
+    await w.run();
+    const rec = await expectDone(w);
+    expect(rec.lineage).toEqual([2, "c2"]);
+    expect(rec.lineage).toEqual(w.rt.s.lineage);
+    expect(w.rt.s.calls.filter((c) => c === "verify")).toHaveLength(2);
+    expect(w.rt.s.calls.filter((c) => c === "pause")).toHaveLength(1); // never paused again (refused once committed)
+    // The answer is lost (the run dies) after the commit moved the lineage: the record stays `verified` with the old
+    // lineage, the pause and the lock held; `--resume` sends it, gets `lineage_changed`, verifies again and finishes.
+    const x = await setup();
+    x.rt.s.lineageAfterCommit = 1;
+    x.rt.s.notReady = 0;
+    x.rt.s.failOn = "resume";
+    x.rt.s.failAfter = true;
+    await expect(x.run()).rejects.toThrow(/crash at resume/);
+    expect(x.rt.s).toMatchObject({ layout: "pull", paused: { at: 5_000 }, lineage: [2, "c2"] });
+    expect(await x.record()).toMatchObject({ step: "verified", lineage: [1, "n1"] });
+    await x.run({ resume: true });
+    const rec2 = await expectDone(x);
+    expect(rec2.lineage).toEqual([2, "c2"]);
+    expect(rec2.lineage).toEqual(x.rt.s.lineage);
+    expect(x.rt.s.calls.filter((c) => c === "verify")).toHaveLength(2);
+    expect(x.rt.s.calls.filter((c) => c === "pause")).toHaveLength(1);
   });
 
   it("verify keeps answering not ready: stops after its attempts with the pause set", async () => {

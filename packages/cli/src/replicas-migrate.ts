@@ -164,7 +164,7 @@ export async function replicasMigrateCommand(deps: ReplicasMigrateDeps, o: Repli
     // Verify, then resume with the verified lineage; a lineage that changed in between (global:main started another)
     // is verified again, a bounded number of times.
     for (let round = 0; rec.step === "deployed" || rec.step === "verified"; round++) {
-      if (round >= 3) throw new ReplicasMigrateError(`${where}: global:main's lineage keeps changing between verify and resume: the pause stays; re-run, or --abort --yes`);
+      if (round >= 3) throw new ReplicasMigrateError(`${where}: global:main's lineage keeps changing between verify and resume: the pause stays; re-run (it verifies again), or --abort --yes if the layout is not committed yet`);
       if (rec.step === "deployed") {
         let v: Verify | null = null;
         for (let k = 0; k < VERIFY_ATTEMPTS && !v?.ready; k++) {

@@ -430,7 +430,11 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
       { k: "pub_layout", v: "pull" },
       { k: "rep_paused", v: expect.any(String) },
     ]);
+    expect(r.body.error).toMatchObject({ message: expect.stringContaining("the layout is committed: the pause stays until a resume of a verified lineage") });
     expect((await write("t:setRate", { base: "USD", rate: 2 })).error?.code).toBe("Unavailable");
+    // Committed: pause and abort are refused, verify is not (Mira on #370): the CLI's way on is verify, then resume.
+    expect(await admin("migration", { pause: true })).toMatchObject({ status: 409, body: { error: { code: "layout_committed" } } });
+    expect(await admin("migration", { abort: true })).toMatchObject({ status: 409, body: { error: { code: "layout_committed" } } });
     expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h1.tl });
     expect((await admin("migration", { resume: true, lineage: h1.tl })).body).toMatchObject({ ok: true, layout: "pull", lineage: h1.tl });
     expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);

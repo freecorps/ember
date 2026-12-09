@@ -2964,7 +2964,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return { ok: true, layout, ...v };
     }
     const lineageMoved = (head: typeof pub.head) => !!op.lineage && !(head && head.tl[0] === op.lineage[0] && head.tl[1] === op.lineage[1]);
-    const moved = (head: typeof pub.head) => fail("lineage_changed", `the head's lineage is ${head ? JSON.stringify(head.tl) : "unknown"}, not the verified ${JSON.stringify(op.lineage)}: verify again`);
+    // After the commit the pause stays too: only a resume of a verified lineage clears it, and verify is answered in the
+    // committed layout as before it (pause and abort are refused there), so the CLI verifies again and resumes (Mira).
+    const moved = (head: typeof pub.head) => fail("lineage_changed", `the head's lineage is ${head ? JSON.stringify(head.tl) : "unknown"}, not the verified ${JSON.stringify(op.lineage)}${pub.committed ? " (the layout is committed: the pause stays until a resume of a verified lineage)" : ""}: verify again`);
     if (lineageMoved(pub.head)) return moved(pub.head);
     // D-73's order: the commit, then a marked head in R2, then the pause cleared.
     if (!pub.committed) pub.commitLayout();
