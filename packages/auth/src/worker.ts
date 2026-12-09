@@ -846,7 +846,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return null;
       }
       const own = this.#identityOf(token);
-      if (!own) return null;
+      if (!own || !this.#liveSession(own.sid)) return null;
       return async () => {
         if (!this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) return null;
         try {
@@ -1634,6 +1634,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /** §5.1: the `(sid, sub)` of the session row holding `token`, or null. One SQL read. */
+    /** Whether session `sid` is here and not expired (#217 c4b, D-84: a remote reset only for a live session). */
+    #liveSession(sid: string): boolean {
+      const t = this.names()?.session;
+      const exp = t?.col("expiresAt");
+      if (!t || !exp) return false;
+      const row = this.ctx.storage.sql.exec(`SELECT ${qi(exp)} AS e FROM ${qi(t.name)} WHERE ${qi(t.col("id")!)} = ? LIMIT 1`, sid).toArray()[0];
+      return !!row && new Date(row.e as string).getTime() > this.#now();
+    }
+
     #identityOf(token: string): { sid: string; sub: string } | null {
       const t = this.names()?.session;
       const tok = t?.col("token");
