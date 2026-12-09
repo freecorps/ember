@@ -34,12 +34,24 @@
 // Seeded bugs: 43 (the bucket orders reports by seq alone), 44 (the reserved instance sends and adopts), 48 (a refused
 // answer clears the flag), 49 (every refusal adopted, the counter restarted), 50 (no post-restore fence), 55 (any
 // applied answer clears the flag), "seq-after-send" (the counter persisted only when the answer arrives, rule 1) and
-// "fence-no-adopt" (the post-restore fence's answer clears the debt without adopting its pair, rule 2a).
+// "fence-no-adopt" (the post-restore fence's answer clears the debt without adopting its pair, rule 2a), and one per
+// guard 7a′1 added that the list leaves uncovered (gotcha 11): "fence-no-raise" (a fence commits without raising the
+// row's epoch, rule 2), "no-pre-fence" (the restore proceeds without its fence and without the unfenced log, rule 2 /
+// EE13: the shape of a layout read that throws and falls back silently), "refence-no-retry" (a failed post-restore
+// fence clears the debt, rule 2a). The unfenced log is state (UNF): a restore that applies with neither its fence
+// committed nor the log is a violation. An adoption keeping the flag's older `due_from` is no bug G can find, and none:
+// an applied answer above the older `due_from` is a report produced after the event that set the flag, stored, which is
+// all FF1 asks; the adopted pair as `due_from` is stricter (at most one report more), as `ShardReports.adopt` keeps it.
+// Nor are "reserved-adopts" and "reserved-sends" (each half of 44 alone: the reserved instance adopts a refusal but
+// sends nothing, or sends but adopts nothing) violations: g-bugs.test.ts checks that G finds none. Each of the two
+// guards alone keeps I16 (an adoption under a reservation is replaced by the restore, or is the bucket's own epoch when
+// the prepare fails; a report sent at the old epoch after the fence is refused); 44 removes both and is caught. The
+// adoption guard is still pinned exactly, by directory-reports.test.ts's "a refusal answered during a reservation".
 
 import type { Model, Step } from "./checker.ts";
 
 export type GJob = { kind: "restore"; bookmark: "before" | "after" } | { kind: "migration" };
-export type GBug = 43 | 44 | 48 | 49 | 50 | 55 | "seq-after-send" | "fence-no-adopt";
+export type GBug = 43 | 44 | 48 | 49 | 50 | 55 | "seq-after-send" | "fence-no-adopt" | "fence-no-raise" | "no-pre-fence" | "refence-no-retry" | "reserved-adopts" | "reserved-sends";
 
 const MAX = 3; // epoch and seq bound (0..3)
 
@@ -66,7 +78,8 @@ const CUT = 19;
 const AFTER = 20; // a pre-restore report was applied after the restore's fence (I16 once the restore applies)
 const M0 = 21; // two RPC slots
 const M1 = 22;
-const LEN = 23;
+const UNF = 23; // the pre-restore fence failed and the restore said so (EE13's log)
+const LEN = 24;
 
 const G_I16 = 1;
 const G_EE7 = 2;
@@ -124,6 +137,8 @@ export function gModel(job: GJob, bugs: ReadonlySet<GBug> = new Set(), o: { ff1C
       n[CUT] = 1;
       return false;
     }
+    // Bug fence-no-raise: committed, the row's pair unchanged.
+    if (bug("fence-no-raise")) return true;
     n[RE] = n[RE]! + 1;
     n[RQ] = 0;
     return true;
@@ -146,7 +161,7 @@ export function gModel(job: GJob, bugs: ReadonlySet<GBug> = new Set(), o: { ff1C
 
     // ---- the shard
     // Rule 1: a report only while the flag is set, its seq persisted first; none while reserved (rule 2, bug 44 sends).
-    if (s[DF] !== 0 && (!reserved(s) || bug(44)) && free(s) !== undefined) {
+    if (s[DF] !== 0 && (!reserved(s) || bug(44) || bug("reserved-sends")) && free(s) !== undefined) {
       add("s:send a report", "s", "progress", (n) => {
         const seq = n[Q]! + 1;
         if (seq > MAX) {
@@ -179,7 +194,7 @@ export function gModel(job: GJob, bugs: ReadonlySet<GBug> = new Set(), o: { ff1C
           }
           // A refusal: nothing while reserved (EE14; bug 44 adopts); adopted only above the shard's pair (EE7; bug 49:
           // every refusal, the counter restarted at the refusal's).
-          if (reserved(n) && !bug(44)) return;
+          if (reserved(n) && !bug(44) && !bug("reserved-adopts")) return;
           if (bug(49) || above(m.e, m.s, n[E]!, n[Q]!)) adopt(n, m.e, m.s);
           else if (bug(48)) n[DF] = 0;
         });
@@ -187,9 +202,10 @@ export function gModel(job: GJob, bugs: ReadonlySet<GBug> = new Set(), o: { ff1C
     }
     if (restoreJob) {
       if (s[I] === 0 && s[R] === 0 && s[BK] === 1) add("s:restorePrepare reserves", "s", "progress", (n) => void ((n[I] = 1), (n[R] = 1)));
-      if (s[I] === 1) add("s:send the pre-restore fence", "s", "progress", (n) => void (n[I] = 2));
-      // EE13: the bucket unreachable after 3 attempts, the restore proceeds unfenced (logged).
-      if (s[I] === 2) add("s:the pre-restore fence fails", "s", "fault", (n) => void (n[I] = 3));
+      // Bug no-pre-fence: the restore goes on with no fence sent and nothing logged.
+      if (s[I] === 1) add("s:send the pre-restore fence", "s", "progress", (n) => void (n[I] = bug("no-pre-fence") ? 3 : 2));
+      // EE13: the bucket unreachable after 3 attempts, the restore proceeds unfenced and logged.
+      if (s[I] === 2) add("s:the pre-restore fence fails", "s", "fault", (n) => void ((n[I] = 3), (n[UNF] = 1)));
       // The restore applies: the next session, on the bookmark's meta (its epoch 0), maybe with a migration at boot.
       if (s[I] === 3) {
         for (const boot of [false, true]) {
@@ -209,7 +225,8 @@ export function gModel(job: GJob, bugs: ReadonlySet<GBug> = new Set(), o: { ff1C
       }
       // Rule 2a: every restored instance fences again (bug 50: none).
       if (s[I] === 4) add("s:send the post-restore fence", "s", "progress", (n) => void (n[I] = bug(50) ? 7 : 5));
-      if (s[I] === 5) add("s:the post-restore fence fails (retried)", "s", "fault", (n) => void (n[I] = 4));
+      // Bug refence-no-retry: the failure clears the debt.
+      if (s[I] === 5) add("s:the post-restore fence fails (retried)", "s", "fault", (n) => void (n[I] = bug("refence-no-retry") ? 7 : 4));
       if (s[I] === 6) {
         add("s:the post-restore fence's answer", "s", "progress", (n) => {
           n[I] = 7;
@@ -229,6 +246,7 @@ export function gModel(job: GJob, bugs: ReadonlySet<GBug> = new Set(), o: { ff1C
         if (n[I]! >= 1 && n[I]! <= 3) {
           n[I] = 0;
           n[PF] = 0;
+          n[UNF] = 0;
           n[AFTER] = 0;
         } else if (n[I]! >= 5 && n[I]! <= 6) {
           n[I] = 4;
@@ -305,13 +323,14 @@ export function gModel(job: GJob, bugs: ReadonlySet<GBug> = new Set(), o: { ff1C
         if (!m) return "_";
         return m.t === "req" ? `req ${m.e}.${m.s}@${m.inc}v${m.schema + 1}` : `${m.applied ? "applied" : "refused"} ${m.e}.${m.s}`;
       };
-      return `phase ${s[I]} inc ${s[INC]} meta ${s[E]}.${s[Q]} due ${pair(s[DF]!)} row ${s[RE]}.${s[RQ]}${s[RG] ? " post" : " pre"} v${s[RS]! + 1} cur v${s[CUR]! + 1} pf ${s[PF]} postf ${s[POSTF]} fa ${s[FA]} stray ${s[SF]} bk ${s[BK]} sent ${pair(s[MS]!)} rpc [${msg(s[M0]!)}, ${msg(s[M1]!)}] ghost ${s[GHOST]} after ${s[AFTER]}${s[CUT] ? " CUT" : ""}`;
+      return `phase ${s[I]} inc ${s[INC]} meta ${s[E]}.${s[Q]} due ${pair(s[DF]!)} row ${s[RE]}.${s[RQ]}${s[RG] ? " post" : " pre"} v${s[RS]! + 1} cur v${s[CUR]! + 1} pf ${s[PF]} postf ${s[POSTF]} fa ${s[FA]} stray ${s[SF]} bk ${s[BK]} sent ${pair(s[MS]!)} rpc [${msg(s[M0]!)}, ${msg(s[M1]!)}] ghost ${s[GHOST]} after ${s[AFTER]} unf ${s[UNF]}${s[CUT] ? " CUT" : ""}`;
     },
     invariant(s) {
       const g = s[GHOST]!;
       if (g & G_EE7) return "EE7: a pair sent that is not above every pair sent before";
       if (g & G_FF1) return "FF1: dir_report_due cleared by something other than an applied answer above dir_report_due_from";
       if (s[AFTER] && restored(s)) return "I16: a report produced before the restore was applied after its fence committed";
+      if (restored(s) && s[PF] === 0 && s[UNF] === 0) return "rule 2: a restore applied neither fenced nor logged unfenced";
       return null;
     },
     outside(s) {
@@ -334,7 +353,7 @@ const VECTOR: ReadonlyArray<readonly [string, number]> = [
   ["instance", 8], ["meta epoch", MAX + 1], ["meta seq", MAX + 1], ["due flag + due_from", 17], ["incarnation", 4], ["restore taken", 2],
   ["bookmark reached", 2], ["pre-restore fence committed", 2], ["post-restore fence committed", 2], ["fence answer", MAX + 1], ["stray fence", 2],
   ["row epoch", MAX + 1], ["row seq", MAX + 1], ["row post-restore", 2], ["row schema", 2], ["current schema", 2], ["version change", 2],
-  ["max sent", 17], ["ghosts", 8], ["cut", 2], ["after-fence apply", 2], ["rpc 0", 161], ["rpc 1", 161],
+  ["max sent", 17], ["ghosts", 8], ["cut", 2], ["after-fence apply", 2], ["rpc 0", 161], ["rpc 1", 161], ["unfenced log", 2],
 ];
 
 /** The S jobs (§12.1): the bookmark before / after the shard's first applied report, and the migration job. */
