@@ -9,7 +9,7 @@ import { coalesceReplicaRows, createEngine, readReplicaPull, readReplicaStatus, 
 import { describe, expect, it } from "vitest";
 import { DoSqlDriver } from "../src/index.ts";
 import { HEAD_KEY, type Head, type HeadGroup, type Publisher } from "../src/replicated-publish.ts";
-import { decide, HeadSource, Puller, STALENESS_MS, type HeadRead, type Held } from "../src/replicated-pull.ts";
+import { cacheApiLayer, replicasCacheKeys, decide, HEAD_TTL_MS, HeadSource, Puller, STALENESS_MS, type HeadCacheLayer, type HeadRead, type Held, type PullPlan } from "../src/replicated-pull.ts";
 import { stringify } from "../src/wire.ts";
 import { box, functions, schema, world, type World } from "./replicated-fixtures.ts";
 
@@ -62,6 +62,184 @@ describe("the decision table (§6.2)", () => {
     expect(decide(read(head(L), false), null, "g")).toMatchObject({ kind: "apply", snapshot: { seq: 6 } });
     expect(decide(read(head(L), false), held(L, 10, "old"), "g")).toMatchObject({ kind: "apply", snapshot: { seq: 6 } });
   });
+  it("a hole in the chain from the mark is never skipped: a snapshot above the mark, else nothing", () => {
+    // Retained from 3, the snapshot at 6, but 6 → 8 is missing (a head the publisher never writes, I2).
+    const holed = group({ deltas: [{ from: 8, to: 10, at: 0, key: "d10", bytes: 1, sha256: "x" }], older: [] });
+    // Below the snapshot: the snapshot, and no delta past its own hole (it stops at 6).
+    expect(decide(read(head(L, holed), false), held(L, 5), "g")).toMatchObject({ kind: "apply", snapshot: { seq: 6 }, from: 6, deltas: [], to: 6 });
+    // At or above it: nothing (the snapshot would move the copy back), from R2 or a cache alike.
+    for (const uncached of [false, true]) {
+      expect(decide(read(head(L, holed), uncached), held(L, 6), "g")).toEqual({ kind: "wait" });
+      expect(decide(read(head(L, holed), uncached), held(L, 7), "g")).toEqual({ kind: "wait" });
+    }
+  });
+  it("whatever the head's source (R2 or a cache), a plan never moves a copy back within its lineage, nor skips a seq", () => {
+    // Every combination of a mark, a head of the same lineage (its version, base, retention, the deltas it lists, with
+    // holes) and both sources: a delta plan chains from the mark without a gap; a snapshot is above the mark.
+    let seed = 7;
+    const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+    for (let i = 0; i < 4000; i++) {
+      const seq = 1 + rnd(20);
+      const base = rnd(seq + 1);
+      const retainFrom = rnd(base + 1);
+      const cuts = [...new Set([retainFrom, base, seq, ...Array.from({ length: rnd(4) }, () => retainFrom + rnd(seq - retainFrom + 1))])].sort((a, b) => a - b);
+      const all = cuts.slice(1).map((to, k) => ({ from: cuts[k]!, to, at: 0, key: `d${to}`, bytes: 1, sha256: "x" }));
+      const listed = all.filter(() => rnd(5) > 0);
+      const e = group({ seq, base, retainFrom, snap: { seq: base, rows: 1, chunks: [] }, deltas: listed.filter((d) => d.from >= base), older: listed.filter((d) => d.from < base) });
+      const mark = rnd(seq + 5);
+      for (const uncached of [false, true]) {
+        const plan: PullPlan = decide(read(head(L, e), uncached), held(L, mark), "g");
+        if (plan.kind !== "apply") continue;
+        if (plan.snapshot) {
+          expect(plan.snapshot.seq, `snapshot ${plan.snapshot.seq} over mark ${mark}`).toBeGreaterThan(mark);
+        } else {
+          expect(plan.from).toBe(mark);
+          let cur = mark;
+          for (const d of plan.deltas) {
+            expect(d.from, `a skip: ${cur} → a delta from ${d.from}`).toBeLessThanOrEqual(cur);
+            cur = Math.max(cur, d.to);
+          }
+          expect(cur).toBe(plan.to);
+        }
+        expect(plan.to).toBeGreaterThanOrEqual(mark);
+      }
+    }
+  });
+});
+
+// ------------------------------------------------------------------------------------------------ the head's cache (D-r8)
+
+/** A colo's Cache API entry as `HeadCacheLayer` sees it (in memory, shared by "isolates"), with its reads counted. */
+function colo() {
+  const c = { head: null as { text: string | null; readAt: number } | null, objects: new Map<string, ArrayBuffer>(), deleted: [] as string[], headGets: 0, objectGets: 0 };
+  const layer: HeadCacheLayer = {
+    getHead: async () => (c.headGets++, c.head),
+    putHead: async (text, readAt) => void (c.head = { text, readAt }),
+    getObject: async (k) => (c.objectGets++, c.objects.get(k) ?? null),
+    putObject: async (k, b) => void c.objects.set(k, b),
+    deleteObject: async (k) => void (c.deleted.push(k), c.objects.delete(k)),
+  };
+  return { c, layer };
+}
+
+describe("the head's cache layer (D-r8, R-r1)", () => {
+  it("over caches.default: the read time travels with the entry, Expires is rounded up to the next second", async () => {
+    const puts: Array<{ url: string; res: Response }> = [];
+    const fake = { put: async (k: Request, res: Response) => void puts.push({ url: k.url, res }), match: async () => undefined } as unknown as Cache;
+    await cacheApiLayer(fake, "scope-a").putHead('{"v":1}', 1_000_000_123, HEAD_TTL_MS);
+    await cacheApiLayer(fake, "scope-a").putHead(null, 1_000_002_000, HEAD_TTL_MS);
+    expect(puts[0]!.url).toBe("https://ember-replicas.invalid/scope-a/head.json");
+    expect(replicasCacheKeys("a/b").object("rep/v1/d/1")).toBe("https://ember-replicas.invalid/a%2Fb/o/rep%2Fv1%2Fd%2F1");
+    // 1,000,003,123 ms → the next whole second, never truncated (R-r1: truncation cost an extra GET in 3 of 30 rounds).
+    expect(puts[0]!.res.headers.get("expires")).toBe(new Date(1_000_004_000).toUTCString());
+    expect(puts[0]!.res.headers.get("x-ember-read-at")).toBe("1000000123");
+    // Already on a second: kept.
+    expect(puts[1]!.res.headers.get("expires")).toBe(new Date(1_000_005_000).toUTCString());
+    // The real cache: a round trip, a head and "no head" apart, and scopes apart.
+    const t = Date.now();
+    const a = cacheApiLayer(caches.default, `pull-test-a-${t}`);
+    const b = cacheApiLayer(caches.default, `pull-test-b-${t}`);
+    await a.putHead('{"v":1}', t, HEAD_TTL_MS);
+    expect(await a.getHead()).toEqual({ text: '{"v":1}', readAt: t });
+    expect(await b.getHead()).toBeNull();
+    await b.putHead(null, t, HEAD_TTL_MS);
+    expect(await b.getHead()).toEqual({ text: null, readAt: t });
+    await a.putObject("rep/v1/x", new TextEncoder().encode("abc").buffer as ArrayBuffer);
+    expect(new TextDecoder().decode((await a.getObject("rep/v1/x"))!)).toBe("abc");
+    expect(await b.getObject("rep/v1/x")).toBeNull();
+    await a.deleteObject("rep/v1/x");
+    expect(await a.getObject("rep/v1/x")).toBeNull();
+  });
+
+  it("another isolate of the colo reads the entry, by the fill's read time; the memo stays in front", async () => {
+    const s = await scene();
+    await s.inA(() => s.w.put("rates", { base: "EUR", rate: 1 }));
+    await s.publish();
+    const { c, layer } = colo();
+    let now = 9_000_000;
+    const clock = () => now;
+    const one = new HeadSource(s.w.bucket, layer);
+    const two = new HeadSource(s.w.bucket, layer);
+    const fill = await one.read(clock, HEAD_TTL_MS);
+    expect(fill).toMatchObject({ readAt: 9_000_000, uncached: true });
+    expect(c.head?.readAt).toBe(9_000_000);
+    expect(c.headGets).toBe(1); // the fill asked the colo first (empty)
+    // Isolate one: its memo, the cache not asked again.
+    now += 2_000;
+    expect(await one.read(clock, HEAD_TTL_MS)).toMatchObject({ readAt: 9_000_000, uncached: true });
+    expect(c.headGets).toBe(1);
+    // Isolate two, 2.999 s after the fill's read: the entry, with the fill's read time (not the time of the match).
+    now += 999;
+    expect(await two.read(clock, HEAD_TTL_MS)).toMatchObject({ readAt: 9_000_000, uncached: false });
+    expect([one.gets, two.gets, two.cacheHits]).toEqual([1, 0, 1]);
+    // 3 s after the fill's read the entry is too old, whatever `Expires` says: R2.
+    now += 1;
+    expect(await two.read(clock, HEAD_TTL_MS)).toMatchObject({ readAt: 9_003_000, uncached: true });
+    expect(two.gets).toBe(1);
+    // An older entry written late by another isolate: the fresh memo is served, the cache not asked.
+    c.head = { text: c.head!.text, readAt: 9_002_500 };
+    const asked = c.headGets;
+    now += 100;
+    expect(await two.read(clock, HEAD_TTL_MS)).toMatchObject({ readAt: 9_003_000, uncached: true });
+    expect(c.headGets).toBe(asked);
+    // Once the memo is headTtl old, that entry is older still: R2.
+    now = 9_006_000;
+    expect(await two.read(clock, HEAD_TTL_MS)).toMatchObject({ readAt: 9_006_000, uncached: true });
+    expect(two.gets).toBe(2);
+  });
+
+  it("a cached head below the target's copy never moves it back: it waits, keeps its rows and mark, counts no split", async () => {
+    const { c, layer } = colo();
+    const s = await scene({ cache: layer });
+    await s.inA(() => s.w.put("rates", { base: "EUR", rate: 1 }));
+    await s.publish();
+    const older = s.head();
+    await s.inA(() => s.w.put("rates", { base: "USD", rate: 2 }));
+    await s.publish();
+    await s.check();
+    await expectConverged(s);
+    const rows = await s.inB(() => s.t.rows());
+    const mark = await s.inB(() => s.t.held());
+    // Another isolate of the colo put an older head of the same lineage, read "now" (within headTtl).
+    s.coldIsolate();
+    s.tick(STALENESS_MS);
+    c.head = { text: JSON.stringify(older), readAt: s.now() };
+    const calls = s.t.calls;
+    await s.inB(() => s.t.puller.check());
+    expect(s.heads.cacheHits).toBe(1);
+    expect(s.t.calls).toBe(calls);
+    expect(await s.inB(() => s.t.rows())).toEqual(rows);
+    expect(await s.inB(() => s.t.held())).toEqual(mark);
+    expect(s.t.puller.stats.splits).toBe(0);
+    // The next check past headTtl reads R2 and finds the copy current.
+    s.tick(STALENESS_MS);
+    await s.inB(() => s.t.puller.check());
+    expect(s.t.puller.stats.current).toBe(1);
+    await expectConverged(s);
+  });
+
+  it("A9: a cached object failing its SHA-256 is deleted and read from R2 in the same check, never served again", async () => {
+    const { c, layer } = colo();
+    const s = await scene({ cache: layer });
+    await s.inA(() => s.w.put("rates", { base: "EUR", rate: 1 }));
+    await s.publish();
+    await s.check();
+    await s.inA(() => s.w.put("rates", { base: "USD", rate: 2 }));
+    await s.publish();
+    const e = Object.values(s.head().groups).find((x) => x.kinds.includes("org"))!;
+    const d = e.deltas.at(-1)!;
+    // The colo's copy of the delta is corrupt; R2's is good.
+    c.objects.set(d.key, new TextEncoder().encode("not gzip").buffer as ArrayBuffer);
+    await s.check();
+    expect(s.t.puller.stats.failures).toBe(0);
+    await expectConverged(s);
+    expect(c.deleted).toEqual([d.key]);
+    // The entry now holds R2's bytes (put after they passed the check), and serves the next reader.
+    await new Promise((r) => setTimeout(r, 0));
+    const good = s.w.bucket.objects.get(d.key)!.body;
+    expect(new Uint8Array(c.objects.get(d.key)!)).toEqual(new Uint8Array(good));
+  });
+
 });
 
 describe("coalescing (D-r10)", () => {
@@ -161,7 +339,7 @@ const truth = (w: World, kind = "org") => {
  * `global:main` (box A, its publisher `pub`) and one target (box B), each step run inside its own object. The pull's
  * clock is the test's (`tick`); the target's head source reads A's fake R2 with no cache layer (the memo only).
  */
-async function scene(o: { kind?: string; before?: () => Promise<void> } = {}) {
+async function scene(o: { kind?: string; before?: () => Promise<void>; cache?: HeadCacheLayer } = {}) {
   const A = box();
   const B = box();
   let clock = 5_000_000;
@@ -171,7 +349,7 @@ async function scene(o: { kind?: string; before?: () => Promise<void> } = {}) {
   await runInDurableObject(A, async (_i, st) => {
     w = await world(st.storage);
   });
-  heads = new HeadSource(w.bucket);
+  heads = new HeadSource(w.bucket, o.cache ?? null);
   await runInDurableObject(B, (_i, st) => {
     t = targetWorld(st.storage, () => heads, () => clock, o.kind, o.before);
   });
@@ -187,7 +365,8 @@ async function scene(o: { kind?: string; before?: () => Promise<void> } = {}) {
     /** Whether a request now would begin a check (outside the object: `enter()` itself would begin it here). */
     due: () => clock >= t.puller.dueAt(),
     /** A new isolate for the target: an empty memo. */
-    coldIsolate: () => void (heads = new HeadSource(w.bucket)),
+    coldIsolate: () => void (heads = new HeadSource(w.bucket, o.cache ?? null)),
+    now: () => clock,
     get heads() {
       return heads;
     },

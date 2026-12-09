@@ -6,8 +6,9 @@
 // - **When** (§6.1, D-r7, D-55): the first request after the object starts, then at most once per `staleness`, on a
 //   request (RPC, WebSocket message, app alarm); and from an alarm while a live subscription reads a replicated table.
 //   One check at a time (single-flight); a request waits for it up to `waitMs` after it began, then runs on its copy.
-// - **The head** (D-r8): per isolate, a memo by the time of its R2 read with a single-flight, behind the Cache API
-//   layer (`HeadCacheLayer`, by read time too); failing R2 reads are paced per isolate (gotcha 10).
+// - **The head** (D-r8): per isolate, a memo by the time of its R2 read with a single-flight, in front of the Cache API
+//   (`cacheApiLayer`, per colo, by read time too, `Expires` rounded up: R-r1); failing R2 reads are paced per isolate
+//   (gotcha 10). Immutable objects go through the same cache by key.
 // - **The decision** (§6.2, `decide`), then the fetch with SHA-256 checks, then one applier call per catch-up (the
 //   switch and the deltas past it, coalesced, D-r9/D-r10), re-validated inside its transaction (`ReplicaPull`).
 // - **Failures** (§6.5): the copy is kept; the next check comes after `min(staleness, backoff)`, backoff 1 s → 60 s.
@@ -42,6 +43,65 @@ export interface HeadCacheLayer {
   putHead(text: string | null, readAt: number, ttlMs: number): Promise<void>;
   getObject(key: string): Promise<ArrayBuffer | null>;
   putObject(key: string, body: ArrayBuffer): Promise<void>;
+  /** Drops an object entry that failed its SHA-256 (never served again). */
+  deleteObject(key: string): Promise<void>;
+}
+
+/**
+ * The host of every cache key (never fetched): the one place to change it. The scope in the path keeps deployments
+ * apart (`replicasCacheKeys`).
+ */
+export const REPLICAS_CACHE_ORIGIN = "https://ember-replicas.invalid";
+
+/**
+ * The Cache API keys of a deployment's replicated tables: `<origin>/<scope>/head.json` for the head and
+ * `<origin>/<scope>/o/<object key>` for an immutable object, the scope and the object key URI-encoded.
+ */
+export function replicasCacheKeys(scope: string): { head: string; object: (key: string) => string } {
+  const base = `${REPLICAS_CACHE_ORIGIN}/${encodeURIComponent(scope)}`;
+  return { head: `${base}/head.json`, object: (key) => `${base}/o/${encodeURIComponent(key)}` };
+}
+const READ_AT = "x-ember-read-at";
+const NO_HEAD = "x-ember-no-head";
+/** Immutable objects (a boot id in every key, §4.2) stay in the colo's cache this long. */
+const OBJECT_MAX_AGE_S = 86_400;
+
+/**
+ * D-r8 over `caches.default` (R-r1, docs/spikes/remote/replicated-rr1.md: shared by a namespace's Durable Objects in one
+ * colo, never across colos). The head's entry carries the exact time of the R2 read behind it, and `Expires` is that
+ * time + `headTtl` **rounded up** to the next second (HTTP dates have no milliseconds; truncating made entries live
+ * 2–3 s and cost R-r1 an extra GET in 3 of 30 colo-rounds), so the reader's check of the read time, not `Expires`,
+ * bounds the head's age. `scope` is unique to this deployment's Shard namespace (`replicasCacheScope`), so no other app
+ * in the colo shares an entry.
+ */
+export function cacheApiLayer(cache: Cache, scope: string): HeadCacheLayer {
+  const keys = replicasCacheKeys(scope);
+  const headKey = new Request(keys.head);
+  const objectKey = (key: string) => new Request(keys.object(key));
+  return {
+    async getHead() {
+      const hit = await cache.match(headKey);
+      const readAt = Number(hit?.headers.get(READ_AT));
+      if (!hit || !Number.isFinite(readAt)) return null;
+      return { text: hit.headers.get(NO_HEAD) ? null : await hit.text(), readAt };
+    },
+    async putHead(text, readAt, ttlMs) {
+      const expires = new Date(Math.ceil((readAt + ttlMs) / 1000) * 1000).toUTCString();
+      const headers: Record<string, string> = { "content-type": "application/json", expires, [READ_AT]: String(readAt) };
+      if (text === null) headers[NO_HEAD] = "1";
+      await cache.put(headKey, new Response(text ?? "", { headers }));
+    },
+    async getObject(key) {
+      const hit = await cache.match(objectKey(key));
+      return hit ? hit.arrayBuffer() : null;
+    },
+    async putObject(key, body) {
+      await cache.put(objectKey(key), new Response(body, { headers: { "cache-control": `public, max-age=${OBJECT_MAX_AGE_S}, immutable` } }));
+    },
+    async deleteObject(key) {
+      await cache.delete(objectKey(key));
+    },
+  };
 }
 
 export interface HeadRead {
@@ -61,6 +121,8 @@ export class HeadSource {
   private lastError: unknown = null;
   /** R2 GETs of the head this isolate made (C4's counter). */
   gets = 0;
+  /** Heads the cache layer served this isolate. */
+  cacheHits = 0;
 
   constructor(
     readonly bucket: ReplicaBucket,
@@ -82,16 +144,19 @@ export class HeadSource {
       }
       if (since === null && this.cache) {
         const c = await this.cache.getHead().catch(() => null);
-        if (c && now() - c.readAt < ttl) {
+        // The entry's own read time decides (D-r8, R-r1), never `Expires`; and an entry older than what this isolate
+        // already holds never replaces it (the memo stays in front).
+        if (c && now() - c.readAt < ttl && (!this.memo || c.readAt >= this.memo.readAt)) {
           const head = c.text === null ? null : parseHead(c.text);
-          if (!this.memo || this.memo.readAt < c.readAt) this.memo = { head, readAt: c.readAt, r2: false };
+          this.memo = { head, readAt: c.readAt, r2: false };
+          this.cacheHits++;
           return { head, readAt: c.readAt, uncached: false };
         }
         if (this.inflight) continue;
       }
       // A failing R2 is read again at most once per backoff, by one of this isolate's targets.
       if (now() < this.retryAt) throw this.lastError;
-      const p = this.fromR2(now);
+      const p = this.fromR2(now, ttl);
       this.inflight = p;
       try {
         return await p;
@@ -101,7 +166,7 @@ export class HeadSource {
     }
   }
 
-  private async fromR2(now: () => number): Promise<HeadRead> {
+  private async fromR2(now: () => number, ttl: number): Promise<HeadRead> {
     const readAt = now();
     this.gets++;
     let text: string | null;
@@ -117,27 +182,45 @@ export class HeadSource {
     const head = text === null ? null : parseHead(text);
     this.failures = 0;
     if (!this.memo || this.memo.readAt <= readAt) this.memo = { head, readAt, r2: true };
-    if (this.cache) await this.cache.putHead(text, readAt, HEAD_TTL_MS).catch(() => undefined);
+    // Off the single-flight: the readers waiting on this read do not wait for the cache's put too.
+    if (this.cache) void this.cache.putHead(text, readAt, ttl).catch(() => undefined);
     return { head, readAt, uncached: true };
   }
 
-  /** An immutable object: the cache layer, then R2 (null: missing). */
-  async object(ref: ObjectRef): Promise<ArrayBuffer | null> {
-    const hit = this.cache ? await this.cache.getObject(ref.key).catch(() => null) : null;
-    if (hit) return hit;
+  /**
+   * An immutable object, decoded and checked against its SHA-256: the cache layer, then R2 (null: missing from R2).
+   * A cached copy that fails the check is deleted and read again from R2 in the same call, never served again; only a
+   * copy that passed it is put in the cache. `fresh`: R2 only (the check after a missing or corrupt object).
+   */
+  async object(ref: ObjectRef, fresh = false): Promise<{ lines: ObjectLine[]; bytes: number } | null> {
+    const hit = this.cache && !fresh ? await this.cache.getObject(ref.key).catch(() => null) : null;
+    if (hit) {
+      try {
+        return await decodeObjectSized(hit, ref.sha256);
+      } catch {
+        await this.cache!.deleteObject(ref.key).catch(() => undefined);
+      }
+    }
     const o = await this.bucket.get(ref.key);
     if (!o) return null;
     const body = await o.arrayBuffer();
-    if (this.cache) await this.cache.putObject(ref.key, body).catch(() => undefined);
-    return body;
+    let decoded: { lines: ObjectLine[]; bytes: number };
+    try {
+      decoded = await decodeObjectSized(body, ref.sha256);
+    } catch (e) {
+      throw new MissingObject(`replicated tables: ${ref.key} is unreadable (${e instanceof Error ? e.message : String(e)})`);
+    }
+    if (this.cache) void this.cache.putObject(ref.key, body).catch(() => undefined);
+    return decoded;
   }
+
 }
 
 let isolateHeads: { binding: object; source: HeadSource } | null = null;
 
 /** The isolate's head source for its `EMBER_REPLICAS` binding (one per Worker, so one per isolate). */
-export function headSourceFor(binding: ReplicaBucket, wrap?: (b: ReplicaBucket) => ReplicaBucket, cache: HeadCacheLayer | null = null): HeadSource {
-  if (isolateHeads?.binding !== binding) isolateHeads = { binding, source: new HeadSource(wrap ? wrap(binding) : binding, cache) };
+export function headSourceFor(binding: ReplicaBucket, wrap?: (b: ReplicaBucket) => ReplicaBucket, cache: () => HeadCacheLayer | null = () => null): HeadSource {
+  if (isolateHeads?.binding !== binding) isolateHeads = { binding, source: new HeadSource(wrap ? wrap(binding) : binding, cache()) };
   return isolateHeads.source;
 }
 
@@ -188,9 +271,12 @@ export function decide(read: HeadRead, held: Held | null, g: string): PullPlan {
     if (held.seq > e.seq) return { kind: "stale", split: read.uncached };
     const deltas = chainFrom(e, held.seq);
     if (deltas) return { kind: "apply", tl: h.tl, g, snapshot: null, deltas, from: held.seq, to: e.seq };
+    // A hole above the mark (a head the publisher never writes, I2): only a snapshot above the mark could move the copy
+    // forward; one at or below it would move it back, whatever the head's source. Nothing to apply.
+    if (e.snap.seq <= held.seq) return { kind: "wait" };
   }
-  const deltas = chainFrom(e, e.snap.seq) ?? [];
-  return { kind: "apply", tl: h.tl, g, snapshot: e.snap, deltas, from: e.snap.seq, to: e.seq };
+  const deltas = chainFrom(e, e.snap.seq);
+  return { kind: "apply", tl: h.tl, g, snapshot: e.snap, deltas: deltas ?? [], from: e.snap.seq, to: deltas ? e.seq : e.snap.seq };
 }
 
 // ------------------------------------------------------------------------------------------------ the puller
@@ -316,7 +402,9 @@ export class Puller {
     this.stats.checks++;
     try {
       const heads = this.o.heads();
-      let read = await heads.read(this.now, this.headTtl, this.uncachedNext ? t0 : null);
+      // After a missing or corrupt object, this check reads the head and the objects from R2 (§6.5).
+      const fresh = this.uncachedNext;
+      let read = await heads.read(this.now, this.headTtl, fresh ? t0 : null);
       let plan = decide(read, this.held(), this.o.group.g);
       if (plan.kind === "reread") {
         read = await heads.read(this.now, this.headTtl, t0);
@@ -329,7 +417,7 @@ export class Puller {
       }
       if (plan.kind === "current") this.stats.current++;
       // A plan the copy changed under (§6.4's re-validation) is not a failure: the next request checks again.
-      this.checkedAt = plan.kind === "apply" && !(await this.catchUp(heads, plan)) ? null : t0;
+      this.checkedAt = plan.kind === "apply" && !(await this.catchUp(heads, plan, fresh)) ? null : t0;
       this.failures = 0;
     } catch (e) {
       this.failures++;
@@ -349,15 +437,11 @@ export class Puller {
    * Fetches and applies a plan: one applier call per `ATOMIC_BYTES` of deltas, the snapshot in the first (§6.3, §6.4).
    * False: the applier found the plan stale (nothing more applied).
    */
-  private async catchUp(heads: HeadSource, plan: Extract<PullPlan, { kind: "apply" }>): Promise<boolean> {
+  private async catchUp(heads: HeadSource, plan: Extract<PullPlan, { kind: "apply" }>, fresh: boolean): Promise<boolean> {
     const fetch = async (ref: ObjectRef): Promise<{ lines: ObjectLine[]; bytes: number }> => {
-      const body = await heads.object(ref);
-      if (!body) throw new MissingObject(`replicated tables: ${ref.key} is missing from R2`);
-      try {
-        return await decodeObjectSized(body, ref.sha256);
-      } catch (e) {
-        throw new MissingObject(`replicated tables: ${ref.key} is unreadable (${e instanceof Error ? e.message : String(e)})`);
-      }
+      const o = await heads.object(ref, fresh);
+      if (!o) throw new MissingObject(`replicated tables: ${ref.key} is missing from R2`);
+      return o;
     };
     let snapshot: ReplicaPull["snapshot"];
     let bytes = 0;

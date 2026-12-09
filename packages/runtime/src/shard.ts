@@ -106,7 +106,7 @@ import {
 import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
-import { dirStub, isDirectoryId, rootStub, shardStub, singletonStub } from "./stubs.ts";
+import { dirStub, isDirectoryId, replicasCacheScope, rootStub, shardStub, singletonStub } from "./stubs.ts";
 import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type OpenAnswer, type StartAnswer, type VerifyAnswer } from "./directory-legacy.ts";
 import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { directoryRoleAtBoot, dirLayoutOf, DIR_TEST_FLAG, dirTest, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
@@ -129,7 +129,7 @@ import {
 } from "./replicated.ts";
 import { REPLICA_APPLY_FN } from "./replication.ts";
 import { Publisher, REPLICAS_TEST_FLAG, replicasTest } from "./replicated-publish.ts";
-import { headSourceFor, Puller } from "./replicated-pull.ts";
+import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
 import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
@@ -1830,7 +1830,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.pullerMemo =
       bucket && group
         ? new Puller({
-            heads: () => headSourceFor(bucket, t.pullBucket),
+            heads: () => headSourceFor(bucket, t.pullBucket, () => this.replicasCache()),
             db: this.driver,
             group,
             apply: (pull) => new Promise((resolve) => this.enqueue({ fn: REPLICA_APPLY_FN, args: { source: REPLICATED_SOURCE, pull }, ctx: callerCtx(null, false), resolve, at: Date.now(), quiet: true })),
@@ -1848,6 +1848,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           })
         : null;
     return this.pullerMemo;
+  }
+
+  /** D-r8's per-colo layer over `caches.default` (null where the runtime has none); tests may wrap or drop it. */
+  private replicasCache(): HeadCacheLayer | null {
+    const edge = (globalThis as { caches?: { default?: Cache } }).caches?.default;
+    const layer = edge ? cacheApiLayer(edge, replicasCacheScope(this.env as EmberEnv)) : null;
+    return replicasTest.pullCache ? replicasTest.pullCache(layer) : layer;
   }
 
   /** A request's entry (§6.1): what it waits for before it runs (a pull check, up to `waitMs`), or null. */

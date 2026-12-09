@@ -205,6 +205,25 @@ describe("targets pull under the test flag", () => {
     expect(r2.headGets).toBe(2);
   });
 
+  it("D-r8 (caches.default): a cold isolate reads the colo's entry by the fill's read time; headTtl after the fill, R2", async () => {
+    const a = target();
+    await q(a, "t:status"); // the fill: R2, then the colo's entry
+    const { checkedAt } = (await puller(a))!;
+    expect(r2.headGets).toBe(1);
+    await write("t:setRate", { base: "NOK", rate: 5 });
+    await published();
+    // A new isolate (no memo) 2.999 s after the fill's read: the entry, so the head from before the write.
+    resetPullHeads();
+    fake = checkedAt! + HEAD_TTL_MS - 1;
+    expect(await q<string[]>(target(), "t:rates")).not.toContain("NOK=5");
+    expect(r2.headGets).toBe(1);
+    // Another, at headTtl after the fill's read: the entry's read time refuses it (whatever its `Expires`), R2.
+    resetPullHeads();
+    fake = checkedAt! + HEAD_TTL_MS;
+    expect(await q<string[]>(target(), "t:rates")).toContain("NOK=5");
+    expect(r2.headGets).toBe(2);
+  });
+
   it("coalesced catch-up (D-r10): a row changed five times while idle is written once, in one applier call", async () => {
     const t = target();
     await q(t, "t:rates");

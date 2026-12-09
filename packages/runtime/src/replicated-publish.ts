@@ -17,6 +17,7 @@
 import { EmberError, replicatedGroups, replicatedSnapshot, replicatedTablesOf, type ReplicatedGroup as GroupDef, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
 import { BROADCAST_LOG, currentSeq, ensureBroadcastTables } from "./replicated.ts";
 import { parse, stringify } from "./wire.ts";
+import type { HeadCacheLayer } from "./replicated-pull.ts";
 
 declare const __EMBER_REPLICAS_TEST__: boolean | undefined;
 
@@ -44,6 +45,8 @@ export const replicasTest: {
   waitMs?: number | undefined;
   /** Targets: wraps the bucket they read (tests count or fail R2 reads). Read when the isolate's head source is made. */
   pullBucket?: ((b: ReplicaBucket) => ReplicaBucket) | undefined;
+  /** Targets: wraps or drops the Cache API layer (D-r8) they read through. Read when the isolate's head source is made. */
+  pullCache?: ((layer: HeadCacheLayer | null) => HeadCacheLayer | null) | undefined;
   /** Targets: called between a pull's fetch and its apply, with the shard's name (M3: a test lands a delta there). */
   beforePullApply?: ((shard: string) => Promise<void>) | undefined;
 } = {};
