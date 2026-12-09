@@ -4,6 +4,7 @@
 import { withTestShards } from "../../../packages/auth/src/shards/flag.ts";
 import { defineAuth } from "../../../packages/auth/src/define.ts";
 import { emberAuth } from "../../../packages/auth/src/worker.ts";
+import { authStub } from "../../../packages/auth/src/stub.ts";
 
 declare const __AUTH_SHARDS__: number;
 const N = __AUTH_SHARDS__;
@@ -14,8 +15,17 @@ const auth = emberAuth(
 );
 export class Auth extends auth.Auth {}
 export default {
-  async fetch(request: Request): Promise<Response> {
-    if (new URL(request.url).pathname === "/whoami") {
+  async fetch(request: Request, env: Record<string, unknown>): Promise<Response> {
+    const url = new URL(request.url);
+    // auth-shards-timing.ts: a sign-up served on shard `?shard=k` itself (a user homed off its email's directory shard).
+    if (url.pathname === "/__seed" && N > 1) {
+      const k = Number(url.searchParams.get("shard"));
+      const headers = new Headers(request.headers);
+      headers.set("x-ember-auth-shard", String(k));
+      const forward = new Request(new URL("/api/auth/sign-up/email", url), { method: "POST", headers, body: await request.text() });
+      return authStub<{ handle(r: Request): Promise<Response> }>(env, "AUTH", "auth", { shard: k }).handle(forward);
+    }
+    if (url.pathname === "/whoami") {
       const id = await auth.verifyRequest(request, { sensitive: true });
       return Response.json(id, { status: id ? 200 : 401 });
     }
