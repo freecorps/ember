@@ -311,6 +311,9 @@ export function emberAuthLazy(
     async deliver(...args: Parameters<AuthRpc["deliver"]>) {
       return this.inner.deliver(...args);
     }
+    async remote(...args: Parameters<AuthRpc["remote"]>) {
+      return this.inner.remote(...args);
+    }
     /** The full class's (the directory's, #217 c2: nothing at N = 1), with the running alarm the outbox wrap passes. */
     [OWN_ALARM](): boolean {
       return this.inner[OWN_ALARM]?.() === true;

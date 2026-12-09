@@ -268,22 +268,22 @@ function credentialShard(c: { session?: string; apiKey?: string }, n: number): n
 const API_OWNER_FIELDS = ["userId", "organizationId", "teamId", "sessionId", "referenceId"] as const;
 
 /**
- * The shard of a server-side `AuthRpc.api` call under c1: the shard of the credential its headers carry and of every
- * owner id its body or query names (`userId`, `organizationId`, `teamId`, `sessionId`, `referenceId`; a `sessionToken`
- * by its tag), which must all agree; none of them: shard 0 (a keyed call, as `routeShard` sends one). Null when they
- * name two shards: a cross-shard call is c3a's remote write, refused until then (`AuthNotRoutable`).
+ * The shard of a server-side `AuthRpc.api` call: the shard of the credential its headers carry, else of the first owner
+ * id its body or query names (`userId`, `organizationId`, `teamId`, `sessionId`, `referenceId`, then a `sessionToken`
+ * by its tag; body before query); none of them: shard 0 (a keyed call, as `routeShard` sends one). Under c1 ids naming
+ * two shards were refused; since c3a the shard serving the call reaches the other's rows through the adapter's router
+ * (§4.1), so the credential's shard serves it: its session is read there.
  */
-export function apiShard(input: { body?: unknown; query?: Record<string, unknown>; headers?: [string, string][] }, o: { n: number; project: string; apiKeyHeader?: string | null }): number | null {
-  const shards = new Set<number>();
+export function apiShard(input: { body?: unknown; query?: Record<string, unknown>; headers?: [string, string][] }, o: { n: number; project: string; apiKeyHeader?: string | null }): number {
   const c = requestCredential(new Headers(input.headers ?? []), o.project, o.apiKeyHeader);
-  if (c.session !== undefined || c.apiKey !== undefined) shards.add(credentialShard(c, o.n));
+  if (c.session !== undefined || c.apiKey !== undefined) return credentialShard(c, o.n);
   for (const src of [input.body, input.query]) {
     if (typeof src !== "object" || src === null) continue;
     const r = src as Record<string, unknown>;
-    for (const f of API_OWNER_FIELDS) if (typeof r[f] === "string" && r[f]) shards.add(shardOf(r[f], o.n));
-    if (typeof r.sessionToken === "string" && r.sessionToken) shards.add(shardOf(tokenPart(r.sessionToken), o.n));
+    for (const f of API_OWNER_FIELDS) if (typeof r[f] === "string" && r[f]) return shardOf(r[f], o.n);
+    if (typeof r.sessionToken === "string" && r.sessionToken) return shardOf(tokenPart(r.sessionToken), o.n);
   }
-  return shards.size > 1 ? null : (shards.values().next().value ?? 0);
+  return 0;
 }
 
 /**

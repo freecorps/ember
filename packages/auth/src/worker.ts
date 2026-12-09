@@ -116,6 +116,7 @@ import { createPlacement } from "./shards/placement.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
+import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
@@ -253,6 +254,8 @@ export interface AuthRpc {
   queryKey(m: { kind: string; key: string; r: string }): Promise<QueryAnswer>;
   /** Auth shards: a delivery of `source`'s per-pair queue for this shard (D-c19); answers the acknowledged sequence. */
   deliver(m: { source: number; batch: QueuedMsg[] }): Promise<number>;
+  /** Internal (#217 c3a, §4.2): one adapter operation another Auth shard routed here; errors come back as data. */
+  remote(m: RemoteOp): Promise<RemoteAnswer>;
 }
 
 /** What `api` passes to the endpoint: Better Auth's `{ body, query, headers }`. */
@@ -459,8 +462,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const lookupShard = (q: SessionQuery | undefined): number => (layout && q ? queryShard(q, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
   /** The shard of a row owned by `id` (§9: per-user admin actions route by the user id's tag): 0 without shards. */
   const ownerShard = (id: unknown): number => (layout ? shardOf(id, layout.n) : 0);
-  /** The shard of a server-side `api()` call (`apiShard`): 0 without shards, null when it names two shards. */
-  const apiShardOf = (input: AuthApiInput): number | null => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
+  /** The shard of a server-side `api()` call (`apiShard`): 0 without shards. */
+  const apiShardOf = (input: AuthApiInput): number => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
   /** A Worker-side call that needs every shard (§7.3, §9): refused at N > 1 until its slice, never answered by one. */
   const wholeTier = (what: string, slice: string): void => {
     if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
@@ -533,6 +536,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     readonly #shard: number | null | undefined;
     /** The uniqueness directory (§5, #217 c2): on an Auth shard only; null at N = 1. */
     #directory: Directory | null = null;
+    /** The adapter's router (§4.1, #217 c3a): on an Auth shard only; null at N = 1. */
+    #adapterRouter: Router | null = null;
 
     constructor(ctx: DurableObjectState, env: AuthEnv, opts?: { deferBoot?: boolean }) {
       super(ctx, env);
@@ -575,6 +580,31 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const onUserChange = settings.onUserChange;
       // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync.
       const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), c));
+      const self = this.#shard;
+      // Auth shards (#217 c3a): the adapter's router, and hook locality (§4.2): the profile sync runs on the user's home
+      // only, which runs it as it applies a write another shard routed there.
+      const router =
+        layout && typeof self === "number"
+          ? createRouter({
+              n: layout.n,
+              self,
+              placeKey: () => placeKeyOf(layout.placeKey),
+              sql: ctx.storage.sql,
+              keys: () => this.#dir().keys,
+              remote: (k, op) => authStub<AuthRpc>(env, bindingName, instance, at(k)).remote(op),
+              reserve: (wanted, fn) => this.#dir().inRequest(wanted, fn),
+              ...(sync
+                ? {
+                    profileSync: {
+                      read: async (id: string) => (await (await this.auth.$context).internalAdapter.findUserById(id)) as Record<string, unknown> | null,
+                      written: (event: UserChangeEvent, user: Record<string, unknown>) => sync(event, user, { storage: ctx.storage, env }),
+                    },
+                  }
+                : {}),
+            })
+          : null;
+      this.#adapterRouter = router;
+      const localSync = sync && layout && typeof self === "number" ? homeUsersOnly(layout.n, self, sync) : sync;
       const baseURL = baseURLOf(env);
       // The jwks names, set as soon as the options resolve: `onCreate` never reads `this.options` itself. Only an insert
       // calls it, through the adapter `betterAuth()` builds below, so it is set by then; were it not, the note is skipped
@@ -598,9 +628,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           ...(placement ? { placement } : {}),
           // Read when a write runs, after the directory exists (it needs the resolved options' tables).
           ...(placement ? { directory: { keyColumns: (t: string) => this.#dir().keyColumns(t), prepareWrite: (t: string, row: Record<string, unknown>, prev?: Record<string, unknown>, o?: { inTransaction?: boolean }) => this.#dir().prepareWrite(t, row, prev, o) } } : {}),
+          ...(router ? { router } : {}),
         }),
         password,
-        ...(sync ? { onUserChange: (event, user) => sync(event, user, { storage: ctx.storage, env }) } : {}),
+        ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env }) } : {}),
         // Only `ember dev` sets it (never EMBER_ENV, which `ember deploy --env local` would also produce).
         ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
         routable: (request) => this.#routable(request),
@@ -609,7 +640,6 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(placement ? { shards: placement } : {}),
       });
       jwksTable = jwksNames(this.options);
-      const self = this.#shard;
       if (layout && typeof self === "number") {
         const username = this.options.plugins?.find((p) => p.id === "username") as { options?: { usernameNormalization?: false | ((u: string) => string) } } | undefined;
         this.#usernameNormalization = username?.options?.usernameNormalization;
@@ -674,6 +704,30 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     async deliver(m: { source: number; batch: QueuedMsg[] }): Promise<number> {
       return this.#dir().deliver(m);
+    }
+
+    async remote(m: RemoteOp): Promise<RemoteAnswer> {
+      const router = this.#adapterRouter;
+      if (!router) return { ok: false, error: { kind: "ember", code: AUTH_NOT_ROUTABLE, message: `${AUTH_NOT_ROUTABLE}: remote reached an object that is no Auth shard` } };
+      // The factory builds the adapter (and the router's base methods) as Better Auth's context resolves.
+      await bounded(() => this.auth.$context);
+      return bounded(() => router.serve(m));
+    }
+
+    /**
+     * Runs one request in the router's scope (#217 c3a): a refusal, a partial commit or an unavailable shard recorded in
+     * it answers 500 with its code, whatever Better Auth made of it (a `catch` that swallowed it, a fallback join that
+     * logged it). At N = 1, `fn` as is.
+     */
+    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error) => R): Promise<R> {
+      if (!this.#adapterRouter) return fn();
+      const out = await this.#adapterRouter.inRequest(fn);
+      if (out.failure) {
+        console.error(`ember: auth ${out.failure.name}: ${out.failure.message}`);
+        return answer(out.failure);
+      }
+      if ("error" in out) throw out.error;
+      return out.value;
     }
 
     /**
@@ -1234,7 +1288,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (this.#directory) {
         const path = new URL(request.url).pathname;
         const keys = await this.#bodyKeys(request, path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") || "/" : null);
-        return this.#directory.inRequest(keys, () => this.#serve(request, plan, opts));
+        return this.#routed(
+          () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts)),
+          (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
+        );
       }
       return this.#serve(request, plan, opts);
     }
@@ -1800,13 +1857,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async api(endpoint: string, input: AuthApiInput = {}): Promise<AuthApiResult> {
-      return bounded(() => this.#api(endpoint, input));
+      return bounded(() => this.#routed(() => this.#api(endpoint, input), (f) => ({ ok: false, error: { status: 500, code: f.name, message: f.message } })));
     }
 
     async #api(endpoint: string, input: AuthApiInput): Promise<AuthApiResult> {
       if (this.#shard !== undefined) {
-        const shard = apiShardOf(input);
-        const refused = shard === null ? notRoutable(`api ${endpoint} names rows of two Auth shards`) : this.#misrouted(shard, `api ${endpoint}`);
+        const refused = this.#misrouted(apiShardOf(input), `api ${endpoint}`);
         if (refused) return { ok: false, error: { status: 500, code: refused.name, message: refused.message } };
       }
       const fn = Object.hasOwn(this.auth.api, endpoint) ? this.auth.api[endpoint] : undefined;
@@ -2015,9 +2071,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     stub: (env: AuthEnv = getEnv()) => rawStubOf(env),
     /** `AuthRpc.api`: a server-side call into Better Auth, from the Worker's own code. */
     api: async (endpoint: string, input?: AuthApiInput, env: AuthEnv = getEnv()): Promise<AuthApiResult> => {
-      const shard = apiShardOf(input ?? {});
-      if (shard === null) return { ok: false, error: { status: 500, code: AUTH_NOT_ROUTABLE, message: `${AUTH_NOT_ROUTABLE}: api ${endpoint} names rows of two Auth shards (a remote write, #217 c3a)` } };
-      return stubOf(env, shard).api(endpoint, input);
+      return stubOf(env, apiShardOf(input ?? {})).api(endpoint, input);
     },
     /**
      * `EmberAuthHook.rotateKeys`: new JWT signing key; the Worker's verifier drops its cached keys. `emergency` (§4.3):
