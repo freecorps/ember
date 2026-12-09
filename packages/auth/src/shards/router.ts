@@ -102,6 +102,11 @@ const ROUTE_FIELDS: Readonly<Record<string, readonly string[]>> = {
 };
 /** Models partitioned, not replicated: each shard reads and scans its own part (§4.1, A-N5). */
 const LOCAL_MODELS: ReadonlySet<string> = new Set(["verification", "rateLimit", "jwks"]);
+/**
+ * Sweeps of expired rows, local (§4.1: each shard's scan cleans its own part): `deleteMany` of these models whose every
+ * clause is on the field named (the api-key plugin's `deleteAllExpiredApiKeys`: `expiresAt lt now`, `expiresAt ne null`).
+ */
+const SWEEPS: Readonly<Record<string, string>> = { apikey: "expiresAt" };
 /** Another plugin's model: the owner rule's fields in order (§2.3), then its id. */
 const OTHER_FIELDS = ["organizationId", "referenceId", "userId", "id"];
 /** The membership mirror's clauses (§6.4): `<model> where userId` with no placement field. */
@@ -121,6 +126,15 @@ const isAnd = (c: Clause) => c.connector !== "OR";
 const isEq = (c: Clause) => (c.operator ?? "eq") === "eq" && c.mode !== "insensitive";
 /** A value that names a shard: a tagged id or token by its tag; any other string or a number (a legacy id) is shard 0's. */
 const nonEmpty = (v: unknown): v is string | number => (typeof v === "string" && v !== "") || typeof v === "number";
+/** A column's logical field, or the column itself when the model has no such field (another plugin's model). */
+function logicalOf(names: FieldNames, model: string, column: string): string {
+  try {
+    return names.logical(model, column);
+  } catch {
+    return column;
+  }
+}
+
 /** A logical field's column, or the name itself when the model has no such field (another plugin's model). */
 const physicalOf = (names: FieldNames, modelKey: string, f: string) => {
   try {
@@ -148,15 +162,14 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
     return { t: "local", why: `a ${modelKey} without an owner field stays where it is created` };
   }
   const all = args.where ?? [];
+  const sweep = SWEEPS[modelKey];
+  if (op === "deleteMany" && sweep && all.length > 0 && all.every((c) => isAnd(c) && logicalOf(names, modelKey, c.field) === sweep)) {
+    return { t: "local", why: `the expired ${modelKey} sweep cleans each shard's own part` };
+  }
   const where = all.filter(isAnd);
   const byField = new Map<string, Clause>();
   for (const c of where) {
-    let f: string;
-    try {
-      f = names.logical(modelKey, c.field);
-    } catch {
-      f = c.field;
-    }
+    const f = logicalOf(names, modelKey, c.field);
     if (!byField.has(f)) byField.set(f, c);
   }
   for (const f of fields) {

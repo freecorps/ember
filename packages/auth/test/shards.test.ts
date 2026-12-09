@@ -161,13 +161,16 @@ describe("per-user admin and server-side api() at N = 4 (§9, review A F1)", () 
     }
   });
 
-  it("api() routes by its credential and the owner ids it names; two shards are refused, and a shard checks it again", async () => {
+  it("api() routes by its credential, then the owner ids it names (#217 c3a lifts the two-shard refusal), and a shard checks it again", async () => {
     const s = await signUpOn(2);
     const other = await signUpOn(1);
     const headers: [string, string][] = [["authorization", `Bearer ${s.token}`]];
     for (const auth of [shardsAuth, shardsLazy]) {
       expect(await auth.api("getSession", { headers })).toMatchObject({ ok: true, value: { user: { id: s.user.id } } });
-      expect(await auth.api("listSessions", { headers, body: { userId: other.user.id } })).toMatchObject({ ok: false, error: { status: 500, code: "AuthNotRoutable" } });
+      // The credential names shard 2 and the body another shard's user: the credential's shard serves it (c3a-1).
+      const listed = await auth.api("listSessions", { headers, body: { userId: other.user.id } });
+      expect(listed).toMatchObject({ ok: true });
+      expect((listed as { value: Array<{ userId: string }> }).value.map((x) => x.userId)).toEqual([s.user.id]);
     }
     expect(await shardStub(0).api("getSession", { headers })).toMatchObject({ ok: false, error: { status: 500, code: "AuthMisrouted" } });
   });

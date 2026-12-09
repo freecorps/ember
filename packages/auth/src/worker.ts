@@ -724,7 +724,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (!this.#adapterRouter) return fn();
       const out = await this.#adapterRouter.inRequest(fn);
       if (out.failure) {
-        console.error(`ember: auth ${out.failure.name}: ${out.failure.message}`);
+        console.error(`ember: auth ${out.failure.message}`);
         return answer(out.failure);
       }
       if ("error" in out) throw out.error;

@@ -112,7 +112,7 @@ describe("the owner rule (§4.1) for every clause of the organization plugin (§
     expect(where("findMany", "teamMember", [eq("userId", user)])).toMatchObject({ t: "shard", shard: H, field: "mirror:userId" });
   });
 
-  it("the rest of the owner rule: sessions, accounts, API keys, SSO providers, partitioned models", () => {
+  it("the rest of the owner rule: sessions, accounts, API keys and their expired sweep, SSO providers, partitioned models", () => {
     expect(where("findOne", "session", [eq("token", at(3))])).toMatchObject({ t: "shard", shard: 3 });
     expect(where("findMany", "session", [eq("userId", user)])).toMatchObject({ t: "shard", shard: H });
     expect(where("findMany", "account", [eq("userId", user)])).toMatchObject({ t: "shard", shard: H });
@@ -122,6 +122,11 @@ describe("the owner rule (§4.1) for every clause of the organization plugin (§
     expect(where("findOne", "ssoProvider", [eq("organizationId", org)])).toMatchObject({ t: "shard", shard: O });
     expect(where("findOne", "verification", [eq("identifier", "x")])).toMatchObject({ t: "local" });
     expect(where("findMany", "jwks", [])).toMatchObject({ t: "local" });
+    // The api-key plugin's expired-key sweep (`deleteAllExpiredApiKeys`) cleans each shard's own part (§4.1, §8).
+    const expired = [{ field: "expiresAt", value: new Date(), operator: "lt", connector: "AND" }, { field: "expiresAt", value: null, operator: "ne", connector: "AND" }] as Clause[];
+    expect(where("deleteMany", "apikey", expired)).toMatchObject({ t: "local" });
+    expect(where("findMany", "apikey", expired)).toMatchObject({ t: "refused", kind: "scan" });
+    expect(where("deleteMany", "apikey", [...expired, eq("name", "k")])).toMatchObject({ t: "refused", kind: "scan" });
     expect(where("create", "user", [], { data: { id: user, email: "a@b.c" } })).toMatchObject({ t: "shard", shard: H });
     expect(where("create", "verification", [], { data: { id: "v", identifier: "x" } })).toMatchObject({ t: "local" });
   });

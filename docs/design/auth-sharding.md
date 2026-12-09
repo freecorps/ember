@@ -2151,7 +2151,7 @@ c3a ships §17's row under the internal `testShards` flag, with no always-on cha
     4. locally for `teamMember.membershipKey`;
     5. to the user's home for `member` and `teamMember where userId` (the mirror's interim, c3a-6).
     
-    Otherwise it is refused, with one of five kinds: `scan`, `or`, `insensitive`, `model` or `invitation-email`. `verification`, `rateLimit` and `jwks` are partitioned and local.
+    Otherwise it is refused, with one of five kinds: `scan`, `or`, `insensitive`, `model` or `invitation-email`. `verification`, `rateLimit` and `jwks` are partitioned and local, and so is the api-key plugin's expired-key sweep (a `deleteMany apikey` whose every clause is on `expiresAt`), as §4.1's table says.
   - `createRouter`, which wraps the inner adapter of every factory build, so Better Auth's fallback joins pass through it too (B2), as does Ember's own join path (`routedJoins` in `adapter.ts`: one-to-one as `IN` chunks, one-to-many per row).
   - `Auth.remote` (`serve`): any adapter operation runs on its owner's shard. The target classifies it again and refuses an operation that does not route to it, so a confused caller is refused. A directory lookup answers the key's home when the target is D.
   - Deferred writes: a create, update or delete on another shard inside a transaction is queued and sent after the local commit, before the answer.
