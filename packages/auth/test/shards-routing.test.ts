@@ -116,13 +116,25 @@ describe("keyed requests at N = 4 (§3.1 step 2, §3)", () => {
     }
   });
 
-  it("a keyed request without a password plan follows the directory shard's redirect once", async () => {
+  it("a keyed request without a password plan follows the directory shard's redirect once, body intact", async () => {
+    for (const which of ["shards", "shards-lazy"]) {
+      const u = await homedOn(2, 0);
+      SHARDS_RPCS.length = 0;
+      const res = await new Client().req("/api/auth/request-password-reset", { headers: { "x-auth": which }, body: { email: u.email, redirectTo: "/reset" } });
+      expect(res.status, res.text).toBe(200);
+      expect(routing()).toEqual(["handle@0", "handle@2"]);
+      // The home served it: its reset row, its mail.
+      expect(takeMail("reset", u.email).token).toBeTruthy();
+      expect((await sql(2, `SELECT COUNT(*) AS n FROM "verification" WHERE "identifier" LIKE 'reset-password:%'`))[0]!.n).toBeGreaterThan(0);
+    }
+  });
+
+  it("a sign-up of an email held elsewhere: its directory shard refuses it (no redirect), nothing created there", async () => {
     const u = await homedOn(2, 0);
     SHARDS_RPCS.length = 0;
     const res = await new Client().req("/api/auth/sign-up/email", { headers: { "x-auth": "shards" }, body: { email: u.email, password: PASSWORD, name: "again" } });
-    // The home answers Better Auth's own conflict, from its own row.
     expect(res.status).toBe(422);
-    expect(routing()).toEqual(["handle@0", "handle@2"]);
+    expect(routing()).toEqual(["handle@0"]);
     expect((await sql(2, `SELECT COUNT(*) AS n FROM "user" WHERE "email" = ?`, u.email))[0]).toEqual({ n: 1 });
     expect((await sql(0, `SELECT COUNT(*) AS n FROM "user" WHERE "email" = ?`, u.email))[0]).toEqual({ n: 0 });
   });

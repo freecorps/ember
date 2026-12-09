@@ -14,8 +14,8 @@ import { exportJWK, generateKeyPair, SignJWT, type JSONWebKeySet } from "jose";
 import { describe, expect, it } from "vitest";
 import { AUTH_ROUTES, importPlaceKey, place, ROUTE_KEY_HEADER, ROUTE_REDIRECT_HEADER, ROUTED_SHARD_HEADER, taggedRandom, type AuthRoute, type AuthRouteKey } from "../../src/routing.ts";
 import type { CredentialLookup } from "../../src/password.ts";
-import { routedFetch, routeRequest, sendRouted, type RouteHost, type RouteStub } from "../../src/shards/route.ts";
-import { routedRateLimit } from "../../src/shards/rate-limit.ts";
+import { refUserElsewhere, routedFetch, routeRequest, sendRouted, type RouteHost, type RouteStub } from "../../src/shards/route.ts";
+import { busyAnswer, routedRateLimit } from "../../src/shards/rate-limit.ts";
 import { createVerifier, JwksUnavailable } from "../../src/verify-core.ts";
 
 const N = 4;
@@ -174,6 +174,23 @@ describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", (
     expect(res.status).toBe(500);
     expect(await res.json()).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("#217 c6") });
     expect(w.calls).toEqual([]);
+  });
+});
+
+describe("a row on O for a user homed elsewhere (§6.2, #217 c5a)", () => {
+  const post = (path: string, headers: Record<string, string>, body?: unknown) =>
+    new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body ?? {}) });
+  const o = { n: N, self: 1, project: "acme" };
+  it("names the session's user for accept-invitation and the body's userId for add-member and add-team-member", async () => {
+    expect(await refUserElsewhere(post("/organization/accept-invitation", { authorization: `Bearer ${onShard(2)}` }), "/organization/accept-invitation", o)).toEqual({ shard: 2, model: "member" });
+    expect(await refUserElsewhere(post("/organization/accept-invitation", { cookie: `acme.session_token=${onShard(3)}.sig` }), "/organization/accept-invitation", o)).toEqual({ shard: 3, model: "member" });
+    expect(await refUserElsewhere(post("/organization/add-team-member", {}, { userId: onShard(0), teamId: onShard(1) }), "/organization/add-team-member", o)).toEqual({ shard: 0, model: "teamMember" });
+    expect(await refUserElsewhere(post("/organization/add-member", {}, { userId: onShard(2) }), "/organization/add-member", o)).toEqual({ shard: 2, model: "member" });
+  });
+  it("a user homed here, an untagged id, another route: nothing to refuse", async () => {
+    expect(await refUserElsewhere(post("/organization/accept-invitation", { authorization: `Bearer ${onShard(1)}` }), "/organization/accept-invitation", o)).toBeUndefined();
+    expect(await refUserElsewhere(post("/organization/add-team-member", {}, { userId: "legacy-user-id" }), "/organization/add-team-member", o)).toBeUndefined();
+    expect(await refUserElsewhere(post("/organization/invite-member", { authorization: `Bearer ${onShard(2)}` }), "/organization/invite-member", o)).toBeUndefined();
   });
 });
 
@@ -337,7 +354,15 @@ describe("the limiter's shard (D-c9, D-c14)", () => {
     const key = "198.51.100.9|/sign-in/email";
     const own = (await place(await placeKey, `rl:${key}`)) % N;
     const rl = routedRateLimit({ n: N, self: (own + 1) % N, placeKey: () => placeKey, local: async () => ({ allowed: true, retryAfter: null }), remote: () => Promise.reject(new Error("down")) });
-    await expect(rl.consume(key, rule)).rejects.toMatchObject({ statusCode: 503, body: { code: "AUTH_BUSY" } });
+    const busy = await rl.consume(key, rule).then(() => null, (e: unknown) => e);
+    expect(busy).toMatchObject({ statusCode: 503, body: { code: "AUTH_BUSY" } });
+    // Thrown in Better Auth's `onRequest`, outside its router's catch: the shard answers it as Better Auth would.
+    const res = busyAnswer(busy);
+    expect(res.status).toBe(503);
+    expect(res.headers.get("retry-after")).toBe("1");
+    expect(await res.json()).toMatchObject({ code: "AUTH_BUSY" });
+    const other = new Error("not ours");
+    expect(() => busyAnswer(other)).toThrow(other);
   });
 });
 
