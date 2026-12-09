@@ -42,6 +42,8 @@ interface Store {
   hist: Entry[];
   /** The log holds the entries above it (push's and the publisher's GC). */
   logMin: number;
+  /** `pub_intent`: the seq of the last head this lineage was about to PUT (written before the PUT, slice 1's §5.1). */
+  intent: number;
   tl: Tl;
   row: { last: number } | null;
   committed: boolean;
@@ -53,6 +55,9 @@ export interface MSt {
   booted: boolean;
   cp: Store | null;
   restores: number;
+  /** Restarts of S left: bounded, since the boot here does not PUT a head (the code's does), so a restart before the
+   * next publish starts one more lineage (a fresh nonce) each time. */
+  restarts: number;
   writes: number;
   w: number;
   nonce: number;
@@ -68,6 +73,7 @@ export interface MConfig {
   bugs: Set<number>;
   writes: number;
   restores: number;
+  restarts: number;
   /** The CLI may abort (before the commit). */
   abort: boolean;
 }
@@ -83,10 +89,11 @@ const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T;
 
 function initial(cfg: MConfig): MSt {
   return {
-    s: { seq: 0, hist: [], logMin: 0, tl: [1, 0], row: { last: 0 }, committed: false, paused: false },
+    s: { seq: 0, hist: [], logMin: 0, intent: 0, tl: [1, 0], row: { last: 0 }, committed: false, paused: false },
     booted: false,
     cp: null,
     restores: cfg.restores,
+    restarts: cfg.restarts,
     writes: cfg.writes,
     w: 0,
     nonce: 0,
@@ -111,8 +118,9 @@ function boot(cfg: MConfig, st: MSt): boolean {
     st.s.committed = true;
     st.s.paused = false;
   }
-  // The lineage (slice 1's boot check, reduced): a head of another lineage, or past S's seq, starts a new one.
-  if (st.head && (!tlEq(st.head.tl, st.s.tl) || st.head.seq > st.s.seq)) st.s.tl = [Math.max(st.head.tl[0], st.s.tl[0]) + 1, ++st.nonce];
+  // The lineage (slice 1's boot check, reduced): a head of another lineage, or past what S's `pub_intent` covers (a
+  // restore rolled the intent back with the log), starts a new one.
+  if (st.head && (!tlEq(st.head.tl, st.s.tl) || st.head.seq > st.s.intent)) st.s.tl = [Math.max(st.head.tl[0], st.s.tl[0]) + 1, ++st.nonce];
   st.booted = true;
   return true;
 }
@@ -122,6 +130,7 @@ function publish(st: MSt): boolean {
   if (!publisherRuns(st) || !st.booted) return false;
   const h = st.head;
   if (h && tlEq(h.tl, st.s.tl) && h.seq === st.s.seq && h.marked === st.s.committed) return false;
+  st.s.intent = st.s.seq; // the intent first, then the PUT
   st.head = { tl: [...st.s.tl], seq: st.s.seq, marked: st.s.committed, rows: rowsAt(st.s.hist, st.s.seq) };
   return true;
 }
@@ -280,7 +289,7 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
     });
   }
   // A restart of global:main (eviction, a crash): the boot check again.
-  if (publisherRuns(st) && st.booted) tryStep("restart S", (n) => ((n.booted = false), true));
+  if (publisherRuns(st) && st.booted && st.restarts > 0) tryStep("restart S", (n) => ((n.booted = false), n.restarts--, true));
   return out;
 }
 
@@ -344,8 +353,8 @@ export function exploreMigrate(cfg: MConfig, maxMs: number): Result & { violatio
 // ------------------------------------------------------------------------------------------------ facets and seeds
 
 export const MIGRATE_FACETS: Record<string, Omit<MConfig, "name" | "bugs">> = {
-  /** The whole migration with writes around the pause, crashes at every step, the abort, and one restore of S. */
-  migrate: { writes: 2, restores: 1, abort: true },
+  /** The whole migration with writes around the pause, two crashes of S at any step, the abort, and one restore of S. */
+  migrate: { writes: 2, restores: 1, restarts: 2, abort: true },
 };
 export const MIGRATE_BUGS: Array<{ n: number; facet: string; breaks: MInv[]; what: string }> = [
   { n: 28, facet: "migrate", breaks: ["I5"], what: "D-73: a target acts on an unmarked head (it leaves push before the commit; an abort would not leave it as it was)" },

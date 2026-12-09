@@ -11,6 +11,7 @@ import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm,
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { defineSchema, defineShard, defineTable, mutation, query, v, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
+import { forgetVerifiedInIsolate } from "../src/shard.ts";
 import { HEAD_KEY, replicasTest, type Head, type Publisher } from "../src/replicated-publish.ts";
 import { resetPullHeads, STALENESS_MS } from "../src/replicated-pull.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
@@ -122,7 +123,8 @@ async function pushEnvironment(): Promise<string[]> {
   });
   await evictDurableObject(gm()).catch((e: unknown) => {
     if (!/not currently running/.test(String(e))) throw e;
-  }); // its memory (tables ensured, the publisher) went with the storage
+  }); // its memory (the publisher) went with the storage
+  forgetVerifiedInIsolate(gm().id.toString()); // and the isolate's "tables ensured" memo: the next boot creates them again
   let page: R2Objects | null = null;
   do {
     page = await env.EMBER_REPLICAS.list(page?.truncated ? { cursor: page.cursor } : {});
