@@ -19,7 +19,7 @@ describe("plugin schema: codegen = the Auth DO migration", () => {
     await auth.stub().stats(); // boots (migrates) the DO
     const tables = await runInDurableObject(env.AUTH.get(env.AUTH.idFromName("auth")), (_o, state) => {
       const out: Record<string, string[]> = {};
-      for (const r of state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).toArray()) {
+      for (const r of state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'sqlite_%'`).toArray()) {
         const name = String(r.name);
         out[name] = state.storage.sql.exec(`SELECT name FROM pragma_table_info(?)`, name).toArray().map((c) => String(c.name));
       }

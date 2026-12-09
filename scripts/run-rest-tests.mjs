@@ -12,7 +12,7 @@ import { DEDICATED_TEST_PACKAGES, readWorkspaces, ROOT } from "./ci-changes.mjs"
 // Unknown / new packages get DEFAULT_WEIGHT_S and are automatically included.
 const REST_WEIGHTS = {
   "@freecorps/ember-expo-updates": 90,
-  "@freecorps/ember-example-files-auth-jobs": 50,
+  "@freecorps/ember-example-files-auth-jobs": 38,
   "@freecorps/ember-client": 33,
   "@freecorps/ember-server": 28,
   "@freecorps/ember-agent": 26,

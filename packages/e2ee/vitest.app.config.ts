@@ -9,5 +9,5 @@ import { workerdSourceResolve } from "../../vitest.shared.mjs";
 export default defineConfig({
   ...workerdSourceResolve,
   plugins: [cloudflareTest({ wrangler: { configPath: "./test/workerd/wrangler.jsonc" } })],
-  test: { include: ["test/workerd/**/*.test.ts"], testTimeout: 60_000, hookTimeout: 60_000, fileParallelism: false },
+  test: { include: ["test/workerd/**/*.test.ts"], testTimeout: 60_000, hookTimeout: 60_000, fileParallelism: false, isolate: false },
 });

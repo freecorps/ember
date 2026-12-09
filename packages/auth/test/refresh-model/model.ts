@@ -382,6 +382,381 @@ export function canon(cfg: Config, s: St): string {
   return JSON.stringify([s.t, s.w, s.d, iso, colo, gs, s.g, s.sec]);
 }
 
+// ———————————————————————————————————————— fast canonical 64-bit hash & typed clone
+
+let _rh1 = 0;
+let _rh2 = 0;
+function rmix(x: number) {
+  _rh1 = Math.imul(_rh1 ^ x, 2654435761);
+  _rh2 = Math.imul(_rh2 ^ x, 1597334677);
+}
+function rmixStr(s: string) {
+  rmix(s.length);
+  for (let i = 0; i < s.length; i++) rmix(s.charCodeAt(i));
+}
+function rfinish(): [number, number] {
+  const a = _rh1;
+  const b = _rh2;
+  const h1 = (Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909)) >>> 0;
+  const h2 = (Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909)) >>> 0;
+  return [h1, h2];
+}
+function rmixCv(cv: Cv) {
+  rmix(cv.v);
+  rmix(cv.at);
+  rmix(cv.w === null ? -999 : cv.w);
+  rmix(cv.v1 === null ? -999 : cv.v1);
+  rmix(cv.at1);
+  rmix(cv.w1 === null ? -999 : cv.w1);
+  rmix(cv.v2 === null ? -999 : cv.v2);
+}
+function rmixGrant(g: Grant) {
+  rmixStr(g.sid);
+  rmix(g.slot);
+  rmixStr(g.th);
+  rmix(g.ep);
+  rmix(g.kr);
+  rmix(g.seq);
+  rmix(g.at);
+  rmix(g.conf);
+  rmix(g.iat);
+  rmix(g.exp);
+  rmix(g.cv);
+  rmix(g.ver);
+  rmix(g.uv);
+  rmix(g.org);
+  rmix(g.fr);
+  rmix(g.rg);
+  rmix(g.bad);
+  if (g.bd) {
+    rmix(1);
+    rmix(g.bd.ver);
+    rmix(g.bd.uv);
+    rmix(g.bd.exp);
+    rmix(g.bd.vis);
+    rmix(g.bd.era);
+  } else rmix(0);
+  rmix(g.sl === undefined ? -999 : g.sl);
+}
+function rmixPageResp(r: PageResp) {
+  rmix(1);
+  rmix(r.ep);
+  rmix(r.kr);
+  rmix(r.n);
+  rmix(r.closed);
+  rmix(r.head);
+  rmix(r.at);
+  rmix(r.floor);
+  if (r.sp) {
+    rmix(1);
+    rmix(r.sp[0]);
+    rmix(r.sp[1]);
+  } else rmix(0);
+  rmixCv(r.cv);
+  rmix(r.rows.length);
+  for (let i = 0; i < r.rows.length; i++) {
+    rmix(r.rows[i]![0]);
+    rmixStr(r.rows[i]![1]);
+  }
+  rmix(r.mac);
+}
+function rmixResp(r: Resp) {
+  if (r.kind === "p") rmixPageResp(r);
+  else if (r.kind === "f") {
+    rmix(2);
+    rmix(r.ep);
+    rmix(r.kr);
+    rmix(r.from);
+    rmix(r.to);
+    rmix(r.keys.length);
+    for (let i = 0; i < r.keys.length; i++) rmixStr(r.keys[i]!);
+    rmix(r.mac);
+  } else if (r.kind === "k") {
+    rmix(3);
+    rmix(r.kid);
+    rmix(r.ep);
+    rmix(r.kr);
+    rmix(r.seq);
+    rmix(r.at);
+    rmixPageResp(r.page);
+  } else if (r.kind === "kp") {
+    rmix(4);
+    rmix(r.kid);
+    rmix(r.ep);
+    rmix(r.kr);
+    rmix(r.seq);
+    rmix(r.at);
+    rmix(r.floor);
+  } else rmix(5);
+}
+function rmixIso(iso: Iso) {
+  if (iso.P) {
+    rmix(1);
+    const P = iso.P;
+    rmix(P.ep);
+    rmix(P.kr);
+    rmix(P.head);
+    rmix(P.at);
+    rmix(P.floor);
+    if (P.sp) {
+      rmix(1);
+      rmix(P.sp[0]);
+      rmix(P.sp[1]);
+    } else rmix(0);
+    rmixCv(P.cv);
+  } else rmix(0);
+  rmix(iso.pages.length);
+  for (let i = 0; i < iso.pages.length; i++) {
+    const c = iso.pages[i]!;
+    rmix(c.n);
+    rmix(c.closed);
+    rmix(c.at);
+    rmix(c.rows.length);
+    for (let j = 0; j < c.rows.length; j++) {
+      rmix(c.rows[j]![0]);
+      rmixStr(c.rows[j]![1]);
+    }
+  }
+  if (iso.filt) {
+    rmix(1);
+    rmix(iso.filt.from);
+    rmix(iso.filt.to);
+    rmix(iso.filt.keys.length);
+    for (let i = 0; i < iso.filt.keys.length; i++) rmixStr(iso.filt.keys[i]!);
+  } else rmix(0);
+  if (iso.key) {
+    rmix(1);
+    rmix(iso.key.kid);
+    rmix(iso.key.ep);
+    rmix(iso.key.seq);
+    rmix(iso.key.at);
+    rmix(iso.key.p0);
+    rmix(iso.key.seen);
+  } else rmix(0);
+  rmix(iso.q.length);
+  for (let i = 0; i < iso.q.length; i++) rmixResp(iso.q[i]!);
+}
+function hashSub<T>(fn: (x: T) => void, x: T): [number, number] {
+  const prev1 = _rh1;
+  const prev2 = _rh2;
+  _rh1 = 0xdeadbeef;
+  _rh2 = 0x41c6ce57;
+  fn(x);
+  const res = rfinish();
+  _rh1 = prev1;
+  _rh2 = prev2;
+  return res;
+}
+function mixUnordered<T>(items: T[], fn: (x: T) => void) {
+  const n = items.length;
+  rmix(n);
+  if (n === 0) return;
+  if (n === 1) {
+    const [a, b] = hashSub(fn, items[0]!);
+    rmix(a);
+    rmix(b);
+    return;
+  }
+  const hs: Array<[number, number]> = new Array(n);
+  for (let i = 0; i < n; i++) hs[i] = hashSub(fn, items[i]!);
+  hs.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  for (let i = 0; i < n; i++) {
+    rmix(hs[i]![0]);
+    rmix(hs[i]![1]);
+  }
+}
+const OP_ID: Record<OpKind, number> = { signOut: 1, userUpdate: 2, org: 3, signIn: 4 };
+
+/** Streaming 64-bit canonical hash of `St`, matching `canon(cfg, s)` equivalence classes without JSON allocation. */
+export function hashState(cfg: Config, s: St, sameSkew: boolean): [number, number] {
+  _rh1 = 0xdeadbeef;
+  _rh2 = 0x41c6ce57;
+  rmix(s.t);
+  rmix(s.w);
+  const sec = s.sec;
+  if (sec) {
+    rmix(99);
+    rmix(sec.gens.length);
+    for (let i = 0; i < sec.gens.length; i++) rmix(sec.gens[i]!);
+    if (sec.kr) {
+      rmix(1);
+      rmix(sec.kr.w);
+      rmix(sec.kr.prev);
+    } else rmix(0);
+    rmix(sec.jw);
+    rmix(sec.ph);
+    rmix(sec.n);
+    rmix(sec.rot);
+    return rfinish();
+  }
+  const d = s.d;
+  rmix(d.ss.length);
+  for (let i = 0; i < d.ss.length; i++) {
+    const x = d.ss[i];
+    if (x) {
+      rmix(1);
+      rmixStr(x.id);
+      rmix(x.ver);
+      rmix(x.exp);
+      rmix(x.org);
+      rmix(x.sl === undefined ? -999 : x.sl);
+    } else rmix(0);
+  }
+  rmix(d.gen.length);
+  for (let i = 0; i < d.gen.length; i++) rmix(d.gen[i]!);
+  rmix(d.uv);
+  rmix(d.rows.length);
+  for (let i = 0; i < d.rows.length; i++) {
+    const r = d.rows[i]!;
+    rmix(r.s);
+    rmixStr(r.k);
+    rmix(r.at);
+    rmix(r.c);
+  }
+  rmix(d.head);
+  rmix(d.floor);
+  if (d.sp) {
+    rmix(1);
+    rmix(d.sp.from);
+    rmix(d.sp.keys.length);
+    for (let i = 0; i < d.sp.keys.length; i++) {
+      rmixStr(d.sp.keys[i]![0]);
+      rmix(d.sp.keys[i]![1]);
+    }
+    rmix(d.sp.folded.length);
+    for (let i = 0; i < d.sp.folded.length; i++) {
+      rmix(d.sp.folded[i]![0]);
+      rmix(d.sp.folded[i]![1]);
+    }
+  } else rmix(0);
+  rmix(d.ep);
+  rmix(d.mode);
+  rmix(d.trig);
+  rmix(d.zombie);
+  rmix(d.keys.length);
+  for (let i = 0; i < d.keys.length; i++) {
+    rmix(d.keys[i]![0]);
+    rmix(d.keys[i]![1]);
+  }
+  rmix(d.nk);
+  rmix(d.kr);
+  rmixCv(d.cv);
+  if (d.tx) {
+    rmix(1);
+    rmix(d.tx.h);
+    rmix(d.tx.t);
+    rmix(OP_ID[d.tx.op]);
+    rmix(d.tx.slot);
+    rmix(d.tx.seqs.length);
+    for (let i = 0; i < d.tx.seqs.length; i++) rmix(d.tx.seqs[i]!);
+  } else rmix(0);
+  if (d.tk) {
+    rmix(1);
+    rmix(d.tk.slot);
+    rmixStr(d.tk.sid);
+    rmix(d.tk.fresh);
+    rmix(d.tk.h0);
+    rmix(d.tk.at0);
+    rmix(d.tk.ph);
+    if (d.tk.b) {
+      rmix(1);
+      const b = d.tk.b;
+      rmix(b.ver);
+      rmix(b.uv);
+      rmix(b.org);
+      rmix(b.exp);
+      rmix(b.cv);
+      rmix(b.jiat);
+      rmix(b.sl === undefined ? -999 : b.sl);
+    } else rmix(0);
+  } else rmix(0);
+  rmix(d.held.length);
+  for (let i = 0; i < d.held.length; i++) rmixGrant(d.held[i]!);
+  rmix(d.vis === undefined ? -999 : d.vis);
+  rmix(d.off === undefined ? -999 : d.off);
+  rmix(d.bep === undefined ? -999 : d.bep);
+  if (sameSkew) mixUnordered(s.iso, rmixIso);
+  else {
+    rmix(s.iso.length);
+    for (let i = 0; i < s.iso.length; i++) rmixIso(s.iso[i]!);
+  }
+  mixUnordered(s.colo, rmixResp);
+  mixUnordered(s.gs, rmixGrant);
+  const g = s.g;
+  rmix(g.reg);
+  rmix(g.regEnds.length);
+  for (let i = 0; i < g.regEnds.length; i++) {
+    rmix(g.regEnds[i]![0]);
+    rmix(g.regEnds[i]![1]);
+  }
+  const shKeys = Object.keys(g.sh);
+  rmix(shKeys.length);
+  for (let i = 0; i < shKeys.length; i++) {
+    const k = shKeys[i]!;
+    rmixStr(k);
+    const arr = g.sh[k]!;
+    rmix(arr.length);
+    for (let j = 0; j < arr.length; j++) {
+      rmix(arr[j]![0]);
+      rmix(arr[j]![1]);
+    }
+  }
+  rmix(g.uh.length);
+  for (let i = 0; i < g.uh.length; i++) {
+    rmix(g.uh[i]![0]);
+    rmix(g.uh[i]![1]);
+  }
+  rmix(g.log.length);
+  for (let i = 0; i < g.log.length; i++) {
+    rmix(g.log[i]![0]);
+    rmixStr(g.log[i]![1]);
+    rmix(g.log[i]![2]);
+  }
+  rmix(g.floors);
+  rmix(g.kEnds.length);
+  for (let i = 0; i < g.kEnds.length; i++) {
+    rmix(g.kEnds[i]![0]);
+    rmix(g.kEnds[i]![1]);
+  }
+  rmix(g.fault);
+  rmix(g.pend8.length);
+  for (let i = 0; i < g.pend8.length; i++) rmix(g.pend8[i]!);
+  rmix(g.rev);
+  if (g.sx) {
+    rmix(1);
+    const sxKeys = Object.keys(g.sx);
+    rmix(sxKeys.length);
+    for (let i = 0; i < sxKeys.length; i++) {
+      const k = sxKeys[i]!;
+      rmixStr(k);
+      const arr = g.sx[k]!;
+      rmix(arr.length);
+      for (let j = 0; j < arr.length; j++) {
+        rmix(arr[j]![0]);
+        rmix(arr[j]![1]);
+        rmix(arr[j]![2]);
+      }
+    }
+  } else rmix(0);
+  if (g.vh) {
+    rmix(1);
+    rmix(g.vh.length);
+    for (let i = 0; i < g.vh.length; i++) {
+      rmix(g.vh[i]![0]);
+      rmix(g.vh[i]![1]);
+      rmix(g.vh[i]![2]);
+    }
+  } else rmix(0);
+  rmix(g.era === undefined ? -999 : g.era);
+  if (g.cvh) {
+    rmix(1);
+    rmix(g.cvh.length);
+    for (let i = 0; i < g.cvh.length; i++) rmixCv(g.cvh[i]!);
+  } else rmix(0);
+  void cfg;
+  return rfinish();
+}
+
 // ———————————————————————————————————————— the DO
 
 function safePoint(cfg: Config, d: DOS, t: number): { h: number; at: number } {
@@ -1024,21 +1399,139 @@ function mustServe(cfg: Config, s: St, i: number, g: Grant): boolean {
 // ———————————————————————————————————————— steps
 
 type Next = [string, St];
-const clone = (s: St): St => structuredClone(s);
+function cloneRecord<T>(rec: Record<string, T[]>): Record<string, T[]> {
+  const out: Record<string, T[]> = {};
+  for (const k in rec) out[k] = rec[k]!.slice();
+  return out;
+}
+function clone(s: St): St {
+  const d = s.d;
+  const g = s.g;
+  const d2: DOS = {
+    ss: d.ss.map((x) => (x ? { ...x } : null)),
+    gen: d.gen.slice(),
+    uv: d.uv,
+    rows: d.rows.map((r) => ({ s: r.s, k: r.k, at: r.at, c: r.c })),
+    head: d.head,
+    floor: d.floor,
+    sp: d.sp ? { from: d.sp.from, keys: d.sp.keys.slice(), folded: d.sp.folded.slice() } : null,
+    ep: d.ep,
+    mode: d.mode,
+    trig: d.trig,
+    zombie: d.zombie,
+    keys: d.keys.map((k): [number, number] => [k[0], k[1]]),
+    nk: d.nk,
+    kr: d.kr,
+    cv: { ...d.cv },
+    tx: d.tx ? { h: d.tx.h, t: d.tx.t, op: d.tx.op, slot: d.tx.slot, seqs: d.tx.seqs.slice() } : null,
+    tk: d.tk ? { slot: d.tk.slot, sid: d.tk.sid, fresh: d.tk.fresh, h0: d.tk.h0, at0: d.tk.at0, ph: d.tk.ph, b: d.tk.b ? { ...d.tk.b } : null } : null,
+    held: d.held.map((x) => ({ ...x })),
+  };
+  if (d.vis !== undefined) d2.vis = d.vis;
+  if (d.off !== undefined) d2.off = d.off;
+  if (d.bep !== undefined) d2.bep = d.bep;
+  const iso2: Iso[] = new Array(s.iso.length);
+  for (let i = 0; i < s.iso.length; i++) {
+    const x = s.iso[i]!;
+    iso2[i] = {
+      P: x.P ? { ep: x.P.ep, kr: x.P.kr, head: x.P.head, at: x.P.at, floor: x.P.floor, sp: x.P.sp, cv: x.P.cv } : null,
+      pages: x.pages.slice(),
+      filt: x.filt,
+      key: x.key ? { kid: x.key.kid, ep: x.key.ep, seq: x.key.seq, at: x.key.at, p0: x.key.p0, seen: x.key.seen } : null,
+      q: x.q.slice(),
+    };
+  }
+  const gs2: Grant[] = new Array(s.gs.length);
+  for (let i = 0; i < s.gs.length; i++) gs2[i] = { ...s.gs[i]! };
+  const g2: Ghost = {
+    reg: g.reg,
+    regEnds: g.regEnds.slice(),
+    sh: cloneRecord(g.sh),
+    uh: g.uh.slice(),
+    log: g.log.slice(),
+    floors: g.floors,
+    kEnds: g.kEnds.slice(),
+    fault: g.fault,
+    pend8: g.pend8.slice(),
+    rev: g.rev,
+  };
+  if (g.sx) g2.sx = cloneRecord(g.sx);
+  if (g.vh) g2.vh = g.vh.slice();
+  if (g.era !== undefined) g2.era = g.era;
+  if (g.cvh) g2.cvh = g.cvh.slice();
+  return { t: s.t, w: s.w, d: d2, iso: iso2, colo: s.colo.slice(), gs: gs2, g: g2, sec: null };
+}
 
+function cmpStr(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+function eqGrant(a: Grant, b: Grant): boolean {
+  if (
+    a.at !== b.at ||
+    a.seq !== b.seq ||
+    a.conf !== b.conf ||
+    a.iat !== b.iat ||
+    a.exp !== b.exp ||
+    a.ep !== b.ep ||
+    a.kr !== b.kr ||
+    a.cv !== b.cv ||
+    a.ver !== b.ver ||
+    a.uv !== b.uv ||
+    a.org !== b.org ||
+    a.fr !== b.fr ||
+    a.rg !== b.rg ||
+    a.bad !== b.bad ||
+    a.slot !== b.slot ||
+    a.sl !== b.sl ||
+    a.sid !== b.sid ||
+    a.th !== b.th
+  )
+    return false;
+  const ab = a.bd;
+  const bb = b.bd;
+  if (ab === bb) return true;
+  if (!ab || !bb) return false;
+  return ab.ver === bb.ver && ab.uv === bb.uv && ab.exp === bb.exp && ab.vis === bb.vis && ab.era === bb.era;
+}
 /**
  * By `at` (the DO time the grant's snapshot was established at), then `seq`, then the rest (a total order). Not issue
  * order: a Worker-derived grant carries its snapshot's `at`, which can be older than a grant the DO issued earlier.
  */
-const byAge = (a: Grant, b: Grant) => a.at - b.at || a.seq - b.seq || (JSON.stringify(a) < JSON.stringify(b) ? -1 : JSON.stringify(a) > JSON.stringify(b) ? 1 : 0);
+function byAge(a: Grant, b: Grant): number {
+  let c =
+    a.at - b.at ||
+    a.seq - b.seq ||
+    cmpStr(a.sid, b.sid) ||
+    a.slot - b.slot ||
+    cmpStr(a.th, b.th) ||
+    a.ep - b.ep ||
+    a.kr - b.kr ||
+    a.conf - b.conf ||
+    a.iat - b.iat ||
+    a.exp - b.exp ||
+    a.cv - b.cv ||
+    a.ver - b.ver ||
+    a.uv - b.uv ||
+    a.org - b.org ||
+    a.fr - b.fr ||
+    a.rg - b.rg ||
+    a.bad - b.bad ||
+    (a.sl ?? -999) - (b.sl ?? -999);
+  if (c !== 0) return c;
+  const ab = a.bd;
+  const bb = b.bd;
+  if (ab === bb) return 0;
+  if (!ab) return -1;
+  if (!bb) return 1;
+  return ab.ver - bb.ver || ab.uv - bb.uv || ab.exp - bb.exp || ab.vis - bb.vis || ab.era - bb.era;
+}
 /**
  * Adds `g` to `list` (a set: no duplicate), then caps `g`'s session at `maxGrants` (≥ 2): over it, the second oldest
  * goes, so the oldest and the newest stay. The order is the grants' own (`byAge`), never the array's, so the canonical
  * form (grants sorted) loses nothing the cap reads.
  */
 function capGrants(cfg: Config, list: Grant[], g: Grant) {
-  const j = JSON.stringify(g);
-  if (list.some((x) => JSON.stringify(x) === j)) return;
+  for (let i = 0; i < list.length; i++) if (eqGrant(list[i]!, g)) return;
   list.push(g);
   const max = cfg.maxGrants ?? 3;
   if (max < 2) throw new Error("maxGrants keeps the oldest and the newest grant: at least 2");
@@ -1319,9 +1812,9 @@ export function successors(cfg: Config, s0: St): Next[] {
           step(label, (s) => {
             const x = serving(s.d) ? r() : { kind: "off" as const };
             if (!x) return false;
-            if (on(cfg, "async")) s.iso[i]!.q.push(structuredClone(x));
+            if (on(cfg, "async")) s.iso[i]!.q.push(x);
             else {
-              adopt(cfg, s, i, structuredClone(x), now);
+              adopt(cfg, s, i, x, now);
               if (on(cfg, "colo") && x.kind !== "off" && x.kind !== "k" && x.kind !== "kp") putColo(s, x);
             }
           });
@@ -1367,9 +1860,39 @@ export function successors(cfg: Config, s0: St): Next[] {
   return out;
 }
 
+function eqCv(a: Cv, b: Cv): boolean {
+  return a === b || (a.v === b.v && a.at === b.at && a.w === b.w && a.v1 === b.v1 && a.at1 === b.at1 && a.w1 === b.w1 && a.v2 === b.v2);
+}
+function eqPageResp(a: PageResp, b: PageResp): boolean {
+  if (a === b) return true;
+  if (a.ep !== b.ep || a.kr !== b.kr || a.n !== b.n || a.closed !== b.closed || a.head !== b.head || a.at !== b.at || a.floor !== b.floor || a.mac !== b.mac) return false;
+  if ((a.sp === null) !== (b.sp === null) || (a.sp && b.sp && (a.sp[0] !== b.sp[0] || a.sp[1] !== b.sp[1]))) return false;
+  if (!eqCv(a.cv, b.cv) || a.rows.length !== b.rows.length) return false;
+  for (let i = 0; i < a.rows.length; i++) if (a.rows[i]![0] !== b.rows[i]![0] || a.rows[i]![1] !== b.rows[i]![1]) return false;
+  return true;
+}
+function eqResp(a: Resp, b: Resp): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "p") return eqPageResp(a, b as PageResp);
+  if (a.kind === "f") {
+    const bf = b as FilterResp;
+    if (a.ep !== bf.ep || a.kr !== bf.kr || a.from !== bf.from || a.to !== bf.to || a.mac !== bf.mac || a.keys.length !== bf.keys.length) return false;
+    for (let i = 0; i < a.keys.length; i++) if (a.keys[i] !== bf.keys[i]) return false;
+    return true;
+  }
+  if (a.kind === "k") {
+    const bk = b as KeyResp;
+    return a.kid === bk.kid && a.ep === bk.ep && a.kr === bk.kr && a.seq === bk.seq && a.at === bk.at && eqPageResp(a.page, bk.page);
+  }
+  if (a.kind === "kp") {
+    const bkp = b as KeyPoint;
+    return a.kid === bkp.kid && a.ep === bkp.ep && a.kr === bkp.kr && a.seq === bkp.seq && a.at === bkp.at && a.floor === bkp.floor;
+  }
+  return true;
+}
 function putColo(s: St, r: Resp) {
-  const j = JSON.stringify(r);
-  if (s.colo.some((c) => JSON.stringify(c) === j)) return;
+  for (let i = 0; i < s.colo.length; i++) if (eqResp(s.colo[i]!, r)) return;
   s.colo.push(r);
   if (s.colo.length > 3) s.colo.shift();
 }
@@ -1395,9 +1918,10 @@ function secretSteps(cfg: Config, s0: St): Next[] {
   const out: Next[] = [];
   const x0 = s0.sec!;
   const step = (label: string, f: (x: Sec) => void) => {
-    const s = structuredClone(s0);
-    f(s.sec!);
-    const x = s.sec!;
+    const sec: Sec = { gens: x0.gens.slice(), kr: x0.kr ? { w: x0.kr.w, prev: x0.kr.prev } : null, jw: x0.jw, ph: x0.ph, n: x0.n, rot: x0.rot };
+    const s: St = { t: s0.t, w: s0.w, d: s0.d, iso: s0.iso, colo: s0.colo, gs: s0.gs, g: s0.g, sec };
+    f(sec);
+    const x = sec;
     if (x.kr && !x.gens.includes(x.kr.w) && !x.gens.includes(x.kr.prev)) throw Object.assign(new Violation("I15", `Kr wrapped under ${x.kr.w} (prev ${x.kr.prev}), bound ${x.gens.join(",")}`), { label });
     out.push([label, s]);
   };

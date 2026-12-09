@@ -173,7 +173,192 @@ const name = (h: number) => (h === A ? "A" : "B");
 const reqId = (h: number, n: number) => (h + 1) * 10 + n; // A: 11.., B: 21..
 const swapId = (x: number) => (x >= 20 ? x - 10 : x >= 10 ? x + 10 : x);
 const swapOwn = (o: number) => (o === 0 ? 0 : swapId(Math.floor(o / 10)) * 10 + (o % 10));
-const clone = (s: State): State => JSON.parse(JSON.stringify(s)) as State;
+const MSG_TYPES: readonly MsgT[] = ["reserve", "grant", "conflict", "confirm", "cancel", "release", "query", "held", "free"];
+const MSG_ID: Record<MsgT, number> = { reserve: 0, grant: 1, conflict: 2, confirm: 3, cancel: 4, release: 5, query: 6, held: 7, free: 8 };
+const GRANT_CHARS: readonly ("g" | "f" | "u")[] = ["g", "f", "u"];
+const GRANT_ID: Record<"g" | "f" | "u", number> = { g: 0, f: 1, u: 2 };
+const UNDEF16 = 0xffff;
+const idRename = (l: string) => l;
+
+function cloneHome(h: Home): Home {
+  return {
+    row: h.row,
+    ph: h.ph,
+    r: h.r,
+    b: h.b,
+    att: h.att,
+    tries: h.tries,
+    creates: h.creates,
+    reuse: h.reuse,
+    bumped: h.bumped,
+    grants: h.grants.slice(),
+    outbox: h.outbox.slice(),
+    own: h.own,
+    rowOwn: h.rowOwn,
+    runs: h.runs,
+    s0: h.s0,
+  };
+}
+function clone(s: State): State {
+  const d = s.dir;
+  return {
+    dir: { st: d.st, home: d.home, req: d.req, ver: d.ver, disputed: d.disputed, seen: d.seen.slice(), owner: d.owner, seenAt: d.seenAt.slice() },
+    homes: [cloneHome(s.homes[0]), cloneHome(s.homes[1])],
+    net: s.net.slice(),
+    losses: s.losses,
+    dups: s.dups,
+    crashes: s.crashes,
+    now: s.now,
+  };
+}
+function cmpMsg(a: Msg, b: Msg): number {
+  return (
+    MSG_ID[a.t] - MSG_ID[b.t] ||
+    a.h - b.h ||
+    a.r - b.r ||
+    a.b - b.b ||
+    (a.o ?? -1) - (b.o ?? -1) ||
+    (a.s ?? -1) - (b.s ?? -1)
+  );
+}
+function cmpGrant(a: [number, "g" | "f" | "u"], b: [number, "g" | "f" | "u"]): number {
+  return a[0] - b[0] || GRANT_ID[a[1]] - GRANT_ID[b[1]];
+}
+function cmpBytes(a: Uint8Array, b: Uint8Array): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i]! !== b[i]!) return a[i]! - b[i]!;
+  return a.length - b.length;
+}
+const _encBuf = new Uint8Array(2048);
+function encodeState(s: State): Uint8Array {
+  let p = 0;
+  const u8 = (v: number) => {
+    _encBuf[p++] = v & 0xff;
+  };
+  const u16 = (v: number) => {
+    _encBuf[p++] = (v >>> 8) & 0xff;
+    _encBuf[p++] = v & 0xff;
+  };
+  const writeMsgs = (msgs: Msg[]) => {
+    const n = msgs.length;
+    u8(n);
+    if (n === 0) return;
+    const arr = n === 1 ? msgs : msgs.slice().sort(cmpMsg);
+    for (let i = 0; i < n; i++) {
+      const m = arr[i]!;
+      u8((MSG_ID[m.t] << 1) | (m.h & 1));
+      u16(m.r);
+      u16(m.b);
+      u16(m.o === undefined ? UNDEF16 : m.o);
+      u8(m.s === undefined ? 0xff : m.s);
+    }
+  };
+  const d = s.dir;
+  u8((d.st << 2) | (d.home << 1) | (d.disputed ? 1 : 0));
+  u16(d.req);
+  u16(d.ver);
+  u16(d.owner);
+  u8(d.seen.length);
+  for (let i = 0; i < d.seen.length; i++) u16(d.seen[i]!);
+  u8(d.seenAt.length);
+  for (let i = 0; i < d.seenAt.length; i++) u8(d.seenAt[i]!);
+  for (let hi = 0; hi < 2; hi++) {
+    const h = s.homes[hi]!;
+    u16(h.row);
+    u8((h.ph << 1) | (h.bumped ? 1 : 0));
+    u16(h.r);
+    u16(h.b);
+    u8(h.att);
+    u8(h.tries);
+    u8(h.creates);
+    u8(h.reuse);
+    u16(h.own);
+    u16(h.rowOwn);
+    u8(h.runs);
+    u8(h.ph === 1 ? h.s0 : 0);
+    const gl = h.grants.length;
+    u8(gl);
+    if (gl > 0) {
+      const gs = gl === 1 ? h.grants : h.grants.slice().sort(cmpGrant);
+      for (let i = 0; i < gl; i++) {
+        u16(gs[i]![0]);
+        u8(GRANT_ID[gs[i]![1]]);
+      }
+    }
+    writeMsgs(h.outbox);
+  }
+  writeMsgs(s.net);
+  u8(s.losses);
+  u8(s.dups);
+  u8(s.crashes);
+  u8(s.now);
+  return _encBuf.slice(0, p);
+}
+function decodeState(b: Uint8Array): State {
+  let p = 0;
+  const r8 = () => b[p++]!;
+  const r16 = () => (b[p++]! << 8) | b[p++]!;
+  const readMsgs = (): Msg[] => {
+    const n = r8();
+    const out: Msg[] = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const th = r8();
+      const t = MSG_TYPES[th >>> 1]!;
+      const h = th & 1;
+      const r = r16();
+      const bv = r16();
+      const ov = r16();
+      const sv = r8();
+      const m: Msg = { t, h, r, b: bv };
+      if (ov !== UNDEF16) m.o = ov;
+      if (sv !== 0xff) m.s = sv;
+      out[i] = m;
+    }
+    return out;
+  };
+  const df = r8();
+  const st = (df >>> 2) as 0 | 1 | 2;
+  const dHome = (df >>> 1) & 1;
+  const disputed = (df & 1) !== 0;
+  const req = r16();
+  const ver = r16();
+  const owner = r16();
+  const sl = r8();
+  const seen: number[] = new Array(sl);
+  for (let i = 0; i < sl; i++) seen[i] = r16();
+  const sal = r8();
+  const seenAt: number[] = new Array(sal);
+  for (let i = 0; i < sal; i++) seenAt[i] = r8();
+  const readHome = (): Home => {
+    const row = r16();
+    const pb = r8();
+    const ph = (pb >>> 1) as Ph;
+    const bumped = (pb & 1) !== 0;
+    const r = r16();
+    const bv = r16();
+    const att = r8();
+    const tries = r8();
+    const creates = r8();
+    const reuse = r8();
+    const own = r16();
+    const rowOwn = r16();
+    const runs = r8();
+    const s0 = r8();
+    const gl = r8();
+    const grants: Array<[number, "g" | "f" | "u"]> = new Array(gl);
+    for (let i = 0; i < gl; i++) grants[i] = [r16(), GRANT_CHARS[r8()]!];
+    const outbox = readMsgs();
+    return { row, ph, r, b: bv, att, tries, creates, reuse, bumped, grants, outbox, own, rowOwn, runs, s0 };
+  };
+  const h0 = readHome();
+  const h1 = readHome();
+  const net = readMsgs();
+  const losses = r8();
+  const dups = r8();
+  const crashes = r8();
+  const now = r8();
+  return { dir: { st, home: dHome, req, ver, disputed, seen, owner, seenAt }, homes: [h0, h1], net, losses, dups, crashes, now };
+}
 const grantOf = (h: Home, r: number) => h.grants.find(([x]) => x === r)?.[1];
 const setGrant = (h: Home, r: number, g: "g" | "f" | "u") => {
   const i = h.grants.findIndex(([x]) => x === r);
@@ -518,16 +703,6 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
   const quiescent = (s: State) =>
     s.net.length === 0 && s.homes.every((h) => h.outbox.length === 0 && h.ph === 0) && s.dir.st !== 1 && !s.dir.disputed;
 
-  const norm = (s: State): State => ({
-    ...s,
-    net: [...s.net].sort((x, y) => msgKey(x).localeCompare(msgKey(y))),
-    homes: s.homes.map((h) => ({
-      ...h,
-      s0: h.ph === 1 ? h.s0 : 0, // read only by a re-send while reserving: elsewhere it carries no behaviour
-      grants: [...h.grants].sort((x, y) => x[0] - y[0] || x[1].localeCompare(y[1])),
-      outbox: [...h.outbox].sort((x, y) => msgKey(x).localeCompare(msgKey(y))),
-    })) as [Home, Home],
-  });
   const swap = (s: State): State => {
     const sm = (m: Msg): Msg => ({ ...m, h: 1 - m.h, r: swapId(m.r), b: swapId(m.b), ...(m.o !== undefined ? { o: swapOwn(m.o) } : {}) });
     const sh = (h: Home): Home => ({ ...h, row: swapId(h.row), r: swapId(h.r), b: swapId(h.b), own: swapOwn(h.own), rowOwn: swapOwn(h.rowOwn), grants: h.grants.map(([r, g]) => [swapId(r), g] as [number, "g" | "f" | "u"]), outbox: h.outbox.map(sm) });
@@ -542,12 +717,11 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
       net: s.net.map(sm),
     };
   };
-  const enc = new TextEncoder();
   const canonical = (s: State) => {
-    const a = JSON.stringify(norm(s));
-    if (!symmetric) return { bytes: enc.encode(a), rename: (l: string) => l };
-    const b = JSON.stringify(norm(swap(s)));
-    return { bytes: enc.encode(a <= b ? a : b), rename: (l: string) => l };
+    const a = encodeState(s);
+    if (!symmetric) return { bytes: a, rename: idRename };
+    const b = encodeState(swap(s));
+    return { bytes: cmpBytes(a, b) <= 0 ? a : b, rename: idRename };
   };
 
   const home0 = (): Home => ({ row: 0, ph: 0, r: 0, b: 0, att: 0, tries: 0, creates: 0, reuse: 0, bumped: false, grants: [], outbox: [], own: 0, rowOwn: 0, runs: 0, s0: 0 });
@@ -556,7 +730,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
     initial: () => [{ dir: { st: 0, home: 0, req: 0, ver: 0, disputed: false, seen: [], owner: 0, seenAt: [] }, homes: [home0(), home0()], net: [], losses: 0, dups: 0, crashes: 0, now: 0 }],
     steps,
     canonical,
-    decode: (b) => JSON.parse(new TextDecoder().decode(b)) as State,
+    decode: decodeState,
     show: (s) => {
       const d = s.dir.st === 0 ? "none" : `${s.dir.st === 1 ? "pending" : "active"}(${name(s.dir.home)} r${s.dir.req} b${s.dir.ver} owner ${s.dir.owner}${s.dir.disputed ? " disputed" : ""})`;
       const h = (x: Home, i: number) => `${name(i)}{row ${x.row ? `b${x.row}` : "-"} ph ${["idle", "reserving", "granted", "conflicted"][x.ph]} r${x.r} grants ${x.grants.map(([r, g]) => `r${r}:${g}`).join(",") || "-"} outbox ${x.outbox.map((m) => `${m.t}r${m.r}b${m.b}`).join(",") || "-"}}`;

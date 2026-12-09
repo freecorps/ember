@@ -5,7 +5,22 @@ import { fileURLToPath } from "node:url";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { buildSync } from "esbuild";
 import { defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../vitest.shared.mjs";
+import { weightedShardSequencer, workerdSourceResolve } from "../../vitest.shared.mjs";
+
+// Recorded durations (seconds) for the heaviest workerd auth tests so `--shard=1/2` / `2/2` stay balanced.
+const AUTH_WEIGHTS: Record<string, number> = {
+  "test/refresh-spill.test.ts": 10.5,
+  "test/get-session-disabled.test.ts": 7,
+  "test/refresh-live-count.test.ts": 5,
+  "test/directory.test.ts": 4,
+  "test/refresh-worker.test.ts": 3.5,
+  "test/refresh-feed.test.ts": 3,
+  "test/adapter.test.ts": 3,
+  "test/refresh-grant.test.ts": 2.8,
+  "test/rate-limit.test.ts": 2,
+  "test/flows.test.ts": 1.5,
+  "test/refresh-keys.test.ts": 1.5,
+};
 
 /**
  * samlify (the sso plugin's SAML library) is CommonJS, and the test runner's module fallback resolves its bare
@@ -46,6 +61,8 @@ export default defineConfig({
     testTimeout: 60_000,
     hookTimeout: 60_000,
     fileParallelism: false,
+    isolate: false,
+    sequence: { sequencer: weightedShardSequencer(AUTH_WEIGHTS, 0.5) },
     projects: [
       {
         extends: true,

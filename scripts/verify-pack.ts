@@ -15,7 +15,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pack, stage } from "./release.ts";
 
@@ -73,8 +73,19 @@ function runAsync(cmd: string, argv: string[], cwd = app, expectFail = false): P
 // Through the bin link npm created (proves the package.json "bin" entry survives packing).
 const EMBER_BIN = () => join(app, "node_modules/.bin/ember");
 const ember = (...a: string[]) => run(NODE, [EMBER_BIN(), ...a]);
-const tsc = (project: string, expectFail = false) => run(NODE, [join(app, "node_modules/typescript/bin/tsc"), "--noEmit", "-p", project], app, expectFail);
 const tscAsync = (project: string, expectFail = false) => runAsync(NODE, [join(app, "node_modules/typescript/bin/tsc"), "--noEmit", "-p", project], app, expectFail);
+
+async function runPool(tasks: Array<() => Promise<void>>, concurrency = Math.min(4, Math.max(2, availableParallelism()))) {
+  let i = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, tasks.length) }, async () => {
+      while (i < tasks.length) {
+        const fn = tasks[i++]!;
+        await fn();
+      }
+    }),
+  );
+}
 
 const CONSUMER = `import { EmberClient } from "@freecorps/ember-client";
 import { useSmoothText } from "@freecorps/ember-agent/react";
@@ -211,20 +222,21 @@ try {
   await step("npm install tarballs (+ typescript, react, @types/react, @types/node)", () => {
     run("npm", ["install", "--no-audit", "--no-fund", "--prefer-offline", "--loglevel=error", ...packed.map((p) => p.tarball), `typescript@${ts}`, "react@19", "@types/react@19", "@types/node@22"]);
   });
-  await step("ember --help on plain node", () => {
-    const out = ember("--help");
-    if (!out.includes("ember <command>")) throw new Error(out);
-  });
-  await step("npx @freecorps/ember-cli --help (the documented entry point; single bin)", () => {
-    const out = run("npx", ["--offline", "@freecorps/ember-cli", "--help"]);
-    if (!out.includes("ember <command>")) throw new Error(out);
-  });
+  await Promise.all([
+    step("ember --help on plain node", async () => {
+      const out = await runAsync(NODE, [EMBER_BIN(), "--help"]);
+      if (!out.includes("ember <command>")) throw new Error(out);
+    }),
+    step("npx @freecorps/ember-cli --help (the documented entry point; single bin)", async () => {
+      const out = await runAsync("npx", ["--offline", "@freecorps/ember-cli", "--help"]);
+      if (!out.includes("ember <command>")) throw new Error(out);
+    }),
+  ]);
   await step("ember init", () => void ember("init", "--project", "verify-app"));
   await step("ember codegen", () => {
     ember("codegen");
     if (!existsSync(join(app, "ember/_generated/api.d.ts")) && !existsSync(join(app, "ember/_generated/api.ts"))) throw new Error("no ember/_generated/api");
   });
-  await step("tsc --noEmit (sample app, ember/tsconfig.json)", () => void tsc("ember/tsconfig.json"));
   mkdirSync(join(app, "src"), { recursive: true });
   writeFileSync(join(app, "src/consumer.ts"), CONSUMER);
   writeFileSync(join(app, "src/consumer-error.ts"), CONSUMER_ERR);
@@ -233,18 +245,19 @@ try {
   writeFileSync(join(app, "tsconfig.bundler.json"), tsconfig(bundler, ["src/consumer.ts"]));
   writeFileSync(join(app, "tsconfig.error.json"), tsconfig(bundler, ["src/consumer-error.ts"]));
   writeFileSync(join(app, "tsconfig.nodenext.json"), tsconfig({ module: "NodeNext", moduleResolution: "NodeNext", types: ["node"] }, ["src/nodenext.ts"]));
-  await Promise.all([
-    step("types: server + client + react + agent/react + presence/react + flags/react + dashboard-sdk + generated api (bundler, skipLibCheck off)", () => tscAsync("tsconfig.bundler.json").then(() => undefined)),
-    step("types: a wrong arg type is rejected (types are not any)", async () => {
-      const out = await tscAsync("tsconfig.error.json", true);
-      if (!/TS2322|TS2345|TS2769/.test(out)) throw new Error(`unexpected tsc output:\n${out}`);
-    }),
-    step("types: values + server(/testing) + client + e2ee (NodeNext)", () => tscAsync("tsconfig.nodenext.json").then(() => undefined)),
-  ]);
-  await step("client subpaths on node: /multitab and /files, and the modules the client loads with import()", () => {
-    run(NODE, [
-      "--input-type=module",
-      "-e",
+  const nodeCheck = (name: string, code: string) => () => step(name, () => runAsync(NODE, ["--input-type=module", "-e", code]).then(() => undefined));
+  await runPool([
+    ...(!flag("--skip-dev") ? [() => step("ember dev: bundle the published runtime, mutation + query round-trip", devRoundTrip)] : []),
+    () => step("tsc --noEmit (sample app, ember/tsconfig.json)", () => tscAsync("ember/tsconfig.json").then(() => undefined)),
+    () => step("types: server + client + react + agent/react + presence/react + flags/react + dashboard-sdk + generated api (bundler, skipLibCheck off)", () => tscAsync("tsconfig.bundler.json").then(() => undefined)),
+    () =>
+      step("types: a wrong arg type is rejected (types are not any)", async () => {
+        const out = await tscAsync("tsconfig.error.json", true);
+        if (!/TS2322|TS2345|TS2769/.test(out)) throw new Error(`unexpected tsc output:\n${out}`);
+      }),
+    () => step("types: values + server(/testing) + client + e2ee (NodeNext)", () => tscAsync("tsconfig.nodenext.json").then(() => undefined)),
+    nodeCheck(
+      "client subpaths on node: /multitab and /files, and the modules the client loads with import()",
       `const mt = await import("@freecorps/ember-client/multitab");
        const f = await import("@freecorps/ember-client/files");
        if (typeof mt.multiTab !== "function" || mt.multiTab().kind !== "ember.multiTab" || typeof f.files !== "function" || typeof f.uploadFile !== "function") throw new Error("missing subpath exports");
@@ -255,12 +268,9 @@ try {
        const c = new EmberClient({ url: "http://x.test", WebSocket: null, connectivity: null, files: f.files() });
        if (!(c.files instanceof f.ClientFiles)) throw new Error("option files");
        c.close();`,
-    ]);
-  });
-  await step("runtime imports on node (values, server, server/testing, client, push, rate-limit, workflows, migrations, email, email/cloudflare, email/schema, agent, workpool, presence, flags, flags/eval, webhooks, webhooks/verify, expo-updates, dashboard-sdk, sentry, sentry/client)", () => {
-    run(NODE, [
-      "--input-type=module",
-      "-e",
+    ),
+    nodeCheck(
+      "runtime imports on node (values, server, server/testing, client, push, rate-limit, workflows, migrations, email, email/cloudflare, email/schema, agent, workpool, presence, flags, flags/eval, webhooks, webhooks/verify, expo-updates, dashboard-sdk, sentry, sentry/client)",
       `const m = await Promise.all(["@freecorps/ember-values", "@freecorps/ember-server", "@freecorps/ember-server/testing", "@freecorps/ember-client", "@freecorps/ember-push", "@freecorps/ember-rate-limit", "@freecorps/ember-workflows", "@freecorps/ember-email", "@freecorps/ember-email/cloudflare", "@freecorps/ember-email/schema", "@freecorps/ember-migrations"].map((p) => import(p)));
        if (typeof m[1].defineSchema !== "function" || typeof m[0].v?.string !== "function" || typeof m[2].createNodeSqliteDriver !== "function" || typeof m[3].EmberClient !== "function") throw new Error("missing exports");
        if (typeof m[1].defineComponent !== "function" || m[5].rateLimit?.name !== "rateLimit" || m[6].workflows?.name !== "workflows" || m[4].pushComponent?.name !== "push" || m[10].migrations?.name !== "migrations" || typeof m[10].Migrations !== "function") throw new Error("missing component exports");
@@ -291,12 +301,9 @@ try {
        if (se.sentry?.name !== "sentry" || typeof se.parseEnvelope !== "function" || typeof se.symbolicate !== "function" || typeof se.sentryErrorReporter !== "function" || typeof sc.init !== "function" || typeof sc.captureException !== "function") throw new Error("missing sentry exports");
        const env = se.parseEnvelope(se.serializeEnvelope({ event_id: "a" }, [{ header: { type: "event" }, payload: { message: "m" } }]));
        if (env.items.length !== 1 || env.items[0].header.type !== "event") throw new Error("sentry envelope round trip");`,
-    ]);
-  });
-  await step("analytics + audit on node: components, the analytics client, SQL builders, the audit diff", () => {
-    run(NODE, [
-      "--input-type=module",
-      "-e",
+    ),
+    nodeCheck(
+      "analytics + audit on node: components, the analytics client, SQL builders, the audit diff",
       `const an = await import("@freecorps/ember-analytics");
        const cl = await import("@freecorps/ember-analytics/client");
        const au = await import("@freecorps/ember-audit");
@@ -307,12 +314,9 @@ try {
        if (au.audit?.name !== "audit" || typeof au.Audit !== "function" || typeof au.auditTriggers !== "function") throw new Error("missing audit exports");
        if (JSON.stringify(au.auditDiff({ a: 1, p: "x" }, { a: 2, p: "y" }, { redact: ["p"] }).diff) !== '{"a":{"from":1,"to":2},"p":{"from":"[redacted]","to":"[redacted]"}}') throw new Error("auditDiff");
        const gz = await au.gzipNdjson([{ n: 1n }]); if ((await au.gunzipNdjson(gz))[0].n !== 1n) throw new Error("NDJSON round trip");`,
-    ]);
-  });
-  await step("e2ee on node: /envelope alone, /seal (X-Wing, public key only) opened by the root, wk bound to the payload, /crypto", () => {
-    run(NODE, [
-      "--input-type=module",
-      "-e",
+    ),
+    nodeCheck(
+      "e2ee on node: /envelope alone, /seal (X-Wing, public key only) opened by the root, wk bound to the payload, /crypto",
       `const env = await import("@freecorps/ember-e2ee/envelope");
        const seal = await import("@freecorps/ember-e2ee/seal");
        const e2ee = await import("@freecorps/ember-e2ee");
@@ -336,12 +340,9 @@ try {
        if ("fail" in e2ee || "guard" in e2ee || "assertCanonicalFiles" in e2ee || "assertCanonicalFiles" in c) throw new Error("internal helpers are exported");
        const s = c.generateSigningKeyPair("pq-hybrid"); const m = new TextEncoder().encode("m");
        if (!c.verify("pq-hybrid", s.publicKey, "ctx", m, c.sign("pq-hybrid", s.secretKey, "ctx", m))) throw new Error("hybrid signature");`,
-    ]);
-  });
-  await step("e2ee PR 4 on node: /custody (recovery key, account, vault), /custody/worker, /pairing, /backup round trip, /rn", () => {
-    run(NODE, [
-      "--input-type=module",
-      "-e",
+    ),
+    nodeCheck(
+      "e2ee PR 4 on node: /custody (recovery key, account, vault), /custody/worker, /pairing, /backup round trip, /rn",
       `const cu = await import("@freecorps/ember-e2ee/custody");
        const w = await import("@freecorps/ember-e2ee/custody/worker");
        const pa = await import("@freecorps/ember-e2ee/pairing");
@@ -361,12 +362,9 @@ try {
        await bk.restoreBackup({ source: () => out, key: { recoveryKey: k }, trust: { keys: [{ suite: "classic", publicKey: s.publicKey }] }, sink });
        if (sink.rows.get("t")?.[0]?.fields.a !== 1) throw new Error("backup round trip");
        if ("sealSlot" in cu || "commitSeal" in bk || "fail" in pa) throw new Error("internal helpers are exported");`,
-    ]);
-  });
-  await step("e2ee PR 5 on node: /client (plugin, legacy_import proofs), /multitab", () => {
-    run(NODE, [
-      "--input-type=module",
-      "-e",
+    ),
+    nodeCheck(
+      "e2ee PR 5 on node: /client (plugin, legacy_import proofs), /multitab",
       `const cl = await import("@freecorps/ember-e2ee/client");
        const mt = await import("@freecorps/ember-e2ee/multitab");
        const c = await import("@freecorps/ember-e2ee/crypto");
@@ -381,12 +379,9 @@ try {
        try { e.seal({ a: 1 }, { kind: "mutation", fn: "m:put", shard: "s" }); } catch (x) { refused = x.code === "E2eeLocked"; }
        if (!refused) throw new Error("locked seal not refused");
        if ("cacheKey" in cl || "locked" in cl) throw new Error("internal helpers are exported");`,
-    ]);
-  });
-  await step("e2ee PR 8 on node: /files round trip and range, email/agent/presence /e2ee, push /sender, audit + webhooks + sentry redaction", () => {
-    run(NODE, [
-      "--input-type=module",
-      "-e",
+    ),
+    nodeCheck(
+      "e2ee PR 8 on node: /files round trip and range, email/agent/presence /e2ee, push /sender, audit + webhooks + sentry redaction",
       `const f = await import("@freecorps/ember-e2ee/files");
        const plain = new Uint8Array(3000).map((_, i) => i & 255);
        const s = await f.sealFileBytes(plain, { chunkSize: 1024 });
@@ -407,12 +402,9 @@ try {
        const se = await import("@freecorps/ember-sentry");
        if (se.scrubE2ee({ extra: { _e2ee: env } }).extra._e2ee !== "[e2ee]") throw new Error("sentry scrub");
        if ("FileCipher" in f || "checkRef" in f) throw new Error("internal helpers are exported");`,
-    ]);
-  });
-  await step("e2ee PR 6 on node: /search (FTS5 over node:sqlite, snippet, encrypted persistence), /search/worker, /offline, /blind-index", () => {
-    run(NODE, [
-      "--input-type=module",
-      "-e",
+    ),
+    nodeCheck(
+      "e2ee PR 6 on node: /search (FTS5 over node:sqlite, snippet, encrypted persistence), /search/worker, /offline, /blind-index",
       `const { DatabaseSync } = await import("node:sqlite");
        const se = await import("@freecorps/ember-e2ee/search");
        const sw = await import("@freecorps/ember-e2ee/search/worker");
@@ -436,24 +428,18 @@ try {
        const back = await se.persistentEncryptedIndex({ blobs, key, name: "x", pageSize: 1024 }).load();
        if (!back || back.length !== 5000 || back[4999] !== 9) throw new Error("encrypted persistence");
        if ("fail" in se || "requiredByPrefix" in of || "indexUnder" in bi) throw new Error("internal helpers are exported");`,
-    ]);
-  });
-  await step("auth/session-lookup on node: the origin's side of L14 imports alone and checks Ember's signature", () => {
-    run(NODE, [
-      "--input-type=module",
-      "-e",
+    ),
+    nodeCheck(
+      "auth/session-lookup on node: the origin's side of L14 imports alone and checks Ember's signature",
       `const { signSessionLookup, verifySessionLookupRequest } = await import("@freecorps/ember-auth/session-lookup");
        const body = JSON.stringify({ sid: "s1", sub: "u1" });
        const req = (secret) => signSessionLookup(body, secret).then((h) => new Request("https://o.test/s", { method: "POST", headers: { "x-ember-signature": h }, body }));
        const ok = await verifySessionLookupRequest(await req("k"), "k");
        if (!ok.ok || ok.sid !== "s1" || ok.sub !== "u1") throw new Error("did not verify");
        if ((await verifySessionLookupRequest(await req("other"), "k")).ok) throw new Error("wrong secret accepted");`,
-    ]);
-  });
-  await step("push E2E across packages: ember-push seals (WebCrypto), ember-expo-push opens (noble); config plugin loads", () => {
-    run(NODE, [
-      "--input-type=module",
-      "-e",
+    ),
+    nodeCheck(
+      "push E2E across packages: ember-push seals (WebCrypto), ember-expo-push opens (noble); config plugin loads",
       `import { createRequire } from "node:module";
        const push = await import("@freecorps/ember-push");
        const device = await import("@freecorps/ember-expo-push");
@@ -465,12 +451,12 @@ try {
        // What eas-cli's bundled resolver asks Node for: app.plugin.js, through exports.
        const js = createRequire(process.cwd() + "/")("@freecorps/ember-expo-push/app.plugin.js");
        if ((js.default ?? js) !== plugin) throw new Error("app.plugin.js is not the config plugin");`,
-    ]);
-  });
-  await step("dashboard builds from the prebuilt copy in the CLI package", () => {
-    run(NODE, ["--input-type=module", "-e", `const m = await import("@freecorps/ember-cli"); const b = await m.buildDashboard(); if (b.bytes < 50000 || b.assets.js < 50000) throw new Error("bad dashboard build " + JSON.stringify(b.assets));`]);
-  });
-  if (!flag("--skip-dev")) await step("ember dev: bundle the published runtime, mutation + query round-trip", devRoundTrip);
+    ),
+    nodeCheck(
+      "dashboard builds from the prebuilt copy in the CLI package",
+      `const m = await import("@freecorps/ember-cli"); const b = await m.buildDashboard(); if (b.bytes < 50000 || b.assets.js < 50000) throw new Error("bad dashboard build " + JSON.stringify(b.assets));`,
+    ),
+  ]);
 } finally {
   if (flag("--keep")) console.log(`\nkept ${tmp}`);
   else rmSync(tmp, { recursive: true, force: true });

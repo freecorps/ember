@@ -77,7 +77,175 @@ export const MULTI_SEEDED: Array<{ bug: MultiBug; bounds: MultiBounds; expect: "
 const A = 0;
 const name = (h: number) => (h === A ? "A" : "B");
 const reqId = (h: number, n: number) => (h + 1) * 10 + n;
-const clone = (s: State): State => JSON.parse(JSON.stringify(s)) as State;
+const MSG_TYPES: readonly MsgT[] = ["reserve", "grant", "conflict", "confirm", "cancel", "release", "query", "held", "free"];
+const MSG_ID: Record<MsgT, number> = { reserve: 0, grant: 1, conflict: 2, confirm: 3, cancel: 4, release: 5, query: 6, held: 7, free: 8 };
+const GRANT_CHARS: readonly ("g" | "f" | "u")[] = ["g", "f", "u"];
+const GRANT_ID: Record<"g" | "f" | "u", number> = { g: 0, f: 1, u: 2 };
+const UNDEF16 = 0xffff;
+const idRename = (l: string) => l;
+
+function cloneDir(d: Dir): Dir {
+  return { st: d.st, home: d.home, req: d.req, disputed: d.disputed, seen: d.seen.slice(), owner: d.owner };
+}
+function cloneHome(h: Home): Home {
+  const ex: Ex[] = new Array(h.ex.length);
+  for (let i = 0; i < h.ex.length; i++) {
+    const e = h.ex[i]!;
+    ex[i] = { k: e.k, st: e.st, r: e.r, tries: e.tries };
+  }
+  return {
+    row: [h.row[0], h.row[1]],
+    rowOwn: h.rowOwn,
+    ph: h.ph,
+    ex,
+    own: h.own,
+    att: h.att,
+    creates: h.creates,
+    grants: h.grants.slice(),
+    outbox: h.outbox.slice(),
+  };
+}
+function clone(s: State): State {
+  return {
+    dirs: [cloneDir(s.dirs[0]), cloneDir(s.dirs[1])],
+    homes: [cloneHome(s.homes[0]), cloneHome(s.homes[1])],
+    net: s.net.slice(),
+    losses: s.losses,
+    dups: s.dups,
+    crashes: s.crashes,
+  };
+}
+function cmpMsg(a: Msg, b: Msg): number {
+  return MSG_ID[a.t] - MSG_ID[b.t] || a.k - b.k || a.h - b.h || a.r - b.r || (a.o ?? -1) - (b.o ?? -1);
+}
+function cmpGrant(a: [number, "g" | "f" | "u"], b: [number, "g" | "f" | "u"]): number {
+  return a[0] - b[0] || GRANT_ID[a[1]] - GRANT_ID[b[1]];
+}
+const _encBuf = new Uint8Array(2048);
+function encodeState(s: State): Uint8Array {
+  let p = 0;
+  const u8 = (v: number) => {
+    _encBuf[p++] = v & 0xff;
+  };
+  const u16 = (v: number) => {
+    _encBuf[p++] = (v >>> 8) & 0xff;
+    _encBuf[p++] = v & 0xff;
+  };
+  const writeMsgs = (msgs: Msg[]) => {
+    const n = msgs.length;
+    u8(n);
+    if (n === 0) return;
+    const arr = n === 1 ? msgs : msgs.slice().sort(cmpMsg);
+    for (let i = 0; i < n; i++) {
+      const m = arr[i]!;
+      u8((MSG_ID[m.t] << 2) | ((m.k & 1) << 1) | (m.h & 1));
+      u16(m.r);
+      u16(m.o === undefined ? UNDEF16 : m.o);
+    }
+  };
+  for (let di = 0; di < 2; di++) {
+    const d = s.dirs[di]!;
+    u8((d.st << 2) | (d.home << 1) | (d.disputed ? 1 : 0));
+    u16(d.req);
+    u16(d.owner);
+    u8(d.seen.length);
+    for (let i = 0; i < d.seen.length; i++) u16(d.seen[i]!);
+  }
+  for (let hi = 0; hi < 2; hi++) {
+    const h = s.homes[hi]!;
+    u16(h.row[0]);
+    u16(h.row[1]);
+    u16(h.rowOwn);
+    u8(h.ph);
+    u8(h.ex.length);
+    for (let i = 0; i < h.ex.length; i++) {
+      const e = h.ex[i]!;
+      u8(((e.k & 1) << 3) | (e.st & 7));
+      u16(e.r);
+      u8(e.tries);
+    }
+    u16(h.own);
+    u8(h.att);
+    u8(h.creates);
+    const gl = h.grants.length;
+    u8(gl);
+    if (gl > 0) {
+      const gs = gl === 1 ? h.grants : h.grants.slice().sort(cmpGrant);
+      for (let i = 0; i < gl; i++) {
+        u16(gs[i]![0]);
+        u8(GRANT_ID[gs[i]![1]]);
+      }
+    }
+    writeMsgs(h.outbox);
+  }
+  writeMsgs(s.net);
+  u8(s.losses);
+  u8(s.dups);
+  u8(s.crashes);
+  return _encBuf.slice(0, p);
+}
+function decodeState(b: Uint8Array): State {
+  let p = 0;
+  const r8 = () => b[p++]!;
+  const r16 = () => (b[p++]! << 8) | b[p++]!;
+  const readMsgs = (): Msg[] => {
+    const n = r8();
+    const out: Msg[] = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const tkh = r8();
+      const t = MSG_TYPES[tkh >>> 2]!;
+      const k = (tkh >>> 1) & 1;
+      const h = tkh & 1;
+      const r = r16();
+      const ov = r16();
+      const m: Msg = { t, k, h, r };
+      if (ov !== UNDEF16) m.o = ov;
+      out[i] = m;
+    }
+    return out;
+  };
+  const readDir = (): Dir => {
+    const df = r8();
+    const st = (df >>> 2) as 0 | 1 | 2;
+    const home = (df >>> 1) & 1;
+    const disputed = (df & 1) !== 0;
+    const req = r16();
+    const owner = r16();
+    const sl = r8();
+    const seen: number[] = new Array(sl);
+    for (let i = 0; i < sl; i++) seen[i] = r16();
+    return { st, home, req, disputed, seen, owner };
+  };
+  const readHome = (): Home => {
+    const row0 = r16();
+    const row1 = r16();
+    const rowOwn = r16();
+    const ph = r8() as 0 | 1 | 2;
+    const el = r8();
+    const ex: Ex[] = new Array(el);
+    for (let i = 0; i < el; i++) {
+      const ks = r8();
+      ex[i] = { k: ks >>> 3, st: (ks & 7) as 1 | 2 | 3 | 4, r: r16(), tries: r8() };
+    }
+    const own = r16();
+    const att = r8();
+    const creates = r8();
+    const gl = r8();
+    const grants: Array<[number, "g" | "f" | "u"]> = new Array(gl);
+    for (let i = 0; i < gl; i++) grants[i] = [r16(), GRANT_CHARS[r8()]!];
+    const outbox = readMsgs();
+    return { row: [row0, row1], rowOwn, ph, ex, own, att, creates, grants, outbox };
+  };
+  const d0 = readDir();
+  const d1 = readDir();
+  const h0 = readHome();
+  const h1 = readHome();
+  const net = readMsgs();
+  const losses = r8();
+  const dups = r8();
+  const crashes = r8();
+  return { dirs: [d0, d1], homes: [h0, h1], net, losses, dups, crashes };
+}
 const grantOf = (h: Home, r: number) => h.grants.find(([x]) => x === r)?.[1];
 const setGrant = (h: Home, r: number, g: "g" | "f" | "u") => {
   const i = h.grants.findIndex(([x]) => x === r);
@@ -298,24 +466,14 @@ export function multiModel(bounds: MultiBounds, bug?: MultiBug): Model<State> {
 
   const quiescent = (s: State) => s.net.length === 0 && s.homes.every((h) => h.outbox.length === 0 && h.ph === 0) && s.dirs.every((d) => d.st !== 1 && !d.disputed);
 
-  const norm = (s: State): State => ({
-    ...s,
-    net: [...s.net].sort((x, y) => msgKey(x).localeCompare(msgKey(y))),
-    homes: s.homes.map((h) => ({
-      ...h,
-      grants: [...h.grants].sort((x, y) => x[0] - y[0] || x[1].localeCompare(y[1])),
-      outbox: [...h.outbox].sort((x, y) => msgKey(x).localeCompare(msgKey(y))),
-    })) as [Home, Home],
-  });
-  const enc = new TextEncoder();
   const home0 = (): Home => ({ row: [0, 0], rowOwn: 0, ph: 0, ex: [], own: 0, att: 0, creates: 0, grants: [], outbox: [] });
   const dir0 = (): Dir => ({ st: 0, home: 0, req: 0, disputed: false, seen: [], owner: 0 });
   return {
     name: `reservation:multi${bug ? `:${bug}` : ""}`,
     initial: () => [{ dirs: [dir0(), dir0()], homes: [home0(), home0()], net: [], losses: 0, dups: 0, crashes: 0 }],
     steps,
-    canonical: (s) => ({ bytes: enc.encode(JSON.stringify(norm(s))), rename: (l: string) => l }),
-    decode: (b) => JSON.parse(new TextDecoder().decode(b)) as State,
+    canonical: (s) => ({ bytes: encodeState(s), rename: idRename }),
+    decode: decodeState,
     show: (s) => {
       const d = (x: Dir, k: number) => `D${k}:${x.st === 0 ? "none" : `${x.st === 1 ? "pending" : "active"}(${name(x.home)} r${x.req} owner ${x.owner}${x.disputed ? " disputed" : ""})`}`;
       const h = (x: Home, i: number) => `${name(i)}{row ${x.row.map((b, k) => (b ? `K${k}:b${b}` : "")).filter(Boolean).join(",") || "-"} ph ${x.ph} ex ${x.ex.map((e) => `K${e.k}r${e.r}:${e.st}`).join(",") || "-"} grants ${x.grants.map(([r, g]) => `r${r}:${g}`).join(",") || "-"} outbox ${x.outbox.map(msgKey).join(",") || "-"}}`;

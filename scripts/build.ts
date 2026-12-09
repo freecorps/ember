@@ -1,9 +1,9 @@
 // Builds every publishable package into packages/*/dist (ESM JS + .d.ts). Run with `bun run build`.
 //
-// - Libraries: plain `tsc -p tsconfig.build.json` (rewriteRelativeImportExtensions turns the sources' `./x.ts`
-//   imports into `./x.js`). The build config drops the "@freecorps/ember-source" condition, so a package's
-//   workspace dependencies resolve to their dist/ types: packages build in dependency order.
-// - CLI: declarations from tsc; the JS is one esbuild bundle (dist/index.js) so the private apps/dashboard modules it
+// - Libraries: `tsgo -p tsconfig.build.json` (native TypeScript compiler; rewriteRelativeImportExtensions turns the
+//   sources' `./x.ts` imports into `./x.js`). The build config drops the "@freecorps/ember-source" condition, so a
+//   package's workspace dependencies resolve to their dist/ types: packages build in dependency order.
+// - CLI: declarations from tsgo; the JS is one esbuild bundle (dist/index.js) so the private apps/dashboard modules it
 //   imports are inlined, with every npm dependency left external. The dashboard SPA and Worker are prebuilt into
 //   dist/dashboard/ for `ember dashboard deploy` (the published CLI does not depend on apps/dashboard).
 //
@@ -16,7 +16,7 @@ import { join, resolve } from "node:path";
 import * as esbuild from "esbuild";
 
 export const ROOT = resolve(import.meta.dir, "..");
-const TSC = join(ROOT, "node_modules", ".bin", "tsc");
+const TSC = join(ROOT, "node_modules", ".bin", "tsgo");
 
 interface Pkg {
   dir: string;

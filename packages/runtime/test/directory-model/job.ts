@@ -6,9 +6,10 @@
 //
 // `a1` (A1a, A1b, E: ≈ 11 s on a laptop) is held under JOB_MS, #311's 2-minute ceiling for a model job, so the models
 // of slices 1 and 4a1 cannot grow into it unnoticed. `b` (B1b, B2: slice 5a′) is held under the same ceiling.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,7 +22,7 @@ const JOBS: Record<string, { files: string[]; limitMs: number | null }> = {
   b: { files: ["b1b.test.ts", "b2.test.ts"], limitMs: JOB_MS },
 };
 
-const proc = (globalThis as unknown as { process: { argv: string[]; execPath: string; exitCode?: number } }).process;
+const proc = (globalThis as unknown as { process: { argv: string[]; execArgv: string[]; execPath: string; exitCode?: number; stdout: { write(s: string): void }; stderr: { write(s: string): void } } }).process;
 const here = dirname(fileURLToPath(import.meta.url));
 const assigned = Object.values(JOBS).flatMap((j) => j.files);
 const files = readdirSync(here).filter((f) => f.endsWith(".test.ts"));
@@ -30,19 +31,58 @@ const twice = assigned.filter((f, i) => assigned.indexOf(f) !== i || !files.incl
 if (unassigned.length || twice.length) throw new Error(`every model test file in exactly one job: unassigned ${unassigned.join(", ") || "none"}; duplicated or missing ${twice.join(", ") || "none"}`);
 
 const name = proc.argv[2] ?? "";
-const job = JOBS[name];
-if (!job) throw new Error(`job must be one of ${Object.keys(JOBS).join(", ")}, not ${JSON.stringify(name)}`);
-const t0 = performance.now();
-// This package's own vitest, run by the node running this script: no `vitest` on PATH needed (Mira r4839015261).
-const require = createRequire(import.meta.url);
-const vitestPkg = require.resolve("vitest/package.json");
-const vitestBin = join(dirname(vitestPkg), (require(vitestPkg) as { bin: { vitest: string } }).bin.vitest);
-const run = spawnSync(proc.execPath, [vitestBin, "run", "-c", "vitest.model.config.ts", ...job.files.map((f) => `test/directory-model/${f}`)], { stdio: "inherit" });
-const ms = Math.round(performance.now() - t0);
-if (run.error) throw run.error;
-console.log(`model job ${name}: ${ms} ms${job.limitMs === null ? "" : ` (limit ${job.limitMs} ms)`}`);
-if (run.status !== 0) proc.exitCode = run.status ?? 1;
-else if (job.limitMs !== null && ms > job.limitMs) {
-  console.error(`model job ${name} took ${ms} ms, over its ${job.limitMs} ms: split it into another job rather than raising the limit`);
-  proc.exitCode = 1;
+if (name === "all") {
+  const names = Object.keys(JOBS);
+  const script = fileURLToPath(import.meta.url);
+  const concurrency = Math.max(1, Math.min(names.length, availableParallelism()));
+  const queue = [...names];
+  let failed = 0;
+  const wall0 = performance.now();
+  const runOne = (jobName: string) =>
+    new Promise<void>((resolve) => {
+      const child = spawn(proc.execPath, [...proc.execArgv, script, jobName], { stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      child.stdout?.on("data", (d: Uint8Array) => (out += Buffer.from(d).toString("utf8")));
+      child.stderr?.on("data", (d: Uint8Array) => (err += Buffer.from(d).toString("utf8")));
+      child.on("error", (e) => {
+        console.error(`model job ${jobName} failed to start:`, e);
+        failed++;
+        resolve();
+      });
+      child.on("close", (code) => {
+        if (out) proc.stdout.write(out);
+        if (err) proc.stderr.write(err);
+        if (code !== 0) failed++;
+        resolve();
+      });
+    });
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (queue.length) {
+        const next = queue.shift();
+        if (next) await runOne(next);
+      }
+    }),
+  );
+  const wallMs = Math.round(performance.now() - wall0);
+  console.log(`directory model (${names.length} jobs, ${concurrency} workers): ${wallMs} ms${failed ? `, ${failed} failed` : ""}`);
+  if (failed) proc.exitCode = 1;
+} else {
+  const job = JOBS[name];
+  if (!job) throw new Error(`job must be one of ${Object.keys(JOBS).join(", ")} or all, not ${JSON.stringify(name)}`);
+  const t0 = performance.now();
+  // This package's own vitest, run by the node running this script: no `vitest` on PATH needed (Mira r4839015261).
+  const require = createRequire(import.meta.url);
+  const vitestPkg = require.resolve("vitest/package.json");
+  const vitestBin = join(dirname(vitestPkg), (require(vitestPkg) as { bin: { vitest: string } }).bin.vitest);
+  const run = spawnSync(proc.execPath, [vitestBin, "run", "-c", "vitest.model.config.ts", ...job.files.map((f) => `test/directory-model/${f}`)], { stdio: "inherit" });
+  const ms = Math.round(performance.now() - t0);
+  if (run.error) throw run.error;
+  console.log(`model job ${name}: ${ms} ms${job.limitMs === null ? "" : ` (limit ${job.limitMs} ms)`}`);
+  if (run.status !== 0) proc.exitCode = run.status ?? 1;
+  else if (job.limitMs !== null && ms > job.limitMs) {
+    console.error(`model job ${name} took ${ms} ms, over its ${job.limitMs} ms: split it into another job rather than raising the limit`);
+    proc.exitCode = 1;
+  }
 }

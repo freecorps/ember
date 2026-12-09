@@ -15,6 +15,9 @@ describe("ci-changes", () => {
     expect(r.test_runtime).toBe(false);
     expect(r.test_cli).toBe(false);
     expect(r.test_auth).toBe(false);
+    expect(r.test_auth_model).toBe(false);
+    expect(r.test_auth_directory_model).toBe(false);
+    expect(r.test_auth_models).toBe(false);
     expect(r.test_e2ee).toBe(false);
     expect(r.test_e2ee_example).toBe(false);
     expect(r.test_browser).toBe(false);
@@ -75,6 +78,46 @@ describe("ci-changes", () => {
     expect(detectChanges(null, workspaces).test_directory_model).toBe(true);
   });
 
+  test("the auth refresh and directory model checks run on their own paths (#217)", () => {
+    for (const files of [["packages/server/src/limits.ts"], ["packages/auth/src/turnstile.ts"], ["packages/auth/test/flows.test.ts"]]) {
+      const r = detectChanges(files, workspaces);
+      expect(r.test_auth, files[0]).toBe(true);
+      expect(r.test_auth_model, files[0]).toBe(false);
+      expect(r.test_auth_directory_model, files[0]).toBe(false);
+      expect(r.test_auth_models, files[0]).toBe(false);
+    }
+    for (const f of [
+      "packages/auth/test/refresh-model/model.ts",
+      "packages/auth/vitest.model.config.ts",
+      "packages/auth/src/refresh/worker-path.ts",
+      "packages/auth/src/settings.ts",
+    ]) {
+      const r = detectChanges([f], workspaces);
+      expect(r.test_auth_model, f).toBe(true);
+      expect(r.test_auth_models, f).toBe(true);
+    }
+    for (const f of [
+      "packages/auth/test/directory-model/reservation-model.ts",
+      "packages/runtime/test/directory-model/checker.ts",
+      "packages/auth/src/directory.ts",
+      "packages/auth/src/adapter.ts",
+    ]) {
+      const r = detectChanges([f], workspaces);
+      expect(r.test_auth_directory_model, f).toBe(true);
+      expect(r.test_auth_models, f).toBe(true);
+    }
+    expect(detectChanges(["packages/auth/src/worker.ts"], workspaces)).toMatchObject({
+      test_auth_model: true,
+      test_auth_directory_model: true,
+      test_auth_models: true,
+    });
+    expect(detectChanges(null, workspaces)).toMatchObject({
+      test_auth_model: true,
+      test_auth_directory_model: true,
+      test_auth_models: true,
+    });
+  });
+
   test("LICENSE or publishable package README changes trigger pack only", () => {
     for (const file of ["LICENSE", "packages/e2ee/README.md"]) {
       const r = detectChanges([file], workspaces);
@@ -96,6 +139,9 @@ describe("ci-changes", () => {
     expect(r.test_cli).toBe(true);
     expect(r.affected).not.toContain("@freecorps/ember-cli");
     expect(r.test_auth).toBe(false);
+    expect(r.test_auth_model).toBe(false);
+    expect(r.test_auth_directory_model).toBe(false);
+    expect(r.test_auth_models).toBe(false);
     expect(r.test_e2ee).toBe(false);
     expect(r.test_e2ee_example).toBe(false);
     expect(r.test_browser).toBe(false);
