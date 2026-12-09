@@ -425,7 +425,12 @@ const rerunConfig = defineAuth((e) => {
   );
   return { ...c, plugins: [...plugins, sso({ defaultSSO: RERUN_SSO as never, saml: { allowIdpInitiated: true } })] } as EmberAuthConfig;
 });
-export const rerunAuth = emberAuth(rerunConfig, withTestShards({ project: "acme", binding: "AUTH_RERUN", apiKeys: true }, { shards: 2, placeKey: RERUN_PLACE_KEY, locationHint: "weur" }));
+/** Every transaction the two shards' routers ran, as they ended: the load test counts its re-runs (review A2 on #376). */
+export const RERUN_TRANSACTIONS: Array<{ shard: number; flow: string | undefined; runs: number; committed: boolean }> = [];
+export const rerunAuth = emberAuth(
+  rerunConfig,
+  withTestShards({ project: "acme", binding: "AUTH_RERUN", apiKeys: true }, { shards: 2, placeKey: RERUN_PLACE_KEY, locationHint: "weur", observeTransactions: (shard, t) => void RERUN_TRANSACTIONS.push({ shard, ...t }) }),
+);
 export const RerunAuth = rerunAuth.Auth;
 
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */
