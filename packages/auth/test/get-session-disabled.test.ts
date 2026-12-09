@@ -2,7 +2,7 @@
  * #217 Q12 with #358's rule (docs/design/get-session-worker.md G5, appendix "Q12 as built"), against a real Auth DO on
  * workerd: a plugin's `init` that adds "/get-session" to Better Auth's `disabledPaths` is invisible to the static probe
  * (it reads the config object), so the Worker still tries `/get-session`. The Auth DO reads Better Auth's resolved
- * options at boot and issues no grant body: the Worker serves no session answer, and the request gets Better Auth's own
+ * options (#358's one lazy read, before any key, page, grant or status) and issues no grant body: the Worker serves no session answer, and the request gets Better Auth's own
  * 404. The control, the same object without the plugin, shows the grant would otherwise be served.
  *
  * Review A of #364 (B2, D-70): a grant issued with a body before the plugin, on the same object, is not served either:
