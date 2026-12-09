@@ -156,6 +156,34 @@ describe("Worker refresh and Better Auth's disabledPaths (#358)", () => {
     expect(feedWorkerOf(name, OFF).lazy.loaded()).toBe(false);
   });
 
+  it("a disabled /sign-in/email (m2): the DO's 404, no Turnstile gate and no password plan in the Worker (full and lazy)", async () => {
+    const name = `disabled-signin-${rnd()}`;
+    await reboot(name, "noToken");
+    const body = { email: `s-${rnd()}@example.com`, password: "correct horse battery staple" };
+    const ba = await betterAuth(name, "/sign-in/email", {}, body);
+    expect(ba).toEqual({ status: 404, body: "Not Found", grant: null, jwt: null, cookies: [] });
+    // Controls: a Worker that does not know the path is disabled runs the gate (500: no secret bound, no network
+    // call, no DO call) or the password plan (`credentialHash`, then the DO's 404).
+    const gated = await through(name, { turnstile: true }, "full", "/sign-in/email", {}, body);
+    expect({ status: gated.status, calls: gated.calls }).toEqual({ status: 500, calls: [] });
+    expect(JSON.parse(gated.body)).toMatchObject({ code: "CAPTCHA_NOT_CONFIGURED" });
+    const planned = await through(name, BASE, "full", "/sign-in/email", {}, body);
+    expect({ status: planned.status, calls: planned.calls }).toEqual({ status: 404, calls: ["credentialHash", "handle"] });
+    // Listed: forwarded as is, before the gate and the plan.
+    for (const kind of [OFF, { disabled: true, turnstile: true }]) {
+      for (const form of ["full", "lazy"] as const) {
+        const label = `${form}, ${JSON.stringify(kind)}`;
+        const w = feedWorkerOf(name, kind).full;
+        const before = w.workerStats();
+        const r = await through(name, kind, form, "/sign-in/email", {}, body);
+        expect({ status: r.status, body: r.body, grant: r.grant, jwt: r.jwt, cookies: r.cookies }, label).toEqual(ba);
+        expect(r.calls, label).toEqual(["handle"]);
+        expect([w.workerStats().workerHashes, w.workerStats().workerVerifies], label).toEqual([before.workerHashes, before.workerVerifies]);
+      }
+      expect(feedWorkerOf(name, kind).lazy.loaded()).toBe(false);
+    }
+  });
+
   it("a plugin's init disables /token (B1): the DO issues no grant and refuses the key, so the Worker's /token is Better Auth's 404", async () => {
     const name = `disabled-plugin-${rnd()}`;
     // The app as it was: a session, and a grant the DO path issued.
