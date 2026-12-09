@@ -398,4 +398,21 @@ describe("emberAuthLazy", () => {
     expect((await a.verifyRequestDetailed(cookie()))?.via).toBe("cookie-cache");
     spy.mockRestore();
   });
+
+  it("a build from a CLI older than #358 (no disabledPaths in the static settings) is reported as that, not as an env read", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const listed = defineAuth((e) => ({ ...resolveAuthConfig(config, e), disabledPaths: ["/sign-up/email"] }));
+      const a = emberAuthLazy(async () => ({ default: listed }), { project: "acme", binding: "AUTH_LAZY", static: known }, () => import("../src/worker.ts"));
+      expect(known.disabledPaths).toBeUndefined();
+      await a.load();
+      const lines = spy.mock.calls.map((c) => String(c[0]));
+      expect(lines.filter((l) => l.startsWith("ember: "))).toEqual([
+        `ember: the build's auth settings carry no disabledPaths (an ember CLI older than #358 built them), but the config lists ["/sign-up/email"]: ` +
+          "this isolate now uses the runtime values, but isolates that only verify tokens keep the build-time ones. Rebuild and redeploy with the current CLI",
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

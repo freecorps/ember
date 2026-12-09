@@ -157,10 +157,16 @@ export function emberAuthLazy(
         if (!sameStaticSettings(s, known)) {
           active = null;
           verifier = null;
+          // A build from a CLI older than #358 carries no `disabledPaths`: the only difference, not an env read.
+          const { disabledPaths: _d, ...withoutPaths } = s;
           console.error(
-            `ember: auth.config.ts resolved differently at runtime than at build (${JSON.stringify(s)} vs ${JSON.stringify(known)}): ` +
-              "this isolate now uses the runtime values, but isolates that only verify tokens keep the build-time ones. " +
-              "Read env-dependent auth options in defineAuth((env) => ...) and redeploy",
+            known.disabledPaths === undefined && s.disabledPaths !== undefined && sameStaticSettings(withoutPaths, known)
+              ? `ember: the build's auth settings carry no disabledPaths (an ember CLI older than #358 built them), but the config lists ${JSON.stringify(s.disabledPaths)}: ` +
+                  "this isolate now uses the runtime values, but isolates that only verify tokens keep the build-time ones. " +
+                  "Rebuild and redeploy with the current CLI"
+              : `ember: auth.config.ts resolved differently at runtime than at build (${JSON.stringify(s)} vs ${JSON.stringify(known)}): ` +
+                  "this isolate now uses the runtime values, but isolates that only verify tokens keep the build-time ones. " +
+                  "Read env-dependent auth options in defineAuth((env) => ...) and redeploy",
           );
         }
       }
