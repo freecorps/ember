@@ -26,7 +26,7 @@ import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
 import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
-import { createPlacement } from "../../src/shards/placement.ts";
+import { createPlacement, schemaReferencesUser } from "../../src/shards/placement.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
 import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router, type RouterHost } from "../../src/shards/router.ts";
@@ -432,7 +432,17 @@ export async function cluster(
     // The re-run's pinned ids (#217 c3b), through the router created below.
     let pin: Router["pin"] | undefined;
     let writeFirst: () => boolean = () => false;
-    const placement = createPlacement({ n, self, placeKey: () => placeKey, pin: (model, v, draw) => (pin ? pin(model, v, draw) : draw()) });
+    const placement = createPlacement({
+      n,
+      self,
+      placeKey: () => placeKey,
+      pin: (model, v, draw) => (pin ? pin(model, v, draw) : draw()),
+      // c4a-9 (D-82): this shard's own schema, as the Auth DO reads it.
+      referencesUser: schemaReferencesUser({
+        tables: async () => (await auth!.$context).tables,
+        tableSql: (table) => store.peek(`SELECT "sql" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`, table)[0]?.sql,
+      }),
+    });
     const router = ro
       ? createRouter({
           n,

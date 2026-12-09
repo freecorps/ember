@@ -117,6 +117,7 @@ import {
   AUTH_MISROUTED,
   AUTH_NOT_ROUTABLE,
   importPlaceKey,
+  noRouteRedirect,
   notRoutable,
   parseRouteKey,
   place,
@@ -126,15 +127,16 @@ import {
   ROUTED_SHARD_HEADER,
   routeShard,
   shardOf,
+  withoutRoutingHeaders,
   withRoutedShard,
   type AuthProbeKind,
   type PlaceKey,
 } from "./routing.ts";
-import { refUserElsewhere, routedFetch, type RouteHost } from "./shards/route.ts";
+import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { ownsVerification } from "./shards/probe.ts";
 import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
-import { createPlacement } from "./shards/placement.ts";
+import { createPlacement, schemaReferencesUser } from "./shards/placement.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
@@ -436,8 +438,6 @@ function triggersCurrent(sql: SqlStorage, ddl: string[]): boolean {
 
 let tokenHooksWarned = false;
 
-
-
 /** `request` naming the Auth shard it is routed to (§2.1): a client's routing headers are replaced or removed. */
 export { withRoutedShard };
 
@@ -584,7 +584,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       this.#shard = layout ? authShardIndexOf(env, bindingName, instance, ctx.id, layout.n) : undefined;
       // The re-run's pinned ids (#217 c3b): read through the router, created below.
       const placement = layout
-        ? createPlacement({ n: layout.n, self: this.#shard ?? null, placeKey: () => placeKeyOf(layout.placeKey), pin: (model, v, draw) => (this.#adapterRouter ? this.#adapterRouter.pin(model, v, draw) : draw()) })
+        ? createPlacement({
+            n: layout.n,
+            self: this.#shard ?? null,
+            placeKey: () => placeKeyOf(layout.placeKey),
+            pin: (model, v, draw) => (this.#adapterRouter ? this.#adapterRouter.pin(model, v, draw) : draw()),
+            // c4a-9 (D-82): this shard's own schema, read once per instance.
+            referencesUser: schemaReferencesUser({
+              tables: async () => (await this.auth.$context).tables,
+              tableSql: (table) => ctx.storage.sql.exec(`SELECT "sql" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`, table).toArray()[0]?.sql,
+            }),
+          })
         : null;
       // While the feed is served, the outermost transaction records its safe point (§3.2) as it opens, and drops it
       // once it has committed or rolled back.
@@ -1365,7 +1375,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         // before anything runs (nothing drained, reserved or served).
         const parsed = dirKey === null ? null : parseRouteKey(dirKey);
         if (dirKey !== null && parsed === null) return Response.json({ code: AUTH_BAD_ROUTE_KEY, message: `${AUTH_BAD_ROUTE_KEY}: a malformed ${ROUTE_KEY_HEADER}` }, { status: 400 });
-        const home = parsed ? await this.#homeOf(parsed.kind, parsed.key).catch(() => undefined) : undefined;
+        // A lookup that fails is never "not found": the request is not served here by default (gotcha 23).
+        let home: number | undefined;
+        try {
+          home = parsed ? await this.#homeOf(parsed.kind, parsed.key) : undefined;
+        } catch (e) {
+          console.error(`ember: auth the redirect check of ${parsed!.kind} failed: ${e instanceof Error ? e.message : String(e)}`);
+          return Response.json({ code: "AuthRemoteUnavailable", message: "AuthRemoteUnavailable: the key's directory entry could not be read; try again" }, { status: 503, headers: { "retry-after": "1" } });
+        }
         if (home !== undefined) return new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(home) } });
       }
       this.#drainSome();
@@ -1373,14 +1390,6 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (this.#directory) {
         const path = new URL(request.url).pathname;
         const route = path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") || "/" : null;
-        // §6.2: a row on O referencing a user homed elsewhere needs that home's `refAdd` first (#217 c5a): refused here,
-        // before the endpoint runs and anything commits (D-80), never left to the foreign key.
-        const ref = route && typeof this.#shard === "number" && layout ? await refUserElsewhere(request, route, { n: layout.n, self: this.#shard, project: settings.project }) : undefined;
-        if (ref !== undefined && (await this.#referencesUser(ref.models))) {
-          const message = `${AUTH_NOT_ROUTABLE}: ${route} for a user homed on Auth shard ${ref.shard} needs its home's refAdd and the N > 1 DDL (§6.2), which land with #217 c5a`;
-          console.error(`ember: auth ${message}`);
-          return Response.json({ code: AUTH_NOT_ROUTABLE, message }, { status: 500 });
-        }
         const keys = await this.#bodyKeys(request, route);
         return this.#routed(
           () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts)),
@@ -1392,39 +1401,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.#serve(request, plan, opts);
     }
 
-    /** Per model, whether this shard's own table references `user` (read once per instance, D-82). */
-    readonly #userRefs = new Map<string, boolean>();
-
-    /**
-     * Whether a row of `models` would hit a foreign key to `user` here: this shard's own schema, the DDL before c5a's
-     * omission (§6.2). A model Better Auth does not have is no row (its route answers 404); a table that cannot be read
-     * or is missing is unknown, and unknown refuses (D-82: a refusal is safe, a foreign key failing after a write is not).
-     */
-    async #referencesUser(models: readonly string[]): Promise<boolean> {
-      try {
-        const tables = (await this.auth.$context).tables;
-        for (const model of models) {
-          const table = tables[model]?.modelName;
-          if (!table) continue;
-          let refs = this.#userRefs.get(model);
-          if (refs === undefined) {
-            const row = this.ctx.storage.sql.exec(`SELECT "sql" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`, table).toArray()[0];
-            if (typeof row?.sql !== "string") return true;
-            refs = /\sREFERENCES\s+"user"\s*\(/i.test(row.sql);
-            this.#userRefs.set(model, refs);
-          }
-          if (refs) return true;
-        }
-        return false;
-      } catch (e) {
-        console.error(`ember: auth could not read whether ${models.join(", ")} reference user: ${e instanceof Error ? e.message : String(e)}`);
-        return true;
-      }
-    }
-
     /** Better Auth's handler; the routed limiter's `AUTH_BUSY` (thrown in its `onRequest`, N > 1 only) answered. */
     #authHandler(request: Request): Promise<Response> {
-      return this.auth.handler(request).catch(busyAnswer);
+      // Only the routed limiter (N > 1) throws what `busyAnswer` answers: at N = 1, Better Auth's handler as is.
+      return layout ? this.auth.handler(request).catch(busyAnswer) : this.auth.handler(request);
     }
 
     async #serve(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined): Promise<Response> {
@@ -2224,13 +2204,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   async function fetchHandler(request: Request, env: AuthEnv = getEnv(), gated = false, ctx?: WaitUntil): Promise<Response | null> {
     const url = new URL(request.url);
     if (!isAuthPath(url.pathname, staticSettings)) return null;
+    // Never a client's routing headers, on any path (§2.1, review A-1).
+    request = withoutRoutingHeaders(request);
     // #358: a path Better Auth's `disabledPaths` lists goes to the Auth DO as is, where Better Auth answers its own 404
     // before anything else runs: no JWKS from the Worker's cache, no captcha, no password work (`/token` has no Worker
     // refresh path at all then: `refreshStaticOf`). Routed as any request (§2.1): Better Auth answers alike in every shard.
     const route = url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) || "/" : url.pathname;
     if (isDisabledAuthPath(url.pathname, staticSettings)) {
       const shard = layout ? routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader }) : 0;
-      return withoutInternalHeaders(await stubOf(env, shard).handle(layout ? withRoutedShard(request, shard) : request));
+      return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(layout ? withRoutedShard(request, shard) : request)));
     }
     // The JWKS from the verifier's cache (rotation drops it), without a round trip to the DO. Public keys are never
     // behind the captcha (an endpoint list like "/**" would otherwise break every verifier), also when the cache

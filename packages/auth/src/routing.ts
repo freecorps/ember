@@ -187,7 +187,10 @@ export type AuthProbeKind = "reset" | "deleteUser" | "state" | "expo" | "oneTime
 /** One endpoint's rule (§3.2): its route keys, tried in order, and what the Worker does around it. */
 export interface AuthRoute {
   by: readonly AuthRouteKey[];
-  /** The ids the endpoint's rule names (§3.1 step 1a), read from the path, query or body, in this order. */
+  /**
+   * The ids the endpoint's rule names (§3.1 step 1a), in this order: from the path, then the query of a GET or the body of
+   * any other method (never the query of a POST, which the endpoint does not read). A value with `@` is no id (an email).
+   */
   ids?: readonly string[];
   /** The keys the endpoint may create (pre-reserved, §4.2). */
   reserves?: readonly AuthDirectoryKind[];
@@ -205,7 +208,18 @@ export interface AuthRoute {
 const SESSION: AuthRoute = { by: ["session"] };
 const EMAIL: AuthRoute = { by: ["email"], redirect: true };
 const PHONE: AuthRoute = { by: ["phone"], redirect: true };
-const ORG: AuthRoute = { by: ["id", "slug", "session"], ids: ["organizationId", "teamId", "invitationId"], field: "organizationSlug", redirect: true };
+/**
+ * An organization route (§3.2) by the ids its endpoint reads in Better Auth 1.7.28, in the endpoint's own precedence
+ * (each names O by its tag), then the session; `slug` only where the endpoint reads `organizationSlug`. Never by an id
+ * the endpoint does not read (gotcha 23: a client's extra `organizationId` steered accept-invitation, review A-2).
+ */
+const org = (ids: readonly string[], slug?: "slug"): AuthRoute =>
+  slug ? { by: ["id", "slug", "session"], ids, field: "organizationSlug", redirect: true } : { by: ["id", "session"], ids };
+const ORG = org(["organizationId"]);
+const ORG_OR_SLUG = org(["organizationId"], "slug");
+const INVITATION = org(["invitationId"]);
+const TEAM = org(["teamId"]);
+const ORG_TEAM = org(["organizationId", "teamId"]);
 const BY_USER: AuthRoute = { by: ["id", "session"], ids: ["userId"] };
 const OAUTH_START: AuthRoute = { by: ["session", "homeHint"], flow: true, reserves: ["email", "account"] };
 const OAUTH_CALLBACK: AuthRoute = { by: ["flowCookie", "probe"], probe: "state" };
@@ -214,7 +228,7 @@ const SSO_ADMIN: AuthRoute = { by: ["id", "session"], ids: ["organizationId"] };
 
 /**
  * The route table (§3.2), keyed by path relative to `basePath` (`:name` is a path parameter): Better Auth core and every
- * plugin §8 audits. A test checks it against Better Auth's endpoint list (`test/node/shard-routes-audit.test.ts`). A
+ * plugin §8 audits. A test checks it against Better Auth's endpoint list (`test/node/shard-route-audit.test.ts`). A
  * path not listed routes by the session tag, else to shard 0.
  */
 export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
@@ -300,32 +314,33 @@ export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
   // session; until c5b the active org is the session's home's to resolve.
   "/organization/create": { by: ["session"], reserves: ["slug"] },
   "/organization/check-slug": { by: ["slug"] },
-  "/organization/get-full-organization": ORG,
-  "/organization/get-organization": ORG,
+  "/organization/get-full-organization": ORG_OR_SLUG,
+  "/organization/get-organization": ORG_OR_SLUG,
   "/organization/update": ORG,
   "/organization/delete": ORG,
-  "/organization/set-active": ORG,
-  "/organization/get-active-member": ORG,
-  "/organization/get-active-member-role": ORG,
+  // §3.2: by the session (H); the member row is read at O by the organization's tag.
+  "/organization/set-active": SESSION,
+  "/organization/get-active-member": SESSION,
+  "/organization/get-active-member-role": ORG_OR_SLUG,
   "/organization/has-permission": ORG,
   "/organization/leave": ORG,
-  "/organization/list-members": ORG,
-  "/organization/remove-member": ORG,
-  "/organization/update-member-role": ORG,
+  "/organization/list-members": ORG_OR_SLUG,
+  "/organization/remove-member": org(["organizationId", "memberIdOrEmail"]),
+  "/organization/update-member-role": org(["organizationId", "memberId"]),
   "/organization/invite-member": ORG,
   "/organization/list-invitations": ORG,
   "/organization/get-invitation": { by: ["id", "session"], ids: ["id"] },
-  "/organization/accept-invitation": ORG,
-  "/organization/reject-invitation": ORG,
-  "/organization/cancel-invitation": ORG,
+  "/organization/accept-invitation": INVITATION,
+  "/organization/reject-invitation": INVITATION,
+  "/organization/cancel-invitation": INVITATION,
   "/organization/create-team": ORG,
-  "/organization/update-team": ORG,
-  "/organization/remove-team": ORG,
+  "/organization/update-team": TEAM,
+  "/organization/remove-team": ORG_TEAM,
   "/organization/list-teams": ORG,
-  "/organization/list-team-members": ORG,
-  "/organization/add-team-member": ORG,
-  "/organization/remove-team-member": ORG,
-  "/organization/set-active-team": ORG,
+  "/organization/list-team-members": TEAM,
+  "/organization/add-team-member": ORG_TEAM,
+  "/organization/remove-team-member": ORG_TEAM,
+  "/organization/set-active-team": TEAM,
   // Dynamic access control (`dynamicAccessControl`): roles are the organization's rows.
   "/organization/create-role": ORG,
   "/organization/delete-role": ORG,
@@ -365,7 +380,8 @@ export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
   "/passkey/delete-passkey": SESSION,
   "/passkey/update-passkey": SESSION,
   "/passkey/generate-authenticate-options": { by: ["session", "homeHint"], flow: true },
-  "/passkey/verify-authentication": { by: ["flowCookie", "session"] },
+  // §3.1 4.1: a session present wins over the flow cookie.
+  "/passkey/verify-authentication": { by: ["session", "flowCookie"] },
   // apiKey: the session, or the org a key belongs to; a verify by the key's suffix (`apiKeyShardOf`).
   "/api-key/create": { by: ["id", "session"], ids: ["organizationId"] },
   "/api-key/get": { by: ["id", "session"], ids: ["id"] },
@@ -383,11 +399,11 @@ export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
   "/sso/saml2/sp/metadata": SSO_PROVIDER,
   "/sso/get-provider": SSO_PROVIDER,
   "/sso/register": SSO_ADMIN,
-  "/sso/providers": SSO_ADMIN,
-  "/sso/update-provider": SSO_ADMIN,
-  "/sso/delete-provider": SSO_ADMIN,
-  "/sso/request-domain-verification": SSO_ADMIN,
-  "/sso/verify-domain": SSO_ADMIN,
+  "/sso/providers": SESSION,
+  "/sso/update-provider": SSO_PROVIDER,
+  "/sso/delete-provider": SSO_PROVIDER,
+  "/sso/request-domain-verification": SSO_PROVIDER,
+  "/sso/verify-domain": SSO_PROVIDER,
   // expo (A7): the proxy opens in the system browser, with no cookie and no session.
   "/expo-authorization-proxy": { by: ["probe"], probe: "expo", flow: true },
   // stripe: the webhook by the customer through the directory; subscriptions by their reference.
@@ -532,6 +548,30 @@ export const ROUTE_REDIRECT_HEADER = "x-ember-auth-route";
  * check (§3). Set or removed by the Worker on every routed request, never a client's.
  */
 export const ROUTE_KEY_HEADER = "x-ember-auth-route-key";
+
+/**
+ * A client's request without the internal routing headers (§2.1, §3): both entry points strip them first, before any
+ * branch, so no path forwards a client's (review A-1). The request itself when it carries neither.
+ */
+export function withoutRoutingHeaders(request: Request): Request {
+  if (!request.headers.has(ROUTED_SHARD_HEADER) && !request.headers.has(ROUTE_KEY_HEADER)) return request;
+  const headers = new Headers(request.headers);
+  headers.delete(ROUTED_SHARD_HEADER);
+  headers.delete(ROUTE_KEY_HEADER);
+  return new Request(request, { headers });
+}
+
+/**
+ * A shard's answer on a path the Worker does not route by a directory key: one naming a home (`x-ember-auth-route`, a
+ * redirect only `sendRouted` follows) is never forwarded to the client, but answered `AuthRouteLoop` (500, logged).
+ */
+export function noRouteRedirect(res: Response): Response {
+  const to = res.headers.get(ROUTE_REDIRECT_HEADER);
+  if (to === null) return res;
+  void res.body?.cancel().catch(() => {});
+  console.error(`ember: auth ${AUTH_ROUTE_LOOP}: an Auth shard answered a redirect to ${to} on a path the Worker does not route by a key`);
+  return Response.json({ code: AUTH_ROUTE_LOOP, message: `${AUTH_ROUTE_LOOP}: an internal redirect is never forwarded` }, { status: 500 });
+}
 
 /** The directory kinds the Worker names in `x-ember-auth-route-key` (`shards/route.ts` `routeRequest`). */
 const ROUTE_KEY_KINDS = new Set(["email", "username", "phone", "slug", "ssoProvider", "ssoDomain", "stripeCustomer"]);

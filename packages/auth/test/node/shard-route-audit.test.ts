@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { AUTH_ROUTES, authRouteMatch } from "../../src/routing.ts";
+import { AUTH_ROUTES, authRouteMatch, type AuthRoute } from "../../src/routing.ts";
 
 const require = createRequire(import.meta.url);
 const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json"), "utf8")) as {
@@ -48,24 +48,40 @@ function sources(dir: string): string[] {
   return out;
 }
 
-/** Every HTTP endpoint path of the installed packages, with where it is defined. */
-function endpoints(): Array<{ path: string; where: string }> {
+/**
+ * The fields an endpoint reads, from its source: `ctx.body.x`, `ctx.query.x`, `ctx.params.x` (or destructured), the keys of the
+ * schemas it declares (inline, or a `const` its options name), plus its path's `:params`.
+ */
+function fieldsOf(text: string, at: number, path: string): Set<string> {
+  const next = text.slice(at + 1).search(/create\w*Endpoint(\.serverOnly)?\(\s*["']\//);
+  const chunk = text.slice(at, next === -1 ? undefined : at + 1 + next);
+  const out = new Set([...path.matchAll(/:(\w+)/g)].map((m) => m[1]!));
+  for (const m of chunk.matchAll(/ctx\.(?:body|query|params)\??\.(\w+)/g)) out.add(m[1]!);
+  for (const m of chunk.matchAll(/\{([^{}]*)\}\s*=\s*ctx\.(?:body|query|params)\b/g)) for (const f of m[1]!.split(",")) out.add(f.trim().replace(/^\.\.\./, "").split(":")[0]!.trim());
+  // A named schema: its `const`, up to the next top-level declaration.
+  const schemas = [chunk, ...[...chunk.matchAll(/\b(?:body|query):\s*(\w+)/g)].map((m) => new RegExp(`\\nconst ${m[1]} = ([\\s\\S]*?)\\n(?:const|function|var|let|//) `).exec(text)?.[1] ?? "")];
+  for (const t of schemas) for (const m of t.matchAll(/\b(\w+):\s*z\./g)) out.add(m[1]!);
+  return out;
+}
+
+/** Every HTTP endpoint path of the installed packages, with where it is defined and the fields it reads. */
+function endpoints(): Array<{ path: string; where: string; fields: Set<string> }> {
   const names = ["better-auth", ...Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).filter((n) => n.startsWith("@better-auth/") && n !== "@better-auth/core" && n !== "@better-auth/utils" && n !== "@better-auth/test-utils")];
-  const out = new Map<string, { path: string; where: string }>();
+  const out = new Map<string, { path: string; where: string; fields: Set<string> }>();
   for (const name of names) {
     const dist = distOf(name);
     for (const file of sources(dist)) {
       const text = readFileSync(file, "utf8");
       const rel = relative(dist, file).split(sep).join("/");
       for (const [path, at] of Object.entries(DEFAULT_PATHS)) {
-        if (name === "better-auth" && rel === at && text.includes(`?? "${path}"`)) out.set(`${path} ${name} ${rel}`, { path, where: `${name} ${rel}` });
+        if (name === "better-auth" && rel === at && text.includes(`?? "${path}"`)) out.set(`${path} ${name} ${rel}`, { path, where: `${name} ${rel}`, fields: new Set() });
       }
       // `createAuthEndpoint("/path"`, and a plugin's own factory of one (`createSiweNonceEndpoint("/siwe/nonce")`).
       for (const m of text.matchAll(/create\w*Endpoint(\.serverOnly)?\(\s*(?:"(\/[^"]*)"|'(\/[^']*)')/g)) {
         if (m[1]) continue;
         const path = (m[2] ?? m[3])!;
         const where = `${name} ${rel}`;
-        out.set(`${path} ${where}`, { path, where });
+        out.set(`${path} ${where}`, { path, where, fields: fieldsOf(text, m.index!, path) });
       }
     }
   }
@@ -93,6 +109,41 @@ describe("AUTH_ROUTES covers Better Auth's endpoints (§3.2)", () => {
   it("a seeded unrouted endpoint is caught", () => {
     const seeded = [...all, { path: "/brand-new/endpoint", where: "better-auth plugins/new/index.mjs" }];
     expect(seeded.filter((e) => !unsupported(e.where) && !authRouteMatch(e.path)).map((e) => e.path)).toEqual(["/brand-new/endpoint"]);
+  });
+
+  /** The fields a rule routes by (§3.1): its ids and its directory keys' fields. */
+  const keyFields = (rule: AuthRoute): string[] =>
+    rule.by.flatMap((by) => {
+      switch (by) {
+        case "id":
+          return [...(rule.ids ?? [])];
+        case "email":
+          return ["email"];
+        case "username":
+          return [rule.field ?? "username"];
+        case "phone":
+          return [rule.field ?? "phoneNumber"];
+        case "slug":
+          return [rule.field ?? "slug"];
+        case "sso":
+          return [rule.field ?? "providerId"];
+        default:
+          return [];
+      }
+    });
+
+  it("every field a rule routes by is one its endpoint reads in 1.7.28 (a wrong name fails here, Mira r4860754273)", () => {
+    const wrong: string[] = [];
+    for (const [route, rule] of Object.entries(AUTH_ROUTES)) {
+      const read = new Set(all.filter((e) => e.path === route).flatMap((e) => [...e.fields]));
+      for (const f of keyFields(rule)) if (!read.has(f)) wrong.push(`${route}: ${f}`);
+    }
+    expect(wrong).toEqual([]);
+    // The scan reads schemas: accept-invitation's body, get-invitation's query.
+    const fields = (p: string) => new Set(all.filter((e) => e.path === p).flatMap((e) => [...e.fields]));
+    expect(fields("/organization/accept-invitation").has("invitationId")).toBe(true);
+    expect(fields("/organization/get-invitation").has("id")).toBe(true);
+    expect(fields("/organization/accept-invitation").has("organizationId")).toBe(false);
   });
 
   it("every row of the table is an endpoint of the installed packages (no stale row)", () => {

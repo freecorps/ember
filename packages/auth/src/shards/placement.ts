@@ -26,6 +26,50 @@ export interface ShardHooks {
   magicLinkToken(): string;
   /** An API key's suffix (§2.2, D-71): its owner's bucket (a user or an organization id), or this shard's without one. */
   apiKeySuffix(owner: unknown): string;
+  /**
+   * #217 c4a-9 (D-82): why a `member` or `teamMember` row for `userId` in `organizationId` cannot be written yet, or
+   * undefined. Refused while the user is homed on another shard than the organization (each by its id's tag, a legacy
+   * id on shard 0) and this shard's schema still has those rows reference the user table: the home's `refAdd` and the
+   * N > 1 DDL (§6.2) land with c5a, which removes this. Called by the organization hooks before any write.
+   */
+  refUser?(userId: unknown, organizationId: unknown, models: readonly string[]): Promise<string | undefined>;
+}
+
+/** Whether a row of one of `models` references the user table in this shard's schema (true when it cannot tell). */
+export type ReferencesUser = (models: readonly string[]) => Promise<boolean>;
+
+/**
+ * `ReferencesUser` from the shard's own schema: each model's table (Better Auth's `tables`, so a renamed model keeps
+ * the check) read once from `sqlite_master` per instance: the schema only changes at boot, before any request. A model
+ * the schema lacks has no row; a table that is missing, or a read that fails, answers true: refused (fail closed).
+ */
+export function schemaReferencesUser(o: { tables: () => Promise<Record<string, { modelName: string } | undefined>>; tableSql: (table: string) => unknown }): ReferencesUser {
+  const known = new Map<string, boolean>();
+  return async (models) => {
+    try {
+      const tables = await o.tables();
+      const user = tables.user?.modelName;
+      if (!user) return true;
+      const ref = new RegExp(`\\sREFERENCES\\s+"${user.replace(/[.*+?^${}()|[\]\\"]/g, "\\$&")}"\\s*\\(`, "i");
+      for (const model of models) {
+        // A model Better Auth's schema lacks (teams off) has no row to write.
+        const table = tables[model]?.modelName;
+        if (!table) continue;
+        let refs = known.get(model);
+        if (refs === undefined) {
+          const sql = o.tableSql(table);
+          if (typeof sql !== "string") return true;
+          refs = ref.test(sql);
+          known.set(model, refs);
+        }
+        if (refs) return true;
+      }
+      return false;
+    } catch (e) {
+      console.error("ember: auth could not read whether the member tables reference the user table (#217 c4a-9): refused", e);
+      return true;
+    }
+  };
 }
 
 /** Models whose rows are placed by the user's bucket (§2.3, §4.1's placement field `userId`). */
@@ -52,6 +96,8 @@ export function createPlacement(o: {
    * same on every run of it (the router's `pin`). Absent: every id is drawn afresh.
    */
   pin?: (model: string, v: number, draw: () => string) => string;
+  /** This shard's schema (`schemaReferencesUser`), for `refUser`; absent: no refusal. */
+  referencesUser?: ReferencesUser;
 }): ShardHooks {
   const { n } = o;
   // One scope per create, around the factory's create only: what `generateId` reads is that row's bucket.
@@ -133,5 +179,15 @@ export function createPlacement(o: {
     },
     magicLinkToken: () => taggedRandom(self()),
     apiKeySuffix: (owner) => apiKeySuffix(owner === undefined || owner === null ? randomBucketOf(self(), n) : ofOwner(owner)),
+    ...(o.referencesUser
+      ? {
+          async refUser(userId, organizationId, models) {
+            const home = ofOwner(userId) % n;
+            const at = ofOwner(organizationId) % n;
+            if (home === at || !(await o.referencesUser!(models))) return undefined;
+            return `a ${models.join(" or ")} row for a user homed on Auth shard ${home} in an organization on shard ${at} needs the home's refAdd and the N > 1 DDL (§6.2), which land with #217 c5a`;
+          },
+        }
+      : {}),
   };
 }

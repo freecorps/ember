@@ -54,6 +54,11 @@ export interface Routed {
   unavailable?: true;
   /** A route that needs every shard, refused until the slice it names (never one shard's part as the whole). */
   refused?: string;
+  /**
+   * The shard was drawn at random for a start without a home hint: the answer sets the hint to it, so a second flow
+   * started in this browser (another tab) goes to the same shard and both callbacks find their state (review A-9).
+   */
+  drawn?: true;
   /** The body passed Better Auth's 1 MiB limit while the Worker read it: 413, nothing sent (`AuthBodyTooLarge`). */
   tooLarge?: true;
   /** The buffered body: each send (the redirect's too) is a fresh request with it, never a tee of a body already sent. */
@@ -80,18 +85,25 @@ function cookieKey(secret: string): Promise<CryptoKey> {
   return k;
 }
 
-/** A route cookie's value: `k.mac`, the MAC over its kind and the shard index (§3.1 step 4). */
-async function cookieValue(key: CryptoKey, kind: "route" | "home", shard: number): Promise<string> {
-  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(`${kind}:${shard}`)), 0, 16);
+/**
+ * A route cookie's value: `k.mac`, the MAC over its kind, N and the shard index (§3.1 step 4). N is bound in, so a
+ * cookie issued under another layout fails and the next key decides (review A-12).
+ */
+async function cookieValue(key: CryptoKey, kind: "route" | "home", shard: number, n: number): Promise<string> {
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(`${kind}:${n}:${shard}`)), 0, 16);
   return `${shard}.${b64url(mac)}`;
 }
 
-/** The shard a route cookie names, when its MAC holds and the index is one of the N; otherwise undefined. */
+/** The shard a route cookie names, when its MAC holds (compared in constant time) and the index is one of the N. */
 async function cookieShard(key: CryptoKey, kind: "route" | "home", v: string | null, n: number): Promise<number | undefined> {
   const m = v === null ? null : /^(\d{1,2})\.[A-Za-z0-9_-]{22}$/.exec(v);
   if (!m) return undefined;
   const k = Number(m[1]);
-  return k < n && (await cookieValue(key, kind, k)) === v ? k : undefined;
+  if (k >= n) return undefined;
+  const want = await cookieValue(key, kind, k, n);
+  let diff = want.length ^ v!.length;
+  for (let i = 0; i < want.length; i++) diff |= want.charCodeAt(i) ^ v!.charCodeAt(i);
+  return diff === 0 ? k : undefined;
 }
 
 function cookieOf(headers: Headers, name: string): string | null {
@@ -217,8 +229,9 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
       }
       case "id": {
         for (const f of rule.ids ?? []) {
-          const v = value(f);
-          if (v === undefined) continue;
+          // The path, then a GET's query or another method's body: where the endpoint reads it (review A-2).
+          const v = str(m?.params[f]) ?? (request.method === "GET" || request.method === "HEAD" ? str(url.searchParams.get(f)) : str(body?.fields[f]));
+          if (v === undefined || v.includes("@")) continue;
           // A legacy (untagged) id routes to shard 0 (§3.1 step 1), unless the rule probes for it next.
           if (bucketOfTag(v) !== undefined || !rule.by.includes("probe")) return done(shardOf(v, host.n));
         }
@@ -250,8 +263,8 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
       case "homeHint": {
         const k = await cookieShard(await key(), by === "flowCookie" ? "route" : "home", named(request.headers, host.project, by === "flowCookie" ? "auth_route" : "auth_home"), host.n);
         if (k !== undefined) return done(k);
-        // No hint: a random shard (a new browser or device, §3.1 step 4.2).
-        if (by === "homeHint") return done(crypto.getRandomValues(new Uint32Array(1))[0]! % host.n);
+        // No hint: a random shard (a new browser or device, §3.1 step 4.2), kept as this browser's hint (`drawn`).
+        if (by === "homeHint") return done(crypto.getRandomValues(new Uint32Array(1))[0]! % host.n, { drawn: true });
         break;
       }
       case "stripe": {
@@ -262,7 +275,9 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
       }
       case "probe": {
         const token = rule.probe ? probeToken(rule.probe, value) : undefined;
-        if (token === undefined) break;
+        // A value no link of this kind can carry asks no shard (N calls per request, before any limiter: review A-8):
+        // a reset token is Better Auth 1.7.28's `generateId(24)`; any other token at most 256 printable characters.
+        if (token === undefined || !(rule.probe === "reset" ? /^[A-Za-z0-9]{24}$/ : /^[\x21-\x7e]{1,256}$/).test(token)) break;
         const owners = await Promise.all(
           Array.from({ length: host.n }, (_, k) =>
             host
@@ -348,13 +363,15 @@ async function withRouteCookies(host: RouteHost, r: Routed, res: Response, shard
   // Gotcha 15: a user who asked not to be remembered gets browser-session route cookies (no Max-Age), as their session
   // cookie is. Each holds only a shard index and its MAC.
   const forget = named(r.request.headers, host.project, "dont_remember") !== null || set.some((c) => new RegExp(`^(?:__Secure-)?${host.project}\\.dont_remember=[^;]`).test(c));
-  if (flow) headers.append("set-cookie", `${name("auth_route")}=${await cookieValue(key, "route", shard)}; ${attrs}${forget ? "" : `; Max-Age=${FLOW_MAX_AGE}`}`);
+  if (flow) headers.append("set-cookie", `${name("auth_route")}=${await cookieValue(key, "route", shard, host.n)}; ${attrs}${forget ? "" : `; Max-Age=${FLOW_MAX_AGE}`}`);
   // The home hint: the shard the session token's tag names, kept at sign-out (RB12), for 400 days only beside a session
-  // cookie that persists itself (a `Max-Age` or `Expires`); beside a browser-session one, a browser-session hint.
-  if (token) {
+  // cookie that persists itself (a `Max-Age` or `Expires`); beside a browser-session one, a browser-session hint. A
+  // legacy (untagged) token names no home: no hint, never a guessed one.
+  const home = token === null ? undefined : bucketOfTag(token);
+  if (home !== undefined) {
     const persists = !forget && /;\s*(?:max-age|expires)=/i.test(tokenCookie!);
-    headers.append("set-cookie", `${name("auth_home")}=${await cookieValue(key, "home", shardOf(token, host.n))}; ${attrs}${persists ? `; Max-Age=${HOME_MAX_AGE}` : ""}`);
-  }
+    headers.append("set-cookie", `${name("auth_home")}=${await cookieValue(key, "home", home % host.n, host.n)}; ${attrs}${persists ? `; Max-Age=${HOME_MAX_AGE}` : ""}`);
+  } else if (flow && r.drawn) headers.append("set-cookie", `${name("auth_home")}=${await cookieValue(key, "home", shard, host.n)}; ${attrs}`);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
@@ -384,6 +401,14 @@ export async function routedFetch(host: RouteHost, request: Request, route: stri
         ? await planOf(req, async (by) => {
             const h = await stub.credentialHash(by);
             if (h !== null && typeof h === "object") throw new HomeRedirect(h.home);
+            // A18 (review A-5 on #381): a lookup by a directory key that its shard answers itself (the user is homed
+            // there, or unknown) makes the same second `credentialHash` as one homed elsewhere, its answer discarded,
+            // on another shard fixed per key (as a home is); so a sign-in's timing does not tell an email registered
+            // elsewhere from an unknown one. Never on the redirect's re-send, nor for a session's lookup (no home).
+            if (k === r.shard && !("headers" in by)) {
+              const pad = (k + 1 + ((await place(await host.placeKey(), `pad:${JSON.stringify(by)}`)) % (host.n - 1))) % host.n;
+              await host.stub(env, pad).credentialHash(by).catch(() => null);
+            }
             return h;
           })
         : { request: req, plan: undefined };
@@ -395,26 +420,3 @@ export async function routedFetch(host: RouteHost, request: Request, route: stri
   });
 }
 
-/**
- * The routes that add rows on O referencing a user (§6.2, §4.2's "accept-invitation, add-member, add-team-member" row;
- * add-member is server-only in Better Auth 1.7.28, no route): the user is the session's (accept-invitation) or the
- * body's `userId`, the rows those of `models`. The route registers that user with its home (`refAdd`) before the
- * endpoint runs, and the N > 1 DDL omits the rows' foreign key to `user`: both land with #217 c5a, which removes the
- * refusal this names (D-82). Until then the shard refuses a user homed elsewhere, before anything commits (D-80).
- */
-const REF_ROUTES: Readonly<Record<string, { by: "session" | "userId"; models: readonly string[] }>> = {
-  "/organization/accept-invitation": { by: "session", models: ["member", "teamMember"] },
-  "/organization/add-team-member": { by: "userId", models: ["teamMember"] },
-};
-
-/** The shard of the user `route` adds rows for and those rows' models, when that shard is not `self` (§6.2). */
-export async function refUserElsewhere(request: Request, route: string, o: { n: number; self: number; project: string }): Promise<{ shard: number; models: readonly string[] } | undefined> {
-  const r = REF_ROUTES[route];
-  if (!r || request.method !== "POST") return undefined;
-  const id =
-    r.by === "session"
-      ? requestCredential(request.headers, o.project).session
-      : ((await request.clone().json().catch(() => null)) as { userId?: unknown } | null)?.userId;
-  const b = bucketOfTag(id);
-  return b === undefined || b % o.n === o.self ? undefined : { shard: b % o.n, models: r.models };
-}

@@ -171,6 +171,49 @@ describe("a client's routing headers (gotcha 23, §3)", () => {
     expect(await sql(1, `SELECT COUNT(*) AS n FROM "user" WHERE "email" = ?`, email)).toEqual([{ n: 0 }]);
     expect(await sql(1, `SELECT COUNT(*) AS n FROM "_ember_auth_dir" WHERE "key" = ?`, email)).toEqual([{ n: 0 }]);
   });
+
+  it("on a redirect rule, the Worker's own key decides, and the one re-send never shows the client a redirect (review A-1 on #381)", async () => {
+    // `u` is homed on 3 with its directory entry on 0; `stranger` has no account, its directory shard is 2.
+    const u = await homedOn(3, 0);
+    const stranger = await emailAt(2);
+    const lie = { "x-ember-auth-route-key": `email:${encodeURIComponent(u.email)}`, "x-ember-auth-shard": "0" };
+    for (const which of ["shards", "shards-lazy"]) {
+      // The client's key names `u`: were it kept, shard 2 would answer u's home. The Worker's key (stranger's) has none.
+      SHARDS_RPCS.length = 0;
+      const a = await new Client().req("/api/auth/request-password-reset", { headers: { "x-auth": which, ...lie }, body: { email: stranger, redirectTo: "/reset" } });
+      expect([which, a.status, a.headers.get("x-ember-auth-route")]).toEqual([which, 200, null]);
+      expect([which, routing()]).toEqual([which, ["handle@2"]]);
+      // u's own request: its directory shard answers the redirect, the Worker re-sends it to 3 once, and the client sees
+      // the home's answer, never the 307 or its header.
+      SHARDS_RPCS.length = 0;
+      const b = await new Client().req("/api/auth/request-password-reset", { headers: { "x-auth": which, "x-ember-auth-route-key": `email:${encodeURIComponent(stranger)}` }, body: { email: u.email, redirectTo: "/reset" } });
+      expect([which, b.status, b.headers.get("x-ember-auth-route")]).toEqual([which, 200, null]);
+      expect([which, routing()]).toEqual([which, ["handle@0", "handle@3"]]);
+      takeMail("reset", u.email);
+    }
+  });
+
+  it("at N = 1, a client's routing headers change nothing and never come back", async () => {
+    const res = await new Client().req("/api/auth/ok", { headers: { "x-auth": "shards-n1", "x-ember-auth-route-key": "email:someone%40routing.test", "x-ember-auth-shard": "3" } });
+    expect([res.status, res.headers.get("x-ember-auth-route")]).toEqual([200, null]);
+  });
+
+  it("a directory lookup that fails on the key's shard is a 503 with nothing served, never \"not found\" (Mira on #381)", async () => {
+    const email = await emailAt(1);
+    await sql(1, `ALTER TABLE "_ember_auth_dir" RENAME TO "_ember_auth_dir_away"`);
+    try {
+      SHARDS_RPCS.length = 0;
+      const res = await new Client().req("/api/auth/request-password-reset", { headers: { "x-auth": "shards" }, body: { email, redirectTo: "/reset" } });
+      expect([res.status, res.headers.get("retry-after"), res.headers.get("x-ember-auth-route")]).toEqual([503, "1", null]);
+      expect(res.json).toMatchObject({ code: "AuthRemoteUnavailable" });
+      expect(routing()).toEqual(["handle@1"]);
+    } finally {
+      await sql(1, `ALTER TABLE "_ember_auth_dir_away" RENAME TO "_ember_auth_dir"`);
+    }
+    // Restored: the same request is served.
+    const ok = await new Client().req("/api/auth/request-password-reset", { headers: { "x-auth": "shards" }, body: { email, redirectTo: "/reset" } });
+    expect(ok.status).toBe(200);
+  });
 });
 
 describe("token-only links (§3.1 steps 3 and 5)", () => {

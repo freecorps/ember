@@ -41,7 +41,7 @@ import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { OWN_ALARM } from "./own-alarm.ts";
-import { apiShard, importPlaceKey, notRoutable, queryShard, routeShard, shardOf, withRoutedShard, type PlaceKey } from "./routing.ts";
+import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { turnstileGate } from "./turnstile.ts";
@@ -230,7 +230,7 @@ export function emberAuthLazy(
   const send = async (request: Request, env: AuthEnv, ctx: WaitUntil | undefined, plan?: Parameters<AuthRpc["handle"]>[1], shard = 0): Promise<Response> => {
     const s = active;
     if (s?.refresh) return (await pathOf(s)).send(request, env, ctx, plan);
-    return withoutInternalHeaders(await stubOf(env, shard).handle(request, plan));
+    return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(request, plan)));
   };
 
   const getVerifier = async (): Promise<Verifier> => {
@@ -359,12 +359,14 @@ export function emberAuthLazy(
       if (!active || isLoaded) return (await loadOnce()).fetch(request, env, ctx);
       const path = new URL(request.url).pathname;
       if (!isAuthPath(path, active)) return null;
+      // Never a client's routing headers, on any path (§2.1, review A-1).
+      request = withoutRoutingHeaders(request);
       // #358: as the full `fetch` does, a path Better Auth's `disabledPaths` lists goes straight to the DO (its 404),
       // never through the refresh path (which serves `/token` only, and is not built when `/token` is listed).
       const route = path.startsWith(active.basePath) ? path.slice(active.basePath.length) || "/" : path;
       if (isDisabledAuthPath(path, active)) {
         const r = routed(request, route);
-        return withoutInternalHeaders(await stubOf(env, r.shard).handle(r.request));
+        return noRouteRedirect(withoutInternalHeaders(await stubOf(env, r.shard).handle(r.request)));
       }
       // What the full `fetch` does, in the same order, without evaluating Better Auth in this isolate: the JWKS from
       // the verifier's cache, the Turnstile gate, the password plan, then the DO.

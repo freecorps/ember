@@ -6,9 +6,9 @@
  * table). A shard that does not answer fails the request closed, `AUTH_BUSY` (503, `Retry-After: 1`, D-c14: a remote
  * call that cannot finish), never a request let through uncounted.
  */
-import { isAPIError } from "better-auth/api";
+import { APIError, isAPIError } from "better-auth/api";
 import { toResponse } from "better-call";
-import { place, type PlaceKey } from "../routing.ts";
+import { AUTH_MISROUTED, place, type PlaceKey } from "../routing.ts";
 import { AUTH_BUSY, authBusy } from "./reservations.ts";
 
 export interface RateLimitRule {
@@ -136,7 +136,13 @@ export function routedRateLimit(o: {
       try {
         return await o.remote(k, m);
       } catch (e) {
-        console.error(`ember: auth rate limit: Auth shard ${k} could not count ${JSON.stringify(key)}: ${e instanceof Error ? e.message : String(e)}`);
+        const why = e instanceof Error ? e.message : String(e);
+        // A shard that answered `AuthMisrouted` is a routing bug (§2.1), never "busy": a 500 naming it, logged.
+        if (why.startsWith(`${AUTH_MISROUTED}:`)) {
+          console.error(`ember: auth rate limit: ${why}`);
+          throw new APIError("INTERNAL_SERVER_ERROR", { code: AUTH_MISROUTED, message: why });
+        }
+        console.error(`ember: auth rate limit: Auth shard ${k} could not count ${JSON.stringify(key)}: ${why}`);
         throw authBusy(`the rate limit's Auth shard ${k} did not answer`);
       }
     },
@@ -145,9 +151,11 @@ export function routedRateLimit(o: {
 
 /**
  * The limiter runs in Better Auth's router `onRequest`, outside the router's own catch: its `AUTH_BUSY` would escape
- * `auth.handler`. The Auth shard answers it as Better Auth answers an `APIError`; anything else is rethrown.
+ * `auth.handler`. The Auth shard answers it (and the limiter's `AuthMisrouted`) as Better Auth answers an `APIError`;
+ * anything else is rethrown.
  */
 export function busyAnswer(e: unknown): Response {
-  if (isAPIError(e) && (e.body as { code?: unknown } | undefined)?.code === AUTH_BUSY) return toResponse(e);
+  const code = isAPIError(e) ? (e.body as { code?: unknown } | undefined)?.code : undefined;
+  if (code === AUTH_BUSY || code === AUTH_MISROUTED) return toResponse(e);
   throw e;
 }

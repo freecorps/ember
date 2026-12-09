@@ -12,9 +12,9 @@
  */
 import { exportJWK, generateKeyPair, SignJWT, type JSONWebKeySet } from "jose";
 import { describe, expect, it } from "vitest";
-import { AUTH_ROUTES, importPlaceKey, place, ROUTE_KEY_HEADER, ROUTE_REDIRECT_HEADER, ROUTED_SHARD_HEADER, taggedRandom, type AuthRoute, type AuthRouteKey } from "../../src/routing.ts";
+import { AUTH_ROUTES, importPlaceKey, noRouteRedirect, place, ROUTE_KEY_HEADER, ROUTE_REDIRECT_HEADER, ROUTED_SHARD_HEADER, taggedRandom, withoutRoutingHeaders, type AuthRoute, type AuthRouteKey } from "../../src/routing.ts";
 import type { CredentialLookup } from "../../src/password.ts";
-import { refUserElsewhere, routedFetch, routeRequest, sendRouted, type RouteHost, type RouteStub } from "../../src/shards/route.ts";
+import { routedFetch, routeRequest, sendRouted, type RouteHost, type RouteStub } from "../../src/shards/route.ts";
 import { busyAnswer, lazyConsume, localConsume, routedRateLimit, type RateLimitContext } from "../../src/shards/rate-limit.ts";
 import { createVerifier, JwksUnavailable } from "../../src/verify-core.ts";
 
@@ -66,7 +66,9 @@ async function routeCookies(): Promise<{ flow: (k: number) => Promise<string>; h
 }
 
 /** A path for a route (its `:param`s filled) and the param values. */
-const pathOf = (route: string) => route.replace(/:([A-Za-z]+)/g, (_m, p: string) => `param-${p}`);
+/** A reset token's shape in Better Auth 1.7.28 (`generateId(24)`): the probe asks no shard about another. */
+const RESET_TOKEN = "ResetToken0123456789abcd";
+const pathOf = (route: string) => route.replace(/:([A-Za-z]+)/g, (_m, p: string) => (p === "token" ? RESET_TOKEN : `param-${p}`));
 const params = (route: string) => [...route.matchAll(/:([A-Za-z]+)/g)].map((m) => m[1]!);
 
 const unsignedJwt = (payload: object) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.x`;
@@ -111,11 +113,11 @@ describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", (
         body.data = { object: { customer: "cus_walk" } };
         return { headers, body, shard: await dirShard("stripeCustomer", "cus_walk") };
       case "probe": {
-        const token = "probe-token";
+        const token = rule.probe === "reset" ? RESET_TOKEN : "probe-token";
         if (rule.probe === "state") body.state = token;
         else if (rule.probe === "expo") body.authorizationURL = `https://idp.test/authorize?state=${token}`;
         else if (rule.probe === "siwe") body.message = `example.test wants you to sign in\n\nNonce: abcdef123456\nIssued At: now`;
-        else if (!path.includes("param-token")) body.token = token;
+        else if (!path.includes(RESET_TOKEN)) body.token = token;
         // The owner the fake shards report: shard 3.
         return { headers, body, shard: 3 };
       }
@@ -174,24 +176,6 @@ describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", (
     expect(res.status).toBe(500);
     expect(await res.json()).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("#217 c6") });
     expect(w.calls).toEqual([]);
-  });
-});
-
-describe("a row on O for a user homed elsewhere (§6.2, #217 c5a)", () => {
-  const post = (path: string, headers: Record<string, string>, body?: unknown) =>
-    new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body ?? {}) });
-  const o = { n: N, self: 1, project: "acme" };
-  it("names the session's user for accept-invitation and the body's userId for add-team-member", async () => {
-    expect(await refUserElsewhere(post("/organization/accept-invitation", { authorization: `Bearer ${onShard(2)}` }), "/organization/accept-invitation", o)).toEqual({ shard: 2, models: ["member", "teamMember"] });
-    expect(await refUserElsewhere(post("/organization/accept-invitation", { cookie: `acme.session_token=${onShard(3)}.sig` }), "/organization/accept-invitation", o)).toEqual({ shard: 3, models: ["member", "teamMember"] });
-    expect(await refUserElsewhere(post("/organization/add-team-member", {}, { userId: onShard(0), teamId: onShard(1) }), "/organization/add-team-member", o)).toEqual({ shard: 0, models: ["teamMember"] });
-  });
-  it("a user homed here, an untagged id, another route: nothing to refuse", async () => {
-    expect(await refUserElsewhere(post("/organization/accept-invitation", { authorization: `Bearer ${onShard(1)}` }), "/organization/accept-invitation", o)).toBeUndefined();
-    expect(await refUserElsewhere(post("/organization/add-team-member", {}, { userId: "legacy-user-id" }), "/organization/add-team-member", o)).toBeUndefined();
-    expect(await refUserElsewhere(post("/organization/invite-member", { authorization: `Bearer ${onShard(2)}` }), "/organization/invite-member", o)).toBeUndefined();
-    // add-member is server-only in Better Auth 1.7.28: no route, nothing for the Worker or the shard to refuse.
-    expect(await refUserElsewhere(post("/organization/add-member", {}, { userId: onShard(2) }), "/organization/add-member", o)).toBeUndefined();
   });
 });
 
@@ -308,16 +292,47 @@ describe("one redirect (§3)", () => {
     expect(res.status).toBe(200);
     expect(w.calls.map((c) => [c.method, c.shard])).toEqual([["credentialHash", d], ["credentialHash", home], ["handle", home]]);
   });
+
+  it("A18: a lookup its directory shard answers itself (unknown, or homed there) pads with one lookup elsewhere, fixed per key; a session's does not", async () => {
+    const plan: Parameters<typeof routedFetch>[4] = async (req, lookup) => {
+      const body = (await req.clone().json()) as { email?: string };
+      const hash = await lookup(body.email ? { email: body.email } : { headers: [...req.headers.entries()] });
+      return { request: req, plan: { hashes: [], verdicts: hash ? [{ hash, password: "pw", ok: true }] : [] } as never };
+    };
+    const d = await dirShard("email", "a@b.test");
+    for (const known of [false, true]) {
+      const pads: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        const w = world({ hash: (k) => (known && k === d ? "$hash" : null) });
+        expect((await routedFetch(w.host, signIn(), "/sign-in/email", {}, plan)).status).toBe(200);
+        const seen = w.calls.map((c) => [c.method, c.shard] as const);
+        // The same three DO calls as a user homed elsewhere, the request served on D.
+        expect(seen.map(([m]) => m)).toEqual(["credentialHash", "credentialHash", "handle"]);
+        expect([seen[0]![1], seen[2]![1]]).toEqual([d, d]);
+        expect(seen[1]![1]).not.toBe(d);
+        pads.push(seen[1]![1]);
+      }
+      expect(new Set(pads).size, "the pad's shard is fixed per key").toBe(1);
+    }
+    // The pad's answer is never used: a pad shard down changes nothing.
+    const down = world({ hash: (k) => (k === d ? "$hash" : (() => { throw new Error("down"); })()) });
+    expect((await routedFetch(down.host, signIn(), "/sign-in/email", {}, plan)).status).toBe(200);
+    // A session's lookup (change-password) has no home to hide: one lookup.
+    const s = world();
+    const req = new Request(`${ORIGIN}/api/auth/change-password`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${onShard(2)}` }, body: JSON.stringify({ currentPassword: "pw", newPassword: "pw2" }) });
+    expect((await routedFetch(s.host, req, "/change-password", {}, plan)).status).toBe(200);
+    expect(s.calls.map((c) => [c.method, c.shard])).toEqual([["credentialHash", 2], ["handle", 2]]);
+  });
 });
 
 describe("the probe (§3.1 step 5)", () => {
-  const reset = () => new Request(`${ORIGIN}/api/auth/reset-password`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: "t0k", newPassword: "x" }) });
+  const reset = () => new Request(`${ORIGIN}/api/auth/reset-password`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: RESET_TOKEN, newPassword: "x" }) });
 
   it("asks every shard, then sends once to the one owner", async () => {
     const w = world({ owns: (k) => k === 2 });
     await routedFetch(w.host, reset(), "/reset-password", {}, null);
     expect(w.calls.filter((c) => c.method === "ownsVerification").map((c) => c.shard).sort()).toEqual([0, 1, 2, 3]);
-    expect(w.calls.find((c) => c.method === "ownsVerification")!.arg).toEqual(["reset", "t0k"]);
+    expect(w.calls.find((c) => c.method === "ownsVerification")!.arg).toEqual(["reset", RESET_TOKEN]);
     expect(w.handled()).toEqual([2]);
   });
 
@@ -574,5 +589,95 @@ describe("the verifier's per-shard keys and the /jwks union (§15 row 10)", () =
     fetched.length = 0;
     await v.publicJwks();
     expect(fetched).toEqual([]);
+  });
+});
+
+describe("review A and Mira's third round on #381", () => {
+  const post = (path: string, body: Record<string, unknown>, headers: Record<string, string> = {}, query = "") =>
+    new Request(`${ORIGIN}/api/auth${path}${query}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+  it("a POST's ids come from its body, never its query (A-2); a value with @ is no id; org rows by the ids their endpoint reads", async () => {
+    const via = async (request: Request, route: string) => {
+      const w = world();
+      await routedFetch(w.host, request, route, {}, null);
+      return w.handled();
+    };
+    // accept-invitation: by the invitation id; a client's ?organizationId= never steers it.
+    expect(await via(post("/organization/accept-invitation", { invitationId: onShard(2) }, {}, `?organizationId=${onShard(1)}`), "/organization/accept-invitation")).toEqual([2]);
+    // ... nor does an organizationId in the body, which the endpoint does not read.
+    expect(await via(post("/organization/reject-invitation", { invitationId: onShard(3), organizationId: onShard(1) }), "/organization/reject-invitation")).toEqual([3]);
+    // remove-member by memberIdOrEmail: an id names O; an email is no id (the session decides).
+    expect(await via(post("/organization/remove-member", { memberIdOrEmail: onShard(3) }), "/organization/remove-member")).toEqual([3]);
+    expect(await via(post("/organization/remove-member", { memberIdOrEmail: "a@b.test" }, { authorization: `Bearer ${onShard(1)}` }), "/organization/remove-member")).toEqual([1]);
+    expect(await via(post("/organization/update-member-role", { memberId: onShard(2), role: "admin" }), "/organization/update-member-role")).toEqual([2]);
+    // set-active by the session (§3.2: the member row is read at O); passkey verify: the session before the flow cookie.
+    expect(await via(post("/organization/set-active", { organizationId: onShard(2) }, { authorization: `Bearer ${onShard(1)}` }), "/organization/set-active")).toEqual([1]);
+    const flow = await (await routeCookies()).flow(2);
+    expect(await via(post("/passkey/verify-authentication", {}, { authorization: `Bearer ${onShard(1)}`, cookie: flow }), "/passkey/verify-authentication")).toEqual([1]);
+    // A GET reads its query.
+    expect(await via(new Request(`${ORIGIN}/api/auth/organization/list-team-members?teamId=${onShard(3)}`), "/organization/list-team-members")).toEqual([3]);
+  });
+
+  it("a token no link of its kind can carry asks no shard (A-8): shard 0 answers", async () => {
+    for (const token of ["short", "x".repeat(25), "has spaces in it 0123456"]) {
+      const w = world({ owns: () => true });
+      await routedFetch(w.host, post("/reset-password", { token, newPassword: "x" }), "/reset-password", {}, null);
+      expect(w.calls.map((c) => `${c.method}@${c.shard}`)).toEqual(["handle@0"]);
+    }
+    const w = world({ owns: (s) => s === 2 });
+    await routedFetch(w.host, post("/one-time-token/verify", { token: "y".repeat(257) }), "/one-time-token/verify", {}, null);
+    expect(w.calls.map((c) => c.method)).toEqual(["handle"]);
+  });
+
+  it("a route cookie from another N fails its MAC (A-12): the next key decides", async () => {
+    const flow = await (await routeCookies()).flow(2);
+    const w = world();
+    const eight: RouteHost = { ...w.host, n: 8 };
+    await routedFetch(eight, new Request(`${ORIGIN}/api/auth/callback/google?state=s`, { headers: { cookie: flow } }), "/callback/google", {}, null);
+    // No owner found by the probe (the fakes own nothing): shard 0, never the cookie's 2.
+    expect(w.handled()).toEqual([0]);
+  });
+
+  it("a legacy (untagged) session token sets no home hint: never a guessed shard (Mira r4860754298)", async () => {
+    const w = world({ answer: () => new Response("{}", { headers: { "set-cookie": `acme.session_token=${"L".repeat(32)}.sig; Max-Age=604800; Path=/` } }) });
+    const res = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/get-session`), "/get-session", {}, null);
+    expect(res.headers.getSetCookie().some((c) => c.includes("auth_home"))).toBe(false);
+  });
+
+  it("a start without a hint keeps its drawn shard as the browser's hint, so a second tab's start goes there too (A-9)", async () => {
+    const w = world();
+    const first = await routedFetch(w.host, post("/sign-in/social", { provider: "google" }), "/sign-in/social", {}, null);
+    const set = first.headers.getSetCookie();
+    const drawn = w.handled()[0]!;
+    expect(set.find((c) => c.startsWith("acme.auth_home="))).toMatch(new RegExp(`^acme\\.auth_home=${drawn}\\.[A-Za-z0-9_-]{22}; Path=/; HttpOnly; SameSite=Lax$`));
+    const cookie = set.map((c) => c.split(";")[0]).join("; ");
+    for (let i = 0; i < 4; i++) await routedFetch(w.host, post("/sign-in/social", { provider: "google" }, { cookie }), "/sign-in/social", {}, null);
+    expect(new Set(w.handled())).toEqual(new Set([drawn]));
+  });
+
+  it("a misrouted consume is AuthMisrouted (500, logged), never AUTH_BUSY; an unreachable shard is AUTH_BUSY (Mira r4860754353)", async () => {
+    const key = "198.51.100.7|/sign-in/email";
+    const own = (await place(await placeKey, `rl:${key}`)) % N;
+    const rule = { window: 10, max: 3 };
+    const at = (remote: () => Promise<never>) => routedRateLimit({ n: N, self: (own + 1) % N, placeKey: () => placeKey, local: async () => ({ allowed: true, retryAfter: null }), remote });
+    const misrouted = await at(() => Promise.reject(new Error(`AuthMisrouted: routed to Auth shard ${own}, reached 9`))).consume(key, rule).then(() => null, (e: unknown) => e);
+    const res = busyAnswer(misrouted);
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ code: "AuthMisrouted" });
+    const down = await at(() => Promise.reject(new Error("down"))).consume(key, rule).then(() => null, (e: unknown) => e);
+    expect(busyAnswer(down).status).toBe(503);
+  });
+
+  it("the internal headers: a client's are stripped first; a shard's redirect on an unrouted path is never forwarded (A-1)", async () => {
+    const r = withoutRoutingHeaders(new Request(`${ORIGIN}/x`, { headers: { [ROUTED_SHARD_HEADER]: "2", [ROUTE_KEY_HEADER]: "email:a%40b.test", cookie: "c=1" } }));
+    expect([r.headers.get(ROUTED_SHARD_HEADER), r.headers.get(ROUTE_KEY_HEADER), r.headers.get("cookie")]).toEqual([null, null, "c=1"]);
+    const plain = new Request(`${ORIGIN}/x`);
+    expect(withoutRoutingHeaders(plain)).toBe(plain);
+    const leaked = noRouteRedirect(new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: "3" } }));
+    expect(leaked.status).toBe(500);
+    expect(leaked.headers.get(ROUTE_REDIRECT_HEADER)).toBeNull();
+    expect(await leaked.json()).toMatchObject({ code: "AuthRouteLoop" });
+    const ok = new Response("ok");
+    expect(noRouteRedirect(ok)).toBe(ok);
   });
 });
