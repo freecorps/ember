@@ -8,11 +8,11 @@ import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm,
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { action, defineSchema, defineShard, defineTable, mutation, query, v, type ActionCtx, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
-import { encodeObject, HEAD_KEY, REPLICAS_TEST_FLAG, replicasTest, type Head, type ReplicaBucket } from "../src/replicated-publish.ts";
+import { encodeObject, HEAD_KEY, REPLICAS_TEST_FLAG, replicasTest, type Head, type Publisher, type ReplicaBucket } from "../src/replicated-publish.ts";
 import { HEAD_TTL_MS, resetPullHeads, STALENESS_MS, type Puller } from "../src/replicated-pull.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { appWithoutScreens } from "./components-app.ts";
-import { connect, hello, is, sleep } from "./helpers.ts";
+import { connect, hello, is } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
@@ -84,22 +84,28 @@ const wrap = (b: ReplicaBucket): ReplicaBucket => ({
 async function write(fn: string, args: unknown): Promise<void> {
   expect(await gm().mutation("global:main", fn, args, null)).toMatchObject({ ok: true });
 }
-/** Waits until global:main has published everything (its log is collected only up to a published head). */
+/**
+ * Drives global:main's publisher until it has published everything (its log is collected only up to a published head):
+ * each turn awaited inside the object, a turn its alarm began joined (`turn()` is single-flight). Bounded by a count of
+ * turns, never by time; a failure says the state it last saw.
+ */
 async function published(): Promise<Head> {
-  for (let i = 0; i < 600; i++) {
-    const s = await runInDurableObject(gm(), (inst: Shard, st) => {
-      const p = (inst as unknown as { publisherMemo?: { running: unknown; nextAt(): number | null } | null }).publisherMemo;
+  let last: { publisher: boolean; nextAt?: number | null; lastError?: string | null; log?: number } | null = null;
+  for (let n = 0; n < 10; n++) {
+    last = await runInDurableObject(gm(), async (inst: Shard, st) => {
+      const p = (inst as unknown as { publisher: Publisher | null }).publisher;
+      if (!p) return { publisher: false };
+      await p.turn();
       const hasLog = st.storage.sql.exec("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = '_ember_bcast_log'").one().n === 1;
       const log = hasLog ? Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log").one().n) : 0;
-      return { ok: !!p && p.running == null && (p.nextAt() === null || p.nextAt()! > Date.now() + 1_000) && log === 0 };
+      return { publisher: true, nextAt: p.nextAt(), lastError: p.lastError, log };
     });
-    if (s.ok) {
+    if (last.publisher && last.log === 0 && last.lastError === null && (last.nextAt === null || last.nextAt! > Date.now() + 1_000)) {
       const o = await env.EMBER_REPLICAS.get(HEAD_KEY);
       if (o) return JSON.parse(await o.text()) as Head;
     }
-    await sleep(10);
   }
-  throw new Error("global:main never settled");
+  throw new Error(`global:main never settled after 10 turns: ${JSON.stringify(last)}`);
 }
 const groupSeq = (h: Head) => Object.values(h.groups)[0]!.seq;
 const q = async <T>(shard: string, fn: string): Promise<T> => {
@@ -112,13 +118,13 @@ const puller = (shard: string) =>
     const p = (i as unknown as { pullerMemo?: Puller | null }).pullerMemo;
     return p ? { checkedAt: p.checkedAt, stats: { ...p.stats }, dueAt: p.dueAt() } : null;
   });
-/** Until the target has no check running (a background check finished). */
+/** Until the target has no check running: the running check's own promise awaited inside the object, no polling. */
 async function idle(shard: string): Promise<void> {
-  for (let i = 0; i < 600; i++) {
-    if (await runInDurableObject(stub(shard), (inst: Shard) => !(inst as unknown as { pullerMemo: { running: unknown } }).pullerMemo.running)) return;
-    await sleep(10);
-  }
-  throw new Error("the pull never finished");
+  await runInDurableObject(stub(shard), async (inst: Shard) => {
+    const p = inst as unknown as { pullerMemo: { running: { p: Promise<void> } | null } };
+    for (let n = 0; n < 10 && p.pullerMemo.running; n++) await p.pullerMemo.running.p;
+    if (p.pullerMemo.running) throw new Error("the pull kept running after 10 checks");
+  });
 }
 
 beforeAll(async () => {
@@ -415,11 +421,13 @@ describe("targets pull under the test flag", () => {
     const again = await armed();
     expect(again.pullAt).toBe(again.checkedAt! + STALENESS_MS);
     expect(again.alarm).not.toBeNull();
-    // The client closes (webSocketClose): the drop re-arms, the pull's candidate is gone, the alarm is the baseline.
-    // (The pull clock runs a day ahead, so the pull's own time never wins over the real-time candidates here.)
+    // The socket closes (webSocketClose, run here as the runtime runs it on a client's close): the drop re-arms, the
+    // pull's candidate is gone, the alarm is the baseline. (The pull clock runs a day ahead, so the pull's own time
+    // never wins over the real-time candidates here.)
     const beforeClose = again.arms;
-    c.close();
-    for (let i = 0; i < 600 && (await armed()).live; i++) await sleep(10);
+    await runInDurableObject(stub(t), async (i: Shard, st) => {
+      for (const ws of st.getWebSockets()) await i.webSocketClose(ws, 1000, "bye");
+    });
     const closed = await armed();
     expect(closed).toMatchObject({ live: false, pullAt: null, alarm: b.alarm });
     expect(closed.arms).toBeGreaterThan(beforeClose);

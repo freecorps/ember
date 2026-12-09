@@ -287,27 +287,34 @@ describe("one isolate's reads (review A)", () => {
     const clock = () => 1_000_000;
     const src = new HeadSource(bucket);
     const log: string[] = [];
-    const gates: Array<() => void> = [];
+    // Each applier call announces itself (`entered`) and waits for its gate: the test steps the switches by promises.
+    const entered = new Map<string, () => void>();
+    const gate = new Map<string, () => void>();
+    const enteredBy = (name: string) => new Promise<void>((res) => entered.set(name, res));
     const target = (name: string, g: string) =>
       bareTarget(src, g, clock, async (p) => {
         log.push(`${name} apply ${p.snapshot!.seq} (g1 GETs ${gets("snap/g1")}, g2 GETs ${gets("snap/g2")})`);
-        await new Promise<void>((res) => gates.push(res));
+        const open = new Promise<void>((res) => gate.set(name, res));
+        entered.get(name)!();
+        await open;
         log.push(`${name} done`);
         return applied();
       });
     const [a, b, c] = [target("a", "g1"), target("b", "g1"), target("c", "g2")];
-    const runs = [a.puller.check(), b.puller.check(), c.puller.check()];
-    for (let i = 0; i < 100 && gates.length < 2; i++) await new Promise((res) => setTimeout(res, 1));
+    const [aIn, bIn, cIn] = [enteredBy("a"), enteredBy("b"), enteredBy("c")];
+    const [ra, rb, rc] = [a.puller.check(), b.puller.check(), c.puller.check()];
+    await Promise.all([aIn, bIn]);
     // a and b switch together on one GET of g1's chunk; c (g2) has not fetched anything yet.
     expect(log).toEqual(["a apply 4 (g1 GETs 1, g2 GETs 0)", "b apply 4 (g1 GETs 1, g2 GETs 0)"]);
     expect(src.maxSwitching).toBe(2);
-    gates.shift()!();
-    await new Promise((res) => setTimeout(res, 5));
-    expect(gets("snap/g2")).toBe(0); // b still holds the window
-    gates.shift()!();
-    for (let i = 0; i < 100 && gates.length < 1; i++) await new Promise((res) => setTimeout(res, 1));
-    gates.shift()!();
-    await Promise.all(runs);
+    gate.get("a")!();
+    await ra;
+    expect(gets("snap/g2")).toBe(0); // b still holds the window: c cannot start before it ends
+    gate.get("b")!();
+    await rb;
+    await cIn;
+    gate.get("c")!();
+    await rc;
     expect(log).toEqual(["a apply 4 (g1 GETs 1, g2 GETs 0)", "b apply 4 (g1 GETs 1, g2 GETs 0)", "a done", "b done", "c apply 7 (g1 GETs 1, g2 GETs 1)", "c done"]);
     expect([gets(HEAD_KEY), gets("snap/g1"), gets("snap/g2")]).toEqual([1, 1, 1]);
     expect([a, b, c].map((t) => t.puller.stats.switches)).toEqual([1, 1, 1]);
@@ -557,8 +564,8 @@ describe("the head's cache layer (D-r8, R-r1)", () => {
     expect(s.t.puller.stats.failures).toBe(0);
     await expectConverged(s);
     expect(c.deleted).toEqual([d.key]);
-    // The entry now holds R2's bytes (put after they passed the check), and serves the next reader.
-    await new Promise((r) => setTimeout(r, 0));
+    // The entry now holds R2's bytes (put after they passed the check; the fake layer's put has no await, so it is
+    // done when called), and serves the next reader.
     const good = s.w.bucket.objects.get(d.key)!.body;
     expect(new Uint8Array(c.objects.get(d.key)!)).toEqual(new Uint8Array(good));
   });
