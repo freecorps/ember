@@ -1102,7 +1102,7 @@ export class DirRoot extends DirectoryObject {
       console.error("ember: the directory root could not read the registry for its boot check", e);
       return { state: "unreadable" };
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
