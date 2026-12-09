@@ -27,15 +27,29 @@ interface Session {
 }
 
 /** `POST auth/revoke`'s answer; level 34 (`auth-revoke-derived`) adds what the runtime derived and what it could not reach. */
-type RevokeAnswer = { revoked: number; sockets: number; failed?: string[]; unresolved?: string[]; underived?: string[]; lossy?: boolean };
+type RevokeAnswer = {
+  revoked: number;
+  sockets: number;
+  derived?: Record<string, number>;
+  failed?: string[];
+  unresolved?: string[];
+  underived?: string[];
+  partial?: string[];
+  uncataloged?: Record<string, number>;
+  lossy?: boolean;
+};
 
-/** What the cut did not cover, for the toast (empty against an older runtime, which answers none of it). */
+/** What the runtime derived and what the cut did not cover, for the toast (empty against an older runtime). */
 function revokeNotes(v: RevokeAnswer): string {
   const plural = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
+  const sum = (r: Record<string, number> | undefined) => Object.values(r ?? {}).reduce((a, n) => a + n, 0);
   const notes = [
+    ...(v.derived && Object.keys(v.derived).length ? [`${plural(sum(v.derived), "derived shard")} (${Object.entries(v.derived).map(([k, n]) => `${k} ${n}`).join(", ")})`] : []),
     ...(v.failed?.length ? [`${plural(v.failed.length, "shard")} unreachable`] : []),
     ...(v.unresolved?.length ? [`${plural(v.unresolved.length, "derived shard")} not checked`] : []),
+    ...(sum(v.uncataloged) ? [`${plural(sum(v.uncataloged), "derived shard")} not in the catalog (not cut)`] : []),
     ...(v.underived?.length ? [`not derived for ${v.underived.join(", ")}`] : []),
+    ...(v.partial?.length ? [`derived in part for ${v.partial.join(", ")}`] : []),
     ...(v.lossy ? ["the shard catalog reports a loss"] : []),
   ];
   return notes.length ? ` (${notes.join("; ")})` : "";
