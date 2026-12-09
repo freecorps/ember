@@ -13,10 +13,14 @@ import { initGetDefaultFieldName, initGetFieldName } from "@better-auth/core/db/
 import { getAuthTables } from "better-auth/db";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { shardOf, taggedRandom } from "../../src/routing.ts";
+import { importPlaceKey, place, shardOf, taggedRandom } from "../../src/routing.ts";
 import { classify, type AdapterOp, type Clause, type FieldNames, type OpArgs } from "../../src/shards/router.ts";
+import { migrate, tableSpecs } from "../../src/ddl.ts";
+import { DIRECTORY_TABLES_DDL, directoryTriggersDDL } from "../../src/shards/directory.ts";
+import { QUEUE_DDL } from "../../src/shards/queues.ts";
+import { createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
 import { DISABLED_BY_KIND, KINDS } from "./adapter-suite-disabled.ts";
-import { cluster, pluginsConfig, type Cluster, type RouterOptions, type Shard } from "./directory-harness.ts";
+import { cluster, Gate, KEY, pluginsConfig, sqlite, type Cluster, type RouterOptions, type Shard } from "./directory-harness.ts";
 
 const PASSWORD = "password-1234";
 
@@ -57,6 +61,10 @@ describe("the owner rule (§4.1) for every clause of the organization plugin (§
   const user = at(H);
   const org = at(O);
   const team = at(O);
+  // One id per row kind, drawn once: a row's clause and its expected shard name the same value.
+  const member = at(O);
+  const invitation = at(O);
+  const token = at(H);
   const where = (o: AdapterOp, model: string, w: Clause[], extra?: Partial<OpArgs>) => classify(N, o, op(o, model, w, extra).args, names, c.keys);
 
   it.each([
@@ -65,13 +73,13 @@ describe("the owner rule (§4.1) for every clause of the organization plugin (§
     ["update, delete", "update", "organization", [eq("id", org)], { t: "shard", shard: O }],
     ["update, set-active, leave, has-permission", "findOne", "member", [eq("userId", user), eq("organizationId", org)], { t: "shard", shard: O }],
     ["delete, list-members", "findMany", "member", [eq("organizationId", org)], { t: "shard", shard: O }],
-    ["leave, remove-member, update-member-role (own id)", "delete", "member", [eq("id", at(O))], { t: "shard", shard: O }],
-    ["update-member-role (own id)", "update", "member", [eq("id", at(O))], { t: "shard", shard: O }],
+    ["leave, remove-member, update-member-role (own id)", "delete", "member", [eq("id", member)], { t: "shard", shard: O }],
+    ["update-member-role (own id)", "update", "member", [eq("id", member)], { t: "shard", shard: O }],
     ["remove-member by email", "findOne", "member", [eq("organizationId", org), eq("userId", user)], { t: "shard", shard: O }],
     ["delete, list-invitations", "findMany", "invitation", [eq("organizationId", org)], { t: "shard", shard: O }],
     ["invite-member", "findMany", "invitation", [eq("email", "a@b.c"), eq("organizationId", org), eq("status", "pending")], { t: "shard", shard: O }],
-    ["accept, reject, cancel, get-invitation (own id)", "findOne", "invitation", [eq("id", at(O))], { t: "shard", shard: O }],
-    ["accept-invitation, updateInvitation (own id)", "update", "invitation", [eq("id", at(O))], { t: "shard", shard: O }],
+    ["accept, reject, cancel, get-invitation (own id)", "findOne", "invitation", [eq("id", invitation)], { t: "shard", shard: O }],
+    ["accept-invitation, updateInvitation (own id)", "update", "invitation", [eq("id", invitation)], { t: "shard", shard: O }],
     ["list-teams, leave", "findMany", "team", [eq("organizationId", org)], { t: "shard", shard: O }],
     ["update-team, remove-team (own id)", "update", "team", [eq("id", team)], { t: "shard", shard: O }],
     ["set-active-team", "findOne", "team", [eq("id", team), eq("organizationId", org)], { t: "shard", shard: O }],
@@ -82,9 +90,9 @@ describe("the owner rule (§4.1) for every clause of the organization plugin (§
     ["roles, has-permission (+ role, a derived key)", "findOne", "organizationRole", [eq("organizationId", org), eq("role", "admin")], { t: "shard", shard: O }],
     ["create-team", "create", "team", [], { t: "shard", shard: O }],
     ["accept-invitation: member create", "create", "member", [], { t: "shard", shard: O }],
-    ["set-active, accept-invitation: updateSession (token)", "update", "session", [eq("token", at(H))], { t: "shard", shard: H }],
+    ["set-active, accept-invitation: updateSession (token)", "update", "session", [eq("token", token)], { t: "shard", shard: H }],
   ] as const)("%s: %s %s", (_endpoint, o, model, w, expected) => {
-    const extra = o === "create" ? { data: model === "team" ? { id: team, organizationId: org, name: "T" } : { id: at(O), organizationId: org, userId: user, role: "member" } } : o === "update" ? { update: { name: "x" } } : {};
+    const extra = o === "create" ? { data: model === "team" ? { id: team, organizationId: org, name: "T" } : { id: member, organizationId: org, userId: user, role: "member" } } : o === "update" ? { update: { name: "x" } } : {};
     expect(where(o, model, [...w], extra)).toMatchObject(expected);
   });
 
@@ -232,11 +240,49 @@ async function routerCluster(o: RouterOptions = {}) {
   return cluster(2, { router: o, withReferences: false });
 }
 
+/**
+ * Hook locality's check: the runtime's hook (packages/runtime `auth-outbox.ts` `onUserChange`) writes an outbox row and
+ * consumes the trigger's journal row on the shard that ran it; this cluster's hook does the same into `test_outbox`.
+ * The hook writes into its own cluster's stores (bound once the cluster exists; no user changes before that).
+ */
+async function hookCluster(o: Pick<RouterOptions, "hooksEverywhere"> = {}): Promise<Cluster> {
+  const own: { c?: Cluster } = {};
+  const c = await routerCluster({
+    ...o,
+    onUserChange: (shard, event, user) => {
+      const sql = own.c!.shards[shard]!.store.sql;
+      sql.exec(`INSERT INTO "test_outbox" ("event", "user_id", "name") VALUES (?, ?, ?)`, event, user.id, user.name);
+      sql.exec(`DELETE FROM "_ember_user_journal" WHERE "seq" = (SELECT MIN("seq") FROM "_ember_user_journal" WHERE "user_id" = ? AND "event" = ?)`, user.id, event);
+    },
+  });
+  own.c = c;
+  return c;
+}
+async function checkHookLocality(c: Cluster) {
+  const outbox = (shard: number) => c.shards[shard]!.store.peek(`SELECT "event", "user_id" AS "id", "name" FROM "test_outbox" ORDER BY "seq"`);
+  const journal = (shard: number) => c.shards[shard]!.store.peek(`SELECT "event", "user_id" AS "id" FROM "_ember_user_journal" ORDER BY "seq"`);
+  for (const shard of [0, 1]) c.shards[shard]!.store.sql.exec(`CREATE TABLE "test_outbox" ("seq" INTEGER PRIMARY KEY AUTOINCREMENT, "event" TEXT, "user_id" TEXT, "name" TEXT)`);
+  const u = await signUp(c, 1, "sync@example.com");
+  expect(outbox(1)).toEqual([{ event: "create", id: u.user.id, name: "sync" }]);
+  // From shard 0: the session is read on H, the user's update is sent to H, whose trigger journals it and whose hook
+  // turns it into one outbox row; shard 0's own hook (Better Auth's after-hook runs there) skips a user of H.
+  await c.call(0, "updateUser", { body: { name: "Renamed" }, headers: u.headers });
+  expect(outbox(1)).toEqual([
+    { event: "create", id: u.user.id, name: "sync" },
+    { event: "update", id: u.user.id, name: "Renamed" },
+  ]);
+  expect(journal(1)).toEqual([]);
+  expect(outbox(0)).toEqual([]);
+  expect(journal(0)).toEqual([]);
+  expect(c.shards[1]!.store.peek(`SELECT "name" FROM "user" WHERE "id" = ?`, u.user.id)).toEqual([{ name: "Renamed" }]);
+  expect(c.shards[0]!.store.peek(`SELECT 1 FROM "user" WHERE "id" = ?`, u.user.id)).toEqual([]);
+}
+
 describe("two Auth shards through the router", () => {
   it("an IN split reads each part on its shard and merges in input order (a seeded classifier that sends it all to the first owner is caught)", async () => {
     const check = async (c: Cluster) => {
-      const a = await signUp(c, 0, `split-a-${Math.random()}@example.com`);
-      const b = await signUp(c, 1, `split-b-${Math.random()}@example.com`);
+      const a = await signUp(c, 0, "split-a@example.com");
+      const b = await signUp(c, 1, "split-b@example.com");
       const adapter = (await ctxOf(c.shards[0]!)).adapter;
       const rows = (await c.inRequest(0, [], () => adapter.findMany({ model: "user", where: [{ field: "id", operator: "in", value: [b.user.id, a.user.id] }] }))) as Array<{ id: string }>;
       expect(rows.map((r) => r.id)).toEqual([b.user.id, a.user.id]);
@@ -296,54 +342,19 @@ describe("two Auth shards through the router", () => {
   });
 
   it("hook locality: the profile-sync journal row lands in the home's outbox exactly once, and nothing in the executing shard's (a seeded hook on every shard is caught)", async () => {
-    await check(await routerCluster(hook()));
-    await expect(check(await routerCluster({ ...hook(), hooksEverywhere: true }))).rejects.toThrow();
+    await checkHookLocality(await hookCluster());
+    await expect(checkHookLocality(await hookCluster({ hooksEverywhere: true }))).rejects.toThrow();
   });
 });
-
-/**
- * Hook locality's check: the runtime's hook (packages/runtime `auth-outbox.ts` `onUserChange`) writes an outbox row and
- * consumes the trigger's journal row on the shard that ran it; `hook()` does the same into `test_outbox`.
- */
-let current: Cluster;
-const hook = (): RouterOptions => ({
-  onUserChange: (shard, event, user) => {
-    const sql = current.shards[shard]!.store.sql;
-    sql.exec(`INSERT INTO "test_outbox" ("event", "user_id", "name") VALUES (?, ?, ?)`, event, user.id, user.name);
-    sql.exec(`DELETE FROM "_ember_user_journal" WHERE "seq" = (SELECT MIN("seq") FROM "_ember_user_journal" WHERE "user_id" = ? AND "event" = ?)`, user.id, event);
-  },
-});
-async function check(c: Cluster) {
-  current = c;
-  const outbox = (shard: number) => c.shards[shard]!.store.peek(`SELECT "event", "user_id" AS "id", "name" FROM "test_outbox" ORDER BY "seq"`);
-  const journal = (shard: number) => c.shards[shard]!.store.peek(`SELECT "event", "user_id" AS "id" FROM "_ember_user_journal" ORDER BY "seq"`);
-  for (const shard of [0, 1]) c.shards[shard]!.store.sql.exec(`CREATE TABLE "test_outbox" ("seq" INTEGER PRIMARY KEY AUTOINCREMENT, "event" TEXT, "user_id" TEXT, "name" TEXT)`);
-  const u = await signUp(c, 1, "sync@example.com");
-  expect(outbox(1)).toEqual([{ event: "create", id: u.user.id, name: "sync" }]);
-  // From shard 0: the session is read on H, the user's update is sent to H, whose trigger journals it and whose hook
-  // turns it into one outbox row; shard 0's own hook (Better Auth's after-hook runs there) skips a user of H.
-  await c.call(0, "updateUser", { body: { name: "Renamed" }, headers: u.headers });
-  expect(outbox(1)).toEqual([
-    { event: "create", id: u.user.id, name: "sync" },
-    { event: "update", id: u.user.id, name: "Renamed" },
-  ]);
-  expect(journal(1)).toEqual([]);
-  expect(outbox(0)).toEqual([]);
-  expect(journal(0)).toEqual([]);
-  expect(c.shards[1]!.store.peek(`SELECT "name" FROM "user" WHERE "id" = ?`, u.user.id)).toEqual([{ name: "Renamed" }]);
-  expect(c.shards[0]!.store.peek(`SELECT 1 FROM "user" WHERE "id" = ?`, u.user.id)).toEqual([]);
-}
 
 describe("two Auth shards through the router (RB3-3)", () => {
   it("RB3-3: a remote write that sets a directory key is reserved by the committing shard (a seeded reserve that skips it is caught)", async () => {
     const check = async (c: Cluster) => {
       // The user on H = 1; the account's key (google, sub) has its directory shard on 0, not H.
-      const u = await signUp(c, 1, `rb33-${Math.random()}@example.com`);
+      const u = await signUp(c, 1, "rb33@example.com");
       let sub = "";
-      for (let i = 0; ; i++) {
-        sub = `google-sub-${i}`;
-        if ((await c.dirOf("account", `google\u001f${sub}`)) === 0) break;
-      }
+      for (let i = 0; i < 256 && !sub; i++) if ((await c.dirOf("account", `google\u001fgoogle-sub-${i}`)) === 0) sub = `google-sub-${i}`;
+      if (!sub) throw new Error("shard-router: no account key among 256 with its directory shard on 0 (check KEY and N)");
       const adapter = (await ctxOf(c.shards[0]!)).adapter;
       // From shard 0, outside a transaction: the create goes to H, which reserves the key at D = 0, then commits.
       await c.inRequest(0, [], () => adapter.create({ model: "account", data: { providerId: "google", accountId: sub, userId: u.user.id, createdAt: new Date(), updatedAt: new Date() } }));
@@ -357,5 +368,57 @@ describe("two Auth shards through the router (RB3-3)", () => {
     await check(await routerCluster());
     // Seeded bug: the committing shard runs the write without reserving its keys.
     await expect(check(await routerCluster({ reserve: () => (_w, fn) => fn() }))).rejects.toThrow();
+  });
+});
+
+describe("a reserve that throws (#217 c3a, Mira on #374)", () => {
+  it("decides nothing: the key is not left in flight, and a write of it is refused AUTH_BUSY with nothing bound", async () => {
+    const N = 2;
+    const placeKey = importPlaceKey(KEY);
+    const specs = tableSpecs({});
+    let failGrant = false;
+    const dirs: Directory[] = [];
+    const stores = [0, 1].map((i) => sqlite(() => false, i, new Gate()));
+    const stub = (to: number): DirectoryRpc => ({
+      reserve: async (m) => structuredClone(await dirs[to]!.reserve(structuredClone(m))),
+      queryKey: async (m) => structuredClone(await dirs[to]!.queryKey(structuredClone(m))),
+      deliver: async (m) => structuredClone(await dirs[to]!.deliver(structuredClone(m))),
+    });
+    for (const [self, store] of stores.entries()) {
+      migrate(store.sql, {}, { withReferences: false });
+      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(specs, self)]) store.sql.exec(stmt);
+      dirs.push(
+        createDirectory({
+          n: N,
+          self,
+          placeKey: () => placeKey,
+          sql: store.sql,
+          // Shard 0's transaction recording a grant fails once, as a storage error would.
+          tx: (fn) => (self === 0 && failGrant ? ((failGrant = false), Promise.reject(new Error("grant transaction failed"))) : store.tx(fn)),
+          now: () => 1_000_000,
+          stub,
+          specs,
+          arm: async () => {},
+          genericDuplicates: false,
+        }),
+      );
+    }
+    // An email whose directory shard is 1, written by shard 0: a remote reserve.
+    let email = "";
+    for (let i = 0; i < 64 && !email; i++) if ((await place(await placeKey, `email:throw-${i}@example.com`)) % N === 1) email = `throw-${i}@example.com`;
+    expect(email).not.toBe("");
+    const dir = dirs[0]!;
+    let ran = false;
+    await dir.inRequest([], async () => {
+      failGrant = true;
+      await expect(dir.withKeys([{ kind: "email", key: email, owner: "u-throw" }], async () => (ran = true))).rejects.toThrow("grant transaction failed");
+      // Finished, undecided: answered from the outcome, which refuses the write as busy (retryable), never binds it.
+      expect(dir.reserved("email", email)).toBe(true);
+      await expect(dir.prepareWrite("user", { id: "u-throw", email })).rejects.toMatchObject({ body: { code: "AUTH_BUSY", message: "the email could not be reserved (unavailable)" } });
+    });
+    expect(ran).toBe(false);
+    expect(stores[0]!.sql.exec(`SELECT * FROM "_ember_auth_bindings"`).toArray()).toEqual([]);
+    // D granted the id before shard 0's transaction failed: the request's end fenced it and queued the cancel to D.
+    expect(stores[0]!.sql.exec(`SELECT "target" FROM "_ember_auth_queue"`).toArray()).toEqual([{ target: 1 }]);
   });
 });

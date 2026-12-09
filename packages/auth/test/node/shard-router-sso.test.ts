@@ -62,22 +62,21 @@ class Browser {
   }
 }
 
-const providers: Array<Record<string, unknown>> = [];
-
+/** Two shards with the sso plugin, and the `defaultSSO` list its plugin holds (this cluster's own). */
 async function ssoCluster() {
+  const providers: Array<Record<string, unknown>> = [];
   const config = pluginsConfig({
     plugins: [organization({ async sendInvitationEmail() {} }), sso({ defaultSSO: providers as never, saml: { allowIdpInitiated: true } })],
   });
-  return cluster(2, { config, router: {}, withReferences: false });
+  return { c: await cluster(2, { config, router: {}, withReferences: false }), providers };
 }
 
 /** A `defaultSSO` SAML provider (bound to `organizationId` when given) and the fake IdP that signs its responses. */
-async function samlParties(providerId: string, organizationId?: string) {
+async function samlParties(providers: Array<Record<string, unknown>>, providerId: string, organizationId?: string) {
   const mod = await import("samlify");
   const samlify = (mod as unknown as { default?: typeof mod }).default ?? mod;
   const acs = `${ORIGIN}/api/auth/sso/saml2/sp/acs/${providerId}`;
   const spEntity = `${ORIGIN}/api/auth/sso/saml2/sp/metadata?providerId=${providerId}`;
-  providers.length = 0;
   providers.push({
     providerId,
     domain: "corp.test",
@@ -91,7 +90,7 @@ async function samlParties(providerId: string, organizationId?: string) {
 
 describe("SSO on two Auth shards", () => {
   it("SSO provisioning on another shard fails after the commit: 500 AuthRemoteUnavailable, user and account kept; a retry provisions", async () => {
-    const c = await ssoCluster();
+    const { c, providers } = await ssoCluster();
     const H = 1; // the ACS shard, where the new user is created
     const O = 0; // the organization's
     const owner = await c.call(O, "signUpEmail", { body: { email: "corp-owner@example.com", password: PASSWORD, name: "Owner" }, returnHeaders: true });
@@ -99,14 +98,16 @@ describe("SSO on two Auth shards", () => {
     const org = (await c.call(O, "createOrganization", { body: { name: "Corp", slug: "corp-sso-org" }, headers: new Headers({ cookie }) })) as { id: string };
     expect(shardOf(org.id, 2)).toBe(O);
     const providerId = "corp-saml-provisioned";
-    const { idp: idpEntity, sp, acs } = await samlParties(providerId, org.id);
+    const { idp: idpEntity, sp, acs } = await samlParties(providers, providerId, org.id);
     // Both keys of the sign-in (the email, the SAML account: its NameID, here the email) are directory-local on H, so
     // the sign-in's transaction reads only H; the provisioning on O runs after it, outside any transaction.
+    // Drawn deterministically (the cluster's place key is fixed): the first such email.
     let email = "";
-    for (let i = 0; ; i++) {
-      email = `emp-${i}-${Math.random().toString(36).slice(2, 8)}@corp.test`;
-      if ((await c.dirOf("email", email)) === H && (await c.dirOf("account", `${providerId}\u001f${email}`)) === H) break;
+    for (let i = 0; i < 256 && !email; i++) {
+      const e = `emp-${i}@corp.test`;
+      if ((await c.dirOf("email", e)) === H && (await c.dirOf("account", `${providerId}\u001f${e}`)) === H) email = e;
     }
+    if (!email) throw new Error("shard-router-sso: no email among 256 with both keys' directory shard on H (check KEY and N)");
     const signIn = async () => {
       const response = await idpEntity.createLoginResponse(sp, { extract: { request: { id: "" } } } as never, "post", { email });
       return new Browser(c, H).req(acs, { form: { SAMLResponse: response.context } });
@@ -129,12 +130,12 @@ describe("SSO on two Auth shards", () => {
   });
 
   it("IdP-initiated SAML for an existing user homed on another shard is refused cleanly until c3b: nothing commits", async () => {
-    const c = await ssoCluster();
+    const { c, providers } = await ssoCluster();
     const H = 1;
     const X = 0;
-    const email = `saml-${Math.random().toString(36).slice(2, 8)}@corp.test`;
+    const email = "saml-existing@corp.test";
     const existing = await c.call(H, "signUpEmail", { body: { email, password: PASSWORD, name: "Existing" } });
-    const { idp: idpEntity, sp, acs } = await samlParties("corp-saml");
+    const { idp: idpEntity, sp, acs } = await samlParties(providers, "corp-saml");
     // IdP-initiated: no AuthnRequest, so no InResponseTo.
     const response = await idpEntity.createLoginResponse(sp, { extract: { request: { id: "" } } } as never, "post", { email });
     const tables = ["user", "account", "session"];
