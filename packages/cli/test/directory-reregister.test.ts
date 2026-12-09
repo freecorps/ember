@@ -6,7 +6,7 @@
 // the same bump, and `ack-loss` reading real shed records through `GET /shards/buckets?t0=`.
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { ackLossCommand, registryLosses, RETRY_MAX_MS, type AckLossDeps } from "../src/directory-losses.ts";
+import { ackLossCommand, registryLosses, RETRY_MAX_MS, syncRootLosses, type AckLossDeps } from "../src/directory-losses.ts";
 import { D1_NOW_MS, DIRECTORY_TABLES_DDL, DirectoryLock, migrateDirectoryRegistry, type RegistryExec } from "../src/directory-registry.ts";
 import { bumpProgress, GEN_MAP_MAX, nextGenMap, readBuckets, reregisterCommand, shedRecords, type BucketStatus, type ReregisterDeps } from "../src/directory-reregister.ts";
 import type { VersionDirectory } from "../src/deploy/directory.ts";
@@ -58,6 +58,10 @@ function runtime() {
     noBuckets: false,
     /** `/shards/migration` answers 503 this many times (the root briefly unreadable). */
     rootDown: 0,
+    /** The runtime's own page cap (64 today): a smaller one answers shorter pages than asked. */
+    cap: 64,
+    /** The next record POST carrying a deployment time fails (nothing taken). */
+    failDeployedAt: false,
   };
   const json = (body: unknown, status = 200) => Response.json(body, { status });
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -72,7 +76,7 @@ function runtime() {
     if (url.pathname === "/api/_ember/shards/buckets" && !s.noBuckets) {
       s.reads.push(url.search);
       const from = Number(url.searchParams.get("from"));
-      const end = Math.min(N, from + Number(url.searchParams.get("limit")));
+      const end = Math.min(N, from + Math.min(s.cap, Number(url.searchParams.get("limit"))));
       const out = [];
       for (let b = from; b < end; b++) out.push(s.broken.has(b) ? { b, error: "DirectoryMismatch (layout) gone" } : s.buckets.get(b)!);
       return json({ ok: true, n: N, buckets: out, next: end < N ? end : null });
@@ -83,6 +87,10 @@ function runtime() {
       return json({ ok: false, error: { code: "directory_unavailable", message: "down" } }, 503);
     }
     const body = JSON.parse(String(init.body)) as { record?: Loss; ack?: { loss: number } };
+    if (s.failDeployedAt && typeof body.record?.deployedAt === "number") {
+      s.failDeployedAt = false;
+      return json({ ok: false, error: { code: "directory_unavailable", message: "down" } }, 503);
+    }
     const l = (s.losses ??= { since: 0, acked: 0, rows: [] });
     if (body.record) {
       const r = body.record;
@@ -301,6 +309,48 @@ describe("reregister: a resume whose pre-checks fail (Gitar r4851941372)", () =>
     // The next re-run finishes it.
     expect(await reregisterCommand(w.deps, { yes: true })).toEqual({ gen: 1, loss: 1 });
     expect(await w.env()).toMatchObject({ dir_gen: 1, dir_op: null });
+  });
+});
+
+describe("reregister: Mira's findings on #367", () => {
+  it("a registry row with dir_buckets = 0 is refused before anything (no division by n, nothing bumped)", async () => {
+    const w = await setup();
+    await w.reg.exec("UPDATE environments SET dir_buckets = 0");
+    await expect(reregisterCommand(w.deps, { yes: true })).rejects.toThrow(/is not bucketed: there is no generation to bump/);
+    expect(await w.env()).toEqual({ dir_gen: 0, dir_gen_map: null, dir_op: null });
+  });
+
+  it("the root's last record (the deployment time) lost: the bump is finished, the lock released with a warning, and the next sync re-sends it", async () => {
+    const w = await setup();
+    w.rt.s.failDeployedAt = true;
+    expect(await reregisterCommand(w.deps, { yes: true, buckets: [2] })).toEqual({ gen: 1, loss: 1 });
+    expect(await w.env()).toMatchObject({ dir_gen: 1, dir_op: null });
+    expect(w.log.some((l) => /warning: the directory root did not take loss 1's deployment time/.test(l))).toBe(true);
+    const deployedAt = (await w.facts()).rows[0]!.deployedAt!;
+    expect(w.rt.s.losses!.rows).toMatchObject([{ loss: 1, cause: "bump:1", deployedAt: null }]);
+    // `ack-loss`'s and `ember deploy`'s re-send: the row the root holds without its deployment time goes again.
+    expect(await syncRootLosses({ exec: w.reg.exec, project: P, env: E, incarnation: INC, admin: w.rt.admin })).toEqual({ records: 1, ack: null });
+    expect(w.rt.s.losses!.rows).toMatchObject([{ loss: 1, cause: "bump:1", deployedAt }]);
+    expect(await syncRootLosses({ exec: w.reg.exec, project: P, env: E, incarnation: INC, admin: w.rt.admin })).toEqual({ records: 0, ack: null });
+  });
+
+  it("readBuckets advances past what the runtime returned, not what it asked (a runtime capping pages below 64)", async () => {
+    const w = await setup();
+    w.rt.s.cap = 1;
+    for (const b of [0, 1, 2, 3]) w.rt.s.buckets.get(b)!.shed.push({ gen: 5, n: b, lastAt: b, watch: "running", watchAt: b, startedAt: b });
+    const got = await shedRecords(w.rt.admin, { gen: 5, scope: [0, 1, 2, 3], t0: null });
+    expect([...got!].map(([b, r]) => [b, r?.n ?? null])).toEqual([
+      [0, 0],
+      [1, 1],
+      [2, 2],
+      [3, 3],
+    ]);
+    expect(w.rt.s.reads).toEqual(["?from=0&limit=4", "?from=1&limit=3", "?from=2&limit=2", "?from=3&limit=1"]);
+    // A bucket past the layout's last is never returned: it stays unread (no record), and the loop ends.
+    expect([...(await shedRecords(w.rt.admin, { gen: 5, scope: [3, 9], t0: null }))!]).toEqual([
+      [3, expect.objectContaining({ n: 3 })],
+      [9, null],
+    ]);
   });
 });
 

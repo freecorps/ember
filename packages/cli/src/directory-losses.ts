@@ -157,12 +157,14 @@ export async function syncRootLosses(o: { exec: RegistryExec; project: string; e
   const root = status.losses ?? { since: 0, acked: 0, rows: [] };
   await adoptRootLosses(o.exec, o.project, o.env, o.incarnation, root);
   const reg = await registryLosses(o.exec, o.project, o.env, o.incarnation);
-  const known = new Set(root.rows.map((r) => r.cause));
+  // The root's rows by cause, with whether it holds their deployment time: a row it holds without one (a bump whose
+  // last record was lost, slice 6a′) is re-sent once the registry has it.
+  const known = new Map(root.rows.map((r) => [r.cause, r.deployedAt ?? null]));
   // The root answers its newest rows only: an older row it does not list is one it holds when its counter covers it.
   const oldest = root.rows.length ? Math.min(...root.rows.map((r) => r.loss)) : Infinity;
   let records = 0;
   for (const r of reg.rows) {
-    if (known.has(r.cause) || (r.loss < oldest && r.loss <= root.since && root.rows.length >= 100)) continue;
+    if ((known.has(r.cause) && !(known.get(r.cause) === null && r.deployedAt !== null)) || (r.loss < oldest && r.loss <= root.since && root.rows.length >= 100)) continue;
     await adminRequest(o.admin, "POST", "/api/_ember/shards/losses", recordBody(r));
     records++;
   }

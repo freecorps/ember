@@ -525,7 +525,7 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
       exec: (sql, ...p) => reg.exec(sql, ...p),
       project: project.config.project,
       env,
-      admin: { url, adminToken },
+      admin: { url, adminToken, headers: { "x-ember-env": env } },
       versions: () => workerVersions(client, worker),
       versionProtocol: async (id) => {
         const r = await readVersion(id);

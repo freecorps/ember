@@ -46,7 +46,11 @@ export async function readBuckets(admin: AdminTarget, buckets: readonly number[]
       if ("error" in x) throw new Error(`bucket ${x.b} could not be read: ${x.error}`);
       out.set(x.b, x);
     }
-    while (i < want.length && want[i]! < from + limit) i++;
+    // Advance past what the runtime returned, not what was asked (its page may be shorter, Mira on #367); nothing at
+    // or after `from` means past the layout's last bucket: those stay unread (a reader takes that as no record).
+    const last = page.buckets.reduce((m, x) => Math.max(m, x.b), from - 1);
+    if (last < from) break;
+    while (i < want.length && want[i]! <= last) i++;
   }
   return out;
 }
@@ -107,7 +111,7 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
   const { exec, project, env, log } = deps;
   const where = `${project}/${env}`;
   const d0 = await readDirectoryEnv(exec, project, env);
-  if (!d0 || d0.layout !== "buckets" || d0.n === null || d0.incarnation === null) throw new Error(`${where} is not bucketed: there is no generation to bump (\`ember shards directory status\`)`);
+  if (!d0 || d0.layout !== "buckets" || d0.n === null || !Number.isSafeInteger(d0.n) || d0.n < 1 || d0.incarnation === null) throw new Error(`${where} is not bucketed: there is no generation to bump (\`ember shards directory status\`)`);
   const n = d0.n;
   const asked = o.buckets?.length ? [...new Set(o.buckets)].sort((a, b) => a - b) : null;
   if (asked?.some((b) => !Number.isSafeInteger(b) || b < 0 || b >= n)) throw new Error(`--bucket takes bucket numbers 0..${n - 1}`);
@@ -174,9 +178,15 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
       `UPDATE dir_losses SET deployed_at = COALESCE((SELECT MIN(at) FROM dir_deployments WHERE project = ? AND env = ? AND incarnation = ? AND version_id = ?), ${D1_NOW_MS}) WHERE project = ? AND env = ? AND incarnation = ? AND cause = ? AND deployed_at IS NULL`,
       project, env, inc, v ?? "", project, env, inc, `bump:${g}`,
     );
-    const done = await bumpRow(g);
-    await adminRequest(deps.admin, "POST", "/api/_ember/shards/losses", { record: { loss, cause: `bump:${g}`, kind: "bump", scope, gen: g, deployedAt: Number(done?.deployed_at) } });
+    // Deployed and stamped: the bump is finished, so a failure of the root's copy below no longer holds the lock; every
+    // later `ack-loss` and `ember deploy` re-sends a row the root holds without its deployedAt (syncRootLosses).
     owed = false;
+    const done = await bumpRow(g);
+    try {
+      await adminRequest(deps.admin, "POST", "/api/_ember/shards/losses", { record: { loss, cause: `bump:${g}`, kind: "bump", scope, gen: g, deployedAt: Number(done?.deployed_at) } });
+    } catch (e) {
+      log(`${where}: warning: the directory root did not take loss ${loss}'s deployment time (${e instanceof Error ? e.message : String(e)}); \`ack-loss\` and \`ember deploy\` re-send it`);
+    }
     log(`${where}: generation ${g} deployed; acknowledge loss ${loss} with \`ember shards directory ack-loss ${loss}\` once active shards re-registered (\`ember shards directory status\` shows the progress)`);
     return { gen: g, loss };
   } catch (e) {
@@ -217,7 +227,7 @@ async function windows(deps: ReregisterDeps, n: number, scope: number[], prev: s
     }
   }
   const [t] = await exec("SELECT COUNT(*) AS n FROM shards WHERE project = ? AND env = ?", project, env).catch(() => [{ n: 0 }]);
-  const perBucket = Number(t?.n ?? 0) / n;
+  const perBucket = n > 0 ? Number(t?.n ?? 0) / n : 0;
   const before = windowOf(prev);
   const w = (b: number) => Math.max(DIR_W_FLOOR_S, Math.ceil(Math.max(rows.get(b)?.rows ?? 0, d1.get(b) ?? 0, perBucket) / 100), Math.floor(before(b) / 1000));
   const max = Math.max(...scope.map(w));
