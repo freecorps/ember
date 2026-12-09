@@ -871,7 +871,7 @@ export class DirBucket extends DirectoryObject {
     const rec = this.record();
     if (!pairs.length || !rec) return;
     const rootDoId = this.meta("root_do_id");
-    const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs, layout: { n: rec.n, incarnation: rec.incarnation }, ...(rootDoId ? { rootDoId } : {}) });
+    const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs, layout: { n: rec.n, incarnation: rec.incarnation }, held: true, ...(rootDoId ? { rootDoId } : {}) });
     if (!ans.ok || !ans.adopted) {
       console.error(`ember: bucket ${this.b} could not re-assert its groups at the directory root: ${ans.ok ? "no layout adopted" : `${ans.code} (${ans.reason}) ${ans.message}`}`);
       return;
@@ -912,6 +912,11 @@ export interface DirOccupyArgs {
   layout?: { n: number; incarnation: string };
   /** The root identity the bucket remembers: another one than the root's `dir_do_id` is a reset (§4.5 rule 1, m2). */
   rootDoId?: string;
+  /**
+   * A re-assertion: the bucket holds these pairs' rows. To a root without a layout that is proof a bucketed root existed
+   * even when the bucket remembers no identity (AA5), so it re-adopts like m2 (an older root ignores the field).
+   */
+  held?: boolean;
 }
 
 /**
@@ -927,13 +932,22 @@ export type DirRootStatus =
 
 /** A deciding caller of the root (§4.5, Y1) and the evidence it carries: the identity it remembers, its layout. */
 export type RootCaller =
-  | { by: "bucket"; rootDoId?: string | undefined; layout?: { n: number; incarnation: string } | undefined }
+  | { by: "bucket"; rootDoId?: string | undefined; layout?: { n: number; incarnation: string } | undefined; held?: boolean }
   | { by: "global"; rootDoId?: string | undefined; layout?: DirLayoutRecord | undefined }
   | { by: "reader"; layout: DirLayoutRecord };
 
 /** The registry as the root reads and writes it (`EMBER_REGISTRY`, D1). */
 export interface RootRegistry {
-  prepare(sql: string): { bind(...v: unknown[]): { first(): Promise<Record<string, unknown> | null>; run(): Promise<unknown> } };
+  prepare(sql: string): RootStatement;
+  /** D1's atomic batch: every statement or none (§4.4's allocation). */
+  batch(statements: RootBound[]): Promise<Array<{ results?: unknown[] }>>;
+}
+interface RootStatement {
+  bind(...v: unknown[]): RootBound;
+}
+interface RootBound {
+  first(): Promise<Record<string, unknown> | null>;
+  run(): Promise<unknown>;
 }
 
 /** What the root reads besides its storage (§4.5); the Shard builds it from its env and its counted stubs. */
@@ -989,7 +1003,9 @@ const LOSS_SQL = {
       AND NOT EXISTS (SELECT 1 FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?)
     ON CONFLICT DO NOTHING`,
   byCause: "SELECT loss, gen, at FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?",
-  since: "UPDATE environments SET dir_loss_since = MAX(dir_loss_since, ?) WHERE project = ? AND env = ?",
+  // The counter raised to the cause's number in the same batch as the insert (§4.4: one D1 batch, atomic).
+  since: `UPDATE environments SET dir_loss_since = MAX(dir_loss_since, COALESCE((SELECT loss FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?), 0))
+    WHERE project = ? AND env = ?`,
 };
 
 export class DirRoot extends DirectoryObject {
@@ -1029,7 +1045,15 @@ export class DirRoot extends DirectoryObject {
       await this.deciding;
       if (this.meta("boot_check") === "pending") return this.undecided();
     }
-    if (c.by !== "reader" && c.rootDoId && c.rootDoId !== this.dirDoId) this.otherIdentity();
+    if (c.by !== "reader" && c.rootDoId && c.rootDoId !== this.dirDoId) return this.otherIdentity(c);
+    // A bucket re-asserting rows it holds to a root without a layout (rows it remembers no identity for, AA5): the same
+    // re-adoption, since only an adopted root ever acknowledged rows.
+    if (c.by === "bucket" && c.held && c.layout && !this.record()) return this.otherIdentity(c);
+    // Any other bucket call to a root without a layout, under this version's own matching secret: a conservative reset.
+    if (c.by === "bucket" && c.layout && !this.record()) {
+      const r = await this.readopt(c.layout, false);
+      return r === "taken" ? null : r;
+    }
     return null;
   }
 
@@ -1085,41 +1109,71 @@ export class DirRoot extends DirectoryObject {
       console.error("ember: the directory root's boot check could not gather its evidence: rule 4 decides (a conservative reset)", e);
     }
     const verdict = decided ?? "conservative";
-    const mine = this.layoutOf(c, secret);
-    // Any other record read must agree (§4.5): the secret's and the registry's.
-    const others = [secret, reg.state === "read" && reg.n !== null && reg.incarnation !== null ? { n: reg.n, incarnation: reg.incarnation } : null];
-    const off = verdict !== "new" && mine ? others.find((o) => o && !sameDirLayout(mine, { layout: "buckets", n: o.n, incarnation: o.incarnation })) : undefined;
+    // What the root adopts: a reset's record (the caller's, else the secret's), or a born root's `new` from the secret
+    // (K6). A `new` without `born` adopts nothing (`migrate`'s `adopt` does); a reset with no record at hand (no caller
+    // layout and no secret: a version without `EMBER_DIR_LAYOUT`) adopts nothing either, and the first bucket that
+    // carries the older identity re-adopts it (m2, `otherIdentity`), since a bucket only remembers a root that adopted.
+    const take = verdict === "new" ? (secret?.born ? this.recordOf(secret) : null) : this.layoutOf(c, secret);
+    // Every other record read must agree (§4.5): the caller's, the secret's and the registry's.
+    const off = take ? this.disagreeing(take, [c.layout ?? null, secret, this.registryRecord(reg)]) : null;
     this.storage.transactionSync(() => {
-      if (off && mine) {
-        const message = `the directory root's storage was reset, and the layouts it could re-adopt disagree (n = ${mine.n}, incarnation ${mine.incarnation}; n = ${off.n}, incarnation ${off.incarnation}): every call is refused until the layout secret matches the registry`;
-        this.setMeta("dir_mismatch", JSON.stringify({ message, reg }));
+      if (off && take) {
+        this.setMeta("dir_mismatch", JSON.stringify({ message: this.mismatchMessage(take, off), reg }));
         return;
       }
       this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_mismatch'");
-      if (verdict !== "new" && mine) {
-        // Re-adopted in state `open` (a reset during `migrate` loses `closed`, which `migrate` detects, H8).
-        this.setMeta("dir_layout", JSON.stringify(mine));
-        this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
+      if (take) this.adoptOpen(take);
+      if (verdict !== "new" && take) {
         this.saveReset({ cause: `root-reset:${own}`, conservative: verdict === "conservative", refined: null, loss: null });
         this.setMeta("restores_lost", "1");
-        this.setMeta("id_owed", "1");
       } else if (verdict === "reset") this.setMeta("restores_lost", "1");
       // A conservative reset without a layout (Y1) sets nothing: only `global:main` writes restore records, and its
       // next call carries the older identity if a root existed (m2).
       this.setMeta("boot_check", "done");
     });
+    this.afterDecision();
+  }
+
+  /** Adopts `rec` in state `open` (a reset during `migrate` loses `closed`, which `migrate` detects, H8) and owes the identity's record. */
+  private adoptOpen(rec: DirLayoutRecord): void {
+    this.setMeta("dir_layout", JSON.stringify(rec));
+    this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
+    this.setMeta("id_owed", "1");
+  }
+
+  /** Decided and committed: the owed losses, or the alarm that allocates them. */
+  private afterDecision(): void {
     try {
       this.lossOwed();
     } catch (e) {
-      // Decided and committed: the alarm allocates what is owed.
+      // The alarm allocates what is owed.
       console.error("ember: the directory root could not record its owed loss after deciding (the alarm retries)", e);
       void this.storage.setAlarm(Date.now());
     }
   }
 
+  private recordOf(l: { n: number; incarnation: string }): DirLayoutRecord {
+    return { layout: "buckets", n: l.n, incarnation: l.incarnation };
+  }
+
+  /** The registry's layout for the environment, when the read found one. */
+  private registryRecord(reg: RegistryRead): DirLayoutRecord | null {
+    return reg.state === "read" && reg.n !== null && reg.incarnation !== null ? this.recordOf({ n: reg.n, incarnation: reg.incarnation }) : null;
+  }
+
+  /** The first of `others` that names another layout than `rec`. */
+  private disagreeing(rec: DirLayoutRecord, others: ReadonlyArray<{ n: number; incarnation: string } | null>): DirLayoutRecord | null {
+    for (const o of others) if (o && !sameDirLayout(rec, this.recordOf(o))) return this.recordOf(o);
+    return null;
+  }
+
+  private mismatchMessage(a: DirLayoutRecord, b: DirLayoutRecord): string {
+    return `the directory root's storage was reset, and the layouts it could re-adopt disagree (n = ${a.n}, incarnation ${a.incarnation}; n = ${b.n}, incarnation ${b.incarnation}): every call is refused until the layout secret matches the registry`;
+  }
+
   /** The record a reset would re-adopt: the caller's, else the secret's. */
   private layoutOf(c: RootCaller, secret: DirLayout | null): DirLayoutRecord | null {
-    return c.layout ? { layout: "buckets", n: c.layout.n, incarnation: c.layout.incarnation } : secret ? { layout: "buckets", n: secret.n, incarnation: secret.incarnation } : null;
+    return c.layout ? this.recordOf(c.layout) : secret ? this.recordOf(secret) : null;
   }
 
   /** Whether the registry names another root of this incarnation (rule 2). */
@@ -1137,6 +1191,8 @@ export class DirRoot extends DirectoryObject {
         DIR_TEST_FLAG && dirTest.registryRead
           ? dirTest.registryRead()
           : db.prepare("SELECT root_do_id, dir_buckets, dir_incarnation FROM environments WHERE project = ? AND env = ?").bind(this.host.project, this.host.env).first();
+      // A read that settles after the timeout is dropped, never an unhandled rejection.
+      Promise.resolve(read).catch(() => {});
       const timeout = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), (DIR_TEST_FLAG ? dirTest.registryTimeoutMs : undefined) ?? ROOT_REGISTRY_TIMEOUT_MS)));
       const row = await Promise.race([read, timeout]);
       if (row === "timeout") return { state: "unreadable" };
@@ -1152,12 +1208,21 @@ export class DirRoot extends DirectoryObject {
   }
 
   /**
-   * A call remembering another identity, at any time (m2): a root holding a layout records a `bump` loss over every
+   * A call remembering another identity, at any time (m2), or a bucket re-asserting rows it holds to a root without a
+   * layout: a root holding a layout records a `bump` loss over every
    * bucket, cause `root-reset:<own id>` (one per storage lifetime), with its rebuild; on a conservative one it is
-   * evidence the refinement did not see (Z3). A root without a layout (a `global` environment's) only loses its
-   * restore records (Y10). Either way `restores_lost` (m3).
+   * evidence the refinement did not see (Z3). A root without a layout that a bucket calls with its layout re-adopts it:
+   * a bucket only remembers a root that answered it `adopted` (`commitOccupied`, `reassert`), so a bucketed root existed
+   * and this one lost it (a `new` decided wrongly, or a reset with no record at hand). That is the boot check's reset,
+   * checked the same way (against the secret and the registry: a disagreement puts the root back to pending with its
+   * mismatch) and adopted `open`. A root without a layout called by `global:main` (a `global` environment's: it has no
+   * buckets) only loses its restore records (Y10). Either way `restores_lost` (m3).
    */
-  private otherIdentity(): void {
+  private async otherIdentity(c: RootCaller): Promise<DirRefusal | null> {
+    if (!this.record() && c.by === "bucket" && c.layout) {
+      const r = await this.readopt(c.layout, true);
+      if (r !== "taken") return r;
+    }
     const rec = this.record();
     this.storage.transactionSync(() => {
       if (this.meta("restores_lost") !== "1") this.setMeta("restores_lost", "1");
@@ -1167,6 +1232,48 @@ export class DirRoot extends DirectoryObject {
       else if (r.conservative && r.refined !== "reset") this.markReset(r);
     });
     this.lossOwed();
+    return null;
+  }
+
+  /**
+   * The reset's adoption on a decided root without a layout, from a bucket's call carrying `layout` (§4.5 m2): checked
+   * against the secret and the registry (a disagreement puts the root back to `pending` with its mismatch) and adopted
+   * `open` with `restores_lost`. With `proof` (an older identity, held rows) the loss is a reset's; without, it is
+   * rule 4's conservative loss, and only when this root's own version carries the same layout secret: a non-born
+   * environment's secret exists only after `start` adopted at the root (and is gone after `--abort`'s step 1), a born
+   * root adopts it when it decides, so a root without a layout under that secret lost it. "taken": another call adopted
+   * meanwhile.
+   */
+  private async readopt(layout: { n: number; incarnation: string }, proof: boolean): Promise<DirRefusal | null | "taken"> {
+    const take = this.recordOf(layout);
+    let secret: DirLayout | null = null;
+    let reg: RegistryRead = { state: "unbound" };
+    try {
+      secret = this.host.layout();
+      // Without proof, only this version's own matching secret counts: checked before any D1 read.
+      if (!proof && !(secret && sameDirLayout(take, this.recordOf(secret)))) return null;
+      reg = await this.readRegistry();
+    } catch (e) {
+      // Checked against what was read: the caller's record is the evidence (without proof, nothing is adopted).
+      console.error("ember: the directory root could not read the records a re-adoption is checked against", e);
+      if (!proof) return null;
+    }
+    if (this.meta("boot_check") === "pending") return this.undecided();
+    if (this.record()) return "taken";
+    const off = this.disagreeing(take, [secret, this.registryRecord(reg)]);
+    this.storage.transactionSync(() => {
+      if (off) {
+        this.setMeta("dir_mismatch", JSON.stringify({ message: this.mismatchMessage(take, off), reg }));
+        this.setMeta("boot_check", "pending");
+        return;
+      }
+      this.adoptOpen(take);
+      this.setMeta("restores_lost", "1");
+      if (!this.resetFacts()) this.saveReset({ cause: `root-reset:${this.dirDoId}`, conservative: !proof, refined: null, loss: null });
+    });
+    if (off) return this.undecided();
+    this.afterDecision();
+    return null;
   }
 
   /** Reset evidence on a conservative loss (Z3): `refined = reset`; an acknowledged one also owes the evidence loss. */
@@ -1254,10 +1361,14 @@ export class DirRoot extends DirectoryObject {
     const k = [this.host.project, this.host.env];
     for (const o of this.owed()) {
       try {
-        await db.prepare(LOSS_SQL.insert).bind(rec.incarnation, Number(this.meta("loss_since") ?? "0"), rec.incarnation, o.cause, this.host.gen(), ...k, ...k, rec.incarnation, o.cause).run();
-        const row = await db.prepare(LOSS_SQL.byCause).bind(...k, rec.incarnation, o.cause).first();
+        // The insert, the counter and the read of the cause's row in one atomic batch (§4.4).
+        const out = await db.batch([
+          db.prepare(LOSS_SQL.insert).bind(rec.incarnation, Number(this.meta("loss_since") ?? "0"), rec.incarnation, o.cause, this.host.gen(), ...k, ...k, rec.incarnation, o.cause),
+          db.prepare(LOSS_SQL.since).bind(...k, rec.incarnation, o.cause, ...k),
+          db.prepare(LOSS_SQL.byCause).bind(...k, rec.incarnation, o.cause),
+        ]);
+        const row = out[2]?.results?.[0] as Record<string, unknown> | undefined;
         if (!row) return false;
-        await db.prepare(LOSS_SQL.since).bind(Number(row.loss), ...k).run();
         const a = this.losses({ record: { loss: Number(row.loss), cause: o.cause, kind: "bump", scope: "all", gen: Number(row.gen ?? 0), at: Number(row.at) } }, true);
         if (!a.ok) throw new Error(a.message);
       } catch (e) {
@@ -1750,7 +1861,7 @@ export class DirRoot extends DirectoryObject {
       return refuse("DirectoryMismatch", "pairs", "dirOccupy takes [namespace, group] pairs of a known namespace");
     }
     const layout = a.layout !== undefined && isDirBuckets(a.layout?.n) && isDirIncarnation(a.layout?.incarnation) ? a.layout : undefined;
-    const no = await this.ready({ by: "bucket", rootDoId: typeof a.rootDoId === "string" ? a.rootDoId : undefined, layout });
+    const no = await this.ready({ by: "bucket", rootDoId: typeof a.rootDoId === "string" ? a.rootDoId : undefined, layout, held: a.held === true && a.pairs.length > 0 });
     if (no) return no;
     const rec = this.record();
     if (!rec) return { ok: true, adopted: false, p: DIR_PROTOCOL, dirDoId: this.dirDoId };

@@ -147,17 +147,20 @@ describe("a root wiped while buckets hold groups, by each evidence path (§4.5 r
     expect(await meta(gm(), "dir_root_do_id")).toBeNull(); // global:main was not asked
   });
 
-  it("rule 2, born with no root_do_id in the registry: new, no loss, nothing lost", async () => {
+  it("rule 2, born with no root_do_id in the registry: new, the secret's layout adopted open (K6), no loss, nothing lost", async () => {
     await before({ born: true });
     await wipe(root());
     await registry(null);
-    // `new` adopts nothing (§4.5): the wiped root holds no layout, so the call is refused; adopting the secret's record
-    // at a born root's first boot is the new-environment path (K6, slice 8). A wrong `new` is corrected by m2 below.
-    expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: false, reason: "not-adopted" });
+    // A born root's `new` adopts the secret's record at its first decision (§9.1 K6; Opus review A on #379, B1).
+    expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
+    const id1 = (await meta(root(), "dir_do_id"))!;
     expect(await meta(root(), "boot_check")).toBe("done");
+    expect(JSON.parse((await meta(root(), "dir_layout"))!)).toEqual(REC);
     expect(await resetLoss()).toBeNull();
     expect(await meta(root(), "restores_lost")).toBeNull();
-    expect((await migration()).losses).toBeNull();
+    expect(await migration()).toMatchObject({ layout: "buckets", root: "decided", state: "open", losses: null, restoresLost: false });
+    // Its identity reaches the registry (6b-3: recorded with a layout).
+    await alarmUntil(async () => (await registryId()) === id1);
   });
 
   it("global:main as the caller: its remembered root_do_id decides reset; with none remembered it decides new (rule 3)", async () => {
@@ -182,6 +185,162 @@ describe("a root wiped while buckets hold groups, by each evidence path (§4.5 r
     const id2 = (await meta(root(), "dir_do_id"))!;
     expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id2}`, conservative: false });
     expect(await meta(root(), "restores_lost")).toBe("1");
+  });
+});
+
+const restoreCall = () => call("/api/_ember/restore", { method: "POST", body: JSON.stringify({ shard: "global:main", bookmark: "0000000a-0000000b-0000000c-0123456789abcdef" }) });
+
+describe("a decided root without a layout in a bucketed environment (Opus review A on #379, B1: m2 re-adopts)", () => {
+  it("P1: a wrong `new` by rule 3 (global:main remembering nothing, the registry unreadable) is reported bucketed, then corrected by the bucket's re-assertion", async () => {
+    await before();
+    await wipe(root());
+    // An empty root in a bucketed environment is never reported `global` (m4): admin reads never decide it.
+    expect(await migration()).toMatchObject({ root: "none", layout: "buckets", n: N, incarnation: REC.incarnation });
+    await forgetGm(); // global:main restored to before migrate's start, say
+    dirTest.registryRead = () => Promise.reject(new Error("D1 transport failure"));
+    // global:main's first call after the wipe carries no identity: rule 3 decides `new`, which adopts nothing (not born).
+    expect((await restoreCall()).status).toBe(501);
+    expect(await meta(root(), "boot_check")).toBe("done");
+    expect(await meta(root(), "dir_layout")).toBeNull();
+    expect(await migration()).toMatchObject({ root: "decided", layout: "buckets", rootLayout: false, n: N, incarnation: REC.incarnation });
+    delete dirTest.registryRead;
+    // Bucket 1 re-asserts the older identity: the reset, layout re-adopted open, with its loss.
+    await reassert(1);
+    const id1 = (await meta(root(), "dir_do_id"))!;
+    expect(await meta(bucket(1), "root_do_id")).toBe(id1);
+    const m = await migration();
+    expect(m).toMatchObject({ layout: "buckets", root: "decided", state: "open", restoresLost: true });
+    expect(m).not.toHaveProperty("rootLayout");
+    expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: false });
+    expect(await rowsOf(root(), "SELECT ns, grp, bucket FROM _ember_dir_occupancy")).toEqual([{ ns: "shards", grp: "held", bucket: 1 }]);
+    expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
+    await alarmUntil(async () => (await registryLosses()).length === 1 && (await registryId()) === id1);
+    expect(await registryLosses()).toEqual([{ loss: 1, cause: `root-reset:${id1}` }]);
+  });
+
+  it("P2: a reset decided from global:main's identity while the version lacked the secret is re-adopted at the bucket's re-assertion once the secret is back", async () => {
+    const id0 = await before();
+    expect((await restoreCall()).status).toBe(501);
+    expect(await meta(gm(), "dir_root_do_id")).toBe(id0);
+    await wipe(root());
+    delete dirTest.layout; // a version without EMBER_DIR_LAYOUT (a rollback to the pre-migrate version, Z11)
+    expect((await restoreCall()).status).toBe(501); // rule 1: reset, with no record at hand to re-adopt
+    expect(await meta(root(), "dir_layout")).toBeNull();
+    expect(await meta(root(), "restores_lost")).toBe("1");
+    // Still without the secret, a fresh bucket's call proves nothing to this version: refused.
+    expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: false, reason: "not-adopted" });
+    dirTest.layout = SECRET; // the next deploy re-sends the secret (and restarts every bucket: V1)
+    await reassert(1);
+    const id1 = (await meta(root(), "dir_do_id"))!;
+    expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: false });
+    expect(await migration()).toMatchObject({ layout: "buckets", root: "decided", state: "open", restoresLost: true });
+    expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
+  });
+
+  it("a bucket re-asserting rows it remembers no identity for (AA5) repairs a layout-less `new` too (found by model A2)", async () => {
+    await before();
+    await runInDurableObject(bucket(1), (_i: Shard, state) => void state.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'root_do_id'"));
+    await wipe(root());
+    await forgetGm();
+    await registry(null);
+    expect((await restoreCall()).status).toBe(501); // rule 3: `new`, no layout
+    expect(await meta(root(), "dir_layout")).toBeNull();
+    // The re-assertion carries rows only an adopted root ever acknowledged (`held`): the reset's adoption.
+    await reassert(1);
+    const id1 = (await meta(root(), "dir_do_id"))!;
+    expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: false });
+    expect(await meta(bucket(1), "root_do_id")).toBe(id1);
+    expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
+  });
+
+  it("a fresh bucket's call under this version's own matching secret: a conservative reset (found by model A2: a root lost before any bucket held rows)", async () => {
+    dirTest.layout = SECRET;
+    for (const s of [root(), ...USED.map(bucket)]) await wipe(s);
+    await forgetGm();
+    await registry(null);
+    expect((await restoreCall()).status).toBe(501); // rule 3: `new`, no layout (not born)
+    expect(await meta(root(), "dir_layout")).toBeNull();
+    // Under a secret naming another layout, the bucket's layout is no evidence: refused, nothing written, no D1 read.
+    let reads = 0;
+    dirTest.registryRead = () => (reads++, Promise.resolve(null));
+    dirTest.layout = `buckets:${N}:inc-elsewhere`;
+    expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: false, reason: "not-adopted" });
+    expect(reads).toBe(0);
+    expect(await resetLoss()).toBeNull();
+    delete dirTest.registryRead;
+    dirTest.layout = SECRET;
+    expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
+    const id1 = (await meta(root(), "dir_do_id"))!;
+    expect(JSON.parse((await meta(root(), "dir_layout"))!)).toEqual(REC);
+    expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: true });
+    expect(await meta(root(), "restores_lost")).toBe("1");
+    // Refined like any conservative loss: global:main's restore call above left its trace, which is reset evidence.
+    await alarmUntil(async () => (await resetLoss())?.refined === "reset");
+    expect((await migration()).losses?.rows[0]).toMatchObject({ cause: `root-reset:${id1}`, conservative: true, refined: "reset", rebuilt: true });
+  });
+
+  it("a re-adoption whose records disagree puts the root back to pending with its mismatch; a matching secret ends it", async () => {
+    await before();
+    await wipe(root());
+    await forgetGm();
+    await registry(null);
+    // A layout-less `new` (rule 3), then the bucket's re-assertion under a secret naming another incarnation.
+    expect((await restoreCall()).status).toBe(501);
+    expect(await meta(root(), "dir_layout")).toBeNull();
+    dirTest.layout = `buckets:${N}:inc-elsewhere`;
+    await reassert(1);
+    expect(await meta(root(), "boot_check")).toBe("pending");
+    expect(await meta(root(), "dir_layout")).toBeNull();
+    expect(await resetLoss()).toBeNull();
+    expect(await migration()).toMatchObject({ root: "pending", layout: "buckets", mismatch: expect.stringMatching(/disagree/) });
+    // The secret matches again: the next deciding call (the bucket's) decides the reset by rule 1 and re-adopts.
+    dirTest.layout = SECRET;
+    await reassert(1);
+    const id1 = (await meta(root(), "dir_do_id"))!;
+    expect(await meta(root(), "boot_check")).toBe("done");
+    expect(await meta(root(), "dir_mismatch")).toBeNull();
+    expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: false });
+    expect(JSON.parse((await meta(root(), "dir_layout"))!)).toEqual(REC);
+  });
+});
+
+describe("H8: a root reset between `start` and `open` (Opus review A on #379, M1: migrate finishes lossy)", () => {
+  it("P3: the root re-adopts open, so abort is refused; the CLI's lossy finish (the flip: loss mirrored, open) succeeds", async () => {
+    dirTest.layout = SECRET;
+    for (const s of [root(), ...USED.map(bucket)]) await wipe(s);
+    await forgetGm();
+    await registry(null);
+    expect(await root().adopt({ record: REC, closed: true })).toMatchObject({ ok: true, state: "closed" });
+    // The copy: bucket 1 imports one legacy row, so it remembers the root.
+    expect(await bucket(1).dirImport({ ...L, b: 1, rows: [{ shard: nameIn("held", 1), registeredAt: 1 }] })).toMatchObject({ ok: true });
+    await wipe(root());
+    await reassert(1); // rule 1: reset, re-adopted in state open (§4.5)
+    const id1 = (await meta(root(), "dir_do_id"))!;
+    expect(await migration()).toMatchObject({ state: "open", dirDoId: id1 });
+    // §9.1 step 6's old way forward is refused: the root is open (and its buckets may hold registrations since).
+    expect(await root().dirAbort({ incarnation: REC.incarnation })).toMatchObject({ ok: false });
+    // The CLI's lossy finish, as `migrate` sends it (packages/cli/test/directory-migrate.test.ts "H8"): the root's own
+    // loss is allocated by the registry; the CLI allocates `flip:` after it and mirrors it before `open`.
+    await alarmUntil(async () => (await registryLosses()).length === 1);
+    await DB().prepare("INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at) VALUES ('test', 'test', ?, 2, ?, 'legacy', 'all', NULL, 5)").bind(REC.incarnation, `flip:${REC.incarnation}`).run();
+    await DB().prepare("UPDATE environments SET dir_loss_since = 2").run();
+    const mirrored = await call("/api/_ember/shards/losses", { method: "POST", body: JSON.stringify({ record: { loss: 2, cause: `flip:${REC.incarnation}`, kind: "legacy", scope: "all", gen: null, at: 5 } }) });
+    expect(mirrored.status).toBe(200);
+    const { maxRowid } = (await migration()) as unknown as { maxRowid: number };
+    const opened = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ open: true, incarnation: REC.incarnation, maxRowid }) });
+    expect(opened.status, await opened.clone().text()).toBe(200);
+    expect(await opened.json()).toMatchObject({ ok: true, lossy: true });
+    const m = await migration();
+    expect(m).toMatchObject({ layout: "buckets", state: "open", moved: true });
+    expect(await registryLosses()).toEqual([
+      { loss: 1, cause: `root-reset:${id1}` },
+      { loss: 2, cause: `flip:${REC.incarnation}` },
+    ]);
+    expect(m.losses?.rows.map((r) => [r.loss, r.cause]).sort()).toEqual([
+      [1, `root-reset:${id1}`],
+      [2, `flip:${REC.incarnation}`],
+    ]);
+    expect((await call("/api/_ember/shards?kinds=all")).status).toBe(503);
   });
 });
 
@@ -271,8 +430,10 @@ describe("a slow or failed registry read (rule 4, AA4): the conservative path, n
     expect(await resetLoss()).toMatchObject({ conservative: true });
     await wipe(root());
     dirTest.registryRead = () => Promise.reject(new Error("D1_ERROR: no such table: environments: SQLITE_ERROR"));
-    expect(await bucket(3).dirRegister({ ...L, b: 3, shard: nameIn("fresh", 3) })).toMatchObject({ ok: false, reason: "not-adopted" }); // `new` adopts nothing
+    // Born `new` adopts the secret's layout (K6): the write goes through, with no loss.
+    expect(await bucket(3).dirRegister({ ...L, b: 3, shard: nameIn("fresh", 3) })).toMatchObject({ ok: true });
     expect(await meta(root(), "boot_check")).toBe("done");
+    expect(JSON.parse((await meta(root(), "dir_layout"))!)).toEqual(REC);
     expect(await resetLoss()).toBeNull();
     expect(await meta(root(), "restores_lost")).toBeNull();
   });
