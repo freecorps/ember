@@ -1,14 +1,18 @@
 # Replicated snapshots R-r1: the Cache API in Durable Objects (issue #220)
 
-**Status: run on 2026-12-08.** Two complete measurement runs, both torn down and verified: the baseline (D-r8 exactly as written) and a variant
-(`Expires` rounded up to the next second, the entry's read time checked on match, bursts fanned out so they are
-simultaneous). The variant is what slice 2 should build.
+**Status: run on 2026-12-08.** Three complete measurement runs, all torn down and verified:
+- the baseline (D-r8 exactly as written);
+- a variant (`Expires` rounded up to the next second, the entry's read time checked on match, bursts fanned out so
+  they are simultaneous), which is what slice 2 should build;
+- a short run with slice 2's own cache key, a fixed `.invalid` host scoped per app (#362).
 
 Raw numbers:
 - the baseline run (D-r8 exactly as written): [`evidence/replicated-rr1.json`](evidence/replicated-rr1.json), log
   [`evidence/replicated-rr1-log.txt`](evidence/replicated-rr1-log.txt);
 - the variant run (`Expires` rounded up, bursts fanned out): [`evidence/replicated-rr1-expires-up.json`](evidence/replicated-rr1-expires-up.json),
   log [`evidence/replicated-rr1-expires-up-log.txt`](evidence/replicated-rr1-expires-up-log.txt);
+- the fixed-host run (slice 2's key): [`evidence/replicated-rr1-fixed-host.json`](evidence/replicated-rr1-fixed-host.json),
+  log [`evidence/replicated-rr1-fixed-host-log.txt`](evidence/replicated-rr1-fixed-host-log.txt);
 - an earlier full run, before the per-colo analysis existed: [`evidence/replicated-rr1-run2.json`](evidence/replicated-rr1-run2.json);
 - the logs of the attempts that failed and tore down (see "Attempts").
 
@@ -20,9 +24,10 @@ R-r1 is the remote measurement that [`docs/design/replicated-snapshots.md`](../.
 ## Verdict for slice 2
 
 **Cache API in DOs: yes on custom domain, yes on workers.dev; C4 per colo: met (staggered: 0 GETs after a colo's
-fill in 30 colo-rounds, with `Expires` rounded up; burst: ≤ 1 GET per isolate); slice 2 uses D-r8 (the Cache API
-entry by read time, the isolate memo and single-flight) with `Expires` rounded up to the next whole second and the
-entry's exact read time checked on match. F11 (#347) is not needed.**
+fill in 30 colo-rounds, with `Expires` rounded up; burst: ≤ 1 GET per isolate); fixed `.invalid` host: works; slice 2
+uses D-r8 (the Cache API entry by read time, the isolate memo and single-flight) with `Expires` rounded up to the next
+whole second and the entry's exact read time checked on match, keyed under `https://ember-replicas.invalid/<scope>/…`.
+F11 (#347) is not needed.**
 
 - `caches.default` works inside a Durable Object on both hosts. It is shared by every DO of the namespace **in one
   colo**, across isolates and requests, and never across colos.
@@ -32,6 +37,10 @@ entry's exact read time checked on match. F11 (#347) is not needed.**
   lives 2–3 s, and 3 of 30 colo-rounds paid one more GET 2.1–2.3 s after the fill.
 - **Burst** (100 reads started within 27–54 ms): one GET per isolate, 88 of 88, up to 40 in one colo. The Cache API
   saves nothing in a true burst; the memo and single-flight are what bound it. That is C4's restated burst half (Q5).
+- **Slice 2's key** (`https://ember-replicas.invalid/<scope>/head`, objects under the same host by key) works on
+  both hosts: entries are stored and served inside the DO, shared per colo and never across colos, and two scopes
+  stay apart. Entries are also kept apart **by the hostname the request reached the DO through**: an entry put
+  while the DO was reached through the custom domain is not seen when the same DO is reached through workers.dev.
 - **Memo only** (the fallback): one GET per isolate per `headTtl`. 1,000 idle-then-active DOs sat on 444–496 isolates,
   so the fallback costs ≈ 0.5 GETs per active DO when they all read within one `headTtl`, against ≈ 1 per colo
   (plus the fill's overlap) with the Cache API.
@@ -44,6 +53,7 @@ The counts are the bench Worker's own, per read. R2's analytics agree on the tot
 bun docs/spikes/remote/scripts/replicated-rr1.ts preflight                     # read only: zone, DNS, Custom Domains, totals
 bun docs/spikes/remote/scripts/replicated-rr1.ts run                           # the baseline run (D-r8 as written)
 bun docs/spikes/remote/scripts/replicated-rr1.ts run --expires-up --tag=expires-up   # the variant run
+bun docs/spikes/remote/scripts/replicated-rr1.ts run --fixed-host --tag=fixed-host   # slice 2's key (#362)
 bun docs/spikes/remote/scripts/replicated-rr1.ts teardown [--no-lock]          # tears down the run in the local state file
 bun docs/spikes/remote/scripts/replicated-rr1.ts --fake [--inject=error@<point>|sigint@<point>] [--budget-do=<n>] [--leave-dns]
 ```
@@ -130,8 +140,9 @@ Durable Objects never write storage: 0 rows written in every run.
 | C4 rounds: reads served by the Cache API from another isolate | 808 of 1,000 | 788 of 1,000 |
 
 Run 2, the failed run 4 and the variant run saw the same: 6 of 6 DOs in the putter's colo hit (EWR in run 4, MIA in
-the variant), on both hosts, and 0 elsewhere. The cache is **per colo** and does not depend on the hostname the
-Worker was called on. A DO's cache is not the Worker entry's either: the
+the variant), on both hosts, and 0 elsewhere. The cache is **per colo** and works whichever hostname the Worker was called on;
+the fixed-host run shows the entries are also kept apart per hostname ("Slice 2's key"). A DO's cache is not the
+Worker entry's either: the
 entry ran in VCP, the DOs in the US, and neither saw the other's entry. That is the colo difference again, not a
 separate rule.
 
@@ -228,6 +239,56 @@ served past it.
 | DOs per isolate: median, max | 1, 5 | 2, 15 | 2, 8 |
 | Colos | EWR, MIA, ORD | ORD, MIA, EWR | MIA, EWR, IAD, ORD |
 
+### Slice 2's key: a fixed `.invalid` host, scoped per app
+
+Slice 2 (#362) keys its entries inside the DO under a host it does not own, scoped per app:
+- **Head:** `https://ember-replicas.invalid/<scope>/head`, with `<scope>` the id of `global:main` in the app's Shard
+  namespace. The bench draws a random 64-hex id per scope.
+- **Objects:** under the same host, by object key. The bench used `https://ember-replicas.invalid/<scope>/<objectKey>`.
+  #362's builder was not on `feat/220-pull` yet (`d4868012` has only the `HeadCacheLayer` interface), so these are
+  the forms from the brief, written out.
+
+The run (`--fixed-host`) used the same Worker, 100 DOs on 89 isolates in two colos (MIA, EWR), `Expires` rounded up
+and the read-time check. Each host got its own scopes. It ran on both hosts:
+
+| Check | Custom domain | workers.dev |
+|---|---|---|
+| a fresh scope's head: cold miss | miss | miss |
+| put, then match in the same DO request; again in a later request | hit, hit | hit, hit |
+| match from other DOs in the putter's colo (MIA) | 6/6 hit | 6/6 hit |
+| match from DOs in the other colo (EWR) | 0/6 | 0/6 |
+| scope B while scope A is cached | miss | miss |
+| A and B both cached: each DO of the colo reads A's value under A and B's under B | 14/14 | 14/14 |
+| an object key under the same host: put, then match from the putter's colo; from the other colo | 6/6; 0/6 | 6/6; 0/6 |
+
+Staggered rounds (5 per host, all under one fixed key per host, a fresh R2 head per round, 4.5 s apart so the
+previous round's entry has lapsed):
+
+| Host | GETs per round (of 100 reads) | GETs after a colo's fill | Served by the Cache API | Max per isolate |
+|---|---|---|---|---|
+| Custom domain | 6, 3, 3, 3, 5 | **0** | 425 of 500 | 1 |
+| workers.dev | 6, 3, 3, 2, 6 | **0** | 425 of 500 | 1 |
+
+- No entry was rejected as older than `headTtl` or as belonging to another round's head. The oldest cache hit was
+  2.28 s old.
+- Fills took 49–152 ms.
+- R2's analytics agree with the Worker's count: 40 = 40, on every key.
+
+**Verdict: fixed `.invalid` host: works**, on the custom domain and on workers.dev. Per colo, it behaves like the
+request-host key of the earlier runs.
+
+**The hostname still separates entries.** After the custom-domain probes, the workers.dev probe matched the custom
+domain's scope-A head from the same DO (`probe-a`). It ran in the same colo (MIA), on the same isolate, within about
+6 s of the put (the entry lives 120 s). It **missed**. So `caches.default` inside a DO keeps one store per hostname
+the request came in on (most likely per zone), even with a fixed key.
+
+For slice 2:
+- A shard reached through two hostnames (for example the app's custom domain and its workers.dev URL) fills the
+  cache once per hostname per colo: at most one extra GET per colo per `headTtl` for each extra hostname.
+- Correctness is unaffected: the cache is never needed for it (I-r4), and the read-time check holds in each store.
+- Alarms and RPCs that do not arrive over HTTP were not measured here; they get the memo and single-flight in any
+  case.
+
 ### Counting R2 GETs, and which count to trust
 
 - **The bench Worker's count.** Every read reports whether it went to R2, and the script sums them per object key. That
@@ -268,9 +329,10 @@ step is fanned out the same way (2.4 s).
 | Run 2 | 4,828 | 0 | 1,228 | 27 | 7.2 min |
 | Baseline | 4,842 | 0 | 1,164 | 27 | 14.2 min (incl. the lock wait) |
 | Variant | 4,842 | 0 | 1,795 | 27 | 41.4 min (35 of them the lock wait) |
+| Fixed host | 1,289 | 0 | 40 | 10 | 28.3 min (26 of them the lock wait) |
 | Attempts 1, 3, 4, 6, 7, 8 | ≈ 4,900 (attempt 4) + a few hundred (attempt 7) | 0 | ≈ 1,120 | ≈ 30 | – |
 
-Altogether: about 19,500 DO requests ($0.15/M) and 5,300 R2 GETs ($0.36/M), plus a few hundred class A
+Altogether: about 20,800 DO requests ($0.15/M) and 5,350 R2 GETs ($0.36/M), plus a few hundred class A
 operations ($4.50/M). **Under $0.01.** Far inside the envelope (≤ ≈ 1M rows written; these runs wrote none).
 
 ## D-66 and teardown
@@ -310,7 +372,7 @@ other record was touched.
 
 ## Attempts
 
-Nine runs in all: the baseline is run 5 and the variant run 9. Six attempts failed. Each that had created anything tore
+Ten runs in all: the baseline is run 5, the variant run 9 and the fixed-host run 10. Six attempts failed. Each that had created anything tore
 down and was verified empty afterwards. They shaped the script:
 
 1. **Attempt 1** (log [`evidence/replicated-rr1-attempt1-log.txt`](evidence/replicated-rr1-attempt1-log.txt)).
@@ -358,6 +420,9 @@ down and was verified empty afterwards. They shaped the script:
    - **Fix:** the account client is created after the lock is taken, and a 403 with an auth code (9109, 10000) renews
      the token and retries once, as a 401 does.
 9. **Run 9, the variant** (evidence `replicated-rr1-expires-up.json`). Complete.
+10. **Run 10, the fixed host** (evidence `replicated-rr1-fixed-host.json`). Complete. It is the first run to write
+    the zone's listings in the counts-and-digest form, with the full `type name content` digest
+    (`36a36e46…`, equal before and after).
 
 ## What this means for the design note
 
@@ -365,7 +430,9 @@ down and was verified empty afterwards. They shaped the script:
 
 - **D-r8:** the Cache API exists in Durable Objects on both hosts, per colo. `Expires` is rounded up to the next whole
   second, and a reader checks the entry's own read time (a header written with it) and treats an older entry as a
-  miss. Truncating `Expires` costs one more GET per colo inside `headTtl`.
+  miss. Truncating `Expires` costs one more GET per colo inside `headTtl`. Slice 2's fixed key
+  `https://ember-replicas.invalid/<scope>/…` works; entries are still kept apart per hostname the DO was reached
+  through.
 - **§9:** the memo-only cost row notes the measured isolate count (≈ 0.5 isolates per active DO), and the
   criterion's bullets carry the measured answer. The Worker-entry fallback is not needed.
 - **§16:** R-r1 is done, with a link here.
