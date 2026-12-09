@@ -49,9 +49,15 @@ function bundleSamlify(): string {
   return outfile;
 }
 
-// Files that exercise the 4-shard AUTH_SHARDS uniqueness directory or evict the default "auth" DO and therefore require
-// fresh DO/storage isolation.
-const ISOLATED_AUTH = ["test/directory.test.ts", "test/flows.test.ts", "test/shards.test.ts", "test/stub.test.ts"];
+// Files that exercise multi-shard Auth DOs (AUTH_SHARDS / AUTH_RERUN) or evict the default "auth" DO and therefore
+// require fresh DO/storage isolation.
+const ISOLATED_AUTH = [
+  "test/directory.test.ts",
+  "test/flows.test.ts",
+  "test/rerun.test.ts",
+  "test/shards.test.ts",
+  "test/stub.test.ts",
+];
 
 // Two workerd Workers: the package's own (test/worker.ts, Auth DOs only) and the plugin flows (test/plugins/worker.ts:
 // a whole Ember app, Shard + System + an Auth DO with sso, scim, oauthProvider, passkey, apiKey, stripe and expo, and the
@@ -59,6 +65,8 @@ const ISOLATED_AUTH = ["test/directory.test.ts", "test/flows.test.ts", "test/sha
 // test/node runs in plain Node (vitest.node.config.ts): neither project includes it.
 // `bun run test` runs the two projects one after the other (package.json): two workerd processes at once, next to every
 // other package's suite in `bun run check`, starved the CI runner and timed out unrelated tests.
+const samlify = bundleSamlify();
+
 export default defineConfig({
   ...workerdSourceResolve,
   test: {
@@ -72,17 +80,30 @@ export default defineConfig({
         extends: true,
         // `EMBER_FEED_COUNT_ROWS=12960000`: the feed's live count at its full limit (refresh-live-count.test.ts).
         plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "" } } })],
-        test: { name: "auth", include: ["test/*.test.ts"], exclude: ISOLATED_AUTH },
+        // samlify for the sso plugin of `AUTH_RERUN` (#217 c3b's SAML sign-in across shards, test/rerun.test.ts).
+        resolve: { alias: { samlify } },
+        test: {
+          name: "auth",
+          include: ["test/*.test.ts"],
+          exclude: ISOLATED_AUTH,
+          server: { deps: { inline: ["@better-auth/sso"] } },
+        },
       },
       {
         extends: true,
         plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "" } } })],
-        test: { name: "auth-isolated", isolate: true, include: ISOLATED_AUTH },
+        resolve: { alias: { samlify } },
+        test: {
+          name: "auth-isolated",
+          isolate: true,
+          include: ISOLATED_AUTH,
+          server: { deps: { inline: ["@better-auth/sso"] } },
+        },
       },
       {
         extends: true,
         plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.plugins.jsonc" } })],
-        resolve: { alias: { samlify: bundleSamlify() } },
+        resolve: { alias: { samlify } },
         test: { name: "plugins", include: ["test/plugins/*.test.ts"], server: { deps: { inline: ["@better-auth/sso"] } } },
       },
     ],

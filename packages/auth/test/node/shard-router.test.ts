@@ -14,7 +14,7 @@ import { getAuthTables } from "better-auth/db";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { importPlaceKey, place, shardOf, taggedRandom } from "../../src/routing.ts";
-import { classify, type AdapterOp, type Clause, type FieldNames, type OpArgs } from "../../src/shards/router.ts";
+import { classify, type AdapterOp, type Clause, type FieldNames, type InnerAdapter, type OpArgs } from "../../src/shards/router.ts";
 import { migrate, tableSpecs } from "../../src/ddl.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL } from "../../src/shards/directory.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
@@ -188,17 +188,54 @@ describe("AuthNotRoutable for each clause no rule answers (§4.1)", async () => 
     await expect(c.shards[0]!.dir.prepareWrite("user", { email: "serial@example.com" })).rejects.toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("without its row id") });
   });
 
-  it("transaction-read: a read on another shard inside a transaction is refused, naming c3b, and nothing commits", async () => {
+  it("transaction-read: past its read, the untagged suite's sign-up creates its user on another shard inside the transaction, setting its email: AuthNotRoutable (D-77), nothing sent", async () => {
+    // As the suite does: shard 1 runs it, and the user's id is untagged (a legacy id, homed on shard 0). The suite has
+    // no placement, so the router is driven here as the suite's adapter drives it (its inner adapter a recorder).
+    const id = "legacyUserIdForTheSuite0123456789";
+    expect(shardOf(id, N)).toBe(0);
+    const router = c.shards[1]!.router!;
+    const written: string[] = [];
+    const ops: AdapterOp[] = ["create", "findOne", "findMany", "count", "update", "updateMany", "delete", "deleteMany", "incrementOne", "consumeOne"];
+    const inner = Object.fromEntries(ops.map((op) => [op, async () => (written.push(op), null)])) as unknown as InnerAdapter;
+    const routed = router.wrap(inner, await namesOf(c.shards[1]!), true);
+    const at = c.log.length;
+    let runs = 0;
+    const out = await router.inRequest(() =>
+      router.transaction(async (check) => {
+        runs++;
+        await routed.create({ model: "verification", data: { id: "v-in-tx-key", identifier: "in-tx-key", value: "v" } });
+        await routed.create({ model: "user", data: { id, email: "tx-key@example.com", name: "Key" } }).catch(() => undefined);
+        check();
+      }),
+    );
+    expect(out.failure).toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("create user on Auth shard 0 inside a transaction sets a directory key, and only an account link is written first (D-77)") });
+    // The refusal, swallowed by the callback, still fails the transaction (its check), and nothing goes to shard 0.
+    expect("error" in out && out.error).toMatchObject({ name: "AuthNotRoutable" });
+    expect(runs).toBe(1);
+    expect(written).toEqual(["create"]);
+    expect(c.log.slice(at).filter((l) => l.op === "remote")).toEqual([]);
+  });
+
+  it("transaction-read: a read on another shard inside a transaction is a need (#217 c3b): the run rolls back, the read runs outside it, and the re-run commits with its answer", async () => {
     const ctx = await c.shards[0]!.auth.$context;
-    const other = taggedRandom(1);
-    const err = await ctx.adapter
-      .transaction(async (tx) => {
+    const { user } = await c.call(1, "signUpEmail", { body: { email: "tx-read@example.com", password: PASSWORD, name: "Read" } });
+    expect(shardOf(user.id, N)).toBe(1);
+    const at = c.log.length;
+    let runs = 0;
+    const out = await c.shards[0]!.router!.inRequest(() =>
+      ctx.adapter.transaction(async (tx) => {
+        runs++;
         await tx.create({ model: "verification", data: { identifier: "in-tx", value: "v", expiresAt: new Date(Date.now() + 60_000) } });
-        await tx.findOne({ model: "user", where: [{ field: "id", value: other }] });
-      })
-      .catch((e: unknown) => e);
-    expect(err).toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("#217 c3b") });
-    expect(c.shards[0]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = 'in-tx'`)).toEqual([]);
+        return tx.findOne({ model: "user", where: [{ field: "id", value: user.id }] });
+      }),
+    );
+    expect(out).toMatchObject({ failure: null, value: { id: user.id, email: "tx-read@example.com" } });
+    // K = 1 need, 2 runs; the read is one remote findOne, sent outside the transaction.
+    expect(runs).toBe(2);
+    expect(c.log.slice(at).filter((l) => l.op === "remote").map((l) => [l.to, (l.arg as { op: string }).op])).toEqual([[1, "findOne"]]);
+    expect(c.inTx).toEqual([]);
+    // The first run rolled back: the row committed once.
+    expect(c.shards[0]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = 'in-tx'`)).toHaveLength(1);
   });
 });
 
