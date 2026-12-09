@@ -357,7 +357,9 @@ const main = () => {
   const j = args.indexOf("--job");
   const only = j >= 0 ? args[j + 1] : undefined;
   const known = seeded ? MULTI_SEEDED.map((b) => b.bug as string) : MULTI_JOBS.map((x) => x.label);
-  if (args.some((a, i) => a !== "--seeded" && a !== "--job" && i !== j + 1) || (j >= 0 && (only === undefined || !known.includes(only)))) {
+  // Every argument is `--seeded`, the one `--job`, or the value right after it (which must be a known label).
+  const stray = args.some((a, i) => (a === "--job" ? i !== j : a !== "--seeded" && !(j >= 0 && i === j + 1)));
+  if (stray || args.filter((a) => a === "--seeded").length > 1 || (j >= 0 && (only === undefined || !known.includes(only)))) {
     console.error(`usage: bun multi-model.ts [--job <label>] | --seeded [--job <bug>]; known: ${known.join(", ")}`);
     proc.exitCode = 2;
     return;

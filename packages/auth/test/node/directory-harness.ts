@@ -12,6 +12,7 @@
  * - **U1 and U2** (§5.3) are read from every shard's tables by `invariants()`; `step` hooks run them after every RPC
  *   the transport delivers and every request that ends.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
@@ -67,13 +68,15 @@ function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: (q: str
   };
   /** Reads for the invariants: they see the database even while the shard is down. */
   const peek = (q: string, ...params: unknown[]) => db.prepare(q).all(...params.map(bind)) as Record<string, unknown>[];
-  let depth = 0;
+  // Nesting is per async context: another request's transaction waits for the gate, it never nests in this one.
+  const open = new AsyncLocalStorage<true>();
+  let names = 0;
   const savepoint = async <R>(fn: () => Promise<R>): Promise<R> => {
-    const name = `sp${++depth}`;
     if (isDown()) throw new Crashed(self);
+    const name = `sp${++names}`;
     db.exec(`SAVEPOINT ${name}`);
     try {
-      const r = await fn();
+      const r = await open.run(true, fn);
       if (isDown()) throw new Crashed(self);
       db.exec(`RELEASE ${name}`);
       return r;
@@ -81,8 +84,6 @@ function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: (q: str
       db.exec(`ROLLBACK TO ${name}`);
       db.exec(`RELEASE ${name}`);
       throw e;
-    } finally {
-      depth--;
     }
   };
   const executor: SqlExecutor = {
@@ -92,7 +93,7 @@ function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: (q: str
     },
     reportsChanges: true,
     // Better Auth's transaction holds the shard's gate (an outer one only: a nested call is a savepoint inside it).
-    transaction: (fn) => (depth ? savepoint(() => fn(executor)) : gate.run(() => savepoint(() => fn(executor)))),
+    transaction: (fn) => (open.getStore() ? savepoint(() => fn(executor)) : gate.run(() => savepoint(() => fn(executor)))),
   };
   /** The directory's transactions: synchronous SQL under the gate. */
   const tx = <R>(fn: () => R): Promise<R> =>
