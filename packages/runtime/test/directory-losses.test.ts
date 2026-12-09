@@ -5,11 +5,15 @@
 // loss is unacknowledged unless `lossy=ok`, which marks the page, `GET /shards/migration`'s `losses`, and a `global`
 // environment reaching none of it (no layout secret: the root is never asked; a root without a layout refuses every
 // loss). The flag-off build is test/directory-inert.test.ts.
-import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { createExecutionContext, env, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, defineSchema, defineShard, DIR_PROTOCOL, v, type DirLayoutRecord } from "@freecorps/ember-server";
+import { setEmberConfig } from "../src/config.ts";
 import { dirTest, type DirLossesArgs, type DirRoot } from "../src/directory.ts";
+import { createEmberWorker } from "../src/index.ts";
 import type { Shard } from "../src/shard.ts";
+import { appWithoutScreens } from "./components-app.ts";
+import { config } from "./worker.ts";
 
 const N = 32;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "inc-losses" };
@@ -24,6 +28,22 @@ const json = async (res: Response) => ({ status: res.status, body: (await res.js
 const migration = async () => (await (await call("/api/_ember/shards/migration")).json()) as { losses: unknown; layout: string };
 
 const FLIP = { cause: `flip:${REC.incarnation}`, kind: "legacy", scope: "all" };
+
+// The base test app has no shard kind, so its kind-by-kind listing reads no page: an app with one (`org`) exercises the
+// per-kind page's own refusal (review A on #365, M2). Its Worker serves only the admin endpoint here; the DOs keep the
+// base config (restored after the file, as catalog-replica-targets.test.ts does).
+const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
+let kindsWorker: ReturnType<typeof createEmberWorker> | null = null;
+const viaKinds = async (path: string) => {
+  kindsWorker ??= createEmberWorker({ ...base, app: appWithoutScreens, schema: defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {} }), functions: {} });
+  const ctx = createExecutionContext();
+  const res = await kindsWorker.fetch(new Request(`http://ember${path}`, { headers: { authorization: "Bearer admin-secret" } }), env as never, ctx);
+  await waitOnExecutionContext(ctx);
+  return res;
+};
+afterAll(() => {
+  if (kindsWorker) setEmberConfig(config);
+});
 
 describe("a global environment (no layout adopted)", () => {
   it("records no loss, and its listing never asks the root", async () => {
@@ -93,6 +113,13 @@ describe("a bucketed environment", () => {
     }
     expect(await json(await call("/api/_ember/shards?kinds=all&lossy=ok"))).toEqual({ status: 200, body: { ok: true, shards: [{ shard, kind: "org", key: shard.slice(4), registeredAt: 7 }], next: null, lossy: true } });
     expect(await json(await call("/api/_ember/shards?lossy=ok"))).toEqual({ status: 200, body: { ok: true, shards: [], next: null, lossy: true } });
+    // An app with a shard kind: the page of kind `org` is lossy, so 503 without `lossy=ok`, and the page marked with it.
+    for (const path of ["/api/_ember/shards", "/api/_ember/shards?kind=org", "/api/_ember/shards?limit=1"]) {
+      expect(await json(await viaKinds(path)), path).toMatchObject({ status: 503, body: { ok: false, error: { code: "directory_lossy" } } });
+    }
+    const page = { ok: true, shards: [{ shard, kind: "org", key: shard.slice(4), registeredAt: 7 }], next: null, lossy: true };
+    expect(await json(await viaKinds("/api/_ember/shards?lossy=ok"))).toEqual({ status: 200, body: page });
+    expect(await json(await viaKinds("/api/_ember/shards?kind=org&lossy=ok"))).toEqual({ status: 200, body: page });
     expect((await migration()).losses).toEqual({ since: 1, acked: 0, rows: [{ loss: 1, cause: FLIP.cause, kind: "legacy", scope: "all", gen: null, at: 1_000, deployedAt: null, ackFast: false }] });
   });
 
