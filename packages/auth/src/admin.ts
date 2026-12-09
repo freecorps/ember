@@ -158,7 +158,9 @@ export async function revokeClaims(adapter: AdminAdapter, userId: string, o: { o
     else if (typeof v === "number" && Number.isFinite(v)) set.add(String(v));
   };
   const partial = new Set<string>();
-  for (const k of ["email", "name", "emailVerified"]) add(k, user[k]);
+  add("email", user.email);
+  add("name", user.name);
+  sets.set("emailVerified", new Set()); // a boolean in the token, whatever the row stores (0/1): never a shard key
   if (sessions) {
     for (const r of sessions.rows) add("sid", r.id);
     if (!sessions.whole) partial.add("sid");
