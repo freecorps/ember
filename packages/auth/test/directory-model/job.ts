@@ -1,6 +1,6 @@
 // The uniqueness directory's model check (docs/design/auth-sharding.md §5.4, #217 c2) split into CI rows:
 // `bun run --cwd packages/auth test:model:directory <row>`. The per-PR rows (ci.yml's `test (auth directory model,
-// <row>)`, d1–d5) are each held under ROW_MS, #311's 2-minute ceiling for a model job; the jobs too large for it run weekly
+// <row>)`, d1–d6) are each held under ROW_MS, #311's 2-minute ceiling for a model job; the jobs too large for it run weekly
 // (model-check.yml's `auth directory model (weekly)`), with no limit. Every job, seeded bug and multi-key job belongs to
 // exactly one row, so one left out fails here and is never silently skipped.
 import { MULTI_JOBS, MULTI_SEEDED, runMultiJob, runMultiSeeded } from "./multi-model.ts";
@@ -32,8 +32,11 @@ const ROWS: Record<string, Row> = {
   // One job each: together they took 120.3 s on CI (55 s and 66 s).
   d2: { jobs: ["colo 2/2/2 loss+crash"], limitMs: ROW_MS },
   d5: { jobs: ["remote 1/1/2 all"], limitMs: ROW_MS },
-  // The re-run job with a competitor, and every seeded bug (79 s).
-  d3: { jobs: ["R3 remote 1/1/1 rerun2 all"], seeded: true, limitMs: ROW_MS },
+  // The re-run job with a competitor alone (79 s with the seeded bugs on run 48256482795, then 122.9 s on run 48281185680,
+  // where this job took 86.7 s by itself): the seeded bugs moved to d6.
+  d3: { jobs: ["R3 remote 1/1/1 rerun2 all"], limitMs: ROW_MS },
+  // Every seeded bug of the reservation model (36 s on run 48281185680).
+  d6: { jobs: [], seeded: true, limitMs: ROW_MS },
   // The multi-key scenario: its small jobs and its seeded bugs (74 s).
   d4: { jobs: [], multi: ["multi 1/1/1 K1 loss", "multi 1/1/1 K1 crash", "multi 1/0/1 all"], multiSeeded: true, limitMs: ROW_MS },
   // Over the 2-minute ceiling: weekly, safety and liveness, or safety with the reduction (`por`).
