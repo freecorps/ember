@@ -1,6 +1,6 @@
 // `bun test docs/spikes/remote/scripts/replicated-rr2-lib.test.ts`: R-r2's pure helpers (replicated-rr2-lib.ts).
 import { describe, expect, test } from "bun:test";
-import { analyticsRowsWritten, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listWorkers, pairLatencies, pct, projectRows, sampleIndices, subscriberLatencies, TargetReads, type CfRequest } from "./replicated-rr2-lib.ts";
+import { outcomeOf, runLifecycle, analyticsRowsWritten, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listWorkers, pairLatencies, pct, projectRows, sampleIndices, subscriberLatencies, TargetReads, type CfRequest } from "./replicated-rr2-lib.ts";
 
 describe("latencies", () => {
   test("nearest-rank percentiles", () => {
@@ -317,5 +317,60 @@ describe("Mira's review: tokens, R2 classes, minutes, GraphQL errors", () => {
     expect(gqlAccount({ data: { viewer: { accounts: [{ x: 1 }] } } })).toEqual({ x: 1 });
     expect(() => gqlAccount({ data: { viewer: { accounts: [{ x: 1 }] } }, errors: [{ message: "limit exceeded" }] })).toThrow(/errors/);
     expect(() => gqlAccount({ data: { viewer: { accounts: [] } } })).toThrow(/no account/);
+  });
+});
+
+describe("the run's lifecycle: teardown and usage on every way out (Mira on #377)", () => {
+  const harness = (o: { run: () => Promise<void>; clean?: boolean[]; usage?: () => Promise<unknown> }) => {
+    const steps: string[] = [];
+    const clean = [...(o.clean ?? [true])];
+    return {
+      steps,
+      go: () =>
+        runLifecycle({
+          run: async () => {
+            steps.push("run");
+            await o.run();
+          },
+          teardown: async () => (steps.push("teardown"), clean.shift() ?? false),
+          retryDelay: async () => void steps.push("wait"),
+          usage: async () => (steps.push("usage"), o.usage ? o.usage() : { rowsWritten: 812_000 }),
+          log: () => undefined,
+        }),
+    };
+  };
+
+  test("measure throws: the teardown runs, then the usage read, and the exit stays non-zero", async () => {
+    const h = harness({ run: async () => Promise.reject(new Error("rr2:poll: 500")) });
+    const r = await h.go();
+    expect(h.steps).toEqual(["run", "teardown", "usage"]);
+    expect(r).toEqual({ outcome: "failed", error: "rr2:poll: 500", teardownClean: true, usage: { rowsWritten: 812_000 }, exitCode: 1 });
+  });
+
+  test("a budget or rows stop is `stopped`, still torn down and read, still non-zero", async () => {
+    const h = harness({ run: async () => Promise.reject(new Error("budget stop: rows projected 1,040,000 > 1,000,000")) });
+    const r = await h.go();
+    expect(h.steps).toEqual(["run", "teardown", "usage"]);
+    expect(r.outcome).toBe("stopped");
+    expect(r.exitCode).toBe(1);
+    expect(outcomeOf(new Error("refusing to empty a bucket that is not an R-r2 run's replicas bucket: x"))).toBe("failed");
+  });
+
+  test("a failed usage read never masks the run's error nor its exit code; a failed run's usage read failing is recorded", async () => {
+    const h = harness({ run: async () => Promise.reject(new Error("deploy failed")), usage: async () => Promise.reject(new Error("analytics: the answer carried errors")) });
+    const r = await h.go();
+    expect(r.error).toBe("deploy failed");
+    expect(r.usage).toEqual({ error: "analytics: the answer carried errors" });
+    expect(r.exitCode).toBe(1);
+  });
+
+  test("success, with a teardown clean only on its retry: ok and 0; never clean: 1", async () => {
+    const a = harness({ run: async () => undefined, clean: [false, true] });
+    const ra = await a.go();
+    expect(a.steps).toEqual(["run", "teardown", "wait", "teardown", "usage"]);
+    expect([ra.outcome, ra.teardownClean, ra.exitCode]).toEqual(["ok", true, 0]);
+    const b = harness({ run: async () => undefined, clean: [false, false] });
+    const rb = await b.go();
+    expect([rb.outcome, rb.teardownClean, rb.exitCode]).toEqual(["ok", false, 1]);
   });
 });

@@ -55,7 +55,7 @@ import { destroy } from "../../../../packages/cli/src/destroy.ts";
 import { CfClient, resolveToken } from "../../../../packages/cli/src/deploy/cf.ts";
 import { EmberClient } from "../../../../packages/client/src/index.ts";
 import { unsafeRef } from "../../../../packages/server/src/index.ts";
-import { analyticsRowsWritten, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
+import { outcomeOf, runLifecycle, analyticsRowsWritten, analyticsSeesWarm, c1Rows, emptyBucket, gqlAccount, minuteWindow, r2Classes, readWindow, RowsGrowth, RowsWatch, scrub, TokenSource, tokenFetch, toMinute, listBuckets, listNamespaces, listQueues, listWorkers, pairLatencies, projectRows, sampleIndices, subscriberLatencies, summary, TargetReads, type C1Sample, type CfDelete, type CfRequest } from "./replicated-rr2-lib.ts";
 
 const argv = process.argv.slice(2);
 const FAKE = argv.includes("--fake");
@@ -618,45 +618,43 @@ async function remote(): Promise<void> {
   ev.account = { before: { totals: before.totals, run: before.run } };
   say("account before the run (counts)", ev.account);
   if (Object.values(before.run).some((n) => n > 0)) throw new Error(`resources named ${WORKER}* exist before the run: run \`teardown\` first`);
-  let ok = false;
   created = { account };
   const from = Date.now();
   runStart = from;
-  try {
-    writeProject(account);
-    // `deploy` takes a token, not a fetch: the current one, a minute old at most; it runs for a few minutes.
-    const r = await deploy(loadProject(ROOT), { env: RUN, adminToken: ADMIN, registry: false, token: tokens.get(), wait: { timeoutMs: 180_000 }, message: "R-r2", log: (l) => say(`  deploy ${l}`) });
-    ev.deploy = { replicas: r.replicas ?? null };
-    const inv = await inventory(cf);
-    usage = { from, to: from, namespaces: inv.namespaces };
-    ev.namespaces = { count: inv.namespaces.length, labels: inv.namespaces.map((n) => n.label) };
-    const ids = inv.namespaceIds;
-    analyticsRows = () => runRowsWritten(account, ids, from);
-    if (r.replicas?.layout !== "pull") throw new Error(`the deploy did not choose the pull layout: ${JSON.stringify(r.replicas)}`);
-    await measure(`https://${WORKER}.${subdomain}.workers.dev`);
-    ok = true;
-  } finally {
-    if (usage) usage.to = Date.now();
-    // A teardown that did not verify clean is tried once more a minute later.
-    const down = () =>
-      teardown(account).catch((e: unknown) => {
-        say(`teardown failed: ${(e as Error).message}`);
-        return false;
-      });
-    let clean = await down();
-    if (!clean) {
-      say("teardown not verified clean: trying again in 60 s");
-      await sleep(60_000);
-      clean = await down();
-      if (!clean) say("teardown still not clean: run `teardown`");
-    }
-    ok = clean && ok;
-    created = null;
-  }
-  // Analytics after the teardown (nothing of the run is up while it waits for them): what the run actually used.
-  if (usage) ev.usage = await readUsage(account, usage).catch((e: unknown) => ({ error: (e as Error).message.slice(0, 300) }));
-  say("usage (analytics)", ev.usage ?? null);
-  if (!ok) process.exitCode = 1;
+  // Teardown, then the usage read, on every way out of the run (`runLifecycle`): a run that stopped on its budget or
+  // failed still gets its resources removed and its actual cost and rows read; a failed usage read never hides the
+  // run's own error or exit code.
+  const end = await runLifecycle({
+    run: async () => {
+      try {
+        writeProject(account);
+        // `deploy` takes a token, not a fetch: the current one, a minute old at most; it runs for a few minutes.
+        const r = await deploy(loadProject(ROOT), { env: RUN, adminToken: ADMIN, registry: false, token: tokens.get(), wait: { timeoutMs: 180_000 }, message: "R-r2", log: (l) => say(`  deploy ${l}`) });
+        ev.deploy = { replicas: r.replicas ?? null };
+        const inv = await inventory(cf);
+        usage = { from, to: from, namespaces: inv.namespaces };
+        ev.namespaces = { count: inv.namespaces.length, labels: inv.namespaces.map((n) => n.label) };
+        const ids = inv.namespaceIds;
+        analyticsRows = () => runRowsWritten(account, ids, from);
+        if (r.replicas?.layout !== "pull") throw new Error(`the deploy did not choose the pull layout: ${JSON.stringify(r.replicas)}`);
+        await measure(`https://${WORKER}.${subdomain}.workers.dev`);
+      } finally {
+        if (usage) usage.to = Date.now();
+      }
+    },
+    teardown: () => teardown(account),
+    retryDelay: async () => void (await sleep(60_000)),
+    // Analytics after the teardown (nothing of the run is up while it waits for them): what the run actually used.
+    usage: async () => (usage ? readUsage(account, usage) : null),
+    log: (l) => say(l),
+  });
+  created = null;
+  ev.outcome = end.outcome;
+  if (end.error) ev.error = end.error.slice(0, 500);
+  ev.teardownClean = end.teardownClean;
+  ev.usage = end.usage;
+  say("outcome", { outcome: end.outcome, teardownClean: end.teardownClean }, "usage (analytics)", end.usage);
+  if (end.exitCode) process.exitCode = 1;
 }
 
 async function teardown(account?: string): Promise<boolean> {
@@ -796,6 +794,17 @@ process.on("SIGINT", () => {
     } catch (e) {
       ev.aborted = { teardownClean: false };
       say(`teardown after SIGINT failed: ${(e as Error).message}`);
+    }
+    ev.outcome = "stopped";
+    ev.error = "SIGINT";
+    // The usage read after the teardown on this way out too, in its own try/catch (a second SIGINT skips it).
+    try {
+      if (created && usage) {
+        usage.to = Date.now();
+        ev.usage = await readUsage(created.account, usage);
+      }
+    } catch (e) {
+      ev.usage = { error: (e as Error).message.slice(0, 300) };
     } finally {
       releaseLock();
       if (!finished) flush(false);
@@ -807,10 +816,13 @@ try {
   if (MODE === "fake") await fake();
   else if (MODE === "run") await remote();
   else if (!(await teardown())) process.exitCode = 1;
+  ev.outcome ??= process.exitCode ? "failed" : "ok";
   finished = true;
   flush(process.exitCode === undefined || process.exitCode === 0);
 } catch (e) {
   say(`failed: ${(e as Error).message}`);
+  ev.outcome = outcomeOf(e);
+  ev.error = (e as Error).message.slice(0, 500);
   finished = true;
   flush(false);
   process.exitCode = 1;

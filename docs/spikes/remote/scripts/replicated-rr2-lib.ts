@@ -409,3 +409,52 @@ export async function analyticsRowsWritten(o: { fetch: typeof fetch; token: stri
   if (!Array.isArray(g)) throw new Error("analytics: no dataset in the answer");
   return g.reduce((n, x) => n + x.sum.rowsWritten, 0);
 }
+
+/** How a run ended: `stopped` by its own budget or rows stop (`budget stop: …`), `failed` on any other error. */
+export type Outcome = "ok" | "failed" | "stopped";
+export const outcomeOf = (e: unknown): Outcome => (/^budget stop\b/.test(e instanceof Error ? e.message : String(e)) ? "stopped" : "failed");
+
+/**
+ * A remote run's lifecycle (Mira on #377): `run`, then on every way out of it (success, a budget or rows stop, any
+ * error) the teardown, tried once more after `retryDelay` when it did not verify clean, then the usage read. The
+ * usage read runs whatever the run's outcome, since a run that stopped or failed is the one whose cost matters most,
+ * and in its own try/catch, so a failed read never hides the run's own error or turns its exit code to 0. Neither a
+ * throwing teardown nor a throwing usage read escapes: each is recorded.
+ */
+export async function runLifecycle<U>(o: {
+  run: () => Promise<void>;
+  teardown: () => Promise<boolean>;
+  retryDelay: () => Promise<void>;
+  usage: () => Promise<U>;
+  log: (line: string) => void;
+}): Promise<{ outcome: Outcome; error: string | null; teardownClean: boolean; usage: U | { error: string }; exitCode: 0 | 1 }> {
+  let outcome: Outcome = "ok";
+  let error: string | null = null;
+  try {
+    await o.run();
+  } catch (e) {
+    outcome = outcomeOf(e);
+    error = e instanceof Error ? e.message : String(e);
+    o.log(`run ${outcome}: ${error}`);
+  }
+  const down = () =>
+    o.teardown().catch((e: unknown) => {
+      o.log(`teardown failed: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    });
+  let teardownClean = await down();
+  if (!teardownClean) {
+    o.log("teardown not verified clean: trying again");
+    await o.retryDelay();
+    teardownClean = await down();
+    if (!teardownClean) o.log("teardown still not clean: run `teardown`");
+  }
+  let usage: U | { error: string };
+  try {
+    usage = await o.usage();
+  } catch (e) {
+    usage = { error: (e instanceof Error ? e.message : String(e)).slice(0, 300) };
+    o.log(`usage read failed: ${usage.error}`);
+  }
+  return { outcome, error, teardownClean, usage, exitCode: outcome === "ok" && teardownClean ? 0 : 1 };
+}
