@@ -1,42 +1,24 @@
 /**
  * #217 slice b3, the spill in workerd on a real Auth DO (docs/design/auth-refresh.md §3.3, §9 row b3): folding, the
  * filter's bits and pinning, the prune by folded page under sustained load (the row count stays at its bound), the fold
- * trigger's cap during a burst with no prune (an older release that never prunes), the per-call prune limit and its
- * worst-case time against the 100 ms budget, and step 3's gate (the prune probe's grant stays `invalidated`, then
- * `feed-floor` once the spill drains).
+ * trigger's cap during a burst with no prune (an older release that never prunes), the per-call prune limit and the
+ * work its worst case does (statements, rows and HMACs counted; its time against the 100 ms budget is
+ * `bench/refresh-prune.ts`'s, #330), and step 3's gate (the prune probe's grant stays `invalidated`, then `feed-floor`
+ * once the spill drains).
  */
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { evictDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { FEED_TABLE, FOLDED_TABLE, PAGE_SIZE, PRUNE_FOLDED_PER_CALL, pageMacInput, SPILL_CAP_PAGES, SPILL_TABLE, WINDOW_PAGES, type AuthFeedPage, type AuthFeedSpill } from "../src/refresh/feed.ts";
+import { FEED_TABLE, FOLDED_TABLE, MAX_PAGES, PAGE_SIZE, PRUNE_FOLDED_PER_CALL, pageMacInput, SPILL_CAP_PAGES, SPILL_TABLE, WINDOW_PAGES, type AuthFeedPage, type AuthFeedSpill } from "../src/refresh/feed.ts";
 import { grantSubkeys } from "../src/refresh/mint.ts";
 import { FILTER_BYTES, filterHas, filterIndex, spillMacInput } from "../src/refresh/spill.ts";
-import type { AuthRpc } from "../src/worker.ts";
-import { rnd } from "./helpers.ts";
+import { addRows, count, counted, filter, fresh, pages, pruneWorstCase, sql, sum, touching, type FeedStub } from "./spill-helpers.ts";
 import { feedDefaults, feedSwitch } from "./worker.ts";
 
-type FeedStub = DurableObjectStub & AuthRpc;
-const fresh = () => env.AUTH_FEED.get(env.AUTH_FEED.idFromName(`spill-${rnd()}`)) as unknown as FeedStub;
-const sql = <T = Record<string, unknown>>(stub: DurableObjectStub, q: string, ...p: unknown[]) =>
-  runInDurableObject(stub, (_i, state) => state.storage.sql.exec(q, ...p).toArray() as T[]);
-const count = async (stub: DurableObjectStub, table: string) => Number((await sql<{ n: number }>(stub, `SELECT count(*) AS n FROM "${table}"`))[0]!.n);
 const reboot = async (stub: DurableObjectStub) => {
   await evictDurableObject(stub);
   await sql(stub, "SELECT 1");
 };
 const floorOf = async (stub: DurableObjectStub) => Number((await sql<{ value: string }>(stub, `SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'feed_floor'`))[0]!.value);
-const pages = async (stub: FeedStub, from: number) => (await stub.invalidations({ from })) as AuthFeedPage[];
-const filter = async (stub: FeedStub, to: number) => (await stub.invalidations({ spill: to })) as AuthFeedSpill | null;
-/**
- * `n` feed rows as the triggers write them, keys `<prefix><x>` (distinct unless `mod`), `at` given (default now);
- * `random`: keys `s:<32 random hex>`, as session ids are (no locality between neighbouring rows).
- */
-const addRows = (stub: DurableObjectStub, n: number, o: { prefix?: string; at?: number; mod?: number; random?: boolean } = {}) =>
-  sql(
-    stub,
-    `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) INSERT INTO "${FEED_TABLE}" (k, at) SELECT ${o.random ? "'s:' || lower(hex(randomblob(16)))" : "? || (x % CAST(? AS INTEGER))"}, ? FROM c`,
-    ...(o.random ? [n] : [n, o.prefix ?? `s:${rnd()}-`, o.mod ?? 2 ** 40]),
-    o.at ?? Date.now(),
-  );
 /** The filter indexes a folded page recorded (`ix`, 3 bytes each). */
 const ixOf = async (stub: DurableObjectStub) =>
   (await sql<{ ix: ArrayBuffer | null }>(stub, `SELECT ix FROM "${FOLDED_TABLE}" ORDER BY n`)).flatMap((r) => {
@@ -255,45 +237,51 @@ describe("the bounded prune (§3.3)", () => {
     expect(p!.spill).toEqual({ from, to: floor });
   });
 
-  it(`the worst case of one prune call: ${PRUNE_FOLDED_PER_CALL} folded pages out of ${SPILL_CAP_PAGES} (random keys), then the filter rebuilt, each within 100 ms`, { timeout: 300_000 }, async () => {
+  it(`the worst case of one prune call: ${PRUNE_FOLDED_PER_CALL} folded pages out of ${SPILL_CAP_PAGES} (random keys), then the filter rebuilt, each a bounded amount of work`, { timeout: 300_000 }, async () => {
+    // Its time against the 100 ms budget is measured in `bun run bench:refresh-prune` (bench/refresh-prune.ts), not here:
+    // a wall-clock bound fails on a loaded runner (#330). This test holds the work that time stands for, counted.
     const stub = fresh();
-    const total = (SPILL_CAP_PAGES + WINDOW_PAGES) * PAGE_SIZE;
-    const old = Date.now() - 2 * 3600_000;
-    for (let done = 0; done < total; done += 16 * PAGE_SIZE) await addRows(stub, Math.min(16 * PAGE_SIZE, total - done), { at: old, random: true });
-    expect(await count(stub, FOLDED_TABLE)).toBe(SPILL_CAP_PAGES);
-    expect(await count(stub, SPILL_TABLE)).toBe(2 ** 20);
-    // The first read fills every page's indexes (2²⁰ HMACs, once per fold in steady state) and the prune drops 16 pages.
-    await filter(stub, 0);
-    expect(await count(stub, FOLDED_TABLE)).toBe(SPILL_CAP_PAGES - PRUNE_FOLDED_PER_CALL);
-    // The exact pages' row hashes (cached per wake) warmed by one read within the same minute: no prune runs.
-    await pages(stub, 0);
-    expect(await count(stub, FOLDED_TABLE)).toBe(SPILL_CAP_PAGES - PRUNE_FOLDED_PER_CALL);
-    const timed = async (fn: () => Promise<unknown>) => {
-      const t0 = Date.now();
-      await fn();
-      return Date.now() - t0;
-    };
-    const SAMPLES = 5;
-    const prune: number[] = [];
-    const rebuild: number[] = [];
-    for (let i = 0; i < SAMPLES; i++) {
-      const base = await timed(() => sql(stub, "SELECT 1"));
+    await pruneWorstCase(stub);
+    for (let i = 0; i < 5; i++) {
       const [folded, rows] = [await count(stub, FOLDED_TABLE), await count(stub, SPILL_TABLE)];
       feedSwitch.offset += 61_000;
-      // One page read: the prune (16 folded pages, ≤ 65,536 spill rows, one `seq` range), no filter.
-      prune.push(Math.max(0, (await timed(() => pages(stub, 0))) - base));
-      // The deterministic bounds: exactly 16 folded pages and their rows (≤ 65,536) per call.
+      // One page read a minute later: the prune, then the pages.
+      const prune = await counted(stub, () => pages(stub, 0));
+      // Exactly 16 folded pages and their rows (65,536) per call.
       expect(await count(stub, FOLDED_TABLE)).toBe(folded - PRUNE_FOLDED_PER_CALL);
       expect(rows - (await count(stub, SPILL_TABLE))).toBe(PRUNE_FOLDED_PER_CALL * PAGE_SIZE);
-      // The filter of the new range: the OR of ≤ 256 pages' indexes (≤ 2²⁰ keys), no HMAC but its MAC.
-      let f: AuthFeedSpill | null = null;
-      rebuild.push(Math.max(0, (await timed(async () => (f = await filter(stub, 0)))) - base));
-      expect(fromB64url(f!.bits).length).toBe(FILTER_BYTES);
+      // Its only writes: one DELETE of the 16 folded pages, one DELETE of their spill rows.
+      expect(prune.statements.filter((x) => x.written > 0).map((x) => [x.sql.split(" WHERE")[0], x.written])).toEqual([
+        [`DELETE FROM "${FOLDED_TABLE}"`, PRUNE_FOLDED_PER_CALL],
+        [`DELETE FROM "${SPILL_TABLE}"`, PRUNE_FOLDED_PER_CALL * PAGE_SIZE],
+      ]);
+      // The spill rows go as one range of the `seq` primary key: the one statement on the spill, reading no row past
+      // the range's end; every other statement reads at most the 17 folded pages the prune looks at.
+      const [range, ...noSpill] = touching(prune.statements, SPILL_TABLE);
+      expect(noSpill).toEqual([]);
+      expect(range!.sql).toBe(`DELETE FROM "${SPILL_TABLE}" WHERE seq < ?`);
+      expect(range!.read).toBeLessThanOrEqual(PRUNE_FOLDED_PER_CALL * PAGE_SIZE + 1);
+      expect(Math.max(...prune.statements.filter((x) => x !== range).map((x) => x.read))).toBeLessThanOrEqual(PRUNE_FOLDED_PER_CALL + 1);
+      // No filter (no page's `ix` read) and no row hashed: the exact pages' hashes are cached, one HMAC per page's MAC.
+      expect(prune.statements.filter((x) => /\bix\b/.test(x.sql))).toEqual([]);
+      expect(touching(prune.statements, FEED_TABLE)).toEqual([]);
+      expect(prune.value).toHaveLength(MAX_PAGES);
+      expect(prune.hmacs).toBe(prune.value.length);
+
+      // The filter of the new range: the OR of the ≤ 256 pages' indexes (≤ 2²⁰ keys), no HMAC but its MAC.
+      const left = await count(stub, FOLDED_TABLE);
+      const rebuild = await counted(stub, () => filter(stub, 0));
+      expect(fromB64url(rebuild.value!.bits).length).toBe(FILTER_BYTES);
+      expect(rebuild.value!.from).toBe(Number((await sql<{ n: number }>(stub, `SELECT min(n) AS n FROM "${FOLDED_TABLE}"`))[0]!.n) * PAGE_SIZE);
+      expect(rebuild.hmacs).toBe(1);
+      expect(sum(rebuild.statements, "written")).toBe(0);
+      // No spill row read (no per-key work): each folded page's `ix` once, in one statement.
+      expect(touching(rebuild.statements, SPILL_TABLE)).toEqual([]);
+      const ors = rebuild.statements.filter((x) => x.sql.startsWith(`SELECT ix, kid FROM "${FOLDED_TABLE}"`));
+      expect(ors.map((x) => x.read)).toEqual([left]);
+      expect(left).toBeLessThanOrEqual(SPILL_CAP_PAGES);
+      expect(Math.max(...rebuild.statements.map((x) => x.read))).toBe(left);
     }
-    const med = (xs: number[]) => [...xs].sort((a, b) => a - b)[SAMPLES >> 1]!;
-    console.log(`prune call: ${prune.join(", ")} ms (median ${med(prune)}); filter rebuild: ${rebuild.join(", ")} ms (median ${med(rebuild)})`);
-    expect(med(prune)).toBeLessThanOrEqual(100);
-    expect(med(rebuild)).toBeLessThanOrEqual(100);
   });
 
   it("step 3's gate (the prune probe): a grant revoked in an aged exact page stays invalidated while folded pages remain, then feed-floor", async () => {

@@ -337,6 +337,8 @@ bun run --cwd packages/cli vitest run test/lazy-actions.test.ts --disableConsole
 bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards.ts
 # Auth shards (#217 c4b): isolate memory and Worker refresh at N = 1 … 64 with every window full (env: REFRESH_BENCH_N)
 (cd packages/auth && bun run bench:refresh-shards)
+# Auth refresh spill (#330): the prune's worst case and the filter rebuild in workerd against 100 ms each; numbers in docs/design/auth-refresh.md b3-4 (env: PRUNE_BENCH_RUNS)
+(cd packages/auth && bun run bench:refresh-prune)
 # scale harness (#233): writes bench/megatenant/evidence/; env in the header of bench/megatenant/run.ts (RUNS, SCALE, MODES, MIX_RATES, STEP_RATES, ...)
 (cd bench/megatenant && bun run bench)            # RUNS=1; the baseline is RUNS=3 (see "Scale harness")
 ```

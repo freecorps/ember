@@ -23,5 +23,7 @@ declare namespace Cloudflare {
     EMBER_AUTH_URL: string;
     AUTH_TEST_BLOCKED: string;
     EMBER_FEED_COUNT_ROWS: string;
+    /** `bun run bench:refresh-prune`: fresh objects measured (bench/refresh-prune.ts). */
+    PRUNE_BENCH_RUNS?: string;
   }
 }

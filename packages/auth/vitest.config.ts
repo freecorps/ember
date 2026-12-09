@@ -71,7 +71,8 @@ const ISOLATED_AUTH = [
 // test/node runs in plain Node (vitest.node.config.ts): neither project includes it.
 // `bun run test` runs the two projects one after the other (package.json): two workerd processes at once, next to every
 // other package's suite in `bun run check`, starved the CI runner and timed out unrelated tests.
-const samlify = bundleSamlify();
+// Exported for the workerd benches (bench/vitest.workerd.config.ts), which run test/worker.ts too.
+export const samlify = bundleSamlify();
 
 export default defineConfig({
   ...workerdSourceResolve,
