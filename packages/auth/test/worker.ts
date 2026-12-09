@@ -389,8 +389,18 @@ const shardsConfig = defineAuth((e) => {
   const create = c.databaseHooks?.user?.create;
   return {
     ...c,
-    // #217 c4a: Expo's authorization proxy across shards (test/shards-routing.test.ts).
-    plugins: [...(c.plugins ?? []).map((p) => (p.id === "api-key" ? emberApiKey({ enableSessionForAPIKeys: true }) : p)), expo()] as BetterAuthPlugin[],
+    // #217 c4a: Expo's authorization proxy across shards (test/shards-routing.test.ts); the organization with teams, so
+    // the walk (test/shards-walk.test.ts) serves the team rows (review B-6 on #381).
+    plugins: [
+      ...(c.plugins ?? []).map((p) =>
+        p.id === "api-key"
+          ? emberApiKey({ enableSessionForAPIKeys: true })
+          : p.id === "organization"
+            ? organization({ teams: { enabled: true }, async sendInvitationEmail(data) { mailbox.push({ kind: "invite", email: data.email, token: data.id }); } })
+            : p,
+      ),
+      expo(),
+    ] as BetterAuthPlugin[],
     trustedOrigins: ["myapp://"],
     // #217 c3a's OAuth callbacks across shards (test/router.test.ts): Google's token endpoint is faked there.
     socialProviders: { ...c.socialProviders, google: { clientId: SHARDS_GOOGLE_CLIENT_ID, clientSecret: "shards-google-secret" } },

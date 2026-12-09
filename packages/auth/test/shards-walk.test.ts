@@ -1,6 +1,6 @@
 /**
  * #217 c4a: §3.2's walk at N = 4 in workerd (docs/design/auth-sharding.md §3.2, §18 c4a row, D-80 on #250). Every row
- * of `AUTH_ROUTES` that `AUTH_SHARDS`' config serves (core, organization, two-factor, magic link, email OTP, API keys;
+ * of `AUTH_ROUTES` that `AUTH_SHARDS`' config serves (core, organization with teams, two-factor, magic link, email OTP, API keys;
  * the other plugins' rows answer Better Auth's 404 here and are walked by `test/node/shard-route-walk.test.ts`) goes
  * through the Worker with a signed-in user homed on shard 1, an organization of theirs, and every key the rows read.
  * Each row's request is built from its endpoint's own schema (`auth.api`'s body or query, review A-4 on #381): valid for
@@ -59,7 +59,7 @@ async function snapshot(): Promise<string> {
 }
 
 let user: { email: string; token: string; id: string };
-let org: { id: string; slug: string; memberId: string };
+let org: { id: string; slug: string; memberId: string; teamId: string; spareTeamId: string };
 /** A second user, homed on shard 2 (email verified), invited to `org` (homed on shard 1). */
 let other: { email: string; token: string; id: string };
 let invitation: { status: number; text: string; id?: string };
@@ -163,6 +163,8 @@ const EDIT: Record<string, (b: Record<string, unknown>) => void> = {
   "/organization/list-user-invitations": (b) => void delete b.email,
   // A client may not name the key's owner (`SERVER_ONLY_PROPERTY`): the session's user is.
   "/api-key/create": (b) => void delete b.userId,
+  // A team of its own, so the rows after it still find the walk's team.
+  "/organization/remove-team": (b) => void (b.teamId = org.spareTeamId),
 };
 
 beforeAll(async () => {
@@ -175,7 +177,12 @@ beforeAll(async () => {
   const o = await c.req("/api/auth/organization/create", { headers: { "x-auth": "shards", authorization: `Bearer ${user.token}` }, body: { name: "Walk", slug: `walk-${rnd()}` } });
   expect(o.status).toBe(200);
   const [m] = (await sql(1, `SELECT "id" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, o.json.id, user.id)) as Array<{ id: string }>;
-  org = { id: o.json.id, slug: o.json.slug, memberId: m!.id };
+  const team = async (name: string) => {
+    const t = await c.req("/api/auth/organization/create-team", { headers: { "x-auth": "shards", authorization: `Bearer ${user.token}` }, body: { name, organizationId: o.json.id } });
+    expect(t.status, t.text).toBe(200);
+    return t.json.id as string;
+  };
+  org = { id: o.json.id, slug: o.json.slug, memberId: m!.id, teamId: await team("walk-team"), spareTeamId: await team("walk-spare") };
   const otherEmail = await emailAt(2);
   const up2 = await new Client().req("/api/auth/sign-up/email", { headers: { "x-auth": "shards" }, body: { email: otherEmail, password: "password-123456", name: "O" } });
   expect(up2.status).toBe(200);
@@ -252,7 +259,7 @@ describe("§3.2's walk at N = 4", () => {
     }
 
     // The member: every row, as the organization's owner, homed with it on shard 1.
-    const mine = { organizationId: org.id, organizationSlug: org.slug, slug: org.slug, email: user.email, userId: user.id, name: "W", role: "owner", memberId: org.memberId, memberIdOrEmail: org.memberId, invitationId: invitation.id!, id: invitation.id!, password: "password-123456", currentPassword: "password-123456", newPassword: "password-123456", provider: "google", callbackURL: "/" };
+    const mine = { organizationId: org.id, organizationSlug: org.slug, slug: org.slug, email: user.email, userId: user.id, name: "W", role: "owner", memberId: org.memberId, memberIdOrEmail: org.memberId, teamId: org.teamId, invitationId: invitation.id!, id: invitation.id!, password: "password-123456", currentPassword: "password-123456", newPassword: "password-123456", provider: "google", callbackURL: "/" };
     for (const [route, rule] of Object.entries(AUTH_ROUTES)) {
       // Sign-outs and deletions would end the walk's session, organization or invitation: walked by their own tests.
       if (/sign-out|delete-user|\/organization\/(delete|leave|cancel-invitation)$|revoke-sessions|revoke-other-sessions/.test(route)) continue;
@@ -260,7 +267,7 @@ describe("§3.2's walk at N = 4", () => {
     }
     // The invitee: the organization's rows as a user homed on shard 2, invited to it (§6: what c5a and c5b complete).
     expect(invitation.status, invitation.text).toBe(200);
-    const theirs = { organizationId: org.id, invitationId: invitation.id!, id: invitation.id!, email: other.email, userId: other.id, role: "member", name: "I", slug: `walk-${rnd()}` };
+    const theirs = { organizationId: org.id, teamId: org.teamId, invitationId: invitation.id!, id: invitation.id!, email: other.email, userId: other.id, role: "member", name: "I", slug: `walk-${rnd()}` };
     for (const [route, rule] of Object.entries(AUTH_ROUTES)) {
       if (!route.startsWith("/organization/")) continue;
       if (/\/(delete|leave|reject-invitation|cancel-invitation|remove-member|remove-team|remove-team-member|delete-role)$/.test(route)) continue;
@@ -339,6 +346,16 @@ const STATUS: Record<string, number> = {
   "member /organization/reject-invitation": 403,
   "member /organization/list": 200,
   "member /organization/list-user-invitations": 403,
+  // The team rows (review B-6 on #381), in the table's order: the member owns the organization and its teams.
+  "member /organization/create-team": 200,
+  "member /organization/update-team": 200,
+  "member /organization/remove-team": 200,
+  "member /organization/list-teams": 200,
+  "member /organization/list-team-members": 400,
+  "member /organization/add-team-member": 200,
+  "member /organization/remove-team-member": 200,
+  "member /organization/set-active-team": 403,
+  "member /organization/list-user-teams": 200,
   "member /two-factor/enable": 400,
   "member /two-factor/disable": 200,
   "member /two-factor/get-totp-uri": 401,
@@ -368,4 +385,11 @@ const STATUS: Record<string, number> = {
   "invitee /organization/list-invitations": 403,
   "invitee /organization/get-invitation": 200,
   "invitee /organization/list": 200,
+  "invitee /organization/create-team": 403,
+  "invitee /organization/update-team": 403,
+  "invitee /organization/list-teams": 403,
+  "invitee /organization/list-team-members": 400,
+  "invitee /organization/add-team-member": 400,
+  "invitee /organization/set-active-team": 400,
+  "invitee /organization/list-user-teams": 403,
 };
