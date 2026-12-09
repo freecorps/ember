@@ -8,6 +8,7 @@ import { limitWarnings, queryFunctionStats } from "@freecorps/ember-dashboard/me
 import { codegen } from "./codegen/index.ts";
 import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
+import { replicasMigrateCommand } from "./replicas-migrate.ts";
 import { versionDirectoryReader } from "./deploy/directory.ts";
 import { ackLossCommand, activeVersionIds, cloudflareHistory, scrubFacts } from "./directory-losses.ts";
 import { DEFAULT_DASHBOARD_NAME, deployDashboard } from "./dashboard.ts";
@@ -19,11 +20,11 @@ import { DEFAULT_METRICS_DATASET } from "./deploy/plan.ts";
 import { addDomain } from "./domains.ts";
 import { streamLogs } from "./logs.ts";
 import { D1Registry, registryName } from "./registry.ts";
-import { deploy, deployExitCode, fetchCurrentState } from "./deploy/index.ts";
+import { deploy, deployExitCode, ensureReplicasBucket, fetchCurrentState, replicasBucketName } from "./deploy/index.ts";
 import { pruneCommand, secretsOnlyCommand, type LiveWorker } from "./directory-instance.ts";
 import { bumpProgress, reregisterCommand, shedRecords } from "./directory-reregister.ts";
 import { preflightDeploy } from "./deploy/preflight.ts";
-import { runtimeDirectoryProtocol, runtimeVersion } from "./build.ts";
+import { runtimeDirectoryProtocol, runtimeReplicasLayout, runtimeVersion } from "./build.ts";
 import { dev } from "./dev.ts";
 import { init } from "./init.ts";
 import { resolveBaseUrl, run } from "./run.ts";
@@ -167,6 +168,13 @@ Commands:
   shards directory ack-loss <L> --env name [--force]
                                           Acknowledge catalog loss L once it is recovered (every active version
                                           bucketed, its holding period over); --force waives the time conditions only
+  replicas migrate --env name [--yes] [--resume | --abort | --unlock | --dry-run]
+                                          Move the environment's .replicated() tables from push to the pull layout
+                                          (R2 bucket ember-<project>-<env>-replicas): a PITR bookmark of global:main,
+                                          a short pause of replicated writes (Unavailable, maintenance; other writes
+                                          and reads go on), one deploy to 100%, a verify of every group (rows and
+                                          DocSetHash), then resume. Resumable; no way back to push after the resume.
+                                          New environments start in the pull layout (ember deploy)
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
@@ -919,6 +927,43 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) });
       const r = await inspectShard({ url, adminToken }, shard);
       console.log(values.json ? JSON.stringify(r, null, 2) : formatShardReport(r));
+      return 0;
+    }
+    case "replicas": {
+      const flag = { type: "boolean" } as const;
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { env: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" }, yes: flag, resume: flag, abort: flag, unlock: flag, "dry-run": flag } });
+      const usage = "usage: ember replicas migrate --env name [--yes] [--resume | --abort | --unlock | --dry-run]";
+      if (positionals.length !== 1 || positionals[0] !== "migrate") throw new Error(usage);
+      if ([values.resume, values.abort, values.unlock, values["dry-run"]].filter(Boolean).length > 1) throw new Error(usage);
+      if (!values.env) throw new Error(`ember replicas migrate needs --env\n${usage}`);
+      const project = loadProject();
+      const env = resolveEnv(project, values.env).name;
+      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      if (!adminToken) throw new Error("ember replicas migrate uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+      const client = accountClient(project, undefined, env);
+      const reg = await D1Registry.open(client, registryName(values.registry), { create: false });
+      const worker = workerName(project.config.project, env);
+      const url = resolveBaseUrl(project, { env });
+      await replicasMigrateCommand(
+        {
+          exec: (sql, ...p) => reg.exec(sql, ...p),
+          project: project.config.project,
+          env,
+          admin: { url, adminToken, headers: { "x-ember-env": env } },
+          versions: () => workerVersions(client, worker),
+          bundleSupports: () => (runtimeReplicasLayout(project.dir) ?? 0) >= 1,
+          bucket: () => ensureReplicasBucket(client, replicasBucketName(project.config.project, env)),
+          deploy: async ({ holder, bundleHash }) => {
+            await deploy(project, { env, adminToken, replicas: { holder, bundleHash, layout: "migrating" }, ...(values.registry ? { registryName: values.registry } : {}) });
+          },
+          deployVersion: async (versionId) => {
+            await client.call("POST", `/workers/scripts/${worker}/deployments`, { strategy: "percentage", versions: [{ version_id: versionId, percentage: 100 }], annotations: { "workers/message": "ember replicas migrate --abort" } });
+          },
+          sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+          log: (l) => console.log(l),
+        },
+        { ...(values.yes ? { yes: true } : {}), ...(values.resume ? { resume: true } : {}), ...(values.abort ? { abort: true } : {}), ...(values.unlock ? { unlock: true } : {}), ...(values["dry-run"] ? { dryRun: true } : {}) },
+      );
       return 0;
     }
     case "domains": {
