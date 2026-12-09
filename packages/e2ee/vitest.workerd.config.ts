@@ -9,5 +9,5 @@ import { workerdSourceResolve } from "../../vitest.shared.mjs";
 export default defineConfig({
   ...workerdSourceResolve,
   plugins: [cloudflareTest({ miniflare: { compatibilityDate: "2026-10-01", compatibilityFlags: ["nodejs_compat"] } })],
-  test: { include: ["test/*.test.ts"], testTimeout: 60_000, hookTimeout: 20_000, provide: { runtime: "workerd" } },
+  test: { include: ["test/*.test.ts"], testTimeout: 60_000, hookTimeout: 20_000, isolate: false, provide: { runtime: "workerd" } },
 });

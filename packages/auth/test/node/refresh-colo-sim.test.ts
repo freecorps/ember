@@ -95,8 +95,9 @@ async function simulate(o: Sim) {
   fake.invalidations = slow(inv);
   fake.signingKey = slow(key);
   const tokens = Array.from({ length: o.sessions }, (_, i) => `tok-${String(i).padStart(4, "0")}-abcdefghijklmnopqrstuvwxyz`);
+  const tokenIdx = new Map(tokens.map((t, i) => [t, i] as const));
   fake.answerHeaders = async (req) => {
-    const i = tokens.indexOf(req.headers.get("authorization")?.slice(7) ?? "");
+    const i = tokenIdx.get(req.headers.get("authorization")?.slice(7) ?? "") ?? -1;
     if (i < 0) throw new Error(`sim: a DO request without a known bearer (${req.url})`);
     await sleep(o.doMs);
     return { "x-ember-refresh": await fake.grant(tokens[i]!, { sid: `s${i}`, sub: `u${i}` }) };

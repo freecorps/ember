@@ -62,6 +62,9 @@ export class FakeAuth implements RefreshStub {
   subkeys!: GrantSubkeys;
   /** Row hashes by grant kid and key, as the DO keeps recent pages hashed (§3.3). */
   readonly #hashes = new Map<string, Uint8Array>();
+  /** Per-page index of `rows` populated by `write()`; bypassed if a test mutates `rows` directly. */
+  readonly #byPage = new Map<number, Array<[number, string]>>();
+  #indexedLen = 0;
 
   constructor(readonly clock: Clock) {}
 
@@ -88,7 +91,16 @@ export class FakeAuth implements RefreshStub {
   /** One committed row (the trigger's write). */
   write(key: string): number {
     this.head++;
-    this.rows.push([this.head, key]);
+    const entry: [number, string] = [this.head, key];
+    const synced = this.#indexedLen === this.rows.length;
+    this.rows.push(entry);
+    if (synced) {
+      const p = pageOf(this.head);
+      let bucket = this.#byPage.get(p);
+      if (!bucket) this.#byPage.set(p, (bucket = []));
+      bucket.push(entry);
+      this.#indexedLen++;
+    }
     return this.head;
   }
 
@@ -100,7 +112,13 @@ export class FakeAuth implements RefreshStub {
   async page(n: number): Promise<AuthFeedPage> {
     const head = this.head;
     const kf = this.subkeys.feed;
-    const rows = this.rows.filter(([s]) => pageOf(s) === n && s <= head);
+    let rows: Array<[number, string]>;
+    if (this.#indexedLen === this.rows.length) {
+      const bucket = this.#byPage.get(n);
+      rows = !bucket ? [] : bucket.length === 0 || bucket[bucket.length - 1]![0] <= head ? bucket : bucket.filter(([s]) => s <= head);
+    } else {
+      rows = this.rows.filter(([s]) => pageOf(s) === n && s <= head);
+    }
     const bytes = new Uint8Array(rows.length * 14);
     for (let i = 0; i < rows.length; i++) {
       const [s, k] = rows[i]!;

@@ -3,6 +3,9 @@
 // <row>)`, d1–d6) are each held under ROW_MS, #311's 2-minute ceiling for a model job; the jobs too large for it run weekly
 // (model-check.yml's `auth directory model (weekly)`), with no limit. Every job, seeded bug and multi-key job belongs to
 // exactly one row, so one left out fails here and is never silently skipped.
+import { spawn } from "node:child_process";
+import { availableParallelism } from "node:os";
+import { fileURLToPath } from "node:url";
 import { MULTI_JOBS, MULTI_SEEDED, runMultiJob, runMultiSeeded } from "./multi-model.ts";
 import { JOBS, runJob, runSeeded, SEEDED } from "./reservation-model.ts";
 
@@ -47,7 +50,7 @@ const ROWS: Record<string, Row> = {
   },
 };
 
-const proc = (globalThis as unknown as { process: { argv: string[]; exitCode?: number } }).process;
+const proc = (globalThis as unknown as { process: { argv: string[]; execPath: string; exitCode?: number; stdout: { write(s: string): void }; stderr: { write(s: string): void } } }).process;
 const once = (all: string[], known: string[], what: string) => {
   const missing = known.filter((l) => !all.includes(l));
   const extra = all.filter((l, i) => all.indexOf(l) !== i || !known.includes(l));
@@ -62,23 +65,64 @@ const problems = [
 if (problems.length) throw new Error(`every check in exactly one row: ${problems.join("; ")}`);
 
 const name = proc.argv[2] ?? "";
-const row = ROWS[name];
-if (!row) throw new Error(`row must be one of ${Object.keys(ROWS).join(", ")}, not ${JSON.stringify(name)}`);
-const t0 = performance.now();
-let ok = true;
-const report = (r: { ok: boolean; line?: string; lines?: string[] }) => {
-  for (const l of r.lines ?? [r.line!]) console.log(l);
-  ok &&= r.ok;
-};
-for (const label of row.jobs) report(runJob(label));
-for (const label of row.multi ?? []) report(runMultiJob(label));
-if (row.seeded) for (const { bug } of SEEDED) report(runSeeded(bug));
-if (row.multiSeeded) report(runMultiSeeded());
-const ms = Math.round(performance.now() - t0);
-const counted = row.jobs.length + (row.multi?.length ?? 0) + (row.seeded ? SEEDED.length : 0) + (row.multiSeeded ? MULTI_SEEDED.length : 0);
-console.log(`directory model row ${name}: ${counted} checks, ${ms} ms${row.limitMs === null ? "" : ` (limit ${row.limitMs} ms)`}`);
-if (!ok) proc.exitCode = 1;
-else if (row.limitMs !== null && ms > row.limitMs) {
-  console.error(`directory model row ${name} took ${ms} ms, over its ${row.limitMs} ms: split it into another row rather than raising the limit`);
-  proc.exitCode = 1;
+if (name === "ci") {
+  const ciRows = Object.entries(ROWS)
+    .filter(([, r]) => r.limitMs !== null)
+    .map(([k]) => k);
+  const script = fileURLToPath(import.meta.url);
+  const concurrency = Math.max(1, Math.min(ciRows.length, availableParallelism()));
+  const queue = [...ciRows];
+  let failed = 0;
+  const wall0 = performance.now();
+  const runOne = (rowName: string) =>
+    new Promise<void>((resolve) => {
+      const child = spawn(proc.execPath, [script, rowName], { stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      child.stdout?.on("data", (d: Uint8Array) => (out += Buffer.from(d).toString("utf8")));
+      child.stderr?.on("data", (d: Uint8Array) => (err += Buffer.from(d).toString("utf8")));
+      child.on("error", (e) => {
+        console.error(`directory model row ${rowName} failed to start:`, e);
+        failed++;
+        resolve();
+      });
+      child.on("close", (code) => {
+        if (out) proc.stdout.write(out);
+        if (err) proc.stderr.write(err);
+        if (code !== 0) failed++;
+        resolve();
+      });
+    });
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (queue.length) {
+        const next = queue.shift();
+        if (next) await runOne(next);
+      }
+    }),
+  );
+  const wallMs = Math.round(performance.now() - wall0);
+  console.log(`directory model ci (${ciRows.length} rows, ${concurrency} workers): ${wallMs} ms${failed ? `, ${failed} failed` : ""}`);
+  if (failed) proc.exitCode = 1;
+} else {
+  const row = ROWS[name];
+  if (!row) throw new Error(`row must be one of ${Object.keys(ROWS).join(", ")} or ci, not ${JSON.stringify(name)}`);
+  const t0 = performance.now();
+  let ok = true;
+  const report = (r: { ok: boolean; line?: string; lines?: string[] }) => {
+    for (const l of r.lines ?? [r.line!]) console.log(l);
+    ok &&= r.ok;
+  };
+  for (const label of row.jobs) report(runJob(label));
+  for (const label of row.multi ?? []) report(runMultiJob(label));
+  if (row.seeded) for (const { bug } of SEEDED) report(runSeeded(bug));
+  if (row.multiSeeded) report(runMultiSeeded());
+  const ms = Math.round(performance.now() - t0);
+  const counted = row.jobs.length + (row.multi?.length ?? 0) + (row.seeded ? SEEDED.length : 0) + (row.multiSeeded ? MULTI_SEEDED.length : 0);
+  console.log(`directory model row ${name}: ${counted} checks, ${ms} ms${row.limitMs === null ? "" : ` (limit ${row.limitMs} ms)`}`);
+  if (!ok) proc.exitCode = 1;
+  else if (row.limitMs !== null && ms > row.limitMs) {
+    console.error(`directory model row ${name} took ${ms} ms, over its ${row.limitMs} ms: split it into another row rather than raising the limit`);
+    proc.exitCode = 1;
+  }
 }

@@ -1,0 +1,239 @@
+// Fast, CPU-aware local monorepo check (`bun run check`).
+//
+// Phase 1 runs static checks (typecheck, lint:any, lint:singletons, knip, test:scripts) in parallel.
+// Phase 2 runs every workspace test suite and model check with longest-processing-time-first (LPT) scheduling,
+// splitting the heaviest dedicated packages into balanced shards and capping concurrent workerd/CPU-heavy
+// processes so all local cores stay busy without Miniflare timeout storms (#330).
+//
+// Env knobs:
+//   EMBER_CHECK_CONCURRENCY — total parallel slot budget (default: clamp(floor(cpus / 2), 2, 4))
+//   EMBER_CHECK_WORKERD     — max concurrent workerd tasks (default: min(3, concurrency))
+import { spawn } from "node:child_process";
+import { availableParallelism } from "node:os";
+import { DEDICATED_TEST_PACKAGES, readWorkspaces, ROOT } from "./ci-changes.mjs";
+
+export interface WorkspaceInfo {
+  name: string;
+  dir: string;
+  publishable: boolean;
+  hasTest: boolean;
+  deps: string[];
+}
+
+export interface CheckTask {
+  label: string;
+  cmd: string;
+  args: string[];
+  /** Estimated seconds used for LPT scheduling (longest tasks start first). */
+  weight: number;
+  /** Parallel slot cost (2 for multi-core suites/model pools, 1 for single-core suites). */
+  slots?: number;
+  /** True for Miniflare/workerd suites, which share an additional workerd cap. */
+  workerd?: boolean;
+}
+
+export interface TaskResult {
+  label: string;
+  ok: boolean;
+  seconds: number;
+  output: string;
+}
+
+const WORKSPACE_WEIGHTS: Record<string, { weight: number; workerd?: boolean; slots?: number }> = {
+  "@freecorps/ember-expo-updates": { weight: 30, workerd: true },
+  "@freecorps/ember-example-files-auth-jobs": { weight: 37, workerd: true },
+  "@freecorps/ember-example-e2ee": { weight: 40, workerd: true },
+  "@freecorps/ember-offline": { weight: 25, workerd: true },
+  "@freecorps/ember-dashboard": { weight: 25, workerd: true },
+  "@freecorps/ember-client": { weight: 20 },
+  "@freecorps/ember-server": { weight: 18 },
+  "@freecorps/ember-agent": { weight: 16, workerd: true },
+  "@freecorps/ember-sentry": { weight: 12, workerd: true },
+  "@freecorps/ember-bench-megatenant": { weight: 12 },
+  "@freecorps/ember-example-todo": { weight: 12, workerd: true },
+  "@freecorps/ember-testing": { weight: 10, workerd: true },
+  "@freecorps/ember-example-chat": { weight: 8, workerd: true },
+  "@freecorps/ember-email": { weight: 8, workerd: true },
+  "@freecorps/ember-push": { weight: 7, workerd: true },
+  "@freecorps/ember-workpool": { weight: 7, workerd: true },
+  "@freecorps/ember-webhooks": { weight: 7, workerd: true },
+  "@freecorps/ember-presence": { weight: 6, workerd: true },
+  "@freecorps/ember-flags": { weight: 6, workerd: true },
+  "@freecorps/ember-example-email-lite": { weight: 6, workerd: true },
+  "@freecorps/ember-audit": { weight: 5, workerd: true },
+  "@freecorps/ember-analytics": { weight: 5, workerd: true },
+};
+
+function spawnTask(task: CheckTask): Promise<TaskResult> {
+  return new Promise((resolvePromise) => {
+    const start = performance.now();
+    const child = spawn(task.cmd, task.args, { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], env: process.env });
+    let output = "";
+    let settled = false;
+    const finish = (ok: boolean, extra = "") => {
+      if (settled) return;
+      settled = true;
+      resolvePromise({
+        label: task.label,
+        ok,
+        seconds: (performance.now() - start) / 1000,
+        output: extra ? `${output}${extra}` : output,
+      });
+    };
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => (output += d));
+    child.stderr.on("data", (d) => (output += d));
+    child.on("error", (err) => finish(false, `\n${String(err)}\n`));
+    child.on("close", (code) => finish(code === 0));
+  });
+}
+
+/** Runs `tasks` in LPT order under bounded slot and workerd concurrency limits. */
+export async function runScheduled(
+  tasks: CheckTask[],
+  opts?: { maxSlots?: number; maxWorkerd?: number; streamProgress?: boolean },
+): Promise<TaskResult[]> {
+  if (tasks.length === 0) return [];
+  const defaultSlots = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2)));
+  const maxSlots = Math.max(1, opts?.maxSlots ?? (Number(process.env.EMBER_CHECK_CONCURRENCY) || defaultSlots));
+  const maxWorkerd = Math.max(1, opts?.maxWorkerd ?? (Number(process.env.EMBER_CHECK_WORKERD) || Math.min(3, maxSlots)));
+
+  const queue = [...tasks].sort((a, b) => b.weight - a.weight || a.label.localeCompare(b.label));
+  const results: TaskResult[] = [];
+  let usedSlots = 0;
+  let usedWorkerd = 0;
+  const active = new Set<Promise<void>>();
+
+  const pickNext = (): number => {
+    for (let i = 0; i < queue.length; i++) {
+      const t = queue[i]!;
+      const cost = Math.min(t.slots ?? 1, maxSlots);
+      if (usedSlots + cost > maxSlots) continue;
+      if (t.workerd && usedWorkerd + 1 > maxWorkerd) continue;
+      return i;
+    }
+    return -1;
+  };
+
+  while (queue.length > 0 || active.size > 0) {
+    let idx: number;
+    while ((idx = pickNext()) !== -1) {
+      const task = queue.splice(idx, 1)[0]!;
+      const cost = Math.min(task.slots ?? 1, maxSlots);
+      usedSlots += cost;
+      if (task.workerd) usedWorkerd++;
+      const p = spawnTask(task)
+        .then((res) => {
+          results.push(res);
+          const tag = res.ok ? "PASS" : "FAIL";
+          console.log(`[${tag}] ${res.seconds.toFixed(1).padStart(5)}s  ${res.label}`);
+          if (!res.ok) {
+            process.stdout.write(res.output);
+            if (!res.output.endsWith("\n")) process.stdout.write("\n");
+          }
+        })
+        .finally(() => {
+          usedSlots -= cost;
+          if (task.workerd) usedWorkerd--;
+          active.delete(p);
+        });
+      active.add(p);
+    }
+    if (active.size > 0) await Promise.race(active);
+  }
+  return results;
+}
+
+/** Builds balanced test tasks for a set of workspace names (splitting heavy dedicated packages into shards). */
+export function buildTestTasks(workspaceNames: string[], workspaces: WorkspaceInfo[] = readWorkspaces()): CheckTask[] {
+  const byName = new Map(workspaces.map((w) => [w.name, w]));
+  const tasks: CheckTask[] = [];
+  for (const name of workspaceNames) {
+    const ws = byName.get(name);
+    if (!ws?.hasTest) continue;
+    if (name === "@freecorps/ember-runtime") {
+      tasks.push(
+        { label: "test (@freecorps/ember-runtime 1/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd", "--shard=1/2"], weight: 70, workerd: true },
+        { label: "test (@freecorps/ember-runtime 2/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd", "--shard=2/2"], weight: 70, workerd: true },
+      );
+    } else if (name === "@freecorps/ember-cli") {
+      tasks.push(
+        { label: "test (@freecorps/ember-cli 1/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test", "--shard=1/2"], weight: 65, slots: 2 },
+        { label: "test (@freecorps/ember-cli 2/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test", "--shard=2/2"], weight: 65, slots: 2 },
+      );
+    } else if (name === "@freecorps/ember-auth") {
+      tasks.push(
+        { label: "test (@freecorps/ember-auth auth)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:auth"], weight: 50, workerd: true },
+        { label: "test (@freecorps/ember-auth plugins)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:plugins"], weight: 35, workerd: true },
+        { label: "test (@freecorps/ember-auth node)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node"], weight: 25, slots: 2 },
+      );
+    } else if (name === "@freecorps/ember-e2ee") {
+      tasks.push(
+        { label: "test (@freecorps/ember-e2ee node)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node"], weight: 50, slots: 2 },
+        { label: "test (@freecorps/ember-e2ee workerd)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd"], weight: 25, workerd: true },
+        { label: "test (@freecorps/ember-e2ee app)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:app"], weight: 32, workerd: true },
+        { label: "test (@freecorps/ember-e2ee migrations)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:migrations"], weight: 12, workerd: true },
+        { label: "test (@freecorps/ember-e2ee browser)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:browser"], weight: 15 },
+      );
+    } else {
+      const meta = WORKSPACE_WEIGHTS[name] ?? { weight: DEDICATED_TEST_PACKAGES.has(name) ? 30 : 8 };
+      tasks.push({
+        label: `test (${name})`,
+        cmd: "bun",
+        args: ["run", "--cwd", ws.dir, "test"],
+        weight: meta.weight,
+        slots: meta.slots,
+        workerd: meta.workerd,
+      });
+    }
+  }
+  return tasks;
+}
+
+export function staticCheckTasks(extra: { dashboard?: boolean; expo?: boolean } = {}): CheckTask[] {
+  const tasks: CheckTask[] = [
+    { label: "typecheck", cmd: "bun", args: ["run", "typecheck"], weight: 8 },
+    { label: "lint:any", cmd: "bun", args: ["run", "lint:any"], weight: 4 },
+    { label: "lint:singletons", cmd: "bun", args: ["run", "lint:singletons"], weight: 4 },
+    { label: "knip", cmd: "bun", args: ["run", "knip"], weight: 8 },
+    { label: "test:scripts", cmd: "bun", args: ["run", "test:scripts"], weight: 4 },
+  ];
+  if (extra.dashboard) tasks.push({ label: "typecheck (apps/dashboard)", cmd: "bun", args: ["run", "--cwd", "apps/dashboard", "typecheck"], weight: 5 });
+  if (extra.expo) tasks.push({ label: "typecheck (apps/example-expo)", cmd: "bun", args: ["run", "--cwd", "apps/example-expo", "typecheck"], weight: 5 });
+  return tasks;
+}
+
+export function printSummary(heading: string, results: TaskResult[], wallSeconds: number): boolean {
+  const sorted = [...results].sort((a, b) => b.seconds - a.seconds);
+  console.log(`\n${heading} (${wallSeconds.toFixed(1)}s wall, ${results.length} tasks):`);
+  for (const r of sorted) {
+    console.log(`  ${r.ok ? "ok  " : "FAIL"}  ${r.seconds.toFixed(1).padStart(5)}s  ${r.label}`);
+  }
+  const failed = results.filter((r) => !r.ok);
+  if (failed.length > 0) console.error(`\n${failed.length} task(s) failed: ${failed.map((r) => r.label).join(", ")}`);
+  return failed.length === 0;
+}
+
+if (import.meta.main) {
+  const wall0 = performance.now();
+  console.log("==> Phase 1: static checks");
+  const staticResults = await runScheduled(staticCheckTasks(), { maxSlots: Math.min(5, availableParallelism()) });
+  if (staticResults.some((r) => !r.ok)) {
+    printSummary("check summary", staticResults, (performance.now() - wall0) / 1000);
+    process.exit(1);
+  }
+
+  console.log("\n==> Phase 2: workspace tests and model checks");
+  const workspaces: WorkspaceInfo[] = readWorkspaces();
+  const tasks: CheckTask[] = [
+    ...buildTestTasks(workspaces.filter((w) => w.hasTest).map((w) => w.name), workspaces),
+    { label: "test:model (@freecorps/ember-runtime, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:job", "all"], weight: 15, slots: 2 },
+    { label: "test:model:replicated (@freecorps/ember-runtime, replicated model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:replicated", "all"], weight: 15, slots: 2 },
+    { label: "test:model (@freecorps/ember-auth, refresh model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model"], weight: 12, slots: 2 },
+    { label: "test:model:directory (@freecorps/ember-auth, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:directory", "ci"], weight: 18, slots: 2 },
+  ];
+  const testResults = await runScheduled(tasks);
+  const ok = printSummary("check summary", [...staticResults, ...testResults], (performance.now() - wall0) / 1000);
+  if (!ok) process.exit(1);
+}

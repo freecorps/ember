@@ -2,6 +2,9 @@ import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 import { workerdSourceResolve } from "../../vitest.shared.mjs";
 
+// Files that assert exact empty-DB counts in the Auth DO or `global:main` and therefore require a fresh isolate.
+const ISOLATED = ["test/auth-status.test.ts", "test/dashboard.test.ts"];
+
 export default defineConfig({
   ...workerdSourceResolve,
   plugins: [
@@ -14,5 +17,13 @@ export default defineConfig({
       },
     }),
   ],
-  test: { include: ["test/**/*.test.ts"], testTimeout: 30_000, hookTimeout: 30_000, fileParallelism: false },
+  test: {
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
+    fileParallelism: false,
+    projects: [
+      { extends: true, test: { name: "shared", isolate: false, include: ["test/**/*.test.ts"], exclude: ISOLATED } },
+      { extends: true, test: { name: "isolated", isolate: true, include: ISOLATED } },
+    ],
+  },
 });

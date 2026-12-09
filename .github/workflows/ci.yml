@@ -52,6 +52,9 @@ jobs:
       test_replicated_model: ${{ steps.detect.outputs.test_replicated_model }}
       test_cli: ${{ steps.detect.outputs.test_cli }}
       test_auth: ${{ steps.detect.outputs.test_auth }}
+      test_auth_model: ${{ steps.detect.outputs.test_auth_model }}
+      test_auth_directory_model: ${{ steps.detect.outputs.test_auth_directory_model }}
+      test_auth_models: ${{ steps.detect.outputs.test_auth_models }}
       test_e2ee: ${{ steps.detect.outputs.test_e2ee }}
       test_e2ee_example: ${{ steps.detect.outputs.test_e2ee_example }}
       test_browser: ${{ steps.detect.outputs.test_browser }}
@@ -135,7 +138,7 @@ jobs:
           key: ${{ steps.npm-cache.outputs.cache-primary-key }}
 
   test_runtime:
-    name: test (runtime ${{ matrix.shard }}/5)
+    name: test (runtime ${{ matrix.shard }}/4)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_runtime != 'false' }}
     runs-on: ubuntu-latest
@@ -143,53 +146,44 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run --cwd packages/runtime test:workerd --shard=${{ matrix.shard }}/5
+      - run: bun run --cwd packages/runtime test:workerd --shard=${{ matrix.shard }}/4
 
-  # The shard catalog's model check (docs/design/catalog.md §12.1): Node, pure state machines, its own rows, one per
-  # job of packages/runtime/test/directory-model/job.ts (`a1` and `b` each held under 2 minutes). Gated on its own paths
+  # The shard catalog's model check (docs/design/catalog.md §12.1): Node, pure state machines, `a1` and `b` run in
+  # parallel via packages/runtime/test/directory-model/job.ts (each held under 2 minutes). Gated on its own paths
   # (the checker, the models, and the protocol files they describe); required through `Check` when it runs. The
   # F-bound jobs run weekly (model-check.yml).
   test_directory_model:
-    name: test (directory-model, ${{ matrix.job }})
+    name: test (directory-model)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_directory_model != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        job: [a1, b]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run --cwd packages/runtime test:model:job ${{ matrix.job }}
+      - run: bun run --cwd packages/runtime test:model:job all
 
-  # The replicated tables' model check (docs/design/replicated-snapshots.md §12, #220): Node, one state machine, its own
-  # rows, one per job of packages/runtime/test/replicated-model/job.ts (each held under 2 minutes, every facet, seeded
-  # bug and masked seed in exactly one). Gated on its own paths (the model and the publisher, push and applier files it
-  # describes); required through `Check` when it runs. The weekly model-check.yml runs every job too.
+  # The replicated tables' model check (docs/design/replicated-snapshots.md §12, #220): Node, all jobs of
+  # packages/runtime/test/replicated-model/job.ts run in parallel across the runner's cores (each held under 2 minutes,
+  # every facet, seeded bug and masked seed in exactly one). Gated on its own paths (the model and the publisher, push
+  # and applier files it describes); required through `Check` when it runs. The weekly model-check.yml runs every job too.
   test_replicated_model:
-    name: test (replicated-model, ${{ matrix.job }})
+    name: test (replicated-model)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_replicated_model != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        # JOBS in packages/runtime/test/replicated-model/job.ts.
-        job: [core, push, push-restore, push-lineage, push-drain, masked-14, masked-17, masked-22, migrate]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run --cwd packages/runtime test:model:replicated ${{ matrix.job }}
+      - run: bun run --cwd packages/runtime test:model:replicated all
 
   test_cli:
-    name: test (cli ${{ matrix.shard }}/3)
+    name: test (cli ${{ matrix.shard }}/2)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_cli != 'false' }}
     runs-on: ubuntu-latest
@@ -197,11 +191,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/3
+      - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/2
 
   test_auth:
     name: test (${{ matrix.name }})
@@ -213,22 +207,39 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: auth, run: "bun run --cwd packages/auth test:auth && bun run --cwd packages/auth test:node" }
+          - { name: "auth 1/2", run: "bun run --cwd packages/auth test:auth --shard=1/2" }
+          - { name: "auth 2/2", run: "bun run --cwd packages/auth test:auth --shard=2/2" }
           - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins" }
-          # The refresh model check (docs/design/auth-refresh.md §8): Node, pure state machines, all seven jobs (each under 2 minutes) and every seeded bug.
-          - { name: auth model, run: "bun run --cwd packages/auth test:model" }
-          # The uniqueness directory's model check (docs/design/auth-sharding.md §5.4, #217 c2): §5.4's jobs in rows each
-          # held under 2 minutes (packages/auth/test/directory-model/job.ts); the larger ones run weekly (model-check.yml).
-          - { name: "auth directory model, d1", run: "bun run --cwd packages/auth test:model:directory d1" }
-          - { name: "auth directory model, d2", run: "bun run --cwd packages/auth test:model:directory d2" }
-          - { name: "auth directory model, d3", run: "bun run --cwd packages/auth test:model:directory d3" }
-          - { name: "auth directory model, d4", run: "bun run --cwd packages/auth test:model:directory d4" }
-          - { name: "auth directory model, d5", run: "bun run --cwd packages/auth test:model:directory d5" }
-          - { name: "auth directory model, d6", run: "bun run --cwd packages/auth test:model:directory d6" }
+          - { name: auth node, run: "bun run --cwd packages/auth test:node" }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - run: ${{ matrix.run }}
+
+  # Auth model checks: Worker-side refresh (docs/design/auth-refresh.md §8) and uniqueness directory
+  # (docs/design/auth-sharding.md §5.4, d1–d6 each held under 2 minutes), gated on their own paths and run
+  # sequentially so each model checker uses all runner cores without oversubscription.
+  test_auth_models:
+    name: test (auth models)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_auth_models != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Run affected auth model checks
+        env:
+          RUN_REFRESH: ${{ needs.changes.outputs.test_auth_model }}
+          RUN_DIRECTORY: ${{ needs.changes.outputs.test_auth_directory_model }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUN_REFRESH" != "false" ]]; then
+            bun run --cwd packages/auth test:model
+          fi
+          if [[ "$RUN_DIRECTORY" != "false" ]]; then
+            bun run --cwd packages/auth test:model:directory ci
+          fi
 
   test_e2ee:
     name: test (${{ matrix.name }})
@@ -305,7 +316,7 @@ jobs:
       - name: Run rest workspace tests
         env:
           REST_PACKAGES: ${{ needs.changes.outputs.rest_packages }}
-        run: node scripts/run-rest-tests.mjs --shard=${{ matrix.shard }}/2 --concurrency=2 --packages "$REST_PACKAGES"
+        run: node scripts/run-rest-tests.mjs --shard=${{ matrix.shard }}/2 --concurrency=3 --packages "$REST_PACKAGES"
 
   # Single required check for branch protection (`Check`). Passes only when every job succeeded or was
   # legitimately skipped by `changes`, so adding or resharding jobs never requires updating rulesets.
@@ -322,6 +333,7 @@ jobs:
         test_replicated_model,
         test_cli,
         test_auth,
+        test_auth_models,
         test_e2ee,
         test_e2ee_example,
         test_browser,

@@ -5,7 +5,25 @@ import { fileURLToPath } from "node:url";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { buildSync } from "esbuild";
 import { defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../vitest.shared.mjs";
+import { weightedShardSequencer, workerdSourceResolve } from "../../vitest.shared.mjs";
+
+// Recorded durations (seconds, including cold-import cost for isolated files) so `--shard=1/2` / `2/2` stay balanced.
+const AUTH_WEIGHTS: Record<string, number> = {
+  "test/refresh-spill.test.ts": 10.5,
+  "test/directory.test.ts": 10,
+  "test/rerun.test.ts": 9,
+  "test/flows.test.ts": 8,
+  "test/shards.test.ts": 7,
+  "test/get-session-disabled.test.ts": 7,
+  "test/stub.test.ts": 6,
+  "test/refresh-live-count.test.ts": 5,
+  "test/refresh-worker.test.ts": 3.5,
+  "test/refresh-feed.test.ts": 3,
+  "test/adapter.test.ts": 3,
+  "test/refresh-grant.test.ts": 2.8,
+  "test/rate-limit.test.ts": 2,
+  "test/refresh-keys.test.ts": 1.5,
+};
 
 /**
  * samlify (the sso plugin's SAML library) is CommonJS, and the test runner's module fallback resolves its bare
@@ -34,6 +52,16 @@ function bundleSamlify(): string {
   return outfile;
 }
 
+// Files that exercise multi-shard Auth DOs (AUTH_SHARDS / AUTH_RERUN) or evict the default "auth" DO and therefore
+// require fresh DO/storage isolation.
+const ISOLATED_AUTH = [
+  "test/directory.test.ts",
+  "test/flows.test.ts",
+  "test/rerun.test.ts",
+  "test/shards.test.ts",
+  "test/stub.test.ts",
+];
+
 // Two workerd Workers: the package's own (test/worker.ts, Auth DOs only) and the plugin flows (test/plugins/worker.ts:
 // a whole Ember app, Shard + System + an Auth DO with sso, scim, oauthProvider, passkey, apiKey, stripe and expo, and the
 // first-party plugins of `better-auth/plugins` from anonymous to siwe: test/plugins/auth.config.ts).
@@ -48,6 +76,8 @@ export default defineConfig({
     testTimeout: 60_000,
     hookTimeout: 60_000,
     fileParallelism: false,
+    isolate: false,
+    sequence: { sequencer: weightedShardSequencer(AUTH_WEIGHTS, 0.5) },
     projects: [
       {
         extends: true,
@@ -55,7 +85,23 @@ export default defineConfig({
         plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "" } } })],
         // samlify for the sso plugin of `AUTH_RERUN` (#217 c3b's SAML sign-in across shards, test/rerun.test.ts).
         resolve: { alias: { samlify } },
-        test: { name: "auth", include: ["test/*.test.ts"], server: { deps: { inline: ["@better-auth/sso"] } } },
+        test: {
+          name: "auth",
+          include: ["test/*.test.ts"],
+          exclude: ISOLATED_AUTH,
+          server: { deps: { inline: ["@better-auth/sso"] } },
+        },
+      },
+      {
+        extends: true,
+        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "" } } })],
+        resolve: { alias: { samlify } },
+        test: {
+          name: "auth-isolated",
+          isolate: true,
+          include: ISOLATED_AUTH,
+          server: { deps: { inline: ["@better-auth/sso"] } },
+        },
       },
       {
         extends: true,

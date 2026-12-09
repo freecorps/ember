@@ -32,7 +32,7 @@
 // Push after the commit (review A-M3): a Worker deployed without the bucket after the migration (an older CLI, a
 // dashboard rollback, §11.2) runs no publisher, so push drains again from the push row if the alarm has not deleted it
 // yet (`drop`); I1 then needs the log to still hold every entry above that row, which the GC's gate on push rows gives.
-import { type Result, hash64 } from "./model.ts";
+import { type Result, Visited64 } from "./model.ts";
 
 export type MInv = "I1" | "I2" | "I5" | "I6";
 class MViolation extends Error {
@@ -127,12 +127,69 @@ export interface MConfig {
 
 const tlEq = (a: Tl | null, b: Tl | null) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
 function rowsAt(hist: Entry[], seq: number): Rows {
-  const m = new Map<string, number>();
-  for (const [s, k, v] of hist) if (s <= seq) m.set(k, v);
-  return [...m].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  let a = -1;
+  let b = -1;
+  for (let i = 0; i < hist.length; i++) {
+    const e = hist[i]!;
+    if (e[0] > seq) break;
+    if (e[1] === "a") a = e[2];
+    else if (e[1] === "b") b = e[2];
+  }
+  if (a === -1 && b === -1) return [];
+  if (b === -1) return [["a", a]];
+  if (a === -1) return [["b", b]];
+  return [["a", a], ["b", b]];
 }
-const rowsEq = (a: Rows, b: Rows) => JSON.stringify(a) === JSON.stringify(b);
-const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T;
+function rowsEq(a: Rows, b: Rows): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i]![0] !== b[i]![0] || a[i]![1] !== b[i]![1]) return false;
+  return true;
+}
+function cloneStore(s: Store): Store {
+  return {
+    seq: s.seq,
+    hist: s.hist.map((e): Entry => [e[0], e[1], e[2]]),
+    logMin: s.logMin,
+    intent: s.intent,
+    tl: [s.tl[0], s.tl[1]],
+    row: s.row ? { last: s.row.last } : null,
+    committed: s.committed,
+    paused: s.paused,
+    rv: s.rv ? [s.rv[0], s.rv[1]] : null,
+  };
+}
+function cloneMSt(st: MSt): MSt {
+  return {
+    s: cloneStore(st.s),
+    booted: st.booted,
+    cp: st.cp ? cloneStore(st.cp) : null,
+    restores: st.restores,
+    restarts: st.restarts,
+    writes: st.writes,
+    w: st.w,
+    nonce: st.nonce,
+    deploy: st.deploy,
+    cli: st.cli,
+    head: st.head,
+    t: st.t,
+    ever: st.ever,
+    pushedBack: st.pushedBack,
+    vtl: st.vtl,
+    headLosses: st.headLosses,
+    markLost: st.markLost,
+    checked: st.checked.slice(),
+    reruns: st.reruns,
+    manual: st.manual,
+    repause: st.repause,
+    mpause: st.mpause,
+  };
+}
+function checkedKey(tl: Tl, seq: number, rows: Rows): string {
+  if (rows.length === 0) return `${tl[0]},${tl[1]}:${seq}:`;
+  if (rows.length === 1) return `${tl[0]},${tl[1]}:${seq}:${rows[0]![0]}=${rows[0]![1]}`;
+  return `${tl[0]},${tl[1]}:${seq}:${rows[0]![0]}=${rows[0]![1]},${rows[1]![0]}=${rows[1]![1]}`;
+}
 
 function initial(cfg: MConfig): MSt {
   return {
@@ -170,7 +227,7 @@ const pullOn = (st: MSt) => publisherRuns(st) && st.s.committed;
 /** A verify that matched: recorded in S (`rep_verified`, rolled back by a restore) and in the ghost. */
 function verified(st: MSt, tl: Tl): void {
   st.s.rv = [...tl];
-  const k = JSON.stringify([tl, st.s.seq, rowsAt(st.s.hist, st.s.seq)]);
+  const k = checkedKey(tl, st.s.seq, rowsAt(st.s.hist, st.s.seq));
   if (!st.checked.includes(k)) st.checked.push(k);
 }
 
@@ -182,14 +239,14 @@ function unpause(st: MSt, where: string): void {
   const was = st.s.paused; // a resume after the boot already cleared it writes nothing: no writes resume by it
   st.s.paused = false;
   const h = st.head;
-  if (was && st.s.committed && h?.marked && !st.checked.includes(JSON.stringify([h.tl, st.s.seq, rowsAt(st.s.hist, st.s.seq)]))) {
+  if (was && st.s.committed && h?.marked && !st.checked.includes(checkedKey(h.tl, st.s.seq, rowsAt(st.s.hist, st.s.seq)))) {
     throw new MViolation("I6", `${where} cleared the pause on the marked head of lineage ${JSON.stringify(h.tl)} with S at seq ${st.s.seq}: no verify checked that lineage against these rows (checked: ${st.checked.join(" ")})`);
   }
 }
 
 /** I6 at the commit: resume commits `tl` only when a verify checked it against S's rows as they are now. */
 function commitChecked(st: MSt, tl: Tl, where: string): void {
-  if (!st.checked.includes(JSON.stringify([tl, st.s.seq, rowsAt(st.s.hist, st.s.seq)]))) {
+  if (!st.checked.includes(checkedKey(tl, st.s.seq, rowsAt(st.s.hist, st.s.seq)))) {
     throw new MViolation("I6", `${where} committed lineage ${JSON.stringify(tl)} with S at seq ${st.s.seq}: no verify checked it against these rows (checked: ${st.checked.join(" ")})`);
   }
 }
@@ -383,7 +440,7 @@ function cliForward(cfg: MConfig, st: MSt): string | null {
 function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
   const out: Array<[string, MSt]> = [];
   const tryStep = (label: string, f: (n: MSt) => boolean | string | null) => {
-    const n = clone(st);
+    const n = cloneMSt(st);
     let r: boolean | string | null;
     try {
       r = f(n);
@@ -468,10 +525,10 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
       return true;
     });
   }
-  if (st.restores > 0 && !st.cp) tryStep("bookmark S", (n) => ((n.cp = clone(n.s)), true));
+  if (st.restores > 0 && !st.cp) tryStep("bookmark S", (n) => ((n.cp = cloneStore(n.s)), true));
   if (st.restores > 0 && st.cp) {
     tryStep("restore S to the bookmark", (n) => {
-      n.s = n.cp!;
+      n.s = cloneStore(n.cp!);
       n.cp = null;
       n.restores--;
       n.booted = false;
@@ -494,7 +551,7 @@ function successors(cfg: MConfig, st: MSt): Array<[string, MSt]> {
  * the steps it ran (`tail`), so a trace names the step that broke the invariant.
  */
 function settle(cfg: MConfig, st0: MSt): void {
-  const st = clone(st0);
+  const st = cloneMSt(st0);
   const ran: string[] = [];
   const offer = (label: string, f: () => boolean | string | null) => {
     const r = f();
@@ -549,41 +606,130 @@ function settleCheck(st: MSt): void {
   if (!ok) throw new MViolation("I2", `T does not converge: ${JSON.stringify(t)}, S at ${s.seq} (${pullOn(st) ? "pull" : "push"}) with ${JSON.stringify(want)}`);
 }
 
+const CLI_ID: Record<Cli, number> = { start: 1, paused: 2, deployed: 3, verified: 4, resuming: 5, done: 6, aborting: 7, aborted: 8 };
+const DEPLOY_ID: Record<MSt["deploy"], number> = { push: 1, migrating: 2, pull: 3 };
+
+let _mh1 = 0;
+let _mh2 = 0;
+function mmix(x: number) {
+  _mh1 = Math.imul(_mh1 ^ x, 2654435761);
+  _mh2 = Math.imul(_mh2 ^ x, 1597334677);
+}
+function mmixStr(s: string) {
+  mmix(s.length);
+  for (let i = 0; i < s.length; i++) mmix(s.charCodeAt(i));
+}
+function mmixRows(rows: Rows) {
+  mmix(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    mmix(rows[i]![0].charCodeAt(0));
+    mmix(rows[i]![1]);
+  }
+}
+function mmixStore(s: Store) {
+  mmix(s.seq);
+  mmix(s.hist.length);
+  for (let i = 0; i < s.hist.length; i++) {
+    const e = s.hist[i]!;
+    mmix(e[0]);
+    mmix(e[1].charCodeAt(0));
+    mmix(e[2]);
+  }
+  mmix(s.logMin);
+  mmix(s.intent);
+  mmix(s.tl[0]);
+  mmix(s.tl[1]);
+  mmix(s.row ? s.row.last : -1);
+  mmix((s.committed ? 1 : 0) | (s.paused ? 2 : 0));
+  if (s.rv) {
+    mmix(1);
+    mmix(s.rv[0]);
+    mmix(s.rv[1]);
+  } else mmix(0);
+}
+function hashMSt(st: MSt) {
+  _mh1 = 0xdeadbeef;
+  _mh2 = 0x41c6ce57;
+  mmixStore(st.s);
+  mmix((st.booted ? 1 : 0) | (st.ever ? 2 : 0) | (st.pushedBack ? 4 : 0) | (st.markLost ? 8 : 0) | (st.repause ? 16 : 0));
+  if (st.cp) {
+    mmix(1);
+    mmixStore(st.cp);
+  } else mmix(0);
+  mmix(st.restores);
+  mmix(st.restarts);
+  mmix(st.writes);
+  mmix(st.w);
+  mmix(st.nonce);
+  mmix(DEPLOY_ID[st.deploy]);
+  mmix(CLI_ID[st.cli]);
+  if (st.head) {
+    mmix(1);
+    mmix(st.head.tl[0]);
+    mmix(st.head.tl[1]);
+    mmix(st.head.seq);
+    mmix(st.head.marked ? 1 : 0);
+    mmixRows(st.head.rows);
+  } else mmix(0);
+  mmix(st.t.src === "pull" ? 1 : 2);
+  if (st.t.tl) {
+    mmix(1);
+    mmix(st.t.tl[0]);
+    mmix(st.t.tl[1]);
+  } else mmix(0);
+  mmix(st.t.seq);
+  mmixRows(st.t.rows);
+  if (st.vtl) {
+    mmix(1);
+    mmix(st.vtl[0]);
+    mmix(st.vtl[1]);
+  } else mmix(0);
+  mmix(st.headLosses);
+  mmix(st.checked.length);
+  for (let i = 0; i < st.checked.length; i++) mmixStr(st.checked[i]!);
+  mmix(st.reruns);
+  mmix(st.manual);
+  mmix(st.mpause);
+  const a = _mh1;
+  const b = _mh2;
+  _mh1 = (Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909)) >>> 0;
+  _mh2 = (Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909)) >>> 0;
+}
+
 export function exploreMigrate(cfg: MConfig, maxMs: number): Omit<Result, "violation"> & { violation: { inv: MInv; msg: string; trace: string[] } | null } {
   const t0 = Date.now();
-  const parent = new Map<string, [string, string]>();
+  const visited = new Visited64();
   const s0 = initial(cfg);
-  const h0 = hash64(JSON.stringify(s0));
-  parent.set(h0, ["", "init"]);
-  let frontier: Array<[string, MSt]> = [[h0, s0]];
-  /** The path from the initial state to `h`. */
-  const trace = (h: string) => {
-    const out: string[] = [];
-    for (let x = parent.get(h); x && x[0] !== ""; x = parent.get(x[0])) out.push(x[1]);
-    return out.reverse();
-  };
+  hashMSt(s0);
+  const id0 = visited.add(_mh1, _mh2, -1, "init");
+  let frontier: Array<[number, MSt]> = [[id0, s0]];
+  let checks = 0;
   while (frontier.length) {
-    const next: Array<[string, MSt]> = [];
-    for (const [h, st] of frontier) {
-      if (Date.now() - t0 > maxMs) return { states: parent.size, ms: Date.now() - t0, complete: false, violation: null };
+    const next: Array<[number, MSt]> = [];
+    for (let i = 0; i < frontier.length; i++) {
+      const [id, st] = frontier[i]!;
+      if ((++checks & 1023) === 0 && Date.now() - t0 > maxMs) {
+        return { states: visited.size, ms: Date.now() - t0, complete: false, violation: null };
+      }
       let succ: Array<[string, MSt]>;
       try {
         settle(cfg, st);
         succ = successors(cfg, st);
       } catch (e) {
         if (!(e instanceof MViolation)) throw e;
-        return { states: parent.size, ms: Date.now() - t0, complete: false, violation: { inv: e.inv, msg: e.message, trace: [...trace(h), ...e.tail] } };
+        return { states: visited.size, ms: Date.now() - t0, complete: false, violation: { inv: e.inv, msg: e.message, trace: visited.trace(id, e.tail) } };
       }
-      for (const [l, n] of succ) {
-        const hn = hash64(JSON.stringify(n));
-        if (parent.has(hn)) continue;
-        parent.set(hn, [h, l]);
-        next.push([hn, n]);
+      for (let j = 0; j < succ.length; j++) {
+        const [l, n] = succ[j]!;
+        hashMSt(n);
+        const nid = visited.add(_mh1, _mh2, id, l);
+        if (nid === -1) continue;
+        next.push([nid, n]);
       }
     }
     frontier = next;
   }
-  return { states: parent.size, ms: Date.now() - t0, complete: true, violation: null };
+  return { states: visited.size, ms: Date.now() - t0, complete: true, violation: null };
 }
 
 // ------------------------------------------------------------------------------------------------ facets and seeds

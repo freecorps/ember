@@ -3,8 +3,10 @@ import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 
 // Recorded CI durations (seconds) for the heaviest Node test files so `--shard=1/2` / `2/2` stay balanced.
 const E2EE_NODE_WEIGHTS: Record<string, number> = {
+  "test/kt-round2.test.ts": 46,
   "test/node/kt-phase2.test.ts": 42,
   "test/node/review2.test.ts": 21,
+  "test/node/kt-round2.test.ts": 16,
   "test/multitab.test.ts": 15,
   "test/node/migrations.test.ts": 14,
   "test/node/kt-component.test.ts": 13,
@@ -33,6 +35,7 @@ export default defineConfig({
     include: ["test/*.test.ts", "test/node/*.test.ts", "test/node/*.test.tsx"],
     environment: "node",
     testTimeout: 30_000,
+    isolate: false,
     provide: { runtime: "node" },
     sequence: { sequencer: weightedShardSequencer(E2EE_NODE_WEIGHTS, 1.2) },
   },

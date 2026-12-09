@@ -8,6 +8,9 @@
 // an invariant it names, a masked seed finds one, or the job takes longer than JOB_MS on the wall clock (#311's
 // 2-minute ceiling for a model job; the run is never cut short, so the failure says by how much). `all` runs every job
 // in turn (`bun run check`). An unknown job name exits non-zero.
+import { spawn } from "node:child_process";
+import { availableParallelism } from "node:os";
+import { fileURLToPath } from "node:url";
 import { MIGRATE_BUGS, MIGRATE_FACETS, exploreMigrate, migrateConfigOf } from "./migrate.ts";
 import { BUGS, FACETS, MASKED, configOf, explore } from "./model.ts";
 
@@ -103,22 +106,55 @@ function run(c: Case): boolean {
   return ok;
 }
 
-const proc = (globalThis as unknown as { process: { argv: string[]; exitCode?: number } }).process;
+const proc = (globalThis as unknown as { process: { argv: string[]; execArgv: string[]; execPath: string; exitCode?: number; stdout: { write(s: string): void }; stderr: { write(s: string): void } } }).process;
 const name = proc.argv[2] ?? "";
 const names = name === "all" ? Object.keys(JOBS) : Object.hasOwn(JOBS, name) ? [name] : null;
 if (!names) {
   console.error(`job must be one of ${Object.keys(JOBS).join(", ")} or all, not ${JSON.stringify(name)}`);
   proc.exitCode = 1;
+} else if (names.length === 1) {
+  const n = names[0]!;
+  const t0 = performance.now();
+  let bad = 0;
+  for (const c of JOBS[n]!) if (!run(c)) bad++;
+  const ms = Math.round(performance.now() - t0);
+  console.log(`model job ${n}: ${ms} ms (limit ${JOB_MS} ms)${bad ? `, ${bad} failed` : ""}`);
+  if (ms > JOB_MS) console.error(`model job ${n} took ${ms} ms, over its ${JOB_MS} ms: split it into another job rather than raising the limit`);
+  if (bad || ms > JOB_MS) proc.exitCode = 1;
 } else {
+  const script = fileURLToPath(import.meta.url);
+  const concurrency = Math.max(1, Math.min(names.length, availableParallelism()));
+  const queue = [...names];
   let failed = 0;
-  for (const n of names) {
-    const t0 = performance.now();
-    let bad = 0;
-    for (const c of JOBS[n]!) if (!run(c)) bad++;
-    const ms = Math.round(performance.now() - t0);
-    console.log(`model job ${n}: ${ms} ms (limit ${JOB_MS} ms)${bad ? `, ${bad} failed` : ""}`);
-    if (ms > JOB_MS) console.error(`model job ${n} took ${ms} ms, over its ${JOB_MS} ms: split it into another job rather than raising the limit`);
-    if (bad || ms > JOB_MS) failed++;
-  }
+  const wall0 = performance.now();
+  const runOne = (jobName: string) =>
+    new Promise<void>((resolve) => {
+      const child = spawn(proc.execPath, [...proc.execArgv, script, jobName], { stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      child.stdout?.on("data", (d: Uint8Array) => (out += Buffer.from(d).toString("utf8")));
+      child.stderr?.on("data", (d: Uint8Array) => (err += Buffer.from(d).toString("utf8")));
+      child.on("error", (e) => {
+        console.error(`model job ${jobName} failed to start:`, e);
+        failed++;
+        resolve();
+      });
+      child.on("close", (code) => {
+        if (out) proc.stdout.write(out);
+        if (err) proc.stderr.write(err);
+        if (code !== 0) failed++;
+        resolve();
+      });
+    });
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (queue.length) {
+        const next = queue.shift();
+        if (next) await runOne(next);
+      }
+    }),
+  );
+  const wallMs = Math.round(performance.now() - wall0);
+  console.log(`replicated model (${names.length} jobs, ${concurrency} workers): ${wallMs} ms${failed ? `, ${failed} failed` : ""}`);
   if (failed) proc.exitCode = 1;
 }

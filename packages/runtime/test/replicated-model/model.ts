@@ -120,8 +120,69 @@ export interface Config {
 
 const NO_TL: Tl = [0, 0];
 const sameTl = (a: Tl, b: Tl) => a[0] === b[0] && a[1] === b[1];
-const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T;
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+function cloneSrc(s: Src): Src {
+  return {
+    tl: [s.tl[0], s.tl[1]],
+    seq: s.seq,
+    glog: s.glog.map((e): Entry => [e[0], e[1], e[2]]),
+    logMin: s.logMin,
+    intent: s.intent,
+    mode: s.mode,
+    row: s.row ? { last: s.row.last } : null,
+    needSnap: s.needSnap,
+    fresh: s.fresh,
+    fz: s.fz ? { c0: s.fz.c0 } : null,
+  };
+}
+function cloneTgt(t: Tgt): Tgt {
+  return {
+    tl: [t.tl[0], t.tl[1]],
+    seq: t.seq,
+    set: t.set,
+    rows: t.rows.map((r): [string, number] => [r[0], r[1]]),
+    ann: t.ann,
+  };
+}
+function cloneSt(st: St): St {
+  const p = st.tPend;
+  const n = st.n;
+  return {
+    s: cloneSrc(st.s),
+    sBooted: st.sBooted,
+    sSet: st.sSet,
+    ckpt: st.ckpt,
+    head: st.head,
+    objs: st.objs,
+    cache: st.cache,
+    oldHead: st.oldHead,
+    inflight: st.inflight,
+    sView: st.sView,
+    puts: st.puts,
+    t: cloneTgt(st.t),
+    tSet: st.tSet,
+    tPend: p ? { h: p.h, fresh: p.fresh, plan: p.plan } : null,
+    tAnn: st.tAnn,
+    tCkpt: st.tCkpt,
+    nonce: st.nonce,
+    n: { w: n.w, ck: n.ck, r: n.r, b: n.b, l: n.l, ds: n.ds, dt: n.dt, x: n.x, tck: n.tck, tr: n.tr, oc: n.oc },
+  };
+}
+function sameHead(a: Head | null, b: Head | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.seq !== b.seq || a.set !== b.set || a.mode !== b.mode || a.e !== b.e || !sameTl(a.tl, b.tl)) return false;
+  const ag = a.g;
+  const bg = b.g;
+  if (ag === bg) return true;
+  if (ag.seq !== bg.seq || ag.base !== bg.base || ag.snap !== bg.snap || ag.deltas.length !== bg.deltas.length) return false;
+  for (let i = 0; i < ag.deltas.length; i++) {
+    const ad = ag.deltas[i]!;
+    const bd = bg.deltas[i]!;
+    if (ad[0] !== bd[0] || ad[1] !== bd[1] || ad[2] !== bd[2]) return false;
+  }
+  return true;
+}
 /** T's group holds `a` and `b`; `c` is another group's. */
 const inG = (k: string) => k !== "c";
 
@@ -130,7 +191,8 @@ function rowsOf(raw: Map<string, number>, set: number): Rows {
 }
 function rawAt(glog: Entry[], upTo: number): Map<string, number> {
   const m = new Map<string, number>();
-  for (const [seq, k, v] of glog) {
+  for (let i = 0; i < glog.length; i++) {
+    const [seq, k, v] = glog[i]!;
     if (seq > upTo) break;
     if (!inG(k)) continue;
     if (v === null) m.delete(k);
@@ -138,27 +200,70 @@ function rawAt(glog: Entry[], upTo: number): Map<string, number> {
   }
   return m;
 }
-const truth = (s: Src, upTo: number, set: number): Rows => rowsOf(rawAt(s.glog, upTo), set);
+function truth(s: Src, upTo: number, set: number): Rows {
+  let a = -1;
+  let b = -1;
+  const glog = s.glog;
+  for (let i = 0; i < glog.length; i++) {
+    const e = glog[i]!;
+    if (e[0] > upTo) break;
+    const k = e[1];
+    if (k === "a") a = e[2] === null ? -1 : e[2];
+    else if (k === "b") b = e[2] === null ? -1 : e[2];
+  }
+  if (a === -1 && b === -1) return [];
+  if (b === -1) return [["a", a * 10 + set]];
+  if (a === -1) return [["b", b * 10 + set]];
+  return [["a", a * 10 + set], ["b", b * 10 + set]];
+}
 /** The group's version at `upTo`: the seq of its last row at or below it (note §4.1), 0 when it has none. */
 function gLast(glog: Entry[], upTo: number): number {
   let v = 0;
-  for (const [seq, k] of glog) if (seq <= upTo && inG(k)) v = seq;
+  for (let i = 0; i < glog.length; i++) {
+    const e = glog[i]!;
+    if (e[0] > upTo) break;
+    if (e[1] !== "c") v = e[0];
+  }
   return v;
 }
 function applyEntries(rows: Rows, ents: Entry[], set: number): Rows {
-  const m = new Map(rows.map(([k, v]) => [k, v] as [string, number]));
-  for (const [, k, v] of ents) {
-    if (v === null) m.delete(k);
-    else m.set(k, v * 10 + set);
+  let a = -1;
+  let b = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i]!;
+    if (r[0] === "a") a = r[1];
+    else if (r[0] === "b") b = r[1];
   }
-  return [...m.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
+  for (let i = 0; i < ents.length; i++) {
+    const e = ents[i]!;
+    const k = e[1];
+    const v = e[2];
+    if (k === "a") a = v === null ? -1 : v * 10 + set;
+    else if (k === "b") b = v === null ? -1 : v * 10 + set;
+  }
+  if (a === -1 && b === -1) return [];
+  if (b === -1) return [["a", a]];
+  if (a === -1) return [["b", b]];
+  return [["a", a], ["b", b]];
 }
-const eqRows = (a: Rows, b: Rows) => JSON.stringify(a) === JSON.stringify(b);
-const getObj = (st: St, key: string) => st.objs.find(([k]) => k === key)?.[1];
+function eqRows(a: Rows, b: Rows): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]![0] !== b[i]![0] || a[i]![1] !== b[i]![1]) return false;
+  }
+  return true;
+}
+function getObj(st: St, key: string): Obj | undefined {
+  const objs = st.objs;
+  for (let i = 0; i < objs.length; i++) if (objs[i]![0] === key) return objs[i]![1];
+  return undefined;
+}
 function putObj(st: St, key: string, o: Obj) {
-  st.objs = st.objs.filter(([k]) => k !== key);
-  st.objs.push([key, o]);
-  st.objs.sort(([a], [b]) => (a < b ? -1 : 1));
+  const next = st.objs.filter(([k]) => k !== key);
+  next.push([key, o]);
+  next.sort(([a], [b]) => (a < b ? -1 : 1));
+  st.objs = next;
 }
 const referenced = (h: Head | null) => (h ? [h.g.snap, ...h.g.deltas.map((d) => d[2])] : []);
 
@@ -300,7 +405,7 @@ function putHead(cfg: Config, st: St, h: Head, mode: "now" | "inflight"): boolea
     return true;
   }
   const stamped = cfg.bugs.has(21) ? h : { ...h, e: ++st.puts };
-  if (!same(st.head, st.sView)) {
+  if (!sameHead(st.head, st.sView)) {
     if (mode === "inflight") return false;
     st.sBooted = false; // CAS failed: another writer; re-run the boot check (and its fence)
     return true;
@@ -316,7 +421,7 @@ function landInflight(st: St) {
   const f = st.inflight!;
   st.inflight = null;
   const mine = f.r === st.n.r;
-  if (same(st.head, f.base)) {
+  if (sameHead(st.head, f.base)) {
     st.head = f.h;
     if (mine) st.sView = f.h;
   } else if (mine) st.sBooted = false;
@@ -506,7 +611,7 @@ function collect(st: St) {
 export function successors(cfg: Config, st: St): Array<[string, St]> {
   const out: Array<[string, St]> = [];
   const step = (label: string, f: (n: St) => boolean | void) => {
-    const n = clone(st);
+    const n = cloneSt(st);
     if (f(n) === false) return;
     out.push([label, n]);
   };
@@ -523,11 +628,11 @@ export function successors(cfg: Config, st: St): Array<[string, St]> {
       });
     }
   }
-  if (st.n.ck < cfg.restores && !st.ckpt) step("S checkpoint", (n) => void ((n.ckpt = clone(n.s)), n.n.ck++));
+  if (st.n.ck < cfg.restores && !st.ckpt) step("S checkpoint", (n) => void ((n.ckpt = cloneSrc(n.s)), n.n.ck++));
   if (st.ckpt && st.n.r < cfg.restores) {
     for (const sig of [false, true]) {
       step(`S restore${sig ? " +signal" : ""}`, (n) => {
-        n.s = clone(n.ckpt!);
+        n.s = cloneSrc(n.ckpt!);
         n.ckpt = null;
         n.n.r++;
         n.sBooted = false;
@@ -558,12 +663,14 @@ export function successors(cfg: Config, st: St): Array<[string, St]> {
     }
   }
   if (st.inflight) step("R2 applies the in-flight head PUT", (n) => void (landInflight(n), collect(n)));
-  if (cfg.cacheRace && st.oldHead && st.cache !== null && !same(st.cache, st.oldHead)) {
+  if (cfg.cacheRace && st.oldHead && st.cache !== null && !sameHead(st.cache, st.oldHead)) {
     step("cache: a late fill puts an older head", (n) => void (n.cache = n.oldHead));
   }
-  step("S drain", (n) => drain(cfg, n, true));
-  step("S drain, ack lost", (n) => drain(cfg, n, false));
-  if (cfg.logGc) step("S log GC", (n) => gcLog(n));
+  if ((st.sBooted || cfg.bugs.has(8)) && s.mode === "push" && s.row && s.row.last !== null) {
+    step("S drain", (n) => drain(cfg, n, true));
+    step("S drain, ack lost", (n) => drain(cfg, n, false));
+  }
+  if (cfg.logGc && st.sBooted && st.head && sameTl(st.head.tl, s.tl)) step("S log GC", (n) => gcLog(n));
   if (cfg.oldCode && st.n.oc < cfg.oldCode && s.mode === "pull") {
     step("S runs pre-#220 code once (its GC empties the log)", (n) => void ((n.s.logMin = n.s.seq), (n.sBooted = false), n.n.oc++));
   }
@@ -591,11 +698,11 @@ export function successors(cfg: Config, st: St): Array<[string, St]> {
     step("T check (uncached)", (n) => tCheck(cfg, n, true));
   } else if (!st.tPend.plan) step("T fetch", (n) => tFetch(cfg, n));
   else step("T apply", (n) => tApply(cfg, n));
-  if (st.tAnn) step("T announce", (n) => tAnnounce(cfg, n));
-  if (st.n.tck < cfg.tgtRestores && !st.tCkpt) step("T checkpoint", (n) => void ((n.tCkpt = clone(n.t)), n.n.tck++));
+  if (st.tAnn && st.sBooted) step("T announce", (n) => tAnnounce(cfg, n));
+  if (st.n.tck < cfg.tgtRestores && !st.tCkpt) step("T checkpoint", (n) => void ((n.tCkpt = cloneTgt(n.t)), n.n.tck++));
   if (st.tCkpt && st.n.tr < cfg.tgtRestores) {
     step("T restore", (n) => {
-      n.t = clone(n.tCkpt!);
+      n.t = cloneTgt(n.tCkpt!);
       n.tCkpt = null;
       n.n.tr++;
       n.tPend = null;
@@ -603,8 +710,13 @@ export function successors(cfg: Config, st: St): Array<[string, St]> {
     });
   }
   // Drop no-op successors (a step that changed nothing).
-  const self = canon(st);
-  return out.filter(([, n]) => canon(n) !== self);
+  hashSt(st);
+  const s1 = _h1;
+  const s2 = _h2;
+  return out.filter(([, n]) => {
+    hashSt(n);
+    return _h1 !== s1 || _h2 !== s2;
+  });
 }
 
 /** One fault-free round of everything but the target's pull. */
@@ -624,9 +736,11 @@ function sourceRound(cfg: Config, st: St) {
 
 /** I2 (and I4 in push mode): a fault-free schedule from `st` must reach the source's rows at its group's version. */
 export function settle(cfg: Config, st0: St): void {
-  const st = clone(st0);
+  const st = cloneSt(st0);
   st.oldHead = null;
-  let prev = "";
+  let p1 = 0;
+  let p2 = 0;
+  let hasPrev = false;
   for (let i = 0; i < 40; i++) {
     if (st.sSet !== st.tSet) {
       const v = Math.max(st.sSet, st.tSet);
@@ -644,9 +758,11 @@ export function settle(cfg: Config, st0: St): void {
     if (st.tAnn) tAnnounce(cfg, st);
     if (st.tPend) tFetch(cfg, st);
     if (st.tPend) tApply(cfg, st);
-    const c = canon(st);
-    if (c === prev) break;
-    prev = c;
+    hashSt(st);
+    if (hasPrev && _h1 === p1 && _h2 === p2) break;
+    p1 = _h1;
+    p2 = _h2;
+    hasPrev = true;
   }
   const want = truth(st.s, st.s.seq, st.sSet);
   const v = st.head?.g.seq ?? -1;
@@ -695,44 +811,286 @@ export function hash64(str: string): string {
   return `${(h2 >>> 0).toString(36)}.${(h1 >>> 0).toString(36)}`;
 }
 
+/** Streaming 64-bit cyrb53 hash of `St` without allocating JSON strings. Results land in `_h1`/`_h2`. */
+let _h1 = 0;
+let _h2 = 0;
+function mix(x: number) {
+  _h1 = Math.imul(_h1 ^ x, 2654435761);
+  _h2 = Math.imul(_h2 ^ x, 1597334677);
+}
+function mixStr(s: string) {
+  mix(s.length);
+  for (let i = 0; i < s.length; i++) mix(s.charCodeAt(i));
+}
+function mixEntries(ents: Entry[]) {
+  mix(ents.length);
+  for (let i = 0; i < ents.length; i++) {
+    const e = ents[i]!;
+    mix(e[0]);
+    mix(e[1].charCodeAt(0));
+    mix(e[2] === null ? -1 : e[2]);
+  }
+}
+function mixRows(rows: Rows) {
+  mix(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i]!;
+    mix(r[0].charCodeAt(0));
+    mix(r[1]);
+  }
+}
+function mixSrc(s: Src) {
+  mix(s.tl[0]);
+  mix(s.tl[1]);
+  mix(s.seq);
+  mixEntries(s.glog);
+  mix(s.logMin);
+  mix(s.intent);
+  mix(s.mode === "push" ? 1 : 2);
+  mix(s.row ? (s.row.last === null ? -2 : s.row.last) : -3);
+  mix((s.needSnap ? 1 : 0) | (s.fresh ? 2 : 0));
+  mix(s.fz ? s.fz.c0 : -1);
+}
+function mixTgt(t: Tgt) {
+  mix(t.tl[0]);
+  mix(t.tl[1]);
+  mix(t.seq);
+  mix(t.set);
+  mixRows(t.rows);
+  mixStr(t.ann);
+}
+function mixHead(h: Head | null) {
+  if (!h) {
+    mix(-1);
+    return;
+  }
+  mix(1);
+  mix(h.tl[0]);
+  mix(h.tl[1]);
+  mix(h.seq);
+  mix(h.set);
+  mix(h.mode === "push" ? 1 : 2);
+  mix(h.e ?? -1);
+  const g = h.g;
+  mix(g.seq);
+  mix(g.base);
+  mixStr(g.snap);
+  mix(g.deltas.length);
+  for (let i = 0; i < g.deltas.length; i++) {
+    const d = g.deltas[i]!;
+    mix(d[0]);
+    mix(d[1]);
+    mixStr(d[2]);
+  }
+}
+function mixObj(o: Obj) {
+  if (o.k === "s") {
+    mix(11);
+    mix(o.tl[0]);
+    mix(o.tl[1]);
+    mix(o.seq);
+    mix(o.set);
+    mixRows(o.rows);
+    if (o.fuzzy) {
+      mix(1);
+      mix(o.fuzzy.c0seq);
+      mixEntries(o.fuzzy.closing);
+      mixRows(o.fuzzy.atC0);
+      mixRows(o.fuzzy.after);
+    } else mix(0);
+  } else {
+    mix(22);
+    mix(o.tl[0]);
+    mix(o.tl[1]);
+    mix(o.from);
+    mix(o.to);
+    mix(o.set);
+    mixEntries(o.ents);
+    mixRows(o.after);
+  }
+}
+function hashSt(st: St) {
+  _h1 = 0xdeadbeef;
+  _h2 = 0x41c6ce57;
+  mixSrc(st.s);
+  mix((st.sBooted ? 1 : 0) | (st.tAnn ? 2 : 0) | (st.sSet << 2) | (st.tSet << 6));
+  if (st.ckpt) {
+    mix(1);
+    mixSrc(st.ckpt);
+  } else mix(0);
+  mixHead(st.head);
+  mix(st.objs.length);
+  for (let i = 0; i < st.objs.length; i++) {
+    const pair = st.objs[i]!;
+    mixStr(pair[0]);
+    mixObj(pair[1]);
+  }
+  mixHead(st.cache);
+  mixHead(st.oldHead);
+  if (st.inflight) {
+    mix(1);
+    mixHead(st.inflight.h);
+    mixHead(st.inflight.base);
+    mix(st.inflight.r);
+  } else mix(0);
+  mixHead(st.sView);
+  mix(st.puts);
+  mixTgt(st.t);
+  if (st.tPend) {
+    mix(1);
+    mixHead(st.tPend.h);
+    mix(st.tPend.fresh ? 1 : 0);
+    const pl = st.tPend.plan;
+    if (pl) {
+      mix(1);
+      if (pl.snap) {
+        mix(1);
+        mixObj(pl.snap);
+      } else mix(0);
+      mix(pl.deltas.length);
+      for (let i = 0; i < pl.deltas.length; i++) mixObj(pl.deltas[i]!);
+    } else mix(0);
+  } else mix(0);
+  if (st.tCkpt) {
+    mix(1);
+    mixTgt(st.tCkpt);
+  } else mix(0);
+  mix(st.nonce);
+  const n = st.n;
+  mix(n.w);
+  mix(n.ck);
+  mix(n.r);
+  mix(n.b);
+  mix(n.l);
+  mix(n.ds);
+  mix(n.dt);
+  mix(n.x);
+  mix(n.tck);
+  mix(n.tr);
+  mix(n.oc);
+  const a = _h1;
+  const b = _h2;
+  _h1 = (Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909)) >>> 0;
+  _h2 = (Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909)) >>> 0;
+}
+
+/** Open-addressing 64-bit visited set with parent pointers for counterexample trace reconstruction. */
+export class Visited64 {
+  size = 0;
+  private cap: number;
+  private mask: number;
+  private slots: Int32Array;
+  private k1: Uint32Array;
+  private k2: Uint32Array;
+  private parent: Int32Array;
+  private labels: string[];
+
+  constructor(initialCap = 4096) {
+    this.cap = initialCap;
+    this.mask = initialCap - 1;
+    this.slots = new Int32Array(initialCap).fill(-1);
+    const maxItems = Math.ceil(initialCap * 0.65);
+    this.k1 = new Uint32Array(maxItems);
+    this.k2 = new Uint32Array(maxItems);
+    this.parent = new Int32Array(maxItems);
+    this.labels = new Array(maxItems);
+  }
+
+  private grow() {
+    const newCap = this.cap * 2;
+    const newMask = newCap - 1;
+    const newSlots = new Int32Array(newCap).fill(-1);
+    const oldK1 = this.k1;
+    const oldK2 = this.k2;
+    for (let id = 0; id < this.size; id++) {
+      let idx = oldK1[id]! & newMask;
+      while (newSlots[idx]! !== -1) idx = (idx + 1) & newMask;
+      newSlots[idx] = id;
+    }
+    this.cap = newCap;
+    this.mask = newMask;
+    this.slots = newSlots;
+    const newMax = Math.ceil(newCap * 0.65);
+    const nk1 = new Uint32Array(newMax);
+    const nk2 = new Uint32Array(newMax);
+    const np = new Int32Array(newMax);
+    nk1.set(oldK1.subarray(0, this.size));
+    nk2.set(oldK2.subarray(0, this.size));
+    np.set(this.parent.subarray(0, this.size));
+    this.k1 = nk1;
+    this.k2 = nk2;
+    this.parent = np;
+  }
+
+  /** Inserts `(h1, h2)` if absent and returns its dense id; returns `-1` if already present. */
+  add(h1: number, h2: number, parentId: number, label: string): number {
+    if (this.size >= this.k1.length) this.grow();
+    let idx = h1 & this.mask;
+    const slots = this.slots;
+    const k1 = this.k1;
+    const k2 = this.k2;
+    while (true) {
+      const existing = slots[idx]!;
+      if (existing === -1) {
+        const id = this.size++;
+        slots[idx] = id;
+        k1[id] = h1;
+        k2[id] = h2;
+        this.parent[id] = parentId;
+        this.labels[id] = label;
+        return id;
+      }
+      if (k1[existing] === h1 && k2[existing] === h2) return -1;
+      idx = (idx + 1) & this.mask;
+    }
+  }
+
+  trace(id: number, tail?: string[]): string[] {
+    const out: string[] = [];
+    for (let x = id; x >= 0 && this.parent[x]! >= 0; x = this.parent[x]!) out.push(this.labels[x]!);
+    out.reverse();
+    if (tail) for (const t of tail) out.push(t);
+    return out;
+  }
+}
+
 export function explore(cfg: Config, maxMs: number): Result {
   const t0 = Date.now();
-  const parent = new Map<string, [string, string]>();
+  const visited = new Visited64();
   const s0 = initial(cfg);
-  const h0 = hash64(canon(s0));
-  parent.set(h0, ["", "init"]);
-  let frontier: Array<[string, St]> = [[h0, s0]];
-  const trace = (h: string, last: string) => {
-    const out = [last];
-    for (let x = parent.get(h); x && x[0] !== ""; x = parent.get(x[0])) out.push(x[1]);
-    return out.reverse();
-  };
+  hashSt(s0);
+  const id0 = visited.add(_h1, _h2, -1, "init");
+  let frontier: Array<[number, St]> = [[id0, s0]];
+  let checks = 0;
   while (frontier.length) {
-    const next: Array<[string, St]> = [];
-    for (const [h, st] of frontier) {
-      if (Date.now() - t0 > maxMs) return { states: parent.size, ms: Date.now() - t0, complete: false, violation: null };
+    const next: Array<[number, St]> = [];
+    for (let i = 0; i < frontier.length; i++) {
+      const [id, st] = frontier[i]!;
+      if ((++checks & 1023) === 0 && Date.now() - t0 > maxMs) {
+        return { states: visited.size, ms: Date.now() - t0, complete: false, violation: null };
+      }
       let succ: Array<[string, St]>;
       let label = "(settle)";
       try {
         settle(cfg, st);
-        succ = [];
-        for (const [l, n] of successors(cfg, st)) succ.push([l, n]);
+        succ = successors(cfg, st);
       } catch (e) {
-        if (!(e instanceof Violation)) throw new Error(`${(e as Error).message}\n    ${trace(h, "?").join("\n    ")}`);
+        if (!(e instanceof Violation)) throw new Error(`${(e as Error).message}\n    ${visited.trace(id, ["?"]).join("\n    ")}`);
         if (e.inv !== "I2" && e.inv !== "I4") label = "?";
-        return { states: parent.size, ms: Date.now() - t0, complete: false, violation: { inv: e.inv, msg: e.message, trace: trace(h, label) } };
+        return { states: visited.size, ms: Date.now() - t0, complete: false, violation: { inv: e.inv, msg: e.message, trace: visited.trace(id, [label]) } };
       }
-      for (const [l, n] of succ) {
-        const hn = hash64(canon(n));
-        if (parent.has(hn)) continue;
-        parent.set(hn, [h, l]);
-        next.push([hn, n]);
+      for (let j = 0; j < succ.length; j++) {
+        const [l, n] = succ[j]!;
+        hashSt(n);
+        const nid = visited.add(_h1, _h2, id, l);
+        if (nid === -1) continue;
+        next.push([nid, n]);
       }
     }
     frontier = next;
-    if ((globalThis as { process?: { env?: Record<string, string> } }).process?.env?.MODEL_DEPTHS) console.log(`  depth: ${next.length} new, ${parent.size} total`);
+    if ((globalThis as { process?: { env?: Record<string, string> } }).process?.env?.MODEL_DEPTHS) console.log(`  depth: ${next.length} new, ${visited.size} total`);
   }
-  return { states: parent.size, ms: Date.now() - t0, complete: true, violation: null };
+  return { states: visited.size, ms: Date.now() - t0, complete: true, violation: null };
 }
 
 // ------------------------------------------------------------------------------------------------ facets and seeds

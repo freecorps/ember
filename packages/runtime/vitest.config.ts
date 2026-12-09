@@ -1,6 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { configDefaults, defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../vitest.shared.mjs";
+import { weightedShardSequencer, workerdSourceResolve } from "../../vitest.shared.mjs";
 
 // The bucketed catalog's slice-2 test flag (catalog §13, W24) is a build-time constant of the `catalog` project only:
 // every other runtime test runs the build that ships (the flag off), never a Worker var or secret.
@@ -9,6 +9,26 @@ const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-reader
 // default layout only, D-73): the same kind of
 // build-time constant, of the `replicas` project only.
 const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replicated-pull-shard.test.ts", "test/replicated-pull.test.ts", "test/singleton-guard-pull.test.ts", "test/replicated-migrate.test.ts"];
+// Recorded CI durations (seconds, including cold-import cost) for balanced `--shard=i/n` packing.
+const RUNTIME_WEIGHTS: Record<string, number> = {
+  "test/queue-partitions.test.ts": 38,
+  "test/singleton-guard.test.ts": 28,
+  "test/rows-written.test.ts": 26,
+  "test/replicated-pull-shard.test.ts": 22,
+  "test/catalog-gate-buckets.test.ts": 22,
+  "test/singleton-guard-pull.test.ts": 11,
+  "test/replicated-publish-inert.test.ts": 9,
+  "test/replicated-migrate.test.ts": 9,
+  "test/scheduler.test.ts": 8,
+  "test/dedup-ring.test.ts": 7,
+  "test/directory-reader.test.ts": 7,
+  "test/ephemeral.test.ts": 7,
+  "test/directory-migrate.test.ts": 7,
+  "test/lease-batch.test.ts": 6,
+  "test/perf-counters.test.ts": 5,
+  "test/shared-cache.test.ts": 4,
+  "test/files.test.ts": 4,
+};
 
 export default defineConfig({
   ...workerdSourceResolve,
@@ -26,6 +46,7 @@ export default defineConfig({
     testTimeout: 20_000,
     hookTimeout: 20_000,
     fileParallelism: false,
+    sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 4) },
     projects: [
       { extends: true, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON] } },
       { extends: true, define: { __EMBER_DIR_TEST__: "true" }, test: { name: "catalog", include: CATALOG_FLAG_ON } },

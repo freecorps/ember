@@ -108,6 +108,34 @@ export const REPLICATED_MODEL_PATHS = [
   /^packages\/server\/src\/replica\.ts$/,
 ];
 
+/**
+ * The auth refresh model check (#217 b2, docs/design/auth-refresh.md §8; `bun run --cwd packages/auth test:model`)
+ * runs on its own paths (the model, its config, and the Worker-side refresh protocol files it describes).
+ */
+export const AUTH_REFRESH_MODEL_PATHS = [
+  /^packages\/auth\/test\/refresh-model\//,
+  /^packages\/auth\/vitest\.model\.config\.ts$/,
+  /^packages\/auth\/package\.json$/,
+  /^packages\/auth\/src\/refresh\//,
+  /^packages\/auth\/src\/worker\.ts$/,
+  /^packages\/auth\/src\/settings\.ts$/,
+  /^packages\/auth\/src\/keys\.ts$/,
+];
+
+/**
+ * The auth uniqueness-directory model check (#217 c2, docs/design/auth-sharding.md §5.4;
+ * `bun run --cwd packages/auth test:model:directory ci`) runs on its own paths (the models, the shared checker,
+ * and the sharded auth / reservation protocol files they describe).
+ */
+export const AUTH_DIRECTORY_MODEL_PATHS = [
+  /^packages\/auth\/test\/directory-model\//,
+  /^packages\/runtime\/test\/directory-model\/checker\.ts$/,
+  /^packages\/auth\/package\.json$/,
+  /^packages\/auth\/src\/directory\.ts$/,
+  /^packages\/auth\/src\/worker\.ts$/,
+  /^packages\/auth\/src\/adapter\.ts$/,
+];
+
 /** Workspaces that have dedicated CI jobs outside `rest`. */
 export const DEDICATED_TEST_PACKAGES = new Set([
   "@freecorps/ember-runtime",
@@ -188,6 +216,9 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_replicated_model: true,
     test_cli: true,
     test_auth: true,
+    test_auth_model: true,
+    test_auth_directory_model: true,
+    test_auth_models: true,
     test_e2ee: true,
     test_e2ee_example: true,
     test_browser: true,
@@ -212,6 +243,9 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_replicated_model: false,
       test_cli: false,
       test_auth: false,
+      test_auth_model: false,
+      test_auth_directory_model: false,
+      test_auth_models: false,
       test_e2ee: false,
       test_e2ee_example: false,
       test_browser: false,
@@ -250,6 +284,9 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_replicated_model: false,
       test_cli: false,
       test_auth: false,
+      test_auth_model: false,
+      test_auth_directory_model: false,
+      test_auth_models: false,
       test_e2ee: false,
       test_e2ee_example: false,
       test_browser: false,
@@ -300,6 +337,8 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const browserAffected = BROWSER_PACKAGES.filter(has);
   const model = normalized.some((f) => MODEL_PATHS.some((re) => re.test(f)));
   const replicatedModel = normalized.some((f) => REPLICATED_MODEL_PATHS.some((re) => re.test(f)));
+  const authModel = normalized.some((f) => AUTH_REFRESH_MODEL_PATHS.some((re) => re.test(f)));
+  const authDirectoryModel = normalized.some((f) => AUTH_DIRECTORY_MODEL_PATHS.some((re) => re.test(f)));
   const restAffected = packages
     .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && tested.has(p.name))
     .map((p) => p.name);
@@ -314,6 +353,9 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_replicated_model: replicatedModel,
     test_cli: has("@freecorps/ember-cli"),
     test_auth: has("@freecorps/ember-auth"),
+    test_auth_model: authModel,
+    test_auth_directory_model: authDirectoryModel,
+    test_auth_models: authModel || authDirectoryModel,
     test_e2ee: has("@freecorps/ember-e2ee"),
     test_e2ee_example: has("@freecorps/ember-example-e2ee"),
     test_browser: browserAffected.length > 0,
@@ -370,6 +412,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     test_replicated_model: String(result.test_replicated_model),
     test_cli: String(result.test_cli),
     test_auth: String(result.test_auth),
+    test_auth_model: String(result.test_auth_model),
+    test_auth_directory_model: String(result.test_auth_directory_model),
+    test_auth_models: String(result.test_auth_models),
     test_e2ee: String(result.test_e2ee),
     test_e2ee_example: String(result.test_e2ee_example),
     test_browser: String(result.test_browser),
