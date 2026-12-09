@@ -1005,7 +1005,7 @@ const MIGRATION_STATUS: Record<string, number> = { bad_request: 400, directory_b
 async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<Response> {
   const usage = "body must be { start: true, n, incarnation }, { copy: true, n, incarnation, after, end?, done? }, { open: true, incarnation, maxRowid, keepLegacy? }, { abort: true, incarnation, n, from? } or { dropLegacy: true }";
   const text = await readLimitedText(request, 4096);
-  type Body = { start?: unknown; copy?: unknown; open?: unknown; abort?: unknown; dropLegacy?: unknown; from?: unknown; n?: unknown; incarnation?: unknown; after?: unknown; end?: unknown; done?: unknown; maxRowid?: unknown; keepLegacy?: unknown };
+  type Body = { start?: unknown; copy?: unknown; open?: unknown; abort?: unknown; dropLegacy?: unknown; from?: unknown; n?: unknown; incarnation?: unknown; after?: unknown; end?: unknown; done?: unknown; maxRowid?: unknown; keepLegacy?: unknown; cli?: unknown };
   let b: Body | null = null;
   try {
     b = text === null ? null : (parse(text) as Body | null);
@@ -1017,6 +1017,7 @@ async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<R
   if (b.open === true || b.abort === true || b.dropLegacy === true) {
     if (b.open === true && (typeof b.incarnation !== "string" || !Number.isSafeInteger(b.maxRowid) || (b.keepLegacy !== undefined && typeof b.keepLegacy !== "boolean"))) return deps.error(400, "bad_request", usage);
     if (b.abort === true && (typeof b.incarnation !== "string" || !Number.isSafeInteger(b.n) || (b.from !== undefined && !Number.isSafeInteger(b.from)))) return deps.error(400, "bad_request", usage);
+    if (b.open === true && !migrateCliOk(b.cli)) return deps.error(409, "cli_too_old", MIGRATE_CLI_MESSAGE);
     const gm = deps.stub(REPLICATED_SOURCE);
     const what = b.open === true ? "open" : b.abort === true ? "abort" : "drop the legacy table";
     let r: OpenAnswer | Awaited<ReturnType<LegacyCatalog["abort"]>> | ReturnType<LegacyCatalog["dropLegacy"]>;
@@ -1033,6 +1034,7 @@ async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<R
   const int = (v: unknown) => v === undefined || Number.isSafeInteger(v);
   if (!Number.isSafeInteger(b.n) || typeof b.incarnation !== "string") return deps.error(400, "bad_request", usage);
   if (b.copy === true && !(Number.isSafeInteger(b.after) && int(b.end) && int(b.done))) return deps.error(400, "bad_request", usage);
+  if (b.start === true && !migrateCliOk(b.cli)) return deps.error(409, "cli_too_old", MIGRATE_CLI_MESSAGE);
   const gm = deps.stub(REPLICATED_SOURCE);
   let r: StartAnswer | CopyAnswer;
   try {
@@ -1047,6 +1049,16 @@ async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<R
   if (!r.ok) return deps.error(r.code === "bad_request" ? 400 : r.code === "directory_busy" ? 409 : 503, r.code, r.message);
   return deps.json(r);
 }
+
+/**
+ * `migrate`'s `start` and `open` carry `cli`, the admin API level the CLI was built for (review B on #379, nm4): a CLI
+ * from before slice 6b′ (level 32) sends none, and would miss a root reset's lossy finish (H8) and the mismatch's
+ * refusal, so this runtime refuses it before anything starts or opens (409 `cli_too_old`). `copy` and `abort` stay
+ * open to it: an older CLI can still abort the run it holds.
+ */
+const MIGRATE_CLI_MIN = 32;
+const MIGRATE_CLI_MESSAGE = `this runtime's shard catalog migration needs an ember CLI from admin API level ${MIGRATE_CLI_MIN} on (@freecorps/ember-cli with slice 6b′): an older one would miss a root reset's lossy finish and the mismatch's refusal; upgrade the CLI and run migrate again (an older CLI can still --abort)`;
+const migrateCliOk = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= MIGRATE_CLI_MIN;
 
 /** The HTTP status of a loss call's refusal reason (§4.4). */
 const LOSS_STATUS: Record<string, [number, string]> = {
@@ -1164,7 +1176,12 @@ async function occupancyCheck(from: number, end: number, n: number, deps: AdminD
     } catch (e) {
       return deps.error(503, "directory_unavailable", `the directory root could not be cross-checked: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
     }
-    if (!r.ok) return deps.error(503, "directory_unavailable", `the directory root could not be cross-checked: ${r.code} (${r.reason}) ${r.message}; retry`);
+    if (!r.ok) {
+      // A mismatch (§4.5) lasts until an operator corrects the secret or the registry: 409, never "retry" (Mira on #379).
+      if (r.reason === "mismatch") return deps.error(409, "directory_mismatch", r.message);
+      if (r.reason === "pending") return deps.error(503, "directory_pending", r.message);
+      return deps.error(503, "directory_unavailable", `the directory root could not be cross-checked: ${r.code} (${r.reason}) ${r.message}; retry`);
+    }
     missing = r.missing;
   }
   return deps.json({ ok: true, n, check: "occupancy", missing, errors, next: end < n ? end : null });

@@ -246,14 +246,14 @@ describe("`start` (§9.1 step 2)", () => {
 
   it("through global:main and the admin endpoint: the lossy decision and the root's record; global:main writes only the root's identity", async () => {
     expect(await gm().dirStart(START)).toEqual({ ok: true, lossy: expect.any(Boolean), record: REC });
-    const res = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, ...START }) });
+    const res = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, cli: 32, ...START }) });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, lossy: expect.any(Boolean), record: REC });
     // Another layout than the root's is refused (I7): bad_request.
-    const other = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, n: N, incarnation: "another" }) });
+    const other = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, cli: 32, n: N, incarnation: "another" }) });
     expect(other.status).toBe(400);
     expect(await other.json()).toMatchObject({ ok: false, error: { code: "bad_request" } });
-    for (const body of [{ start: true, n: N }, { start: true, copy: true, ...START }, { start: false, ...START }]) {
+    for (const body of [{ start: true, cli: 32, n: N }, { start: true, cli: 32, copy: true, ...START }, { start: false, ...START }]) {
       expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify(body) })).status, JSON.stringify(body)).toBe(400);
     }
     // global:main remembers the identity of the root that answered (§4.5 rule 1, slice 6b′), and nothing else.

@@ -231,7 +231,7 @@ describe("a global environment's root wiped (always-on item 1: a reset sets rest
 describe("`migrate` is served by the build that ships (slice 6b′: `migrate` becomes available)", () => {
   // Last in the file: `start` adopts the layout (closed), which the rest of the file must not see.
   it("POST /shards/migration `start` runs without the flag: the root adopts the layout, closed, and answers decided", async () => {
-    const res = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, n: N, incarnation: "inc-shipped" }) });
+    const res = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, cli: 32, n: N, incarnation: "inc-shipped" }) });
     expect(res.status, await res.clone().text()).toBe(200);
     expect(await res.json()).toEqual({ ok: true, lossy: expect.any(Boolean), record: { layout: "buckets", n: N, incarnation: "inc-shipped" } });
     expect(await root().dirRootStatus()).toMatchObject({ ok: true, root: "decided", record: { layout: "buckets", n: N, incarnation: "inc-shipped" } });

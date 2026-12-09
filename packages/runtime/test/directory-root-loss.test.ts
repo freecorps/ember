@@ -327,7 +327,7 @@ describe("H8: a root reset between `start` and `open` (Opus review A on #379, M1
     const mirrored = await call("/api/_ember/shards/losses", { method: "POST", body: JSON.stringify({ record: { loss: 2, cause: `flip:${REC.incarnation}`, kind: "legacy", scope: "all", gen: null, at: 5 } }) });
     expect(mirrored.status).toBe(200);
     const { maxRowid } = (await migration()) as unknown as { maxRowid: number };
-    const opened = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ open: true, incarnation: REC.incarnation, maxRowid }) });
+    const opened = await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ open: true, cli: 32, incarnation: REC.incarnation, maxRowid }) });
     expect(opened.status, await opened.clone().text()).toBe(200);
     expect(await opened.json()).toMatchObject({ ok: true, lossy: true });
     const m = await migration();

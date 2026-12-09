@@ -23,7 +23,7 @@ describe.skipIf(env.RUN_LONG !== "1")("U2: migrate's copy rate and pause on loca
         for (let k = at; k < Math.min(ROWS, at + 20_000); k++) state.storage.sql.exec("INSERT INTO _ember_shard_directory (shard, kind, key, registered_at) VALUES (?, ?, ?, ?)", `org:${k.toString(36)}x${k}`, "org", `${k.toString(36)}x${k}`, 1_700_000_000_000 + k);
       });
     }
-    expect((await post({ start: true, n: N, incarnation: INC })).ok).toBe(true);
+    expect((await post({ start: true, cli: 32, n: N, incarnation: INC })).ok).toBe(true);
     dirTest.layout = `buckets:${N}:${INC}`; // the secret's deploy: the pause starts here
     const paused = Date.now();
     let at: Record<string, number> | null = { after: 0 };
@@ -48,7 +48,7 @@ describe.skipIf(env.RUN_LONG !== "1")("U2: migrate's copy rate and pause on loca
     expect(b).toBe(l);
     const verified = Date.now();
     const maxRowid = ((await (await call("/api/_ember/shards/migration")).json()) as { maxRowid: number }).maxRowid;
-    expect((await post({ open: true, incarnation: INC, maxRowid })).ok).toBe(true);
+    expect((await post({ open: true, cli: 32, incarnation: INC, maxRowid })).ok).toBe(true);
     const opened = Date.now();
     delete dirTest.layout;
     const copyS = (copied - paused) / 1000;
