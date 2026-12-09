@@ -546,7 +546,7 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
  * The directory conditions of the guard's single rule (catalog §6.3), as unchecked entries (each makes the guard not
  * complete): `GET /shards/migration` unreadable after its retries; in the `buckets` layout, a root that did not answer
  * as decided, a pending root-reset loss, the occupancy cross-check finding a pair the root lacked or not running
- * (`shards-occupancy-check`: bucketed environments before slice 6b′ are experimental), a quarantined name, or a pinned
+ * (`shards-occupancy-cross-check`: bucketed environments before slice 6b′ are experimental), a quarantined name, or a pinned
  * version without bucket support. In the `global` layout the root's fields are advisory
  * (X-m1): an unreachable root is a note, never a gap. A runtime without the endpoint is in the `global` layout with no
  * root (W3).
@@ -569,9 +569,10 @@ async function catalogGaps(o: PreflightOptions, support: { features?: string[]; 
     if (s.root === "unknown") log("  note: e2ee deploy guard: directory root unreachable: restore records not checked");
   } else {
     if (s.root !== "decided") out.push({ shard: "*", error: `the directory root answered "${s.root}", not decided` });
+    else if (s.rootLayout === false) out.push({ shard: "*", error: "the directory root holds no layout (it lost it): the catalog may miss shards" });
     if (s.losses?.pending?.length) out.push({ shard: "*", error: `a root-reset loss is pending (${s.losses.pending.join(", ")}): the catalog may miss shards` });
     // §4.5 V1: a bucket row hidden by a lost occupancy row; the check inserts what it finds, so a re-run can be complete.
-    if (!(support.features ?? []).includes(OCCUPANCY_CHECK_FEATURE)) out.push({ shard: "*", error: "this runtime cannot cross-check the bucketed catalog's occupancy (shards-occupancy-check): a bucketed environment is not checked complete before it" });
+    if (!(support.features ?? []).includes(OCCUPANCY_CHECK_FEATURE)) out.push({ shard: "*", error: "this runtime cannot cross-check the bucketed catalog's occupancy (shards-occupancy-cross-check): a bucketed environment is not checked complete before it" });
     else {
       try {
         const c = await occupancyCheck(t);

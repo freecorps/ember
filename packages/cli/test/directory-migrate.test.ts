@@ -100,7 +100,7 @@ function runtime(legacy: string[]) {
       return answer("losses:ack", { ok: true, since: l.since, acked: l.acked });
     }
     // A level-32 runtime (slice 6b′): the scrub's occupancy cross-check, here with nothing missing (not counted in calls).
-    if (url.pathname === "/api/_ember/capabilities") return Response.json({ ok: true, level: 32, features: ["shards-occupancy-check"] });
+    if (url.pathname === "/api/_ember/capabilities") return Response.json({ ok: true, level: 32, features: ["shards-occupancy-cross-check"] });
     if (url.pathname === "/api/_ember/shards/buckets" && url.searchParams.get("check") === "occupancy") return Response.json({ ok: true, n: s.rootRecord?.n ?? 0, check: "occupancy", missing: [], errors: [], next: null });
     if (url.pathname !== "/api/_ember/shards/migration") throw new Error(`unexpected ${url.pathname}`);
     if (init?.method !== "POST") {
@@ -300,7 +300,7 @@ describe("migrate, start to finish (§9.1)", () => {
     expect([...w.rt.s.buckets.keys()].sort()).toEqual(["org:a", "org:b", "org:late1", "org:late2"]);
   });
 
-  it("a verify mismatch refuses open; a reset root (another dir_do_id) refuses open; both leave the root closed", async () => {
+  it("a verify mismatch refuses open; an occupancy gap refuses open; both leave the root closed", async () => {
     const w = await setup({ legacy: ["org:a", "org:b"] });
     const real = w.rt.fetchImpl;
     let drop = true;
@@ -315,10 +315,35 @@ describe("migrate, start to finish (§9.1)", () => {
     w.rt.s.unoccupied = ["org@3"];
     await expect(w.run()).rejects.toThrow(/occupancy misses 1 group\(s\) the buckets hold \(org@3\)/);
     expect(w.rt.s.state).toBe("closed");
-    w.rt.s.unoccupied = [];
-    w.rt.s.dirDoId = "root-2";
-    await expect(w.run()).rejects.toThrow(/identity changed since start/);
-    expect(w.rt.s.state).toBe("closed");
+  });
+
+  it("H8 (Opus review A, M1): a root reset after start (another dir_do_id, re-adopted open, a registration since) finishes lossy: the flip: loss recorded and mirrored before open, the tail copied, no count comparison", async () => {
+    const w = await setup({ legacy: ["org:a", "org:b"] });
+    const real = w.rt.fetchImpl;
+    let reset = false;
+    w.deps.admin.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (!reset && new URL(String(input)).searchParams.get("side") === "legacy") {
+        // The root's storage is reset: it re-adopts the layout open (its own root-reset loss aside), its buckets accept a
+        // registration, and an old-code global:main writes one more legacy row.
+        reset = true;
+        w.rt.s.dirDoId = "root-2";
+        w.rt.s.state = "open";
+        w.rt.s.buckets.set("org:since", 9_999);
+        w.rt.s.unoccupied = ["org@3"];
+        w.rt.s.write("org:tail");
+      }
+      return real(input, init);
+    }) as typeof fetch;
+    await w.run();
+    const rec = (await w.record())!;
+    expect(rec).toMatchObject({ step: "done", lossy: true, rootDoId: "root-1", rootReset: "root-2", loss: 1, verified: { count: 3 } });
+    expect([...w.rt.s.buckets.keys()].sort()).toEqual(["org:a", "org:b", "org:since", "org:tail"]);
+    expect(await w.reg.exec("SELECT loss, cause, kind FROM dir_losses")).toEqual([{ loss: 1, cause: `flip:${rec.incarnation}`, kind: "legacy" }]);
+    expect(w.rt.s.losses).toMatchObject({ since: 1, acked: 0, rows: [{ loss: 1, cause: `flip:${rec.incarnation}` }] });
+    // Recorded and mirrored before the open that makes the catalog readable (§4.4).
+    expect(w.rt.s.calls.lastIndexOf("losses:record")).toBeLessThan(w.rt.s.calls.indexOf("open"));
+    expect(w.rt.s.marker).toBe(true);
+    expect(w.log.some((l) => /storage was reset since start \(identity root-2, recorded root-1\)/.test(l))).toBe(true);
   });
 
   it("lossy: one `legacy` loss (cause flip:<incarnation>) recorded at open, once, and dir_loss_since raised", async () => {

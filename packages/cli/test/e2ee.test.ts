@@ -476,7 +476,7 @@ describe("ember e2ee", () => {
       // Slice 6b′: a pending root-reset loss, and the occupancy cross-check finding a pair or not running (V1).
       [{ layout: "buckets", losses: { ...none, pending: ["root-reset:r1"] }, quarantined: 0 }, "a root-reset loss is pending (root-reset:r1)", null],
       [{ layout: "buckets", losses: none, quarantined: 0, occupancy: { missing: ["org@3"], errors: [] } }, "the occupancy cross-check found 1 group(s) the directory root did not list (org@3)", null],
-      [{ layout: "buckets", losses: none, quarantined: 0, occupancy: { error: "this runtime does not serve shards-occupancy-check (admin API level 32)" } }, "the occupancy cross-check did not run (this runtime does not serve", null],
+      [{ layout: "buckets", losses: none, quarantined: 0, occupancy: { error: "this runtime does not serve shards-occupancy-cross-check (admin API level 32)" } }, "the occupancy cross-check did not run (this runtime does not serve", null],
       [null, "the shard directory's losses could not be read (root down)", null],
     ] as const) {
       runtimeCatalog = catalog ? [...catalog] : ["org:a", "org:b"];

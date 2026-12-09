@@ -32,6 +32,8 @@ export interface MigrationStatus {
   restoresLost?: boolean;
   /** Level 32: the layouts a reset root could re-adopt disagree, and the root refuses every call (§4.5). */
   mismatch?: string;
+  /** Level 32: false when a decided root holds no layout in a bucketed environment (it lost it, §4.5 m2). */
+  rootLayout?: false;
   note?: string;
 }
 
@@ -89,6 +91,7 @@ function migrationStatusOf(raw: Answer): MigrationStatus {
     ...(typeof raw.keepLegacy === "boolean" ? { keepLegacy: raw.keepLegacy } : {}),
     ...(typeof raw.restoresLost === "boolean" ? { restoresLost: raw.restoresLost } : {}),
     ...(isText(raw.mismatch) ? { mismatch: raw.mismatch } : {}),
+    ...(raw.rootLayout === false ? { rootLayout: false as const } : {}),
     ...(isText(raw.note) ? { note: raw.note } : {}),
   };
 }
@@ -134,12 +137,16 @@ export function formatDirectoryStatus(s: MigrationStatus | null): string {
   }
   if (s.restoresLost) lines.push("restores    a reset of the directory root lost its restore records: a later `migrate` starts lossy");
   if (s.mismatch) lines.push(`MISMATCH    ${s.mismatch}`);
+  if (s.rootLayout === false) lines.push("NO LAYOUT   the directory root lost its layout: the first bucket that remembers the older root re-adopts it (catalog §4.5)");
   if (s.note) lines.push(`note        ${s.note}`);
   return lines.join("\n");
 }
 
-/** Level 32: the occupancy cross-check (§4.5, V1). */
-export const OCCUPANCY_CHECK_FEATURE = "shards-occupancy-check";
+/**
+ * Level 32: the occupancy cross-check (§4.5, V1). Not `shards-occupancy-check`, the name the 4b2′–6a′ guards read as
+ * already checked: a runtime advertising only that one (none ships) is a gap here, and those CLIs keep theirs.
+ */
+export const OCCUPANCY_CHECK_FEATURE = "shards-occupancy-cross-check";
 
 /**
  * The occupancy cross-check over every bucket (catalog §4.5 "Cross-check on admin paths", V1): `GET

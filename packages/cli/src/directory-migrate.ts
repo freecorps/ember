@@ -37,6 +37,11 @@ export interface MigrateRecord {
   /** The version deployed before the run (`--abort` deploys it again). */
   previousVersion?: string;
   rootDoId?: string;
+  /**
+   * H8: the root's identity a verify found instead of `rootDoId` (its storage was reset after `start`, so it re-adopted
+   * the layout `open` and records its own root-reset loss). The run then finishes lossy (catalog §9.1 step 6).
+   */
+  rootReset?: string;
   lossy?: boolean;
   cursor?: { after: number; end?: number; done?: number } | null;
   copied?: number;
@@ -322,7 +327,8 @@ async function sumSide(admin: AdminTarget, side: "legacy" | "buckets"): Promise<
 }
 
 /** Step 6: both sides' `{ count, DocSetHash }`, the tail when `max(rowid)` moved, the root's identity and state (H8). */
-async function verify(deps: MigrateDeps, rec: MigrateRecord, o: MigrateOptions, save: (p: Partial<MigrateRecord>) => Promise<MigrateRecord>): Promise<void> {
+async function verify(deps: MigrateDeps, recIn: MigrateRecord, o: MigrateOptions, save: (p: Partial<MigrateRecord>) => Promise<MigrateRecord>): Promise<void> {
+  let rec = recIn;
   const where = `${deps.project}/${deps.env}`;
   const legacy = await sumSide(deps.admin, "legacy");
   const maxRowid = legacy.first.maxRowid ?? 0;
@@ -332,10 +338,21 @@ async function verify(deps: MigrateDeps, rec: MigrateRecord, o: MigrateOptions, 
     return;
   }
   const buckets = await sumSide(deps.admin, "buckets");
-  if (buckets.first.dirDoId !== rec.rootDoId) throw new MigrateError(`${where}: the directory root's identity changed since start (${String(buckets.first.dirDoId)}, recorded ${String(rec.rootDoId)}): its storage was reset and lost the closed state. Run migrate --abort --yes, then migrate again`);
-  if (buckets.first.state !== "closed") throw new MigrateError(`${where}: the directory root is not closed (${String(buckets.first.state)}); run migrate --abort --yes, then migrate again`);
-  if (buckets.unoccupied.length) throw new MigrateError(`${where}: the directory root's occupancy misses ${buckets.unoccupied.length} group(s) the buckets hold (${buckets.unoccupied.slice(0, 10).join(", ")}): the reader would skip them after open. Nothing was opened; run migrate --abort --yes, then migrate again`);
-  if (buckets.count !== legacy.count || buckets.sum !== legacy.sum) {
+  const id = buckets.first.dirDoId;
+  if (typeof id !== "string" || !id) throw new MigrateError(`${where}: the directory root reported no identity; re-run`);
+  if (id !== rec.rootDoId && id !== rec.rootReset) {
+    // H8 (§9.1 step 6): the root's storage was reset after `start`. It re-adopted the layout `open` (so `--abort` is
+    // refused, and its buckets may already hold registrations a wipe would lose) and records its own root-reset loss:
+    // the run finishes lossy. The `flip:` loss is recorded and mirrored before `open`, the tail copied (the copy is
+    // idempotent and never overwrites a registration), and the counts are not compared (registrations since the reset
+    // make them differ by design).
+    deps.log(`  the directory root's storage was reset since start (identity ${id}, recorded ${String(rec.rootDoId)}): it re-adopted the layout open; the migration finishes lossy (flip:${rec.incarnation})`);
+    rec = await save({ lossy: true, rootReset: id });
+  }
+  const reset = rec.rootReset !== undefined;
+  if (!reset && buckets.first.state !== "closed") throw new MigrateError(`${where}: the directory root is not closed (${String(buckets.first.state)}); run migrate --abort --yes, then migrate again`);
+  if (!reset && buckets.unoccupied.length) throw new MigrateError(`${where}: the directory root's occupancy misses ${buckets.unoccupied.length} group(s) the buckets hold (${buckets.unoccupied.slice(0, 10).join(", ")}): the reader would skip them after open. Nothing was opened; run migrate --abort --yes, then migrate again`);
+  if (!reset && (buckets.count !== legacy.count || buckets.sum !== legacy.sum)) {
     throw new MigrateError(`${where}: verify failed: the legacy table holds ${legacy.count} row(s) (DocSetHash ${legacy.sum}), the buckets ${buckets.count} (DocSetHash ${buckets.sum}). Nothing was opened; re-run migrate (the copy is idempotent), or --abort`);
   }
   const q = rec.quarantined ?? [];

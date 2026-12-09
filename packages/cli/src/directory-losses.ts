@@ -526,6 +526,7 @@ export async function scrubFacts(exec: RegistryExec, project: string, env: strin
   if (!Array.isArray(q)) throw new LossError("the registry's quarantine list (dir_migrate.quarantined) is not a list");
   const status = await directoryStatus(admin);
   if (status?.mismatch) throw new LossError(`the directory root refuses every call: ${status.mismatch}`);
+  if (status?.rootLayout === false) throw new LossError("the directory root holds no layout (it lost it): its losses cannot be read");
   if (!status || status.layout !== "buckets" || status.root !== "decided") throw new LossError(`the directory root answered ${status ? `"${status.root}"` : "nothing"}: its losses cannot be read`);
   const losses = mergeLosses(await registryLosses(exec, project, env, d.incarnation), status.losses);
   if (rec?.lossy === true && !losses.rows.some((r) => r.cause === `flip:${d.incarnation}`)) {
@@ -545,11 +546,11 @@ export async function registryQuarantine(exec: RegistryExec, project: string, en
 /** The occupancy cross-check's outcome for a reader that needs completeness (§4.5, V1); `error`: it could not run. */
 export type OccupancyFinding = { missing: string[]; errors: string[] } | { error: string };
 
-/** Runs the occupancy cross-check (level 32); a runtime without `shards-occupancy-check` cannot show completeness. */
+/** Runs the occupancy cross-check (level 32); a runtime without `shards-occupancy-cross-check` cannot show completeness. */
 async function occupancyFinding(admin: AdminTarget): Promise<OccupancyFinding> {
   try {
     const f = ((await adminRequest(admin, "GET", "/api/_ember/capabilities")) as { features?: unknown }).features;
-    if (!Array.isArray(f) || !f.includes(OCCUPANCY_CHECK_FEATURE)) return { error: "this runtime does not serve shards-occupancy-check (admin API level 32)" };
+    if (!Array.isArray(f) || !f.includes(OCCUPANCY_CHECK_FEATURE)) return { error: "this runtime does not serve shards-occupancy-cross-check (admin API level 32)" };
     return await occupancyCheck(admin);
   } catch (e) {
     return { error: (e as Error).message };

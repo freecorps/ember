@@ -139,8 +139,8 @@ describe("wholeCatalog", () => {
 describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => {
   const S1 = "1".repeat(64);
   const S2 = "2".repeat(64);
-  type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending"; mismatch?: string };
-  /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-check`), `protocol` in capabilities. */
+  type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending"; mismatch?: string; rootLayout?: false };
+  /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-cross-check`), `protocol` in capabilities. */
   function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[]; pending?: string[] } | null; registry?: { since: number; acked: number; quarantined?: string[] }; occupancy?: { missing: unknown[]; errors: unknown[] } | "down" }) {
     const seen: string[] = [];
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -179,7 +179,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     const run = () => e2eeDeployGuard({ url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: fetchImpl, log: (l) => lines.push(l), catalog: async () => ["org:a"], directory: true, sleep: async () => {}, ...(o.registry ? { registryLosses: async () => o.registry! } : {}) });
     return { run, seen, lines };
   }
-  const BUCKETS_OK = { status: { layout: "buckets", root: "decided" } as Status, extra: ["shards-occupancy-check"] };
+  const BUCKETS_OK = { status: { layout: "buckets", root: "decided" } as Status, extra: ["shards-occupancy-cross-check"] };
 
   it("global layout: the root's fields are advisory (an unreachable root is a note); the stream is read with kinds=all", async () => {
     const g = guarded({ status: { layout: "global", root: "unknown" } });
@@ -197,7 +197,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     expect((await guarded(BUCKETS_OK).run())).toMatchObject({ unchecked: [], complete: true });
     const noCheck = await guarded({ ...BUCKETS_OK, extra: [] }).run();
     expect(noCheck.complete).toBe(false);
-    expect(noCheck.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/shards-occupancy-check/) }]);
+    expect(noCheck.unchecked).toEqual([{ shard: "*", error: expect.stringMatching(/shards-occupancy-cross-check/) }]);
     for (const root of ["unknown", "pending", "none"] as const) {
       const r = await guarded({ ...BUCKETS_OK, status: { ...BUCKETS_OK.status, root } }).run();
       expect(r.complete).toBe(false);
@@ -218,7 +218,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     const down = await guarded({ ...BUCKETS_OK, occupancy: "down" }).run();
     expect(down).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: expect.stringMatching(/^the occupancy cross-check could not run \(/) }] });
     // A global environment never runs it.
-    const g = guarded({ status: { layout: "global", root: "decided" }, extra: ["shards-occupancy-check"], occupancy: "down" });
+    const g = guarded({ status: { layout: "global", root: "decided" }, extra: ["shards-occupancy-cross-check"], occupancy: "down" });
     expect(await g.run()).toMatchObject({ unchecked: [], complete: true });
     expect(g.seen.some((p) => p.includes("check=occupancy"))).toBe(false);
   });
@@ -234,6 +234,19 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     // A runtime that reported such a root as `global` (#379's first head) still fails the guard.
     const global = await guarded({ status: { layout: "global", root: "decided", mismatch: m } }).run();
     expect(global).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: `the directory root refuses every call: ${m}` }] });
+  });
+
+  it("the cross-check's feature is `shards-occupancy-cross-check` (Opus review A, M2): a runtime advertising only the name older guards read as checked is a gap, never assumed", async () => {
+    const old = guarded({ ...BUCKETS_OK, extra: ["shards-occupancy-check"] });
+    const r = await old.run();
+    expect(r).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: expect.stringMatching(/cannot cross-check .*shards-occupancy-cross-check/) }] });
+    expect(old.seen.some((p) => p.includes("check=occupancy"))).toBe(false);
+  });
+
+  it("a decided root that lost its layout in a bucketed environment (B1, `rootLayout: false`) is a gap", async () => {
+    const r = await guarded({ ...BUCKETS_OK, status: { layout: "buckets", root: "decided", rootLayout: false }, occupancy: "down" }).run();
+    expect(r.complete).toBe(false);
+    expect(r.unchecked).toContainEqual({ shard: "*", error: "the directory root holds no layout (it lost it): the catalog may miss shards" });
   });
 
   it("a pending root-reset loss and a quarantined name (§6.3, slice 6b′) are gaps", async () => {
