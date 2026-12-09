@@ -41,7 +41,7 @@ import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { OWN_ALARM } from "./own-alarm.ts";
-import { apiShard, AUTH_NOT_ROUTABLE, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf } from "./routing.ts";
+import { apiShard, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf } from "./routing.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -126,7 +126,7 @@ export function emberAuthLazy(
   // Routed as `emberAuth` routes them (`worker.ts`): per-user admin by the user id's tag, `api()` by `apiShard`, and
   // what needs every shard refused at N > 1 until its slice.
   const ownerShard = (id: unknown): number => (layout ? shardOf(id, layout.n) : 0);
-  const apiShardOf = (input: AuthApiInput): number | null => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
+  const apiShardOf = (input: AuthApiInput): number => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
   const wholeTier = (what: string, slice: string): void => {
     if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
   };
@@ -384,9 +384,7 @@ export function emberAuthLazy(
     verifyRequestDetailed: async (request, o) => (await getVerifier()).verifyRequestDetailed(request, o),
     stub: (env = getEnv()) => rawStubOf(env),
     async api(endpoint, input, env = getEnv()) {
-      const shard = apiShardOf(input ?? {});
-      if (shard === null) return { ok: false, error: { status: 500, code: AUTH_NOT_ROUTABLE, message: `${AUTH_NOT_ROUTABLE}: api ${endpoint} names rows of two Auth shards (a remote write, #217 c3a)` } };
-      return stubOf(env, shard).api(endpoint, input);
+      return stubOf(env, apiShardOf(input ?? {})).api(endpoint, input);
     },
     async rotateKeysOnce(env, rotationId) {
       wholeTier("key rotation", "c6");
