@@ -6,7 +6,10 @@
  *   token is a session token, never an API key);
  * - a misrouted request is refused (`AuthMisrouted`): another index named by the Worker, a session lookup for another
  *   shard's token, an object that is none of the shards;
- * - the flag off gives today's DDL, and N > 1 adds only c2's directory (c1 changes none);
+ * - the flag off gives today's DDL, and N > 1 adds only c2's directory (c1 changes none). The flag at N = 1 is compared
+ *   with the base config (`AUTH_NOSYNC`, the same config). N > 1 is compared with its own config with the flag off
+ *   (`AUTH_SHARDS_OFF`): that config adds organization teams (review B-6 on #381), whose tables and session column the
+ *   base config has not, so only the same config with sharding off isolates what the flag adds;
  * - every shard's RPCs are counted per operation under `auth`, with the location hint on every shard's stub;
  * - per-user admin RPCs and server-side `api()` route by the owner's tag, a shard refuses another shard's user, and
  *   what needs every shard is refused at N > 1 until c6 (review A F1);
