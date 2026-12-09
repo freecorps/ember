@@ -3302,6 +3302,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.eph.drop(sid);
     // A shard refused by RuntimeSchemaTooNew rebuilt no subscription: nothing of this socket is in `_ember_subs`.
     if (!this.runtimeAhead && hadRows) this.driver.exec("DELETE FROM _ember_subs WHERE sock = ?", sid);
+    // D-55: the last live subscription to replicated data gone (closed, broken or cut by the server), the pull alarm
+    // goes with it (review A6).
+    if (REPLICAS_TEST_FLAG && this.pullerMemo) this.armAlarm();
   }
 
   /**
@@ -5531,8 +5534,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const att = ws.deserializeAttachment() as Attachment | null;
     if (DIR_TEST_FLAG && att?.sid) this.dropHeld(ws, att.sid);
     if (att?.sid) this.dropSocket(att.sid);
-    // D-55: the last live subscription to replicated data gone, the pull alarm goes with it.
-    if (REPLICAS_TEST_FLAG && this.pullerMemo) this.armAlarm();
     this.outbox.delete(ws);
     this.unflushed.delete(ws);
     this.zsending.delete(ws);

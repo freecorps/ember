@@ -376,9 +376,9 @@ describe("targets pull under the test flag", () => {
     await c.waitFor(is("snap", (m) => m.qid === 1));
     const armed = async () =>
       runInDurableObject(stub(t), async (i: Shard, s) => {
-        const self = i as unknown as { pullerMemo: Puller; pullLive(p: Puller): boolean };
+        const self = i as unknown as { pullerMemo: Puller; pullLive(p: Puller): boolean; alarmStats: { alarmArms: number } };
         const live = self.pullLive(self.pullerMemo);
-        return { live, pullAt: self.pullerMemo.alarmAt(live), checkedAt: self.pullerMemo.checkedAt, alarm: await s.storage.getAlarm() };
+        return { live, pullAt: self.pullerMemo.alarmAt(live), checkedAt: self.pullerMemo.checkedAt, alarm: await s.storage.getAlarm(), arms: self.alarmStats.alarmArms };
       });
     c.send({ t: "sub", qid: 3, fn: "t:view", args: {} });
     await c.waitFor(is("snap", (m) => m.qid === 3));
@@ -407,8 +407,36 @@ describe("targets pull under the test flag", () => {
     const b = await armed();
     expect(b.live).toBe(false);
     expect(b.pullAt).toBeNull();
+    // The shard's other candidates (maintenance) remain: the alarm without a live pull, the baseline below.
     expect(b.alarm).not.toBe(b.checkedAt! + STALENESS_MS);
+    // Live again: armed (the pull's time, capped at MAX_ALARM_AHEAD_MS of real time, the pull clock being a day ahead).
+    c.send({ t: "sub", qid: 4, fn: "t:rates", args: {} });
+    await c.waitFor(is("snap", (m) => m.qid === 4));
+    const again = await armed();
+    expect(again.pullAt).toBe(again.checkedAt! + STALENESS_MS);
+    expect(again.alarm).not.toBeNull();
+    // The client closes (webSocketClose): the drop re-arms, the pull's candidate is gone, the alarm is the baseline.
+    // (The pull clock runs a day ahead, so the pull's own time never wins over the real-time candidates here.)
+    const beforeClose = again.arms;
     c.close();
+    for (let i = 0; i < 600 && (await armed()).live; i++) await sleep(10);
+    const closed = await armed();
+    expect(closed).toMatchObject({ live: false, pullAt: null, alarm: b.alarm });
+    expect(closed.arms).toBeGreaterThan(beforeClose);
+    // A broken socket (webSocketError, review A6) re-arms the same way.
+    const d = await connect(t);
+    await hello(d);
+    d.send({ t: "sub", qid: 1, fn: "t:rates", args: {} });
+    await d.waitFor(is("snap", (m) => m.qid === 1));
+    const live = await armed();
+    expect(live).toMatchObject({ live: true, pullAt: live.checkedAt! + STALENESS_MS });
+    await runInDurableObject(stub(t), async (i: Shard, st) => {
+      for (const ws of st.getWebSockets()) await i.webSocketError(ws);
+    });
+    const broken = await armed();
+    expect(broken).toMatchObject({ live: false, pullAt: null, alarm: b.alarm });
+    expect(broken.arms).toBeGreaterThan(live.arms);
+    d.close();
   });
 
   it("EMBER_REPLICAS is absent from ctx.env (D-r18)", async () => {
