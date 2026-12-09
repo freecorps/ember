@@ -850,6 +850,36 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     }
   });
 
+  it("a bucketed shard catalog (#218 slice 8): the Shards screen says where the shards are, not an empty list", async () => {
+    // A new environment: its runtime reports the `buckets` layout, and the registry's D1 `shards` table holds no row.
+    const saved = reg.db.prepare("SELECT * FROM shards WHERE project = 'chat' AND env = 'prod'").all() as Array<Record<string, unknown>>;
+    reg.db.exec("DELETE FROM shards WHERE project = 'chat' AND env = 'prod'");
+    prod.directory("buckets");
+    clearCapabilities();
+    try {
+      const { page, problems, close } = await open("#/p/chat/prod/shards");
+      const notice = page.getByRole("status", { name: "Bucketed shard catalog" });
+      await notice.getByText("This environment's shard catalog is bucketed").waitFor();
+      await notice.getByText("ember shards ls --env prod").waitFor();
+      await notice.getByText(/#333/).waitFor();
+      expect(await page.getByText("No shard has reported yet.").count()).toBe(0);
+      expect(await page.getByRole("table", { name: "Shards" }).count()).toBe(0);
+      // The `global` layout, rows or none: the list as before, no notice.
+      prod.directory("global");
+      clearCapabilities();
+      await page.reload();
+      await page.getByText("No shard has reported yet.").waitFor();
+      expect(await page.getByRole("status", { name: "Bucketed shard catalog" }).count()).toBe(0);
+      expect(problems).toEqual([]);
+      await close();
+    } finally {
+      prod.directory(null);
+      clearCapabilities();
+      const ins = reg.db.prepare(`INSERT INTO shards VALUES (${Object.keys(saved[0] ?? {}).map(() => "?").join(", ")})`);
+      for (const r of saved) ins.run(...(Object.values(r) as Array<string | number | null>));
+    }
+  });
+
   it("declarative screens: a component's spec rendered generically — stats, filters from v.*, pages, detail, inline toggle, actions, typed confirmation", async () => {
     const { page, problems, close } = await open("#/p/chat/prod/components/org%3Aacme");
     const list = page.getByRole("table", { name: "Components with screens" });

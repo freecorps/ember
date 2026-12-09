@@ -22,6 +22,10 @@ export function Shards({ project, env, shard }: { project: string; env: string; 
   // The catalog (D1) only: typing, paging and opening the screen never wake a shard. The live status of the listed
   // shards (up to 50 Durable Objects) is asked for by the button; the detail of a selected shard asks for its own.
   const list = useApi<{ shards: ShardRow[]; expected?: string | null }>(path("/api/shards", { project, env, q: term }));
+  // A bucketed catalog (#218 slice 8: every new environment) is not in the registry's D1 table read above: no shard
+  // row is ever written there, so an empty list would read as "no shards" (the bucket-aware screen is #333).
+  const caps = useApi<{ directory?: "global" | "buckets" | null }>(path("/api/capabilities", { project, env }));
+  const bucketed = caps.data?.directory === "buckets";
   const rows = list.data?.shards ?? [];
   const [check, setCheck] = useState<string[] | null>(null);
   const status = useApi<StatusBody>(check?.length ? statusPath(project, env, check) : null);
@@ -54,6 +58,14 @@ export function Shards({ project, env, shard }: { project: string; env: string; 
           <Problem error={list.error} onRetry={list.reload} />
         ) : !list.data ? (
           <Loading lines={6} />
+        ) : bucketed && !rows.length && !q ? (
+          <div className="notice info" role="status" aria-label="Bucketed shard catalog">
+            <strong>This environment's shard catalog is bucketed</strong>
+            <p className="muted">
+              Its shards are listed in the catalog's buckets, not in the registry this screen reads, so none appear here. Listing them on this screen comes with
+              #333; meanwhile, run <code>ember shards ls --env {env}</code>.
+            </p>
+          </div>
         ) : (
           <Table
             label="Shards"
