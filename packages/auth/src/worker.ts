@@ -104,7 +104,7 @@ import { DRIFT_HEADER, kcOf, withoutInternalHeaders } from "./refresh/wire.ts";
 import { emptyRefreshStats, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
 import { answerIdentity, answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
-import { AUTH_MISROUTED, importPlaceKey, queryShard, ROUTED_SHARD_HEADER, routeShard, type PlaceKey } from "./routing.ts";
+import { apiShard, AUTH_MISROUTED, AUTH_NOT_ROUTABLE, importPlaceKey, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf, type PlaceKey } from "./routing.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
@@ -442,6 +442,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
   /** The shard a session lookup goes to (§3.1 step 1): 0 without shards. */
   const lookupShard = (q: SessionQuery | undefined): number => (layout && q ? queryShard(q, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
+  /** The shard of a row owned by `id` (§9: per-user admin actions route by the user id's tag): 0 without shards. */
+  const ownerShard = (id: unknown): number => (layout ? shardOf(id, layout.n) : 0);
+  /** The shard of a server-side `api()` call (`apiShard`): 0 without shards, null when it names two shards. */
+  const apiShardOf = (input: AuthApiInput): number | null => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
+  /** A Worker-side call that needs every shard (§7.3, §9): refused at N > 1 until its slice, never answered by one. */
+  const wholeTier = (what: string, slice: string): void => {
+    if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
+  };
 
   const planStore = new AsyncLocalStorage<PasswordPlan | undefined>();
   /**
@@ -1593,6 +1601,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async #api(endpoint: string, input: AuthApiInput): Promise<AuthApiResult> {
+      if (this.#shard !== undefined) {
+        const shard = apiShardOf(input);
+        const refused = shard === null ? notRoutable(`api ${endpoint} names rows of two Auth shards`) : this.#misrouted(shard, `api ${endpoint}`);
+        if (refused) return { ok: false, error: { status: 500, code: refused.name, message: refused.message } };
+      }
       const fn = Object.hasOwn(this.auth.api, endpoint) ? this.auth.api[endpoint] : undefined;
       if (typeof fn !== "function") return { ok: false, error: { status: 404, code: "UNKNOWN_ENDPOINT", message: `auth: no endpoint ${endpoint}` } };
       try {
@@ -1695,10 +1708,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async adminSessions(userId: string) {
+      const refused = this.#misrouted(ownerShard(userId), "adminSessions");
+      if (refused) throw refused;
       return listSessions((await this.auth.$context).adapter as unknown as AdminAdapter, userId);
     }
 
     async adminRevoke(o: { userId: string; sessionId?: string }) {
+      const refused = this.#misrouted(ownerShard(o.userId), "adminRevoke") ?? (o.sessionId === undefined ? null : this.#misrouted(ownerShard(o.sessionId), "adminRevoke"));
+      if (refused) throw refused;
       return revokeSessions((await this.auth.$context).adapter as unknown as AdminAdapter, o);
     }
 
@@ -1769,13 +1786,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Stub of the Auth DO (internal RPC), uncounted (see `EmberAuth.stub`). */
     stub: (env: AuthEnv = getEnv()) => rawStubOf(env),
     /** `AuthRpc.api`: a server-side call into Better Auth, from the Worker's own code. */
-    api: (endpoint: string, input?: AuthApiInput, env: AuthEnv = getEnv()) => stubOf(env).api(endpoint, input),
+    api: async (endpoint: string, input?: AuthApiInput, env: AuthEnv = getEnv()): Promise<AuthApiResult> => {
+      const shard = apiShardOf(input ?? {});
+      if (shard === null) return { ok: false, error: { status: 500, code: AUTH_NOT_ROUTABLE, message: `${AUTH_NOT_ROUTABLE}: api ${endpoint} names rows of two Auth shards (a remote write, #217 c3a)` } };
+      return stubOf(env, shard).api(endpoint, input);
+    },
     /**
      * `EmberAuthHook.rotateKeys`: new JWT signing key; the Worker's verifier drops its cached keys. `emergency` (§4.3):
      * the answer must confirm it (`confirmEmergency`), and says `embeddedJwksStale`: this cannot rewrite the Worker's
      * `EMBER_AUTH_JWKS`, so run `ember keys rotate --jwt --emergency` (which does) or redeploy.
      */
     rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string; emergency?: boolean } = {}): Promise<RotatedKeys> => {
+      wholeTier("key rotation", "c6");
       checkRotateOptions(o);
       if (o.emergency === true) {
         const r = await stubOf(env).rotateJwks({ emergency: true });
@@ -1788,20 +1810,34 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     },
     /** `EmberAuthHook.rotateKeysOnce`: `rotateKeys` with the id required, applied once (`AuthRpc.rotateJwksOnce`). */
     rotateKeysOnce: async (env: AuthEnv, rotationId: string) => {
+      wholeTier("key rotation", "c6");
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
-    status: (env: AuthEnv = getEnv()) => stubOf(env).authStatus(),
-    jwks: (env: AuthEnv = getEnv()) => stubOf(env).getJwks(),
+    status: async (env: AuthEnv = getEnv()) => {
+      wholeTier("the Auth status", "c6");
+      return stubOf(env).authStatus();
+    },
+    jwks: async (env: AuthEnv = getEnv()) => {
+      wholeTier("the JWKS union", "c6");
+      return stubOf(env).getJwks();
+    },
     verifier: getVerifier,
     workerStats: (): EmberAuthWorkerStats => ({ ...workerStats, ...structuredClone(refreshPath?.stats ?? emptyRefreshStats()) }),
     staticSettings,
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {
-      users: (env: AuthEnv, q?: UserQuery) => stubOf(env).adminUsers(q),
-      sessions: (env: AuthEnv, userId: string) => stubOf(env).adminSessions(userId),
-      revoke: (env: AuthEnv, o: { userId: string; sessionId?: string }) => stubOf(env).adminRevoke(o),
+      users: async (env: AuthEnv, q?: UserQuery) => {
+        wholeTier("the user list", "c6 (§9's merge)");
+        return stubOf(env).adminUsers(q);
+      },
+      // §9: per-user admin actions route by the user id's tag; the shard checks it again (`#misrouted`).
+      sessions: (env: AuthEnv, userId: string) => stubOf(env, ownerShard(userId)).adminSessions(userId),
+      revoke: async (env: AuthEnv, o: { userId: string; sessionId?: string }) => {
+        if (o.sessionId !== undefined && ownerShard(o.sessionId) !== ownerShard(o.userId)) throw notRoutable("adminRevoke: the session is not on its user's Auth shard");
+        return stubOf(env, ownerShard(o.userId)).adminRevoke(o);
+      },
     },
   };
 }

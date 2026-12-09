@@ -7,15 +7,18 @@
  * - a misrouted request is refused (`AuthMisrouted`): another index named by the Worker, a session lookup for another
  *   shard's token, an object that is none of the shards;
  * - the flag off gives today's DDL (and c1 changes none at N > 1 either);
- * - every shard's RPCs are counted per operation under `auth`, with the location hint on every shard's stub.
+ * - every shard's RPCs are counted per operation under `auth`, with the location hint on every shard's stub;
+ * - per-user admin RPCs and server-side `api()` route by the owner's tag, a shard refuses another shard's user, and
+ *   what needs every shard is refused at N > 1 until c6 (review A F1);
+ * - API keys carry their owner's shard suffix and verify on that shard (D-71).
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { bucketOfTag, place, importPlaceKey, keepHighBits, shardOf, TAGGED_LENGTH } from "../src/routing.ts";
+import { bucketOfApiKey, bucketOfTag, place, importPlaceKey, keepHighBits, shardOf, TAGGED_LENGTH } from "../src/routing.ts";
 import { authStub, uncountedAuthStub } from "../src/stub.ts";
 import { isSessionTokenShape, type AuthRpc } from "../src/worker.ts";
 import { Client, ORIGIN, rnd, worker } from "./helpers.ts";
-import { shardsAuth, shardsLazy, SHARDS_PLACE_KEY } from "./worker.ts";
+import { shardsAuth, shardsLazy, shardsN1Auth, SHARDS_PLACE_KEY } from "./worker.ts";
 
 const N = 4;
 const bindings = env as unknown as Record<string, unknown>;
@@ -36,6 +39,12 @@ async function signUpOn(k: number, email = `${rnd()}@shards.test`) {
 /** `lookupSession` on shard `k` from the test Worker (`/__test/shards-lookup`): a refusal as the Worker sees it. */
 async function lookupVia(k: number, q: Parameters<AuthRpc["lookupSession"]>[0], instance?: string): Promise<unknown> {
   const res = await worker.fetch(`${ORIGIN}/__test/shards-lookup`, { method: "POST", body: JSON.stringify({ shard: k, q, ...(instance ? { instance } : {}) }) });
+  return res.json();
+}
+
+/** An RPC on shard `k` from the test Worker (`/__test/shards-lookup`): its answer, or its refusal as the Worker sees it. */
+async function rpcVia(k: number, op: "adminSessions" | "adminRevoke", q: unknown): Promise<unknown> {
+  const res = await worker.fetch(`${ORIGIN}/__test/shards-lookup`, { method: "POST", body: JSON.stringify({ shard: k, op, q }) });
   return res.json();
 }
 
@@ -123,6 +132,73 @@ describe("the shard self-check (§2.1)", () => {
     expect(res.status).toBe(500);
     expect(await res.json()).toMatchObject({ code: "AuthMisrouted" });
     expect(await lookupVia(0, { token: "a".repeat(32) }, "not-an-auth-shard")).toMatchObject({ ok: false, name: "AuthMisrouted" });
+  });
+});
+
+describe("per-user admin and server-side api() at N = 4 (§9, review A F1)", () => {
+  const e = bindings as never;
+
+  it("admin.sessions and admin.revoke go to the user's shard, which revokes; another shard refuses the user", async () => {
+    for (const auth of [shardsAuth, shardsLazy]) {
+      const s = await signUpOn(2);
+      expect((await auth.admin.sessions(e, s.user.id)).map((x) => x.id)).toHaveLength(1);
+      // A shard asked about another shard's user refuses it (AuthMisrouted), never answers [] or { revoked: 0 }.
+      expect(await rpcVia(0, "adminSessions", s.user.id)).toMatchObject({ ok: false, name: "AuthMisrouted" });
+      expect(await rpcVia(0, "adminRevoke", { userId: s.user.id })).toMatchObject({ ok: false, name: "AuthMisrouted" });
+      expect(await auth.admin.revoke(e, { userId: s.user.id })).toEqual({ revoked: 1 });
+      expect(await shardStub(2).lookupSession({ token: s.token })).toBeNull();
+    }
+  });
+
+  it("what needs every shard is refused at N > 1 until c6: the user list, key rotation, status, the JWKS", async () => {
+    for (const auth of [shardsAuth, shardsLazy]) {
+      const refused = { name: "AuthNotRoutable" };
+      await expect(auth.admin.users(e)).rejects.toMatchObject(refused);
+      await expect(auth.rotateKeys(e)).rejects.toMatchObject(refused);
+      await expect(auth.rotateKeysOnce(e, "r-1")).rejects.toMatchObject(refused);
+      await expect(auth.status(e)).rejects.toMatchObject(refused);
+      await expect(auth.jwks(e)).rejects.toMatchObject(refused);
+    }
+  });
+
+  it("api() routes by its credential and the owner ids it names; two shards are refused, and a shard checks it again", async () => {
+    const s = await signUpOn(2);
+    const other = await signUpOn(1);
+    const headers: [string, string][] = [["authorization", `Bearer ${s.token}`]];
+    for (const auth of [shardsAuth, shardsLazy]) {
+      expect(await auth.api("getSession", { headers })).toMatchObject({ ok: true, value: { user: { id: s.user.id } } });
+      expect(await auth.api("listSessions", { headers, body: { userId: other.user.id } })).toMatchObject({ ok: false, error: { status: 500, code: "AuthNotRoutable" } });
+    }
+    expect(await shardStub(0).api("getSession", { headers })).toMatchObject({ ok: false, error: { status: 500, code: "AuthMisrouted" } });
+  });
+});
+
+describe("API keys at N = 4 (D-71)", () => {
+  it("a key minted for a user on shard 2 ends with that user's suffix and verifies there, by bearer and by header", async () => {
+    const s = await signUpOn(2);
+    const created = await shardsAuth.api("createApiKey", { body: { userId: s.user.id } });
+    expect(created.ok).toBe(true);
+    const key = (created as { value: { key: string } }).value.key;
+    expect(bucketOfApiKey(key)).toBe(bucketOfTag(s.user.id));
+    expect((await shardsAuth.verifyDetailed(key))?.identity.subject).toBe(s.user.id);
+    expect((await shardsLazy.verifyDetailed(key))?.identity.subject).toBe(s.user.id);
+    for (const which of ["shards", "shards-lazy"]) {
+      const res = await worker.fetch(`${ORIGIN}/api/auth/get-session`, { headers: { "x-auth": which, origin: ORIGIN, "x-api-key": key } });
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { user: { id: string } }).user.id).toBe(s.user.id);
+    }
+  });
+
+  it("at N = 1 an apiKey from @better-auth/api-key is accepted, and keys and tokens keep today's shape (review A F9)", async () => {
+    const r = (await shardsN1Auth.api("signUpEmail", { body: { email: `${rnd()}@n1.test`, password: "password-123456", name: "N" } })) as { ok: true; value: { token: string; user: { id: string } } };
+    expect(r.ok).toBe(true);
+    for (const v of [r.value.token, r.value.user.id]) {
+      expect(v).toMatch(/^[A-Za-z0-9]{32}$/);
+      expect(bucketOfTag(v)).toBeUndefined();
+    }
+    const created = (await shardsN1Auth.api("createApiKey", { body: { userId: r.value.user.id } })) as { ok: true; value: { key: string } };
+    expect(created.value.key).toMatch(/^[A-Za-z]{64}$/);
+    expect(bucketOfApiKey(created.value.key)).toBeUndefined();
   });
 });
 

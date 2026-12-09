@@ -39,7 +39,7 @@ import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } fr
 import type { RefreshPath, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
-import { queryShard, ROUTED_SHARD_HEADER, routeShard } from "./routing.ts";
+import { apiShard, AUTH_NOT_ROUTABLE, notRoutable, queryShard, ROUTED_SHARD_HEADER, routeShard, shardOf } from "./routing.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -121,6 +121,13 @@ export function emberAuthLazy(
     authStub<AuthRpc>(env, bindingName, instance, layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}) } : undefined);
   const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
+  // Routed as `emberAuth` routes them (`worker.ts`): per-user admin by the user id's tag, `api()` by `apiShard`, and
+  // what needs every shard refused at N > 1 until its slice.
+  const ownerShard = (id: unknown): number => (layout ? shardOf(id, layout.n) : 0);
+  const apiShardOf = (input: AuthApiInput): number | null => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
+  const wholeTier = (what: string, slice: string): void => {
+    if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
+  };
   /** The shard of a `<basePath>/*` request (§3), named on the request for the shard's self-check; 0 without shards. */
   const routed = (request: Request, route: string): { request: Request; shard: number } => {
     if (!layout) return { request, shard: 0 };
@@ -343,14 +350,20 @@ export function emberAuthLazy(
     verifyDetailed: async (token, o) => (await getVerifier()).verifyDetailed(token, o),
     verifyRequestDetailed: async (request, o) => (await getVerifier()).verifyRequestDetailed(request, o),
     stub: (env = getEnv()) => rawStubOf(env),
-    api: (endpoint, input, env = getEnv()) => stubOf(env).api(endpoint, input),
+    async api(endpoint, input, env = getEnv()) {
+      const shard = apiShardOf(input ?? {});
+      if (shard === null) return { ok: false, error: { status: 500, code: AUTH_NOT_ROUTABLE, message: `${AUTH_NOT_ROUTABLE}: api ${endpoint} names rows of two Auth shards (a remote write, #217 c3a)` } };
+      return stubOf(env, shard).api(endpoint, input);
+    },
     async rotateKeysOnce(env, rotationId) {
+      wholeTier("key rotation", "c6");
       if (!active) return (await loadOnce()).rotateKeysOnce(env, rotationId);
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
     async rotateKeys(env = getEnv(), o = {}) {
+      wholeTier("key rotation", "c6");
       checkRotateOptions(o);
       // Without static settings the full verifier is the one in use: let it drop its cached keys itself.
       if (!active) return (await loadOnce()).rotateKeys(env, o);
@@ -364,12 +377,24 @@ export function emberAuthLazy(
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
-    status: (env = getEnv()) => stubOf(env).authStatus(),
-    jwks: (env = getEnv()) => stubOf(env).getJwks(),
+    async status(env = getEnv()) {
+      wholeTier("the Auth status", "c6");
+      return stubOf(env).authStatus();
+    },
+    async jwks(env = getEnv()) {
+      wholeTier("the JWKS union", "c6");
+      return stubOf(env).getJwks();
+    },
     admin: {
-      users: (env, q) => stubOf(env).adminUsers(q),
-      sessions: (env, userId) => stubOf(env).adminSessions(userId),
-      revoke: (env, o) => stubOf(env).adminRevoke(o),
+      async users(env, q) {
+        wholeTier("the user list", "c6 (§9's merge)");
+        return stubOf(env).adminUsers(q);
+      },
+      sessions: (env, userId) => stubOf(env, ownerShard(userId)).adminSessions(userId),
+      async revoke(env, o) {
+        if (o.sessionId !== undefined && ownerShard(o.sessionId) !== ownerShard(o.userId)) throw notRoutable("adminRevoke: the session is not on its user's Auth shard");
+        return stubOf(env, ownerShard(o.userId)).adminRevoke(o);
+      },
     },
     workerStats: (): RefreshWorkerStats => {
       if (refreshStats) return structuredClone(refreshStats);
