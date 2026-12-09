@@ -180,5 +180,6 @@ code path as the remote run. Its timings are a laptop's and say nothing about Cl
 | Noise-only window: rows per sampled target | 0 (8 of 8) |
 | Rows per `rates` write per target | 4 |
 | C2: pairs seen / missed / failed reads | 120 / 0 / 0 |
-| C2: polled upper bound p50 / p99 / max | 15.0 s / 20.0 s / 20.0 s (lower bound max 15.0 s) |
+| C2: polled upper bound p50 / p99 / max | 15.1 s / 20.0 s / 20.0 s (each read timed inside its action; lower bound max 15.0 s) |
+| Driver | a round every 5.4 s, actions 12–22 ms |
 | Subscribers: pairs seen / missed, p50 / max | 12 / 0, 15.0 s / 20.2 s |
