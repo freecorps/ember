@@ -5,8 +5,8 @@
 # (workflow_dispatch), for example before merging a change to the checker or to a model. The replicated tables' model
 # (docs/design/replicated-snapshots.md §12, #220) runs every one of its jobs here too, so a drift in the runner's speed
 # shows even in a week without a PR touching it. The Auth uniqueness directory's model (docs/design/auth-sharding.md
-# §5.4, #217 c2) runs its jobs over ci.yml's 2-minute row ceiling here: four with liveness, two with partial-order
-# reduction (safety only).
+# §5.4, #217 c2) runs its jobs over ci.yml's 2-minute row ceiling here: seven with liveness (three of them multi-key)
+# and two with partial-order reduction (safety only); 47 minutes and an 8.7 GB peak on the dev laptop.
 name: model-check
 
 on:
