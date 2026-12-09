@@ -326,9 +326,11 @@ describe("plugins", () => {
     const a = await owner.req("/api/auth/organization/create", { body: { name: "A", slug: `rv-a-${rnd()}` } });
     const b = await owner.req("/api/auth/organization/create", { body: { name: "B", slug: `rv-b-${rnd()}` } });
     expect([a.status, b.status]).toEqual([200, 200]);
-    const userId = (await owner.req("/api/auth/get-session")).json.user.id as string;
+    const got = (await owner.req("/api/auth/get-session")).json;
+    const userId = got.user.id as string;
     const r = await auth.stub().adminRevoke({ userId });
-    expect(r).toEqual({ revoked: 1, claims: { email: [email], name: ["Revoked"], emailVerified: [], org: [a.json.id, b.json.id].sort() } });
+    // `plan` is the test config's `ember.claims`, run over the session rows as the token mint runs it.
+    expect(r).toEqual({ revoked: 1, claims: { email: [email], name: ["Revoked"], emailVerified: [], sid: [got.session.id], org: [a.json.id, b.json.id].sort(), plan: ["free"] } });
     // Revoked: the sessions are gone; the user row (and so the claims) stays.
     expect((await auth.stub().adminRevoke({ userId })).revoked).toBe(0);
     expect(await auth.stub().adminRevoke({ userId: `usr_${rnd()}` })).toEqual({ revoked: 0 });

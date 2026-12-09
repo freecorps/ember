@@ -148,12 +148,13 @@ describe("per-user admin and server-side api() at N = 4 (§9, review A F1)", () 
   it("admin.sessions and admin.revoke go to the user's shard, which revokes; another shard refuses the user", async () => {
     for (const auth of [shardsAuth, shardsLazy]) {
       const s = await signUpOn(2);
-      expect((await auth.admin.sessions(e, s.user.id)).map((x) => x.id)).toHaveLength(1);
+      const sids = (await auth.admin.sessions(e, s.user.id)).map((x) => x.id);
+      expect(sids).toHaveLength(1);
       // A shard asked about another shard's user refuses it (AuthMisrouted), never answers [] or { revoked: 0 }.
       expect(await rpcVia(0, "adminSessions", s.user.id)).toMatchObject({ ok: false, name: "AuthMisrouted" });
       expect(await rpcVia(0, "adminRevoke", { userId: s.user.id })).toMatchObject({ ok: false, name: "AuthMisrouted" });
       // The claims the user's shard knows (#218 7a′2); `org` stays unknown at N > 1 (memberships live on the orgs' shards).
-      expect(await auth.admin.revoke(e, { userId: s.user.id })).toEqual({ revoked: 1, claims: { email: [s.email], name: ["S"], emailVerified: [] } });
+      expect(await auth.admin.revoke(e, { userId: s.user.id })).toEqual({ revoked: 1, claims: { email: [s.email], name: ["S"], emailVerified: [], sid: sids } });
       expect(await shardStub(2).lookupSession({ token: s.token })).toBeNull();
     }
   });

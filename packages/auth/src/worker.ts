@@ -287,7 +287,7 @@ export interface AuthRpc {
   /** Dashboard: a user's sessions, never their tokens. */
   adminSessions(userId: string): Promise<AdminSession[]>;
   /** Dashboard: ends one session or all of a user's; `claims`: what the runtime derives its revoke targets from (`revokeClaims`). */
-  adminRevoke(o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]> }>;
+  adminRevoke(o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]>; partial?: string[] }>;
   /** Auth shards (#217 c2, §5.2): D's answer to a reserve. Refused (`AuthNotRoutable`) where there is no directory. */
   reserve(m: ReserveMsg): Promise<ReserveAnswer>;
   /** Auth shards: the holder's answer to D's query about a key it may hold (§5.2 step 7). */
@@ -398,7 +398,7 @@ export interface EmberAuth {
   admin: {
     users(env: AuthEnv, q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
     sessions(env: AuthEnv, userId: string): Promise<AdminSession[]>;
-    revoke(env: AuthEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]> }>;
+    revoke(env: AuthEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]>; partial?: string[] }>;
   };
   verifier(): Verifier;
   /** This isolate's counters: password work done in the Worker, and the `/token` refresh path (`ember.refresh`). */
@@ -2270,8 +2270,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const adapter = (await this.auth.$context).adapter as unknown as AdminAdapter;
       // Read before the delete (catalog §7.2, W22): the values the user's tokens may carry, for the runtime's derived
       // revoke targets. `org` only on one Auth DO: at N > 1 a user's memberships live on their organizations' shards.
-      const claims = await revokeClaims(adapter, o.userId, { orgs: !layout && (this.options.plugins ?? []).some((p) => p.id === "organization") });
-      return { ...(await revokeSessions(adapter, o)), ...(claims ? { claims } : {}) };
+      // `ember.claims` runs over the same session rows, as the token mint runs it (an override is derived as minted).
+      const appClaims = (config as EmberAuthConfig).ember?.claims;
+      const known = await revokeClaims(adapter, o.userId, { orgs: !layout && (this.options.plugins ?? []).some((p) => p.id === "organization"), ...(appClaims ? { appClaims } : {}) });
+      return { ...(await revokeSessions(adapter, o)), ...(known ? { claims: known.claims, ...(known.partial.length ? { partial: known.partial } : {}) } : {}) };
     }
 
     async stats(): Promise<AuthStats> {

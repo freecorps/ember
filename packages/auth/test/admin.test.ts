@@ -97,26 +97,46 @@ describe("dashboard users and sessions", () => {
 describe("revokeClaims: what the runtime derives revoke targets from (catalog §7.2, W22)", () => {
   const member = (userId: string, organizationId: string) => ({ id: `m-${userId}-${organizationId}`, userId, organizationId, role: "member" });
   const withOrg = (s: ReturnType<typeof session>, org: string | null) => ({ ...s, activeOrganizationId: org });
+  const failing = (a: AdminAdapter, model: string): AdminAdapter => ({ ...a, findMany: async (o) => (o.model === model ? Promise.reject(new Error(`Model ${model} not found`)) : a.findMany(o)) });
 
-  it("the user row's email and name, emailVerified known without a key, org from memberships and every session's active org", async () => {
+  it("the user row's email and name, emailVerified known without a key, sid per session, org from memberships and every session's active org", async () => {
     const { adapter } = fakeAdapter({
       user: [user("u1", "ana@x.test", "Ana"), user("u2", "bo@x.test", "Bo")],
       member: [member("u1", "o2"), member("u1", "o1"), member("u2", "o9")],
       // A session still naming an org the user left (its token may carry it until it expires).
       session: [withOrg(session("s1", "u1", 1), "o3"), withOrg(session("s2", "u1", 1), "o1"), withOrg(session("s3", "u1", 1), null), withOrg(session("s4", "u2", 1), "o8")],
     });
-    expect(await revokeClaims(adapter, "u1", { orgs: true })).toEqual({ email: ["ana@x.test"], name: ["Ana"], emailVerified: [], org: ["o1", "o2", "o3"] });
+    expect(await revokeClaims(adapter, "u1", { orgs: true })).toEqual({ claims: { email: ["ana@x.test"], name: ["Ana"], emailVerified: [], sid: ["s1", "s2", "s3"], org: ["o1", "o2", "o3"] }, partial: [] });
     // Without the organization plugin (or on Auth shards): `org` is not known, so its kinds are reported underived.
-    expect(await revokeClaims(adapter, "u1", { orgs: false })).toEqual({ email: ["ana@x.test"], name: ["Ana"], emailVerified: [] });
+    expect(await revokeClaims(adapter, "u1", { orgs: false })).toEqual({ claims: { email: ["ana@x.test"], name: ["Ana"], emailVerified: [], sid: ["s1", "s2", "s3"] }, partial: [] });
   });
 
-  it("no user row: undefined (nothing derived); no member model, or a full page: org not known, never partial", async () => {
-    const { adapter } = fakeAdapter({ user: [user("u1", "ana@x.test", "")], session: [] });
+  it("each source on its own: a missing member model keeps the sessions' orgs, marked partial; a full page is partial; no user row (or a failed read): undefined", async () => {
+    const { adapter } = fakeAdapter({ user: [user("u1", "ana@x.test", "")], member: [member("u1", "o1")], session: [withOrg(session("s1", "u1", 1), "o5")] });
     expect(await revokeClaims(adapter, "ghost", { orgs: true })).toBeUndefined();
-    // `rows.member` absent: the fake's findMany answers [], so make it throw as a missing model does.
-    const missing: AdminAdapter = { ...adapter, findMany: async (o) => (o.model === "member" ? Promise.reject(new Error("Model member not found")) : adapter.findMany(o)) };
-    expect(await revokeClaims(missing, "u1", { orgs: true })).toEqual({ email: ["ana@x.test"], name: [], emailVerified: [] });
+    expect(await revokeClaims(failing(adapter, "user"), "u1", { orgs: true })).toBeUndefined();
+    expect(await revokeClaims(failing(adapter, "member"), "u1", { orgs: true })).toEqual({ claims: { email: ["ana@x.test"], name: [], emailVerified: [], sid: ["s1"], org: ["o5"] }, partial: ["org"] });
+    // No session read: neither `sid` nor the sessions' orgs; the memberships alone are partial.
+    expect(await revokeClaims(failing(adapter, "session"), "u1", { orgs: true })).toEqual({ claims: { email: ["ana@x.test"], name: [], emailVerified: [], org: ["o1"] }, partial: ["org"] });
+    expect((await revokeClaims(failing(failing(adapter, "session"), "member"), "u1", { orgs: true }))?.claims).not.toHaveProperty("org");
     const many = fakeAdapter({ user: [user("u1", "a@x.test", "A")], member: Array.from({ length: REVOKE_CLAIM_ROWS }, (_, i) => member("u1", `o${i}`)), session: [] });
-    expect(await revokeClaims(many.adapter, "u1", { orgs: true })).not.toHaveProperty("org");
+    const r = await revokeClaims(many.adapter, "u1", { orgs: true });
+    expect([r?.claims.org?.length, r?.partial]).toEqual([REVOKE_CLAIM_ROWS, ["org"]]);
+  });
+
+  it("ember.claims runs over the same session rows: overrides and custom claims are derived as minted; it throwing, or sessions not read whole, is nothing known", async () => {
+    const { adapter } = fakeAdapter({ user: [user("u1", "ana@x.test", "Ana")], member: [member("u1", "o1")], session: [withOrg(session("s1", "u1", 1), "o1"), withOrg(session("s2", "u1", 1), "o2")] });
+    const seen: unknown[] = [];
+    const appClaims = (s: { session: Record<string, unknown>; user: Record<string, unknown> }) => {
+      seen.push([s.session.id, s.user.email]);
+      return { org: `slug-${String(s.session.activeOrganizationId)}`, tier: 3, flag: true, sid: "forged" };
+    };
+    expect(await revokeClaims(adapter, "u1", { orgs: true, appClaims: appClaims as never })).toEqual({
+      claims: { email: ["ana@x.test"], name: ["Ana"], emailVerified: [], sid: ["s1", "s2"], org: ["o1", "o2", "slug-o1", "slug-o2"], tier: ["3"], flag: [] },
+      partial: [],
+    });
+    expect(seen).toEqual([["s1", "ana@x.test"], ["s2", "ana@x.test"]]);
+    expect(await revokeClaims(adapter, "u1", { orgs: true, appClaims: () => Promise.reject(new Error("boom")) })).toBeUndefined();
+    expect(await revokeClaims(failing(adapter, "session"), "u1", { orgs: true, appClaims: () => ({}) })).toBeUndefined();
   });
 });

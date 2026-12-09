@@ -3,6 +3,9 @@
 // the DO is deliberately narrow: no password hashes, no `account` rows, and never a session's `token` (a bearer
 // credential) — a session is shown and revoked by its id.
 
+import type { AuthSession } from "./define.ts";
+import { withoutReservedClaims } from "./refresh/claims.ts";
+
 type Where = { field: string; value: unknown; operator?: "contains"; connector?: "AND" | "OR"; mode?: "insensitive" };
 
 /** The slice of Better Auth's adapter these helpers use. */
@@ -113,30 +116,71 @@ export async function revokeSessions(adapter: AdminAdapter, o: { userId: string;
 /** The most rows of one kind `revokeClaims` reads: a user with more is answered without that claim (not known). */
 export const REVOKE_CLAIM_ROWS = 1_000;
 
+/** `revokeClaims`' answer: per claim name the values the user's tokens may carry, and the names known only in part. */
+export type RevokeClaims = { claims: Record<string, string[]>; partial: string[] };
+
 /**
  * What the runtime derives "sign out everywhere"'s shards from (`POST /api/_ember/auth/revoke`, catalog §7.2, W22):
- * per claim name Ember's own tokens carry (`definePayload`), the values this Auth DO knows for `userId`. Read before
- * the sessions are deleted. `email` and `name` from the user row, `emailVerified` (a boolean: never a shard key), and,
- * when `orgs` (the `organization` plugin on one Auth DO), `org`: every organization the user is a member of plus every
- * session's active one (a member removed since keeps a token naming it until it expires). A claim left out is not
- * known: its `fromAuth` kinds are reported `underived` (`sid`, which is per session, and `ember.claims`' custom
- * claims, which only a token carries). Undefined when the user row is not found: nothing is derived.
+ * per claim name, the values this Auth DO knows that the tokens of `userId` may carry, read before the sessions are
+ * deleted, from the computation that mints them (`definePayload`): `email`, `name` and `emailVerified` (a boolean,
+ * never a shard key) from the user row, `sid` from the session rows, and, when `orgs` (the `organization` plugin on one
+ * Auth DO), `org`: every organization the user is a member of plus every session's active one (a token minted before
+ * a switch or a removal names one of these). `appClaims` (the app's `ember.claims`) runs over the same session rows,
+ * reserved names dropped, and its values join the base ones, so an override (an `org` slug) or a custom claim is
+ * derived as the tokens carry it; when it throws, or the sessions cannot be read whole, nothing is known (undefined).
+ * A claim read from a source that failed or was cut at {@link REVOKE_CLAIM_ROWS} rows is listed in `partial`; one it
+ * leaves out is not known (`underived`). Undefined when the user row cannot be read: nothing is derived.
+ *
+ * Residual (stated): only current rows are read. A token minted before an `email` or `name` change (or before an
+ * `ember.claims` input changed) carries the old value, whose shard is not derived; such a socket ends at its identity's
+ * `exp`: the JWT's TTL (`ember.jwtTtl`, 5 min by default), or the session's `expiresAt` for a socket that authenticated
+ * with the session token itself (`verify-core.ts`); its session row is deleted here either way.
  */
-export async function revokeClaims(adapter: AdminAdapter, userId: string, o: { orgs: boolean }): Promise<Record<string, string[]> | undefined> {
-  const [user] = (await adapter.findMany({ model: "user", where: [{ field: "id", value: userId }], limit: 1 })) as Array<Record<string, unknown>>;
-  if (!user) return undefined;
-  const one = (v: unknown) => (typeof v === "string" && v ? [v] : []);
-  const claims: Record<string, string[]> = { email: one(user.email), name: one(user.name), emailVerified: [] };
-  if (!o.orgs) return claims;
-  try {
-    const members = (await adapter.findMany({ model: "member", where: [{ field: "userId", value: userId }], limit: REVOKE_CLAIM_ROWS })) as Array<Record<string, unknown>>;
-    const sessions = (await adapter.findMany({ model: "session", where: [{ field: "userId", value: userId }], limit: REVOKE_CLAIM_ROWS })) as Array<Record<string, unknown>>;
-    // A full page may not be all of them: the claim is then not known, never a partial list taken as complete.
-    if (members.length < REVOKE_CLAIM_ROWS && sessions.length < REVOKE_CLAIM_ROWS) {
-      claims.org = [...new Set([...members.map((m) => m.organizationId), ...sessions.map((s) => s.activeOrganizationId)].flatMap(one))].sort();
+export async function revokeClaims(adapter: AdminAdapter, userId: string, o: { orgs: boolean; appClaims?: (session: AuthSession) => unknown }): Promise<RevokeClaims | undefined> {
+  type Row = Record<string, unknown>;
+  const read = async (model: string, field = "userId") => {
+    try {
+      const rows = (await adapter.findMany({ model, where: [{ field, value: userId }], limit: REVOKE_CLAIM_ROWS })) as Row[];
+      return { rows, whole: rows.length < REVOKE_CLAIM_ROWS };
+    } catch {
+      return null; // a model that is not there (the organization plugin's `member`), or a failed read
     }
-  } catch {
-    // No `member` model (the plugin's tables are not there): `org` is not known.
+  };
+  const user = (await read("user", "id"))?.rows[0];
+  if (!user) return undefined;
+  const sessions = await read("session");
+  const sets = new Map<string, Set<string>>();
+  // As `fromAuth` routes it (`claimKey`): a non-empty string, a finite number as text; anything else names no shard.
+  const add = (name: string, v: unknown) => {
+    let set = sets.get(name);
+    if (!set) sets.set(name, (set = new Set()));
+    if (typeof v === "string" && v) set.add(v);
+    else if (typeof v === "number" && Number.isFinite(v)) set.add(String(v));
+  };
+  const partial = new Set<string>();
+  for (const k of ["email", "name", "emailVerified"]) add(k, user[k]);
+  if (sessions) {
+    for (const r of sessions.rows) add("sid", r.id);
+    if (!sessions.whole) partial.add("sid");
   }
-  return claims;
+  if (o.orgs) {
+    const members = await read("member");
+    if (members || sessions) {
+      for (const r of members?.rows ?? []) add("org", r.organizationId);
+      for (const r of sessions?.rows ?? []) add("org", r.activeOrganizationId);
+      if (!members?.whole || !sessions?.whole) partial.add("org");
+    }
+  }
+  if (o.appClaims) {
+    // What it returns for a session no read covers is unknown, and so is which base claims it overrides.
+    if (!sessions?.whole) return undefined;
+    try {
+      for (const session of sessions.rows) {
+        for (const [k, v] of Object.entries(withoutReservedClaims(await o.appClaims({ session, user } as AuthSession)).claims)) add(k, v);
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return { claims: Object.fromEntries([...sets].map(([k, v]) => [k, [...v].sort()])), partial: [...partial].sort() };
 }
