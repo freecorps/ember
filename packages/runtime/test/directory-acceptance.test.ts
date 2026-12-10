@@ -119,6 +119,17 @@ async function measure(fn: () => Promise<void>): Promise<{ global: number; syste
   return { global: d("global"), system: d("system"), auth: d("auth"), root: d("root"), singletonCalls: singletonCallsBetween(before, after), dir: [...dirCalls] };
 }
 
+/**
+ * The singleton counts since `t0`, once every bucket's boot work has settled (its re-assertion awaited: a bucket that
+ * is awake already returns its settled promise; none is evicted by criterion 1, so none boots here).
+ */
+async function settledSince(t0: ReturnType<typeof singletonTotals>): Promise<{ global: number; system: number; auth: number; root: number }> {
+  for (let b = 0; b < N; b++) await awake(b);
+  const t1 = singletonTotals();
+  const d = (k: "global" | "system" | "auth" | "root") => (t1.counts[k] ?? 0) - (t0.counts[k] ?? 0);
+  return { global: d("global"), system: d("system"), auth: d("auth"), root: d("root") };
+}
+
 const db = () => env.EMBER_REGISTRY;
 async function countD1Writes(): Promise<void> {
   await db().prepare(SHARDS_TABLE_DDL).run();
@@ -166,6 +177,10 @@ const sizes = { bucketBytes: [] as number[], rows: [] as number[] };
 describe("criterion 1: booting 10,000 shards makes 0 RPCs to global:main and spreads them across every bucket", () => {
   it("10,000 first commits (half .e2ee()): global 0; root = one dirOccupy per occupied (kind, bucket); one dirRegister each, no separate report; a second boot round makes none", { timeout: 600_000 }, async ({ task }) => {
     const totals = { global: 0, system: 0, auth: 0, root: 0, singletonCalls: [] as string[], dir: [] as string[] };
+    // One window around the whole loop too (counts only: the call ring would overflow), closed after a settle, so a
+    // singleton call made in background work that ends between two batch windows (during an eviction pass) is counted
+    // (review A on #390, A-m1).
+    const whole0 = singletonTotals();
     for (let i = 0; i < SHARDS; i += BATCH) {
       const batch = names.slice(i, i + BATCH);
       const m = await measure(() => pool(batch, write));
@@ -174,9 +189,11 @@ describe("criterion 1: booting 10,000 shards makes 0 RPCs to global:main and spr
       totals.dir.push(...m.dir);
       await pool(batch, (s) => evictDurableObject(byName(s)));
     }
+    const whole = await settledSince(whole0);
     // 0 RPCs to global:main, from shards, buckets and the root, the root's own first boot included (decided `new`
-    // from `born` and the registry, never by asking global:main).
+    // from `born` and the registry, never by asking global:main): summed over the batch windows, and in the one window.
     expect({ global: totals.global, system: totals.system, auth: totals.auth }).toEqual({ global: 0, system: 0, auth: 0 });
+    expect(whole).toEqual({ global: 0, system: 0, auth: 0, root: 2 * N });
     // The root: only first contacts. A bucket boots once here (every batch reaches every bucket, so none idles out)
     // and holds no pair at its boot, so it re-asserts nothing (directory.ts `reassert`): every dirOccupy is a
     // (namespace, group, bucket)'s first contact, and the root's occupancy rows are exactly those. 2 kinds × 32 buckets.
@@ -219,6 +236,7 @@ describe("criterion 1: booting 10,000 shards makes 0 RPCs to global:main and spr
 
     // A second boot round: every shard evicted above boots again (a read), and makes no directory RPC of any kind.
     const again = { global: 0, root: 0, calls: [] as string[], dir: [] as string[] };
+    const again0 = singletonTotals();
     for (let i = 0; i < SHARDS; i += BATCH) {
       const batch = names.slice(i, i + BATCH);
       const m = await measure(() => pool(batch, boot));
@@ -229,6 +247,7 @@ describe("criterion 1: booting 10,000 shards makes 0 RPCs to global:main and spr
       await pool(batch, (s) => evictDurableObject(byName(s)));
     }
     expect(again).toEqual({ global: 0, root: 0, calls: [], dir: [] });
+    expect(await settledSince(again0)).toEqual({ global: 0, system: 0, auth: 0, root: 0 });
   });
 });
 
@@ -306,6 +325,9 @@ describe("a bucket's wake (D-87): exactly one re-assertion per explicitly evicte
 });
 
 // ------------------------------------------------------------------------------------------------ criterion 4
+// Counted: every INSERT and UPDATE on the registry's `shards` and `shard_buckets` (the per-shard and aggregate rows the
+// criterion is about). Not counted: the root's one `environments.root_do_id` write (once per root identity, not per
+// hour) and DELETEs (the runtime issues none on these tables); the bound holds with them (review A on #390, N2).
 
 describe("criterion 4: D1 writes per hour ≤ N + kinds, independent of the shard count", () => {
   /** One hour: every shard writes and ticks, the clock moves 1 h, the touched buckets' and the root's alarms run. */

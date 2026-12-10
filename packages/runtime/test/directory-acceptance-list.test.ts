@@ -83,12 +83,15 @@ async function adminAll(limit: number): Promise<Page[]> {
   }
 }
 
-/** Limits and page caps read in each layout: 1 (its first 300 pages), 7, 100, 1000 (the maximum). */
+/**
+ * Limits and page caps read in each layout: 1, 7, 100, 1000 (the maximum), every page; at limit 1 the second kind only
+ * its first 300 pages (the first kind's 2,500 pages at limit 1 are read whole: review A on #390, N1).
+ */
 const PLAN: Array<[number, number]> = [[1, 300], [7, Infinity], [100, Infinity], [1000, Infinity]];
 type Seen = { list: Record<string, Page[]>; admin: Record<number, Page[]> };
 async function readEverything(paid = false): Promise<Seen> {
   const seen: Seen = { list: {}, admin: {} };
-  for (const kind of KINDS) for (const [limit, max] of PLAN) seen.list[`${kind}/${limit}`] = await listAll(kind, limit, max, paid);
+  for (const kind of KINDS) for (const [limit, max] of PLAN) seen.list[`${kind}/${limit}`] = await listAll(kind, limit, kind === KINDS[0] ? Infinity : max, paid);
   for (const limit of [97, 1000]) seen.admin[limit] = await adminAll(limit);
   return seen;
 }
@@ -109,7 +112,10 @@ describe("criterion 5: ctx.shards.list over 5,000 shards in a new bucketed envir
     // Sanity: the streams hold every row once (5,000 shards), so equality below is over the whole catalog.
     for (const kind of KINDS) expect(global.list[`${kind}/1000`]!.flatMap((p) => p.shards).length).toBe(PER_KIND);
     expect(global.admin[1000]!.flatMap((p) => p.shards).length).toBe(rows.length);
-    expect(global.list["rk/1"]!.length).toBe(300);
+    // At limit 1: every one of the first kind's 2,500 pages (the last one's `next` null), the second kind's first 300.
+    expect(global.list["rk/1"]!.length).toBe(PER_KIND);
+    expect(global.list["rk/1"]!.at(-1)!.next).toBeNull();
+    expect(global.list["rk2/1"]!.length).toBe(300);
 
     // A new environment's `buckets` layout: the same rows in their buckets.
     dirTest.layout = SECRET;
