@@ -131,7 +131,8 @@ export function refsDDL(specs: readonly TableSpec[], self: number): string[] {
         `INSERT INTO "${QUEUE_TABLE}" ("target", "msg", "at") SELECT "home", json_object('t', 'refDel', 'u', "id", 'o', ${self}, 'v', ${v}), ${SQL_NOW_MS} FROM "${COPY}" WHERE "id" = OLD.${c} AND "home" <> ${self}; ` +
         // O's own row in its refs: dead, with this `refDel`'s `v`. For a user homed here it is H's entry for O; for one
         // homed elsewhere, the mark `register()` checks an answer against (an answer older than it is stale, F1).
-        `INSERT INTO "${REFS}" ("userId", "shard", "v", "live", "at") VALUES (OLD.${c}, ${self}, ${v}, 0, ${SQL_NOW_MS}) ON CONFLICT ("userId", "shard") DO UPDATE SET "v" = excluded."v", "live" = 0, "at" = excluded."at"; ` +
+        // Only while U is referenced here (a copy, or H's live entry for a user homed here): not after U's delete (n2).
+        `INSERT INTO "${REFS}" ("userId", "shard", "v", "live", "at") SELECT OLD.${c}, ${self}, ${v}, 0, ${SQL_NOW_MS} WHERE EXISTS (SELECT 1 FROM "${COPY}" WHERE "id" = OLD.${c}) OR EXISTS (SELECT 1 FROM "${REFS}" WHERE "userId" = OLD.${c} AND "shard" = ${self}) ON CONFLICT ("userId", "shard") DO UPDATE SET "v" = excluded."v", "live" = 0, "at" = excluded."at"; ` +
         // A registration still pending predates this `refDel`: H no longer lists O for it (c5a1-3).
         `DELETE FROM "${PENDING}" WHERE "userId" = OLD.${c}; ` +
         `DELETE FROM "${COPY}" WHERE "id" = OLD.${c}; END`,
@@ -278,8 +279,10 @@ export function createRefs(h: RefsHost) {
           throw userGone();
         }
         const row = a.user;
-        // The check and the registration in one transaction: a `refDel` after it deletes the registration (`_d`).
+        // The check and the registration in one transaction: a `refDel` after it deletes the registration (`_d`). A
+        // `userDeleted` applied since the answer leaves no registration holding the user's fields (review B n1).
         const kept = await h.tx(() => {
+          if (sql.exec(`SELECT 1 AS "gone" FROM "${TOMBS}" WHERE "userId" = ?`, userId).toArray().length) throw userGone();
           const dropped = sql.exec(`SELECT 1 FROM "${REFS}" WHERE "userId" = ? AND "shard" = ? AND "live" = 0 AND "v" > ?`, userId, self, v).toArray().length > 0;
           if (!dropped) pending(userId, home, row, now);
           return !dropped;

@@ -459,6 +459,19 @@ describe("c5a1: the 60 s rule, refDel and the tombstones", () => {
     expect(Number(again.v)).toBeGreaterThan(Number(dead.v));
   });
 
+  it("a user homed on O (H = O): the last row's removal marks O's own entry dead; the user's delete leaves no entry behind (review B n2)", async () => {
+    const w = await world();
+    const local = await w.sign(O, "local@example.com");
+    await w.c.call(O, "addMember", { body: { userId: local.id, organizationId: w.org.id, role: "member" } });
+    expect(state(w.c, O, local.id)).toMatchObject({ refs: [{ shard: O, live: 1 }], copy: [{ home: O }] });
+    const id = w.c.shards[O]!.store.peek(`SELECT "id" FROM "member" WHERE "userId" = ?`, local.id)[0]!.id;
+    expect((await w.c.handle(O, post("/organization/remove-member", { memberIdOrEmail: id, organizationId: w.org.id }, w.owner.headers))).status).toBe(200);
+    expect(state(w.c, O, local.id)).toMatchObject({ refs: [{ shard: O, live: 0 }], copy: [] });
+    await w.c.call(O, "addMember", { body: { userId: local.id, organizationId: w.org.id, role: "member" } });
+    expect((await w.c.handle(O, post("/delete-user", { password: PASSWORD }, local.headers))).status).toBe(200);
+    expect(state(w.c, O, local.id)).toMatchObject({ member: [], copy: [], refs: [], tomb: [{ t: 1 }] });
+  });
+
   it("a late refDel (older v) never undoes a newer registration", async () => {
     const w = await world();
     const H_ = w.c.shards[H]!;

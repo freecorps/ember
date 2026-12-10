@@ -1,8 +1,10 @@
 /**
  * #217 c5a1 (docs/design/auth-sharding.md §6.2, review A F1): every order of §6.2's messages for one user U homed on H
  * and one organization shard O, run against `refs.ts` itself (its triggers and its `register`/`refAdd`/`apply`) on two
- * `node:sqlite` databases, with every step scheduled explicitly (no timer, no clock: each process runs to its next
- * yield point and stops there until the driver picks it).
+ * `node:sqlite` databases, with every step scheduled explicitly (no timer: each process runs to its next yield point
+ * and stops there until the driver picks it). Each run reads the clock once, as it starts, for every `now` of its
+ * shards; the commit trigger's 60 s window reads SQLite's own clock, so a run that lasted 30 s fails the walk rather
+ * than let the window decide an order (review B m2).
  *
  * The processes and their steps:
  * - **A**, a request on O adding a team member for U: it starts (and, unless O already references U, sends `refAdd`
@@ -13,23 +15,25 @@
  * - **D**, U's delete on H (its `userDeleted`, queued to every shard H lists live);
  * - the deliveries of O's queue to H (`refDel`) and of H's queue to O (`userDeleted`), each whenever it holds a message.
  *
- * Every complete order is run (a depth-first walk that replays each prefix from scratch), and each ends in a state
- * checked against §6.2's invariants: no row and no copy on O for a deleted user; no row on O without a live reference
- * on H; a copy on O exactly when a row names U there. The reviewer's probe is one of these orders, also run by name.
- * Seeds: the code before each of c5a1-2, c5a1-3 and F1 (its SQL rewritten), each failing some orders.
+ * Every complete order is run (a depth-first walk that replays each prefix from scratch), twice: from an empty state,
+ * and from O's mark of an earlier cycle (O referenced U minutes ago, its last row left, `refDel(5)` delivered: the
+ * 10 minutes of retention), so a later `refDel` updates the mark (review B m1). Each order ends in a state checked
+ * against §6.2's invariants: no row, no copy and no registration (the user's fields) on O for a deleted user; no row on
+ * O without a live reference on H; a copy on O exactly when a row names U there. The reviewer's probe is one of these
+ * orders, also run by name. Seeds: the code before each of c5a1-2, c5a1-3, F1, review B's m1 and n1 (its SQL
+ * rewritten), each failing some orders.
  */
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { SqlLike, TableSpec } from "../../src/ddl.ts";
 import { shardOf, tag } from "../../src/routing.ts";
 import { QUEUE_DDL, QUEUE_TABLE } from "../../src/shards/queues.ts";
-import { createRefs, refsDDL, type RefAddAnswer, type RefAddMsg, type Refs } from "../../src/shards/refs.ts";
+import { createRefs, refsDDL, REGISTRATION_MS, type RefAddAnswer, type RefAddMsg, type Refs } from "../../src/shards/refs.ts";
 
 const O = 0;
 const H = 1;
 const N = 2;
 const U = tag(H) + "u".repeat(29);
-const NOW = Date.now();
 
 const col = (field: string, sqlType: "TEXT" | "INTEGER" = "TEXT") => ({ field, name: field, sqlType, notNull: field !== "image", unique: false });
 const SPECS: TableSpec[] = [
@@ -93,15 +97,21 @@ interface Proc {
   out: string;
 }
 
-/** One run: two shards, the processes A, B and D, all at their first step. */
-async function world(seed: Seed) {
+/** One run: two shards (empty, or with O's mark of an earlier cycle), the processes A, B and D at their first step. */
+async function world(seed: Seed, prior: boolean) {
   const pool = pools.get(seed) ?? pools.set(seed, []).get(seed)!;
   const [o, h] = pool.pop() ?? [shard(O, seed), shard(H, seed)];
+  const born = Date.now();
   o.reset();
   h.reset();
   h.sql.exec(`INSERT INTO "user" VALUES (?, 'U', 'u@example.com', NULL, 0, 0, 0, 'admin')`, U);
+  if (prior) {
+    // An earlier cycle, within the 10 minutes of retention: O's counter at 5, its mark and H's dead entry at 5.
+    o.sql.exec(`UPDATE "_ember_auth_ref_v" SET "v" = 5`);
+    for (const s of [o, h]) s.sql.exec(`INSERT INTO "_ember_auth_refs" ("userId", "shard", "v", "live", "at") VALUES (?, ?, 5, 0, ?)`, U, O, born);
+  }
   const host = (s: typeof o, self: number, stub: (k: number) => { refAdd(m: RefAddMsg): Promise<RefAddAnswer> }) =>
-    createRefs({ n: N, self, sql: s.sql, tx: s.tx, now: () => NOW, stub, specs: SPECS });
+    createRefs({ n: N, self, sql: s.sql, tx: s.tx, now: () => born, stub, specs: SPECS });
   const hRefs = host(h, H, () => {
     throw new Error("H calls no refAdd here");
   });
@@ -171,9 +181,10 @@ async function world(seed: Seed) {
     o,
     h,
     procs,
-    /** Back to the pool: only once every process ended (a complete order). */
+    /** Back to the pool: only once every process ended (a complete order), within half the trigger's window. */
     release() {
       if (procs.some((p) => p.at !== null)) throw new Error("a run released before it ended");
+      if (Date.now() - born >= REGISTRATION_MS / 2) throw new Error("a run outlasted half the registration window: the trigger's clock could have decided an order");
       pool.push([o, h]);
     },
     enabled(): string[] {
@@ -194,7 +205,9 @@ async function world(seed: Seed) {
       const rows = o.peek(`SELECT 'member' AS t FROM "member" WHERE "userId" = ? UNION ALL SELECT 'teamMember' FROM "teamMember" WHERE "userId" = ?`, U, U).map((r) => String(r.t));
       const copy = o.peek(`SELECT 1 FROM "_ember_auth_member_users" WHERE "id" = ?`, U).length > 0;
       const live = h.peek(`SELECT 1 FROM "_ember_auth_refs" WHERE "userId" = ? AND "shard" = ? AND "live" = 1`, U, O).length > 0;
+      const pending = o.peek(`SELECT 1 FROM "_ember_auth_ref_pending" WHERE "userId" = ?`, U).length > 0;
       const out: string[] = [];
+      if (deleted && pending) out.push("a registration holding a deleted user's fields on O");
       if (deleted && rows.length) out.push(`rows of a deleted user on O: ${rows.join(", ")}`);
       if (deleted && copy) out.push("the copy of a deleted user on O");
       if (!deleted && rows.length && !live) out.push(`rows on O (${rows.join(", ")}) and H lists no live reference from O`);
@@ -208,7 +221,7 @@ type Outcome = { order: string[]; violations: string[]; outs: string[] };
 
 /** Runs `order`, then the first enabled event while any is (a complete order). */
 async function runOrder(seed: Seed, order: readonly string[]): Promise<Outcome> {
-  const w = await world(seed);
+  const w = await world(seed, false);
   const done: string[] = [];
   for (const e of order) await w.run(e), done.push(e);
   for (let next = w.enabled()[0]; next !== undefined; next = w.enabled()[0]) await w.run(next), done.push(next);
@@ -221,11 +234,11 @@ async function runOrder(seed: Seed, order: readonly string[]): Promise<Outcome> 
  * Every complete order, depth first: the last branch of a step goes on in the run at hand, each other one in a run
  * that replays the prefix from scratch (so every run ends complete). Their count and the failing ones.
  */
-async function explore(seed: Seed): Promise<{ orders: number; failing: Outcome[] }> {
+async function explore(seed: Seed, prior = false): Promise<{ orders: number; failing: Outcome[] }> {
   let orders = 0;
   const failing: Outcome[] = [];
   const replay = async (prefix: readonly string[]) => {
-    const w = await world(seed);
+    const w = await world(seed, prior);
     for (const e of prefix) await w.run(e);
     return w;
   };
@@ -244,7 +257,7 @@ async function explore(seed: Seed): Promise<{ orders: number; failing: Outcome[]
       await walk([...prefix, e], run);
     }
   };
-  await walk([], await world(seed));
+  await walk([], await world(seed, prior));
   return { orders, failing };
 }
 
@@ -255,6 +268,10 @@ const seedF1: Seed = (q) => q.replace(`AND "live" = 0 AND "v" > ?`, `AND "live" 
 const seedH: Seed = (q) => q.replace(`SELECT "live" FROM "_ember_auth_refs"`, `SELECT 1 AS "live" FROM "_ember_auth_refs"`);
 /** c5a1-3: a registration outlives the `refDel` and the row it let in (pending never deleted by a commit or a drop). */
 const seedPending: Seed = (q) => q.replace(/DELETE FROM "_ember_auth_ref_pending" WHERE "userId" = (OLD|NEW)\."userId"; /g, "");
+/** Review B m1: O's mark frozen at its first `refDel` (the `_d` trigger's upsert never updates it). */
+const seedMark: Seed = (q) => q.replace(`ON CONFLICT ("userId", "shard") DO UPDATE SET "v" = excluded."v", "live" = 0, "at" = excluded."at"; `, `ON CONFLICT ("userId", "shard") DO NOTHING; `);
+/** Review B n1: the registration written after a `userDeleted` applied on O (no tombstone check with it). */
+const seedGone: Seed = (q) => q.replace(`SELECT 1 AS "gone" FROM "_ember_auth_ref_tombs" WHERE "userId" = ?`, `SELECT 1 AS "gone" FROM "_ember_auth_ref_tombs" WHERE 0 AND "userId" = ?`);
 
 /** The reviewer's probe (review A, F1): H answers A's `refAdd`; B adds and removes a member, its `refDel` reaches H; then A's answer reaches O. */
 const PROBE = ["A:start", "A:refAdd#1 at H", "B:start", "B:refAdd#1 at H", "B:answer#1 at O", "B:commit", "B:remove", "O→H", "A:answer#1 at O"];
@@ -278,29 +295,35 @@ describe("c5a1: every order of §6.2's messages for one user and one organizatio
     expect(r.violations).toEqual(["rows of a deleted user on O: teamMember", "the copy of a deleted user on O"]);
   });
 
-  it("every order holds the invariants (count and time in the test's output)", async () => {
-    const t0 = performance.now();
-    const { orders, failing } = await explore(none);
-    console.log(`c5a1 orders: ${orders} complete orders in ${Math.round(performance.now() - t0)} ms`);
-    expect(failing.slice(0, 3)).toEqual([]);
-    expect(orders).toBeGreaterThan(1000);
+  it("every order holds the invariants, from an empty state and from O's mark of an earlier cycle (count and time in the test's output)", async () => {
+    for (const prior of [false, true]) {
+      const t0 = performance.now();
+      const { orders, failing } = await explore(none, prior);
+      console.log(`c5a1 orders${prior ? " (an earlier cycle's mark)" : ""}: ${orders} complete orders in ${Math.round(performance.now() - t0)} ms`);
+      expect(failing.slice(0, 3)).toEqual([]);
+      expect(orders).toBeGreaterThan(1000);
+    }
   });
 
-  it("seeded, each caught by some orders: F1; c5a1-3; c5a1-2 (the registration before it: H's `stale` and O's check both gone)", async () => {
+  it("seeded, each caught by some orders: F1; c5a1-3; c5a1-2 (the registration before it: H's `stale` and O's check both gone); review B's m1 and n1", async () => {
     const counts: Record<string, number> = {};
-    for (const [name, seed] of [
-      ["F1", seedF1],
-      ["c5a1-3", seedPending],
-      ["c5a1-2", (q: string) => seedF1(seedH(q))],
-      ["H's stale alone", seedH],
+    for (const [name, seed, prior] of [
+      ["F1", seedF1, false],
+      ["c5a1-3", seedPending, false],
+      ["c5a1-2", (q: string) => seedF1(seedH(q)), false],
+      ["H's stale alone", seedH, false],
+      ["m1 (the mark frozen), from an earlier cycle's mark", seedMark, true],
+      ["n1 (a registration after userDeleted)", seedGone, false],
     ] as const) {
-      const { orders, failing } = await explore(seed);
+      const { orders, failing } = await explore(seed, prior);
       counts[name] = failing.length;
       console.log(`c5a1 orders, seed ${name}: ${failing.length} of ${orders} orders fail; first: ${JSON.stringify(failing[0] ?? null)}`);
     }
     expect(counts.F1).toBeGreaterThan(0);
     expect(counts["c5a1-3"]).toBeGreaterThan(0);
     expect(counts["c5a1-2"]).toBeGreaterThan(0);
+    expect(counts["m1 (the mark frozen), from an earlier cycle's mark"]).toBeGreaterThan(0);
+    expect(counts["n1 (a registration after userDeleted)"]).toBeGreaterThan(0);
     // O's check covers H's `stale` too: H holds a newer `refDel` than an answer only after O recorded it.
     expect(counts["H's stale alone"]).toBe(0);
   });
