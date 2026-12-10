@@ -112,7 +112,35 @@ function computeTableSpecs(options: BetterAuthOptions): TableSpec[] {
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 const lit = (v: string | number) => (typeof v === "number" ? String(v) : `'${v.replaceAll("'", "''")}'`);
 
-export type DDLOptions = { withReferences?: boolean };
+/**
+ * `shards`: the N > 1 DDL (docs/design/auth-sharding.md §6.2, #217 c5a). The organization tier's references to the user
+ * table (`ORG_USER_REFS`) are omitted, since those rows live on the organization's shard and the user on its home; and
+ * the indexes of those four tables are named with an `_s` suffix, on every shard at every N > 1, so that c7's rebuild of
+ * an N = 1 database never meets its old names (§6.2 "Index names"). `tableSpecs` itself never changes (A5-7).
+ */
+export type DDLOptions = { withReferences?: boolean; shards?: boolean };
+
+/** §6.2: the org-tier columns that reference the user table, by schema key; omitted from the N > 1 DDL. */
+export const ORG_USER_REFS: Readonly<Record<string, string>> = { member: "userId", teamMember: "userId", invitation: "inviterId", ssoProvider: "userId" };
+
+/** A table as the DDL of `opts` creates it: at N > 1, §6.2's four tables without their user reference, indexes `_s`. */
+function ddlSpec(t: TableSpec, userTable: string | undefined, opts?: DDLOptions): TableSpec {
+  if (!opts?.shards || !Object.hasOwn(ORG_USER_REFS, t.key)) return t;
+  const field = ORG_USER_REFS[t.key];
+  const columns = t.columns.map((c) => {
+    if (c.field !== field || c.references?.table !== userTable) return c;
+    const { references: _omitted, ...rest } = c;
+    return rest;
+  });
+  return { ...t, columns, indexes: t.indexes.map((i) => ({ ...i, name: `${i.name}_s` })) };
+}
+
+/** `tableSpecs` as the DDL of `opts` creates the tables (`ddlSpec`). */
+function ddlSpecs(options: BetterAuthOptions, opts?: DDLOptions): TableSpec[] {
+  const specs = tableSpecs(options);
+  const user = specs.find((t) => t.key === "user")?.name;
+  return specs.map((t) => ddlSpec(t, user, opts));
+}
 
 export function columnDDL(c: ColumnSpec, { withReferences = true }: DDLOptions = {}) {
   let s = `${q(c.name)} ${c.sqlType}`;
@@ -155,7 +183,7 @@ export function createTableDDL(t: TableSpec, opts?: DDLOptions) {
 
 /** Full DDL for a fresh `Auth` DO (also what the CLI writes as the baseline migration). */
 export function schemaDDL(options: BetterAuthOptions, opts?: DDLOptions) {
-  return tableSpecs(options).flatMap((t) => createTableDDL(t, opts));
+  return ddlSpecs(options, opts).flatMap((t) => createTableDDL(t, opts));
 }
 
 /** Minimal surface of DO `ctx.storage.sql`. */
@@ -187,11 +215,11 @@ type ColInfo = { name: string; type: string; notnull: number; pk: number };
  * always nullable in SQLite (ALTER TABLE cannot add NOT NULL without a default); Better Auth still
  * enforces `required` on writes. UNIQUE on an added column becomes a unique index.
  */
-export function planMigration(sql: SqlLike, options: BetterAuthOptions, { withReferences = true }: DDLOptions = {}) {
+export function planMigration(sql: SqlLike, options: BetterAuthOptions, { withReferences = true, shards = false }: DDLOptions = {}) {
   const statements: string[] = [];
   const problems: string[] = [];
   const rebuild: TableSpec[] = [];
-  for (const t of tableSpecs(options)) {
+  for (const t of ddlSpecs(options, { shards })) {
     const existing = sql.exec(`PRAGMA table_info(${q(t.name)})`).toArray() as unknown as ColInfo[];
     if (existing.length === 0) {
       statements.push(...createTableDDL(t, { withReferences }));
@@ -221,7 +249,12 @@ export function planMigration(sql: SqlLike, options: BetterAuthOptions, { withRe
       .map((r) => `${r.from}>${r.table}.${r.to}`)
       .sort()
       .join(",");
-    if (wantFk !== haveFk) tableProblems.push(`${t.name}: foreign keys changed (${haveFk || "none"} -> ${wantFk || "none"})`);
+    if (wantFk !== haveFk) {
+      // §6.2, #217 c5a: an N = 1 database keeps the org tier's user references; only `ember auth shards enable` (c7,
+      // #332) rebuilds them away, never a boot (D-85: fail closed).
+      const why = shards && Object.hasOwn(ORG_USER_REFS, t.key) ? `; an N = 1 database moves to Auth shards only through \`ember auth shards enable\` (#217 c7, #332), which rebuilds this table without its user reference` : "";
+      tableProblems.push(`${t.name}: foreign keys changed (${haveFk || "none"} -> ${wantFk || "none"})${why}`);
+    }
 
     const added = t.columns.filter((c) => !byName.has(c.name));
     let hasRows: boolean | undefined;
@@ -244,7 +277,8 @@ export function planMigration(sql: SqlLike, options: BetterAuthOptions, { withRe
       }
       statements.push(s);
       if (c.unique) {
-        statements.push(`CREATE UNIQUE INDEX IF NOT EXISTS ${q(`${t.name}_${c.name}_unique`)} ON ${q(t.name)} (${q(c.name)})`);
+        const sfx = shards && Object.hasOwn(ORG_USER_REFS, t.key) ? "_s" : "";
+        statements.push(`CREATE UNIQUE INDEX IF NOT EXISTS ${q(`${t.name}_${c.name}_unique${sfx}`)} ON ${q(t.name)} (${q(c.name)})`);
       }
     }
     statements.push(...indexDDL(t));
@@ -256,8 +290,8 @@ export function planMigration(sql: SqlLike, options: BetterAuthOptions, { withRe
  * Apply the additive plan. Throws `AuthMigrationError` (and changes nothing) when the plan has
  * problems, unless `destructive` is set, which drops and recreates the offending tables.
  */
-export function migrate(sql: SqlLike, options: BetterAuthOptions, { destructive = false, withReferences = true }: MigrateOptions = {}) {
-  const plan = planMigration(sql, options, { withReferences });
+export function migrate(sql: SqlLike, options: BetterAuthOptions, { destructive = false, withReferences = true, shards = false }: MigrateOptions = {}) {
+  const plan = planMigration(sql, options, { withReferences, shards });
   if (plan.problems.length && !destructive) throw new AuthMigrationError(plan.problems);
   const applied: string[] = [];
   const run = (s: string) => {

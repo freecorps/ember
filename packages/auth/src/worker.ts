@@ -139,7 +139,8 @@ import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { ownsVerification } from "./shards/probe.ts";
 import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type ConsumeRpcAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
-import { createPlacement, schemaReferencesUser } from "./shards/placement.ts";
+import { createPlacement } from "./shards/placement.ts";
+import { createRefs, refsDDL, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
@@ -294,6 +295,11 @@ export interface AuthRpc {
   queryKey(m: { kind: string; key: string; r: string }): Promise<QueryAnswer>;
   /** Auth shards: a delivery of `source`'s per-pair queue for this shard (D-c19); answers the acknowledged sequence. */
   deliver(m: { source: number; batch: QueuedMsg[] }): Promise<number>;
+  /**
+   * Auth shards (#217 c5a1, §6.2): an organization's shard registers with a user's home before it commits the first row
+   * naming the user; answers the user's row, `deleted`, or `stale` (register again).
+   */
+  refAdd(m: RefAddMsg): Promise<RefAddAnswer>;
   /** Internal (#217 c3a, §4.2): one adapter operation another Auth shard routed here; errors come back as data. */
   remote(m: RemoteOp): Promise<RemoteAnswer>;
 }
@@ -614,12 +620,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             self: this.#shard ?? null,
             placeKey: () => placeKeyOf(layout.placeKey),
             pin: (model, v, draw) => (this.#adapterRouter ? this.#adapterRouter.pin(model, v, draw) : draw()),
-            fail: (e) => (this.#adapterRouter ? this.#adapterRouter.fail(e) : e),
-            // c4a-9 (D-82): this shard's own schema, read once per instance.
-            referencesUser: schemaReferencesUser({
-              tables: async () => (await this.auth.$context).tables,
-              tableSql: (table) => ctx.storage.sql.exec(`SELECT "sql" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`, table).toArray()[0]?.sql,
-            }),
+            // §6.2 (#217 c5a1): the organization hooks' registration with a user's home, through the router.
+            refAdd: (userId) => (this.#adapterRouter ? this.#adapterRouter.refAdd(userId) : Promise.reject(notRoutable("refAdd on an object that is no Auth shard"))),
           })
         : null;
       // While the feed is served, the outermost transaction records its safe point (§3.2) as it opens, and drops it
@@ -692,6 +694,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
                 return answer;
               },
               reserve: (wanted, fn) => this.#dir().withKeys(wanted, fn),
+              // §6.2–§6.3 (#217 c5a1): the registration with a user's home, and this shard's references and copy.
+              refAdd: (userId) => this.#ref().register(userId),
+              refs: {
+                registered: (userId) => this.#ref().registered(userId),
+                registerHere: (userId) => this.#ref().registerHere(userId),
+                copied: (ids) => this.#ref().copied(ids),
+              },
               reserved: (kind, key) => this.#dir().reserved(kind, key),
               scoped: (fn) => this.#dir().scoped(fn),
               // D-77: an account create hook (the app's, or one a plugin's `init` returns) could change the row written
@@ -773,6 +782,19 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           genericDuplicates: !!email?.requireEmailVerification || email?.autoSignIn === false,
           // The re-run (#217 c3b): a key a transaction writes without a grant is its need; no RPC inside a transaction.
           ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
+          // §6.2 (#217 c5a1): the references' queue kinds and their retention.
+          apply: (msg) => this.#ref().apply(msg),
+          prune: (now) => this.#ref().prune(now),
+          nextPrune: () => this.#ref().nextPrune(),
+        });
+        this.#refs = createRefs({
+          n: layout.n,
+          self,
+          sql: ctx.storage.sql,
+          tx: (fn) => ctx.storage.transactionSync(fn),
+          now: () => Date.now(),
+          stub: (k) => authStub<AuthRpc>(env, bindingName, instance, at(k)),
+          specs: tableSpecs(this.options),
         });
       }
       // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
@@ -794,6 +816,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #dir(): Directory {
       if (!this.#directory) throw notRoutable("the uniqueness directory exists only on Auth shards (#217 c2)");
       return this.#directory;
+    }
+
+    /** The organization tier's references (§6.2–§6.3, #217 c5a1): on an Auth shard only. */
+    #refs: Refs | null = null;
+    #ref(): Refs {
+      if (!this.#refs) throw notRoutable("the organization tier's references exist only on Auth shards (#217 c5a1)");
+      return this.#refs;
     }
 
     /** Moves the alarm to `at`, never later than one already set (the runtime's outbox shares it). */
@@ -829,6 +858,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     async deliver(m: { source: number; batch: QueuedMsg[] }): Promise<number> {
       return this.#dir().deliver(m);
+    }
+
+    async refAdd(m: RefAddMsg): Promise<RefAddAnswer> {
+      return this.#ref().refAdd(m);
     }
 
     async remote(m: RemoteOp): Promise<RemoteAnswer> {
@@ -974,7 +1007,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           console.error(`ember: auth refresh feed (boot) failed: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
-      await this.migrate();
+      // Auth shards (#217 c5a1, §6.2): the N > 1 DDL, without the organization tier's user references.
+      await this.migrate(layout ? { shards: true } : {});
       // A table `migrate()` dropped (its `destructive` rebuild: DROP + CREATE, no copy) took its rows without a feed row
       // and its triggers with it: a real gap too (b2, m2). Trigger bodies it made stale (an added column) are not one.
       if (ddl && !gap) {
@@ -1018,7 +1052,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const replica = replicate ? replicaJournalDDL(this.options) : replicaJournalDropDDL();
       // The directory (§5.1, #217 c2): its tables and commit triggers, on Auth shards only.
       if (this.#directory && typeof this.#shard === "number") {
-        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard)];
+        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard)];
         if (!triggersCurrent(storage.sql, dir)) storage.transactionSync(() => { for (const stmt of dir) storage.sql.exec(stmt); });
         await this.#armAt(Date.now());
       }

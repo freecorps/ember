@@ -35,28 +35,6 @@ async function drawAt(kind: string, d: number, make: (i: number) => string, from
   throw new Error(`rerun.test: no ${kind} among 256 candidates has its directory shard at ${d} (check RERUN_PLACE_KEY and N)`);
 }
 
-/**
- * Test-only, as c5a will (§6.2: no foreign key from the org tier to `user` at N > 1, the node harness's
- * `withReferences: false`): rebuilds `tables` on shard `k` without their references to `user`, keeping their indexes and
- * triggers. A member's user lives on another shard.
- */
-async function dropUserReferences(k: number, tables: string[]) {
-  await runInDurableObject(stub(k), (_i, state) => {
-    const sql = state.storage.sql;
-    for (const t of tables) {
-      const objs = sql.exec(`SELECT "type", "name", "sql" FROM "sqlite_master" WHERE "tbl_name" = ? AND "sql" IS NOT NULL`, t).toArray() as Array<{ type: string; name: string; sql: string }>;
-      const table = objs.find((o) => o.type === "table")!;
-      const plain = table.sql.replace(/\s+REFERENCES\s+"user"\s*\("id"\)(\s+ON\s+DELETE\s+\w+)?/gi, "");
-      if (plain === table.sql) throw new Error(`rerun.test: ${t} has no reference to user`);
-      sql.exec(plain.replace(`CREATE TABLE "${t}"`, `CREATE TABLE "${t}__nofk"`));
-      sql.exec(`INSERT INTO "${t}__nofk" SELECT * FROM "${t}"`);
-      sql.exec(`DROP TABLE "${t}"`);
-      sql.exec(`ALTER TABLE "${t}__nofk" RENAME TO "${t}"`);
-      for (const o of objs) if (o.type !== "table") sql.exec(o.sql);
-    }
-  });
-}
-
 /** A browser whose requests reach shard `k` directly (as the Worker routes them there), with its own cookie jar. */
 class Browser {
   jar = new Map<string, string>();
@@ -219,7 +197,6 @@ describe("the re-run on 2 Auth shards (#217 c3b)", () => {
     const signedUp = await invitee.ok(H, "/sign-up/email", { body: { email: inviteeEmail, password: PASSWORD, name: "Invitee" } });
     const inviteeId = signedUp.json.user.id as string;
     expect(shardOf(inviteeId, N)).toBe(H);
-    await dropUserReferences(O, ["member", "teamMember"]);
     const inv = (await owner.ok(O, "/organization/invite-member", { body: { email: inviteeEmail, role: "member", organizationId: org.id, teamId: team.id } })).json as { id: string };
 
     const accepted = await invitee.ok(O, "/organization/accept-invitation", { body: { invitationId: inv.id } });

@@ -15,7 +15,7 @@ import {
   activeElsewhere, answerQuery, bind, colocate, dirAnswer, dirApply, dirDue, dirNextCheck, dirReserve, dirSample, dispute, fence,
   keyOf, keySpecsOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
 } from "./directory.ts";
-import { drainQueues, enqueue, nextQueueDue, QUEUE_TABLE, receive, stuckQueues, type QueuedMsg } from "./queues.ts";
+import { drainQueues, enqueue, nextQueueDue, QUEUE_TABLE, receive, stuckQueues, type QueuedMsg, type QueueMsg } from "./queues.ts";
 
 /** D-c14, §15 row 7: HTTP 503 with `Retry-After: 1`. */
 export const AUTH_BUSY = "AUTH_BUSY";
@@ -53,6 +53,14 @@ export interface DirectoryHost {
   need?(kind: string, key: string, owner: string): Error | null;
   /** Whether a transaction of this shard is open in this context: no reserve or query is sent inside one (D-c4). */
   inTransaction?(): boolean;
+  /**
+   * The other kinds the shard's queues carry (#217 c5a1: `refs.ts`'s `userDeleted` and `refDel`), applied in the
+   * delivery's transaction; false for a kind it does not know either (the pair then waits, c2-19).
+   */
+  apply?(msg: QueueMsg): boolean;
+  /** Their retention, in the alarm's transaction with the directory's, and when it next has work (null: none). */
+  prune?(now: number): void;
+  nextPrune?(): number | null;
 }
 
 /** §4.2: a remote call has a 2 s deadline. §5.2 step 5: two retries with a new id, after 200 and 800 ms. */
@@ -203,7 +211,7 @@ export function createDirectory(h: DirectoryHost) {
       for (const [r, { kind, key, dir }] of s.sent) if (fence(sql, r, kind, key, now)) enqueue(sql, dir, { t: "cancel", kind, key, home: self, r }, now);
       for (const [kind, key] of s.disputes) dispute(sql, kind, key);
     });
-    const due = [nextQueueDue(sql), dirNextCheck(sql, now)].filter((x): x is number => x !== null);
+    const due = [nextQueueDue(sql), dirNextCheck(sql, now), h.nextPrune?.() ?? null].filter((x): x is number => x !== null);
     if (due.length) await h.arm(Math.min(...due));
   }
 
@@ -363,7 +371,7 @@ export function createDirectory(h: DirectoryHost) {
     /** A delivery from `source`'s queue for this shard (deduplicated by its sequence numbers). */
     deliver: (m: { source: number; batch: QueuedMsg[] }): Promise<number> =>
       receive(sql, (fn) => h.tx(fn), m.source, m.batch, (msg) => {
-        if (!dirApply(sql, msg, h.now())) throw new Error(`auth: unknown queue message ${JSON.stringify(msg.t)}`);
+        if (!dirApply(sql, msg, h.now()) && !h.apply?.(msg)) throw new Error(`auth: unknown queue message ${JSON.stringify(msg.t)}`);
       }),
     /** The alarm: the queues, D's check (§5.2 step 7), the daily audit (§5.3), the retention; re-armed for what is left. */
     async alarm(): Promise<void> {
@@ -412,9 +420,12 @@ export function createDirectory(h: DirectoryHost) {
           }
         }
       }
-      await h.tx(() => pruneDirectory(sql, now));
+      await h.tx(() => {
+        pruneDirectory(sql, now);
+        h.prune?.(now);
+      });
       for (const st of stuckQueues(sql, now)) console.warn(`ember: auth stuckQueues: the queue from shard ${self} to shard ${st.target} has failed since ${new Date(st.since).toISOString()} (${st.attempts} attempts): ${st.error}`);
-      next = [next, nextQueueDue(sql), dirNextCheck(sql, now), auditDue ? now + AUDIT_EVERY_MS : last + AUDIT_EVERY_MS]
+      next = [next, nextQueueDue(sql), dirNextCheck(sql, now), h.nextPrune?.() ?? null, auditDue ? now + AUDIT_EVERY_MS : last + AUDIT_EVERY_MS]
         .filter((x): x is number => x !== null)
         .reduce((a, b) => Math.min(a, b));
       const oldest = sql.exec(`SELECT MIN("at") AS at FROM (SELECT "at" FROM "_ember_auth_dir_seen" UNION ALL SELECT "at" FROM "_ember_auth_req_grants")`).toArray()[0]?.at;

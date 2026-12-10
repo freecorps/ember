@@ -100,7 +100,7 @@ describe("the owner rule (§4.1) for every clause of the organization plugin (§
     expect(where("findOne", "teamMember", [eq("membershipKey", `${team}:${user}`)])).toMatchObject({ t: "local" });
   });
 
-  it("get-full-organization, list-members: user where id IN (…) is split by tag (the member-user copy is c5a's)", () => {
+  it("get-full-organization, list-members: user where id IN (…) is split by tag (the router serves the member-user copy first, #217 c5a1: shard-refs.test.ts)", () => {
     const ids = [at(0), at(1), at(1), at(3)];
     const t = where("findMany", "user", [{ field: "id", value: ids, operator: "in", connector: "AND" }]);
     expect(t).toMatchObject({ t: "split", field: "id" });
