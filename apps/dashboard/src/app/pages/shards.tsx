@@ -58,36 +58,44 @@ export function Shards({ project, env, shard }: { project: string; env: string; 
           <Problem error={list.error} onRetry={list.reload} />
         ) : !list.data ? (
           <Loading lines={6} />
-        ) : bucketed && !rows.length && !q ? (
-          <div className="notice info" role="status" aria-label="Bucketed shard catalog">
-            <strong>This environment's shard catalog is bucketed</strong>
-            <p className="muted">
-              Its shards are listed in the catalog's buckets, not in the registry this screen reads, so none appear here. Listing them on this screen comes with
-              #333; meanwhile, run <code>ember shards ls --env {env}</code>.
-            </p>
-          </div>
         ) : (
-          <Table
-            label="Shards"
-            empty={q ? "No shard matches." : "No shard has reported yet. Shards report to the catalog after their first migration."}
-            selected={selected >= 0 ? selected : null}
-            onRow={(i) => (location.hash = href({ project, env, section: "shards", shard: rows[i]!.shard }))}
-            cols={[{ h: "Shard" }, { h: "Size", num: true }, { h: "Schema" }, { h: "Migration" }, { h: "Last write" }, { h: "Reported" }]}
-            rows={rows.map((s) => {
-              // A live answer from before a deploy (another expected schema) no longer says anything: the catalog does.
-              const fresh = live.get(s.shard);
-              const st = fresh && (!list.data?.expected || fresh.expectedVersion === list.data.expected) ? fresh : undefined;
-              const m = st ? migrationState(st) : catalogState(s, list.data?.expected);
-              return [
-                <Mono>{s.shard}</Mono>,
-                fmtBytes(st?.databaseSize ?? s.db_size),
-                <Mono>{short(st?.schemaVersion ?? s.schema_version)}</Mono>,
-                <Badge {...(m.tone ? { tone: m.tone } : {})}>{m.text}</Badge>,
-                ago(s.last_write),
-                ago(s.reported_at),
-              ];
-            })}
-          />
+          <>
+            {/* Decided by the layout the runtime reports, never by the rows (review A on #390, A-M1): a migrated environment
+                keeps its older D1 rows, listed below the notice. */}
+            {bucketed && (
+              <div className="notice info" role="status" aria-label="Bucketed shard catalog">
+                <strong>This environment's shard catalog is bucketed</strong>
+                <p className="muted">
+                  Its shards are listed in the catalog's buckets, not in the registry this screen reads, so{" "}
+                  {rows.length ? "only the shards registered before the catalog moved appear below" : "none appear here"}. Listing them on this screen comes with #333;
+                  meanwhile, run <code>ember shards ls --env {env}</code>.
+                </p>
+              </div>
+            )}
+            {(!bucketed || rows.length > 0) && (
+              <Table
+                label="Shards"
+                empty={q ? "No shard matches." : "No shard has reported yet. Shards report to the catalog after their first migration."}
+                selected={selected >= 0 ? selected : null}
+                onRow={(i) => (location.hash = href({ project, env, section: "shards", shard: rows[i]!.shard }))}
+                cols={[{ h: "Shard" }, { h: "Size", num: true }, { h: "Schema" }, { h: "Migration" }, { h: "Last write" }, { h: "Reported" }]}
+                rows={rows.map((s) => {
+                  // A live answer from before a deploy (another expected schema) no longer says anything: the catalog does.
+                  const fresh = live.get(s.shard);
+                  const st = fresh && (!list.data?.expected || fresh.expectedVersion === list.data.expected) ? fresh : undefined;
+                  const m = st ? migrationState(st) : catalogState(s, list.data?.expected);
+                  return [
+                    <Mono>{s.shard}</Mono>,
+                    fmtBytes(st?.databaseSize ?? s.db_size),
+                    <Mono>{short(st?.schemaVersion ?? s.schema_version)}</Mono>,
+                    <Badge {...(m.tone ? { tone: m.tone } : {})}>{m.text}</Badge>,
+                    ago(s.last_write),
+                    ago(s.reported_at),
+                  ];
+                })}
+              />
+            )}
+          </>
         )}
       </div>
       {shard && <ShardDetail key={shard} project={project} env={env} shard={shard} />}

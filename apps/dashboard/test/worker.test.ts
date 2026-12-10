@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { functionStatsSql, limitWarnings, parseFunctionStats, SINGLETON_FEATURE, singletonRpcsPer1k, singletonStat } from "../src/metrics-sql.ts";
 import { limitWarnings as engineLimitWarnings } from "../../../packages/server/src/limits.ts";
 import { clearCapabilities, createDashboard, handleApi, verifyAccessJwt, type DashboardEnv } from "../src/worker.ts";
-import { registry } from "./helpers.ts";
+import { registry, seeded } from "./helpers.ts";
 
 const get = (path: string, env: DashboardEnv, headers: Record<string, string> = {}, fetchImpl?: typeof fetch) => {
   const url = new URL(`https://dash.example${path}`);
@@ -263,5 +263,10 @@ describe("cost totals (GET /api/cost)", () => {
     const r = (await (await get("/api/cost?project=chat&env=prod&hours=24", env, auth, fetchImpl)).json()) as any;
     expect(r).toEqual({ ok: true, usage: [{ kind: "mutation", timing: "rpc", calls: 5, rowsRead: 1, rowsWritten: 2, bytesOut: 3 }], storage: { shards: 1, bytes: 8192 } });
     expect(seen[0]).toContain("GROUP BY kind, timing");
+    // A sentinel row (catalog §7.3) is not a shard: the storage count is unchanged (review A on #390, A-M1).
+    const reg = seeded();
+    reg.db.prepare("INSERT INTO shards VALUES ('chat', 'prod', ?, 'org', ?, NULL, 0, NULL, 0)").run("org:_ember catalog moved, upgrade the ember CLI", "_ember catalog moved, upgrade the ember CLI");
+    const withSentinel = (await (await get("/api/cost?project=chat&env=prod&hours=24", { ...env, REGISTRY: reg.binding }, auth, fetchImpl)).json()) as any;
+    expect(withSentinel.storage).toEqual({ shards: 1, bytes: 8192 });
   });
 });

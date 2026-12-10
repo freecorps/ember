@@ -850,33 +850,55 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     }
   });
 
-  it("a bucketed shard catalog (#218 slice 8): the Shards screen says where the shards are, not an empty list", async () => {
-    // A new environment: its runtime reports the `buckets` layout, and the registry's D1 `shards` table holds no row.
+  it("a bucketed shard catalog (#218 slice 8): the Shards screen says where the shards are, decided by the layout, never listing the catalog's sentinel rows", async () => {
+    // A real bucketed environment's registry is never empty (review A on #390, A-M1): the deploy's per-kind sentinels
+    // (and the root's, at a kind's first occupancy) sit in `shards`, beside a migrated environment's older rows.
+    const SENTINEL = "_ember catalog moved, upgrade the ember CLI";
     const saved = reg.db.prepare("SELECT * FROM shards WHERE project = 'chat' AND env = 'prod'").all() as Array<Record<string, unknown>>;
-    reg.db.exec("DELETE FROM shards WHERE project = 'chat' AND env = 'prod'");
+    for (const k of ["org", "team"]) reg.db.prepare("INSERT INTO shards VALUES ('chat', 'prod', ?, ?, ?, NULL, 0, NULL, 0)").run(`${k}:${SENTINEL}`, k, SENTINEL);
+    const sentinelShown = (page: Awaited<ReturnType<typeof open>>["page"]) => page.getByText(SENTINEL, { exact: false }).count();
     prod.directory("buckets");
     clearCapabilities();
     try {
-      const { page, problems, close } = await open("#/p/chat/prod/shards");
-      const notice = page.getByRole("status", { name: "Bucketed shard catalog" });
+      // A migrated environment: the notice, and the rows registered before the move below it; never a sentinel.
+      const migrated = await open("#/p/chat/prod/shards");
+      const notice = migrated.page.getByRole("status", { name: "Bucketed shard catalog" });
       await notice.getByText("This environment's shard catalog is bucketed").waitFor();
+      await notice.getByText(/only the shards registered before the catalog moved appear below/).waitFor();
       await notice.getByText("ember shards ls --env prod").waitFor();
       await notice.getByText(/#333/).waitFor();
+      const table = migrated.page.getByRole("table", { name: "Shards" });
+      await table.getByText("org:acme").waitFor();
+      expect(await sentinelShown(migrated.page)).toBe(0);
+      expect(migrated.problems).toEqual([]);
+      await migrated.close();
+      // A born environment: only sentinel rows in D1. The notice, no table, no sentinel.
+      reg.db.prepare("DELETE FROM shards WHERE project = 'chat' AND env = 'prod' AND key IS NOT ?").run(SENTINEL);
+      const { page, problems, close } = await open("#/p/chat/prod/shards");
+      const born = page.getByRole("status", { name: "Bucketed shard catalog" });
+      await born.getByText(/none appear here/).waitFor();
       expect(await page.getByText("No shard has reported yet.").count()).toBe(0);
+      expect(await page.getByRole("table", { name: "Shards" }).count()).toBe(0);
+      expect(await sentinelShown(page)).toBe(0);
+      // A search shows the notice too, never an empty table (N6).
+      await page.getByRole("searchbox").fill("acme");
+      await born.waitFor();
       expect(await page.getByRole("table", { name: "Shards" }).count()).toBe(0);
       expect(problems).toEqual([]);
       await close();
-      // The `global` layout with no row: the empty list as before, no notice.
+      // The `global` layout with only sentinel rows (a reset that left them): the empty list, no notice, no sentinel.
       prod.directory("global");
       clearCapabilities();
       const again = await open("#/p/chat/prod/shards");
       await again.page.getByText("No shard has reported yet.").waitFor();
       expect(await again.page.getByRole("status", { name: "Bucketed shard catalog" }).count()).toBe(0);
+      expect(await sentinelShown(again.page)).toBe(0);
       expect(again.problems).toEqual([]);
       await again.close();
     } finally {
       prod.directory(null);
       clearCapabilities();
+      reg.db.exec("DELETE FROM shards WHERE project = 'chat' AND env = 'prod'");
       const ins = reg.db.prepare(`INSERT INTO shards VALUES (${Object.keys(saved[0] ?? {}).map(() => "?").join(", ")})`);
       for (const r of saved) ins.run(...(Object.values(r) as Array<string | number | null>));
     }
