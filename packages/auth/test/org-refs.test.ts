@@ -74,7 +74,6 @@ describe("c5a1 at N = 4 (§6.2–§6.3)", () => {
     expect(rpcs()).toEqual([`handle@${O}`]);
 
     // The invitee deletes their account on H, which queues userDeleted to O in the same transaction.
-    SHARDS_RPCS.length = 0;
     const del = await req("/delete-user", invitee.token, { password: PASSWORD });
     expect(del.status, del.text).toBe(200);
     expect(await sql(H, `SELECT 1 FROM "user" WHERE "id" = ?`, invitee.id)).toEqual([]);
@@ -82,18 +81,10 @@ describe("c5a1 at N = 4 (§6.2–§6.3)", () => {
     // not wait for one already running (CI 48427397328 read O mid-delivery). What H still holds for O is delivered
     // here; O's `receive` dedupes it by sequence number against the alarm's delivery. A row H no longer holds was
     // acknowledged, and O acknowledges only after applying it.
-    // H's own side (review B m3), read in one step: while H holds the message, its delete armed the alarm for it (due
-    // now, not at a later prune or check an earlier step set), and that alarm is either still set or already running.
-    // A running alarm reads null from outside its handler; it has then sent its `deliver` to O, the only RPC to O since
-    // the delete (counted per shard), since it reaches no other I/O before it.
-    const { held, alarm, now } = await runInDurableObject(raw(H), (_i, st) => ({
-      held: st.storage.sql.exec(`SELECT "seq", "msg" FROM "_ember_auth_queue" WHERE "target" = ? ORDER BY "seq"`, O).toArray(),
-      alarm: st.storage.getAlarm(),
-      now: Date.now(),
-    }));
+    // That the delete arms H's alarm for it is pinned in Node, where the alarm is the test's (`shard-refs.test.ts`,
+    // review B m3): here H's alarm may already be running, which no read from outside it can tell.
+    const held = await sql(H, `SELECT "seq", "msg" FROM "_ember_auth_queue" WHERE "target" = ? ORDER BY "seq"`, O);
     expect(held.map((r) => JSON.parse(String(r.msg)))).toEqual(held.length ? [{ t: "userDeleted", u: invitee.id }] : []);
-    const at = await alarm;
-    if (held.length) expect({ due: at !== null && at <= now, delivering: SHARDS_RPCS.some(([k, m]) => k === O && m === "deliver") }).not.toEqual({ due: false, delivering: false });
     if (held.length) await raw(O).deliver({ source: H, batch: held.map((r) => ({ seq: Number(r.seq), msg: JSON.parse(String(r.msg)) })) });
     // And H's own delivery code, awaited to its end: it sends what H holds (O dedupes it) and drops it on O's ack.
     await runInDurableObject(raw(H), (i) => (i as unknown as { alarm(): Promise<void> }).alarm());

@@ -124,6 +124,23 @@ async function inviterAndProvider(w: World) {
 }
 
 /**
+ * The invitee a member of O; every alarm run, so none is due; then the invitee's delete on H, its alarm left alone.
+ * Unless `armed` is false, checks that H holds the `userDeleted` for O and that its alarm is due now.
+ */
+async function armedWorld(o: Omit<ClusterOptions, "config"> = {}, armed = true) {
+  const w = await world(o);
+  expect((await accept(w)).status).toBe(200);
+  await w.c.alarms({ all: true });
+  const Hs = w.c.shards[H]!;
+  expect(Hs.alarmAt === null || Hs.alarmAt > w.c.now(H)).toBe(true);
+  await deleteInvitee(w, false);
+  // (With a release of the invitee's directory keys, when one's directory shard is O.)
+  expect(Hs.store.peek(`SELECT "msg" FROM "_ember_auth_queue" WHERE "target" = ? AND json_extract("msg", '$.t') = 'userDeleted'`, O).map((r) => JSON.parse(String(r.msg)))).toEqual([{ t: "userDeleted", u: w.invitee.id }]);
+  if (armed) expect(Hs.alarmAt !== null && Hs.alarmAt <= w.c.now(H)).toBe(true);
+  return w;
+}
+
+/**
  * Two registrations from O for one user: A draws its `v` and is held; B registers (a newer `v`), commits a member row,
  * which is then removed (O's `refDel`, newer still) and delivered to H before A arrives.
  */
@@ -410,6 +427,19 @@ describe("c5a1: a user delete racing a row naming the user (each interleaving)",
     const { invitations, providers } = await inviterAndProvider(w);
     await deleteInvitee(w);
     expect([invitations(), providers()]).toEqual([[{ n: 1 }], [{ n: 0 }]]);
+  });
+
+  it("the delete arms H's alarm due now for the userDeleted it queued (review B m3, pinned here where the alarm is the test's); that alarm alone delivers it", async () => {
+    const w = await armedWorld();
+    expect(state(w.c, O, w.invitee.id)).toMatchObject({ member: [{ organizationId: w.org.id }], copy: [{ home: H }] });
+    // The due alarm, only: the cascade reaches O.
+    await w.c.alarms();
+    expect(state(w.c, O, w.invitee.id)).toMatchObject({ member: [], copy: [], tomb: [{ t: 1 }] });
+  });
+
+  it("seeded (the delete's scope end sees nothing queued, so it arms no alarm): the userDeleted waits for a later alarm, caught", async () => {
+    const w = await armedWorld({ mutateSql: (q) => (q === `SELECT "seq" FROM sqlite_sequence WHERE "name" = ?` ? `SELECT 0 AS "seq" WHERE ? IS NOT NULL` : q) }, false);
+    expect(w.c.shards[H]!.alarmAt === null || w.c.shards[H]!.alarmAt! > w.c.now(H)).toBe(true);
   });
 
   it("the cascade with O down: the queue keeps userDeleted and retries; nothing parks; delivered once O is back", async () => {
