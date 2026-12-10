@@ -112,7 +112,7 @@ export interface DirectoryDeployOptions {
   secretsOnly?: boolean;
   /** The deployed Worker's admin endpoints (a bucketed environment's root re-send, BB5); null: none to reach. */
   admin?: () => Promise<AdminTarget | null>;
-  /** The schema's shard kinds: a born environment's sentinels, inserted before every upload to it (§7.3, K6). */
+  /** The schema's shard kinds: a bucketed environment's sentinels, inserted before every upload to it (§7.3, K6). */
   schemaKinds?: readonly string[];
 }
 
@@ -132,7 +132,12 @@ export async function deployDirectory(project: Project, env: string, exec: Regis
   if (!exec || !isDerivedPreview(project, env) || envConfig(project, env)?.directory?.layout) return want;
   const base = await readDirectoryEnv(exec, project.config.project, PREVIEW_BASE);
   if (!base) return want;
-  return { ...want, layout: base.layout, ...(base.layout === "buckets" && base.n !== null && want.buckets === undefined ? { buckets: base.n } : {}) };
+  // A `global` base drops any N the top-level directory carried (Mira on #390): the result never says global with N.
+  if (base.layout === "global") {
+    const { buckets: _n, ...rest } = want;
+    return { ...rest, layout: "global" };
+  }
+  return { ...want, layout: base.layout, ...(base.n !== null && want.buckets === undefined ? { buckets: base.n } : {}) };
 }
 
 /** What `deploy()` does for the directory. */
@@ -191,10 +196,12 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
     );
   if (d.layout !== "buckets") return { secrets, verify: o.secretsOnly ? verify : async () => {}, delivered, recorded: none.recorded };
   await checkBucketSupport(o);
-  // A born environment's sentinels, on every deploy to it before the upload (§7.3): idempotent, so a deploy that died
-  // between the reservation and the sentinels, one that adopted a concurrent deploy's reservation, and a kind added
-  // since birth are all covered before this bundle ships (Gitar on #390).
-  if (d.born) await insertSentinels(o);
+  // The schema's sentinels, on every deploy to a bucketed environment before the upload (§7.3): idempotent, so a deploy
+  // that died between the reservation and the sentinels, one that adopted a concurrent deploy's reservation, and a kind
+  // added since birth or since the migration are all covered before this bundle ships (Gitar and Mira on #390). The
+  // registry says `buckets` only once a birth reserved it or a migration's `start` succeeded, so no sentinel is written
+  // before the catalog diverged from D1.
+  await insertSentinels(o);
   const layout = layoutSecret(d);
   if (!layout) throw new Error(`${o.project}/${o.env}: the registry's bucketed layout is incomplete (dir_buckets or dir_incarnation is NULL); re-run the directory operation that left it so`);
   // A generation with no `bump:<g>` loss in this incarnation (a `reregister` that never recorded it, its lock broken
@@ -232,7 +239,7 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
  * A new environment's layout (§9.1 "New environments", K6), before its first upload: only a registry row with no
  * directory state (a stale one was reset by the W4 step just before). The incarnation is reserved by compare-and-set
  * together with the layout and `dir_born = 1`, so of two concurrent first deploys one wins and the other adopts its
- * record. The schema's sentinels (§7.3) follow in `openDirectoryDeploy`, as on every deploy to a born environment, so
+ * record. The schema's sentinels (§7.3) follow in `openDirectoryDeploy`, as on every deploy to a bucketed environment, so
  * an older CLI fails closed from the first upload on. A bundle without
  * bucket support starts `global` with `dir_pending_default = 1` (never half bucketed: no layout, no sentinel).
  */

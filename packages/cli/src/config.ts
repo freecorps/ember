@@ -456,7 +456,7 @@ export class DirectoryLayoutError extends Error {
 
 /** An environment's `directory` as ember.json asks it: the environment's keys over the top-level ones (W16). */
 export interface ResolvedDirectory {
-  /** Unset: not asked (an existing environment keeps its layout; a new one starts `global` until slice 8). */
+  /** Unset: not asked (an existing environment keeps its layout; a new one starts `buckets`, #218 slice 8). */
   layout?: "global" | "buckets";
   /** Unset: not asked (32 when the environment becomes bucketed). */
   buckets?: number;

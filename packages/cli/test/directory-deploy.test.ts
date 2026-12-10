@@ -717,7 +717,7 @@ describe("new environments start bucketed (#218 slice 8, §9.1 'New environments
     expect(olderCliRefuses(w, "org") && olderCliRefuses(w, "team")).toBe(true);
   });
 
-  it("every deploy to a born environment re-inserts the schema's sentinels: a kind added since birth has its own before the upload that ships it; nothing is written twice", async () => {
+  it("every deploy to a bucketed environment re-inserts the schema's sentinels: a kind added since birth has its own before the upload that ships it; nothing is written twice", async () => {
     const w = world();
     const project = repo();
     await w.run(project, { prebuilt: withKinds(1) });
@@ -726,11 +726,16 @@ describe("new environments start bucketed (#218 slice 8, §9.1 'New environments
     expect(sentinels(w)).toEqual(["chan:_ember catalog moved, upgrade the ember CLI", "org:_ember catalog moved, upgrade the ember CLI", "team:_ember catalog moved, upgrade the ember CLI"]);
     expect(olderCliRefuses(w, "chan")).toBe(true);
     expect(w.sql("SELECT COUNT(*) AS n FROM shards WHERE project = 'chat' AND env = 'prod'")[0]!.n).toBe(3);
-    // A migrated environment (born 0) is not the deploy's: its sentinels are `migrate`'s step 3 and the root's (§7.3).
+    // A migrated environment (born 0, the registry's `buckets` written only after `start`): the same rule, so a kind
+    // added since the migration has its sentinel before the upload too, besides `migrate`'s step 3 and the root's.
     const m = await deployed();
     m.bucketed();
     await m.run(m.project, { prebuilt: withKinds(1) });
-    expect(sentinels(m)).toEqual([]);
+    expect(sentinels(m)).toEqual(["org:_ember catalog moved, upgrade the ember CLI", "team:_ember catalog moved, upgrade the ember CLI"]);
+    // A global environment: never (nothing has diverged from D1).
+    const g = await deployed();
+    await g.run(g.project, { prebuilt: withKinds(1) });
+    expect(sentinels(g)).toEqual([]);
   });
 
   it("previews (X-m2): environments.preview.directory, else the deployed preview environment's layout and N, else the top-level directory, else the default", async () => {
@@ -746,6 +751,8 @@ describe("new environments start bucketed (#218 slice 8, §9.1 'New environments
     };
     at(null, null);
     expect((await deployDirectory(repo({ environments: envs }), "preview-feat", exec)).layout).toBe("global");
+    // A global base drops the top-level N: never `global` with buckets (Mira on #390).
+    expect(await deployDirectory(repo({ environments: envs, directory: { buckets: 64, paidPlan: true } }), "preview-feat", exec)).toEqual({ layout: "global", paidPlan: true });
     at("buckets", 64);
     expect(await deployDirectory(repo({ environments: envs }), "preview-feat", exec)).toMatchObject({ layout: "buckets", buckets: 64 });
     // environments.preview.directory wins over the registry.
