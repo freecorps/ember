@@ -77,6 +77,16 @@ describe("the local state's layout (W16, Z2, AA4, D-86)", () => {
     expect(() => devDirectory(other, { persist: true })).toThrow(/bucketed with N = 32 and ember.json asks directory.buckets = 64: N is fixed once bucketed/);
   });
 
+  it("a truncated or hand-edited state file is refused with the fixes, never a raw parse error (Mira on #390)", () => {
+    const p = repo();
+    devDirectory(p, { persist: true });
+    for (const text of ['{"layout": "buck', "null", '"buckets"', '{"layout":"buckets"}']) {
+      writeFileSync(stateFile(p), text);
+      expect(() => devDirectory(p, { persist: true })).toThrow(DirectoryLayoutError);
+      expect(() => devDirectory(p, { persist: true })).toThrow(/is not an ember dev state file\. Either delete the local state directory/);
+    }
+  });
+
   it("the runtime's layout must be the decided one", () => {
     const p = repo();
     const born = devDirectory(p, { persist: false });

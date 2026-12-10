@@ -35,8 +35,13 @@ export function devDirectory(project: Project, o: { persist: boolean }): DevDire
   const dir = stateDirOf(project);
   const file = join(dir, STATE_FILE);
   if (o.persist && existsSync(file)) {
-    const s = JSON.parse(readFileSync(file, "utf8")) as { layout?: unknown; n?: unknown; born?: unknown };
-    if (s.layout !== "buckets" || typeof s.n !== "number") throw new DirectoryLayoutError(`${file} is not an ember dev state file. ${fixes(project)}`);
+    let s: { layout?: unknown; n?: unknown; born?: unknown } | null;
+    try {
+      s = JSON.parse(readFileSync(file, "utf8")) as typeof s;
+    } catch {
+      s = null; // Truncated or hand-edited: the same refusal as a wrong shape (Mira on #390).
+    }
+    if (!s || typeof s !== "object" || s.layout !== "buckets" || typeof s.n !== "number") throw new DirectoryLayoutError(`${file} is not an ember dev state file. ${fixes(project)}`);
     if (want.layout === "global") throw new DirectoryLayoutError(`the local state is bucketed (N = ${s.n}) and ember.json asks the global layout: there is no way back to global. ${fixes(project)}`);
     if (want.buckets !== undefined && want.buckets !== s.n) throw new DirectoryLayoutError(`the local state is bucketed with N = ${s.n} and ember.json asks directory.buckets = ${want.buckets}: N is fixed once bucketed. ${fixes(project)}`);
     return bucketed(s.n, s.born === true, false);
