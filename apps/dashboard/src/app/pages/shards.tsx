@@ -22,6 +22,10 @@ export function Shards({ project, env, shard }: { project: string; env: string; 
   // The catalog (D1) only: typing, paging and opening the screen never wake a shard. The live status of the listed
   // shards (up to 50 Durable Objects) is asked for by the button; the detail of a selected shard asks for its own.
   const list = useApi<{ shards: ShardRow[]; expected?: string | null }>(path("/api/shards", { project, env, q: term }));
+  // A bucketed catalog (#218 slice 8: every new environment) is not in the registry's D1 table read above: no shard
+  // row is ever written there, so an empty list would read as "no shards" (the bucket-aware screen is #333).
+  const caps = useApi<{ directory?: "global" | "buckets" | null }>(path("/api/capabilities", { project, env }));
+  const bucketed = caps.data?.directory === "buckets";
   const rows = list.data?.shards ?? [];
   const [check, setCheck] = useState<string[] | null>(null);
   const status = useApi<StatusBody>(check?.length ? statusPath(project, env, check) : null);
@@ -55,27 +59,43 @@ export function Shards({ project, env, shard }: { project: string; env: string; 
         ) : !list.data ? (
           <Loading lines={6} />
         ) : (
-          <Table
-            label="Shards"
-            empty={q ? "No shard matches." : "No shard has reported yet. Shards report to the catalog after their first migration."}
-            selected={selected >= 0 ? selected : null}
-            onRow={(i) => (location.hash = href({ project, env, section: "shards", shard: rows[i]!.shard }))}
-            cols={[{ h: "Shard" }, { h: "Size", num: true }, { h: "Schema" }, { h: "Migration" }, { h: "Last write" }, { h: "Reported" }]}
-            rows={rows.map((s) => {
-              // A live answer from before a deploy (another expected schema) no longer says anything: the catalog does.
-              const fresh = live.get(s.shard);
-              const st = fresh && (!list.data?.expected || fresh.expectedVersion === list.data.expected) ? fresh : undefined;
-              const m = st ? migrationState(st) : catalogState(s, list.data?.expected);
-              return [
-                <Mono>{s.shard}</Mono>,
-                fmtBytes(st?.databaseSize ?? s.db_size),
-                <Mono>{short(st?.schemaVersion ?? s.schema_version)}</Mono>,
-                <Badge {...(m.tone ? { tone: m.tone } : {})}>{m.text}</Badge>,
-                ago(s.last_write),
-                ago(s.reported_at),
-              ];
-            })}
-          />
+          <>
+            {/* Decided by the layout the runtime reports, never by the rows (review A on #390, A-M1): a migrated environment
+                keeps its older D1 rows, listed below the notice. */}
+            {bucketed && (
+              <div className="notice info" role="status" aria-label="Bucketed shard catalog">
+                <strong>This environment's shard catalog is bucketed</strong>
+                <p className="muted">
+                  Its shards are listed in the catalog's buckets, not in the registry this screen reads, so{" "}
+                  {rows.length ? "only the shards registered before the catalog moved appear below" : "none appear here"}. Listing them on this screen comes with #333;
+                  meanwhile, run <code>ember shards ls --env {env}</code>.
+                </p>
+              </div>
+            )}
+            {(!bucketed || rows.length > 0) && (
+              <Table
+                label="Shards"
+                empty={q ? "No shard matches." : "No shard has reported yet. Shards report to the catalog after their first migration."}
+                selected={selected >= 0 ? selected : null}
+                onRow={(i) => (location.hash = href({ project, env, section: "shards", shard: rows[i]!.shard }))}
+                cols={[{ h: "Shard" }, { h: "Size", num: true }, { h: "Schema" }, { h: "Migration" }, { h: "Last write" }, { h: "Reported" }]}
+                rows={rows.map((s) => {
+                  // A live answer from before a deploy (another expected schema) no longer says anything: the catalog does.
+                  const fresh = live.get(s.shard);
+                  const st = fresh && (!list.data?.expected || fresh.expectedVersion === list.data.expected) ? fresh : undefined;
+                  const m = st ? migrationState(st) : catalogState(s, list.data?.expected);
+                  return [
+                    <Mono>{s.shard}</Mono>,
+                    fmtBytes(st?.databaseSize ?? s.db_size),
+                    <Mono>{short(st?.schemaVersion ?? s.schema_version)}</Mono>,
+                    <Badge {...(m.tone ? { tone: m.tone } : {})}>{m.text}</Badge>,
+                    ago(s.last_write),
+                    ago(s.reported_at),
+                  ];
+                })}
+              />
+            )}
+          </>
         )}
       </div>
       {shard && <ShardDetail key={shard} project={project} env={env} shard={shard} />}

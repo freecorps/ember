@@ -25,6 +25,8 @@ export interface LocalOptions {
    * local dashboard's registry and audit log).
    */
   registry?: boolean;
+  /** `EMBER_DIR_LAYOUT` of a bucketed local state (dev-directory.ts), a binding: `.dev.vars` drops `EMBER_*` names. */
+  directory?: string;
 }
 
 /** The local D1 of `ember dev --dashboard` (binding → database id). */
@@ -108,7 +110,8 @@ export function miniflareOptions(project: Project, build: WorkerBuild, opts: Loc
           // Files (resources.files): local R2 in proxy mode; download URLs absolute when the port is known.
           ...(c.resources?.files && opts.port ? { EMBER_PUBLIC_URL: `http://${host}:${opts.port}` } : {}),
           ...(opts.replicas ? { EMBER_REPLICAS_LAYOUT: "pull" } : {}),
-          ...opts.vars },
+          ...opts.vars,
+          ...(opts.directory ? { EMBER_DIR_LAYOUT: opts.directory } : {}) },
         ...(c.resources?.files || opts.replicas ? { r2Buckets: [...(c.resources?.files ? ["EMBER_FILES"] : []), ...(opts.replicas ? ["EMBER_REPLICAS"] : [])] } : {}),
         ...(opts.registry ? { d1Databases: DEV_REGISTRY_D1 } : {}),
         ...componentLocal(c.project, opts.components),

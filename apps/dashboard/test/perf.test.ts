@@ -317,6 +317,17 @@ describe("registry rows and capabilities cache", () => {
     await capabilities(env, { worker: "w", url: "https://new.example" }, fetchImpl, 2);
     expect(probes).toBe(2);
   });
+
+  it("capabilities carry the shard catalog's layout (#218 slice 8): buckets, global, or null when absent or unknown", async () => {
+    const answers: Record<string, unknown> = { b: { layout: "buckets", n: 32 }, g: { layout: "global", n: null }, x: { layout: "elsewhere" }, none: undefined };
+    const fetchImpl = (async (u: string) => {
+      const k = new URL(u).hostname.split(".")[0]!;
+      return Response.json({ ok: true, level: 34, features: ["capabilities"], ...(answers[k] === undefined ? {} : { directory: answers[k] }) });
+    }) as unknown as typeof fetch;
+    const env = { EMBER_ADMIN_TOKEN: "t" };
+    const layout = async (k: string) => (await capabilities(env, { worker: `dir-${k}`, url: `https://${k}.example` }, fetchImpl, 1))?.directory;
+    expect([await layout("b"), await layout("g"), await layout("x"), await layout("none")]).toEqual(["buckets", "global", null, null]);
+  });
 });
 
 describe("SPA assets", () => {

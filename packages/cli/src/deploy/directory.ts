@@ -10,7 +10,13 @@
 //   capabilities cannot be read. Once the deploy has made code live, the post-deploy verification compares every
 //   active version's `capabilities.directory` with the registry and warns on a drift (Y4); it runs even when a later
 //   step of the deploy failed.
+// - A Worker this deploy creates (strategy `create`, after the W4 reset of a stale registry) starts bucketed and born
+//   (#218 slice 8, §9.1 "New environments", K6): before the first upload the deploy reserves the incarnation, records
+//   the layout with `dir_born = 1` and inserts the schema's sentinels, so the Script PUT carries `EMBER_DIR_LAYOUT`
+//   with `born`. `directory.layout: "global"` keeps the old default; a bundle without bucket support starts `global`
+//   with `dir_pending_default = 1`. No registry (`deploy({ registry: false })`) never reaches this file: `global`.
 
+import { randomBytes } from "node:crypto";
 import { DIR_P_FLOOR } from "@freecorps/ember-server";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { D1_NOW_MS, DirectoryLockError, layoutSecret, lockedMessage, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "../directory-registry.ts";
@@ -18,7 +24,8 @@ import { checkInstance, confirmRecreation, INSTANCE_SECRET, instanceHash, record
 import type { MigrationStatus } from "../directory.ts";
 import { syncRootLosses } from "../directory-losses.ts";
 import type { AdminTarget } from "../shards.ts";
-import { directoryIntent, type ResolvedDirectory } from "../config.ts";
+import { directoryIntent, envConfig, isDerivedPreview, PREVIEW_BASE, resolveDirectory, type Project, type ResolvedDirectory } from "../config.ts";
+import { SENTINEL_KEY } from "../directory-migrate.ts";
 import type { CfClient } from "./cf.ts";
 import { VERSION_OVERRIDE_HEADER } from "./preflight.ts";
 
@@ -105,6 +112,32 @@ export interface DirectoryDeployOptions {
   secretsOnly?: boolean;
   /** The deployed Worker's admin endpoints (a bucketed environment's root re-send, BB5); null: none to reach. */
   admin?: () => Promise<AdminTarget | null>;
+  /** The schema's shard kinds: a bucketed environment's sentinels, inserted before every upload to it (§7.3, K6). */
+  schemaKinds?: readonly string[];
+}
+
+/** N of a new bucketed environment (C3, W16). */
+export const NEW_ENV_BUCKETS = 32;
+
+/** An environment's D1 catalog at or above this many rows gets the recommendation to migrate (§9.1; output only). */
+export const MIGRATE_RECOMMENDATION_ROWS = 1_000_000;
+
+/**
+ * The `directory` a deploy of `env` asks (W16). A derived preview (X-m2) takes `environments.preview.directory`, else
+ * the layout (and N) the registry records for the deployed `preview` environment, so previews match what it runs, else
+ * the top-level `directory`, else the new-environment default. Every other environment: `resolveDirectory`.
+ */
+export async function deployDirectory(project: Project, env: string, exec: RegistryExec | null): Promise<ResolvedDirectory> {
+  const want = resolveDirectory(project, env);
+  if (!exec || !isDerivedPreview(project, env) || envConfig(project, env)?.directory?.layout) return want;
+  const base = await readDirectoryEnv(exec, project.config.project, PREVIEW_BASE);
+  if (!base) return want;
+  // A `global` base drops any N the top-level directory carried (Mira on #390): the result never says global with N.
+  if (base.layout === "global") {
+    const { buckets: _n, ...rest } = want;
+    return { ...rest, layout: "global" };
+  }
+  return { ...want, layout: base.layout, ...(base.n !== null && want.buckets === undefined ? { buckets: base.n } : {}) };
 }
 
 /** What `deploy()` does for the directory. */
@@ -145,8 +178,11 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
   if (d.op !== null && d.op !== o.holder) throw new DirectoryLockError(lockedMessage(o.project, o.env, d));
   const inst = o.live ? await instanceStep(o, d, o.live) : null;
   if (inst?.reread) d = (await readDirectoryEnv(o.exec, o.project, o.env)) ?? d;
+  if (o.live?.exists === false && o.holder === undefined) d = await bornStep(o, d);
   const note = o.want ? directoryIntent(o.want, d, o.env, "Set ember.json's directory to match the environment (`ember shards directory status`).") : null;
   if (note) o.log(`  ${note}`);
+  else if (d.layout === "global" && d.pendingDefault) o.log(`  pending migration: run \`ember shards directory migrate --env ${o.env} --yes\` (this environment was created global because its first bundle had no bucket support)`);
+  if (d.layout === "global" && o.live?.exists && o.holder === undefined) await recommendMigrate(o);
   const secrets: Record<string, string> = inst?.send ? { [INSTANCE_SECRET]: inst.send } : {};
   const delivered = async () => {
     if (!inst?.record) return;
@@ -160,6 +196,12 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
     );
   if (d.layout !== "buckets") return { secrets, verify: o.secretsOnly ? verify : async () => {}, delivered, recorded: none.recorded };
   await checkBucketSupport(o);
+  // The schema's sentinels, on every deploy to a bucketed environment before the upload (§7.3): idempotent, so a deploy
+  // that died between the reservation and the sentinels, one that adopted a concurrent deploy's reservation, and a kind
+  // added since birth or since the migration are all covered before this bundle ships (Gitar and Mira on #390). The
+  // registry says `buckets` only once a birth reserved it or a migration's `start` succeeded, so no sentinel is written
+  // before the catalog diverged from D1.
+  await insertSentinels(o);
   const layout = layoutSecret(d);
   if (!layout) throw new Error(`${o.project}/${o.env}: the registry's bucketed layout is incomplete (dir_buckets or dir_incarnation is NULL); re-run the directory operation that left it so`);
   // A generation with no `bump:<g>` loss in this incarnation (a `reregister` that never recorded it, its lock broken
@@ -194,6 +236,53 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
 }
 
 /**
+ * A new environment's layout (§9.1 "New environments", K6), before its first upload: only a registry row with no
+ * directory state (a stale one was reset by the W4 step just before). The incarnation is reserved by compare-and-set
+ * together with the layout and `dir_born = 1`, so of two concurrent first deploys one wins and the other adopts its
+ * record. The schema's sentinels (§7.3) follow in `openDirectoryDeploy`, as on every deploy to a bucketed environment, so
+ * an older CLI fails closed from the first upload on. A bundle without
+ * bucket support starts `global` with `dir_pending_default = 1` (never half bucketed: no layout, no sentinel).
+ */
+async function bornStep(o: DirectoryDeployOptions, d: DirectoryEnv): Promise<DirectoryEnv> {
+  if (d.layout !== "global" || d.incarnation !== null) return d;
+  const want = o.want ?? { paidPlan: false };
+  if (want.layout === "global") {
+    o.log("  directory: a new environment on the global layout (ember.json directory.layout)");
+    return d;
+  }
+  const n = want.buckets ?? NEW_ENV_BUCKETS;
+  // W18: the plan cannot be read with the CLI's token (R18), so N > 32 needs ember.json's confirmation.
+  if (n > NEW_ENV_BUCKETS && !want.paidPlan) throw new Error(`${o.project}/${o.env}: directory.buckets = ${n} needs a Paid Workers plan: set directory.paidPlan: true in ember.json, or leave directory.buckets at ${NEW_ENV_BUCKETS}; nothing was uploaded`);
+  if (o.bundleProtocol === null) {
+    await o.exec("UPDATE environments SET dir_pending_default = 1 WHERE project = ? AND env = ? AND dir_incarnation IS NULL", o.project, o.env);
+    o.log(`  directory: this bundle's @freecorps/ember-runtime has no bucket support, so the new environment starts on the global layout; upgrade it, then run \`ember shards directory migrate --env ${o.env} --yes\``);
+    return { ...d, pendingDefault: true };
+  }
+  const incarnation = `i${randomBytes(10).toString("hex")}`;
+  await o.exec(
+    "UPDATE environments SET dir_layout = 'buckets', dir_buckets = ?, dir_incarnation = ?, dir_born = 1, dir_pending_default = 0 WHERE project = ? AND env = ? AND dir_incarnation IS NULL AND dir_layout IS NULL AND dir_op IS NULL",
+    n, incarnation, o.project, o.env,
+  );
+  const now = await readDirectoryEnv(o.exec, o.project, o.env);
+  if (now?.layout !== "buckets" || !now.born || now.incarnation === null) throw new Error(`${o.project}/${o.env}: the new environment's layout could not be reserved in the registry (layout ${now?.layout ?? "none"}); nothing was uploaded, re-run the deploy`);
+  o.log(`  directory: a new environment, born bucketed (N = ${now.n}, incarnation ${now.incarnation}${now.incarnation === incarnation ? "" : ", reserved by a concurrent deploy"})`);
+  return now;
+}
+
+/** The schema's per-kind sentinels (§7.3): `INSERT … ON CONFLICT DO NOTHING`, so a re-run writes nothing new. */
+async function insertSentinels(o: DirectoryDeployOptions): Promise<void> {
+  for (const k of [...new Set(o.schemaKinds ?? [])].sort()) {
+    await o.exec("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT (project, env, shard) DO NOTHING", o.project, o.env, `${k}:${SENTINEL_KEY}`, k, SENTINEL_KEY);
+  }
+}
+
+/** §9.1: a `global` environment whose D1 catalog lists ≥ 1M shards is told to migrate (one line, output only). */
+async function recommendMigrate(o: DirectoryDeployOptions): Promise<void> {
+  const rows = await o.exec("SELECT 1 AS x FROM shards WHERE project = ? AND env = ? LIMIT 1 OFFSET ?", o.project, o.env, MIGRATE_RECOMMENDATION_ROWS - 1).catch(() => []);
+  if (rows.length) o.log(`  recommendation: this environment's registry lists 1M shards or more on the global layout; plan \`ember shards directory migrate --env ${o.env} --yes\` (a short registration pause, docs/design/catalog.md §9.1)`);
+}
+
+/**
  * The instance and the recreation check of one deploy (§7.3). `send`: the instance this upload carries; `record`: the
  * instance whose namespace is recorded once the deploy is done; `reread`: the registry row was reset.
  */
@@ -213,8 +302,11 @@ async function instanceStep(o: DirectoryDeployOptions, d: DirectoryEnv, live: Li
       return { send: id, record: id };
     }
     case "stale": {
-      const id = await confirmRecreation(exec, project, env, d.instanceId);
-      o.log(`  warning: the registry held the state of a previous ${worker} (deleted outside this CLI, or by an older one): its directory state was reset and a new instance reserved; shards it reported are hidden from \`--all\` commands (${fix.prune} deletes their rows)`);
+      const id = await confirmRecreation(exec, project, env, d.instanceId, { dropSentinels: true });
+      // A reservation of this CLI's own first deploy whose upload never happened (born, no namespace recorded) is not a
+      // deleted Worker (review A on #390, N5).
+      if (d.born && d.shardNsId === null) o.log(`  note: a previous first deploy of ${worker} reserved its layout but never uploaded: that reservation was reset and a new instance reserved`);
+      else o.log(`  warning: the registry held the state of a previous ${worker} (deleted outside this CLI, or by an older one): its directory state was reset and a new instance reserved; shards it reported are hidden from \`--all\` commands (${fix.prune} deletes their rows)`);
       return { send: id, record: id, reread: true };
     }
     case "ok":
@@ -262,7 +354,8 @@ async function instanceStep(o: DirectoryDeployOptions, d: DirectoryEnv, live: Li
 /** §9.5: a bundle without bucket support is refused on a bucketed environment; the W10 `--gradual` rule. */
 async function checkBucketSupport(o: DirectoryDeployOptions): Promise<void> {
   if (o.bundleProtocol === null) throw new Error(`${o.project}/${o.env} is bucketed, and this bundle's @freecorps/ember-runtime has no bucket support. Upgrade it: a bucketed environment never runs a runtime without bucket support.`);
-  if (!o.gradual) return;
+  // A Worker this deploy creates has no active version: its first deploy goes to 100% whatever `--gradual` asked.
+  if (!o.gradual || o.live?.exists === false) return;
   const active = await activeDeployment(o.client, o.worker).catch((e: unknown) => {
     throw new Error(`--gradual on a bucketed environment: the active versions could not be read (${(e as Error).message}); deploy without --gradual, or retry`);
   });

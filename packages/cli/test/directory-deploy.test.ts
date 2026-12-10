@@ -114,11 +114,19 @@ function world() {
   return { cf, clock, fetchImpl, protocolOf, caps, hooks, admin, sql, exec, sleep, sleeps, lines, run, envRow, bucketed, lastUpload, uploads, deploys, statements };
 }
 
-/** A world whose Worker exists (a first deploy, `global`) and whose registry row is ready. */
+/**
+ * A world whose Worker exists (a first deploy, `global`) and whose registry row is ready. Since #218 slice 8 a new
+ * environment starts bucketed by default, so the first deploy pins `directory.layout: "global"` (an environment created
+ * before slice 8); later deploys run the project as given.
+ */
 async function deployed(extra: Partial<EmberConfigFile> = {}) {
   const w = world();
   const project = repo(extra);
+  const asked = project.config.directory;
+  project.config.directory = { layout: "global" };
   await w.run(project);
+  if (asked) project.config.directory = asked;
+  else delete project.config.directory;
   w.lines.length = 0;
   w.sleeps.length = 0;
   return { ...w, project };
@@ -136,7 +144,7 @@ describe("the registry's directory columns (§7.4) and their NULL audit (m8)", (
     expect(created.uuid).toBeTruthy();
     // Read before the migration (a dry run opens it without DDL): every missing column is its NULL meaning.
     const before = await readDirectoryEnv(w.exec, "chat", "prod");
-    expect(before).toEqual({ layout: "global", n: null, incarnation: null, born: false, gen: 0, genMap: null, op: null, opAt: null, instanceId: null, instanceAt: 0, rootDoId: null, shardNsId: null });
+    expect(before).toEqual({ layout: "global", n: null, incarnation: null, born: false, pendingDefault: false, gen: 0, genMap: null, op: null, opAt: null, instanceId: null, instanceAt: 0, rootDoId: null, shardNsId: null });
 
     await D1Registry.open(w.cf.client);
     const env = w.envRow();
@@ -529,7 +537,7 @@ describe("reserved names (§15 row 12)", () => {
 });
 
 describe("the drift comparison (Y4)", () => {
-  const reg = { layout: "buckets" as const, n: 32, incarnation: "inc", born: true, gen: 2, genMap: null, op: null, opAt: null, instanceId: "i", instanceAt: 0, rootDoId: null, shardNsId: null };
+  const reg = { layout: "buckets" as const, n: 32, incarnation: "inc", born: true, gen: 2, genMap: null, op: null, opAt: null, instanceId: "i", instanceAt: 0, rootDoId: null, shardNsId: null, pendingDefault: false };
   it("compares layout, n, generation, born and the instance hash (an older runtime's spread_s is not compared)", () => {
     const same: VersionDirectory = { layout: "buckets", n: 32, protocol: 1, gen: 2, born: true, instance: instanceHash("i") };
     expect(directoryDrift(same, reg)).toEqual([]);
@@ -546,5 +554,260 @@ describe("the drift comparison (Y4)", () => {
     // Nothing but a Worker name and a version id goes into the version-override header.
     expect(await read(answer({ ok: true, version: 'v1"' }))('v1"')).toEqual({ error: "not a Worker name and version id" });
     expect(await read(answer({ ok: true, version: "v1\n" }))("v1\n")).toEqual({ error: "not a Worker name and version id" });
+  });
+});
+
+describe("new environments start bucketed (#218 slice 8, §9.1 'New environments', K6, X-m2, X-m7)", () => {
+  /** A bundle whose schema has two shard kinds (their sentinels, §7.3). */
+  const withKinds = (p: number | null) => ({ ...bundle(p), schema: { tables: {}, shards: { org: {}, team: {} } } as unknown as NonNullable<NonNullable<DeployOptions["prebuilt"]>["schema"]> });
+  const sentinels = (w: ReturnType<typeof world>) => w.sql("SELECT shard FROM shards WHERE project = 'chat' AND env = 'prod' ORDER BY shard").map((r) => String(r.shard));
+  const secretOf = (w: ReturnType<typeof world>, name: string) => w.lastUpload().find((b) => b.type === "secret_text" && b.name === name)?.text;
+
+  it("a first deploy with a registry: the Script PUT carries the layout with born; the registry records it with the sentinels; the next deploy re-sends it, no drift", async () => {
+    const w = world();
+    const project = repo();
+    await w.run(project, { prebuilt: withKinds(1) });
+    const row = w.envRow();
+    expect(row).toMatchObject({ dir_layout: "buckets", dir_buckets: 32, dir_born: 1, dir_pending_default: 0 });
+    const inc = String(row.dir_incarnation);
+    expect(inc).toMatch(/^i[0-9a-f]{20}$/);
+    // The first upload is the Script PUT that creates the Worker: it already carries the layout, born, and the instance.
+    const first = w.cf.calls.find((c) => c.metadata)!;
+    expect(first.method).toBe("PUT");
+    const secrets = Object.fromEntries((first.metadata.bindings as Array<{ type: string; name: string; text?: string }>).filter((b) => b.type === "secret_text").map((b) => [b.name, b.text]));
+    expect(secrets.EMBER_DIR_LAYOUT).toBe(`buckets:32:${inc}:born`);
+    expect(parseDirLayout(secrets.EMBER_DIR_LAYOUT)).toEqual({ layout: { layout: "buckets", n: 32, incarnation: inc, born: true } });
+    expect(secrets.EMBER_INSTANCE_ID).toBe(row.instance_id);
+    // The sentinels of the schema's kinds (an older CLI's whole-catalog commands fail closed on them, §9.4).
+    expect(sentinels(w)).toEqual(["org:_ember catalog moved, upgrade the ember CLI", "team:_ember catalog moved, upgrade the ember CLI"]);
+    expect(w.lines.some((l) => l.includes("a new environment, born bucketed (N = 32"))).toBe(true);
+    // The next deploy: the same layout re-sent from the registry, nothing reserved again, verified without drift.
+    w.lines.length = 0;
+    await w.run(project, { prebuilt: withKinds(1) });
+    expect(secretOf(w, "EMBER_DIR_LAYOUT")).toBe(`buckets:32:${inc}:born`);
+    expect(w.envRow().dir_incarnation).toBe(inc);
+    expect(w.lines.filter((l) => l.includes("post-deploy verification"))).toEqual([]);
+  });
+
+  it('directory.layout: "global" keeps the old default: no layout, no sentinel, nothing pending', async () => {
+    const w = world();
+    await w.run(repo({ directory: { layout: "global" } }), { prebuilt: withKinds(1) });
+    expect(w.envRow()).toMatchObject({ dir_layout: null, dir_incarnation: null, dir_born: 0, dir_pending_default: 0 });
+    expect(sentinels(w)).toEqual([]);
+    expect(w.lastUpload().some((b) => b.name.startsWith("EMBER_DIR"))).toBe(false);
+  });
+
+  it("a bundle without bucket support starts global with dir_pending_default (never half bucketed); later deploys print the pending migration", async () => {
+    const w = world();
+    const project = repo();
+    await w.run(project, { prebuilt: withKinds(null) });
+    expect(w.envRow()).toMatchObject({ dir_layout: null, dir_buckets: null, dir_incarnation: null, dir_born: 0, dir_pending_default: 1 });
+    expect(sentinels(w)).toEqual([]);
+    expect(w.lastUpload().some((b) => b.name.startsWith("EMBER_DIR"))).toBe(false);
+    expect(w.lines.some((l) => /no bucket support, so the new environment starts on the global layout/.test(l))).toBe(true);
+    w.lines.length = 0;
+    await w.run(project, { prebuilt: withKinds(1) });
+    // An existing environment: never bucketed by a deploy (W7), only told.
+    expect(w.envRow()).toMatchObject({ dir_layout: null, dir_pending_default: 1 });
+    expect(w.lines.some((l) => l.includes("pending migration: run `ember shards directory migrate --env prod --yes` (this environment was created global"))).toBe(true);
+  });
+
+  it("deploy({ registry: false }) creates a global environment (X-m7): no layout secret", async () => {
+    const w = world();
+    await w.run(repo(), { prebuilt: withKinds(1), registry: false });
+    expect(w.lastUpload().some((b) => b.name.startsWith("EMBER_DIR"))).toBe(false);
+    expect(w.statements()).toEqual([]);
+  });
+
+  it("N above 32 needs directory.paidPlan (W18); with it, the new environment is born with that N", async () => {
+    const w = world();
+    await expect(w.run(repo({ directory: { buckets: 64 } }), { prebuilt: withKinds(1) })).rejects.toThrow(/directory.buckets = 64 needs a Paid Workers plan/);
+    expect(w.cf.calls.some((c) => c.metadata)).toBe(false);
+    const p = world();
+    await p.run(repo({ directory: { buckets: 64, paidPlan: true } }), { prebuilt: withKinds(1) });
+    expect(p.envRow()).toMatchObject({ dir_layout: "buckets", dir_buckets: 64, dir_born: 1 });
+    expect(secretOf(p, "EMBER_DIR_LAYOUT")).toMatch(/^buckets:64:i[0-9a-f]{20}:born$/);
+  });
+
+  it("a first upload that failed: the next deploy resets the stale reservation (W4) and is born again, with what it uploads recorded", async () => {
+    const w = world();
+    const project = repo();
+    w.hooks.push((path, init) => {
+      if (path === `/client/v4/accounts/acc/workers/scripts/${W}` && init?.method === "PUT") throw new Error("upload failed");
+    });
+    await expect(w.run(project, { prebuilt: withKinds(1) })).rejects.toThrow(/upload failed/);
+    const lost = String(w.envRow().dir_incarnation);
+    w.hooks.length = 0;
+    await w.run(project, { prebuilt: withKinds(1) });
+    const row = w.envRow();
+    expect(row).toMatchObject({ dir_layout: "buckets", dir_born: 1 });
+    expect(row.dir_incarnation).not.toBe(lost);
+    expect(secretOf(w, "EMBER_DIR_LAYOUT")).toBe(`buckets:32:${String(row.dir_incarnation)}:born`);
+    // Not a deleted Worker: the note says what happened (review A on #390, N5).
+    expect(w.lines.some((l) => l.includes("a previous first deploy of ember-chat-prod reserved its layout but never uploaded"))).toBe(true);
+    expect(w.lines.some((l) => l.includes("deleted outside this CLI"))).toBe(false);
+  });
+
+  it("a failed first upload whose next deploy goes global: the W4 reset drops the attempt's sentinels, never a half-bucketed global environment (review A on #390, A-m3)", async () => {
+    const w = world();
+    w.hooks.push((path, init) => {
+      if (path === `/client/v4/accounts/acc/workers/scripts/${W}` && init?.method === "PUT") throw new Error("upload failed");
+    });
+    const project = repo();
+    await expect(w.run(project, { prebuilt: withKinds(1) })).rejects.toThrow(/upload failed/);
+    expect(sentinels(w)).toHaveLength(2);
+    w.hooks.length = 0;
+    project.config.directory = { layout: "global" };
+    await w.run(project, { prebuilt: withKinds(1) });
+    expect(w.envRow()).toMatchObject({ dir_layout: null, dir_incarnation: null, dir_born: 0 });
+    expect(sentinels(w)).toEqual([]);
+    expect(w.lastUpload().some((b) => b.name.startsWith("EMBER_DIR"))).toBe(false);
+    // The same with a bundle without bucket support (`dir_pending_default`).
+    const p = world();
+    p.hooks.push((path, init) => {
+      if (path === `/client/v4/accounts/acc/workers/scripts/${W}` && init?.method === "PUT") throw new Error("upload failed");
+    });
+    const again = repo();
+    await expect(p.run(again, { prebuilt: withKinds(1) })).rejects.toThrow(/upload failed/);
+    p.hooks.length = 0;
+    await p.run(again, { prebuilt: withKinds(null) });
+    expect(p.envRow()).toMatchObject({ dir_layout: null, dir_pending_default: 1 });
+    expect(sentinels(p)).toEqual([]);
+  });
+
+  /** A D1 statement this deploy sends (the fake account's query endpoint), by its SQL. */
+  const sends = (path: string, init: RequestInit | undefined, re: RegExp) => /\/d1\/database\/[^/]+\/query$/.test(path) && re.test(String((JSON.parse(String(init?.body ?? "{}")) as { sql?: string }).sql ?? ""));
+  /**
+   * What an older CLI's `--kind <k>` whole-catalog command meets (§9.4): the D1 rows of the kind, one of them a name the
+   * runtime's `isValidShardName` refuses (stand-in grammar, as in `directory-migrate.test.ts`), so it fails closed.
+   */
+  const olderCliRefuses = (w: ReturnType<typeof world>, kind: string) => sentinels(w).filter((s) => s.startsWith(`${kind}:`)).some((s) => !/^[a-z][a-z0-9_]*:[^\s]+$/.test(s));
+
+  it("a deploy that died between the reservation and the sentinels (Gitar on #390): the retry inserts them before its upload, and an older CLI refuses", async () => {
+    const w = world();
+    const project = repo();
+    w.hooks.push((path, init) => {
+      if (sends(path, init, /^INSERT INTO shards .*ON CONFLICT/)) throw new Error("killed before the sentinels");
+    });
+    await expect(w.run(project, { prebuilt: withKinds(1) })).rejects.toThrow(/killed before the sentinels/);
+    // Reserved, born, nothing uploaded, no sentinel: an older CLI would see an empty catalog and not refuse.
+    expect(w.envRow()).toMatchObject({ dir_layout: "buckets", dir_born: 1 });
+    expect(w.cf.calls.some((c) => c.metadata)).toBe(false);
+    expect(sentinels(w)).toEqual([]);
+    w.hooks.length = 0;
+    let uploadedWith: string[] | null = null;
+    w.hooks.push((path, init) => {
+      if (path === `/client/v4/accounts/acc/workers/scripts/${W}` && init?.method === "PUT") uploadedWith ??= sentinels(w);
+    });
+    await w.run(project, { prebuilt: withKinds(1) });
+    const expected = ["org:_ember catalog moved, upgrade the ember CLI", "team:_ember catalog moved, upgrade the ember CLI"];
+    // In D1 before the first upload, not after it.
+    expect(uploadedWith).toEqual(expected);
+    expect(sentinels(w)).toEqual(expected);
+    expect(olderCliRefuses(w, "org") && olderCliRefuses(w, "team")).toBe(true);
+    expect(secretOf(w, "EMBER_DIR_LAYOUT")).toBe(`buckets:32:${String(w.envRow().dir_incarnation)}:born`);
+  });
+
+  it("a deploy that adopts a concurrent deploy's reservation, that deploy dead before its sentinels: the adopter inserts them", async () => {
+    const w = world();
+    w.hooks.push((path, init) => {
+      // The other deploy's compare-and-set lands first, and it dies there (no sentinel of its own).
+      if (sends(path, init, /^UPDATE environments SET dir_layout = 'buckets'/)) {
+        w.sql("UPDATE environments SET dir_layout = 'buckets', dir_buckets = 32, dir_incarnation = 'i-other', dir_born = 1, dir_pending_default = 0 WHERE project = 'chat' AND env = 'prod' AND dir_incarnation IS NULL");
+      }
+    });
+    await w.run(repo(), { prebuilt: withKinds(1) });
+    expect(w.envRow()).toMatchObject({ dir_layout: "buckets", dir_incarnation: "i-other", dir_born: 1 });
+    expect(w.lines.some((l) => l.includes("reserved by a concurrent deploy"))).toBe(true);
+    expect(secretOf(w, "EMBER_DIR_LAYOUT")).toBe("buckets:32:i-other:born");
+    expect(sentinels(w)).toEqual(["org:_ember catalog moved, upgrade the ember CLI", "team:_ember catalog moved, upgrade the ember CLI"]);
+    expect(olderCliRefuses(w, "org") && olderCliRefuses(w, "team")).toBe(true);
+  });
+
+  it("an adopter that reads the concurrent reservation before its born step (the W4 reset lost to it): it inserts the sentinels too", async () => {
+    const w = world();
+    let planted = false;
+    w.hooks.push((path, init) => {
+      // A stale registry (a first deploy that died before its upload), there as the W4 check reads it: the reset runs.
+      if (!planted && sends(path, init, /^SELECT 1 AS x FROM environments WHERE project = \? AND env = \? AND \(dir_layout IS NOT NULL/)) {
+        planted = true;
+        w.sql("UPDATE environments SET dir_layout = 'buckets', dir_buckets = 32, dir_incarnation = 'i-dead', dir_born = 1, instance_id = 'dead' WHERE project = 'chat' AND env = 'prod'");
+      }
+      // The other deploy resets and reserves first (another instance, its own layout), then dies before its sentinels:
+      // this deploy's reset finds another instance and adopts the row as it is, already born.
+      if (sends(path, init, /^UPDATE environments SET dir_layout = NULL/)) {
+        w.sql("UPDATE environments SET dir_layout = 'buckets', dir_buckets = 32, dir_incarnation = 'i-other', dir_born = 1, instance_id = 'other' WHERE project = 'chat' AND env = 'prod'");
+      }
+    });
+    await w.run(repo(), { prebuilt: withKinds(1) });
+    expect(planted).toBe(true);
+    expect(w.lines.some((l) => l.includes("its directory state was reset"))).toBe(true);
+    expect(w.envRow()).toMatchObject({ dir_incarnation: "i-other", instance_id: "other" });
+    expect(secretOf(w, "EMBER_DIR_LAYOUT")).toBe("buckets:32:i-other:born");
+    expect(olderCliRefuses(w, "org") && olderCliRefuses(w, "team")).toBe(true);
+  });
+
+  it("every deploy to a bucketed environment re-inserts the schema's sentinels: a kind added since birth has its own before the upload that ships it; nothing is written twice", async () => {
+    const w = world();
+    const project = repo();
+    await w.run(project, { prebuilt: withKinds(1) });
+    const chan = { ...withKinds(1), schema: { tables: {}, shards: { org: {}, team: {}, chan: {} } } as unknown as NonNullable<NonNullable<DeployOptions["prebuilt"]>["schema"]> };
+    await w.run(project, { prebuilt: chan });
+    expect(sentinels(w)).toEqual(["chan:_ember catalog moved, upgrade the ember CLI", "org:_ember catalog moved, upgrade the ember CLI", "team:_ember catalog moved, upgrade the ember CLI"]);
+    expect(olderCliRefuses(w, "chan")).toBe(true);
+    expect(w.sql("SELECT COUNT(*) AS n FROM shards WHERE project = 'chat' AND env = 'prod'")[0]!.n).toBe(3);
+    // A migrated environment (born 0, the registry's `buckets` written only after `start`): the same rule, so a kind
+    // added since the migration has its sentinel before the upload too, besides `migrate`'s step 3 and the root's.
+    const m = await deployed();
+    m.bucketed();
+    await m.run(m.project, { prebuilt: withKinds(1) });
+    expect(sentinels(m)).toEqual(["org:_ember catalog moved, upgrade the ember CLI", "team:_ember catalog moved, upgrade the ember CLI"]);
+    // A global environment: never (nothing has diverged from D1).
+    const g = await deployed();
+    await g.run(g.project, { prebuilt: withKinds(1) });
+    expect(sentinels(g)).toEqual([]);
+  });
+
+  it("previews (X-m2): environments.preview.directory, else the deployed preview environment's layout and N, else the top-level directory, else the default", async () => {
+    const { deployDirectory } = await import("../src/deploy/directory.ts");
+    const w = world();
+    // The registry: a `preview` environment created before slice 8 (global) and one bucketed with N = 64.
+    await w.run(repo(), { prebuilt: withKinds(1) });
+    const exec = w.exec;
+    const envs = { prod: {}, preview: {} };
+    const at = (layout: string | null, n: number | null) => {
+      w.sql("DELETE FROM environments WHERE project = 'chat' AND env = 'preview'");
+      if (layout !== "absent") w.sql("INSERT INTO environments (project, env, worker, created_at, updated_at, dir_layout, dir_buckets) VALUES ('chat', 'preview', 'ember-chat-preview', 1, 1, ?, ?)", layout, n);
+    };
+    at(null, null);
+    expect((await deployDirectory(repo({ environments: envs }), "preview-feat", exec)).layout).toBe("global");
+    // A global base drops the top-level N: never `global` with buckets (Mira on #390).
+    expect(await deployDirectory(repo({ environments: envs, directory: { buckets: 64, paidPlan: true } }), "preview-feat", exec)).toEqual({ layout: "global", paidPlan: true });
+    at("buckets", 64);
+    expect(await deployDirectory(repo({ environments: envs }), "preview-feat", exec)).toMatchObject({ layout: "buckets", buckets: 64 });
+    // environments.preview.directory wins over the registry.
+    at(null, null);
+    expect((await deployDirectory(repo({ environments: { prod: {}, preview: { directory: { layout: "buckets" } } } }), "preview-feat", exec)).layout).toBe("buckets");
+    // No deployed preview environment: the top-level directory, else unset (the new-environment default).
+    at("absent", null);
+    expect((await deployDirectory(repo({ environments: envs, directory: { layout: "global" } }), "preview-feat", exec)).layout).toBe("global");
+    expect((await deployDirectory(repo({ environments: envs }), "preview-feat", exec)).layout).toBeUndefined();
+    // A declared environment is not a derived preview: its own resolution.
+    at(null, null);
+    expect((await deployDirectory(repo({ environments: envs }), "prod", exec)).layout).toBeUndefined();
+  });
+
+  it("the migrate recommendation: a global environment whose registry lists 1M shards gets one line; 999,999 none (output only)", async () => {
+    const w = await deployed();
+    const fill = (k: number) =>
+      w.sql(`INSERT INTO shards (project, env, shard, kind, key, reported_at) WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c WHERE i < ${k - 1}) SELECT 'chat', 'prod', 'org:' || i, 'org', CAST(i AS TEXT), 0 FROM c`);
+    fill(999_999);
+    await w.run(w.project);
+    expect(w.lines.filter((l) => l.includes("recommendation:"))).toEqual([]);
+    w.sql("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES ('chat', 'prod', 'org:last', 'org', 'last', 0)");
+    w.lines.length = 0;
+    await w.run(w.project);
+    expect(w.lines.filter((l) => l.includes("recommendation:"))).toEqual(["  recommendation: this environment's registry lists 1M shards or more on the global layout; plan `ember shards directory migrate --env prod --yes` (a short registration pause, docs/design/catalog.md §9.1)"]);
+    expect(w.envRow().dir_layout).toBeNull();
   });
 });

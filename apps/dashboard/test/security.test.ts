@@ -592,6 +592,20 @@ describe("settings and users", () => {
     for (const sessionId of [5, true, {}, "", "a b"]) expect((await t.post("/api/users/revoke", { project: "chat", env: "prod", userId: "user_1", sessionId })).status).toBe(400);
     expect(t.project.calls.filter((c) => c.method === "POST")).toHaveLength(2);
   });
+
+  it("the catalog's sentinel rows (catalog §7.3) are never shards: not listed, not counted, not sent as revoke targets (review A on #390, A-M1)", async () => {
+    const t = setup();
+    const SENTINEL = "_ember catalog moved, upgrade the ember CLI";
+    for (const k of ["org", "team"]) t.db.prepare("INSERT INTO shards VALUES ('chat', 'prod', ?, ?, ?, NULL, 0, NULL, 0)").run(`${k}:${SENTINEL}`, k, SENTINEL);
+    const h = { headers: { authorization: "Bearer dash-secret" } };
+    const read = async (path: string) => (await (await t.call("GET", path, h)).json()) as Record<string, unknown>;
+    expect(((await read("/api/shards?project=chat&env=prod")).shards as Array<{ shard: string }>).map((r) => r.shard)).toEqual(["org:acme"]);
+    expect(((await read("/api/shards?project=chat&env=prod&q=catalog")).shards as unknown[]).length).toBe(0);
+    const envs = ((await read("/api/projects")).projects as Array<{ envs: Array<{ env: string; shards: number }> }>)[0]!.envs;
+    expect(envs.find((e) => e.env === "prod")?.shards).toBe(1);
+    await t.post("/api/users/revoke", { project: "chat", env: "prod", userId: "user_1" });
+    expect(t.project.calls.find((c) => c.method === "POST")!.body).toEqual({ userId: "user_1", shards: ["org:acme"] });
+  });
 });
 
 describe("input validation", () => {

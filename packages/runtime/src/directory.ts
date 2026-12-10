@@ -1161,22 +1161,24 @@ export class DirBucket extends DirectoryObject {
    * The re-assertion (§4.5, V1), once per bucket boot, off every ack path (the Shard runs it in `waitUntil`): every
    * held pair in one `dirOccupy` with the root identity this bucket remembers, so the root re-inserts a lost occupancy
    * row (insert-only) and compares the identity with its own (m2). The answer's identity is remembered. Nothing when
-   * the bucket holds no pair or no record.
+   * the bucket holds no pair or no record. Returns whether it called the root (the Shard records a `_dir.reassert` point
+   * for that call, in a scope of its own: the bucket's, never a sharded operation's).
    */
-  async reassert(): Promise<void> {
+  async reassert(): Promise<"none" | "ok" | "refused"> {
     const pairs = this.heldPairs();
     const rec = this.record();
-    if (!pairs.length || !rec) return;
+    if (!pairs.length || !rec) return "none";
     const rootDoId = this.meta("root_do_id");
     const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs, layout: { n: rec.n, incarnation: rec.incarnation }, held: true, ...(rootDoId ? { rootDoId } : {}) });
     if (!ans.ok || !ans.adopted) {
       console.error(`ember: bucket ${this.b} could not re-assert its groups at the directory root: ${ans.ok ? "no layout adopted" : `${ans.code} (${ans.reason}) ${ans.message}`}`);
-      return;
+      return "refused";
     }
-    if (!sameDirLayout(ans.record, rec)) return;
+    if (!sameDirLayout(ans.record, rec)) return "refused";
     this.storage.transactionSync(() => {
       if (this.meta("root_do_id") !== ans.dirDoId) this.setMeta("root_do_id", ans.dirDoId);
     });
+    return "ok";
   }
 }
 

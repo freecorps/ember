@@ -18,7 +18,7 @@ import { waitForShards, type WaitOptions } from "./wait.ts";
 import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredPartitionQueues, drainingValue, isPartitionReserved, prunePartitionQueues, QUEUE_PARTITIONS_VAR, readDeploymentGate, scanPartitionQueues, versionReader, wirePartitionQueues, type LiveBindings, type PartitionState, type PartitionSpec, type PruneResult } from "./partitions.ts";
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
-import { openDirectoryDeploy, versionDirectoryReader, type DirectoryDeploy } from "./directory.ts";
+import { deployDirectory, openDirectoryDeploy, versionDirectoryReader, type DirectoryDeploy } from "./directory.ts";
 import { directoryStatus } from "../directory.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
 import { parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
@@ -861,7 +861,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         bundleProtocol: build.directoryProtocol ?? null,
         gradual: opts.gradual !== undefined,
         ...(locked ? { holder: locked.holder } : {}),
-        want: resolveDirectory(project, env.name),
+        want: await deployDirectory(project, env.name, (sql, ...p) => reg.exec(sql, ...p)),
+        schemaKinds: Object.keys((prepared.schema as { shards?: Record<string, unknown> } | undefined)?.shards ?? {}),
         readVersion: versionDirectoryReader({ worker, adminToken, url: dirUrl, ...(opts.fetch ? { fetch: opts.fetch } : {}) }),
         // The recreation check (catalog §7.3, slice 4b3): the Worker as read above; its data flags only when needed.
         live: { exists: current.exists, secrets: current.secrets ?? [], shardNs: current.shardNamespace ?? null, activeVersions: current.activeVersions },

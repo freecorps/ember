@@ -77,6 +77,12 @@ export async function authorize(request: Request, env: DashboardEnv, fetchImpl?:
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 /** Same rule as the runtime's `isValidShardName`. */
 const SHARD = /^[A-Za-z][A-Za-z0-9_]{0,63}:[^\s]{1,190}$/;
+/**
+ * The key of a kind's sentinel row in the registry's `shards` table (catalog §7.3; the runtime's and the CLI's
+ * `SENTINEL_KEY`): not a shard, so never listed, counted or sent to the runtime (review A on #390, A-M1). `IS NOT`, so a
+ * row without a key (an older registry's) still counts.
+ */
+const CATALOG_SENTINEL_KEY = "_ember catalog moved, upgrade the ember CLI";
 const LABEL = /^[\w.:@-]{1,80}$/;
 const BOOKMARK = /^[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{16,}$/i;
 /** An app table the dashboard may edit: not internal (`_jobs`...) nor a component's (`rl$buckets`). */
@@ -390,10 +396,10 @@ export const ROUTES: Route[] = [
             "SELECT e.project, e.env, e.worker, e.url, e.schema_version, e.version_id, e.updated_at, d.last_deploy, COALESCE(s.shards, 0) AS shards " +
               "FROM environments e " +
               "LEFT JOIN (SELECT project, env, MAX(at) AS last_deploy FROM deployments GROUP BY project, env) d ON d.project = e.project AND d.env = e.env " +
-              "LEFT JOIN (SELECT project, env, COUNT(*) AS shards FROM shards GROUP BY project, env) s ON s.project = e.project AND s.env = e.env " +
+              "LEFT JOIN (SELECT project, env, COUNT(*) AS shards FROM shards WHERE key IS NOT ? GROUP BY project, env) s ON s.project = e.project AND s.env = e.env " +
               "ORDER BY e.project, e.env",
           )
-          .bind(),
+          .bind(CATALOG_SENTINEL_KEY),
         db.prepare("SELECT host, project, env, kind FROM domains ORDER BY host").bind(),
       ]);
       const byProject = (rows: Array<Record<string, unknown>> = []) => {
@@ -435,12 +441,12 @@ export const ROUTES: Route[] = [
       if (s instanceof Response) return s;
       const term = (c.q.get("q") ?? "").trim().slice(0, 100);
       const filter = term ? " AND shard LIKE ? ESCAPE '\\'" : "";
-      const params: unknown[] = [s.project, s.env, ...(term ? [`%${likeEscape(term)}%`] : [])];
+      const params: unknown[] = [s.project, s.env, CATALOG_SENTINEL_KEY, ...(term ? [`%${likeEscape(term)}%`] : [])];
       const db = c.env.REGISTRY!;
       // The catalog only (D1): no shard is woken up. The live status (`status=1`) asks the project, which wakes each
       // shard it names (up to 50 Durable Objects): the SPA asks for it only on demand (a button), never per keystroke.
       const [rows, envRow] = await allOf(db, [
-        db.prepare(`SELECT * FROM shards WHERE project = ? AND env = ?${filter} ORDER BY db_size DESC LIMIT 500`).bind(...params),
+        db.prepare(`SELECT * FROM shards WHERE project = ? AND env = ? AND key IS NOT ?${filter} ORDER BY db_size DESC LIMIT 500`).bind(...params),
         db.prepare("SELECT schema_version FROM environments WHERE project = ? AND env = ?").bind(s.project, s.env),
       ]);
       const shards = (rows ?? []) as Array<Record<string, unknown> & { shard: string }>;
@@ -566,7 +572,7 @@ export const ROUTES: Route[] = [
         confirm: userId,
         run: async (c, t) => {
           // The shards the user may hold sockets on: the catalog's, busiest first (at most 50).
-          const rows = (await c.env.REGISTRY!.prepare("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY last_write DESC LIMIT 50").bind(s.project, s.env).all<{ shard: string }>()).results;
+          const rows = (await c.env.REGISTRY!.prepare("SELECT shard FROM shards WHERE project = ? AND env = ? AND key IS NOT ? ORDER BY last_write DESC LIMIT 50").bind(s.project, s.env, CATALOG_SENTINEL_KEY).all<{ shard: string }>()).results;
           const shards = rows.map((r) => r.shard);
           return pass(await projectAdmin(c.env, t, "/api/_ember/auth/revoke", c.fetch, { method: "POST", body: { userId, ...(sessionId ? { sessionId } : {}), shards } }), t, "auth/revoke");
         },
@@ -1128,7 +1134,7 @@ export const ROUTES: Route[] = [
       if (s instanceof Response) return s;
       const r = await analytics(c, () => usageTotalsSql({ dataset: c.env.METRICS_DATASET ?? "ember_metrics", ...s, sinceHours: hoursOf(c.q) }));
       if (r instanceof Response) return r;
-      const rows = (await c.env.REGISTRY!.prepare("SELECT COUNT(*) AS shards, COALESCE(SUM(db_size), 0) AS bytes FROM shards WHERE project = ? AND env = ?").bind(s.project, s.env).all<{ shards: number; bytes: number }>()).results;
+      const rows = (await c.env.REGISTRY!.prepare("SELECT COUNT(*) AS shards, COALESCE(SUM(db_size), 0) AS bytes FROM shards WHERE project = ? AND env = ? AND key IS NOT ?").bind(s.project, s.env, CATALOG_SENTINEL_KEY).all<{ shards: number; bytes: number }>()).results;
       return json({ ok: true, usage: parseUsageTotals(r), storage: { shards: Number(rows[0]?.shards) || 0, bytes: Number(rows[0]?.bytes) || 0 } });
     },
   },

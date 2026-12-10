@@ -86,6 +86,8 @@ export interface DirectoryEnv {
   n: number | null;
   incarnation: string | null;
   born: boolean;
+  /** Created `global` because its first bundle had no bucket support (K6's fallback): later deploys print the pending migration. */
+  pendingDefault: boolean;
   gen: number;
   /** `EMBER_DIR_GEN`'s value, null without a bump (the secret is then absent). */
   genMap: string | null;
@@ -117,6 +119,7 @@ export async function readDirectoryEnv(exec: RegistryExec, project: string, env:
     n: r.dir_buckets === null || r.dir_buckets === undefined ? null : Number(r.dir_buckets),
     incarnation: text(r.dir_incarnation),
     born: int(r.dir_born, 0) === 1,
+    pendingDefault: int(r.dir_pending_default, 0) === 1,
     gen: int(r.dir_gen, 0),
     genMap: text(r.dir_gen_map),
     op: text(r.dir_op),
