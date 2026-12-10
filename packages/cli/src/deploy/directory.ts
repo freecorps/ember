@@ -112,7 +112,7 @@ export interface DirectoryDeployOptions {
   secretsOnly?: boolean;
   /** The deployed Worker's admin endpoints (a bucketed environment's root re-send, BB5); null: none to reach. */
   admin?: () => Promise<AdminTarget | null>;
-  /** The schema's shard kinds: a new bucketed environment's sentinels (§7.3, K6). */
+  /** The schema's shard kinds: a born environment's sentinels, inserted before every upload to it (§7.3, K6). */
   schemaKinds?: readonly string[];
 }
 
@@ -191,6 +191,10 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
     );
   if (d.layout !== "buckets") return { secrets, verify: o.secretsOnly ? verify : async () => {}, delivered, recorded: none.recorded };
   await checkBucketSupport(o);
+  // A born environment's sentinels, on every deploy to it before the upload (§7.3): idempotent, so a deploy that died
+  // between the reservation and the sentinels, one that adopted a concurrent deploy's reservation, and a kind added
+  // since birth are all covered before this bundle ships (Gitar on #390).
+  if (d.born) await insertSentinels(o);
   const layout = layoutSecret(d);
   if (!layout) throw new Error(`${o.project}/${o.env}: the registry's bucketed layout is incomplete (dir_buckets or dir_incarnation is NULL); re-run the directory operation that left it so`);
   // A generation with no `bump:<g>` loss in this incarnation (a `reregister` that never recorded it, its lock broken
@@ -228,7 +232,8 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
  * A new environment's layout (§9.1 "New environments", K6), before its first upload: only a registry row with no
  * directory state (a stale one was reset by the W4 step just before). The incarnation is reserved by compare-and-set
  * together with the layout and `dir_born = 1`, so of two concurrent first deploys one wins and the other adopts its
- * record; then the schema's sentinels (§7.3), so an older CLI fails closed from the first upload on. A bundle without
+ * record. The schema's sentinels (§7.3) follow in `openDirectoryDeploy`, as on every deploy to a born environment, so
+ * an older CLI fails closed from the first upload on. A bundle without
  * bucket support starts `global` with `dir_pending_default = 1` (never half bucketed: no layout, no sentinel).
  */
 async function bornStep(o: DirectoryDeployOptions, d: DirectoryEnv): Promise<DirectoryEnv> {
@@ -253,11 +258,15 @@ async function bornStep(o: DirectoryDeployOptions, d: DirectoryEnv): Promise<Dir
   );
   const now = await readDirectoryEnv(o.exec, o.project, o.env);
   if (now?.layout !== "buckets" || !now.born || now.incarnation === null) throw new Error(`${o.project}/${o.env}: the new environment's layout could not be reserved in the registry (layout ${now?.layout ?? "none"}); nothing was uploaded, re-run the deploy`);
+  o.log(`  directory: a new environment, born bucketed (N = ${now.n}, incarnation ${now.incarnation}${now.incarnation === incarnation ? "" : ", reserved by a concurrent deploy"})`);
+  return now;
+}
+
+/** The schema's per-kind sentinels (§7.3): `INSERT … ON CONFLICT DO NOTHING`, so a re-run writes nothing new. */
+async function insertSentinels(o: DirectoryDeployOptions): Promise<void> {
   for (const k of [...new Set(o.schemaKinds ?? [])].sort()) {
     await o.exec("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT (project, env, shard) DO NOTHING", o.project, o.env, `${k}:${SENTINEL_KEY}`, k, SENTINEL_KEY);
   }
-  o.log(`  directory: a new environment, born bucketed (N = ${now.n}, incarnation ${now.incarnation}${now.incarnation === incarnation ? "" : ", reserved by a concurrent deploy"})`);
-  return now;
 }
 
 /** §9.1: a `global` environment whose D1 catalog lists ≥ 1M shards is told to migrate (one line, output only). */
