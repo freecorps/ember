@@ -74,6 +74,7 @@ describe("c5a1 at N = 4 (§6.2–§6.3)", () => {
     expect(rpcs()).toEqual([`handle@${O}`]);
 
     // The invitee deletes their account on H, which queues userDeleted to O in the same transaction.
+    SHARDS_RPCS.length = 0;
     const del = await req("/delete-user", invitee.token, { password: PASSWORD });
     expect(del.status, del.text).toBe(200);
     expect(await sql(H, `SELECT 1 FROM "user" WHERE "id" = ?`, invitee.id)).toEqual([]);
@@ -81,9 +82,22 @@ describe("c5a1 at N = 4 (§6.2–§6.3)", () => {
     // not wait for one already running (CI 48427397328 read O mid-delivery). What H still holds for O is delivered
     // here; O's `receive` dedupes it by sequence number against the alarm's delivery. A row H no longer holds was
     // acknowledged, and O acknowledges only after applying it.
-    const held = await sql(H, `SELECT "seq", "msg" FROM "_ember_auth_queue" WHERE "target" = ? ORDER BY "seq"`, O);
+    // H's own side (review B m3), read in one step: while H holds the message, its delete armed the alarm for it (due
+    // now, not at a later prune or check an earlier step set), and that alarm is either still set or already running.
+    // A running alarm reads null from outside its handler; it has then sent its `deliver` to O, the only RPC to O since
+    // the delete (counted per shard), since it reaches no other I/O before it.
+    const { held, alarm, now } = await runInDurableObject(raw(H), (_i, st) => ({
+      held: st.storage.sql.exec(`SELECT "seq", "msg" FROM "_ember_auth_queue" WHERE "target" = ? ORDER BY "seq"`, O).toArray(),
+      alarm: st.storage.getAlarm(),
+      now: Date.now(),
+    }));
     expect(held.map((r) => JSON.parse(String(r.msg)))).toEqual(held.length ? [{ t: "userDeleted", u: invitee.id }] : []);
+    const at = await alarm;
+    if (held.length) expect({ due: at !== null && at <= now, delivering: SHARDS_RPCS.some(([k, m]) => k === O && m === "deliver") }).not.toEqual({ due: false, delivering: false });
     if (held.length) await raw(O).deliver({ source: H, batch: held.map((r) => ({ seq: Number(r.seq), msg: JSON.parse(String(r.msg)) })) });
+    // And H's own delivery code, awaited to its end: it sends what H holds (O dedupes it) and drops it on O's ack.
+    await runInDurableObject(raw(H), (i) => (i as unknown as { alarm(): Promise<void> }).alarm());
+    expect(await sql(H, `SELECT "seq" FROM "_ember_auth_queue" WHERE "target" = ?`, O)).toEqual([]);
     expect(await sql(O, `SELECT 1 FROM "member" WHERE "userId" = ?`, invitee.id)).toEqual([]);
     expect(await sql(O, `SELECT 1 FROM "_ember_auth_member_users" WHERE "id" = ?`, invitee.id)).toEqual([]);
     expect(await sql(O, `SELECT 1 AS t FROM "_ember_auth_ref_tombs" WHERE "userId" = ?`, invitee.id)).toEqual([{ t: 1 }]);
