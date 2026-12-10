@@ -10,6 +10,8 @@ import { afterAll, describe, expect, it } from "vitest";
 import { DirectoryLayoutError, loadProject, projectFrom, validateConfig, type EmberConfigFile, type Project } from "../src/config.ts";
 import { dev } from "../src/dev.ts";
 import { devDirectory, devDirectoryMismatch, STATE_FILE } from "../src/dev-directory.ts";
+import { codegen } from "../src/codegen/index.ts";
+import { e2eeDeployGuard } from "../src/deploy/preflight.ts";
 import { init } from "../src/init.ts";
 import { TMP } from "./helpers.ts";
 
@@ -77,6 +79,40 @@ describe("the local state's layout (W16, Z2, AA4, D-86)", () => {
     expect(() => devDirectory(other, { persist: true })).toThrow(/bucketed with N = 32 and ember.json asks directory.buckets = 64: N is fixed once bucketed/);
   });
 
+  it("a bundle whose runtime has no bucket support (review A on #390, A-M2): a new state starts global with the upgrade named and no state file; a born state is refused naming the upgrade, never a fix that loops", () => {
+    const p = repo();
+    const d = devDirectory(p, { persist: true, protocol: null });
+    expect(d).toMatchObject({ layout: "global", notice: expect.stringMatching(/no bucket support, so the new local state starts on the global layout.*upgrade the project's @freecorps\/ember-runtime/) });
+    expect(existsSync(stateFile(p))).toBe(false);
+    // Miniflare then creates the state directory: the next run stays global (AA4); asked buckets, the notice names the
+    // upgrade before the deletion, so deleting alone never re-creates a global state in a loop.
+    mkdirSync(stateDir(p), { recursive: true });
+    expect(devDirectory(p, { persist: true, protocol: null })).toEqual({ layout: "global" });
+    const asked = { ...p, config: { ...p.config, directory: { layout: "buckets" as const } } };
+    expect(devDirectory(asked, { persist: true, protocol: null })).toMatchObject({ layout: "global", notice: expect.stringMatching(/To start a fresh bucketed state, upgrade the project's @freecorps\/ember-runtime .*, then delete/) });
+    // A born state (its file) on a runtime without bucket support: refused, the upgrade named, no deletion advised.
+    const born = repo();
+    devDirectory(born, { persist: true, protocol: 1 });
+    expect(() => devDirectory(born, { persist: true, protocol: null })).toThrow(DirectoryLayoutError);
+    expect(() => devDirectory(born, { persist: true, protocol: null })).toThrow(/the local state is bucketed .* has no bucket support: upgrade the project's @freecorps\/ember-runtime \(`bun add @freecorps\/ember-runtime@latest`\), then run `ember dev` again\.$/);
+    // With protocol 1 the state is unchanged.
+    expect(devDirectory(born, { persist: true, protocol: 1 })).toMatchObject({ layout: "buckets", born: true, created: false });
+  });
+
+  it("a runtime older than /shards/migration (404, `absent`): a global state runs; a bucketed one is refused naming the upgrade (A-M2)", () => {
+    const p = repo({ directory: { layout: "global" } });
+    expect(devDirectoryMismatch(p, { layout: "global" }, "absent")).toBeNull();
+    // An existing pre-slice-8 state (a directory, no file) on that runtime.
+    const old = repo();
+    mkdirSync(stateDir(old), { recursive: true });
+    const decided = devDirectory(old, { persist: true, protocol: null });
+    expect(decided.layout).toBe("global");
+    expect(devDirectoryMismatch(old, decided, "absent")).toBeNull();
+    expect(devDirectoryMismatch(old, { layout: "buckets", n: 32, born: true, binding: "buckets:32:dev:86400:born", created: false }, "absent")).toMatch(/no bucket support .* upgrade the project's @freecorps\/ember-runtime/);
+    // Unreadable for another reason: still refused.
+    expect(devDirectoryMismatch(old, decided, null)).toMatch(/could not be read/);
+  });
+
   it("a truncated or hand-edited state file is refused with the fixes, never a raw parse error (Mira on #390)", () => {
     const p = repo();
     devDirectory(p, { persist: true });
@@ -130,6 +166,13 @@ describe("ember dev with a persisted state, end to end (Miniflare)", () => {
       expect(lines).toContain("shard catalog: buckets (N = 32, born)");
       await send(s.url, "room:b");
       expect(await call(s.url, "action", { fn: "probe:rooms", args: {}, shard: "global:main" })).toEqual(["room:a", "room:b"]);
+      // #203 on the new default (review A on #390, A-m6): the e2ee deploy guard's coverage over a born state (no per-shard
+      // D1 row; the catalog is the runtime's `kinds=all` stream and the root's directory conditions) is complete and
+      // asks every shard.
+      const manifest = (await codegen(project)).manifest.schema as { version: string };
+      const report = await e2eeDeployGuard({ url: s.url.href, adminToken: s.adminToken, schema: manifest, catalog: async () => [], directory: true, log: () => {} });
+      expect(report).toMatchObject({ complete: true, refusals: [], unchecked: [] });
+      expect(report.shards).toBe(3); // global:main, room:a, room:b
     } finally {
       await s.close();
     }

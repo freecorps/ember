@@ -12,6 +12,10 @@
 // - A born state asked for `global`, or for another N, is refused with both fixes named.
 // - After start, the layout the local runtime reports (`GET /api/_ember/shards/migration`) must be the one decided
 //   here; a disagreement (a state file edited or deleted by hand) is refused the same way.
+// - The bundle's bucket support (its `@freecorps/ember-runtime`'s `ember.directoryProtocol`, as `ember deploy` reads it):
+//   without it a new state starts `global` with a notice (deploy's `dir_pending_default`), no state file written; a
+//   born state is refused naming the runtime upgrade; and a runtime older than `/shards/migration` (404) runs `global`,
+//   which a `global` state accepts (review A on #390, A-M2).
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -29,11 +33,20 @@ const stateDirOf = (project: Project) => join(project.stateDir, "state");
 const fixes = (project: Project) =>
   `Either delete the local state directory ${stateDirOf(project)} (its local data is lost; the next \`ember dev\` starts a fresh state), or set ember.json's directory (environments.local.directory) to match the state.`;
 
-/** Decides the local state's layout, writing the state file of a new bucketed state. Before the runtime starts. */
-export function devDirectory(project: Project, o: { persist: boolean }): DevDirectory {
+const upgrade = "upgrade the project's @freecorps/ember-runtime (`bun add @freecorps/ember-runtime@latest`)";
+
+/**
+ * Decides the local state's layout, writing the state file of a new bucketed state. Before the runtime starts.
+ * `protocol`: the bundle's directory protocol (null: its runtime has no bucket support; undefined: not known, as given).
+ */
+export function devDirectory(project: Project, o: { persist: boolean; protocol?: number | null }): DevDirectory {
   const want = resolveDirectory(project, "local");
   const dir = stateDirOf(project);
   const file = join(dir, STATE_FILE);
+  const unsupported = o.protocol === null;
+  if (o.persist && existsSync(file) && unsupported) {
+    throw new DirectoryLayoutError(`the local state is bucketed (${file}), but this project's @freecorps/ember-runtime has no bucket support: ${upgrade}, then run \`ember dev\` again.`);
+  }
   if (o.persist && existsSync(file)) {
     let s: { layout?: unknown; n?: unknown; born?: unknown } | null;
     try {
@@ -51,10 +64,15 @@ export function devDirectory(project: Project, o: { persist: boolean }): DevDire
     if (want.layout !== "buckets") return { layout: "global" };
     return {
       layout: "global",
-      notice: `note: ember.json asks the buckets layout, but the local state in ${dir} predates it and stays global: a local migration has no registry to record it, so it would be lossy (D-86). To start a fresh bucketed state, delete ${dir} (its local data is lost).`,
+      notice: `note: ember.json asks the buckets layout, but the local state in ${dir} predates it and stays global: a local migration has no registry to record it, so it would be lossy (D-86). To start a fresh bucketed state, ${unsupported ? `${upgrade}, then ` : ""}delete ${dir} (its local data is lost).`,
     };
   }
   if (want.layout === "global") return { layout: "global" };
+  if (unsupported) {
+    // As `ember deploy` starts a new environment `global` under `dir_pending_default`: no state file, so nothing claims
+    // buckets; the state directory Miniflare then creates stays `global` (AA4).
+    return { layout: "global", notice: `note: this project's @freecorps/ember-runtime has no bucket support, so the new local state starts on the global layout and stays global (a local state is never migrated, D-86); to start bucketed, ${upgrade} before the first \`ember dev\` of a new state.` };
+  }
   const n = want.buckets ?? DEFAULT_N;
   if (o.persist) {
     mkdirSync(dir, { recursive: true });
@@ -71,7 +89,9 @@ function bucketed(n: number, born: boolean, created: boolean): DevDirectory {
  * After start: the layout the local runtime reports against the decided one. Null: they agree; else the refusal.
  * `status` is `GET /api/_ember/shards/migration`'s answer (null: the runtime could not be read, which refuses too).
  */
-export function devDirectoryMismatch(project: Project, decided: DevDirectory, status: { layout?: unknown; n?: unknown; incarnation?: unknown; mismatch?: unknown } | null): string | null {
+export function devDirectoryMismatch(project: Project, decided: DevDirectory, status: { layout?: unknown; n?: unknown; incarnation?: unknown; mismatch?: unknown } | "absent" | null): string | null {
+  // `absent`: the endpoint answered 404, a runtime older than it, which runs `global` only.
+  if (status === "absent") return decided.layout === "global" ? null : `the local runtime has no bucket support (no /api/_ember/shards/migration), but the local state is bucketed: ${upgrade}.`;
   if (!status) return `the local runtime's shard catalog layout could not be read. ${fixes(project)}`;
   if (typeof status.mismatch === "string" && status.mismatch) return `the local runtime's directory refuses every call (${status.mismatch}). ${fixes(project)}`;
   const layout = status.layout === "buckets" ? "buckets" : "global";

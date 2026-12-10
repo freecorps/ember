@@ -44,6 +44,8 @@ export interface DevSession {
   readonly stats: { builds: number; contexts: number };
   /** `dashboard` option: where the local dashboard answers. */
   readonly dashboard: { url: URL } | null;
+  /** The session's admin token, bound in the local runtime (tests, in process; never printed or written). */
+  readonly adminToken: string;
 }
 
 export async function dev(project: Project, opts: DevOptions = {}): Promise<DevSession> {
@@ -125,7 +127,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   // directory. A session token reads the layout back from the runtime after start (the dashboard's, else one of its own).
   let dirLayout: DevDirectory;
   try {
-    dirLayout = devDirectory(project, { persist: opts.persist ?? true });
+    dirLayout = devDirectory(project, { persist: opts.persist ?? true, protocol: first.directoryProtocol ?? null });
   } catch (e) {
     await remote?.dispose();
     await buildContext.dispose();
@@ -140,7 +142,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     local = await startLocal(project, first, { ...(opts.port !== undefined ? { port: opts.port } : { port: 8787 }), persist: opts.persist ?? true, vars: sessionVars(dv.vars), ...(remote ? { remote: remote.bindings } : {}), ...(components ? { components } : {}), ...(dashToken ? { registry: true } : {}), ...directory });
     const status = await local.mf
       .dispatchFetch(new URL("/api/_ember/shards/migration", local.url), { headers: { authorization: `Bearer ${sessionToken}` } })
-      .then(async (r) => (r.ok ? ((await r.json()) as Parameters<typeof devDirectoryMismatch>[2]) : null))
+      .then(async (r) => (r.ok ? ((await r.json()) as Parameters<typeof devDirectoryMismatch>[2]) : r.status === 404 ? ("absent" as const) : null))
       .catch(() => null);
     const refused = devDirectoryMismatch(project, dirLayout, status);
     if (refused) {
@@ -268,6 +270,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
       },
     },
     dashboard: dashboard ? { url: dashboard.url } : null,
+    adminToken: sessionToken,
     reload,
     idle: async () => {
       await running;
