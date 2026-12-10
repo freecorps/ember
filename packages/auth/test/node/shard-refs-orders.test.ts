@@ -293,6 +293,43 @@ const seedMark: Seed = (q) => q.replace(`ON CONFLICT ("userId", "shard") DO UPDA
 /** Review B n1: the registration written after a `userDeleted` applied on O (no tombstone check with it). */
 const seedGone: Seed = (q) => q.replace(`SELECT 1 AS "gone" FROM "_ember_auth_ref_tombs" WHERE "userId" = ?`, `SELECT 1 AS "gone" FROM "_ember_auth_ref_tombs" WHERE 0 AND "userId" = ?`);
 
+/** The full walks' states: the seed and whether O starts with an earlier cycle's mark. */
+const STATES = [
+  ["an empty state", none, false],
+  ["O's mark of an earlier cycle (review B m1)", none, true],
+  ["an empty state, H's `stale` removed (O's check covers it: H holds a newer refDel than an answer only after O recorded it)", seedH, false],
+] as const;
+/** The exact count of complete orders per state and prefix: a different count is a different walk. */
+const ORDERS: Record<string, Record<string, number>> = {
+  "an empty state": {
+    "A:start, A:refAdd#1 at H": 616,
+    "A:start, B:start": 1443,
+    "A:start, D:delete user": 10,
+    "B:start, A:start": 1443,
+    "B:start, B:refAdd#1 at H": 1280,
+    "B:start, D:delete user": 10,
+    "D:delete user": 20,
+  },
+  "O's mark of an earlier cycle (review B m1)": {
+    "A:start, A:refAdd#1 at H": 616,
+    "A:start, B:start": 1443,
+    "A:start, D:delete user": 10,
+    "B:start, A:start": 1443,
+    "B:start, B:refAdd#1 at H": 1280,
+    "B:start, D:delete user": 10,
+    "D:delete user": 20,
+  },
+  "an empty state, H's `stale` removed (O's check covers it: H holds a newer refDel than an answer only after O recorded it)": {
+    "A:start, A:refAdd#1 at H": 616,
+    "A:start, B:start": 1443,
+    "A:start, D:delete user": 10,
+    "B:start, A:start": 1443,
+    "B:start, B:refAdd#1 at H": 1280,
+    "B:start, D:delete user": 10,
+    "D:delete user": 20,
+  },
+};
+
 /** The reviewer's probe (review A, F1): H answers A's `refAdd`; B adds and removes a member, its `refDel` reaches H; then A's answer reaches O. */
 const PROBE = ["A:start", "A:refAdd#1 at H", "B:start", "B:refAdd#1 at H", "B:answer#1 at O", "B:commit", "B:remove", "O→H", "A:answer#1 at O"];
 
@@ -327,30 +364,27 @@ describe("c5a1: every order of §6.2's messages for one user and one organizatio
     }
   });
 
-  // The full walks, one `it` per state and first step (each well within the test's time budget, every order kept).
-  const totals = new Map<string, number>();
-  for (const [state, seed, prior] of [
-    ["an empty state", none, false],
-    ["O's mark of an earlier cycle (review B m1)", none, true],
-    ["an empty state, H's `stale` removed (O's check covers it: H holds a newer refDel than an answer only after O recorded it)", seedH, false],
-  ] as const) {
+  // The full walks, one `it` per state and prefix (each well within the test's time budget, every order kept), each
+  // pinned to its exact count of complete orders (`ORDERS`); the table itself is checked on its own, below.
+  for (const [state, seed, prior] of STATES) {
     for (const from of PREFIXES) {
-      it(`every order from ${state} starting with ${from.join(", ")} holds the invariants`, async () => {
+      it(`every order from ${state} starting with ${from.join(", ")} holds the invariants (${ORDERS[state]![from.join(", ")]} orders)`, async () => {
         const t0 = performance.now();
         const { orders, failing } = await explore(seed, { prior, from });
         console.log(`c5a1 orders from ${state}, ${from.join(", ")}: ${orders} complete orders in ${Math.round(performance.now() - t0)} ms`);
         expect(failing.slice(0, 3)).toEqual([]);
-        expect(orders).toBeGreaterThan(0);
-        totals.set(`${state}\0${from.join("\0")}`, orders);
+        expect(orders).toBe(ORDERS[state]![from.join(", ")]);
       });
     }
-    it(`the walks from ${state} together: every prefix walked, every order complete`, () => {
-      const n = PREFIXES.map((from) => totals.get(`${state}\0${from.join("\0")}`));
-      expect(n.every((x) => x !== undefined)).toBe(true);
-      expect(n.reduce((a, b) => a! + b!, 0)).toBeGreaterThan(1000);
-      console.log(`c5a1 orders from ${state}: ${n.reduce((a, b) => a! + b!, 0)} complete orders`);
-    });
   }
+
+  it("the pinned counts: per state, one per prefix of the partition, summing to every complete order (4,822)", () => {
+    for (const [state] of STATES) {
+      expect(Object.keys(ORDERS[state]!), state).toEqual(PREFIXES.map((f) => f.join(", ")));
+      expect(Object.values(ORDERS[state]!).reduce((a, b) => a + b, 0), state).toBe(4822);
+    }
+    expect(Object.keys(ORDERS)).toEqual(STATES.map(([state]) => state));
+  });
 
   // Each seed walks until its first failing order (caught), from the state that shows it.
   for (const [name, seed, prior] of [
