@@ -302,8 +302,11 @@ async function instanceStep(o: DirectoryDeployOptions, d: DirectoryEnv, live: Li
       return { send: id, record: id };
     }
     case "stale": {
-      const id = await confirmRecreation(exec, project, env, d.instanceId);
-      o.log(`  warning: the registry held the state of a previous ${worker} (deleted outside this CLI, or by an older one): its directory state was reset and a new instance reserved; shards it reported are hidden from \`--all\` commands (${fix.prune} deletes their rows)`);
+      const id = await confirmRecreation(exec, project, env, d.instanceId, { dropSentinels: true });
+      // A reservation of this CLI's own first deploy whose upload never happened (born, no namespace recorded) is not a
+      // deleted Worker (review A on #390, N5).
+      if (d.born && d.shardNsId === null) o.log(`  note: a previous first deploy of ${worker} reserved its layout but never uploaded: that reservation was reset and a new instance reserved`);
+      else o.log(`  warning: the registry held the state of a previous ${worker} (deleted outside this CLI, or by an older one): its directory state was reset and a new instance reserved; shards it reported are hidden from \`--all\` commands (${fix.prune} deletes their rows)`);
       return { send: id, record: id, reread: true };
     }
     case "ok":

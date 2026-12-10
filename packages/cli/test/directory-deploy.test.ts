@@ -643,6 +643,36 @@ describe("new environments start bucketed (#218 slice 8, §9.1 'New environments
     expect(row).toMatchObject({ dir_layout: "buckets", dir_born: 1 });
     expect(row.dir_incarnation).not.toBe(lost);
     expect(secretOf(w, "EMBER_DIR_LAYOUT")).toBe(`buckets:32:${String(row.dir_incarnation)}:born`);
+    // Not a deleted Worker: the note says what happened (review A on #390, N5).
+    expect(w.lines.some((l) => l.includes("a previous first deploy of ember-chat-prod reserved its layout but never uploaded"))).toBe(true);
+    expect(w.lines.some((l) => l.includes("deleted outside this CLI"))).toBe(false);
+  });
+
+  it("a failed first upload whose next deploy goes global: the W4 reset drops the attempt's sentinels, never a half-bucketed global environment (review A on #390, A-m3)", async () => {
+    const w = world();
+    w.hooks.push((path, init) => {
+      if (path === `/client/v4/accounts/acc/workers/scripts/${W}` && init?.method === "PUT") throw new Error("upload failed");
+    });
+    const project = repo();
+    await expect(w.run(project, { prebuilt: withKinds(1) })).rejects.toThrow(/upload failed/);
+    expect(sentinels(w)).toHaveLength(2);
+    w.hooks.length = 0;
+    project.config.directory = { layout: "global" };
+    await w.run(project, { prebuilt: withKinds(1) });
+    expect(w.envRow()).toMatchObject({ dir_layout: null, dir_incarnation: null, dir_born: 0 });
+    expect(sentinels(w)).toEqual([]);
+    expect(w.lastUpload().some((b) => b.name.startsWith("EMBER_DIR"))).toBe(false);
+    // The same with a bundle without bucket support (`dir_pending_default`).
+    const p = world();
+    p.hooks.push((path, init) => {
+      if (path === `/client/v4/accounts/acc/workers/scripts/${W}` && init?.method === "PUT") throw new Error("upload failed");
+    });
+    const again = repo();
+    await expect(p.run(again, { prebuilt: withKinds(1) })).rejects.toThrow(/upload failed/);
+    p.hooks.length = 0;
+    await p.run(again, { prebuilt: withKinds(null) });
+    expect(p.envRow()).toMatchObject({ dir_layout: null, dir_pending_default: 1 });
+    expect(sentinels(p)).toEqual([]);
   });
 
   /** A D1 statement this deploy sends (the fake account's query endpoint), by its SQL. */
