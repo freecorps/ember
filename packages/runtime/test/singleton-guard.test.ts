@@ -363,7 +363,7 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
   });
 
   it.runIf(BUCKETS)(`buckets: ctx.shards (${ALLOWED_BUCKETS.ctxShards.removedBy}): exactly one root.dirOccupancy per page, ⌈shards / page size⌉ pages, nothing else`, async () => {
-    const kind = `gpage${Date.now()}`;
+    const kind = `gpage${Date.now()}_${n++}`;
     const shards = Array.from({ length: 7 }, (_, i) => `${kind}:s${i}`);
     // Registered in setup (a fresh kind: its pairs' first contacts with the root are not this measure's).
     for (const s of shards) await api("query", { fn: "runs:list", args: {}, shard: s });
