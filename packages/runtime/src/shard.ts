@@ -1206,11 +1206,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     await this.armDirAlarm(bucket.aggDue());
   }
 
-  /** The re-assertion and its `_dir.reassert` point (when it called the root); never throws. */
+  /**
+   * The re-assertion and its `_dir.reassert` point (when it called the root): `ok`, or an error point when the root
+   * refused it or adopted another layout (Mira on #390), as when it threw. Never throws.
+   */
   private async reassertCounted(bucket: DirBucket): Promise<void> {
     const t0 = performance.now();
     try {
-      if ((await bucket.reassert()) && metricsEnabled(this.env)) this.recordDirectory("reassert", t0, null);
+      const r = await bucket.reassert();
+      if (r !== "none" && metricsEnabled(this.env)) this.recordDirectory("reassert", t0, r === "ok" ? null : "Refused");
     } catch (e) {
       console.error(`ember: bucket ${bucket.b}'s re-assertion failed`, e);
       if (metricsEnabled(this.env)) this.recordDirectory("reassert", t0, "Error");

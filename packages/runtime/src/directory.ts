@@ -1164,21 +1164,21 @@ export class DirBucket extends DirectoryObject {
    * the bucket holds no pair or no record. Returns whether it called the root (the Shard records a `_dir.reassert` point
    * for that call, in a scope of its own: the bucket's, never a sharded operation's).
    */
-  async reassert(): Promise<boolean> {
+  async reassert(): Promise<"none" | "ok" | "refused"> {
     const pairs = this.heldPairs();
     const rec = this.record();
-    if (!pairs.length || !rec) return false;
+    if (!pairs.length || !rec) return "none";
     const rootDoId = this.meta("root_do_id");
     const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs, layout: { n: rec.n, incarnation: rec.incarnation }, held: true, ...(rootDoId ? { rootDoId } : {}) });
     if (!ans.ok || !ans.adopted) {
       console.error(`ember: bucket ${this.b} could not re-assert its groups at the directory root: ${ans.ok ? "no layout adopted" : `${ans.code} (${ans.reason}) ${ans.message}`}`);
-      return true;
+      return "refused";
     }
-    if (!sameDirLayout(ans.record, rec)) return true;
+    if (!sameDirLayout(ans.record, rec)) return "refused";
     this.storage.transactionSync(() => {
       if (this.meta("root_do_id") !== ans.dirDoId) this.setMeta("root_do_id", ans.dirDoId);
     });
-    return true;
+    return "ok";
   }
 }
 
