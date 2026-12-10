@@ -29,7 +29,7 @@ describe("metrics (Analytics Engine)", () => {
     expect(points[0]).toEqual({
       indexes: ["chat/prod"],
       blobs: ["chat", "prod", "org", "m:send", "mutation", "ok", "", "org:acme", ""],
-      doubles: [2.5, 3, 2, 10, 4, 0, 0, 0, 0, 0, 0, 0],
+      doubles: [2.5, 3, 2, 10, 4, 0, 0, 0, 0, 0, 0, 0, 0],
     });
     expect(points[1]!.blobs!.slice(5, 7)).toEqual(["error", "Boom"]);
     expect(points[1]!.doubles![4]).toBe(1);
@@ -45,7 +45,7 @@ describe("metrics (Analytics Engine)", () => {
     expect(points[1]!.doubles!.slice(5, 9)).toEqual([0, 0, 0, 1]);
   });
 
-  it("singleton RPCs (double10..12, PLAN D16): the scope's counts plus a reply's, taken once (not by a commit point); also in the trace line", async () => {
+  it("singleton RPCs (double10..13, PLAN D16; 13 = the directory root, #218 slice 8): the scope's counts plus a reply's, taken once (not by a commit point); also in the trace line", async () => {
     const { points, ds } = sink();
     const logs: string[] = [];
     const log = console.log;
@@ -69,12 +69,19 @@ describe("metrics (Analytics Engine)", () => {
       }, true);
       // No scope: only what the caller passes.
       point("a:outside", { singletons: { global: 0, system: 0, auth: 1 } });
+      // The directory root (a bucket's `_dir.reassert` point): double13.
+      const root = countedStub({ dirOccupy: async () => 4 }, "root");
+      await singletonScope(async () => {
+        await root.dirOccupy();
+        point("a:root");
+      }, true);
       expect(points.map((p) => [p.blobs![3], p.doubles!.slice(9)])).toEqual([
-        ["a:first", [2, 1, 2]],
-        ["a:second", [0, 0, 0]],
-        ["a:commit", [0, 0, 3]],
-        ["a:next", [1, 0, 0]],
-        ["a:outside", [0, 0, 1]],
+        ["a:first", [2, 1, 2, 0]],
+        ["a:second", [0, 0, 0, 0]],
+        ["a:commit", [0, 0, 3, 0]],
+        ["a:next", [1, 0, 0, 0]],
+        ["a:outside", [0, 0, 1, 0]],
+        ["a:root", [0, 0, 0, 1]],
       ]);
       expect(logs.filter((l) => l.startsWith("ember:exec ")).map((l) => JSON.parse(l.slice("ember:exec ".length)).singletons)).toEqual([
         { global: 2, system: 1, auth: 2 },
@@ -82,6 +89,7 @@ describe("metrics (Analytics Engine)", () => {
         { global: 0, system: 0, auth: 3 },
         { global: 1, system: 0, auth: 0 },
         { global: 0, system: 0, auth: 1 },
+        { global: 0, system: 0, auth: 0, root: 1 },
       ]);
     } finally {
       console.log = log;
