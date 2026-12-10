@@ -77,7 +77,9 @@ describe("checks 2–6", () => {
       const forged = [prefix, kid, Buffer.from(JSON.stringify(changed)).toString("base64url"), mac].join(".");
       expect((await refresh(path, tokenRequest({ grant: forged }))).reason, field).toBe("bad-grant");
     }
-    expect((await refresh(path, tokenRequest({ grant: [prefix, kid, body, mac.slice(0, -2) + "AA"].join(".") }))).reason).toBe("bad-grant");
+    // The MAC's first character: all 6 of its bits decode, so its bytes always change (replacing its last two characters
+    // left them equal about 1 time in 1,024: CI run 48442920644 on #389).
+    expect((await refresh(path, tokenRequest({ grant: [prefix, kid, body, (mac[0] === "A" ? "B" : "A") + mac.slice(1)].join(".") }))).reason).toBe("bad-grant");
     expect((await refresh(path, tokenRequest({ grant: [prefix, "g2", body, mac].join(".") }))).reason).toBe("bad-grant");
     expect((await refresh(path, tokenRequest({ grant: "garbage" }))).reason).toBe("bad-grant");
   });

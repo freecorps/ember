@@ -112,7 +112,9 @@ describe("email + password, sessions, tokens", () => {
     expect(who.json.via).toBe("jwt");
 
     // Tampered / garbage tokens.
-    const bad = jwt.slice(0, -4) + (jwt.endsWith("AAAA") ? "BBBB" : "AAAA");
+    // The signature's first character: all 6 of its bits decode, so the bytes always change (a tail can leave them equal).
+    const [jh, jp, js] = jwt.split(".") as [string, string, string];
+    const bad = [jh, jp, (js[0] === "A" ? "B" : "A") + js.slice(1)].join(".");
     expect(await auth.verify(bad)).toBeNull();
     expect(await auth.verify(cookieValue.slice(0, -3) + "xyz")).toBeNull();
     expect(await auth.verify("not-a-session")).toBeNull();

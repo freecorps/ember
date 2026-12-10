@@ -42,7 +42,7 @@ describe("dashboard auth", () => {
     expect(await verifyAccessJwt(good, o)).toEqual({ email: "ana@example.com" });
     expect(await verifyAccessJwt(await sign({ aud: "other", exp }), o)).toBeNull();
     expect(await verifyAccessJwt(await sign({ aud: "aud1", exp: 1 }), o)).toBeNull();
-    expect(await verifyAccessJwt(good.slice(0, -4) + "AAAA", o)).toBeNull();
+    expect(await verifyAccessJwt(tamperSignature(good), o)).toBeNull();
     const env: DashboardEnv = { ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com", ACCESS_AUD: "aud1" };
     const me = await get("/api/me", env, { "cf-access-jwt-assertion": good }, fetchImpl);
     expect(await me.json()).toMatchObject({ via: "access", who: "ana@example.com", role: "read" });
@@ -265,3 +265,12 @@ describe("cost totals (GET /api/cost)", () => {
     expect(seen[0]).toContain("GROUP BY kind, timing");
   });
 });
+
+/**
+ * The JWT with its signature's first character replaced. A first character carries 6 bits that all decode, so the
+ * signature's bytes always change; a tail replacement can leave them equal (padding bits), a 1-in-2^k false pass.
+ */
+function tamperSignature(jwt: string): string {
+  const [h, p, sig] = jwt.split(".") as [string, string, string];
+  return [h, p, (sig[0] === "A" ? "B" : "A") + sig.slice(1)].join(".");
+}
