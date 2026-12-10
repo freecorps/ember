@@ -15,13 +15,14 @@
  * - **D**, U's delete on H (its `userDeleted`, queued to every shard H lists live);
  * - the deliveries of O's queue to H (`refDel`) and of H's queue to O (`userDeleted`), each whenever it holds a message.
  *
- * Every complete order is run (a depth-first walk that replays each prefix from scratch), twice: from an empty state,
+ * Every complete order is run (a depth-first walk that replays each prefix from scratch, one test per prefix of one
+ * or two steps so that each fits the test's time budget with a wide margin), twice: from an empty state,
  * and from O's mark of an earlier cycle (O referenced U minutes ago, its last row left, `refDel(5)` delivered: the
  * 10 minutes of retention), so a later `refDel` updates the mark (review B m1). Each order ends in a state checked
  * against §6.2's invariants: no row, no copy and no registration (the user's fields) on O for a deleted user; no row on
  * O without a live reference on H; a copy on O exactly when a row names U there. The reviewer's probe is one of these
  * orders, also run by name. Seeds: the code before each of c5a1-2, c5a1-3, F1, review B's m1 and n1 (its SQL
- * rewritten), each failing some orders.
+ * rewritten), each walked until its first failing order (caught).
  */
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -231,10 +232,25 @@ async function runOrder(seed: Seed, order: readonly string[]): Promise<Outcome> 
 }
 
 /**
- * Every complete order, depth first: the last branch of a step goes on in the run at hand, each other one in a run
- * that replays the prefix from scratch (so every run ends complete). Their count and the failing ones.
+ * The prefixes the full walks start from (each asserted to be every enabled step there): A's and B's first steps
+ * split once more, D's not (its walk is small). A walk per prefix, together every order.
  */
-async function explore(seed: Seed, prior = false): Promise<{ orders: number; failing: Outcome[] }> {
+const SPLIT: Record<string, string[] | null> = {
+  "A:start": ["A:refAdd#1 at H", "B:start", "D:delete user"],
+  "B:start": ["A:start", "B:refAdd#1 at H", "D:delete user"],
+  "D:delete user": null,
+};
+const PREFIXES = Object.entries(SPLIT).flatMap(([first, seconds]) => (seconds ? seconds.map((second) => [first, second]) : [[first]]));
+
+class Found extends Error {}
+
+/**
+ * Every complete order that starts with `from`, depth first: the last branch of a step goes on in the run at hand,
+ * each other one in a run that replays the prefix from scratch (so every run ends complete). Their count and the
+ * failing ones; with `first`, it stops at the first failing order (a seed's walk: caught or not).
+ */
+async function explore(seed: Seed, o: { prior?: boolean; from?: readonly string[]; first?: boolean } = {}): Promise<{ orders: number; failing: Outcome[] }> {
+  const prior = o.prior ?? false;
   let orders = 0;
   const failing: Outcome[] = [];
   const replay = async (prefix: readonly string[]) => {
@@ -249,6 +265,7 @@ async function explore(seed: Seed, prior = false): Promise<{ orders: number; fai
       const violations = w.violations();
       if (violations.length) failing.push({ order: prefix, violations, outs: w.procs.map((p) => `${p.name}: ${p.out}`) });
       w.release();
+      if (violations.length && o.first) throw new Found();
       return;
     }
     for (const [i, e] of next.entries()) {
@@ -257,7 +274,10 @@ async function explore(seed: Seed, prior = false): Promise<{ orders: number; fai
       await walk([...prefix, e], run);
     }
   };
-  await walk([], await world(seed, prior));
+  const from = [...(o.from ?? [])];
+  await walk(from, await replay(from)).catch((e: unknown) => {
+    if (!(e instanceof Found)) throw e;
+  });
   return { orders, failing };
 }
 
@@ -295,36 +315,56 @@ describe("c5a1: every order of §6.2's messages for one user and one organizatio
     expect(r.violations).toEqual(["rows of a deleted user on O: teamMember", "the copy of a deleted user on O"]);
   });
 
-  it("every order holds the invariants, from an empty state and from O's mark of an earlier cycle (count and time in the test's output)", async () => {
+  it("the full walks' prefixes are every enabled step where they split: together they cover every order", async () => {
     for (const prior of [false, true]) {
-      const t0 = performance.now();
-      const { orders, failing } = await explore(none, prior);
-      console.log(`c5a1 orders${prior ? " (an earlier cycle's mark)" : ""}: ${orders} complete orders in ${Math.round(performance.now() - t0)} ms`);
-      expect(failing.slice(0, 3)).toEqual([]);
-      expect(orders).toBeGreaterThan(1000);
+      expect((await world(none, prior)).enabled()).toEqual(Object.keys(SPLIT));
+      for (const [first, seconds] of Object.entries(SPLIT)) {
+        if (!seconds) continue;
+        const w = await world(none, prior);
+        await w.run(first);
+        expect(w.enabled(), first).toEqual(seconds);
+      }
     }
   });
 
-  it("seeded, each caught by some orders: F1; c5a1-3; c5a1-2 (the registration before it: H's `stale` and O's check both gone); review B's m1 and n1", async () => {
-    const counts: Record<string, number> = {};
-    for (const [name, seed, prior] of [
-      ["F1", seedF1, false],
-      ["c5a1-3", seedPending, false],
-      ["c5a1-2", (q: string) => seedF1(seedH(q)), false],
-      ["H's stale alone", seedH, false],
-      ["m1 (the mark frozen), from an earlier cycle's mark", seedMark, true],
-      ["n1 (a registration after userDeleted)", seedGone, false],
-    ] as const) {
-      const { orders, failing } = await explore(seed, prior);
-      counts[name] = failing.length;
-      console.log(`c5a1 orders, seed ${name}: ${failing.length} of ${orders} orders fail; first: ${JSON.stringify(failing[0] ?? null)}`);
+  // The full walks, one `it` per state and first step (each well within the test's time budget, every order kept).
+  const totals = new Map<string, number>();
+  for (const [state, seed, prior] of [
+    ["an empty state", none, false],
+    ["O's mark of an earlier cycle (review B m1)", none, true],
+    ["an empty state, H's `stale` removed (O's check covers it: H holds a newer refDel than an answer only after O recorded it)", seedH, false],
+  ] as const) {
+    for (const from of PREFIXES) {
+      it(`every order from ${state} starting with ${from.join(", ")} holds the invariants`, async () => {
+        const t0 = performance.now();
+        const { orders, failing } = await explore(seed, { prior, from });
+        console.log(`c5a1 orders from ${state}, ${from.join(", ")}: ${orders} complete orders in ${Math.round(performance.now() - t0)} ms`);
+        expect(failing.slice(0, 3)).toEqual([]);
+        expect(orders).toBeGreaterThan(0);
+        totals.set(`${state}\0${from.join("\0")}`, orders);
+      });
     }
-    expect(counts.F1).toBeGreaterThan(0);
-    expect(counts["c5a1-3"]).toBeGreaterThan(0);
-    expect(counts["c5a1-2"]).toBeGreaterThan(0);
-    expect(counts["m1 (the mark frozen), from an earlier cycle's mark"]).toBeGreaterThan(0);
-    expect(counts["n1 (a registration after userDeleted)"]).toBeGreaterThan(0);
-    // O's check covers H's `stale` too: H holds a newer `refDel` than an answer only after O recorded it.
-    expect(counts["H's stale alone"]).toBe(0);
-  });
+    it(`the walks from ${state} together: every prefix walked, every order complete`, () => {
+      const n = PREFIXES.map((from) => totals.get(`${state}\0${from.join("\0")}`));
+      expect(n.every((x) => x !== undefined)).toBe(true);
+      expect(n.reduce((a, b) => a! + b!, 0)).toBeGreaterThan(1000);
+      console.log(`c5a1 orders from ${state}: ${n.reduce((a, b) => a! + b!, 0)} complete orders`);
+    });
+  }
+
+  // Each seed walks until its first failing order (caught), from the state that shows it.
+  for (const [name, seed, prior] of [
+    ["F1 (no check of O's last refDel)", seedF1, false],
+    ["c5a1-3 (a registration outlives the refDel)", seedPending, false],
+    ["c5a1-2 (the registration before it: H's `stale` and O's check both gone)", (q: string) => seedF1(seedH(q)), false],
+    ["review B m1 (O's mark frozen at its first refDel), from an earlier cycle's mark", seedMark, true],
+    ["review B n1 (a registration written after userDeleted)", seedGone, false],
+  ] as const) {
+    it(`seeded (${name}): caught by an order`, async () => {
+      const t0 = performance.now();
+      const { orders, failing } = await explore(seed, { prior, first: true });
+      console.log(`c5a1 orders, seed ${name}: caught at order ${orders} in ${Math.round(performance.now() - t0)} ms: ${JSON.stringify(failing[0] ?? null)}`);
+      expect(failing).toHaveLength(1);
+    });
+  }
 });
