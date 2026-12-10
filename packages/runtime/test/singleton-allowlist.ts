@@ -68,12 +68,12 @@ export const ALLOWED_BUCKETS = {
     expect: { counts: { global: 0, system: 0, auth: 0, root: 1 }, calls: ["root.dirOccupancy"] },
     reason:
       "ctx.shards.list reads the directory root's occupancy (which buckets hold the kind), then those buckets: one root.dirOccupancy per page, exactly ⌈shards / page size⌉ for a full listing. Only an action's (or an admin read's) ctx.shards reaches it: no query, mutation or subscription can call it, and no sharded operation's own path does",
-    removedBy: "by design (paged, rare: fan-outs and admin)",
+    removedBy: "by design (paged, rare: fan-outs and admin; D-87, #250; #218 slice 8)",
   },
   bucketWake: {
     expect: { counts: { global: 0, system: 0, auth: 0, root: 1 }, calls: ["root.dirOccupy"] },
     reason:
       "a bucket's boot re-asserts the pairs it holds to the root in one batched dirOccupy (catalog §4.5 V1, what 6b′'s root-loss recovery relies on): off every ack path, in the bucket's own scope (its `_dir.reassert` point; the shard whose call woke it counts 0), never in a sharded query's, mutation's, subscription's or action's; at most one per bucket wake: a bucket wakes only after an idle eviction, so at most N per idle period per environment (N × 3600 s / the idle time an hour at worst, sparse traffic; about N an hour with the hourly aggregates' alarm), independent of the shard count and bounded whatever the request rate",
-    removedBy: "by design",
+    removedBy: "by design (D-87, #250; catalog §4.5 V1)",
   },
 } satisfies Record<string, { expect: Calls; reason: string; removedBy: string }>;
