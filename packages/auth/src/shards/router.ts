@@ -21,6 +21,7 @@ import { ORG_USER_REFS, type SqlLike } from "../ddl.ts";
 import { AUTH_NOT_ROUTABLE, bucketOfTag, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
 import { keyOf, type KeySpec } from "./directory.ts";
 import { COPY_FIELDS, refusalOf } from "./refs.ts";
+import type { Mirrored } from "./mirror.ts";
 import { AUTH_BUSY, authBusy } from "./reservations.ts";
 import { sendScope } from "./sends.ts";
 
@@ -321,6 +322,11 @@ export interface RouterHost {
     copied(ids: readonly string[]): Map<string, Record<string, unknown>>;
   };
   /**
+   * The membership mirror on this shard (§6.4, #217 c5b1, `mirror.ts`): `member` and `teamMember where userId` are
+   * answered from it on the user's home, and routed there from any other shard. Absent: the home's own rows answer.
+   */
+  mirror?: { rows(kind: "m" | "t", userId: string): Mirrored[] };
+  /**
    * Whether the write-first need may run (D-77). False when the app's own `account` create hook could change the row
    * after Better Auth checked the identity it links (`databaseHooks.account.create.before`): the row written first
    * would then not be the one the successful flow commits, so that write stays refused. A function is asked at the
@@ -471,6 +477,11 @@ function within<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([p, t]).finally(() => clearTimeout(timer));
 }
 
+/** SQLite's ascending order of two values, NULLs first (a merge's `ORDER BY`). */
+const compare = (x: unknown, y: unknown) => (x === y ? 0 : x === null || x === undefined ? -1 : y === null || y === undefined ? 1 : (x as never) < (y as never) ? -1 : 1);
+/** The key a mirror read's rows carry their organization or team row under, to the request's join memo (§6.4). */
+const JOINED = "__emberJoined";
+
 /** A row matching an `IN` part's order, for the merge in input order (§4.1). */
 const orderOf = (values: unknown[]) => {
   const at = new Map<string, number>();
@@ -485,6 +496,11 @@ export function createRouter(h: RouterHost) {
   const classifyOp = h.classify ?? classify;
   const request = new AsyncLocalStorage<RequestState>();
   const tx = new AsyncLocalStorage<Tx>();
+  /**
+   * The organization and team rows a mirror read brought, by `model\0id`, for the factory's fallback join of the same
+   * read (`joining`): its `findOne <parent> where id` is answered from them, once, instead of from O (§6.4).
+   */
+  const joins = new AsyncLocalStorage<Map<string, Record<string, unknown>>>();
   /** Set once a transaction runs inside the host's reservation scope (`scoped`). */
   const scopedOnce = new AsyncLocalStorage<true>();
   /** The base inner adapter (no transaction) and its field names: what `serve` runs a remote operation with. */
@@ -788,6 +804,16 @@ export function createRouter(h: RouterHost) {
       const copied = await fromCopy(args, local, names, inTx);
       if (copied !== undefined) return copied;
     }
+    const memo = op === "findOne" ? joins.getStore() : undefined;
+    if (memo) {
+      const model = args.modelKey ?? args.model;
+      const c = args.where?.[0];
+      const r = args.where?.length === 1 && c && isEq(c) && !args.select && logicalOf(names, model, c.field) === "id" ? memo.get(`${model}\0${String(c.value)}`) : undefined;
+      if (r) {
+        memo.delete(`${model}\0${String(c!.value)}`);
+        return r;
+      }
+    }
     const target = classifyOp(n, op, args, names, h.keys());
     switch (target.t) {
       case "local":
@@ -798,7 +824,11 @@ export function createRouter(h: RouterHost) {
       case "refused":
         throw refuse(target.why);
       case "shard":
-        if (target.field === "mirror:userId" && target.shard !== self) throw refuse(`${op} ${args.modelKey} where userId: the membership mirror is #217 c5b's; until then only the user's home answers it`);
+        if (target.field === "mirror:userId") {
+          // §6.4: on the user's home from its mirror; elsewhere a read there (outside a transaction, or as a need).
+          if (h.mirror && READS.has(op)) return unjoin(args, target.shard === self ? mirrored(op, args, names) : await on(target.shard, { op, args }, local, inTx));
+          if (target.shard !== self) throw refuse(`${op} ${args.modelKey} where userId: ${h.mirror ? "the membership mirror answers reads only" : "no membership mirror here: only the user's home answers it"} (§6.4)`);
+        }
         return on(target.shard, { op, args }, local, inTx);
       case "split":
         return split(op, args, target, local, names, inTx);
@@ -818,6 +848,43 @@ export function createRouter(h: RouterHost) {
         return kept(t, { kind: "lookup", id: `dir\0${target.kind}\0${target.key}\0${keyOfOp({ op, args })}`, target: { kind: target.kind, key: target.key }, op: { op, args } });
       }
     }
+  }
+
+  /**
+   * §6.4 (#217 c5b1): `member` or `teamMember where userId` (alone) on the user's home, from its mirror, ordered by
+   * `(createdAt, id)` (D-92); `sortBy`, `offset`, `limit` and `select` applied here. Each row carries its organization or
+   * team row under `JOINED`, for the join of the same read (`unjoin`).
+   */
+  function mirrored(op: AdapterOp, args: OpArgs, names: FieldNames): unknown {
+    const modelKey = args.modelKey ?? args.model;
+    const where = args.where ?? [];
+    if (where.length !== 1) throw refuse(`${op} ${modelKey} where userId with other clauses: the membership mirror answers userId alone (§6.4)`);
+    let rows = h.mirror!.rows(modelKey === "member" ? "m" : "t", String(where[0]!.value));
+    if (op === "count") return rows.length;
+    const sortBy = args.sortBy as { field: string; direction?: string } | undefined;
+    if (sortBy?.field) {
+      const col = physicalOf(names, modelKey, sortBy.field);
+      const sign = sortBy.direction === "desc" ? -1 : 1;
+      rows = [...rows].sort((a, b) => sign * compare(a.row[col], b.row[col]));
+    }
+    const offset = typeof args.offset === "number" ? args.offset : 0;
+    const limit = op === "findOne" ? 1 : typeof args.limit === "number" ? args.limit : undefined;
+    const select = Array.isArray(args.select) && args.select.length ? (args.select as string[]).map((f) => physicalOf(names, modelKey, f)) : null;
+    const out = rows.slice(offset, limit === undefined ? undefined : offset + limit).map(({ row, joined }) => ({ ...(select ? Object.fromEntries(select.map((col) => [col, row[col]])) : row), [JOINED]: joined }));
+    return op === "findOne" ? (out[0] ?? null) : out;
+  }
+  /** A mirror read's answer without its parent rows, which go to the request's join memo when one is open (`joining`). */
+  function unjoin(args: OpArgs, v: unknown): unknown {
+    const memo = joins.getStore();
+    const parent = (args.modelKey ?? args.model) === "member" ? "organization" : "team";
+    const strip = (r: unknown) => {
+      if (typeof r !== "object" || r === null || !(JOINED in r)) return r;
+      const { [JOINED]: joined, ...row } = r as Record<string, unknown>;
+      const j = joined as Record<string, unknown> | null;
+      if (memo && j) memo.set(`${parent}\0${String(j.id)}`, j);
+      return row;
+    };
+    return Array.isArray(v) ? v.map(strip) : strip(v);
   }
 
   /** §4.1: the placement field `IN (…)`, each shard's part to that shard, merged in input order. */
@@ -843,8 +910,7 @@ export function createRouter(h: RouterHost) {
         // The same order as one shard's `ORDER BY`, NULLs first ascending as SQLite has them (a stable sort keeps each
         // part's own order among equal values).
         const sign = sortBy.direction === "desc" ? -1 : 1;
-        const cmp = (x: unknown, y: unknown) => (x === y ? 0 : x === null || x === undefined ? -1 : y === null || y === undefined ? 1 : (x as never) < (y as never) ? -1 : 1);
-        rows.sort((a, b) => sign * cmp(a[col], b[col]));
+        rows.sort((a, b) => sign * compare(a[col], b[col]));
       } else {
         const at = orderOf((args.where ?? [])[t.at]!.value as unknown[]);
         rows.sort((a, b) => at(a, col) - at(b, col));
@@ -900,6 +966,7 @@ export function createRouter(h: RouterHost) {
     } else if (target.t !== "shard" || target.shard !== self) {
       throw misrouted(target.t === "shard" ? `its ${target.field} names shard ${target.shard}` : target.t === "local" ? target.why : target.why);
     }
+    if (target.t === "shard" && target.field === "mirror:userId" && h.mirror && READS.has(op)) return { value: mirrored(op, args, names) };
     if (READS.has(op)) return { value: await inner[op](args) };
     // A write runs in a reservation scope of its own: the keys it sets are reserved by this shard, the one that commits
     // the row (§4.2, RB3-3), and a release its commit queues is armed when the scope ends.
@@ -1106,6 +1173,11 @@ export function createRouter(h: RouterHost) {
      * send callbacks it called (RC17).
      */
     transaction,
+    /**
+     * Runs one read of the factory that asked for a join (`adapter.ts`): the parent rows a mirror read brings answer its
+     * fallback join's `findOne <parent> where id`, each once, within this call only (§6.4).
+     */
+    joining: <R>(fn: () => Promise<R>): Promise<R> => joins.run(new Map(), fn),
     inRequest,
     /** Whether a transaction of this shard is open in this context (the no-RPC-in-transaction assertion, §4.2). */
     inTransaction: (): boolean => tx.getStore() !== undefined,
