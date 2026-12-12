@@ -380,6 +380,10 @@ export function createDirectory(h: DirectoryHost) {
         if (!dirApply(sql, msg, h.now()) && !h.apply?.(msg)) throw new Error(`auth: unknown queue message ${JSON.stringify(msg.t)}`);
         applied = true;
       });
+      // A due time is created only by an insert (`enqueue`: the sequence moves) and moved only by the drain (which
+      // re-arms with its answer); a row rewritten in place (the delete's strip, #217 c5a2) keeps its row's due time,
+      // already armed. Arming every applied delivery with `nextQueueDue` instead would also arm the rows this shard's
+      // own alarm is sending at that moment: an alarm due now with nothing left to send (Mira r4898984252).
       const due = [queueSeq() !== queued ? nextQueueDue(sql) : null, applied ? (h.nextPrune?.() ?? null) : null].filter((x): x is number => x !== null);
       if (due.length) await h.arm(Math.min(...due));
       return mark;

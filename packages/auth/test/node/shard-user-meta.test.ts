@@ -367,6 +367,30 @@ describe("c5a2: the delete strips the queued rows (privacy)", () => {
     });
   }
 
+  // Mira r4898984252: the strip rewrites rows in place, which moves no sequence, so no scope or delivery arms anything
+  // for it. Nothing needs arming: a rewritten row keeps its `next_at`, armed by the scope that queued it (or by the
+  // alarm that backed it off). Here the delete queues no `userDeleted` (O's reference is already dead), so the stripped
+  // row is delivered by the update's own arming alone. Seeded without the scopes' arming: it stays queued, caught.
+  for (const seeded of [false, true]) {
+    it(`${seeded ? "seeded (no scope arms what it queued): the stripped row stays queued, caught" : "a strip that queues nothing (O's reference already dead) leaves the row's due time armed: the due alarms alone deliver it, and O drops it"}`, async () => {
+      const w = await member(seeded ? noArming : {});
+      expect((await w.c.handle(H, post("/update-user", { name: "stripped" }, w.invitee.headers))).status).toBe(200);
+      const memberId = w.c.shards[O]!.store.peek(`SELECT "id" FROM "member" WHERE "userId" = ?`, w.invitee.id)[0]!.id;
+      const remove = await w.c.handle(O, post("/organization/remove-member", { memberIdOrEmail: memberId, organizationId: w.org.id }, w.owner.headers));
+      expect(remove.status).toBe(200);
+      await alarmOf(w.c, O);
+      expect(peek(w.c, H, `SELECT "live" FROM "_ember_auth_refs" WHERE "userId" = ? AND "shard" = ?`, w.invitee.id, O)).toEqual([{ live: 0 }]);
+      const due = peek(w.c, H, `SELECT MIN("next_at") AS "at" FROM "_ember_auth_queue" WHERE "target" = ?`, O)[0]!.at;
+      expect((await w.c.handle(H, post("/delete-user", { password: PASSWORD }, w.invitee.headers))).status).toBe(200);
+      expect(queued(w.c, H, O).filter((m) => m.t !== "release")).toEqual([{ t: "userRow", u: w.invitee.id, uver: uverOf(w) - 1 }]);
+      expect(peek(w.c, H, `SELECT MIN("next_at") AS "at" FROM "_ember_auth_queue" WHERE "target" = ?`, O)[0]!.at).toBe(due);
+      await w.c.alarms();
+      if (seeded) return void expect(queued(w.c, H, O).filter((m) => m.t === "userRow")).toHaveLength(1);
+      expect(queued(w.c, H, O)).toEqual([]);
+      expect(fieldsOnO(w)).toEqual([]);
+    });
+  }
+
   it("a batch already in flight when the delete strips the queue (userRow sent, then the strip, then userDeleted) still ends with nothing on O", async () => {
     const w = await member();
     expect((await w.c.handle(H, post("/update-user", { name: "in-flight" }, w.invitee.headers))).status).toBe(200);
