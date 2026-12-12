@@ -108,6 +108,12 @@ describe("seeded bugs, each walked to its first failing order", () => {
       { home: 1, script: ["name"], v: true, throws: 1 },
       /^I6' /,
     ],
+    [
+      "the event as sent (newest first drops the user's create at a new target)",
+      { sql: (q) => q.replace(`SELECT 1 AS x FROM "_ember_auth_sync" WHERE "userId" = ? AND "deleted" = 0`, `SELECT 1 AS x WHERE ? IS NOT NULL`) },
+      { home: 1, script: ["name", "team"], lost: 1 },
+      /^I10: /,
+    ],
     ["one head for every target (a target held behind another)", { sql: (q) => q.replaceAll(`WHERE "shard" = o."shard")`, `WHERE o."shard" IS NOT NULL)`) }, { home: 1, script: ["name", "team"], lost: 1 }, /^I8 /],
   ];
   for (const [name, seed, opts, caught] of seeds) {

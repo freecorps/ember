@@ -94,6 +94,9 @@ export function inboxPick(sql: Sql, userId: string, now: number): { row: InboxRo
   const r = sql.exec(`SELECT * FROM "_ember_auth_inbox" WHERE "userId" = ? ORDER BY "uver" DESC, "pseq" DESC LIMIT 1`, userId).rows[0];
   if (!r) return null;
   const row = rowOf(r);
+  // The newest row may supersede the user's `create` (or follow a restore that lost it): the event says what this shard
+  // holds, a `create` unless a live copy was applied here, so the app's `users.sync` sees N = 1's sequence of events.
+  if (row.args.event !== "delete") row.args.event = sql.exec(`SELECT 1 AS x FROM "_ember_auth_sync" WHERE "userId" = ? AND "deleted" = 0`, userId).rows.length ? "update" : "create";
   return { row, late: now - row.args.at > LATE_MS };
 }
 

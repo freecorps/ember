@@ -22,7 +22,8 @@
  * absent once the delete applied (I2); a row of a user that is not failing is due (I6), and an apply turn that ran to
  * its end left none due (I6': no head-of-line across users); an apply that succeeded leaves none of the rows it saw
  * (I7, newest first); a sending pass sends every target whose head is due (I8, never held behind another target); a
- * non-empty inbox has a due time (the alarm candidate). A run that broke one ends at that step.
+ * non-empty inbox has a due time (the alarm candidate); the app sees N = 1's events, a `create` only of a user it does
+ * not hold and an `update` only of one it does (I10). A run that broke one ends at that step.
  * When nothing is enabled the run is finished deterministically (the clock moved to the next due time, every delivery
  * acknowledged, up to 40 rounds) and must converge: each app shard holds the state of the last row sent to it (I9).
  */
@@ -228,6 +229,9 @@ export async function world(seed: Seed, o: WalkOptions) {
   const applyRow = (t: string, row: InboxRow) => {
     const a = apps[t]!;
     const seen = a.peek(`SELECT "source", "pseq" FROM "_ember_auth_inbox" WHERE "userId" = ?`, row.args.user.id).map((r) => `${String(r.source)}:${String(r.pseq)}`);
+    // I10: the app sees N = 1's events: a `create` only of a user it does not hold, an `update` only of one it does.
+    const holds = a.peek(`SELECT 1 AS x FROM "app_users" WHERE "id" = ?`, row.args.user.id).length > 0;
+    if ((row.args.event === "create" && holds) || (row.args.event === "update" && !holds)) violations.push(`I10: ${t} got a ${row.args.event} of ${row.args.user.id}, which it ${holds ? "holds" : "does not hold"}`);
     try {
       a.tx(() => {
         if (t === X && row.args.user.id === U && throwsLeft > 0) {
