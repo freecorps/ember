@@ -145,7 +145,8 @@ export async function drainTargets(o: {
         if (attempts === o.warnAfter) console.warn(`ember: auth profile sync to ${target} has failed ${attempts} times (retried, never parked): ${err}`);
         o.tx(() => sql.exec(`UPDATE _ember_outbox SET attempts = ?, next_at = ?, last_error = ? WHERE seq = ?`, attempts, o.now() + o.delay(attempts), err.slice(0, 500), h.seq));
       } finally {
-        clearTimeout(timer);
+        // Undefined: no timeout was asked for (or the send threw before one started), so there is no timer to clear.
+        if (timer !== undefined) clearTimeout(timer);
       }
     }),
   );
