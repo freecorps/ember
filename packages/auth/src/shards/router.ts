@@ -921,7 +921,7 @@ export function createRouter(h: RouterHost) {
     if (home !== self || inTx) throw refuse(`create-organization's count of user ${u} on Auth shard ${self}${inTx ? " inside a transaction" : `, not the user's home ${home}`}: organizationLimit is counted on the home, under the user's lock (D-96)`);
     await lock(u);
     const remote = (k: number) =>
-      within(h.remote(k, { op, args: { ...args, [OWN]: true } }), DEADLINE_MS)
+      (assertNoTx(`create-organization's count of user ${u} on Auth shard ${k}`), within(h.remote(k, { op, args: { ...args, [OWN]: true }, from: self }), DEADLINE_MS))
         .then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))))
         .catch((e: unknown) => Promise.reject(authBusy(`create-organization's count of user ${u} needs Auth shard ${k}: ${e instanceof Error ? e.message : String(e)}`)));
     const parts = await Promise.all([local[op](args), ...h.refs!.referencing!(u).filter((k) => k !== self).map(remote)]);
@@ -941,7 +941,8 @@ export function createRouter(h: RouterHost) {
     const r = request.getStore();
     if (!r) throw refuse(`create-organization's count of user ${u} outside a request`);
     if (r.held.has(u)) return;
-    const prev = locks.get(u);
+    // `prev` never rejects (every turn is a `mine`, which only resolves); the catch keeps that local.
+    const prev = locks.get(u)?.catch(() => undefined);
     let free!: () => void;
     const mine = new Promise<void>((res) => (free = res));
     const done = prev ? prev.then(() => mine) : mine;
@@ -949,7 +950,9 @@ export function createRouter(h: RouterHost) {
     // Gone once every request queued so far is done: a waiter that gave up frees its turn, never the holder's.
     void done.then(() => locks.get(u) === done && locks.delete(u));
     r.held.set(u, free);
-    if (prev) await within(prev, h.deadline?.("lock") ?? DEADLINE_MS).catch(() => Promise.reject(authBusy(`another create-organization of user ${u} holds its count (D-96)`)));
+    // A waiter that gives up frees its own turn at once (its request's end would too).
+    const busy = () => (free(), Promise.reject(authBusy(`another create-organization of user ${u} holds its count (D-96)`)));
+    if (prev) await within(prev, h.deadline?.("lock") ?? DEADLINE_MS).catch(busy);
   }
   /** A mirror read's answer without its parent rows, which go to the request's join memo when one is open (`joining`). */
   function unjoin(args: OpArgs, names: FieldNames, v: unknown): unknown {
