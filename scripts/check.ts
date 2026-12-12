@@ -167,6 +167,7 @@ export function buildTestTasks(workspaceNames: string[], workspaces: WorkspaceIn
         { label: "test (@freecorps/ember-auth auth)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:auth"], weight: 50, workerd: true },
         { label: "test (@freecorps/ember-auth plugins)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:plugins"], weight: 35, workerd: true },
         { label: "test (@freecorps/ember-auth node)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node"], weight: 25, slots: 2 },
+        { label: "test (@freecorps/ember-auth node walk)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node:walk"], weight: 25 },
       );
     } else if (name === "@freecorps/ember-e2ee") {
       tasks.push(

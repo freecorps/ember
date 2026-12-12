@@ -15,7 +15,7 @@
  * - **D**, U's delete on H (its `userDeleted`, queued to every shard H lists live);
  * - the deliveries of O's queue to H (`refDel`) and of H's queue to O (`userDeleted`), each whenever it holds a message.
  *
- * Every complete order is run (a depth-first walk that replays each prefix from scratch, one test per prefix of one
+ * The harness is `shard-refs-walk.ts` (shared with c5a2's walk, which adds a profile update). Every complete order is run (a depth-first walk that replays each prefix from scratch, one test per prefix of one
  * or two steps so that each fits the test's time budget with a wide margin), twice: from an empty state,
  * and from O's mark of an earlier cycle (O referenced U minutes ago, its last row left, `refDel(5)` delivered: the
  * 10 minutes of retention), so a later `refDel` updates the mark (review B m1). Each order ends in a state checked
@@ -24,212 +24,11 @@
  * orders, also run by name. Seeds: the code before each of c5a1-2, c5a1-3, F1, review B's m1 and n1 (its SQL
  * rewritten), each walked until its first failing order (caught).
  */
-import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { SqlLike, TableSpec } from "../../src/ddl.ts";
-import { shardOf, tag } from "../../src/routing.ts";
-import { QUEUE_DDL, QUEUE_TABLE } from "../../src/shards/queues.ts";
-import { createRefs, refsDDL, REGISTRATION_MS, type RefAddAnswer, type RefAddMsg, type Refs } from "../../src/shards/refs.ts";
+import { shardOf } from "../../src/routing.ts";
+import { explore, H, runOrder, U, world, type Seed } from "./shard-refs-walk.ts";
 
-const O = 0;
-const H = 1;
 const N = 2;
-const U = tag(H) + "u".repeat(29);
-
-const col = (field: string, sqlType: "TEXT" | "INTEGER" = "TEXT") => ({ field, name: field, sqlType, notNull: field !== "image", unique: false });
-const SPECS: TableSpec[] = [
-  { key: "user", name: "user", columns: ["id", "name", "email", "image"].map((f) => col(f)).concat(["emailVerified", "createdAt", "updatedAt"].map((f) => col(f, "INTEGER"))), indexes: [] },
-  { key: "member", name: "member", columns: [col("id"), col("userId"), col("organizationId")], indexes: [] },
-  { key: "teamMember", name: "teamMember", columns: [col("id"), col("userId"), col("teamId")], indexes: [] },
-];
-const TABLES = [
-  `CREATE TABLE "user" ("id" TEXT PRIMARY KEY, "name" TEXT NOT NULL, "email" TEXT NOT NULL, "image" TEXT, "emailVerified" INTEGER NOT NULL, "createdAt" INTEGER NOT NULL, "updatedAt" INTEGER NOT NULL, "role" TEXT)`,
-  `CREATE TABLE "member" ("id" TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "organizationId" TEXT NOT NULL)`,
-  `CREATE TABLE "teamMember" ("id" TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "teamId" TEXT NOT NULL)`,
-];
-
-/** A rewrite of the module's SQL (its DDL and its statements), for the seeds. */
-type Seed = (q: string) => string;
-
-function shard(self: number, seed: Seed) {
-  const db = new DatabaseSync(":memory:");
-  const cache = new Map<string, StatementSync>();
-  const prepare = (q: string) => cache.get(q) ?? cache.set(q, db.prepare(q)).get(q)!;
-  const sql: SqlLike = {
-    exec(q, ...params) {
-      const st = prepare(seed(q));
-      const rows = st.columns().length ? (st.all(...(params as SQLInputValue[])) as Record<string, unknown>[]) : (st.run(...(params as SQLInputValue[])), []);
-      return { toArray: () => rows };
-    },
-  };
-  for (const s of [...TABLES, ...QUEUE_DDL, ...refsDDL(SPECS, self)]) db.exec(seed(s));
-  const tx = <R>(fn: () => R): R => {
-    db.exec("BEGIN");
-    try {
-      const r = fn();
-      db.exec("COMMIT");
-      return r;
-    } catch (e) {
-      db.exec("ROLLBACK");
-      throw e;
-    }
-  };
-  const peek = (q: string, ...p: SQLInputValue[]) => prepare(q).all(...p) as Record<string, unknown>[];
-  /** Empty again, as created (the rows naming U first: their triggers write into the tables cleared after them). */
-  const reset = () => {
-    for (const t of ["member", "teamMember", "user", QUEUE_TABLE, "_ember_auth_queue_in", "_ember_auth_refs", "_ember_auth_member_users", "_ember_auth_ref_pending", "_ember_auth_ref_tombs", "sqlite_sequence"]) {
-      prepare(`DELETE FROM "${t}"`).run();
-    }
-    prepare(`UPDATE "_ember_auth_ref_v" SET "v" = 0`).run();
-  };
-  return { db, sql, tx, peek, reset };
-}
-
-/** Shards of finished runs, per seed: a run takes a pair from here (emptied) rather than creating the DDL again. */
-const pools = new Map<Seed, Array<[ReturnType<typeof shard>, ReturnType<typeof shard>]>>();
-
-interface Proc {
-  name: string;
-  /** The step it waits at (`A:commit`), or null once it ended. */
-  at: string | null;
-  resume: () => void;
-  /** Resolved when the process reaches its next step or ends. */
-  signal: () => void;
-  out: string;
-}
-
-/** One run: two shards (empty, or with O's mark of an earlier cycle), the processes A, B and D at their first step. */
-async function world(seed: Seed, prior: boolean) {
-  const pool = pools.get(seed) ?? pools.set(seed, []).get(seed)!;
-  const [o, h] = pool.pop() ?? [shard(O, seed), shard(H, seed)];
-  const born = Date.now();
-  o.reset();
-  h.reset();
-  h.sql.exec(`INSERT INTO "user" VALUES (?, 'U', 'u@example.com', NULL, 0, 0, 0, 'admin')`, U);
-  if (prior) {
-    // An earlier cycle, within the 10 minutes of retention: O's counter at 5, its mark and H's dead entry at 5.
-    o.sql.exec(`UPDATE "_ember_auth_ref_v" SET "v" = 5`);
-    for (const s of [o, h]) s.sql.exec(`INSERT INTO "_ember_auth_refs" ("userId", "shard", "v", "live", "at") VALUES (?, ?, 5, 0, ?)`, U, O, born);
-  }
-  const host = (s: typeof o, self: number, stub: (k: number) => { refAdd(m: RefAddMsg): Promise<RefAddAnswer> }) =>
-    createRefs({ n: N, self, sql: s.sql, tx: s.tx, now: () => born, stub, specs: SPECS });
-  const hRefs = host(h, H, () => {
-    throw new Error("H calls no refAdd here");
-  });
-  const procs: Proc[] = [];
-  const spawn = async (name: string, body: (step: (label: string) => Promise<void>, refs: Refs) => Promise<string>) => {
-    let attempt = 0;
-    const p: Proc = { name, at: null, resume: () => undefined, signal: () => undefined, out: "" };
-    const step = (label: string) =>
-      new Promise<void>((resume) => {
-        p.at = `${name}:${label}`;
-        p.resume = resume;
-        p.signal();
-      });
-    // Each request's own view of the module on O, so a `refAdd` is the step of the request that sent it.
-    const refs = host(o, O, () => ({
-      async refAdd(m) {
-        const n = ++attempt;
-        await step(`refAdd#${n} at H`);
-        const a = await hRefs.refAdd(m);
-        await step(`answer#${n} at O`);
-        return a;
-      },
-    }));
-    procs.push(p);
-    const reached = new Promise<void>((r) => (p.signal = r));
-    void body(step, refs).then(
-      (out) => ((p.out = out), (p.at = null), p.signal()),
-      (e: unknown) => ((p.out = `refused (${e instanceof Error ? e.message : String(e)})`), (p.at = null), p.signal()),
-    );
-    await reached;
-  };
-  /** A request on O: registered unless O already references U (the router's `ensureRef`), then the row's commit. */
-  const add = async (step: (l: string) => Promise<void>, refs: Refs, insert: string) => {
-    await step("start");
-    if (!refs.registered(U)) await refs.register(U);
-    await step("commit");
-    o.tx(() => o.sql.exec(insert, U));
-  };
-  await spawn("A", async (step, refs) => {
-    await add(step, refs, `INSERT INTO "teamMember" VALUES ('ta', ?, 't')`);
-    return "committed";
-  });
-  await spawn("B", async (step, refs) => {
-    await add(step, refs, `INSERT INTO "member" VALUES ('mb', ?, 'org')`);
-    await step("remove");
-    o.tx(() => o.sql.exec(`DELETE FROM "member" WHERE "id" = 'mb'`));
-    return "removed";
-  });
-  await spawn("D", async (step) => {
-    await step("delete user");
-    h.tx(() => h.sql.exec(`DELETE FROM "user" WHERE "id" = ?`, U));
-    return "deleted";
-  });
-  const oRefs = host(o, O, () => {
-    throw new Error("deliveries send no refAdd");
-  });
-  /** One delivery of `from`'s queue for `to`: applied in one transaction there, then acknowledged. */
-  const deliver = (from: typeof o, to: typeof o, target: number, refs: Refs) => {
-    const rows = from.peek(`SELECT "seq", "msg" FROM "${QUEUE_TABLE}" WHERE "target" = ? ORDER BY "seq"`, target);
-    to.tx(() => {
-      for (const r of rows) if (!refs.apply(JSON.parse(String(r.msg)))) throw new Error(`unknown message ${String(r.msg)}`);
-    });
-    from.tx(() => from.sql.exec(`DELETE FROM "${QUEUE_TABLE}" WHERE "target" = ? AND "seq" <= ?`, target, Number(rows.at(-1)!.seq)));
-  };
-  const queued = (s: typeof o, target: number) => s.peek(`SELECT 1 FROM "${QUEUE_TABLE}" WHERE "target" = ?`, target).length > 0;
-  return {
-    o,
-    h,
-    procs,
-    /** Back to the pool: only once every process ended (a complete order), within half the trigger's window. */
-    release() {
-      if (procs.some((p) => p.at !== null)) throw new Error("a run released before it ended");
-      if (Date.now() - born >= REGISTRATION_MS / 2) throw new Error("a run outlasted half the registration window: the trigger's clock could have decided an order");
-      pool.push([o, h]);
-    },
-    enabled(): string[] {
-      return [...procs.flatMap((p) => (p.at ? [p.at] : [])), ...(queued(o, H) ? ["O→H"] : []), ...(queued(h, O) ? ["H→O"] : [])];
-    },
-    async run(event: string): Promise<void> {
-      if (event === "O→H") return deliver(o, h, H, hRefs);
-      if (event === "H→O") return deliver(h, o, O, oRefs);
-      const p = procs.find((x) => x.at === event);
-      if (!p) throw new Error(`${event} is not enabled`);
-      const reached = new Promise<void>((r) => (p.signal = r));
-      p.resume();
-      await reached;
-    },
-    /** §6.2's invariants on the final state; the violations, empty when it holds. */
-    violations(): string[] {
-      const deleted = h.peek(`SELECT 1 FROM "user" WHERE "id" = ?`, U).length === 0;
-      const rows = o.peek(`SELECT 'member' AS t FROM "member" WHERE "userId" = ? UNION ALL SELECT 'teamMember' FROM "teamMember" WHERE "userId" = ?`, U, U).map((r) => String(r.t));
-      const copy = o.peek(`SELECT 1 FROM "_ember_auth_member_users" WHERE "id" = ?`, U).length > 0;
-      const live = h.peek(`SELECT 1 FROM "_ember_auth_refs" WHERE "userId" = ? AND "shard" = ? AND "live" = 1`, U, O).length > 0;
-      const pending = o.peek(`SELECT 1 FROM "_ember_auth_ref_pending" WHERE "userId" = ?`, U).length > 0;
-      const out: string[] = [];
-      if (deleted && pending) out.push("a registration holding a deleted user's fields on O");
-      if (deleted && rows.length) out.push(`rows of a deleted user on O: ${rows.join(", ")}`);
-      if (deleted && copy) out.push("the copy of a deleted user on O");
-      if (!deleted && rows.length && !live) out.push(`rows on O (${rows.join(", ")}) and H lists no live reference from O`);
-      if (!deleted && rows.length > 0 !== copy) out.push(copy ? "a copy on O and no row" : "rows on O and no copy");
-      return out;
-    },
-  };
-}
-
-type Outcome = { order: string[]; violations: string[]; outs: string[] };
-
-/** Runs `order`, then the first enabled event while any is (a complete order). */
-async function runOrder(seed: Seed, order: readonly string[]): Promise<Outcome> {
-  const w = await world(seed, false);
-  const done: string[] = [];
-  for (const e of order) await w.run(e), done.push(e);
-  for (let next = w.enabled()[0]; next !== undefined; next = w.enabled()[0]) await w.run(next), done.push(next);
-  const r = { order: done, violations: w.violations(), outs: w.procs.map((p) => `${p.name}: ${p.out}`) };
-  w.release();
-  return r;
-}
 
 /**
  * The prefixes the full walks start from (each asserted to be every enabled step there): A's and B's first steps
@@ -241,45 +40,6 @@ const SPLIT: Record<string, string[] | null> = {
   "D:delete user": null,
 };
 const PREFIXES = Object.entries(SPLIT).flatMap(([first, seconds]) => (seconds ? seconds.map((second) => [first, second]) : [[first]]));
-
-class Found extends Error {}
-
-/**
- * Every complete order that starts with `from`, depth first: the last branch of a step goes on in the run at hand,
- * each other one in a run that replays the prefix from scratch (so every run ends complete). Their count and the
- * failing ones; with `first`, it stops at the first failing order (a seed's walk: caught or not).
- */
-async function explore(seed: Seed, o: { prior?: boolean; from?: readonly string[]; first?: boolean } = {}): Promise<{ orders: number; failing: Outcome[] }> {
-  const prior = o.prior ?? false;
-  let orders = 0;
-  const failing: Outcome[] = [];
-  const replay = async (prefix: readonly string[]) => {
-    const w = await world(seed, prior);
-    for (const e of prefix) await w.run(e);
-    return w;
-  };
-  const walk = async (prefix: string[], w: Awaited<ReturnType<typeof world>>): Promise<void> => {
-    const next = w.enabled();
-    if (!next.length) {
-      orders++;
-      const violations = w.violations();
-      if (violations.length) failing.push({ order: prefix, violations, outs: w.procs.map((p) => `${p.name}: ${p.out}`) });
-      w.release();
-      if (violations.length && o.first) throw new Found();
-      return;
-    }
-    for (const [i, e] of next.entries()) {
-      const run = i === next.length - 1 ? w : await replay(prefix);
-      await run.run(e);
-      await walk([...prefix, e], run);
-    }
-  };
-  const from = [...(o.from ?? [])];
-  await walk(from, await replay(from)).catch((e: unknown) => {
-    if (!(e instanceof Found)) throw e;
-  });
-  return { orders, failing };
-}
 
 const none: Seed = (q) => q;
 /** F1: `register` keeps an answer older than O's own last `refDel` (no check of O's mark). */

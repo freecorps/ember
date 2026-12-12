@@ -211,6 +211,8 @@ jobs:
           - { name: "auth 2/2", run: "bun run --cwd packages/auth test:auth --shard=2/2" }
           - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins" }
           - { name: auth node, run: "bun run --cwd packages/auth test:node" }
+          # c5a2's order walk (#217, test/node/shard-refs-feed-orders.test.ts): about 75 s alone, out of the node row.
+          - { name: auth node walk, run: "bun run --cwd packages/auth test:node:walk" }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
