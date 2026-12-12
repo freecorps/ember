@@ -67,6 +67,8 @@ export interface DirectoryHost {
    * writes committed and the alarm is armed for them.
    */
   flushTargets?(own: ReadonlyArray<readonly [number, number]>): Map<number, number>;
+  /** Tests only (the `testShards` flag's `flushDeadline`): a promise that ends a flush instead of `DEADLINE_MS`. */
+  flushDeadline?(): Promise<unknown> | undefined;
 }
 
 /** §4.2: a remote call has a 2 s deadline. §5.2 step 5: two retries with a new id, after 200 and 800 ms. */
@@ -88,9 +90,11 @@ const CHECK_PAGES = 8;
 const CHECK_HOMES = 8;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-function within<T>(p: Promise<T>, ms: number): Promise<T> {
+function within<T>(p: Promise<T>, ms: number | Promise<unknown>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const t = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms)));
+  const late = () => new Error(typeof ms === "number" ? `no answer within ${ms} ms` : "no answer before the test's flush deadline");
+  // `ms` a promise: a test's deadline (`flushDeadline`), when it settles.
+  const t = typeof ms === "number" ? new Promise<never>((_, reject) => (timer = setTimeout(() => reject(late()), ms))) : ms.then(() => Promise.reject(late()), () => Promise.reject(late()));
   return Promise.race([p, t]).finally(() => clearTimeout(timer));
 }
 /** A request id: 128 random bits, drawn in memory outside any transaction, never reused (§5.1). */
@@ -236,20 +240,24 @@ export function createDirectory(h: DirectoryHost) {
    * backs off, the alarm sends it) or the deadline passes, all pairs at once; whatever happens, the request answers.
    */
   async function flush(targets: Map<number, number>): Promise<void> {
-    const until = Date.now() + DEADLINE_MS;
+    // A test's deadline (`flushDeadline`), or the 2 s one.
+    const gate = h.flushDeadline?.();
+    let over = false;
+    void gate?.then(() => (over = true), () => (over = true));
+    const until = gate ? Infinity : Date.now() + DEADLINE_MS;
     const head = (t: number) => Number(sql.exec(`SELECT MIN("seq") AS "s" FROM "${QUEUE_TABLE}" WHERE "target" = ?`, t).toArray()[0]?.s ?? Infinity);
     await Promise.all(
       [...targets].map(async ([t, last]) => {
-        for (let sent = -1, at = head(t); at <= last && at !== sent && Date.now() < until; sent = at, at = head(t)) {
-          await drain([t], until - Date.now()).catch((e) => console.warn(`ember: auth flush from shard ${self} failed: ${e instanceof Error ? e.message : String(e)}`));
+        for (let sent = -1, at = head(t); at <= last && at !== sent && !over && Date.now() < until; sent = at, at = head(t)) {
+          await drain([t], gate ?? until - Date.now()).catch((e) => console.warn(`ember: auth flush from shard ${self} failed: ${e instanceof Error ? e.message : String(e)}`));
         }
       }),
     );
   }
 
-  /** The queues' delivery pass (the alarm's, or a request's flush of `targets` within `ms`). */
-  const drain = (targets?: readonly number[], ms = DEADLINE_MS) =>
-    drainQueues({ sql, tx: (fn) => h.tx(fn), now: h.now, send: (t, batch) => within(h.stub(t).deliver({ source: self, batch }), ms), ...(targets ? { targets } : {}) });
+  /** The queues' delivery pass (the alarm's, or a request's flush of `targets` within `deadline`: ms, or a test's gate). */
+  const drain = (targets?: readonly number[], deadline: number | Promise<unknown> = DEADLINE_MS) =>
+    drainQueues({ sql, tx: (fn) => h.tx(fn), now: h.now, send: (t, batch) => within(h.stub(t).deliver({ source: self, batch }), deadline), ...(targets ? { targets } : {}) });
 
   /** The holder's answer (local when this shard is the holder). */
   const ask = (home: number, m: { kind: string; key: string; r: string }): Promise<QueryAnswer> => {

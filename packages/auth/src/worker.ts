@@ -814,6 +814,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           nextPrune: () => this.#ref().nextPrune(),
           // §6.4 (#217 c5b1): a request's membership changes reach their users' homes before it answers.
           flushTargets: (own) => this.#mir().flushTargets(own),
+          // Tests only (the `testShards` flag's knob): the flush's deadline as a gate the test settles.
+          ...(layout.flushDeadline ? { flushDeadline: layout.flushDeadline } : {}),
         });
         this.#mirror = createMirror({ sql: ctx.storage.sql, options: this.options });
         this.#refs = createRefs({
