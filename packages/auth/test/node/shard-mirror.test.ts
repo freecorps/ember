@@ -600,6 +600,7 @@ describe("the flush is a request's own, drains its rows, and a write naming no h
     release();
     await r2;
   });
+
 });
 
 describe("organizationLimit is decided from the rows, not the mirror (Review A m3)", () => {
@@ -848,6 +849,17 @@ describe("a user's delete, the flush, the arming", () => {
     expect(await listed(s)).toEqual([]);
     await s.c.alarms();
     expect(await listed(s)).toEqual([s.A.id]);
+  });
+
+  it("accept-invitation's member insert runs in Better Auth's transaction (runWithTransaction), re-run once: its pair is flushed before the answer, no alarm run (Gitar r4901298742)", async () => {
+    const w = await member({ router: { forceRerun: true } });
+    const [from, txs] = [w.c.log.length, w.c.transactions.length];
+    await accept(w);
+    // The accept's transaction on O ran twice (the first run rolled back), and its own flush sent the pair.
+    expect(w.c.transactions.slice(txs).filter((t) => t.shard === 0 && t.runs === 2).length).toBeGreaterThan(0);
+    expect(w.c.log.slice(from).filter((l) => l.op === "deliver").map((l) => `${l.from}>${l.to} ${l.outcome}`)).toEqual(["0>1 ok"]);
+    expect(queued(w.c, 0)).toEqual([]);
+    expect(await listed(w)).toEqual([w.A.id]);
   });
 
   it("the flush to a home that fails: the request still answers, the pair backs off and stays armed, and the alarm delivers it", async () => {
