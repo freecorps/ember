@@ -16,7 +16,7 @@ import { importPlaceKey, shardOf } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { Client, rnd } from "./helpers.ts";
-import { DIRECTORY_DELIVER_HOOK, SHARDS_PLACE_KEY, SHARDS_RPCS } from "./worker.ts";
+import { DIRECTORY_ALARM_HOOK, DIRECTORY_DELIVER_HOOK, SHARDS_FLUSH, SHARDS_PLACE_KEY, SHARDS_RPCS } from "./worker.ts";
 
 const N = 4;
 const PASSWORD = "password-123456";
@@ -175,27 +175,52 @@ describe("c5b1's flush at N = 4 (§6.4)", () => {
     }
   });
 
-  it("H hangs: the accept still answers once its 2 s deadline fails the pair, and the membership reaches H when it answers again", async () => {
+  it("H hangs: the accept still answers once its deadline fails the pair, and the membership reaches H when it answers again", async () => {
+    // Every step is the test's: H holds the delivery until the test releases it, the flush's deadline fails it when the
+    // test says (the flag's `flushDeadline`), and O's own alarms do nothing meanwhile (workerd fires due alarms by
+    // itself: one would send the pair again, and its acknowledgement would delete O's rows once H answers).
     const w = await invited();
     let release!: () => void;
-    const state = watch(w.user, new Promise<void>((r) => (release = r)));
+    const hold = new Promise<void>((r) => (release = r));
+    let arrived!: () => void;
+    const reached = new Promise<void>((r) => (arrived = r));
+    let fire!: () => void;
+    SHARDS_FLUSH.deadline = new Promise<void>((r) => (fire = r));
+    let answered = false;
+    const seen: boolean[] = [];
+    hooks[DIRECTORY_ALARM_HOOK] = (_m, shard) => shard === 1;
+    hooks[DIRECTORY_DELIVER_HOOK] = async (m, shard) => {
+      if (shard !== 3 || !m.batch.some((b) => b.msg.t === "mUp" && b.msg.u === w.user)) return;
+      seen.push(!answered);
+      arrived();
+      await hold;
+    };
     try {
-      const accepted = await req("/organization/accept-invitation", w.token, { invitationId: w.inv });
-      state.answered = true;
-      expect(accepted.status, accepted.text).toBe(200);
-      expect(state.seen[0]).toBe(true);
-      const [row] = await sql(1, `SELECT "error" FROM "_ember_auth_queue" WHERE "target" = 3 ORDER BY "seq" LIMIT 1`);
-      expect(row?.error).toBe("no answer within 2000 ms");
+      try {
+        const accepting = req("/organization/accept-invitation", w.token, { invitationId: w.inv }).then((r) => ((answered = true), r));
+        // H holds the flush's delivery: the accept waits on it, until the test's deadline fails the send.
+        await reached;
+        expect(answered).toBe(false);
+        fire();
+        const accepted = await accepting;
+        expect(accepted.status, accepted.text).toBe(200);
+        expect(seen).toEqual([true]);
+        const [row] = await sql(1, `SELECT "error" FROM "_ember_auth_queue" WHERE "target" = 3 ORDER BY "seq" LIMIT 1`);
+        expect(row?.error).toBe("no answer before the test's flush deadline");
+      } finally {
+        release();
+        delete hooks[DIRECTORY_DELIVER_HOOK];
+        delete SHARDS_FLUSH.deadline;
+      }
+      // H answers again; O's rows for H are still queued (no alarm of O's ran), delivered here (H dedupes what the
+      // released delivery applied), and the list on H has the org.
+      const rows = await sql(1, `SELECT "seq", "msg" FROM "_ember_auth_queue" WHERE "target" = 3 ORDER BY "seq"`);
+      expect(rows.length).toBeGreaterThan(0);
+      await raw(3).deliver({ source: 1, batch: rows.map((r) => ({ seq: Number(r.seq), msg: JSON.parse(String(r.msg)) })) });
+      const mine = await req("/organization/list", w.token);
+      expect((mine.json as Array<{ id: string }>).map((o) => o.id)).toEqual([w.org]);
     } finally {
-      release();
-      delete hooks[DIRECTORY_DELIVER_HOOK];
+      delete hooks[DIRECTORY_ALARM_HOOK];
     }
-    // H answers again (the pair backs off on O until its alarm): what O holds for H, delivered here (H dedupes what a
-    // released delivery applied), and the list on H has the org.
-    const rows = await sql(1, `SELECT "seq", "msg" FROM "_ember_auth_queue" WHERE "target" = 3 ORDER BY "seq"`);
-    expect(rows.length).toBeGreaterThan(0);
-    await raw(3).deliver({ source: 1, batch: rows.map((r) => ({ seq: Number(r.seq), msg: JSON.parse(String(r.msg)) })) });
-    const mine = await req("/organization/list", w.token);
-    expect((mine.json as Array<{ id: string }>).map((o) => o.id)).toEqual([w.org]);
   });
 });
