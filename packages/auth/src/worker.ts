@@ -743,6 +743,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // Read when a write runs, after the directory exists (it needs the resolved options' tables).
           ...(placement ? { directory: { keyColumns: (t: string) => this.#dir().keyColumns(t), prepareWrite: (t: string, row: Record<string, unknown>, prev?: Record<string, unknown>, o?: { inTransaction?: boolean }) => this.#dir().prepareWrite(t, row, prev, o) } } : {}),
           ...(router ? { router } : {}),
+          // D-c18 (#217 c5a2): a deleted user's meta tombstone stamped with this shard's clock, in the delete's transaction.
+          ...(placement ? { afterDelete: (t: string) => this.#refs?.afterDelete(t) ?? null } : {}),
         }),
         password,
         ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env }) } : {}),

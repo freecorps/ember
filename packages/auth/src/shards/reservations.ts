@@ -368,11 +368,22 @@ export function createDirectory(h: DirectoryHost) {
     },
     /** The holder's answer to D's query (§5.2 step 7), one atomic step. */
     queryKey: async (m: { kind: string; key: string; r: string }): Promise<QueryAnswer> => h.tx(() => answerQuery(sql, keys, m, h.now())),
-    /** A delivery from `source`'s queue for this shard (deduplicated by its sequence numbers). */
-    deliver: (m: { source: number; batch: QueuedMsg[] }): Promise<number> =>
-      receive(sql, (fn) => h.tx(fn), m.source, m.batch, (msg) => {
+    /**
+     * A delivery from `source`'s queue for this shard (deduplicated by its sequence numbers). What its apply queued (a
+     * `refDel` answering a `userRow`, #217 c5a2) or keeps for a while (a row kept with a registration in flight) is
+     * armed once its transaction committed: no request scope ends here to do it.
+     */
+    deliver: async (m: { source: number; batch: QueuedMsg[] }): Promise<number> => {
+      const queued = queueSeq();
+      let applied = false;
+      const mark = await receive(sql, (fn) => h.tx(fn), m.source, m.batch, (msg) => {
         if (!dirApply(sql, msg, h.now()) && !h.apply?.(msg)) throw new Error(`auth: unknown queue message ${JSON.stringify(msg.t)}`);
-      }),
+        applied = true;
+      });
+      const due = [queueSeq() !== queued ? nextQueueDue(sql) : null, applied ? (h.nextPrune?.() ?? null) : null].filter((x): x is number => x !== null);
+      if (due.length) await h.arm(Math.min(...due));
+      return mark;
+    },
     /** The alarm: the queues, D's check (§5.2 step 7), the daily audit (§5.3), the retention; re-armed for what is left. */
     async alarm(): Promise<void> {
       let next = await drainQueues({ sql, tx: (fn) => h.tx(fn), now: h.now, send: (t, batch) => within(h.stub(t).deliver({ source: self, batch }), DEADLINE_MS) });

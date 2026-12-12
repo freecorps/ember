@@ -209,6 +209,8 @@ export interface Cluster {
   fault: (c: Call) => Fault | undefined;
   /** Holds a call before its delivery until the promise it returns settles (an interleaving, no timing). */
   hold: (c: Call) => Promise<void> | undefined;
+  /** Holds a call's answer after it ran at its target, before its sender gets it, until the promise settles (#217 c5a2). */
+  after: (c: Call) => Promise<void> | undefined;
   /** Every call the transport saw, with its outcome. */
   log: Array<Call & { outcome: "ok" | "lost" | "answer-lost" | "down" | "error" }>;
   /**
@@ -260,6 +262,8 @@ export async function cluster(
     withReferences?: boolean;
     /** Leaves the organization hooks' registration out (a seeded bug: the router's check before each create remains). */
     noRefHooks?: boolean;
+    /** A seeded bug (#217 c5a2): a user delete leaves its meta tombstone unstamped (no `afterDelete`). */
+    noStamp?: boolean;
   } = {},
 ): Promise<Cluster> {
   const cfg = o.config ?? pluginsConfig();
@@ -272,6 +276,7 @@ export async function cluster(
     clock: { skew: Array.from({ length: n }, () => 0) },
     fault: () => undefined,
     hold: () => undefined,
+    after: () => undefined,
     log: [],
     inTx: [],
     transactions: [],
@@ -375,6 +380,7 @@ export async function cluster(
           if (typeof f === "object") await sleep(f.delay);
           await c.hold(call);
           const r = await deliver();
+          await c.after(call);
           if (f === "duplicate") await deliver().catch(() => undefined);
           if (f === "lose-answer") throw new Error("the answer was lost");
           record("ok");
@@ -499,6 +505,7 @@ export async function cluster(
         placement,
         directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) },
         ...(router ? { router: ro?.forceRerun || ro?.countRuns ? forcing(self, router, !!ro.forceRerun) : router } : {}),
+        ...(o.noStamp ? {} : { afterDelete: (t: string) => refs?.afterDelete(t) ?? null }),
       }),
       shards: placement,
       ...(sync ? { onUserChange: ro?.hooksEverywhere ? (event, user) => sync(self, event, user) : homeUsersOnly(n, self, (event, user) => sync(self, event, user)) } : {}),
