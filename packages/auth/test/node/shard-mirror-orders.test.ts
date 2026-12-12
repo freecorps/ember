@@ -140,8 +140,8 @@ interface World {
   h: Shard;
   writes: number;
   senders: Record<"F" | "A", Sender>;
-  /** O's state after each write, by the last sequence number it queued for H. */
-  snaps: Map<number, ReturnType<typeof projection>>;
+  /** O's state after each write, by the last sequence number it queued for H (and its JSON, for the checks). */
+  snaps: Map<number, { state: ReturnType<typeof projection>; json: string }>;
   now: () => number;
   /** The flush applies its batch at H directly, outside the queue's mark (the separate-channel seed). */
   separate: boolean;
@@ -169,8 +169,12 @@ async function world(seed: Seed, separate: boolean): Promise<World> {
   // V a member already, delivered: the org's rename reaches a row the walk's writes do not touch.
   o.sql.exec(`INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") VALUES ('m-v', ?, ?, 'member', ?)`, ORG, V, T0);
   await quiesce(w);
-  w.snaps.set(markOf(h), projection(o));
+  snap(w, markOf(h));
   return w;
+}
+function snap(w: World, seq: number) {
+  const state = projection(w.o);
+  w.snaps.set(seq, { state, json: JSON.stringify(state) });
 }
 function idle(): Sender {
   return { phase: "idle", batch: null, gate: null, ack: 0, run: null };
@@ -207,7 +211,7 @@ async function step(w: World, st: string): Promise<void> {
   if (st.startsWith("W")) {
     w.o.tx(() => WRITES[w.writes]!(w.o));
     w.writes++;
-    w.snaps.set(lastSeq(w.o), projection(w.o));
+    snap(w, lastSeq(w.o));
     return;
   }
   const [name, what] = st.split(":") as ["F" | "A", string];
@@ -248,36 +252,20 @@ async function step(w: World, st: string): Promise<void> {
  */
 function check(w: World, where: string, mark = true) {
   const now = mirrored(w.h);
-  const at = [...w.snaps].filter(([, v]) => JSON.stringify(v) === JSON.stringify(now)).map(([k]) => k);
+  const json = JSON.stringify(now);
+  const at = [...w.snaps].filter(([, v]) => v.json === json).map(([k]) => k);
   if (!at.length) expect.fail(`${where}: H's mirror is no state of O`);
   if (Math.max(...at) < w.seen) expect.fail(`${where}: H's mirror went back to an earlier state of O (seq ${Math.max(...at)} after ${w.seen})`);
   w.seen = Math.max(w.seen, ...at.filter((k) => k >= w.seen));
-  if (mark) prefix(w, where);
+  if (mark) prefix(w, where, now, json);
 }
-function prefix(w: World, where: string) {
+function prefix(w: World, where: string, now: ReturnType<typeof mirrored>, json: string) {
   const mark = markOf(w.h);
   const at = [...w.snaps.keys()].filter((k) => k <= mark).reduce((a, b) => Math.max(a, b), 0);
   const want = w.snaps.get(at);
   if (!want) expect.fail(`${where}: no state of O at mark ${mark}`);
-  expect(mirrored(w.h), `${where} (mark ${mark})`).toEqual(want);
-}
-
-/** Runs one order (its steps by name) from a fresh world; throws at the first violation. */
-async function runOrder(order: string[], seed: Seed, separate: boolean, mark: boolean): Promise<void> {
-  const w = await world(seed, separate);
-  try {
-    check(w, "start", mark);
-    for (const [i, st] of order.entries()) {
-      if (!enabled(w).includes(st)) throw new Error(`step ${st} is not enabled after ${order.slice(0, i).join(", ")}`);
-      await step(w, st);
-      check(w, order.slice(0, i + 1).join(", "), mark);
-    }
-    await quiesce(w);
-    expect(mirrored(w.h), `${order.join(", ")}, drained`).toEqual(projection(w.o));
-  } finally {
-    await settle(w);
-    release(seed, w);
-  }
+  // The same JSON is the same state; otherwise the deep comparison decides (and names the difference).
+  if (want.json !== json) expect(now, `${where} (mark ${mark})`).toEqual(want.state);
 }
 
 /** Releases a sender left waiting on its gate (its run ends): the world can go back to the pool. */
@@ -286,50 +274,127 @@ async function settle(w: World) {
   await Promise.all(Object.values(w.senders).map((s) => s.run?.catch(() => undefined)));
 }
 
+/** `check`, with its assertion kept rather than thrown (the first one of the world's path): any other error is thrown. */
+function checked(w: World, where: string, mark: boolean, failure: { error?: Error }) {
+  if (failure.error) return;
+  try {
+    check(w, where, mark);
+  } catch (e) {
+    if (!(e instanceof Error) || e.name !== "AssertionError") throw e;
+    failure.error = e;
+  }
+}
+
 /**
- * Every complete order under `start` (each checked as it ends), or the first failing one with its assertion's message
- * (`mark`: with the prefix invariant). Any other error (the harness's) is thrown.
+ * Every complete order under `start`, each checked after every step (from a fresh world: "start", then each step) and,
+ * once drained, against O's final state; or the first failing one in order with its assertion's message (`mark`: with
+ * the prefix invariant). Any other error (the harness's) is thrown. A path is replayed from a fresh world, checked as it
+ * goes; its last next step continues that world rather than replaying it (deterministic: the same run).
  */
 async function explore(start: string[], seed: Seed = (q) => q, separate = false, mark = true): Promise<{ orders: number; failed: string[] | null; error?: string }> {
   let orders = 0;
   let error: string | undefined;
-  const go = async (path: string[]): Promise<string[] | null> => {
-    // The steps enabled after `path`: replayed from a fresh world (cheap: the shards are pooled).
-    const w = await world(seed, separate);
-    let next: string[];
+  const go = async (path: string[], carried?: { w: World; failure: { error?: Error } }): Promise<string[] | null> => {
+    const { w, failure } = carried ?? { w: await world(seed, separate), failure: {} };
+    // This frame releases the world, unless it handed it to its last next step.
+    let mine = true;
     try {
-      for (const st of path) await step(w, st);
-      next = enabled(w);
-    } finally {
-      await settle(w);
-      release(seed, w);
-    }
-    if (!next.length) {
-      orders++;
-      try {
-        await runOrder(path, seed, separate, mark);
+      if (!carried) {
+        checked(w, "start", mark, failure);
+        for (const [i, st] of path.entries()) {
+          await step(w, st);
+          checked(w, path.slice(0, i + 1).join(", "), mark, failure);
+        }
+      }
+      const next = enabled(w);
+      if (!next.length) {
+        orders++;
+        if (!failure.error) {
+          try {
+            await quiesce(w);
+            expect(mirrored(w.h), `${path.join(", ")}, drained`).toEqual(projection(w.o));
+          } catch (e) {
+            if (!(e instanceof Error) || e.name !== "AssertionError") throw e;
+            failure.error = e;
+          }
+        }
+        if (failure.error) {
+          error = failure.error.message;
+          return path;
+        }
         return null;
-      } catch (e) {
-        if (!(e instanceof Error) || e.name !== "AssertionError") throw e;
-        error = e.message;
-        return path;
+      }
+      for (const [i, st] of next.entries()) {
+        let f: string[] | null;
+        if (i < next.length - 1) f = await go([...path, st]);
+        else {
+          // The last next step: this world, one step further (its checks as a fresh replay would run them).
+          await step(w, st);
+          checked(w, [...path, st].join(", "), mark, failure);
+          mine = false;
+          f = await go([...path, st], { w, failure });
+        }
+        if (f) return f;
+      }
+      return null;
+    } finally {
+      if (mine) {
+        await settle(w);
+        release(seed, w);
       }
     }
-    for (const st of next) {
-      const f = await go([...path, st]);
-      if (f) return f;
-    }
-    return null;
   };
   const failed = await go(start);
   return { orders, failed, ...(error ? { error } : {}) };
 }
 
-/** The walk split by its first two steps (only W1 is enabled first: the pair starts empty), with each part's exact count. */
+/**
+ * The walk split by its first four steps (#389 F1: each part well under the 10 s budget on a loaded runner), with each
+ * part's exact count, in the walk's order.
+ */
+const DEPTH = 4;
 const PARTS: Array<[string[], number]> = [
-  [["W1", "W2"], 3120],
-  [["W1", "F:start"], 2976],
-  [["W1", "A:start"], 2976],
+  [["W1", "W2", "W3", "W4"], 122],
+  [["W1", "W2", "W3", "F:start"], 344],
+  [["W1", "W2", "W3", "A:start"], 344],
+  [["W1", "W2", "F:start", "W3"], 352],
+  [["W1", "W2", "F:start", "F:deliver"], 285],
+  [["W1", "W2", "F:start", "F:drop"], 26],
+  [["W1", "W2", "F:start", "A:start"], 492],
+  [["W1", "W2", "A:start", "W3"], 352],
+  [["W1", "W2", "A:start", "F:start"], 492],
+  [["W1", "W2", "A:start", "A:deliver"], 285],
+  [["W1", "W2", "A:start", "A:drop"], 26],
+  [["W1", "F:start", "W2", "W3"], 352],
+  [["W1", "F:start", "W2", "F:deliver"], 300],
+  [["W1", "F:start", "W2", "F:drop"], 26],
+  [["W1", "F:start", "W2", "A:start"], 492],
+  [["W1", "F:start", "F:deliver", "W2"], 300],
+  [["W1", "F:start", "F:deliver", "F:ack"], 26],
+  [["W1", "F:start", "F:deliver", "F:lose-ack"], 50],
+  [["W1", "F:start", "F:deliver", "A:start"], 280],
+  [["W1", "F:start", "F:drop", "W2"], 26],
+  [["W1", "F:start", "F:drop", "A:start"], 24],
+  [["W1", "F:start", "A:start", "W2"], 492],
+  [["W1", "F:start", "A:start", "F:deliver"], 280],
+  [["W1", "F:start", "A:start", "F:drop"], 24],
+  [["W1", "F:start", "A:start", "A:deliver"], 280],
+  [["W1", "F:start", "A:start", "A:drop"], 24],
+  [["W1", "A:start", "W2", "W3"], 352],
+  [["W1", "A:start", "W2", "F:start"], 492],
+  [["W1", "A:start", "W2", "A:deliver"], 300],
+  [["W1", "A:start", "W2", "A:drop"], 26],
+  [["W1", "A:start", "F:start", "W2"], 492],
+  [["W1", "A:start", "F:start", "F:deliver"], 280],
+  [["W1", "A:start", "F:start", "F:drop"], 24],
+  [["W1", "A:start", "F:start", "A:deliver"], 280],
+  [["W1", "A:start", "F:start", "A:drop"], 24],
+  [["W1", "A:start", "A:deliver", "W2"], 300],
+  [["W1", "A:start", "A:deliver", "F:start"], 280],
+  [["W1", "A:start", "A:deliver", "A:ack"], 26],
+  [["W1", "A:start", "A:deliver", "A:lose-ack"], 50],
+  [["W1", "A:start", "A:drop", "W2"], 26],
+  [["W1", "A:start", "A:drop", "F:start"], 24],
 ];
 
 const SEEDS: Record<string, { seed: Seed; separate?: boolean; mark?: false; at: number; error: RegExp }> = {
@@ -351,12 +416,28 @@ describe("the mirror's delivery orders (§6.4, D-93)", () => {
     expect(await explore(prefix)).toEqual({ orders: count, failed: null });
   });
 
-  it("the parts are the whole walk: W1 first, then every step enabled after it", async () => {
-    const w = await world((q) => q, false);
-    expect(enabled(w)).toEqual(["W1"]);
-    await step(w, "W1");
-    expect(enabled(w)).toEqual(PARTS.map(([p]) => p[1]));
-    await settle(w);
+  it("the parts are the whole walk: every path of four steps, in the walk's order, and none ends before", async () => {
+    const after = async (path: string[]) => {
+      const w = await world((q) => q, false);
+      try {
+        for (const st of path) await step(w, st);
+        return enabled(w);
+      } finally {
+        await settle(w);
+        release((q) => q, w);
+      }
+    };
+    let paths: string[][] = [[]];
+    for (let d = 0; d < DEPTH; d++) {
+      const next: string[][] = [];
+      for (const p of paths) {
+        const steps = await after(p);
+        expect(steps, `an order ends after ${p.join(", ")}`).not.toEqual([]);
+        next.push(...steps.map((st) => [...p, st]));
+      }
+      paths = next;
+    }
+    expect(paths).toEqual(PARTS.map(([p]) => p));
     expect(PARTS.reduce((a, [, n]) => a + n, 0)).toBe(9072);
   });
 
