@@ -11,7 +11,7 @@
  *   source's outbox sequence `pseq`. The runtime's outbox writes it in the row's own transaction; an app shard's audit
  *   after a restore selects the users with `pseq` above its restored mark (D-90). Pruned with the meta tombstone.
  */
-import { shardOf } from "../routing.ts";
+import { AUTH_MISROUTED, shardOf } from "../routing.ts";
 import type { ColumnSpec, SqlLike, TableSpec } from "../ddl.ts";
 
 /** The registered symbol of the Auth class's method answering its `AppSyncShard` (none at N = 1). */
@@ -80,14 +80,16 @@ export function createAppSync(o: { sql: SqlLike; specs: readonly TableSpec[]; hi
   const user = o.specs.find((t) => t.key === "user");
   const id = user?.columns.find((c) => c.field === "id")?.name;
   if (!user || !id) throw new Error("auth: no user table for profile sync");
-  let stmt: string | null = null;
+  // Built once per hidden-field set (the Auth DO computes it in its constructor), never with another set.
+  let stmt: { hidden: ReadonlySet<string>; sql: string } | null = null;
   return {
     self: o.self,
     n: o.n,
     read(userId) {
-      if (shardOf(userId, o.n) !== o.self) throw new Error(`AuthMisrouted: user ${userId} is not homed on Auth shard ${o.self}`);
-      stmt ??= `SELECT (SELECT ${userJsonSql(user, o.hidden(), "u")} FROM ${q(user.name)} u WHERE u.${q(id)} = ?) AS "row", (SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = ?) AS "uver"`;
-      const r = o.sql.exec(stmt, userId, userId).toArray()[0];
+      if (shardOf(userId, o.n) !== o.self) throw Object.assign(new Error(`${AUTH_MISROUTED}: user ${userId} is not homed on Auth shard ${o.self}`), { name: AUTH_MISROUTED });
+      const hidden = o.hidden();
+      if (stmt?.hidden !== hidden) stmt = { hidden, sql: `SELECT (SELECT ${userJsonSql(user, hidden, "u")} FROM ${q(user.name)} u WHERE u.${q(id)} = ?) AS "row", (SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = ?) AS "uver"` };
+      const r = o.sql.exec(stmt.sql, userId, userId).toArray()[0];
       const uver = r?.uver === null || r?.uver === undefined ? null : Number(r.uver);
       if (r?.row === null || r?.row === undefined) return { deleted: true, uver };
       return { user: JSON.parse(String(r.row)) as Record<string, unknown> & { id: string }, uver: uver ?? 0 };
