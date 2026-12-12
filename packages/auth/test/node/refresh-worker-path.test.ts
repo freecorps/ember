@@ -3,7 +3,7 @@
  * §3.3–§3.6, §4.2, §5), over a fake Auth DO that MACs pages, filters and grants as the real one does
  * (`refresh-fake-do.ts`). Fake clocks for every protocol time; no wall-clock bound is asserted.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openGrant, type GrantPayload } from "../../src/refresh/grant.ts";
 import { PAGE_SIZE } from "../../src/refresh/wire.ts";
 import type { RefreshPath } from "../../src/refresh/worker-path.ts";
@@ -476,6 +476,10 @@ describe("cold and stale waits (D-b11, D-b20)", () => {
 });
 
 describe("admission (D-b11, D-b13)", () => {
+  // Date is faked and frozen: a hold and the class-1 window (both real time in production) run out only when the test
+  // moves Date, never under the machine's load.
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"], now: T0 }));
+  afterEach(() => void vi.useRealTimers());
   /** Resolves once `cond()` holds (the test's own timeout bounds it). */
   const waitFor = async (cond: () => boolean) => {
     while (!cond()) await new Promise((r) => setTimeout(r, 2));
@@ -526,6 +530,7 @@ describe("admission (D-b11, D-b13)", () => {
     await waitFor(() => path.stats.admissionHeld === 5);
     expect(fake.calls.handle).toBe(4);
     // No slot frees: each goes to the DO once its hold ends.
+    vi.setSystemTime(Date.now() + 1_000);
     await waitFor(() => fake.calls.handle === 9);
     release.resolve();
     const rs = await Promise.all([...blockers, ...herd]);

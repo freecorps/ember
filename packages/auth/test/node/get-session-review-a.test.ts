@@ -8,7 +8,7 @@
  *   is one plain DO call with no admission, also with the 4 slots full.
  */
 import { DatabaseSync } from "node:sqlite";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { migrate, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
@@ -106,6 +106,11 @@ describe("M1 (M3): a /get-session the Worker can never serve takes no admission"
     clock = { t: T0 };
     fake = await new FakeAuth(clock).init();
   });
+  // Date is faked and frozen: a hold and the class-1 window (both real time in production) run out only when the test
+  // moves Date, never under the machine's load.
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"], now: T0 }));
+  afterEach(() => void vi.useRealTimers());
+
   const waitFor = async (cond: () => boolean) => {
     while (!cond()) await new Promise((r) => setTimeout(r, 2));
   };
@@ -124,10 +129,10 @@ describe("M1 (M3): a /get-session the Worker can never serve takes no admission"
       const blockers = [0, 1, 2, 3].map(() => refresh(path, tokenRequest()));
       await waitFor(() => fake.calls.handle === 4);
       const keys = fake.calls.signingKey;
-      const t = Date.now();
       const p = path.send(new Request(`${ISSUER}/api/auth/get-session`, { headers: { authorization: `Bearer ${TOKEN}`, ...headers } }), {}, undefined, undefined);
-      await waitFor(() => fake.calls.handle === 5);
-      const waited = Date.now() - t;
+      // Held, it would stay held: its 300 ms hold never runs out on the frozen Date, and no slot frees before `release`.
+      await waitFor(() => fake.calls.handle === 5 || path.stats.admissionHeld > 0);
+      const reachedWhileFull = fake.calls.handle === 5 && path.admission().inFlight === 4;
       release.resolve();
       await Promise.all([p, ...blockers]);
       expect({
@@ -136,8 +141,8 @@ describe("M1 (M3): a /get-session the Worker can never serve takes no admission"
         handle: fake.calls.handle,
         keys: fake.calls.signingKey - keys,
         opts: fake.handled.at(-1),
-        waitedUnder250: waited < 250,
-      }).toEqual({ held: 0, reasons: [[reason, 1]], handle: 5, keys: 0, opts: { refresh: false }, waitedUnder250: true });
+        reachedWhileFull,
+      }).toEqual({ held: 0, reasons: [[reason, 1]], handle: 5, keys: 0, opts: { refresh: false }, reachedWhileFull: true });
     });
   }
 });

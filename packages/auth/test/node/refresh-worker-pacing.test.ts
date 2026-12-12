@@ -8,7 +8,7 @@
  *   the pages to refresh on the key the isolate holds.
  * Fake clocks for every protocol time; no wall-clock bound is asserted.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PAGE_SIZE } from "../../src/refresh/wire.ts";
 import { A, FakeAuth, gate, makePath, refresh, T0, TOKEN, tokenRequest, waitUntil, type Clock } from "./refresh-fake-do.ts";
 
@@ -235,6 +235,10 @@ describe("§9's b5 row: a key above the snapshot's head", () => {
 });
 
 describe("§9's b5 row: an emergency rotation's bad-grant herd, real grants", () => {
+  // Date is faked and frozen: a hold and the class-1 window (both real time in production) run out only when the test
+  // moves Date, never under the machine's load.
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"], now: T0 }));
+  afterEach(() => void vi.useRealTimers());
   /** Resolves once `cond()` holds (the test's own timeout bounds it). */
   const waitFor = async (cond: () => boolean) => {
     while (!cond()) await new Promise((r) => setTimeout(r, 2));
