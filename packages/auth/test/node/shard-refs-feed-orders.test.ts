@@ -353,21 +353,26 @@ describe("c5a2: every order of §6.2's and §6.3's messages with a profile updat
     });
   }
 
-  // Each seed walks until its first failing order (caught), in the walk that shows it.
-  for (const [name, seed, opts] of [
-    ["a registration's answer replaces a newer one", seedPendingReplace, update],
-    ["the commit drops a newer registration", seedCommitIgnores, update],
-    ["no strip of the queued rows at the delete", seedNoStrip, update],
-    ["no in-flight keep", seedNoKeep, kept],
-    ["no bump at the update", seedNoBump, kept],
-    ["an answer without uver", seedAnswerNoUver, kept],
-    ["the home's update leaves its own registration (U homed on O)", seedLocalPending, localKept],
+  // Each seed walks until its first failing order (caught), in the walk that shows it, by the invariant it breaks (review
+  // A nit 1 on #392: an unrelated violation does not count).
+  const back = (step: string) => new RegExp(`^${step}: O's row of U went back from uver 2 to 1$`);
+  /** The final check: O's copy at `o` with U's old name, H at `hv` with the new one. */
+  const stale = (o: number, hv: number, name = "U") => new RegExp(`^O's copy at uver ${o} \\(.*"name":"${name}".*\\), H at ${hv} \\(.*"name":"U2".*\\)$`);
+  for (const [name, seed, opts, violation] of [
+    ["a registration's answer replaces a newer one", seedPendingReplace, update, back("A:answer#1 at O")],
+    ["the commit drops a newer registration", seedCommitIgnores, update, back("B:commit")],
+    ["no strip of the queued rows at the delete", seedNoStrip, update, /^D:delete user: a deleted user's fields queued on H$/],
+    ["no in-flight keep", seedNoKeep, kept, stale(1, 2)],
+    ["no bump at the update", seedNoBump, kept, stale(1, 1)],
+    ["an answer without uver", seedAnswerNoUver, kept, stale(0, 2, "U2")],
+    ["the home's update leaves its own registration (U homed on O)", seedLocalPending, localKept, stale(1, 2)],
   ] as const) {
-    it(`seeded (${name}): caught by an order`, async () => {
+    it(`seeded (${name}): caught by an order, by the invariant it breaks`, async () => {
       const t0 = performance.now();
       const { orders, failing } = await explore(seed, { first: true, opts });
       console.log(`c5a2 orders, seed ${name}: caught at order ${orders} in ${Math.round(performance.now() - t0)} ms: ${JSON.stringify(failing[0] ?? null)}`);
       expect(failing).toHaveLength(1);
+      expect(failing[0]!.violations.some((v) => violation.test(v)), failing[0]!.violations.join("; ")).toBe(true);
     });
   }
 
