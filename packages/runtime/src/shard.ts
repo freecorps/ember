@@ -143,7 +143,7 @@ import { LEGACY_HAS_MAX } from "./revoke-targets.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
-import { INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, STUCK_AFTER, type InboxAudit, type InboxDelivery, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import { auditAfterTurn, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, STUCK_AFTER, type AuditAnswer, type InboxAudit, type InboxDelivery, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`). */
@@ -5242,7 +5242,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private oweInboxAudit(info: RestoreFinishInfo): void {
     const n = this.cfg.auth?.appSync?.shards;
     if (!n) return;
-    this.setMeta("auth_audit", JSON.stringify(inboxAuditOwed(n, info.rows, info.bookmark, this.inboxAudit())));
+    this.setMeta("auth_audit", JSON.stringify(inboxAuditOwed(n, info.rows, info.bookmark, this.inboxAudit(), crypto.randomUUID())));
     this.nextInboxAt = undefined;
   }
 
@@ -5281,33 +5281,31 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * One page per Auth shard still owed of the restore audit (M2). A page commits on the Auth shard before it answers;
-   * its cursor is stored here after; an Auth shard is cleared only once its last page answered (#382 M2). A failure
-   * backs the audit off; the next turn resumes from the stored cursors.
+   * One page per Auth shard still owed of the restore audit (M2) and due (each backs off alone, review B m-C). A page
+   * commits on the Auth shard before it answers; its cursor is stored here after; an Auth shard is cleared only once
+   * its last page answered (#382 M2). The answers are written back in one transaction, and only into the audit this
+   * turn read (review B M-B): a `restoreFinish` that owed a new audit during the awaits keeps it whole.
    */
   private async authAuditTurn(): Promise<void> {
     const audit = this.inboxAudit();
-    if (!audit || audit.at > Date.now() || !this.shardName) return;
+    const now = Date.now();
+    if (!audit || audit.at > now || !this.shardName) return;
     const sync = this.cfg.auth!.appSync!;
-    const left: number[] = [];
-    const after = { ...(audit.after ?? {}) };
-    let failed = false;
-    for (const k of audit.left) {
+    const answers: AuditAnswer[] = [];
+    for (const k of auditDue(audit, now)) {
       try {
-        const page = await sync.audit(this.env, k, this.shardName, audit.marks[k] ?? 0, after[k]);
-        if (page.next) {
-          after[k] = page.next;
-          left.push(k);
-        } else delete after[k];
+        const page = await sync.audit(this.env, k, this.shardName, audit.marks[k] ?? 0, audit.after?.[k]);
+        answers.push({ k, next: page.next });
       } catch (e) {
-        failed = true;
-        left.push(k);
+        answers.push({ k, failed: true });
         console.error(`ember: auth inbox audit of Auth shard ${k} failed (retried): ${errInfo(e, "internal").message}`);
       }
     }
-    const tries = failed ? audit.tries + 1 : 0;
-    if (left.length) this.setMeta("auth_audit", JSON.stringify({ ...audit, left, after, at: failed ? Date.now() + this.backoff(tries) : Date.now(), tries } satisfies InboxAudit));
-    else this.deleteMeta("auth_audit");
+    this.driver.transaction(() => {
+      const next = auditAfterTurn(this.inboxAudit(), audit.id, answers, Date.now(), (t) => this.backoff(t));
+      if (next) this.setMeta("auth_audit", JSON.stringify(next));
+      else if (next === null) this.deleteMeta("auth_audit");
+    });
   }
 
   /**

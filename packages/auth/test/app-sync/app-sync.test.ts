@@ -32,7 +32,7 @@ import { shardOf, tag } from "../../src/routing.ts";
 import { createAppSync, type SyncRead } from "../../src/shards/app-sync.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { createRefs, refsDDL } from "../../src/shards/refs.ts";
-import { INBOX_DDL, inboxApplied, inboxAuditOwed, inboxDueUsers, inboxFailed, inboxNextAt, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, LATE_MS, RECONCILE_UVER, STUCK_AFTER, SYNC_TOMBSTONE_MS, type InboxDelivery, type InboxRow, type SyncRowArgs } from "../../../runtime/src/auth-inbox.ts";
+import { auditAfterTurn, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxDueUsers, inboxFailed, inboxNextAt, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, LATE_MS, RECONCILE_UVER, STUCK_AFTER, SYNC_TOMBSTONE_MS, type AuditAnswer, type InboxAudit, type InboxDelivery, type InboxRow, type SyncRowArgs } from "../../../runtime/src/auth-inbox.ts";
 import { auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, recordSync, SYNC_OUT_DDL } from "../../../runtime/src/auth-sync-out.ts";
 import { APP_TABLES, DAY, FN, N, open, SPECS, TABLES, X, Y, type Seed } from "./walk.ts";
 import { cluster, pluginsConfig } from "../node/directory-harness.ts";
@@ -559,6 +559,25 @@ describe("rows an app shard cannot order (review A B1: an N = 1-format row at N 
     expect(p.app.peek(`SELECT 1 FROM "_ember_auth_inbox"`)).toEqual([]);
   });
 
+  it("rows only a hand-made RPC carries never throw either (review B nit 1): no row at all is passed over, args JSON cannot hold are reconciled; V's row behind them is recorded", () => {
+    const p = pair();
+    const cycle: Record<string, unknown> = { event: "update", user: { id: U }, key: "cycle", uver: 2, at: T0 };
+    cycle.self = cycle;
+    const big = { event: "update", user: { id: U }, key: "big", uver: 3, at: T0, extra: 1n } as unknown as SyncRowArgs;
+    const rows = [null, { pseq: 2, fn: FN, args: cycle }, { pseq: 3, fn: FN, args: big }, { pseq: 4, fn: FN, args: v1 }] as unknown as InboxDelivery[];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      expect(p.app.tx(() => inboxRecord(p.app.driver, H, rows))).toBe(4);
+    } finally {
+      error.mockRestore();
+    }
+    expect(p.app.peek(`SELECT "pseq", "userId", "uver" FROM "_ember_auth_inbox" ORDER BY "pseq"`)).toEqual([
+      { pseq: 2, userId: U, uver: RECONCILE_UVER },
+      { pseq: 3, userId: U, uver: RECONCILE_UVER },
+      { pseq: 4, userId: V, uver: 1 },
+    ]);
+  });
+
   it("a row to reconcile whose user is deleted with no meta left becomes a tombstone past every row of the user here", () => {
     const p = pair();
     p.inject(0, 1, row({ uver: 4, at: T0, event: "create" }));
@@ -581,12 +600,47 @@ describe("rows an app shard cannot order (review A B1: an N = 1-format row at N 
 describe("the restore audit's marks (review A B2, m1) and pages (M2)", () => {
   it("is owed from the marks recorded with the bookmark restored, 0 without them; an audit the restored state owes keeps its lower marks for the shards it had left", () => {
     const rows = [{ bookmark: "b1", inbox: { 0: 5, 1: 9 } }, { bookmark: "b2" }];
-    expect(inboxAuditOwed(3, rows, "b1", null)).toEqual({ marks: { 0: 5, 1: 9, 2: 0 }, left: [0, 1, 2], at: 0, tries: 0 });
-    expect(inboxAuditOwed(2, rows, "b2", null).marks).toEqual({ 0: 0, 1: 0 });
-    expect(inboxAuditOwed(2, rows, "raw-bookmark", null).marks).toEqual({ 0: 0, 1: 0 });
-    // m1: shard 1 still owed from 4 (a page cursor dropped: the new audit starts over); shard 0 had answered.
-    const owed = { marks: { 0: 2, 1: 4 }, left: [1], at: 99, tries: 3, after: { 1: { after: 7, until: 20 } } };
-    expect(inboxAuditOwed(2, rows, "b1", owed)).toEqual({ marks: { 0: 5, 1: 4 }, left: [0, 1], at: 0, tries: 0 });
+    expect(inboxAuditOwed(3, rows, "b1", null, "a1")).toEqual({ id: "a1", marks: { 0: 5, 1: 9, 2: 0 }, left: [0, 1, 2], at: 0 });
+    expect(inboxAuditOwed(2, rows, "b2", null, "a2").marks).toEqual({ 0: 0, 1: 0 });
+    expect(inboxAuditOwed(2, rows, "raw-bookmark", null, "a3").marks).toEqual({ 0: 0, 1: 0 });
+    // m1: shard 1 still owed from 4 (a page cursor and a backoff dropped: the new audit starts over); shard 0 had answered.
+    const owed: InboxAudit = { id: "a0", marks: { 0: 2, 1: 4 }, left: [1], at: 99, after: { 1: { after: 7, until: 20 } }, retry: { 1: { tries: 3, at: 99 } } };
+    expect(inboxAuditOwed(2, rows, "b1", owed, "a4")).toEqual({ id: "a4", marks: { 0: 5, 1: 4 }, left: [0, 1], at: 0 });
+  });
+
+  it("a turn's answers are written back only into the audit it read (review B M-B): an audit a restore owed meanwhile stands whole", () => {
+    const read: InboxAudit = { id: "old", marks: { 0: 0 }, left: [0], at: 0 };
+    const answers: AuditAnswer[] = [{ k: 0, next: null }];
+    // Unchanged: shard 0 answered its last page, nothing is left.
+    expect(auditAfterTurn(read, "old", answers, T0, () => 1_000)).toBeNull();
+    // A restore owed a new audit during the turn's awaits (shard 1 included): left alone, never deleted nor rewritten.
+    const owed: InboxAudit = { id: "new", marks: { 0: 0, 1: 6 }, left: [0, 1], at: 0 };
+    expect(auditAfterTurn(owed, "old", answers, T0, () => 1_000)).toBeUndefined();
+    // And an audit gone since (cleared by another turn) is not brought back.
+    expect(auditAfterTurn(null, "old", [{ k: 0, failed: true }], T0, () => 1_000)).toBeUndefined();
+  });
+
+  it("an Auth shard that keeps failing backs off alone (review B m-C): the other's pages all complete at a frozen clock, the failing one asked once", () => {
+    const now = T0;
+    const backoff = (t: number) => 1_000 * 2 ** (t - 1);
+    // Shard 1 has three pages; shard 0 is down.
+    const pages = [{ after: 3, until: 9 }, { after: 6, until: 9 }, null];
+    const asked: number[] = [];
+    let audit: InboxAudit | null = { id: "a", marks: { 0: 0, 1: 0 }, left: [0, 1], at: 0 };
+    for (let turn = 0; turn < 10 && audit && audit.at <= now; turn++) {
+      const answers: AuditAnswer[] = auditDue(audit, now).map((k) => {
+        asked.push(k);
+        return k === 0 ? { k, failed: true } : { k, next: pages[asked.filter((x) => x === 1).length - 1]! };
+      });
+      audit = auditAfterTurn(audit, audit.id, answers, now, backoff) ?? null;
+    }
+    expect(asked).toEqual([0, 1, 1, 1]);
+    // Shard 1 done; shard 0 still owed, due after its own first backoff only.
+    expect(audit).toMatchObject({ left: [0], retry: { 0: { tries: 1, at: now + 1_000 } }, at: now + 1_000 });
+    expect(auditDue(audit!, now)).toEqual([]);
+    // Its backoff over, it is asked again; an answer clears its backoff.
+    expect(auditDue(audit!, now + 1_000)).toEqual([0]);
+    expect(auditAfterTurn(audit, "a", [{ k: 0, next: { after: 2, until: 9 } }], now + 1_000, backoff)).toMatchObject({ left: [0], retry: {}, at: now + 1_000 });
   });
 
   it("pages by pseq under a ceiling: more users than a page, the audit's own re-sends and later rows never read again", () => {

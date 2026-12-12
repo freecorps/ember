@@ -47,6 +47,11 @@ export const SYNC_TOMBSTONE_MS = 30 * 86_400_000;
 /** §5.2: a user's newest row is reported after this many failures. */
 export const STUCK_AFTER = 10;
 
+/**
+ * The inbox's tables, created whole the first time an Auth shard delivers (`Shard.hasInbox` checks only
+ * `_ember_auth_inbox`, so a table or column added here later reaches no inbox that already exists). N > 1 has not
+ * shipped, so no inbox predates this shape; once it ships, a change here needs a real migration (review B nit 6).
+ */
 export const INBOX_DDL = [
   `CREATE TABLE IF NOT EXISTS "_ember_auth_inbox" ("source" INTEGER NOT NULL, "pseq" INTEGER NOT NULL, "userId" TEXT NOT NULL, "uver" INTEGER NOT NULL, "fn" TEXT NOT NULL, "args" TEXT NOT NULL, "attempts" INTEGER NOT NULL DEFAULT 0, "next_at" INTEGER NOT NULL DEFAULT 0, "failing_since" INTEGER, "error" TEXT, PRIMARY KEY ("source", "pseq")) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_inbox_user" ON "_ember_auth_inbox" ("userId", "uver")`,
@@ -68,28 +73,41 @@ export const RECONCILE_UVER = Number.MAX_SAFE_INTEGER;
 const EVENTS = new Set(["create", "update", "delete"]);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** A delivered row as this shard records it, or null when it names no user (nothing to apply it to). */
-function checkedRow(source: number, r: InboxDelivery): { userId: string; uver: number; fn: string; args: SyncRowArgs } | null {
+/**
+ * A delivered row as this shard records it (`json`: its stored `args`), or null when it names no user (nothing to apply
+ * it to). Content no profile row can have (args JSON cannot hold, as a BigInt or a cycle: only a hand-made RPC carries
+ * them, review B nit 1) is recorded to be reconciled like any row this shard cannot order.
+ */
+function checkedRow(source: number, r: InboxDelivery): { userId: string; uver: number; fn: string; json: string } | null {
   const a: unknown = r.args;
   const user = isObject(a) ? a.user : undefined;
   const id = isObject(user) ? user.id : undefined;
   if (typeof id !== "string" || id === "") return null;
   const fn = typeof r.fn === "string" ? r.fn : "";
   const args = a as SyncRowArgs;
-  if (Number.isSafeInteger(args.uver) && args.uver > 0 && args.uver < RECONCILE_UVER && Number.isFinite(args.at) && EVENTS.has(args.event) && typeof args.key === "string") return { userId: id, uver: args.uver, fn, args };
+  if (Number.isSafeInteger(args.uver) && args.uver > 0 && args.uver < RECONCILE_UVER && Number.isFinite(args.at) && EVENTS.has(args.event) && typeof args.key === "string") {
+    try {
+      return { userId: id, uver: args.uver, fn, json: JSON.stringify(args) };
+    } catch {
+      // Not JSON: reconciled below.
+    }
+  }
   const key = typeof args.key === "string" ? args.key : `malformed:${source}:${r.pseq}`;
-  return { userId: id, uver: RECONCILE_UVER, fn, args: { event: "update", user: { id }, key, uver: RECONCILE_UVER, at: 0 } };
+  return { userId: id, uver: RECONCILE_UVER, fn, json: JSON.stringify({ event: "update", user: { id }, key, uver: RECONCILE_UVER, at: 0 } satisfies SyncRowArgs) };
 }
 
 /**
  * Records a delivery from `source` (in the caller's transaction) and answers the acknowledgement: the source's mark.
  * Never refuses a row for its content: a row it cannot order is recorded for its user to be reconciled, and one that
- * names no user is reported and passed over, so nothing behind it waits (#217 c5c review A B1).
+ * names no user (or is no row at all) is reported and passed over, so nothing behind it waits (#217 c5c review A B1).
+ * `rows` come in ascending `pseq`, as the only sender sends them (`drainTargets`: ascending `seq`): a row at or below
+ * the mark is one already recorded (a resend), so a lower `pseq` after a higher one in one delivery would be passed
+ * over (review B nit 2).
  */
 export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelivery[]): number {
   let mark = Number(sql.exec(`SELECT "pseq" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source).rows[0]?.pseq ?? 0);
   for (const r of rows) {
-    if (!Number.isSafeInteger(r.pseq) || r.pseq <= mark) continue;
+    if (!isObject(r as unknown) || !Number.isSafeInteger(r.pseq) || r.pseq <= mark) continue;
     mark = r.pseq;
     const c = checkedRow(source, r);
     if (!c) {
@@ -100,7 +118,7 @@ export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelive
     // A row of a user backing off waits with the user's other rows: deliveries never pace a failing subscriber.
     sql.exec(
       `INSERT INTO "_ember_auth_inbox" ("source", "pseq", "userId", "uver", "fn", "args", "next_at") VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX("next_at") FROM "_ember_auth_inbox" WHERE "userId" = ?), 0))`,
-      source, r.pseq, c.userId, c.uver, c.fn, JSON.stringify(c.args), c.userId,
+      source, r.pseq, c.userId, c.uver, c.fn, c.json, c.userId,
     );
   }
   sql.exec(`INSERT INTO "_ember_auth_inbox_hw" ("source", "pseq") VALUES (?, ?) ON CONFLICT ("source") DO UPDATE SET "pseq" = MAX("pseq", excluded."pseq")`, source, mark);
@@ -129,28 +147,72 @@ export function inboxBookmarkMarks(sql: Sql): Map<string, Record<number, number>
 
 /** The restore audit owed (meta `auth_audit`): the marks to ask from, the Auth shards left to ask, the next try. */
 export interface InboxAudit {
+  /**
+   * Set by the restore that owes it (review B M-B). An alarm turn writes its answers back only into the audit it read:
+   * a restore that owed another audit while the turn awaited the Auth shards keeps that audit whole.
+   */
+  id: string;
   marks: Record<number, number>;
   left: number[];
+  /** When the next Auth shard is due: the earliest of theirs. */
   at: number;
-  tries: number;
   /** M2: per Auth shard still asked, the cursor of its next page (absent: its first page). */
   after?: Record<number, { after: number; until: number }>;
+  /** Per Auth shard whose last call failed: its failures in a row and its next try (review B m-C: each backs off alone). */
+  retry?: Record<number, { tries: number; at: number }>;
 }
 
 /**
  * The audit a restore of `bookmark` owes, in its applied transaction: from the marks recorded with that bookmark
  * (`rows`, the bookmark rows the restore carried), else 0 for every Auth shard (each re-sends every user it sent here).
  * An audit the restored state still owes is kept, never overwritten (review A m1): an Auth shard it had left to ask is
- * asked from the lower of the two marks.
+ * asked from the lower of the two marks. `id` is new (review B M-B).
  */
-export function inboxAuditOwed(n: number, rows: ReadonlyArray<{ bookmark: string; inbox?: Record<number, number> }>, bookmark: string, owed: InboxAudit | null): InboxAudit {
+export function inboxAuditOwed(n: number, rows: ReadonlyArray<{ bookmark: string; inbox?: Record<number, number> }>, bookmark: string, owed: InboxAudit | null, id: string): InboxAudit {
   const recorded = rows.filter((r) => r.bookmark === bookmark && r.inbox);
   const marks: Record<number, number> = {};
   for (let k = 0; k < n; k++) {
     const at = recorded.length ? Math.min(...recorded.map((r) => r.inbox![k] ?? 0)) : 0;
     marks[k] = owed?.left.includes(k) ? Math.min(at, owed.marks[k] ?? 0) : at;
   }
-  return { marks, left: Array.from({ length: n }, (_, k) => k), at: 0, tries: 0 };
+  return { id, marks, left: Array.from({ length: n }, (_, k) => k), at: 0 };
+}
+
+/** The Auth shards an alarm turn asks for a page now: those still owed whose own backoff has passed (review B m-C). */
+export function auditDue(audit: InboxAudit, now: number): number[] {
+  return audit.left.filter((k) => (audit.retry?.[k]?.at ?? 0) <= now);
+}
+
+/** An Auth shard's answer to one audit call: its page's next cursor (null: its last page), or a failure. */
+export type AuditAnswer = { k: number; next: { after: number; until: number } | null } | { k: number; failed: true };
+
+/**
+ * The audit after a turn's answers, computed from the audit stored now (`current`), in the transaction that writes it.
+ * `undefined`: not the audit the turn read (`readId`), so a restore owed a new one while the turn awaited the Auth
+ * shards (review B M-B); that one stands untouched, since its marks and cursors are not the ones these pages were asked
+ * from. `null`: nothing left to ask. A failure backs off that Auth shard alone (m-C); an answer clears its backoff.
+ */
+export function auditAfterTurn(current: InboxAudit | null, readId: string, answers: readonly AuditAnswer[], now: number, backoff: (tries: number) => number): InboxAudit | null | undefined {
+  if (!current || current.id !== readId) return undefined;
+  const after = { ...current.after };
+  const retry = { ...current.retry };
+  const done = new Set<number>();
+  for (const a of answers) {
+    if ("failed" in a) {
+      const tries = (retry[a.k]?.tries ?? 0) + 1;
+      retry[a.k] = { tries, at: now + backoff(tries) };
+      continue;
+    }
+    delete retry[a.k];
+    if (a.next) after[a.k] = a.next;
+    else {
+      delete after[a.k];
+      done.add(a.k);
+    }
+  }
+  const left = current.left.filter((k) => !done.has(k));
+  if (!left.length) return null;
+  return { ...current, left, after, retry, at: Math.min(...left.map((k) => retry[k]?.at ?? now)) };
 }
 
 /** When a user's rows are next due, or null when the inbox is empty. */

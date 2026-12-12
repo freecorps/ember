@@ -12,7 +12,7 @@ import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/shard.ts";
 import { probes as appProbes } from "./app.ts";
 import { api, shardStub, sleep } from "./helpers.ts";
-import { config, syncOutbox } from "./worker.ts";
+import { config, probes, syncOutbox, type N1LeftoverBoxInstance } from "./worker.ts";
 
 const auth = (k: number) => env.SYNC_AUTH.get(env.SYNC_AUTH.idFromName(`sync-auth:${k}`));
 /** The test's homing: a user id `k<k>-…` lives on Auth shard k. */
@@ -20,12 +20,22 @@ const homeOf = (id: string) => Number(/^k(\d)-/.exec(id)?.[1] ?? 0);
 const audits: Array<{ k: number; target: string; mark: number; after?: number }> = [];
 /** Auth shards whose audit calls fail; `pages`: how many calls with a cursor (a page after the first) fail once each. */
 const fail = { audit: new Set<number>(), pages: 0 };
+/**
+ * Review B M-B: run once inside Auth shard 0's audit call for `target`, before it answers, so the shard's alarm turn
+ * awaits that call while `run` goes on (in the shard's own context: no timer, no promise resolved across contexts).
+ */
+const hold: { target: string; run: (() => Promise<void>) | null } = { target: "", run: null };
 const appSync: NonNullable<NonNullable<EmberConfig["auth"]>["appSync"]> = {
   shards: 2,
   row: async (_env, id) => (await auth(homeOf(id)).appSyncRow(id)) as never,
   targets: (_env, id) => auth(homeOf(id)).appSyncTargets(id),
   audit: async (_env, k, target, mark, cursor) => {
     audits.push({ k, target, mark, ...(cursor ? { after: cursor.after } : {}) });
+    if (k === 0 && target === hold.target && hold.run) {
+      const run = hold.run;
+      hold.run = null;
+      await run();
+    }
     if (fail.audit.has(k)) throw new Error(`Auth shard ${k} unreachable`);
     if (cursor && fail.pages > 0) {
       fail.pages--;
@@ -214,6 +224,52 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
     expect((await runs(shard)).filter((l) => l === `delete:${del}`)).toHaveLength(2);
   });
 
+  // Review B M-B (its probe, ported): the restored state owes an earlier restore's audit to Auth shard 0 only; the
+  // alarm's turn runs it, and `restoreFinish` commits the audit this restore owes (both Auth shards) while the turn
+  // awaits shard 0's answer. At 53b8c48b the turn then wrote back the audit it had read (deleted it, shard 0 done):
+  // shard 1 was never asked, and the deleted user stayed live (`{ uver: 1, deleted: 0 }`).
+  it("an audit turn awaiting an Auth shard across restoreFinish leaves the audit that restore owed whole (review B M-B): the delete the restore lost is re-sent", async () => {
+    const org = "inbox-race";
+    const shard = `org:${org}`;
+    const del = `k1-del-${org}`;
+    await auth(1).writeUser("create", { id: del, org });
+    await until(() => runs(shard), (l) => l.length === 1);
+    const marked = await hw(shard);
+    const point = (await shardStub(shard).bookmarkNow(shard, "point"))!;
+    await auth(1).writeUser("delete", { id: del });
+    await until(() => runs(shard), (l) => l.includes(`delete:${del}`));
+    await until(() => auth(1).outbox(), (r) => r.length === 0);
+    await inDO(shardStub(shard), (_i, s) => {
+      const q = s.storage.sql;
+      rewindHw(q, marked);
+      q.exec(`UPDATE "_ember_auth_sync" SET "uver" = 1, "deleted" = 0 WHERE "userId" = ?`, del);
+      // As the bookmark had it: an earlier restore's audit still owed to Auth shard 0 (shard 1 had answered it).
+      q.exec(`INSERT INTO _ember_rt_meta (k, v) VALUES ('auth_audit', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, JSON.stringify({ id: "earlier", marks: { 0: 0 }, left: [0], at: 0 }));
+      (s.storage as unknown as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = async () => UNDO;
+    });
+    const prepared = await shardStub(shard).restorePrepare(shard, point.bookmark, "inbox");
+    await inDO(shardStub(shard), (_i, s) => void s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'"));
+    await evictDurableObject(shardStub(shard));
+    const order: string[] = [];
+    hold.target = shard;
+    hold.run = async () => {
+      order.push("finish");
+      await shardStub(shard).restoreFinish(shard, { nonce: prepared.nonce, instance: prepared.instance, rows: prepared.rows, undo: prepared.undo, bookmark: point.bookmark, label: "inbox" });
+      const owed = JSON.parse(String((await sql(shard, `SELECT v FROM _ember_rt_meta WHERE k = 'auth_audit'`))[0]!.v)) as { left: number[] };
+      order.push(`owed ${owed.left.join(",")}`);
+    };
+    audits.length = 0;
+    // A delivery wakes the restarted shard (B2's window): its alarm's turn asks Auth shard 0 for the owed audit, and
+    // that call runs the finish before it answers.
+    await auth(1).writeUser("create", { id: `k1-gap-${org}`, org });
+    expect(await until(() => synced(shard, del), (r) => r?.deleted === 1)).toEqual({ uver: 2, deleted: 1 });
+    await auditDone(shard);
+    expect(order).toEqual(["finish", "owed 0,1"]);
+    // Auth shard 1 was asked after the finish, from the mark recorded with the bookmark.
+    expect(audits.filter((a) => a.target === shard && a.k === 1).map((a) => a.mark)).toEqual([Number(marked[0]!.pseq)]);
+    hold.run = null;
+  });
+
   it("the restore audit pages (review A M2): more users than one page, one page per call, resumed from the stored cursor after a lost page", async () => {
     const shard = "org:inbox-pages";
     const users = Array.from({ length: 7 }, (_, i) => `k1-pg${i}`);
@@ -243,15 +299,20 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
     expect(fail.pages).toBe(0);
   });
 
-  it("an Auth shard's hook without its consistent read writes no row at N > 1 (review A B1): loud, the journal's recovery sends the user; seeded (no layout check): an N = 1 row without uver", async () => {
+  it("an Auth shard's hook without its consistent read writes no row at N > 1 (review A B1): loud, the journal's recovery sends the user; seeded (the layout not found: a storage the wrapped class did not register): an N = 1 row without uver", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    /** The same storage behind another `sql` object: the outbox cannot find the class that owns it (review B M-A). */
+    const unowned = (s: DurableObjectStorage): DurableObjectStorage => {
+      const bound = <T extends object>(t: T) => new Proxy(t, { get: (o, p) => (typeof Reflect.get(o, p, o) === "function" ? (Reflect.get(o, p, o) as (...a: unknown[]) => unknown).bind(o) : Reflect.get(o, p, o)) });
+      const sqlProxy = bound(s.sql);
+      return new Proxy(bound(s), { get: (o, p) => (p === "sql" ? sqlProxy : Reflect.get(o, p)) });
+    };
     try {
-      const write = (stub: DurableObjectStub, dropSev: boolean) =>
+      const write = (stub: DurableObjectStub, seeded: boolean) =>
         runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => {
-          if (dropSev) state.storage.sql.exec(`DROP TABLE "_ember_auth_user_sev"`);
           state.storage.sql.exec(`INSERT INTO "user" (id, org) VALUES ('k0-noread', 'inbox-noread')`);
           // As the router's remote path called it at 28ff7010: `{ storage, env }`, no `shard`.
-          await syncOutbox.onUserChange("create", { id: "k0-noread", org: "inbox-noread" }, { storage: state.storage, env: {} } as never);
+          await syncOutbox.onUserChange("create", { id: "k0-noread", org: "inbox-noread" }, { storage: seeded ? unowned(state.storage) : state.storage, env: {} } as never);
           // Read in the same callback: the alarm the hook may set cannot run in between.
           const rows = state.storage.sql.exec(`SELECT seq, args FROM _ember_outbox`).toArray().map((r) => JSON.parse(String(r.args)) as { uver?: number });
           state.storage.sql.exec(`DELETE FROM _ember_outbox`);
@@ -259,7 +320,7 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
         });
       expect(await write(auth(0), false)).toEqual([]);
       expect(error.mock.calls.some((c) => String(c[0]).includes("without the Auth shard's consistent read"))).toBe(true);
-      // The seed: the same call where the layout check cannot see N > 1 writes N = 1's row, which no app shard can order.
+      // The seed: the same call where the layout cannot be found writes N = 1's row, which no app shard can order.
       const seeded = await write(env.SYNC_AUTH.get(env.SYNC_AUTH.idFromName("sync-auth-seed:0")), true);
       expect(seeded).toHaveLength(1);
       expect(seeded[0]!.uver).toBeUndefined();
@@ -339,6 +400,41 @@ describe("POST /api/_ember/auth/events/skip (level 35, `auth/events/skip`)", () 
     expect((await post({ userId: "u1", kind: "profile", appShard: "nope" })).body.error.code).toBe("bad_shard");
     expect(await post({ userId: "u1", kind: "profile" }, { noSync: true })).toMatchObject({ status: 404, body: { error: { code: "no_app_sync" } } });
     expect(await post({ userId: "u1", kind: "profile" }, { targets: () => Promise.reject(new Error("H down")) })).toMatchObject({ status: 502, body: { error: { code: "unreachable" } } });
+  });
+});
+
+describe("an Auth DO back at N = 1 with the table an earlier N > 1 layout left (review B M-A)", () => {
+  // At 53b8c48b the outbox decided N > 1 from `_ember_auth_user_sev`: here every hook wrote no row, and each alarm's
+  // drain threw on the journal's recovery, before the replication turn and the class's own alarm. Now the class's
+  // answer (`APP_SYNC`: none here) decides, and the table changes nothing.
+  it("profile writes, a write whose hook never ran, org replication and the class's own alarm are all delivered", async () => {
+    const name = "n1-leftover";
+    const org = "n1-left";
+    const box = () => env.N1_LEFTOVER.get(env.N1_LEFTOVER.idFromName(name));
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await runInDurableObject(box(), async (b: N1LeftoverBoxInstance, state: DurableObjectState) => {
+        const q = state.storage.sql;
+        q.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_user_sev" ("userId" TEXT NOT NULL, "target" TEXT NOT NULL, "kind" TEXT NOT NULL, "sev" INTEGER, "source" INTEGER NOT NULL, "pseq" INTEGER NOT NULL, PRIMARY KEY ("userId", "target", "kind")) WITHOUT ROWID`);
+        q.exec(`CREATE TABLE IF NOT EXISTS _ember_replica_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, row_id NOT NULL, event TEXT NOT NULL, org, user_id, at INTEGER NOT NULL)`);
+        q.exec(`CREATE TABLE organization (id TEXT PRIMARY KEY, name TEXT)`);
+        q.exec(`CREATE TABLE member (id TEXT PRIMARY KEY, organizationId TEXT, role TEXT)`);
+        q.exec(`INSERT INTO organization VALUES ('o-n1', 'Acme')`);
+        q.exec(`INSERT INTO member VALUES ('m-n1', 'o-n1', 'owner')`);
+        // A user write whose hook never ran (the DO died in between), its journal row past the grace.
+        await b.writeUser("create", { id: "n1-crash", org }, false);
+        q.exec(`UPDATE _ember_user_journal SET at = 0`);
+      });
+      // The object restarts (its constructor arms for the journal and replication), then a write with its hook.
+      await evictDurableObject(box());
+      await box().writeUser("create", { id: "n1-hook", org });
+      expect((await until(() => runs(`org:${org}`), (l) => l.length === 2)).sort()).toEqual(["create:n1-crash", "create:n1-hook"]);
+      await until(async () => probes.replicaDeliveries.filter((d) => d.target === "org:o-n1").length, (n) => n > 0);
+      await until(async () => probes.ownAlarms.get(name) ?? 0, (n) => n > 0);
+      expect(error.mock.calls.filter((c) => String(c[0]).includes("N > 1"))).toEqual([]);
+    } finally {
+      error.mockRestore();
+    }
   });
 });
 
