@@ -42,6 +42,7 @@ import { ORG_USER_REFS, type SqlLike, type TableSpec } from "../ddl.ts";
 import { notRoutable, shardOf } from "../routing.ts";
 import { enqueue, QUEUE_TABLE, SQL_NOW_MS, type QueueMsg } from "./queues.ts";
 import { authBusy } from "./reservations.ts";
+import { USER_SEV_DDL, USER_SEV_TABLE } from "./app-sync.ts";
 
 const REFS = "_ember_auth_refs";
 const COPY = "_ember_auth_member_users";
@@ -120,7 +121,7 @@ export function refTablesOf(specs: readonly TableSpec[]): Array<{ key: string; t
  *   strips the user's fields from every `userRow` still queued (the delete reaches those shards right behind them).
  */
 export function refsDDL(specs: readonly TableSpec[], self: number): string[] {
-  const out = [...REFS_TABLES_DDL];
+  const out = [...REFS_TABLES_DDL, ...USER_SEV_DDL];
   const user = specs.find((t) => t.key === "user");
   const uid = user && columnOf(user, "id");
   if (!user || !uid) return out;
@@ -446,6 +447,8 @@ export function createRefs(h: RefsHost) {
       sql.exec(`DELETE FROM "${INFLIGHT}" WHERE "at" < ?`, now - REGISTRATION_MS);
       sql.exec(`DELETE FROM "${REFS}" WHERE "live" = 0 AND "at" < ?`, now - REF_TOMBSTONE_MS);
       sql.exec(`UPDATE "${META}" SET "deletedAt" = ? WHERE "deleted" = 1 AND "deletedAt" IS NULL`, now);
+      // #217 c5c: a deleted user's profile-sync marks go with its meta tombstone (an audit then finds nothing to re-send).
+      sql.exec(`DELETE FROM "${USER_SEV_TABLE}" WHERE "userId" IN (SELECT "userId" FROM "${META}" WHERE "deleted" = 1 AND "deletedAt" < ?)`, now - META_TOMBSTONE_MS);
       sql.exec(`DELETE FROM "${META}" WHERE "deleted" = 1 AND "deletedAt" < ?`, now - META_TOMBSTONE_MS);
     },
     /** When the next `prune` has something to remove, or null. */

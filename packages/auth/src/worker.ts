@@ -141,6 +141,7 @@ import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type Cons
 import { shardLayoutOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { createRefs, refsDDL, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
+import { APP_SYNC, createAppSync, type AppSyncShard, type SyncRead } from "./shards/app-sync.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
@@ -158,7 +159,8 @@ export type { AuthEnv };
 const LIVE_COUNT_TTL_MS = 5 * 60_000;
 
 /** Context handed to the profile-sync hook, inside the Auth DO. */
-export type UserChangeContext = { storage: DurableObjectStorage; env: AuthEnv };
+/** `shard`: on an Auth shard at N > 1, the consistent read the profile row is taken from (#217 c5c, `shards/app-sync.ts`). */
+export type UserChangeContext = { storage: DurableObjectStorage; env: AuthEnv; shard?: AppSyncShard };
 export type ProfileSyncHook = (event: UserChangeEvent, user: Record<string, unknown>, ctx: UserChangeContext) => void | Promise<void>;
 
 export interface EmberAuthSettings {
@@ -201,6 +203,13 @@ export interface EmberAuthSettings {
    * session. `header`: the plugin's `apiKeyHeaders` (default `x-api-key`).
    */
   apiKeys?: boolean | { header?: string };
+}
+
+/** What the runtime's outbox wrap adds to an Auth shard at N > 1 (#217 c5c): profile sync's calls from app shards. */
+interface AppSyncRpc {
+  appSyncRow(userId: string): Promise<SyncRead>;
+  appSyncTargets(userId: string): Promise<string[]>;
+  appSyncAudit(target: string, mark: number): Promise<number>;
 }
 
 /** RPC surface of the Auth DO used by the Worker (narrow on purpose: Better Auth types are huge). */
@@ -368,6 +377,16 @@ export type DeferredAuthClass = new (ctx: DurableObjectState, env: AuthEnv, opts
 
 export interface EmberAuth {
   basePath: string;
+  /**
+   * Internal (#217 c5c, under the `testShards` flag with N > 1): profile sync's calls from an app shard to the Auth
+   * shards (`EmberAuthHook.appSync` of the runtime). Absent at N = 1.
+   */
+  appSync?: {
+    shards: number;
+    row(env: AuthEnv, userId: string): Promise<SyncRead>;
+    targets(env: AuthEnv, userId: string): Promise<string[]>;
+    audit(env: AuthEnv, shard: number, target: string, mark: number): Promise<number>;
+  };
   /** The `Auth` Durable Object class: export it from the Worker entry under the binding's class name. */
   Auth: AuthClass;
   /**
@@ -749,7 +768,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           ...(placement ? { afterDelete: (t: string) => this.#ref().afterDelete(t) } : {}),
         }),
         password,
-        ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env }) } : {}),
+        ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env, ...(this.#appSync ? { shard: this.#appSync } : {}) }) } : {}),
         // Only `ember dev` sets it (never EMBER_ENV, which `ember deploy --env local` would also produce).
         ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
         routable: (request) => this.#routable(request),
@@ -800,6 +819,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           stub: (k) => authStub<AuthRpc>(env, bindingName, instance, at(k)),
           specs: tableSpecs(this.options),
         });
+        this.#appSync = createAppSync({ sql: ctx.storage.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n });
       }
       // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
       // options themselves, before `betterAuth()` reads them, so its context holds the wrappers from the start (a throw
@@ -821,6 +841,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (!this.#directory) throw notRoutable("the uniqueness directory exists only on Auth shards (#217 c2)");
       return this.#directory;
     }
+
+    /** Profile sync to app shards (§5.2, #217 c5c): on an Auth shard only. */
+    #appSync: AppSyncShard | null = null;
 
     /** The organization tier's references (§6.2–§6.3, #217 c5a1): on an Auth shard only. */
     #refs: Refs | null = null;
@@ -941,6 +964,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      */
     [OWN_ALARM](): boolean {
       return this.#directory !== null;
+    }
+
+    /** The runtime's profile sync at N > 1 (#217 c5c): this shard's consistent read; undefined at N = 1. Not an RPC. */
+    [APP_SYNC](): AppSyncShard | undefined {
+      return this.#appSync ?? undefined;
     }
 
     /**
@@ -2455,6 +2483,20 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       ...(routeHost?.stats ? { shardPadFailures: routeHost.stats.padFailures } : {}),
     }),
     staticSettings,
+    /**
+     * `EmberAuthHook.appSync` (#217 c5c, §5.2): an app shard's calls to the Auth shards about profile sync, at N > 1 only.
+     * A user's row and targets come from its home (its id's tag); the audit after a restore asks each of the N shards.
+     */
+    ...(layout
+      ? {
+          appSync: {
+            shards: layout.n,
+            row: (env: AuthEnv, userId: string) => (stubOf(env, ownerShard(userId)) as unknown as AppSyncRpc).appSyncRow(userId),
+            targets: (env: AuthEnv, userId: string) => (stubOf(env, ownerShard(userId)) as unknown as AppSyncRpc).appSyncTargets(userId),
+            audit: (env: AuthEnv, shard: number, target: string, mark: number) => (stubOf(env, shard) as unknown as AppSyncRpc).appSyncAudit(target, mark),
+          },
+        }
+      : {}),
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {
       users: async (env: AuthEnv, q?: UserQuery) => {

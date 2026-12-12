@@ -1,0 +1,75 @@
+/**
+ * Profile sync to app shards at N > 1, the user's home H side (docs/design/auth-sharding.md §5.2, §10.1, #217 c5c).
+ *
+ * - **The consistent read.** A profile row leaves H with the `uver` of the very state it carries: the user row and its
+ *   meta `uver` (`refs.ts`) are read by one SQLite statement, so no write can fall between them. The hook's own
+ *   argument is not used for a live user: Better Auth runs `databaseHooks.*.after` after the write, and another write
+ *   can commit before it runs, which would pair older fields with a newer `uver` (and the receiver would then drop the
+ *   newer row as not newer).
+ * - **`_ember_auth_user_sev`** (the note's name; only its `profile` rows exist until #235 adds session events, D-89):
+ *   per (user, target app shard), the queue the user's latest profile row travelled in, as its source shard and that
+ *   source's outbox sequence `pseq`. The runtime's outbox writes it in the row's own transaction; an app shard's audit
+ *   after a restore selects the users with `pseq` above its restored mark (D-90). Pruned with the meta tombstone.
+ */
+import { shardOf } from "../routing.ts";
+import type { ColumnSpec, SqlLike, TableSpec } from "../ddl.ts";
+
+/** The registered symbol of the Auth class's method answering its `AppSyncShard` (none at N = 1). */
+export const APP_SYNC = Symbol.for("ember.auth.appSync");
+export const USER_SEV_TABLE = "_ember_auth_user_sev";
+
+export const USER_SEV_DDL = [
+  `CREATE TABLE IF NOT EXISTS "${USER_SEV_TABLE}" ("userId" TEXT NOT NULL, "target" TEXT NOT NULL, "kind" TEXT NOT NULL, "sev" INTEGER, "source" INTEGER NOT NULL, "pseq" INTEGER NOT NULL, PRIMARY KEY ("userId", "target", "kind")) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS "${USER_SEV_TABLE}_pseq" ON "${USER_SEV_TABLE}" ("target", "source", "pseq")`,
+];
+
+/** A user's state on its home: its row (hidden fields left out) and `uver`, or its delete (`uver` while the meta tombstone lasts). */
+export type SyncRead = { user: Record<string, unknown> & { id: string }; uver: number } | { deleted: true; uver: number | null };
+
+/** What an Auth shard at N > 1 offers the runtime's profile sync. */
+export interface AppSyncShard {
+  self: number;
+  n: number;
+  /** The consistent read of a user homed here (`AuthMisrouted` otherwise: a user homed elsewhere is never answered `deleted`). */
+  read(userId: string): SyncRead;
+}
+
+const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
+
+/**
+ * A column as the hook's argument carries it after `plainUser`: dates as ms (integer arithmetic on the stored ISO text:
+ * a `julianday` product is a float and truncates a millisecond away), booleans as JSON, JSON kinds parsed.
+ */
+function value(c: ColumnSpec, col: string): string {
+  if (c.kind === "date") return `(CAST(strftime('%s', ${col}) AS INTEGER) * 1000 + CAST(substr(strftime('%f', ${col}), 4, 3) AS INTEGER))`;
+  if (c.kind === "boolean") return `CASE WHEN ${col} IS NULL THEN NULL WHEN ${col} THEN json('true') ELSE json('false') END`;
+  if (c.kind === "json" || c.kind?.endsWith("[]")) return `CASE WHEN ${col} IS NULL THEN NULL ELSE json(${col}) END`;
+  return col;
+}
+
+/** `json_object` of the user row's fields, in chunks of 63 pairs (SQLite's argument limit) merged by `json_patch`. */
+export function userJsonSql(user: TableSpec, hidden: ReadonlySet<string>, alias: string): string {
+  const pairs = user.columns.filter((c) => !hidden.has(c.field)).map((c) => `'${c.field.replaceAll("'", "''")}', ${value(c, `${alias}.${q(c.name)}`)}`);
+  const chunks: string[] = [];
+  for (let i = 0; i < pairs.length; i += 63) chunks.push(`json_object(${pairs.slice(i, i + 63).join(", ")})`);
+  return chunks.reduce((a, b) => `json_patch(${a}, ${b})`);
+}
+
+export function createAppSync(o: { sql: SqlLike; specs: readonly TableSpec[]; hidden: () => ReadonlySet<string>; self: number; n: number }): AppSyncShard {
+  const user = o.specs.find((t) => t.key === "user");
+  const id = user?.columns.find((c) => c.field === "id")?.name;
+  if (!user || !id) throw new Error("auth: no user table for profile sync");
+  let stmt: string | null = null;
+  return {
+    self: o.self,
+    n: o.n,
+    read(userId) {
+      if (shardOf(userId, o.n) !== o.self) throw new Error(`AuthMisrouted: user ${userId} is not homed on Auth shard ${o.self}`);
+      stmt ??= `SELECT (SELECT ${userJsonSql(user, o.hidden(), "u")} FROM ${q(user.name)} u WHERE u.${q(id)} = ?) AS "row", (SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = ?) AS "uver"`;
+      const r = o.sql.exec(stmt, userId, userId).toArray()[0];
+      const uver = r?.uver === null || r?.uver === undefined ? null : Number(r.uver);
+      if (r?.row === null || r?.row === undefined) return { deleted: true, uver };
+      return { user: JSON.parse(String(r.row)) as Record<string, unknown> & { id: string }, uver: uver ?? 0 };
+    },
+  };
+}
