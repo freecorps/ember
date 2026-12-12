@@ -218,8 +218,9 @@ jobs:
       - uses: ./.github/actions/setup
       - run: ${{ matrix.run }}
 
-  # Auth model checks: Worker-side refresh (docs/design/auth-refresh.md §8) and uniqueness directory
-  # (docs/design/auth-sharding.md §5.4, d1–d6 each held under 2 minutes), gated on their own paths and run
+  # Auth model checks: Worker-side refresh (docs/design/auth-refresh.md §8) with model R's no-move part
+  # (docs/design/auth-sharding.md §18, #217 c5a2: `test:model` runs both, each job under 2 minutes) and uniqueness
+  # directory (docs/design/auth-sharding.md §5.4, d1–d6 each held under 2 minutes), gated on their own paths and run
   # sequentially so each model checker uses all runner cores without oversubscription.
   test_auth_models:
     name: test (auth models)

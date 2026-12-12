@@ -97,6 +97,12 @@ describe("ci-changes", () => {
       expect(r.test_auth_model, f).toBe(true);
       expect(r.test_auth_models, f).toBe(true);
     }
+    // Model R's no-move part runs with `test:model` (#217 c5a2).
+    for (const f of ["packages/auth/test/move-model/model.ts", "packages/auth/src/shards/refs.ts"]) {
+      const r = detectChanges([f], workspaces);
+      expect(r.test_auth_model, f).toBe(true);
+      expect(r.test_auth_models, f).toBe(true);
+    }
     for (const f of [
       "packages/auth/test/directory-model/reservation-model.ts",
       "packages/runtime/test/directory-model/checker.ts",
