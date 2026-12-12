@@ -6,7 +6,7 @@ import createEngine from "@freecorps/ember-server";
 import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
 import { withTestShards } from "../../src/shards/flag.ts";
 import { emberAuthLazy } from "../../src/lazy.ts";
-import { emberAuth } from "../../src/worker.ts";
+import { emberAuth, type ProfileSyncHook } from "../../src/worker.ts";
 import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN } from "./auth.config.ts";
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
 import * as app from "./app.ts";
@@ -32,7 +32,10 @@ export const Auth = outbox.wrap(auth.Auth);
  * handler leaves is recorded at its end (`directoryOutboxAlarms`), before workerd can fire the next one.
  */
 export const shardsOutbox = authOutbox({ shard: SHARD, fn: "users:sync", batch: 2, journalGraceMs: 500, backoffBaseMs: 20, backoffMaxMs: 100 });
-const shardsSettings = (binding: string) => withTestShards({ project: "plug-shards", binding, onUserChange: shardsOutbox.onUserChange }, { shards: 2, placeKey: "5a".repeat(32) });
+/** #217 c5c review A B1's seed: on, the app's hook passes the outbox a context without the Auth shard's consistent read. */
+export const dropConsistentRead = { on: false };
+const shardsHookOf: ProfileSyncHook = (event, user, c) => shardsOutbox.onUserChange(event, user, dropConsistentRead.on ? { storage: c.storage, env: c.env } : c);
+const shardsSettings = (binding: string) => withTestShards({ project: "plug-shards", binding, onUserChange: shardsHookOf }, { shards: 2, placeKey: "5a".repeat(32) });
 export const shardsOutboxAuth = emberAuth({ emailAndPassword: { enabled: true } }, shardsSettings("AUTH_SHARDS_OUTBOX"));
 // The same through `emberAuthLazy`, as the generated Worker entry builds it: its `Auth` forwards the alarm to the full class.
 export const shardsOutboxLazy = emberAuthLazy(async () => ({ default: { emailAndPassword: { enabled: true } } }), shardsSettings("AUTH_SHARDS_OUTBOX_LAZY"), () => import("../../src/worker.ts"));

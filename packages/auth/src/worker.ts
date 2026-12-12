@@ -158,8 +158,10 @@ export type { AuthEnv };
 /** How long the status endpoint keeps its bounded live count (m3). */
 const LIVE_COUNT_TTL_MS = 5 * 60_000;
 
-/** Context handed to the profile-sync hook, inside the Auth DO. */
-/** `shard`: on an Auth shard at N > 1, the consistent read the profile row is taken from (#217 c5c, `shards/app-sync.ts`). */
+/**
+ * Context handed to the profile-sync hook, inside the Auth DO. `shard`: on an Auth shard at N > 1, the consistent read
+ * the profile row is taken from (#217 c5c, `shards/app-sync.ts`), set on every call there by the Auth class.
+ */
 export type UserChangeContext = { storage: DurableObjectStorage; env: AuthEnv; shard?: AppSyncShard };
 export type ProfileSyncHook = (event: UserChangeEvent, user: Record<string, unknown>, ctx: UserChangeContext) => void | Promise<void>;
 
@@ -378,7 +380,7 @@ export interface EmberAuth {
     shards: number;
     row(env: AuthEnv, userId: string): Promise<SyncRead>;
     targets(env: AuthEnv, userId: string): Promise<string[]>;
-    audit(env: AuthEnv, shard: number, target: string, mark: number): Promise<number>;
+    audit(env: AuthEnv, shard: number, target: string, mark: number, cursor?: { after: number; until: number }): Promise<{ sent: number; next: { after: number; until: number } | null }>;
   };
   /** The `Auth` Durable Object class: export it from the Worker entry under the binding's class name. */
   Auth: AuthClass;
@@ -671,8 +673,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         },
       };
       const onUserChange = settings.onUserChange;
-      // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync.
-      const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), c));
+      // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync. At
+      // N > 1 every caller (a local write's hook, a routed write applied here) gets this shard's consistent read with it
+      // (#217 c5c review A B1): the context is completed here, once, so no path can leave it out.
+      const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), this.#appSync ? { ...c, shard: this.#appSync } : c));
       const self = this.#shard;
       let writeFirst: () => boolean = () => false;
       // Auth shards (#217 c3a): the adapter's router, and hook locality (§4.2): the profile sync runs on the user's home
@@ -761,7 +765,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           ...(placement ? { afterDelete: (t: string) => this.#ref().afterDelete(t) } : {}),
         }),
         password,
-        ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env, ...(this.#appSync ? { shard: this.#appSync } : {}) }) } : {}),
+        ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env }) } : {}),
         // Only `ember dev` sets it (never EMBER_ENV, which `ember deploy --env local` would also produce).
         ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
         routable: (request) => this.#routable(request),
