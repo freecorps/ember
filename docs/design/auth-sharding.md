@@ -2451,15 +2451,15 @@ D-85 split §17's c5a row in two. **c5a1** (this entry) ships the FK omission at
 
 **What reads the copy** has not changed since c5a1: display reads only, never an authorization or visibility decision. The feed only makes them current.
 
-**Arming** (the manager's condition 1). Every write path that can queue a `userRow` or a `userDeleted` runs inside a scope whose end arms H's alarm when the queue grew (`directory.inRequest`'s `end()` compares the queue's `sqlite_sequence`):
-- the HTTP handler and `api()`;
-- the adapter in a request;
-- a remote write from another shard (D-77: `router.serve` → `serveOp` → `withKeys`, its own `inRequest`);
-- the import;
-- the `userDeleted` cascade's own delivery (`deliver`, c5a2-9);
-- the alarm, which re-arms at its end.
+**Arming** (the manager's condition 1). A scope's end arms H's alarm when the queue grew (`directory.inRequest`'s `end()` compares the queue's `sqlite_sequence`). Every write of the user table runs in such a scope **by construction**, whatever entry point ran it, because the router puts it there (review A m1 on #392):
+- a write outside a transaction (`router.ts` `here`) runs in the running request's reservation scope, or in one of its own (`withKeys` → `inRequest`), even when it sets no key. That covers a write in a scope the router alone opened: `Auth.lookupSession` runs Better Auth's session read in `#routed` only, and an app hook there that writes the user (a `lastSeenAt` on refresh) was armed by nothing before;
+- an adapter transaction runs in `h.scoped` (`router.ts` `transaction`);
+- a remote write from another shard runs in `serveOp`'s own scope (D-77: `router.serve` → `serveOp` → `withKeys`);
+- the `userDeleted` cascade is a delivery, which arms itself (`deliver`, c5a2-9), and the alarm re-arms at its end.
 
-`shard-user-meta.test.ts` writes through each path and checks that H's alarm is due now and that running only the due alarms delivers the row. Two seeds are caught: the scope's end seeing nothing queued, and a delivery that arms nothing. No test reads workerd's alarm state (#372, #382 M2).
+The HTTP handler, `api()` and the import also open a directory scope around the whole request. The import only inserts users: the insert trigger queues nothing.
+
+`shard-user-meta.test.ts` writes through each path and checks that H's alarm is due now and that running only the due alarms delivers the row. The paths: HTTP, `api()`, a plugin's column, the adapter in a request, the adapter in the router's scope alone (the session lookup's scope; the Node harness has no `lookupSession`), a remote write, and a user delete in the router's scope alone. Three seeds are caught: the scope's end seeing nothing queued, a delivery that arms nothing, and a write outside a transaction run with no scope (`seeded: "unscoped-write"`, the code before review A m1). No test reads workerd's alarm state (#372, #382 M2).
 
 **The purge and the dedup** (condition 3). The strip rewrites each queued `userRow` in place (`UPDATE … SET msg`). Seqs, the queue's order, and the head's failure state are kept, so the strip opens no gap.
 - A batch read before the strip may still reach O with the user's fields. Its `userDeleted` follows on the same pair with a higher seq, and removes them.
@@ -2482,6 +2482,8 @@ No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` dele
 | c5a2-8 | Not in the note. | A user's id never changes: an update of it is refused. | `uver`, the refs and the copies are keyed by it. |
 | c5a2-9 | Not in the note. | `deliver` arms the receiving shard's alarm when it queued or applied something. | O's `refDel` reply and the 60 s rule of a row kept in flight are written by a delivery, and no request scope ends there. |
 | c5a2-10 (found by the walk) | §6.3 step 4: O keeps the newest row. | The commit trigger upserts the copy, taking the registration only when newer than a copy already there (c5a1 kept the copy). A registration's answer replaces a registration already there only when newer (two requests' answers can cross an update). | Both regressions were found by the order walk below, which runs both seeds and the two orders that found them. |
+| c5a2-12 (c2-19) | c2-19: a slice that adds a queue kind checks that every receiver knows it before sending it. | No version check: N > 1 is enabled only at a migration or a first deploy (the deploy-skew row of §17), so every Auth shard runs c5a1/c5a2 code before any `refDel`, `userDeleted` or `userRow` is sent. A Node test delivers each kind to every shard, and an unknown kind still throws at the receiver with its mark unmoved. | c6 inherits the rule for any kind it adds to a live N > 1 environment (review A on #392). |
+| c5a2-13 | D-c18, RC22: an id is never reused. | An operator path (an import with `forceAllowId`, a restored export) can write a deleted id again. The meta row is an upsert, so the re-insert continues from the tombstone's `uver` (never 1 again) and clears the tombstone: `refAdd` answers the user. Within 30 days no row numbered before the delete can win; after 30 days the meta row is gone, and so is every older row on every O (the `userDeleted` was delivered first on each pair). | The operator re-created the data on H; refusing it would make an import fail half-way (review A on #392). |
 | c5a2-11 (Q2) | §18: model R's no-move part moved into `packages/auth/test/move-model/`. | Copied whole (`model.ts`) with alignment 1 (c5a2-2) and one type annotation. Alignment 2 changes nothing in the model: its keep from `rq = 1` is the code's in-flight row (c5a2-1). One difference remains: after a crash the model's request is gone at once, while the code keeps its in-flight row for up to 60 s. The spike stays as it was for #327. | c5c (R17–R19) and #327 share the copy. |
 
 **c5c must check the model's app side against its code** (gotcha #379 B1). Model R's APP (profile sync, session events, the inbox, restores) is checked in CI only as the model's own logic: no app-side code exists before c5c. c5a2 checked O's side against `refs.ts` (the alignments above, and the walk running the code itself).
@@ -2493,18 +2495,21 @@ No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` dele
 - New on every Auth shard at N > 1: the tables `_ember_auth_user_meta` and `_ember_auth_ref_inflight`; the columns `uver` of `_ember_auth_member_users` and `_ember_auth_ref_pending`; the triggers `_ember_auth_refs_user_i`, `_ember_auth_refs_user_id` and `_ember_auth_refs_user_u`.
 
 **Tests.**
-- **Node `shard-user-meta.test.ts`** (32 tests; two shards, real Better Auth on Ember's adapter and router):
+- **Node `shard-user-meta.test.ts`** (39 tests; two shards, real Better Auth on Ember's adapter and router):
   - `uver` 1 at sign-up.
-  - Each write path bumps `uver` by 1, queues exactly the copy's columns, arms H's alarm due now, and converges O's copy: HTTP `/update-user`, `api()` `updateUser`, a plugin's column (`username`), the adapter in a request (`role`, no copy column), and a remote write from O.
+  - Each write path bumps `uver` by 1, queues exactly the copy's columns, arms H's alarm due now, and converges O's copy: HTTP `/update-user`, `api()` `updateUser`, a plugin's column (`username`), the adapter in a request (`role`, no copy column), the adapter in the router's scope alone (a session lookup's), and a remote write from O. A user delete in the router's scope alone is armed the same way.
   - The `refAdd` answer's shape.
   - H = O: the copy follows in the update's own transaction.
   - The delete.
   - An older `uver` and a duplicate delivery.
   - O's `refDel` reply, armed by the delivery.
-  - The registration in flight: a row kept and committed; a user deleted while a registration is in flight (no field left, `USER_NOT_FOUND`, the invitation pending); a crash cleared after 60 s on O's clock.
+  - The registration in flight: a row kept and committed; a user deleted while a registration is in flight (no field left, `USER_NOT_FOUND`, the invitation pending); a crash cleared after 60 s on O's clock, frozen at the mark and 1 ms past it (no real-time margin, review A m2).
   - The strip with O down, a batch in flight across the strip, and a strip that queues nothing keeping its row's armed due time (Mira r4898984252).
   - A delete on a shard whose refs are missing fails closed (Mira r4898984246).
-  - The meta tombstone stamped on H's skewed clock, kept just under 30 days and gone just over, with the same `refAdd` answer both times. A raw delete is stamped by the prune.
+  - c2-19: every Auth shard knows `refDel`, `userDeleted` and `userRow`; an unknown kind still throws at the receiver, its mark unmoved.
+  - The strip's plan: the trigger's own statement searches the queue by its index.
+  - A deleted user's id inserted again within 30 days continues from the tombstone's `uver`.
+  - The meta tombstone stamped on H's skewed clock, kept at 30 days exactly and gone 1 ms after on a frozen clock, with the same `refAdd` answer both times. A raw delete is stamped by the prune.
 - **`shard-refs.test.ts`:** c5a1's "LATER (#217 c5a2)" is now the behaviour test: a rename reaches O's copy through H's queue, armed by the update, and O serves it with no remote read.
 - **Node `shard-refs-feed-orders.test.ts`** (#389 F1; CI row `auth node walk`, `test:node:walk`): c5a1's walk (`shard-refs-walk.ts`, shared) with **P**, a profile update on H.
   - Checks after every step: O's newest row of U never goes back by `uver`, and nothing queued on H carries a deleted user's fields.
@@ -2513,6 +2518,7 @@ No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` dele
   - Each walk runs from an empty state and from O's mark of an earlier cycle: 138,611 complete orders each with the delete (74 prefixes, each split while over 6,000 orders) and 9,829 without (8 prefixes). The counts are pinned per prefix, and their sums are checked.
   - Two local walks run with U homed on O (Mira r4898984234): 275 orders with the delete and 60 without, from both states.
   - It found c5a2-10's two regressions. Their orders run by name, and each fails with its seed.
+  - A delivery applies the pair's whole queue at once, through `refs.apply` (not `receive`). So the walk does not cover one message of a pair applied with other steps between it and the next, a batch read before the strip and applied after it, or a redelivery. The last two are covered by Node tests only (`shard-user-meta.test.ts`: "a batch already in flight…" and "…a duplicate delivery…"). Review A on #392 re-ran the walk with one message per delivery: 10,074 complete orders per state without the delete and 179,211 with it, none failing.
   - The slowest test takes 2.3 s on the dev laptop; the file takes about 75 s.
 - **Workerd:**
   - `org-refs.test.ts` at N = 4: the member renames themself on H, the `userRow` is delivered through the queue's own barrier, and O alone (one `handle`) serves the new name from the copy.
@@ -2531,20 +2537,23 @@ No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` dele
   - no strip;
   - the delete's path not stamping the tombstone;
   - `afterDelete` skipping when the refs are missing (Mira r4898984246);
-  - a strip left with no arming (`noArming`, Mira r4898984252).
-- In the walk: a registration's answer replacing a newer one; the commit dropping a newer registration; no keep in flight; no strip; no bump; an answer without `uver`; the update trigger without its registration update (local walk, Mira r4898984234).
+  - a strip left with no arming (`noArming`, Mira r4898984252);
+  - a write outside a transaction run with no scope (`seeded: "unscoped-write"`, review A m1);
+  - an insert restarting the meta row at `uver` 1 (review A).
+- In the walk: a registration's answer replacing a newer one; the commit dropping a newer registration; no keep in flight; no strip; no bump; an answer without `uver`; the update trigger without its registration update (local walk, Mira r4898984234). Each is caught by the invariant it breaks, pinned per seed (review A nit 1).
 
-**Model R** (`packages/auth/test/move-model/`, in `test:model`, CI's `auth model` row, gated by the model, the checker and `refs.ts`). Laptop times, under the heavy lock:
+**Model R** (`packages/auth/test/move-model/`, in `test:model`, CI's `auth model` row, gated by the model, the checker and `refs.ts`). No outcome reads the wall clock: §18's 2 minutes per job is the row's timeout and split rule, and the times are logged. Laptop times, under the heavy lock:
 - R2 at `moves: 0`: 1,178 states, 0.14 s.
 - R3 at `moves: 0`: 5,547 states, 0.75 s.
 - `refadd-async`: caught by liveness, 5 steps.
 - `pending-add-drops-row`: caught by liveness, 8 steps.
 - `delete-without-tombstone` and `sync-without-version`, at their bounds with `moves: 0`: not caught (13 and 6 states). With one home, APP's profile sync travels one FIFO pair and cannot reorder. They are dropped from the CI row per §18 and stay in the spike for #327.
 
-**Size.** `packages/auth/src` against main: +193 / −44 (net +149), within the plan's ≈ 180:
-- `refs.ts` +144 / −32;
+**Size.** `packages/auth/src` against main: +207 / −49 (net +158), within the plan's ≈ 180:
+- `refs.ts` +146 / −32;
 - `adapter.ts` +26 / −8;
 - `reservations.ts` +19 / −4;
+- `router.ts` +12 / −5;
 - `worker.ts` +4.
 
 #### Mira on c5a2 (review 6313438502, head 4c87ca59)
@@ -2559,3 +2568,17 @@ No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` dele
 | r4898984259 | `apply` returns true on an UPDATE that changed nothing. | Intended: `true` means the kind was recognised (the harness and `deliver` throw on `false`), not that a row changed. An older or duplicate row is a recognised no-op. |
 | r4898984261 | `afterDelete` runs on deletes that matched nothing. | Kept: one index probe on the partial index `_ember_auth_user_meta_deleted`, for the user table only, inside the delete's transaction (it opens none). |
 | r4898984263 | `nodes` skips leaves. | Intended, now commented: a leaf is an order's start whose rest `explore` walks in full (and its count is pinned), so it has no split to check. |
+
+#### Review A on c5a2 (head 4c87ca59; B 0, M 0, m 2, nit 7)
+
+| Item | Finding | Answer |
+|---|---|---|
+| m1 | `Auth.lookupSession` runs Better Auth's session read in the router's scope alone: a hook there that writes the user queues a `userRow` that nothing arms (O stale up to the daily audit). | Fixed (c77df156), by construction: every adapter write outside a transaction runs in a reservation scope (`router.ts` `here`: the request's, or one of its own), whose end arms. Transactions were scoped already (`transaction` → `h.scoped`), and remote writes by `serveOp`. Tests: the adapter in the router's scope alone (an update, and a user delete) is armed due now and delivered by the due alarms alone. The Node harness has no `lookupSession`; this is its scope. Seed `unscoped-write` (the code before): the row is queued, not armed, and stays queued after the due alarms. Caught. The "Arming" paragraph above lists the rule instead of the paths. |
+| m2 | The in-flight crash test's 1 s margin against real time fails with a 1.1 s pause. | Fixed (a5fbbecc): the harness takes a frozen clock per shard (`clock.at`). The crash test checks the 60 s mark exactly (kept) and 1 ms past it (gone); the 30-day test the same at its mark. |
+| nit 1 | The walk's feed seeds assert only that some order fails. | Fixed (580a8a7e): each seed's first failing order must show the invariant it breaks, pinned per seed. |
+| nit 2 | `move-model.test.ts` asserts on wall-clock duration. | Fixed (c2e350ff): no assertion and no `timeLimitMs`; the state budget bounds each job, and the times are logged and reported. |
+| nit 3 | c2-19 not addressed for `userRow`. | Fixed (19ff4b19): c5a2-12 above, and a test. |
+| nit 4 | The strip scans the whole queue with `json_extract`. | Fixed (c1b24f8e): a partial expression index on the queue (`_ember_auth_refs_queued_rows`, `json_extract("msg", '$.u')` where `t` is `userRow`), so the strip is O(rows of U). A test reads the plan of the trigger's own statement. Without it the cost was bounded by the queue's size on H: every update of a referenced user adds one row per org shard while that shard is down. |
+| nit 5 | The "Arming" list names the import as a queueing path. | Fixed: the import only inserts users, and the insert trigger queues nothing (the paragraph above). |
+| nit 6 | A re-import of a deleted id within 30 days clears the tombstone. | Kept, and `uver` pinned monotonic across it (59635671): c5a2-13 above, with a test and a seed (an insert restarting at 1, caught). |
+| nit 7 | The walk applies a pair's whole queue at once. | Stated in the walk's entry above, with the reviewer's one-message re-run (10,074 / 179,211 orders per state, none failing) and the Node tests that cover the batch read before the strip and redelivery. |
