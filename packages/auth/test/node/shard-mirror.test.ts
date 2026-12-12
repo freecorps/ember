@@ -712,6 +712,30 @@ describe("D-96: one create-organization of a user at a time on its home, while t
     expect((await create(t, "c2")).status).toBe(200);
     expect(t.waits).toBe(0);
   });
+
+  it("behind a holder whose request throws, a waiter that times out and one whose wait throws, a third waiter gets the lock, then a fourth create waits for none (Mira r4901214541)", async () => {
+    const hooks = { organizationHooks: { beforeCreateOrganization: async (d: { organization: { slug?: string } }) => void (d.organization.slug === "c1" && (() => { throw new APIError("BAD_REQUEST", { message: "no" }); })()) } };
+    const t = await setup(withLimit(3, hooks));
+    let release!: () => void;
+    t.held = new Promise<void>((r) => (release = r));
+    // Each wait's deadline, in order (no clock): passed already; thrown; never.
+    const ends = [() => Promise.resolve(), () => Promise.reject(new Error("the wait threw")), () => new Promise<never>(() => {})];
+    t.c.deadline = (of) => (of === "lock" ? (t.waited(), ends[t.waits++]!()) : undefined);
+    let reached = next(t, "read");
+    const holder = create(t, "c1");
+    expect(await reached).toBe("read");
+    for (const slug of ["c2", "c3"]) expect((await create(t, slug)).status).toBe(503);
+    reached = Promise.race([next(t, "read"), next(t, "waited")]);
+    const third = create(t, "c4");
+    expect(await reached).toBe("waited");
+    expect(t.reads).toBe(1);
+    release();
+    // The holder's hook throws after its count; the third counts A (1 < 3) and creates.
+    expect([(await holder).status, (await third).status]).toEqual([400, 200]);
+    expect(t.reads).toBe(2);
+    expect((await create(t, "c5")).status).toBe(200);
+    expect([t.reads, t.waits]).toEqual([3, 3]);
+  });
 });
 
 /** O's rows as each user's home should mirror them once delivered: (home, user, org or team) → row and parent. */
