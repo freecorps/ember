@@ -29,6 +29,7 @@ import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
 import { createRefs, refsDDL, type Refs, type RefsRpc } from "../../src/shards/refs.ts";
+import { createMirror, mirrorDDL, type Mirror } from "../../src/shards/mirror.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
 import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router, type RouterHost } from "../../src/shards/router.ts";
@@ -163,6 +164,8 @@ export interface Shard {
   router: Router | null;
   /** The organization tier's references (§6.2–§6.3, #217 c5a1). */
   refs: Refs;
+  /** The membership mirror (§6.4, #217 c5b1). */
+  mirror: Mirror;
 }
 
 /** Options of the adapter's router in a cluster (#217 c3a). */
@@ -271,6 +274,10 @@ export async function cluster(
      * would before its constructor built them. `"throw"` is the worker's wiring (`#ref()`); `"skip"`, the seeded `?.`.
      */
     refsMissing?: "throw" | "skip";
+    /** No membership mirror (#217 c5b1): its tables, triggers and reads left out, as before it. */
+    noMirror?: boolean;
+    /** A seeded bug (#217 c5b1): a request's membership changes are not sent before it answers (the alarm sends them). */
+    noFlush?: boolean;
   } = {},
 ): Promise<Cluster> {
   const cfg = o.config ?? pluginsConfig();
@@ -438,8 +445,9 @@ export async function cluster(
 
   let probes = 0;
   /** The router the adapter runs its transactions through, each one re-run once (`forceRerun`). */
-  const forcing = (self: number, router: Router, force: boolean): Pick<Router, "wrap" | "transaction"> => ({
+  const forcing = (self: number, router: Router, force: boolean): Pick<Router, "wrap" | "transaction" | "joining"> => ({
     wrap: router.wrap,
+    joining: router.joining,
     transaction: (go) => {
       const rec: TxRecord = { shard: self, runs: 0 };
       c.transactions.push(rec);
@@ -462,6 +470,7 @@ export async function cluster(
     let pin: Router["pin"] | undefined;
     let registerOf: Router["refAdd"] | undefined;
     let refs: Refs | undefined;
+    let mirror: Mirror | undefined;
     let writeFirst: () => boolean = () => false;
     const placement = createPlacement({
       n,
@@ -488,6 +497,7 @@ export async function cluster(
             await refs!.register(userId);
           },
           refs: { registered: (u) => refs!.registered(u), registerHere: (u) => refs!.registerHere(u), copied: (ids) => refs!.copied(ids) },
+          ...(o.noMirror ? {} : { mirror: { rows: (kind: "m" | "t", u: string) => mirror!.rows(kind, u) } }),
           // D-77: off when asked, else from the hooks, the plugins' included, as the Auth DO decides (`worker.ts`).
           writeFirst: ro.writeFirst === false ? false : () => writeFirst(),
           ...(ro.seeded ? { seeded: ro.seeded } : {}),
@@ -543,15 +553,17 @@ export async function cluster(
       },
       genericDuplicates: false,
       ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
-      apply: (msg) => refs!.apply(msg),
+      apply: (msg) => refs!.apply(msg) || mirror!.apply(msg),
       prune: (now) => refs!.prune(now),
       nextPrune: () => refs!.nextPrune(),
+      ...(o.noFlush ? {} : { flushTargets: (since: number) => mirror!.flushTargets(since) }),
     });
     refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs });
+    mirror = createMirror({ sql: store.sql, specs });
     if (!prior) {
       migrate(store.sql, options, o.withReferences === false ? { withReferences: false } : { shards: true });
       store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
-      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self)].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
+      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self), ...(o.noMirror ? [] : mirrorDDL(options, self))].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
       // With a profile-sync hook: the user journal's triggers, as the Auth DO's boot installs them.
       if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
     }
@@ -560,7 +572,7 @@ export async function cluster(
     if (router && !ro?.eagerSends) deferSends(options);
     if (router) writeFirst = watchAccountCreateHooks(options);
     auth = betterAuth(options);
-    return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir, refs: refs! });
+    return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir, refs: refs!, mirror: mirror! });
   }
 
   for (let i = 0; i < n; i++) c.shards.push(await build(i));

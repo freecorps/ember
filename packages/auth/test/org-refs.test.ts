@@ -7,6 +7,7 @@
  * - get-full-organization on O lists the member homed on H from the copy: no read of H's user table;
  * - the member renames themself on H: H's `userRow` (its queue to O) updates the copy, and O serves the new name alone
  *   (#217 c5a2);
+ * - the member's list on H comes from H's membership mirror, H alone (#217 c5b1);
  * - the member deletes their account on H: H's `userDeleted` (its queue to O) removes the member row and the copy on O.
  */
 import { env, runInDurableObject } from "cloudflare:test";
@@ -64,6 +65,16 @@ describe("c5a1 and c5a2 at N = 4 (§6.2–§6.3)", () => {
     expect(await sql(O, `SELECT "organizationId" FROM "member" WHERE "userId" = ?`, invitee.id)).toEqual([{ organizationId: org.json.id }]);
     expect(await sql(O, `SELECT "home" FROM "_ember_auth_member_users" WHERE "id" = ?`, invitee.id)).toEqual([{ home: H }]);
     expect(await sql(H, `SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, invitee.id)).toEqual([{ shard: O, live: 1 }]);
+
+    // #217 c5b1 (§6.4): the invitee's next request on H lists the org from H's mirror, H alone. (That the accept's flush
+    // delivered it before answering, with no alarm, is pinned in Node, `shard-mirror.test.ts`: workerd fires a due alarm
+    // by itself.)
+    expect(await sql(H, `SELECT "orgId", json_extract("member", '$.role') AS role FROM "_ember_auth_memberships" WHERE "userId" = ?`, invitee.id)).toEqual([{ orgId: org.json.id, role: "member" }]);
+    SHARDS_RPCS.length = 0;
+    const mine = await req("/organization/list", invitee.token);
+    expect(mine.status, mine.text).toBe(200);
+    expect((mine.json as Array<{ id: string; name: string }>).map((o) => [o.id, o.name])).toEqual([[org.json.id, "Refs"]]);
+    expect(rpcs()).toEqual([`handle@${H}`]);
 
     // get-full-organization by the owner (homed on O): O alone serves it, the member homed on H from the copy.
     SHARDS_RPCS.length = 0;
