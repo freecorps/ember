@@ -9,7 +9,7 @@
  * background feed refresh runs, so the counts are the request's own.
  */
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { REFRESH_HEADER } from "../src/refresh/issue.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { ORIGIN, rnd, worker } from "./helpers.ts";
@@ -74,6 +74,9 @@ const pair = (setCookie: string) => setCookie.split(";")[0]!;
 const cookieNamed = (cookies: string[], name: string) => cookies.map(pair).find((c) => c.startsWith(`${name}=`)) ?? null;
 
 describe("Worker refresh and Better Auth's disabledPaths (#358)", () => {
+  // The feed's clock, the object's and its Workers', frozen: no snapshot ages past A and no A/2 pacing window ends
+  // between two requests of a test, whatever the machine's load (#330).
+  beforeEach(() => void (feedSwitch.clock = Date.now()));
   afterEach(() => void Object.assign(feedSwitch, feedDefaults));
 
   it("bearer, cookie and colo grants to a disabled /token: Better Auth's 404, one DO call, no mint (full and lazy)", async () => {

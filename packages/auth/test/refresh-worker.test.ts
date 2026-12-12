@@ -5,14 +5,13 @@
  * (D-b8). `feedMaxAge` 2 s: A = 2 s, S = 1 s, B = 3 s.
  */
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ORIGIN, rnd, worker } from "./helpers.ts";
 import { feedDefaults, feedSwitch, feedWorkerOf } from "./worker.ts";
 
 const B = 3_000;
 const JWT = /^[\w-]+\.[\w-]+\.[\w-]+$/;
 const GRANT = /^eg1\./;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 type Route = "feed-worker" | "feed-worker-lazy";
 const call = (name: string, route: Route, path: string, o: { session?: string; grant?: string; body?: unknown } = {}) =>
@@ -56,6 +55,8 @@ async function refresh(name: string, route: Route, session: string, grant: strin
 }
 
 describe("Worker refresh against a real Auth DO (#217 b5)", () => {
+  // The feed's clock, the object's and its Workers', frozen: a snapshot ages only when a test moves it (#330).
+  beforeEach(() => void (feedSwitch.clock = Date.now()));
   afterEach(() => void Object.assign(feedSwitch, feedDefaults));
 
   it("emberAuthLazy ≡ emberAuth: one path, the same answers and counters; the lazy Worker never loads Better Auth", async () => {
@@ -94,8 +95,9 @@ describe("Worker refresh against a real Auth DO (#217 b5)", () => {
     if (early.minted) expect(early).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: true, reason: null });
     else expect(early).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: null, minted: false, reason: "do-disabled" });
     expect(await w.full.verify(early.jwt!)).toMatchObject({ subject: expect.any(String) });
-    // B after that boot (within B the Worker may still mint on a snapshot from before it: D-b8 bounds it, no more).
-    await sleep(B + 50);
+    // B after that boot on the feed's clock (within B the Worker may still mint on a snapshot from before it: D-b8
+    // bounds it, no more).
+    feedSwitch.clock! += B + 50;
     const minted = w.full.workerStats().refreshes;
     for (let i = 0; i < 3; i++) {
       const r = await refresh(name, "feed-worker", session, grant);

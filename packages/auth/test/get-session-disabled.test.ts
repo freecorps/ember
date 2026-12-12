@@ -11,7 +11,7 @@
  * the DO with a grant older than its reconfirmAfter is a renewal, counted in the reconfirmation rate (D-b22).
  */
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AuthRpc } from "../src/worker.ts";
 import { ORIGIN, rnd, worker } from "./helpers.ts";
 import { feedDefaults, feedSwitch, feedWorkerOf } from "./worker.ts";
@@ -59,10 +59,15 @@ const reboot = async (name: string) => {
   await runInDurableObject(stub, (_i, state) => state.storage.sql.exec("SELECT 1").toArray());
 };
 const cvOf = async (name: string) => (await stubOf(name).authStatus()).claimsVersion?.cv;
-/** Past A (2 s): the isolate's next request refreshes its snapshot, so it sees the DO's new claims version. */
-const pastA = () => new Promise((r) => setTimeout(r, 2_200));
+/**
+ * Past A (2 s) on the feed's clock, the object's and its Workers' (frozen by `beforeEach`): the isolate's snapshot is
+ * older than A, so its next request refreshes it, waiting until the DO answers, and sees the DO's new claims version.
+ * The test moves the clock: no sleep, and no load can make the snapshot older or the refresh miss a wait (#330).
+ */
+const pastA = () => void (feedSwitch.clock! += 2_200);
 
 describe("/get-session disabled by a plugin's init (#217 Q12, #358)", () => {
+  beforeEach(() => void (feedSwitch.clock = Date.now()));
   afterEach(() => void Object.assign(feedSwitch, feedDefaults));
 
   it("control: without the plugin, the Worker serves /get-session from the grant", async () => {
@@ -111,7 +116,7 @@ describe("/get-session disabled by a plugin's init (#217 Q12, #358)", () => {
     const status = await stubOf(name).authStatus();
     expect(status.claimsVersion).toEqual(offRecord);
     expect(status.getSession).toEqual({ on: false, why: expect.stringMatching(/disabledPaths|output schema/) });
-    await pastA();
+    pastA();
     const own = await call(name, "feed", "/get-session", { session });
     const ownBody = await own.text();
     expect(own.status).toBe(404);
@@ -130,7 +135,7 @@ describe("/get-session disabled by a plugin's init (#217 Q12, #358)", () => {
     const reOn = await stubOf(name).authStatus();
     expect(reOn.claimsVersion).toMatchObject({ cv: `${cvOn}.1`, cvW: 0, cv2: cvOn });
     expect(reOn.getSession).toEqual({ on: true });
-    await pastA();
+    pastA();
     const again = w.full.workerStats();
     const back = await call(name, "feed-worker", "/get-session", { session, grant });
     expect(back.status).toBe(200);
@@ -152,7 +157,7 @@ describe("/get-session disabled by a plugin's init (#217 Q12, #358)", () => {
     Object.assign(feedSwitch, { claimsVersion: 1, claimsRollout: 0 });
     await reboot(name);
     expect((await stubOf(name).authStatus()).reconfirmRate).toBe(0);
-    await pastA();
+    pastA();
     const before = w.full.workerStats();
     const r = await call(name, "feed-worker", "/get-session", { session, grant });
     expect(r.status).toBe(200);

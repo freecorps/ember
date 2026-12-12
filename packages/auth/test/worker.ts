@@ -81,6 +81,12 @@ export const publicFlagAuth = emberAuth(
 export const PublicFlagAuth = publicFlagAuth.Auth;
 
 /**
+ * The Worker's refresh paths in these tests wait on their fetches until those settle, and never take a running one as
+ * lost: a cold read never races the machine's load, and a slow feed read never makes a second one start (#330).
+ */
+const SETTLED_REFRESH_WAITS = { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1, stuckMs: 2 ** 31 - 1 };
+
+/**
  * The feed (#217 b2), in its own Auth DO (`AUTH_FEED`, requests with `x-auth: feed` and the object's name in
  * `x-feed-name`): every boot reads its settings from `feedSwitch` (`withInternalRefreshForTests` getters), so a test
  * changes the mode, the claims version, `ignoreColumns`, the config (a new session column) or the clock between two boots
@@ -102,6 +108,11 @@ export const feedSwitch = {
   rebuild: false,
   /** Added to `Date.now()` for the feed's clock (prune, safe point). */
   offset: 0,
+  /**
+   * The feed's clock frozen at this time when set (`feedNow`): the object's and its Workers' (`feedWorkerOf`). A test
+   * moves it past A instead of sleeping, so a snapshot's age is the test's decision, never its machine's load (#330).
+   */
+  clock: undefined as number | undefined,
   beforeKeyPage: undefined as (() => Promise<void>) | undefined,
   /** b3: the config variant of the next object a test creates (`updateAge: 0`, `deferSessionRefresh`, api keys). */
   variant: undefined as Variant | undefined,
@@ -121,6 +132,8 @@ export const feedSwitch = {
   beforeHold: undefined as (() => Promise<void>) | undefined,
 };
 export const feedDefaults = { ...feedSwitch };
+/** The feed's clock: `feedSwitch.clock` when set, else `Date.now()` + `feedSwitch.offset`. */
+export const feedNow = () => feedSwitch.clock ?? Date.now() + feedSwitch.offset;
 const feedFlag: InternalRefreshForTests = {
   get on() {
     return feedSwitch.on;
@@ -143,7 +156,7 @@ const feedFlag: InternalRefreshForTests = {
   get getSession() {
     return feedSwitch.getSession;
   },
-  now: () => Date.now() + feedSwitch.offset,
+  now: feedNow,
   beforeKeyPage: () => feedSwitch.beforeKeyPage?.(),
 };
 /**
@@ -304,6 +317,14 @@ const pluginWorkerFeedConfig = withDisablingPlugin(workerFeedConfig);
 const unreadableWorkerFeedConfig = defineAuth((e) => ({ ...resolveAuthConfig(workerFeedConfig, e as Record<string, unknown>), disabledPaths: 42 as unknown as string[] }));
 const feedWorkers = new Map<string, { full: EmberAuth; lazy: EmberAuthLazy }>();
 /**
+ * Test knobs of the Worker refresh paths (the internal `testShards` flag at N = 1, where nothing else of it applies):
+ * they wait on their fetches until those settle and never take a running one as lost, so a slow DO answer never turns
+ * a decision into a fallback on a loaded machine; and they read the feed's clock (`feedNow`), the one the object's
+ * pages are timed on, so a test moves a snapshot's age itself (#330). A test that wants production's waits builds its
+ * own Worker without them.
+ */
+const FEED_WORKER_KNOBS = { shards: 1, refreshWaits: SETTLED_REFRESH_WAITS, refreshNow: feedNow };
+/**
  * #358: `disabled`: the Workers of a config whose `disabledPaths` lists `DISABLED_PATHS`; `plugin`: of a config whose
  * plugin's `init` adds `/token` (the static settings cannot see it); `turnstile`: with `auth.turnstile` on (no secret
  * bound: a gated path answers the gate's 500 without a network call); `unreadable`: of a config whose `disabledPaths`
@@ -314,7 +335,7 @@ export function feedWorkerOf(name: string, o: { disabled?: boolean; plugin?: boo
   let w = feedWorkers.get(key);
   if (!w) {
     const cfg = o.unreadable ? unreadableWorkerFeedConfig : o.plugin ? pluginWorkerFeedConfig : o.disabled ? disabledWorkerFeedConfig : workerFeedConfig;
-    const base = { project: "acme", binding: "AUTH_FEED", instance: name, strictHashing: true, ...(o.turnstile ? { turnstile: true as const } : {}) };
+    const base = withTestShards({ project: "acme", binding: "AUTH_FEED", instance: name, strictHashing: true, ...(o.turnstile ? { turnstile: true as const } : {}) }, FEED_WORKER_KNOBS);
     const known = staticSettingsOfResolved(resolveAuthConfig(cfg, env as unknown as Record<string, unknown>));
     w = {
       full: emberAuth(cfg, withInternalRefreshForTests(base, feedFlag)),
@@ -490,17 +511,12 @@ export const SHARDS_REFRESH_RPCS: Array<[shard: number, method: string]> = [];
 export const SHARDS_REFRESH_REMOTES: Array<{ to: number; op: string; reset: string | null }> = [];
 /** Shards whose answer to a write that carries a token is lost after the write commits (review A m2). */
 export const SHARDS_REFRESH_LOSE = new Set<number>();
-/**
- * The Worker's refresh paths wait on their fetches until those settle, and never take a running one as lost: a cold read
- * never races the machine's load, and a slow feed read never makes a second one start.
- */
-const SHARDS_REFRESH_WAITS = { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1, stuckMs: 2 ** 31 - 1 };
 const shardsRefreshFlag = {
   shards: 4,
   placeKey: SHARDS_REFRESH_PLACE_KEY,
   locationHint: "weur",
   observeRpc: (shard: number, method: string) => void SHARDS_REFRESH_RPCS.push([shard, method]),
-  refreshWaits: SHARDS_REFRESH_WAITS,
+  refreshWaits: SETTLED_REFRESH_WAITS,
 };
 const touch = {
   id: "test-touch",
@@ -546,7 +562,7 @@ export function shardsRefreshPaths(isolate?: string) {
     issuer: (e) => staticIssuer({ env: e, config: shardsRefreshAuth.staticSettings }),
     secret: (e) => secretOf({}, e),
     stub: (e, k) => authStub<AuthRpc>(e, "AUTH_SHARDS_REFRESH", "auth", { shard: k, observe: (m) => shardsRefreshFlag.observeRpc(k, m) }),
-    waits: SHARDS_REFRESH_WAITS,
+    waits: SETTLED_REFRESH_WAITS,
   });
 }
 export const shardsRefreshLazy = emberAuthLazy(
