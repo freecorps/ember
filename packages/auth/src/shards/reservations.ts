@@ -273,8 +273,8 @@ export function createDirectory(h: DirectoryHost) {
     /**
      * Runs `fn` (one request) in a reservation scope: the remote keys of `wanted` are reserved first, outside any
      * transaction; when `fn` ends, by an answer or a throw, every grant no commit used is fenced and cancelled, and
-     * (`flush`: only a request's own scope opts in, the HTTP request or the API call) the membership mirror's pairs it
-     * queued to are sent. A scope of its own (a write served for another shard, an import) never flushes.
+     * (`flush`: true in a request's own scope, the HTTP request or the API call; shard k's index for a write served for
+     * k, that pair only) the membership mirror's pairs it queued to are sent. Any other scope (an import) never flushes.
      */
     async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>, flush: boolean | number = false): Promise<R> {
       const s: Scope = { sent: new Map(), got: new Map(), disputes: [], pending: new Set(), queued: queueSeq(), flush, own: [] };
