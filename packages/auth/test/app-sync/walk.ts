@@ -249,6 +249,8 @@ export async function world(seed: Seed, o: WalkOptions) {
     } catch (e) {
       counts.failed++;
       a.tx(() => inboxFailed(a.driver, row, e instanceof Error ? e.message : String(e), now, () => DELAY));
+      // A failed apply keeps its row, its attempt counted: nothing of it committed.
+      if (!a.peek(`SELECT 1 AS x FROM "_ember_auth_inbox" WHERE "source" = ? AND "pseq" = ? AND "attempts" = ?`, row.source, row.pseq, row.attempts + 1).length) violations.push(`I7: a failed apply at ${t} lost ${row.args.user.id}'s row ${row.source}:${row.pseq} or its attempt`);
     }
   };
   const applying = new Set<string>();
@@ -275,7 +277,8 @@ export async function world(seed: Seed, o: WalkOptions) {
     const a = apps[t]!;
     if (seed.splitRecord) {
       // Seeded: the mark first, in a transaction of its own, then a crash before the rows.
-      const max = Math.max(0, ...rows.map((r) => r.pseq));
+      const held = Number(a.peek(`SELECT "pseq" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source)[0]?.pseq ?? 0);
+      const max = Math.max(held, ...rows.map((r) => r.pseq));
       a.tx(() => a.sql.exec(`INSERT INTO "_ember_auth_inbox_hw" ("source", "pseq") VALUES (?, ?) ON CONFLICT ("source") DO UPDATE SET "pseq" = MAX("pseq", excluded."pseq")`, source, max));
       return max;
     }
@@ -382,8 +385,11 @@ export async function world(seed: Seed, o: WalkOptions) {
         applying.add(t);
         let yielded = false;
         spawn(async () => {
-          await applyPass(t, () => (yielded = true));
-          applying.delete(t);
+          try {
+            await applyPass(t, () => (yielded = true));
+          } finally {
+            applying.delete(t);
+          }
         });
         await settle();
         // I6': a turn that ran to its end (no reconcile in between) left no due row of a user that is not failing.

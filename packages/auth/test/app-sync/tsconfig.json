@@ -4,7 +4,7 @@
     "outDir": "../../.tsbuild/app-sync",
     "rootDir": "../../..",
     "lib": ["ES2023"],
-    "types": ["@cloudflare/workers-types", "node"]
+    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types", "node"]
   },
   // #217 c5c: these tests run the runtime's profile-sync modules (pure SQL) next to the Auth shard's own code; a
   // reference to the runtime would be a cycle (the runtime references this package).
