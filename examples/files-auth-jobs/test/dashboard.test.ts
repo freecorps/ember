@@ -278,7 +278,10 @@ describe("dashboard → runtime (workerd)", () => {
     const users = await read<{ users: Array<{ id: string; email: string }>; total: number }>(`/api/users?${q}&q=${encodeURIComponent(email.slice(0, 12).toUpperCase())}`);
     const user = users.body.users.find((u) => u.email === email)!;
     expect(user).toBeTruthy();
-    expect(JSON.stringify(users.body)).not.toMatch(/password|hash/i);
+    // No credential anywhere: every value but the random ids, which can spell "hash" (#330), every key, and the plaintext.
+    expect(JSON.stringify(users.body, (k, v: unknown) => (k === "id" || /Id$/.test(k) ? undefined : v))).not.toMatch(/password|hash/i);
+    expect(keysOf(users.body).filter((k) => /password|hash/i.test(k))).toEqual([]);
+    expect(JSON.stringify(users.body)).not.toContain("correct horse battery staple");
     const sessions = await read<{ sessions: Array<Record<string, unknown>> }>(`/api/users/sessions?${q}&user=${user.id}`);
     expect(sessions.body.sessions).toHaveLength(1);
     expect(sessions.body.sessions[0]).not.toHaveProperty("token");
@@ -457,3 +460,10 @@ describe("dashboard → runtime (workerd)", () => {
     expect((gone.body as unknown as { value: unknown }).value).toEqual({ queued: [], refused: [{ id, reason: "not_found" }], graceMs: 0 });
   });
 });
+
+/** Every object key in `value`, at any depth. */
+function keysOf(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap(keysOf);
+  if (value && typeof value === "object") return Object.entries(value).flatMap(([k, v]) => [k, ...keysOf(v)]);
+  return [];
+}
