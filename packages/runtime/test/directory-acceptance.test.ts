@@ -94,7 +94,10 @@ async function pool<T>(items: readonly T[], fn: (x: T) => Promise<unknown>): Pro
  */
 const dirCalls: string[] = [];
 const dirAlarms: string[] = [];
-/** The `_dir.reassert` points (a wake's re-assertion, D-87): `<bucket> <root RPCs in its own scope (double13)>`. */
+/**
+ * The `_dir.reassert` points (a wake's re-assertion, D-87): `<bucket> <root RPCs in its own scope (double13)>`, then
+ * the error code when the point is an error (a refused or failed re-assertion).
+ */
 const reasserts: string[] = [];
 type Point = { blobs?: (string | null)[]; doubles?: number[] };
 const sink = {
@@ -102,7 +105,7 @@ const sink = {
     if (p?.blobs?.[4] !== "directory") return;
     const fn = String(p.blobs[3]).slice("_dir.".length);
     (fn === "alarm" ? dirAlarms : dirCalls).push(`${p.blobs[7]} ${fn}`);
-    if (fn === "reassert") reasserts.push(`${p.blobs[7]} ${p.doubles?.[12]}`);
+    if (fn === "reassert") reasserts.push(`${p.blobs[7]} ${p.doubles?.[12]}${p.blobs[5] === "ok" ? "" : ` ${p.blobs[6]}`}`);
   },
 };
 const tally = (xs: readonly string[]) => Object.fromEntries([...new Set(xs)].sort().map((x) => [x, xs.filter((y) => y === x).length]));
@@ -119,16 +122,24 @@ async function measure(fn: () => Promise<void>): Promise<{ global: number; syste
   return { global: d("global"), system: d("system"), auth: d("auth"), root: d("root"), singletonCalls: singletonCallsBetween(before, after), dir: [...dirCalls] };
 }
 
+/** The buckets a window's directory points name (`_dir:<b> <rpc>`), the root's left out: those a call reached in it. */
+function servedBuckets(dir: readonly string[]): number[] {
+  return [...new Set(dir.filter((x) => !x.startsWith("_dir:root ")).map((x) => Number(x.slice("_dir:".length, x.indexOf(" ")))))].sort((x, y) => x - y);
+}
+
 /**
- * The singleton counts since `t0`, once the boot work of every bucket that served a call in the window (`dir`: its
- * directory points, `_dir:<b> <rpc>`) has settled: its boot's re-assertion awaited. Only those: a bucket no call reached
- * in the window started no work in it, and awaiting it could boot it after an idle eviction, a wake (and its
- * re-assertion, D-87) the harness itself would make inside the window (what CI on 732d151 counted: 32 root RPCs in the
- * second round, no bucket called, each idled out and woken by the settle).
+ * Inside a window, after its calls: every bucket a call reached in it (`dir`) has its boot's re-assertion awaited, so
+ * none of the window's background work ends after it closes. Only those: a bucket no call reached started no work in
+ * it. Awaiting one boots it again if it idled out since its last call: that wake re-asserts (D-87) inside the window,
+ * recorded in its `_dir.reassert` point (`reasserts`) and counted with the window's own (criterion 1 accounts for
+ * every one; what CI on 732d151 met was a settle after the window, waking 32 idle buckets no call had reached).
  */
-async function settledSince(t0: ReturnType<typeof singletonTotals>, dir: readonly string[]): Promise<{ global: number; system: number; auth: number; root: number }> {
-  const served = new Set(dir.filter((x) => !x.startsWith("_dir:root ")).map((x) => Number(x.slice("_dir:".length, x.indexOf(" ")))));
-  for (const b of [...served].sort((x, y) => x - y)) await awake(b);
+async function settle(dir: readonly string[]): Promise<void> {
+  for (const b of servedBuckets(dir)) await awake(b);
+}
+
+/** The singleton counts since `t0` (every window between has settled its own work: `settle`). */
+function countsSince(t0: ReturnType<typeof singletonTotals>): { global: number; system: number; auth: number; root: number } {
   const t1 = singletonTotals();
   const d = (k: "global" | "system" | "auth" | "root") => (t1.counts[k] ?? 0) - (t0.counts[k] ?? 0);
   return { global: d("global"), system: d("system"), auth: d("auth"), root: d("root") };
@@ -189,34 +200,46 @@ const sizes = { bucketBytes: [] as number[], rows: [] as number[] };
 
 describe("criterion 1: booting 10,000 shards makes 0 RPCs to global:main and spreads them across every bucket", () => {
   it("10,000 first commits (half .e2ee()): global 0; root = one dirOccupy per occupied (kind, bucket); one dirRegister each, no separate report; a second boot round makes none", { timeout: 600_000 }, async ({ task }) => {
-    const totals = { global: 0, system: 0, auth: 0, root: 0, singletonCalls: [] as string[], dir: [] as string[] };
-    // One window around the whole loop too (counts only: the call ring would overflow), closed after a settle, so a
-    // singleton call made in background work that ends between two batch windows (during an eviction pass) is counted
-    // (review A on #390, A-m1).
+    const totals = { global: 0, system: 0, auth: 0, root: 0, singletonCalls: [] as string[], dir: [] as string[], wakes: [] as string[] };
+    // One window around the whole loop too (counts only: the call ring would overflow), so a singleton call made in
+    // background work that ends between two batch windows (during an eviction pass) is counted (review A on #390,
+    // A-m1). Each batch window settles its own buckets before it closes (`settle`): no gap is left for its work.
     const whole0 = singletonTotals();
     for (let i = 0; i < SHARDS; i += BATCH) {
       const batch = names.slice(i, i + BATCH);
-      const m = await measure(() => pool(batch, write));
+      const m = await measure(async () => {
+        await pool(batch, write);
+        await settle(dirCalls);
+      });
       for (const k of ["global", "system", "auth", "root"] as const) totals[k] += m[k];
       totals.singletonCalls.push(...m.singletonCalls);
       totals.dir.push(...m.dir);
+      totals.wakes.push(...reasserts); // this window's: every re-assertion it started ended in it (`settle`)
       await pool(batch, (s) => evictDurableObject(byName(s)));
     }
-    const whole = await settledSince(whole0, totals.dir);
+    const whole = countsSince(whole0);
+    // The wakes (D-87, allowlisted as `bucketWake`): a bucket that idled out between two of its calls (or before its
+    // settle) boots again holding pairs and re-asserts them, one root.dirOccupy in its own scope, recorded by its
+    // `_dir.reassert` point. Whether one happens is the host's eviction timing, never the shards' work, so none is
+    // assumed: each is counted exactly (accepted, one root RPC) and kept apart from the first contacts below.
+    expect(totals.wakes.filter((x) => !/^_dir:\d+ 1$/.test(x))).toEqual([]);
+    const wakes = totals.wakes.length;
+    measured(task, `criterion 1: ${wakes} bucket wakes (re-assertions, D-87) during the run`);
     // 0 RPCs to global:main, from shards, buckets and the root, the root's own first boot included (decided `new`
     // from `born` and the registry, never by asking global:main): summed over the batch windows, and in the one window.
     expect({ global: totals.global, system: totals.system, auth: totals.auth }).toEqual({ global: 0, system: 0, auth: 0 });
-    expect(whole).toEqual({ global: 0, system: 0, auth: 0, root: 2 * N });
-    // The root: only first contacts. A bucket boots once here (every batch reaches every bucket, so none idles out)
-    // and holds no pair at its boot, so it re-asserts nothing (directory.ts `reassert`): every dirOccupy is a
-    // (namespace, group, bucket)'s first contact, and the root's occupancy rows are exactly those. 2 kinds × 32 buckets.
+    expect(whole).toEqual({ global: 0, system: 0, auth: 0, root: 2 * N + wakes });
+    // The root: first contacts, and the wakes' re-assertions. A bucket's first boot holds no pair, so it re-asserts
+    // nothing (directory.ts `reassert`): every other dirOccupy is a (namespace, group, bucket)'s first contact, one
+    // each, and the root's occupancy rows are exactly those. 2 kinds × 32 buckets.
     const occupied = new Set(names.map((s) => `${s.split(":")[0]}/${bucketOf(s, N)}`));
     expect(occupied.size).toBe(2 * N);
-    expect(totals.singletonCalls).toEqual(Array.from({ length: occupied.size }, () => "root.dirOccupy"));
-    expect(totals.root).toBe(occupied.size);
+    expect(totals.singletonCalls).toEqual(Array.from({ length: occupied.size + wakes }, () => "root.dirOccupy"));
+    expect(totals.root).toBe(occupied.size + wakes);
     expect(await runInDurableObject(root(), (_i: Shard, s) => Number(s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_dir_occupancy").one().n))).toBe(occupied.size);
-    // Directory RPCs as served: 10,000 registrations (each carries its first report), the root's 64 first contacts.
-    expect(byRpc(totals.dir)).toEqual({ "_dir:root dirOccupy": occupied.size, "bucket dirRegister": SHARDS });
+    // Directory RPCs as served: 10,000 registrations (each carries its first report), the root's 64 first contacts,
+    // and each wake's re-assertion (its point, and the dirOccupy the root served for it).
+    expect(byRpc(totals.dir)).toEqual({ "_dir:root dirOccupy": occupied.size + wakes, "bucket dirRegister": SHARDS, ...(wakes ? { "bucket reassert": wakes } : {}) });
     // The spread: each bucket served the registrations of exactly the names that hash to it, and holds them.
     const want = new Array<number>(N).fill(0);
     for (const s of names) want[bucketOf(s, N)]!++;
@@ -260,11 +283,11 @@ describe("criterion 1: booting 10,000 shards makes 0 RPCs to global:main and spr
       await pool(batch, (s) => evictDurableObject(byName(s)));
     }
     expect(again).toEqual({ global: 0, root: 0, calls: [], dir: [] });
-    // No bucket served a call in the second round (`dir: []` above), so there is nothing of theirs to settle. Their idle
-    // eviction during that round (what CI on 732d151 met under load) is made explicit, so the window never depends on
-    // timing: a settle that woke them would count 32 re-assertions (one per bucket wake, D-87), none of the round's.
+    // No bucket served a call in the second round (`dir: []` above), so none had work to settle and none woke: the
+    // round's one window counts nothing either. Their idle eviction during that round (what CI on 732d151 met under
+    // load) is made explicit, so the count never depends on whether it happened.
     await pool(Array.from({ length: N }, (_, b) => b), (b) => evicted(bucket(b)));
-    expect(await settledSince(again0, again.dir)).toEqual({ global: 0, system: 0, auth: 0, root: 0 });
+    expect(countsSince(again0)).toEqual({ global: 0, system: 0, auth: 0, root: 0 });
   });
 });
 
