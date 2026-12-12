@@ -310,7 +310,7 @@ describe("DDL (§2.1, §18 c1 row)", () => {
       // c5a1's triggers and indexes, by name, per table of §6.2 this config has (review A F4), each naming this shard.
       const present = orgUser.filter((t) => off.some((r) => r.type === "table" && r.name === t));
       expect(present.length).toBeGreaterThan(2);
-      expect(shard.filter((r) => r.type === "index" && refs(r)).map((r) => r.name).sort()).toEqual(["_ember_auth_refs_dead", "_ember_auth_user_meta_deleted", ...present.map((t) => `_ember_auth_refs_${t}_user`)].sort());
+      expect(shard.filter((r) => r.type === "index" && refs(r)).map((r) => r.name).sort()).toEqual(["_ember_auth_refs_dead", "_ember_auth_refs_queued_rows", "_ember_auth_user_meta_deleted", ...present.map((t) => `_ember_auth_refs_${t}_user`)].sort());
       expect(shard.filter((r) => r.type === "trigger" && refs(r)).map((r) => r.name).sort()).toEqual(
         ["_ember_auth_refs_user_d", "_ember_auth_refs_user_i", "_ember_auth_refs_user_id", "_ember_auth_refs_user_u", ...present.flatMap((t) => [...["c", "d", "i", "u"].map((x) => `_ember_auth_refs_${t}_${x}`), `${t}__ember_user_cascade`])].sort(),
       );

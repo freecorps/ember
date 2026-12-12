@@ -401,6 +401,15 @@ describe("c5a2: the registration in flight (§6.3 step 2)", () => {
 });
 
 describe("c5a2: the delete strips the queued rows (privacy)", () => {
+  it("the strip finds a user's queued rows by its index, not by a scan of the queue", async () => {
+    const w = await world();
+    // The trigger's own statement, as SQLite stores it, with OLD's id bound.
+    const trigger = String(peek(w.c, H, `SELECT "sql" FROM sqlite_master WHERE "name" = '_ember_auth_refs_user_d'`)[0]!.sql);
+    const strip = trigger.match(/UPDATE "_ember_auth_queue" SET [^;]*/)![0].replaceAll(`OLD."id"`, "?");
+    const plan = peek(w.c, H, `EXPLAIN QUERY PLAN ${strip}`, "x", "x");
+    expect(plan.map((r) => r.detail)).toEqual(["SEARCH _ember_auth_queue USING INDEX _ember_auth_refs_queued_rows (<expr>=?)"]);
+  });
+
   for (const seeded of [false, true]) {
     it(`${seeded ? "seeded (no strip): caught, H's queue keeps the deleted user's fields while O is down" : "with O down, H's queue keeps no field of a deleted user: its queued rows lose them, userDeleted follows"}`, async () => {
       const w = await member(seeded ? { mutateTrigger: (s) => s.replace(/UPDATE "_ember_auth_queue" SET "msg" = json_object\('t', 'userRow'[^;]*; /, "") } : {});

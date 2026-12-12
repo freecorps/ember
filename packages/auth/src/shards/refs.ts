@@ -77,6 +77,8 @@ export const REFS_TABLES_DDL = [
   // H: the shards that hold a row naming one of its users; `live` 0 is a `refDel` tombstone keeping its `v` (D-85).
   `CREATE TABLE IF NOT EXISTS "${REFS}" ("userId" TEXT NOT NULL, "shard" INTEGER NOT NULL, "v" INTEGER NOT NULL, "live" INTEGER NOT NULL, "at" INTEGER NOT NULL, PRIMARY KEY ("userId", "shard")) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS "${REFS}_dead" ON "${REFS}" ("at") WHERE "live" = 0`,
+  // H: a user's queued `userRow`s, for the delete's strip (`_d`): O(rows of U), not a scan of the queue (review A on #392).
+  `CREATE INDEX IF NOT EXISTS "${REFS}_queued_rows" ON "${QUEUE_TABLE}" (json_extract("msg", '$.u')) WHERE json_extract("msg", '$.t') = 'userRow'`,
   // O: the member-user copy (§6.3): the user row as its home stored it (JSON), the home, and the row's `uver`.
   `CREATE TABLE IF NOT EXISTS "${COPY}" ("id" TEXT PRIMARY KEY, "home" INTEGER NOT NULL, "row" TEXT NOT NULL, "uver" INTEGER NOT NULL) WITHOUT ROWID`,
   // O: the registrations of the requests in progress, with the home's answer (or a newer row), until 60 s after them.
