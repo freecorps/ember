@@ -13,6 +13,8 @@
 //   applied as it came: the user's home answers its current state (`inboxReconciled`), applied under the same check.
 // - **A failing subscriber** backs off that user only (`inboxFailed`); after 10 failures the user's newest row is
 //   reported (`inboxStuck`) until it succeeds, a newer row supersedes it, or an operator skips it (`inboxSkip`).
+// - **A row it cannot order** (no `uver`: review A B1) is recorded for its user to be reconciled; nothing behind waits.
+// - **After a restore** the audit is owed from the marks recorded with the bookmark restored (`inboxAuditOwed`, B2).
 
 import type { SqlDriver } from "@freecorps/ember-server";
 
@@ -52,20 +54,54 @@ export const INBOX_DDL = [
   `CREATE TABLE IF NOT EXISTS "_ember_auth_inbox_hw" ("source" INTEGER PRIMARY KEY, "pseq" INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS "_ember_auth_sync" ("userId" TEXT PRIMARY KEY, "uver" INTEGER NOT NULL, "deleted" INTEGER NOT NULL, "at" INTEGER NOT NULL) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_sync_deleted" ON "_ember_auth_sync" ("at") WHERE "deleted" = 1`,
-  `CREATE TABLE IF NOT EXISTS "_ember_auth_skips" ("userId" TEXT NOT NULL, "kind" TEXT NOT NULL, "uver" INTEGER NOT NULL, "at" INTEGER NOT NULL, "error" TEXT)`,
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_bookmark_marks" ("bookmark" TEXT PRIMARY KEY, "at" INTEGER NOT NULL, "marks" TEXT NOT NULL) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_skips" ("userId" TEXT NOT NULL, "kind" TEXT NOT NULL, "event" TEXT NOT NULL, "uver" INTEGER NOT NULL, "at" INTEGER NOT NULL, "error" TEXT)`,
 ];
 
-/** Records a delivery from `source` (in the caller's transaction) and answers the acknowledgement: the source's mark. */
+/**
+ * The `uver` of a row recorded to be reconciled (#217 c5c review A B1): a row whose user is known but whose content is
+ * not a profile row this shard can order (no `uver`, no commit time, an unknown event). Picked first and dated 0, so it
+ * is late: the user's home answers its current state (`inboxReconciled`), applied under the usual check. Never stored
+ * as a synced `uver`.
+ */
+export const RECONCILE_UVER = Number.MAX_SAFE_INTEGER;
+const EVENTS = new Set(["create", "update", "delete"]);
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** A delivered row as this shard records it, or null when it names no user (nothing to apply it to). */
+function checkedRow(source: number, r: InboxDelivery): { userId: string; uver: number; fn: string; args: SyncRowArgs } | null {
+  const a: unknown = r.args;
+  const user = isObject(a) ? a.user : undefined;
+  const id = isObject(user) ? user.id : undefined;
+  if (typeof id !== "string" || id === "") return null;
+  const fn = typeof r.fn === "string" ? r.fn : "";
+  const args = a as SyncRowArgs;
+  if (Number.isSafeInteger(args.uver) && args.uver > 0 && args.uver < RECONCILE_UVER && Number.isFinite(args.at) && EVENTS.has(args.event) && typeof args.key === "string") return { userId: id, uver: args.uver, fn, args };
+  const key = typeof args.key === "string" ? args.key : `malformed:${source}:${r.pseq}`;
+  return { userId: id, uver: RECONCILE_UVER, fn, args: { event: "update", user: { id }, key, uver: RECONCILE_UVER, at: 0 } };
+}
+
+/**
+ * Records a delivery from `source` (in the caller's transaction) and answers the acknowledgement: the source's mark.
+ * Never refuses a row for its content: a row it cannot order is recorded for its user to be reconciled, and one that
+ * names no user is reported and passed over, so nothing behind it waits (#217 c5c review A B1).
+ */
 export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelivery[]): number {
   let mark = Number(sql.exec(`SELECT "pseq" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source).rows[0]?.pseq ?? 0);
   for (const r of rows) {
-    if (r.pseq <= mark) continue;
+    if (!Number.isSafeInteger(r.pseq) || r.pseq <= mark) continue;
+    mark = r.pseq;
+    const c = checkedRow(source, r);
+    if (!c) {
+      console.error(`ember: auth inbox: row ${r.pseq} from Auth shard ${source} names no user; passed over`);
+      continue;
+    }
+    if (c.uver === RECONCILE_UVER) console.error(`ember: auth inbox: row ${r.pseq} from Auth shard ${source} for user ${c.userId} is not a profile row this shard can order; reconciled through the user's home`);
     // A row of a user backing off waits with the user's other rows: deliveries never pace a failing subscriber.
     sql.exec(
       `INSERT INTO "_ember_auth_inbox" ("source", "pseq", "userId", "uver", "fn", "args", "next_at") VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX("next_at") FROM "_ember_auth_inbox" WHERE "userId" = ?), 0))`,
-      source, r.pseq, r.args.user.id, r.args.uver, r.fn, JSON.stringify(r.args), r.args.user.id,
+      source, r.pseq, c.userId, c.uver, c.fn, JSON.stringify(c.args), c.userId,
     );
-    mark = r.pseq;
   }
   sql.exec(`INSERT INTO "_ember_auth_inbox_hw" ("source", "pseq") VALUES (?, ?) ON CONFLICT ("source") DO UPDATE SET "pseq" = MAX("pseq", excluded."pseq")`, source, mark);
   return mark;
@@ -74,6 +110,47 @@ export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelive
 /** The marks per source (what an audit after a restore sends). */
 export function inboxMarks(sql: Sql): Record<number, number> {
   return Object.fromEntries(sql.exec(`SELECT "source", "pseq" FROM "_ember_auth_inbox_hw"`).rows.map((r) => [Number(r.source), Number(r.pseq)]));
+}
+
+/**
+ * The restore audit's marks travel with the bookmarks (#217 c5c review A B2). The marks read before a bookmark is taken
+ * are at or below the marks inside its state (they only rise in one timeline), so a restore of that bookmark asks every
+ * Auth shard from them: never from the marks the restored shard holds when `restoreFinish` runs, which a delivery
+ * between its restart and the finish may already have raised past rows the restore lost.
+ */
+export function inboxNoteBookmark(sql: Sql, bookmark: string, at: number, marks: Record<number, number>): void {
+  sql.exec(`INSERT OR IGNORE INTO "_ember_auth_bookmark_marks" ("bookmark", "at", "marks") VALUES (?, ?, ?)`, bookmark, at, JSON.stringify(marks));
+}
+
+/** The marks recorded with each bookmark here (`bookmarks()` hands them to the restore with the rows). */
+export function inboxBookmarkMarks(sql: Sql): Map<string, Record<number, number>> {
+  return new Map(sql.exec(`SELECT "bookmark", "marks" FROM "_ember_auth_bookmark_marks"`).rows.map((r) => [String(r.bookmark), JSON.parse(String(r.marks)) as Record<number, number>]));
+}
+
+/** The restore audit owed (meta `auth_audit`): the marks to ask from, the Auth shards left to ask, the next try. */
+export interface InboxAudit {
+  marks: Record<number, number>;
+  left: number[];
+  at: number;
+  tries: number;
+  /** M2: per Auth shard still asked, the cursor of its next page (absent: its first page). */
+  after?: Record<number, { after: number; until: number }>;
+}
+
+/**
+ * The audit a restore of `bookmark` owes, in its applied transaction: from the marks recorded with that bookmark
+ * (`rows`, the bookmark rows the restore carried), else 0 for every Auth shard (each re-sends every user it sent here).
+ * An audit the restored state still owes is kept, never overwritten (review A m1): an Auth shard it had left to ask is
+ * asked from the lower of the two marks.
+ */
+export function inboxAuditOwed(n: number, rows: ReadonlyArray<{ bookmark: string; inbox?: Record<number, number> }>, bookmark: string, owed: InboxAudit | null): InboxAudit {
+  const recorded = rows.filter((r) => r.bookmark === bookmark && r.inbox);
+  const marks: Record<number, number> = {};
+  for (let k = 0; k < n; k++) {
+    const at = recorded.length ? Math.min(...recorded.map((r) => r.inbox![k] ?? 0)) : 0;
+    marks[k] = owed?.left.includes(k) ? Math.min(at, owed.marks[k] ?? 0) : at;
+  }
+  return { marks, left: Array.from({ length: n }, (_, k) => k), at: 0, tries: 0 };
 }
 
 /** When a user's rows are next due, or null when the inbox is empty. */
@@ -127,9 +204,12 @@ export function inboxApplied(sql: Sql, row: InboxRow, now: number): void {
 export function inboxReconciled(sql: Sql, row: InboxRow, answer: { user: Record<string, unknown> & { id: string }; uver: number } | { deleted: true; uver: number | null }, now: number): void {
   const id = row.args.user.id;
   const known = sql.exec(`SELECT 1 AS x FROM "_ember_auth_sync" WHERE "userId" = ? AND "deleted" = 0`, id).rows.length > 0;
+  // A row recorded to be reconciled has no `uver` of its own: a delete with none either is numbered past every row of
+  // the user here (applied or waiting), so it supersedes them all.
+  const own = row.args.uver === RECONCILE_UVER ? 1 + Number(sql.exec(`SELECT MAX("u") AS u FROM (SELECT "uver" AS "u" FROM "_ember_auth_sync" WHERE "userId" = ? UNION ALL SELECT "uver" FROM "_ember_auth_inbox" WHERE "userId" = ? AND "uver" < ?)`, id, id, RECONCILE_UVER).rows[0]?.u ?? 0) : row.args.uver;
   const args: SyncRowArgs =
     "deleted" in answer
-      ? { event: "delete", user: { id }, key: `${row.args.key}:reconciled`, uver: answer.uver ?? row.args.uver, at: now }
+      ? { event: "delete", user: { id }, key: `${row.args.key}:reconciled`, uver: answer.uver ?? own, at: now }
       : { event: known ? "update" : "create", user: answer.user, key: `${row.args.key}:reconciled`, uver: answer.uver, at: now };
   sql.exec(`UPDATE "_ember_auth_inbox" SET "uver" = ?, "args" = ? WHERE "source" = ? AND "pseq" = ?`, args.uver, JSON.stringify(args), row.source, row.pseq);
 }
@@ -142,29 +222,64 @@ export function inboxFailed(sql: Sql, row: InboxRow, error: string, now: number,
   return attempts;
 }
 
-/** §5.2 `stuckProfileSync`: users whose newest row has failed `STUCK_AFTER` times or more. */
-export function inboxStuck(sql: Sql): Array<{ userId: string; uver: number; attempts: number; since: number | null; error: string | null }> {
-  return sql
-    .exec(`SELECT i."userId", i."uver", i."attempts", i."failing_since", i."error" FROM "_ember_auth_inbox" i WHERE i."attempts" >= ? AND NOT EXISTS (SELECT 1 FROM "_ember_auth_inbox" j WHERE j."userId" = i."userId" AND (j."uver" > i."uver" OR (j."uver" = i."uver" AND j."pseq" > i."pseq"))) ORDER BY i."userId"`, STUCK_AFTER)
-    .rows.map((r) => ({ userId: String(r.userId), uver: Number(r.uver), attempts: Number(r.attempts), since: r.failing_since === null ? null : Number(r.failing_since), error: r.error === null ? null : String(r.error) }));
+/** A user reported stuck: its newest row's `uver` (null: a row waiting to be reconciled through its home), its attempts. */
+export interface StuckUser {
+  userId: string;
+  uver: number | null;
+  attempts: number;
+  since: number | null;
+  error: string | null;
 }
+/** How many stuck users `status()` lists (the count is exact). */
+export const STUCK_LISTED = 100;
+const STUCK_FROM = `FROM "_ember_auth_inbox" i WHERE i."attempts" >= ? AND NOT EXISTS (SELECT 1 FROM "_ember_auth_inbox" j WHERE j."userId" = i."userId" AND (j."uver" > i."uver" OR (j."uver" = i."uver" AND j."pseq" > i."pseq")))`;
+const stuckOf = (r: Record<string, unknown>): StuckUser => ({ userId: String(r.userId), uver: Number(r.uver) === RECONCILE_UVER ? null : Number(r.uver), attempts: Number(r.attempts), since: r.failing_since === null ? null : Number(r.failing_since), error: r.error === null ? null : String(r.error) });
+
+/** §5.2 `stuckProfileSync`: users whose newest row has failed `STUCK_AFTER` times or more, the first `limit` by id. */
+export function inboxStuck(sql: Sql, limit = STUCK_LISTED): StuckUser[] {
+  return sql.exec(`SELECT i."userId", i."uver", i."attempts", i."failing_since", i."error" ${STUCK_FROM} ORDER BY i."userId" LIMIT ?`, STUCK_AFTER, limit).rows.map(stuckOf);
+}
+
+/** How many users are stuck (exact; `inboxStuck` lists the first `STUCK_LISTED`). */
+export function inboxStuckCount(sql: Sql): number {
+  return Number(sql.exec(`SELECT COUNT(*) AS n ${STUCK_FROM}`, STUCK_AFTER).rows[0]?.n ?? 0);
+}
+
+/** What a skip did: the skipped row's `uver` and the event it carried (`reconcile`: a row waiting for its home). */
+export type SkipAnswer = { skipped: number; event: "create" | "update" | "delete" | "reconcile" } | { notStuck: true } | { needsForce: true; event: "delete"; uver: number };
 
 /**
  * `ember auth events skip <userId> --kind profile` (§5.2): only a user reported stuck. Its newest row is marked applied
- * without running the app's mutation (the app keeps its older state until the next row), and the skip is recorded.
+ * without running the app's mutation (the app keeps its older state until the next row), and the skip is recorded with
+ * its event. What the sync state then says (review A m2):
+ * - a `delete` (only with `force`: the app keeps the deleted user's data, which the operator removes): a tombstone, as
+ *   if it applied, so no later row older than it and no reconcile brings the user back;
+ * - a `create` (no live copy here): the user stays not held (a tombstone at its `uver`), so their next row is a create;
+ * - an `update`: the live copy at its `uver`;
+ * - a row waiting to be reconciled: only that row goes (it has no `uver` to record).
  */
-export function inboxSkip(sql: Sql, userId: string, now: number): { skipped: number } | { notStuck: true } {
-  const stuck = inboxStuck(sql).find((s) => s.userId === userId);
-  if (!stuck) return { notStuck: true };
-  const r = sql.exec(`SELECT * FROM "_ember_auth_inbox" WHERE "userId" = ? ORDER BY "uver" DESC, "pseq" DESC LIMIT 1`, userId).rows[0]!;
+export function inboxSkip(sql: Sql, userId: string, now: number, force = false): SkipAnswer {
+  const r = sql.exec(`SELECT i.* ${STUCK_FROM} AND i."userId" = ?`, STUCK_AFTER, userId).rows[0];
+  if (!r) return { notStuck: true };
   const row = rowOf(r);
-  sql.exec(`INSERT INTO "_ember_auth_skips" ("userId", "kind", "uver", "at", "error") VALUES (?, 'profile', ?, ?, ?)`, userId, row.args.uver, now, stuck.error);
-  inboxApplied(sql, row, now);
-  return { skipped: row.args.uver };
+  const stuck = stuckOf(r);
+  if (row.args.uver === RECONCILE_UVER) {
+    sql.exec(`INSERT INTO "_ember_auth_skips" ("userId", "kind", "event", "uver", "at", "error") VALUES (?, 'profile', 'reconcile', 0, ?, ?)`, userId, now, stuck.error);
+    sql.exec(`DELETE FROM "_ember_auth_inbox" WHERE "source" = ? AND "pseq" = ?`, row.source, row.pseq);
+    return { skipped: 0, event: "reconcile" };
+  }
+  const live = sql.exec(`SELECT 1 AS x FROM "_ember_auth_sync" WHERE "userId" = ? AND "deleted" = 0`, userId).rows.length > 0;
+  const event = row.args.event === "delete" ? "delete" : live ? "update" : "create";
+  if (event === "delete" && !force) return { needsForce: true, event, uver: row.args.uver };
+  sql.exec(`INSERT INTO "_ember_auth_skips" ("userId", "kind", "event", "uver", "at", "error") VALUES (?, 'profile', ?, ?, ?, ?)`, userId, event, row.args.uver, now, stuck.error);
+  inboxApplied(sql, event === "create" ? { ...row, args: { ...row.args, event: "delete" } } : row, now);
+  return { skipped: row.args.uver, event };
 }
 
-/** The retention: delete tombstones and recorded skips after 30 days. */
+/** The retention: delete tombstones, recorded skips and bookmarks' marks after 30 days. */
 export function inboxPrune(sql: Sql, now: number): void {
+  // A bookmark this old can no longer be restored (PITR keeps 30 days).
+  sql.exec(`DELETE FROM "_ember_auth_bookmark_marks" WHERE "at" < ?`, now - SYNC_TOMBSTONE_MS);
   sql.exec(`DELETE FROM "_ember_auth_sync" WHERE "deleted" = 1 AND "at" < ?`, now - SYNC_TOMBSTONE_MS);
   sql.exec(`DELETE FROM "_ember_auth_skips" WHERE "at" < ?`, now - SYNC_TOMBSTONE_MS);
 }

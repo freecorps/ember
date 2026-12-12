@@ -16,7 +16,13 @@
  * - the restore audit (§10.1, D-90): the users whose latest row to the restored shard is above its mark, a user first
  *   sent after the restore point included, a deleted user as its delete.
  *
- * Seeded bugs (SQL rewritten), each caught by the invariant it breaks. Each `it` runs in well under 1 s (10 s budget).
+ * - review A of #395: a row the app shard cannot order (N = 1's format) reconciled through its home, never blocking the
+ *   rows behind it (B1); the audit owed from the marks recorded with the bookmark, merged with one still owed (B2, m1),
+ *   in pages under a ceiling (M2); skips by event, a delete only with force (m2); the stuck list capped and counted
+ *   (m3); a slow target timed out as a failure (m5).
+ *
+ * Seeded bugs (SQL rewritten, or the code before a fix run in its place), each caught by the invariant it breaks. Each
+ * `it` runs in well under 1 s (10 s budget).
  */
 import { getAuthTables } from "better-auth/db";
 import { describe, expect, it, vi } from "vitest";
@@ -26,8 +32,8 @@ import { shardOf, tag } from "../../src/routing.ts";
 import { createAppSync, type SyncRead } from "../../src/shards/app-sync.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { createRefs, refsDDL } from "../../src/shards/refs.ts";
-import { INBOX_DDL, inboxApplied, inboxDueUsers, inboxFailed, inboxNextAt, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, LATE_MS, SYNC_TOMBSTONE_MS, type InboxDelivery, type InboxRow, type SyncRowArgs } from "../../../runtime/src/auth-inbox.ts";
-import { auditUsers, drainTargets, outboxDDL, plainUser, recordSync, SYNC_OUT_DDL } from "../../../runtime/src/auth-sync-out.ts";
+import { INBOX_DDL, inboxApplied, inboxAuditOwed, inboxDueUsers, inboxFailed, inboxNextAt, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, LATE_MS, RECONCILE_UVER, STUCK_AFTER, SYNC_TOMBSTONE_MS, type InboxDelivery, type InboxRow, type SyncRowArgs } from "../../../runtime/src/auth-inbox.ts";
+import { auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, recordSync, SYNC_OUT_DDL } from "../../../runtime/src/auth-sync-out.ts";
 import { APP_TABLES, DAY, FN, N, open, SPECS, TABLES, X, Y, type Seed } from "./walk.ts";
 import { cluster, pluginsConfig } from "../node/directory-harness.ts";
 
@@ -43,7 +49,7 @@ function pair(seed: Seed = {}) {
   const shard = createAppSync({ sql: h.sql, specs: SPECS, hidden: () => new Set(), self: H, n: N });
   const refs = createRefs({ n: N, self: H, sql: h.sql, tx: h.tx, now: () => clock.now, stub: () => ({ refAdd: () => Promise.reject(new Error("no refAdd here")) }), specs: SPECS });
   /** The app's `internal.users.sync`: throws for U while `throws` lasts. */
-  const subscriber = { throws: 0, runs: 0 };
+  const subscriber = { throws: 0, runs: 0, events: [] as string[] };
   const write = (q: string, ...p: unknown[]) => h.tx(() => h.sql.exec(q, ...p));
   /** The hook (`onUserChange` at N > 1): the consistent read's row, in one transaction. */
   const hook = (event: SyncRowArgs["event"], old: Record<string, unknown> = {}) =>
@@ -65,6 +71,7 @@ function pair(seed: Seed = {}) {
           subscriber.throws--;
           throw new Error("the subscriber threw");
         }
+        subscriber.events.push(row.args.event);
         if (row.args.event === "delete") app.sql.exec(`DELETE FROM "app_users" WHERE "id" = ?`, row.args.user.id);
         else app.sql.exec(`INSERT INTO "app_users" ("id", "row") VALUES (?, ?) ON CONFLICT ("id") DO UPDATE SET "row" = excluded."row"`, row.args.user.id, JSON.stringify(row.args.user));
         inboxApplied(app.driver, row, clock.now);
@@ -79,7 +86,13 @@ function pair(seed: Seed = {}) {
       let p = app.tx(() => inboxPick(app.driver, id, clock.now));
       if (p?.late) {
         const row = p.row;
-        const answer = read(id);
+        let answer: SyncRead;
+        try {
+          answer = read(id);
+        } catch (e) {
+          app.tx(() => inboxFailed(app.driver, row, (e as Error).message, clock.now, (a) => 1_000 * a));
+          continue;
+        }
         p = app.tx(() => (inboxReconciled(app.driver, row, answer, clock.now), inboxPick(app.driver, id, clock.now)));
       }
       if (p && !p.late) applyRow(p.row);
@@ -324,8 +337,8 @@ describe("a subscriber that keeps throwing (§5.2 stuckProfileSync)", () => {
     }
     expect(p.app.tx(() => inboxSkip(p.app.driver, U, p.clock.now))).toEqual({ notStuck: true });
     p.turn();
-    expect(p.app.tx(() => inboxSkip(p.app.driver, U, p.clock.now))).toEqual({ skipped: 1 });
-    expect(p.app.peek(`SELECT "userId", "kind", "uver", "error" FROM "_ember_auth_skips"`)).toEqual([{ userId: U, kind: "profile", uver: 1, error: "the subscriber threw" }]);
+    expect(p.app.tx(() => inboxSkip(p.app.driver, U, p.clock.now))).toEqual({ skipped: 1, event: "create" });
+    expect(p.app.peek(`SELECT "userId", "kind", "event", "uver", "error" FROM "_ember_auth_skips"`)).toEqual([{ userId: U, kind: "profile", event: "create", uver: 1, error: "the subscriber threw" }]);
     expect(p.app.peek(`SELECT 1 FROM "_ember_auth_inbox"`)).toEqual([]);
     expect(p.copy()).toBeNull();
     p.subscriber.throws = 0;
@@ -334,6 +347,84 @@ describe("a subscriber that keeps throwing (§5.2 stuckProfileSync)", () => {
     p.deliver();
     p.turn();
     expect(p.copy()).toMatchObject({ name: "U2" });
+    // The skipped create left U not held (review A m2): the app got the update as U's create.
+    expect(p.subscriber.events.at(-1)).toBe("create");
+  });
+
+  /** U stuck on its newest row (`event`), reported. */
+  const stuckOn = (event: "update" | "delete") => {
+    const p = pair();
+    p.create();
+    p.hook("create");
+    p.deliver();
+    p.turn();
+    expect(p.copy()).toMatchObject({ name: "U" });
+    if (event === "delete") p.write(`DELETE FROM "user" WHERE "id" = ?`, U);
+    else p.write(`UPDATE "user" SET "name" = 'U2' WHERE "id" = ?`, U);
+    p.hook(event, { id: U, name: "U" });
+    p.deliver();
+    p.subscriber.throws = 100;
+    for (let i = 1; i <= STUCK_AFTER; i++) {
+      p.turn();
+      p.clock.now = inboxNextAt(p.app.driver)!;
+    }
+    expect(inboxStuck(p.app.driver).map((r) => r.userId)).toEqual([U]);
+    p.subscriber.throws = 0;
+    return p;
+  };
+
+  it("a stuck delete is skipped only with force (review A m2): the user stays deleted in the sync state, so no older row, no late row's reconcile and no audit re-send brings the profile back; the app keeps its copy", () => {
+    const p = stuckOn("delete");
+    expect(p.app.tx(() => inboxSkip(p.app.driver, U, p.clock.now))).toEqual({ needsForce: true, event: "delete", uver: 2 });
+    expect(inboxStuck(p.app.driver).map((r) => r.userId)).toEqual([U]);
+    expect(p.app.tx(() => inboxSkip(p.app.driver, U, p.clock.now, true))).toEqual({ skipped: 2, event: "delete" });
+    expect(p.app.peek(`SELECT "event", "uver" FROM "_ember_auth_skips"`)).toEqual([{ event: "delete", uver: 2 }]);
+    expect(p.sync()).toMatchObject({ uver: 2, deleted: 1 });
+    // What the CLI warns about: the app still holds U's data (its subscriber never ran the delete).
+    expect(p.copy()).toMatchObject({ name: "U" });
+    // An older row (another source, as across a move), a row reconciled through the home (which answers the delete) and
+    // the audit's re-send (the delete again, uver 2) never bring the profile back to live, nor run the app's sync.
+    const runs = p.subscriber.runs;
+    p.inject(0, 1, row({ uver: 1, at: p.clock.now }));
+    p.inject(0, 2, { event: "update", user: { id: U }, key: "n1" } as unknown as SyncRowArgs);
+    p.h.tx(() => recordSync(p.h.sql, p.shard, { id: U, event: "update", key: "audit", fn: FN, now: p.clock.now, plain: (u) => u as Record<string, unknown> & { id: string }, target: () => Y, to: X }));
+    p.deliver();
+    p.turn();
+    p.turn();
+    expect(p.sync()).toMatchObject({ uver: 2, deleted: 1 });
+    expect(p.subscriber.runs).toBe(runs);
+    expect(p.app.peek(`SELECT 1 FROM "_ember_auth_inbox"`)).toEqual([]);
+  });
+
+  it("a stuck update skipped keeps the live copy at its uver; a row recorded to be reconciled is skipped alone (it has no uver)", () => {
+    const p = stuckOn("update");
+    expect(p.app.tx(() => inboxSkip(p.app.driver, U, p.clock.now))).toEqual({ skipped: 2, event: "update" });
+    expect(p.sync()).toMatchObject({ uver: 2, deleted: 0 });
+    // A row recorded to be reconciled whose home stays unreachable: reported with no uver, skipped without a uver.
+    p.inject(1, 99, { event: "update", user: { id: U }, key: "n1" } as unknown as SyncRowArgs);
+    for (let i = 1; i <= STUCK_AFTER; i++) {
+      p.turn(() => {
+        throw new Error("home unreachable");
+      });
+      p.clock.now = inboxNextAt(p.app.driver)!;
+    }
+    expect(inboxStuck(p.app.driver)).toMatchObject([{ userId: U, uver: null, attempts: STUCK_AFTER }]);
+    expect(p.app.tx(() => inboxSkip(p.app.driver, U, p.clock.now))).toEqual({ skipped: 0, event: "reconcile" });
+    expect(p.sync()).toMatchObject({ uver: 2, deleted: 0 });
+    expect(p.app.peek(`SELECT 1 FROM "_ember_auth_inbox"`)).toEqual([]);
+  });
+
+  it("status lists the first 100 stuck users and counts them all (review A m3)", () => {
+    const p = pair();
+    const ids = Array.from({ length: 105 }, (_, i) => `${tag(0)}${String(i).padStart(29, "0")}`);
+    p.app.tx(() => {
+      for (const [i, id] of ids.entries()) {
+        inboxRecord(p.app.driver, 0, [{ pseq: i + 1, fn: FN, args: { event: "create", user: { id }, key: `k${i}`, uver: 1, at: p.clock.now } }]);
+        p.app.sql.exec(`UPDATE "_ember_auth_inbox" SET "attempts" = ? WHERE "userId" = ?`, STUCK_AFTER, id);
+      }
+    });
+    expect(inboxStuck(p.app.driver).map((r) => r.userId)).toEqual(ids.slice(0, 100));
+    expect(inboxStuckCount(p.app.driver)).toBe(105);
   });
 
   it("seeded: parked after 10 failures (never picked again): the user never applies", () => {
@@ -419,9 +510,10 @@ describe("the restore audit (§10.1, D-90)", () => {
     // Rows to another target, and from another source, are not this audit's.
     p.h.tx(() => p.h.sql.exec(`INSERT INTO "_ember_auth_user_sev" VALUES ('${tag(H)}${"y".repeat(29)}', ?, 'profile', NULL, ?, 99)`, Y, H));
     p.h.tx(() => p.h.sql.exec(`INSERT INTO "_ember_auth_user_sev" VALUES ('${tag(0)}${"q".repeat(29)}', ?, 'profile', NULL, 0, 99)`, X));
-    expect(auditUsers(p.h.sql, H, X, mark).sort()).toEqual([W, Z].sort());
+    const ids = (mark: number) => auditUsers(p.h.sql, H, X, mark).map((u) => u.userId);
+    expect(ids(mark).sort()).toEqual([W, Z].sort());
     const before = Number(p.h.peek(`SELECT MAX("seq") AS m FROM "_ember_outbox"`)[0]!.m);
-    const sent = p.h.tx(() => auditUsers(p.h.sql, H, X, mark).filter((id) => recordSync(p.h.sql, p.shard, { id, event: "update", key: `audit:${id}`, fn: FN, now: p.clock.now, plain: (u) => u as Record<string, unknown> & { id: string }, target: () => Y, to: X })));
+    const sent = p.h.tx(() => ids(mark).filter((id) => recordSync(p.h.sql, p.shard, { id, event: "update", key: `audit:${id}`, fn: FN, now: p.clock.now, plain: (u) => u as Record<string, unknown> & { id: string }, target: () => Y, to: X })));
     expect(sent.length).toBe(2);
     const resent = p.h.peek(`SELECT "shard", "args" FROM "_ember_outbox" WHERE "seq" > ? ORDER BY "seq"`, before).map((r) => ({ shard: String(r.shard), ...(JSON.parse(String(r.args)) as SyncRowArgs) }));
     const byUser = (a: unknown[], b: unknown[]) => (String(a[1]) < String(b[1]) ? -1 : 1);
@@ -429,6 +521,126 @@ describe("the restore audit (§10.1, D-90)", () => {
     // Once Z's meta tombstone is gone, so is its mark: nothing to re-send for it.
     p.refs.prune(p.clock.now);
     p.refs.prune(p.clock.now + 30 * DAY + 1);
-    expect(auditUsers(p.h.sql, H, X, mark)).toEqual([W]);
+    expect(ids(mark)).toEqual([W]);
+  });
+});
+
+describe("rows an app shard cannot order (review A B1: an N = 1-format row at N > 1)", () => {
+  const V = tag(0) + "v".repeat(29);
+  const n1 = { event: "update", user: { id: U, name: "U-n1" }, key: "update:n1" } as unknown as SyncRowArgs;
+  const v1 = { event: "create", user: { id: V, name: "V" }, key: "v1", uver: 1, at: T0 } satisfies SyncRowArgs;
+  /** The delivery the probe saw: U's N = 1 row, a row naming no user, then V's row. */
+  const delivery = (): InboxDelivery[] => [
+    { pseq: 1, fn: FN, args: n1 },
+    { pseq: 2, fn: FN, args: { event: "update", user: {}, key: "x" } as unknown as SyncRowArgs },
+    { pseq: 3, fn: FN, args: v1 },
+  ];
+  /** inboxRecord at 28ff7010: each row recorded as it came (its `uver` bound as is). */
+  const recordAsItCame = (sql: Pick<import("@freecorps/ember-server").SqlDriver, "exec">, source: number, rows: readonly InboxDelivery[]) => {
+    for (const r of rows) sql.exec(`INSERT INTO "_ember_auth_inbox" ("source", "pseq", "userId", "uver", "fn", "args") VALUES (?, ?, ?, ?, ?, ?)`, source, r.pseq, r.args.user.id, r.args.uver, r.fn, JSON.stringify(r.args));
+    return rows.at(-1)!.pseq;
+  };
+
+  it("are recorded for their user and reconciled through the home (its current row); one naming no user is passed over; the rows behind apply", () => {
+    const p = pair();
+    p.create();
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      expect(p.app.tx(() => inboxRecord(p.app.driver, H, delivery()))).toBe(3);
+    } finally {
+      error.mockRestore();
+    }
+    expect(p.app.peek(`SELECT "userId", "uver" FROM "_ember_auth_inbox" ORDER BY "pseq"`)).toEqual([{ userId: U, uver: RECONCILE_UVER }, { userId: V, uver: 1 }]);
+    p.turn();
+    // U's row is the home's current state (uver 1, as created), never the hook's argument; V's applied alongside.
+    expect(p.copy()).toMatchObject({ name: "U" });
+    expect(p.sync()).toMatchObject({ uver: 1, deleted: 0 });
+    expect(p.app.peek(`SELECT "uver" FROM "_ember_auth_sync" WHERE "userId" = ?`, V)).toEqual([{ uver: 1 }]);
+    expect(p.app.peek(`SELECT 1 FROM "_ember_auth_inbox"`)).toEqual([]);
+  });
+
+  it("a row to reconcile whose user is deleted with no meta left becomes a tombstone past every row of the user here", () => {
+    const p = pair();
+    p.inject(0, 1, row({ uver: 4, at: T0, event: "create" }));
+    p.turn(() => ({ user: { id: U, name: "U4" }, uver: 4 }));
+    p.inject(H, 1, n1);
+    p.inject(0, 2, row({ uver: 6, at: T0 - LATE_MS - 1 }));
+    p.turn(() => ({ deleted: true, uver: null }));
+    expect(p.sync()).toMatchObject({ uver: 7, deleted: 1 });
+    expect(p.copy()).toBeNull();
+    expect(p.app.peek(`SELECT 1 FROM "_ember_auth_inbox"`)).toEqual([]);
+  });
+
+  it("seeded: recorded as it came (28ff7010): the delivery fails as a whole, so V's row behind it never arrives", () => {
+    const p = pair();
+    expect(() => p.app.tx(() => recordAsItCame(p.app.driver, H, delivery()))).toThrow();
+    expect(p.app.peek(`SELECT "userId" FROM "_ember_auth_inbox"`)).toEqual([]);
+  });
+});
+
+describe("the restore audit's marks (review A B2, m1) and pages (M2)", () => {
+  it("is owed from the marks recorded with the bookmark restored, 0 without them; an audit the restored state owes keeps its lower marks for the shards it had left", () => {
+    const rows = [{ bookmark: "b1", inbox: { 0: 5, 1: 9 } }, { bookmark: "b2" }];
+    expect(inboxAuditOwed(3, rows, "b1", null)).toEqual({ marks: { 0: 5, 1: 9, 2: 0 }, left: [0, 1, 2], at: 0, tries: 0 });
+    expect(inboxAuditOwed(2, rows, "b2", null).marks).toEqual({ 0: 0, 1: 0 });
+    expect(inboxAuditOwed(2, rows, "raw-bookmark", null).marks).toEqual({ 0: 0, 1: 0 });
+    // m1: shard 1 still owed from 4 (a page cursor dropped: the new audit starts over); shard 0 had answered.
+    const owed = { marks: { 0: 2, 1: 4 }, left: [1], at: 99, tries: 3, after: { 1: { after: 7, until: 20 } } };
+    expect(inboxAuditOwed(2, rows, "b1", owed)).toEqual({ marks: { 0: 5, 1: 4 }, left: [0, 1], at: 0, tries: 0 });
+  });
+
+  it("pages by pseq under a ceiling: more users than a page, the audit's own re-sends and later rows never read again", () => {
+    const p = pair();
+    const ids = Array.from({ length: 7 }, (_, i) => tag(H) + String(i).padStart(29, "0"));
+    for (const id of ids) {
+      p.write(`INSERT INTO "user" VALUES (?, 'P', ?, 'x', NULL, 1)`, id, `${id}@example.com`);
+      p.h.tx(() => recordSync(p.h.sql, p.shard, { id, event: "create", key: `c:${id}`, fn: FN, now: p.clock.now, plain: (u) => u as Record<string, unknown> & { id: string }, target: () => X }));
+    }
+    const until = lastOutboxSeq(p.h.sql);
+    const seen: string[] = [];
+    let after = 0;
+    for (let page = 0; page < 10; page++) {
+      const users = p.h.tx(() => {
+        const got = auditUsers(p.h.sql, H, X, 0, { after, until, limit: 3 });
+        // Each page re-sends its users (new rows, pseq past the ceiling), as `appSyncAudit` does.
+        for (const u of got) recordSync(p.h.sql, p.shard, { id: u.userId, event: "update", key: `a:${u.userId}`, fn: FN, now: p.clock.now, plain: (x) => x as Record<string, unknown> & { id: string }, target: () => Y, to: X });
+        return got;
+      });
+      seen.push(...users.map((u) => u.userId));
+      if (users.length < 3) break;
+      after = users.at(-1)!.pseq;
+    }
+    expect(seen).toEqual(ids);
+    // Without the ceiling the re-sent rows would come back in later pages forever.
+    expect(auditUsers(p.h.sql, H, X, 0, { after: 0 }).length).toBe(7);
+    expect(Math.min(...auditUsers(p.h.sql, H, X, 0).map((u) => u.pseq))).toBeGreaterThan(until);
+  });
+});
+
+describe("a slow app shard (review A m5)", () => {
+  it("a send past the timeout counts as a failed attempt and never holds the other target's pass; the counts are reported", async () => {
+    const p = pair();
+    const now = T0;
+    const insert = (target: string, i: number) => p.h.tx(() => p.h.sql.exec(`INSERT INTO "_ember_outbox" (key, fn, shard, event, args, next_at, created_at) VALUES (?, ?, ?, 'update', ?, ?, ?)`, `k${i}`, FN, target, JSON.stringify(row({ uver: i, at: now })), now, now));
+    insert(X, 1);
+    insert(Y, 2);
+    const counts = { delivered: 0, failed: 0 };
+    let release!: () => void;
+    const slow = new Promise<number>((r) => (release = () => r(1)));
+    // X answers only after the pass returned: the pass can end only through the timeout.
+    await drainTargets({
+      sql: p.h.sql,
+      tx: (f) => p.h.tx(f),
+      now: () => now,
+      batch: 10,
+      delay: () => 1_000,
+      warnAfter: 10,
+      timeoutMs: 20,
+      counts,
+      send: async (t, rows: InboxDelivery[]) => (t === X ? slow : Math.max(...rows.map((r) => r.pseq))),
+    });
+    release();
+    expect(counts).toEqual({ delivered: 1, failed: 1 });
+    expect(p.h.peek(`SELECT "shard", "attempts", "last_error" FROM "_ember_outbox"`)).toEqual([{ shard: X, attempts: 1, last_error: "no answer within 20 ms" }]);
   });
 });

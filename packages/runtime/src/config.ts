@@ -10,7 +10,7 @@ import {
 } from "@freecorps/ember-server";
 import type { AuthCtx, CreateEngine, Identity, SchemaLike } from "./engine-types.ts";
 import type { FilesConfig } from "./files.ts";
-import type { AppSyncRead } from "./auth-sync-out.ts";
+import type { AppSyncRead, AuditCursor, AuditPage } from "./auth-sync-out.ts";
 
 export type { CronDef } from "@freecorps/ember-server";
 
@@ -132,7 +132,8 @@ export interface EmberAuthHook {
     shards: number;
     row(env: EmberEnv, userId: string): Promise<AppSyncRead>;
     targets(env: EmberEnv, userId: string): Promise<string[]>;
-    audit(env: EmberEnv, shard: number, target: string, mark: number): Promise<number>;
+    /** One page of the restore audit (M2): `cursor` from the previous page's `next`; `next` null once done. */
+    audit(env: EmberEnv, shard: number, target: string, mark: number, cursor?: AuditCursor): Promise<AuditPage>;
   };
   /**
    * Users and sessions for the dashboard's admin endpoints (`@freecorps/ember-auth` provides it): never credentials
@@ -153,7 +154,7 @@ export interface EmberAuthHook {
 }
 
 /** A user's state on its Auth shard (`EmberAuthHook.appSync.row`): its row and `uver`, or its delete. */
-export type { AppSyncRead } from "./auth-sync-out.ts";
+export type { AppSyncRead, AuditCursor, AuditPage } from "./auth-sync-out.ts";
 
 /** A replication source as the admin endpoints reach it (the `Auth` class wrapped by `authOutbox().wrap`). */
 export interface ReplicationSourceRpc {

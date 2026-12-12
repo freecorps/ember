@@ -12,6 +12,7 @@ import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
 import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
+import type { SkipAnswer } from "./auth-inbox.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirGenOf, dirLayoutOf, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogPage, type CatalogRange } from "./directory-reader.ts";
@@ -187,9 +188,10 @@ export const ADMIN_FEATURES = [
   // both layouts; the answer gains `derived` (per kind, the shards found), `underived` (the kinds whose claim the Auth
   // DO cannot know), and `failed`, `unresolved` and `lossy` when they apply (catalog §7.2, K19, W22, §15 row 40)
   "auth-revoke-derived",
-  // level 35 (#217 c5c): `POST auth/events/skip { userId, kind: "profile", appShard? }` skips a user's profile row that
+  // level 35 (#217 c5c): `POST auth/events/skip { userId, kind: "profile", appShard?, force? }` skips a user's profile row that
   // keeps failing on an app shard's inbox (only once reported in its `status().authInbox.stuckProfileSync`), at N Auth
-  // shards; without `appShard`, on every app shard the user's home sent its rows to (auth-sharding.md §5.2, §15 row 30)
+  // shards; without `appShard`, on every app shard the user's home sent its rows to (auth-sharding.md §5.2, §15 row 30).
+  // Each answer names the skipped row's event; a stuck delete answers `needsForce` unless `force` is set
   "auth/events/skip",
 ] as const;
 
@@ -281,7 +283,7 @@ export interface AdminShardRpc {
   reactivity(shard: string): Promise<ReactivityReport>;
   profileQuery(shard: string, key: string): Promise<ProfileResult | null>;
   importBegin(shard: string, o: { foreignIds?: ForeignIds; tables: string[] }): Promise<ImportOutcome<{ converted: string[] }>>;
-  authInboxSkip(shard: string, userId: string): Promise<{ skipped: number } | { notStuck: true }>;
+  authInboxSkip(shard: string, userId: string, force?: boolean): Promise<SkipAnswer>;
   importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<ImportOutcome<ImportBatchResult & { deleted: number }>>;
   importFiles(shard: string, rows: ImportFileRow[]): Promise<ImportOutcome<{ written: number }>>;
   importFinish(shard: string): Promise<ImportOutcome<ImportFinishResult>>;
@@ -1322,7 +1324,7 @@ async function revokeSocketsEndpoint(request: Request, deps: AdminDeps): Promise
 async function eventsSkipEndpoint(request: Request, deps: AdminDeps): Promise<Response> {
   if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
   const b = await jsonBody(request);
-  if (!b || typeof b.userId !== "string" || !b.userId || (b.appShard !== undefined && typeof b.appShard !== "string")) return deps.error(400, "bad_request", 'body must be { userId, kind: "profile", appShard? }');
+  if (!b || typeof b.userId !== "string" || !b.userId || (b.appShard !== undefined && typeof b.appShard !== "string") || (b.force !== undefined && typeof b.force !== "boolean")) return deps.error(400, "bad_request", 'body must be { userId, kind: "profile", appShard?, force? }');
   if (b.kind !== "profile") return deps.error(400, "bad_kind", `kind ${JSON.stringify(b.kind)}: only "profile" (session events come with #235)`);
   const sync = deps.config.auth?.appSync;
   if (!sync) return deps.error(404, "no_app_sync", "profile rows reach an app shard's inbox only with N Auth shards: nothing to skip");
@@ -1334,10 +1336,11 @@ async function eventsSkipEndpoint(request: Request, deps: AdminDeps): Promise<Re
   } catch (e) {
     return deps.error(502, "unreachable", `the user's Auth shard did not answer its targets: ${e instanceof Error ? e.message : String(e)}`);
   }
-  const results: Array<{ shard: string; skipped?: number; notStuck?: true; error?: string }> = [];
+  const results: Array<{ shard: string; error?: string } & Partial<Record<string, unknown>>> = [];
   for (const shard of shards) {
     try {
-      results.push({ shard, ...(await deps.stub(shard).authInboxSkip(shard, userId)) });
+      // A stuck delete is skipped only with `force` (review A m2): the app keeps the deleted user's data.
+      results.push({ shard, ...(await deps.stub(shard).authInboxSkip(shard, userId, b.force === true)) });
     } catch (e) {
       results.push({ shard, error: e instanceof Error ? e.message : String(e) });
     }

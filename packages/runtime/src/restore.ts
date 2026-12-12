@@ -49,6 +49,11 @@ export interface BookmarkRow {
   at: number;
   bookmark: string;
   reason: string;
+  /**
+   * #217 c5c (review A B2): at N Auth shards, the auth inbox's marks read before this bookmark was taken (at or below
+   * those in its state). A restore of it owes the profile audit from them. Absent: the audit asks from 0.
+   */
+  inbox?: Record<number, number>;
 }
 
 export interface RestorePrepared {

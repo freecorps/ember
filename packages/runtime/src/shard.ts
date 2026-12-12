@@ -143,7 +143,7 @@ import { LEGACY_HAS_MAX } from "./revoke-targets.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
-import { INBOX_DDL, inboxApplied, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, STUCK_AFTER, type InboxDelivery, type InboxRow } from "./auth-inbox.ts";
+import { INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, STUCK_AFTER, type InboxAudit, type InboxDelivery, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`). */
@@ -164,6 +164,8 @@ const DAY = 24 * HOUR;
 export const DEDUP_RETENTION_MS = 7 * DAY;
 export const MAX_ALARM_AHEAD_MS = 30 * DAY;
 const BOOKMARK_RETENTION_MS = 30 * DAY;
+/** #217 c5c (review A m3): stuck-user warnings logged one by one per alarm turn, then one line for the rest. */
+const STUCK_WARNINGS = 10;
 const MAX_JOBS_PER_ALARM = 500;
 /** Default lease of an action job handed to the Queue (`scheduler.actionLeaseMs`). */
 const ACTION_LEASE_MS = 5 * 60_000;
@@ -606,7 +608,12 @@ export interface ShardStatus {
   version: number;
   databaseSize: number;
   /** #217 c5c (§5.2): at N Auth shards, the users whose newest profile row keeps failing (`ember auth events skip`). */
-  authInbox?: { stuckProfileSync: Array<{ userId: string; uver: number; attempts: number; since: number | null; error: string | null }> };
+  authInbox?: {
+    /** The first 100 by user id (`uver` null: a row waiting to be reconciled through the user's home). */
+    stuckProfileSync: StuckUser[];
+    /** How many users are stuck (exact). */
+    stuck: number;
+  };
 }
 
 export interface ShardInspection {
@@ -1132,6 +1139,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private nextInboxAt: number | null | undefined = undefined;
   /** #217 c5c: whether this shard holds `_ember_auth_inbox` (probed once, only at N Auth shards: `cfg.auth.appSync`). */
   private inboxTables: boolean | undefined = undefined;
+  /** Stuck warnings in this alarm turn (`inboxFail`). */
+  private stuckWarned = 0;
   /**
    * `_ember_rt_meta` `next_maint` (a time, null: none) and `backfill` (pending) as `armAlarm` last read them. Dropped by
    * `setMeta`/`deleteMeta` of that key (the only writers; a rolled back write leaves them unknown, never stale) and by
@@ -1316,7 +1325,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // past the writes made under v.
     const deployId = deployVersionId(this.env);
     let deployMark: string | null | undefined;
+    let deployInbox: Record<number, number> | null = null;
     if (deployId && (stored?.get("deploy_version") ?? null) !== deployId) {
+      try {
+        deployInbox = this.inboxMarksNow();
+      } catch {
+        deployInbox = null; // its absence asks the audit from 0, never a missed bookmark
+      }
       try {
         deployMark = await this.ctx.storage.getCurrentBookmark();
       } catch {
@@ -1358,7 +1373,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.refused = null;
 
     if (deployId && deployMark !== undefined) {
-      this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?)", Date.now(), deployMark ?? "", deployMark ? `deploy:${deployId}` : `deploy-missed:${deployId}`);
+      const at = Date.now();
+      this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?)", at, deployMark ?? "", deployMark ? `deploy:${deployId}` : `deploy-missed:${deployId}`);
+      if (deployMark && deployInbox) inboxNoteBookmark(this.driver, deployMark, at, deployInbox);
       this.setMeta("deploy_version", deployId);
     }
     // Known before the migration: a `.replicated()` table is the source's own data in global:main and a copy elsewhere
@@ -3627,10 +3644,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   private async recordBookmark(reason: string): Promise<BookmarkRow | null> {
     try {
+      // #217 c5c (B2): the auth inbox's marks before the bookmark (none at N = 1: nothing is read).
+      const inbox = this.inboxMarksNow();
       const bookmark = await this.ctx.storage.getCurrentBookmark();
       const at = Date.now();
       const r = this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?) RETURNING id", at, bookmark, reason).rows[0];
-      return { id: Number(r?.id), at, bookmark, reason };
+      if (inbox) inboxNoteBookmark(this.driver, bookmark, at, inbox);
+      return { id: Number(r?.id), at, bookmark, reason, ...(inbox ? { inbox } : {}) };
     } catch {
       // PITR may be unavailable (e.g. some local backends); bookmarks are best effort.
       return null;
@@ -5180,7 +5200,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** RPC from an Auth shard's outbox: a delivery recorded (no app code runs) and acknowledged with `source`'s mark. */
   async authInbox(shard: string, source: number, rows: InboxDelivery[]): Promise<number> {
     this.setShardName(shard);
-    if (!this.cfg.auth?.appSync || this.runtimeAhead) throw new Error("authInbox: this deployment has no Auth shards (N = 1), or the shard's runtime tables are newer");
+    const n = this.cfg.auth?.appSync?.shards;
+    if (!n || this.runtimeAhead) throw new Error("authInbox: this deployment has no Auth shards (N = 1), or the shard's runtime tables are newer");
+    if (!Number.isSafeInteger(source) || source < 0 || source >= n || !Array.isArray(rows)) throw new Error(`authInbox: source ${source} is not an Auth shard of ${n}, or no rows`);
     const mark = this.driver.transaction(() => {
       if (!this.hasInbox()) for (const q of INBOX_DDL) this.driver.exec(q);
       return inboxRecord(this.driver, source, rows);
@@ -5192,73 +5214,112 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** RPC (`ember auth events skip --kind profile`): a stuck user's newest row skipped and recorded, or `notStuck`. */
-  async authInboxSkip(shard: string, userId: string): Promise<{ skipped: number } | { notStuck: true }> {
+  async authInboxSkip(shard: string, userId: string, force = false): Promise<SkipAnswer> {
     this.setShardName(shard);
     if (!this.hasInbox()) return { notStuck: true };
-    const r = this.driver.transaction(() => inboxSkip(this.driver, userId, Date.now()));
+    const r = this.driver.transaction(() => inboxSkip(this.driver, userId, Date.now(), force));
     this.nextInboxAt = undefined;
     this.armAlarm();
     return r;
   }
 
-  /** The restore audit owed (meta `auth_audit`): the restored marks, the Auth shards left to ask, the next try. */
-  private inboxAudit(): { marks: Record<number, number>; left: number[]; at: number; tries: number } | null {
+  /** The restore audit owed (meta `auth_audit`): the marks to ask from, the Auth shards left to ask, the next try. */
+  private inboxAudit(): InboxAudit | null {
     const v = this.getMeta("auth_audit");
-    return v === null ? null : (JSON.parse(v) as { marks: Record<number, number>; left: number[]; at: number; tries: number });
+    return v === null ? null : (JSON.parse(v) as InboxAudit);
   }
 
-  /** In a restore's applied transaction: the audit is owed to every Auth shard, from the marks the restore left. */
-  private oweInboxAudit(): void {
+  /** The inbox's marks now, for a bookmark about to be taken (null at N = 1 or before any delivery: 0 everywhere). */
+  private inboxMarksNow(): Record<number, number> | null {
+    return this.hasInbox() ? inboxMarks(this.driver) : null;
+  }
+
+  /**
+   * In a restore's applied transaction: the audit is owed to every Auth shard, from the marks recorded with the bookmark
+   * restored (never the marks held now: a delivery since the restart may have raised them, B2), merged with an audit
+   * the restored state still owes (m1).
+   */
+  private oweInboxAudit(info: RestoreFinishInfo): void {
     const n = this.cfg.auth?.appSync?.shards;
     if (!n) return;
-    this.inboxTables = undefined;
-    const marks = this.hasInbox() ? inboxMarks(this.driver) : {};
-    this.setMeta("auth_audit", JSON.stringify({ marks, left: Array.from({ length: n }, (_, k) => k), at: 0, tries: 0 }));
+    this.setMeta("auth_audit", JSON.stringify(inboxAuditOwed(n, info.rows, info.bookmark, this.inboxAudit())));
     this.nextInboxAt = undefined;
   }
 
-  /** One alarm turn of the inbox: the restore audit owed, then the due users, each in a transaction of its own. */
+  /**
+   * One alarm turn of the inbox: a page of the restore audit owed, then the due users, each in a transaction of its own.
+   * Isolated from the rest of the alarm (review A m4): a throw here is logged, and the turn is retried by the next arm.
+   */
   private async authInboxTurn(): Promise<void> {
-    const sync = this.cfg.auth!.appSync!;
-    const audit = this.inboxAudit();
-    if (audit && audit.at <= Date.now() && this.shardName) {
-      const left: number[] = [];
-      for (const k of audit.left) {
-        try {
-          await sync.audit(this.env, k, this.shardName, audit.marks[k] ?? 0);
-        } catch (e) {
-          left.push(k);
-          console.error(`ember: auth inbox audit of Auth shard ${k} failed (retried): ${errInfo(e, "internal").message}`);
+    try {
+      await this.authAuditTurn();
+      if (!this.hasInbox()) return;
+      if (this.gatedOnCatalog() && !(await this.catalogReadyForJobs())) return;
+      this.stuckWarned = 0;
+      const sync = this.cfg.auth!.appSync!;
+      for (const userId of inboxDueUsers(this.driver, Date.now(), MAX_JOBS_PER_ALARM)) {
+        let p = this.driver.transaction(() => inboxPick(this.driver, userId, Date.now()));
+        if (p?.late) {
+          // §5.2: a row older than 7 days (or one recorded to be reconciled) is reconciled through the user's home (its
+          // id's tag), never applied blindly.
+          const row = p.row;
+          try {
+            const answer = await sync.row(this.env, userId);
+            p = this.driver.transaction(() => (inboxReconciled(this.driver, row, answer, Date.now()), inboxPick(this.driver, userId, Date.now())));
+          } catch (e) {
+            this.driver.transaction(() => this.inboxFail(row, errInfo(e, "internal")));
+            continue;
+          }
         }
+        if (p && !p.late) this.applyInboxRow(p.row);
       }
-      // Each shard is cleared only once its answer came: its re-sent rows are queued on it by then (#382 M2).
-      if (left.length) this.setMeta("auth_audit", JSON.stringify({ ...audit, left, at: Date.now() + this.backoff(audit.tries + 1), tries: audit.tries + 1 }));
-      else this.deleteMeta("auth_audit");
+    } catch (e) {
+      console.error(`ember: auth inbox turn failed (retried by the next alarm): ${errInfo(e, "internal").message}`);
+    } finally {
       this.nextInboxAt = undefined;
     }
-    if (!this.hasInbox()) return;
-    if (this.gatedOnCatalog() && !(await this.catalogReadyForJobs())) return;
-    for (const userId of inboxDueUsers(this.driver, Date.now(), MAX_JOBS_PER_ALARM)) {
-      let p = this.driver.transaction(() => inboxPick(this.driver, userId, Date.now()));
-      if (p?.late) {
-        // §5.2: a row older than 7 days is reconciled through the user's home (its id's tag), never applied blindly.
-        const row = p.row;
-        try {
-          const answer = await sync.row(this.env, userId);
-          p = this.driver.transaction(() => (inboxReconciled(this.driver, row, answer, Date.now()), inboxPick(this.driver, userId, Date.now())));
-        } catch (e) {
-          this.driver.transaction(() => this.inboxFail(row, errInfo(e, "internal")));
-          continue;
-        }
-      }
-      if (p && !p.late) this.applyInboxRow(p.row);
-    }
-    this.nextInboxAt = undefined;
   }
 
+  /**
+   * One page per Auth shard still owed of the restore audit (M2). A page commits on the Auth shard before it answers;
+   * its cursor is stored here after; an Auth shard is cleared only once its last page answered (#382 M2). A failure
+   * backs the audit off; the next turn resumes from the stored cursors.
+   */
+  private async authAuditTurn(): Promise<void> {
+    const audit = this.inboxAudit();
+    if (!audit || audit.at > Date.now() || !this.shardName) return;
+    const sync = this.cfg.auth!.appSync!;
+    const left: number[] = [];
+    const after = { ...(audit.after ?? {}) };
+    let failed = false;
+    for (const k of audit.left) {
+      try {
+        const page = await sync.audit(this.env, k, this.shardName, audit.marks[k] ?? 0, after[k]);
+        if (page.next) {
+          after[k] = page.next;
+          left.push(k);
+        } else delete after[k];
+      } catch (e) {
+        failed = true;
+        left.push(k);
+        console.error(`ember: auth inbox audit of Auth shard ${k} failed (retried): ${errInfo(e, "internal").message}`);
+      }
+    }
+    const tries = failed ? audit.tries + 1 : 0;
+    if (left.length) this.setMeta("auth_audit", JSON.stringify({ ...audit, left, after, at: failed ? Date.now() + this.backoff(tries) : Date.now(), tries } satisfies InboxAudit));
+    else this.deleteMeta("auth_audit");
+  }
+
+  /**
+   * A failed attempt. The warning comes once per user, as it becomes stuck (its newest row's 10th failure), and at most
+   * `STUCK_WARNINGS` per alarm turn, then one line with the rest (review A m3): `status().authInbox` has them all.
+   */
   private inboxFail(row: InboxRow, e: { code: string; message: string }, count = true): void {
     const attempts = inboxFailed(this.driver, row, `${e.code}: ${e.message}`, Date.now(), (a) => this.backoff(a), count);
-    if (count && attempts === STUCK_AFTER) console.warn(`ember: stuckProfileSync: user ${row.args.user.id}'s profile row (uver ${row.args.uver}) failed ${attempts} times (retried; \`ember auth events skip\`): ${e.message}`);
+    if (!count || attempts !== STUCK_AFTER) return;
+    this.stuckWarned++;
+    if (this.stuckWarned <= STUCK_WARNINGS) console.warn(`ember: stuckProfileSync: user ${row.args.user.id}'s profile row failed ${attempts} times (retried; \`ember auth events skip\`): ${e.message}`);
+    else if (this.stuckWarned === STUCK_WARNINGS + 1) console.warn(`ember: stuckProfileSync: more users became stuck in this turn (status().authInbox counts them)`);
   }
 
   /** The app's `internal.users.sync` for one row, under `_ember_auth_sync`'s check, in one transaction (as a mutation job). */
@@ -6751,7 +6812,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       lastMigrationError: ahead ?? toInfo(lastError),
       version: this.version,
       databaseSize: this.ctx.storage.sql.databaseSize,
-      ...(this.hasInbox() ? { authInbox: { stuckProfileSync: inboxStuck(this.driver) } } : {}),
+      ...(this.hasInbox() ? { authInbox: { stuckProfileSync: inboxStuck(this.driver), stuck: inboxStuckCount(this.driver) } } : {}),
     };
   }
 
@@ -6850,12 +6911,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (!a) throw e;
       throw new EmberError(a.code, `${a.message} The bookmarks cannot be read by this runtime either (${errInfo(e, "Error").message}).`);
     }
-    return rows.map((r) => ({
-      id: Number(r.id),
-      at: Number(r.at),
-      bookmark: String(r.bookmark),
-      reason: String(r.reason),
-    }));
+    const inbox = this.hasInbox() ? inboxBookmarkMarks(this.driver) : null;
+    return rows.map((r) => {
+      const marks = inbox?.get(String(r.bookmark));
+      return { id: Number(r.id), at: Number(r.at), bookmark: String(r.bookmark), reason: String(r.reason), ...(marks ? { inbox: marks } : {}) };
+    });
   }
 
   /** Records a bookmark now (null: no PITR in this runtime). */
@@ -7114,13 +7174,23 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           } else this.driver.exec("INSERT INTO _ember_bookmarks(id, at, bookmark, reason) VALUES (?, ?, ?, ?)", r.id, r.at, r.bookmark, r.reason);
         }
         if (info.undo) this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?)", at, info.undo, `undo:${info.label}`);
+        // #217 c5c (B2): the auth inbox's marks of the bookmarks the restore carried, and the undo bookmark's: those of
+        // this restore's `pre-restore` row, taken before it in the same timeline.
+        this.inboxTables = undefined;
+        if (this.cfg.auth?.appSync) {
+          for (const q of INBOX_DDL) this.driver.exec(q);
+          this.inboxTables = true;
+          for (const r of info.rows) if (r.inbox) inboxNoteBookmark(this.driver, r.bookmark, r.at, r.inbox);
+          const pre = info.rows.filter((r) => r.reason === `pre-restore:${info.label}` && r.inbox).at(-1);
+          if (info.undo && pre) inboxNoteBookmark(this.driver, info.undo, at, pre.inbox!);
+        }
         this.setMeta("epoch", epoch);
         this.setRestoreOutcome(info.nonce, { stage: "applied", at, bookmark: info.bookmark, undo: info.undo, label: info.label });
         // Rule 2a (catalog §7.1, FF2): every restored shard in the `buckets` layout fences its reports again.
         if (this.reportsLive()) this.reports.owe(info.nonce);
         // #217 c5c (§10.1, D-90): the profile rows acknowledged after the bookmark are gone here, and their homes deleted
-        // them: every Auth shard is asked for them, from the marks the restore left (owed in this transaction).
-        this.oweInboxAudit();
+        // them: every Auth shard is asked for them, from the marks recorded with the bookmark (owed in this transaction).
+        this.oweInboxAudit(info);
       });
       this.epoch = epoch;
       this.kickDirReports();
@@ -7136,6 +7206,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.armAlarm();
     this.kickOutbox();
     let bookmark: string | null = null;
+    const inbox = this.inboxMarksNow();
     try {
       bookmark = await this.ctx.storage.getCurrentBookmark();
     } catch {
@@ -7145,7 +7216,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // A concurrent finish of the same nonce (Worker and System alarm) may have completed during the await.
       const cur = this.restoreOutcome(info.nonce);
       if (!cur || cur.stage !== "applied") return;
-      if (bookmark) this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?)", Date.now(), bookmark, `restore:${info.label}`);
+      if (bookmark) {
+        const now = Date.now();
+        this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?)", now, bookmark, `restore:${info.label}`);
+        if (inbox) inboxNoteBookmark(this.driver, bookmark, now, inbox);
+      }
       this.setRestoreOutcome(info.nonce, { ...cur, stage: "done" });
     });
     return state();

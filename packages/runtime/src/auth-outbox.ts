@@ -16,7 +16,7 @@ import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSource
 import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
 import type { Shard } from "./shard.ts";
 import { shardStub, singletonStub } from "./stubs.ts";
-import { APP_SYNC, auditUsers, drainTargets, outboxDDL, plainUser, recordSync, SYNC_OUT_DDL, type AppSyncShard } from "./auth-sync-out.ts";
+import { APP_SYNC, AUDIT_PAGE, auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, recordSync, SYNC_OUT_DDL, type AppSyncShard, type AuditCursor, type AuditPage } from "./auth-sync-out.ts";
 
 export type UserChangeEvent = "create" | "update" | "delete";
 
@@ -41,6 +41,10 @@ export interface AuthOutboxOptions {
   batch?: number;
   /** A journal row older than this has lost its hook (crash) and is recovered by the alarm. Default 60 s. */
   journalGraceMs?: number;
+  /** At N Auth shards (#217 c5c): a delivery to an app shard slower than this counts as a failed attempt. Default 10 s. */
+  sendTimeoutMs?: number;
+  /** At N Auth shards: users re-sent per page of a restore audit (one transaction each). Default 200. */
+  auditPage?: number;
   /**
    * Better Auth organizations in each org shard (PLAN §22 L3): what `authReplicaSpec(config)` of
    * `@freecorps/ember-auth` computes (the CLI embeds it). Requires `ember.replicate` in auth.config.ts (the triggers).
@@ -116,6 +120,17 @@ const outboxReady = new WeakSet<SqlStorage>();
 const metaReady = new WeakSet<SqlStorage>();
 const replicationReady = new WeakSet<SqlStorage>();
 
+/**
+ * Whether this Auth DO is one of N > 1 Auth shards (#217 c5c): `_ember_auth_user_sev` exists only there (`refs.ts`).
+ * Known once per instance (a DO's layout changes only with a deploy, which restarts it).
+ */
+const shardedSeen = new WeakMap<SqlStorage, boolean>();
+function isShardedAuth(sql: SqlStorage): boolean {
+  let v = shardedSeen.get(sql);
+  if (v === undefined) shardedSeen.set(sql, (v = sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_user_sev'`).toArray().length > 0));
+  return v;
+}
+
 /** The user journal (created by the boot's triggers, never dropped: a positive answer is kept). */
 function hasJournal(sql: SqlStorage): boolean {
   if (journalSeen.has(sql)) return true;
@@ -164,6 +179,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   const cap = opts.backoffMaxMs ?? 5 * 60_000;
   const batch = opts.batch ?? 50;
   const grace = opts.journalGraceMs ?? 60_000;
+  const sendTimeout = opts.sendTimeoutMs ?? 10_000;
+  const auditPage = opts.auditPage ?? AUDIT_PAGE;
   let enabled: boolean | undefined;
   const isEnabled = () => {
     if (enabled === undefined) {
@@ -179,7 +196,9 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     return s;
   };
 
+  /** N = 1's row (the hook's argument). Never at N > 1, where every row carries its `uver` (`recordSync`). */
   const record = (sql: SqlStorage, event: UserChangeEvent, u: Record<string, unknown> & { id: string }, key: string, now: number) => {
+    if (isShardedAuth(sql)) throw new Error(`auth outbox: refused a profile row without uver for user ${u.id} on an Auth shard at N > 1 (no consistent read)`);
     const args: UserSyncArgs = { event, user: u, key };
     sql.exec(
       `INSERT INTO _ember_outbox (key, fn, shard, event, args, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -332,6 +351,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     if (shard) {
       // N > 1 (#217 c5c, §5.2): per target app shard, never parked, into its per-user inbox (`Shard.authInbox`).
       sql.exec(SYNC_OUT_DDL);
+      const counts = { delivered: 0, failed: 0 };
       let next = await drainTargets({
         sql,
         tx: (f) => storage.transactionSync(f),
@@ -340,13 +360,15 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         delay: (a) => Math.min(cap, base * 2 ** (a - 1)),
         warnAfter: maxAttempts,
         send: (target, rows) => (shardStub(env as EmberEnv, manifest, target) as unknown as Shard).authInbox(target, shard.self, rows),
+        timeoutMs: sendTimeout,
+        counts,
       });
       if (hasJournal(sql)) {
         const j = sql.exec(`SELECT MIN(at) AS at FROM ${USER_JOURNAL_TABLE}`).toArray()[0];
         if (j && j.at !== null) next = Math.min(next ?? Infinity, (j.at as number) + grace);
       }
       if (next !== null) await storage.setAlarm(Math.max(next, Date.now()));
-      return { delivered: 0, failed: 0, recovered };
+      return { ...counts, recovered };
     }
     let delivered = 0;
     let failed = 0;
@@ -418,6 +440,14 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       if (!outboxReady.has(sql)) sql.exec(DDL);
       const journal = hasJournal(sql);
       const shard = ctx.shard;
+      if (!shard && isShardedAuth(sql)) {
+        // #217 c5c review A B1: at N > 1 a row is taken from the shard's consistent read (its `uver`), never written in
+        // N = 1's format, which an app shard could not order. A caller that left the read out writes nothing; the
+        // journal row its write left stays, and the alarm's recovery sends the user's current state after the grace.
+        console.error(`ember: auth profile sync: a ${event} of user ${u.id} reached the outbox without the Auth shard's consistent read (ctx.shard) at N > 1; no row written, recovered from the journal`);
+        await armAt(storage, now + grace);
+        return;
+      }
       // The outbox row and the consumption of the trigger's journal row commit together. At N > 1 (#217 c5c) the row is
       // the consistent read's, never the hook's argument (a write may have committed since): `auth-sync-out.ts`.
       storage.transactionSync(() => {
@@ -496,19 +526,24 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         }
         /**
          * The audit after a restore of app shard `target` (§10.1, D-90): every user whose latest row to it from this shard
-         * is above the restored mark gets its current row again, a user first sent after the restore point included.
+         * is above the restored mark gets its current row again, a user first sent after the restore point included. One
+         * page per call, in its own transaction (review A M2): the app shard keeps the cursor and asks for the next.
          */
-        async appSyncAudit(target: string, mark: number): Promise<number> {
+        async appSyncAudit(target: string, mark: number, cursor?: AuditCursor): Promise<AuditPage> {
           const s = this.#appSync();
-          if (!isValidShardName(target) || !Number.isSafeInteger(mark) || mark < 0) throw new Error(`appSyncAudit: invalid target ${JSON.stringify(target)} or mark ${mark}`);
+          const int = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
+          if (!isValidShardName(target) || !int(mark) || (cursor !== undefined && (!int(cursor.after) || !int(cursor.until)))) throw new Error(`appSyncAudit: invalid target ${JSON.stringify(target)}, mark ${mark} or cursor ${JSON.stringify(cursor)}`);
           const sql = this.ctx.storage.sql;
           if (!outboxReady.has(sql)) ensureOutbox(this.ctx.storage);
           const now = Date.now();
-          const sent = this.ctx.storage.transactionSync(() =>
-            auditUsers(sql, s.self, target, mark).filter((id) => recordSync(sql, s, { id, event: "update", key: `audit:${id}:${crypto.randomUUID()}`, fn, now, plain: plainUser, target: shardOf, to: target })).length,
-          );
-          if (sent) await armAt(this.ctx.storage, now);
-          return sent;
+          const page = this.ctx.storage.transactionSync((): AuditPage => {
+            const until = cursor?.until ?? lastOutboxSeq(sql);
+            const users = auditUsers(sql, s.self, target, mark, { after: cursor?.after ?? 0, until, limit: auditPage });
+            const sent = users.filter((u) => recordSync(sql, s, { id: u.userId, event: "update", key: `audit:${u.userId}:${crypto.randomUUID()}`, fn, now, plain: plainUser, target: shardOf, to: target })).length;
+            return { sent, next: users.length === auditPage ? { after: users.at(-1)!.pseq, until } : null };
+          });
+          if (page.sent) await armAt(this.ctx.storage, now);
+          return page;
         }
         /** Resync one org shard (or every one: `null`) from the Auth DO's current rows (admin endpoint). */
         async replicaResync(shard: string | null): Promise<{ ok: true; targets: number } | { ok: false; error: string }> {

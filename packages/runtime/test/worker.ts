@@ -250,7 +250,7 @@ export type ReplicaBoxInstance = ReplicaBase & {
  * registered symbol the wrap reads (`APP_SYNC`). The app shards get its rows in their inbox (`Shard.authInbox`).
  */
 export const APP_SYNC_SYMBOL = Symbol.for("ember.auth.appSync");
-export const syncOutbox = authOutbox({ shard: (u) => `org:${typeof u.org === "string" ? u.org : "sync"}`, maxAttempts: 3, backoffBaseMs: 20, backoffMaxMs: 40, journalGraceMs: 300 });
+export const syncOutbox = authOutbox({ shard: (u) => `org:${typeof u.org === "string" ? u.org : "sync"}`, maxAttempts: 3, backoffBaseMs: 20, backoffMaxMs: 40, journalGraceMs: 300, auditPage: 3 });
 class SyncAuthBase extends DurableObject {
   readonly self: number;
   constructor(ctx: DurableObjectState, env: unknown) {
@@ -294,5 +294,5 @@ export type SyncAuthBoxInstance = SyncAuthBase & {
   outbox(): Promise<import("../src/index.ts").OutboxRow[]>;
   appSyncRow(userId: string): Promise<unknown>;
   appSyncTargets(userId: string): Promise<string[]>;
-  appSyncAudit(target: string, mark: number): Promise<number>;
+  appSyncAudit(target: string, mark: number, cursor?: import("../src/auth-sync-out.ts").AuditCursor): Promise<import("../src/auth-sync-out.ts").AuditPage>;
 };

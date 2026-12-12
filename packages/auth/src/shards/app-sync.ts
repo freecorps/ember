@@ -26,12 +26,12 @@ export const USER_SEV_DDL = [
 /** A user's state on its home: its row (hidden fields left out) and `uver`, or its delete (`uver` while the meta tombstone lasts). */
 export type SyncRead = { user: Record<string, unknown> & { id: string }; uver: number } | { deleted: true; uver: number | null };
 
-/** What an Auth shard at N > 1 offers the runtime's profile sync. */
 /** What the runtime's outbox wrap adds to an Auth shard at N > 1: profile sync's calls from app shards (RPC). */
 export interface AppSyncRpc {
   appSyncRow(userId: string): Promise<SyncRead>;
   appSyncTargets(userId: string): Promise<string[]>;
-  appSyncAudit(target: string, mark: number): Promise<number>;
+  /** One page of the restore audit (`cursor`: the previous page's `next`; `next` null once done). */
+  appSyncAudit(target: string, mark: number, cursor?: { after: number; until: number }): Promise<{ sent: number; next: { after: number; until: number } | null }>;
 }
 
 /**
@@ -44,7 +44,7 @@ export function appSyncHook<E>(n: number, stub: (env: E, k: number) => unknown, 
     shards: n,
     row: (env: E, userId: string) => rpc(env, home(userId)).appSyncRow(userId),
     targets: (env: E, userId: string) => rpc(env, home(userId)).appSyncTargets(userId),
-    audit: (env: E, k: number, target: string, mark: number) => rpc(env, k).appSyncAudit(target, mark),
+    audit: (env: E, k: number, target: string, mark: number, cursor?: { after: number; until: number }) => rpc(env, k).appSyncAudit(target, mark, cursor),
   };
 }
 

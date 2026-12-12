@@ -12,21 +12,26 @@ import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/shard.ts";
 import { probes as appProbes } from "./app.ts";
 import { api, shardStub, sleep } from "./helpers.ts";
-import { config } from "./worker.ts";
+import { config, syncOutbox } from "./worker.ts";
 
 const auth = (k: number) => env.SYNC_AUTH.get(env.SYNC_AUTH.idFromName(`sync-auth:${k}`));
 /** The test's homing: a user id `k<k>-…` lives on Auth shard k. */
 const homeOf = (id: string) => Number(/^k(\d)-/.exec(id)?.[1] ?? 0);
-const audits: Array<{ k: number; target: string; mark: number }> = [];
-const fail = { audit: new Set<number>() };
+const audits: Array<{ k: number; target: string; mark: number; after?: number }> = [];
+/** Auth shards whose audit calls fail; `pages`: how many calls with a cursor (a page after the first) fail once each. */
+const fail = { audit: new Set<number>(), pages: 0 };
 const appSync: NonNullable<NonNullable<EmberConfig["auth"]>["appSync"]> = {
   shards: 2,
   row: async (_env, id) => (await auth(homeOf(id)).appSyncRow(id)) as never,
   targets: (_env, id) => auth(homeOf(id)).appSyncTargets(id),
-  audit: async (_env, k, target, mark) => {
-    audits.push({ k, target, mark });
+  audit: async (_env, k, target, mark, cursor) => {
+    audits.push({ k, target, mark, ...(cursor ? { after: cursor.after } : {}) });
     if (fail.audit.has(k)) throw new Error(`Auth shard ${k} unreachable`);
-    return auth(k).appSyncAudit(target, mark);
+    if (cursor && fail.pages > 0) {
+      fail.pages--;
+      throw new Error(`Auth shard ${k}'s page after ${cursor.after} lost`);
+    }
+    return auth(k).appSyncAudit(target, mark, cursor);
   },
 };
 
@@ -44,6 +49,29 @@ const UNDO = "00000001-ffffffff-00005119-0123456789abcdef0123456789abcdef";
 const inDO = runInDurableObject as unknown as <R>(stub: unknown, f: (instance: Shard, state: DurableObjectState) => R | Promise<R>) => Promise<R>;
 const sql = (shard: string, q: string, ...p: unknown[]) => inDO(shardStub(shard), (_i, s) => s.storage.sql.exec(q, ...p).toArray());
 const synced = async (shard: string, user: string) => (await sql(shard, `SELECT "uver", "deleted" FROM "_ember_auth_sync" WHERE "userId" = ?`, user))[0] ?? null;
+
+/**
+ * A restore of `shard` to `point` (a bookmark row it recorded), simulated as restore.test.ts does (local workerd has no
+ * PITR): `rewind` puts the inbox's marks and sync rows back to the bookmark's state; the shard restarts; `window` runs
+ * before `restoreFinish` (a delivery between the restart and the finish, B2); the finish owes the audit.
+ */
+async function restoreTo(shard: string, point: { bookmark: string }, rewind: (q: SqlStorage) => void, window?: () => Promise<void>) {
+  await inDO(shardStub(shard), (_i, s) => {
+    rewind(s.storage.sql);
+    (s.storage as unknown as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = async () => UNDO;
+  });
+  const prepared = await shardStub(shard).restorePrepare(shard, point.bookmark, "inbox");
+  await inDO(shardStub(shard), (_i, s) => void s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'"));
+  await evictDurableObject(shardStub(shard));
+  if (window) await window();
+  await shardStub(shard).restoreFinish(shard, { nonce: prepared.nonce, instance: prepared.instance, rows: prepared.rows, undo: prepared.undo, bookmark: point.bookmark, label: "inbox" });
+}
+const hw = (shard: string) => sql(shard, `SELECT "source", "pseq" FROM "_ember_auth_inbox_hw" ORDER BY "source"`);
+const rewindHw = (q: SqlStorage, marks: Record<string, unknown>[]) => {
+  q.exec(`DELETE FROM "_ember_auth_inbox_hw"`);
+  for (const r of marks) q.exec(`INSERT INTO "_ember_auth_inbox_hw" ("source", "pseq") VALUES (?, ?)`, r.source, r.pseq);
+};
+const auditDone = (shard: string) => until(async () => (await sql(shard, `SELECT 1 FROM _ember_rt_meta WHERE k = 'auth_audit'`)).length, (n) => n === 0);
 
 describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
   beforeAll(() => setEmberConfig({ ...config, auth: { ...config.auth!, appSync } }));
@@ -80,12 +108,13 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
         (s) => (s.authInbox?.stuckProfileSync.length ?? 0) > 0,
       );
       expect(status.authInbox!.stuckProfileSync).toMatchObject([{ userId: "k1-stu", uver: 1, attempts: 10, error: expect.stringContaining("sync down") }]);
+      expect(status.authInbox!.stuck).toBe(1);
       expect(warn.mock.calls.filter((c) => String(c[0]).includes("stuckProfileSync")).length).toBe(1);
       // Never parked: it keeps being retried while reported.
       const tried = appProbes.syncCalls;
       await until(async () => appProbes.syncCalls, (n) => n > tried + 1);
-      expect(await shardStub(shard).authInboxSkip(shard, "k1-stu")).toEqual({ skipped: 1 });
-      expect(await sql(shard, `SELECT "userId", "kind", "uver" FROM "_ember_auth_skips"`)).toEqual([{ userId: "k1-stu", kind: "profile", uver: 1 }]);
+      expect(await shardStub(shard).authInboxSkip(shard, "k1-stu")).toEqual({ skipped: 1, event: "create" });
+      expect(await sql(shard, `SELECT "userId", "kind", "event", "uver" FROM "_ember_auth_skips"`)).toEqual([{ userId: "k1-stu", kind: "profile", event: "create", uver: 1 }]);
       expect((await shardStub(shard).status(shard)).authInbox!.stuckProfileSync).toEqual([]);
       // A user not stuck is not skipped.
       expect(await shardStub(shard).authInboxSkip(shard, "k1-stu")).toEqual({ notStuck: true });
@@ -94,7 +123,8 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
       warn.mockRestore();
     }
     await auth(1).writeUser("update", { id: "k1-stu", email: "s2@x.test" });
-    expect(await until(() => runs(shard), (l) => l.includes("update:k1-stu"))).toContain("update:k1-stu");
+    // The skipped create left the user not held here (review A m2): the app never received it, so the next row is its create.
+    expect(await until(() => runs(shard), (l) => l.includes("create:k1-stu"))).toContain("create:k1-stu");
     expect(await synced(shard, "k1-stu")).toEqual({ uver: 2, deleted: 0 });
   });
 
@@ -102,32 +132,24 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
     const shard = "org:inbox-restore";
     await auth(1).writeUser("create", { id: "k1-old", org: "inbox-restore" });
     await until(() => runs(shard), (l) => l.length === 1);
-    // The bookmark: the database as it is now (only Auth shard 1 ever delivered here).
-    const marked = await sql(shard, `SELECT "source", "pseq" FROM "_ember_auth_inbox_hw"`);
+    // The bookmark: the database as it is now (only Auth shard 1 ever delivered here); its marks are recorded with it.
+    const marked = await hw(shard);
     expect(marked.map((r) => r.source)).toEqual([1]);
+    const point = (await shardStub(shard).bookmarkNow(shard, "point"))!;
+    expect(point.inbox).toEqual({ 1: Number(marked[0]!.pseq) });
     // After it: k1-old updated, k0-new first seen (Auth shard 0's first row here), both applied.
     await auth(1).writeUser("update", { id: "k1-old", email: "o2@x.test" });
     await auth(0).writeUser("create", { id: "k0-new", org: "inbox-restore" });
     await until(() => runs(shard), (l) => l.length === 3);
     const before = (await runs(shard)).length;
-    // The restore (simulated as restore.test.ts does: local workerd has no PITR): the inbox's marks and the sync rows go
-    // back to the bookmark's state; then the shard finishes the restore, which owes the audit in its applied transaction.
-    await inDO(shardStub(shard), (_i, s) => {
-      const q = s.storage.sql;
-      q.exec(`DELETE FROM "_ember_auth_inbox_hw"`);
-      for (const r of marked) q.exec(`INSERT INTO "_ember_auth_inbox_hw" ("source", "pseq") VALUES (?, ?)`, r.source, r.pseq);
-      q.exec(`DELETE FROM "_ember_auth_sync" WHERE "userId" = 'k0-new'`);
-      q.exec(`UPDATE "_ember_auth_sync" SET "uver" = 1 WHERE "userId" = 'k1-old'`);
-      (s.storage as unknown as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = async () => UNDO;
-    });
     audits.length = 0;
     // Auth shard 0 does not answer the audit for now: it stays owed, retried with backoff; shard 1 is cleared.
     fail.audit.add(0);
-    const bookmark = (await shardStub(shard).bookmarks(shard))[0]!.bookmark;
-    const prepared = await shardStub(shard).restorePrepare(shard, bookmark, "inbox");
-    await inDO(shardStub(shard), (_i, s) => void s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'"));
-    await evictDurableObject(shardStub(shard));
-    await shardStub(shard).restoreFinish(shard, { nonce: prepared.nonce, instance: prepared.instance, rows: prepared.rows, undo: prepared.undo, bookmark, label: "inbox" });
+    await restoreTo(shard, point, (q) => {
+      rewindHw(q, marked);
+      q.exec(`DELETE FROM "_ember_auth_sync" WHERE "userId" = 'k0-new'`);
+      q.exec(`UPDATE "_ember_auth_sync" SET "uver" = 1 WHERE "userId" = 'k1-old'`);
+    });
     // Shard 1's re-sent row applies: k1-old's update (as an update: the shard's state is whatever it was).
     expect((await until(() => runs(shard), (l) => l.length === before + 1)).slice(before)).toEqual(["update:k1-old"]);
     expect(await synced(shard, "k1-old")).toEqual({ uver: 2, deleted: 0 });
@@ -141,7 +163,7 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
     // The audit re-sends k0-new as an `update`; the restored shard does not hold it, so the app sees a `create`.
     expect((await until(() => runs(shard), (l) => l.length === before + 3)).slice(before).sort()).toEqual(["create:k0-late", "create:k0-new", "update:k1-old"]);
     expect(await synced(shard, "k0-new")).toEqual({ uver: 1, deleted: 0 });
-    await until(async () => (await sql(shard, `SELECT 1 FROM _ember_rt_meta WHERE k = 'auth_audit'`)).length, (n) => n === 0);
+    await auditDone(shard);
     // Every Auth shard was asked (#386 A-M2: shard 0 too, though the restored marks never named it), each from the mark
     // the restore left (0 for shard 0, every retry included); shard 1 once; then the audit is no longer owed. k0-late's
     // row re-sent by the audit is not applied twice (its uver is the copy's).
@@ -151,10 +173,130 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
     expect(await sql(shard, `SELECT 1 FROM _ember_rt_meta WHERE k = 'auth_audit'`)).toEqual([]);
     expect((await runs(shard)).filter((l) => l.endsWith(":k0-late"))).toEqual(["create:k0-late"]);
   });
+
+  // Review A B2 (its probe and control): a delivery between the restored shard's restart and `restoreFinish` raises the
+  // inbox's marks; the audit asks from the marks recorded with the bookmark, so the delete the restore lost is re-sent
+  // and the deleted user's restored live copy goes. At 28ff7010 (the marks read at the finish) the window case kept the
+  // live copy (`{ uver: 1, deleted: 0 }`).
+  it.each([
+    ["no delivery before the finish (control)", false],
+    ["a delivery between the restart and the finish (B2)", true],
+  ] as const)("a delete acknowledged after the bookmark is re-sent by the audit: %s", async (_name, window) => {
+    const org = window ? "inbox-b2" : "inbox-b2c";
+    const shard = `org:${org}`;
+    const del = `k1-del-${org}`;
+    await auth(1).writeUser("create", { id: del, org });
+    await until(() => runs(shard), (l) => l.length === 1);
+    const marked = await hw(shard);
+    const point = (await shardStub(shard).bookmarkNow(shard, "point"))!;
+    // After the bookmark: the user deleted, applied and acknowledged (its home's outbox row is gone).
+    await auth(1).writeUser("delete", { id: del });
+    await until(() => runs(shard), (l) => l.includes(`delete:${del}`));
+    await until(() => auth(1).outbox(), (r) => r.length === 0);
+    const deliveredAt = Number(marked[0]!.pseq);
+    await restoreTo(
+      shard,
+      point,
+      (q) => {
+        rewindHw(q, marked);
+        q.exec(`UPDATE "_ember_auth_sync" SET "uver" = 1, "deleted" = 0 WHERE "userId" = ?`, del);
+      },
+      window
+        ? async () => {
+            await auth(1).writeUser("create", { id: `k1-gap-${org}`, org });
+            // Past the delete's row: the marks the shard holds at the finish no longer show the delete as missing.
+            await until(async () => Number((await hw(shard))[0]?.pseq ?? 0), (p) => p > deliveredAt + 1);
+          }
+        : undefined,
+    );
+    await auditDone(shard);
+    expect(await until(() => synced(shard, del), (r) => r?.deleted === 1)).toEqual({ uver: 2, deleted: 1 });
+    expect((await runs(shard)).filter((l) => l === `delete:${del}`)).toHaveLength(2);
+  });
+
+  it("the restore audit pages (review A M2): more users than one page, one page per call, resumed from the stored cursor after a lost page", async () => {
+    const shard = "org:inbox-pages";
+    const users = Array.from({ length: 7 }, (_, i) => `k1-pg${i}`);
+    // The bookmark before any of them reached the shard: no marks recorded with it, so the audit asks from 0.
+    await auth(0).writeUser("create", { id: "k0-pg", org: "inbox-pages" });
+    await until(() => runs(shard), (l) => l.length === 1);
+    const point = (await shardStub(shard).bookmarkNow(shard, "point"))!;
+    for (const id of users) await auth(1).writeUser("create", { id, org: "inbox-pages" });
+    await until(() => runs(shard), (l) => l.length === 8);
+    audits.length = 0;
+    // The second page's first call is lost once: retried from the same cursor, its users never skipped.
+    fail.pages = 1;
+    await restoreTo(shard, point, (q) => {
+      q.exec(`DELETE FROM "_ember_auth_inbox_hw" WHERE "source" = 1`);
+      q.exec(`DELETE FROM "_ember_auth_sync" WHERE "userId" LIKE 'k1-pg%'`);
+    });
+    await auditDone(shard);
+    expect((await until(() => runs(shard), (l) => l.length === 15)).slice(8).sort()).toEqual(users.map((u) => `create:${u}`).sort());
+    // Shard 1, page size 3 (test/worker.ts): from the start, then after the 3rd user's pseq twice (the lost page and its
+    // retry), then after the 6th; shard 0's one page; nothing asked twice beyond the lost page.
+    const one = audits.filter((a) => a.k === 1);
+    expect(one.map((a) => a.mark)).toEqual([0, 0, 0, 0]);
+    expect(one[0]!.after).toBeUndefined();
+    expect(one[1]!.after).toBe(one[2]!.after);
+    expect(one[3]!.after).toBeGreaterThan(one[2]!.after!);
+    expect(audits.filter((a) => a.k === 0)).toHaveLength(1);
+    expect(fail.pages).toBe(0);
+  });
+
+  it("an Auth shard's hook without its consistent read writes no row at N > 1 (review A B1): loud, the journal's recovery sends the user; seeded (no layout check): an N = 1 row without uver", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const write = (stub: DurableObjectStub, dropSev: boolean) =>
+        runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => {
+          if (dropSev) state.storage.sql.exec(`DROP TABLE "_ember_auth_user_sev"`);
+          state.storage.sql.exec(`INSERT INTO "user" (id, org) VALUES ('k0-noread', 'inbox-noread')`);
+          // As the router's remote path called it at 28ff7010: `{ storage, env }`, no `shard`.
+          await syncOutbox.onUserChange("create", { id: "k0-noread", org: "inbox-noread" }, { storage: state.storage, env: {} } as never);
+          // Read in the same callback: the alarm the hook may set cannot run in between.
+          const rows = state.storage.sql.exec(`SELECT seq, args FROM _ember_outbox`).toArray().map((r) => JSON.parse(String(r.args)) as { uver?: number });
+          state.storage.sql.exec(`DELETE FROM _ember_outbox`);
+          return rows;
+        });
+      expect(await write(auth(0), false)).toEqual([]);
+      expect(error.mock.calls.some((c) => String(c[0]).includes("without the Auth shard's consistent read"))).toBe(true);
+      // The seed: the same call where the layout check cannot see N > 1 writes N = 1's row, which no app shard can order.
+      const seeded = await write(env.SYNC_AUTH.get(env.SYNC_AUTH.idFromName("sync-auth-seed:0")), true);
+      expect(seeded).toHaveLength(1);
+      expect(seeded[0]!.uver).toBeUndefined();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("a row the app shard cannot order (N = 1's format) is reconciled through its home, and another user's row behind it applies (review A B1)", async () => {
+    const shard = "org:inbox-malformed";
+    // The users exist on Auth shard 1 (their rows went to another app shard).
+    await auth(1).writeUser("create", { id: "k1-mal", org: "elsewhere" });
+    await auth(1).writeUser("create", { id: "k1-ok", org: "elsewhere" });
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const n1 = { event: "update", user: { id: "k1-mal", org: "elsewhere" }, key: "update:k1-mal:n1" };
+      const ok = { event: "create", user: { id: "k1-ok", org: "elsewhere" }, key: "create:k1-ok:1", uver: 1, at: Date.now() };
+      const noUser = { event: "update", user: {}, key: "x" };
+      const mark = await shardStub(shard).authInbox(shard, 1, [
+        { pseq: 1, fn: "users:sync", args: n1 as never },
+        { pseq: 2, fn: "users:sync", args: noUser as never },
+        { pseq: 3, fn: "users:sync", args: ok as never },
+      ]);
+      expect(mark).toBe(3);
+      expect((await until(() => runs(shard), (l) => l.length === 2)).sort()).toEqual(["create:k1-mal", "create:k1-ok"]);
+      expect(await synced(shard, "k1-mal")).toEqual({ uver: 1, deleted: 0 });
+      expect(error.mock.calls.some((c) => String(c[0]).includes("names no user"))).toBe(true);
+      // A source outside 0..N-1 is refused (nit 2).
+      expect(await shardStub(shard).authInbox(shard, 2, []).then(() => "resolved", (e: Error) => String(e?.message ?? e))).toMatch(/not an Auth shard of 2/);
+    } finally {
+      error.mockRestore();
+    }
+  });
 });
 
 describe("POST /api/_ember/auth/events/skip (level 35, `auth/events/skip`)", () => {
-  async function post(body: unknown, o: { noSync?: true; targets?: () => Promise<string[]>; skip?: (s: string, u: string) => Promise<unknown> } = {}) {
+  async function post(body: unknown, o: { noSync?: true; targets?: () => Promise<string[]>; skip?: (s: string, u: string, force?: boolean) => Promise<unknown> } = {}) {
     const seen: string[] = [];
     const deps = {
       config: { ...config, auth: { verify: () => null, ...(o.noSync ? {} : { appSync: { shards: 2, targets: o.targets ?? (async () => ["org:a", "org:b"]) } }) } },
@@ -163,9 +305,9 @@ describe("POST /api/_ember/auth/events/skip (level 35, `auth/events/skip`)", () 
       error: (status: number, code: string, message: string) => Response.json({ ok: false, error: { code, message } }, { status }),
       validShard: (s: string) => /^[a-z]+:\S+$/.test(s),
       stub: () => ({
-        authInboxSkip: async (shard: string, u: string) => {
+        authInboxSkip: async (shard: string, u: string, force?: boolean) => {
           seen.push(shard);
-          return o.skip ? o.skip(shard, u) : shard === "org:a" ? { skipped: 4 } : { notStuck: true };
+          return o.skip ? o.skip(shard, u, force) : shard === "org:a" ? { skipped: 4 } : { notStuck: true };
         },
       }),
     } as unknown as AdminDeps;
@@ -180,6 +322,15 @@ describe("POST /api/_ember/auth/events/skip (level 35, `auth/events/skip`)", () 
     expect((await post({ userId: "u1", kind: "profile", appShard: "org:b" })).seen).toEqual(["org:b"]);
     const down = await post({ userId: "u1", kind: "profile" }, { skip: async (s) => (s === "org:b" ? Promise.reject(new Error("down")) : { skipped: 1 }) });
     expect(down.body.value.shards).toEqual([{ shard: "org:a", skipped: 1 }, { shard: "org:b", error: "down" }]);
+  });
+
+  it("passes `force` through for a stuck delete (review A m2); a delete without it answers needsForce", async () => {
+    const forced: boolean[] = [];
+    const skip = async (s: string, _u: string, force?: boolean) => (forced.push(force === true), force ? { skipped: 3, event: "delete" } : { needsForce: true, event: "delete", uver: 3 });
+    expect((await post({ userId: "u1", kind: "profile", appShard: "org:a" }, { skip })).body.value.shards).toEqual([{ shard: "org:a", needsForce: true, event: "delete", uver: 3 }]);
+    expect((await post({ userId: "u1", kind: "profile", appShard: "org:a", force: true }, { skip })).body.value.shards).toEqual([{ shard: "org:a", skipped: 3, event: "delete" }]);
+    expect(forced).toEqual([false, true]);
+    expect((await post({ userId: "u1", kind: "profile", force: "yes" })).body.error.code).toBe("bad_request");
   });
 
   it("refuses session events (#235), a bad body or shard, N = 1, and reports an unreachable home", async () => {
@@ -197,7 +348,7 @@ describe("N = 1 (no auth.appSync): nothing of the inbox exists", () => {
     await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard });
     const refused = await shardStub(shard).authInbox(shard, 0, []).then(() => "resolved", (e: Error) => String(e?.message ?? e));
     expect(refused).toMatch(/no Auth shards/);
-    expect(await sql(shard, `SELECT name FROM sqlite_master WHERE name IN ('_ember_auth_inbox', '_ember_auth_inbox_hw', '_ember_auth_sync', '_ember_auth_skips')`)).toEqual([]);
+    expect(await sql(shard, `SELECT name FROM sqlite_master WHERE name IN ('_ember_auth_inbox', '_ember_auth_inbox_hw', '_ember_auth_sync', '_ember_auth_skips', '_ember_auth_bookmark_marks')`)).toEqual([]);
     expect(await shardStub(shard).authInboxSkip(shard, "u")).toEqual({ notStuck: true });
     expect("authInbox" in (await shardStub(shard).status(shard))).toBe(false);
   });
