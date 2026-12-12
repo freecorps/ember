@@ -138,7 +138,7 @@ import {
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { ownsVerification } from "./shards/probe.ts";
 import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type ConsumeRpcAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
-import { shardLayoutOf } from "./shards/flag.ts";
+import { refreshKnobsOf, shardLayoutOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { createRefs, refsDDL, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
@@ -2338,7 +2338,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
    * here, in the Worker, before the request reaches the DO.
    */
   /** `ember.refresh` mode `"worker"` (static settings): `/token` tries the Worker first (`refresh/worker-path.ts`). */
-  // At N > 1 one path per Auth shard (#217 c4b, §7.2); at N = 1 the one path below, as before.
+  // At N > 1 one path per Auth shard (#217 c4b, §7.2); at N = 1 the one path below, as before. The internal
+  // `testShards` flag's refresh knobs at every N (tests only; none in production).
+  const refreshKnobs = refreshKnobsOf(settings);
   const shardedPaths =
     layout && staticSettings.refresh
       ? shardedRefresh({ binding: bindingName, instance }, layout.n, {
@@ -2348,7 +2350,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: staticSettings }),
           secret: (env) => secretOf(settings, env),
           stub: (env, k) => stubOf(env, k),
-          ...(layout.refreshWaits ? { waits: layout.refreshWaits } : {}),
+          ...refreshKnobs,
         })
       : null;
   const refreshPath = staticSettings.refresh && !layout
@@ -2361,6 +2363,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: staticSettings }),
           secret: (env) => secretOf(settings, env),
           stub: (env) => stubOf(env),
+          ...refreshKnobs,
         },
       )
     : null;

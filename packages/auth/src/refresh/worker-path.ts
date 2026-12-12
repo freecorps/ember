@@ -64,7 +64,7 @@ export interface RefreshPathOptions {
   /** The secret the bearer plugin signs with (the newest generation). */
   secret: (env: Record<string, unknown>) => string;
   stub: (env: Record<string, unknown>) => RefreshStub;
-  /** The Worker clock (tests). */
+  /** The Worker clock (tests: a Node test's options, or the internal `testShards` flag's `refreshNow`). */
   now?: () => number;
   /** Uniform in [0, 1): refresh and hold jitter (tests). */
   random?: () => number;

@@ -27,9 +27,15 @@ export interface TestShards {
   /**
    * Test knob: the Worker refresh paths' waits on a fetch (`RefreshPathOptions.waits`, #217 c4b), so a test drives them
    * instead of its machine's load; `stuckMs`, when set, how long a running fetch is taken as live (production: 10 s),
-   * at least 1 ms: at 0 or below every fetch would be taken as lost at once, so no request would ever join one.
+   * at least 1 ms: at 0 or below every fetch would be taken as lost at once, so no request would ever join one. At
+   * every N, N = 1 included (#330): `refreshKnobsOf`.
    */
   refreshWaits?: { tierMs: number; coldMs: number; stuckMs?: number };
+  /**
+   * Test knob: the Worker refresh paths' clock (`RefreshPathOptions.now`), at every N, N = 1 included (#330): a test
+   * moves a snapshot's age past A itself instead of sleeping. Production's is `Date.now`.
+   */
+  refreshNow?: () => number;
 }
 
 export type RpcObserver = (shard: number, method: string) => void;
@@ -49,7 +55,6 @@ export interface ShardLayout {
   locationHint?: string;
   observeTransactions?: TransactionObserver;
   observeRpc?: RpcObserver;
-  refreshWaits?: { tierMs: number; coldMs: number; stuckMs?: number };
 }
 
 /**
@@ -59,18 +64,34 @@ export interface ShardLayout {
 export function shardLayoutOf(settings: object): ShardLayout | null {
   const f = (settings as { [TEST_SHARDS]?: unknown })[TEST_SHARDS];
   if (f === undefined) return null;
-  const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits } = (f ?? {}) as Partial<TestShards>;
+  const { shards, placeKey, locationHint, observeTransactions, observeRpc } = (f ?? {}) as Partial<TestShards>;
   if (!isAuthShardCount(shards)) throw new Error(`auth: testShards.shards must be a power of two from 1 to 64 (got ${String(shards)})`);
+  refreshKnobsOf(settings);
   if (shards === 1) return null;
   if (typeof placeKey !== "string" || !placeKey) throw new Error("auth: testShards with shards > 1 needs placeKey (K_place, 32 bytes)");
   if (locationHint !== undefined && (typeof locationHint !== "string" || !locationHint)) throw new Error("auth: testShards.locationHint must be a Cloudflare location hint");
-  if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs) && (refreshWaits?.stuckMs === undefined || (Number.isSafeInteger(refreshWaits.stuckMs) && refreshWaits.stuckMs > 0)))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs, stuckMs? > 0 } in ms");
   return {
     n: shards,
     placeKey,
     ...(locationHint ? { locationHint } : {}),
     ...(typeof observeTransactions === "function" ? { observeTransactions } : {}),
     ...(typeof observeRpc === "function" ? { observeRpc } : {}),
-    ...(refreshWaits ? { refreshWaits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs, ...(refreshWaits.stuckMs !== undefined ? { stuckMs: refreshWaits.stuckMs } : {}) } } : {}),
+  };
+}
+
+/**
+ * The Worker refresh paths' test knobs the flag carries (`refreshWaits`, `refreshNow`), as `RefreshPathOptions`'
+ * `waits` and `now`, at every N: N = 1 included, where nothing else of the flag applies (#330). Without the flag, or
+ * without either knob, none: production's options are exactly today's. Throws on malformed knobs.
+ */
+export function refreshKnobsOf(settings: object): { waits?: { tierMs: number; coldMs: number; stuckMs?: number }; now?: () => number } {
+  const f = (settings as { [TEST_SHARDS]?: unknown })[TEST_SHARDS];
+  if (f === undefined) return {};
+  const { refreshWaits, refreshNow } = (f ?? {}) as Partial<TestShards>;
+  if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs) && (refreshWaits?.stuckMs === undefined || (Number.isSafeInteger(refreshWaits.stuckMs) && refreshWaits.stuckMs > 0)))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs, stuckMs? > 0 } in ms");
+  if (refreshNow !== undefined && typeof refreshNow !== "function") throw new Error("auth: testShards.refreshNow must be a clock (() => ms)");
+  return {
+    ...(refreshWaits ? { waits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs, ...(refreshWaits.stuckMs !== undefined ? { stuckMs: refreshWaits.stuckMs } : {}) } } : {}),
+    ...(refreshNow ? { now: refreshNow } : {}),
   };
 }

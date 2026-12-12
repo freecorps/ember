@@ -25,7 +25,7 @@ import {
   taggedRandom,
   TAGGED_LENGTH,
 } from "../../src/routing.ts";
-import { shardLayoutOf, withTestShards } from "../../src/shards/flag.ts";
+import { refreshKnobsOf, shardLayoutOf, withTestShards } from "../../src/shards/flag.ts";
 
 const POWERS = [1, 2, 4, 8, 16, 32, 64];
 const KEY_HEX = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -234,9 +234,14 @@ describe("the testShards flag", () => {
     expect(shardLayoutOf({ project: "acme" })).toBeNull();
     expect(shardLayoutOf(withTestShards({ project: "acme" }, { shards: 1 }))).toBeNull();
     expect(shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, locationHint: "weur" }))).toEqual({ n: 4, placeKey: KEY_HEX, locationHint: "weur" });
-    // The refresh waits, `stuckMs` included when set (#330).
-    expect(shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2 } }))?.refreshWaits).toEqual({ tierMs: 1, coldMs: 2 });
-    expect(shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs: 3 } }))?.refreshWaits).toEqual({ tierMs: 1, coldMs: 2, stuckMs: 3 });
+    // The refresh waits, `stuckMs` included when set (#330), and the clock: at every N, N = 1 included; none without them.
+    const clock = () => 42;
+    expect(refreshKnobsOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2 } }))).toEqual({ waits: { tierMs: 1, coldMs: 2 } });
+    expect(refreshKnobsOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs: 3 } }))).toEqual({ waits: { tierMs: 1, coldMs: 2, stuckMs: 3 } });
+    expect(refreshKnobsOf(withTestShards({}, { shards: 1, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs: 3 }, refreshNow: clock }))).toEqual({ waits: { tierMs: 1, coldMs: 2, stuckMs: 3 }, now: clock });
+    expect(shardLayoutOf(withTestShards({}, { shards: 1, refreshWaits: { tierMs: 1, coldMs: 2 }, refreshNow: clock }))).toBeNull();
+    expect(refreshKnobsOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX }))).toEqual({});
+    expect(refreshKnobsOf({ project: "acme" })).toEqual({});
   });
 
   it("refuses a malformed flag", () => {
@@ -244,7 +249,12 @@ describe("the testShards flag", () => {
     expect(() => shardLayoutOf(withTestShards({}, { shards: 128, placeKey: KEY_HEX }))).toThrow(/power of two/);
     expect(() => shardLayoutOf(withTestShards({}, { shards: 4 }))).toThrow(/placeKey/);
     // `stuckMs`: a positive integer (a non-integer, 0 or a negative one would take every fetch as lost at once).
-    for (const stuckMs of [0.5, 0, -1]) expect(() => shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs } }))).toThrow(/refreshWaits/);
+    for (const stuckMs of [0.5, 0, -1]) {
+      expect(() => shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs } }))).toThrow(/refreshWaits/);
+      expect(() => refreshKnobsOf(withTestShards({}, { shards: 1, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs } }))).toThrow(/refreshWaits/);
+      expect(() => shardLayoutOf(withTestShards({}, { shards: 1, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs } }))).toThrow(/refreshWaits/);
+    }
+    expect(() => refreshKnobsOf(withTestShards({}, { shards: 1, refreshNow: 42 as unknown as () => number }))).toThrow(/refreshNow/);
   });
 
   it("cannot come from a public option or a string key", () => {
