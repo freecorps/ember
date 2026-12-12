@@ -9,7 +9,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { openGrant } from "../../src/refresh/grant.ts";
 import { b64url, PAGE_SIZE } from "../../src/refresh/wire.ts";
 import { sharedRefreshPath } from "../../src/refresh/worker-path.ts";
-import { A, FakeAuth, FakeCache, ISSUER, makePath, pathOptions, PROJECT, refresh, T0, TOKEN, tokenRequest, type Clock, type PathOver } from "./refresh-fake-do.ts";
+import { A, FakeAuth, FakeCache, ISSUER, makePath, pathOptions, PROJECT, refresh, T0, TOKEN, tokenRequest, type Clock } from "./refresh-fake-do.ts";
 
 let clock: Clock;
 let fake: FakeAuth;
@@ -20,7 +20,7 @@ beforeEach(async () => {
   cache = new FakeCache(clock);
 });
 
-const isolate = (over: PathOver = {}) => makePath(fake, clock, { cache: () => cache, instance: "auth", ...over });
+const isolate = () => makePath(fake, clock, { cache: () => cache, instance: "auth" });
 const PAGE_KEY = (n: number) => `${ISSUER}/__ember/auth/feed/${encodeURIComponent(`${PROJECT}/auth`)}/ep1/${n}`;
 const kc = async (token: string) => b64url(new Uint8Array(await crypto.subtle.sign("HMAC", fake.subkeys.cache, new TextEncoder().encode(token))));
 const GRANT_KEY = async (token: string) => `${ISSUER}/__ember/auth/grant/${encodeURIComponent(`${PROJECT}/auth`)}/${await kc(token)}`;
@@ -135,8 +135,9 @@ describe("colo feed tier (§3.4)", () => {
 
   for (const mode of ["throws", "times out"] as const) {
     it(`a cache that ${mode} is a miss: against a failing DO, page reads and key fetches stay paced (b6-9)`, async () => {
-      // A cache that times out is one held past production's 250 ms tier wait: that mode runs with production's waits.
-      const a = isolate(mode === "times out" ? { waits: "production" } : {});
+      // A cache that times out answers after colo.ts's own 250 ms bound (`bounded`), whatever the path's waits: its 300 ms
+      // timer and the bound's are set in one synchronous step, and timers fire in order of expiry even after a stall.
+      const a = isolate();
       const g = await fake.grant(TOKEN);
       await refresh(a, tokenRequest({ grant: g }));
       if (mode === "throws") cache.failing = true;
