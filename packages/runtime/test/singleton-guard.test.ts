@@ -9,30 +9,64 @@
 // examples/files-auth-jobs/test/singletons.test.ts. A cold Worker isolate (its module-level caches, such as a
 // verifier's JWKS, reset) cannot be made here: Durable Objects are evicted, the test's own isolate stays; the JWKS
 // entry is therefore measured on a fresh verifier, which is what a new isolate starts with.
+//
+// Two layouts, each with its own exact expectations (#218 slice 8, D-87): the file runs in two Vitest projects.
+// - `runtime` (the build that ships, no test knobs): an environment created before slice 8, the catalog in
+//   global:main (`global` layout) and `.replicated()` tables pushed: ALLOWED's `global` entries (first and daily
+//   registration with global:main, ctx.shards reading its catalog).
+// - `replicas` (the directory's and the replicated tables' test knobs, vitest.config.ts): a NEW environment as
+//   `ember deploy` creates one, born bucketed (`dirTest.layout = buckets:32:iguard:born`) and in the pull layout
+//   (#220 slice 3). A shard registers in its bucket (not a singleton): first and daily registration are 0 there.
+//   What a bucket owes the root is ALLOWED_BUCKETS': one `root.dirOccupy` per bucket WAKE (its re-assertion, catalog
+//   §4.5 V1), in the bucket's own scope, and ctx.shards' `root.dirOccupancy` pages. A bucket's first contact for a
+//   (kind, bucket) pair (`root.dirOccupy`, once per pair for good) is taken in setup for every kind a measure meets
+//   (`occupy`) and measured on its own, exactly one per pair, by #218's acceptance criterion 1
+//   (test/directory-acceptance.test.ts). Every measure starts with every bucket awake and its boot's re-assertion
+//   awaited (`wakeBuckets`), so a wake is in a window only where a test makes one (explicitly evicted).
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
-import { afterAll, describe, expect, it } from "vitest";
-import { action, defineSchema, defineShard, defineTable, mutation, query, tmpKey, v, type ActionCtx, type E2eeEnvelope, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { action, bucketOf, defineSchema, defineShard, defineTable, mutation, query, tmpKey, v, type ActionCtx, type E2eeEnvelope, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
+import { DIR_TEST_FLAG, dirTest } from "../src/directory.ts";
 import { ActionRunner, createEmberWorker, shardStub as publicShardStub, type ActionJobMessage, type EmberConfig, type IndexMessage, type R2EventMessage, type Shard, type ShardApi, type VectorizeLike } from "../src/index.ts";
 import { setMetricsSink } from "../src/metrics.ts";
 import { countedStub, SINGLETON_HOOK, singletonCallsBetween, singletonScope, singletonScopesAvailable, singletonTotals } from "../src/singletons.ts";
 import { shardStub as runtimeShardStub, singletonStub } from "../src/stubs.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
-import { ALLOWED, NONE, type Calls } from "./singleton-allowlist.ts";
+import { ALLOWED, ALLOWED_BUCKETS, NONE, type Calls } from "./singleton-allowlist.ts";
 import worker, { config, probes } from "./worker.ts";
 
 /** Time for background work (registration, group commit, alarms) to finish before and after a measure. */
 const SETTLE_MS = 150;
 
+/** This run's layout: a new environment (`buckets`, born) in the `replicas` project, else `global` (see the header). */
+const BUCKETS = DIR_TEST_FLAG;
+const N = 32;
+const BORN = `buckets:${N}:iguard:born`;
+const bucketStub = (b: number) => env.SHARD.get(env.SHARD.idFromName(`_dir:${b}`));
+
+/**
+ * Every bucket awake, its boot's re-assertion awaited (`buckets` only): a known state before a measure, so no wake
+ * (an idle eviction's) lands in it unless the test makes one. A bucket that is running answers; one that is not boots
+ * here, and its re-assertion is this setup's, not the measure's.
+ */
+async function wakeBuckets(): Promise<void> {
+  if (!BUCKETS) return;
+  for (let b = 0; b < N; b++) await runInDurableObject(bucketStub(b), (i: Shard) => i.reasserting);
+}
+
 /** The singleton RPCs this isolate made while `fn` ran (and settled), with their `<kind>.<method>` in order. */
 async function singletonCalls(fn: () => Promise<unknown>): Promise<Calls> {
   await sleep(SETTLE_MS);
+  await wakeBuckets();
   const before = singletonTotals();
   await fn();
   await sleep(SETTLE_MS);
   const after = singletonTotals();
-  const counts = { global: after.counts.global - before.counts.global, system: after.counts.system - before.counts.system, auth: after.counts.auth - before.counts.auth };
+  // `root` (the directory root, `buckets` only) only when counted: NONE and the `global` entries keep their shape.
+  const root = (after.counts.root ?? 0) - (before.counts.root ?? 0);
+  const counts = { global: after.counts.global - before.counts.global, system: after.counts.system - before.counts.system, auth: after.counts.auth - before.counts.auth, ...(root ? { root } : {}) };
   // By sequence number (throws rather than shorten the list): any call in the window is one this isolate made.
   return { counts, calls: singletonCallsBetween(before, after) };
 }
@@ -51,10 +85,13 @@ let n = 0;
 const newShard = () => `guard:${Date.now()}-${n++}`;
 const labels = async (shard: string): Promise<string[]> => ((await api("query", { fn: "runs:list", args: {}, shard })).body.value as Array<{ label: string }>).map((r) => r.label);
 
-/** The shard's `catalog_registered` meta row (when it last registered with global:main), or null. */
+/**
+ * When the shard last registered, or null: `catalog_registered` (with global:main, `global`) or `dir_registered` (its
+ * bucket's acknowledgement, `buckets`).
+ */
 const registeredAt = (shard: string) =>
   runInDurableObject(shardStub(shard), (_i, state: DurableObjectState) => {
-    const row = state.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'catalog_registered'").toArray()[0] as { v: string } | undefined;
+    const row = state.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = ?", BUCKETS ? "dir_registered" : "catalog_registered").toArray()[0] as { v: string } | undefined;
     return row ? Number(row.v) : null;
   });
 
@@ -64,9 +101,36 @@ async function evict(shard: string): Promise<void> {
   await evictDurableObject(shardStub(shard));
 }
 
-/** First contact (registration with global:main, the allowed call) done and settled: the shard is warm. */
+/** A first contact's singleton RPCs: `global`, one registerShard (allowed); `buckets`, none (a bucket RPC, #218). */
+const FIRST: Calls = BUCKETS ? NONE : ALLOWED.firstRegistration.expect;
+
+/**
+ * Every bucket of `kind` occupied in the root (`buckets` setup only): one shard per bucket registered, so no measure
+ * below meets a (kind, bucket) pair's first contact with the root (criterion 1's test measures those, one per pair).
+ */
+async function occupy(kind: string): Promise<void> {
+  const names: string[] = [];
+  for (let b = 0; b < N; b++) {
+    let i = 0;
+    while (bucketOf(`${kind}:occ-${b}-${i}`, N) !== b) i++;
+    names.push(`${kind}:occ-${b}-${i}`);
+  }
+  for (const s of names) await api("query", { fn: "runs:list", args: {}, shard: s });
+  for (const s of names) await until(() => registeredAt(s), (at) => at !== null);
+}
+
+beforeAll(async () => {
+  if (!BUCKETS) return;
+  dirTest.layout = BORN;
+  for (const kind of ["guard", "org", "team", "notes"]) await occupy(kind);
+}, 60_000);
+afterAll(() => {
+  if (BUCKETS) delete dirTest.layout;
+});
+
+/** First contact (the registration: FIRST) done and settled: the shard is warm. */
 async function registered(shard: string, first: () => Promise<unknown> = () => api("query", { fn: "runs:list", args: {}, shard })): Promise<void> {
-  expect(await singletonCalls(first)).toEqual(ALLOWED.firstRegistration.expect);
+  expect(await singletonCalls(first)).toEqual(FIRST);
   await until(() => registeredAt(shard), (at) => at !== null);
 }
 
@@ -191,14 +255,14 @@ describe("singleton guard (PLAN D16): steady state makes no singleton RPC", () =
 });
 
 describe("singleton guard: the allowed calls, counted exactly", () => {
-  it(`first registration (${ALLOWED.firstRegistration.removedBy}): one registerShard, once per shard`, async () => {
+  it.runIf(!BUCKETS)(`global: first registration (${ALLOWED.firstRegistration.removedBy}): one registerShard, once per shard`, async () => {
     const shard = newShard();
     await registered(shard);
     await evict(shard);
     expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard }))).toEqual(NONE);
   });
 
-  it(`daily re-registration (${ALLOWED.dailyRegistration.removedBy}): once the last registration is over a day old, one registerShard`, async () => {
+  it.runIf(!BUCKETS)(`global: daily re-registration (${ALLOWED.dailyRegistration.removedBy}): once the last registration is over a day old, one registerShard`, async () => {
     const shard = newShard();
     await registered(shard);
     // A day passes for this shard: its recorded registration moved back 25 hours (the clock it is compared to).
@@ -213,17 +277,119 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
     expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard })), "cold").toEqual(NONE);
   });
 
+  it.runIf(BUCKETS)("buckets: first registration (#218, no entry): none, by an HTTP query, a mutation and a WebSocket; once per shard", async () => {
+    await registered(newShard());
+    const m = newShard();
+    await registered(m, () => api("mutation", { fn: "runs:add", args: { label: "first" }, shard: m }));
+    const w = newShard();
+    await registered(w, async () => {
+      const c = await connect(w);
+      await hello(c);
+      c.send({ t: "sub", qid: 1, fn: "runs:list", args: {} });
+      await c.waitFor(is("snap", (x) => x.qid === 1));
+      c.close();
+    });
+    await evict(m);
+    expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard: m }))).toEqual(NONE);
+  });
+
+  it.runIf(BUCKETS)("buckets: daily re-registration (#218, no entry): a registered shard a day (and 30 days) later re-registers with nobody", async () => {
+    const shard = newShard();
+    await registered(shard);
+    const at = (await registeredAt(shard))!;
+    // The `buckets` layout has no 24 h path (catalog §4.3): only a generation bump re-registers (criterion 2's test).
+    for (const days of [1, 30]) {
+      dirTest.now = () => Date.now() + days * 86_400_000 + 3_600_000;
+      try {
+        await evictDurableObject(shardStub(shard));
+        expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard })), `${days} d`).toEqual(NONE);
+        expect(await registeredAt(shard), `${days} d`).toBe(at);
+      } finally {
+        delete dirTest.now;
+      }
+    }
+  });
+
+  it.runIf(BUCKETS)(`buckets: a bucket's wake (${ALLOWED_BUCKETS.bucketWake.removedBy}): exactly one root.dirOccupy, in the bucket's own scope (the shard's is 0); none while it is warm`, async () => {
+    const points: Array<{ blobs?: (string | null)[]; doubles?: number[] }> = [];
+    setMetricsSink({ writeDataPoint: (p) => void points.push(p ?? {}) });
+    try {
+      // Bucket 5 holds the pair (guard, 5) since setup; two new shards of it, each a first contact (no pair's).
+      const b = 5;
+      const inB = (tag: string) => {
+        let i = 0;
+        while (bucketOf(`guard:wake-${tag}-${i}`, N) !== b) i++;
+        return `guard:wake-${tag}-${i}`;
+      };
+      const [first, second] = [inB("a"), inB("b")];
+      points.length = 0;
+      // Evicted explicitly, inside the measure: the first shard's registration wakes it, the wake re-asserts once.
+      const woken = await singletonCalls(async () => {
+        await evictDurableObject(bucketStub(b));
+        expect((await api("query", { fn: "runs:list", args: {}, shard: first })).body.ok).toBe(true);
+        await until(() => registeredAt(first), (at) => at !== null);
+        await runInDurableObject(bucketStub(b), (i: Shard) => i.reasserting);
+      });
+      expect(woken).toEqual(ALLOWED_BUCKETS.bucketWake.expect);
+      // Attribution: the shard's operation carries none (double13 = root), its bucket's registration none; the bucket's
+      // own `_dir.reassert` point carries the one call.
+      expect(points.filter((p) => p.blobs?.[7] === first && p.blobs?.[3] === "runs:list").map((p) => p.doubles?.slice(9))).toEqual([[0, 0, 0, 0]]);
+      const bucketPoints = points.filter((p) => p.blobs?.[7] === `_dir:${b}`).map((p) => [p.blobs?.[3], ...p.doubles!.slice(9)]);
+      expect(bucketPoints.sort()).toEqual([
+        ["_dir.dirRegister", 0, 0, 0, 0],
+        ["_dir.reassert", 0, 0, 0, 1],
+      ]);
+      // Warm: the second shard's registration reaches a running bucket, and nothing reaches the root.
+      expect(await singletonCalls(async () => {
+        expect((await api("query", { fn: "runs:list", args: {}, shard: second })).body.ok).toBe(true);
+        await until(() => registeredAt(second), (at) => at !== null);
+      })).toEqual(NONE);
+    } finally {
+      setMetricsSink(null);
+    }
+  });
+
   it(`a function routed to global:main (${ALLOWED.routedToGlobal.removedBy})`, async () => {
     // Settled first: global:main never registers itself.
     await api("query", { fn: "runs:list", args: {}, shard: "global:main" });
     expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard: "global:main" }))).toEqual(ALLOWED.routedToGlobal.expect);
   });
 
-  it(`ctx.shards (${ALLOWED.ctxShards.removedBy})`, async () => {
+  it.runIf(!BUCKETS)(`global: ctx.shards (${ALLOWED.ctxShards.removedBy})`, async () => {
     const runner = shardsRunner();
     let out: { ok: boolean } | undefined;
     expect(await singletonCalls(async () => (out = await runner.run("guard:listShards", {}, "guard:fanout", null, { internal: true })))).toEqual(ALLOWED.ctxShards.expect);
     expect(out).toMatchObject({ ok: true });
+  });
+
+  it.runIf(BUCKETS)(`buckets: ctx.shards (${ALLOWED_BUCKETS.ctxShards.removedBy}): exactly one root.dirOccupancy per page, ⌈shards / page size⌉ pages, nothing else`, async () => {
+    const kind = `gpage${Date.now()}_${n++}`;
+    const shards = Array.from({ length: 7 }, (_, i) => `${kind}:s${i}`);
+    // Registered in setup (a fresh kind: its pairs' first contacts with the root are not this measure's).
+    for (const s of shards) await api("query", { fn: "runs:list", args: {}, shard: s });
+    for (const s of shards) await until(() => registeredAt(s), (at) => at !== null);
+    const pageAll = action({
+      args: { limit: v.number() },
+      handler: async (ctx: ActionCtx, a: { limit: number }) => {
+        const seen: string[] = [];
+        for (let cursor: string | null = null; ; ) {
+          const p = await ctx.shards.list(kind, { limit: a.limit, cursor });
+          seen.push(...p.shards.map((x) => x.shard));
+          if (p.next === null) return seen;
+          cursor = p.next;
+        }
+      },
+    });
+    const cfg: EmberConfig = { ...config, functions: { ...(config.functions as Record<string, unknown>), guard: { pageAll } } };
+    const runner = new ActionRunner(cfg, env as never, (s) => runtimeShardStub(env as never, cfg.schema.manifest, s) as unknown as ShardApi);
+    const one = ALLOWED_BUCKETS.ctxShards.expect;
+    for (const limit of [1, 3, 7, 10]) {
+      const pages = Math.ceil(shards.length / limit);
+      let out: unknown;
+      const got = await singletonCalls(async () => (out = await runner.run("guard:pageAll", { limit }, "guard:fanout", null, { internal: true })));
+      expect(out, `limit ${limit}`).toMatchObject({ ok: true, value: [...shards].sort() });
+      expect(got, `limit ${limit}`).toEqual({ counts: { ...one.counts, root: pages * one.counts.root! }, calls: Array.from({ length: pages }, () => one.calls).flat() });
+    }
   });
 
   it(`admin endpoints (${ALLOWED.admin.removedBy})`, async () => {
@@ -234,6 +400,7 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
   it(`crons (${ALLOWED.crons.removedBy})`, async () => {
     // The crons' shard (worker.ts: `org:crons`) contacted first: its own first registration is not the cron's.
     await api("query", { fn: "runs:list", args: {}, shard: "org:crons" });
+    await until(() => registeredAt("org:crons"), (at) => at !== null);
     // A minute the `every-5` cron matches.
     const scheduledTime = Math.floor(Date.now() / 300_000) * 300_000;
     const ctx = createExecutionContext();
@@ -276,11 +443,12 @@ describe("singleton guard: a counted stub is still the stub", () => {
       expect(stub.id.equals(env.SHARD.idFromName("global:main"))).toBe(true);
       expect(stub.name).toBe("global:main");
       expect(typeof `${Object.prototype.toString.call(stub)}`).toBe("string");
-      // One RPC, through the real stub.
-      const page = await stub.shardDirectory("guard", { limit: 1 });
-      expect(Array.isArray(page.shards)).toBe(true);
+      // One RPC, through the real stub: the catalog (`global`), or a function routed to global:main (`buckets`: the
+      // catalog moved out of it, #218).
+      if (BUCKETS) expect(await stub.query("global:main", "runs:list", {}, null)).toMatchObject({ ok: true });
+      else expect(Array.isArray((await stub.shardDirectory("guard", { limit: 1 })).shards)).toBe(true);
     });
-    expect(res).toEqual(ALLOWED.ctxShards.expect);
+    expect(res).toEqual(BUCKETS ? ALLOWED.routedToGlobal.expect : ALLOWED.ctxShards.expect);
   });
 
   it("countedStub over a plain object: Object.prototype names, then, toJSON and dup pass through uncounted", async () => {
@@ -311,44 +479,66 @@ describe("singleton guard: a counted stub is still the stub", () => {
 });
 
 describe("singleton guard: counts land in the execution data point", () => {
-  it("doubles 10..12 carry the operation's global / system / auth RPCs; 0 in steady state", async () => {
+  it("doubles 10..13 carry the operation's global / system / auth / root RPCs; 0 in steady state", async () => {
     const points: Array<{ blobs?: (string | null)[]; doubles?: number[] }> = [];
     setMetricsSink({ writeDataPoint: (p) => void points.push(p ?? {}) });
     try {
       const shard = newShard();
       await registered(shard);
+      await wakeBuckets();
       points.length = 0;
       await api("query", { fn: "runs:list", args: {}, shard });
       await api("query", { fn: "runs:list", args: {}, shard: "global:main" });
       const byShard = (s: string) => points.filter((p) => p.blobs?.[7] === s && p.blobs?.[3] === "runs:list").map((p) => p.doubles?.slice(9));
-      expect(byShard(shard)).toEqual([[0, 0, 0]]);
-      expect(byShard("global:main")).toEqual([[1, 0, 0]]);
-      // An action's own point (the Worker writes it): its ctx.shards call.
+      expect(byShard(shard)).toEqual([[0, 0, 0, 0]]);
+      expect(byShard("global:main")).toEqual([[1, 0, 0, 0]]);
+      // An action's own point (the Worker writes it): its ctx.shards call, one page (global:main's catalog, or the
+      // root's occupancy).
       points.length = 0;
       const runner = shardsRunner();
       await singletonScope(() => runner.run("guard:listShards", {}, "guard:fanout", null, { internal: true }), true);
-      expect(points.filter((p) => p.blobs?.[3] === "guard:listShards").map((p) => p.doubles?.slice(9))).toEqual([[1, 0, 0]]);
+      expect(points.filter((p) => p.blobs?.[3] === "guard:listShards").map((p) => p.doubles?.slice(9))).toEqual([BUCKETS ? [0, 0, 0, 1] : [1, 0, 0, 0]]);
     } finally {
       setMetricsSink(null);
     }
   });
 
-  it("a group commit: each queued mutation's point carries its own scope's calls (a first contact's registration lands in one point)", async () => {
+  it("a group commit: each queued mutation's point carries its own scope's calls (a first contact's registration, or one counted call, lands in one point)", async () => {
     const points: Array<{ blobs?: (string | null)[]; doubles?: number[] }> = [];
     setMetricsSink({ writeDataPoint: (p) => void points.push(p ?? {}) });
     try {
       const shard = newShard();
       // Five mutations at once on a shard never contacted: one batch (groupCommit windowMs 5), flushed by whichever
-      // event runs the timer; the registration was counted in the scope of the RPC that named the shard first.
+      // event runs the timer; the registration was counted in the scope of the RPC that named the shard first (`global`;
+      // `buckets`: a bucket RPC, nothing to count).
+      await wakeBuckets();
       const outs = await Promise.all([0, 1, 2, 3, 4].map((i) => api("mutation", { fn: "runs:add", args: { label: `g${i}` }, shard })));
       expect(outs.every((o) => o.body.ok)).toBe(true);
       await until(() => registeredAt(shard), (at) => at !== null);
       await sleep(SETTLE_MS);
-      const mine = points.filter((p) => p.blobs?.[7] === shard && p.blobs?.[3] === "runs:add").map((p) => p.doubles!.slice(9));
+      const firstPoints = points.filter((p) => p.blobs?.[7] === shard && p.blobs?.[3] === "runs:add").map((p) => p.doubles!.slice(9));
+      expect(firstPoints).toHaveLength(5);
+      if (BUCKETS) {
+        expect(firstPoints).toEqual(new Array(5).fill([0, 0, 0, 0]));
+        // Five queued at once again, one of them after a call counted in its own scope (what the `global` layout's
+        // first registration is); without `caller`, the shard writes each mutation's point itself.
+        points.length = 0;
+        await runInDurableObject(shardStub(shard), async (inst: Shard) => {
+          await Promise.all(
+            [0, 1, 2, 3, 4].map((i) =>
+              singletonScope(() => {
+                if (i === 3) countedStub({ probe: () => undefined }, "global").probe();
+                return inst.mutation(shard, "runs:add", { label: `h${i}` }, null, false);
+              }, true),
+            ),
+          );
+        });
+      }
+      const mine = BUCKETS ? points.filter((p) => p.blobs?.[7] === shard && p.blobs?.[3] === "runs:add").map((p) => p.doubles!.slice(9)) : firstPoints;
       expect(mine).toHaveLength(5);
       // Exactly once over the batch's points: not dropped, not repeated.
       expect(mine.map((d) => d[0]).sort()).toEqual([0, 0, 0, 0, 1]);
-      expect(mine.every((d) => d[1] === 0 && d[2] === 0)).toBe(true);
+      expect(mine.every((d) => d[1] === 0 && d[2] === 0 && d[3] === 0)).toBe(true);
     } finally {
       setMetricsSink(null);
     }
@@ -438,7 +628,9 @@ describe("singleton guard: a schema with a .replicated() table, its target kind 
     };
     const team = `t${Date.now()}`;
     const shard = `team:${team}`;
-    // First contact by an encrypted write: the catalog gate registers the shard (the allowed call), then commits.
+    // First contact by an encrypted write: the catalog gate registers the shard (FIRST: the allowed call in `global`; in
+    // its bucket in `buckets`, where a target kind in the pull layout announces nothing to global:main, D-73), then
+    // commits.
     await registered(shard, () => call("mutation", { fn: "rich:put", args: { team, seal: true }, shard }));
     const steady = async (i: number) => {
       await call("mutation", { fn: "rich:put", args: { team, seal: true }, shard });
@@ -502,7 +694,7 @@ describe("singleton guard: an index outbox flush", () => {
       expect(acked).toHaveLength(msgs.length);
       await until(async () => (await stub.inspect()).outbox, (o) => o.pending + o.inFlight === 0);
     };
-    expect(await singletonCalls(() => flush(0))).toEqual(ALLOWED.firstRegistration.expect);
+    expect(await singletonCalls(() => flush(0))).toEqual(FIRST);
     expect(await singletonCalls(() => flush(1)), "warm").toEqual(NONE);
     await evict(shard);
     expect(await singletonCalls(() => flush(2)), "cold").toEqual(NONE);

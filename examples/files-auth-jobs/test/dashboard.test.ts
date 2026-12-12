@@ -60,9 +60,11 @@ beforeAll(async () => {
 describe("dashboard → runtime (workerd)", () => {
   it("reads capabilities, status, live counters, tables and crons from the running project", async () => {
     const q = "project=files-auth-jobs&env=test";
-    const caps = await read<{ level: number; features: string[]; auth: boolean; files: boolean; system: boolean }>(`/api/capabilities?${q}`);
+    const caps = await read<{ level: number; features: string[]; auth: boolean; files: boolean; system: boolean; directory: string | null }>(`/api/capabilities?${q}`);
     expect(caps.status).toBe(200);
-    expect(caps.body).toMatchObject({ level: ADMIN_API_LEVEL, auth: true, files: true, system: true });
+    // `directory`: the dashboard's reading of the real runtime's `capabilities.directory.layout` (this app runs the global
+    // layout; a shape the dashboard misread would be null, Mira on #390).
+    expect(caps.body).toMatchObject({ level: ADMIN_API_LEVEL, auth: true, files: true, system: true, directory: "global" });
     const status = await read<{ shards: Array<{ shard: string; ready: boolean }> }>(`/api/shards?${q}&status=1`);
     expect(status.body.shards.map((s) => s.shard)).toEqual(["global:main"]);
     expect((status.body as unknown as { status: { shards: Array<{ ready: boolean }> } }).status.shards[0]!.ready).toBe(true);

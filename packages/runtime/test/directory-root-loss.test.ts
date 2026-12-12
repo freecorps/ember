@@ -9,7 +9,9 @@ import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SEL
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirTest, openDirectory, type DirBucket, type DirRoot } from "../src/directory.ts";
+import { setMetricsSink } from "../src/metrics.ts";
 import type { Shard } from "../src/shard.ts";
+import { singletonScope } from "../src/singletons.ts";
 
 const N = 16;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "inc-rootloss" };
@@ -288,19 +290,43 @@ describe("a decided root without a layout in a bucketed environment (Opus review
     expect((await restoreCall()).status).toBe(501);
     expect(await meta(root(), "dir_layout")).toBeNull();
     dirTest.layout = `buckets:${N}:inc-elsewhere`;
-    await reassert(1);
+    expect(await reassert(1)).toBe("refused");
     expect(await meta(root(), "boot_check")).toBe("pending");
     expect(await meta(root(), "dir_layout")).toBeNull();
     expect(await resetLoss()).toBeNull();
     expect(await migration()).toMatchObject({ root: "pending", layout: "buckets", mismatch: expect.stringMatching(/disagree/) });
     // The secret matches again: the next deciding call (the bucket's) decides the reset by rule 1 and re-adopts.
     dirTest.layout = SECRET;
-    await reassert(1);
+    expect(await reassert(1)).toBe("ok");
     const id1 = (await meta(root(), "dir_do_id"))!;
     expect(await meta(root(), "boot_check")).toBe("done");
     expect(await meta(root(), "dir_mismatch")).toBeNull();
     expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: false });
     expect(JSON.parse((await meta(root(), "dir_layout"))!)).toEqual(REC);
+  });
+
+  it("the boot's `_dir.reassert` point: a refused re-assertion is an error point `Refused`, its root RPC still in double13; an adopted one is ok (Mira on #390)", async () => {
+    await before();
+    await wipe(root());
+    await forgetGm();
+    await registry(null);
+    expect((await restoreCall()).status).toBe(501);
+    const points: string[] = [];
+    setMetricsSink({ writeDataPoint: (p) => void (p?.blobs?.[3] === "_dir.reassert" && points.push(`${p.blobs[5]} ${p.blobs[6] || "-"} ${p.doubles?.[12]}`)) });
+    // What the bucket's boot runs (`bucketBooted`): the counted re-assertion, in a fresh counting scope of its own.
+    type Booted = { dir: DirBucket; reassertCounted(b: DirBucket): Promise<void> };
+    const boot = () => runInDurableObject(bucket(1), (i: Shard) => singletonScope(() => (i as unknown as Booted).reassertCounted((i as unknown as Booted).dir), true));
+    try {
+      dirTest.layout = `buckets:${N}:inc-elsewhere`;
+      await boot();
+      expect(await meta(root(), "boot_check")).toBe("pending");
+      dirTest.layout = SECRET;
+      await boot();
+      expect(await meta(root(), "boot_check")).toBe("done");
+    } finally {
+      setMetricsSink(null);
+    }
+    expect(points).toEqual(["error Refused 1", "ok - 1"]);
   });
 
   it("the registry disagreeing is the mismatch too, with the secret agreeing or absent (review B on #379, nm1)", async () => {

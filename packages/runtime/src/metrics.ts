@@ -18,6 +18,8 @@
 //             System / Auth (singletons.ts, PLAN D16; 0 in steady state; 0 on points written before they existed).
 //             A shard's reply carries the counts of its side back to the Worker that writes the point; a queued
 //             mutation carries its own to its commit point (singletons.ts "Attribution").
+//   double13 = RPCs to the directory root (`root`, #218 slice 8): a bucket's `_dir.reassert` point carries its one
+//             `dirOccupy`; 0 on every sharded operation (PLAN D16) and on points written before it existed.
 //
 // Queue sends (#219, `recordQueueEvent`): a point with `blob5 = "queue"` per send that fell back to partition 0 or
 // failed (no point on a successful send to its own partition), not sampled. Execution queries exclude it (as RUM's `blob5 = "rum"`):
@@ -224,7 +226,7 @@ export function recordExecution(env: TelemetryEnv, e: Execution, random: () => n
       indexes: [`${project}/${envName}`],
       blobs: [project, envName, shardKind, e.fn, e.kind, e.status, row.errorCode, shard, row.timing],
       // Append-only: new doubles go at the end (dashboards read the existing ones by position).
-      doubles: [row.durationMs, row.rowsRead, row.rowsWritten, bytesOut, weight, row.documentsRead, row.peaks.rowsRead, row.peaks.documentsRead, row.peaks.rowsWritten, singletons.global, singletons.system, singletons.auth],
+      doubles: [row.durationMs, row.rowsRead, row.rowsWritten, bytesOut, weight, row.documentsRead, row.peaks.rowsRead, row.peaks.documentsRead, row.peaks.rowsWritten, singletons.global, singletons.system, singletons.auth, singletons.root ?? 0],
     });
     return true;
   } catch (err) {

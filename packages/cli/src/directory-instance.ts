@@ -164,14 +164,20 @@ const RESET =
 /**
  * A confirmed recreation (§7.3, W4): resets every directory column, `root_do_id` and `shard_ns_id` and reserves a new
  * instance (`instance_at` = D1's clock) in one compare-and-set on the instance id the check read (`seen`). A run that
- * loses it (another one confirmed first) adopts the registry's value.
+ * loses it (another one confirmed first) adopts the registry's value. `dropSentinels` (the reset of a Worker that does
+ * not exist, strategy `create`): the run that won also deletes the environment's sentinel rows, which belong to the
+ * reset state; a deploy to the environment once bucketed again re-inserts them before its upload (review A on #390,
+ * A-m3). A live recreated Worker's confirmation (prune, or a deploy's) keeps them, as before.
  */
-export async function confirmRecreation(exec: RegistryExec, project: string, env: string, seen: string | null): Promise<string> {
+export async function confirmRecreation(exec: RegistryExec, project: string, env: string, seen: string | null, o: { dropSentinels?: boolean } = {}): Promise<string> {
   const [r] = await exec(
     `UPDATE environments SET ${RESET}, instance_id = ?, instance_at = ${D1_NOW_MS} WHERE project = ? AND env = ? AND instance_id IS ? RETURNING instance_id`,
     newInstanceId(), project, env, seen,
   );
-  if (r) return String(r.instance_id);
+  if (r) {
+    if (o.dropSentinels) await exec("DELETE FROM shards WHERE project = ? AND env = ? AND key = ?", project, env, SENTINEL_KEY);
+    return String(r.instance_id);
+  }
   const d = await readDirectoryEnv(exec, project, env);
   if (!d?.instanceId) throw new Error(`${project}/${env}: the registry changed during the recreation's reset; nothing was uploaded, deploy again`);
   return d.instanceId;

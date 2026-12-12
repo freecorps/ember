@@ -121,6 +121,12 @@ export interface Capabilities {
   authFrom: string | null;
   files: boolean | null;
   system: boolean | null;
+  /**
+   * The shard catalog's layout the runtime uses (`capabilities.directory.layout`, admin level 23; null from older
+   * runtimes). In `buckets` (every new environment since #218 slice 8) the catalog is not in the registry's D1 `shards`
+   * table, which the Shards screen reads: it says so instead of showing an empty list (the bucket-aware screen is #333).
+   */
+  directory: "global" | "buckets" | null;
 }
 
 /**
@@ -132,6 +138,12 @@ const capCache = new Map<string, { at: number; caps: Capabilities }>();
 const CAP_TTL_MS = 60_000;
 const CAP_CACHE_MAX = 256;
 const capKey = (target: Target) => `${target.worker}\n${target.url ?? ""}`;
+
+/** `capabilities.directory.layout`, checked (null when absent or unknown). */
+function directoryLayout(d: unknown): Capabilities["directory"] {
+  const layout = d && typeof d === "object" ? (d as { layout?: unknown }).layout : undefined;
+  return layout === "global" || layout === "buckets" ? layout : null;
+}
 
 /** The runtime's capabilities (cached a minute per Worker); null when the project could not be asked. */
 export async function capabilities(env: ProjectEnv, target: Target, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<Capabilities | null> {
@@ -157,9 +169,10 @@ export async function probeCapabilities(env: ProjectEnv, target: Target, fetchIm
         authFrom: typeof b.authFrom === "string" && b.authFrom ? b.authFrom : null,
         files: typeof b.files === "boolean" ? b.files : null,
         system: typeof b.system === "boolean" ? b.system : null,
+        directory: directoryLayout((b as { directory?: unknown }).directory),
       };
     } else if (res.status === 404) {
-      caps = { level: 1, features: [...LEGACY_ADMIN_FEATURES], auth: null, authFrom: null, files: null, system: null };
+      caps = { level: 1, features: [...LEGACY_ADMIN_FEATURES], auth: null, authFrom: null, files: null, system: null, directory: null };
     } else {
       error = await pass(res, target, "capabilities");
     }
