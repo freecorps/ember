@@ -9,15 +9,26 @@ import { expect, it, vi } from "vitest";
 import { importPlaceKey, place } from "../../src/routing.ts";
 import { uncountedAuthStub } from "../../src/stub.ts";
 import type { AuthRpc } from "../../src/worker.ts";
-import { directoryOutboxAlarms, HOOK_ALARM_GATE, HOOK_PLACE_KEY, hookAlarms, hookEvents, SHARD } from "./worker.ts";
+import { auth, directoryOutboxAlarms, HOOK_ALARM_GATE, HOOK_PLACE_KEY, hookAlarms, hookEvents, SHARD, shardsOutboxAuth, shardsOutboxLazy } from "./worker.ts";
 
+// #217 c5c: both entry points give the runtime profile sync's calls at N > 1 (the generated Worker's is the lazy one),
+// and neither at N = 1.
+it("emberAuth and emberAuthLazy both carry appSync at N = 2, neither at N = 1", () => {
+  expect(auth.appSync).toBeUndefined();
+  expect(shardsOutboxAuth.appSync?.shards).toBe(2);
+  expect(shardsOutboxLazy.appSync?.shards).toBe(2);
+});
+
+// Each variant's Auth shards deliver to an app shard of their own: two Auth deployments sharing one app shard would
+// share its inbox's mark for source 1 (#217 c5c), and the second's rows would be taken as duplicates.
 it.each([
-  ["emberAuth", "AUTH_SHARDS_OUTBOX"],
-  ["emberAuthLazy (the generated Worker's)", "AUTH_SHARDS_OUTBOX_LAZY"],
-] as const)("the outbox's alarm now is kept by the directory's alarm after it (review A-2): %s", async (_name, binding) => {
+  ["emberAuth", "AUTH_SHARDS_OUTBOX", SHARD],
+  ["emberAuthLazy (the generated Worker's)", "AUTH_SHARDS_OUTBOX_LAZY", "global:lazy"],
+] as const)("the outbox's alarm now is kept by the directory's alarm after it (review A-2): %s", async (_name, binding, target) => {
   const ns = env[binding];
   const stub = ns.get(ns.idFromName("auth:1"));
-  // Three rows (batch 2) in one transaction, then the alarm: the first alarm run sees all three.
+  // Three rows (batch 2) in one transaction, then the alarm: the first alarm run sees all three. At N = 2 a row carries
+  // its `uver` and commit time (#217 c5c) and goes to the app shard's inbox.
   await runInDurableObject(stub, async (_i, state: DurableObjectState) => {
     const now = Date.now();
     state.storage.transactionSync(() => {
@@ -26,7 +37,7 @@ it.each([
         const key = `create:${user.id}:${k}`;
         state.storage.sql.exec(
           `INSERT INTO _ember_outbox (key, fn, shard, event, args, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          key, "users:sync", SHARD, "create", JSON.stringify({ event: "create", user, key }), now, now,
+          key, "users:sync", target, "create", JSON.stringify({ event: "create", user, key, uver: 1, at: now }), now, now,
         );
       }
     });

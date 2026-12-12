@@ -273,7 +273,7 @@ describe("DDL (§2.1, §18 c1 row)", () => {
     );
   };
 
-  it("the flag off gives today's DDL, the flag at N = 1 the same, and N > 1 adds exactly c2's directory and c5a1's and c5a2's references", async () => {
+  it("the flag off gives today's DDL, the flag at N = 1 the same, and N > 1 adds exactly c2's directory, c5a1's and c5a2's references and c5c's profile-sync record", async () => {
     // AUTH_NOSYNC: the same config with no profile sync, as the shards' (no user journal triggers).
     const today = await schemaOf("AUTH_NOSYNC", `ddl-${rnd()}`);
     expect(today.some((r) => r.name === "user" && r.type === "table")).toBe(true);
@@ -287,8 +287,9 @@ describe("DDL (§2.1, §18 c1 row)", () => {
     const directory = (r: Row) => /^_ember_auth_(dir|req_grants|bindings|queue)/.test(r.name) || r.name === "sqlite_sequence";
     // c5a1 (§6.2): the organization tier's tables naming a user lose exactly their reference to the user table, and
     // their indexes take the `_s` suffix; the references' tables and triggers are added. c5a2 (§6.3, D-c18): the user
-    // meta row with its index and the user table's triggers, and the registrations in flight.
-    const refs = (r: Row) => /^_ember_auth_(refs|member_users|ref_|user_meta)/.test(r.name) || r.name.endsWith("__ember_user_cascade");
+    // meta row with its index and the user table's triggers, and the registrations in flight. c5c (§5.2): the record of
+    // each user's last profile row per app shard (`_ember_auth_user_sev`) and its index.
+    const refs = (r: Row) => /^_ember_auth_(refs|member_users|ref_|user_meta|user_sev)/.test(r.name) || r.name.endsWith("__ember_user_cascade");
     const orgUser = ["member", "teamMember", "invitation", "ssoProvider"];
     const byName = (a: Row, b: Row) => `${a.type}\0${a.name}`.localeCompare(`${b.type}\0${b.name}`);
     const expected = off
@@ -305,12 +306,12 @@ describe("DDL (§2.1, §18 c1 row)", () => {
       const shard = await schemaOf("AUTH_SHARDS", "auth", k);
       expect(shard.filter((r) => !directory(r) && !refs(r)).sort(byName)).toEqual(expected);
       expect(shard.filter((r) => r.type === "table" && refs(r)).map((r) => r.name).sort()).toEqual(
-        ["_ember_auth_member_users", "_ember_auth_ref_inflight", "_ember_auth_ref_pending", "_ember_auth_ref_tombs", "_ember_auth_ref_v", "_ember_auth_refs", "_ember_auth_user_meta"],
+        ["_ember_auth_member_users", "_ember_auth_ref_inflight", "_ember_auth_ref_pending", "_ember_auth_ref_tombs", "_ember_auth_ref_v", "_ember_auth_refs", "_ember_auth_user_meta", "_ember_auth_user_sev"],
       );
       // c5a1's triggers and indexes, by name, per table of §6.2 this config has (review A F4), each naming this shard.
       const present = orgUser.filter((t) => off.some((r) => r.type === "table" && r.name === t));
       expect(present.length).toBeGreaterThan(2);
-      expect(shard.filter((r) => r.type === "index" && refs(r)).map((r) => r.name).sort()).toEqual(["_ember_auth_refs_dead", "_ember_auth_refs_queued_rows", "_ember_auth_user_meta_deleted", ...present.map((t) => `_ember_auth_refs_${t}_user`)].sort());
+      expect(shard.filter((r) => r.type === "index" && refs(r)).map((r) => r.name).sort()).toEqual(["_ember_auth_refs_dead", "_ember_auth_refs_queued_rows", "_ember_auth_user_meta_deleted", "_ember_auth_user_sev_pseq", ...present.map((t) => `_ember_auth_refs_${t}_user`)].sort());
       expect(shard.filter((r) => r.type === "trigger" && refs(r)).map((r) => r.name).sort()).toEqual(
         ["_ember_auth_refs_user_d", "_ember_auth_refs_user_i", "_ember_auth_refs_user_id", "_ember_auth_refs_user_u", ...present.flatMap((t) => [...["c", "d", "i", "u"].map((x) => `_ember_auth_refs_${t}_${x}`), `${t}__ember_user_cascade`])].sort(),
       );
