@@ -242,3 +242,57 @@ export type ReplicaBoxInstance = ReplicaBase & {
   alarm(): Promise<void>;
   replicaStatus(shard?: string): Promise<AuthReplicationStatus>;
 };
+
+/**
+ * #217 c5c: an Auth shard at N = 2 on a plain SQLite DO (stands in for @freecorps/ember-auth's Auth DO with `layout`),
+ * named `sync-auth:<k>`, wrapped by the real outbox: a `user` table, the meta row's `uver` bumped by triggers on every
+ * write (as `refs.ts`'s, a delete leaving the tombstone), `_ember_auth_user_sev`, and the consistent read behind the
+ * registered symbol the wrap reads (`APP_SYNC`). The app shards get its rows in their inbox (`Shard.authInbox`).
+ */
+export const APP_SYNC_SYMBOL = Symbol.for("ember.auth.appSync");
+export const syncOutbox = authOutbox({ shard: (u) => `org:${typeof u.org === "string" ? u.org : "sync"}`, maxAttempts: 3, backoffBaseMs: 20, backoffMaxMs: 40, journalGraceMs: 300 });
+class SyncAuthBase extends DurableObject {
+  readonly self: number;
+  constructor(ctx: DurableObjectState, env: unknown) {
+    super(ctx, env as never);
+    this.self = Number((ctx.id.name ?? "sync-auth:0").split(":")[1] ?? 0);
+    const sql = ctx.storage.sql;
+    sql.exec(`CREATE TABLE IF NOT EXISTS "user" (id TEXT PRIMARY KEY, email TEXT, org TEXT)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_user_meta" ("userId" TEXT PRIMARY KEY, "uver" INTEGER NOT NULL, "deleted" INTEGER NOT NULL, "deletedAt" INTEGER) WITHOUT ROWID`);
+    const bump = (row: "NEW" | "OLD", deleted: 0 | 1) =>
+      `INSERT INTO "_ember_auth_user_meta" ("userId", "uver", "deleted", "deletedAt") VALUES (${row}.id, 1, ${deleted}, NULL) ON CONFLICT ("userId") DO UPDATE SET "uver" = "uver" + 1, "deleted" = ${deleted}`;
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS m_i AFTER INSERT ON "user" BEGIN ${bump("NEW", 0)}; END`);
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS m_u AFTER UPDATE ON "user" BEGIN ${bump("NEW", 0)}; END`);
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS m_d AFTER DELETE ON "user" BEGIN ${bump("OLD", 1)}; END`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_user_sev" ("userId" TEXT NOT NULL, "target" TEXT NOT NULL, "kind" TEXT NOT NULL, "sev" INTEGER, "source" INTEGER NOT NULL, "pseq" INTEGER NOT NULL, PRIMARY KEY ("userId", "target", "kind")) WITHOUT ROWID`);
+  }
+  [APP_SYNC_SYMBOL]() {
+    const sql = this.ctx.storage.sql;
+    return {
+      self: this.self,
+      n: 2,
+      read: (id: string) => {
+        const r = sql.exec(`SELECT (SELECT json_object('id', id, 'email', email, 'org', org) FROM "user" WHERE id = ?) AS "row", (SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = ?) AS "uver"`, id, id).toArray()[0]!;
+        const uver = r.uver === null ? null : Number(r.uver);
+        return r.row === null ? { deleted: true as const, uver } : { user: JSON.parse(String(r.row)) as { id: string }, uver: uver ?? 0 };
+      },
+    };
+  }
+  /** A user write and its after-hook (`hook: false`: the DO died between them, the journal is not modeled here). */
+  async writeUser(event: "create" | "update" | "delete", user: { id: string; email?: string; org?: string }) {
+    const sql = this.ctx.storage.sql;
+    const old = sql.exec(`SELECT id, email, org FROM "user" WHERE id = ?`, user.id).toArray()[0] ?? {};
+    if (event === "create") sql.exec(`INSERT INTO "user" (id, email, org) VALUES (?, ?, ?)`, user.id, user.email ?? null, user.org ?? null);
+    else if (event === "update") sql.exec(`UPDATE "user" SET email = ? WHERE id = ?`, user.email ?? null, user.id);
+    else sql.exec(`DELETE FROM "user" WHERE id = ?`, user.id);
+    await syncOutbox.onUserChange(event, event === "delete" ? { ...old, id: user.id } : user, { storage: this.ctx.storage, env: this.env as unknown as Record<string, unknown>, shard: this[APP_SYNC_SYMBOL]() } as never);
+  }
+}
+export class SyncAuthBox extends (syncOutbox.wrap(SyncAuthBase) as unknown as new (ctx: DurableObjectState, env: unknown) => SyncAuthBase) {}
+export type SyncAuthBoxInstance = SyncAuthBase & {
+  alarm(): Promise<void>;
+  outbox(): Promise<import("../src/index.ts").OutboxRow[]>;
+  appSyncRow(userId: string): Promise<unknown>;
+  appSyncTargets(userId: string): Promise<string[]>;
+  appSyncAudit(target: string, mark: number): Promise<number>;
+};

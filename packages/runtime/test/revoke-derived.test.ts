@@ -193,8 +193,8 @@ describe("deriveRevokeTargets (fakes)", () => {
 });
 
 describe("POST /api/_ember/auth/revoke, level 34 (`auth-revoke-derived`)", () => {
-  it("is advertised", () => {
-    expect(ADMIN_API_LEVEL).toBe(34);
+  it("is advertised (since level 34)", () => {
+    expect(ADMIN_API_LEVEL).toBeGreaterThanOrEqual(34);
     expect(ADMIN_FEATURES).toContain("auth-revoke-derived");
   });
 
