@@ -44,22 +44,17 @@ const config = () => {
 };
 
 /** The same, its organization and team tables and some of their columns renamed (`modelName`, `fields`). */
-const renamed = () => {
+/** The organization plugin's tables and columns renamed (`modelName`, `fields`), `userId` included. */
+const RENAMED = {
+  organization: { modelName: "orgs", fields: { name: "title" }, additionalFields: { plan: { type: "string", required: false } } },
+  member: { modelName: "memberships", fields: { organizationId: "org_id", role: "member_role", userId: "member_user", createdAt: "joined_at" } },
+  team: { modelName: "groups", fields: { name: "label" } },
+  teamMember: { modelName: "group_members", fields: { teamId: "group_id", userId: "gm_user" } },
+} as const;
+const renamed = (o: { organizationLimit?: number } = {}) => {
   const base = pluginsConfig();
   return pluginsConfig({
-    plugins: [
-      ...(base.plugins ?? []).filter((p) => p.id !== "organization"),
-      organization({
-        async sendInvitationEmail() {},
-        teams: { enabled: true },
-        schema: {
-          organization: { modelName: "orgs", fields: { name: "title" }, additionalFields: { plan: { type: "string", required: false } } },
-          member: { modelName: "memberships", fields: { organizationId: "org_id", role: "member_role" } },
-          team: { modelName: "groups", fields: { name: "label" } },
-          teamMember: { modelName: "group_members", fields: { teamId: "group_id" } },
-        },
-      }),
-    ],
+    plugins: [...(base.plugins ?? []).filter((p) => p.id !== "organization"), organization({ async sendInvitationEmail() {}, teams: { enabled: true }, schema: RENAMED, ...o })],
   });
 };
 
@@ -375,7 +370,7 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
     ]);
   });
 
-  it("renamed tables and columns (modelName, fields): the bodies at N = 1 and N = 4 are equal, and the list on H reads nothing remote (its join from the mirror's rows)", async () => {
+  it("renamed tables and columns (modelName, fields): the bodies at N = 1 and N = 2 are equal, and the list on H reads nothing remote (its join from the mirror's rows)", async () => {
     const flow = async (c: Cluster, at: (k: number) => number) => {
       vi.setSystemTime((clock = start));
       const [W, U] = [await signUp(c, at(0), "w"), await signUp(c, at(1), "u")];
@@ -400,6 +395,30 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
     expect(one).toEqual({ list: ["A:pro"], teams: ["t"], remote: 0 });
     expect(two).toEqual(one);
     expect(c.shards[1]!.store.peek(`SELECT json_extract("member", '$.member_role') AS r, json_extract("org", '$.title') AS t FROM "_ember_auth_memberships"`)).toEqual([{ r: "admin", t: "A" }]);
+  });
+
+  it("renamed columns (Gitar r4900764770): an AND clause and a sort on a renamed column are answered from the mirror, on H and through one read of H", async () => {
+    const c = await cluster(2, { router: {}, config: renamed() });
+    const [W, U] = [await signUp(c, 0, "w"), await signUp(c, 1, "u")];
+    const A = (await ok(post(c, 0, "/organization/create", { name: "A", slug: "a" }, W))) as { id: string };
+    tick();
+    const C = (await ok(post(c, 1, "/organization/create", { name: "C", slug: "c" }, U))) as { id: string };
+    tick();
+    await c.call(0, "addMember", { body: { userId: U.id, organizationId: A.id, role: "admin" } });
+    await c.alarms({ all: true, rounds: 2 });
+    const read = async (at: number, where: Array<Record<string, unknown>>, direction: "asc" | "desc") => {
+      const ctx = await c.shards[at]!.auth.$context;
+      const run = () => ctx.adapter.findMany<{ organizationId: string }>({ model: "member", where: [{ field: "userId", value: U.id }, ...where] as never, sortBy: { field: "role", direction } });
+      const out = (await c.shards[at]!.router!.inRequest(run)) as { value?: Array<{ organizationId: string }>; error?: unknown };
+      return out.value ? out.value.map((r) => (r.organizationId === A.id ? "A" : r.organizationId === C.id ? "C" : "?")) : String(out.error);
+    };
+    for (const at of [1, 0]) {
+      expect(await read(at, [], "asc")).toEqual(["A", "C"]);
+      expect(await read(at, [], "desc")).toEqual(["C", "A"]);
+      expect(await read(at, [{ field: "role", value: "admin" }], "asc")).toEqual(["A"]);
+      expect(await read(at, [{ field: "role", operator: "ne", value: "admin" }], "asc")).toEqual(["C"]);
+      expect(await read(at, [{ field: "role", operator: "in", value: ["owner", "admin"] }], "desc")).toEqual(["C", "A"]);
+    }
   });
 
   it("joinedReads passes every argument through to the adapter it wraps (a later Better Auth's options)", async () => {
@@ -525,8 +544,8 @@ describe("organizationLimit is decided from the rows, not the mirror (Review A m
     return pluginsConfig({ plugins: [...(base.plugins ?? []).filter((p) => p.id !== "organization"), organization({ async sendInvitationEmail() {}, organizationLimit: 1 })] });
   };
   /** U (homed on 1) joins A (on 0) while its home misses the flush; then U creates a second organization on 1. */
-  const second = async (n: number, at: (k: number) => number, down?: number) => {
-    const c = await cluster(n, n === 1 ? { config: limited(), noMirror: true } : { router: {}, config: limited() });
+  const second = async (n: number, at: (k: number) => number, down?: number, config = limited) => {
+    const c = await cluster(n, n === 1 ? { config: config(), noMirror: true } : { router: {}, config: config() });
     const [W, U] = [await signUp(c, at(0), "w"), await signUp(c, at(1), "u")];
     const A = (await ok(post(c, at(0), "/organization/create", { name: "A", slug: "a" }, W))) as { id: string };
     const inv = (await c.call(at(0), "createInvitation", { body: { email: "u@example.com", role: "member", organizationId: A.id }, headers: W.headers })) as { id: string };
@@ -547,6 +566,13 @@ describe("organizationLimit is decided from the rows, not the mirror (Review A m
     expect(one.status).toBe(403);
     const two = await second(2, (k) => k);
     expect(two).toEqual({ status: 403, body: one.body, reads: ["1>0 ok"], listed: 0 });
+  });
+
+  it("with the tables and columns renamed, userId among them (Gitar r4900764770): refused at N = 2 as at N = 1", async () => {
+    const config = () => renamed({ organizationLimit: 1 });
+    const one = await second(1, () => 0, undefined, config);
+    expect(one.status).toBe(403);
+    expect(await second(2, (k) => k, undefined, config)).toEqual({ status: 403, body: one.body, reads: ["1>0 ok"], listed: 0 });
   });
 
   it("a shard holding U's rows that does not answer fails the create (closed), never counted as none", async () => {

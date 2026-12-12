@@ -864,7 +864,8 @@ export function createRouter(h: RouterHost) {
    * §6.4 (#217 c5b1): `member` or `teamMember where userId` on the user's home, from its mirror, ordered by
    * `(createdAt, id)` (D-92); the other clauses (AND, `eq`/`ne`/`in`/`not_in`), `sortBy`, `offset`, `limit` and `select`
    * applied here. (Better Auth's reads naming `organizationId` or `teamId` too route to O first, `classify`.) Each row
-   * carries its organization or team row under `JOINED`, for the join of the same read (`unjoin`).
+   * carries its organization or team row under `JOINED`, for the join of the same read (`unjoin`). The clauses' fields
+   * arrive as columns, as the rows hold them (the factory's `transformWhereClause`); `sortBy` and `select` as fields.
    */
   function mirrored(op: AdapterOp, args: OpArgs, names: FieldNames): unknown {
     const modelKey = args.modelKey ?? args.model;
