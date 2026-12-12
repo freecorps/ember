@@ -278,7 +278,8 @@ describe("dashboard → runtime (workerd)", () => {
     const users = await read<{ users: Array<{ id: string; email: string }>; total: number }>(`/api/users?${q}&q=${encodeURIComponent(email.slice(0, 12).toUpperCase())}`);
     const user = users.body.users.find((u) => u.email === email)!;
     expect(user).toBeTruthy();
-    // No credential field: the keys are checked, not the text, since a random id can spell "hash" (#330).
+    // No credential anywhere: every value but the random ids, which can spell "hash" (#330), every key, and the plaintext.
+    expect(JSON.stringify(users.body, (k, v: unknown) => (k === "id" || /Id$/.test(k) ? undefined : v))).not.toMatch(/password|hash/i);
     expect(keysOf(users.body).filter((k) => /password|hash/i.test(k))).toEqual([]);
     expect(JSON.stringify(users.body)).not.toContain("correct horse battery staple");
     const sessions = await read<{ sessions: Array<Record<string, unknown>> }>(`/api/users/sessions?${q}&user=${user.id}`);
