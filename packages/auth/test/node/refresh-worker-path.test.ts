@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openGrant, type GrantPayload } from "../../src/refresh/grant.ts";
 import { PAGE_SIZE } from "../../src/refresh/wire.ts";
 import type { RefreshPath } from "../../src/refresh/worker-path.ts";
-import { A, FakeAuth, gate, makePath, refresh, S, SETTLED, T0, TOKEN, tokenRequest, waitUntil, type Clock, type PathOver } from "./refresh-fake-do.ts";
+import { A, FakeAuth, gate, makePath, refresh, S, SETTLED, T0, TOKEN, tokenRequest, turnsUntil, waitUntil, type Clock, type PathOver } from "./refresh-fake-do.ts";
 
 let clock: Clock;
 let fake: FakeAuth;
@@ -304,12 +304,12 @@ describe("check 10 and the isolate's key", () => {
     const drive = async <T,>(p: Promise<T>, ready: () => boolean): Promise<T> => {
       let out: { v: T } | { e: unknown } | undefined;
       p.then((v) => (out = { v }), (e: unknown) => (out = { e }));
-      while (!out) {
-        await new Promise((r) => setImmediate(r));
-        if (!out && ready() && vi.getTimerCount() > 0) await vi.advanceTimersByTimeAsync(10);
-      }
-      if ("e" in out) throw out.e;
-      return out.v;
+      await turnsUntil(() => out !== undefined, "the request's answer", async () => {
+        if (ready() && vi.getTimerCount() > 0) await vi.advanceTimersByTimeAsync(10);
+      });
+      const done = out!;
+      if ("e" in done) throw done.e;
+      return done.v;
     };
     /** Ready once `of` holds a snapshot other than `before` and the hung key read has started. */
     const afterRefresh = (of: RefreshPath, before: RefreshPath["P"], keys: number) => () => of.P !== before && fake.calls.signingKey > keys;
@@ -433,7 +433,7 @@ describe("cold and stale waits (D-b11, D-b20)", () => {
           return invalidations(q);
         };
         const parked = async (timers: number) => {
-          while (vi.getTimerCount() < timers) await new Promise((r) => setImmediate(r));
+          await turnsUntil(() => vi.getTimerCount() >= timers, `${timers} request(s) parked on a wait`);
           await new Promise((r) => setImmediate(r));
         };
         clock.t += 60_000; // P older than A: each request waits for a feed refresh

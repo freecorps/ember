@@ -10,7 +10,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PAGE_SIZE } from "../../src/refresh/wire.ts";
-import { A, FakeAuth, gate, makePath, refresh, T0, TOKEN, tokenRequest, waitUntil, type Clock } from "./refresh-fake-do.ts";
+import { A, FakeAuth, gate, makePath, refresh, T0, TOKEN, tokenRequest, turnsUntil, waitUntil, type Clock } from "./refresh-fake-do.ts";
 
 let clock: Clock;
 let fake: FakeAuth;
@@ -140,16 +140,13 @@ describe("M1: the mint re-checks the snapshot's age after the key wait", () => {
       // P1 within A, P₀'s grace over: the request waits for the key; 400 ms pass meanwhile, then it answers.
       clock.t = P1at + A - 100;
       const pending = refresh(path, tokenRequest({ grant }), wu);
-      while (vi.getTimerCount() < 1) await new Promise((r) => setImmediate(r));
+      await turnsUntil(() => vi.getTimerCount() >= 1, "the request parked on its key wait");
       clock.t = P1at + A + 300;
       kg.resolve();
       let out: Awaited<typeof pending> | undefined;
       void pending.then((r) => (out = r));
       // The key wait looks at its fetch every 10 ms (timer time): run those looks until the request answers.
-      while (!out) {
-        await new Promise((r) => setImmediate(r));
-        await vi.advanceTimersByTimeAsync(10);
-      }
+      await turnsUntil(() => out !== undefined, "the request's answer", () => vi.advanceTimersByTimeAsync(10));
       expect(out).toMatchObject({ minted: false, reason: "feed-stale" });
     } finally {
       vi.useRealTimers();

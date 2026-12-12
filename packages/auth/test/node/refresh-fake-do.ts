@@ -268,6 +268,24 @@ export function pathOptions(fake: FakeAuth, clock: Clock, over: PathOver = {}): 
   };
 }
 
+/**
+ * How many macrotask turns (`setImmediate`) a test step may take before it fails: a bound in turns, never in time, a few
+ * orders of magnitude above the dozens a step takes, so a hang fails at once and names what it waited for.
+ */
+export const MAX_TURNS = 100_000;
+
+/**
+ * Resolves once `cond()` holds, looked at once per macrotask turn, running `step` (a fake-timer advance) between looks;
+ * throws after `MAX_TURNS` turns, naming `what`.
+ */
+export async function turnsUntil(cond: () => boolean, what: string, step?: () => Promise<unknown>): Promise<void> {
+  for (let i = 0; !cond(); i++) {
+    if (i === MAX_TURNS) throw new Error(`still waiting after ${MAX_TURNS} turns: ${what}`);
+    await new Promise((r) => setImmediate(r));
+    if (step && !cond()) await step();
+  }
+}
+
 /** `waitUntil` that keeps what it is handed, for a test to settle. */
 export function waitUntil() {
   const handed: Promise<unknown>[] = [];
