@@ -33,6 +33,14 @@ describe("ember auth events skip", () => {
     expect(w.seen).toEqual([]);
   });
 
+  it("refuses an answer whose shards are not results (Mira on #395)", async () => {
+    for (const shards of [[null], ["org:a"], [{ skipped: 1 }]]) {
+      const w = worker({ body: { ok: true, value: { userId: "u1", kind: "profile", shards } } });
+      await expect(skipAuthEvents(w.target, { userId: "u1", kind: "profile" })).rejects.toThrow(/an answer without shards/);
+    }
+    expect(formatSkip("u1", [{ shard: "org:a" }])).toBe("org:a: skipped");
+  });
+
   it("surfaces the runtime's refusal (N = 1: no_app_sync)", async () => {
     const w = worker({ status: 404, body: { ok: false, error: { code: "no_app_sync", message: "nothing to skip" } } });
     await expect(skipAuthEvents(w.target, { userId: "u1", kind: "profile" })).rejects.toThrow(/no_app_sync/);

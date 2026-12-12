@@ -17,14 +17,15 @@ export async function skipAuthEvents(t: AdminTarget, o: { userId: string; kind: 
   if (o.kind === "session") throw new Error("--kind session: session events reach app shards with #235; only --kind profile can be skipped today");
   if (o.kind !== "profile") throw new Error(`--kind ${o.kind}: expected profile`);
   const r = await adminRequest<{ value?: { shards?: unknown } }>(t, "POST", "/api/_ember/auth/events/skip", { userId: o.userId, kind: "profile", ...(o.appShard ? { appShard: o.appShard } : {}) });
-  if (!Array.isArray(r.value?.shards)) throw new Error("POST /api/_ember/auth/events/skip: an answer without shards");
-  return r.value.shards as SkipResult[];
+  const shards = r.value?.shards;
+  if (!Array.isArray(shards) || !shards.every((s) => typeof s === "object" && s !== null && typeof (s as SkipResult).shard === "string")) throw new Error("POST /api/_ember/auth/events/skip: an answer without shards");
+  return shards as SkipResult[];
 }
 
 /** One line per app shard; an empty list says the user's Auth shard names no app shard holding a row of theirs. */
 export function formatSkip(userId: string, rows: SkipResult[]): string {
   if (!rows.length) return `no app shard holds a profile row of ${userId}`;
-  return rows.map((r) => `${r.shard}: ${r.error !== undefined ? `error: ${r.error}` : r.notStuck ? "not stuck (nothing skipped)" : `skipped the row at uver ${r.skipped}`}`).join("\n");
+  return rows.map((r) => `${r.shard}: ${r.error !== undefined ? `error: ${r.error}` : r.notStuck ? "not stuck (nothing skipped)" : r.skipped !== undefined ? `skipped the row at uver ${r.skipped}` : "skipped"}`).join("\n");
 }
 
 /** Exit status: 1 when an app shard failed to answer. */
