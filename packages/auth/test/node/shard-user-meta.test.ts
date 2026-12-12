@@ -111,6 +111,16 @@ const PATHS: Array<[string, (w: World) => Promise<void>]> = [
     },
   ],
   [
+    // `Auth.lookupSession` runs Better Auth's session read in the router's scope alone (`#routed`, no directory scope):
+    // an app hook there that writes the user (a `lastSeenAt` on refresh) is this write. The Node harness has no
+    // `lookupSession`; this is the scope it gives (review A m1 on #392).
+    "the adapter in the router's scope alone (a session lookup's hook)",
+    async (w) => {
+      const ctx = await w.c.shards[H]!.auth.$context;
+      expect((await w.c.shards[H]!.router!.inRequest(() => ctx.adapter.update({ model: "user", where: [{ field: "id", value: w.invitee.id }], update: { name: "via-lookup" } }))).failure).toBeNull();
+    },
+  ],
+  [
     "a remote write from O (Auth.remote: H's own scope)",
     async (w) => {
       const ctx = await w.c.shards[O]!.auth.$context;
@@ -146,6 +156,26 @@ describe("c5a2: uver on every write path, and the copy's feed (§6.3, D-c18)", (
       expect(copyOf(w)).toEqual({ row: homeRow(w), uver: before + 1 });
     });
   }
+
+  it("a user delete in the router's scope alone: userDeleted armed by the write's own scope; O ends with nothing", async () => {
+    const w = await member();
+    const ctx = await w.c.shards[H]!.auth.$context;
+    expect((await w.c.shards[H]!.router!.inRequest(() => ctx.adapter.delete({ model: "user", where: [{ field: "id", value: w.invitee.id }] }))).failure).toBeNull();
+    expect(queued(w.c, H, O).filter((m) => m.t !== "release")).toEqual([{ t: "userDeleted", u: w.invitee.id }]);
+    expect(dueNow(w.c, H)).toBe(true);
+    await w.c.alarms();
+    expect(fieldsOnO(w)).toEqual([]);
+  });
+
+  it("seeded (a write outside a transaction that sets no key runs with no scope): its userRow is queued and not armed, caught", async () => {
+    const w = await member({ router: { seeded: "unscoped-write" } });
+    await PATHS.find(([name]) => name.startsWith("the adapter in the router's scope alone"))![1](w);
+    expect(userRows(w)).toHaveLength(1);
+    expect(dueNow(w.c, H)).toBe(false);
+    await w.c.alarms();
+    expect(userRows(w)).toHaveLength(1);
+    expect(copyOf(w)!.row.name).toBe("invitee");
+  });
 
   it("the refAdd answer carries the copy's columns and the uver, nothing else", async () => {
     const w = await world();
