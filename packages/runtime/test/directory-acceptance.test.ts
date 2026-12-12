@@ -168,7 +168,11 @@ function countsSince(t0: ReturnType<typeof singletonTotals>): { global: number; 
   return { global: d("global"), system: d("system"), auth: d("auth"), root: d("root") };
 }
 
-/** Evicts `stub`, or leaves it evicted: one that already idled out is not running (workerd refuses to evict it). */
+/**
+ * Evicts `stub`, or leaves it evicted: one that already idled out is not running (workerd refuses to evict it), the
+ * same end state. Every eviction in this file goes through here (shards too: CI on #392's 4c87ca59 met a shard of the
+ * second boot round idled out under load); any other error is thrown.
+ */
 async function evicted(stub: DurableObjectStub<Shard>): Promise<void> {
   try {
     await evictDurableObject(stub);
@@ -244,7 +248,7 @@ describe("criterion 1: booting 10,000 shards makes 0 RPCs to global:main and spr
       totals.dir.push(...a.dir);
       totals.wakes += a.wakes;
       totals.boots.push(...m.boots);
-      await pool(batch, (s) => evictDurableObject(byName(s)));
+      await pool(batch, (s) => evicted(byName(s)));
     }
     const whole = countsSince(whole0);
     measured(task, `criterion 1: ${totals.wakes} bucket wakes (re-assertions, D-87) during the run, ${totals.boots.length} bucket boots`);
@@ -305,7 +309,7 @@ describe("criterion 1: booting 10,000 shards makes 0 RPCs to global:main and spr
       again.calls.push(...m.singletonCalls);
       again.dir.push(...m.dir);
       again.boots.push(...m.boots);
-      await pool(batch, (s) => evictDurableObject(byName(s)));
+      await pool(batch, (s) => evicted(byName(s)));
     }
     expect(again).toEqual({ global: 0, root: 0, calls: [], dir: [], boots: [] });
     // No bucket served a call or booted in the second round (`dir: []`, `boots: []` above), so none had work to settle: the
@@ -342,7 +346,7 @@ describe("criterion 2: a registered shard booted daily for 30 simulated days mak
     const b = bucketOf(shard, N);
     const day = async () => {
       clock += DAY;
-      await evictDurableObject(byName(shard)).catch(() => undefined); // not running: nothing to evict
+      await evicted(byName(shard));
       await boot(shard);
       await runDurableObjectAlarm(byName(shard));
     };
@@ -363,7 +367,7 @@ describe("criterion 2: a registered shard booted daily for 30 simulated days mak
       expect(at).toBeGreaterThanOrEqual(clock);
       expect(at).toBeLessThan(clock + HOUR);
       // A short life: evicted before it, then only its alarm runs at the persisted time.
-      await evictDurableObject(byName(shard)).catch(() => undefined);
+      await evicted(byName(shard));
       clock = at;
       await runDurableObjectAlarm(byName(shard));
       for (let d = 0; d < 30; d++) await day();
