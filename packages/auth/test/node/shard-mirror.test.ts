@@ -15,7 +15,9 @@
  */
 import { organization } from "better-auth/plugins";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { shardOf } from "../../src/routing.ts";
+import { joinedReads } from "../../src/adapter.ts";
+import { shardOf, tag } from "../../src/routing.ts";
+import { classify, type FieldNames } from "../../src/shards/router.ts";
 import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
 
 const PASSWORD = "password-1234";
@@ -33,7 +35,28 @@ const config = () => {
         teams: { enabled: true },
         schema: {
           organization: { additionalFields: { plan: { type: "string", required: false }, secret: { type: "string", required: false, returned: false } } },
+          member: { additionalFields: { note: { type: "string", required: false, returned: false } } },
           team: { additionalFields: { color: { type: "string", required: false }, code: { type: "string", required: false, returned: false } } },
+        },
+      }),
+    ],
+  });
+};
+
+/** The same, its organization and team tables and some of their columns renamed (`modelName`, `fields`). */
+const renamed = () => {
+  const base = pluginsConfig();
+  return pluginsConfig({
+    plugins: [
+      ...(base.plugins ?? []).filter((p) => p.id !== "organization"),
+      organization({
+        async sendInvitationEmail() {},
+        teams: { enabled: true },
+        schema: {
+          organization: { modelName: "orgs", fields: { name: "title" }, additionalFields: { plan: { type: "string", required: false } } },
+          member: { modelName: "memberships", fields: { organizationId: "org_id", role: "member_role" } },
+          team: { modelName: "groups", fields: { name: "label" } },
+          teamMember: { modelName: "group_members", fields: { teamId: "group_id" } },
         },
       }),
     ],
@@ -259,16 +282,290 @@ describe("what O queues for the mirror, pinned per write (§6.4, A4-7, D-92 Q7)"
   });
 });
 
+describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, r4900593875)", () => {
+  it("no hidden field of any of the four rows reaches H: member (an app's), teamMember (membershipKey), organization, team", async () => {
+    const c = await cluster(2, { router: {}, config: config() });
+    const [W, U] = [await signUp(c, 0, "w"), await signUp(c, 1, "u")];
+    const A = (await ok(post(c, 0, "/organization/create", { name: "A", slug: "a", secret: "s-a" }, W))) as { id: string };
+    await c.call(0, "addMember", { body: { userId: U.id, organizationId: A.id, role: "member" } });
+    const t = (await ok(post(c, 0, "/organization/create-team", { name: "t", organizationId: A.id, code: "k-t" }, W))) as { id: string };
+    await ok(post(c, 0, "/organization/add-team-member", { teamId: t.id, userId: U.id, organizationId: A.id }, W));
+    // The app's hidden member field, set on O (any write path: the triggers see the row).
+    c.shards[0]!.store.sql.exec(`UPDATE "member" SET "note" = 'n-u' WHERE "userId" = ?`, U.id);
+    await c.alarms({ all: true, rounds: 2 });
+    const o = c.shards[0]!.store.peek(`SELECT m."note", tm."membershipKey" FROM "member" m JOIN "teamMember" tm ON tm."userId" = m."userId" WHERE m."userId" = ?`, U.id);
+    expect(o).toEqual([{ note: "n-u", membershipKey: expect.any(String) }]);
+    const held = c.shards[1]!.store.peek(`SELECT "member" AS j FROM "_ember_auth_memberships" UNION ALL SELECT "org" FROM "_ember_auth_memberships" UNION ALL SELECT "tm" FROM "_ember_auth_team_memberships" UNION ALL SELECT "team" FROM "_ember_auth_team_memberships"`);
+    expect(held).toHaveLength(4);
+    const keys = held.flatMap((r) => Object.keys(JSON.parse(String(r.j)) as object));
+    expect(keys).toEqual(expect.arrayContaining(["role", "name", "teamId", "organizationId"]));
+    for (const hidden of ["note", "membershipKey", "secret", "code", "memberCount"]) expect(keys, hidden).not.toContain(hidden);
+  });
+
+  it("a row stored before a schema change answers through today's output columns: a column added since reads null, one hidden since is left out", async () => {
+    const c = await cluster(2, { router: {}, config: config() });
+    const [W, U] = [await signUp(c, 0, "w"), await signUp(c, 1, "u")];
+    const A = (await ok(post(c, 0, "/organization/create", { name: "A", slug: "a", plan: "pro" }, W))) as { id: string };
+    await c.call(0, "addMember", { body: { userId: U.id, organizationId: A.id, role: "member" } });
+    await c.alarms({ all: true, rounds: 2 });
+    // As an older schema mirrored it: no `plan` yet; `legacy` on the org and `note` on the member, fields hidden since.
+    c.shards[1]!.store.sql.exec(
+      `UPDATE "_ember_auth_memberships" SET "org" = json_set(json_remove("org", '$.plan'), '$.legacy', 'old'), "member" = json_set("member", '$.note', 'old') WHERE "userId" = ?`,
+      U.id,
+    );
+    const [onH] = (await ok(get(c, 1, "/organization/list", U))) as Array<Record<string, unknown>>;
+    expect(onH!.plan).toBeNull();
+    expect("plan" in onH!).toBe(true);
+    expect(Object.keys(onH!)).not.toContain("legacy");
+    const ctx = await c.shards[1]!.auth.$context;
+    const rows = (await c.shards[1]!.router!.inRequest(() => ctx.adapter.findMany({ model: "member", where: [{ field: "userId", value: U.id }] }))) as { value: Array<Record<string, unknown>> };
+    expect(rows.value.map((r) => r.note ?? null)).toEqual([null]);
+  });
+
+  it("a read naming userId and other clauses is answered from the mirror as at N = 1 (AND of eq, ne, in, not_in); another operator or a hidden column is refused", async () => {
+    const c = await cluster(4, { router: {}, config: config() });
+    const [W, U] = [await signUp(c, 0, "w"), await signUp(c, 1, "u")];
+    const A = (await ok(post(c, 0, "/organization/create", { name: "A", slug: "a" }, W))) as { id: string };
+    await c.call(0, "addMember", { body: { userId: U.id, organizationId: A.id, role: "member" } });
+    const mid = String(c.shards[0]!.store.peek(`SELECT "id" FROM "member" WHERE "userId" = ?`, U.id)[0]!.id);
+    const read = async (at: number, where: Array<Record<string, unknown>>) => {
+      const ctx = await c.shards[at]!.auth.$context;
+      const out = (await c.shards[at]!.router!.inRequest(() => ctx.adapter.findMany({ model: "member", where: [{ field: "userId", value: U.id }, ...where] as never }))) as { value?: Array<{ id: string }>; error?: unknown };
+      return out.value ? out.value.map((r) => r.id) : String(out.error);
+    };
+    for (const at of [1, 2]) {
+      // On H from its mirror, and from another shard through one read of H.
+      expect(await read(at, [{ field: "role", value: "member" }])).toEqual([mid]);
+      expect(await read(at, [{ field: "role", value: "admin" }])).toEqual([]);
+      expect(await read(at, [{ field: "role", operator: "in", value: ["owner", "member"] }])).toEqual([mid]);
+      expect(await read(at, [{ field: "role", operator: "ne", value: "member" }])).toEqual([]);
+      expect(await read(at, [{ field: "role", operator: "not_in", value: ["owner"] }])).toEqual([mid]);
+      expect(await read(at, [{ field: "role", operator: "contains", value: "mem" }])).toMatch(/AuthNotRoutable.*role contains.*AND of eq, ne, in, not_in/);
+      expect(await read(at, [{ field: "note", value: "x" }])).toMatch(/AuthNotRoutable.*note: not a column the membership mirror holds/);
+    }
+  });
+
+  it("Better Auth's member and teamMember reads and deletes naming userId: each with an organization or team routes to O, userId alone reads the mirror", () => {
+    const names: FieldNames = { logical: (_m, f) => f, physical: (_m, f) => f, has: () => true };
+    const [u, org, team] = [tag(1) + "u".repeat(29), tag(2) + "o".repeat(29), tag(2) + "t".repeat(29)];
+    const eq = (field: string, value: unknown) => ({ field, value, operator: "eq", connector: "AND" });
+    // Every one Better Auth 1.7.28 issues on these tables with a userId clause (organization plugin's adapter.mjs,
+    // routes/crud-access-control.mjs, api/middlewares/authorization.mjs); none with another clause but these.
+    const shapes: Array<[string, string, string, unknown[]]> = [
+      ["findOne", "member", "checkMembership, findMemberByOrgId, the role middleware", [eq("userId", u), eq("organizationId", org)]],
+      ["findOne", "member", "findMember (by email), access control's role checks", [eq("organizationId", org), eq("userId", u)]],
+      ["findMany", "member", "listOrganizations", [eq("userId", u)]],
+      ["findOne", "teamMember", "findTeamMember, findTeamMemberByKeyOrPair", [eq("teamId", team), eq("userId", u)]],
+      ["findMany", "teamMember", "listTeamsByUser", [eq("userId", u)]],
+      ["deleteMany", "teamMember", "removeTeamMember", [eq("teamId", team), eq("userId", u)]],
+      ["deleteMany", "teamMember", "deleteMember's teams", [eq("userId", u), eq("teamId", team)]],
+    ];
+    const got = shapes.map(([op, model, by, where]) => {
+      const t = classify(4, op as never, { model, modelKey: model, where } as never, names, []);
+      return `${by}: ${t.t === "shard" ? `${t.field}@${t.shard}` : t.t}`;
+    });
+    expect(got).toEqual([
+      "checkMembership, findMemberByOrgId, the role middleware: organizationId@2",
+      "findMember (by email), access control's role checks: organizationId@2",
+      "listOrganizations: mirror:userId@1",
+      "findTeamMember, findTeamMemberByKeyOrPair: teamId@2",
+      "listTeamsByUser: mirror:userId@1",
+      "removeTeamMember: teamId@2",
+      "deleteMember's teams: teamId@2",
+    ]);
+  });
+
+  it("renamed tables and columns (modelName, fields): the bodies at N = 1 and N = 4 are equal, and the list on H reads nothing remote (its join from the mirror's rows)", async () => {
+    const flow = async (c: Cluster, at: (k: number) => number) => {
+      vi.setSystemTime((clock = start));
+      const [W, U] = [await signUp(c, at(0), "w"), await signUp(c, at(1), "u")];
+      tick();
+      const A = (await ok(post(c, at(0), "/organization/create", { name: "A", slug: "a", plan: "pro" }, W))) as { id: string };
+      tick();
+      await c.call(at(0), "addMember", { body: { userId: U.id, organizationId: A.id, role: "admin" } });
+      tick();
+      const t = (await ok(post(c, at(0), "/organization/create-team", { name: "t", organizationId: A.id }, W))) as { id: string };
+      tick();
+      await ok(post(c, at(0), "/organization/add-team-member", { teamId: t.id, userId: U.id, organizationId: A.id }, W));
+      await c.alarms({ all: true, rounds: 2 });
+      const from = c.log.length;
+      const list = ((await ok(get(c, at(1), "/organization/list", U))) as Array<{ name: string; plan: string }>).map((o) => `${o.name}:${o.plan}`);
+      const remote = c.log.slice(from).filter((l) => l.op === "remote").length;
+      const teams = ((await ok(get(c, at(1), "/organization/list-user-teams", U))) as Array<{ name: string }>).map((x) => x.name).sort();
+      return { list, teams, remote };
+    };
+    const one = await flow(await cluster(1, { config: renamed(), noMirror: true }), () => 0);
+    const c = await cluster(2, { router: {}, config: renamed() });
+    const two = await flow(c, (k) => k);
+    expect(one).toEqual({ list: ["A:pro"], teams: ["t"], remote: 0 });
+    expect(two).toEqual(one);
+    expect(c.shards[1]!.store.peek(`SELECT json_extract("member", '$.member_role') AS r, json_extract("org", '$.title') AS t FROM "_ember_auth_memberships"`)).toEqual([{ r: "admin", t: "A" }]);
+  });
+
+  it("joinedReads passes every argument through to the adapter it wraps (a later Better Auth's options)", async () => {
+    const seen: unknown[][] = [];
+    const inner = { findMany: async (...a: unknown[]) => (seen.push(a), []), findOne: async (...a: unknown[]) => (seen.push(a), null) };
+    const wrapped = joinedReads(inner as never, (fn) => fn()) as unknown as Record<"findMany" | "findOne", (...a: unknown[]) => Promise<unknown>>;
+    await wrapped.findMany({ model: "member", join: { organization: true } }, { forceDirect: true });
+    await wrapped.findOne({ model: "member", where: [] }, { transaction: 1 }, "third");
+    expect(seen).toEqual([
+      [{ model: "member", join: { organization: true } }, { forceDirect: true }],
+      [{ model: "member", where: [] }, { transaction: 1 }, "third"],
+    ]);
+  });
+});
+
+describe("the flush is a request's own, drains its rows, and a write naming no home is refused (Mira r4900593836, r4900593850, r4900593857; Review A m1, m2)", () => {
+  it("a member or team-member write naming a user this shard has no home for is refused, on the queued and the local path and for a delete, never left out of the mirror", async () => {
+    const w = await member();
+    await accept(w);
+    const ctx = await w.c.shards[0]!.auth.$context;
+    const run = (fn: () => Promise<unknown>) => w.c.shards[0]!.router!.inRequest(fn) as Promise<{ value?: unknown; error?: unknown }>;
+    const role = (u: User, r: string) => run(() => ctx.adapter.update({ model: "member", where: [{ field: "userId", value: u.id }, { field: "organizationId", value: w.A.id }], update: { role: r } }));
+    const roles = () => w.c.shards[0]!.store.peek(`SELECT "userId", "role" FROM "member" ORDER BY "role"`).map((r) => `${r.userId === w.U.id ? "U" : "W"}:${String(r.role)}`);
+    // §6.2's invariant broken by hand: neither a copy nor a registration of U (homed on 1) or W (homed here).
+    for (const u of [w.U, w.W]) w.c.shards[0]!.store.sql.exec(`DELETE FROM "_ember_auth_member_users" WHERE "id" = ?`, u.id);
+    expect(String((await role(w.U, "admin")).error)).toContain("AuthMirror: a membership naming a user with no home here");
+    expect(String((await role(w.W, "admin")).error)).toContain("AuthMirror: a membership naming a user with no home here");
+    const mid = String(w.c.shards[0]!.store.peek(`SELECT "id" FROM "member" WHERE "userId" = ?`, w.U.id)[0]!.id);
+    expect(String((await run(() => ctx.adapter.delete({ model: "member", where: [{ field: "id", value: mid }] }))).error)).toContain("AuthMirror");
+    // Nothing changed on O, nothing queued, and H still lists U's membership as it was.
+    expect(roles()).toEqual(["U:member", "W:owner"]);
+    expect(queued(w.c, 0)).toEqual([]);
+    expect(mirror(w.c, 1, w.U.id)).toEqual([{ orgId: w.A.id, role: "member", name: "A" }]);
+  });
+
+  it("only a request's own scope flushes (an HTTP request, an API call): a write served for another shard and a delivery never do", async () => {
+    const c = await cluster(4, { router: {}, config: config() });
+    const { A } = await orgWith(c, [1]);
+    const [X, V] = [await signUp(c, 2, "x"), await signUp(c, 3, "late")];
+    for (const s of c.shards) s.flushes = 0;
+    const flushes = () => c.shards.map((s) => s.flushes);
+    // An API call on O: its flush sends X's row to 2 before it answers.
+    await c.call(0, "addMember", { body: { userId: X.id, organizationId: A.id, role: "member" } });
+    expect(flushes()).toEqual([1, 0, 0, 0]);
+    expect(mirror(c, 2, X.id)).toHaveLength(1);
+    // A write served on O for shard 3's request: no flush on O (V's row waits for the alarm), none on 3.
+    const ctx3 = await c.shards[3]!.auth.$context;
+    await c.shards[3]!.router!.inRequest(() => ctx3.adapter.create({ model: "member", data: { organizationId: A.id, userId: V.id, role: "member", createdAt: new Date() } }));
+    expect(flushes()).toEqual([1, 0, 0, 0]);
+    expect(queued(c, 0)).toEqual(["mUp>3"]);
+    // The deliveries (the alarm's): none flushes.
+    await c.alarms({ all: true, rounds: 2 });
+    expect(flushes()).toEqual([1, 0, 0, 0]);
+    expect(mirror(c, 3, V.id)).toHaveLength(1);
+  });
+
+  it("a backlog ahead of the request's own row, on a pair backing off: the flush sends it batch after batch until its row is acknowledged", async () => {
+    const c = await cluster(2, { router: {}, config: config() });
+    const W = await signUp(c, 0, "w");
+    const A = (await ok(post(c, 0, "/organization/create", { name: "A", slug: "a" }, W))) as { id: string };
+    const B = (await ok(post(c, 0, "/organization/create", { name: "B", slug: "b" }, W))) as { id: string };
+    for (let i = 0; i < 40; i++) await c.call(0, "addMember", { body: { userId: (await signUp(c, 1, `m${i}`)).id, organizationId: A.id, role: "member" } });
+    const U = await signUp(c, 1, "u");
+    const pair = () => Number(c.shards[0]!.store.peek(`SELECT COUNT(*) AS n FROM "_ember_auth_queue" WHERE "target" = 1`)[0]!.n);
+    expect(pair()).toBe(0);
+    // A's deletion while home 1 is unreachable: its flush fails, 80 rows (40 mDel, 40 refDel) wait and the pair backs off.
+    c.fault = (call) => (call.op === "deliver" && call.to === 1 ? "loss" : undefined);
+    await ok(post(c, 0, "/organization/delete", { organizationId: A.id }, W));
+    expect(pair()).toBe(80);
+    expect(c.shards[0]!.store.peek(`SELECT "attempts" FROM "_ember_auth_queue" WHERE "target" = 1 ORDER BY "seq" LIMIT 1`)).toEqual([{ attempts: 1 }]);
+    c.fault = () => undefined;
+    // Home 1 answers again, before the pair's backoff is over and with no alarm run: U's accept of B is listed on H.
+    const inv = (await c.call(0, "createInvitation", { body: { email: "u@example.com", role: "member", organizationId: B.id }, headers: W.headers })) as { id: string };
+    const from = c.log.length;
+    await ok(post(c, 0, "/organization/accept-invitation", { invitationId: inv.id }, U));
+    // The 80 rows ahead of U's mUp, then it: 81 in three batches, the last one ending at U's row.
+    expect(c.log.slice(from).filter((l) => l.op === "deliver" && l.to === 1).map((l) => (l.arg.batch as unknown[]).length)).toEqual([32, 32, 17]);
+    expect(((await ok(get(c, 1, "/organization/list", U))) as Array<{ id: string }>).map((o) => o.id)).toEqual([B.id]);
+    expect(pair()).toBe(0);
+  });
+
+  it("a request flushes the pairs its own writes queued to, not another request's: a hanging home it did not write to costs it nothing", async () => {
+    const c = await cluster(4, { router: {}, config: config() });
+    const W = await signUp(c, 0, "w");
+    const A = (await ok(post(c, 0, "/organization/create", { name: "A", slug: "a" }, W))) as { id: string };
+    const M2 = await signUp(c, 2, "m2");
+    await c.call(0, "addMember", { body: { userId: M2.id, organizationId: A.id, role: "member" } });
+    const V = await signUp(c, 3, "v");
+    const mid = String(c.shards[0]!.store.peek(`SELECT "id" FROM "member" WHERE "userId" = ?`, M2.id)[0]!.id);
+    const ctx = await c.shards[0]!.auth.$context;
+    // Home 3 holds every delivery until released, and counts each as it starts.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const to3: unknown[] = [];
+    c.hold = (call) => (call.op === "deliver" && call.to === 3 ? (to3.push(call), held) : undefined);
+    // R1's scope opens on O; R2 (another request) adds V, homed on 3, commits and starts its flush there; then R1
+    // changes M2's role (homed on 2) and ends.
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    const r1 = c.shards[0]!.dir.inRequest(
+      [],
+      async () => {
+        await gate;
+        await c.shards[0]!.router!.inRequest(() => ctx.adapter.update({ model: "member", where: [{ field: "id", value: mid }], update: { role: "admin" } }));
+      },
+      true,
+    );
+    const r2 = c.call(0, "addMember", { body: { userId: V.id, organizationId: A.id, role: "member" } });
+    while (!to3.length) await new Promise((r) => setImmediate(r));
+    go();
+    await r1;
+    // R1 sent its own pair (M2's role is on 2) and never touched 3: one delivery to 3 started, R2's.
+    expect(mirror(c, 2, M2.id)).toEqual([{ orgId: A.id, role: "admin", name: "A" }]);
+    expect(to3).toHaveLength(1);
+    release();
+    await r2;
+  });
+});
+
+describe("organizationLimit is decided from the rows, not the mirror (Review A m3)", () => {
+  const limited = () => {
+    const base = pluginsConfig();
+    return pluginsConfig({ plugins: [...(base.plugins ?? []).filter((p) => p.id !== "organization"), organization({ async sendInvitationEmail() {}, organizationLimit: 1 })] });
+  };
+  /** U (homed on 1) joins A (on 0) while its home misses the flush; then U creates a second organization on 1. */
+  const second = async (n: number, at: (k: number) => number, down?: number) => {
+    const c = await cluster(n, n === 1 ? { config: limited(), noMirror: true } : { router: {}, config: limited() });
+    const [W, U] = [await signUp(c, at(0), "w"), await signUp(c, at(1), "u")];
+    const A = (await ok(post(c, at(0), "/organization/create", { name: "A", slug: "a" }, W))) as { id: string };
+    const inv = (await c.call(at(0), "createInvitation", { body: { email: "u@example.com", role: "member", organizationId: A.id }, headers: W.headers })) as { id: string };
+    c.fault = (call) => (call.op === "deliver" && call.to === 1 ? "loss" : undefined);
+    await ok(post(c, at(0), "/organization/accept-invitation", { invitationId: inv.id }, U));
+    c.fault = (call) => (down !== undefined && call.to === down ? "loss" : undefined);
+    tick();
+    const from = c.log.length;
+    const r = await post(c, at(1), "/organization/create", { name: "C", slug: "c" }, U);
+    const reads = c.log.slice(from).filter((l) => l.op === "remote" && (l.arg.args as { modelKey?: string }).modelKey === "member").map((l) => `${l.from}>${l.to} ${l.outcome}`);
+    // The list stays the mirror's (stale here: H missed the accept).
+    const listed = n > 1 ? ((await ok(get(c, 1, "/organization/list", U))) as unknown[]).length : null;
+    return { status: r.status, body: (await r.text()).slice(0, 60), reads, listed };
+  };
+
+  it("U already in one organization (on O, H's mirror not told yet): the second create is refused at N = 2 as at N = 1, from O's rows", async () => {
+    const one = await second(1, () => 0);
+    expect(one.status).toBe(403);
+    const two = await second(2, (k) => k);
+    expect(two).toEqual({ status: 403, body: one.body, reads: ["1>0 ok"], listed: 0 });
+  });
+
+  it("a shard holding U's rows that does not answer fails the create (closed), never counted as none", async () => {
+    const two = await second(2, (k) => k, 0);
+    expect(two.status).toBe(500);
+    expect(two.reads).toEqual(["1>0 lost"]);
+  });
+});
+
 /** O's rows as each user's home should mirror them once delivered: (home, user, org or team) → row and parent. */
 function projection(c: Cluster) {
   const out: Record<string, unknown> = {};
   const strip = (r: Record<string, unknown> | undefined, hidden: string[]) => (r ? Object.fromEntries(Object.entries(r).filter(([k]) => !hidden.includes(k))) : null);
   for (const s of c.shards) {
     for (const m of s.store.peek(`SELECT * FROM "member"`)) {
-      out[`${shardOf(m.userId, c.n)} m ${String(m.userId)} ${String(m.organizationId)}`] = { row: m, parent: strip(s.store.peek(`SELECT * FROM "organization" WHERE "id" = ?`, m.organizationId as string)[0], ["secret"]) };
+      out[`${shardOf(m.userId, c.n)} m ${String(m.userId)} ${String(m.organizationId)}`] = { row: strip(m, ["note"]), parent: strip(s.store.peek(`SELECT * FROM "organization" WHERE "id" = ?`, m.organizationId as string)[0], ["secret"]) };
     }
     for (const t of s.store.peek(`SELECT * FROM "teamMember"`)) {
-      out[`${shardOf(t.userId, c.n)} t ${String(t.userId)} ${String(t.teamId)}`] = { row: t, parent: strip(s.store.peek(`SELECT * FROM "team" WHERE "id" = ?`, t.teamId as string)[0], ["memberCount", "code"]) };
+      out[`${shardOf(t.userId, c.n)} t ${String(t.userId)} ${String(t.teamId)}`] = { row: strip(t, ["membershipKey"]), parent: strip(s.store.peek(`SELECT * FROM "team" WHERE "id" = ?`, t.teamId as string)[0], ["memberCount", "code"]) };
     }
   }
   return out;
@@ -341,6 +638,8 @@ describe("a user's delete, the flush, the arming", () => {
       const ctx = await w.c.shards[0]!.auth.$context;
       const update = () => w.c.shards[0]!.router!.inRequest(() => ctx.adapter.update({ model: "member", where: [{ field: "id", value: mid }], update: { role: "admin" } }));
       expect(await sent(w.c, 0, update)).toEqual(["mUp>1"]);
+      // And a late mOrg: H has no row of U's left for it to change (an update creates none).
+      expect(await sent(w.c, 0, () => ok(post(w.c, 0, "/organization/update", { organizationId: w.A.id, data: { name: "A2" } }, w.W)))).toEqual(["mOrg>1"]);
       expect(mirror(w.c, 1, w.U.id)).toEqual([]);
       w.c.fault = () => undefined;
       tick(10_000);
@@ -351,8 +650,11 @@ describe("a user's delete, the flush, the arming", () => {
       expect(mirror(w.c, 1, w.U.id)).toEqual([]);
     };
     await check({});
-    // Seeded: the receiver takes a row for a user it no longer holds.
-    await expect(check({ mutateSql: (q) => q.replace(`SELECT 1 AS "x" FROM "user" WHERE "id" = ?`, `SELECT 1 AS "x" WHERE ? IS NOT NULL`) })).rejects.toThrow();
+    // Seeded: the receiver takes a row for a user it no longer holds (its check holds for any id, still bound): the late
+    // mUp brings U's row back (a mirror row, three fields, where none should be), which the last assertion catches.
+    await expect(check({ mutateSql: (q) => q.replace(`SELECT 1 AS "x" FROM "user" WHERE "id" = ?`, `SELECT 1 AS "x" WHERE ? IS NOT NULL`) })).rejects.toThrow(
+      "expected [ { …(3) } ] to deeply equal []",
+    );
   });
 
   it("the flush: once accept-invitation answers, U's list on H has the org, with no alarm run (a seed without the flush is caught)", async () => {
@@ -387,7 +689,7 @@ describe("a user's delete, the flush, the arming", () => {
     expect(w.c.shards[0]!.alarmAt).not.toBeNull();
   });
 
-  it("armed whatever the entry point: a request, an adapter write outside any request (a seed without its scope is caught), a write served for another shard", async () => {
+  it("armed whatever the entry point: a request, an adapter write or transaction outside any request, a write served for another shard; each path's seed without its scope is caught", async () => {
     const armedAfter = async (c: Cluster, fn: () => Promise<unknown>) => {
       await c.alarms({ all: true, rounds: 2 });
       c.shards[0]!.alarmAt = null;
@@ -402,17 +704,26 @@ describe("a user's delete, the flush, the arming", () => {
       const mid = String(c.shards[0]!.store.peek(`SELECT "id" FROM "member" WHERE "userId" = ?`, members[0]!.id)[0]!.id);
       const ctx = await c.shards[0]!.auth.$context;
       const outside = () => c.shards[0]!.router!.inRequest(() => ctx.adapter.update({ model: "member", where: [{ field: "id", value: mid }], update: { role: "admin" } }));
+      const transaction = () =>
+        c.shards[0]!.router!.inRequest(() => ctx.adapter.transaction((tx) => tx.update({ model: "member", where: [{ field: "id", value: mid }], update: { role: "member" } })));
       const [X, V] = [await signUp(c, 2, "x"), await signUp(c, 3, "late")];
       const ctx3 = await c.shards[3]!.auth.$context;
       const served = () => c.shards[3]!.router!.inRequest(() => ctx3.adapter.create({ model: "member", data: { organizationId: A.id, userId: V.id, role: "member", createdAt: new Date() } }));
       return {
         request: await armedAfter(c, () => c.call(0, "addMember", { body: { userId: X.id, organizationId: A.id, role: "member" } })),
         outside: await armedAfter(c, outside),
+        transaction: await armedAfter(c, transaction),
         served: await armedAfter(c, served),
       };
     };
-    expect(await run({})).toEqual({ request: true, outside: true, served: true });
-    expect((await run({ router: { seeded: "unscoped-write" } })).outside).toBe(false);
+    expect(await run({})).toEqual({ request: true, outside: true, transaction: true, served: true });
+    // One seed per scope a path ends in: a write outside a request skipping `here`'s (`unscoped-write`); a transaction
+    // outside one, `scoped`; the reservation scope `here` opens through `reserve` (the directory's `withKeys`), which a
+    // served write and a write outside a request share. A delivery's cascade queues nothing for the mirror (the
+    // user-delete test).
+    expect(await run({ router: { seeded: "unscoped-write" } })).toEqual({ request: true, outside: false, transaction: true, served: true });
+    expect(await run({ router: { unscopedTx: true } })).toEqual({ request: true, outside: true, transaction: false, served: true });
+    expect(await run({ router: { reserve: () => (_w, fn) => fn() } })).toEqual({ request: true, outside: false, transaction: true, served: false });
   });
 });
 
@@ -423,6 +734,8 @@ describe("seeded code bugs", () => {
     "no mUp on an update": (q) => (q.startsWith(member("u")) ? q.replace(" WHEN ", " WHEN 0 AND ") : q),
     "no mDel": (q) => (q.startsWith(member("d")) ? q.replace(" WHEN ", " WHEN 0 AND ") : q),
     "the home's own rows skipped": (q) => (q.startsWith(member("i")) ? q.replace(/= \d+ ON CONFLICT/, "= -1 ON CONFLICT") : q),
+    "a hidden field of the row mirrored (membershipKey)": (q) =>
+      /^CREATE TRIGGER "_ember_auth_mirror_teamMember_[iu]"/.test(q) ? q.replaceAll(`json_object('id', NEW."id", `, `json_object('membershipKey', NEW."membershipKey", 'id', NEW."id", `) : q,
     "a hidden field mirrored": (q) => (q.startsWith(`CREATE TRIGGER "_ember_auth_mirror_member_`) ? q.replaceAll(`json_object('id', p."id", `, `json_object('secret', p."secret", 'id', p."id", `) : q),
   };
 

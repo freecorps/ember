@@ -4,19 +4,21 @@
  * on H, `queues.ts`'s `drainQueues` (the sender) and `receive` (the receiver's dedup and mark), on two `node:sqlite`
  * databases with the organization plugin's tables.
  *
- * O commits three writes in order (W1: U added to the org and to a team; W2: U's role changed and the org renamed, one
- * transaction; W3: U leaves the team and the org). Two senders drain the pair concurrently, the request's flush (F)
+ * O commits four writes in order (W1: U added to the org and to a team; W2: U's role changed and the org renamed, one
+ * transaction; W3: U leaves the team and the org; W4: U added again, a new member row for the same organization). Two
+ * senders drain the pair concurrently, the request's flush (F)
  * and the alarm (A): each one cycle, its batch read when it starts (`drainQueues`, stopped at its `send`), then
  * delivered at H (`receive`) and acknowledged, or its acknowledgement lost, or the delivery itself lost. The orders
  * interleave the writes and both senders' steps every way.
  *
- * The prefix invariant, after every step: H's mirror is O's state (U's member and team-member rows with their org and
- * team rows as Better Auth outputs them) as of the write whose last message H applied (H's mark). At the end of each
- * order the pair is drained (the alarm's retries) and H's mirror is O's final state.
+ * After every step, what H would list never goes back: H's mirror is one of O's states (U's member and team-member
+ * rows with their org and team rows as Better Auth outputs them), never an earlier one than it was (a removed member
+ * listed again). And the prefix invariant: that state is O's as of the write whose last message H applied (H's mark).
+ * At the end of each order the pair is drained (the alarm's retries) and H's mirror is O's final state.
  *
  * Seeds, each walked until its first failing order: the flush as a separate channel (applying its batch at H outside
- * the queue's mark), a receiver without the dedup, an acknowledgement that deletes past the sequence it names (M-B),
- * and no `mOrg`.
+ * the queue's mark: caught by what H lists alone, the mark left out), a receiver without the dedup, an acknowledgement
+ * that deletes past the sequence it names (M-B), and no `mOrg`.
  */
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import type { BetterAuthOptions } from "better-auth";
@@ -47,6 +49,7 @@ const V = tag(H) + "v".repeat(29);
 const ORG = tag(O) + "o".repeat(29);
 const TEAM = tag(O) + "t".repeat(29);
 const T0 = "2026-01-01T00:00:00.000Z";
+const T1 = "2026-01-02T00:00:00.000Z";
 
 /** A rewrite of the statements a shard runs (its DDL included), for the seeds. */
 type Seed = (q: string) => string;
@@ -83,15 +86,15 @@ function shard(self: number, seed: Seed) {
     for (const t of [...tables, "sqlite_sequence"]) prepare(`DELETE FROM "${t}"`).run();
     prepare(`INSERT OR IGNORE INTO "_ember_auth_ref_v" ("k", "v") VALUES (0, 0)`).run();
   };
-  return { sql, tx, peek, reset, mirror: createMirror({ sql, specs: tableSpecs(OPTIONS) }) };
+  return { sql, tx, peek, reset, mirror: createMirror({ sql, options: OPTIONS }) };
 }
 type Shard = ReturnType<typeof shard>;
 
 /** O's state as H should mirror it: U's and V's rows, each with its parent as Better Auth outputs it (§6.4). */
 function projection(o: Shard) {
   const strip = (r: Record<string, unknown> | undefined, hidden: string[]) => (r ? Object.fromEntries(Object.entries(r).filter(([k]) => !hidden.includes(k))) : null);
-  const m = o.peek(`SELECT * FROM "member" WHERE "userId" IN (?, ?) ORDER BY "userId"`, U, V).map((r) => ({ member: r, org: strip(o.peek(`SELECT * FROM "organization" WHERE "id" = ?`, String(r.organizationId))[0], ["secret"]) }));
-  const t = o.peek(`SELECT * FROM "teamMember" WHERE "userId" IN (?, ?) ORDER BY "userId"`, U, V).map((r) => ({ tm: r, team: strip(o.peek(`SELECT * FROM "team" WHERE "id" = ?`, String(r.teamId))[0], ["memberCount", "code"]) }));
+  const m = o.peek(`SELECT * FROM "member" WHERE "userId" IN (?, ?) ORDER BY "userId"`, U, V).map((r) => ({ member: strip(r, []), org: strip(o.peek(`SELECT * FROM "organization" WHERE "id" = ?`, String(r.organizationId))[0], ["secret"]) }));
+  const t = o.peek(`SELECT * FROM "teamMember" WHERE "userId" IN (?, ?) ORDER BY "userId"`, U, V).map((r) => ({ tm: strip(r, ["membershipKey"]), team: strip(o.peek(`SELECT * FROM "team" WHERE "id" = ?`, String(r.teamId))[0], ["memberCount", "code"]) }));
   return { m, t };
 }
 function mirrored(h: Shard) {
@@ -116,6 +119,11 @@ const WRITES: Array<(o: Shard) => void> = [
     o.sql.exec(`DELETE FROM "teamMember" WHERE "id" = 'tm-u'`);
     o.sql.exec(`DELETE FROM "member" WHERE "id" = 'm-u'`);
   },
+  (o) => {
+    // W3 removed U's last row here, and the copy with it: the re-add registers with H first (§6.2's refAdd answer).
+    o.sql.exec(`INSERT INTO "_ember_auth_ref_pending" ("userId", "home", "row", "uver", "at") VALUES (?, ?, '{}', 1, ?)`, U, H, Date.now());
+    o.sql.exec(`INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") VALUES ('m-u2', ?, ?, 'member', ?)`, ORG, U, T1);
+  },
 ];
 
 type Phase = "idle" | "sent" | "delivered" | "done";
@@ -137,6 +145,8 @@ interface World {
   now: () => number;
   /** The flush applies its batch at H directly, outside the queue's mark (the separate-channel seed). */
   separate: boolean;
+  /** The latest of O's states H's mirror has been (by its last sequence number): it never goes back. */
+  seen: number;
 }
 
 const pools = new Map<Seed, Array<[Shard, Shard]>>();
@@ -148,7 +158,7 @@ async function world(seed: Seed, separate: boolean): Promise<World> {
   o.reset();
   h.reset();
   let t = 0;
-  const w: World = { o, h, writes: 0, senders: { F: idle(), A: idle() }, snaps: new Map(), now: () => (t += 600_000), separate };
+  const w: World = { o, h, writes: 0, senders: { F: idle(), A: idle() }, snaps: new Map(), now: () => (t += 600_000), separate, seen: 0 };
   // H holds both users; O holds the org, its team, and the copies naming the users' home (§6.2).
   for (const u of [U, V]) {
     h.sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (?, ?, ?, 0, ?, ?)`, u, u.slice(-1), `${u.slice(-1)}@example.com`, T0, T0);
@@ -232,24 +242,35 @@ async function step(w: World, st: string): Promise<void> {
   }
 }
 
-/** The prefix invariant: H's mirror is O's state at the write whose last message H applied. */
-function check(w: World, where: string) {
+/**
+ * What H lists never goes back: its mirror is one of O's states, no earlier than one it has been. Then (`mark`) the
+ * prefix invariant: that state is O's at the write whose last message H applied.
+ */
+function check(w: World, where: string, mark = true) {
+  const now = mirrored(w.h);
+  const at = [...w.snaps].filter(([, v]) => JSON.stringify(v) === JSON.stringify(now)).map(([k]) => k);
+  if (!at.length) expect.fail(`${where}: H's mirror is no state of O`);
+  if (Math.max(...at) < w.seen) expect.fail(`${where}: H's mirror went back to an earlier state of O (seq ${Math.max(...at)} after ${w.seen})`);
+  w.seen = Math.max(w.seen, ...at.filter((k) => k >= w.seen));
+  if (mark) prefix(w, where);
+}
+function prefix(w: World, where: string) {
   const mark = markOf(w.h);
   const at = [...w.snaps.keys()].filter((k) => k <= mark).reduce((a, b) => Math.max(a, b), 0);
   const want = w.snaps.get(at);
-  if (!want) throw new Error(`${where}: no state of O at mark ${mark}`);
+  if (!want) expect.fail(`${where}: no state of O at mark ${mark}`);
   expect(mirrored(w.h), `${where} (mark ${mark})`).toEqual(want);
 }
 
 /** Runs one order (its steps by name) from a fresh world; throws at the first violation. */
-async function runOrder(order: string[], seed: Seed, separate: boolean): Promise<void> {
+async function runOrder(order: string[], seed: Seed, separate: boolean, mark: boolean): Promise<void> {
   const w = await world(seed, separate);
   try {
-    check(w, "start");
+    check(w, "start", mark);
     for (const [i, st] of order.entries()) {
       if (!enabled(w).includes(st)) throw new Error(`step ${st} is not enabled after ${order.slice(0, i).join(", ")}`);
       await step(w, st);
-      check(w, order.slice(0, i + 1).join(", "));
+      check(w, order.slice(0, i + 1).join(", "), mark);
     }
     await quiesce(w);
     expect(mirrored(w.h), `${order.join(", ")}, drained`).toEqual(projection(w.o));
@@ -265,9 +286,13 @@ async function settle(w: World) {
   await Promise.all(Object.values(w.senders).map((s) => s.run?.catch(() => undefined)));
 }
 
-/** Every complete order under `prefix` (each checked as it ends), or the first failing one with `stopAtFailure`. */
-async function explore(prefix: string[], seed: Seed = (q) => q, separate = false): Promise<{ orders: number; failed: string[] | null }> {
+/**
+ * Every complete order under `start` (each checked as it ends), or the first failing one with its assertion's message
+ * (`mark`: with the prefix invariant). Any other error (the harness's) is thrown.
+ */
+async function explore(start: string[], seed: Seed = (q) => q, separate = false, mark = true): Promise<{ orders: number; failed: string[] | null; error?: string }> {
   let orders = 0;
+  let error: string | undefined;
   const go = async (path: string[]): Promise<string[] | null> => {
     // The steps enabled after `path`: replayed from a fresh world (cheap: the shards are pooled).
     const w = await world(seed, separate);
@@ -282,9 +307,11 @@ async function explore(prefix: string[], seed: Seed = (q) => q, separate = false
     if (!next.length) {
       orders++;
       try {
-        await runOrder(path, seed, separate);
+        await runOrder(path, seed, separate, mark);
         return null;
-      } catch {
+      } catch (e) {
+        if (!(e instanceof Error) || e.name !== "AssertionError") throw e;
+        error = e.message;
         return path;
       }
     }
@@ -294,26 +321,29 @@ async function explore(prefix: string[], seed: Seed = (q) => q, separate = false
     }
     return null;
   };
-  const failed = await go(prefix);
-  return { orders, failed };
+  const failed = await go(start);
+  return { orders, failed, ...(error ? { error } : {}) };
 }
 
 /** The walk split by its first two steps (only W1 is enabled first: the pair starts empty), with each part's exact count. */
 const PARTS: Array<[string[], number]> = [
-  [["W1", "W2"], 810],
-  [["W1", "F:start"], 1155],
-  [["W1", "A:start"], 1155],
+  [["W1", "W2"], 3120],
+  [["W1", "F:start"], 2976],
+  [["W1", "A:start"], 2976],
 ];
 
-const SEEDS: Record<string, { seed: Seed; separate?: boolean; at: number }> = {
-  // The flush as its own channel: H applies its batch outside the queue's mark (what D-93 replaced).
-  "the flush as a separate channel": { seed: (q) => q, separate: true, at: 1 },
-  "a receiver without the dedup": { seed: (q) => q.replace(`SELECT "seq" FROM "_ember_auth_queue_in" WHERE "source" = ?`, `SELECT 0 AS "seq" WHERE ? IS NOT NULL`), at: 167 },
+const SEEDS: Record<string, { seed: Seed; separate?: boolean; mark?: false; at: number; error: RegExp }> = {
+  // The flush as its own channel: H applies its batch outside the queue's mark (what D-93 replaced). Walked with what H
+  // lists alone (no prefix invariant): an older batch applied after a newer one lists a removed member again.
+  "the flush as a separate channel": { seed: (q) => q, separate: true, mark: false, at: 169, error: /F:deliver: H's mirror went back to an earlier state of O/ },
+  "a receiver without the dedup": { seed: (q) => q.replace(`SELECT "seq" FROM "_ember_auth_queue_in" WHERE "source" = ?`, `SELECT 0 AS "seq" WHERE ? IS NOT NULL`), at: 167, error: /F:deliver: H's mirror went back to an earlier state of O/ },
   "an acknowledgement that deletes the whole pair (M-B)": {
     seed: (q) => q.replace(`DELETE FROM "_ember_auth_queue" WHERE "target" = ? AND "seq" <= ?`, `DELETE FROM "_ember_auth_queue" WHERE "target" = ? AND ? IS NOT NULL`),
+    // U's re-add (W4) acknowledged away unapplied: lost for good.
     at: 123,
+    error: /F:ack, drained: expected/,
   },
-  "no mOrg": { seed: (q) => (q.startsWith(`CREATE TRIGGER "_ember_auth_mirror_member_p"`) ? q.replace(/ WHEN .*? BEGIN /, " WHEN 0 BEGIN ") : q), at: 1 },
+  "no mOrg": { seed: (q) => (q.startsWith(`CREATE TRIGGER "_ember_auth_mirror_member_p"`) ? q.replace(/ WHEN .*? BEGIN /, " WHEN 0 BEGIN ") : q), at: 1, error: /F:deliver: H's mirror is no state of O/ },
 };
 
 describe("the mirror's delivery orders (§6.4, D-93)", () => {
@@ -327,12 +357,13 @@ describe("the mirror's delivery orders (§6.4, D-93)", () => {
     await step(w, "W1");
     expect(enabled(w)).toEqual(PARTS.map(([p]) => p[1]));
     await settle(w);
-    expect(PARTS.reduce((a, [, n]) => a + n, 0)).toBe(3120);
+    expect(PARTS.reduce((a, [, n]) => a + n, 0)).toBe(9072);
   });
 
-  it.each(Object.entries(SEEDS))("seeded: %s is caught by its order number", async (_name, { seed, separate, at }) => {
-    const r = await explore([], seed, separate ?? false);
+  it.each(Object.entries(SEEDS))("seeded: %s is caught by its order number, and by what it names", async (_name, { seed, separate, mark, at, error }) => {
+    const r = await explore([], seed, separate ?? false, mark ?? true);
     expect(r.failed).not.toBeNull();
     expect(r.orders).toBe(at);
+    expect(r.error).toMatch(error);
   });
 });
