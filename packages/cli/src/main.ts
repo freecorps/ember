@@ -172,10 +172,11 @@ Commands:
   shards directory ack-loss <L> --env name [--force]
                                           Acknowledge catalog loss L once it is recovered (every active version
                                           bucketed, its holding period over); --force waives the time conditions only
-  auth events skip <userId> --kind profile [--app-shard S] [--env name | --url URL] [--json]
+  auth events skip <userId> --kind profile [--app-shard S] [--force] [--env name | --url URL] [--json]
                                           Skip a user's profile row that an app shard's subscriber keeps refusing
                                           (status().authInbox.stuckProfileSync; N Auth shards only). Each app shard
-                                          skips only a user it reports stuck. --kind session comes with #235
+                                          skips only a user it reports stuck; a stuck delete only with --force (the
+                                          app keeps the user's data: remove it yourself). --kind session comes with #235
   replicas migrate --env name [--yes] [--resume | --abort | --unlock | --dry-run]
                                           Move the environment's .replicated() tables from push to the pull layout
                                           (R2 bucket ember-<project>-<env>-replicas): a PITR bookmark of global:main,
@@ -950,8 +951,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
     case "auth": {
-      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { kind: { type: "string" }, "app-shard": { type: "string" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" } } });
-      const usage = "usage: ember auth events skip <userId> --kind profile [--app-shard S] [--env name | --url URL] [--json]";
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { kind: { type: "string" }, "app-shard": { type: "string" }, force: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" } } });
+      const usage = "usage: ember auth events skip <userId> --kind profile [--app-shard S] [--force] [--env name | --url URL] [--json]";
       if (positionals.length !== 3 || positionals[0] !== "events" || positionals[1] !== "skip" || !positionals[2]) throw new Error(usage);
       if (!values.kind) throw new Error(`ember auth events skip needs --kind\n${usage}`);
       const project = loadProject();
@@ -959,7 +960,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (!adminToken) throw new Error("ember auth events skip uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const env = values.env ? resolveEnv(project, values.env).name : undefined;
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env } : {}) });
-      const rows = await skipAuthEvents({ url, adminToken, ...(env ? { headers: { "x-ember-env": env } } : {}) }, { userId: positionals[2], kind: values.kind, ...(values["app-shard"] ? { appShard: values["app-shard"] } : {}) });
+      const rows = await skipAuthEvents({ url, adminToken, ...(env ? { headers: { "x-ember-env": env } } : {}) }, { userId: positionals[2], kind: values.kind, ...(values["app-shard"] ? { appShard: values["app-shard"] } : {}), ...(values.force ? { force: true } : {}) });
       console.log(values.json ? JSON.stringify(rows, null, 2) : formatSkip(positionals[2], rows));
       return skipExitCode(rows);
     }

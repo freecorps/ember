@@ -1,5 +1,6 @@
 // `ember auth events skip <userId> --kind profile [--app-shard S]` (#217 c5c, docs/design/auth-sharding.md §5.2): the
-// request it sends, the session kind refused before any request (#235, D-89), the per-shard lines and the exit status.
+// request it sends, the session kind refused before any request (#235, D-89), the per-shard lines (per event, review A
+// m2) and the exit status.
 import { describe, expect, it } from "vitest";
 import { formatSkip, skipAuthEvents, skipExitCode, type SkipResult } from "../src/auth-events.ts";
 
@@ -44,6 +45,23 @@ describe("ember auth events skip", () => {
   it("surfaces the runtime's refusal (N = 1: no_app_sync)", async () => {
     const w = worker({ status: 404, body: { ok: false, error: { code: "no_app_sync", message: "nothing to skip" } } });
     await expect(skipAuthEvents(w.target, { userId: "u1", kind: "profile" })).rejects.toThrow(/no_app_sync/);
+  });
+
+  it("sends --force, and says what each skipped event leaves (review A m2): a delete keeps the user's data in the app, a delete without --force exits 1", async () => {
+    const w = worker({ body: { ok: true, value: { userId: "u1", kind: "profile", shards: [] } } });
+    await skipAuthEvents(w.target, { userId: "u1", kind: "profile", force: true });
+    expect(w.seen[0]!.body).toEqual({ userId: "u1", kind: "profile", force: true });
+    const refused: SkipResult[] = [{ shard: "org:a", needsForce: true, event: "delete", uver: 5 }];
+    expect(formatSkip("u1", refused)).toMatch(/^org:a: not skipped: the stuck row is u1's delete \(uver 5\)\. Skipping it leaves the user's data in the app\..*--force/);
+    expect(skipExitCode(refused)).toBe(1);
+    const deleted = formatSkip("u1", [{ shard: "org:a", skipped: 5, event: "delete" }]);
+    expect(deleted).toMatch(/skipped the delete at uver 5\. WARNING: the app on org:a still holds u1's data/);
+    expect(deleted).toMatch(/no later row or reconcile brings the profile back/);
+    expect(deleted).toMatch(/Remove the data yourself/);
+    expect(skipExitCode([{ shard: "org:a", skipped: 5, event: "delete" }])).toBe(0);
+    expect(formatSkip("u1", [{ shard: "org:a", skipped: 2, event: "create" }])).toBe("org:a: skipped the create at uver 2: the app never received u1; the user's next change arrives as a create");
+    expect(formatSkip("u1", [{ shard: "org:a", skipped: 3, event: "update" }])).toBe("org:a: skipped the update at uver 3: the app keeps u1's older copy until the next change");
+    expect(formatSkip("u1", [{ shard: "org:a", skipped: 0, event: "reconcile" }])).toBe("org:a: skipped a row waiting to be reconciled through u1's home; the user's next change arrives as usual");
   });
 
   it("prints one line per shard and exits 1 only when a shard answered an error", () => {
