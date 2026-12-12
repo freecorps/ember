@@ -17,8 +17,8 @@
  * At the end of each order the pair is drained (the alarm's retries) and H's mirror is O's final state.
  *
  * Seeds, each walked until its first failing order: the flush as a separate channel (applying its batch at H outside
- * the queue's mark: caught by what H lists alone, the mark left out), a receiver without the dedup, an acknowledgement
- * that deletes past the sequence it names (M-B), and no `mOrg`.
+ * the queue's mark: caught by what H lists alone, the mark left out; also from a resurrection's prefix), a receiver
+ * without the dedup, an acknowledgement that deletes past the sequence it names (M-B), and no `mOrg`.
  */
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import type { BetterAuthOptions } from "better-auth";
@@ -397,10 +397,20 @@ const PARTS: Array<[string[], number]> = [
   [["W1", "A:start", "A:drop", "F:start"], 24],
 ];
 
-const SEEDS: Record<string, { seed: Seed; separate?: boolean; mark?: false; at: number; error: RegExp }> = {
+const SEEDS: Record<string, { seed: Seed; separate?: boolean; mark?: false; start?: string[]; at: number; error: RegExp }> = {
   // The flush as its own channel: H applies its batch outside the queue's mark (what D-93 replaced). Walked with what H
   // lists alone (no prefix invariant): an older batch applied after a newer one lists a removed member again.
   "the flush as a separate channel": { seed: (q) => q, separate: true, mark: false, at: 169, error: /F:deliver: H's mirror went back to an earlier state of O/ },
+  // Its resurrection (Re-check B nit-B4): the flush's batch read after W1 (U added) applied after the alarm's, read
+  // after W3 (U removed): H lists U again once O removed it, and the walk's check names it as no state of O.
+  "the flush as a separate channel, from a resurrection's prefix": {
+    seed: (q) => q,
+    separate: true,
+    mark: false,
+    start: ["W1", "F:start", "W2", "W3", "A:start", "A:deliver", "F:deliver"],
+    at: 1,
+    error: /^W1, F:start, W2, W3, A:start, A:deliver, F:deliver: H's mirror is no state of O/,
+  },
   "a receiver without the dedup": { seed: (q) => q.replace(`SELECT "seq" FROM "_ember_auth_queue_in" WHERE "source" = ?`, `SELECT 0 AS "seq" WHERE ? IS NOT NULL`), at: 167, error: /F:deliver: H's mirror went back to an earlier state of O/ },
   "an acknowledgement that deletes the whole pair (M-B)": {
     seed: (q) => q.replace(`DELETE FROM "_ember_auth_queue" WHERE "target" = ? AND "seq" <= ?`, `DELETE FROM "_ember_auth_queue" WHERE "target" = ? AND ? IS NOT NULL`),
@@ -441,8 +451,8 @@ describe("the mirror's delivery orders (§6.4, D-93)", () => {
     expect(PARTS.reduce((a, [, n]) => a + n, 0)).toBe(9072);
   });
 
-  it.each(Object.entries(SEEDS))("seeded: %s is caught by its order number, and by what it names", async (_name, { seed, separate, mark, at, error }) => {
-    const r = await explore([], seed, separate ?? false, mark ?? true);
+  it.each(Object.entries(SEEDS))("seeded: %s is caught by its order number, and by what it names", async (_name, { seed, separate, mark, start, at, error }) => {
+    const r = await explore(start ?? [], seed, separate ?? false, mark ?? true);
     expect(r.failed).not.toBeNull();
     expect(r.orders).toBe(at);
     expect(r.error).toMatch(error);
