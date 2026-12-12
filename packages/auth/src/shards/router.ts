@@ -16,13 +16,14 @@
  * that swallows it can neither commit the transaction nor answer 2xx.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { APIError } from "better-auth/api";
 import { ORG_USER_REFS, type SqlLike } from "../ddl.ts";
 import { AUTH_NOT_ROUTABLE, bucketOfTag, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
 import { keyOf, type KeySpec } from "./directory.ts";
 import { COPY_FIELDS, refusalOf } from "./refs.ts";
 import type { Mirrored } from "./mirror.ts";
-import { AUTH_BUSY, authBusy } from "./reservations.ts";
+import { AUTH_BUSY, authBusy, within } from "./reservations.ts";
 import { sendScope } from "./sends.ts";
 
 /** §15 row 24: a deferred write failed after the local commit (the local part stays committed). */
@@ -100,6 +101,8 @@ export interface RemoteOp {
    * `keyOfOp`, the one place an op as a whole is serialized, drops it all the same.
    */
   reset?: string;
+  /** The calling shard (#217 c5b1): a membership write served here flushes the pair to it (`serveOp`). */
+  from?: number;
 }
 export type RemoteError = { kind: "api"; status: string | number; body: unknown; headers?: Record<string, string> } | { kind: "ember"; code: string; message: string } | { kind: "error"; message: string };
 /** `reset` (#217 c4b): the target's `Kc(token)` for the caller's colo grant, or `"1"` when its grant key is unreadable. */
@@ -295,9 +298,10 @@ export interface RouterHost {
   reserved?(kind: string, key: string): boolean;
   /**
    * Runs `fn` (one write outside any transaction) with these keys reserved by this shard, the one that commits the row
-   * (§4.2, RB3-3): the directory's `withKeys` (in the request's reservation scope, or one of its own).
+   * (§4.2, RB3-3): the directory's `withKeys` (in the request's reservation scope, or one of its own, which flushes
+   * the membership mirror's pair to `flushTo` only: a write served for that shard).
    */
-  reserve<R>(wanted: Array<{ kind: string; key: string; owner: string | null }>, fn: () => Promise<R>): Promise<R>;
+  reserve<R>(wanted: Array<{ kind: string; key: string; owner: string | null }>, fn: () => Promise<R>, flushTo?: number): Promise<R>;
   /**
    * Runs `fn` in the request's reservation scope, or in one of its own (the directory's `scoped`): a transaction's
    * grants outlive the need that reserved them, up to its committing run. Absent: `fn` as is.
@@ -327,7 +331,9 @@ export interface RouterHost {
    * The membership mirror on this shard (§6.4, #217 c5b1, `mirror.ts`): `member` and `teamMember where userId` are
    * answered from it on the user's home, and routed there from any other shard. Absent: the home's own rows answer.
    */
-  mirror?: { rows(kind: "m" | "t", userId: string): Mirrored[] };
+  mirror?: { rows(kind: "m" | "t", userId: string): Mirrored[]; shown(v: unknown): unknown };
+  /** Tests only (the `testShards` flag's `deadline`): a promise that ends a wait for a create-organization's lock. */
+  deadline?(of: "lock"): Promise<unknown> | undefined;
   /**
    * Whether the write-first need may run (D-77). False when the app's own `account` create hook could change the row
    * after Better Auth checked the identity it links (`databaseHooks.account.create.before`): the row written first
@@ -440,6 +446,8 @@ interface RequestState extends RouterOutcome {
   misses: Map<string, { kind: string; key: string }>;
   /** Users the request registered with their homes (`refAdd`, §6.2). */
   refs: Set<string>;
+  /** D-96: the users whose create-organization lock it holds, each with its release (when the request ends). */
+  held: Map<string, () => void>;
 }
 
 const RERUN = Symbol.for("ember.auth.rerun");
@@ -473,12 +481,6 @@ const isMiss = (op: AdapterOp, v: unknown) => v === null || v === undefined || (
 /** The columns a write-first comparison skips: the times Better Auth stamps on every run. */
 const STAMPS: ReadonlySet<string> = new Set(["createdAt", "updatedAt"]);
 
-function within<T>(p: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const t = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms)));
-  return Promise.race([p, t]).finally(() => clearTimeout(timer));
-}
-
 /** SQLite's ascending order of two values, NULLs first (a merge's `ORDER BY`). */
 const compare = (x: unknown, y: unknown) => (x === y ? 0 : x === null || x === undefined ? -1 : y === null || y === undefined ? 1 : (x as never) < (y as never) ? -1 : 1);
 /** The key a mirror read's rows carry their organization or team row under, to the request's join memo (§6.4). */
@@ -486,10 +488,14 @@ const JOINED = "__emberJoined";
 /** A remote `member where userId` answered from the shard's own rows, not from a mirror (`counted`). */
 const OWN = "__emberOwn";
 /**
- * The requests whose `member where userId` decides something: create-organization's `organizationLimit` counts the
- * user's organizations (`listOrganizations`), so it reads every shard's own rows, as N = 1 does (`counted`).
+ * Whether the running endpoint is create-organization with a numeric `organizationLimit`: its `member where userId`
+ * decides, so it reads every shard's own rows, as N = 1 does (`counted`; the function form ignores the count). Better
+ * Auth's endpoint context, so an HTTP request, an `api()` call and a hook's nested call alike.
  */
-const COUNTED = /^(POST \S*\/organization\/create|api createOrganization)$/;
+const limited = () => {
+  const e = tryGetCurrentAuthEndpointContext() as { path?: string; context?: { orgOptions?: { organizationLimit?: unknown } } } | undefined;
+  return /^\/organization\/create\/?$/.test(e?.path ?? "") && typeof e?.context?.orgOptions?.organizationLimit === "number";
+};
 
 /** A row matching an `IN` part's order, for the merge in input order (§4.1). */
 const orderOf = (values: unknown[]) => {
@@ -523,6 +529,7 @@ export function createRouter(h: RouterHost) {
     pins: new Map(),
     misses: new Map(),
     refs: new Set(),
+    held: new Map(),
   });
 
   /** Records `e` in the request and the open transaction (a swallowed error still fails both), then answers it. */
@@ -607,7 +614,7 @@ export function createRouter(h: RouterHost) {
     assertNoTx(`a remote ${op.op} of ${op.args.modelKey ?? op.args.model} to Auth shard ${shard}`);
     let a: RemoteAnswer;
     try {
-      a = await within(h.remote(shard, op), DEADLINE_MS);
+      a = await within(h.remote(shard, { ...op, from: self }), DEADLINE_MS);
     } catch (e) {
       throw fail(routerError(AUTH_REMOTE_UNAVAILABLE, `${op.op} ${op.args.modelKey ?? op.args.model} on Auth shard ${shard}: ${e instanceof Error ? e.message : String(e)}`));
     }
@@ -835,7 +842,7 @@ export function createRouter(h: RouterHost) {
       case "shard":
         if (target.field === "mirror:userId") {
           // §6.4: on the user's home from its mirror; elsewhere a read there (outside a transaction, or as a need).
-          if (h.mirror && READS.has(op) && target.shard === self && h.refs?.referencing && COUNTED.test(request.getStore()?.flow ?? "")) return counted(op, args, local, inTx);
+          if (h.mirror && READS.has(op) && h.refs?.referencing && limited()) return counted(op, args, target.shard, local, inTx);
           if (h.mirror && READS.has(op)) return unjoin(args, names, target.shard === self ? mirrored(op, args, names) : await on(target.shard, { op, args }, local, inTx));
           if (target.shard !== self) throw refuse(`${op} ${args.modelKey} where userId: ${h.mirror ? "the membership mirror answers reads only" : "no membership mirror here: only the user's home answers it"} (§6.4)`);
         }
@@ -875,10 +882,15 @@ export function createRouter(h: RouterHost) {
     const bad = rest.find((c) => c.connector === "OR" || c.mode === "insensitive" || !["eq", "ne", "in", "not_in"].includes(c.operator ?? "eq"));
     if (bad) throw refuse(`${op} ${modelKey} where userId and ${bad.field} ${bad.operator ?? "eq"}: the membership mirror answers AND of eq, ne, in, not_in (§6.4)`);
     const v = (x: unknown) => (typeof x === "boolean" ? Number(x) : x instanceof Date ? x.toISOString() : (x ?? null));
+    // SQL's three-valued logic, as the adapter compiles each clause: `eq`/`ne` null are IS (NOT) NULL; otherwise a NULL
+    // column or a null in the list never makes a clause true, and an empty list is false for IN, true for NOT IN.
     const holds = (c: Clause, x: unknown) => {
       const op = c.operator ?? "eq";
-      const hit = (Array.isArray(c.value) ? c.value : [c.value]).some((y) => v(y) === v(x));
-      return op === "eq" || op === "in" ? hit : !hit;
+      const list = Array.isArray(c.value) ? (c.value as unknown[]) : [c.value];
+      if ((op === "eq" || op === "ne") && v(c.value) === null) return (v(x) === null) === (op === "eq");
+      if (!list.length) return op === "not_in";
+      const hit = v(x) !== null && list.some((y) => v(y) === v(x));
+      return op === "eq" || op === "in" ? hit : v(x) !== null && !hit && !list.some((y) => v(y) === null);
     };
     let rows = h.mirror!.rows(modelKey === "member" ? "m" : "t", String(u.value));
     // A column the mirror does not hold (a hidden field) is not answered as null.
@@ -899,19 +911,45 @@ export function createRouter(h: RouterHost) {
     return op === "findOne" ? (out[0] ?? null) : out;
   }
   /**
-   * `member where userId` (`COUNTED`) from the rows themselves, on the user's home: this shard's and each shard its live
-   * references name (every shard holding a row naming the user registered there first, §6.2), merged by
-   * `(createdAt, id)`. A shard that does not answer fails the request (closed), never counted as none.
+   * `member where userId` (`limited`) from the rows themselves, on the user's home `home` only (D-96: anywhere else, or
+   * inside a transaction, refused): this shard's and each shard its live references name (every shard holding a row
+   * naming the user registered there first, §6.2), merged by `(createdAt, id)`, under the user's lock (`lock`). A shard
+   * that does not answer fails the request closed, AUTH_BUSY, never counted as none.
    */
-  async function counted(op: AdapterOp, args: OpArgs, local: InnerAdapter, inTx: boolean): Promise<unknown> {
+  async function counted(op: AdapterOp, args: OpArgs, home: number, local: InnerAdapter, inTx: boolean): Promise<unknown> {
     const u = String(args.where!.find((c) => c.field === physicalOf(base!.names, args.modelKey ?? args.model, "userId"))?.value);
-    const others = h.refs!.referencing!(u).filter((k) => k !== self);
-    const parts = await Promise.all([local[op](args), ...others.map((k) => on(k, { op, args: { ...args, [OWN]: true } }, local, inTx))]);
+    if (home !== self || inTx) throw refuse(`create-organization's count of user ${u} on Auth shard ${self}${inTx ? " inside a transaction" : `, not the user's home ${home}`}: organizationLimit is counted on the home, under the user's lock (D-96)`);
+    await lock(u);
+    const remote = (k: number) =>
+      within(h.remote(k, { op, args: { ...args, [OWN]: true } }), DEADLINE_MS)
+        .then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))))
+        .catch((e: unknown) => Promise.reject(authBusy(`create-organization's count of user ${u} needs Auth shard ${k}: ${e instanceof Error ? e.message : String(e)}`)));
+    const parts = await Promise.all([local[op](args), ...h.refs!.referencing!(u).filter((k) => k !== self).map(remote)]);
     if (op === "count") return parts.reduce((a: number, b) => a + Number(b), 0);
     const rows = parts.flatMap((p) => (Array.isArray(p) ? p : p ? [p] : [])) as Array<Record<string, unknown>>;
     const [c, id] = [physicalOf(base!.names, args.modelKey ?? args.model, "createdAt"), physicalOf(base!.names, args.modelKey ?? args.model, "id")];
     rows.sort((a, b) => compare(a[c], b[c]) || compare(a[id], b[id]));
     return op === "findOne" ? (rows[0] ?? null) : rows;
+  }
+  /**
+   * D-96: create-organization's count and insert, one request of user `u`'s at a time on its home, in memory (an
+   * evicted or restarted object holds none); held until the request ends, by any outcome. A waiter gives up after 2 s
+   * (a test's `deadline`) with AUTH_BUSY.
+   */
+  const locks = new Map<string, Promise<void>>();
+  async function lock(u: string): Promise<void> {
+    const r = request.getStore();
+    if (!r) throw refuse(`create-organization's count of user ${u} outside a request`);
+    if (r.held.has(u)) return;
+    const prev = locks.get(u);
+    let free!: () => void;
+    const mine = new Promise<void>((res) => (free = res));
+    const done = prev ? prev.then(() => mine) : mine;
+    locks.set(u, done);
+    // Gone once every request queued so far is done: a waiter that gave up frees its turn, never the holder's.
+    void done.then(() => locks.get(u) === done && locks.delete(u));
+    r.held.set(u, free);
+    if (prev) await within(prev, h.deadline?.("lock") ?? DEADLINE_MS).catch(() => Promise.reject(authBusy(`another create-organization of user ${u} holds its count (D-96)`)));
   }
   /** A mirror read's answer without its parent rows, which go to the request's join memo when one is open (`joining`). */
   function unjoin(args: OpArgs, names: FieldNames, v: unknown): unknown {
@@ -995,7 +1033,7 @@ export function createRouter(h: RouterHost) {
     const target = classifyOp(n, op, args, names, h.keys());
     if (target.t === "shard" && target.field === "mirror:userId" && READS.has(op) && OWN in args) {
       const { [OWN]: _, ...own } = args;
-      return { value: await inner[op](own as OpArgs) };
+      return { value: h.mirror ? h.mirror.shown(await inner[op](own as OpArgs)) : await inner[op](own as OpArgs) };
     }
     const misrouted = (why: string) => refuse(`remote ${op} ${args.modelKey ?? args.model} reached Auth shard ${self}: ${why}`);
     if (target.t === "directory") {
@@ -1026,7 +1064,8 @@ export function createRouter(h: RouterHost) {
     }
     // §6.2: a row naming a user, written here by another shard (SSO's member provisioning), is registered by this one.
     if (op === "create") await ensureRef(args);
-    const result = await guarded(() => h.reserve(wanted, () => inner[op](args)));
+    const to = Number.isInteger(m.from) && m.from !== self ? m.from : undefined;
+    const result = await guarded(() => h.reserve(wanted, () => inner[op](args), to));
     if (sync && userId) {
       const user = op === "delete" ? before : await sync.read(userId);
       if (user) await sync.written(op as "create" | "update" | "delete", user);
@@ -1045,6 +1084,8 @@ export function createRouter(h: RouterHost) {
       return { value: await request.run(r, fn), failure: r.failure };
     } catch (error) {
       return { error, failure: r.failure };
+    } finally {
+      for (const free of r.held.values()) free();
     }
   }
 

@@ -449,8 +449,9 @@ function withRefRegistration(p: BetterAuthPlugin, refAdd: NonNullable<ShardHooks
       return app.beforeAddTeamMember?.(d);
     },
   };
-  // Only the endpoints read `organizationHooks` (a closure over the options): the rest of the plugin object is kept.
-  const rebuilt = organization({ ...o, organizationHooks: hooks } as OrganizationOptions) as unknown as BetterAuthPlugin & { options: unknown };
+  // Only the endpoints read `organizationHooks` (a closure over the options): the rest of the plugin object is kept, and
+  // the options' own properties as given (Better Auth reads them per request: a getter stays one).
+  const rebuilt = organization(Object.defineProperties({}, { ...Object.getOwnPropertyDescriptors(o), organizationHooks: { value: hooks, enumerable: true } }) as OrganizationOptions) as unknown as BetterAuthPlugin & { options: unknown };
   return { ...p, endpoints: rebuilt.endpoints, options: rebuilt.options } as unknown as BetterAuthPlugin;
 }
 

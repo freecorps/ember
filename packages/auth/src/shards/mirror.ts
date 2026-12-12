@@ -154,6 +154,8 @@ export function createMirror(h: { sql: SqlLike; options: BetterAuthOptions }) {
     const r = JSON.parse(String(v)) as Record<string, unknown>;
     return Object.fromEntries(cols.map((col) => [col, r[col] ?? null]));
   };
+  /** A row's output columns among those it has: a field hidden since O sent it is not stored, nor sent (`shown`). */
+  const pick = (cols: readonly string[], r: unknown) => (r && typeof r === "object" ? Object.fromEntries(cols.filter((c) => c in r).map((c) => [c, (r as Record<string, unknown>)[c]])) : r);
   return {
     /** A queue message of the mirror, in the delivery's transaction; false for a kind it does not know. */
     apply(msg: QueueMsg): boolean {
@@ -165,7 +167,7 @@ export function createMirror(h: { sql: SqlLike; options: BetterAuthOptions }) {
         if (!held(String(msg.u))) return true;
         sql.exec(
           `INSERT INTO "${k.table}" ("userId", "${k.key}", "${k.id}", "created", "${k.json}", "${k.parent}") VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT ("userId", "${k.key}") DO UPDATE SET "${k.id}" = excluded."${k.id}", "created" = excluded."created", "${k.json}" = excluded."${k.json}", "${k.parent}" = excluded."${k.parent}"`,
-          String(msg.u), String(msg.k), msg.id as string, (msg.c ?? null) as string | null, JSON.stringify(msg.m), json(msg.p),
+          String(msg.u), String(msg.k), msg.id as string, (msg.c ?? null) as string | null, JSON.stringify(pick(k.cols, msg.m)), json(pick(k.pcols, msg.p)),
         );
       } else if (op === "Del") {
         sql.exec(`DELETE FROM "${k.table}" WHERE "userId" = ? AND "${k.key}" = ?`, String(msg.u), String(msg.k));
@@ -174,6 +176,8 @@ export function createMirror(h: { sql: SqlLike; options: BetterAuthOptions }) {
       }
       return true;
     },
+    /** A `member` read's answer with only the columns Better Auth outputs (a count as is): what `counted` gets. */
+    shown: (v: unknown): unknown => (Array.isArray(v) ? v.map((r) => pick(kinds.m.cols, r)) : pick(kinds.m.cols, v)),
     /** A user's member (`m`) or team-member (`t`) rows, by `(createdAt, id)` (D-92), each with its parent row. */
     rows(kind: "m" | "t", userId: string): Mirrored[] {
       const k = kinds[kind];

@@ -710,7 +710,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
                 if (scope && typeof reset === "string" && (scope.reset === null || scope.reset === "1")) scope.reset = reset;
                 return answer;
               },
-              reserve: (wanted, fn) => this.#dir().withKeys(wanted, fn),
+              reserve: (wanted, fn, to) => this.#dir().withKeys(wanted, fn, to),
               // §6.2–§6.3 (#217 c5a1): the registration with a user's home, and this shard's references and copy.
               refAdd: (userId) => this.#ref().register(userId),
               refs: {
@@ -720,7 +720,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
                 referencing: (u) => this.#ref().referencing(u),
               },
               // §6.4 (#217 c5b1): the membership mirror answers `member` and `teamMember where userId`.
-              mirror: { rows: (kind, userId) => this.#mir().rows(kind, userId) },
+              mirror: { rows: (kind, userId) => this.#mir().rows(kind, userId), shown: (v) => this.#mir().shown(v) },
+              ...(layout.deadline ? { deadline: layout.deadline } : {}),
               reserved: (kind, key) => this.#dir().reserved(kind, key),
               scoped: (fn) => this.#dir().scoped(fn),
               // D-77: an account create hook (the app's, or one a plugin's `init` returns) could change the row written
@@ -815,7 +816,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // §6.4 (#217 c5b1): a request's membership changes reach their users' homes before it answers.
           flushTargets: (own) => this.#mir().flushTargets(own),
           // Tests only (the `testShards` flag's knob): the flush's deadline as a gate the test settles.
-          ...(layout.flushDeadline ? { flushDeadline: layout.flushDeadline } : {}),
+          ...(layout.deadline ? { flushDeadline: () => layout.deadline!("flush") } : {}),
         });
         this.#mirror = createMirror({ sql: ctx.storage.sql, options: this.options });
         this.#refs = createRefs({

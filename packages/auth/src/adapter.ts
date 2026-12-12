@@ -224,14 +224,14 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
     return adapter;
   };
 
-  // `x` with each write statement run through `ownWrites`, its transactions' executor too (one wrapper per executor).
+  // `x` with each write statement run through `ownWrites`, each transaction and its executor too (one wrapper per executor).
   const own = config.ownWrites;
   const owned = new WeakMap<SqlExecutor, SqlExecutor>();
   const mine = (x: SqlExecutor): SqlExecutor => {
     const hit = own ? owned.get(x) : x;
     if (hit || !own) return hit ?? x;
     const w: SqlExecutor = { ...x, exec: (q, p, o) => (/^\s*select/i.test(q) ? x.exec(q, p, o) : own(() => x.exec(q, p, o))) };
-    if (x.transaction) w.transaction = (fn) => x.transaction!((tx) => fn(mine(tx)));
+    if (x.transaction) w.transaction = (fn) => own(() => x.transaction!((tx) => fn(mine(tx))));
     owned.set(x, w).set(w, w);
     return w;
   };
