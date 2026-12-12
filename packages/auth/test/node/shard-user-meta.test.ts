@@ -177,6 +177,26 @@ describe("c5a2: uver on every write path, and the copy's feed (§6.3, D-c18)", (
     expect(copyOf(w)!.row.name).toBe("invitee");
   });
 
+  // c2-19 (docs/design/auth-sharding.md): a slice that adds a kind checks that every receiver knows it. At N > 1 every
+  // Auth shard runs the same code with its references (`apply`), so each knows c5a1's and c5a2's kinds; an unknown
+  // kind still fails at the receiver, loudly, and its pair's mark does not move (review A on #392).
+  it("c2-19: every Auth shard knows refDel, userDeleted and userRow; an unknown kind still fails loudly, its mark unmoved", async () => {
+    const w = await world();
+    const stranger = "s".repeat(32);
+    for (const i of [O, H]) {
+      const dir = w.c.shards[i]!.dir;
+      const source = 1 - i;
+      const known = [
+        { t: "userRow", u: stranger, uver: 3 },
+        { t: "userDeleted", u: stranger },
+        { t: "refDel", u: stranger, o: source, v: 1 },
+      ];
+      for (const [k, msg] of known.entries()) expect(await dir.deliver({ source, batch: [{ seq: 1000 + k, msg }] }), `${i} ${msg.t}`).toBe(1000 + k);
+      await expect(dir.deliver({ source, batch: [{ seq: 2000, msg: { t: "fromTheFuture" } }] })).rejects.toThrow(`auth: unknown queue message "fromTheFuture"`);
+      expect(peek(w.c, i, `SELECT "seq" FROM "_ember_auth_queue_in" WHERE "source" = ?`, source)).toEqual([{ seq: 1002 }]);
+    }
+  });
+
   it("the refAdd answer carries the copy's columns and the uver, nothing else", async () => {
     const w = await world();
     const a = await w.c.shards[H]!.refs.refAdd({ userId: w.invitee.id, o: O, v: 1 });
