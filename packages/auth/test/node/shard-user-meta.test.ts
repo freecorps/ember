@@ -466,6 +466,30 @@ describe("c5a2: the delete strips the queued rows (privacy)", () => {
 });
 
 describe("c5a2: the meta tombstone (D-c18)", () => {
+  // Review A on #392: an operator path (an import with `forceAllowId`, a restored export) can write a deleted user's id
+  // again. The meta row is an upsert, so the re-insert continues from the tombstone's `uver` (never 1 again), and no
+  // row numbered before the delete can win over the new one anywhere. The import's path here (the adapter, its id kept).
+  for (const seeded of [false, true]) {
+    it(`${seeded ? "seeded (an insert restarts the meta row at uver 1): the re-inserted user goes back below the delete's uver, caught" : "a deleted user's id inserted again within 30 days continues from the tombstone's uver, never from 1; refAdd answers it"}`, async () => {
+      const w = await member(seeded ? { mutateTrigger: (t) => (t.startsWith(`CREATE TRIGGER "_ember_auth_refs_user_i"`) ? t.replace(`"uver" = "uver" + 1`, `"uver" = 1`) : t) } : {});
+      const k = uverOf(w);
+      const row = peek(w.c, H, `SELECT "name", "email" FROM "user" WHERE "id" = ?`, w.invitee.id)[0]!;
+      expect((await w.c.handle(H, post("/delete-user", { password: PASSWORD }, w.invitee.headers))).status).toBe(200);
+      expect(meta(w)).toMatchObject({ uver: k + 1, deleted: 1 });
+      await w.c.alarms({ all: true });
+      await w.c.inRequest(H, [], async (s) =>
+        (await s.auth.$context).adapter.create({
+          model: "user",
+          data: { id: w.invitee.id, name: String(row.name), email: String(row.email), emailVerified: false, createdAt: new Date(), updatedAt: new Date() },
+          forceAllowId: true,
+        }),
+      );
+      if (seeded) return void expect(uverOf(w)).toBeLessThan(k + 1);
+      expect(meta(w)).toEqual({ uver: k + 2, deleted: 0, deletedAt: null });
+      expect(await w.c.shards[H]!.refs.refAdd({ userId: w.invitee.id, o: O, v: 99 })).toEqual({ user: homeRow(w), uver: k + 2 });
+    });
+  }
+
   for (const seeded of [false, true]) {
     it(`${seeded ? "seeded (the delete's path does not stamp it): caught, unstamped" : "stamped from H's clock (not SQLite's) in the delete's transaction, kept 30 days on that clock; refAdd answers deleted the same before and after it goes (RC22)"}`, async () => {
       const w = await world(seeded ? { noStamp: true } : {});
