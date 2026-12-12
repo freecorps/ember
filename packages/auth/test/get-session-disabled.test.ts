@@ -14,7 +14,7 @@ import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AuthRpc } from "../src/worker.ts";
 import { ORIGIN, rnd, worker } from "./helpers.ts";
-import { feedDefaults, feedSwitch, feedWorkerOf } from "./worker.ts";
+import { feedDefaults, feedSwitch, feedWorkerOf, moveFeedClock } from "./worker.ts";
 
 type Route = "feed" | "feed-worker" | "feed-worker-lazy";
 const call = (name: string, route: Route, path: string, o: { session?: string; grant?: string; body?: unknown } = {}) =>
@@ -62,9 +62,10 @@ const cvOf = async (name: string) => (await stubOf(name).authStatus()).claimsVer
 /**
  * Past A (2 s) on the feed's clock, the object's and its Workers' (frozen by `beforeEach`): the isolate's snapshot is
  * older than A, so its next request refreshes it, waiting until the DO answers, and sees the DO's new claims version.
- * The test moves the clock: no sleep, and no load can make the snapshot older or the refresh miss a wait (#330).
+ * The test moves the clock: no sleep, and no load can make the snapshot older or the refresh miss a wait (#330). It
+ * throws when the clock is not frozen.
  */
-const pastA = () => void (feedSwitch.clock! += 2_200);
+const pastA = () => moveFeedClock(2_200);
 
 describe("/get-session disabled by a plugin's init (#217 Q12, #358)", () => {
   beforeEach(() => void (feedSwitch.clock = Date.now()));

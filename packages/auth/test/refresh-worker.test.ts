@@ -7,7 +7,7 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ORIGIN, rnd, worker } from "./helpers.ts";
-import { feedDefaults, feedSwitch, feedWorkerOf } from "./worker.ts";
+import { feedDefaults, feedSwitch, feedWorkerOf, moveFeedClock } from "./worker.ts";
 
 const B = 3_000;
 const JWT = /^[\w-]+\.[\w-]+\.[\w-]+$/;
@@ -97,7 +97,7 @@ describe("Worker refresh against a real Auth DO (#217 b5)", () => {
     expect(await w.full.verify(early.jwt!)).toMatchObject({ subject: expect.any(String) });
     // B after that boot on the feed's clock (within B the Worker may still mint on a snapshot from before it: D-b8
     // bounds it, no more).
-    feedSwitch.clock! += B + 50;
+    moveFeedClock(B + 50);
     const minted = w.full.workerStats().refreshes;
     for (let i = 0; i < 3; i++) {
       const r = await refresh(name, "feed-worker", session, grant);

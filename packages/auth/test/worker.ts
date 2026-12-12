@@ -134,6 +134,14 @@ export const feedSwitch = {
 export const feedDefaults = { ...feedSwitch };
 /** The feed's clock: `feedSwitch.clock` when set, else `Date.now()` + `feedSwitch.offset`. */
 export const feedNow = () => feedSwitch.clock ?? Date.now() + feedSwitch.offset;
+/**
+ * Moves the feed's frozen clock `ms` forward. Throws when no test froze it (`feedSwitch.clock` unset): a missing freeze
+ * fails here with this message, never as a NaN clock under every later age check.
+ */
+export function moveFeedClock(ms: number): void {
+  if (feedSwitch.clock === undefined) throw new Error("moveFeedClock: the feed's clock is not frozen (set feedSwitch.clock first)");
+  feedSwitch.clock += ms;
+}
 const feedFlag: InternalRefreshForTests = {
   get on() {
     return feedSwitch.on;

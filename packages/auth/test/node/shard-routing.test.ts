@@ -25,7 +25,7 @@ import {
   taggedRandom,
   TAGGED_LENGTH,
 } from "../../src/routing.ts";
-import { refreshKnobsOf, shardLayoutOf, withTestShards } from "../../src/shards/flag.ts";
+import { refreshKnobsOf, shardLayoutOf, testShardsOf, withTestShards } from "../../src/shards/flag.ts";
 
 const POWERS = [1, 2, 4, 8, 16, 32, 64];
 const KEY_HEX = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -242,6 +242,9 @@ describe("the testShards flag", () => {
     expect(shardLayoutOf(withTestShards({}, { shards: 1, refreshWaits: { tierMs: 1, coldMs: 2 }, refreshNow: clock }))).toBeNull();
     expect(refreshKnobsOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX }))).toEqual({});
     expect(refreshKnobsOf({ project: "acme" })).toEqual({});
+    // One read of the flag gives both (what `emberAuth` and `emberAuthLazy` construct from).
+    expect(testShardsOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2 }, refreshNow: clock }))).toEqual({ layout: { n: 4, placeKey: KEY_HEX }, refreshKnobs: { waits: { tierMs: 1, coldMs: 2 }, now: clock } });
+    expect(testShardsOf({ project: "acme" })).toEqual({ layout: null, refreshKnobs: {} });
   });
 
   it("refuses a malformed flag", () => {
