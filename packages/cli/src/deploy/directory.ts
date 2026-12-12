@@ -264,7 +264,15 @@ async function bornStep(o: DirectoryDeployOptions, d: DirectoryEnv): Promise<Dir
     n, incarnation, o.project, o.env,
   );
   const now = await readDirectoryEnv(o.exec, o.project, o.env);
-  if (now?.layout !== "buckets" || !now.born || now.incarnation === null) throw new Error(`${o.project}/${o.env}: the new environment's layout could not be reserved in the registry (layout ${now?.layout ?? "none"}); nothing was uploaded, re-run the deploy`);
+  if (now?.layout !== "buckets" || !now.born || now.incarnation === null) {
+    // Missed, and no concurrent reservation to adopt. A lock taken meanwhile is retryable; anything else is a directory
+    // state no ember CLI writes (`dir_layout` is NULL or 'buckets' only): a re-run would miss the same way, so it fails
+    // closed and names what the row holds (Mira on #390).
+    if (now?.op) throw new DirectoryLockError(lockedMessage(o.project, o.env, now));
+    const [raw] = await o.exec("SELECT dir_layout, dir_incarnation, dir_born FROM environments WHERE project = ? AND env = ?", o.project, o.env);
+    const shown = raw ? `dir_layout = ${JSON.stringify(raw.dir_layout ?? null)}, dir_incarnation = ${JSON.stringify(raw.dir_incarnation ?? null)}, dir_born = ${String(raw.dir_born ?? 0)}` : "no environment row";
+    throw new Error(`${o.project}/${o.env}: the new environment's layout could not be reserved: the registry holds a directory state no ember CLI writes (${shown}); nothing was uploaded, and a re-run would stop here again. Inspect it with \`ember shards directory status --env ${o.env}\``);
+  }
   o.log(`  directory: a new environment, born bucketed (N = ${now.n}, incarnation ${now.incarnation}${now.incarnation === incarnation ? "" : ", reserved by a concurrent deploy"})`);
   return now;
 }

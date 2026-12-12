@@ -747,6 +747,63 @@ describe("new environments start bucketed (#218 slice 8, §9.1 'New environments
     expect(olderCliRefuses(w, "org") && olderCliRefuses(w, "team")).toBe(true);
   });
 
+  it("a recorded dir_layout no CLI writes ('global', hand-edited) on a Worker that does not exist: the W4 reset clears it and the deploy is born (Mira on #390)", async () => {
+    const w = world();
+    let planted = false;
+    w.hooks.push((path, init) => {
+      if (!planted && sends(path, init, /^SELECT 1 AS x FROM environments WHERE project = \? AND env = \? AND \(dir_layout IS NOT NULL/)) {
+        planted = true;
+        w.sql("UPDATE environments SET dir_layout = 'global' WHERE project = 'chat' AND env = 'prod'");
+      }
+    });
+    await w.run(repo(), { prebuilt: withKinds(1) });
+    expect(planted).toBe(true);
+    const row = w.envRow();
+    expect(row).toMatchObject({ dir_layout: "buckets", dir_born: 1 });
+    expect(secretOf(w, "EMBER_DIR_LAYOUT")).toBe(`buckets:32:${String(row.dir_incarnation)}:born`);
+  });
+
+  it("a reservation that misses on a directory state no CLI writes fails closed, naming it, never 're-run' (Mira on #390): nothing uploaded", async () => {
+    for (const value of ["global", "buckets-v2"]) {
+      const w = world();
+      w.hooks.push((path, init) => {
+        // Written between the W4 step and the compare-and-set (a hand edit, or a writer this CLI does not know).
+        if (sends(path, init, /^UPDATE environments SET dir_layout = 'buckets'/)) w.sql("UPDATE environments SET dir_layout = ? WHERE project = 'chat' AND env = 'prod'", value);
+      });
+      const err = await w.run(repo(), { prebuilt: withKinds(1) }).then(() => null, (e: Error) => e);
+      expect(err?.message).toContain(`the registry holds a directory state no ember CLI writes (dir_layout = ${JSON.stringify(value)}, dir_incarnation = null, dir_born = 0); nothing was uploaded, and a re-run would stop here again. Inspect it with \`ember shards directory status --env prod\``);
+      expect(err?.message).not.toContain("re-run the deploy");
+      expect(w.cf.calls.some((c) => c.metadata)).toBe(false);
+      expect(sentinels(w)).toEqual([]);
+    }
+  });
+
+  it("a reservation that misses because a directory operation took the lock meanwhile: the lock's own (retryable) refusal, nothing uploaded", async () => {
+    const w = world();
+    w.hooks.push((path, init) => {
+      if (sends(path, init, /^UPDATE environments SET dir_layout = 'buckets'/)) w.sql("UPDATE environments SET dir_op = 'migrate:other' WHERE project = 'chat' AND env = 'prod'");
+    });
+    await expect(w.run(repo(), { prebuilt: withKinds(1) })).rejects.toThrow(/migrate holds the directory lock/);
+    expect(w.cf.calls.some((c) => c.metadata)).toBe(false);
+  });
+
+  it("after a migrate rollback, the Worker deleted: the next deploy resets the leftovers (W4) and is born", async () => {
+    const w = world();
+    const project = repo({ directory: { layout: "global" } });
+    await w.run(project, { prebuilt: withKinds(1) });
+    // What `migrate --abort` leaves (directory-migrate.ts:470): the layout columns NULL, the aborted record kept.
+    w.sql("UPDATE environments SET dir_layout = NULL, dir_buckets = NULL, dir_incarnation = NULL, root_do_id = NULL, dir_loss_since = 0, dir_loss_acked = 0, dir_migrate = ? WHERE project = 'chat' AND env = 'prod'", JSON.stringify({ n: 32, incarnation: "i-aborted", step: "aborted", abortStep: 3 }));
+    w.cf.workers.delete(W);
+    for (const k of [...w.cf.nsIds.keys()]) if (k.startsWith(`${W}/`)) w.cf.nsIds.delete(k);
+    project.config.directory = {};
+    await w.run(project, { prebuilt: withKinds(1) });
+    const row = w.envRow();
+    expect(row).toMatchObject({ dir_layout: "buckets", dir_born: 1, dir_migrate: null });
+    expect(row.dir_incarnation).not.toBe("i-aborted");
+    expect(secretOf(w, "EMBER_DIR_LAYOUT")).toBe(`buckets:32:${String(row.dir_incarnation)}:born`);
+    expect(sentinels(w)).toEqual(["org:_ember catalog moved, upgrade the ember CLI", "team:_ember catalog moved, upgrade the ember CLI"]);
+  });
+
   it("every deploy to a bucketed environment re-inserts the schema's sentinels: a kind added since birth has its own before the upload that ships it; nothing is written twice", async () => {
     const w = world();
     const project = repo();
