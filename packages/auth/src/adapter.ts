@@ -96,6 +96,11 @@ export type DOSqliteAdapterConfig = {
    * each transaction Better Auth opens (its deferred writes are sent after the commit).
    */
   router?: Pick<Router, "wrap" | "transaction">;
+  /**
+   * A statement to run right after a delete from this physical table, in the delete's transaction (one is opened for a
+   * delete outside Better Auth's): the Auth DO's stamp of a deleted user's meta tombstone at N > 1 (#217 c5a2, D-c18).
+   */
+  afterDelete?: (table: string) => { sql: string; params: SqlValue[] } | null;
 };
 
 /**
@@ -242,6 +247,17 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
           });
         };
         const setsKey = (model: string, update: Record<string, unknown>) => !!dir && Object.keys(update).some((k) => dir.keyColumns(model).has(k));
+        /** A delete `d` and the table's `afterDelete` statement, atomically (as `keyed` does a write and its binding). */
+        const stamped = async <R>(model: string, d: (x: SqlExecutor) => Promise<R>): Promise<R> => {
+          const after = config.afterDelete?.(model);
+          if (!after) return d(exec);
+          const both = async (x: SqlExecutor) => {
+            const r = await d(x);
+            await x.exec(after.sql, after.params);
+            return r;
+          };
+          return inTransaction || !exec.transaction ? both(exec) : exec.transaction(both);
+        };
 
         const col = (modelKey: string, field: string) => q(getFieldName({ model: modelKey, field }));
 
@@ -456,7 +472,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
           async delete({ model, modelKey = model, where }) {
             if (!where.length) return;
             const w = whereSql(modelKey, where);
-            await run(`DELETE FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)}`, w.params);
+            await stamped(model, async (x) => x.exec(`DELETE FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)}`, w.params));
           },
           async deleteMany({ model, modelKey = model, where }) {
             const w = whereSql(modelKey, where);
@@ -464,13 +480,15 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             // writes, too): `changes()`, or RETURNING with an executor that cannot report it. One DELETE either way:
             // an executor that claims `reportsChanges` and answers none breaks its contract (a second DELETE would
             // count 0).
-            if (exec.reportsChanges) {
-              const r = await run(`DELETE FROM ${q(model)}${w.sql}`, w.params, { changes: true });
-              if (r.changes === undefined) throw new Error("ember auth: an executor with reportsChanges answered no `changes`");
-              return r.changes;
-            }
-            const { rows } = await run(`DELETE FROM ${q(model)}${w.sql} RETURNING rowid`, w.params);
-            return rows.length;
+            return stamped(model, async (x) => {
+              if (x.reportsChanges) {
+                const r = await x.exec(`DELETE FROM ${q(model)}${w.sql}`, w.params, { changes: true });
+                if (r.changes === undefined) throw new Error("ember auth: an executor with reportsChanges answered no `changes`");
+                return r.changes;
+              }
+              const { rows } = await x.exec(`DELETE FROM ${q(model)}${w.sql} RETURNING rowid`, w.params);
+              return rows.length;
+            });
           },
           async consumeOne({ model, modelKey = model, where }) {
             const w = whereSql(modelKey, where);

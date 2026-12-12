@@ -125,6 +125,16 @@ export const AUTH_REFRESH_MODEL_PATHS = [
 ];
 
 /**
+ * Model R's no-move part (#217 c5a2, docs/design/auth-sharding.md §18; `packages/auth/test/move-model/`), which
+ * `test:model` runs with the refresh model: the model, its checker, and the org-tier refs it describes.
+ */
+export const AUTH_MOVE_MODEL_PATHS = [
+  /^packages\/auth\/test\/move-model\//,
+  /^packages\/runtime\/test\/directory-model\/checker\.ts$/,
+  /^packages\/auth\/src\/shards\/refs\.ts$/,
+];
+
+/**
  * The auth uniqueness-directory model check (#217 c2, docs/design/auth-sharding.md §5.4;
  * `bun run --cwd packages/auth test:model:directory ci`) runs on its own paths (the models, the shared checker,
  * and the sharded auth / reservation protocol files they describe).
@@ -339,7 +349,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const browserAffected = BROWSER_PACKAGES.filter(has);
   const model = normalized.some((f) => MODEL_PATHS.some((re) => re.test(f)));
   const replicatedModel = normalized.some((f) => REPLICATED_MODEL_PATHS.some((re) => re.test(f)));
-  const authModel = normalized.some((f) => AUTH_REFRESH_MODEL_PATHS.some((re) => re.test(f)));
+  const authModel = normalized.some((f) => AUTH_REFRESH_MODEL_PATHS.some((re) => re.test(f)) || AUTH_MOVE_MODEL_PATHS.some((re) => re.test(f)));
   const authDirectoryModel = normalized.some((f) => AUTH_DIRECTORY_MODEL_PATHS.some((re) => re.test(f)));
   const restAffected = packages
     .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && tested.has(p.name))

@@ -342,9 +342,11 @@ export interface RouterHost {
    * Test seam, a seeded bug of the re-run (#217 c3b, §18): `unpinned` draws every id afresh on each run; `any-write`
    * answers a write-first site from its kept answer without comparing the write; `eager-sends` runs a send callback at
    * once, in the run that called it; `no-ref-check` skips the registration check before a create of a row naming a user
-   * (§6.2: the commit triggers are left alone to refuse it). Absent in every deployment.
+   * (§6.2: the commit triggers are left alone to refuse it); `unscoped-write` runs a write outside a transaction that
+   * sets no key with no reservation scope, as before #217 c5a2's review A m1 (what its triggers queue is not armed).
+   * Absent in every deployment.
    */
-  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check";
+  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write";
   /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
   onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
@@ -599,12 +601,17 @@ export function createRouter(h: RouterHost) {
   /**
    * A write here: outside a transaction, the keys it sets are reserved first by this shard, the committing one (§4.2,
    * RB3-3); inside one, the binding step finds the request's reservation, or records it as a need (#217 c3b).
+   * Every write outside a transaction runs in a reservation scope, the running request's or one of its own, even one
+   * that sets no key: a scope's end arms the alarm for whatever its triggers queued (a `userRow`, a `userDeleted`), so
+   * a write in any entry point (a session lookup's hook, a future RPC) is armed by construction (#217 c5a2, review A
+   * m1). A transaction is scoped by `transaction`, a remote write by `serveOp`.
    */
   async function here(op: AdapterOp, args: OpArgs, local: InnerAdapter, inTx: boolean): Promise<unknown> {
     if (op === "create") await ensureRef(args);
-    if (inTx || (op !== "create" && op !== "update")) return guarded(() => local[op](args));
-    const wanted = await keysFor(op, args, local);
-    return guarded(() => (wanted.length ? h.reserve(wanted, () => local[op](args)) : local[op](args)));
+    if (inTx || READS.has(op)) return guarded(() => local[op](args));
+    const wanted = op === "create" || op === "update" ? await keysFor(op, args, local) : [];
+    if (!wanted.length && h.seeded === "unscoped-write") return guarded(() => local[op](args));
+    return guarded(() => h.reserve(wanted, () => local[op](args)));
   }
 
   /**

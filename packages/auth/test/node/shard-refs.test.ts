@@ -14,8 +14,8 @@
  * - a registration that fails (the home down) answers `AUTH_BUSY` and leaves the invitation pending;
  * - the 60 s rule on O's clock, `refDel`/`refAdd` ordered by O's `v` (a `refDel` that overtakes a registration in flight:
  *   `stale`, registered again), the 10-minute tombstones, the cascade with O down (the queue retries);
- * - the copy serves `user where id IN` (get-full-organization, list-members); a profile change does not reach it until
- *   c5a2 (pinned LATER);
+ * - the copy serves `user where id IN` (get-full-organization, list-members); a profile change reaches it through H's
+ *   queue (#217 c5a2, `shard-user-meta.test.ts` for the feed itself);
  * - seeded code bugs (the triggers' and the module's SQL rewritten), each caught.
  */
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -215,6 +215,9 @@ describe("c5a1: rows for a user homed elsewhere are served (§6.2)", () => {
     const onPeople = w.c.shards[O]!.store.peek(`SELECT "name" FROM "sqlite_master" WHERE "type" = 'trigger' AND "tbl_name" = 'people' ORDER BY "name"`).map((r) => r.name);
     expect(onPeople.filter((t) => String(t).includes("ember_user_cascade") || String(t).startsWith("_ember_auth_refs"))).toEqual([
       "_ember_auth_refs_user_d",
+      "_ember_auth_refs_user_i",
+      "_ember_auth_refs_user_id",
+      "_ember_auth_refs_user_u",
       "invitation__ember_user_cascade",
       "member__ember_user_cascade",
       "ssoProvider__ember_user_cascade",
@@ -596,14 +599,23 @@ describe("c5a1: the member-user copy (§6.3)", () => {
     expect(await read(["name", "role"])).toEqual({ rows: [{ name: "invitee", role: "user" }], remote: 1 });
   });
 
-  it("LATER (#217 c5a2): a profile change on H does not reach O's copy yet; only display fields are stale", async () => {
+  it("#217 c5a2: a profile change on H reaches O's copy through H's queue (§6.3), armed by the update; O then serves it with no remote read", async () => {
     const w = await world();
     expect((await accept(w)).status).toBe(200);
+    await w.c.alarms({ all: true });
     const res = await w.c.handle(H, post("/update-user", { name: "Renamed" }, w.invitee.headers));
     expect(res.status).toBe(200);
-    const full = (await w.c.call(O, "getFullOrganization", { query: { organizationId: w.org.id }, headers: w.owner.headers })) as { members: Array<{ userId: string; user: { name: string } }> };
-    // c5a2's `uver` feed brings "Renamed" here.
-    expect(full.members.find((m) => m.userId === w.invitee.id)!.user.name).toBe("invitee");
+    const name = async () => {
+      const at = w.c.log.length;
+      const full = (await w.c.call(O, "getFullOrganization", { query: { organizationId: w.org.id }, headers: w.owner.headers })) as { members: Array<{ userId: string; user: { name: string } }> };
+      expect(w.c.log.slice(at).filter((l) => l.op === "remote" && l.to === H)).toEqual([]);
+      return full.members.find((m) => m.userId === w.invitee.id)!.user.name;
+    };
+    // Until H's queue delivers it, only the display fields are stale: the member row and its role are O's own.
+    expect(await name()).toBe("invitee");
+    expect(w.c.shards[H]!.alarmAt! <= w.c.now(H)).toBe(true);
+    await w.c.alarms();
+    expect(await name()).toBe("Renamed");
   });
 });
 
@@ -653,7 +665,7 @@ describe("c5a1: the layers behind the hooks (D-85 answer 1)", () => {
       // Seeded: the trigger's window removed, so only the router (skipped here: raw SQL) would check it.
       const w = await world(seeded ? { mutateTrigger: (s) => s.replaceAll(` AND "at" >= ${SQL_NOW_MS} - ${REGISTRATION_MS}`, "") } : {});
       const s = w.c.shards[O]!.store;
-      await s.tx(() => s.sql.exec(`INSERT INTO "_ember_auth_ref_pending" ("userId", "home", "row", "at") VALUES (?, ?, '{}', ?)`, w.invitee.id, H, Date.now() + at));
+      await s.tx(() => s.sql.exec(`INSERT INTO "_ember_auth_ref_pending" ("userId", "home", "row", "uver", "at") VALUES (?, ?, '{}', 0, ?)`, w.invitee.id, H, Date.now() + at));
       const insert = s.tx(() => s.sql.exec(`INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") VALUES ('m-raw', ?, ?, 'member', 0)`, w.org.id, w.invitee.id));
       if (refused) await expect(insert, String(at)).rejects.toThrow(/AuthRefs: unregistered/);
       else await insert;
@@ -678,7 +690,7 @@ describe("c5a1: seeded code bugs, each caught", () => {
     race = async () => {
       await deleteInvitee(w);
       // The tombstone is the only guard left once the registration is re-made (the need path re-registers).
-      await w.c.shards[O]!.store.tx(() => w.c.shards[O]!.store.sql.exec(`INSERT INTO "_ember_auth_ref_pending" ("userId", "home", "row", "at") VALUES (?, ?, '{}', ?)`, w.invitee.id, H, w.c.now(O)));
+      await w.c.shards[O]!.store.tx(() => w.c.shards[O]!.store.sql.exec(`INSERT INTO "_ember_auth_ref_pending" ("userId", "home", "row", "uver", "at") VALUES (?, ?, '{}', 0, ?)`, w.invitee.id, H, w.c.now(O)));
     };
     const res = await accept(w);
     expect(res.status).toBe(200);

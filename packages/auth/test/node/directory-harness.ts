@@ -8,7 +8,8 @@
  * - **A crash** drops the shard's memory (its requests in flight, their scopes) and keeps its SQLite: every call into
  *   it throws until `restart`, which builds a new Better Auth and directory over the same database.
  * - **The clock** is real time plus `clock.skew` (per shard), so the directory's deadlines run on real timers while a
- *   test moves past the 30 s and 10 min marks at once.
+ *   test moves past the 30 s and 10 min marks at once; or, per shard, a fixed instant (`clock.at`) a test moves itself,
+ *   for a boundary no runner pause may cross (review A m2 on #392).
  * - **U1 and U2** (§5.3) are read from every shard's tables by `invariants()`; `step` hooks run them after every RPC
  *   the transport delivers and every request that ends.
  */
@@ -204,11 +205,14 @@ export interface Cluster {
   n: number;
   shards: Shard[];
   keys: KeySpec[];
-  clock: { skew: number[] };
+  /** Per shard: real time plus `skew`, or exactly `at[i]` when set (a frozen clock the test moves). */
+  clock: { skew: number[]; at: Array<number | undefined> };
   /** Decides each call's fault (none: delivered as is). */
   fault: (c: Call) => Fault | undefined;
   /** Holds a call before its delivery until the promise it returns settles (an interleaving, no timing). */
   hold: (c: Call) => Promise<void> | undefined;
+  /** Holds a call's answer after it ran at its target, before its sender gets it, until the promise settles (#217 c5a2). */
+  after: (c: Call) => Promise<void> | undefined;
   /** Every call the transport saw, with its outcome. */
   log: Array<Call & { outcome: "ok" | "lost" | "answer-lost" | "down" | "error" }>;
   /**
@@ -260,6 +264,13 @@ export async function cluster(
     withReferences?: boolean;
     /** Leaves the organization hooks' registration out (a seeded bug: the router's check before each create remains). */
     noRefHooks?: boolean;
+    /** A seeded bug (#217 c5a2): a user delete leaves its meta tombstone unstamped (no `afterDelete`). */
+    noStamp?: boolean;
+    /**
+     * #217 c5a2 (Mira r4898984246): the adapter asks for the stamp while the shard's refs do not exist, as `worker.ts`
+     * would before its constructor built them. `"throw"` is the worker's wiring (`#ref()`); `"skip"`, the seeded `?.`.
+     */
+    refsMissing?: "throw" | "skip";
   } = {},
 ): Promise<Cluster> {
   const cfg = o.config ?? pluginsConfig();
@@ -269,9 +280,10 @@ export async function cluster(
     n,
     shards: [],
     keys: [],
-    clock: { skew: Array.from({ length: n }, () => 0) },
+    clock: { skew: Array.from({ length: n }, () => 0), at: Array.from({ length: n }, () => undefined) },
     fault: () => undefined,
     hold: () => undefined,
+    after: () => undefined,
     log: [],
     inTx: [],
     transactions: [],
@@ -338,7 +350,7 @@ export async function cluster(
     },
     invariants: () => invariants(c),
     entry: async (kind, key) => c.shards[await c.dirOf(kind, key)]!.store.peek(`SELECT * FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key)[0],
-    now: (i) => Date.now() + c.clock.skew[i]!,
+    now: (i) => c.clock.at[i] ?? Date.now() + c.clock.skew[i]!,
   };
   const step = () => {
     if (o.checkEveryStep !== false) c.invariants();
@@ -375,6 +387,7 @@ export async function cluster(
           if (typeof f === "object") await sleep(f.delay);
           await c.hold(call);
           const r = await deliver();
+          await c.after(call);
           if (f === "duplicate") await deliver().catch(() => undefined);
           if (f === "lose-answer") throw new Error("the answer was lost");
           record("ok");
@@ -499,6 +512,17 @@ export async function cluster(
         placement,
         directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) },
         ...(router ? { router: ro?.forceRerun || ro?.countRuns ? forcing(self, router, !!ro.forceRerun) : router } : {}),
+        // As `worker.ts`: the refs are asked for, never optional (a missing one fails the delete closed).
+        ...(o.noStamp
+          ? {}
+          : {
+              afterDelete: (t: string) => {
+                const r = o.refsMissing ? undefined : refs;
+                if (r) return r.afterDelete(t);
+                if (o.refsMissing === "skip") return null;
+                throw new Error("auth: the organization tier's references exist only on Auth shards (#217 c5a1)");
+              },
+            }),
       }),
       shards: placement,
       ...(sync ? { onUserChange: ro?.hooksEverywhere ? (event, user) => sync(self, event, user) : homeUsersOnly(n, self, (event, user) => sync(self, event, user)) } : {}),
