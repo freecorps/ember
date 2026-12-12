@@ -16,7 +16,7 @@ import { importPlaceKey, shardOf } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { Client, rnd } from "./helpers.ts";
-import { SHARDS_PLACE_KEY, SHARDS_RPCS } from "./worker.ts";
+import { DIRECTORY_DELIVER_HOOK, SHARDS_PLACE_KEY, SHARDS_RPCS } from "./worker.ts";
 
 const N = 4;
 const PASSWORD = "password-123456";
@@ -38,6 +38,7 @@ async function emailAt(d: number): Promise<string> {
 const req = (path: string, token: string | null, body?: unknown) =>
   new Client().req(`/api/auth${path}`, { headers: { "x-auth": "shards", ...(token ? { authorization: `Bearer ${token}` } : {}) }, ...(body !== undefined ? { body } : {}) });
 const rpcs = () => SHARDS_RPCS.map(([k, m]) => `${m}@${k}`).sort();
+const hooks = globalThis as unknown as Record<symbol, ((m: { source: number; batch: Array<{ msg: { t: string; u?: string } }> }, shard?: number) => unknown) | undefined>;
 
 describe("c5a1 and c5a2 at N = 4 (§6.2–§6.3)", () => {
   it("invite, sign-up and accept across shards; the copy serves get-full-organization and follows a rename; the user's delete cascades to O", async () => {
@@ -125,5 +126,76 @@ describe("c5a1 and c5a2 at N = 4 (§6.2–§6.3)", () => {
     const after = await req(`/organization/get-full-organization?organizationId=${org.json.id}`, owner);
     expect(after.status, after.text).toBe(200);
     expect((after.json.members as Array<{ userId: string }>).map((m) => m.userId)).not.toContain(invitee.id);
+  });
+});
+
+describe("c5b1's flush at N = 4 (§6.4)", () => {
+  /** An org on O = 1 owned by a user homed there, and an invitation to a new user homed on H = 3, signed up. */
+  async function invited() {
+    const ownerUp = await req("/sign-up/email", null, { email: await emailAt(1), password: PASSWORD, name: "Owner" });
+    expect(ownerUp.status, ownerUp.text).toBe(200);
+    const owner = ownerUp.json.token as string;
+    const org = await req("/organization/create", owner, { name: "Flushed", slug: `flushed-${rnd()}` });
+    expect(org.status, org.text).toBe(200);
+    const email = await emailAt(3);
+    const inv = await req("/organization/invite-member", owner, { email, role: "member", organizationId: org.json.id });
+    expect(inv.status, inv.text).toBe(200);
+    const up = await req("/sign-up/email", null, { email, password: PASSWORD, name: "Invitee" });
+    expect(up.status, up.text).toBe(200);
+    return { org: org.json.id as string, inv: inv.json.id as string, user: up.json.user.id as string, token: up.json.token as string };
+  }
+  /** Whether each delivery to H that carries the invitee's mUp ran while the accept had not answered yet. */
+  const watch = (user: string, hold?: Promise<void>) => {
+    const seen: boolean[] = [];
+    const state = { answered: false, seen };
+    hooks[DIRECTORY_DELIVER_HOOK] = async (m, shard) => {
+      if (shard !== 3 || !m.batch.some((b) => b.msg.t === "mUp" && b.msg.u === user)) return;
+      seen.push(!state.answered);
+      await hold;
+    };
+    return state;
+  };
+
+  it("accept-invitation sends the membership to H before it answers: H's delivery runs inside the accept, and the list on H has it at once", async () => {
+    const w = await invited();
+    const state = watch(w.user);
+    try {
+      const accepted = await req("/organization/accept-invitation", w.token, { invitationId: w.inv });
+      state.answered = true;
+      expect(accepted.status, accepted.text).toBe(200);
+      // The first delivery of the invitee's mUp to H ran while the accept was still running: its flush (an alarm runs
+      // on its own, never inside the request).
+      expect(state.seen[0]).toBe(true);
+      SHARDS_RPCS.length = 0;
+      const mine = await req("/organization/list", w.token);
+      expect((mine.json as Array<{ id: string }>).map((o) => o.id)).toEqual([w.org]);
+      expect(rpcs()).toEqual(["handle@3"]);
+    } finally {
+      delete hooks[DIRECTORY_DELIVER_HOOK];
+    }
+  });
+
+  it("H hangs: the accept still answers once its 2 s deadline fails the pair, and the membership reaches H when it answers again", async () => {
+    const w = await invited();
+    let release!: () => void;
+    const state = watch(w.user, new Promise<void>((r) => (release = r)));
+    try {
+      const accepted = await req("/organization/accept-invitation", w.token, { invitationId: w.inv });
+      state.answered = true;
+      expect(accepted.status, accepted.text).toBe(200);
+      expect(state.seen[0]).toBe(true);
+      const [row] = await sql(1, `SELECT "error" FROM "_ember_auth_queue" WHERE "target" = 3 ORDER BY "seq" LIMIT 1`);
+      expect(row?.error).toBe("no answer within 2000 ms");
+    } finally {
+      release();
+      delete hooks[DIRECTORY_DELIVER_HOOK];
+    }
+    // H answers again (the pair backs off on O until its alarm): what O holds for H, delivered here (H dedupes what a
+    // released delivery applied), and the list on H has the org.
+    const rows = await sql(1, `SELECT "seq", "msg" FROM "_ember_auth_queue" WHERE "target" = 3 ORDER BY "seq"`);
+    expect(rows.length).toBeGreaterThan(0);
+    await raw(3).deliver({ source: 1, batch: rows.map((r) => ({ seq: Number(r.seq), msg: JSON.parse(String(r.msg)) })) });
+    const mine = await req("/organization/list", w.token);
+    expect((mine.json as Array<{ id: string }>).map((o) => o.id)).toEqual([w.org]);
   });
 });

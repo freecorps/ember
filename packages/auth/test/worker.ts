@@ -409,11 +409,11 @@ export const SHARDS_DOWN: { getJwks: Set<number>; consume: Set<number>; credenti
 /**
  * #217 c2's workerd tests (test/directory.test.ts): a test may set `globalThis[DIRECTORY_USER_HOOK]` (run before a
  * user row is created, between the request's grant and its commit) and `globalThis[DIRECTORY_DELIVER_HOOK]` (run
- * before a shard applies a queue delivery, so it can refuse one). The Durable Objects share the tests' isolate.
+ * before a shard applies a queue delivery, with that shard's index, so it can refuse or hold one). The Durable Objects share the tests' isolate.
  */
 export const DIRECTORY_USER_HOOK = Symbol.for("ember.test.directoryUserHook");
 export const DIRECTORY_DELIVER_HOOK = Symbol.for("ember.test.directoryDeliverHook");
-const testHooks = globalThis as unknown as Record<symbol, ((a: unknown) => unknown) | undefined>;
+const testHooks = globalThis as unknown as Record<symbol, ((a: unknown, shard?: number) => unknown) | undefined>;
 export const SHARDS_GOOGLE_CLIENT_ID = "ember-shards.apps.googleusercontent.com";
 const shardsConfig = defineAuth((e) => {
   const c = resolveAuthConfig(config, e as Record<string, unknown>) as EmberAuthConfig;
@@ -460,7 +460,7 @@ export class ShardsAuth extends shardsAuth.Auth {
     this.#k = shardIndex(ctx, e.AUTH_SHARDS as DurableObjectNamespace);
   }
   override async deliver(m: Parameters<InstanceType<typeof shardsAuth.Auth>["deliver"]>[0]): Promise<number> {
-    await testHooks[DIRECTORY_DELIVER_HOOK]?.(m);
+    await testHooks[DIRECTORY_DELIVER_HOOK]?.(m, this.#k);
     return super.deliver(m);
   }
   override async getJwks() {
