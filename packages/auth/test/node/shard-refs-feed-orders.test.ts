@@ -15,9 +15,14 @@
  * while it holds more than 6,000 orders, and each split is asserted to be every enabled step there), so each test fits
  * the 10 s budget with a wide margin; each asserts its exact count of complete orders, and a test of its own checks the
  * table.
+ * Two more walks put U's home on O itself (H = O, Mira r4898984234): its registrations are O's own, and P's update
+ * reaches them in place, which the cross-shard walks cannot (there the home holds no registration of U): 275 orders
+ * with D, 60 without.
+ *
  * Seeds: the code before the walk's two findings (a registration's answer overwriting a newer one; the commit's copy
- * ignoring a newer registration), and four rewrites of the feed (no in-flight keep, no strip, no bump, an answer
- * without `uver`), each walked until its first failing order (caught), the findings also by their own order.
+ * ignoring a newer registration), four rewrites of the feed (no in-flight keep, no strip, no bump, an answer without
+ * `uver`) and the home's update leaving its own registration, each walked until its first failing order (caught), the
+ * findings also by their own order.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { explore, runOrder, world, type Seed } from "./shard-refs-walk.ts";
@@ -229,6 +234,8 @@ const ORDERS: Record<string, number> = {
 
 const leaves = (t: Tree, prefix: string[] = []): string[][] =>
   Object.entries(t).flatMap(([step, sub]) => (sub ? leaves(sub, [...prefix, step]) : [[...prefix, step]]));
+/** The tree's inner nodes, each with the steps it splits on. A leaf is not one: its prefix is an order's start
+ *  whose rest `explore` walks in full (and the leaves' counts are pinned), so it has no split of its own to check. */
 const nodes = (t: Tree, prefix: string[] = []): Array<[string[], string[]]> => [
   [prefix, Object.keys(t)],
   ...Object.entries(t).flatMap(([step, sub]) => (sub ? nodes(sub, [...prefix, step]) : [])),
@@ -250,11 +257,21 @@ const ORDERS_KEPT: Record<string, number> = {
   "P:update user, B:start": 121,
 };
 
+/** U homed on O (H = O, Mira r4898984234): registrations with no RPC, P's update reaching them in place. */
+const TREE_LOCAL: Tree = { "A:start": null, "B:start": null, "P:update user": null, "D:delete user": null };
+const ORDERS_LOCAL: Record<string, number> = { "A:start": 92, "B:start": 134, "P:update user": 43, "D:delete user": 6 };
+const TREE_LOCAL_KEPT: Tree = { "A:start": null, "B:start": null, "P:update user": null };
+const ORDERS_LOCAL_KEPT: Record<string, number> = { "A:start": 20, "B:start": 30, "P:update user": 10 };
+
 const update = { update: true };
 const kept = { update: true, noDelete: true };
+const local = { update: true, local: true };
+const localKept = { update: true, local: true, noDelete: true };
 const WALKS = [
   { walk: "with U's delete", opts: update, tree: TREE, orders: ORDERS, total: 138_611 },
   { walk: "without a delete", opts: kept, tree: TREE_KEPT, orders: ORDERS_KEPT, total: 9_829 },
+  { walk: "with U homed on O and its delete", opts: local, tree: TREE_LOCAL, orders: ORDERS_LOCAL, total: 275 },
+  { walk: "with U homed on O, without a delete", opts: localKept, tree: TREE_LOCAL_KEPT, orders: ORDERS_LOCAL_KEPT, total: 60 },
 ] as const;
 
 const none: Seed = (q) => q;
@@ -273,6 +290,11 @@ const seedNoKeep: Seed = (q) =>
 const seedNoStrip: Seed = (q) => q.replace(/UPDATE "_ember_auth_queue" SET "msg" = json_object\('t', 'userRow'[^;]*; /, "");
 /** The user's update leaves `uver` as it was (no bump). */
 const seedNoBump: Seed = (q) => q.replace(`DO UPDATE SET "uver" = "uver" + 1, "deleted" = 0`, `DO UPDATE SET "uver" = "uver", "deleted" = 0`);
+/** The home's update leaves its own registration of the user as it was (H = O). */
+const seedLocalPending: Seed = (q) => q.replace(/UPDATE "_ember_auth_ref_pending" SET "row" = json_object[^;]*; END/, "END");
+/** The home's update overwrites its own registration with no `uver` check (Mira r4898984234's finding). */
+const seedLocalNoGuard: Seed = (q) =>
+  q.replace(/(UPDATE "_ember_auth_ref_pending" SET "row" = json_object[^;]*) AND "uver" < \(SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = NEW\."id"\); END/, "$1; END");
 /** `refAdd`'s answer carries no `uver` (0). */
 const seedAnswerNoUver: Seed = (q) => q.replace(`SELECT "uver", "deleted" FROM "_ember_auth_user_meta"`, `SELECT 0 AS "uver", "deleted" FROM "_ember_auth_user_meta"`);
 
@@ -339,6 +361,7 @@ describe("c5a2: every order of §6.2's and §6.3's messages with a profile updat
     ["no in-flight keep", seedNoKeep, kept],
     ["no bump at the update", seedNoBump, kept],
     ["an answer without uver", seedAnswerNoUver, kept],
+    ["the home's update leaves its own registration (U homed on O)", seedLocalPending, localKept],
   ] as const) {
     it(`seeded (${name}): caught by an order`, async () => {
       const t0 = performance.now();
@@ -347,4 +370,16 @@ describe("c5a2: every order of §6.2's and §6.3's messages with a profile updat
       expect(failing).toHaveLength(1);
     });
   }
+
+  // Mira r4898984234: the trigger's update of the home's own registration takes the row only when newer. No order
+  // reaches a registration newer than it: the trigger bumps `uver` first, and a registration holds a `uver` the home
+  // wrote before. So the check is defence in depth (the rule every other writer of the row follows), and the seed
+  // without it passes every order of the walk that reaches the statement (the one above catches its removal).
+  it("seeded (the home's update overwrites its registration without the uver check): no order tells, the bump makes it newer", async () => {
+    const ddl = `UPDATE "_ember_auth_ref_pending" SET "row" = json_object('id', NEW."id"), "uver" = (SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = NEW."id") WHERE "userId" = NEW."id" AND "uver" < (SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = NEW."id"); END`;
+    expect(seedLocalNoGuard(ddl)).not.toBe(ddl);
+    const { orders, failing } = await explore(seedLocalNoGuard, { opts: localKept });
+    expect(failing).toEqual([]);
+    expect(orders).toBe(60);
+  });
 });

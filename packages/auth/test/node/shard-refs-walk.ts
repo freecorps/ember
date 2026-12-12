@@ -17,6 +17,8 @@ export const O = 0;
 export const H = 1;
 const N = 2;
 export const U = tag(H) + "u".repeat(29);
+/** With `local`: the user homed on O itself (H = O), registered there without an RPC (#217 c5a2, Mira r4898984234). */
+export const UL = tag(O) + "l".repeat(29);
 
 const col = (field: string, sqlType: "TEXT" | "INTEGER" = "TEXT") => ({ field, name: field, sqlType, notNull: field !== "image", unique: false });
 const SPECS: TableSpec[] = [
@@ -87,6 +89,8 @@ interface Proc {
 export interface WalkOptions {
   update?: boolean;
   noDelete?: boolean;
+  /** U homed on O (H = O): its registrations are O's own, written with no RPC, and P's update reaches them in place. */
+  local?: boolean;
 }
 
 /**
@@ -97,13 +101,16 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
   const pool = pools.get(seed) ?? pools.set(seed, []).get(seed)!;
   const [o, h] = pool.pop() ?? [shard(O, seed), shard(H, seed)];
   const born = Date.now();
+  // The user's home: H, or O itself with `local`.
+  const home = opts.local ? o : h;
+  const u = opts.local ? UL : U;
   o.reset();
   h.reset();
-  h.sql.exec(`INSERT INTO "user" VALUES (?, 'U', 'u@example.com', NULL, 0, 0, 0, 'admin')`, U);
+  home.sql.exec(`INSERT INTO "user" VALUES (?, 'U', 'u@example.com', NULL, 0, 0, 0, 'admin')`, u);
   if (prior) {
     // An earlier cycle, within the 10 minutes of retention: O's counter at 5, its mark and H's dead entry at 5.
     o.sql.exec(`UPDATE "_ember_auth_ref_v" SET "v" = 5`);
-    for (const s of [o, h]) s.sql.exec(`INSERT INTO "_ember_auth_refs" ("userId", "shard", "v", "live", "at") VALUES (?, ?, 5, 0, ?)`, U, O, born);
+    for (const s of [o, h]) s.sql.exec(`INSERT INTO "_ember_auth_refs" ("userId", "shard", "v", "live", "at") VALUES (?, ?, 5, 0, ?)`, u, O, born);
   }
   const host = (s: typeof o, self: number, stub: (k: number) => { refAdd(m: RefAddMsg): Promise<RefAddAnswer> }) =>
     createRefs({ n: N, self, sql: s.sql, tx: s.tx, now: () => born, stub, specs: SPECS });
@@ -141,9 +148,9 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
   /** A request on O: registered unless O already references U (the router's `ensureRef`), then the row's commit. */
   const add = async (step: (l: string) => Promise<void>, refs: Refs, insert: string) => {
     await step("start");
-    if (!refs.registered(U)) await refs.register(U);
+    if (!refs.registered(u)) await refs.register(u);
     await step("commit");
-    o.tx(() => o.sql.exec(insert, U));
+    o.tx(() => o.sql.exec(insert, u));
   };
   await spawn("A", async (step, refs) => {
     await add(step, refs, `INSERT INTO "teamMember" VALUES ('ta', ?, 't')`);
@@ -158,14 +165,14 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
   if (opts.update) {
     await spawn("P", async (step) => {
       await step("update user");
-      h.tx(() => h.sql.exec(`UPDATE "user" SET "name" = 'U2', "updatedAt" = 1 WHERE "id" = ?`, U));
+      home.tx(() => home.sql.exec(`UPDATE "user" SET "name" = 'U2', "updatedAt" = 1 WHERE "id" = ?`, u));
       return "updated";
     });
   }
   if (!opts.noDelete) {
     await spawn("D", async (step) => {
       await step("delete user");
-      h.tx(() => h.sql.exec(`DELETE FROM "user" WHERE "id" = ?`, U));
+      home.tx(() => home.sql.exec(`DELETE FROM "user" WHERE "id" = ?`, u));
       return "deleted";
     });
   }
@@ -185,12 +192,12 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
   const stepViolations: string[] = [];
   let newest: number | null = null;
   const checkStep = (event: string) => {
-    const vs = o.peek(`SELECT "uver" FROM "_ember_auth_member_users" WHERE "id" = ? UNION ALL SELECT "uver" FROM "_ember_auth_ref_pending" WHERE "userId" = ?`, U, U).map((r) => Number(r.uver));
+    const vs = o.peek(`SELECT "uver" FROM "_ember_auth_member_users" WHERE "id" = ? UNION ALL SELECT "uver" FROM "_ember_auth_ref_pending" WHERE "userId" = ?`, u, u).map((r) => Number(r.uver));
     const cur = vs.length ? Math.max(...vs) : null;
     if (cur !== null && newest !== null && cur < newest) stepViolations.push(`${event}: O's row of U went back from uver ${newest} to ${cur}`);
     newest = cur;
-    const gone = h.peek(`SELECT 1 FROM "user" WHERE "id" = ?`, U).length === 0;
-    if (gone && h.peek(`SELECT 1 FROM "${QUEUE_TABLE}" WHERE json_extract("msg", '$.row') IS NOT NULL`).length) stepViolations.push(`${event}: a deleted user's fields queued on H`);
+    const gone = home.peek(`SELECT 1 FROM "user" WHERE "id" = ?`, u).length === 0;
+    if (gone && home.peek(`SELECT 1 FROM "${QUEUE_TABLE}" WHERE json_extract("msg", '$.row') IS NOT NULL`).length) stepViolations.push(`${event}: a deleted user's fields queued on H`);
   };
   return {
     o,
@@ -219,21 +226,21 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
     },
     /** §6.2's invariants on the final state; the violations, empty when it holds. */
     violations(): string[] {
-      const deleted = h.peek(`SELECT 1 FROM "user" WHERE "id" = ?`, U).length === 0;
-      const rows = o.peek(`SELECT 'member' AS t FROM "member" WHERE "userId" = ? UNION ALL SELECT 'teamMember' FROM "teamMember" WHERE "userId" = ?`, U, U).map((r) => String(r.t));
-      const copy = o.peek(`SELECT 1 FROM "_ember_auth_member_users" WHERE "id" = ?`, U).length > 0;
-      const live = h.peek(`SELECT 1 FROM "_ember_auth_refs" WHERE "userId" = ? AND "shard" = ? AND "live" = 1`, U, O).length > 0;
-      const pending = o.peek(`SELECT 1 FROM "_ember_auth_ref_pending" WHERE "userId" = ?`, U).length > 0;
+      const deleted = home.peek(`SELECT 1 FROM "user" WHERE "id" = ?`, u).length === 0;
+      const rows = o.peek(`SELECT 'member' AS t FROM "member" WHERE "userId" = ? UNION ALL SELECT 'teamMember' FROM "teamMember" WHERE "userId" = ?`, u, u).map((r) => String(r.t));
+      const copy = o.peek(`SELECT 1 FROM "_ember_auth_member_users" WHERE "id" = ?`, u).length > 0;
+      const live = home.peek(`SELECT 1 FROM "_ember_auth_refs" WHERE "userId" = ? AND "shard" = ? AND "live" = 1`, u, O).length > 0;
+      const pending = o.peek(`SELECT 1 FROM "_ember_auth_ref_pending" WHERE "userId" = ?`, u).length > 0;
       const inflight = o.peek(`SELECT "row" FROM "_ember_auth_ref_inflight"`);
       const out: string[] = [...stepViolations];
       if (deleted && pending) out.push("a registration holding a deleted user's fields on O");
       // #217 c5a2: every request cleared its registration in flight (at its answer, or by userDeleted).
       if (inflight.length) out.push(`registrations in flight left on O: ${inflight.length}`);
       // #217 c5a2: the copy converged on H's row and uver.
-      const c = o.peek(`SELECT "row", "uver" FROM "_ember_auth_member_users" WHERE "id" = ?`, U)[0];
+      const c = o.peek(`SELECT "row", "uver" FROM "_ember_auth_member_users" WHERE "id" = ?`, u)[0];
       if (!deleted && c) {
-        const m = h.peek(`SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = ?`, U)[0];
-        const row = h.peek(`SELECT "id", "name", "email", "image", "emailVerified", "createdAt", "updatedAt" FROM "user" WHERE "id" = ?`, U)[0];
+        const m = home.peek(`SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = ?`, u)[0];
+        const row = home.peek(`SELECT "id", "name", "email", "image", "emailVerified", "createdAt", "updatedAt" FROM "user" WHERE "id" = ?`, u)[0];
         if (Number(c.uver) !== Number(m?.uver) || String(c.row) !== JSON.stringify(row)) out.push(`O's copy at uver ${String(c.uver)} (${String(c.row)}), H at ${String(m?.uver)} (${JSON.stringify(row)})`);
       }
       if (deleted && rows.length) out.push(`rows of a deleted user on O: ${rows.join(", ")}`);

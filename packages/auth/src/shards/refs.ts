@@ -174,9 +174,10 @@ export function refsDDL(specs: readonly TableSpec[], self: number): string[] {
     "_ember_auth_refs_user_u",
     `AFTER UPDATE ON ${q(user.name)} BEGIN ${bump("NEW", 0)}` +
       `INSERT INTO "${QUEUE_TABLE}" ("target", "msg", "at") SELECT "shard", json_object('t', 'userRow', 'u', NEW.${q(uid)}, 'uver', ${uver}, 'row', ${row}), ${SQL_NOW_MS} FROM "${REFS}" WHERE "userId" = NEW.${q(uid)} AND "live" = 1 AND "shard" <> ${self}; ` +
-      // A user homed here and referenced here: its copy (or registration) follows in the same transaction.
-      `UPDATE "${COPY}" SET "row" = ${row}, "uver" = ${uver} WHERE "id" = NEW.${q(uid)}; ` +
-      `UPDATE "${PENDING}" SET "row" = ${row}, "uver" = ${uver} WHERE "userId" = NEW.${q(uid)}; END`,
+      // A user homed here and referenced here: its copy (or registration) follows in the same transaction, newer only,
+      // the rule `apply(userRow)` and the registration follow (Mira r4898984234; the bump above makes it newer today).
+      `UPDATE "${COPY}" SET "row" = ${row}, "uver" = ${uver} WHERE "id" = NEW.${q(uid)} AND "uver" < ${uver}; ` +
+      `UPDATE "${PENDING}" SET "row" = ${row}, "uver" = ${uver} WHERE "userId" = NEW.${q(uid)} AND "uver" < ${uver}; END`,
   );
   trigger(
     "_ember_auth_refs_user_d",
