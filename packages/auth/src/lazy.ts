@@ -43,7 +43,7 @@ import { authStub, uncountedAuthStub } from "./stub.ts";
 import { OWN_ALARM } from "./own-alarm.ts";
 import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
-import { shardLayoutOf } from "./shards/flag.ts";
+import { testShardsOf } from "./shards/flag.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
@@ -121,7 +121,8 @@ export function emberAuthLazy(
   const bindingName = settings.binding ?? "AUTH";
   const instance = settings.instance ?? "auth";
   // Auth shards (#217 c1, only under the internal `testShards` flag with N > 1): routed as `emberAuth` routes them.
-  const layout = shardLayoutOf(settings);
+  // With the internal `testShards` flag's refresh knobs, at every N (tests only; none in production).
+  const { layout, refreshKnobs } = testShardsOf(settings);
   const stubOf = (env: AuthEnv, shard = 0): AuthRpc =>
     authStub<AuthRpc>(
       env,
@@ -215,7 +216,7 @@ export function emberAuthLazy(
     const path = import("./refresh/worker-path.ts").then((m) => {
       const p = m.sharedRefreshPath(
         { binding: bindingName, instance },
-        { project: settings.project, basePath: s.basePath, settings: r, issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: s }), secret: (env) => secretOf(settings, env), stub: (env) => stubOf(env) },
+        { project: settings.project, basePath: s.basePath, settings: r, issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: s }), secret: (env) => secretOf(settings, env), stub: (env) => stubOf(env), ...refreshKnobs },
       );
       refreshStats = p.stats;
       return p;
@@ -243,7 +244,7 @@ export function emberAuthLazy(
         issuer: (env) => staticIssuer({ baseURL: settings.baseURL, env, config: s }),
         secret: (env) => secretOf(settings, env),
         stub: (env, k) => stubOf(env, k),
-        ...(layout?.refreshWaits ? { waits: layout.refreshWaits } : {}),
+        ...refreshKnobs,
       })),
     );
     const entry = { s, p };

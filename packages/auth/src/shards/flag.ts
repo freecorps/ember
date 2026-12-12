@@ -27,9 +27,15 @@ export interface TestShards {
   /**
    * Test knob: the Worker refresh paths' waits on a fetch (`RefreshPathOptions.waits`, #217 c4b), so a test drives them
    * instead of its machine's load; `stuckMs`, when set, how long a running fetch is taken as live (production: 10 s),
-   * at least 1 ms: at 0 or below every fetch would be taken as lost at once, so no request would ever join one.
+   * at least 1 ms: at 0 or below every fetch would be taken as lost at once, so no request would ever join one. At
+   * every N, N = 1 included (#330): `refreshKnobsOf`.
    */
   refreshWaits?: { tierMs: number; coldMs: number; stuckMs?: number };
+  /**
+   * Test knob: the Worker refresh paths' clock (`RefreshPathOptions.now`), at every N, N = 1 included (#330): a test
+   * moves a snapshot's age past A itself instead of sleeping. Production's is `Date.now`.
+   */
+  refreshNow?: () => number;
 }
 
 export type RpcObserver = (shard: number, method: string) => void;
@@ -49,28 +55,46 @@ export interface ShardLayout {
   locationHint?: string;
   observeTransactions?: TransactionObserver;
   observeRpc?: RpcObserver;
-  refreshWaits?: { tierMs: number; coldMs: number; stuckMs?: number };
 }
 
+/** The Worker refresh paths' test knobs (`RefreshPathOptions`' `waits` and `now`). */
+export type RefreshKnobs = { waits?: { tierMs: number; coldMs: number; stuckMs?: number }; now?: () => number };
+
 /**
- * The layout the flag asks for, or null when it is absent or N = 1 (§2.2: at N = 1 none of the hooks is installed,
- * so ids, tokens, keys and DDL stay exactly as they are). Throws on a malformed flag.
+ * The flag, read and validated once (each `emberAuth`/`emberAuthLazy` construction reads it here only):
+ * - `layout`: what it asks for, or null when it is absent or N = 1 (§2.2: at N = 1 none of the hooks is installed, so
+ *   ids, tokens, keys and DDL stay exactly as they are);
+ * - `refreshKnobs`: the Worker refresh paths' test knobs (`refreshWaits`, `refreshNow`) at every N, N = 1 included,
+ *   where nothing else of the flag applies (#330); none without the flag or either knob, so production's options are
+ *   exactly today's.
+ * Throws on a malformed flag, knobs included, at any N.
  */
-export function shardLayoutOf(settings: object): ShardLayout | null {
+export function testShardsOf(settings: object): { layout: ShardLayout | null; refreshKnobs: RefreshKnobs } {
   const f = (settings as { [TEST_SHARDS]?: unknown })[TEST_SHARDS];
-  if (f === undefined) return null;
-  const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits } = (f ?? {}) as Partial<TestShards>;
+  if (f === undefined) return { layout: null, refreshKnobs: {} };
+  const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits, refreshNow } = (f ?? {}) as Partial<TestShards>;
   if (!isAuthShardCount(shards)) throw new Error(`auth: testShards.shards must be a power of two from 1 to 64 (got ${String(shards)})`);
-  if (shards === 1) return null;
+  if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs) && (refreshWaits?.stuckMs === undefined || (Number.isSafeInteger(refreshWaits.stuckMs) && refreshWaits.stuckMs > 0)))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs, stuckMs? > 0 } in ms");
+  if (refreshNow !== undefined && typeof refreshNow !== "function") throw new Error("auth: testShards.refreshNow must be a clock (() => ms)");
+  const refreshKnobs: RefreshKnobs = {
+    ...(refreshWaits ? { waits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs, ...(refreshWaits.stuckMs !== undefined ? { stuckMs: refreshWaits.stuckMs } : {}) } } : {}),
+    ...(refreshNow ? { now: refreshNow } : {}),
+  };
+  if (shards === 1) return { layout: null, refreshKnobs };
   if (typeof placeKey !== "string" || !placeKey) throw new Error("auth: testShards with shards > 1 needs placeKey (K_place, 32 bytes)");
   if (locationHint !== undefined && (typeof locationHint !== "string" || !locationHint)) throw new Error("auth: testShards.locationHint must be a Cloudflare location hint");
-  if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs) && (refreshWaits?.stuckMs === undefined || (Number.isSafeInteger(refreshWaits.stuckMs) && refreshWaits.stuckMs > 0)))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs, stuckMs? > 0 } in ms");
-  return {
+  const layout: ShardLayout = {
     n: shards,
     placeKey,
     ...(locationHint ? { locationHint } : {}),
     ...(typeof observeTransactions === "function" ? { observeTransactions } : {}),
     ...(typeof observeRpc === "function" ? { observeRpc } : {}),
-    ...(refreshWaits ? { refreshWaits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs, ...(refreshWaits.stuckMs !== undefined ? { stuckMs: refreshWaits.stuckMs } : {}) } } : {}),
   };
+  return { layout, refreshKnobs };
 }
+
+/** `testShardsOf(settings).layout`. Throws on a malformed flag. */
+export const shardLayoutOf = (settings: object): ShardLayout | null => testShardsOf(settings).layout;
+
+/** `testShardsOf(settings).refreshKnobs`. Throws on a malformed flag. */
+export const refreshKnobsOf = (settings: object): RefreshKnobs => testShardsOf(settings).refreshKnobs;
