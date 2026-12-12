@@ -11,7 +11,8 @@
       { "name": "OUTBOX", "class_name": "OutboxBox" },
       { "name": "REPLICA_BOX", "class_name": "ReplicaBox" },
       { "name": "NO_SYNC_BOX", "class_name": "NoSyncBox" },
-      { "name": "SYNC_AUTH", "class_name": "SyncAuthBox" }
+      { "name": "SYNC_AUTH", "class_name": "SyncAuthBox" },
+      { "name": "N1_LEFTOVER", "class_name": "N1LeftoverBox" }
     ]
   },
   // The hooks test component's own queue (ember-<EMBER_PROJECT>-<EMBER_ENV>-<install>-<name>).
@@ -25,5 +26,5 @@
     { "binding": "EMBER_FILES", "bucket_name": "ember-runtime-test-files" },
     { "binding": "EMBER_REPLICAS", "bucket_name": "ember-runtime-test-replicas" }
   ],
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "OutboxBox", "ReplicaBox", "NoSyncBox", "SyncAuthBox"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "OutboxBox", "ReplicaBox", "NoSyncBox", "SyncAuthBox", "N1LeftoverBox"] }]
 }

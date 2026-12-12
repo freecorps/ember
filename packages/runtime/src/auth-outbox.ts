@@ -121,14 +121,15 @@ const metaReady = new WeakSet<SqlStorage>();
 const replicationReady = new WeakSet<SqlStorage>();
 
 /**
- * Whether this Auth DO is one of N > 1 Auth shards (#217 c5c): `_ember_auth_user_sev` exists only there (`refs.ts`).
- * Known once per instance (a DO's layout changes only with a deploy, which restarts it).
+ * The wrapped Auth DO of each instance's storage, registered by the wrap's constructor. Whether it is one of N > 1 Auth
+ * shards is its class's answer (#217 c5c review B M-A): `[APP_SYNC]` is defined exactly when its layout has a numbered
+ * shard, never decided from storage (a table left by an earlier layout outlives it: shard 0 at N > 1 is the N = 1
+ * object). No read: at N = 1 a map lookup and a method call. A storage no wrapped object owns is N = 1's.
  */
-const shardedSeen = new WeakMap<SqlStorage, boolean>();
+type AppSyncOwner = { [APP_SYNC]?: () => AppSyncShard | undefined };
+const owners = new WeakMap<SqlStorage, AppSyncOwner>();
 function isShardedAuth(sql: SqlStorage): boolean {
-  let v = shardedSeen.get(sql);
-  if (v === undefined) shardedSeen.set(sql, (v = sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_user_sev'`).toArray().length > 0));
-  return v;
+  return owners.get(sql)?.[APP_SYNC]?.() !== undefined;
 }
 
 /** The user journal (created by the boot's triggers, never dropped: a positive answer is kept). */
@@ -467,6 +468,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       abstract class WithOutbox extends (Auth as unknown as abstract new (...args: any[]) => Base) {
         constructor(...args: any[]) {
           super(...args);
+          owners.set(this.ctx.storage.sql, this as AppSyncOwner);
           // After a crash the journal may hold changes whose hook never ran: make sure an alarm will look at them.
           const storage = this.ctx.storage;
           void this.ctx.blockConcurrencyWhile(async () => {
@@ -501,7 +503,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           let rearmed = false;
           const running = hasWork ? await this.ctx.storage.getAlarm() : undefined;
           const storage = hasWork ? noticingSetAlarm(this.ctx.storage, () => (rearmed = true)) : this.ctx.storage;
-          const self = this as unknown as { userForSync?: UserLoader; [APP_SYNC]?: () => AppSyncShard | undefined };
+          const self = this as unknown as { userForSync?: UserLoader } & AppSyncOwner;
           await drain(storage, this.env, typeof self.userForSync === "function" ? (id) => self.userForSync!(id) : undefined, self[APP_SYNC]?.());
           if (reader) await replicate(storage, this.env);
           // The Auth class's own alarm (the uniqueness directory's on Auth shards, #217 c2; none at N = 1), last: the
@@ -510,7 +512,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         }
         /** #217 c5c: this Auth shard's profile sync (`AppSyncShard`), or a refusal at N = 1. */
         #appSync(): AppSyncShard {
-          const s = (this as unknown as { [APP_SYNC]?: () => AppSyncShard | undefined })[APP_SYNC]?.();
+          const s = (this as AppSyncOwner)[APP_SYNC]?.();
           if (!s || !isEnabled()) throw new Error("auth profile sync to app shards: not an Auth shard at N > 1 with profile sync on");
           return s;
         }

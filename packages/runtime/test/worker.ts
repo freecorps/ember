@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { cronJobs } from "@freecorps/ember-server";
 import { remoteAuth, verifySessionLookupRequest } from "@freecorps/ember-auth/worker";
-import { authOutbox, createEmberWorker, type ActionJobMessage, type AuthReplicaSpec, type AuthReplicationStatus, type EmberConfig } from "../src/index.ts";
+import { authOutbox, createEmberWorker, type ActionJobMessage, type AuthOutboxOptions, type AuthReplicaSpec, type AuthReplicationStatus, type EmberConfig } from "../src/index.ts";
 import { getEmberConfig } from "../src/config.ts";
 import { appTriggers, functionsV1, probes as appProbes, schemaV1 } from "./app.ts";
 import { app, componentFunctions, hooksFunctions, http, officialFunctions } from "./components-app.ts";
@@ -222,26 +222,37 @@ export const replicaSpec: AuthReplicaSpec = {
     { name: "auth:member", source: "auth", idType: "string", fields: [{ name: "organizationId", type: "string", optional: false }, { name: "role", type: "string", optional: false }], model: "member", table: "member", columns: { organizationId: { column: "organizationId", kind: "string" }, role: { column: "role", kind: "string" } } },
   ],
 };
-const replicaOutbox = authOutbox({
-  fn: "test:noProfileSync",
-  replicate: replicaSpec,
-  replication: {
-    backoffBaseMs: 1_000,
-    backoffMaxMs: 4_000,
-    deliver: async (_env, target, args) => {
-      probes.replicaDeliveries.push({ target, args });
-      if ("snapshot" in args && args.snapshot) return { seq: args.snapshot.end?.cut ?? 0, applied: args.snapshot.rows.length, skipped: 0 };
-      const rows = (args as { rows: Array<{ seq: number }> }).rows;
-      return { seq: rows.at(-1)?.seq ?? 0, applied: rows.length, skipped: 0 };
-    },
+const replication: AuthOutboxOptions["replication"] = {
+  backoffBaseMs: 1_000,
+  backoffMaxMs: 4_000,
+  deliver: async (_env, target, args) => {
+    probes.replicaDeliveries.push({ target, args });
+    if ("snapshot" in args && args.snapshot) return { seq: args.snapshot.end?.cut ?? 0, applied: args.snapshot.rows.length, skipped: 0 };
+    const rows = (args as { rows: Array<{ seq: number }> }).rows;
+    return { seq: rows.at(-1)?.seq ?? 0, applied: rows.length, skipped: 0 };
   },
-});
+};
+const replicaOutbox = authOutbox({ fn: "test:noProfileSync", replicate: replicaSpec, replication });
 class ReplicaBase extends DurableObject {}
 export class ReplicaBox extends (replicaOutbox.wrap(ReplicaBase) as unknown as new (ctx: DurableObjectState, env: unknown) => ReplicaBase) {}
 export type ReplicaBoxInstance = ReplicaBase & {
   alarm(): Promise<void>;
   replicaStatus(shard?: string): Promise<AuthReplicationStatus>;
 };
+
+/**
+ * #217 c5c review B M-A: an Auth DO at N = 1 (no `APP_SYNC`) with profile sync and org replication both on, as shard 0
+ * of an earlier N > 1 layout is when it runs at N = 1 again: the test gives it the `_ember_auth_user_sev` that layout
+ * left. Its outbox decides N > 1 from the class, so the table changes nothing.
+ */
+const n1Outbox = authOutbox({ shard: (u) => `org:${typeof u.org === "string" ? u.org : "sync"}`, maxAttempts: 3, backoffBaseMs: 20, backoffMaxMs: 40, journalGraceMs: 300, replicate: replicaSpec, replication });
+class N1LeftoverBase extends OutboxBase {
+  protected override outboxOf() {
+    return n1Outbox;
+  }
+}
+export class N1LeftoverBox extends (n1Outbox.wrap(N1LeftoverBase) as unknown as new (ctx: DurableObjectState, env: unknown) => N1LeftoverBase) {}
+export type N1LeftoverBoxInstance = N1LeftoverBase & { alarm(): Promise<void> };
 
 /**
  * #217 c5c: an Auth shard at N = 2 on a plain SQLite DO (stands in for @freecorps/ember-auth's Auth DO with `layout`),
