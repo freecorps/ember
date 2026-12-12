@@ -386,9 +386,13 @@ export function emberAuthLazy(
     [OWN_ALARM](): boolean {
       return this.inner[OWN_ALARM]?.() === true;
     }
-    /** The full class's consistent read (#217 c5c), for the outbox wrap's profile sync at N > 1; undefined at N = 1. */
+    /**
+     * The full class's consistent read (#217 c5c), for the outbox wrap's profile sync at N > 1; undefined at N = 1, and
+     * before the full class exists (re-check C C-2: the outbox's layout lookup answers N = 1 then, never throws; at N > 1
+     * nothing asks before the boot, since every hook carries its shard and the alarm waits for the boot).
+     */
     [APP_SYNC](): AppSyncShard | undefined {
-      return (this.inner as { [APP_SYNC]?(): AppSyncShard | undefined })[APP_SYNC]?.();
+      return (this.#inner as { [APP_SYNC]?(): AppSyncShard | undefined } | null)?.[APP_SYNC]?.();
     }
     override async alarm(info?: AlarmInvocationInfo, running?: number | null) {
       return (this.inner.alarm as ((info?: AlarmInvocationInfo, running?: number | null) => Promise<void>) | undefined)?.call(this.inner, info, running);

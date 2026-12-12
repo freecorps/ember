@@ -198,8 +198,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   };
 
   /** N = 1's row (the hook's argument). Never at N > 1, where every row carries its `uver` (`recordSync`). */
-  const record = (sql: SqlStorage, event: UserChangeEvent, u: Record<string, unknown> & { id: string }, key: string, now: number) => {
-    if (isShardedAuth(sql)) throw new Error(`auth outbox: refused a profile row without uver for user ${u.id} on an Auth shard at N > 1 (no consistent read)`);
+  const record = (sql: SqlStorage, event: UserChangeEvent, u: Record<string, unknown> & { id: string }, key: string, now: number, sharded = isShardedAuth(sql)) => {
+    if (sharded) throw new Error(`auth outbox: refused a profile row without uver for user ${u.id} on an Auth shard at N > 1 (no consistent read)`);
     const args: UserSyncArgs = { event, user: u, key };
     sql.exec(
       `INSERT INTO _ember_outbox (key, fn, shard, event, args, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -453,7 +453,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       // the consistent read's, never the hook's argument (a write may have committed since): `auth-sync-out.ts`.
       storage.transactionSync(() => {
         if (shard) recordSync(sql, shard, { id: u.id, event, old: u, key, fn, now, plain: plainUser, target: shardOf });
-        else record(sql, event, u, key, now);
+        else record(sql, event, u, key, now, false); // not sharded: checked above (one lookup per hook, re-check C C-1)
         if (journal) {
           sql.exec(
             `DELETE FROM ${USER_JOURNAL_TABLE} WHERE seq = (SELECT MIN(seq) FROM ${USER_JOURNAL_TABLE} WHERE user_id = ? AND event = ?)`,
