@@ -24,7 +24,7 @@ export async function skipAuthEvents(t: AdminTarget, o: { userId: string; kind: 
 /** One line per app shard; an empty list says the user's Auth shard names no app shard holding a row of theirs. */
 export function formatSkip(userId: string, rows: SkipResult[]): string {
   if (!rows.length) return `no app shard holds a profile row of ${userId}`;
-  return rows.map((r) => `${r.shard}: ${r.error !== undefined ? `error: ${r.error}` : r.notStuck ? "not stuck (nothing skipped)" : `skipped ${r.skipped ?? 0} row(s)`}`).join("\n");
+  return rows.map((r) => `${r.shard}: ${r.error !== undefined ? `error: ${r.error}` : r.notStuck ? "not stuck (nothing skipped)" : `skipped the row at uver ${r.skipped}`}`).join("\n");
 }
 
 /** Exit status: 1 when an app shard failed to answer. */
