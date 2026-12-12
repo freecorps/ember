@@ -168,7 +168,8 @@ describe("the uniqueness directory at N = 4 (§5.2)", () => {
 });
 
 describe("N = 1: no directory (byte-identical to the flag off)", () => {
-  it("refuses the directory's RPCs, arms no alarm and has none of its tables", async () => {
+  // #217 c5a1/c5a2: nor the org tier's refs, copy, registrations, user meta or their triggers, and no `refAdd`.
+  it("refuses the directory's and the org tier's RPCs, arms no alarm and has none of their tables or triggers", async () => {
     const s = uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, "AUTH_SHARDS_N1", `n1-${rnd()}`);
     const res = await s.handle(
       new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN }, body: JSON.stringify({ email: `${rnd()}@n1.test`, password: "password-123456", name: "S" }) }),
@@ -182,11 +183,12 @@ describe("N = 1: no directory (byte-identical to the flag off)", () => {
           await refusal(a.reserve({ kind: "email", key: "x@n1.test", home: 0, r: "r", owner: null, sentAt: Date.now() })),
           await refusal(a.queryKey({ kind: "email", key: "x@n1.test", r: "r" })),
           await refusal(a.deliver({ source: 1, batch: [] })),
+          await refusal(a.refAdd({ userId: "u", o: 1, v: 1 })),
         ],
         alarm: await st.storage.getAlarm(),
-        tables: st.storage.sql.exec(`SELECT name FROM sqlite_master WHERE name LIKE '_ember_auth_dir%' OR name LIKE '_ember_auth_queue%' OR name IN ('_ember_auth_req_grants', '_ember_auth_bindings', 'sqlite_sequence')`).toArray(),
+        tables: st.storage.sql.exec(`SELECT name FROM sqlite_master WHERE name LIKE '_ember_auth_dir%' OR name LIKE '_ember_auth_queue%' OR name LIKE '_ember_auth_ref%' OR name IN ('_ember_auth_req_grants', '_ember_auth_bindings', '_ember_auth_member_users', '_ember_auth_user_meta', 'sqlite_sequence') OR name LIKE '%__ember_user_cascade'`).toArray(),
       };
     });
-    expect(state).toEqual({ refusals: ["AuthNotRoutable", "AuthNotRoutable", "AuthNotRoutable"], alarm: null, tables: [] });
+    expect(state).toEqual({ refusals: ["AuthNotRoutable", "AuthNotRoutable", "AuthNotRoutable", "AuthNotRoutable"], alarm: null, tables: [] });
   });
 });

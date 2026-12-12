@@ -5,6 +5,8 @@
  * - an organization on O, an invitation to a new email whose home H is another shard, its sign-up, its accept: O
  *   registers with H (`refAdd`, one RPC), the member row commits on O with the user's copy;
  * - get-full-organization on O lists the member homed on H from the copy: no read of H's user table;
+ * - the member renames themself on H: H's `userRow` (its queue to O) updates the copy, and O serves the new name alone
+ *   (#217 c5a2);
  * - the member deletes their account on H: H's `userDeleted` (its queue to O) removes the member row and the copy on O.
  */
 import { env, runInDurableObject } from "cloudflare:test";
@@ -36,8 +38,8 @@ const req = (path: string, token: string | null, body?: unknown) =>
   new Client().req(`/api/auth${path}`, { headers: { "x-auth": "shards", ...(token ? { authorization: `Bearer ${token}` } : {}) }, ...(body !== undefined ? { body } : {}) });
 const rpcs = () => SHARDS_RPCS.map(([k, m]) => `${m}@${k}`).sort();
 
-describe("c5a1 at N = 4 (§6.2–§6.3)", () => {
-  it("invite, sign-up and accept across shards; the copy serves get-full-organization; the user's delete cascades to O", async () => {
+describe("c5a1 and c5a2 at N = 4 (§6.2–§6.3)", () => {
+  it("invite, sign-up and accept across shards; the copy serves get-full-organization and follows a rename; the user's delete cascades to O", async () => {
     const O = 1;
     const H = 3;
     const ownerUp = await req("/sign-up/email", null, { email: await emailAt(O), password: PASSWORD, name: "Owner" });
@@ -71,6 +73,23 @@ describe("c5a1 at N = 4 (§6.2–§6.3)", () => {
       [false, "Owner"],
       [true, "Invitee"],
     ]);
+    expect(rpcs()).toEqual([`handle@${O}`]);
+
+    // #217 c5a2: the invitee renames themself on H, which queues a `userRow` to O (§6.3) in the same transaction. The
+    // delivery's own barrier, as for the delete below; then O serves the new name from its copy, alone.
+    const renamed = await req("/update-user", invitee.token, { name: "Renamed" });
+    expect(renamed.status, renamed.text).toBe(200);
+    const [meta] = await sql(H, `SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = ?`, invitee.id);
+    const rows = await sql(H, `SELECT "seq", "msg" FROM "_ember_auth_queue" WHERE "target" = ? ORDER BY "seq"`, O);
+    for (const r of rows) expect(JSON.parse(String(r.msg))).toMatchObject({ t: "userRow", u: invitee.id });
+    if (rows.length) await raw(O).deliver({ source: H, batch: rows.map((r) => ({ seq: Number(r.seq), msg: JSON.parse(String(r.msg)) })) });
+    await runInDurableObject(raw(H), (i) => (i as unknown as { alarm(): Promise<void> }).alarm());
+    expect(await sql(H, `SELECT "seq" FROM "_ember_auth_queue" WHERE "target" = ?`, O)).toEqual([]);
+    expect(await sql(O, `SELECT "uver" FROM "_ember_auth_member_users" WHERE "id" = ?`, invitee.id)).toEqual([{ uver: meta!.uver }]);
+    SHARDS_RPCS.length = 0;
+    const fresh = await req(`/organization/get-full-organization?organizationId=${org.json.id}`, owner);
+    expect(fresh.status, fresh.text).toBe(200);
+    expect((fresh.json.members as Array<{ userId: string; user: { name: string } }>).find((m) => m.userId === invitee.id)?.user.name).toBe("Renamed");
     expect(rpcs()).toEqual([`handle@${O}`]);
 
     // The invitee deletes their account on H, which queues userDeleted to O in the same transaction.
