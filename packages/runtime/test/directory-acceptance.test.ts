@@ -120,14 +120,27 @@ async function measure(fn: () => Promise<void>): Promise<{ global: number; syste
 }
 
 /**
- * The singleton counts since `t0`, once every bucket's boot work has settled (its re-assertion awaited: a bucket that
- * is awake already returns its settled promise; none is evicted by criterion 1, so none boots here).
+ * The singleton counts since `t0`, once the boot work of every bucket that served a call in the window (`dir`: its
+ * directory points, `_dir:<b> <rpc>`) has settled: its boot's re-assertion awaited. Only those: a bucket no call reached
+ * in the window started no work in it, and awaiting it could boot it after an idle eviction, a wake (and its
+ * re-assertion, D-87) the harness itself would make inside the window (what CI on 732d151 counted: 32 root RPCs in the
+ * second round, no bucket called, each idled out and woken by the settle).
  */
-async function settledSince(t0: ReturnType<typeof singletonTotals>): Promise<{ global: number; system: number; auth: number; root: number }> {
-  for (let b = 0; b < N; b++) await awake(b);
+async function settledSince(t0: ReturnType<typeof singletonTotals>, dir: readonly string[]): Promise<{ global: number; system: number; auth: number; root: number }> {
+  const served = new Set(dir.filter((x) => !x.startsWith("_dir:root ")).map((x) => Number(x.slice("_dir:".length, x.indexOf(" ")))));
+  for (const b of [...served].sort((x, y) => x - y)) await awake(b);
   const t1 = singletonTotals();
   const d = (k: "global" | "system" | "auth" | "root") => (t1.counts[k] ?? 0) - (t0.counts[k] ?? 0);
   return { global: d("global"), system: d("system"), auth: d("auth"), root: d("root") };
+}
+
+/** Evicts `stub`, or leaves it evicted: one that already idled out is not running (workerd refuses to evict it). */
+async function evicted(stub: DurableObjectStub<Shard>): Promise<void> {
+  try {
+    await evictDurableObject(stub);
+  } catch (e) {
+    if (!/not currently running/.test((e as Error).message)) throw e;
+  }
 }
 
 const db = () => env.EMBER_REGISTRY;
@@ -189,7 +202,7 @@ describe("criterion 1: booting 10,000 shards makes 0 RPCs to global:main and spr
       totals.dir.push(...m.dir);
       await pool(batch, (s) => evictDurableObject(byName(s)));
     }
-    const whole = await settledSince(whole0);
+    const whole = await settledSince(whole0, totals.dir);
     // 0 RPCs to global:main, from shards, buckets and the root, the root's own first boot included (decided `new`
     // from `born` and the registry, never by asking global:main): summed over the batch windows, and in the one window.
     expect({ global: totals.global, system: totals.system, auth: totals.auth }).toEqual({ global: 0, system: 0, auth: 0 });
@@ -247,7 +260,11 @@ describe("criterion 1: booting 10,000 shards makes 0 RPCs to global:main and spr
       await pool(batch, (s) => evictDurableObject(byName(s)));
     }
     expect(again).toEqual({ global: 0, root: 0, calls: [], dir: [] });
-    expect(await settledSince(again0)).toEqual({ global: 0, system: 0, auth: 0, root: 0 });
+    // No bucket served a call in the second round (`dir: []` above), so there is nothing of theirs to settle. Their idle
+    // eviction during that round (what CI on 732d151 met under load) is made explicit, so the window never depends on
+    // timing: a settle that woke them would count 32 re-assertions (one per bucket wake, D-87), none of the round's.
+    await pool(Array.from({ length: N }, (_, b) => b), (b) => evicted(bucket(b)));
+    expect(await settledSince(again0, again.dir)).toEqual({ global: 0, system: 0, auth: 0, root: 0 });
   });
 });
 
