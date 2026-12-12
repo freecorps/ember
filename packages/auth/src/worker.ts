@@ -141,7 +141,7 @@ import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type Cons
 import { shardLayoutOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { createRefs, refsDDL, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
-import { APP_SYNC, createAppSync, type AppSyncShard, type SyncRead } from "./shards/app-sync.ts";
+import { APP_SYNC, appSyncHook, createAppSync, type AppSyncShard, type SyncRead } from "./shards/app-sync.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
@@ -203,13 +203,6 @@ export interface EmberAuthSettings {
    * session. `header`: the plugin's `apiKeyHeaders` (default `x-api-key`).
    */
   apiKeys?: boolean | { header?: string };
-}
-
-/** What the runtime's outbox wrap adds to an Auth shard at N > 1 (#217 c5c): profile sync's calls from app shards. */
-interface AppSyncRpc {
-  appSyncRow(userId: string): Promise<SyncRead>;
-  appSyncTargets(userId: string): Promise<string[]>;
-  appSyncAudit(target: string, mark: number): Promise<number>;
 }
 
 /** RPC surface of the Auth DO used by the Worker (narrow on purpose: Better Auth types are huge). */
@@ -2487,16 +2480,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * `EmberAuthHook.appSync` (#217 c5c, §5.2): an app shard's calls to the Auth shards about profile sync, at N > 1 only.
      * A user's row and targets come from its home (its id's tag); the audit after a restore asks each of the N shards.
      */
-    ...(layout
-      ? {
-          appSync: {
-            shards: layout.n,
-            row: (env: AuthEnv, userId: string) => (stubOf(env, ownerShard(userId)) as unknown as AppSyncRpc).appSyncRow(userId),
-            targets: (env: AuthEnv, userId: string) => (stubOf(env, ownerShard(userId)) as unknown as AppSyncRpc).appSyncTargets(userId),
-            audit: (env: AuthEnv, shard: number, target: string, mark: number) => (stubOf(env, shard) as unknown as AppSyncRpc).appSyncAudit(target, mark),
-          },
-        }
-      : {}),
+    ...(layout ? { appSync: appSyncHook(layout.n, stubOf, ownerShard) } : {}),
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {
       users: async (env: AuthEnv, q?: UserQuery) => {

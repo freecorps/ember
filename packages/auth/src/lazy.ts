@@ -41,6 +41,7 @@ import type { RefreshPath, ShardedRefresh, WaitUntil } from "./refresh/worker-pa
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { OWN_ALARM } from "./own-alarm.ts";
+import { APP_SYNC, appSyncHook, type AppSyncShard } from "./shards/app-sync.ts";
 import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { shardLayoutOf } from "./shards/flag.ts";
@@ -92,6 +93,8 @@ export interface EmberAuthLazy {
   /** See `EmberAuth.jwks`. */
   jwks(env?: AuthEnv): Promise<OrderedJwks>;
   admin: EmberAuth["admin"];
+  /** See `EmberAuth.appSync` (#217 c5c): absent at N = 1. */
+  appSync?: EmberAuth["appSync"];
   /**
    * This isolate's `/token` refresh counters (`EmberAuth.workerStats()`'s refresh part, shared with the loaded
    * `emberAuth`); on Auth shards (N > 1) also the timing pad's failed lookups routed by this entry point.
@@ -383,6 +386,10 @@ export function emberAuthLazy(
     [OWN_ALARM](): boolean {
       return this.inner[OWN_ALARM]?.() === true;
     }
+    /** The full class's consistent read (#217 c5c), for the outbox wrap's profile sync at N > 1; undefined at N = 1. */
+    [APP_SYNC](): AppSyncShard | undefined {
+      return (this.inner as { [APP_SYNC]?(): AppSyncShard | undefined })[APP_SYNC]?.();
+    }
     override async alarm(info?: AlarmInvocationInfo, running?: number | null) {
       return (this.inner.alarm as ((info?: AlarmInvocationInfo, running?: number | null) => Promise<void>) | undefined)?.call(this.inner, info, running);
     }
@@ -486,6 +493,7 @@ export function emberAuthLazy(
       wholeTier("the JWKS union", "c6");
       return stubOf(env).getJwks();
     },
+    ...(layout ? { appSync: appSyncHook(layout.n, stubOf, ownerShard) } : {}),
     admin: {
       async users(env, q) {
         wholeTier("the user list", "c6 (§9's merge)");

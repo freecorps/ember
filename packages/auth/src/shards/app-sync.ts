@@ -27,6 +27,27 @@ export const USER_SEV_DDL = [
 export type SyncRead = { user: Record<string, unknown> & { id: string }; uver: number } | { deleted: true; uver: number | null };
 
 /** What an Auth shard at N > 1 offers the runtime's profile sync. */
+/** What the runtime's outbox wrap adds to an Auth shard at N > 1: profile sync's calls from app shards (RPC). */
+export interface AppSyncRpc {
+  appSyncRow(userId: string): Promise<SyncRead>;
+  appSyncTargets(userId: string): Promise<string[]>;
+  appSyncAudit(target: string, mark: number): Promise<number>;
+}
+
+/**
+ * `EmberAuthHook.appSync` (both entry points, `emberAuth` and `emberAuthLazy`): a user's row and targets come from its
+ * home (`home`: its id's tag), the audit after a restore asks shard k.
+ */
+export function appSyncHook<E>(n: number, stub: (env: E, k: number) => unknown, home: (userId: string) => number) {
+  const rpc = (env: E, k: number) => stub(env, k) as AppSyncRpc;
+  return {
+    shards: n,
+    row: (env: E, userId: string) => rpc(env, home(userId)).appSyncRow(userId),
+    targets: (env: E, userId: string) => rpc(env, home(userId)).appSyncTargets(userId),
+    audit: (env: E, k: number, target: string, mark: number) => rpc(env, k).appSyncAudit(target, mark),
+  };
+}
+
 export interface AppSyncShard {
   self: number;
   n: number;
