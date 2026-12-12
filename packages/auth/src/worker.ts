@@ -744,7 +744,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           ...(placement ? { directory: { keyColumns: (t: string) => this.#dir().keyColumns(t), prepareWrite: (t: string, row: Record<string, unknown>, prev?: Record<string, unknown>, o?: { inTransaction?: boolean }) => this.#dir().prepareWrite(t, row, prev, o) } } : {}),
           ...(router ? { router } : {}),
           // D-c18 (#217 c5a2): a deleted user's meta tombstone stamped with this shard's clock, in the delete's transaction.
-          ...(placement ? { afterDelete: (t: string) => this.#refs?.afterDelete(t) ?? null } : {}),
+          // `#ref()` throws until the refs exist (they do before any request: both are built in this constructor), so a
+          // delete can never skip its stamp: the adapter asks before it deletes, and the delete fails closed (Mira r4898984246).
+          ...(placement ? { afterDelete: (t: string) => this.#ref().afterDelete(t) } : {}),
         }),
         password,
         ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env }) } : {}),

@@ -264,6 +264,11 @@ export async function cluster(
     noRefHooks?: boolean;
     /** A seeded bug (#217 c5a2): a user delete leaves its meta tombstone unstamped (no `afterDelete`). */
     noStamp?: boolean;
+    /**
+     * #217 c5a2 (Mira r4898984246): the adapter asks for the stamp while the shard's refs do not exist, as `worker.ts`
+     * would before its constructor built them. `"throw"` is the worker's wiring (`#ref()`); `"skip"`, the seeded `?.`.
+     */
+    refsMissing?: "throw" | "skip";
   } = {},
 ): Promise<Cluster> {
   const cfg = o.config ?? pluginsConfig();
@@ -505,7 +510,17 @@ export async function cluster(
         placement,
         directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) },
         ...(router ? { router: ro?.forceRerun || ro?.countRuns ? forcing(self, router, !!ro.forceRerun) : router } : {}),
-        ...(o.noStamp ? {} : { afterDelete: (t: string) => refs?.afterDelete(t) ?? null }),
+        // As `worker.ts`: the refs are asked for, never optional (a missing one fails the delete closed).
+        ...(o.noStamp
+          ? {}
+          : {
+              afterDelete: (t: string) => {
+                const r = o.refsMissing ? undefined : refs;
+                if (r) return r.afterDelete(t);
+                if (o.refsMissing === "skip") return null;
+                throw new Error("auth: the organization tier's references exist only on Auth shards (#217 c5a1)");
+              },
+            }),
       }),
       shards: placement,
       ...(sync ? { onUserChange: ro?.hooksEverywhere ? (event, user) => sync(self, event, user) : homeUsersOnly(n, self, (event, user) => sync(self, event, user)) } : {}),

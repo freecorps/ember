@@ -414,6 +414,24 @@ describe("c5a2: the meta tombstone (D-c18)", () => {
     });
   }
 
+  // Mira r4898984246: the adapter asks for the stamp before it deletes, and a shard whose refs do not exist yet answers
+  // with an error (`worker.ts`'s `#ref()`), so the delete fails closed rather than skip the tombstone's stamp.
+  for (const seeded of [false, true]) {
+    it(`${seeded ? "seeded (a missing refs object answers no stamp, the old `?.`): caught, the user deleted with its tombstone unstamped" : "a delete while the shard's refs do not exist fails closed: the user, its meta row and H's queue unchanged"}`, async () => {
+      const w = await world({ refsMissing: seeded ? "skip" : "throw" });
+      const before = meta(w);
+      const res = await w.c.handle(H, post("/delete-user", { password: PASSWORD }, w.invitee.headers));
+      if (seeded) {
+        expect(res.status).toBe(200);
+        return void expect(meta(w)).toMatchObject({ deleted: 1, deletedAt: null });
+      }
+      expect(res.status).toBeGreaterThanOrEqual(500);
+      expect(peek(w.c, H, `SELECT 1 AS "x" FROM "user" WHERE "id" = ?`, w.invitee.id)).toEqual([{ x: 1 }]);
+      expect(meta(w)).toEqual(before);
+      expect(queued(w.c, H, O).filter((m) => m.t === "userDeleted")).toEqual([]);
+    });
+  }
+
   it("a delete through another path (raw SQL: no adapter) is stamped by the next prune, so it is kept 30 days from then", async () => {
     const w = await world();
     await w.c.shards[H]!.store.tx(() => w.c.shards[H]!.store.sql.exec(`DELETE FROM "user" WHERE "id" = ?`, w.invitee.id));
