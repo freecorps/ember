@@ -138,10 +138,11 @@ export function refsDDL(specs: readonly TableSpec[], self: number): string[] {
         `SELECT RAISE(ABORT, '${REFUSAL}: deleted') WHERE EXISTS (SELECT 1 FROM "${TOMBS}" WHERE "userId" = NEW.${c}); ` +
         `SELECT RAISE(ABORT, '${REFUSAL}: unregistered') WHERE NOT EXISTS (SELECT 1 FROM "${COPY}" WHERE "id" = NEW.${c}) AND NOT EXISTS (SELECT 1 FROM "${PENDING}" WHERE "userId" = NEW.${c} AND "at" >= ${SQL_NOW_MS} - ${REGISTRATION_MS}); END`,
     );
-    // The registration is used up by the row it let in: from here the copy says O references U.
+    // The registration is used up by the row it let in: from here the copy says O references U. A copy already there
+    // (another request's row) takes the registration's row only when it is newer by `uver` (#217 c5a2).
     trigger(
       `${name}_c`,
-      `AFTER INSERT ON ${t} WHEN NEW.${c} IS NOT NULL BEGIN INSERT OR IGNORE INTO "${COPY}" ("id", "home", "row", "uver") SELECT "userId", "home", "row", "uver" FROM "${PENDING}" WHERE "userId" = NEW.${c}; DELETE FROM "${PENDING}" WHERE "userId" = NEW.${c}; END`,
+      `AFTER INSERT ON ${t} WHEN NEW.${c} IS NOT NULL BEGIN INSERT INTO "${COPY}" ("id", "home", "row", "uver") SELECT "userId", "home", "row", "uver" FROM "${PENDING}" WHERE "userId" = NEW.${c} ON CONFLICT ("id") DO UPDATE SET "row" = excluded."row", "uver" = excluded."uver" WHERE excluded."uver" > "${COPY}"."uver"; DELETE FROM "${PENDING}" WHERE "userId" = NEW.${c}; END`,
     );
     trigger(`${name}_u`, `BEFORE UPDATE OF ${c} ON ${t} WHEN NEW.${c} IS NOT OLD.${c} BEGIN SELECT RAISE(ABORT, '${REFUSAL}: changed'); END`);
     trigger(
@@ -258,8 +259,12 @@ export function createRefs(h: RefsHost) {
   const copyColumns = user ? COPY_FIELDS.map((f) => columnOf(user, f)).filter((c): c is string => c !== undefined) : [];
   const userRow = (id: string) => (user ? sql.exec(`SELECT ${copyColumns.map(q).join(", ")} FROM ${q(user.name)} WHERE ${q(uid)} = ?`, id).toArray()[0] : undefined);
   const tombstone = (userId: string, at: number) => sql.exec(`INSERT OR REPLACE INTO "${TOMBS}" ("userId", "at") VALUES (?, ?)`, userId, at);
+  // A registration renews the window; its row replaces the one there only when newer (two registrations' answers race).
   const pending = (userId: string, home: number, row: string, uver: number, at: number) =>
-    sql.exec(`INSERT OR REPLACE INTO "${PENDING}" ("userId", "home", "row", "uver", "at") VALUES (?, ?, ?, ?, ?)`, userId, home, row, uver, at);
+    sql.exec(
+      `INSERT INTO "${PENDING}" ("userId", "home", "row", "uver", "at") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("userId") DO UPDATE SET "home" = excluded."home", "at" = excluded."at", "row" = CASE WHEN excluded."uver" > "${PENDING}"."uver" THEN excluded."row" ELSE "${PENDING}"."row" END, "uver" = MAX(excluded."uver", "${PENDING}"."uver")`,
+      userId, home, row, uver, at,
+    );
   const clearInflight = (userId: string, v: number) => sql.exec(`DELETE FROM "${INFLIGHT}" WHERE "userId" = ? AND "v" = ?`, userId, v);
   const tombstoned = (userId: string) => sql.exec(`SELECT 1 AS "gone" FROM "${TOMBS}" WHERE "userId" = ?`, userId).toArray().length > 0;
   /** O's own row in its refs, dead with this `v` (the mark `register()` checks answers against, F1). */
