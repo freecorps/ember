@@ -2493,7 +2493,7 @@ No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` dele
 - New on every Auth shard at N > 1: the tables `_ember_auth_user_meta` and `_ember_auth_ref_inflight`; the columns `uver` of `_ember_auth_member_users` and `_ember_auth_ref_pending`; the triggers `_ember_auth_refs_user_i`, `_ember_auth_refs_user_id` and `_ember_auth_refs_user_u`.
 
 **Tests.**
-- **Node `shard-user-meta.test.ts`** (28 tests; two shards, real Better Auth on Ember's adapter and router):
+- **Node `shard-user-meta.test.ts`** (32 tests; two shards, real Better Auth on Ember's adapter and router):
   - `uver` 1 at sign-up.
   - Each write path bumps `uver` by 1, queues exactly the copy's columns, arms H's alarm due now, and converges O's copy: HTTP `/update-user`, `api()` `updateUser`, a plugin's column (`username`), the adapter in a request (`role`, no copy column), and a remote write from O.
   - The `refAdd` answer's shape.
@@ -2502,7 +2502,8 @@ No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` dele
   - An older `uver` and a duplicate delivery.
   - O's `refDel` reply, armed by the delivery.
   - The registration in flight: a row kept and committed; a user deleted while a registration is in flight (no field left, `USER_NOT_FOUND`, the invitation pending); a crash cleared after 60 s on O's clock.
-  - The strip with O down, and a batch in flight across the strip.
+  - The strip with O down, a batch in flight across the strip, and a strip that queues nothing keeping its row's armed due time (Mira r4898984252).
+  - A delete on a shard whose refs are missing fails closed (Mira r4898984246).
   - The meta tombstone stamped on H's skewed clock, kept just under 30 days and gone just over, with the same `refAdd` answer both times. A raw delete is stamped by the prune.
 - **`shard-refs.test.ts`:** c5a1's "LATER (#217 c5a2)" is now the behaviour test: a rename reaches O's copy through H's queue, armed by the update, and O serves it with no remote read.
 - **Node `shard-refs-feed-orders.test.ts`** (#389 F1; CI row `auth node walk`, `test:node:walk`): c5a1's walk (`shard-refs-walk.ts`, shared) with **P**, a profile update on H.
@@ -2510,6 +2511,7 @@ No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` dele
   - Checks at the end: c5a1's invariants, no registration in flight left, and the copy equal to H's row and `uver`.
   - The delete runs in every order it is part of, so a second walk without it checks convergence.
   - Each walk runs from an empty state and from O's mark of an earlier cycle: 138,611 complete orders each with the delete (74 prefixes, each split while over 6,000 orders) and 9,829 without (8 prefixes). The counts are pinned per prefix, and their sums are checked.
+  - Two local walks run with U homed on O (Mira r4898984234): 275 orders with the delete and 60 without, from both states.
   - It found c5a2-10's two regressions. Their orders run by name, and each fails with its seed.
   - The slowest test takes 2.3 s on the dev laptop; the file takes about 75 s.
 - **Workerd:**
@@ -2527,8 +2529,10 @@ No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` dele
   - `userDeleted` leaving the rows in flight;
   - the retention not counting the rows in flight;
   - no strip;
-  - the delete's path not stamping the tombstone.
-- In the walk: a registration's answer replacing a newer one; the commit dropping a newer registration; no keep in flight; no strip; no bump; an answer without `uver`.
+  - the delete's path not stamping the tombstone;
+  - `afterDelete` skipping when the refs are missing (Mira r4898984246);
+  - a strip left with no arming (`noArming`, Mira r4898984252).
+- In the walk: a registration's answer replacing a newer one; the commit dropping a newer registration; no keep in flight; no strip; no bump; an answer without `uver`; the update trigger without its registration update (local walk, Mira r4898984234).
 
 **Model R** (`packages/auth/test/move-model/`, in `test:model`, CI's `auth model` row, gated by the model, the checker and `refs.ts`). Laptop times, under the heavy lock:
 - R2 at `moves: 0`: 1,178 states, 0.14 s.
@@ -2537,8 +2541,21 @@ No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` dele
 - `pending-add-drops-row`: caught by liveness, 8 steps.
 - `delete-without-tombstone` and `sync-without-version`, at their bounds with `moves: 0`: not caught (13 and 6 states). With one home, APP's profile sync travels one FIFO pair and cannot reorder. They are dropped from the CI row per §18 and stay in the spike for #327.
 
-**Size.** `packages/auth/src` against main: +186 / −44 (net +142), within the plan's ≈ 180:
-- `refs.ts` +143 / −32;
+**Size.** `packages/auth/src` against main: +193 / −44 (net +149), within the plan's ≈ 180:
+- `refs.ts` +144 / −32;
 - `adapter.ts` +26 / −8;
-- `reservations.ts` +15 / −4;
-- `worker.ts` +2.
+- `reservations.ts` +19 / −4;
+- `worker.ts` +4.
+
+#### Mira on c5a2 (review 6313438502, head 4c87ca59)
+
+| Thread | Finding | Answer |
+|---|---|---|
+| r4898984234 (warning) | The update trigger's local statements overwrite H's own copy or registration of U without the `uver` check that `apply(userRow)` and the registration follow. | Fixed: both statements are guarded (`AND "uver" < ` the new `uver`). The cross-shard walk could not reach them: with H ≠ O, H holds no registration of U (O's registrations live on O). Two local walks now run with U homed on O (its registration through `registerHere` in its own transaction between A's start and its commit, so P can interleave): 275 orders with the delete and 60 without, from both states, pinned per prefix. Seed: the trigger without its registration update, caught at order 14 of the walk without the delete (the copy left at `uver` 1, H at 2). The guard alone is defence in depth: the trigger bumps `uver` before these statements, so the update is always newer. A test pins that its seed (no guard) rewrites the SQL and passes all 60 orders. |
+| r4898984246 (warning) | `afterDelete` reads `this.#refs?.afterDelete(t) ?? null`, and `#refs` is assigned later in the constructor: an unset `#refs` skips the stamp silently. | Fixed: it calls `#ref()`, which throws until the refs exist. The adapter calls `afterDelete` before the delete, so the delete fails closed. The refs exist before any request (both are built in that constructor). Node test: a harness without refs makes `/delete-user` fail with the user row, its meta row and the queue unchanged. Seed: the old `?.` (`refsMissing: "skip"`): the delete succeeds with `deletedAt` NULL, caught. |
+| r4898984252 (warning) | `deliver` arms on the `sqlite_sequence` delta: can a stripped or rewritten row be left with nothing armed (#382 M2)? | No. A due time is created only by an insert (the sequence moves, the scope arms), and moved only by the drain (which re-arms with its answer). The strip rewrites rows in place, keeping each row's `next_at`, already armed. It runs only in the delete trigger, never in `deliver`, which applies `refDel`, `userDeleted`, `userRow` and directory messages, and O holds no user row of U to strip. Arming `nextQueueDue` on every applied delivery was tried and broke 10 tests: it arms the rows the shard's own alarm is sending at that moment (an alarm due now with nothing to send). Node test: H updates U (armed); O removes the member and its alarm alone kills the ref on H; the delete strips the row and queues nothing (the sequence does not move). The row keeps its `next_at`, and the due alarms alone deliver it, so O ends with nothing. Seed: no scope arms what it queued (`noArming`): the stripped row stays queued, caught. |
+| r4898984255 | The strip also rewrites rows O has already applied. | Kept. H knows only O's ack, not O's mark: `_ember_auth_queue_in` on H holds H's own received marks. An unacked row may be undelivered, so the strip must rewrite every row still queued. A stripped row O already applied is skipped (`seq <= mark`). |
+| r4898984257 | The walk's `attempt` counter. | No defect (Mira's own reading): the labels are per process, and the walk resets them per world. |
+| r4898984259 | `apply` returns true on an UPDATE that changed nothing. | Intended: `true` means the kind was recognised (the harness and `deliver` throw on `false`), not that a row changed. An older or duplicate row is a recognised no-op. |
+| r4898984261 | `afterDelete` runs on deletes that matched nothing. | Kept: one index probe on the partial index `_ember_auth_user_meta_deleted`, for the user table only, inside the delete's transaction (it opens none). |
+| r4898984263 | `nodes` skips leaves. | Intended, now commented: a leaf is an order's start whose rest `explore` walks in full (and its count is pinned), so it has no split to check. |
