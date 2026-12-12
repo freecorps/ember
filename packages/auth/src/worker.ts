@@ -141,6 +141,7 @@ import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type Cons
 import { testShardsOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { createRefs, refsDDL, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
+import { APP_SYNC, appSyncHook, createAppSync, type AppSyncShard, type SyncRead } from "./shards/app-sync.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
@@ -157,8 +158,11 @@ export type { AuthEnv };
 /** How long the status endpoint keeps its bounded live count (m3). */
 const LIVE_COUNT_TTL_MS = 5 * 60_000;
 
-/** Context handed to the profile-sync hook, inside the Auth DO. */
-export type UserChangeContext = { storage: DurableObjectStorage; env: AuthEnv };
+/**
+ * Context handed to the profile-sync hook, inside the Auth DO. `shard`: on an Auth shard at N > 1, the consistent read
+ * the profile row is taken from (#217 c5c, `shards/app-sync.ts`), set on every call there by the Auth class.
+ */
+export type UserChangeContext = { storage: DurableObjectStorage; env: AuthEnv; shard?: AppSyncShard };
 export type ProfileSyncHook = (event: UserChangeEvent, user: Record<string, unknown>, ctx: UserChangeContext) => void | Promise<void>;
 
 export interface EmberAuthSettings {
@@ -368,6 +372,16 @@ export type DeferredAuthClass = new (ctx: DurableObjectState, env: AuthEnv, opts
 
 export interface EmberAuth {
   basePath: string;
+  /**
+   * Internal (#217 c5c, under the `testShards` flag with N > 1): profile sync's calls from an app shard to the Auth
+   * shards (`EmberAuthHook.appSync` of the runtime). Absent at N = 1.
+   */
+  appSync?: {
+    shards: number;
+    row(env: AuthEnv, userId: string): Promise<SyncRead>;
+    targets(env: AuthEnv, userId: string): Promise<string[]>;
+    audit(env: AuthEnv, shard: number, target: string, mark: number, cursor?: { after: number; until: number }): Promise<{ sent: number; next: { after: number; until: number } | null }>;
+  };
   /** The `Auth` Durable Object class: export it from the Worker entry under the binding's class name. */
   Auth: AuthClass;
   /**
@@ -659,8 +673,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         },
       };
       const onUserChange = settings.onUserChange;
-      // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync.
-      const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), c));
+      // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync. At
+      // N > 1 every caller (a local write's hook, a routed write applied here) gets this shard's consistent read with it
+      // (#217 c5c review A B1): the context is completed here, once, so no path can leave it out.
+      const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), this.#appSync ? { ...c, shard: this.#appSync } : c));
       const self = this.#shard;
       let writeFirst: () => boolean = () => false;
       // Auth shards (#217 c3a): the adapter's router, and hook locality (§4.2): the profile sync runs on the user's home
@@ -800,6 +816,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           stub: (k) => authStub<AuthRpc>(env, bindingName, instance, at(k)),
           specs: tableSpecs(this.options),
         });
+        this.#appSync = createAppSync({ sql: ctx.storage.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n });
       }
       // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
       // options themselves, before `betterAuth()` reads them, so its context holds the wrappers from the start (a throw
@@ -821,6 +838,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (!this.#directory) throw notRoutable("the uniqueness directory exists only on Auth shards (#217 c2)");
       return this.#directory;
     }
+
+    /** Profile sync to app shards (§5.2, #217 c5c): on an Auth shard only. */
+    #appSync: AppSyncShard | null = null;
 
     /** The organization tier's references (§6.2–§6.3, #217 c5a1): on an Auth shard only. */
     #refs: Refs | null = null;
@@ -941,6 +961,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      */
     [OWN_ALARM](): boolean {
       return this.#directory !== null;
+    }
+
+    /** The runtime's profile sync at N > 1 (#217 c5c): this shard's consistent read; undefined at N = 1. Not an RPC. */
+    [APP_SYNC](): AppSyncShard | undefined {
+      return this.#appSync ?? undefined;
     }
 
     /**
@@ -2457,6 +2482,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       ...(routeHost?.stats ? { shardPadFailures: routeHost.stats.padFailures } : {}),
     }),
     staticSettings,
+    /**
+     * `EmberAuthHook.appSync` (#217 c5c, §5.2): an app shard's calls to the Auth shards about profile sync, at N > 1 only.
+     * A user's row and targets come from its home (its id's tag); the audit after a restore asks each of the N shards.
+     */
+    ...(layout ? { appSync: appSyncHook(layout.n, stubOf, ownerShard) } : {}),
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {
       users: async (env: AuthEnv, q?: UserQuery) => {

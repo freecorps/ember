@@ -6,18 +6,69 @@
  */
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { expect, it, vi } from "vitest";
-import { importPlaceKey, place } from "../../src/routing.ts";
+import { importPlaceKey, place, shardOf, taggedRandom } from "../../src/routing.ts";
 import { uncountedAuthStub } from "../../src/stub.ts";
 import type { AuthRpc } from "../../src/worker.ts";
-import { directoryOutboxAlarms, HOOK_ALARM_GATE, HOOK_PLACE_KEY, hookAlarms, hookEvents, SHARD } from "./worker.ts";
+import { profilesUntil } from "./helpers.ts";
+import { auth, directoryOutboxAlarms, dropConsistentRead, HOOK_ALARM_GATE, HOOK_PLACE_KEY, hookAlarms, hookEvents, SHARD, shardsOutboxAuth, shardsOutboxLazy } from "./worker.ts";
 
+// #217 c5c: both entry points give the runtime profile sync's calls at N > 1 (the generated Worker's is the lazy one),
+// and neither at N = 1.
+it("emberAuth and emberAuthLazy both carry appSync at N = 2, neither at N = 1", () => {
+  expect(auth.appSync).toBeUndefined();
+  expect(shardsOutboxAuth.appSync?.shards).toBe(2);
+  expect(shardsOutboxLazy.appSync?.shards).toBe(2);
+});
+
+/**
+ * #217 c5c review A B1: a write another Auth shard routes to the user's home (`Auth.remote`, the router's remote path)
+ * runs the profile hook there through `profileSync.written`. Its row is the hook's own, taken from the consistent read
+ * (its `uver`): the app gets the new name under the hook's key. At 28ff7010 that path left the read out, and its N = 1
+ * row (no `uver`) held every later row to the app shard. Seeded (the app's hook drops the read): the outbox writes
+ * nothing and the change arrives only through the journal's recovery (its `:recovered:` key), which the test refuses.
+ */
 it.each([
-  ["emberAuth", "AUTH_SHARDS_OUTBOX"],
-  ["emberAuthLazy (the generated Worker's)", "AUTH_SHARDS_OUTBOX_LAZY"],
-] as const)("the outbox's alarm now is kept by the directory's alarm after it (review A-2): %s", async (_name, binding) => {
+  ["the routed write's hook carries the consistent read", false],
+  ["seeded: a hook context without the read (the outbox refuses it; only the recovery sends the change)", true],
+] as const)("a write routed to the user's home syncs as the hook's row (review A B1): %s", async (_name, seeded) => {
+  const ns = env.AUTH_SHARDS_OUTBOX;
+  const home = ns.get(ns.idFromName("auth:1"));
+  let bucket = 0;
+  while (shardOf(taggedRandom(bucket), 2) !== 1) bucket++;
+  const id = taggedRandom(bucket);
+  // The user, created on its home through the same routed path (an email whose directory shard is the home: no
+  // reservation elsewhere), then applied.
+  const key = await importPlaceKey(HOOK_PLACE_KEY);
+  let email = "";
+  do email = `routed-${crypto.randomUUID()}@example.com`;
+  while ((await place(key, `email:${email}`)) % 2 !== 1);
+  const now = new Date();
+  const created = await (home as unknown as AuthRpc).remote({ op: "create", args: { model: "user", data: { id, name: "R", email, emailVerified: false, createdAt: now, updatedAt: now } } });
+  expect(created.ok, JSON.stringify(created)).toBe(true);
+  await profilesUntil(id, (p) => p.length === 1);
+  dropConsistentRead.on = seeded;
+  try {
+    const answer = await (home as unknown as AuthRpc).remote({ op: "update", args: { model: "user", where: [{ field: "id", value: id }], update: { name: "Remote" } } });
+    expect(answer.ok).toBe(true);
+    const profiles = await profilesUntil(id, (p) => p.some((r) => r.user.name === "Remote"));
+    const key = profiles.find((r) => r.user.name === "Remote")!.key;
+    if (seeded) expect(key).toMatch(new RegExp(`^update:${id}:recovered:`));
+    else expect(key).toMatch(new RegExp(`^update:${id}:[0-9a-f-]{36}$`));
+  } finally {
+    dropConsistentRead.on = false;
+  }
+});
+
+// Each variant's Auth shards deliver to an app shard of their own: two Auth deployments sharing one app shard would
+// share its inbox's mark for source 1 (#217 c5c), and the second's rows would be taken as duplicates.
+it.each([
+  ["emberAuth", "AUTH_SHARDS_OUTBOX", SHARD],
+  ["emberAuthLazy (the generated Worker's)", "AUTH_SHARDS_OUTBOX_LAZY", "global:lazy"],
+] as const)("the outbox's alarm now is kept by the directory's alarm after it (review A-2): %s", async (_name, binding, target) => {
   const ns = env[binding];
   const stub = ns.get(ns.idFromName("auth:1"));
-  // Three rows (batch 2) in one transaction, then the alarm: the first alarm run sees all three.
+  // Three rows (batch 2) in one transaction, then the alarm: the first alarm run sees all three. At N = 2 a row carries
+  // its `uver` and commit time (#217 c5c) and goes to the app shard's inbox.
   await runInDurableObject(stub, async (_i, state: DurableObjectState) => {
     const now = Date.now();
     state.storage.transactionSync(() => {
@@ -26,7 +77,7 @@ it.each([
         const key = `create:${user.id}:${k}`;
         state.storage.sql.exec(
           `INSERT INTO _ember_outbox (key, fn, shard, event, args, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          key, "users:sync", SHARD, "create", JSON.stringify({ event: "create", user, key }), now, now,
+          key, "users:sync", target, "create", JSON.stringify({ event: "create", user, key, uver: 1, at: now }), now, now,
         );
       }
     });

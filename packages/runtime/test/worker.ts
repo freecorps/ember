@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { cronJobs } from "@freecorps/ember-server";
 import { remoteAuth, verifySessionLookupRequest } from "@freecorps/ember-auth/worker";
-import { authOutbox, createEmberWorker, type ActionJobMessage, type AuthReplicaSpec, type AuthReplicationStatus, type EmberConfig } from "../src/index.ts";
+import { authOutbox, createEmberWorker, type ActionJobMessage, type AuthOutboxOptions, type AuthReplicaSpec, type AuthReplicationStatus, type EmberConfig } from "../src/index.ts";
 import { getEmberConfig } from "../src/config.ts";
 import { appTriggers, functionsV1, probes as appProbes, schemaV1 } from "./app.ts";
 import { app, componentFunctions, hooksFunctions, http, officialFunctions } from "./components-app.ts";
@@ -222,23 +222,88 @@ export const replicaSpec: AuthReplicaSpec = {
     { name: "auth:member", source: "auth", idType: "string", fields: [{ name: "organizationId", type: "string", optional: false }, { name: "role", type: "string", optional: false }], model: "member", table: "member", columns: { organizationId: { column: "organizationId", kind: "string" }, role: { column: "role", kind: "string" } } },
   ],
 };
-const replicaOutbox = authOutbox({
-  fn: "test:noProfileSync",
-  replicate: replicaSpec,
-  replication: {
-    backoffBaseMs: 1_000,
-    backoffMaxMs: 4_000,
-    deliver: async (_env, target, args) => {
-      probes.replicaDeliveries.push({ target, args });
-      if ("snapshot" in args && args.snapshot) return { seq: args.snapshot.end?.cut ?? 0, applied: args.snapshot.rows.length, skipped: 0 };
-      const rows = (args as { rows: Array<{ seq: number }> }).rows;
-      return { seq: rows.at(-1)?.seq ?? 0, applied: rows.length, skipped: 0 };
-    },
+const replication: AuthOutboxOptions["replication"] = {
+  backoffBaseMs: 1_000,
+  backoffMaxMs: 4_000,
+  deliver: async (_env, target, args) => {
+    probes.replicaDeliveries.push({ target, args });
+    if ("snapshot" in args && args.snapshot) return { seq: args.snapshot.end?.cut ?? 0, applied: args.snapshot.rows.length, skipped: 0 };
+    const rows = (args as { rows: Array<{ seq: number }> }).rows;
+    return { seq: rows.at(-1)?.seq ?? 0, applied: rows.length, skipped: 0 };
   },
-});
+};
+const replicaOutbox = authOutbox({ fn: "test:noProfileSync", replicate: replicaSpec, replication });
 class ReplicaBase extends DurableObject {}
 export class ReplicaBox extends (replicaOutbox.wrap(ReplicaBase) as unknown as new (ctx: DurableObjectState, env: unknown) => ReplicaBase) {}
 export type ReplicaBoxInstance = ReplicaBase & {
   alarm(): Promise<void>;
   replicaStatus(shard?: string): Promise<AuthReplicationStatus>;
+};
+
+/**
+ * #217 c5c review B M-A: an Auth DO at N = 1 (no `APP_SYNC`) with profile sync and org replication both on, as shard 0
+ * of an earlier N > 1 layout is when it runs at N = 1 again: the test gives it the `_ember_auth_user_sev` that layout
+ * left. Its outbox decides N > 1 from the class, so the table changes nothing.
+ */
+const n1Outbox = authOutbox({ shard: (u) => `org:${typeof u.org === "string" ? u.org : "sync"}`, maxAttempts: 3, backoffBaseMs: 20, backoffMaxMs: 40, journalGraceMs: 300, replicate: replicaSpec, replication });
+class N1LeftoverBase extends OutboxBase {
+  protected override outboxOf() {
+    return n1Outbox;
+  }
+}
+export class N1LeftoverBox extends (n1Outbox.wrap(N1LeftoverBase) as unknown as new (ctx: DurableObjectState, env: unknown) => N1LeftoverBase) {}
+export type N1LeftoverBoxInstance = N1LeftoverBase & { alarm(): Promise<void> };
+
+/**
+ * #217 c5c: an Auth shard at N = 2 on a plain SQLite DO (stands in for @freecorps/ember-auth's Auth DO with `layout`),
+ * named `sync-auth:<k>`, wrapped by the real outbox: a `user` table, the meta row's `uver` bumped by triggers on every
+ * write (as `refs.ts`'s, a delete leaving the tombstone), `_ember_auth_user_sev`, and the consistent read behind the
+ * registered symbol the wrap reads (`APP_SYNC`). The app shards get its rows in their inbox (`Shard.authInbox`).
+ */
+export const APP_SYNC_SYMBOL = Symbol.for("ember.auth.appSync");
+export const syncOutbox = authOutbox({ shard: (u) => `org:${typeof u.org === "string" ? u.org : "sync"}`, maxAttempts: 3, backoffBaseMs: 20, backoffMaxMs: 40, journalGraceMs: 300, auditPage: 3 });
+class SyncAuthBase extends DurableObject {
+  readonly self: number;
+  constructor(ctx: DurableObjectState, env: unknown) {
+    super(ctx, env as never);
+    this.self = Number((ctx.id.name ?? "sync-auth:0").split(":")[1] ?? 0);
+    const sql = ctx.storage.sql;
+    sql.exec(`CREATE TABLE IF NOT EXISTS "user" (id TEXT PRIMARY KEY, email TEXT, org TEXT)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_user_meta" ("userId" TEXT PRIMARY KEY, "uver" INTEGER NOT NULL, "deleted" INTEGER NOT NULL, "deletedAt" INTEGER) WITHOUT ROWID`);
+    const bump = (row: "NEW" | "OLD", deleted: 0 | 1) =>
+      `INSERT INTO "_ember_auth_user_meta" ("userId", "uver", "deleted", "deletedAt") VALUES (${row}.id, 1, ${deleted}, NULL) ON CONFLICT ("userId") DO UPDATE SET "uver" = "uver" + 1, "deleted" = ${deleted}`;
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS m_i AFTER INSERT ON "user" BEGIN ${bump("NEW", 0)}; END`);
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS m_u AFTER UPDATE ON "user" BEGIN ${bump("NEW", 0)}; END`);
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS m_d AFTER DELETE ON "user" BEGIN ${bump("OLD", 1)}; END`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_user_sev" ("userId" TEXT NOT NULL, "target" TEXT NOT NULL, "kind" TEXT NOT NULL, "sev" INTEGER, "source" INTEGER NOT NULL, "pseq" INTEGER NOT NULL, PRIMARY KEY ("userId", "target", "kind")) WITHOUT ROWID`);
+  }
+  [APP_SYNC_SYMBOL]() {
+    const sql = this.ctx.storage.sql;
+    return {
+      self: this.self,
+      n: 2,
+      read: (id: string) => {
+        const r = sql.exec(`SELECT (SELECT json_object('id', id, 'email', email, 'org', org) FROM "user" WHERE id = ?) AS "row", (SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = ?) AS "uver"`, id, id).toArray()[0]!;
+        const uver = r.uver === null ? null : Number(r.uver);
+        return r.row === null ? { deleted: true as const, uver } : { user: JSON.parse(String(r.row)) as { id: string }, uver: uver ?? 0 };
+      },
+    };
+  }
+  /** A user write and its after-hook (`hook: false`: the DO died between them, the journal is not modeled here). */
+  async writeUser(event: "create" | "update" | "delete", user: { id: string; email?: string; org?: string }) {
+    const sql = this.ctx.storage.sql;
+    const old = sql.exec(`SELECT id, email, org FROM "user" WHERE id = ?`, user.id).toArray()[0] ?? {};
+    if (event === "create") sql.exec(`INSERT INTO "user" (id, email, org) VALUES (?, ?, ?)`, user.id, user.email ?? null, user.org ?? null);
+    else if (event === "update") sql.exec(`UPDATE "user" SET email = ? WHERE id = ?`, user.email ?? null, user.id);
+    else sql.exec(`DELETE FROM "user" WHERE id = ?`, user.id);
+    await syncOutbox.onUserChange(event, event === "delete" ? { ...old, id: user.id } : user, { storage: this.ctx.storage, env: this.env as unknown as Record<string, unknown>, shard: this[APP_SYNC_SYMBOL]() } as never);
+  }
+}
+export class SyncAuthBox extends (syncOutbox.wrap(SyncAuthBase) as unknown as new (ctx: DurableObjectState, env: unknown) => SyncAuthBase) {}
+export type SyncAuthBoxInstance = SyncAuthBase & {
+  alarm(): Promise<void>;
+  outbox(): Promise<import("../src/index.ts").OutboxRow[]>;
+  appSyncRow(userId: string): Promise<unknown>;
+  appSyncTargets(userId: string): Promise<string[]>;
+  appSyncAudit(target: string, mark: number, cursor?: import("../src/auth-sync-out.ts").AuditCursor): Promise<import("../src/auth-sync-out.ts").AuditPage>;
 };

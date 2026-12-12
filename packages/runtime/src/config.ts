@@ -10,6 +10,7 @@ import {
 } from "@freecorps/ember-server";
 import type { AuthCtx, CreateEngine, Identity, SchemaLike } from "./engine-types.ts";
 import type { FilesConfig } from "./files.ts";
+import type { AppSyncRead, AuditCursor, AuditPage } from "./auth-sync-out.ts";
 
 export type { CronDef } from "@freecorps/ember-server";
 
@@ -122,6 +123,19 @@ export interface EmberAuthHook {
    */
   remote?: { from: string };
   /**
+   * Internal (#217 c5c, docs/design/auth-sharding.md §5.2): N Auth shards (under `@freecorps/ember-auth`'s internal
+   * `testShards` flag). An app shard records their profile rows in its per-user inbox (`auth-inbox.ts`) and calls them
+   * here: a user's current row from its home (a row older than 7 days), the users to re-send after a restore (each of
+   * the `shards`), and the targets of a user's rows (`ember auth events skip`). Absent at N = 1: nothing changes.
+   */
+  appSync?: {
+    shards: number;
+    row(env: EmberEnv, userId: string): Promise<AppSyncRead>;
+    targets(env: EmberEnv, userId: string): Promise<string[]>;
+    /** One page of the restore audit (M2): `cursor` from the previous page's `next`; `next` null once done. */
+    audit(env: EmberEnv, shard: number, target: string, mark: number, cursor?: AuditCursor): Promise<AuditPage>;
+  };
+  /**
    * Users and sessions for the dashboard's admin endpoints (`@freecorps/ember-auth` provides it): never credentials
    * nor session tokens.
    */
@@ -138,6 +152,9 @@ export interface EmberAuthHook {
     revoke(env: EmberEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]>; partial?: string[] }>;
   };
 }
+
+/** A user's state on its Auth shard (`EmberAuthHook.appSync.row`): its row and `uver`, or its delete. */
+export type { AppSyncRead, AuditCursor, AuditPage } from "./auth-sync-out.ts";
 
 /** A replication source as the admin endpoints reach it (the `Auth` class wrapped by `authOutbox().wrap`). */
 export interface ReplicationSourceRpc {

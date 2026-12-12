@@ -6,7 +6,7 @@ import createEngine from "@freecorps/ember-server";
 import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
 import { withTestShards } from "../../src/shards/flag.ts";
 import { emberAuthLazy } from "../../src/lazy.ts";
-import { emberAuth } from "../../src/worker.ts";
+import { emberAuth, type ProfileSyncHook } from "../../src/worker.ts";
 import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN } from "./auth.config.ts";
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
 import * as app from "./app.ts";
@@ -32,10 +32,13 @@ export const Auth = outbox.wrap(auth.Auth);
  * handler leaves is recorded at its end (`directoryOutboxAlarms`), before workerd can fire the next one.
  */
 export const shardsOutbox = authOutbox({ shard: SHARD, fn: "users:sync", batch: 2, journalGraceMs: 500, backoffBaseMs: 20, backoffMaxMs: 100 });
-const shardsSettings = (binding: string) => withTestShards({ project: "plug-shards", binding, onUserChange: shardsOutbox.onUserChange }, { shards: 2, placeKey: "5a".repeat(32) });
-const shardsOutboxAuth = emberAuth({ emailAndPassword: { enabled: true } }, shardsSettings("AUTH_SHARDS_OUTBOX"));
+/** #217 c5c review A B1's seed: on, the app's hook passes the outbox a context without the Auth shard's consistent read. */
+export const dropConsistentRead = { on: false };
+const shardsHookOf: ProfileSyncHook = (event, user, c) => shardsOutbox.onUserChange(event, user, dropConsistentRead.on ? { storage: c.storage, env: c.env } : c);
+const shardsSettings = (binding: string) => withTestShards({ project: "plug-shards", binding, onUserChange: shardsHookOf }, { shards: 2, placeKey: "5a".repeat(32) });
+export const shardsOutboxAuth = emberAuth({ emailAndPassword: { enabled: true } }, shardsSettings("AUTH_SHARDS_OUTBOX"));
 // The same through `emberAuthLazy`, as the generated Worker entry builds it: its `Auth` forwards the alarm to the full class.
-const shardsOutboxLazy = emberAuthLazy(async () => ({ default: { emailAndPassword: { enabled: true } } }), shardsSettings("AUTH_SHARDS_OUTBOX_LAZY"), () => import("../../src/worker.ts"));
+export const shardsOutboxLazy = emberAuthLazy(async () => ({ default: { emailAndPassword: { enabled: true } } }), shardsSettings("AUTH_SHARDS_OUTBOX_LAZY"), () => import("../../src/worker.ts"));
 export const directoryOutboxAlarms: Array<{ at: number | null; endedAt: number }> = [];
 /** The outbox-wrapped class, recording the alarm its handler leaves. */
 const recording = <C extends abstract new (...args: any[]) => { ctx: DurableObjectState }>(Base: C) => {
@@ -80,7 +83,10 @@ export class ShardsHookAuth extends shardsHook.Auth {
   }
 }
 
-const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth, createEngine });
+// One app Worker serves the N = 1 plugin tests and the Auth shards above (N = 2): their profile rows reach
+// `global:main`'s inbox (#217 c5c), which a deployment's app Worker accepts from its own `emberAuth`'s `appSync`. The
+// N = 1 deliveries are unchanged by it (they never use the inbox).
+const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync! }, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);
 
 export default worker;
