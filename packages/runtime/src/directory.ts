@@ -78,6 +78,11 @@ export const dirTest: {
   failReport?: number | undefined;
   /** Runs once a shard's `dirReport` answered, before the shard handles it (slice 7a′1: a race driven step by step). */
   reportAnswered?: ((shard: string) => Promise<void> | void) | undefined;
+  /**
+   * When set, each bucket boot appends `_dir:<b> held` or `_dir:<b> empty` (whether it holds a pair), before its
+   * re-assertion starts: the boots a test ties each `_dir.reassert` point to (#218 slice 8, D-87: one per boot).
+   */
+  bucketBoots?: string[] | undefined;
 } = {};
 
 /** The directory's clock (slice 6a′): `dirTest.now` under the test flag, else `Date.now()`. */

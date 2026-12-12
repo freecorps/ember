@@ -1195,6 +1195,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async bucketBooted(): Promise<void> {
     if (!(this.dir instanceof DirBucket)) return;
     const bucket = this.dir;
+    if (DIR_TEST_FLAG && dirTest.bucketBoots) {
+      const k = bucket.kinds();
+      dirTest.bucketBoots.push(`${dirRoleName({ kind: "bucket", b: bucket.b })} ${k.ok && k.pairs.length > 0 ? "held" : "empty"}`);
+    }
     // Re-assertion (catalog §4.5, V1): once per boot, off every ack path, in a counting scope of its own (the bucket's
     // `_dir.reassert` point carries its `root.dirOccupy`, never the scope of the call that woke the bucket: #218 slice 8,
     // D-87). `reasserting` lets a test await it.
