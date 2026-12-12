@@ -8,7 +8,7 @@
  *   the pages to refresh on the key the isolate holds.
  * Fake clocks for every protocol time; no wall-clock bound is asserted.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PAGE_SIZE } from "../../src/refresh/wire.ts";
 import { A, FakeAuth, gate, makePath, refresh, T0, TOKEN, tokenRequest, waitUntil, type Clock } from "./refresh-fake-do.ts";
 
@@ -118,28 +118,42 @@ describe("B1: a grant no snapshot can cover costs the DO one call, no feed read"
 
 describe("M1: the mint re-checks the snapshot's age after the key wait", () => {
   it("a request that waited for its key while P aged past A takes the DO path (feed-stale)", async () => {
-    const path = makePath(fake, clock);
-    const grant = await fake.grant(TOKEN);
-    expect((await refresh(path, tokenRequest({ grant }))).minted).toBe(true);
-    // A planned rotation (k:j1) adopted into P1; the key refetch hangs.
-    clock.t = T0 + 1_000;
-    fake.write("k:j1");
-    await fake.newJwt("j2");
-    clock.t = T0 + 6_000;
-    const kg = gate<void>();
-    fake.keyGate = kg.p;
-    const wu = waitUntil();
-    await refresh(path, tokenRequest({ grant }), wu);
-    await new Promise((r) => setTimeout(r, 30));
-    const P1at = path.P!.at;
-    expect(P1at).toBeGreaterThan(T0 + 1_000);
-    // P1 within A, P₀'s grace over: the request waits for the key; 400 ms pass meanwhile, then it answers.
-    clock.t = P1at + A - 100;
-    const pending = refresh(path, tokenRequest({ grant }), wu);
-    await new Promise((r) => setTimeout(r, 50));
-    clock.t = P1at + A + 300;
-    kg.resolve();
-    expect(await pending).toMatchObject({ minted: false, reason: "feed-stale" });
+    // Timers and Date are faked: the test moves on once the request is parked on its key wait (that wait's one timer),
+    // never after a real-time sleep a loaded machine could outrun.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: T0 });
+    try {
+      const path = makePath(fake, clock);
+      const grant = await fake.grant(TOKEN);
+      expect((await refresh(path, tokenRequest({ grant }))).minted).toBe(true);
+      // A planned rotation (k:j1) adopted into P1; the key refetch hangs.
+      clock.t = T0 + 1_000;
+      fake.write("k:j1");
+      await fake.newJwt("j2");
+      clock.t = T0 + 6_000;
+      const kg = gate<void>();
+      fake.keyGate = kg.p;
+      const wu = waitUntil();
+      await refresh(path, tokenRequest({ grant }), wu);
+      await wu.settle(); // the background refresh of P
+      const P1at = path.P!.at;
+      expect(P1at).toBeGreaterThan(T0 + 1_000);
+      // P1 within A, P₀'s grace over: the request waits for the key; 400 ms pass meanwhile, then it answers.
+      clock.t = P1at + A - 100;
+      const pending = refresh(path, tokenRequest({ grant }), wu);
+      while (vi.getTimerCount() < 1) await new Promise((r) => setImmediate(r));
+      clock.t = P1at + A + 300;
+      kg.resolve();
+      let out: Awaited<typeof pending> | undefined;
+      void pending.then((r) => (out = r));
+      // The key wait looks at its fetch every 10 ms (timer time): run those looks until the request answers.
+      while (!out) {
+        await new Promise((r) => setImmediate(r));
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      expect(out).toMatchObject({ minted: false, reason: "feed-stale" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
