@@ -243,7 +243,8 @@ describe("the testShards flag", () => {
     expect(() => shardLayoutOf(withTestShards({}, { shards: 3, placeKey: KEY_HEX }))).toThrow(/power of two/);
     expect(() => shardLayoutOf(withTestShards({}, { shards: 128, placeKey: KEY_HEX }))).toThrow(/power of two/);
     expect(() => shardLayoutOf(withTestShards({}, { shards: 4 }))).toThrow(/placeKey/);
-    expect(() => shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs: 0.5 } }))).toThrow(/refreshWaits/);
+    // `stuckMs`: a positive integer (a non-integer, 0 or a negative one would take every fetch as lost at once).
+    for (const stuckMs of [0.5, 0, -1]) expect(() => shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs } }))).toThrow(/refreshWaits/);
   });
 
   it("cannot come from a public option or a string key", () => {
