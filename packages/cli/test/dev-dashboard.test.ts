@@ -34,7 +34,12 @@ beforeAll(async () => {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   init({ dir, project: "devdash" });
-  session = await dev(loadProject(dir), { port: 0, persist: false, log: (l) => lines.push(l), dashboard: { port: 0 } });
+  // The `global` catalog layout (an environment from before #218 slice 8): the dashboard's Shards screen reads the
+  // registry's per-shard rows, which a bucketed state does not write (the upsert switch, catalog §7.1; the
+  // bucket-aware dashboard is #333). A new state's born layout is test/dev-directory.test.ts's.
+  const project = loadProject(dir);
+  project.config.directory = { layout: "global" };
+  session = await dev(project, { port: 0, persist: false, log: (l) => lines.push(l), dashboard: { port: 0 } });
   dash = session.dashboard!.url;
 }, 120_000);
 afterAll(async () => {
@@ -122,5 +127,26 @@ describe("ember dev --dashboard", () => {
     await works();
     await session.reload("code");
     await works();
+  });
+});
+
+describe("ember dev --dashboard on a new state (born bucketed, #218 slice 8)", () => {
+  beforeAll(async () => {
+    // One Miniflare at a time: the `global` session above is done.
+    await session.close();
+    lines.length = 0;
+    session = await dev(loadProject(dir), { port: 0, persist: false, log: (l) => lines.push(l), dashboard: { port: 0 } });
+    dash = session.dashboard!.url;
+  }, 120_000);
+
+  it("capabilities report the buckets layout and the registry holds no shard row, which the Shards screen turns into its notice", async () => {
+    expect(lines.some((l) => l.includes("shard catalog: buckets (N = 32, born"))).toBe(true);
+    const caps = await get("/api/capabilities?project=devdash&env=local");
+    expect(caps.status).toBe(200);
+    expect(caps.body.directory).toBe("buckets");
+    // global:main wakes and migrates (its status), and no row reaches the registry: the upsert switch (7a′2).
+    const status = await get("/api/status?project=devdash&env=local&shard=global:main");
+    expect(status.body.shards).toMatchObject([{ shard: "global:main", ready: true }]);
+    expect((await get("/api/shards?project=devdash&env=local")).body.shards).toEqual([]);
   });
 });
