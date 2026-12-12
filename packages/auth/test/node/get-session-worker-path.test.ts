@@ -5,7 +5,7 @@
  * admission shared with `/token`; a cold isolate; the colo grant; and pacing (D-b20): a request the Worker cannot serve
  * costs the DO exactly one call, with a failing DO and a failing cache. Fake clocks for every protocol time.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sealBody, type GrantBody } from "../../src/refresh/body.ts";
 import { hash16, openGrant, type GrantPayload } from "../../src/refresh/grant.ts";
 import type { AuthRefreshStaticSettings } from "../../src/settings.ts";
@@ -235,6 +235,10 @@ describe("M3: never the Worker path (one plain handle, no admission)", () => {
 });
 
 describe("admission is shared with /token (§2)", () => {
+  // Date is faked and frozen: a hold and the class-1 window (both real time in production) run out only when the test
+  // moves Date, never under the machine's load.
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"], now: T0 }));
+  afterEach(() => void vi.useRealTimers());
   it("one class-1 turn per session per 10 s across both routes", async () => {
     const path = gsPath(undefined, { hold: { ms: 60_000, jitterMs: 0 } });
     const release = gate<void>();

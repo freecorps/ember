@@ -89,7 +89,7 @@ export interface RefreshPathOptions {
   /**
    * Tests only (the internal `testShards` flag's `refreshWaits`, or a Node test's options): how long a request waits
    * on a fetch it needs, per tier and for a cold request's whole wait, so a test drives them instead of its machine's
-   * load. Absent in production at every N: 250 ms and 500 ms (§3.6, D-b11).
+   * load. Absent in production at every N: 250 ms and 500 ms (§3.6, D-b11), and a fetch is taken as lost after 10 s.
    */
   waits?: RefreshWaits;
 }
@@ -98,6 +98,11 @@ export interface RefreshPathOptions {
 export interface RefreshWaits {
   tierMs: number;
   coldMs: number;
+  /**
+   * Tests only: how long a running fetch is taken as live, so another request joins it instead of starting its own.
+   * Absent: 10 s (`STUCK_MS`), as in production.
+   */
+  stuckMs?: number;
 }
 
 /** The refused colo grants an isolate keeps (b6-22), whatever its number of Auth shards. */
@@ -155,12 +160,16 @@ function until(done: () => boolean, ms: number): Promise<void> {
 
 /** One fetch at a time per isolate; another request joins it by its published generation (`settled`), never its promise. */
 class Flight {
+  readonly #stuckMs: number;
   #gen = 0;
   #running: { gen: number; at: number } | null = null;
   settled = 0;
+  constructor(stuckMs: number) {
+    this.#stuckMs = stuckMs;
+  }
   run(job: () => Promise<unknown>): { gen: number; p: Promise<void> | null } {
     const r = this.#running;
-    if (r && Date.now() - r.at < STUCK_MS) return { gen: r.gen, p: null };
+    if (r && Date.now() - r.at < this.#stuckMs) return { gen: r.gen, p: null };
     const gen = ++this.#gen;
     this.#running = { gen, at: Date.now() };
     const p = job()
@@ -234,8 +243,8 @@ export class RefreshPath {
   #unknownKidAt = -Infinity;
   /** A page under a kid the isolate does not know: the next feed refresh fetches the key (§4.2). */
   #kidChanged = false;
-  readonly #keyFlight = new Flight();
-  readonly #feedFlight = new Flight();
+  readonly #keyFlight: Flight;
+  readonly #feedFlight: Flight;
   #slots = 0;
   readonly #q1: object[] = [];
   readonly #q2: object[] = [];
@@ -251,6 +260,9 @@ export class RefreshPath {
     this.#now = o.now ?? Date.now;
     this.#random = o.random ?? Math.random;
     this.#imports = new SigningKeyImports(o.project);
+    const stuckMs = o.waits?.stuckMs ?? STUCK_MS;
+    this.#keyFlight = new Flight(stuckMs);
+    this.#feedFlight = new Flight(stuckMs);
   }
 
   get #A() {

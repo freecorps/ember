@@ -103,8 +103,9 @@ async function simulate(o: Sim) {
     return { "x-ember-refresh": await fake.grant(tokens[i]!, { sid: `s${i}`, sub: `u${i}` }) };
   };
   const pick = rng(o.seed);
+  // Production's waits, on the faked timers and Date: the simulation measures how often they run out (§5's table).
   const paths: RefreshPath[] = Array.from({ length: o.isolates }, (_, i) =>
-    makePath(fake, clock, { cache: () => cache, instance: "auth", now: () => Date.now(), random: rng(o.seed * 1000 + i), hold: { ms: 10_000, jitterMs: 0 } }),
+    makePath(fake, clock, { cache: () => cache, instance: "auth", now: () => Date.now(), random: rng(o.seed * 1000 + i), hold: { ms: 10_000, jitterMs: 0 }, waits: "production" }),
   );
   const ctx = { waitUntil: () => undefined };
   const grants: Array<string | null> = tokens.map(() => null);

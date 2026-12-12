@@ -10,7 +10,7 @@ import type { AuthSigningKey } from "../../src/refresh/keys.ts";
 import { grantSubkeys, type GrantSubkeys } from "../../src/refresh/mint.ts";
 import { b64url, FILTER_BYTES, filterIndex, hashRowKey, PAGE_SIZE, pageOf, spillMacInput } from "../../src/refresh/wire.ts";
 import type { ColoCache } from "../../src/refresh/colo.ts";
-import { RefreshPath, type RefreshPathOptions, type RefreshStub } from "../../src/refresh/worker-path.ts";
+import { RefreshPath, type RefreshPathOptions, type RefreshStub, type RefreshWaits } from "../../src/refresh/worker-path.ts";
 
 export const PROJECT = "acme";
 export const ISSUER = "https://app.test";
@@ -233,12 +233,26 @@ export function tokenRequest(o: { token?: string | null; grant?: string | null; 
   return new Request(`${ISSUER}/api/auth/token`, { headers });
 }
 
-export function makePath(fake: FakeAuth, clock: Clock, over: Partial<RefreshPathOptions> = {}): RefreshPath {
+/**
+ * The tests' waits (`RefreshPathOptions.waits`, the default of `pathOptions`): a request waits on its fetch until it
+ * settles, and a running fetch is never taken as lost, so a test decides by what the fake DO serves, never by how fast
+ * a loaded machine answers (production's 250 ms, 500 ms and 10 s are wall-clock).
+ */
+export const SETTLED: RefreshWaits = { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1, stuckMs: 2 ** 31 - 1 };
+
+/**
+ * `pathOptions`' overrides: `waits` defaults to `SETTLED`; `"production"` leaves it unset, for a test that holds a fetch
+ * past production's real-time waits and asserts the fallback that follows.
+ */
+export type PathOver = Omit<Partial<RefreshPathOptions>, "waits"> & { waits?: RefreshWaits | "production" };
+
+export function makePath(fake: FakeAuth, clock: Clock, over: PathOver = {}): RefreshPath {
   return new RefreshPath(pathOptions(fake, clock, over));
 }
 
 /** The options `makePath` builds a path from. */
-export function pathOptions(fake: FakeAuth, clock: Clock, over: Partial<RefreshPathOptions> = {}): RefreshPathOptions {
+export function pathOptions(fake: FakeAuth, clock: Clock, over: PathOver = {}): RefreshPathOptions {
+  const { waits = SETTLED, ...rest } = over;
   return {
     project: PROJECT,
     basePath: "/api/auth",
@@ -249,8 +263,27 @@ export function pathOptions(fake: FakeAuth, clock: Clock, over: Partial<RefreshP
     now: () => clock.t,
     random: () => 0,
     turnFraction: () => 0.5,
-    ...over,
+    ...rest,
+    ...(waits === "production" ? {} : { waits }),
   };
+}
+
+/**
+ * How many macrotask turns (`setImmediate`) a test step may take before it fails: a bound in turns, never in time, a few
+ * orders of magnitude above the dozens a step takes, so a hang fails at once and names what it waited for.
+ */
+export const MAX_TURNS = 100_000;
+
+/**
+ * Resolves once `cond()` holds, looked at once per macrotask turn, running `step` (a fake-timer advance) between looks;
+ * throws after `MAX_TURNS` turns, naming `what`.
+ */
+export async function turnsUntil(cond: () => boolean, what: string, step?: () => Promise<unknown>): Promise<void> {
+  for (let i = 0; !cond(); i++) {
+    if (i === MAX_TURNS) throw new Error(`still waiting after ${MAX_TURNS} turns: ${what}`);
+    await new Promise((r) => setImmediate(r));
+    if (step && !cond()) await step();
+  }
 }
 
 /** `waitUntil` that keeps what it is handed, for a test to settle. */

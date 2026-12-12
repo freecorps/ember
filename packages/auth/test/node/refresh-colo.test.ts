@@ -135,6 +135,8 @@ describe("colo feed tier (§3.4)", () => {
 
   for (const mode of ["throws", "times out"] as const) {
     it(`a cache that ${mode} is a miss: against a failing DO, page reads and key fetches stay paced (b6-9)`, async () => {
+      // A cache that times out answers after colo.ts's own 250 ms bound (`bounded`), whatever the path's waits: its 300 ms
+      // timer and the bound's are set in one synchronous step, and timers fire in order of expiry even after a stall.
       const a = isolate();
       const g = await fake.grant(TOKEN);
       await refresh(a, tokenRequest({ grant: g }));

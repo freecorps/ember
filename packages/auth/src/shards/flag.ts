@@ -26,9 +26,10 @@ export interface TestShards {
   observeRpc?: RpcObserver;
   /**
    * Test knob: the Worker refresh paths' waits on a fetch (`RefreshPathOptions.waits`, #217 c4b), so a test drives them
-   * instead of its machine's load.
+   * instead of its machine's load; `stuckMs`, when set, how long a running fetch is taken as live (production: 10 s),
+   * at least 1 ms: at 0 or below every fetch would be taken as lost at once, so no request would ever join one.
    */
-  refreshWaits?: { tierMs: number; coldMs: number };
+  refreshWaits?: { tierMs: number; coldMs: number; stuckMs?: number };
 }
 
 export type RpcObserver = (shard: number, method: string) => void;
@@ -48,7 +49,7 @@ export interface ShardLayout {
   locationHint?: string;
   observeTransactions?: TransactionObserver;
   observeRpc?: RpcObserver;
-  refreshWaits?: { tierMs: number; coldMs: number };
+  refreshWaits?: { tierMs: number; coldMs: number; stuckMs?: number };
 }
 
 /**
@@ -63,13 +64,13 @@ export function shardLayoutOf(settings: object): ShardLayout | null {
   if (shards === 1) return null;
   if (typeof placeKey !== "string" || !placeKey) throw new Error("auth: testShards with shards > 1 needs placeKey (K_place, 32 bytes)");
   if (locationHint !== undefined && (typeof locationHint !== "string" || !locationHint)) throw new Error("auth: testShards.locationHint must be a Cloudflare location hint");
-  if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs } in ms");
+  if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs) && (refreshWaits?.stuckMs === undefined || (Number.isSafeInteger(refreshWaits.stuckMs) && refreshWaits.stuckMs > 0)))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs, stuckMs? > 0 } in ms");
   return {
     n: shards,
     placeKey,
     ...(locationHint ? { locationHint } : {}),
     ...(typeof observeTransactions === "function" ? { observeTransactions } : {}),
     ...(typeof observeRpc === "function" ? { observeRpc } : {}),
-    ...(refreshWaits ? { refreshWaits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs } } : {}),
+    ...(refreshWaits ? { refreshWaits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs, ...(refreshWaits.stuckMs !== undefined ? { stuckMs: refreshWaits.stuckMs } : {}) } } : {}),
   };
 }

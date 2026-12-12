@@ -490,8 +490,11 @@ export const SHARDS_REFRESH_RPCS: Array<[shard: number, method: string]> = [];
 export const SHARDS_REFRESH_REMOTES: Array<{ to: number; op: string; reset: string | null }> = [];
 /** Shards whose answer to a write that carries a token is lost after the write commits (review A m2). */
 export const SHARDS_REFRESH_LOSE = new Set<number>();
-/** The Worker's refresh paths wait on their fetches until those settle: a cold read never races the machine's load. */
-const SHARDS_REFRESH_WAITS = { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1 };
+/**
+ * The Worker's refresh paths wait on their fetches until those settle, and never take a running one as lost: a cold read
+ * never races the machine's load, and a slow feed read never makes a second one start.
+ */
+const SHARDS_REFRESH_WAITS = { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1, stuckMs: 2 ** 31 - 1 };
 const shardsRefreshFlag = {
   shards: 4,
   placeKey: SHARDS_REFRESH_PLACE_KEY,
