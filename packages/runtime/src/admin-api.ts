@@ -23,7 +23,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 34;
+export const ADMIN_API_LEVEL = 35;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -187,6 +187,10 @@ export const ADMIN_FEATURES = [
   // both layouts; the answer gains `derived` (per kind, the shards found), `underived` (the kinds whose claim the Auth
   // DO cannot know), and `failed`, `unresolved` and `lossy` when they apply (catalog §7.2, K19, W22, §15 row 40)
   "auth-revoke-derived",
+  // level 35 (#217 c5c): `POST auth/events/skip { userId, kind: "profile", appShard? }` skips a user's profile row that
+  // keeps failing on an app shard's inbox (only once reported in its `status().authInbox.stuckProfileSync`), at N Auth
+  // shards; without `appShard`, on every app shard the user's home sent its rows to (auth-sharding.md §5.2, §15 row 30)
+  "auth/events/skip",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -277,6 +281,7 @@ export interface AdminShardRpc {
   reactivity(shard: string): Promise<ReactivityReport>;
   profileQuery(shard: string, key: string): Promise<ProfileResult | null>;
   importBegin(shard: string, o: { foreignIds?: ForeignIds; tables: string[] }): Promise<ImportOutcome<{ converted: string[] }>>;
+  authInboxSkip(shard: string, userId: string): Promise<{ skipped: number } | { notStuck: true }>;
   importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<ImportOutcome<ImportBatchResult & { deleted: number }>>;
   importFiles(shard: string, rows: ImportFileRow[]): Promise<ImportOutcome<{ written: number }>>;
   importFinish(shard: string): Promise<ImportOutcome<ImportFinishResult>>;
@@ -1310,6 +1315,36 @@ async function revokeSocketsEndpoint(request: Request, deps: AdminDeps): Promise
   return deps.json({ ok: true, value: { sockets, shards: unique.length, ...(failed.length ? { failed } : {}) } });
 }
 
+/**
+ * `POST auth/events/skip { userId, kind, appShard? }` (#217 c5c, §5.2): the last resort for a subscriber that keeps
+ * throwing. Only `kind: "profile"` (session events are #235's, D-89). Each app shard skips only a user it reports stuck.
+ */
+async function eventsSkipEndpoint(request: Request, deps: AdminDeps): Promise<Response> {
+  if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
+  const b = await jsonBody(request);
+  if (!b || typeof b.userId !== "string" || !b.userId || (b.appShard !== undefined && typeof b.appShard !== "string")) return deps.error(400, "bad_request", 'body must be { userId, kind: "profile", appShard? }');
+  if (b.kind !== "profile") return deps.error(400, "bad_kind", `kind ${JSON.stringify(b.kind)}: only "profile" (session events come with #235)`);
+  const sync = deps.config.auth?.appSync;
+  if (!sync) return deps.error(404, "no_app_sync", "profile rows reach an app shard's inbox only with N Auth shards: nothing to skip");
+  if (b.appShard !== undefined && !deps.validShard(b.appShard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.appShard)}`);
+  const userId = b.userId;
+  let shards: string[];
+  try {
+    shards = b.appShard !== undefined ? [b.appShard] : await sync.targets(deps.env, userId);
+  } catch (e) {
+    return deps.error(502, "unreachable", `the user's Auth shard did not answer its targets: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const results: Array<{ shard: string; skipped?: number; notStuck?: true; error?: string }> = [];
+  for (const shard of shards) {
+    try {
+      results.push({ shard, ...(await deps.stub(shard).authInboxSkip(shard, userId)) });
+    } catch (e) {
+      results.push({ shard, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  return deps.json({ ok: true, value: { userId, kind: "profile", shards: results } });
+}
+
 /** `POST auth/revoke`'s catalog lookups (catalog §7.2): the layout this Worker knows, read as `GET shards` reads it. */
 function revokeCatalog(deps: AdminDeps): RevokeCatalog {
   const layout = dirLayoutOf(deps.env);
@@ -1586,6 +1621,7 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
   if (p === "/api/_ember/keys/rotate-emergency") return rotateEmergencyEndpoint(request, deps);
   if (!p.startsWith("/api/_ember/auth/")) return null;
   if (p === "/api/_ember/auth/revoke-sockets") return revokeSocketsEndpoint(request, deps);
+  if (p === "/api/_ember/auth/events/skip") return eventsSkipEndpoint(request, deps);
   if (p === "/api/_ember/auth/status") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     const auth = deps.config.auth;

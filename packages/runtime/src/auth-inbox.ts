@@ -1,0 +1,163 @@
+// Profile sync on an app shard at N Auth shards (docs/design/auth-sharding.md §5.2, §15 rows 26, 29, 31, #217 c5c): the
+// per-user inbox, never parked. Pure SQL over the shard's driver (no Cloudflare API): `shard.ts` runs it, and the Node
+// walk runs it over `node:sqlite`.
+//
+// - **Record** (`inboxRecord`): a delivery from Auth shard `source` is written here in a transaction that runs no app
+//   code, and acknowledged with the highest `pseq` recorded from that source (`_ember_auth_inbox_hw`, which moves only
+//   with the insert): a re-send at or below it is a duplicate. The pair's queue never waits on app code.
+// - **Apply** (`inboxPick`, `inboxApplied`): per user, the newest `uver` present, under `_ember_auth_sync`'s check in
+//   the app mutation's own transaction: a row not newer than the last applied one is dropped (a delete leaves a
+//   tombstone with its `uver`, kept 30 days), so an older row never overwrites a newer one and a late row never
+//   re-creates a deleted user. Profile sync never waits for a gap: `uver` has gaps by design.
+// - **A late row** (its commit on the home more than 7 days ago, when a tombstone it should meet may be gone) is not
+//   applied as it came: the user's home answers its current state (`inboxReconciled`), applied under the same check.
+// - **A failing subscriber** backs off that user only (`inboxFailed`); after 10 failures the user's newest row is
+//   reported (`inboxStuck`) until it succeeds, a newer row supersedes it, or an operator skips it (`inboxSkip`).
+
+import type { SqlDriver } from "@freecorps/ember-server";
+
+type Sql = Pick<SqlDriver, "exec">;
+
+/** What a profile row carries: `internal.users.sync`'s arguments, plus its `uver` and its commit time on the home. */
+export interface SyncRowArgs {
+  event: "create" | "update" | "delete";
+  user: Record<string, unknown> & { id: string };
+  key: string;
+  uver: number;
+  at: number;
+}
+/** One row of a delivery: its source's outbox sequence, the mutation it runs, its arguments. */
+export interface InboxDelivery {
+  pseq: number;
+  fn: string;
+  args: SyncRowArgs;
+}
+/** An inbox row, as `inboxPick` answers it. */
+export interface InboxRow extends InboxDelivery {
+  source: number;
+  attempts: number;
+}
+
+/** §5.2: a row committed longer ago than this is reconciled through its home. */
+export const LATE_MS = 7 * 86_400_000;
+/** §15 row 26: a delete tombstone (and a recorded skip) is kept this long. */
+export const SYNC_TOMBSTONE_MS = 30 * 86_400_000;
+/** §5.2: a user's newest row is reported after this many failures. */
+export const STUCK_AFTER = 10;
+
+export const INBOX_DDL = [
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_inbox" ("source" INTEGER NOT NULL, "pseq" INTEGER NOT NULL, "userId" TEXT NOT NULL, "uver" INTEGER NOT NULL, "fn" TEXT NOT NULL, "args" TEXT NOT NULL, "attempts" INTEGER NOT NULL DEFAULT 0, "next_at" INTEGER NOT NULL DEFAULT 0, "failing_since" INTEGER, "error" TEXT, PRIMARY KEY ("source", "pseq")) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS "_ember_auth_inbox_user" ON "_ember_auth_inbox" ("userId", "uver")`,
+  `CREATE INDEX IF NOT EXISTS "_ember_auth_inbox_due" ON "_ember_auth_inbox" ("next_at")`,
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_inbox_hw" ("source" INTEGER PRIMARY KEY, "pseq" INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_sync" ("userId" TEXT PRIMARY KEY, "uver" INTEGER NOT NULL, "deleted" INTEGER NOT NULL, "at" INTEGER NOT NULL) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS "_ember_auth_sync_deleted" ON "_ember_auth_sync" ("at") WHERE "deleted" = 1`,
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_skips" ("userId" TEXT NOT NULL, "kind" TEXT NOT NULL, "uver" INTEGER NOT NULL, "at" INTEGER NOT NULL, "error" TEXT)`,
+];
+
+/** Records a delivery from `source` (in the caller's transaction) and answers the acknowledgement: the source's mark. */
+export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelivery[]): number {
+  let mark = Number(sql.exec(`SELECT "pseq" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source).rows[0]?.pseq ?? 0);
+  for (const r of rows) {
+    if (r.pseq <= mark) continue;
+    sql.exec(`INSERT INTO "_ember_auth_inbox" ("source", "pseq", "userId", "uver", "fn", "args") VALUES (?, ?, ?, ?, ?, ?)`, source, r.pseq, r.args.user.id, r.args.uver, r.fn, JSON.stringify(r.args));
+    mark = r.pseq;
+  }
+  sql.exec(`INSERT INTO "_ember_auth_inbox_hw" ("source", "pseq") VALUES (?, ?) ON CONFLICT ("source") DO UPDATE SET "pseq" = MAX("pseq", excluded."pseq")`, source, mark);
+  return mark;
+}
+
+/** The marks per source (what an audit after a restore sends). */
+export function inboxMarks(sql: Sql): Record<number, number> {
+  return Object.fromEntries(sql.exec(`SELECT "source", "pseq" FROM "_ember_auth_inbox_hw"`).rows.map((r) => [Number(r.source), Number(r.pseq)]));
+}
+
+/** When a user's rows are next due, or null when the inbox is empty. */
+export function inboxNextAt(sql: Sql): number | null {
+  const m = sql.exec(`SELECT MIN("next_at") AS m FROM "_ember_auth_inbox"`).rows[0]?.m;
+  return m === null || m === undefined ? null : Number(m);
+}
+
+/** Users with a row due now, at most `limit`. */
+export function inboxDueUsers(sql: Sql, now: number, limit: number): string[] {
+  return sql.exec(`SELECT DISTINCT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ? LIMIT ?`, now, limit).rows.map((r) => String(r.userId));
+}
+
+const rowOf = (r: Record<string, unknown>): InboxRow => ({ source: Number(r.source), pseq: Number(r.pseq), fn: String(r.fn), args: JSON.parse(String(r.args)) as SyncRowArgs, attempts: Number(r.attempts) });
+
+/**
+ * The user's row to apply now (in a transaction): rows not newer than the last applied one are dropped first, then the
+ * newest left is answered, `late` when it committed on its home more than `LATE_MS` ago.
+ */
+export function inboxPick(sql: Sql, userId: string, now: number): { row: InboxRow; late: boolean } | null {
+  sql.exec(`DELETE FROM "_ember_auth_inbox" WHERE "userId" = ? AND "uver" <= (SELECT "uver" FROM "_ember_auth_sync" WHERE "userId" = ?)`, userId, userId);
+  const r = sql.exec(`SELECT * FROM "_ember_auth_inbox" WHERE "userId" = ? ORDER BY "uver" DESC, "pseq" DESC LIMIT 1`, userId).rows[0];
+  if (!r) return null;
+  const row = rowOf(r);
+  return { row, late: now - row.args.at > LATE_MS };
+}
+
+/**
+ * The applied row's `uver` (a tombstone for a delete), in the app mutation's transaction; older rows go. A tombstone is
+ * dated from the delete's commit on its home (`at`), not from here: it then expires with the home's own meta tombstone
+ * (30 days, `refs.ts`), never after it, so an id the operator re-imports once the home forgot it (its `uver` starting
+ * over) is not held back by this shard's older tombstone. A live row's date is only informative.
+ */
+export function inboxApplied(sql: Sql, row: InboxRow, now: number): void {
+  const deleted = row.args.event === "delete";
+  sql.exec(
+    `INSERT INTO "_ember_auth_sync" ("userId", "uver", "deleted", "at") VALUES (?, ?, ?, ?) ON CONFLICT ("userId") DO UPDATE SET "uver" = excluded."uver", "deleted" = excluded."deleted", "at" = excluded."at" WHERE excluded."uver" > "uver"`,
+    row.args.user.id, row.args.uver, deleted ? 1 : 0, deleted ? Math.min(row.args.at, now) : now,
+  );
+  sql.exec(`DELETE FROM "_ember_auth_inbox" WHERE "userId" = ? AND "uver" <= ?`, row.args.user.id, row.args.uver);
+}
+
+/**
+ * The home's answer for a late row replaces it (same key): the user's current row with its `uver`, or its delete. A
+ * delete whose meta tombstone is gone too (no `uver`) takes the late row's: an ordinary tombstone, kept 30 days, and a
+ * later row (an operator's re-import, numbered past the delete) still applies. The answer is current, so not late.
+ */
+export function inboxReconciled(sql: Sql, row: InboxRow, answer: { user: Record<string, unknown> & { id: string }; uver: number } | { deleted: true; uver: number | null }, now: number): void {
+  const id = row.args.user.id;
+  const known = sql.exec(`SELECT 1 AS x FROM "_ember_auth_sync" WHERE "userId" = ?`, id).rows.length > 0;
+  const args: SyncRowArgs =
+    "deleted" in answer
+      ? { event: "delete", user: { id }, key: `${row.args.key}:reconciled`, uver: answer.uver ?? row.args.uver, at: now }
+      : { event: known ? "update" : "create", user: answer.user, key: `${row.args.key}:reconciled`, uver: answer.uver, at: now };
+  sql.exec(`UPDATE "_ember_auth_inbox" SET "uver" = ?, "args" = ? WHERE "source" = ? AND "pseq" = ?`, args.uver, JSON.stringify(args), row.source, row.pseq);
+}
+
+/** A failed attempt: that user's rows back off; answers the newest row's attempts (`STUCK_AFTER`: report it). */
+export function inboxFailed(sql: Sql, row: InboxRow, error: string, now: number, delay: (attempts: number) => number, count = true): number {
+  const attempts = row.attempts + (count ? 1 : 0);
+  sql.exec(`UPDATE "_ember_auth_inbox" SET "attempts" = ?, "failing_since" = COALESCE("failing_since", ?), "error" = ? WHERE "source" = ? AND "pseq" = ?`, attempts, now, error.slice(0, 500), row.source, row.pseq);
+  sql.exec(`UPDATE "_ember_auth_inbox" SET "next_at" = ? WHERE "userId" = ?`, now + delay(Math.max(1, attempts)), row.args.user.id);
+  return attempts;
+}
+
+/** §5.2 `stuckProfileSync`: users whose newest row has failed `STUCK_AFTER` times or more. */
+export function inboxStuck(sql: Sql): Array<{ userId: string; uver: number; attempts: number; since: number | null; error: string | null }> {
+  return sql
+    .exec(`SELECT i."userId", i."uver", i."attempts", i."failing_since", i."error" FROM "_ember_auth_inbox" i WHERE i."attempts" >= ? AND NOT EXISTS (SELECT 1 FROM "_ember_auth_inbox" j WHERE j."userId" = i."userId" AND (j."uver" > i."uver" OR (j."uver" = i."uver" AND j."pseq" > i."pseq"))) ORDER BY i."userId"`, STUCK_AFTER)
+    .rows.map((r) => ({ userId: String(r.userId), uver: Number(r.uver), attempts: Number(r.attempts), since: r.failing_since === null ? null : Number(r.failing_since), error: r.error === null ? null : String(r.error) }));
+}
+
+/**
+ * `ember auth events skip <userId> --kind profile` (§5.2): only a user reported stuck. Its newest row is marked applied
+ * without running the app's mutation (the app keeps its older state until the next row), and the skip is recorded.
+ */
+export function inboxSkip(sql: Sql, userId: string, now: number): { skipped: number } | { notStuck: true } {
+  const stuck = inboxStuck(sql).find((s) => s.userId === userId);
+  if (!stuck) return { notStuck: true };
+  const r = sql.exec(`SELECT * FROM "_ember_auth_inbox" WHERE "userId" = ? ORDER BY "uver" DESC, "pseq" DESC LIMIT 1`, userId).rows[0]!;
+  const row = rowOf(r);
+  sql.exec(`INSERT INTO "_ember_auth_skips" ("userId", "kind", "uver", "at", "error") VALUES (?, 'profile', ?, ?, ?)`, userId, row.args.uver, now, stuck.error);
+  inboxApplied(sql, row, now);
+  return { skipped: row.args.uver };
+}
+
+/** The retention: delete tombstones and recorded skips after 30 days. */
+export function inboxPrune(sql: Sql, now: number): void {
+  sql.exec(`DELETE FROM "_ember_auth_sync" WHERE "deleted" = 1 AND "at" < ?`, now - SYNC_TOMBSTONE_MS);
+  sql.exec(`DELETE FROM "_ember_auth_skips" WHERE "at" < ?`, now - SYNC_TOMBSTONE_MS);
+}
