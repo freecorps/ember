@@ -368,10 +368,12 @@ describe("c5a2: the registration in flight (§6.3 step 2)", () => {
       expect(armedAt).toBe(at + REGISTRATION_MS);
       await w.c.restart(O);
       expect(fieldsOnO(w)).toHaveLength(1);
-      w.c.clock.skew[O] = at + REGISTRATION_MS - 1000 - Date.now();
+      // O's clock frozen at each instant, so no pause of the runner moves it (review A m2 on #392): kept at the 60 s
+      // mark exactly, gone 1 ms after it.
+      w.c.clock.at[O] = at + REGISTRATION_MS;
       await alarmOf(w.c, O);
       expect(fieldsOnO(w)).toHaveLength(1);
-      w.c.clock.skew[O] = at + REGISTRATION_MS + 1000 - Date.now();
+      w.c.clock.at[O] = at + REGISTRATION_MS + 1;
       await alarmOf(w.c, O);
       expect(fieldsOnO(w)).toEqual([]);
     });
@@ -458,10 +460,11 @@ describe("c5a2: the meta tombstone (D-c18)", () => {
       expect(Number(stamp)).toBeLessThanOrEqual(t1);
       const ask = () => w.c.shards[H]!.refs.refAdd({ userId: w.invitee.id, o: O, v: 50 });
       expect(await ask()).toEqual({ deleted: true });
-      w.c.clock.skew[H] = Number(stamp) + META_TOMBSTONE_MS - 60_000 - Date.now();
+      // H's clock frozen at each instant (no runner pause moves it): kept at the 30-day mark exactly, gone 1 ms after.
+      w.c.clock.at[H] = Number(stamp) + META_TOMBSTONE_MS;
       await alarmOf(w.c, H);
       expect(meta(w)).toMatchObject({ deleted: 1 });
-      w.c.clock.skew[H] = Number(stamp) + META_TOMBSTONE_MS + 60_000 - Date.now();
+      w.c.clock.at[H] = Number(stamp) + META_TOMBSTONE_MS + 1;
       await alarmOf(w.c, H);
       expect(meta(w)).toBeUndefined();
       expect(await ask()).toEqual({ deleted: true });

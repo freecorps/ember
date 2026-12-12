@@ -8,7 +8,8 @@
  * - **A crash** drops the shard's memory (its requests in flight, their scopes) and keeps its SQLite: every call into
  *   it throws until `restart`, which builds a new Better Auth and directory over the same database.
  * - **The clock** is real time plus `clock.skew` (per shard), so the directory's deadlines run on real timers while a
- *   test moves past the 30 s and 10 min marks at once.
+ *   test moves past the 30 s and 10 min marks at once; or, per shard, a fixed instant (`clock.at`) a test moves itself,
+ *   for a boundary no runner pause may cross (review A m2 on #392).
  * - **U1 and U2** (§5.3) are read from every shard's tables by `invariants()`; `step` hooks run them after every RPC
  *   the transport delivers and every request that ends.
  */
@@ -204,7 +205,8 @@ export interface Cluster {
   n: number;
   shards: Shard[];
   keys: KeySpec[];
-  clock: { skew: number[] };
+  /** Per shard: real time plus `skew`, or exactly `at[i]` when set (a frozen clock the test moves). */
+  clock: { skew: number[]; at: Array<number | undefined> };
   /** Decides each call's fault (none: delivered as is). */
   fault: (c: Call) => Fault | undefined;
   /** Holds a call before its delivery until the promise it returns settles (an interleaving, no timing). */
@@ -278,7 +280,7 @@ export async function cluster(
     n,
     shards: [],
     keys: [],
-    clock: { skew: Array.from({ length: n }, () => 0) },
+    clock: { skew: Array.from({ length: n }, () => 0), at: Array.from({ length: n }, () => undefined) },
     fault: () => undefined,
     hold: () => undefined,
     after: () => undefined,
@@ -348,7 +350,7 @@ export async function cluster(
     },
     invariants: () => invariants(c),
     entry: async (kind, key) => c.shards[await c.dirOf(kind, key)]!.store.peek(`SELECT * FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key)[0],
-    now: (i) => Date.now() + c.clock.skew[i]!,
+    now: (i) => c.clock.at[i] ?? Date.now() + c.clock.skew[i]!,
   };
   const step = () => {
     if (o.checkEveryStep !== false) c.invariants();
