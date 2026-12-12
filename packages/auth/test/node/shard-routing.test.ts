@@ -234,12 +234,16 @@ describe("the testShards flag", () => {
     expect(shardLayoutOf({ project: "acme" })).toBeNull();
     expect(shardLayoutOf(withTestShards({ project: "acme" }, { shards: 1 }))).toBeNull();
     expect(shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, locationHint: "weur" }))).toEqual({ n: 4, placeKey: KEY_HEX, locationHint: "weur" });
+    // The refresh waits, `stuckMs` included when set (#330).
+    expect(shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2 } }))?.refreshWaits).toEqual({ tierMs: 1, coldMs: 2 });
+    expect(shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs: 3 } }))?.refreshWaits).toEqual({ tierMs: 1, coldMs: 2, stuckMs: 3 });
   });
 
   it("refuses a malformed flag", () => {
     expect(() => shardLayoutOf(withTestShards({}, { shards: 3, placeKey: KEY_HEX }))).toThrow(/power of two/);
     expect(() => shardLayoutOf(withTestShards({}, { shards: 128, placeKey: KEY_HEX }))).toThrow(/power of two/);
     expect(() => shardLayoutOf(withTestShards({}, { shards: 4 }))).toThrow(/placeKey/);
+    expect(() => shardLayoutOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs: 0.5 } }))).toThrow(/refreshWaits/);
   });
 
   it("cannot come from a public option or a string key", () => {
