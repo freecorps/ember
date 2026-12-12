@@ -370,7 +370,7 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
     ]);
   });
 
-  it("renamed tables and columns (modelName, fields): the bodies at N = 1 and N = 2 are equal, and the list on H reads nothing remote (its join from the mirror's rows)", async () => {
+  it("renamed tables and columns (modelName, fields): the bodies at N = 1, N = 2 and N = 4 are equal, and the list on H reads nothing remote (its join from the mirror's rows)", async () => {
     const flow = async (c: Cluster, at: (k: number) => number) => {
       vi.setSystemTime((clock = start));
       const [W, U] = [await signUp(c, at(0), "w"), await signUp(c, at(1), "u")];
@@ -395,25 +395,32 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
     expect(one).toEqual({ list: ["A:pro"], teams: ["t"], remote: 0 });
     expect(two).toEqual(one);
     expect(c.shards[1]!.store.peek(`SELECT json_extract("member", '$.member_role') AS r, json_extract("org", '$.title') AS t FROM "_ember_auth_memberships"`)).toEqual([{ r: "admin", t: "A" }]);
+    // At N = 4, W (O) on 2 and U (H) on 3: neither on shard 0.
+    const c4 = await cluster(4, { router: {}, config: renamed() });
+    expect(await flow(c4, (k) => [2, 3][k]!)).toEqual(one);
+    expect(c4.shards[3]!.store.peek(`SELECT json_extract("member", '$.member_role') AS r, json_extract("org", '$.title') AS t FROM "_ember_auth_memberships"`)).toEqual([{ r: "admin", t: "A" }]);
   });
 
-  it("renamed columns (Gitar r4900764770): an AND clause and a sort on a renamed column are answered from the mirror, on H and through one read of H", async () => {
-    const c = await cluster(2, { router: {}, config: renamed() });
-    const [W, U] = [await signUp(c, 0, "w"), await signUp(c, 1, "u")];
-    const A = (await ok(post(c, 0, "/organization/create", { name: "A", slug: "a" }, W))) as { id: string };
+  it.each([2, 4])("renamed columns (Gitar r4900764770), N = %i: an AND clause, a sort and a limit on a renamed column are answered from the mirror, on H and through one read of H from every other shard", async (n) => {
+    const c = await cluster(n, { router: {}, config: renamed() });
+    // O and H: 0 and 1 at N = 2; 2 and 3 at N = 4.
+    const [o, h] = n === 2 ? [0, 1] : [2, 3];
+    const [W, U] = [await signUp(c, o, "w"), await signUp(c, h, "u")];
+    const A = (await ok(post(c, o, "/organization/create", { name: "A", slug: "a" }, W))) as { id: string };
     tick();
-    const C = (await ok(post(c, 1, "/organization/create", { name: "C", slug: "c" }, U))) as { id: string };
+    const C = (await ok(post(c, h, "/organization/create", { name: "C", slug: "c" }, U))) as { id: string };
     tick();
-    await c.call(0, "addMember", { body: { userId: U.id, organizationId: A.id, role: "admin" } });
+    await c.call(o, "addMember", { body: { userId: U.id, organizationId: A.id, role: "admin" } });
     await c.alarms({ all: true, rounds: 2 });
-    const read = async (at: number, where: Array<Record<string, unknown>>, direction: "asc" | "desc") => {
+    const read = async (at: number, where: Array<Record<string, unknown>>, direction: "asc" | "desc", limit?: number) => {
       const ctx = await c.shards[at]!.auth.$context;
-      const run = () => ctx.adapter.findMany<{ organizationId: string }>({ model: "member", where: [{ field: "userId", value: U.id }, ...where] as never, sortBy: { field: "role", direction } });
+      const run = () => ctx.adapter.findMany<{ organizationId: string }>({ model: "member", where: [{ field: "userId", value: U.id }, ...where] as never, sortBy: { field: "role", direction }, ...(limit ? { limit } : {}) });
       const out = (await c.shards[at]!.router!.inRequest(run)) as { value?: Array<{ organizationId: string }>; error?: unknown };
       return out.value ? out.value.map((r) => (r.organizationId === A.id ? "A" : r.organizationId === C.id ? "C" : "?")) : String(out.error);
     };
-    for (const at of [1, 0]) {
+    for (const at of [h, ...c.shards.keys()].filter((k, i, all) => all.indexOf(k) === i)) {
       expect(await read(at, [], "asc")).toEqual(["A", "C"]);
+      expect(await read(at, [], "desc", 1)).toEqual(["C"]);
       expect(await read(at, [], "desc")).toEqual(["C", "A"]);
       expect(await read(at, [{ field: "role", value: "admin" }], "asc")).toEqual(["A"]);
       expect(await read(at, [{ field: "role", operator: "ne", value: "admin" }], "asc")).toEqual(["C"]);
