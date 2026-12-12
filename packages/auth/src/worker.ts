@@ -813,7 +813,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           prune: (now) => this.#ref().prune(now),
           nextPrune: () => this.#ref().nextPrune(),
           // §6.4 (#217 c5b1): a request's membership changes reach their users' homes before it answers.
-          flushTargets: (since) => this.#mir().flushTargets(since),
+          flushTargets: (own) => this.#mir().flushTargets(own),
         });
         this.#mirror = createMirror({ sql: ctx.storage.sql, options: this.options });
         this.#refs = createRefs({
