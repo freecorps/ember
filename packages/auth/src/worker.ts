@@ -717,6 +717,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
                 registered: (userId) => this.#ref().registered(userId),
                 registerHere: (userId) => this.#ref().registerHere(userId),
                 copied: (ids) => this.#ref().copied(ids),
+                referencing: (u) => this.#ref().referencing(u),
               },
               // §6.4 (#217 c5b1): the membership mirror answers `member` and `teamMember where userId`.
               mirror: { rows: (kind, userId) => this.#mir().rows(kind, userId) },
@@ -766,6 +767,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // `#ref()` throws until the refs exist (they do before any request: both are built in this constructor), so a
           // delete can never skip its stamp: the adapter asks before it deletes, and the delete fails closed (Mira r4898984246).
           ...(placement ? { afterDelete: (t: string) => this.#ref().afterDelete(t) } : {}),
+          // §6.4 (#217 c5b1): the queue rows a request's own writes append, which its flush sends.
+          ...(placement ? { ownWrites: <R>(fn: () => R) => (this.#directory ? this.#directory.own(fn) : fn()) } : {}),
         }),
         password,
         ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env }) } : {}),
@@ -806,13 +809,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // The re-run (#217 c3b): a key a transaction writes without a grant is its need; no RPC inside a transaction.
           ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
           // §6.2 (#217 c5a1): the references' queue kinds and their retention.
-          apply: (msg) => this.#ref().apply(msg) || this.#mir().apply(msg),
+          apply: (msg) => this.#ref().apply(msg) || (this.#mirror?.apply(msg) ?? false),
           prune: (now) => this.#ref().prune(now),
           nextPrune: () => this.#ref().nextPrune(),
           // §6.4 (#217 c5b1): a request's membership changes reach their users' homes before it answers.
           flushTargets: (since) => this.#mir().flushTargets(since),
         });
-        this.#mirror = createMirror({ sql: ctx.storage.sql, specs: tableSpecs(this.options) });
+        this.#mirror = createMirror({ sql: ctx.storage.sql, options: this.options });
         this.#refs = createRefs({
           n: layout.n,
           self,
@@ -1558,7 +1561,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const route = path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") || "/" : null;
         const keys = await this.#bodyKeys(request, route);
         return this.#routed(
-          () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts)),
+          () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts), true),
           // A partial commit's answer keeps the reset the refresh path set (#217 c4b, review A m2: its writes committed).
           (f, r) => withReset(Response.json({ code: f.name, message: f.message }, { status: 500 }), r?.headers.get(RESET_HEADER)),
           // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
@@ -2225,7 +2228,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             headers: asHeaders(input.headers ?? []),
           });
         const path = (fn as { path?: unknown }).path;
-        const value = this.#directory ? await this.#directory.inRequest(typeof path === "string" ? bodyKeys(path, input.body, this.#usernameNormalization) : [], call) : await call();
+        const value = this.#directory ? await this.#directory.inRequest(typeof path === "string" ? bodyKeys(path, input.body, this.#usernameNormalization) : [], call, true) : await call();
         // Over RPC: plain data only (a Response, should an endpoint answer one, is read as JSON).
         return { ok: true, value: value instanceof Response ? await value.json().catch(() => null) : value };
       } catch (e) {

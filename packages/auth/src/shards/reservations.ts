@@ -62,10 +62,11 @@ export interface DirectoryHost {
   prune?(now: number): void;
   nextPrune?(): number | null;
   /**
-   * The pairs to send at once when a request ends, given the queue's sequence at its start (#217 c5b1: the membership
-   * mirror's changes, `mirror.ts`), after its writes committed and the alarm is armed for them.
+   * The pairs to send at once when a request ends, each with the last row to see acknowledged, given the queue's
+   * sequence ranges its own statements appended (#217 c5b1: the membership mirror's changes, `mirror.ts`), after its
+   * writes committed and the alarm is armed for them.
    */
-  flushTargets?(since: number): number[];
+  flushTargets?(own: ReadonlyArray<readonly [number, number]>): Map<number, number>;
 }
 
 /** §4.2: a remote call has a 2 s deadline. §5.2 step 5: two retries with a new id, after 200 and 800 ms. */
@@ -145,6 +146,8 @@ interface Scope {
    * another shard opens (a third home's 2 s there would spend its caller's deadline).
    */
   flush: boolean;
+  /** The queue's sequence ranges `(after, upTo]` its own statements appended (`own`): what its flush sends. */
+  own: Array<[number, number]>;
 }
 
 export type Directory = ReturnType<typeof createDirectory>;
@@ -225,13 +228,28 @@ export function createDirectory(h: DirectoryHost) {
     if (due.length) await h.arm(Math.min(...due));
     // §6.4's send before the answer: outside any transaction, each pair bounded by the deadline; a pair that fails
     // backs off and stays armed (the alarm sends it), and the request still answers.
-    const targets = s.flush ? (h.flushTargets?.(s.queued) ?? []) : [];
-    if (targets.length) await drain(targets).catch((e) => console.warn(`ember: auth flush from shard ${self} failed: ${e instanceof Error ? e.message : String(e)}`));
+    if (s.flush && s.own.length) await flush(h.flushTargets?.(s.own) ?? new Map());
   }
 
-  /** The queues' delivery pass (the alarm's, or a request's flush of `targets`). */
-  const drain = (targets?: readonly number[]) =>
-    drainQueues({ sql, tx: (fn) => h.tx(fn), now: h.now, send: (t, batch) => within(h.stub(t).deliver({ source: self, batch }), DEADLINE_MS), ...(targets ? { targets } : {}) });
+  /**
+   * §6.4's send before the answer: each pair, in batches, until its row `last` is acknowledged, a send fails (the pair
+   * backs off, the alarm sends it) or the deadline passes, all pairs at once; whatever happens, the request answers.
+   */
+  async function flush(targets: Map<number, number>): Promise<void> {
+    const until = Date.now() + DEADLINE_MS;
+    const head = (t: number) => Number(sql.exec(`SELECT MIN("seq") AS "s" FROM "${QUEUE_TABLE}" WHERE "target" = ?`, t).toArray()[0]?.s ?? Infinity);
+    await Promise.all(
+      [...targets].map(async ([t, last]) => {
+        for (let sent = -1, at = head(t); at <= last && at !== sent && Date.now() < until; sent = at, at = head(t)) {
+          await drain([t], until - Date.now()).catch((e) => console.warn(`ember: auth flush from shard ${self} failed: ${e instanceof Error ? e.message : String(e)}`));
+        }
+      }),
+    );
+  }
+
+  /** The queues' delivery pass (the alarm's, or a request's flush of `targets` within `ms`). */
+  const drain = (targets?: readonly number[], ms = DEADLINE_MS) =>
+    drainQueues({ sql, tx: (fn) => h.tx(fn), now: h.now, send: (t, batch) => within(h.stub(t).deliver({ source: self, batch }), ms), ...(targets ? { targets } : {}) });
 
   /** The holder's answer (local when this shard is the holder). */
   const ask = (home: number, m: { kind: string; key: string; r: string }): Promise<QueryAnswer> => {
@@ -245,10 +263,11 @@ export function createDirectory(h: DirectoryHost) {
     /**
      * Runs `fn` (one request) in a reservation scope: the remote keys of `wanted` are reserved first, outside any
      * transaction; when `fn` ends, by an answer or a throw, every grant no commit used is fenced and cancelled, and
-     * (`flush`, a request's own scope) the membership mirror's pairs it queued to are sent.
+     * (`flush`: only a request's own scope opts in, the HTTP request or the API call) the membership mirror's pairs it
+     * queued to are sent. A scope of its own (a write served for another shard, an import) never flushes.
      */
-    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>, flush = true): Promise<R> {
-      const s: Scope = { sent: new Map(), got: new Map(), disputes: [], pending: new Set(), queued: queueSeq(), flush };
+    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>, flush = false): Promise<R> {
+      const s: Scope = { sent: new Map(), got: new Map(), disputes: [], pending: new Set(), queued: queueSeq(), flush, own: [] };
       try {
         // A few workers over the list: each reserve's deadline starts when it is sent, not when the request began. Every
         // worker is done before the request runs or ends: a failed one does not leave the others recording grants
@@ -280,7 +299,7 @@ export function createDirectory(h: DirectoryHost) {
      */
     async withKeys<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>): Promise<R> {
       const s = scope.getStore();
-      if (!s) return this.inRequest(wanted, fn, false);
+      if (!s) return this.inRequest(wanted, fn);
       for (const w of wanted) {
         const k = kk(w.kind, w.key);
         if (s.got.has(k) || s.pending.has(k)) continue;
@@ -300,8 +319,23 @@ export function createDirectory(h: DirectoryHost) {
      * Runs `fn` in the running request's reservation scope, or in one of its own (#217 c3b): the grants a transaction's
      * needs reserve must outlive each need, up to the run that commits (a rollback for a re-run is not an abort, RB4).
      */
+    /**
+     * Runs one write statement of the adapter's: the queue rows its triggers append are the running request's own, for
+     * its flush (#217 c5b1). Synchronous, so no other request's row falls in the range.
+     */
+    own<R>(fn: () => R): R {
+      const s = scope.getStore();
+      if (!s?.flush) return fn();
+      const before = queueSeq();
+      try {
+        return fn();
+      } finally {
+        const after = queueSeq();
+        if (after > before) s.own.push([before, after]);
+      }
+    },
     scoped<R>(fn: () => Promise<R>): Promise<R> {
-      return scope.getStore() ? fn() : this.inRequest([], fn, false);
+      return scope.getStore() ? fn() : this.inRequest([], fn);
     },
     reserved(kind: string, key: string): boolean {
       return scope.getStore()?.got.has(kk(kind, key)) ?? false;

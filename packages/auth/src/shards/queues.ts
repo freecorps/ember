@@ -59,7 +59,7 @@ export function nextQueueDue(sql: SqlLike): number | null {
  * One delivery pass: every pair whose head is due sends up to a batch, in order, all pairs at once. `send` answers
  * the highest sequence number the target applied (its acknowledgement); the rows up to it are deleted. A failure
  * leaves the pair's rows in place and backs its head off. Answers when the next delivery is due. `targets`: only those
- * pairs (a request's flush, #217 c5b1).
+ * pairs, due or backing off (a request's flush, #217 c5b1).
  */
 export async function drainQueues(o: {
   sql: SqlLike;
@@ -70,8 +70,9 @@ export async function drainQueues(o: {
 }): Promise<number | null> {
   const { sql } = o;
   const now = o.now();
+  // A flush sends its pairs whatever their backoff: a request waits on it, bounded by the deadline (#217 c5b1).
   const heads = sql
-    .exec(`SELECT q."target" AS target FROM "${QUEUE_TABLE}" q WHERE q."seq" = (SELECT MIN("seq") FROM "${QUEUE_TABLE}" WHERE "target" = q."target") AND q."next_at" <= ?`, now)
+    .exec(`SELECT q."target" AS target FROM "${QUEUE_TABLE}" q WHERE q."seq" = (SELECT MIN("seq") FROM "${QUEUE_TABLE}" WHERE "target" = q."target") AND (q."next_at" <= ? OR ?)`, now, o.targets ? 1 : 0)
     .toArray()
     .filter((r) => !o.targets || o.targets.includes(Number(r.target)));
   await Promise.all(

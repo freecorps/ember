@@ -52,7 +52,7 @@ const COUNTER = "_ember_auth_ref_v";
 const INFLIGHT = "_ember_auth_ref_inflight";
 const META = "_ember_auth_user_meta";
 /** The copy and the registrations, by name: the membership mirror's triggers read a user's home there (#217 c5b1). */
-export const REF_TABLES = { copy: COPY, pending: PENDING } as const;
+export const REF_TABLES = { copy: COPY, pending: PENDING, tombs: TOMBS } as const;
 
 /** §6.2: a row naming U commits within this long of O's registration with U's home, on O's clock. */
 export const REGISTRATION_MS = 60_000;
@@ -382,6 +382,10 @@ export function createRefs(h: RefsHost) {
         }
       }
       return out;
+    },
+    /** The shards that may hold rows naming `userId`, homed here: its live entries (registered before any commit). */
+    referencing(userId: string): number[] {
+      return sql.exec(`SELECT "shard" FROM "${REFS}" WHERE "userId" = ? AND "live" = 1`, userId).toArray().map((r) => Number(r.shard));
     },
     /** A queue message of this module, in the delivery's transaction; false for a kind it does not know. */
     apply(msg: QueueMsg): boolean {

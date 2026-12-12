@@ -320,6 +320,8 @@ export interface RouterHost {
     registerHere(userId: string): void;
     /** The member-user copy's rows of `ids`, by id (§6.3). */
     copied(ids: readonly string[]): Map<string, Record<string, unknown>>;
+    /** The shards that may hold rows naming a user homed here (its live entries, registered before any commit). */
+    referencing?(userId: string): number[];
   };
   /**
    * The membership mirror on this shard (§6.4, #217 c5b1, `mirror.ts`): `member` and `teamMember where userId` are
@@ -481,6 +483,13 @@ function within<T>(p: Promise<T>, ms: number): Promise<T> {
 const compare = (x: unknown, y: unknown) => (x === y ? 0 : x === null || x === undefined ? -1 : y === null || y === undefined ? 1 : (x as never) < (y as never) ? -1 : 1);
 /** The key a mirror read's rows carry their organization or team row under, to the request's join memo (§6.4). */
 const JOINED = "__emberJoined";
+/** A remote `member where userId` answered from the shard's own rows, not from a mirror (`counted`). */
+const OWN = "__emberOwn";
+/**
+ * The requests whose `member where userId` decides something: create-organization's `organizationLimit` counts the
+ * user's organizations (`listOrganizations`), so it reads every shard's own rows, as N = 1 does (`counted`).
+ */
+const COUNTED = /^(POST \S*\/organization\/create|api createOrganization)$/;
 
 /** A row matching an `IN` part's order, for the merge in input order (§4.1). */
 const orderOf = (values: unknown[]) => {
@@ -826,7 +835,8 @@ export function createRouter(h: RouterHost) {
       case "shard":
         if (target.field === "mirror:userId") {
           // §6.4: on the user's home from its mirror; elsewhere a read there (outside a transaction, or as a need).
-          if (h.mirror && READS.has(op)) return unjoin(args, target.shard === self ? mirrored(op, args, names) : await on(target.shard, { op, args }, local, inTx));
+          if (h.mirror && READS.has(op) && target.shard === self && h.refs?.referencing && COUNTED.test(request.getStore()?.flow ?? "")) return counted(op, args, local, inTx);
+          if (h.mirror && READS.has(op)) return unjoin(args, names, target.shard === self ? mirrored(op, args, names) : await on(target.shard, { op, args }, local, inTx));
           if (target.shard !== self) throw refuse(`${op} ${args.modelKey} where userId: ${h.mirror ? "the membership mirror answers reads only" : "no membership mirror here: only the user's home answers it"} (§6.4)`);
         }
         return on(target.shard, { op, args }, local, inTx);
@@ -851,15 +861,29 @@ export function createRouter(h: RouterHost) {
   }
 
   /**
-   * §6.4 (#217 c5b1): `member` or `teamMember where userId` (alone) on the user's home, from its mirror, ordered by
-   * `(createdAt, id)` (D-92); `sortBy`, `offset`, `limit` and `select` applied here. Each row carries its organization or
-   * team row under `JOINED`, for the join of the same read (`unjoin`).
+   * §6.4 (#217 c5b1): `member` or `teamMember where userId` on the user's home, from its mirror, ordered by
+   * `(createdAt, id)` (D-92); the other clauses (AND, `eq`/`ne`/`in`/`not_in`), `sortBy`, `offset`, `limit` and `select`
+   * applied here. (Better Auth's reads naming `organizationId` or `teamId` too route to O first, `classify`.) Each row
+   * carries its organization or team row under `JOINED`, for the join of the same read (`unjoin`).
    */
   function mirrored(op: AdapterOp, args: OpArgs, names: FieldNames): unknown {
     const modelKey = args.modelKey ?? args.model;
     const where = args.where ?? [];
-    if (where.length !== 1) throw refuse(`${op} ${modelKey} where userId with other clauses: the membership mirror answers userId alone (§6.4)`);
-    let rows = h.mirror!.rows(modelKey === "member" ? "m" : "t", String(where[0]!.value));
+    const u = where.find((c) => logicalOf(names, modelKey, c.field) === "userId" && isEq(c))!;
+    const rest = where.filter((c) => c !== u);
+    const bad = rest.find((c) => c.connector === "OR" || c.mode === "insensitive" || !["eq", "ne", "in", "not_in"].includes(c.operator ?? "eq"));
+    if (bad) throw refuse(`${op} ${modelKey} where userId and ${bad.field} ${bad.operator ?? "eq"}: the membership mirror answers AND of eq, ne, in, not_in (§6.4)`);
+    const v = (x: unknown) => (typeof x === "boolean" ? Number(x) : x instanceof Date ? x.toISOString() : (x ?? null));
+    const holds = (c: Clause, x: unknown) => {
+      const op = c.operator ?? "eq";
+      const hit = (Array.isArray(c.value) ? c.value : [c.value]).some((y) => v(y) === v(x));
+      return op === "eq" || op === "in" ? hit : !hit;
+    };
+    let rows = h.mirror!.rows(modelKey === "member" ? "m" : "t", String(u.value));
+    // A column the mirror does not hold (a hidden field) is not answered as null.
+    const absent = rest.find((c) => rows.some(({ row }) => !(c.field in row)));
+    if (absent) throw refuse(`${op} ${modelKey} where userId and ${absent.field}: not a column the membership mirror holds (§6.4)`);
+    rows = rows.filter(({ row }) => rest.every((c) => holds(c, row[c.field])));
     if (op === "count") return rows.length;
     const sortBy = args.sortBy as { field: string; direction?: string } | undefined;
     if (sortBy?.field) {
@@ -873,15 +897,30 @@ export function createRouter(h: RouterHost) {
     const out = rows.slice(offset, limit === undefined ? undefined : offset + limit).map(({ row, joined }) => ({ ...(select ? Object.fromEntries(select.map((col) => [col, row[col]])) : row), [JOINED]: joined }));
     return op === "findOne" ? (out[0] ?? null) : out;
   }
+  /**
+   * `member where userId` (`COUNTED`) from the rows themselves, on the user's home: this shard's and each shard its live
+   * references name (every shard holding a row naming the user registered there first, §6.2), merged by
+   * `(createdAt, id)`. A shard that does not answer fails the request (closed), never counted as none.
+   */
+  async function counted(op: AdapterOp, args: OpArgs, local: InnerAdapter, inTx: boolean): Promise<unknown> {
+    const u = String(args.where!.find((c) => c.field === physicalOf(base!.names, args.modelKey ?? args.model, "userId"))?.value);
+    const others = h.refs!.referencing!(u).filter((k) => k !== self);
+    const parts = await Promise.all([local[op](args), ...others.map((k) => on(k, { op, args: { ...args, [OWN]: true } }, local, inTx))]);
+    if (op === "count") return parts.reduce((a: number, b) => a + Number(b), 0);
+    const rows = parts.flatMap((p) => (Array.isArray(p) ? p : p ? [p] : [])) as Array<Record<string, unknown>>;
+    const [c, id] = [physicalOf(base!.names, args.modelKey ?? args.model, "createdAt"), physicalOf(base!.names, args.modelKey ?? args.model, "id")];
+    rows.sort((a, b) => compare(a[c], b[c]) || compare(a[id], b[id]));
+    return op === "findOne" ? (rows[0] ?? null) : rows;
+  }
   /** A mirror read's answer without its parent rows, which go to the request's join memo when one is open (`joining`). */
-  function unjoin(args: OpArgs, v: unknown): unknown {
+  function unjoin(args: OpArgs, names: FieldNames, v: unknown): unknown {
     const memo = joins.getStore();
     const parent = (args.modelKey ?? args.model) === "member" ? "organization" : "team";
     const strip = (r: unknown) => {
       if (typeof r !== "object" || r === null || !(JOINED in r)) return r;
       const { [JOINED]: joined, ...row } = r as Record<string, unknown>;
       const j = joined as Record<string, unknown> | null;
-      if (memo && j) memo.set(`${parent}\0${String(j.id)}`, j);
+      if (memo && j) memo.set(`${parent}\0${String(j[physicalOf(names, parent, "id")])}`, j);
       return row;
     };
     return Array.isArray(v) ? v.map(strip) : strip(v);
@@ -953,6 +992,10 @@ export function createRouter(h: RouterHost) {
     const { inner, names } = base;
     const { op, args } = m;
     const target = classifyOp(n, op, args, names, h.keys());
+    if (target.t === "shard" && target.field === "mirror:userId" && READS.has(op) && OWN in args) {
+      const { [OWN]: _, ...own } = args;
+      return { value: await inner[op](own as OpArgs) };
+    }
     const misrouted = (why: string) => refuse(`remote ${op} ${args.modelKey ?? args.model} reached Auth shard ${self}: ${why}`);
     if (target.t === "directory") {
       const r = m.home ? (bound(target.kind, target.key) ? "here" : "none") : await resolveDirectory(target.kind, target.key);
