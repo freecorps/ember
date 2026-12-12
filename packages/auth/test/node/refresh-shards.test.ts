@@ -14,14 +14,9 @@ import { RefreshPath, shardedRefresh, type ShardedRefresh } from "../../src/refr
 import { authCookiesOf } from "../../src/refresh/cookie.ts";
 import { keyOfOp, type RemoteOp } from "../../src/shards/router.ts";
 import { serializeSignedCookie } from "better-call";
-import { FakeAuth, FakeCache, gate, ISSUER, PROJECT, A, SECRET, T0, pathOptions, refresh, tokenRequest, type Clock } from "./refresh-fake-do.ts";
+import { FakeAuth, FakeCache, gate, ISSUER, PROJECT, A, SECRET, SETTLED, T0, pathOptions, refresh, tokenRequest, type Clock } from "./refresh-fake-do.ts";
 
 let worlds = 0;
-/**
- * Every new test's paths wait on their fetches until those settle (`RefreshPathOptions.waits`): a cold read decides by
- * what the shard serves, never by how fast a loaded machine reads it (the 250 ms and 500 ms waits are wall-clock).
- */
-const SETTLED = { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1 };
 const tokenOn = (k: number, n: number) => taggedRandom(randomBucketOf(k, n));
 const kcUnder = async (fake: FakeAuth, token: string) => b64url(new Uint8Array(await crypto.subtle.sign("HMAC", fake.subkeys.cache, new TextEncoder().encode(token))));
 
@@ -258,14 +253,14 @@ describe("a remote write's reset (§7.2, D-77, D-84)", () => {
 
 describe("a cold read's waits (RefreshPathOptions.waits, the tests' seam)", () => {
   it("production's waits: a key read held past them takes the DO path; the tests' waits: it mints once the read answers", async () => {
-    for (const waits of [undefined, SETTLED]) {
+    for (const waits of ["production", SETTLED] as const) {
       const clock: Clock = { t: T0 };
       const fake = await new FakeAuth(clock).init();
-      const path = new RefreshPath({ ...pathOptions(fake, clock, waits ? { waits } : {}), compact: true });
+      const path = new RefreshPath({ ...pathOptions(fake, clock, { waits }), compact: true });
       const held = gate<void>();
       fake.keyGate = held.p;
       const pending = refresh(path, tokenRequest({ grant: await fake.grant("tok0123456789abcdefghijklmnopqrstu") }));
-      if (waits) {
+      if (waits !== "production") {
         // Released while the request waits: it decides by what the shard serves.
         held.resolve();
         expect(await pending).toMatchObject({ minted: true });

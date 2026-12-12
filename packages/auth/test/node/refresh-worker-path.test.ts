@@ -3,10 +3,10 @@
  * §3.3–§3.6, §4.2, §5), over a fake Auth DO that MACs pages, filters and grants as the real one does
  * (`refresh-fake-do.ts`). Fake clocks for every protocol time; no wall-clock bound is asserted.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { openGrant, type GrantPayload } from "../../src/refresh/grant.ts";
 import { PAGE_SIZE } from "../../src/refresh/wire.ts";
-import { A, FakeAuth, gate, makePath, refresh, S, T0, TOKEN, tokenRequest, waitUntil, type Clock } from "./refresh-fake-do.ts";
+import { A, FakeAuth, gate, makePath, refresh, S, SETTLED, T0, TOKEN, tokenRequest, waitUntil, type Clock, type PathOver } from "./refresh-fake-do.ts";
 
 let clock: Clock;
 let fake: FakeAuth;
@@ -296,7 +296,8 @@ describe("check 10 and the isolate's key", () => {
   });
 
   it("a planned retirement (k:) keeps the old key only while P₀ is within A; kx: drops it at once", async () => {
-    const path = makePath(fake, clock);
+    // Production's waits: the key refetches below never answer, and each request mints or falls back once its wait ends.
+    const path = makePath(fake, clock, { waits: "production" });
     let grant = (await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).grant!;
     const hung = gate<void>();
     fake.keyGate = hung.p; // the refetch never answers
@@ -318,7 +319,7 @@ describe("check 10 and the isolate's key", () => {
     hung.resolve();
     // An emergency deletion: dropped at once, whatever P₀.
     fake.keyGate = null;
-    const fresh = makePath(fake, clock);
+    const fresh = makePath(fake, clock, { waits: "production" });
     expect((await refresh(fresh, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
     fake.keyGate = gate<void>().p;
     fake.write("kx:j1");
@@ -372,7 +373,8 @@ describe("cold and stale waits (D-b11, D-b20)", () => {
 
   it("a key fetch that never answers: the wait ends and the request takes the DO path (no-key)", async () => {
     fake.keyGate = gate<void>().p;
-    const path = makePath(fake, clock);
+    // Production's waits: the fallback this asserts is the end of the cold wait on a fetch that never answers.
+    const path = makePath(fake, clock, { waits: "production" });
     expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).reason).toBe("no-key");
   });
 
@@ -388,6 +390,51 @@ describe("cold and stale waits (D-b11, D-b20)", () => {
     fake.withhold.add(0);
     expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).reason).toBe("feed-stale");
   });
+
+  // Timers and Date are faked, so nothing here depends on the machine's speed: a request parks on its fetch (one timer,
+  // which the test never runs out), and the feed reads show whether it joined the running fetch or started its own.
+  const stuck: Array<[string, NonNullable<PathOver["waits"]>, number, number]> = [
+    ["production's waits: a feed read running for 9,999 ms is joined", "production", 9_999, 1],
+    ["production's waits: a feed read running for 10 s is taken as lost, and a second starts", "production", 10_000, 2],
+    ["the tests' waits: a feed read running for 10 s is still joined", SETTLED, 10_000, 1],
+  ];
+  for (const [name, waits, at, reads] of stuck) {
+    it(name, async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: T0 });
+      try {
+        const path = makePath(fake, clock, { waits });
+        expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
+        const held = gate<void>();
+        const invalidations = fake.invalidations.bind(fake);
+        let started = 0;
+        fake.invalidations = async (q) => {
+          started++;
+          await held.p;
+          return invalidations(q);
+        };
+        const parked = async (timers: number) => {
+          while (vi.getTimerCount() < timers) await new Promise((r) => setImmediate(r));
+          await new Promise((r) => setImmediate(r));
+        };
+        clock.t += 60_000; // P older than A: each request waits for a feed refresh
+        const first = refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }));
+        await parked(1);
+        expect(started).toBe(1);
+        vi.setSystemTime(T0 + at);
+        const second = refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }));
+        await parked(2);
+        expect(started).toBe(reads);
+        // Released: the first read settles, and a request that joined it decides at its next look (10 ms).
+        held.resolve();
+        expect((await first).minted).toBe(true);
+        await vi.advanceTimersByTimeAsync(10);
+        expect((await second).minted).toBe(true);
+        expect(started).toBe(reads);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  }
 
   it("the Auth DO refusing the mode: do-disabled, and no feed call for A/2", async () => {
     fake.disabled = true;
