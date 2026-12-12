@@ -13,6 +13,7 @@
  * - `(createdAt, id)`: equal times tie on the id (D-92 Q6);
  * - seeded code bugs (the triggers' and the receiver's SQL rewritten, the flush removed), each caught.
  */
+import { APIError } from "better-auth/api";
 import { organization } from "better-auth/plugins";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { joinedReads } from "../../src/adapter.ts";
@@ -340,6 +341,37 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
     }
   });
 
+  it("NULLs as SQL has them (Re-check B m-B3): ne, in, not_in and eq with a NULL column or a null in the list answer the rows N = 1's SQL does", async () => {
+    const titled = () => {
+      const base = pluginsConfig();
+      return pluginsConfig({ plugins: [...(base.plugins ?? []).filter((p) => p.id !== "organization"), organization({ async sendInvitationEmail() {}, schema: { member: { additionalFields: { title: { type: "string", required: false } } } } })] });
+    };
+    const clauses: Array<[string, unknown]> = [
+      ["eq", null], ["ne", null], ["eq", "x"], ["ne", "x"], ["in", ["x"]], ["in", ["x", null]], ["in", [null]], ["in", []],
+      ["not_in", ["x"]], ["not_in", ["x", null]], ["not_in", [null]], ["not_in", []],
+    ];
+    /** U in three organizations of W's, its member rows titled null, "x" and "y": each clause's answer, by title. */
+    const run = async (n: number) => {
+      const c = await cluster(n, n === 1 ? { config: titled(), noMirror: true } : { router: {}, config: titled() });
+      const [W, U] = [await signUp(c, 0, "w"), await signUp(c, n - 1, "u")];
+      for (const [i, title] of [null, "x", "y"].entries()) {
+        const org = (await ok(post(c, 0, "/organization/create", { name: `O${i}`, slug: `o${i}` }, W))) as { id: string };
+        await c.call(n - 1, "addMember", { body: { userId: U.id, organizationId: org.id, role: "member", ...(title ? { title } : {}) } });
+      }
+      const ctx = await c.shards[n - 1]!.auth.$context;
+      const answers: Record<string, unknown> = {};
+      for (const [operator, value] of clauses) {
+        const read = () => ctx.adapter.findMany<{ title?: string | null }>({ model: "member", where: [{ field: "userId", value: U.id }, { field: "title", operator, value }] as never });
+        const rows = n === 1 ? await read() : ((await c.shards[n - 1]!.router!.inRequest(read)) as { value: Array<{ title?: string | null }> }).value;
+        answers[`${operator} ${JSON.stringify(value)}`] = rows.map((r) => r.title ?? null).sort();
+      }
+      return answers;
+    };
+    const one = await run(1);
+    expect(one).toMatchObject({ "eq null": [null], "ne \"x\"": ["y"], "in [\"x\",null]": ["x"], "not_in [\"x\",null]": [], "in []": [], "not_in []": [null, "x", "y"] });
+    expect(await run(2)).toEqual(one);
+  });
+
   it("Better Auth's member and teamMember reads and deletes naming userId: each with an organization or team routes to O, userId alone reads the mirror", () => {
     const names: FieldNames = { logical: (_m, f) => f, physical: (_m, f) => f, has: () => true };
     const [u, org, team] = [tag(1) + "u".repeat(29), tag(2) + "o".repeat(29), tag(2) + "t".repeat(29)];
@@ -461,25 +493,50 @@ describe("the flush is a request's own, drains its rows, and a write naming no h
     expect(mirror(w.c, 1, w.U.id)).toEqual([{ orgId: w.A.id, role: "member", name: "A" }]);
   });
 
-  it("only a request's own scope flushes (an HTTP request, an API call): a write served for another shard and a delivery never do", async () => {
+  it("a request's own scope flushes all its pairs; a write served for another shard, the pair to that shard only; a delivery, none", async () => {
     const c = await cluster(4, { router: {}, config: config() });
     const { A } = await orgWith(c, [1]);
-    const [X, V] = [await signUp(c, 2, "x"), await signUp(c, 3, "late")];
+    const [X, Y, V] = [await signUp(c, 2, "x"), await signUp(c, 2, "y"), await signUp(c, 3, "late")];
     for (const s of c.shards) s.flushes = 0;
     const flushes = () => c.shards.map((s) => s.flushes);
-    // An API call on O: its flush sends X's row to 2 before it answers.
-    await c.call(0, "addMember", { body: { userId: X.id, organizationId: A.id, role: "member" } });
+    // An API call, on the shard `apiShard` picks (X's home, 2): served on O, which flushes the pair to 2 before it answers.
+    await c.call(2, "addMember", { body: { userId: X.id, organizationId: A.id, role: "member" } });
     expect(flushes()).toEqual([1, 0, 0, 0]);
     expect(mirror(c, 2, X.id)).toHaveLength(1);
-    // A write served on O for shard 3's request: no flush on O (V's row waits for the alarm), none on 3.
+    // A write served on O for shard 3's request, naming Y (homed on 2): O flushes only the pair to 3, so Y's row waits.
     const ctx3 = await c.shards[3]!.auth.$context;
+    await c.shards[3]!.router!.inRequest(() => ctx3.adapter.create({ model: "member", data: { organizationId: A.id, userId: Y.id, role: "member", createdAt: new Date() } }));
+    expect(flushes()).toEqual([2, 0, 0, 0]);
+    expect(queued(c, 0)).toEqual(["mUp>2"]);
+    // The same for V, homed on 3: the pair to 3 is sent, and the one to 2 still waits.
     await c.shards[3]!.router!.inRequest(() => ctx3.adapter.create({ model: "member", data: { organizationId: A.id, userId: V.id, role: "member", createdAt: new Date() } }));
-    expect(flushes()).toEqual([1, 0, 0, 0]);
-    expect(queued(c, 0)).toEqual(["mUp>3"]);
-    // The deliveries (the alarm's): none flushes.
-    await c.alarms({ all: true, rounds: 2 });
-    expect(flushes()).toEqual([1, 0, 0, 0]);
     expect(mirror(c, 3, V.id)).toHaveLength(1);
+    expect(queued(c, 0)).toEqual(["mUp>2"]);
+    // The deliveries (the alarm's): none flushes.
+    const before = flushes();
+    await c.alarms({ all: true, rounds: 2 });
+    expect(flushes()).toEqual(before);
+    expect(mirror(c, 2, Y.id)).toHaveLength(1);
+  });
+
+  // Re-check B m-B2: a membership write a request makes on O through its own shard is flushed to that shard.
+  it.each([false, true])("server-side addMember (on the user's home) and remove-member by email with the active organization (on the actor's): seen there at once (seeded, no served flush: %s)", async (seeded) => {
+    // Without teams: a removal's team-member delete inside its transaction is still refused across shards (§4.2).
+    const c = await cluster(4, { router: {}, config: pluginsConfig(), noServedFlush: seeded });
+    const A = (await ok(post(c, 0, "/organization/create", { name: "A", slug: "a" }, await signUp(c, 0, "w")))) as { id: string };
+    const [U, X] = [await signUp(c, 1, "u"), await signUp(c, 2, "x")];
+    const listed = async (u: User, home: number) => ((await ok(get(c, home, "/organization/list", u))) as Array<{ id: string }>).map((o) => o.id);
+    await c.call(1, "addMember", { body: { userId: U.id, organizationId: A.id, role: "member" } });
+    expect(await listed(U, 1)).toEqual(seeded ? [] : [A.id]);
+    await c.call(2, "addMember", { body: { userId: X.id, organizationId: A.id, role: "admin" } });
+    await c.alarms({ all: true, rounds: 2 });
+    // The session cookie (its cache) as set-active answers it, then the removal by email of X itself.
+    const active = await post(c, 2, "/organization/set-active", { organizationId: A.id }, X);
+    expect(active.status).toBe(200);
+    const jar = new Map([X.headers.get("cookie")!, cookieOf(active.headers)].join("; ").split("; ").filter(Boolean).map((kv) => [kv.slice(0, kv.indexOf("=")), kv] as const));
+    X.headers = new Headers({ cookie: [...jar.values()].join("; ") });
+    await ok(post(c, 2, "/organization/remove-member", { memberIdOrEmail: "x@example.com" }, X));
+    expect(await listed(X, 2)).toEqual(seeded ? [A.id] : []);
   });
 
   it("a backlog ahead of the request's own row, on a pair backing off: the flush sends it batch after batch until its row is acknowledged", async () => {
@@ -565,27 +622,95 @@ describe("organizationLimit is decided from the rows, not the mirror (Review A m
     const reads = c.log.slice(from).filter((l) => l.op === "remote" && (l.arg.args as { modelKey?: string }).modelKey === "member").map((l) => `${l.from}>${l.to} ${l.outcome}`);
     // The list stays the mirror's (stale here: H missed the accept).
     const listed = n > 1 ? ((await ok(get(c, 1, "/organization/list", U))) as unknown[]).length : null;
-    return { status: r.status, body: (await r.text()).slice(0, 60), reads, listed };
+    return { status: r.status, body: (await r.text()).slice(0, 60), reads, listed, retry: r.headers.get("retry-after") };
   };
 
   it("U already in one organization (on O, H's mirror not told yet): the second create is refused at N = 2 as at N = 1, from O's rows", async () => {
     const one = await second(1, () => 0);
     expect(one.status).toBe(403);
     const two = await second(2, (k) => k);
-    expect(two).toEqual({ status: 403, body: one.body, reads: ["1>0 ok"], listed: 0 });
+    expect(two).toEqual({ status: 403, body: one.body, reads: ["1>0 ok"], listed: 0, retry: null });
   });
 
   it("with the tables and columns renamed, userId among them (Gitar r4900764770): refused at N = 2 as at N = 1", async () => {
     const config = () => renamed({ organizationLimit: 1 });
     const one = await second(1, () => 0, undefined, config);
     expect(one.status).toBe(403);
-    expect(await second(2, (k) => k, undefined, config)).toEqual({ status: 403, body: one.body, reads: ["1>0 ok"], listed: 0 });
+    expect(await second(2, (k) => k, undefined, config)).toEqual({ status: 403, body: one.body, reads: ["1>0 ok"], listed: 0, retry: null });
   });
 
-  it("a shard holding U's rows that does not answer fails the create (closed), never counted as none", async () => {
+  it("a shard holding U's rows that does not answer fails the create closed, AUTH_BUSY (503, Retry-After), never counted as none", async () => {
     const two = await second(2, (k) => k, 0);
-    expect(two.status).toBe(500);
-    expect(two.reads).toEqual(["1>0 lost"]);
+    expect(two).toMatchObject({ status: 503, reads: ["1>0 lost"], retry: "1" });
+    expect(two.body).toContain('"code":"AUTH_BUSY"');
+  });
+
+  it("no organizationLimit (m-B1): nothing counted, no shard read, so a down shard holding U's rows changes nothing (200, as at N = 1)", async () => {
+    const plain = () => pluginsConfig();
+    expect((await second(1, () => 0, undefined, plain)).status).toBe(200);
+    expect(await second(2, (k) => k, 0, plain)).toMatchObject({ status: 200, reads: [] });
+  });
+
+  it("a create counted anywhere but on U's home is refused, AuthNotRoutable (D-96: the lock is the home's): a server-side call sent to O", async () => {
+    const c = await cluster(2, { router: {}, config: limited() });
+    const U = await signUp(c, 1, "u");
+    await expect(c.call(0, "createOrganization", { body: { name: "C", slug: "c", userId: U.id } })).rejects.toThrow(/AuthNotRoutable: .*not the user's home 1: organizationLimit is counted on the home, under the user's lock \(D-96\)/);
+    // On the home, counted (a new slug: the refused one's reservation is cancelled through the queue).
+    expect(await c.call(1, "createOrganization", { body: { name: "D", slug: "d", userId: U.id } })).toMatchObject({ slug: "d" });
+  });
+});
+
+describe("D-96: one create-organization of a user at a time on its home, while the limit is a number (Re-check B M-B1)", () => {
+  const withLimit = (limit: number, hooks?: Parameters<typeof organization>[0]) => {
+    const base = pluginsConfig();
+    return pluginsConfig({ plugins: [...(base.plugins ?? []).filter((p) => p.id !== "organization"), organization({ async sendInvitationEmail() {}, organizationLimit: limit, ...hooks })] });
+  };
+  /** U (homed on 1) a member of A (on 0), its home told; each read of U's rows on 0 is reported, and held while `held` is set. */
+  const setup = async (config: ReturnType<typeof pluginsConfig>) => {
+    const c = await cluster(2, { router: {}, config });
+    const W = await signUp(c, 0, "w");
+    const U = await signUp(c, 1, "u");
+    const A = (await ok(post(c, 0, "/organization/create", { name: "A", slug: "a" }, W))) as { id: string };
+    await c.call(1, "addMember", { body: { userId: U.id, organizationId: A.id, role: "member" } });
+    const t = { c, U, reads: 0, waits: 0, held: undefined as Promise<void> | undefined, read: () => {}, waited: () => {} };
+    c.hold = (call) => (call.op === "remote" && call.to === 0 && "__emberOwn" in (call.arg.args as object) ? (t.reads++, t.read(), t.held) : undefined);
+    return t;
+  };
+  const create = (t: { c: Cluster; U: User }, slug: string) => (tick(), post(t.c, 1, "/organization/create", { name: slug, slug }, t.U));
+  const next = (t: { read: () => void; waited: () => void }, what: "read" | "waited") => new Promise<string>((r) => (t[what] = () => r(what)));
+
+  it("a second create waits for the first's count and insert; at its deadline it answers AUTH_BUSY (503, Retry-After), and a third still waits for the first", async () => {
+    const t = await setup(withLimit(2));
+    let release!: () => void;
+    t.held = new Promise<void>((r) => (release = r));
+    // The test's deadline for each wait (no clock): the second's has passed already; the third's never comes.
+    t.c.deadline = (of) => (of === "lock" ? (t.waits++, t.waited(), t.waits === 1 ? Promise.resolve() : new Promise<never>(() => {})) : undefined);
+    let reached = next(t, "read");
+    const first = create(t, "c1");
+    expect(await reached).toBe("read");
+    const second = await create(t, "c2");
+    expect([second.status, second.headers.get("retry-after"), ((await second.json()) as { code: string }).code]).toEqual([503, "1", "AUTH_BUSY"]);
+    // The second gave its own turn up, not the first's: the third waits (it reads nothing meanwhile).
+    reached = Promise.race([next(t, "read"), next(t, "waited")]);
+    const third = create(t, "c3");
+    expect(await reached).toBe("waited");
+    expect([t.reads, t.waits]).toEqual([1, 2]);
+    release();
+    // Counted in turn: the first finds A (1 < 2), the third A and the first's (2).
+    expect([(await first).status, (await third).status]).toEqual([200, 403]);
+  });
+
+  it.each(["a hook throws", "the count fails"])("the lock is released when the request ends, whatever its outcome: %s, then the next create does not wait", async (how) => {
+    let boom = false;
+    const hooks = { organizationHooks: { beforeCreateOrganization: async () => void (boom && how === "a hook throws" && (() => { throw new APIError("BAD_REQUEST", { message: "no" }); })()) } };
+    const t = await setup(withLimit(3, hooks));
+    t.c.deadline = (of) => (of === "lock" ? (t.waits++, Promise.resolve()) : undefined);
+    boom = true;
+    if (how === "the count fails") t.c.fault = (call) => (call.op === "remote" && call.to === 0 ? "loss" : undefined);
+    expect((await create(t, "c1")).status).toBe(how === "a hook throws" ? 400 : 503);
+    [boom, t.c.fault] = [false, () => undefined];
+    expect((await create(t, "c2")).status).toBe(200);
+    expect(t.waits).toBe(0);
   });
 });
 

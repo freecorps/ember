@@ -218,6 +218,8 @@ export interface Cluster {
   fault: (c: Call) => Fault | undefined;
   /** Holds a call before its delivery until the promise it returns settles (an interleaving, no timing). */
   hold: (c: Call) => Promise<void> | undefined;
+  /** A test's deadline for the shards' bounded waits (a flush, D-96's lock): a promise; none, their 2 s. */
+  deadline?: (of: "flush" | "lock") => Promise<unknown> | undefined;
   /** Holds a call's answer after it ran at its target, before its sender gets it, until the promise settles (#217 c5a2). */
   after: (c: Call) => Promise<void> | undefined;
   /** Every call the transport saw, with its outcome. */
@@ -282,6 +284,8 @@ export async function cluster(
     noMirror?: boolean;
     /** A seeded bug (#217 c5b1): a request's membership changes are not sent before it answers (the alarm sends them). */
     noFlush?: boolean;
+    /** A seeded bug (#217 c5b1, m-B2): a membership write served for another shard does not flush the pair to it. */
+    noServedFlush?: boolean;
   } = {},
 ): Promise<Cluster> {
   const cfg = o.config ?? pluginsConfig();
@@ -438,6 +442,7 @@ export async function cluster(
       try {
         if (f === "loss") throw new Error("lost in the network");
         if (typeof f === "object") await sleep(f.delay);
+        await c.hold(call);
         const r = await deliver();
         if (f === "duplicate") await deliver().catch(() => undefined);
         if (f === "lose-answer") throw new Error("the answer was lost");
@@ -495,7 +500,8 @@ export async function cluster(
           sql: store.sql,
           keys: () => dir!.keys,
           remote: (to, m) => viaRemote(self, to, m),
-          reserve: ro.reserve ? (w, fn) => ro.reserve!(dir!)(w, fn) : (w, fn) => dir!.withKeys(w, fn),
+          reserve: ro.reserve ? (w, fn) => ro.reserve!(dir!)(w, fn) : (w, fn, to) => dir!.withKeys(w, fn, o.noServedFlush ? undefined : to),
+          deadline: (of) => c.deadline?.(of),
           reserved: (kind, key) => dir!.reserved(kind, key),
           ...(ro.unscopedTx ? {} : { scoped: <R>(fn: () => Promise<R>) => dir!.scoped(fn) }),
           ...(ro.classify ? { classify: ro.classify } : {}),
@@ -504,7 +510,7 @@ export async function cluster(
             await refs!.register(userId);
           },
           refs: { registered: (u) => refs!.registered(u), registerHere: (u) => refs!.registerHere(u), copied: (ids) => refs!.copied(ids), referencing: (u) => refs!.referencing(u) },
-          ...(o.noMirror ? {} : { mirror: { rows: (kind: "m" | "t", u: string) => mirror!.rows(kind, u) } }),
+          ...(o.noMirror ? {} : { mirror: { rows: (kind: "m" | "t", u: string) => mirror!.rows(kind, u), shown: (v: unknown) => mirror!.shown(v) } }),
           // D-77: off when asked, else from the hooks, the plugins' included, as the Auth DO decides (`worker.ts`).
           writeFirst: ro.writeFirst === false ? false : () => writeFirst(),
           ...(ro.seeded ? { seeded: ro.seeded } : {}),
@@ -565,6 +571,7 @@ export async function cluster(
       prune: (now) => refs!.prune(now),
       nextPrune: () => refs!.nextPrune(),
       ...(o.noFlush ? {} : { flushTargets: (own: ReadonlyArray<readonly [number, number]>) => (shard.flushes++, mirror!.flushTargets(own)) }),
+      flushDeadline: () => c.deadline?.("flush"),
     });
     refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs });
     mirror = createMirror({ sql: store.sql, options });
