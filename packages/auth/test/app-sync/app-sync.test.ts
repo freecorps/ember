@@ -112,6 +112,18 @@ describe("the consistent read (app-sync.ts)", () => {
     const other = tag(0) + "o".repeat(29);
     expect(shardOf(other, N)).toBe(0);
     expect(() => p.shard.read(other)).toThrow(/AuthMisrouted/);
+    expect((() => { try { p.shard.read(other); } catch (e) { return (e as Error).name; } })()).toBe("AuthMisrouted");
+  });
+
+  it("is built for the hidden-field set it reads with, never one an earlier read saw (Mira on #395)", () => {
+    const p = pair();
+    p.create();
+    let hidden: ReadonlySet<string> = new Set();
+    const read = createAppSync({ sql: p.h.sql, specs: SPECS, hidden: () => hidden, self: H, n: N });
+    expect(read.read(U)).toMatchObject({ user: { team: "x" } });
+    hidden = new Set(["team"]);
+    const r = read.read(U);
+    expect("user" in r && "team" in r.user).toBe(false);
   });
 
   it("sends N = 1's row: every field of Better Auth's user (its plugins' included) as the hook's argument gives it, field for field", async () => {
@@ -277,6 +289,27 @@ describe("a subscriber that keeps throwing (§5.2 stuckProfileSync)", () => {
     expect(p.copy()).toMatchObject({ name: "U" });
     expect(inboxStuck(p.app.driver)).toEqual([]);
     expect(p.subscriber.runs).toBe(10 + 1 + 10);
+  });
+
+  it("a row delivered while its user backs off waits with the user's rows: deliveries never pace the subscriber (Gitar on #395)", () => {
+    const p = pair();
+    p.create();
+    p.hook("create");
+    p.deliver();
+    p.subscriber.throws = 100;
+    p.turn();
+    expect(p.subscriber.runs).toBe(1);
+    const due = inboxNextAt(p.app.driver)!;
+    expect(due).toBeGreaterThan(p.clock.now);
+    p.write(`UPDATE "user" SET "name" = 'U2' WHERE "id" = ?`, U);
+    p.hook("update");
+    p.deliver();
+    expect(inboxNextAt(p.app.driver)).toBe(due);
+    p.turn();
+    expect(p.subscriber.runs).toBe(1);
+    p.clock.now = due;
+    p.turn();
+    expect(p.subscriber.runs).toBe(2);
   });
 
   it("is skipped only once reported (`ember auth events skip --kind profile`); the skip is recorded, and the next row applies", () => {

@@ -60,7 +60,11 @@ export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelive
   let mark = Number(sql.exec(`SELECT "pseq" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source).rows[0]?.pseq ?? 0);
   for (const r of rows) {
     if (r.pseq <= mark) continue;
-    sql.exec(`INSERT INTO "_ember_auth_inbox" ("source", "pseq", "userId", "uver", "fn", "args") VALUES (?, ?, ?, ?, ?, ?)`, source, r.pseq, r.args.user.id, r.args.uver, r.fn, JSON.stringify(r.args));
+    // A row of a user backing off waits with the user's other rows: deliveries never pace a failing subscriber.
+    sql.exec(
+      `INSERT INTO "_ember_auth_inbox" ("source", "pseq", "userId", "uver", "fn", "args", "next_at") VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX("next_at") FROM "_ember_auth_inbox" WHERE "userId" = ?), 0))`,
+      source, r.pseq, r.args.user.id, r.args.uver, r.fn, JSON.stringify(r.args), r.args.user.id,
+    );
     mark = r.pseq;
   }
   sql.exec(`INSERT INTO "_ember_auth_inbox_hw" ("source", "pseq") VALUES (?, ?) ON CONFLICT ("source") DO UPDATE SET "pseq" = MAX("pseq", excluded."pseq")`, source, mark);
@@ -122,7 +126,7 @@ export function inboxApplied(sql: Sql, row: InboxRow, now: number): void {
  */
 export function inboxReconciled(sql: Sql, row: InboxRow, answer: { user: Record<string, unknown> & { id: string }; uver: number } | { deleted: true; uver: number | null }, now: number): void {
   const id = row.args.user.id;
-  const known = sql.exec(`SELECT 1 AS x FROM "_ember_auth_sync" WHERE "userId" = ?`, id).rows.length > 0;
+  const known = sql.exec(`SELECT 1 AS x FROM "_ember_auth_sync" WHERE "userId" = ? AND "deleted" = 0`, id).rows.length > 0;
   const args: SyncRowArgs =
     "deleted" in answer
       ? { event: "delete", user: { id }, key: `${row.args.key}:reconciled`, uver: answer.uver ?? row.args.uver, at: now }
