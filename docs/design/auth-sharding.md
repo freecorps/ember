@@ -2431,3 +2431,114 @@ D-85 split §17's c5a row in two. **c5a1** (this entry) ships the FK omission at
 **Seeded bugs** (each caught, each a test): an organization hook removed (the router registers: one more run); hooks and router check both removed (the triggers refuse); the commit trigger without its tombstone check (a member committed for a deleted user); the local cascade without `teamMember`'s trigger (a team member outlives its user); `refDel` applied without the `v` check (a late `refDel` undoes a registration); the registration before c5a1-2 (any answer taken: neither H's `stale` nor O's check; a row misses the cascade); O's check of its last `refDel` removed (F1: the probe's row survives the user's delete); the pending registration kept past the `refDel` (c5a1-3: a row commits unregistered and misses the cascade); the last three also caught by an order of `shard-refs-orders.test.ts` (each seed walked until its first failing order), while H's `stale` alone removed fails none in a full walk; O's mark frozen at its first `refDel` (review B m1, caught from an earlier cycle's mark); no tombstone check with the registration (review B n1, caught: a registration holding a deleted user's fields); `userDeleted`'s apply skipping `invitation` (F2: the user's invitation stays); the trigger's window removed (F3: a registration 61 s old lets a row in).
 
 **Size.** `packages/auth/src` against main: +591 / −143 (net +448), under D-85's ≈ 730 (with c4a-9's ≈ −80): `refs.ts` 347 (new), `router.ts` +109 / −22, `worker.ts` +43 / −9, `ddl.ts` +42 / −8, `options.ts` +21 / −23, `reservations.ts` +16 / −5, `placement.ts` +10 / −76, `lazy.ts` +3.
+
+### c5a2 as built (the user meta row and the copy's feed)
+
+**c5a2** (D-85's second half) ships `_ember_auth_user_meta` with `uver` and the 30-day delete tombstone (D-c18), the member-user copy fed by `uver` (§6.3), and model R's no-move part in CI's `auth model` row (§18). `uver` in the app shard's profile-sync journal row is c5c's (D-85 answer 3). Everything is under the internal `testShards` flag with N > 1: at N = 1, or with the flag off, none of c5a1's or c5a2's tables or triggers exists (`schemaDDL` without `shards`, and the workerd N = 1 test in `directory.test.ts` lists no `_ember_auth_ref*`, `_ember_auth_user_meta` or `_ember_auth_member_users` table or trigger, and refuses `refAdd`). `bun run bench:get-session` imports `worker.ts` and `refs.ts` and is unchanged (PR body).
+
+- **`shards/refs.ts`:**
+  - `_ember_auth_user_meta(userId, uver, deleted, deletedAt)` on every Auth shard, written by triggers on the user table: an insert writes `uver` 1, every update adds 1, a delete adds 1 and marks the row deleted. A change of a user's id is refused (`AuthRefs: changed`): `uver`, the refs and the copies are keyed by it, and Better Auth never changes it.
+  - The update trigger queues `userRow { u, uver, row }` to every shard H lists live (`row`: the copy's seven columns, c5a1-6, nothing else), and updates H's own copy or registration of a user homed and referenced on H in the same transaction.
+  - The delete trigger strips the user's fields from every `userRow` still queued (c5a2-3) before the `userDeleted` fan-out of c5a1.
+  - `refAdd` answers `{ user, uver }`, or `deleted` from the meta row's tombstone first, then from the row's absence (RC22: the same answer, c5a2-6).
+  - O's copy and registrations hold `uver`. `apply(userRow)`: a stripped row or a tombstoned user is dropped; a copy takes it only when newer; a fresh registration or a registration in flight keeps it when newer; otherwise O answers `refDel` (c5a2-2).
+  - The registration in flight (c5a2-1), `_ember_auth_ref_inflight(userId, v, row, uver, at)`: written with the `v` that `register()` draws, cleared at the answer whatever it is, by `userDeleted`, and after 60 s (a crash). At the answer, the registration takes the newer of the answer and the row kept in flight.
+  - The commit's copy and the registration keep the newer row (c5a2-10).
+  - The prune clears in-flight rows after 60 s, stamps any unstamped meta tombstone with the shard's clock, and deletes meta tombstones 30 days after their stamp. `nextPrune` counts both.
+- **`adapter.ts`:** `afterDelete(table)` is an optional statement run after a delete, in the same transaction (or in a new one when none is open). The Auth shard uses it to stamp `deletedAt` from its injectable clock (c5a2-5).
+- **`shards/reservations.ts`:** `deliver` arms the shard's alarm when the delivery queued a message (O's `refDel` reply) or applied one (the 60 s rule of a row kept in flight). No request scope ends in a delivery (c5a2-9).
+- **`worker.ts`:** the adapter's `afterDelete`, on Auth shards only.
+
+**What reads the copy** has not changed since c5a1: display reads only, never an authorization or visibility decision. The feed only makes them current.
+
+**Arming** (the manager's condition 1). Every write path that can queue a `userRow` or a `userDeleted` runs inside a scope whose end arms H's alarm when the queue grew (`directory.inRequest`'s `end()` compares the queue's `sqlite_sequence`):
+- the HTTP handler and `api()`;
+- the adapter in a request;
+- a remote write from another shard (D-77: `router.serve` → `serveOp` → `withKeys`, its own `inRequest`);
+- the import;
+- the `userDeleted` cascade's own delivery (`deliver`, c5a2-9);
+- the alarm, which re-arms at its end.
+
+`shard-user-meta.test.ts` writes through each path and checks that H's alarm is due now and that running only the due alarms delivers the row. Two seeds are caught: the scope's end seeing nothing queued, and a delivery that arms nothing. No test reads workerd's alarm state (#372, #382 M2).
+
+**The purge and the dedup** (condition 3). The strip rewrites each queued `userRow` in place (`UPDATE … SET msg`). Seqs, the queue's order, and the head's failure state are kept, so the strip opens no gap.
+- A batch read before the strip may still reach O with the user's fields. Its `userDeleted` follows on the same pair with a higher seq, and removes them.
+- A re-send after the strip carries the stripped rows under the same seqs. O skips every `seq <= mark` (`queues.ts` `receive`, line 115), and a stripped row applied anew is dropped.
+- H deletes only `seq <= ack` (`drainQueues`, line 80), where the ack is O's mark.
+
+No consumer assumes contiguous seqs: `receive` compares `<=`, `drainQueues` deletes `<=`, `nextQueueDue` and the head reads take the `MIN`, and `stuckQueues` reads the head's `failing_since`. Node test: a batch in flight when the strip runs (`userRow` sent, then the strip, then `userDeleted`) ends with nothing on O.
+
+**Departures and choices** (each also in the PR body):
+
+| # | What the note says | As built | Why |
+|---|---|---|---|
+| c5a2-1 (Q1 a) | §6.3 step 2: "while that request is pending", O keeps the newest user row it receives. | c5a1 had no state on O between drawing `v` and the answer. A row in `_ember_auth_ref_inflight` per registration in flight holds the newest `userRow` received meanwhile. It is cleared at the answer (ok, stale or deleted), by `userDeleted`, and after 60 s, and it never admits a commit. A user deleted while a registration is in flight leaves no field on O. Its seed (`userDeleted` leaving the rows in flight) is caught, and so is a seed removing the keep. | It is the window model R found (`pending-add-drops-row`, which starts at the registration's send: `rq = 1`). |
+| c5a2-2 (model alignment 1) | §6.3 step 5: a user row that arrives after the last row left is dropped. | O answers it with a `refDel` (a fresh `v`, the mark of c5a1-2), armed by the delivery. | H otherwise keeps listing O after a registration that never committed (c5a1-4's superset) until the user's delete; with the reply, the next update ends it. Model R (copy) does the same. |
+| c5a2-3 (Q4, privacy) | §6.2: the delete's `userDeleted` follows the queued rows. | The delete also strips the user's fields from every `userRow` still queued on H, in its transaction (in place: the purge and dedup paragraph above). | Without it a deleted user's name, email and image stay in H's queue for as long as O is down. |
+| c5a2-4 (Q5) | §6.2 and §6.3: c5a1's tables. | `_ember_auth_member_users` and `_ember_auth_ref_pending` gain a `uver NOT NULL` column, with no migration. | Nothing at N > 1 is reachable before c6 (§17: the internal `testShards` flag), so no database holds c5a1's version of these tables. |
+| c5a2-5 (condition 2) | D-c18: `_ember_auth_user_meta(userId, uver, deletedAt)`. | The meta row also has `deleted`. The delete trigger sets it and leaves `deletedAt` NULL. The adapter's delete stamps `deletedAt` from the shard's injectable clock in the same transaction (`afterDelete`). A delete by another path (raw SQL) is stamped by the next prune, so it is kept at least 30 days. | A trigger has only SQLite's clock. A test pins the stamp to H's clock with H skewed by 5 days: kept just under 30 days on that clock, gone just over. |
+| c5a2-6 (Q3) | §6.2: `refAdd` answers `userDeleted` from the meta tombstone. | Answered from the tombstone, then from the row's absence: the same answer. | The two are indistinguishable from outside: the row and the tombstone go in one transaction, and after 30 days the row's absence answers the same (RC22). A test asserts the identical answer in both windows. There is **no seed** for it: a seed removing the tombstone check changes no observable answer here. The observer of the meta tombstone is c5c's app-side sync check. |
+| c5a2-7 | §6.3 step 3: every later change of U is sent. | Every update of the user row, including a change of a column outside the copy (`role`, `banned`, an app field), queues a `userRow` carrying only the copy's columns. | The trigger cannot tell cheaply which change matters to Better Auth's reads. The cost is one delivery per update per org shard, as §6.3 "Cost" counts it (operator notes). |
+| c5a2-8 | Not in the note. | A user's id never changes: an update of it is refused. | `uver`, the refs and the copies are keyed by it. |
+| c5a2-9 | Not in the note. | `deliver` arms the receiving shard's alarm when it queued or applied something. | O's `refDel` reply and the 60 s rule of a row kept in flight are written by a delivery, and no request scope ends there. |
+| c5a2-10 (found by the walk) | §6.3 step 4: O keeps the newest row. | The commit trigger upserts the copy, taking the registration only when newer than a copy already there (c5a1 kept the copy). A registration's answer replaces a registration already there only when newer (two requests' answers can cross an update). | Both regressions were found by the order walk below, which runs both seeds and the two orders that found them. |
+| c5a2-11 (Q2) | §18: model R's no-move part moved into `packages/auth/test/move-model/`. | Copied whole (`model.ts`) with alignment 1 (c5a2-2) and one type annotation. Alignment 2 changes nothing in the model: its keep from `rq = 1` is the code's in-flight row (c5a2-1). One difference remains: after a crash the model's request is gone at once, while the code keeps its in-flight row for up to 60 s. The spike stays as it was for #327. | c5c (R17–R19) and #327 share the copy. |
+
+**c5c must check the model's app side against its code** (gotcha #379 B1). Model R's APP (profile sync, session events, the inbox, restores) is checked in CI only as the model's own logic: no app-side code exists before c5c. c5a2 checked O's side against `refs.ts` (the alignments above, and the walk running the code itself).
+
+**Operator notes.**
+- Every update of a user row on its home (a sign-in that updates the user, an admin's role change, an app field) sends one `userRow` per org shard that references the user, carrying only the copy's columns. Its cost is a queue row on H and a delivery and a row write on O.
+- A deleted user's meta row stays 30 days on its home, on the home's clock. `refAdd` answers `deleted` the same way before and after.
+- Organization member lists on O now follow a profile change within the queue's delay (seconds, or longer while O is down).
+- New on every Auth shard at N > 1: the tables `_ember_auth_user_meta` and `_ember_auth_ref_inflight`; the columns `uver` of `_ember_auth_member_users` and `_ember_auth_ref_pending`; the triggers `_ember_auth_refs_user_i`, `_ember_auth_refs_user_id` and `_ember_auth_refs_user_u`.
+
+**Tests.**
+- **Node `shard-user-meta.test.ts`** (28 tests; two shards, real Better Auth on Ember's adapter and router):
+  - `uver` 1 at sign-up.
+  - Each write path bumps `uver` by 1, queues exactly the copy's columns, arms H's alarm due now, and converges O's copy: HTTP `/update-user`, `api()` `updateUser`, a plugin's column (`username`), the adapter in a request (`role`, no copy column), and a remote write from O.
+  - The `refAdd` answer's shape.
+  - H = O: the copy follows in the update's own transaction.
+  - The delete.
+  - An older `uver` and a duplicate delivery.
+  - O's `refDel` reply, armed by the delivery.
+  - The registration in flight: a row kept and committed; a user deleted while a registration is in flight (no field left, `USER_NOT_FOUND`, the invitation pending); a crash cleared after 60 s on O's clock.
+  - The strip with O down, and a batch in flight across the strip.
+  - The meta tombstone stamped on H's skewed clock, kept just under 30 days and gone just over, with the same `refAdd` answer both times. A raw delete is stamped by the prune.
+- **`shard-refs.test.ts`:** c5a1's "LATER (#217 c5a2)" is now the behaviour test: a rename reaches O's copy through H's queue, armed by the update, and O serves it with no remote read.
+- **Node `shard-refs-feed-orders.test.ts`** (#389 F1; CI row `auth node walk`, `test:node:walk`): c5a1's walk (`shard-refs-walk.ts`, shared) with **P**, a profile update on H.
+  - Checks after every step: O's newest row of U never goes back by `uver`, and nothing queued on H carries a deleted user's fields.
+  - Checks at the end: c5a1's invariants, no registration in flight left, and the copy equal to H's row and `uver`.
+  - The delete runs in every order it is part of, so a second walk without it checks convergence.
+  - Each walk runs from an empty state and from O's mark of an earlier cycle: 138,611 complete orders each with the delete (74 prefixes, each split while over 6,000 orders) and 9,829 without (8 prefixes). The counts are pinned per prefix, and their sums are checked.
+  - It found c5a2-10's two regressions. Their orders run by name, and each fails with its seed.
+  - The slowest test takes 2.3 s on the dev laptop; the file takes about 75 s.
+- **Workerd:**
+  - `org-refs.test.ts` at N = 4: the member renames themself on H, the `userRow` is delivered through the queue's own barrier, and O alone (one `handle`) serves the new name from the copy.
+  - `directory.test.ts` at N = 1: no org-tier table or trigger, and `refAdd` refused.
+
+**Seeded bugs** (each caught, each a test):
+- In `shard-user-meta.test.ts`:
+  - O applying a row without the `uver` check;
+  - no bump at an update;
+  - a column beyond the copy's (`role`) in the feed;
+  - the write scope's end seeing nothing queued (an update not armed);
+  - a delivery that arms nothing (O's `refDel` waits);
+  - O dropping a row while its registration is in flight (model R's `pending-add-drops-row`);
+  - `userDeleted` leaving the rows in flight;
+  - the retention not counting the rows in flight;
+  - no strip;
+  - the delete's path not stamping the tombstone.
+- In the walk: a registration's answer replacing a newer one; the commit dropping a newer registration; no keep in flight; no strip; no bump; an answer without `uver`.
+
+**Model R** (`packages/auth/test/move-model/`, in `test:model`, CI's `auth model` row, gated by the model, the checker and `refs.ts`). Laptop times, under the heavy lock:
+- R2 at `moves: 0`: 1,178 states, 0.14 s.
+- R3 at `moves: 0`: 5,547 states, 0.75 s.
+- `refadd-async`: caught by liveness, 5 steps.
+- `pending-add-drops-row`: caught by liveness, 8 steps.
+- `delete-without-tombstone` and `sync-without-version`, at their bounds with `moves: 0`: not caught (13 and 6 states). With one home, APP's profile sync travels one FIFO pair and cannot reorder. They are dropped from the CI row per §18 and stay in the spike for #327.
+
+**Size.** `packages/auth/src` against main: +186 / −44 (net +142), within the plan's ≈ 180:
+- `refs.ts` +143 / −32;
+- `adapter.ts` +26 / −8;
+- `reservations.ts` +15 / −4;
+- `worker.ts` +2.
