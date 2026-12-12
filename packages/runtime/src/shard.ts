@@ -143,7 +143,7 @@ import { LEGACY_HAS_MAX } from "./revoke-targets.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
-import { auditAfterTurn, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, STUCK_AFTER, type AuditAnswer, type InboxAudit, type InboxDelivery, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, STUCK_AFTER, type InboxAudit, type InboxDelivery, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`). */
@@ -5254,10 +5254,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     try {
       await this.authAuditTurn();
       if (!this.hasInbox()) return;
-      if (this.gatedOnCatalog() && !(await this.catalogReadyForJobs())) return;
+      const due = inboxDueUsers(this.driver, Date.now(), MAX_JOBS_PER_ALARM);
+      if (!due.length) return;
+      if (this.gatedOnCatalog() && !(await this.catalogReadyForJobs())) {
+        // Re-check C M-C1: the registration failed and nothing ran. The due rows wait `CATALOG_JOB_RETRY_MS`, no attempt
+        // counted (as `deferMutationJobs`), so the alarm neither spins nor asks the catalog again before then.
+        const now = Date.now();
+        this.driver.transaction(() => inboxDefer(this.driver, now, now + CATALOG_JOB_RETRY_MS));
+        return;
+      }
       this.stuckWarned = 0;
       const sync = this.cfg.auth!.appSync!;
-      for (const userId of inboxDueUsers(this.driver, Date.now(), MAX_JOBS_PER_ALARM)) {
+      for (const userId of due) {
         let p = this.driver.transaction(() => inboxPick(this.driver, userId, Date.now()));
         if (p?.late) {
           // §5.2: a row older than 7 days (or one recorded to be reconciled) is reconciled through the user's home (its
@@ -5281,7 +5289,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * One page per Auth shard still owed of the restore audit (M2) and due (each backs off alone, review B m-C). A page
+   * One page per Auth shard still owed of the restore audit (M2) and due (each backs off alone, review B m-C), asked at
+   * once, each call timed (re-check C C-3). A page
    * commits on the Auth shard before it answers; its cursor is stored here after; an Auth shard is cleared only once
    * its last page answered (#382 M2). The answers are written back in one transaction, and only into the audit this
    * turn read (review B M-B): a `restoreFinish` that owed a new audit during the awaits keeps it whole.
@@ -5291,16 +5300,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const now = Date.now();
     if (!audit || audit.at > now || !this.shardName) return;
     const sync = this.cfg.auth!.appSync!;
-    const answers: AuditAnswer[] = [];
-    for (const k of auditDue(audit, now)) {
-      try {
-        const page = await sync.audit(this.env, k, this.shardName, audit.marks[k] ?? 0, audit.after?.[k]);
-        answers.push({ k, next: page.next });
-      } catch (e) {
-        answers.push({ k, failed: true });
-        console.error(`ember: auth inbox audit of Auth shard ${k} failed (retried): ${errInfo(e, "internal").message}`);
-      }
-    }
+    const shardName = this.shardName;
+    const answers = await auditCalls(
+      auditDue(audit, now),
+      (k) => sync.audit(this.env, k, shardName, audit.marks[k] ?? 0, audit.after?.[k]),
+      AUDIT_CALL_TIMEOUT_MS,
+      (k, e) => console.error(`ember: auth inbox audit of Auth shard ${k} failed (retried): ${errInfo(e, "internal").message}`),
+    );
     this.driver.transaction(() => {
       const next = auditAfterTurn(this.inboxAudit(), audit.id, answers, Date.now(), (t) => this.backoff(t));
       if (next) this.setMeta("auth_audit", JSON.stringify(next));

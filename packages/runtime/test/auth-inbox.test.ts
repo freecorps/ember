@@ -270,6 +270,44 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
     hold.run = null;
   });
 
+  // Re-check C M-C1 (its probe, driven): an app shard gated on the catalog (the `buckets` layout until it registers, or
+  // an `.e2ee()` shard in `global`) whose registration fails. At 06faed06 the turn returned with the due row untouched,
+  // so the alarm re-armed at once and spun (232 turns a second in the probe), each turn asking the catalog again. Turns
+  // driven here in the shard's own context (nothing in them yields to another event); only table state is read (#372).
+  it("an inbox turn behind a failing catalog registration defers the due rows (re-check C M-C1): no attempt counted, the catalog asked once per deferral", async () => {
+    const shard = "org:inbox-gate";
+    // The shard exists and has its name (an empty delivery) before the gate is simulated.
+    await shardStub(shard).authInbox(shard, 1, []);
+    const out = await inDO(shardStub(shard), async (i) => {
+      const s = i as unknown as { gatedOnCatalog(): boolean; registerInCatalog(resync: boolean): Promise<void>; authInboxTurn(): Promise<void>; driver: { exec(q: string, ...p: unknown[]): { rows: Record<string, unknown>[] } } };
+      let asked = 0;
+      s.gatedOnCatalog = () => true;
+      s.registerInCatalog = async () => {
+        asked++;
+        throw new Error("global:main unreachable (test)");
+      };
+      const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        const now = Date.now();
+        await i.authInbox(shard, 1, [{ pseq: 1, fn: "users:sync", args: { event: "create", user: { id: "k1-gate", org: "inbox-gate" }, key: "create:k1-gate:1", uver: 1, at: now } }]);
+        const counts: number[] = [];
+        for (let t = 0; t < 3; t++) {
+          await s.authInboxTurn();
+          counts.push(asked);
+        }
+        return { now, counts, rows: s.driver.exec(`SELECT "attempts", "next_at" FROM "_ember_auth_inbox"`).rows };
+      } finally {
+        error.mockRestore();
+      }
+    });
+    // The first turn asked the catalog and deferred the row 30 s (as mutation jobs); the next two found nothing due.
+    expect(out.counts).toEqual([1, 1, 1]);
+    expect(out.rows).toHaveLength(1);
+    expect(out.rows[0]!.attempts).toBe(0);
+    expect(Number(out.rows[0]!.next_at)).toBeGreaterThanOrEqual(out.now + 30_000);
+    expect(await runs(shard)).toEqual([]);
+  });
+
   it("the restore audit pages (review A M2): more users than one page, one page per call, resumed from the stored cursor after a lost page", async () => {
     const shard = "org:inbox-pages";
     const users = Array.from({ length: 7 }, (_, i) => `k1-pg${i}`);

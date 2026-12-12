@@ -186,6 +186,32 @@ export function auditDue(audit: InboxAudit, now: number): number[] {
 /** An Auth shard's answer to one audit call: its page's next cursor (null: its last page), or a failure. */
 export type AuditAnswer = { k: number; next: { after: number; until: number } | null } | { k: number; failed: true };
 
+/** How long an Auth shard's audit call may take before it counts as that shard's failure (re-check C C-3). */
+export const AUDIT_CALL_TIMEOUT_MS = 10_000;
+
+/**
+ * One audit call per due Auth shard, all at once, each raced against `timeoutMs` (re-check C C-3, as `drainTargets`'
+ * per-target timeout): a hanging Auth shard counts as its own failure (and backs off alone, m-C), never holding the
+ * others' pages or the rest of the alarm. A late answer is not waited for: its page committed on the Auth shard and its
+ * re-sends arrive as ordinary deliveries; the cursor is not moved, so that page is asked again.
+ */
+export function auditCalls(due: readonly number[], call: (k: number) => Promise<{ next: { after: number; until: number } | null }>, timeoutMs: number, onError: (k: number, e: unknown) => void): Promise<AuditAnswer[]> {
+  return Promise.all(
+    due.map(async (k): Promise<AuditAnswer> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const page = await Promise.race([call(k), new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${timeoutMs} ms`)), timeoutMs)))]);
+        return { k, next: page.next };
+      } catch (e) {
+        onError(k, e);
+        return { k, failed: true };
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }),
+  );
+}
+
 /**
  * The audit after a turn's answers, computed from the audit stored now (`current`), in the transaction that writes it.
  * `undefined`: not the audit the turn read (`readId`), so a restore owed a new one while the turn awaited the Auth
@@ -219,6 +245,14 @@ export function auditAfterTurn(current: InboxAudit | null, readId: string, answe
 export function inboxNextAt(sql: Sql): number | null {
   const m = sql.exec(`SELECT MIN("next_at") AS m FROM "_ember_auth_inbox"`).rows[0]?.m;
   return m === null || m === undefined ? null : Number(m);
+}
+
+/**
+ * Every row due by `now` waits until `at`, no attempt counted: the shard is gated on the catalog and its registration
+ * failed, so nothing ran (re-check C M-C1, as `Shard.deferMutationJobs`). The alarm's next wake is then `at`, never `now`.
+ */
+export function inboxDefer(sql: Sql, now: number, at: number): void {
+  sql.exec(`UPDATE "_ember_auth_inbox" SET "next_at" = ? WHERE "next_at" <= ?`, at, now);
 }
 
 /** Users with a row due now, at most `limit`. */

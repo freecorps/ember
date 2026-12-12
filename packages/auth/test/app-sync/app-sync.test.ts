@@ -32,7 +32,7 @@ import { shardOf, tag } from "../../src/routing.ts";
 import { createAppSync, type SyncRead } from "../../src/shards/app-sync.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { createRefs, refsDDL } from "../../src/shards/refs.ts";
-import { auditAfterTurn, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxDueUsers, inboxFailed, inboxNextAt, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, LATE_MS, RECONCILE_UVER, STUCK_AFTER, SYNC_TOMBSTONE_MS, type AuditAnswer, type InboxAudit, type InboxDelivery, type InboxRow, type SyncRowArgs } from "../../../runtime/src/auth-inbox.ts";
+import { auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxDueUsers, inboxFailed, inboxNextAt, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, LATE_MS, RECONCILE_UVER, STUCK_AFTER, SYNC_TOMBSTONE_MS, type AuditAnswer, type InboxAudit, type InboxDelivery, type InboxRow, type SyncRowArgs } from "../../../runtime/src/auth-inbox.ts";
 import { auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, recordSync, SYNC_OUT_DDL } from "../../../runtime/src/auth-sync-out.ts";
 import { APP_TABLES, DAY, FN, N, open, SPECS, TABLES, X, Y, type Seed } from "./walk.ts";
 import { cluster, pluginsConfig } from "../node/directory-harness.ts";
@@ -641,6 +641,19 @@ describe("the restore audit's marks (review A B2, m1) and pages (M2)", () => {
     // Its backoff over, it is asked again; an answer clears its backoff.
     expect(auditDue(audit!, now + 1_000)).toEqual([0]);
     expect(auditAfterTurn(audit, "a", [{ k: 0, next: { after: 2, until: 9 } }], now + 1_000, backoff)).toMatchObject({ left: [0], retry: {}, at: now + 1_000 });
+  });
+
+  it("the audit's calls are asked at once and timed (re-check C C-3): an Auth shard that never answers fails alone; the other's page is not held", async () => {
+    const errors: number[] = [];
+    const asked: number[] = [];
+    // Shard 0 hangs for good (its call never settles, so the outcome cannot race the 20 ms timer); shard 1 answers.
+    const answers = await auditCalls([0, 1], (k) => (asked.push(k), k === 0 ? new Promise<never>(() => undefined) : Promise.resolve({ next: { after: 3, until: 9 } })), 20, (k) => errors.push(k));
+    expect(asked).toEqual([0, 1]);
+    expect(answers).toEqual([{ k: 0, failed: true }, { k: 1, next: { after: 3, until: 9 } }]);
+    expect(errors).toEqual([0]);
+    // The hang counts as shard 0's failure: it backs off alone, shard 1 pages on (m-C).
+    const audit: InboxAudit = { id: "a", marks: { 0: 0, 1: 0 }, left: [0, 1], at: 0 };
+    expect(auditAfterTurn(audit, "a", answers, T0, () => 1_000)).toMatchObject({ left: [0, 1], retry: { 0: { tries: 1, at: T0 + 1_000 } }, after: { 1: { after: 3, until: 9 } }, at: T0 });
   });
 
   it("pages by pseq under a ceiling: more users than a page, the audit's own re-sends and later rows never read again", () => {
