@@ -16,7 +16,8 @@ import { importPlaceKey, shardOf } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { Client, rnd } from "./helpers.ts";
-import { DIRECTORY_ALARM_HOOK, DIRECTORY_DELIVER_HOOK, SHARDS_FLUSH, SHARDS_PLACE_KEY, SHARDS_RPCS } from "./worker.ts";
+import { ORG_LIMIT } from "./auth.config.ts";
+import { DIRECTORY_ALARM_HOOK, DIRECTORY_DELIVER_HOOK, SHARDS_DEADLINE, SHARDS_PLACE_KEY, SHARDS_REMOTE_HOOK, SHARDS_RPCS } from "./worker.ts";
 
 const N = 4;
 const PASSWORD = "password-123456";
@@ -177,7 +178,7 @@ describe("c5b1's flush at N = 4 (§6.4)", () => {
 
   it("H hangs: the accept still answers once its deadline fails the pair, and the membership reaches H when it answers again", async () => {
     // Every step is the test's: H holds the delivery until the test releases it, the flush's deadline fails it when the
-    // test says (the flag's `flushDeadline`), and O's own alarms do nothing meanwhile (workerd fires due alarms by
+    // test says (the flag's `deadline`), and O's own alarms do nothing meanwhile (workerd fires due alarms by
     // itself: one would send the pair again, and its acknowledgement would delete O's rows once H answers).
     const w = await invited();
     let release!: () => void;
@@ -185,7 +186,8 @@ describe("c5b1's flush at N = 4 (§6.4)", () => {
     let arrived!: () => void;
     const reached = new Promise<void>((r) => (arrived = r));
     let fire!: () => void;
-    SHARDS_FLUSH.deadline = new Promise<void>((r) => (fire = r));
+    const deadline = new Promise<void>((r) => (fire = r));
+    SHARDS_DEADLINE.of = (of) => (of === "flush" ? deadline : undefined);
     let answered = false;
     const seen: boolean[] = [];
     hooks[DIRECTORY_ALARM_HOOK] = (_m, shard) => shard === 1;
@@ -206,11 +208,11 @@ describe("c5b1's flush at N = 4 (§6.4)", () => {
         expect(accepted.status, accepted.text).toBe(200);
         expect(seen).toEqual([true]);
         const [row] = await sql(1, `SELECT "error" FROM "_ember_auth_queue" WHERE "target" = 3 ORDER BY "seq" LIMIT 1`);
-        expect(row?.error).toBe("no answer before the test's flush deadline");
+        expect(row?.error).toBe("no answer before the test's deadline");
       } finally {
         release();
         delete hooks[DIRECTORY_DELIVER_HOOK];
-        delete SHARDS_FLUSH.deadline;
+        delete SHARDS_DEADLINE.of;
       }
       // H answers again; O's rows for H are still queued (no alarm of O's ran), delivered here (H dedupes what the
       // released delivery applied), and the list on H has the org.
@@ -221,6 +223,67 @@ describe("c5b1's flush at N = 4 (§6.4)", () => {
       expect((mine.json as Array<{ id: string }>).map((o) => o.id)).toEqual([w.org]);
     } finally {
       delete hooks[DIRECTORY_ALARM_HOOK];
+    }
+  });
+});
+
+describe("D-96: organizationLimit under concurrent creates at N = 4 (Re-check B M-B1)", () => {
+  const OWN = "__emberOwn";
+  const remoteHooks = globalThis as unknown as Record<symbol, ((m: { args: Record<string, unknown> }, shard?: number) => unknown) | undefined>;
+  /**
+   * U, a member of one organization (on shard 1 at N = 4, U homed on 3), sends three creates at once: their statuses,
+   * sorted, and U's organizations after. At N = 4 every read of U's rows on 1 waits until each create either sent one
+   * or waits for the user's lock (the test's deadline, which never comes, reports each wait): without the lock, all
+   * three would have read before any inserted.
+   */
+  async function burst(sharded: boolean) {
+    const req = (path: string, token: string | null, body?: unknown) =>
+      new Client().req(`/api/auth${path}`, { headers: { ...(sharded ? { "x-auth": "shards" } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) }, ...(body !== undefined ? { body } : {}) });
+    const email = async (d: number) => (sharded ? emailAt(d) : `${rnd()}@org-refs.test`);
+    const owner = (await req("/sign-up/email", null, { email: await email(1), password: PASSWORD, name: "Owner" })).json.token as string;
+    const org = await req("/organization/create", owner, { name: "A", slug: `a-${rnd()}` });
+    expect(org.status, org.text).toBe(200);
+    const mail = await email(3);
+    const inv = await req("/organization/invite-member", owner, { email: mail, role: "member", organizationId: org.json.id });
+    const up = await req("/sign-up/email", null, { email: mail, password: PASSWORD, name: "U" });
+    const token = up.json.token as string;
+    expect((await req("/organization/accept-invitation", token, { invitationId: inv.json.id })).status).toBe(200);
+    const seen = { reads: 0, waits: 0 };
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const count = () => void (seen.reads + seen.waits === 3 && open());
+    if (sharded) {
+      remoteHooks[SHARDS_REMOTE_HOOK] = async (m, shard) => {
+        if (shard !== 1 || !(OWN in m.args)) return;
+        seen.reads++;
+        count();
+        await gate;
+      };
+      SHARDS_DEADLINE.of = (of) => (of === "lock" ? (seen.waits++, count(), new Promise<never>(() => {})) : undefined);
+    }
+    try {
+      const statuses = (await Promise.all([0, 1, 2].map((i) => req("/organization/create", token, { name: `C${i}`, slug: `c${i}-${rnd()}` })))).map((r) => r.status);
+      const list = await req("/organization/list", token);
+      return { statuses: statuses.sort(), orgs: (list.json as unknown[]).length, waited: sharded ? seen.waits : 2 };
+    } finally {
+      delete remoteHooks[SHARDS_REMOTE_HOOK];
+      delete SHARDS_DEADLINE.of;
+    }
+  }
+
+  // Margin: no wall-clock wait; each `it` is a dozen requests on each topology (≈ 0.5 s locally).
+  it.each([
+    [1, [403, 403, 403]],
+    [2, [200, 403, 403]],
+    [3, [200, 200, 403]],
+  ])("limit %i, U already in one organization on another shard: three creates at once answer as at N = 1", async (limit, statuses) => {
+    ORG_LIMIT.n = limit;
+    try {
+      const one = await burst(false);
+      expect(one).toEqual({ statuses, orgs: statuses.filter((s) => s === 200).length + 1, waited: 2 });
+      expect(await burst(true)).toEqual(one);
+    } finally {
+      delete ORG_LIMIT.n;
     }
   });
 });

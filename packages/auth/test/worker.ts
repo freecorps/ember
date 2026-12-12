@@ -16,7 +16,7 @@ import { sso } from "@better-auth/sso";
 import { expo } from "@better-auth/expo";
 import type { BetterAuthPlugin } from "better-auth";
 import { organization } from "better-auth/plugins";
-import config, { mailbox } from "./auth.config.ts";
+import config, { mailbox, ORG_LIMIT } from "./auth.config.ts";
 import passwordsConfig from "./passwords.config.ts";
 
 export const userEvents: { event: string; email: unknown }[] = [];
@@ -400,16 +400,16 @@ export const SHARDS_PLACE_KEY = "5a".repeat(32);
 /** Every Auth RPC of `AUTH_SHARDS` (and `AUTH_SHARDS_RL`), with the shard it reached (#217 c4a: by counter, #376 A2). */
 export const SHARDS_RPCS: Array<[shard: number, method: string]> = [];
 /**
- * #217 c5b1's flush tests (test/org-refs.test.ts): while `deadline` is set, a request's membership flush ends when it
- * settles, not after 2 s (the flag's `flushDeadline`), so the test decides when a hanging home's send fails.
+ * #217 c5b1's tests (test/org-refs.test.ts): while `of` is set, its answer ends a membership flush or a wait for D-96's
+ * lock instead of their 2 s (the flag's `deadline`), so the test decides when a hanging home's send or a wait fails.
  */
-export const SHARDS_FLUSH: { deadline?: Promise<unknown> } = {};
+export const SHARDS_DEADLINE: { of?: (of: "flush" | "lock") => Promise<unknown> | undefined } = {};
 const shardsFlag = {
   shards: 4,
   placeKey: SHARDS_PLACE_KEY,
   locationHint: "weur",
   observeRpc: (shard: number, method: string) => void SHARDS_RPCS.push([shard, method]),
-  flushDeadline: () => SHARDS_FLUSH.deadline,
+  deadline: (of: "flush" | "lock") => SHARDS_DEADLINE.of?.(of),
 };
 /**
  * Shards whose RPC `getJwks` (or `consume`, or `credentialHash`) throws, as an unreachable shard would (#217 c4a's
@@ -429,6 +429,8 @@ export const DIRECTORY_DELIVER_HOOK = Symbol.for("ember.test.directoryDeliverHoo
  * answers true the alarm does nothing (workerd fires due alarms on its own: a test that must hold a pair still holds it).
  */
 export const DIRECTORY_ALARM_HOOK = Symbol.for("ember.test.directoryAlarmHook");
+/** D-96's test: `globalThis[SHARDS_REMOTE_HOOK]`, awaited with each `remote` and its shard before it is served. */
+export const SHARDS_REMOTE_HOOK = Symbol.for("ember.test.shardsRemoteHook");
 const testHooks = globalThis as unknown as Record<symbol, ((a: unknown, shard?: number) => unknown) | undefined>;
 export const SHARDS_GOOGLE_CLIENT_ID = "ember-shards.apps.googleusercontent.com";
 const shardsConfig = defineAuth((e) => {
@@ -443,7 +445,15 @@ const shardsConfig = defineAuth((e) => {
         p.id === "api-key"
           ? emberApiKey({ enableSessionForAPIKeys: true })
           : p.id === "organization"
-            ? organization({ teams: { enabled: true }, async sendInvitationEmail(data) { mailbox.push({ kind: "invite", email: data.email, token: data.id }); } })
+            ? organization({
+                teams: { enabled: true },
+                async sendInvitationEmail(data) {
+                  mailbox.push({ kind: "invite", email: data.email, token: data.id });
+                },
+                get organizationLimit() {
+                  return ORG_LIMIT.n;
+                },
+              })
             : p,
       ),
       expo(),
@@ -479,6 +489,10 @@ export class ShardsAuth extends shardsAuth.Auth {
     if (testHooks[DIRECTORY_ALARM_HOOK]?.(undefined, this.#k) === true) return;
     // The Auth class's own alarm (typed optional on `DurableObject`).
     return (shardsAuth.Auth.prototype as unknown as { alarm(i?: AlarmInvocationInfo, r?: number | null): Promise<void> }).alarm.call(this, info, running);
+  }
+  override async remote(m: Parameters<InstanceType<typeof shardsAuth.Auth>["remote"]>[0]) {
+    await testHooks[SHARDS_REMOTE_HOOK]?.(m, this.#k);
+    return super.remote(m);
   }
   override async deliver(m: Parameters<InstanceType<typeof shardsAuth.Auth>["deliver"]>[0]): Promise<number> {
     await testHooks[DIRECTORY_DELIVER_HOOK]?.(m, this.#k);
