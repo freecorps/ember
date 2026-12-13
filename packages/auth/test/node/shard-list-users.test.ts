@@ -130,6 +130,11 @@ describe("/admin/list-users at N = 4: §9's listed scatter (#217 c6b)", () => {
     }
     // A non-admin still meets the plugin's own 403 first.
     expect((await list(c, plain, "limit=-1")).status).toBe(403);
+    // Better Auth counts only after its page (Mira 4905302542): a refused page asks no shard for its page or its count,
+    // so a shard down changes nothing in the refusal (never an AUTH_BUSY).
+    c.down.add((admin.home + 1) % 4);
+    expect((await list(c, admin, "limit=2501")).body.code).toBe("AuthListTooDeep");
+    c.down.clear();
     expect(c.log.slice(before).filter((x) => x.op === "remote")).toEqual([]);
     for (const q of ["limit=2500", "limit=10&offset=2490", "sortBy=createdAt&offset=2400"]) expect((await list(c, admin, q)).status, q).toBe(200);
   });
@@ -165,6 +170,20 @@ describe("/admin/list-users at N = 4: §9's listed scatter (#217 c6b)", () => {
         }
       }
     }
+    // The walks above catch a shard cutting its ties in its own order only for some of the random ids Better Auth
+    // draws. This one, for any: shard 1's first two users (odd1, then odd5, in its row order) tie first, in the
+    // direction where the merge's id order puts odd1 second. A shard cutting by `name` alone answers odd1 on page 0
+    // and again on page 1.
+    const [x, y] = ["odd1@list.test", "odd5@list.test"].map((m) => String(four.shards[1]!.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, m)[0]!.id));
+    const asc = x! > y!;
+    for (const s of four.shards) {
+      for (const r of s.store.peek(`SELECT "id", "email" FROM "user"`) as Array<{ id: string; email: string }>) {
+        s.store.sql.exec(`UPDATE "user" SET "name" = ? WHERE "id" = ?`, r.id === x || r.id === y ? (asc ? "a tie" : "z tie") : `n ${r.email}`, r.id);
+      }
+    }
+    const got: string[] = [];
+    for (let offset = 0; offset < 11; offset++) got.push(...(await list(four, a4.admin, `sortBy=name&sortDirection=${asc ? "asc" : "desc"}&limit=1&offset=${offset}`)).body.users!.map((u) => String(u.email)));
+    expect([got.slice(0, 2), new Set(got).size]).toEqual([["odd5@list.test", "odd1@list.test"], 11]);
   });
 
   it("a page N = 1's SQLite refuses (a fractional limit or offset, an unknown field) answers Better Auth's empty list before any shard is asked, never an AUTH_BUSY (review A m2)", async () => {
@@ -208,8 +227,15 @@ describe("/admin/list-users at N = 4: §9's listed scatter (#217 c6b)", () => {
   });
 
   it("a shard down fails the page with AUTH_BUSY, never an empty or partial list (Better Auth's own catch answers [] at 200)", async () => {
-    const c = await cluster(4, { router: {} });
+    // A shard lost between the page and its count (Mira 4905302542): the count's scatter fails closed too.
+    let downAtCount: number | null = null;
+    const c = await cluster(4, { router: { trace: (_s, t) => t.op === "count" && t.to === "scatter" && downAtCount !== null && c.down.add(downAtCount) } });
     const { admin } = await users(c);
+    downAtCount = (admin.home + 2) % 4;
+    const r = await list(c, admin, "limit=50");
+    expect([r.status, r.body.code, r.body.total]).toEqual([503, "AUTH_BUSY", undefined]);
+    downAtCount = null;
+    c.down.clear();
     c.down.add((admin.home + 1) % 4);
     for (const q of ["limit=50", "sortBy=createdAt&limit=20&searchValue=nobody"]) {
       const r = await list(c, admin, q);
