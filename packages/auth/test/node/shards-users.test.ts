@@ -220,11 +220,36 @@ describe("tierUsers without `partial`: N = 1's whole answer at every N (D-105)",
     const w = world(29, 4, 20, 2);
     await expect(whole({ n: 4 }, {}, pageOf(w, (k) => k === 3))).rejects.toMatchObject({ code: "AuthRemoteUnavailable" });
     const asked: number[] = [];
-    await expect(whole({ n: 4 }, { cursor: LIST_DEPTH - 49, limit: 50 }, pageOf(w, () => false, asked))).rejects.toMatchObject({ code: "AuthListTooDeep" });
+    // N × (offset + limit) rows held at most 10,000: 2,500 at N = 4 (re-check B MA-2).
+    await expect(whole({ n: 4 }, { cursor: 2451, limit: 50 }, pageOf(w, () => false, asked))).rejects.toMatchObject({ code: "AuthListTooDeep" });
     const { next } = await paged({ n: 4 }, { limit: 3 }, pageOf(w));
     await expect(whole({ n: 4 }, { cursor: next! }, pageOf(w, () => false, asked))).rejects.toMatchObject({ code: "AuthBadCursor" });
     await expect(whole({ n: 4 }, { shard: 1 }, pageOf(w, () => false, asked))).rejects.toMatchObject({ code: "AuthBadCursor" });
     expect(asked).toEqual([]);
-    expect((await whole({ n: 4 }, { cursor: LIST_DEPTH - 50, limit: 50 }, pageOf(w))).users).toEqual([]);
+    expect((await whole({ n: 4 }, { cursor: 2450, limit: 50 }, pageOf(w))).users).toEqual([]);
+  });
+
+  it(`holds at most ${LIST_DEPTH} rows a page at N = 64, all shards together (re-check B MA-2): an offset page past it refused before any call, a cursor page cut to fit`, async () => {
+    const w = world(37, 64, 400, 4);
+    const asked: number[] = [];
+    // 64 × 157 = 10,048 rows: refused; 64 × 156 = 9,984: answered.
+    await expect(whole({ n: 64 }, { limit: 157 }, pageOf(w, () => false, asked))).rejects.toMatchObject({ code: "AuthListTooDeep" });
+    await expect(whole({ n: 64 }, { limit: 50, cursor: 107 }, pageOf(w, () => false, asked))).rejects.toMatchObject({ code: "AuthListTooDeep" });
+    expect(asked).toEqual([]);
+    expect((await whole({ n: 64 }, { limit: 156 }, pageOf(w))).users.map((u) => u.id)).toEqual(w.expected.slice(0, 156));
+    // The cursor asks each shard for at most 156 users (64 × 156 ≤ 10,000): pages of 155, every user once, in order.
+    const limits: number[] = [];
+    const sized = (k: number, o: { q?: string; limit: number; after: UserPosition | null }) => (limits.push(o.limit), pageOf(w)(k, o));
+    const pages: TierUsers[] = [];
+    for (let cursor: string | null | undefined; cursor !== null; ) {
+      const p = await paged({ n: 64 }, { limit: 200, ...(cursor ? { cursor } : {}) }, sized);
+      pages.push(p);
+      cursor = p.next;
+    }
+    expect([...new Set(limits)]).toEqual([156]);
+    expect(pages.map((p) => p.users.length)).toEqual([155, 155, 90]);
+    expect(ids(pages)).toEqual(w.expected);
+    // At N = 4 the page is the limit asked.
+    expect((await paged({ n: 4 }, { limit: 200 }, pageOf(world(41, 4, 300, 3)))).users.length).toBe(200);
   });
 });

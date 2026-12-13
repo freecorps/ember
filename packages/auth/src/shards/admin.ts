@@ -3,7 +3,7 @@
  * and failing alone, a shard that does not answer reported (`missingShards`), never answered for by another one and
  * never read as "nothing there" (gotcha 23). Light: no Better Auth import (`lazy.ts` reads it).
  */
-import type { AdminUser, ShardUsersPage, UserPosition, UserQuery } from "../admin.ts";
+import type { AdminUser, ShardUsersPage, UserListQuery, UserPosition } from "../admin.ts";
 import type { AuthKeyStatus } from "../refresh/keys.ts";
 import type { AuthDeadline } from "./flag.ts";
 
@@ -139,7 +139,10 @@ export type TierUsers = { users: AdminUser[]; total?: number; next: string | nul
 /** `admin.users`' answer without `partial` (D-105): N = 1's, whole, at every N. */
 export type WholeUsers = { users: AdminUser[]; total: number; next: number | null };
 
-/** §9: the deepest offset page at N > 1, in rows of each shard (offset + limit): `/admin/list-users`, `admin.users`. */
+/**
+ * §9: the most rows one page at N > 1 holds in the isolate that merges it, all shards together: an offset page's
+ * N × (offset + limit) (`/admin/list-users`, `admin.users` without `partial`), a cursor page's N × (limit + 1).
+ */
 export const LIST_DEPTH = 10_000;
 
 const coded = (code: string, message: string) => Object.assign(new Error(`${code}: ${message}`), { code });
@@ -210,7 +213,7 @@ async function askShards(layout: Layout, asked: (k: number) => boolean, ask: (k:
  * (`next` null) only when every shard showed its last user. A numeric offset is refused: the next page is `next`.
  * Without `partial`, N = 1's answer (`wholeUsers`).
  */
-export async function tierUsers(layout: Layout, q: UserQuery, page: PageOf): Promise<TierUsers | WholeUsers> {
+export async function tierUsers(layout: Layout, q: UserListQuery, page: PageOf): Promise<TierUsers | WholeUsers> {
   const { n } = layout;
   // `listUsers`' bounds (N = 1): 1 to 200, 50 when absent.
   const asked = Math.floor(Number(q.limit ?? 50));
@@ -218,16 +221,19 @@ export async function tierUsers(layout: Layout, q: UserQuery, page: PageOf): Pro
   const s = q.shard ?? null;
   if (s !== null && !(Number.isInteger(s) && s >= 0 && s < n)) throw coded("AuthBadCursor", `shard must be one of the ${n} Auth shards (0 to ${n - 1})`);
   if (!q.partial) return wholeUsers(layout, q, limit, page);
+  // A cursor page holds N × (per + 1) rows: within §9's bound, so at most 155 users a page at N = 64 (a page shorter
+  // than `limit` still carries `next`).
+  const per = Math.max(1, Math.min(limit, Math.floor(LIST_DEPTH / n) - 1));
   if (typeof q.cursor === "number" && q.cursor !== 0) throw coded("AuthBadCursor", "at N Auth shards the list pages by its cursor (the answer's `next`), not by an offset");
   const pos = typeof q.cursor === "string" && q.cursor ? decodeCursor(q.cursor, n, s) : Array<UserPosition | null>(n).fill(null);
   const mine = (k: number) => s === null || k === s;
   // One user more than the page: a shard that has none after its page is known to be done without another round trip.
-  const { got, missing, rows, named, total } = await askShards(layout, mine, (k) => page(k, { ...(q.q ? { q: q.q } : {}), limit: limit + 1, after: pos[k] ?? null }));
-  const kept = rows.slice(0, limit);
+  const { got, missing, rows, named, total } = await askShards(layout, mine, (k) => page(k, { ...(q.q ? { q: q.q } : {}), limit: per + 1, after: pos[k] ?? null }));
+  const kept = rows.slice(0, per);
   if (!kept.length && missing.length) throw coded("AuthRemoteUnavailable", `no user on the ${got.size} Auth shard(s) that answered, and ${named()} did not: not an empty list`);
   const next = [...pos];
   for (const r of kept) next[r.k] = r.at;
-  const done = !missing.length && [...got].every(([k, p]) => p.users.length <= limit && kept.filter((r) => r.k === k).length === p.users.length);
+  const done = !missing.length && [...got].every(([k, p]) => p.users.length <= per && kept.filter((r) => r.k === k).length === p.users.length);
   return {
     users: kept.map((r) => r.u),
     ...(missing.length ? { missingShards: missing } : { total: total() }),
@@ -242,11 +248,11 @@ export async function tierUsers(layout: Layout, q: UserQuery, page: PageOf): Pro
  * a shard missing is `AuthRemoteUnavailable`, never a partial page typed as whole. An opaque cursor or `shard` needs
  * `partial`.
  */
-async function wholeUsers(layout: Layout, q: UserQuery, limit: number, page: PageOf): Promise<WholeUsers> {
+async function wholeUsers(layout: Layout, q: UserListQuery, limit: number, page: PageOf): Promise<WholeUsers> {
   if (typeof q.cursor === "string" && !/^\d*$/.test(q.cursor)) throw coded("AuthBadCursor", "an opaque cursor is `partial: true`'s");
   if (q.shard !== undefined) throw coded("AuthBadCursor", "`shard` is `partial: true`'s");
   const offset = Math.max(0, Math.floor(Number(q.cursor) || 0));
-  if (offset + limit > LIST_DEPTH) throw coded("AuthListTooDeep", `an offset page reads offset + limit users of every Auth shard: at most ${LIST_DEPTH} (deeper, \`partial: true\`'s cursor, §9)`);
+  if (layout.n * (offset + limit) > LIST_DEPTH) throw coded("AuthListTooDeep", `an offset page holds offset + limit users of each of the ${layout.n} Auth shards: at most ${LIST_DEPTH} in all (deeper, \`partial: true\`'s cursor, §9)`);
   const { missing, rows, named, total } = await askShards(layout, () => true, (k) => page(k, { ...(q.q ? { q: q.q } : {}), limit: offset + limit, after: null }));
   if (missing.length) throw coded("AuthRemoteUnavailable", `the whole list needs every Auth shard, and ${named()} did not answer (\`partial: true\` pages around it)`);
   const users = rows.slice(offset, offset + limit).map((r) => r.u);

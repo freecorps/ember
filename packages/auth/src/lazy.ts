@@ -49,7 +49,7 @@ import { tierStatus, tierUsers } from "./shards/admin.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
-import type { UserQuery } from "./admin.ts";
+import type { UserListQuery } from "./admin.ts";
 import type {
   AuthKeyStatus,
   AuthApiInput,
@@ -505,7 +505,7 @@ export function emberAuthLazy(
     },
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     admin: {
-      users: ((env: AuthEnv, q?: UserQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q))) as EmberAuth["admin"]["users"],
+      users: ((env: AuthEnv, q?: UserListQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q))) as EmberAuth["admin"]["users"],
       sessions: (env, userId) => stubOf(env, ownerShard(userId)).adminSessions(userId),
       async revoke(env, o) {
         if (o.sessionId !== undefined && ownerShard(o.sessionId) !== ownerShard(o.userId)) throw notRoutable("adminRevoke: the session is not on its user's Auth shard");

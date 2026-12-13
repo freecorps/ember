@@ -117,6 +117,9 @@ describe("EmberAuth.admin.users without `partial` at N = 4: N = 1's whole answer
       for (let cursor: number | null = 0; cursor !== null; ) {
         // The type of N = 1 (review A m4): existing code reading `total` as a number and `next` as an offset compiles.
         const p: { users: AdminUser[]; total: number; next: number | null } = await auth.admin.users(e, { limit: 4, cursor });
+        // `ReturnType` reads the last overload, the default call's (re-check B nit 1).
+        const typed: { total: number; next: number | null } = {} as Awaited<ReturnType<typeof auth.admin.users>>;
+        void typed;
         const [total, next]: [number, number | null] = [p.total, p.next];
         expect(total).toBe(14);
         got.push(...p.users.map((u) => u.id));

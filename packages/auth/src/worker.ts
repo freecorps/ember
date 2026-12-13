@@ -159,7 +159,7 @@ import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, typ
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
-import { listSessions, listShardUsers, listUsers, revokeClaims, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type ShardUsersPage, type UserList, type UserPosition, type UserQuery } from "./admin.ts";
+import { listSessions, listShardUsers, listUsers, revokeClaims, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type ShardUsersPage, type UserList, type UserListQuery, type UserPosition, type UserQuery } from "./admin.ts";
 
 export type { AuthEnv };
 
@@ -441,8 +441,9 @@ export interface EmberAuth {
      * (an offset `next`, at N Auth shards within 10,000 rows of each shard), a missing shard thrown (`AuthRemoteUnavailable`).
      */
     users(env: AuthEnv, q: UserQuery & { partial: true }): Promise<UserList>;
-    users(env: AuthEnv, q?: UserQuery & { partial?: false }): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
-    users(env: AuthEnv, q?: UserQuery): Promise<UserList>;
+    users(env: AuthEnv, q: UserQuery & { partial: boolean }): Promise<UserList>;
+    // Last: `ReturnType` and `Parameters` read it, so they keep N = 1's answer type (re-check B nit 1).
+    users(env: AuthEnv, q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
     sessions(env: AuthEnv, userId: string): Promise<AdminSession[]>;
     revoke(env: AuthEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]>; partial?: string[] }>;
   };
@@ -2643,7 +2644,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {
-      users: ((env: AuthEnv, q?: UserQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q))) as EmberAuth["admin"]["users"],
+      users: ((env: AuthEnv, q?: UserListQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q))) as EmberAuth["admin"]["users"],
       // §9: per-user admin actions route by the user id's tag; the shard checks it again (`#misrouted`).
       sessions: (env: AuthEnv, userId: string) => stubOf(env, ownerShard(userId)).adminSessions(userId),
       revoke: async (env: AuthEnv, o: { userId: string; sessionId?: string }) => {

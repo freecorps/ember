@@ -1303,7 +1303,7 @@ export function createRouter(h: RouterHost) {
     if (inTx) throw refuse(`${what} inside a transaction on Auth shard ${self}: a scatter runs outside one (§4.4)`);
     assertNoTx(`the scatter of ${what}`);
     const invitations = (args.modelKey ?? args.model) === "invitation";
-    // A page of the merge: each shard's first `offset + limit` rows; `/admin/list-users` within §9's 10,000.
+    // A page of the merge: each shard's first `offset + limit` rows; `/admin/list-users` within §9's 10,000 rows held, N × (offset + limit).
     const limit = typeof args.limit === "number" ? args.limit : undefined;
     const users = (args.modelKey ?? args.model) === "user" && op === "findMany";
     if (users && !((limit === undefined || Number.isInteger(limit)) && Number.isInteger(args.offset ?? 0))) {
@@ -1312,10 +1312,14 @@ export function createRouter(h: RouterHost) {
       throw new Error(`${what}: limit and offset are integers (the page N = 1's SQLite refuses)`);
     }
     // A negative OFFSET reads as 0 in SQLite (N = 1); a negative LIMIT, or none (the factory always sends one), reads
-    // every row: refused (400), as a page past §9's 10,000 rows of each shard, after the admin plugin's own check.
+    // every row: refused (400), as a page whose N × (offset + limit) rows the home would hold past §9's 10,000, after
+    // the admin plugin's own check.
     const offset = Math.max(0, typeof args.offset === "number" ? args.offset : 0);
-    if (users && (limit === undefined || limit < 1 || offset + limit > LIST_DEPTH)) throw fail(listTooDeep(`/admin/list-users reads offset + limit rows of every Auth shard: a limit of 1 or more, at most ${LIST_DEPTH} rows (the dashboard's list pages by cursor: GET /api/_ember/auth/users, §9)`));
-    const each: OpArgs = invitations ? args : { ...args, ...(limit !== undefined ? { limit: limit + offset } : {}), offset: undefined };
+    if (users && (limit === undefined || limit < 1 || n * (offset + limit) > LIST_DEPTH)) throw fail(listTooDeep(`/admin/list-users holds offset + limit rows of each of the ${n} Auth shards: a limit of 1 or more, at most ${LIST_DEPTH} rows in all (the dashboard's list pages by cursor: GET /api/_ember/auth/users, §9)`));
+    // Each shard cuts its rows in the merge's own total order, `sortBy` then id in its direction (the adapter's `tie`):
+    // its first `offset + limit` are then the merge's, ties included, so no page skips or repeats a user.
+    const sorted = users && (args.sortBy as { field?: string } | undefined)?.field ? { sortBy: { ...(args.sortBy as object), tie: "id" } } : {};
+    const each: OpArgs = invitations ? args : { ...args, ...sorted, ...(limit !== undefined ? { limit: limit + offset } : {}), offset: undefined };
     const one = (k: number): Promise<unknown> =>
       k === self
         ? scatterPart(op, each, local, names)

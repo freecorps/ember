@@ -117,12 +117,13 @@ describe("/admin/list-users at N = 4: §9's listed scatter (#217 c6b)", () => {
     expect(scatters).toEqual([admin.home, admin.home]);
   });
 
-  it(`refuses (400) an unbounded page, or one past ${LIST_DEPTH} rows of each shard (Better Auth's default limit, 100, included), before any shard is asked (review A B1)`, async () => {
+  it(`refuses (400) an unbounded page, or one holding past ${LIST_DEPTH} rows of all the shards together (Better Auth's default limit, 100, included), before any shard is asked (review A B1, re-check B MA-2)`, async () => {
     const c = await cluster(4, { router: {} });
     const { admin, plain } = await users(c);
     const before = c.log.length;
     // A negative LIMIT is SQLite's "no limit": every user of every shard (review A B1), however the offset makes it pass.
-    for (const q of ["limit=-1", "sortBy=name&limit=-1", "limit=-20000&offset=19999", `limit=10&offset=${LIST_DEPTH - 9}`, `sortBy=createdAt&offset=${LIST_DEPTH - 99}`]) {
+    // At N = 4, 4 × (offset + limit) ≤ 10,000: offset + limit ≤ 2,500.
+    for (const q of ["limit=-1", "sortBy=name&limit=-1", "limit=-20000&offset=19999", "limit=2501", "limit=10&offset=2491", `sortBy=createdAt&offset=${LIST_DEPTH / 4 - 99}`, `limit=10&offset=${LIST_DEPTH - 9}`]) {
       const r = await list(c, admin, q);
       expect([r.status, r.body.code], q).toEqual([400, "AuthListTooDeep"]);
       expect(r.body.message).toContain("GET /api/_ember/auth/users");
@@ -130,7 +131,40 @@ describe("/admin/list-users at N = 4: §9's listed scatter (#217 c6b)", () => {
     // A non-admin still meets the plugin's own 403 first.
     expect((await list(c, plain, "limit=-1")).status).toBe(403);
     expect(c.log.slice(before).filter((x) => x.op === "remote")).toEqual([]);
-    expect((await list(c, admin, `limit=10&offset=${LIST_DEPTH - 10}`)).status).toBe(200);
+    for (const q of ["limit=2500", "limit=10&offset=2490", "sortBy=createdAt&offset=2400"]) expect((await list(c, admin, q)).status, q).toBe(200);
+  });
+
+  it("sortBy a field with ties walks every user exactly once at N = 4, page after page, the same users as N = 1 (re-check B MA-1)", async () => {
+    const one = await cluster(1, { plain: true });
+    const four = await cluster(4, { router: {} });
+    const [a1, a4] = [await users(one), await users(four)];
+    // Ties on every sortable field an admin picks: two roles, verified or not, three names.
+    for (const c of [one, four]) {
+      for (const s of c.shards) {
+        const rows = s.store.peek(`SELECT "id", "email" FROM "user"`) as Array<{ id: string; email: string }>;
+        for (const r of rows) {
+          const i = Number(/\d+/.exec(r.email)![0]);
+          if (i === 0) continue;
+          s.store.sql.exec(`UPDATE "user" SET "role" = ?, "emailVerified" = ?, "name" = ? WHERE "id" = ?`, i % 3 ? "user" : "member", i % 2, `tie ${i % 3}`, r.id);
+        }
+      }
+    }
+    for (const sortBy of ["emailVerified", "role", "name", "image"]) {
+      for (const dir of ["asc", "desc"]) {
+        for (const limit of [1, 3]) {
+          const walk = async (c: Cluster, as: Signed) => {
+            const got: string[] = [];
+            for (let offset = 0; offset < 11; offset += limit) got.push(...(await list(c, as, `sortBy=${sortBy}&sortDirection=${dir}&limit=${limit}&offset=${offset}`)).body.users!.map((u) => String(u.email)));
+            return got;
+          };
+          const [n1, n4] = [await walk(one, a1.admin), await walk(four, a4.admin)];
+          const at = `${sortBy} ${dir} limit ${limit}`;
+          expect(n4.length, at).toBe(11);
+          expect(new Set(n4).size, at).toBe(11);
+          expect([...n4].sort(), at).toEqual([...n1].sort());
+        }
+      }
+    }
   });
 
   it("a page N = 1's SQLite refuses (a fractional limit or offset, an unknown field) answers Better Auth's empty list before any shard is asked, never an AUTH_BUSY (review A m2)", async () => {

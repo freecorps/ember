@@ -79,13 +79,15 @@ export interface UserQuery {
   limit?: number;
   /** At N Auth shards: list this shard's users only (the dashboard's picker); `partial`'s. */
   shard?: number;
-  /**
-   * D-105: the answer at every N, partial-capable (`UserList`): at N Auth shards the opaque cursor, `shard`, and while a
-   * shard is missing its users later, `missingShards` and no `total` (§9). Without it the answer is N = 1's, whole
-   * (`total` a number, `next` an offset), and at N Auth shards a missing shard throws `AuthRemoteUnavailable`.
-   */
-  partial?: boolean;
 }
+
+/**
+ * D-105: `partial: true` asks for the answer at every N, partial-capable (`UserList`): at N Auth shards the opaque
+ * cursor, `shard`, and while a shard is missing its users later, `missingShards` and no `total` (§9). Without it the
+ * answer is N = 1's, whole (`total` a number, `next` an offset), and at N Auth shards a missing shard throws
+ * `AuthRemoteUnavailable`. Not a `UserQuery` field, so a `UserQuery` keeps N = 1's answer type.
+ */
+export type UserListQuery = UserQuery & { partial?: boolean };
 
 /** `admin.users` with `partial: true` (D-105): N = 1's answer, or at N Auth shards §9's page (`TierUsers`). */
 export interface UserList {
@@ -124,7 +126,8 @@ export function listShardUsers(sql: Rows, t: { table: string; col: (field: strin
   const match = q ? `(instr(LOWER(${ident(t.col("email"))}), ?) > 0 OR instr(LOWER(${ident(t.col("name"))}), ?) > 0)` : "";
   const where = [...(o.after ? [`(${at}, ${id}) < (?, ?)`] : []), ...(match ? [match] : [])];
   const rows = sql.exec(`SELECT * FROM ${ident(t.table)}${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ${at} DESC, ${id} DESC LIMIT ?`, ...(o.after ?? []), ...(q ? [q, q] : []), o.limit).toArray();
-  const total = Number(sql.exec(`SELECT COUNT(*) AS n FROM ${ident(t.table)}${match ? ` WHERE ${match}` : ""}`, ...(q ? [q, q] : [])).toArray()[0]?.n ?? 0);
+  // A first page that is short holds every match: its length is the count, without a second scan (as `listUsers`).
+  const total = !o.after && rows.length < o.limit ? rows.length : Number(sql.exec(`SELECT COUNT(*) AS n FROM ${ident(t.table)}${match ? ` WHERE ${match}` : ""}`, ...(q ? [q, q] : [])).toArray()[0]?.n ?? 0);
   const field = (r: Record<string, unknown>) => Object.fromEntries(["id", "email", "name", "emailVerified", "image", "createdAt", "updatedAt"].map((f) => [f, r[t.col(f)]]));
   return { users: rows.map((r) => toAdminUser(field(r))), at: rows.map((r) => [r[t.col("createdAt")] as UserPosition[0], String(r[t.col("id")])]), total };
 }
