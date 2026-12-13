@@ -227,7 +227,7 @@ export interface Cluster {
   hold: (c: Call) => Promise<void> | undefined;
   /** A test's deadline for the shards' bounded waits (a flush, D-96's lock): a promise; none, their 2 s. */
   deadline?: (of: AuthDeadline) => Promise<unknown> | undefined;
-  /** Holds a call's answer after it ran at its target, before its sender gets it, until the promise settles (#217 c5a2). */
+  /** Holds a call's answer after it ran at its target, before its sender gets it, until the promise settles (#217 c5a2; a remote op too, #411). */
   after: (c: Call) => Promise<void> | undefined;
   /** Every call the transport saw, with its outcome. */
   log: Array<Call & { outcome: "ok" | "lost" | "answer-lost" | "down" | "error" }>;
@@ -469,6 +469,7 @@ export async function cluster(
         if (typeof f === "object") await sleep(f.delay);
         await c.hold(call);
         const r = await deliver();
+        await c.after(call);
         if (f === "duplicate") await deliver().catch(() => undefined);
         if (f === "lose-answer") throw new Error("the answer was lost");
         record("ok");

@@ -7,10 +7,11 @@
  * window exists only with it: without it the session read on H finds nothing). No alarm runs unless a test says so.
  *
  * - each endpoint #404 lists (and the ones it missed): N = 1's status and code at once; 2xx before the delete;
- * - the transport: one `deliver` from H to each referencing O before the answer, none to 3;
+ * - the transport: one `deliver` from H to each referencing O, each applied when H answers (read in the answer's own
+ *   turn, so a flush not awaited is caught), none to 3; the same for a served delete when H answers X;
  * - one O held past the flush's deadline: the other refuses at once, the held one until the alarm delivers (the
  *   residual window, §6.2), the delete answered 200 all the same;
- * - a delete served for another shard (an adapter delete from X, served on H): O applied before X's request ends;
+ * - a delete served for another shard (an adapter delete from X, served on H): each O applied before H answers X;
  * - a forged cookie cache (its MAC's first character changed) is refused at both N;
  * - the seeds `flush-skip-deleted` and `flush-served-k`, each caught.
  */
@@ -19,7 +20,7 @@ import { createAccessControl } from "better-auth/plugins/access";
 import { defaultStatements } from "better-auth/plugins/organization/access";
 import { describe, expect, it } from "vitest";
 import { shardOf } from "../../src/routing.ts";
-import { cluster, ORIGIN, pluginsConfig } from "./directory-harness.ts";
+import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
 
 const PASSWORD = "password-1234";
 const H = 1;
@@ -49,15 +50,38 @@ const keep = (jar: Jar, h: Headers) => {
 const cookie = (jar: Jar) => [...jar].map(([k, v]) => `${k}=${v}`).join("; ");
 
 /**
+ * The shards a delivery from `from` reached (its call ran at the target), recorded by `c.after` around the test's own
+ * hooks; `now()` reads them at once, `stop()` restores the hooks. Each such delivery starts a macrotask turn late (the
+ * in-process transport is all microtasks, where a delivery not awaited could still finish first): only a flush that
+ * awaits it has it applied by its answer. `answer`: a call `from` serves (a remote op), at whose answer `answered()`
+ * reads them, before its sender gets it.
+ */
+function applies(c: Cluster, from: number, answer?: (call: Parameters<Cluster["after"]>[0]) => boolean) {
+  const seen = new Set<number>();
+  const sorted = () => [...seen].sort((a, b) => a - b);
+  let answered: number[] | null = null;
+  const [after, hold] = [c.after, c.hold];
+  const delivery = (call: Parameters<Cluster["after"]>[0]) => call.op === "deliver" && call.from === from;
+  c.hold = (call) => (delivery(call) ? new Promise<void>((r) => setImmediate(r)).then(() => hold(call)) : hold(call));
+  c.after = (call) => {
+    if (delivery(call)) seen.add(call.to);
+    if (answer?.(call)) answered = sorted();
+    return after(call);
+  };
+  return { now: sorted, answered: () => answered, stop: () => void ((c.after = after), (c.hold = hold)) };
+}
+
+/**
  * The world at N = 1 (every shard is 0) or N = 4. `flush`: a seeded bug of the delete's flush (`reservations.ts`).
  */
 async function world(n: 1 | 4, flush?: "flush-skip-deleted" | "flush-served-k") {
   const c = await cluster(n, n === 1 ? { config: config(), plain: true } : { config: config(), router: {}, ...(flush ? { flushSeeded: flush } : {}) });
   const at = (k: number) => (n === 1 ? 0 : k);
-  const send = async (shard: number, jar: Jar, method: "GET" | "POST", path: string, body?: unknown, o: { keep?: boolean } = {}) => {
+  /** `answered`: called synchronously as the shard's handler answers, before any other turn runs. */
+  const send = async (shard: number, jar: Jar, method: "GET" | "POST", path: string, body?: unknown, o: { keep?: boolean; answered?: () => void } = {}) => {
     const headers: Record<string, string> = { origin: ORIGIN, cookie: cookie(jar) };
     if (method === "POST") headers["content-type"] = "application/json";
-    const res = await c.handle(at(shard), new Request(`${ORIGIN}/api/auth${path}`, { method, headers, ...(method === "POST" ? { body: JSON.stringify(body ?? {}) } : {}) }));
+    const res = await c.handle(at(shard), new Request(`${ORIGIN}/api/auth${path}`, { method, headers, ...(method === "POST" ? { body: JSON.stringify(body ?? {}) } : {}) })).then((r) => (o.answered?.(), r));
     if (o.keep) keep(jar, res.headers);
     const text = await res.text();
     const json = text ? (JSON.parse(text) as Record<string, any>) : null;
@@ -95,10 +119,17 @@ async function world(n: 1 | 4, flush?: "flush-skip-deleted" | "flush-served-k") 
   // M's cookie cache with the first organization active (set-active-team reads it), as set-active answers it.
   const active = await send(H, M.jar, "POST", "/organization/set-active", { organizationId: orgs[0]!.id }, { keep: true });
   expect(active.status).toBe(200);
-  /** M deleted on H, with every cookie it holds; the delete answers 200. */
+  /**
+   * M deleted on H, with every cookie it holds; the delete answers 200. Answers the shards whose delivery from H had
+   * been applied (its call ran at the target: `c.after`) when H answered, read in the answer's own turn.
+   */
   const deleteM = async () => {
-    const r = await send(H, M.jar, "POST", "/delete-user", { password: PASSWORD });
+    const applied = applies(c, at(H));
+    let atAnswer: number[] = [];
+    const r = await send(H, M.jar, "POST", "/delete-user", { password: PASSWORD }, { answered: () => (atAnswer = applied.now()) });
+    applied.stop();
     expect(r.status, JSON.stringify(r.body)).toBe(200);
+    return atAnswer;
   };
   const [A, B] = [orgs[0]!, orgs[1]!];
   /** #404's endpoints and the ones it missed, as M with its cookie cache, each sent where the Worker sends it. */
@@ -156,8 +187,9 @@ describe("#404 (D-100): a deleted user's member checks on O", () => {
 
     const w = await world(4);
     const from = w.c.log.length;
-    await w.deleteM();
-    // The delete's deliveries from H: one to each referencing O, none to the other, all before it answered.
+    // Each referencing O's delivery applied before H answered (MIN-3: a flush not awaited is caught here).
+    expect(await w.deleteM()).toEqual([...OS]);
+    // The delete's deliveries from H: one to each referencing O, none to the other.
     const sent = w.c.log.slice(from).filter((l) => l.op === "deliver" && l.from === H);
     expect(sent.map((l) => `${l.to}:${l.outcome}`).sort()).toEqual(OS.map((k) => `${k}:ok`));
     for (const k of OS) expect(w.members(k), `O = ${k}`).toBe(0);
@@ -182,7 +214,8 @@ describe("#404 (D-100): a deleted user's member checks on O", () => {
     w.c.hold = (call) => (call.op === "deliver" && call.from === H && call.to === held.shard ? gate : undefined);
     w.c.after = (call) => (call.op === "deliver" && call.from === H && call.to === other.shard ? (applied(), undefined) : undefined);
     w.c.deadline = (of) => (of === "flush" ? otherApplied : undefined);
-    await w.deleteM();
+    // At H's answer: the other O's delivery applied, the held one not.
+    expect(await w.deleteM()).toEqual([other.shard]);
     w.c.deadline = () => undefined;
     const getOrg = (o: typeof held) => w.send(o.shard, w.M.jar, "GET", `/organization/get-organization?organizationId=${o.id}`);
     expect(w.members(other.shard)).toBe(0);
@@ -195,19 +228,22 @@ describe("#404 (D-100): a deleted user's member checks on O", () => {
     expect(w.members(held.shard)).toBe(0);
   });
 
-  it("a delete served for another shard (an adapter delete from X, served on H for X): every referencing O applied it before X's request ends (seeded flush-served-k: left to the alarm)", async () => {
+  it("a delete served for another shard (an adapter delete from X, served on H for X): every referencing O applied it before H answers X (seeded flush-served-k: left to the alarm)", async () => {
     const removed = async (seed?: "flush-served-k") => {
       const w = await world(4, seed);
       const X = OTHER;
       const ctx = await w.c.shards[X]!.auth.$context;
       const from = w.c.log.length;
+      const applied = applies(w.c, H, (call) => call.op === "remote" && call.from === X && call.to === H);
       await w.c.shards[X]!.router!.inRequest(() => ctx.adapter.delete({ model: "user", where: [{ field: "id", value: w.M.id }] }));
+      applied.stop();
       expect(w.c.log.slice(from).filter((l) => l.op === "remote").map((l) => `${l.from}>${l.to}`)).toEqual([`${X}>${H}`]);
-      return OS.map((k) => w.members(k));
+      // The O's deliveries applied when H answered X's delete, read as it answered (MIN-3: a flush not awaited is caught).
+      return { applied: applied.answered()?.filter((k) => k !== X), members: OS.map((k) => w.members(k)) };
     };
-    expect(await removed()).toEqual([0, 0]);
+    expect(await removed()).toEqual({ applied: [...OS], members: [0, 0] });
     // The seed flushes only the pair to X: the O's wait for the alarm.
-    expect(await removed("flush-served-k")).toEqual([1, 1]);
+    expect(await removed("flush-served-k")).toEqual({ applied: [], members: [1, 1] });
   });
 
   it("a forged cookie cache (its MAC's first character changed) is refused at both N", async () => {

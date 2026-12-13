@@ -92,18 +92,25 @@ async function world(o: { n?: 1 | 2; seeded?: Seed; joins?: boolean; renamed?: b
   /**
    * M deleted on its home through Better Auth: its flush delivers `userDeleted` to O before it answers (#404, D-100).
    * `held`: H's deliveries to O held and the flush's deadline fired by the test, so `userDeleted` has not reached O
-   * when it answers (§6.2's residual window); the answer's `release` lets them through.
+   * when it answers (§6.2's residual window); the answer's `release` lets them through. The hooks it sets are restored
+   * once the delete answered: the held delivery waits on its gate, the next ones (the alarm's) are not held.
    */
   const deleteM = async (held = false) => {
     let release = () => {};
+    const [hold, deadline] = [c.hold, c.deadline];
     if (held) {
       const gate = new Promise<void>((r) => (release = r));
-      c.hold = (call) => (call.op === "deliver" && call.from === home(H) && call.to === home(O) ? gate : undefined);
-      c.deadline = (of) => (of === "flush" ? Promise.resolve() : undefined);
+      c.hold = (call) => (call.op === "deliver" && call.from === home(H) && call.to === home(O) ? gate : hold(call));
+      c.deadline = (of) => (of === "flush" ? Promise.resolve() : deadline?.(of));
     }
-    const res = await c.handle(home(H), new Request(`${ORIGIN}/api/auth/delete-user`, { method: "POST", headers: { origin: ORIGIN, cookie: M.token, "content-type": "application/json" }, body: JSON.stringify({ password: PASSWORD }) }));
-    expect(res.status, await res.clone().text()).toBe(200);
-    c.deadline = () => undefined;
+    try {
+      const res = await c.handle(home(H), new Request(`${ORIGIN}/api/auth/delete-user`, { method: "POST", headers: { origin: ORIGIN, cookie: M.token, "content-type": "application/json" }, body: JSON.stringify({ password: PASSWORD }) }));
+      expect(res.status, await res.clone().text()).toBe(200);
+    } finally {
+      c.hold = hold;
+      if (deadline) c.deadline = deadline;
+      else delete c.deadline;
+    }
     return release;
   };
   const fallbacks = () => c.shards[home(O)]!.router?.stats().copyFallbacks ?? 0;
@@ -310,10 +317,17 @@ describe("#403: a member's join to its user from O's member-user copy", () => {
       const r = await x.run(x.W, "POST", `/organization/${route}`, body);
       return { status: r.status, code: r.body?.code, last: r.trace.filter((t) => t.startsWith("user.")).at(-1) };
     };
-    /** `userDeleted` held, then its state with the member row still read (the race): no copy row, a tombstone. */
+    /**
+     * `userDeleted` held, then its state with the member row still read (the race): no copy row, a tombstone. The
+     * delivery stays held for the world's life (never released): its rows are the state the race reads.
+     */
     const race = async (o: { joins?: boolean; seeded?: Seed }) => {
       const w = await world(o);
       await w.deleteM(true);
+      // Held: O still has M's member row and copy row, no tombstone; then the race's state by hand.
+      expect(Number(w.c.shards[O]!.store.peek(`SELECT COUNT(*) AS n FROM "member" WHERE "userId" = ?`, w.M.id)[0]!.n)).toBe(1);
+      expect(w.c.shards[O]!.store.peek(`SELECT COUNT(*) AS n FROM "${COPY}" WHERE "id" = ?`, w.M.id)).toEqual([{ n: 1 }]);
+      expect(w.c.shards[O]!.store.peek(`SELECT COUNT(*) AS n FROM "_ember_auth_ref_tombs" WHERE "userId" = ?`, w.M.id)).toEqual([{ n: 0 }]);
       w.copy(`DELETE FROM "${COPY}" WHERE "id" = ?`);
       w.copy(`INSERT INTO "_ember_auth_ref_tombs" ("userId", "at") VALUES (?, 0)`);
       return w;
@@ -331,6 +345,35 @@ describe("#403: a member's join to its user from O's member-user copy", () => {
       }
       // Seeded: the member joined to no user answered as is; Better Auth reads the missing user's id (a TypeError).
       expect((await act(await race({ seeded: "member-null-user" }), route)).status, route).toBe(500);
+    }
+  });
+
+  it("the null-user rule (#404, D-100) drops only a member H answers without a user: a live target is answered on every path (copy hit, no copy row or a partial one → H, native joins, a user homed on O), and H unreachable answers §4.1's 500 AuthRemoteUnavailable (Better Auth's fallback join rethrows it), never no member (Mira 4903876285)", async () => {
+    type W = Awaited<ReturnType<typeof world>>;
+    const roleOf = async (x: W, of = x.M) => {
+      const r = await x.run(x.W, "GET", `/organization/get-active-member-role?userId=${of.id}&organizationId=${x.org.id}`);
+      return { status: r.status, body: r.body, last: r.trace.filter((t) => t.startsWith("user.")).at(-1) };
+    };
+    const ok = { status: 200, body: { role: "admin" } };
+    for (const joins of [false, true]) {
+      const find = joins ? "findMany" : "findOne";
+      const w = await world({ joins });
+      // The copy's row.
+      expect(await roleOf(w), `copy, joins: ${joins}`).toEqual({ ...ok, last: `user.${find}>copy` });
+      // A partial copy row, then none: H answers the user.
+      w.copy(`UPDATE "${COPY}" SET "row" = json_remove("row", '$.image') WHERE "id" = ?`);
+      expect(await roleOf(w), `partial, joins: ${joins}`).toEqual({ ...ok, last: `user.${find}>${H}` });
+      w.copy(`DELETE FROM "${COPY}" WHERE "id" = ?`);
+      expect(await roleOf(w), `no copy row, joins: ${joins}`).toEqual({ ...ok, last: `user.${find}>${H}` });
+      // H unreachable: the join's read fails (its error rethrown by Better Auth's fallback join), so the request answers
+      // §4.1's 500, never no member (no 400 MEMBER_NOT_FOUND).
+      w.c.down.add(H);
+      const down = await roleOf(w);
+      expect([down.status, down.body?.code], `H down, joins: ${joins}`).toEqual([500, "AuthRemoteUnavailable"]);
+      w.c.down.delete(H);
+      // A target homed on O: its own row here.
+      const own = await roleOf(w, w.W);
+      expect([own.status, own.body, own.last], `homed on O, joins: ${joins}`).toEqual([200, { role: "owner" }, `user.${find}>${O}`]);
     }
   });
 
