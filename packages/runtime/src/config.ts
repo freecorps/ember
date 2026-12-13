@@ -153,7 +153,11 @@ export interface EmberAuthHook {
    * nor session tokens.
    */
   admin?: {
-    users(env: EmberEnv, q?: { q?: string; cursor?: number; limit?: number }): Promise<{ users: unknown[]; total: number; next: number | null }>;
+    /** At N Auth shards (#217 c6b, §9): `cursor` the opaque `next`, `shard` one shard; `total` only when every shard answered. */
+    users(
+      env: EmberEnv,
+      q?: { q?: string; cursor?: number | string; limit?: number; shard?: number },
+    ): Promise<{ users: unknown[]; total?: number; next: number | string | null; shards?: number; missingShards?: Array<{ shard: number; error: string }> }>;
     sessions(env: EmberEnv, userId: string): Promise<unknown[]>;
     /**
      * `claims` (catalog §7.2, W22; absent from an older `@freecorps/ember-auth`, or when the user row is not found):

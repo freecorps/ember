@@ -1669,8 +1669,16 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
     if (p === "/api/_ember/auth/users") {
       if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
       const q = url.searchParams;
-      const r = await admin.users(deps.env, { ...(q.get("q") ? { q: q.get("q")! } : {}), cursor: Number(q.get("cursor") ?? 0) || 0, limit: Number(q.get("limit") ?? 50) || 50 });
-      return deps.json({ ok: true, ...r });
+      // At N Auth shards (#217 c6b, §9) the cursor is the answer's opaque `next` and `shard` picks one shard.
+      const [c, shard] = [q.get("cursor") ?? "", q.get("shard")];
+      try {
+        const r = await admin.users(deps.env, { ...(q.get("q") ? { q: q.get("q")! } : {}), cursor: /^\d*$/.test(c) ? Number(c) || 0 : c, limit: Number(q.get("limit") ?? 50) || 50, ...(shard === null ? {} : { shard: Number(shard) }) });
+        return deps.json({ ok: true, ...r });
+      } catch (e) {
+        const code = (e as { code?: string }).code;
+        if (code === "AuthBadCursor" || code === "AuthRemoteUnavailable") return deps.error(code === "AuthBadCursor" ? 400 : 503, code === "AuthBadCursor" ? "bad_request" : "auth_unavailable", (e as Error).message);
+        throw e;
+      }
     }
     if (p === "/api/_ember/auth/sessions") {
       if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
