@@ -55,12 +55,14 @@ describe("EMBER_AUTH_JWKS at N Auth shards (§7.1)", () => {
     const set = answer(8, 3);
     set.shards[5] = { ...set.shards[5]!, order: undefined } as never;
     expect(embeddedJwksOf(set)).toEqual(embeddedJwks({ keys: set.keys }));
-    // The answer's own order, when it says one, is kept (Mira 4905686098): a known order is never cut as an unknown one.
+    // A top-level `order` on a sharded answer is ignored (Mira 4905818188, reversing 4905686098 there): a per-shard
+    // interleave has no union order, so the cut stays the unordered one. An answer without `shards` keeps its order.
     const big = answer(8, 6);
     big.shards[5] = { ...big.shards[5]!, order: undefined } as never;
     const ordered = { ...big, order: "newest-first" as const };
-    expect(embeddedJwksOf(ordered)).toEqual(embeddedJwks({ keys: big.keys, order: "newest-first" }));
-    expect(embeddedJwksOf(ordered)).not.toEqual(embeddedJwks({ keys: big.keys }));
+    expect(embeddedJwksOf(ordered)).toEqual(embeddedJwks({ keys: big.keys }));
+    expect(embeddedJwksOf(ordered)).not.toEqual(embeddedJwks({ keys: big.keys, order: "newest-first" }));
+    expect(embeddedJwksOf({ keys: big.keys, order: "newest-first" })).toEqual(embeddedJwks({ keys: big.keys, order: "newest-first" }));
   });
 
   it("a partial emergency's static line (its keys the Worker's current set) is taken in that set's order, in the round robin (M-1 on #419)", () => {

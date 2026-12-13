@@ -42,13 +42,14 @@ export function embeddedJwks(set: JwksAnswer, budget = EMBER_AUTH_JWKS_BUDGET): 
  * next newest), written in that order, stopping at the budget; a key left out is fetched by `kid` from its shard. A
  * line marked `static` (a partial emergency's missing shard, its keys the Worker's current `EMBER_AUTH_JWKS`, which
  * held them all) is taken in that set's order. A line without its order (an older Auth DO) leaves the union's order
- * unknown: `embeddedJwks` of it unordered (the answer's own `order` kept), never a cut on a guessed order. Without
+ * unknown: `embeddedJwks` of it unordered (a top-level `order` ignored: the union has none), never a cut on a guessed order. Without
  * `shards` (N = 1): `embeddedJwks`, as before.
  */
 export function embeddedJwksOf(set: JwksAnswer & { shards?: unknown }, budget = EMBER_AUTH_JWKS_BUDGET): EmbeddedJwks {
   if (!Array.isArray(set.shards)) return embeddedJwks(set, budget);
   const lines = set.shards as Array<{ kids?: unknown; order?: unknown; static?: unknown }>;
-  if (!lines.every((l) => (l.order === "newest-first" || l.static === true) && Array.isArray(l.kids))) return embeddedJwks({ keys: set.keys, order: set.order }, budget);
+  // A per-shard interleave has no union order, whatever a top-level `order` says (Mira 4905818188): cut it unordered.
+  if (!lines.every((l) => (l.order === "newest-first" || l.static === true) && Array.isArray(l.kids))) return embeddedJwks({ keys: set.keys }, budget);
   const at = new Map(set.keys.map((k, i) => [String(k.kid), i]));
   const ranks = lines.map((l) => (l.kids as unknown[]).flatMap((kid) => at.get(String(kid)) ?? []));
   const priority: number[] = [];
