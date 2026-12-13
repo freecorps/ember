@@ -300,6 +300,8 @@ export async function cluster(
     configOf?: (i: number) => EmberAuthConfig | undefined;
     /** A seeded bug (#217 c5b1, m-B2): a membership write served for another shard does not flush the pair to it. */
     noServedFlush?: boolean;
+    /** A seeded bug of #404's flush (`reservations.ts` `flushSeeded`). */
+    flushSeeded?: "flush-skip-deleted" | "flush-served-k";
     /**
      * D-94 (#217 c5b2): the replica spec's user columns and fingerprint, as `worker.ts` derives them; read at every
      * build, so a test changes them before a `restart` (which then re-runs the refs' DDL and records the version).
@@ -596,6 +598,7 @@ export async function cluster(
       nextPrune: () => refs!.nextPrune(),
       ...(o.noFlush ? {} : { flushTargets: (own: ReadonlyArray<readonly [number, number]>) => (shard.flushes++, mirror!.flushTargets(own)) }),
       flushDeadline: () => c.deadline?.("flush"),
+      ...(o.flushSeeded ? { flushSeeded: o.flushSeeded } : {}),
     });
     // `plain`: no directory around a request (the Auth DO with no layout has none), its queue's tables unmade.
     if (o.plain) dir = Object.assign(dir, { inRequest: <R>(_wanted: unknown, fn: () => Promise<R>) => fn() });

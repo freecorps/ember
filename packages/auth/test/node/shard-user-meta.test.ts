@@ -213,14 +213,12 @@ describe("c5a2: uver on every write path, and the copy's feed (§6.3, D-c18)", (
     expect(queued(w.c, O, H).filter((m) => m.t === "userRow")).toEqual([]);
   });
 
-  it("the delete: uver + 1, the meta tombstone, userDeleted armed by its scope; O ends with nothing", async () => {
+  it("the delete: uver + 1, the meta tombstone, userDeleted flushed to O before it answers (#404, D-100); O ends with nothing, no alarm run", async () => {
     const w = await member();
     const before = uverOf(w);
     expect((await w.c.handle(H, post("/delete-user", { password: PASSWORD }, w.invitee.headers))).status).toBe(200);
     expect(meta(w)).toMatchObject({ uver: before + 1, deleted: 1 });
-    expect(queued(w.c, H, O).filter((m) => m.t !== "release")).toEqual([{ t: "userDeleted", u: w.invitee.id }]);
-    expect(dueNow(w.c, H)).toBe(true);
-    await w.c.alarms();
+    expect(queued(w.c, H, O).filter((m) => m.t !== "release")).toEqual([]);
     expect(fieldsOnO(w)).toEqual([]);
     expect(peek(w.c, O, `SELECT 1 FROM "member" WHERE "userId" = ?`, w.invitee.id)).toEqual([]);
   });
@@ -466,8 +464,9 @@ describe("c5a2: the delete strips the queued rows (privacy)", () => {
       })();
     };
     await alarmOf(w.c, H);
-    // The batch delivered the row before userDeleted reached O.
-    expect(copyOf(w)!.row.name).toBe("in-flight");
+    // #404: the delete's flush delivered userDeleted while that batch was held; the batch, delivered after it, brings
+    // nothing back (the tombstone and the pair's sequence).
+    expect(copyOf(w)).toBeNull();
     await w.c.alarms();
     expect(fieldsOnO(w)).toEqual([]);
     expect(queued(w.c, H, O)).toEqual([]);

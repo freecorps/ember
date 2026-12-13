@@ -79,6 +79,8 @@ export interface DirectoryHost {
   flushTargets?(own: ReadonlyArray<readonly [number, number]>): Map<number, number>;
   /** Tests only (the `testShards` flag's `deadline`): a promise that ends a flush instead of its budget. */
   flushDeadline?(): Promise<unknown> | undefined;
+  /** Test seam (#404): `userDeleted` left out of the flush (`flush-skip-deleted`), or of a served write's (`flush-served-k`). */
+  flushSeeded?: "flush-skip-deleted" | "flush-served-k" | undefined;
 }
 
 /** §4.2: a remote call has a 2 s deadline. §5.2 step 5: two retries with a new id, after 200 and 800 ms. */
@@ -250,8 +252,16 @@ export function createDirectory(h: DirectoryHost) {
     if (s.flush === false || !s.own.length) return;
     const t = h.flushTargets?.(s.own) ?? new Map<number, number>();
     // D-99: a provider's index rows reach every shard before the write that changed them answers, as the mirror's do.
-    for (const [k, last] of queuedTargets(sql, s.own, [SSO_SET])) t.set(k, Math.max(t.get(k) ?? 0, last));
-    await (s.flush === true ? flush(t, DEADLINE_MS) : flush(new Map([...t].filter(([k]) => k === s.flush)), DEADLINE_MS / 2));
+    const add = (m: Map<number, number>, kinds: string[]) => {
+      for (const [k, last] of queuedTargets(sql, s.own, kinds)) m.set(k, Math.max(m.get(k) ?? 0, last));
+      return m;
+    };
+    add(t, [SSO_SET]);
+    // #404 (D-100): a user's delete reaches every shard holding a row naming it before it answers, a write served for
+    // shard k too (the anonymous plugin's delete from the sign-in's shard): no member check there passes it after.
+    const gone = h.flushSeeded === "flush-skip-deleted" ? [] : ["userDeleted"];
+    if (s.flush === true) return flush(add(t, gone), DEADLINE_MS);
+    await flush(add(new Map([...t].filter(([k]) => k === s.flush)), h.flushSeeded === "flush-served-k" ? [] : gone), DEADLINE_MS / 2);
   }
 
   /**
