@@ -488,12 +488,13 @@ export const ROUTES: Route[] = [
     path: "/api/users",
     role: "read",
     feature: "auth/users",
-    summary: "users of the project's Auth DO (?q= email or name, ?cursor= offset); never credentials",
+    summary: "users of the project's Auth DO (?q= email or name, ?cursor= offset, or at N Auth shards the answer's opaque `next`, ?shard= one shard); never credentials",
     async run(c) {
       const t = await targetOf(c, "auth/users");
       if (t instanceof Response) return t;
       const fwd = new URLSearchParams();
-      for (const k of ["q", "cursor", "limit"]) for (const v of c.q.getAll(k)) fwd.append(k, v.slice(0, 100));
+      // The cursor at N Auth shards holds each shard's position (64 at most): up to 8 KiB.
+      for (const k of ["q", "cursor", "limit", "shard"]) for (const v of c.q.getAll(k)) fwd.append(k, v.slice(0, k === "cursor" ? 8192 : 100));
       return pass(await projectAdmin(c.env, t.target, `/api/_ember/auth/users${fwd.size ? `?${fwd}` : ""}`, c.fetch), t.target, "auth/users");
     },
   },

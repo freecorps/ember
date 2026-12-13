@@ -14,7 +14,7 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { clearCapabilities, createDashboard, type DashboardEnv } from "../../src/worker.ts";
 import { seeded } from "../helpers.ts";
-import { fakeProject, ORPHANS, REFERENCED_ORPHAN, XSS } from "./fake-project.ts";
+import { fakeProject, LONG_CURSOR, ORPHANS, REFERENCED_ORPHAN, XSS } from "./fake-project.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const executable = (() => {
@@ -828,6 +828,36 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     expect([...all.shards].sort()).toEqual(["global:main", "org:acme", "org:beta"]);
     expect(problems).toEqual([]);
     await close();
+  });
+
+  it("users at N Auth shards (#217 c6b): a missing shard named with k of N, no count; the cursor followed; the shard picker", async () => {
+    prod.userShards({ n: 3, missing: [2] });
+    try {
+      const { page, problems, close } = await open("#/p/chat/prod/users");
+      const users = page.getByRole("table", { name: "Users" });
+      await expect.poll(() => users.locator("tbody tr").count()).toBe(2);
+      await page.getByText("Partial page: 2 of 3 Auth shards answered; shard 2 did not.", { exact: false }).waitFor();
+      // A partial page shows no count: a sum of the shards that answered is not the total.
+      expect(await page.getByText(/\d+ users$/).count()).toBe(0);
+      await shot(page, "users-shards-partial");
+      // Next: the opaque cursor as the runtime answered it; shard 2's user arrives, the count with it.
+      await page.getByRole("button", { name: "Next →" }).click();
+      await users.getByText("cy@acme.test").waitFor();
+      await page.getByText("3 users").waitFor();
+      expect(await page.getByText(/Partial page/).count()).toBe(0);
+      expect(prod.userQueries.at(-1)).toMatchObject({ cursor: LONG_CURSOR });
+      // The picker: one shard from its first page.
+      const picker = page.getByLabel("Auth shard");
+      expect(await picker.locator("option").allTextContents()).toEqual(["All 3 Auth shards", "Shard 0", "Shard 1", "Shard 2"]);
+      await picker.selectOption("1");
+      await expect.poll(() => users.locator("tbody tr").count()).toBe(1);
+      await users.getByText("bo@acme.test").waitFor();
+      expect(prod.userQueries.at(-1)).toEqual({ shard: "1" });
+      expect(problems).toEqual([]);
+      await close();
+    } finally {
+      prod.userShards(null);
+    }
   });
 
   it("remote auth: users and key rotation say where auth is handled, not an error", async () => {
