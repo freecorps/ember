@@ -416,10 +416,16 @@ const shardsFlag = {
   observeRoutes: (shard: number, t: RouteTrace) => SHARDS_ROUTES.on?.(shard, t),
 };
 /**
- * Shards whose RPC `getJwks` (or `consume`, `credentialHash`, `authStatus`) throws, as an unreachable shard would
- * (#217 c4a's `/jwks`, limiter and timing pad tests; c6a's status).
+ * Shards whose RPC `getJwks` (or `consume`, `credentialHash`, `authStatus`, `adminUsersPage`) throws, as an unreachable shard would
+ * (#217 c4a's `/jwks`, limiter and timing pad tests; c6a's status; c6b's user list).
  */
-export const SHARDS_DOWN: { getJwks: Set<number>; consume: Set<number>; credentialHash: Set<number>; authStatus: Set<number> } = { getJwks: new Set(), consume: new Set(), credentialHash: new Set(), authStatus: new Set() };
+export const SHARDS_DOWN: { getJwks: Set<number>; consume: Set<number>; credentialHash: Set<number>; authStatus: Set<number>; adminUsersPage: Set<number> } = {
+  getJwks: new Set(),
+  consume: new Set(),
+  credentialHash: new Set(),
+  authStatus: new Set(),
+  adminUsersPage: new Set(),
+};
 /** The test config with Ember's `apiKey` (D-71): at N > 1 one imported from `@better-auth/api-key` is refused. */
 /**
  * #217 c2's workerd tests (test/directory.test.ts): a test may set `globalThis[DIRECTORY_USER_HOOK]` (run before a
@@ -548,6 +554,10 @@ export class ShardsAuth extends shardsAuth.Auth {
   override async authStatus() {
     if (this.#k !== undefined && SHARDS_DOWN.authStatus.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);
     return super.authStatus();
+  }
+  override async adminUsersPage(o: Parameters<InstanceType<typeof shardsAuth.Auth>["adminUsersPage"]>[0]) {
+    if (this.#k !== undefined && SHARDS_DOWN.adminUsersPage.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);
+    return super.adminUsersPage(o);
   }
 }
 export const shardsLazy = emberAuthLazy(async () => ({ default: shardsConfig }), withTestShards({ project: "acme", binding: "AUTH_SHARDS", apiKeys: true, static: knownStatic }, shardsFlag));

@@ -150,7 +150,7 @@ import { createMirror, mirrorDDL, type Mirror } from "./shards/mirror.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncShard, type ReplicaFamily, type SyncRead } from "./shards/app-sync.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryEntries, directoryPending, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, queueDepth, stuckQueues, type QueuedMsg } from "./shards/queues.ts";
-import { tierStatus, WindowRate, type AuthShardStatus } from "./shards/admin.ts";
+import { tierStatus, tierUsers, WindowRate, type AuthShardStatus, type TierUsers } from "./shards/admin.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
 import { watchAccountCreateHooks } from "./shards/write-first.ts";
@@ -158,7 +158,7 @@ import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, typ
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
-import { listSessions, listUsers, revokeClaims, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type UserQuery } from "./admin.ts";
+import { listSessions, listShardUsers, listUsers, revokeClaims, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type ShardUsersPage, type UserPosition, type UserQuery } from "./admin.ts";
 
 export type { AuthEnv };
 
@@ -296,6 +296,8 @@ export interface AuthRpc {
   importAuthTables(rows: AuthTablesImport): Promise<AuthTablesImportResult>;
   /** Dashboard: users (newest first; `q` matches email or name), without credentials. */
   adminUsers(q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
+  /** Dashboard at N Auth shards (§9): this shard's own users after `after`, for the Worker's merge (`tierUsers`). */
+  adminUsersPage(o: { q?: string; limit: number; after: UserPosition | null }): Promise<ShardUsersPage>;
   /** Dashboard: a user's sessions, never their tokens. */
   adminSessions(userId: string): Promise<AdminSession[]>;
   /** Dashboard: ends one session or all of a user's; `claims`: what the runtime derives its revoke targets from (`revokeClaims`). */
@@ -432,7 +434,8 @@ export interface EmberAuth {
   jwks(env?: AuthEnv): Promise<OrderedJwks>;
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
   admin: {
-    users(env: AuthEnv, q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
+    /** At N Auth shards a `TierUsers` (§9): `next` the opaque cursor, `missingShards`, `total` only when whole. */
+    users(env: AuthEnv, q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null } | TierUsers>;
     sessions(env: AuthEnv, userId: string): Promise<AdminSession[]>;
     revoke(env: AuthEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]>; partial?: string[] }>;
   };
@@ -2459,6 +2462,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return listUsers((await this.auth.$context).adapter as unknown as AdminAdapter, q);
     }
 
+    async adminUsersPage(o: { q?: string; limit: number; after: UserPosition | null }): Promise<ShardUsersPage> {
+      const spec = tableSpecs(this.options).find((t) => t.key === "user");
+      if (typeof this.#shard !== "number" || !spec) throw notRoutable(`adminUsersPage on ${typeof this.#shard === "number" ? "an Auth shard without a user table" : "no Auth shard"}`);
+      const col = (f: string) => spec.columns.find((c) => c.field === f)?.name ?? f;
+      return { shard: this.#shard, ...listShardUsers(this.ctx.storage.sql, { table: spec.name, col }, { q: o.q, limit: Math.max(1, Math.min(200, Math.floor(o.limit) || 50)), after: o.after }) };
+    }
+
     async adminSessions(userId: string) {
       const refused = this.#misrouted(ownerShard(userId), "adminSessions");
       if (refused) throw refused;
@@ -2626,10 +2636,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {
-      users: async (env: AuthEnv, q?: UserQuery) => {
-        wholeTier("the user list", "c6 (§9's merge)");
-        return stubOf(env).adminUsers(q);
-      },
+      users: (env: AuthEnv, q?: UserQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q)),
       // §9: per-user admin actions route by the user id's tag; the shard checks it again (`#misrouted`).
       sessions: (env: AuthEnv, userId: string) => stubOf(env, ownerShard(userId)).adminSessions(userId),
       revoke: async (env: AuthEnv, o: { userId: string; sessionId?: string }) => {

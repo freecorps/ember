@@ -3,6 +3,7 @@
  * and failing alone, a shard that does not answer reported (`missingShards`), never answered for by another one and
  * never read as "nothing there" (gotcha 23). Light: no Better Auth import (`lazy.ts` reads it).
  */
+import type { AdminUser, ShardUsersPage, UserPosition, UserQuery } from "../admin.ts";
 import type { AuthKeyStatus } from "../refresh/keys.ts";
 import type { AuthDeadline } from "./flag.ts";
 
@@ -131,4 +132,77 @@ export function mergeStatus(answers: ShardAnswer<AuthShardStatus>[]): ShardedAut
 /** `EmberAuthHook.status` at N > 1 (both entry points): every shard's `authStatus()` (`deadline`: a test's gate), merged. */
 export function tierStatus(layout: { n: number; deadline?: (of: AuthDeadline) => Promise<unknown> | undefined }, status: (k: number) => Promise<AuthKeyStatus>): Promise<ShardedAuthStatus> {
   return eachShard(layout.n, (k) => status(k) as Promise<AuthShardStatus>, layout.deadline && (() => layout.deadline!("status"))).then(mergeStatus);
+}
+
+/** The dashboard's user list at N > 1 (§9): a page, the opaque cursor of the next, and the shards that did not answer. */
+export type TierUsers = { users: AdminUser[]; total?: number; next: string | null; shards: number; missingShards?: Array<{ shard: number; error: string }> };
+
+const coded = (code: string, message: string) => Object.assign(new Error(`${code}: ${message}`), { code });
+/** SQLite's order of stored values: NULL, then numbers, then text by its code points (BINARY over UTF-8). */
+const order = (a: unknown, b: unknown): number => {
+  if (a === b) return 0;
+  if (a === null || b === null) return a === null ? -1 : 1;
+  if (typeof a !== typeof b) return typeof a === "number" ? -1 : 1;
+  if (typeof a === "number") return a < (b as number) ? -1 : 1;
+  const [x, y] = [[...String(a)], [...String(b)]];
+  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i]!.codePointAt(0)! - y[i]!.codePointAt(0)!;
+  return x.length - y.length;
+};
+const isPosition = (p: unknown): p is UserPosition => Array.isArray(p) && p.length === 2 && (p[0] === null || typeof p[0] === "string" || typeof p[0] === "number") && typeof p[1] === "string";
+
+/** The cursor: base64url of `{ v: 1, n, s, p }`, each shard's position (null: from its start). Never chooses a route. */
+function decodeCursor(c: string, n: number, s: number | null): Array<UserPosition | null> {
+  let v: { v?: unknown; n?: unknown; s?: unknown; p?: unknown };
+  try {
+    v = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(c.replaceAll("-", "+").replaceAll("_", "/")), (ch) => ch.charCodeAt(0))));
+  } catch {
+    throw coded("AuthBadCursor", "the cursor is not one this list answered");
+  }
+  if (v?.v !== 1 || v.n !== n || v.s !== s || !Array.isArray(v.p) || v.p.length !== n || !v.p.every((p) => p === null || isPosition(p))) {
+    throw coded("AuthBadCursor", `the cursor is not one this list answered (${n} Auth shards, ${s === null ? "every shard" : `shard ${s}`})`);
+  }
+  return v.p as Array<UserPosition | null>;
+}
+const encodeCursor = (o: { n: number; s: number | null; p: Array<UserPosition | null> }) =>
+  btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify({ v: 1, ...o })))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+
+/**
+ * `EmberAuthHook.admin.users` at N > 1 (§9, both entry points): each shard (or only `shard`) asked for `limit` users
+ * after its own position in the cursor, each call bounded and failing alone, merged by `(createdAt, id)` descending,
+ * the first `limit` kept. Each shard's position moves to its last row kept; a shard that did not answer keeps its own,
+ * so its users come on a later page (out of the order) and are never skipped. `total` only when every shard asked
+ * answered (a partial sum is never a total), and an empty page with a shard missing is refused, never a "none". A
+ * numeric offset is refused: the next page is the answer's `next`.
+ */
+export async function tierUsers(layout: { n: number; deadline?: (of: AuthDeadline) => Promise<unknown> | undefined }, q: UserQuery, page: (k: number, o: { q?: string; limit: number; after: UserPosition | null }) => Promise<ShardUsersPage>): Promise<TierUsers> {
+  const { n } = layout;
+  const limit = Math.max(1, Math.min(200, Math.floor(Number(q.limit) || 50)));
+  const s = q.shard ?? null;
+  if (s !== null && !(Number.isInteger(s) && s >= 0 && s < n)) throw coded("AuthBadCursor", `shard must be one of the ${n} Auth shards (0 to ${n - 1})`);
+  if (typeof q.cursor === "number" && q.cursor !== 0) throw coded("AuthBadCursor", "at N Auth shards the list pages by its cursor (the answer's `next`), not by an offset");
+  const pos = typeof q.cursor === "string" && q.cursor ? decodeCursor(q.cursor, n, s) : Array<UserPosition | null>(n).fill(null);
+  const asked = (k: number) => s === null || k === s;
+  const answers = await eachShard(n, (k) => (asked(k) ? page(k, { ...(q.q ? { q: q.q } : {}), limit, after: pos[k] ?? null }) : Promise.resolve(null)), layout.deadline && (() => layout.deadline!("users")));
+  const got = new Map<number, ShardUsersPage>();
+  const missing: Array<{ shard: number; error: string }> = [];
+  for (const a of answers.filter((x) => asked(x.shard))) {
+    if (!a.ok) missing.push({ shard: a.shard, error: a.error });
+    else if (a.value?.shard !== a.shard) missing.push({ shard: a.shard, error: `AuthMisrouted: Auth shard ${a.shard} answered as shard ${String(a.value?.shard)}` });
+    else got.set(a.shard, a.value);
+  }
+  const named = () => missing.map((m) => `shard ${m.shard} (${m.error})`).join(", ");
+  if (!got.size) throw coded("AuthRemoteUnavailable", `no Auth shard answered: ${named()}`);
+  const rows = [...got].flatMap(([k, p]) => p.users.map((u, i) => ({ k, u, at: p.at[i]! })));
+  rows.sort((x, y) => order(y.at[0], x.at[0]) || order(y.at[1], x.at[1]));
+  const kept = rows.slice(0, limit);
+  if (!kept.length && missing.length) throw coded("AuthRemoteUnavailable", `no user on the ${got.size} Auth shard(s) that answered, and ${named()} did not: not an empty list`);
+  const next = [...pos];
+  for (const r of kept) next[r.k] = r.at;
+  const done = !missing.length && [...got].every(([k, p]) => p.users.length < limit && kept.filter((r) => r.k === k).length === p.users.length);
+  return {
+    users: kept.map((r) => r.u),
+    ...(missing.length ? { missingShards: missing } : { total: [...got.values()].reduce((t, p) => t + p.total, 0) }),
+    next: done ? null : encodeCursor({ n, s, p: next }),
+    shards: n,
+  };
 }

@@ -7,6 +7,8 @@
  * run of it is in flight); `AUTH_SHARDS_REFRESH`, Worker refresh on (the live count, the feed's pages, the key status's
  * reads), which the guard's hook does not cover, its alarm read inside the object.
  *
+ * The user list (#217 c6b) is held to the same: every page through each entry point, and a search per shard.
+ *
  * Its own file (vitest.config.ts `ISOLATED_AUTH`): new shards in both namespaces, no delivery or alarm of another test
  * in flight, and no count kept (5 minutes) by another test's status. Before each window, one call boots the shards (with
  * refresh, a boot's first key read records the claims version once, as at N = 1) and each shard's due alarm is run:
@@ -14,9 +16,11 @@
  */
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { TierUsers } from "../src/shards/admin.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { alarmGuard } from "./alarm-invariant.ts";
+import { ORIGIN, rnd } from "./helpers.ts";
 import { shardsAuth, shardsLazy, shardsRefreshAuth, shardsRefreshLazy, SHARDS_ALARM_RUN_HOOK } from "./worker.ts";
 
 const bindings = env as unknown as Record<string, unknown>;
@@ -103,5 +107,32 @@ describe("EmberAuth.status at N = 4 writes nothing (§9)", () => {
       expect(w.calls, `shard ${k}`).toEqual([]);
       expect(await runInDurableObject(stubIn("AUTH_SHARDS_REFRESH", k), (_i, state) => reading(state))).toEqual(before);
     }
+  });
+
+  it("the user list at N = 4 (#217 c6b, every page through each entry point): no row, no table, no storage write, the alarm where it was", async () => {
+    // One user per shard first (a sign-up writes): the window then reads rows, not empty tables.
+    for (let k = 0; k < 4; k++) {
+      const res = await stub(k).handle(
+        new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": String(k) }, body: JSON.stringify({ email: `${rnd()}@list.test`, password: "password-123456", name: "L" }) }),
+      );
+      expect(res.status).toBe(200);
+    }
+    for (let k = 0; k < 4; k++) await runDurableObjectAlarm(stub(k));
+    for (let k = 0; k < 4; k++) expect(await guard.settled(k)).toBeNull();
+    for (let k = 0; k < 4; k++) {
+      const before = await look(k);
+      const w = await statementsDuring("AUTH_SHARDS", k, async () => {
+        for (const auth of [shardsAuth, shardsLazy]) {
+          for (let cursor: string | null = "", i = 0; cursor !== null && i < 10; i++) cursor = ((await auth.admin.users(e, { limit: 1, ...(cursor ? { cursor } : {}) })) as TierUsers).next;
+          await auth.admin.users(e, { q: "list.test", shard: k });
+        }
+      });
+      expect(w.statements, `shard ${k} read its users`).toBeGreaterThan(0);
+      expect(w.rowsWritten, `shard ${k}`).toBe(0);
+      expect(w.calls, `shard ${k}`).toEqual([]);
+      expect(await look(k)).toEqual(before);
+      expect(await guard.settled(k)).toBeNull();
+    }
+    expect(guard.violations()).toEqual([]);
   });
 });
