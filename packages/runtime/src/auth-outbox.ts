@@ -545,7 +545,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           const status = await own.call(this);
           if (!(this as AppSyncOwner)[APP_SYNC]?.() || !isEnabled()) return status;
           const sql = this.ctx.storage.sql;
-          if (!outboxReady.has(sql)) ensureOutbox(this.ctx.storage);
+          // The status writes nothing: an outbox the boot could not set up is reported as unknown, never built here.
+          if (!outboxReady.has(sql)) return { ...status, syncTargets: { shards: [], truncated: true } };
           const shards: string[] = [];
           for (let after = ""; shards.length <= SYNC_TARGETS_LISTED; ) {
             const t = sql.exec(`SELECT MIN("target") AS "t" FROM "_ember_auth_user_sev" WHERE "target" > ?`, after).one().t;

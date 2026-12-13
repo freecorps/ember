@@ -109,7 +109,7 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
 
   it("an Auth shard's status names profile sync's lines (#217 c6a, §9): rows waiting to leave, and its app shards, the first 100", async () => {
     // A fresh Auth shard whose rows are written here, not sent (no alarm): the status reads what the test wrote.
-    expect(await auth(8).authStatus()).toMatchObject({ syncOutboxDepth: 0, syncTargets: { shards: [], truncated: false } });
+    expect(await auth(8).authStatus()).toEqual({ grantKey: "absent", wrappedUnder: null, shard: 8, syncOutboxDepth: 0, syncTargets: { shards: [], truncated: false } });
     await inDO(auth(8), (_i, st) => {
       const q = st.storage.sql;
       for (const [u, t] of [["u1", "org:y"], ["u2", "org:x"], ["u3", "org:y"]]) q.exec(`INSERT INTO "_ember_auth_user_sev" ("userId", "target", "kind", "sev", "source", "pseq") VALUES (?, ?, 'profile', NULL, 8, 1)`, u, t);
@@ -507,7 +507,7 @@ describe("N = 1 (no auth.appSync): nothing of the inbox exists", () => {
 
 describe("GET /api/_ember/auth/status at N Auth shards (level 36, `auth/status-shards`)", () => {
   type Answer = { authInbox?: { stuck: number; stuckProfileSync: Array<{ userId: string }> } } | Promise<never>;
-  async function get(status: Record<string, unknown>, inbox: (shard: string) => Answer = () => ({})) {
+  async function get(status: Record<string, unknown>, inbox: (shard: string) => Answer = () => ({}), query = "?inbox=1") {
     const asked: string[] = [];
     const deps = {
       config: { ...config, auth: { verify: () => null, status: async () => status } },
@@ -521,7 +521,7 @@ describe("GET /api/_ember/auth/status at N Auth shards (level 36, `auth/status-s
         status: (shard: string) => (asked.push(shard), inbox(shard)),
       }),
     } as unknown as AdminDeps;
-    const url = new URL("http://ember/api/_ember/auth/status");
+    const url = new URL(`http://ember/api/_ember/auth/status${query}`);
     const res = (await handleAdminApi(new Request(url), url, deps))!;
     return { status: res.status, body: (await res.json()) as Record<string, any>, asked: asked.sort() };
   }
@@ -532,7 +532,7 @@ describe("GET /api/_ember/auth/status at N Auth shards (level 36, `auth/status-s
     expect(await get({ grantKey: "ok", wrappedUnder: 2 })).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 2 }, asked: [] });
   });
 
-  it("passes each shard's lines and the missing shards; sums the inboxes of every app shard named, each failing alone", async () => {
+  it("passes each shard's lines and the missing shards; with ?inbox=1 sums the inboxes of every app shard named, each failing alone, one without an inbox listed apart", async () => {
     const lines = [
       { shard: 0, users: 3, syncOutboxDepth: 1, syncTargets: { shards: ["org:a", "org:b", "not a shard"], truncated: false } },
       { shard: 1, users: 4, syncOutboxDepth: 0, syncTargets: { shards: ["org:b", "org:c", "org:d"], truncated: true } },
@@ -559,8 +559,28 @@ describe("GET /api/_ember/auth/status at N Auth shards (level 36, `auth/status-s
           { shard: "org:b", error: "down" },
           { shard: "org:c", error: "app shard org:c did not answer in time" },
         ],
+        notSyncing: ["org:d"],
       },
     });
+  });
+
+  it("without ?inbox=1 (the key and deploy checks) no app shard is asked and no sum reported (review A M-2)", async () => {
+    const lines = [{ shard: 0, syncOutboxDepth: 1, syncTargets: { shards: ["org:a"], truncated: false } }];
+    for (const query of ["", "?inbox=0"]) {
+      expect(await get({ grantKey: "ok", wrappedUnder: 1, shards: lines }, () => ({ authInbox: { stuck: 1, stuckProfileSync: [] } }), query)).toEqual({
+        status: 200,
+        body: { ok: true, grantKey: "ok", wrappedUnder: 1, shards: [{ shard: 0, syncOutboxDepth: 1 }] },
+        asked: [],
+      });
+    }
+  });
+
+  it("the sum stays within the invocation's DO RPC cap (1,000): at 10 Auth shards naming 1,000 app shards, 988 are asked, 12 counted as not asked", async () => {
+    const lines = Array.from({ length: 10 }, (_, k) => ({ shard: k, syncTargets: { shards: Array.from({ length: 100 }, (_, i) => `org:${String(k * 100 + i).padStart(4, "0")}`), truncated: false } }));
+    const r = await get({ grantKey: "ok", wrappedUnder: 1, shards: lines }, () => ({ authInbox: { stuck: 1, stuckProfileSync: [] } }));
+    // 10 Auth shards asked already, 2 kept in reserve: 1,000 − 10 − 2 calls, the first in order.
+    expect(r.asked).toEqual(Array.from({ length: 988 }, (_, i) => `org:${String(i).padStart(4, "0")}`));
+    expect(r.body.authInbox).toEqual({ stuck: 988, stuckProfileSync: [], targets: 1000, truncated: true, notAsked: 12 });
   });
 
   it("an Auth shard that did not answer named no app shard: the sum says it is not complete (gotcha 40)", async () => {
