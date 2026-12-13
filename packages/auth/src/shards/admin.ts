@@ -12,12 +12,12 @@ export const SHARD_CALL_MS = 2_000;
 
 export type ShardAnswer<T> = { shard: number; ok: true; value: T } | { shard: number; ok: false; error: string };
 
-/** `f` on each of the N shards in parallel, each call bounded (`deadline`: a test's gate, else 2 s) and failing alone. */
-export function eachShard<T>(n: number, f: (k: number) => Promise<T>, deadline?: () => Promise<unknown> | undefined): Promise<ShardAnswer<T>[]> {
+/** `f` on each of the N shards in parallel, each call bounded (`deadline`: a test's gate, else `ms`) and failing alone. */
+export function eachShard<T>(n: number, f: (k: number) => Promise<T>, deadline?: () => Promise<unknown> | undefined, ms = SHARD_CALL_MS): Promise<ShardAnswer<T>[]> {
   return Promise.all(
     Array.from({ length: n }, async (_, k): Promise<ShardAnswer<T>> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const gate = deadline?.() ?? new Promise((r) => (timer = setTimeout(r, SHARD_CALL_MS)));
+      const gate = deadline?.() ?? new Promise((r) => (timer = setTimeout(r, ms)));
       const late = gate.then(() => {
         throw new Error(`Auth shard ${k} did not answer in time`);
       });
@@ -83,7 +83,14 @@ export interface AuthShardStatus extends AuthKeyStatus {
 }
 
 /** The status hook's answer at N > 1: the whole tier's key fields, each shard's, and the shards that did not answer. */
-export type ShardedAuthStatus = AuthKeyStatus & { shards: AuthShardStatus[]; missingShards?: Array<{ shard: number; error: string }> };
+export type ShardedAuthStatus = AuthKeyStatus & {
+  shards: AuthShardStatus[];
+  missingShards?: Array<{ shard: number; error: string }>;
+  /** #217 c6c (B-1 on #419): the serving isolate's static set's fingerprint (`staticFingerprint`), null without one. */
+  staticJwks?: string | null;
+  /** Where that set comes from (C-2 on #419): the `jwks` option in code, `EMBER_AUTH_JWKS`, or none. */
+  staticSource?: "settings" | "env" | null;
+};
 
 const GRANT_RANK: Record<AuthKeyStatus["grantKey"], number> = { ok: 0, absent: 1, unreadable: 2 };
 const grantKeyOf = (g: unknown): AuthKeyStatus["grantKey"] => (typeof g === "string" && Object.hasOwn(GRANT_RANK, g) ? (g as AuthKeyStatus["grantKey"]) : "unreadable");

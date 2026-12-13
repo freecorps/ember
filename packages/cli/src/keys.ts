@@ -38,8 +38,8 @@
 // `ember keys status`: the Auth DO's key material (`GET /api/_ember/auth/status`); non-zero exit when the grant key is
 // unreadable.
 
-import { randomBytes } from "node:crypto";
-import { embeddedJwks, embeddedJwksNote } from "./auth-jwks.ts";
+import { createHash, randomBytes } from "node:crypto";
+import { embeddedJwksNote, embeddedJwksOf, publicJwk } from "./auth-jwks.ts";
 import type { CfClient } from "./deploy/cf.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 
@@ -116,11 +116,24 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   if (kinds.has("jwt") || kinds.has("auth-secret")) checkCredentialUrl(o.url);
   // `--auth-secret` preflight (#217), before any change (no secret written, nobody signed out): the runtime and the
   // auth package must report the Auth DO's key material, which is how the rotation is confirmed before any deletion.
+  // N Auth shards (from the preflight's status): the messages name the shards, never "an older runtime".
+  let shardedTier = false;
   if (kinds.has("auth-secret")) {
     const st = await readAuthStatus(f, o.url, o.adminToken);
     if (!st.ok) throw new Error(`keys rotate --auth-secret: ${st.message}; nothing was changed`);
-    // N Auth shards (#217 c6a, review A M-1 on #415): the status answers, but the rotation would sign everyone out, then be refused.
-    if (st.sharded) throw new Error("keys rotate --auth-secret: key rotation across Auth shards lands with #217 c6c; nothing was changed (`ember auth shards status` reports each shard's key material)");
+    // N Auth shards (#217 c6c, auth-sharding.md §7.3): every shard must answer before a secret is written, and the
+    // runtime must rotate on every shard (else the rotation could not be confirmed, and everyone is signed out for nothing).
+    if (st.missing.length) {
+      throw new Error(`keys rotate --auth-secret: Auth shard ${st.missing.join(", ")} did not answer auth/status, so no rotation could be confirmed on it; nothing was changed: run it again once every shard answers (\`ember auth shards status\`)`);
+    }
+    if (st.sharded) {
+      shardedTier = true;
+      if (st.staticSource === "settings") log(`  warning: ${IN_CODE}`);
+      await checkFeature(o, f, SHARDS_FEATURE, "--auth-secret");
+      // The runtime's feature says nothing of the auth package (m-4 on #419): a whole read of every shard's keys, each
+      // shard's line in it, shows both fan out before anyone is signed out.
+      await checkEveryShardReads(o, f, st.gens.map((g) => g.shard));
+    }
     if (st.status.grantKey === "unreadable") {
       throw new Error(
         "keys rotate --auth-secret: the Auth DO's grant key is unreadable (a secret generation was deleted or overwritten by hand), so no rotation can be confirmed; " +
@@ -133,6 +146,8 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   // One id for every rotation call of this run: the Auth DO applies an id once (docs/design/auth-refresh.md §4.3), so a
   // retry of a call that committed without answering mints nothing.
   const rotationId = randomBytes(16).toString("base64url");
+  // N Auth shards (C-1 on #419): a write of EMBER_AUTH_JWKS the Worker was not seen serving fails the run at its end.
+  let unserved = false;
 
   /**
    * One JWT key rotation, then `EMBER_AUTH_JWKS` refreshed from its answer (the Auth DO's own JWKS; the public
@@ -145,7 +160,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
    * only): `POST /api/_ember/keys/rotate` once, never retried, since that handler may ignore the id.
    */
   const rotateJwt = async (once: boolean): Promise<{ wrappedUnder?: unknown }> => {
-    type Answer = { ok?: boolean; kids?: string[]; keys?: unknown[]; wrappedUnder?: unknown; replayed?: unknown; rotationId?: unknown; order?: unknown; error?: { code: string; message: string } };
+    type Answer = { ok?: boolean; kids?: string[]; keys?: unknown[]; wrappedUnder?: unknown; replayed?: unknown; rotationId?: unknown; order?: unknown; shards?: unknown; error?: { code: string; message: string } };
     let body: Answer = {};
     let failure = "";
     let answered = false;
@@ -192,11 +207,13 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     if (names.includes("EMBER_AUTH_JWKS")) {
       // The Worker verifies first with the JWKS embedded at deploy: the Auth DO's set, so the new kid needs no DO round trip.
       // Only the newest keys that fit in a secret (5 KB): the Worker verifies the others through the Auth DO.
-      const fit = Array.isArray(body.keys) && body.keys.length ? embeddedJwks({ keys: body.keys as Array<Record<string, unknown>>, order: body.order }) : null;
+      const fit = Array.isArray(body.keys) && body.keys.length ? embeddedJwksOf({ keys: body.keys as Array<Record<string, unknown>>, order: body.order, shards: body.shards }) : null;
       if (fit?.text) {
-        await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", fit.text);
+        const seen = await writeJwks(o, f, sleep, fit.text, Array.isArray(body.shards));
         jwksSecret = true;
         log(`  jwt: EMBER_AUTH_JWKS refreshed from the Auth DO (${fit.kept} keys)`);
+        // The rotation is done either way: the rest of the run goes on, and the run fails at its end (C-1 on #419).
+        if (seen === "timeout") unserved = true;
       }
       const note = fit && embeddedJwksNote(fit);
       if (note) log(`  warning: ${note}`);
@@ -247,7 +264,11 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
       throw new Error(`${(e as Error).message}. ${plan.next} is bound and signs; ${kept}. ${next}`);
     }
     if (typeof rotated.wrappedUnder !== "number") {
-      throw new Error(`keys rotate: the runtime did not confirm which secret generation the Auth DO's keys are wrapped under (an older runtime answered the rotation); ${plan.next} is bound and signs; ${kept}. Update @freecorps/ember-runtime and @freecorps/ember-auth and redeploy. ${next}`);
+      // At N Auth shards the generation is absent when a shard reported none (c6c-1), not only from an older runtime.
+      const who = shardedTier
+        ? "an Auth shard reported no generation (`ember auth shards status` names it)"
+        : "an older runtime answered the rotation";
+      throw new Error(`keys rotate: the runtime did not confirm which secret generation the Auth DO's keys are wrapped under (${who}); ${plan.next} is bound and signs; ${kept}. ${shardedTier ? "Check that shard's status and auth package" : "Update @freecorps/ember-runtime and @freecorps/ember-auth"} and redeploy. ${next}`);
     }
     // The Auth DO's confirmation that its readable key material is wrapped under the new generation: only then are
     // older generations deleted (D-b12). Read-only (the boot that binds the new generation re-wraps): no new key.
@@ -256,30 +277,36 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     // with no answer at all: the Worker or the network is down, not rolling out) ends the poll early.
     let failed: { message: string; permanent: boolean } | null = null;
     let unanswered = 0;
+    // N Auth shards: the top-level generation is the oldest shard's, null while one is missing; `lagging` names them.
+    let lagging = "";
     for (let i = 0; i < 20; i++) {
       const st = await readAuthStatus(f, o.url, o.adminToken);
       if (st.ok) {
         last = st.status;
         failed = null;
         unanswered = 0;
-        if (last.grantKey !== "unreadable" && last.wrappedUnder !== null && last.wrappedUnder >= gen) break;
-        log(`  auth-secret: the Auth DO reports generation ${String(last.wrappedUnder)}${last.grantKey === "unreadable" ? " and an unreadable grant key" : ""}; waiting for ${gen}`);
+        const behind = st.gens.filter((s) => s.wrappedUnder === null || s.wrappedUnder < gen).map((s) => `shard ${s.shard} at ${String(s.wrappedUnder)}`);
+        lagging = [...behind, ...st.missing.map((k) => `shard ${k} not answering`)].join(", ");
+        if (!st.missing.length && last.grantKey !== "unreadable" && last.wrappedUnder !== null && last.wrappedUnder >= gen) break;
+        log(`  auth-secret: the Auth DO reports generation ${String(last.wrappedUnder)}${last.grantKey === "unreadable" ? " and an unreadable grant key" : ""}${lagging ? ` (${lagging})` : ""}; waiting for ${gen}`);
       } else {
         failed = st;
+        // A failed read says nothing of the shards: the cause is the failure, never an earlier read's lag.
+        lagging = "";
         unanswered = st.network ? unanswered + 1 : 0;
         log(`  auth-secret: auth/status failed: ${st.message}`);
         if (st.permanent || unanswered >= 3) break;
       }
       if (i < 19) await sleep(1500);
     }
-    if (failed || !last || last.grantKey === "unreadable" || last.wrappedUnder === null || last.wrappedUnder < gen) {
+    if (failed || !last || last.grantKey === "unreadable" || last.wrappedUnder === null || last.wrappedUnder < gen || lagging) {
       const why = failed
         ? `auth/status failed${failed.permanent ? "" : " on the last read"}: ${failed.message}`
         : !last
           ? "auth/status did not answer"
           : last.grantKey === "unreadable"
             ? "the grant key is unreadable"
-            : `its key material is wrapped under generation ${String(last.wrappedUnder)}`;
+            : `its key material is wrapped under generation ${String(last.wrappedUnder)}${lagging ? `: Auth ${lagging}` : ""}`;
       throw new Error(`keys rotate: the Auth DO has not confirmed generation ${gen} (${why}); ${plan.next} is bound and signs; ${kept}. ${next}`);
     }
     out.jwt = { ...out.jwt!, wrappedUnder: last.wrappedUnder };
@@ -291,14 +318,35 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     names = await secretNames(o.client, o.worker);
   }
   if (kinds.has("jwt") && !out.jwt) {
+    // A status that cannot be read is no reason to stop: the old route, once, as before #217 c6c. `readAuthStatus`
+    // answers a failure rather than throwing; the `.catch` is a defence only (Mira 4905686079).
+    const st = await readAuthStatus(f, o.url, o.adminToken).catch((e: unknown) => ({ ok: false as const, message: (e as Error).message, permanent: false }));
+    const sharded = st.ok && st.sharded;
+    // N Auth shards: only a runtime that rotates every shard (and says which did not) is asked, and only while every
+    // shard answers (m-3 on #419: a missing one would fail all 20 attempts).
+    if (sharded) {
+      if (st.missing.length) {
+        throw new Error(`keys rotate --jwt: Auth shard ${st.missing.join(", ")} did not answer auth/status, so the rotation would fail on it; nothing was changed: run it again once every shard answers (\`ember auth shards status\`)`);
+      }
+      await checkFeature(o, f, SHARDS_FEATURE, "--jwt");
+      if (st.staticSource === "settings") log(`  warning: ${IN_CODE}`);
+    }
     try {
       // keys/rotate-once ships with auth/status: a runtime or auth package without it gets the old route, once.
-      await rotateJwt((await readAuthStatus(f, o.url, o.adminToken)).ok);
+      await rotateJwt(st.ok);
     } catch (e) {
       const m = (e as Error).message;
-      throw new Error(m.includes("it may have committed") ? `${m}. Wait for the deployment to settle and check \`ember keys status\`; do not run the rotation again to finish this one (it would mint another key)` : m);
+      if (!m.includes("it may have committed")) throw e;
+      // At N Auth shards some shards may have rotated and others not: a re-run finishes it (one more key on the ones
+      // that rotated, a plain rotation's cost); at one Auth DO a re-run would only mint another key.
+      throw new Error(
+        sharded
+          ? `${m}. At N Auth shards it is safe to run again: check \`ember auth shards status\`, then run \`ember keys rotate --jwt\` again (the shards that rotated mint one more key; their older keys stay published for their grace period)`
+          : `${m}. Wait for the deployment to settle and check \`ember keys status\`; do not run the rotation again to finish this one (it would mint another key)`,
+      );
     }
   }
+  if (unserved) throw new Error(`keys rotate: the rotation is done and EMBER_AUTH_JWKS was rewritten, but the Worker was not seen serving it ${SETTLE}`);
   return out;
 }
 
@@ -318,8 +366,45 @@ const RESUME = "ember keys rotate --jwt --emergency --resume";
 const resumeHint = (_url: string) =>
   `run \`${RESUME}\` (with the same --env): it rotates nothing, and rewrites EMBER_AUTH_JWKS from the Auth DO's current keys (read through the admin API, never a cached /api/auth/jwks)`;
 
-/** `capabilities` lists `keys/rotate-emergency`, or the refusal (nothing changed). */
-async function checkEmergencyFeature(o: RotateOptions, f: typeof fetch, what: string): Promise<void> {
+/** The admin feature a rotation at N Auth shards needs (#217 c6c, level 38): every shard rotated, or a 503 naming the ones that did not. */
+const SHARDS_FEATURE = "keys/rotate-shards";
+
+/**
+ * `capabilities` lists `keys/rotate-emergency`, or the refusal (nothing changed); at N Auth shards `keys/rotate-shards`
+ * too (a runtime without it would answer a shard's failure as a 500, never naming it).
+ */
+async function checkEmergencyFeature(o: RotateOptions, f: typeof fetch, what: string): Promise<boolean> {
+  const features = await checkFeature(o, f, EMERGENCY_FEATURE, what);
+  if (features.includes(SHARDS_FEATURE)) return true;
+  const st = await readAuthStatus(f, o.url, o.adminToken);
+  if (st.ok && st.sharded) throw new Error(`keys rotate ${what}: this runtime does not serve ${SHARDS_FEATURE} (an older @freecorps/ember-runtime): update it and redeploy; nothing was changed`);
+  return false;
+}
+
+/**
+ * `--auth-secret` at N Auth shards (m-4 on #419): `GET keys/rotate-emergency` (every shard's keys, read from each) must
+ * answer a line for every shard the status named, or nothing is written: a runtime at level 38 with an auth package
+ * that does not fan out would sign everyone out, then fail every rotation call.
+ */
+async function checkEveryShardReads(o: RotateOptions, f: typeof fetch, shards: number[]): Promise<void> {
+  let why: string | null = null;
+  try {
+    const r = await f(apiUrl(o.url, "/api/_ember/keys/rotate-emergency"), { headers: { authorization: `Bearer ${o.adminToken}`, "cache-control": "no-cache" } });
+    const body = (await r.json().catch(() => null)) as { ok?: unknown; shards?: unknown; error?: { code?: string; message?: string } } | null;
+    if (!r.ok || body?.ok !== true) why = `${body?.error?.code ?? `HTTP ${r.status}`}${body?.error?.message ? `: ${body.error.message}` : ""}`;
+    else {
+      const got = new Set(Array.isArray(body.shards) ? (body.shards as Array<{ shard?: unknown }>).map((l) => Number(l.shard)) : []);
+      const lacking = shards.filter((k) => !got.has(k));
+      if (lacking.length || !Array.isArray(body.shards)) why = `no line for Auth shard ${(lacking.length ? lacking : shards).join(", ")} (an @freecorps/ember-auth before #217 c6c?)`;
+    }
+  } catch (e) {
+    why = (e as Error).message;
+  }
+  if (why) throw new Error(`keys rotate --auth-secret: every Auth shard's keys could not be read (GET /api/_ember/keys/rotate-emergency: ${why}), so a rotation could not be confirmed on each; nothing was changed`);
+}
+
+/** `capabilities` lists `feature` (its features answered), or the refusal (nothing changed). */
+async function checkFeature(o: RotateOptions, f: typeof fetch, feature: string, what: string): Promise<string[]> {
   let features: unknown;
   try {
     const r = await f(apiUrl(o.url, "/api/_ember/capabilities"), { headers: { authorization: `Bearer ${o.adminToken}` } });
@@ -329,9 +414,10 @@ async function checkEmergencyFeature(o: RotateOptions, f: typeof fetch, what: st
   } catch (e) {
     throw new Error(`keys rotate ${what}: the runtime's capabilities could not be read (${(e as Error).message}); nothing was changed`);
   }
-  if (!Array.isArray(features) || !features.includes(EMERGENCY_FEATURE)) {
-    throw new Error(`keys rotate ${what}: this runtime does not serve ${EMERGENCY_FEATURE} (an older @freecorps/ember-runtime): update it and redeploy; nothing was changed`);
+  if (!Array.isArray(features) || !features.includes(feature)) {
+    throw new Error(`keys rotate ${what}: this runtime does not serve ${feature} (an older @freecorps/ember-runtime): update it and redeploy; nothing was changed`);
   }
+  return features as string[];
 }
 
 type JwksRead = { keys: Array<Record<string, unknown>>; order?: unknown } | { missing: true } | { failure: string };
@@ -405,23 +491,37 @@ async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep
     );
   }
   checkCredentialUrl(o.url);
-  await checkEmergencyFeature(o, f, "--emergency");
+  // A runtime with keys/rotate-shards gets the opt-in (M-2 on #419): this CLI handles a shard that did not rotate.
+  const shardsAware = await checkEmergencyFeature(o, f, "--emergency");
   const auth = { authorization: `Bearer ${o.adminToken}` };
-  type Answer = { ok?: boolean; emergency?: unknown; deletedKids?: unknown; grantKid?: unknown; kids?: unknown; keys?: unknown; order?: unknown; error?: { code?: string; message?: string } };
+  // An unclear failure (no answer, a proxy's 502/504, a 500): at N Auth shards --resume cannot finish it (m-5 on #419).
+  const unclear = async (why: string) => {
+    if (!shardsAware) return `keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o.url)}, and lists their kids`;
+    const st = await readAuthStatus(f, o.url, o.adminToken).catch(() => null);
+    if (st?.ok && !st.sharded) return `keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o.url)}, and lists their kids`;
+    const atShards = `check \`ember auth shards status\`, then run \`ember keys rotate --jwt --emergency --yes\` again (not --resume: it rotates nothing, so a shard that did not rotate would keep its keys published)`;
+    // N unknown (c6c-5): one Auth DO's words exactly as before, then the N shards' way out as a sentence of its own.
+    return st?.ok
+      ? `keys rotate --emergency: ${why}; it may have committed on some Auth shards: ${atShards}`
+      : `keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o.url)}, and lists their kids. With N Auth shards (\`ember auth shards status\` lists them), ${atShards}`;
+  };
+  type Answer = { ok?: boolean; emergency?: unknown; deletedKids?: unknown; grantKid?: unknown; kids?: unknown; keys?: unknown; order?: unknown; shards?: unknown; missingShards?: unknown; error?: { code?: string; message?: string } };
   let r: Response;
   let body: Answer;
   try {
-    r = await f(apiUrl(o.url, "/api/_ember/keys/rotate-emergency"), { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ emergency: true }) });
+    r = await f(apiUrl(o.url, "/api/_ember/keys/rotate-emergency"), { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(shardsAware ? { emergency: true, shards: true } : { emergency: true }) });
     body = (await r.json().catch(() => ({}))) as Answer;
   } catch (e) {
-    throw new Error(`keys rotate --emergency: the rotation did not answer (${(e as Error).message}); it may have committed: ${resumeHint(o.url)}, and lists their kids`);
+    throw new Error(await unclear(`the rotation did not answer (${(e as Error).message})`));
   }
   if (!r.ok || !body.ok) {
     const why = `${body.error?.code ?? `HTTP ${r.status}`}: ${body.error?.message ?? ""}`;
+    // N Auth shards (§7.3): some shards may have rotated; --resume would not rotate the others, a re-run does.
+    if (r.status === 503 && body.error?.code === "auth_shards_missing") throw new Error(shardsMissing(body, await partialRewrite(o, body, log, f, sleep)));
     if (BEFORE_ANY_CHANGE.has(r.status) || (r.status === 502 && body.error?.code === "emergency_unconfirmed")) throw new Error(`keys rotate --emergency: ${why}`);
     // Another failure may come after the commit (the mint after the delete, say): the old keys may be gone already.
     // No read of the public set can tell: a cached one would show the old keys after a commit.
-    throw new Error(`keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o.url)}, and lists their kids`);
+    throw new Error(await unclear(why));
   }
   const deleted = Array.isArray(body.deletedKids) && body.deletedKids.every((k) => typeof k === "string") ? (body.deletedKids as string[]) : null;
   if (body.emergency !== true || !deleted) {
@@ -445,21 +545,140 @@ async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep
   }
   if (names.includes("EMBER_AUTH_JWKS")) {
     // Every new isolate trusts this set for 15 min: a deleted key in it keeps verifying there until it is rewritten.
-    const fit = keys.length ? embeddedJwks({ keys, order: body.order }) : null;
+    const fit = keys.length ? embeddedJwksOf({ keys, order: body.order, shards: body.shards }) : null;
     if (!fit?.text) throw committed("EMBER_AUTH_JWKS could not be rewritten from its answer (no key fits)");
+    let seen: Awaited<ReturnType<typeof writeJwks>>;
     try {
-      await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", fit.text);
+      seen = await writeJwks(o, f, sleep, fit.text, Array.isArray(body.shards));
     } catch (e) {
       throw committed(`EMBER_AUTH_JWKS could not be rewritten (${(e as Error).message})`);
     }
     jwksSecret = true;
     log(`  jwt: EMBER_AUTH_JWKS rewritten from the Auth DO (${fit.kept} key${fit.kept === 1 ? "" : "s"})`);
+    // N Auth shards (B-1 on #419): not done until the Worker serves it, so a re-run never meets the set it replaced.
+    if (seen === "timeout") throw new Error(`keys rotate --emergency: the rotation committed on every Auth shard and EMBER_AUTH_JWKS was rewritten, but the Worker was not seen serving it ${SETTLE}`);
+    if (seen === "settings") throw new Error(`keys rotate --emergency: the rotation committed on every Auth shard and EMBER_AUTH_JWKS was rewritten, but ${IN_CODE}: until then every isolate keeps trusting the deleted keys`);
   }
   // The public set: every isolate answers it from a copy at most 60 s old (`publicJwks`), the new version's from the
   // rewritten secret.
   await pollJwks(o.url, deleted, log, sleep, f, "--emergency");
   log(`  jwt: Satellites that embed this JWKS (SSO) need a redeploy; every client's next refresh renews at the Auth DO once`);
   return { kids, jwksSecret, emergency: { deletedKids: deleted, ...(grantKid ? { grantKid } : {}) } };
+}
+
+type ShardLine = { shard?: unknown; deletedKids?: unknown; keys?: unknown; static?: unknown; order?: unknown; staticJwks?: unknown };
+
+/** The fingerprint the auth package reports of a static set (`staticFingerprint`): SHA-256, hex, of its sorted kids joined by "\n". */
+function fingerprintOf(text: string): string {
+  const kids = ((JSON.parse(text) as { keys?: Array<{ kid?: unknown }> }).keys ?? []).map((k) => String(k.kid)).sort();
+  return createHash("sha256").update(kids.join("\n")).digest("hex");
+}
+
+/** How long, and how many reads in a row, the Worker must show the set just written (`servedAt`). */
+const SETTLE_READS = 40;
+const SETTLE_RUN = 3;
+/** Past the settle wait. Each read waits for the slowest Auth shard's status, so 40 reads can take longer than 60 s (C-n1 on #419). */
+const SETTLE = `within ${SETTLE_READS} reads ${1.5} s apart (about ${(SETTLE_READS * 1.5).toFixed(0)} s, longer while an Auth shard is slow to answer; a deploy still settling): wait for it to settle (\`ember auth shards status\`) before running an emergency rotation again`;
+/** The app sets `jwks` in code (C-2 on #419): the Worker trusts that set, whatever EMBER_AUTH_JWKS holds. */
+const IN_CODE = "the Worker trusts the JWKS set in the app's code (emberAuth's `jwks` option), not EMBER_AUTH_JWKS: change that set (or drop the option, so EMBER_AUTH_JWKS is what it trusts) and redeploy";
+
+/**
+ * Whether the Worker serves `fp` (B-1 on #419): `auth/status`'s `staticJwks` (the serving isolate's static set) equal to
+ * it on `SETTLE_RUN` reads in a row, within `SETTLE_READS` reads 1.5 s apart. An isolate of the version before the write
+ * still answers with the old set, which a later emergency's static lines would be built from. `settings`: the set the
+ * Worker serves is the app's own `jwks`, which no write of the secret changes (C-2), on `SETTLE_RUN` reads in a row too
+ * (D-1 on #419: one such read may come from an isolate of a version that set it); any other mix keeps waiting.
+ */
+async function servedAt(o: RotateOptions, f: typeof fetch, sleep: (ms: number) => Promise<void>, fp: string): Promise<"served" | "timeout" | "settings"> {
+  let run = 0;
+  let inCode = 0;
+  for (let i = 0; i < SETTLE_READS; i++) {
+    if (i > 0) await sleep(1500);
+    const st = await readAuthStatus(f, o.url, o.adminToken);
+    const settings = st.ok && st.staticSource === "settings";
+    inCode = settings ? inCode + 1 : 0;
+    if (inCode === SETTLE_RUN) return "settings";
+    run = !settings && st.ok && st.staticJwks === fp ? run + 1 : 0;
+    if (run === SETTLE_RUN) return "served";
+  }
+  return "timeout";
+}
+
+/**
+ * Every write of `EMBER_AUTH_JWKS` (C-1 on #419): the secret, then, at N Auth shards (an answer with `shards`), the wait
+ * for the Worker to serve it (`servedAt`), so the next emergency never builds on the set this one replaced. N = 1: the
+ * write alone, as before. A failed write throws (the caller words it); the wait's outcome is the caller's to report,
+ * never as success.
+ */
+async function writeJwks(o: RotateOptions, f: typeof fetch, sleep: (ms: number) => Promise<void>, text: string, sharded: boolean): Promise<"served" | "timeout" | "settings" | "unsharded"> {
+  await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", text);
+  return sharded ? servedAt(o, f, sleep, fingerprintOf(text)) : "unsharded";
+}
+
+/** The error of an emergency rotation some Auth shards did not confirm: what the others deleted, `EMBER_AUTH_JWKS`, and the re-run (§7.3). */
+function shardsMissing(body: { shards?: unknown; missingShards?: unknown; error?: { message?: string } }, rewrite: string): string {
+  const missing = (Array.isArray(body.missingShards) ? body.missingShards : []) as Array<{ shard?: unknown; error?: unknown }>;
+  const done = ((Array.isArray(body.shards) ? body.shards : []) as ShardLine[]).filter((s) => s.static !== true);
+  const ran = done.map((s) => `shard ${String(s.shard)} (deleted ${Array.isArray(s.deletedKids) ? s.deletedKids.join(", ") || "none" : "?"})`).join(", ");
+  return (
+    `keys rotate --emergency: Auth shard ${missing.map((m) => `${String(m.shard)} (${String(m.error)})`).join(", ")} did not confirm the emergency rotation; ` +
+    `it ran on ${ran || "no shard"}, and ${rewrite}. Run \`ember keys rotate --jwt --emergency --yes\` again once every shard answers (\`ember auth shards status\`): ` +
+    `the shards that rotated rotate again, an accepted cost in an incident (not --resume: it rotates nothing, so the keys of the shards that did not confirm would stay published)`
+  );
+}
+
+/**
+ * A partial emergency (M-1 on #419): `EMBER_AUTH_JWKS` rewritten from the 503's lines, every deleted kid dropped, so a
+ * new isolate stops trusting the leaked keys while a shard is down. Each missing shard's keys come from its line marked
+ * `static` (the Worker's own current `EMBER_AUTH_JWKS`, already published: a key of that shard, leaked or not, stays
+ * trusted until it rotates); without such a line for every missing shard nothing is written (its keys would vanish
+ * from the set, and each cold isolate would fetch them from a shard that is down). What was done, for the message.
+ */
+async function partialRewrite(o: RotateOptions, body: { shards?: unknown; missingShards?: unknown }, log: (l: string) => void, f: typeof fetch, sleep: (ms: number) => Promise<void>): Promise<string> {
+  const lines = (Array.isArray(body.shards) ? body.shards : []) as ShardLine[];
+  const missing = ((Array.isArray(body.missingShards) ? body.missingShards : []) as Array<{ shard?: unknown }>).map((m) => Number(m.shard));
+  const notRewritten = "EMBER_AUTH_JWKS was not rewritten";
+  const whole = lines.every((l) => Array.isArray(l.keys)) && missing.every((m) => lines.some((l) => Number(l.shard) === m && l.static === true));
+  if (!whole || !lines.length) return `${notRewritten} (the answer does not carry every shard's keys: an older @freecorps/ember-auth?)`;
+  let names: string[];
+  try {
+    names = await secretNames(o.client, o.worker);
+  } catch (e) {
+    return `${notRewritten} (the Worker's secrets could not be listed: ${(e as Error).message})`;
+  }
+  if (!names.includes("EMBER_AUTH_JWKS")) return "the Worker has no EMBER_AUTH_JWKS to rewrite";
+  // B-1 on #419: the static lines come from the answering isolate's set. One still on the version before an earlier
+  // rewrite would bring back the keys that rewrite dropped (and lose a shard's newer key), so its lines are used only
+  // when they name one set and the Worker serves that set on fresh reads; otherwise nothing is written.
+  const fps = new Set(lines.filter((l) => l.static === true).map((l) => l.staticJwks));
+  const fp = [...fps][0];
+  if (fps.size !== 1 || typeof fp !== "string") return `${notRewritten} (the static lines do not name the one set they came from: an older @freecorps/ember-auth, or no EMBER_AUTH_JWKS where it ran)`;
+  for (let i = 0; i < SETTLE_RUN; i++) {
+    if (i > 0) await sleep(1500);
+    const st = await readAuthStatus(f, o.url, o.adminToken);
+    if (st.ok && st.staticSource === "settings") return `${notRewritten}: ${IN_CODE}; until then every isolate keeps trusting the deleted keys`;
+    if (!st.ok || st.staticJwks !== fp) {
+      return `${notRewritten}: the answer's static set is not the one the Worker serves (${st.ok ? `a fresh read shows ${String(st.staticJwks).slice(0, 12)}, the answer ${fp.slice(0, 12)}` : st.message}: a deploy still settling, or another rotation), so it may hold keys an earlier rotation deleted; wait for the deploy to settle`;
+    }
+  }
+  const deleted = new Set(lines.flatMap((l) => (Array.isArray(l.deletedKids) ? l.deletedKids.map(String) : [])));
+  const kept = (l: ShardLine) => (l.keys as Array<Record<string, unknown>>).filter((k) => !deleted.has(String(k.kid))).map(publicJwk);
+  const fit = embeddedJwksOf({ keys: lines.flatMap(kept), shards: lines.map((l) => ({ shard: l.shard, kids: kept(l).map((k) => String(k.kid)), order: l.order, static: l.static })) });
+  if (!fit.text) return `${notRewritten} (no key fits)`;
+  let seen: Awaited<ReturnType<typeof writeJwks>>;
+  try {
+    seen = await writeJwks(o, f, sleep, fit.text, true);
+  } catch (e) {
+    return `${notRewritten} (${(e as Error).message})`;
+  }
+  log(`  jwt: EMBER_AUTH_JWKS rewritten without the ${deleted.size} deleted key(s) (${fit.kept} key${fit.kept === 1 ? "" : "s"})`);
+  const held = lines.filter((l) => l.static === true).map((l) => String(l.shard));
+  const served = seen === "served";
+  return (
+    `EMBER_AUTH_JWKS was rewritten without the ${deleted.size} deleted key(s)` +
+    (held.length ? `; shard ${held.join(", ")}'s keys were kept from the EMBER_AUTH_JWKS the Worker served, not confirmed live (a key of ${held.length === 1 ? "that shard" : "those shards"} stays trusted until it rotates)` : "") +
+    (served ? "" : `; the Worker was not seen serving the rewritten set ${SETTLE}, then run it`)
+  );
 }
 
 /**
@@ -472,7 +691,7 @@ async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep
  * a second read must still hold every key written, or the secret is written again from it (a rotation meanwhile), at
  * most 3 times.
  */
-async function resumeEmergency(o: RotateOptions, log: (l: string) => void, _sleep: (ms: number) => Promise<void>, f: typeof fetch): Promise<NonNullable<RotateResult["jwt"]>> {
+async function resumeEmergency(o: RotateOptions, log: (l: string) => void, sleep: (ms: number) => Promise<void>, f: typeof fetch): Promise<NonNullable<RotateResult["jwt"]>> {
   checkCredentialUrl(o.url);
   await checkEmergencyFeature(o, f, "--emergency --resume");
   // `written`: the read that checks a write already made (#323). Its failure changes nothing more, but the secret was
@@ -487,7 +706,7 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, _slee
           : `keys rotate --emergency --resume: the Auth DO's keys could not be read ${when} (${why}); nothing was changed`,
       );
     let r: Response;
-    let body: { ok?: unknown; keys?: unknown; order?: unknown; error?: { code?: string; message?: string } } | null;
+    let body: { ok?: unknown; keys?: unknown; order?: unknown; shards?: unknown; error?: { code?: string; message?: string } } | null;
     try {
       r = await f(apiUrl(o.url, "/api/_ember/keys/rotate-emergency"), { headers: { authorization: `Bearer ${o.adminToken}`, "cache-control": "no-cache" } });
       body = (await r.json().catch(() => null)) as typeof body;
@@ -505,7 +724,7 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, _slee
           : `keys rotate --emergency --resume: the Auth DO lists no key ${when}; nothing was changed`,
       );
     }
-    return { keys, ...(body.order !== undefined ? { order: body.order } : {}) };
+    return { keys, ...(body.order !== undefined ? { order: body.order } : {}), ...(body.shards !== undefined ? { shards: body.shards } : {}) };
   };
   let names: string[];
   try {
@@ -520,12 +739,22 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, _slee
     log(`  jwt: the Worker has no EMBER_AUTH_JWKS: nothing to rewrite (new isolates verify through the Auth DO)`);
     return { kids, jwksSecret: false };
   }
-  const write = async (from: { keys: Array<Record<string, unknown>>; order?: unknown }) => {
-    const fit = embeddedJwks({ keys: from.keys, order: from.order });
+  // N Auth shards (C-2 on #419): a `jwks` set in code is what the Worker trusts, which no rewrite of the secret changes.
+  const sharded = Array.isArray(set.shards);
+  if (sharded) {
+    const st = await readAuthStatus(f, o.url, o.adminToken);
+    // A failed read is no evidence of the source (D-2 on #419): nothing is written.
+    if (!st.ok) throw new Error(`keys rotate --emergency --resume: auth/status could not be read (${st.message}), so what the Worker trusts is unknown; nothing was changed: run it again once \`ember auth shards status\` answers`);
+    if (st.staticSource === "settings") throw new Error(`keys rotate --emergency --resume: ${IN_CODE}; nothing was changed`);
+  }
+  // The last write's wait (C-1 on #419): at N Auth shards the run is done only once the Worker serves what it wrote.
+  let seen = "unsharded" as Awaited<ReturnType<typeof writeJwks>>;
+  const write = async (from: { keys: Array<Record<string, unknown>>; order?: unknown; shards?: unknown }) => {
+    const fit = embeddedJwksOf(from);
     if (!fit.text) throw new Error(`keys rotate --emergency --resume: no key of the Auth DO's set fits in EMBER_AUTH_JWKS; nothing was written`);
     const held = ((JSON.parse(fit.text) as { keys: Array<{ kid?: unknown }> }).keys ?? []).map((k) => String(k.kid));
     try {
-      await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", fit.text);
+      seen = await writeJwks(o, f, sleep, fit.text, sharded);
     } catch (e) {
       throw new Error(`keys rotate --emergency --resume: EMBER_AUTH_JWKS could not be rewritten (${(e as Error).message}): run \`${RESUME}\` again (it rotates nothing)`);
     }
@@ -548,6 +777,8 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, _slee
     log(`  jwt: the Auth DO no longer has ${gone.join(", ")}: rewriting EMBER_AUTH_JWKS`);
     written = await write(last);
   }
+  if (seen === "timeout") throw new Error(`keys rotate --emergency --resume: EMBER_AUTH_JWKS was rewritten, but the Worker was not seen serving it ${SETTLE}`);
+  if (seen === "settings") throw new Error(`keys rotate --emergency --resume: EMBER_AUTH_JWKS was rewritten, but ${IN_CODE}`);
   log(`  jwt: a token a deleted key signed stops verifying in an isolate once it refreshes its key set (up to jwks.ttlMs, 15 min by default); Satellites that embed this JWKS (SSO) need a redeploy`);
   return { kids, jwksSecret: true };
 }
@@ -560,14 +791,17 @@ async function readAuthStatus(
   f: typeof fetch,
   url: string,
   adminToken: string,
-): Promise<{ ok: true; status: AuthKeyStatus; sharded: boolean; missing: number[] } | { ok: false; message: string; permanent: boolean; network?: true }> {
+): Promise<
+  | { ok: true; status: AuthKeyStatus; sharded: boolean; missing: number[]; gens: Array<{ shard: number; wrappedUnder: number | null }>; staticJwks?: string | null; staticSource?: "settings" | "env" | null }
+  | { ok: false; message: string; permanent: boolean; network?: true }
+> {
   let r: Response;
   try {
     r = await f(apiUrl(url, "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${adminToken}` } });
   } catch (e) {
     return { ok: false, message: `GET /api/_ember/auth/status failed: ${(e as Error).message}`, permanent: false, network: true };
   }
-  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; shards?: unknown; missingShards?: unknown; error?: { code: string; message: string } };
+  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; shards?: unknown; missingShards?: unknown; staticJwks?: unknown; staticSource?: unknown; error?: { code: string; message: string } };
   if (!r.ok || !body.ok) {
     if (r.status === 404 && body.error?.code === "not_found") return { ok: false, message: "this runtime has no auth/status endpoint (an older @freecorps/ember-runtime): update it and redeploy", permanent: true };
     if (r.status === 501) return { ok: false, message: "this @freecorps/ember-auth does not report its key status: update it and redeploy", permanent: true };
@@ -579,7 +813,11 @@ async function readAuthStatus(
   const wrappedUnder = typeof body.wrappedUnder === "number" ? body.wrappedUnder : body.wrappedUnder === null ? null : undefined;
   if (!grantKey || wrappedUnder === undefined) return { ok: false, message: "unexpected answer from GET /api/_ember/auth/status", permanent: true };
   const missing = Array.isArray(body.missingShards) ? body.missingShards.map((m: { shard?: unknown }) => Number(m.shard)) : [];
-  return { ok: true, status: { grantKey, wrappedUnder }, sharded: Array.isArray(body.shards), missing };
+  // Each shard's generation (N Auth shards), to name the ones behind.
+  const gens = Array.isArray(body.shards) ? (body.shards as Array<{ shard?: unknown; wrappedUnder?: unknown }>).map((s) => ({ shard: Number(s.shard), wrappedUnder: typeof s.wrappedUnder === "number" ? s.wrappedUnder : null })) : [];
+  const staticJwks = typeof body.staticJwks === "string" || body.staticJwks === null ? { staticJwks: body.staticJwks } : {};
+  const staticSource = body.staticSource === "settings" || body.staticSource === "env" || body.staticSource === null ? { staticSource: body.staticSource as "settings" | "env" | null } : {};
+  return { ok: true, status: { grantKey, wrappedUnder }, sharded: Array.isArray(body.shards), missing, gens, ...staticJwks, ...staticSource };
 }
 
 /** The Auth DO's key material (`AuthKeyStatus` of `@freecorps/ember-auth`). */

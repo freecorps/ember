@@ -38,8 +38,9 @@ export interface TestShards {
   refreshNow?: () => number;
   /**
    * Test knob (N > 1): a promise that ends a membership flush (§6.4), a wait for D-96's lock, one Auth shard's call in
-   * the admin replicas fan-out (D-95), the status or user-list fan-out (§9) or the invitations scatter (§4.4), or a `refAdd` (§6.2);
-   * absent: their 2 s.
+   * the admin replicas fan-out (D-95), the status or user-list fan-out (§9), a key rotation's or the JWKS's (§7.3), the
+   * invitations scatter (§4.4), or a `refAdd` (§6.2);
+   * absent: their 2 s (a rotation's 10 s).
    */
   deadline?: (of: AuthDeadline) => Promise<unknown> | undefined;
   /** Test observer (#217 c5b3, §6.9's walk): every adapter operation a shard's router routed, and where it went. */
@@ -49,7 +50,7 @@ export interface TestShards {
 }
 
 /** The bounded waits a test's `deadline` can end. */
-export type AuthDeadline = "flush" | "lock" | "replicas" | "scatter" | "refAdd" | "sso" | "status" | "users";
+export type AuthDeadline = "flush" | "lock" | "replicas" | "scatter" | "refAdd" | "sso" | "status" | "users" | "keys";
 
 /** Where the router sent one operation: shards, the scatter, a key's directory, a refusal, or an answer it held. */
 export interface RouteTrace {

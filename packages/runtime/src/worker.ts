@@ -659,7 +659,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const matched = admins.map((a) => !!token && sameSecret(token, a)).some(Boolean);
         if (!matched) return error(401, "unauthenticated", "invalid admin token");
         try {
-          const [{ handleRestoreRequest }, { handleAdminApi, noLocalAuth, REFUSED_CODES, wrongEnvironment }, { sweepOrphans, deleteOrphanKeys }] = await Promise.all([restoreApi(), adminApi(), filesApi()]);
+          const [{ handleRestoreRequest }, { authShardsMissing, handleAdminApi, noLocalAuth, REFUSED_CODES, wrongEnvironment }, { sweepOrphans, deleteOrphanKeys }] = await Promise.all([restoreApi(), adminApi(), filesApi()]);
           // A caller that names its environment (`x-ember-env`, `ember mcp`) is refused by a Worker of another one.
           const elsewhere = wrongEnvironment(request, env, error);
           if (elsewhere) return elsewhere;
@@ -705,11 +705,19 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
               return error(400, "bad_request", "rotationId must be 16 to 128 characters of [A-Za-z0-9_-]");
             }
             if (once && rotationId === undefined) return error(400, "bad_request", "keys/rotate-once needs { rotationId }");
-            const jwks = await (once
-              ? config.auth.rotateKeysOnce!(env, rotationId as string)
-              : rotationId === undefined
-                ? config.auth.rotateKeys(env)
-                : config.auth.rotateKeys(env, { rotationId }));
+            let jwks: Awaited<ReturnType<NonNullable<typeof config.auth.rotateKeysOnce>>>;
+            try {
+              jwks = await (once
+                ? config.auth.rotateKeysOnce!(env, rotationId as string)
+                : rotationId === undefined
+                  ? config.auth.rotateKeys(env)
+                  : config.auth.rotateKeys(env, { rotationId }));
+            } catch (e) {
+              // N Auth shards (#217 c6c): a shard that did not rotate is a 503 naming it, never a 500 or a success.
+              const missing = authShardsMissing(e, json);
+              if (missing) return missing;
+              throw e;
+            }
             // `wrappedUnder`: the CLI's confirmation before it deletes older auth secret generations (absent from an
             // older auth package, which the CLI refuses to go on with). `keys`: the Auth DO's own JWKS, which the CLI
             // copies into EMBER_AUTH_JWKS (the public /api/auth/jwks is the serving isolate's cached copy). `rotationId`
@@ -722,6 +730,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
               ...(jwks.replayed === true ? { replayed: true } : {}),
               // The keys come newest first (an auth package with #298): the CLI keeps the newest that fit in EMBER_AUTH_JWKS.
               ...(jwks.order === "newest-first" ? { order: "newest-first" } : {}),
+              // N Auth shards: each shard's line; `ember keys rotate` merges EMBER_AUTH_JWKS by them.
+              ...(Array.isArray(jwks.shards) ? { shards: jwks.shards } : {}),
               ...(rotationId === undefined ? {} : { rotationId }),
             });
           }

@@ -25,7 +25,7 @@ import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
-import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
+import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
   defaultHasher,
@@ -152,6 +152,7 @@ import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncSh
 import { dirHome, DIRECTORY_TABLES_DDL, directoryEntries, directoryPending, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, queueDepth, stuckQueues, type QueuedMsg } from "./shards/queues.ts";
 import { LIST_DEPTH, tierStatus, tierUsers, WindowRate, type AuthShardStatus } from "./shards/admin.ts";
+import { needsShardsOptIn, tierJwks, tierRotate, withStaticFingerprint } from "./shards/keys.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
 import { watchAccountCreateHooks } from "./shards/write-first.ts";
@@ -424,9 +425,11 @@ export interface EmberAuth {
   /**
    * Key rotation: retire the current JWT signing key(s) and mint a new one; returns the public JWKS and `wrappedUnder`,
    * the secret generation the key material is wrapped under (the CLI's confirmation before it deletes older ones).
-   * `rotationId`: idempotent per id (`AuthRpc.rotateJwks`); `replayed` when the id was already applied.
+   * `rotationId`: idempotent per id (`AuthRpc.rotateJwks`); `replayed` when the id was already applied. At N Auth shards
+   * (#217 c6c) an emergency needs `shards: true`, the caller's word that it handles a failure naming the shards that did
+   * not rotate (`AuthCliOutdated`, code `cli_outdated`, before any shard is asked, otherwise); ignored at N = 1.
    */
-  rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean }): Promise<RotatedKeys>;
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean; shards?: boolean }): Promise<RotatedKeys>;
   /** `POST /api/_ember/keys/rotate-once`: `rotateKeys` with the id required, through `AuthRpc.rotateJwksOnce`. */
   rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<RotatedKeys>;
   /** `GET /api/_ember/auth/status`: the grant key's state and `wrappedUnder`. */
@@ -440,7 +443,11 @@ export interface EmberAuth {
      * `shard`, `missingShards`, `total` only when every shard answered); without it N = 1's whole answer at every N
      * (an offset `next`, at N Auth shards within N × (offset + limit) ≤ 10,000 rows), a missing shard thrown
      * (`AuthRemoteUnavailable`).
+     *
+     * The types hold only for the query as written: never widen a `UserListQuery` to `UserQuery`, nor pass one through a
+     * generic `T extends UserQuery`, since its `partial: true` would then take the partial path typed as the whole answer.
      */
+    users(env: AuthEnv, q: UserQuery & { partial: false }): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
     users(env: AuthEnv, q: UserQuery & { partial: true }): Promise<UserList>;
     users(env: AuthEnv, q: UserQuery & { partial: boolean }): Promise<UserList>;
     // Last: `ReturnType` and `Parameters` read it, so they keep N = 1's answer type (re-check B nit 1). `partial?: false`:
@@ -576,10 +583,6 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const routeHost: RouteHost | null = layout
     ? { n: layout.n, project: settings.project, apiKeyHeader, placeKey: () => placeKeyOf(layout.placeKey), secret: (env) => secretOf(settings, env as AuthEnv), stub: (env, k) => stubOf(env as AuthEnv, k), stats: { padFailures: 0 } }
     : null;
-  /** A Worker-side call that needs every shard (§7.3, §9): refused at N > 1 until its slice, never answered by one. */
-  const wholeTier = (what: string, slice: string): void => {
-    if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
-  };
 
   const planStore = new AsyncLocalStorage<PasswordPlan | undefined>();
   /**
@@ -2607,9 +2610,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * the answer must confirm it (`confirmEmergency`), and says `embeddedJwksStale`: this cannot rewrite the Worker's
      * `EMBER_AUTH_JWKS`, so run `ember keys rotate --jwt --emergency` (which does) or redeploy.
      */
-    rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string; emergency?: boolean } = {}): Promise<RotatedKeys> => {
-      wholeTier("key rotation", "c6");
+    rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string; emergency?: boolean; shards?: boolean } = {}): Promise<RotatedKeys> => {
       checkRotateOptions(o);
+      // N Auth shards (§7.3): every shard rotates, or the call fails naming the ones that did not.
+      if (layout) {
+        if (o.emergency === true && o.shards !== true) throw needsShardsOptIn();
+        const id = o.rotationId === undefined ? {} : { rotationId: o.rotationId };
+        const staticJwks = () => settings.jwks ?? parseJwksEnv(env.EMBER_AUTH_JWKS);
+        return tierRotate(layout, (k) => stubOf(env, k).rotateJwks(o.emergency === true ? { emergency: true } : id), { emergency: o.emergency === true, shardOfKid: ownerShard, staticJwks }).finally(() => (verifier = null));
+      }
       if (o.emergency === true) {
         const r = await stubOf(env).rotateJwks({ emergency: true });
         verifier = null;
@@ -2621,17 +2630,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     },
     /** `EmberAuthHook.rotateKeysOnce`: `rotateKeys` with the id required, applied once (`AuthRpc.rotateJwksOnce`). */
     rotateKeysOnce: async (env: AuthEnv, rotationId: string) => {
-      wholeTier("key rotation", "c6");
+      if (layout) return tierRotate(layout, (k) => stubOf(env, k).rotateJwksOnce(rotationId), { emergency: false, shardOfKid: ownerShard }).finally(() => (verifier = null));
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
     /** `EmberAuthHook.status`; at N > 1 every shard's (§9, `ShardedAuthStatus`), each call bounded, the missing ones listed. */
-    status: async (env: AuthEnv = getEnv()): Promise<AuthKeyStatus> => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
-    jwks: async (env: AuthEnv = getEnv()) => {
-      wholeTier("the JWKS union", "c6");
-      return stubOf(env).getJwks();
-    },
+    status: async (env: AuthEnv = getEnv()): Promise<AuthKeyStatus> => (layout ? withStaticFingerprint(tierStatus(layout, (k) => stubOf(env, k).authStatus()), settings.jwks, () => parseJwksEnv(env.EMBER_AUTH_JWKS)) : stubOf(env).authStatus()),
+    jwks: async (env: AuthEnv = getEnv()) => (layout ? tierJwks(layout, (k) => stubOf(env, k).getJwks(), ownerShard) : stubOf(env).getJwks()),
     verifier: getVerifier,
     workerStats: (): EmberAuthWorkerStats => ({
       ...workerStats,

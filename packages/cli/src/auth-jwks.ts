@@ -17,6 +17,8 @@ export type EmbeddedJwks = {
   total: number;
   /** The set said its order (newest first); otherwise its order is unknown. */
   ordered: boolean;
+  /** N Auth shards: the shards merged one key each in turn (`embeddedJwksOf`). */
+  shards?: number;
 };
 
 /**
@@ -31,6 +33,41 @@ export function embeddedJwks(set: JwksAnswer, budget = EMBER_AUTH_JWKS_BUDGET): 
   const ordered = set.order === "newest-first";
   const n = keys.length;
   const priority = ordered ? keys.map((_, i) => i) : n <= 1 ? keys.map((_, i) => i) : [n - 1, 0, ...Array.from({ length: n - 2 }, (_, j) => n - 2 - j)];
+  return fit(keys, priority, ordered, budget);
+}
+
+/** A JWK's public members only (B-3 on #419): a private one (`d`, `p`, `q`, `dp`, `dq`, `qi`, `k`, `oth`) never goes into `EMBER_AUTH_JWKS`. */
+const PUBLIC_JWK = ["kty", "crv", "x", "y", "n", "e", "kid", "alg", "use", "key_ops"];
+/** Kept in the key's own member order: a set without private members is written byte for byte as answered. */
+export const publicJwk = (k: Record<string, unknown>) => Object.fromEntries(Object.entries(k).filter(([m]) => PUBLIC_JWK.includes(m)));
+
+/**
+ * The value to write from a rotation or JWKS answer. At N Auth shards (`shards`, #217 c6c, auth-sharding.md §7.1) whose
+ * every line says its order: each shard's live key first, then each shard's next key in turn (by rank: each shard's
+ * next newest), written in that order, stopping at the budget; a key left out is fetched by `kid` from its shard. A
+ * line marked `static` (a partial emergency's missing shard, its keys the Worker's current `EMBER_AUTH_JWKS`, which
+ * held them all) is taken in that set's order. A line without its order (an older Auth DO) leaves the union's order
+ * unknown: `embeddedJwks` of it unordered (a top-level `order` ignored: the union has none), never a cut on a guessed order.
+ * Every key keeps its public members only (`publicJwk`, B-3 and C-n3 on #419), whatever path wrote it. Without `shards`
+ * (N = 1): `embeddedJwks`, as before.
+ */
+export function embeddedJwksOf(answer: JwksAnswer & { shards?: unknown }, budget = EMBER_AUTH_JWKS_BUDGET): EmbeddedJwks {
+  if (!Array.isArray(answer.shards)) return embeddedJwks(answer, budget);
+  const set = { ...answer, keys: answer.keys.map(publicJwk) };
+  const lines = set.shards as Array<{ kids?: unknown; order?: unknown; static?: unknown }>;
+  // A per-shard interleave has no union order, whatever a top-level `order` says (Mira 4905818188): cut it unordered.
+  if (!lines.every((l) => (l.order === "newest-first" || l.static === true) && Array.isArray(l.kids))) return embeddedJwks({ keys: set.keys }, budget);
+  const at = new Map(set.keys.map((k, i) => [String(k.kid), i]));
+  const ranks = lines.map((l) => (l.kids as unknown[]).flatMap((kid) => at.get(String(kid)) ?? []));
+  const priority: number[] = [];
+  for (let r = 0; ranks.some((x) => r < x.length); r++) for (const x of ranks) if (r < x.length) priority.push(x[r]!);
+  const rest = set.keys.flatMap((_, i) => (priority.includes(i) ? [] : [i]));
+  return { ...fit(set.keys, [...priority, ...rest], true, budget), shards: lines.length };
+}
+
+/** As many keys as fit, taken in `priority` order: written in that order when `ordered`, else in the set's order. */
+function fit(keys: Array<Record<string, unknown>>, priority: number[], ordered: boolean, budget: number): EmbeddedJwks {
+  const n = keys.length;
   let text: string | null = null;
   let kept = 0;
   for (let i = 1; i <= priority.length; i++) {
@@ -48,6 +85,10 @@ export function embeddedJwks(set: JwksAnswer, budget = EMBER_AUTH_JWKS_BUDGET): 
 export function embeddedJwksNote(r: EmbeddedJwks): string | null {
   if (r.kept === r.total) return null;
   if (r.kept === 0) return `no key fits in EMBER_AUTH_JWKS (Cloudflare caps a secret at 5 KB): it was not written; the Worker verifies through the Auth DO`;
-  const which = r.ordered ? `the ${r.kept} newest of ${r.total} keys` : `${r.kept} of ${r.total} keys (the set came without its order: its first and last, then from the end)`;
+  const which = r.shards
+    ? `${r.kept} of the ${r.total} keys of ${r.shards} Auth shards (each shard's live key first, then by rank: each shard's next newest)`
+    : r.ordered
+      ? `the ${r.kept} newest of ${r.total} keys`
+      : `${r.kept} of ${r.total} keys (the set came without its order: its first and last, then from the end)`;
   return `EMBER_AUTH_JWKS holds ${which} (Cloudflare caps a secret at 5 KB); the Worker verifies a token signed with another key through the Auth DO`;
 }

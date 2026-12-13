@@ -35,7 +35,7 @@ import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import type { OrderedJwks } from "./refresh/keys.ts";
 import { isDisabledAuthPath } from "./disabled-paths.ts";
-import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
+import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
 import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } from "./refresh/wire.ts";
 import type { RefreshPath, ShardedRefresh, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
@@ -46,6 +46,7 @@ import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, rou
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { testShardsOf } from "./shards/flag.ts";
 import { tierStatus, tierUsers } from "./shards/admin.ts";
+import { needsShardsOptIn, tierJwks, tierRotate, withStaticFingerprint } from "./shards/keys.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
@@ -88,7 +89,7 @@ export interface EmberAuthLazy {
   stub(env?: AuthEnv): AuthRpc;
   api(endpoint: string, input?: AuthApiInput, env?: AuthEnv): Promise<AuthApiResult>;
   /** See `EmberAuth.rotateKeys` (`emergency`: confirmed by the Auth DO's answer, `embeddedJwksStale`). */
-  rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean }): Promise<RotatedKeys>;
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean; shards?: boolean }): Promise<RotatedKeys>;
   rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<RotatedKeys>;
   /** `GET /api/_ember/auth/status` (see `EmberAuth.status`); at N > 1 with `shards` and `missingShards` (§9). */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
@@ -138,12 +139,9 @@ export function emberAuthLazy(
   const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
   // Routed as `emberAuth` routes them (`worker.ts`): per-user admin by the user id's tag, `api()` by `apiShard`, and
-  // what needs every shard refused at N > 1 until its slice.
+  // what needs every shard on each of them (`shards/admin.ts`, `shards/keys.ts`).
   const ownerShard = (id: unknown): number => (layout ? shardOf(id, layout.n) : 0);
   const apiShardOf = (input: AuthApiInput): number => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
-  const wholeTier = (what: string, slice: string): void => {
-    if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
-  };
   /** The Worker's routing at N > 1, the one `emberAuth` uses (`shards/route.ts`, review A-1 on #374). */
   let placeKey: Promise<PlaceKey> | null = null;
   const routeHost: RouteHost | null = layout
@@ -477,17 +475,23 @@ export function emberAuthLazy(
       return stubOf(env, apiShardOf(input ?? {})).api(endpoint, input);
     },
     async rotateKeysOnce(env, rotationId) {
-      wholeTier("key rotation", "c6");
       if (!active) return (await loadOnce()).rotateKeysOnce(env, rotationId);
+      if (layout) return tierRotate(layout, (k) => stubOf(env, k).rotateJwksOnce(rotationId), { emergency: false, shardOfKid: ownerShard }).finally(() => (verifier = null));
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
     async rotateKeys(env = getEnv(), o = {}) {
-      wholeTier("key rotation", "c6");
       checkRotateOptions(o);
       // Without static settings the full verifier is the one in use: let it drop its cached keys itself.
       if (!active) return (await loadOnce()).rotateKeys(env, o);
+      // N Auth shards (§7.3): every shard rotates, or the call fails naming the ones that did not.
+      if (layout) {
+        if (o.emergency === true && o.shards !== true) throw needsShardsOptIn();
+        const id = o.rotationId === undefined ? {} : { rotationId: o.rotationId };
+        const staticJwks = () => settings.jwks ?? parseJwksEnv(env.EMBER_AUTH_JWKS);
+        return tierRotate(layout, (k) => stubOf(env, k).rotateJwks(o.emergency === true ? { emergency: true } : id), { emergency: o.emergency === true, shardOfKid: ownerShard, staticJwks }).finally(() => (verifier = null));
+      }
       // §4.3: the emergency reaches the Auth DO, and its answer must confirm it (never a plain rotation read as one).
       if (o.emergency === true) {
         const r = await stubOf(env).rotateJwks({ emergency: true });
@@ -498,11 +502,8 @@ export function emberAuthLazy(
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
-    status: async (env = getEnv()) => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
-    async jwks(env = getEnv()) {
-      wholeTier("the JWKS union", "c6");
-      return stubOf(env).getJwks();
-    },
+    status: async (env = getEnv()) => (layout ? withStaticFingerprint(tierStatus(layout, (k) => stubOf(env, k).authStatus()), settings.jwks, () => parseJwksEnv(env.EMBER_AUTH_JWKS)) : stubOf(env).authStatus()),
+    jwks: async (env = getEnv()) => (layout ? tierJwks(layout, (k) => stubOf(env, k).getJwks(), ownerShard) : stubOf(env).getJwks()),
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     admin: {
       users: ((env: AuthEnv, q?: UserListQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q))) as EmberAuth["admin"]["users"],

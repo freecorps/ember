@@ -67,6 +67,7 @@ const ISOLATED_AUTH = [
   "test/shards-routing.test.ts",
   "test/shards-status.test.ts",
   "test/shards-status-writes.test.ts",
+  "test/shards-keys.test.ts",
   "test/shards-users.test.ts",
   "test/shards-walk.test.ts",
   "test/stub.test.ts",
