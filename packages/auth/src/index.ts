@@ -50,6 +50,7 @@ export {
 } from "./ddl.ts";
 export type { ColumnSpec, MigrateOptions, SqlLike, TableSpec } from "./ddl.ts";
 export { authStaticSettings } from "./settings.ts";
+export { placeKeyFingerprint } from "./routing.ts";
 export type { AuthRefreshStaticSettings, AuthStaticSettings } from "./settings.ts";
 export type { GetSessionStatic } from "./refresh/get-session-static.ts";
 export type { AuthDuration, RefreshSettings } from "./refresh/options.ts";

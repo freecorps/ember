@@ -1,8 +1,11 @@
 /**
- * The internal `testShards` flag of the sharded Auth (#217 c, docs/design/auth-sharding.md §17) until c6 ships
- * `ember.shards`: N Auth shards exist only under it. Like (b)'s `withInternalRefreshForTests`, it is a property under a
- * symbol private to this module, which is no entry point of the package (`package.json` `exports`): no published
- * option type, `ember.json` or `auth.config.ts` can carry it, and only the repo's tests (from source) set it.
+ * The internal `testShards` flag of the sharded Auth (#217 c, docs/design/auth-sharding.md §17), and where N comes
+ * from. Production's one source of N is `ember.shards` in auth.config.ts (#217 c6d), embedded by the CLI in the
+ * Worker's static settings, with `K_place` read from the `EMBER_AUTH_PLACE_KEY` secret (`withShardsOption`). The flag
+ * keeps the test knobs, N and `K_place` among them (a test sets them without a deploy's secret; departure c6d-1): like
+ * (b)'s `withInternalRefreshForTests`, it is a property under a symbol private to this module, which is no entry point
+ * of the package (`package.json` `exports`): no published option type, `ember.json` or `auth.config.ts` can carry it,
+ * and only the repo's tests (from source) set it.
  *
  * Imports nothing heavy (`routing.ts` only): `lazy.ts` reads it.
  */
@@ -70,10 +73,10 @@ export function withTestShards<T extends object>(settings: T, flag: TestShards):
   return { ...settings, [TEST_SHARDS]: flag };
 }
 
-/** What the flag turns on: N > 1 and the placement key. */
+/** What N > 1 turns on. `placeKey`: the flag's `K_place`; absent, the `EMBER_AUTH_PLACE_KEY` secret is read. */
 export interface ShardLayout {
   n: number;
-  placeKey: string;
+  placeKey?: string;
   locationHint?: string;
   observeTransactions?: TransactionObserver;
   observeRpc?: RpcObserver;
@@ -128,3 +131,22 @@ export const shardLayoutOf = (settings: object): ShardLayout | null => testShard
 
 /** `testShardsOf(settings).refreshKnobs`. Throws on a malformed flag. */
 export const refreshKnobsOf = (settings: object): RefreshKnobs => testShardsOf(settings).refreshKnobs;
+
+/**
+ * The layout with `ember.shards` (#217 c6d): the flag's when it sets N > 1, else N and the hint of `option` (the config's
+ * `ember`, or the build's static settings), with no test knob. Throws when the flag and the option disagree on N.
+ */
+export function withShardsOption(t: { layout: ShardLayout | null; refreshKnobs: RefreshKnobs }, option: { shards?: number; locationHint?: string } | null | undefined): { layout: ShardLayout | null; refreshKnobs: RefreshKnobs } {
+  const n = option?.shards ?? 1;
+  if (!isAuthShardCount(n)) throw new Error(`auth: ember.shards must be a power of two from 1 to 64 (got ${String(n)})`);
+  if (t.layout && n !== 1 && n !== t.layout.n) throw new Error(`auth: testShards.shards (${t.layout.n}) and ember.shards (${n}) disagree`);
+  if (t.layout || n === 1) return t;
+  return { ...t, layout: { n, ...(option?.locationHint ? { locationHint: option.locationHint } : {}) } };
+}
+
+/** `K_place` (§2.2): the flag's, else the `EMBER_AUTH_PLACE_KEY` secret. Never logged, never in an error. */
+export function placeKeyIn(layout: ShardLayout, env: Record<string, unknown>): string {
+  const k = layout.placeKey ?? env.EMBER_AUTH_PLACE_KEY;
+  if (typeof k !== "string" || !k) throw new Error("auth: ember.shards > 1 needs the EMBER_AUTH_PLACE_KEY secret, which this Worker does not have (ember auth shards restore-place-key sets it again)");
+  return k;
+}

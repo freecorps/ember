@@ -247,6 +247,12 @@ export interface AuthStaticSettings {
    * `sameStaticSettings` tells apart).
    */
   disabledPaths?: DisabledPaths | null;
+  /**
+   * `ember.shards` (#217 c6d, §2.1), only when above 1, with `ember.locationHint` when set: the Worker routes with them
+   * before Better Auth loads, and the full path refuses to construct when the config resolves to other values.
+   */
+  shards?: number;
+  locationHint?: string;
 }
 
 export interface AuthWorkerSettings {
@@ -289,7 +295,7 @@ export function staticSettingsOfResolved(config: {
   plugins?: readonly { id?: unknown }[] | undefined;
   emailAndPassword?: { password?: { hash?: unknown; verify?: unknown } | undefined } | undefined;
   advanced?: { ipAddress?: unknown } | undefined;
-  ember?: { passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown } | undefined;
+  ember?: { passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined } | undefined;
 }): AuthStaticSettings {
   const pw = config.emailAndPassword?.password;
   const ipAddress = ipAddressOf(config.advanced?.ipAddress);
@@ -312,6 +318,7 @@ export function staticSettingsOfResolved(config: {
     },
     ...(refresh ? { refresh } : {}),
     ...(disabledPaths === null || disabledPaths.length ? { disabledPaths } : {}),
+    ...((config.ember?.shards ?? 1) > 1 ? { shards: config.ember!.shards!, ...(config.ember!.locationHint ? { locationHint: config.ember!.locationHint } : {}) } : {}),
   };
 }
 

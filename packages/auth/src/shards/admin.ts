@@ -80,6 +80,10 @@ export interface AuthShardStatus extends AuthKeyStatus {
   /** With profile sync (the runtime's outbox): rows waiting to leave, and the app shards this shard sends to. */
   syncOutboxDepth?: number;
   syncTargets?: { shards: string[]; truncated: boolean };
+  /** #217 c6d (§11.1): the fingerprint of the `EMBER_AUTH_PLACE_KEY` this shard first booted with (never the key). */
+  placeKeyFp?: string;
+  /** Why this shard serves nothing (`AuthShardsChanged`): its key is missing or not the one of its boot record. */
+  shardsChanged?: string;
 }
 
 /** The status hook's answer at N > 1: the whole tier's key fields, each shard's, and the shards that did not answer. */

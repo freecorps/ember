@@ -44,7 +44,7 @@ import { OWN_ALARM } from "./own-alarm.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./shards/app-sync.ts";
 import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
-import { testShardsOf } from "./shards/flag.ts";
+import { placeKeyIn, testShardsOf, withShardsOption } from "./shards/flag.ts";
 import { tierStatus, tierUsers } from "./shards/admin.ts";
 import { needsShardsOptIn, tierJwks, tierRotate, withStaticFingerprint } from "./shards/keys.ts";
 import { turnstileGate } from "./turnstile.ts";
@@ -126,9 +126,9 @@ export function emberAuthLazy(
   const getEnv = (): AuthEnv => settings.env ?? (workerEnv as unknown as AuthEnv);
   const bindingName = settings.binding ?? "AUTH";
   const instance = settings.instance ?? "auth";
-  // Auth shards (#217 c1, only under the internal `testShards` flag with N > 1): routed as `emberAuth` routes them.
-  // With the internal `testShards` flag's refresh knobs, at every N (tests only; none in production).
-  const { layout, refreshKnobs } = testShardsOf(settings);
+  // Auth shards (#217 c1, c6d): `ember.shards` > 1 as the build embedded it (or the internal `testShards` flag's N > 1),
+  // routed as `emberAuth` routes them. The flag's refresh knobs apply at every N (tests only; none in production).
+  const { layout, refreshKnobs } = withShardsOption(testShardsOf(settings), known);
   const stubOf = (env: AuthEnv, shard = 0): AuthRpc =>
     authStub<AuthRpc>(
       env,
@@ -151,10 +151,12 @@ export function emberAuthLazy(
         apiKeyHeader,
         // Imported once per isolate; a failure is not cached (gotcha 2).
         placeKey: () =>
-          (placeKey ??= importPlaceKey(layout.placeKey).catch((e: unknown) => {
-            placeKey = null;
-            throw e;
-          })),
+          (placeKey ??= Promise.resolve()
+            .then(() => importPlaceKey(placeKeyIn(layout, getEnv())))
+            .catch((e: unknown) => {
+              placeKey = null;
+              throw e;
+            })),
         secret: (env) => secretOf(settings, env as AuthEnv),
         stub: (env, k) => stubOf(env as AuthEnv, k),
         stats: { padFailures: 0 },
@@ -177,6 +179,11 @@ export function emberAuthLazy(
   const load = (): Promise<EmberAuth> =>
     (full ??= Promise.all([impl(), config()]).then(([m, c]) => {
       const auth = m.emberAuth(c.default as Parameters<typeof m.emberAuth>[0], rest);
+      // §2.1 (#217 c6d): the Worker routed with the build's N; a config that resolves to another N or hint serves nothing.
+      const [got, want] = [auth.staticSettings, known ?? null];
+      if ((got.shards ?? 1) !== (want?.shards ?? 1) || got.locationHint !== want?.locationHint) {
+        throw new Error(`auth: ember.shards resolved to ${got.shards ?? 1}${got.locationHint ? ` (${got.locationHint})` : ""} at runtime, but the build embedded ${want?.shards ?? 1}${want?.locationHint ? ` (${want.locationHint})` : ""}: set ember.shards in defineAuth({ ... })'s object form, not from the env, and redeploy`);
+      }
       isLoaded = true;
       loaded = auth;
       // The CLI read the same file at build: a difference means the config reads something at runtime that the
