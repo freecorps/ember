@@ -2820,3 +2820,52 @@ The slowest `it` takes 1.07 s (a 9× margin on 10 s). Scenario tests (`app-sync.
 - **nit-2:** a user event that makes the last stale member of a waiting org current requests the org's snapshot at once (test: the first of two members leaves it waiting, the second ends it; seeds: no wake; a wake ignoring the other members).
 - **nit-3:** `pending()`'s `rep` takes a strictly newer `uver`, like its row. No test tells the two apart (no reachable equal-`uver` `rep` differs any more); it is for the one rule.
 - **nit-4:** "a batch is 200 users, each fanning out to its live references" is stated here and in contracts.md.
+#### c5b3 (the endpoints)
+
+**The pieces.**
+- **Active-org routing (§3.1 step 4.3, §6.9).** `AUTH_ROUTES` gains the key `activeOrg`: the organization rows (`org(...)`) route by an id, a slug, then the `auth_org` cookie, then the session; `get-active-member` by the cookie, then the session. The Worker follows the cookie only for a request carrying a session (an `auth_org` alone routes nothing), and marks a request it routed by the session or the cookie (`x-ember-auth-active-org`, set or removed on every routed send, stripped from a client's request). The Auth DO, before Better Auth runs, reads the session's `activeOrganizationId` as Better Auth will (`#serveOrg`: the cookie cache when it holds this session's token, else the session row through the router's one-request memo, so Better Auth's own read costs no second call) and, when it names another shard, answers one redirect there. The Worker's re-send carries no mark, so it is never redirected again: when a set-active raced it, the shard reached serves with remote reads.
+- **The `auth_org` cookie.** `<prefix>.auth_org`, its value `cookieValue(key, "org", shard, n)` (the route cookies' MAC, a kind of its own), HttpOnly, SameSite=Lax, Secure on HTTPS, Path=/, no Max-Age. The DO names the active organization's shard in `x-ember-auth-org` (empty for none) when a session update set it (`router.activeSet()`: any update of the session's `activeOrganizationId` column) or when its check read it; the Worker turns that into the cookie (set when it moved, cleared when it named none and the request had one) and never forwards the header. A redirect's target is the cookie's shard when the re-send's answer names none.
+- **The router's memo** (`remember`): inside it a remote read is recorded per `(shard, op)`; outside it, the next identical read is answered once from the record, which any write clears. Only `#serveOrg`'s session read uses it.
+- **The scatter** (§4.4): `classify` answers `{ t: "scatter" }` for `findMany invitation where email` (the whole where), `count ssoProvider where userId` (alone), and `findMany ssoProvider` with no where or `domainVerified` alone. `scatter()` refuses inside a transaction, asks every other shard at once (`remote`, the `scatter` deadline, `Promise.allSettled`), and fails the whole read with `AUTH_BUSY` on any rejection. Invitations: each shard's rows with their organization (read locally, carried under `JOINED`), merged by `(createdAt, id)`, unjoined for Better Auth's fallback join (`organizationName`); the join memo now answers every lookup of the read (two invitations of one organization), no longer once. A count is summed; providers are merged by `sortBy` then id, each shard asked for `offset + limit` rows and the page cut after the merge.
+- **Accept-invitation.** Unchanged on O: its `refAdd` (now with an injectable deadline, `refAdd`) runs before the `incrementOne` compare-and-set (`where id and status = pending`), so of two accepts one commits and the other answers 400 `INVITATION_NOT_FOUND`; a deletion that lands between answers the same.
+- **Test-only hooks** (the `testShards` flag, validated): `deadline` extended with `"scatter"` and `"refAdd"`; `observeRoutes(shard, trace)` (a function, else the flag throws), each routed operation's `{ op, model, to }` where `to` is the shards, `scatter`, `directory`, `refused`, `copy` or `joined`.
+
+**The answers to the plan's points** (manager, on the c5b3 plan):
+1. Accept-invitation's leftovers: the invitee homed off O, and an invitation whose email belongs to a user homed on a third shard (inviter on 0, O = 1, invitee on 3): served on O, the session read from the invitee's home, the cookie set to O (`test/org-endpoints.test.ts`).
+2. The scatter as above; the order and its cost (N calls per `list-user-invitations`) are in contracts.md next to D-92's; the email is lowercased by Better Auth on write and read, unchanged (test: a mixed-case email).
+3. The stale cookie: one redirect at most; the raced set-active served with remote reads (test with a gate; seed: a second redirect allowed, caught).
+4. The trace: test-only, validated as a function.
+
+**Additions beyond the plan** (each in the PR body):
+1. **SSO's provider scans.** The SSO tests found that `/sso/register` (its `providersLimit` count by `userId`), a start whose domain has no exact provider (sso then scans every provider for a subdomain match), `/sso/providers` and the verified-domain organization assignment were refused at N > 1 ("c3b as built" lists the first among its pre-existing gaps). They are scatters now (N calls each, the same `AUTH_BUSY` rule), so those answers are N = 1's. `/sso/delete-provider` (accounts by `providerId` inside its transaction) stays refused.
+2. **The bench met #307** (open): at 99 members or more `get-full-organization`'s `user where id in (…)` binds more than Durable Object SQL's 100 variables, at N = 1 as at N = 4. The bench reads pages of 90; #307 is not fixed here.
+
+**Departures** (each in the PR body):
+1. **`auth_org` is a browser-session cookie**, not one living as long as the session: a stale one costs one redirect, and the next answer that names the active organization sets it again.
+2. **The check reads Better Auth's cookie cache** when it holds this session (as Better Auth will read the session), so a browser's org request costs no extra call; a bearer client's reads the session row once, shared with Better Auth through the memo.
+3. **The invitations' order is `(createdAt, id)`**, not rowid, at N > 1 (contracts.md).
+4. **The join memo is no longer one-shot** (two invitations of one organization in one list).
+5. **`refAdd`'s deadline is injectable** (tests hold an accept at its registration).
+6. **SSO's tests run in Node at N = 4** (`test/node/shard-sso-email.test.ts`): the Worker's routing is `routeRequest` itself, the DO's redirect asserted from the directory's row, since the workerd Worker has no SSO config.
+
+**The `get-full-organization` bench** (`bun run bench:org-full`, workerd on local Miniflare, three fresh organizations per row, each run's median of 10 samples of 20 calls in a row; pages of 90 members, #307):
+
+| members | N | caller | median (ms) | range of run medians (ms) |
+|---|---|---|---|---|
+| 10 | 1 | owner | 1.02 | 1.02–1.15 |
+| 10 | 4 | owner (H = O) | 1.05 | 1.05–1.13 |
+| 10 | 4 | member (H ≠ O) | 1.82 | 1.67–1.83 |
+| 100 | 1 | owner | 1.73 | 1.67–1.73 |
+| 100 | 4 | owner (H = O) | 1.77 | 1.77–1.85 |
+| 100 | 4 | member (H ≠ O) | 2.45 | 2.38–2.45 |
+| 1,000 | 1 | owner | 1.75 | 1.73–1.75 |
+| 1,000 | 4 | owner (H = O) | 1.83 | 1.83–1.88 |
+| 1,000 | 4 | member (H ≠ O) | 2.40 | 2.40–2.42 |
+
+Each time is a whole call through the Worker, not O's share alone. At N = 4 a caller homed on O pays about what N = 1 does (+0.03 to +0.08 ms); a caller homed elsewhere pays the session read from H, +0.7 ms. With a full page (90 or more members) the call sits at ≈ 1.75–1.85 ms, above §6.6's ≈ 1.5 ms trigger, at N = 1 as at N = 4: the cost is Better Auth's read of the members and their users, not the sharding. The 1,000-member rows match the 100-member ones (the page is the same 90). §6.6's estimate of ≈ 330–1,000 such calls a second per O stands at its low end.
+
+**The deletion at 1,000 members** (`bun run bench:org-delete`, Node, in-process shards, three fresh clusters each; the whole `/organization/delete` request on O, Better Auth's handler included, so not comparable to c5b1's 6.7 ms for the transaction alone): N = 1, median 41.1 ms (27.7–46.7); N = 4, median 52.4 ms (52.1–59.4), with 750 `mDel` queued (the members homed off O) and every home's queue delivered in ⌈rows / 32⌉ RPCs (72 in all, the `refDel`s included), no mirror row of the organization left.
+
+**N = 1 is unchanged.** No layout, no router: no `auth_org` cookie or routing header is set, and a client's are ignored (workerd, `AUTH_SHARDS_N1`). `bun run bench:get-session` on this branch and on 7c67ac20 (main): every row within 3 µs (Worker `/get-session` 235–315 µs against 236–317 µs; Better Auth's in process 380–512 µs against 380–519 µs). `scripts/bench-hot-path.ts` imports nothing from `packages/auth`, so it was not re-run.
+
+**Size.** 270 non-test lines added and 48 removed in `packages/auth/src` (`shards/router.ts` 128/17, `worker.ts` 48/3, `shards/route.ts` 35/5, `routing.ts` 32/9, `shards/flag.ts` 21/5, `shards/refs.ts` 4/8, `adapter.ts` 2/1), against the plan's ≈ 410 (stop at ≈ 470). The SSO scatters (addition 1) are ≈ 25 of them.
