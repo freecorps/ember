@@ -286,11 +286,11 @@ describe("a spec skew between H and O converges (re-check B M-1)", () => {
     await p.start();
     await p.at.o(B);
     expect(p.o.refs.replicaUser(U)).toBe("stale");
-    expect(await p.o.refs.askHomes([U])).toBe(`Auth shard ${H}: runs another replica spec (${versionOf(A)}; this shard ${versionOf(B)})`);
+    expect(await p.o.refs.askHome(H)).toBe(`Auth shard ${H}: runs another replica spec (${versionOf(A)}; this shard ${versionOf(B)})`);
     await p.at.h(B);
-    expect(await p.o.refs.askHomes([U])).toBe(`Auth shard ${H}: backfill running`);
+    expect(await p.o.refs.askHome(H)).toBe(`Auth shard ${H}: backfill running`);
     await p.settle();
-    expect(await p.o.refs.askHomes([U])).toBe(`Auth shard ${H}: on this spec, backfill done`);
+    expect(await p.o.refs.askHome(H)).toBe(`Auth shard ${H}: on this spec, backfill done`);
     expect(p.o.refs.replicaUser(U)).toEqual(pick(B, "private"));
   });
 

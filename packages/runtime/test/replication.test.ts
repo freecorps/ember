@@ -4,7 +4,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import type { ReplicaApplyArgs, ReplicaApplyResult } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
-import { authReplicaReader, drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions } from "../src/index.ts";
+import { authReplicaReader, drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type SnapshotWait } from "../src/index.ts";
 import { probes, replicaSpec } from "./worker.ts";
 
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`replication-${crypto.randomUUID()}`));
@@ -193,13 +193,14 @@ describe("replication outbox", () => {
       let ready = false;
       let asks = 0;
       let answer: () => Promise<string> = async () => "Auth shard 1: backfill running";
-      const snapshot = () => (ready ? [] : { wait: "w", ask: () => (asks++, answer()) });
+      const snapshot = () => (ready ? [] : { wait: "w", ask: { of: ["1"], run: () => (asks++, answer()) } });
       const o = { ...opts(t, snapshot), snapshotWaitMs: 1_000, snapshotWaitMaxMs: 8_000 };
       for (const want of [1_000, 2_000, 4_000, 8_000, 8_000]) {
         sql.exec(`UPDATE _ember_replication_targets SET next_at = 0`); // due, as the alarm finds it
         const before = Date.now();
-        await drainReplication(state.storage, env as never, o);
+        const r = await drainReplication(state.storage, env as never, o);
         const after = Date.now();
+        await r.asked;
         const at = Number(replicationTargets(sql, { target: "org:a" })[0]!.next_at);
         expect(at - after <= want && want <= at - before, `${want} within [${at - after}, ${at - before}]`).toBe(true);
       }
@@ -209,12 +210,42 @@ describe("replication outbox", () => {
       // An ask that fails is reported, and the snapshot still waits.
       answer = () => Promise.reject(new Error("no answer within 2000 ms"));
       sql.exec(`UPDATE _ember_replication_targets SET next_at = 0`);
-      await drainReplication(state.storage, env as never, o);
-      expect(replicationWaits(sql).oldest).toBe("w; asking failed: no answer within 2000 ms");
+      await (await drainReplication(state.storage, env as never, o)).asked;
+      expect(replicationWaits(sql).oldest).toBe("w; 1: asking failed (no answer within 2000 ms)");
       ready = true;
       sql.exec(`UPDATE _ember_replication_targets SET next_at = 0`);
       expect(await drainReplication(state.storage, env as never, o)).toMatchObject({ snapshots: 1 });
       expect(replicationWaits(sql)).toEqual({ count: 0, oldestSince: null, oldest: null });
+    });
+  });
+
+  it("50 orgs waiting on one hung home: one ask, after the turn's deliveries, which never wait for it (re-check C m-1, nit-1)", async () => {
+    // Margin: no clock. The ask is a promise the test settles; "hung" is the turn ending with it still out.
+    const t = fakeTargets();
+    await runInDurableObject(box(), async (_i, state) => {
+      const sql = state.storage.sql;
+      ensureReplicationTables(sql);
+      const orgs = Array.from({ length: 50 }, (_, i) => `org:w${i}`);
+      for (const o of orgs) requestSnapshot(sql, o);
+      enqueueReplica(sql, [{ target: "org:z", table: "auth:member", id: "m1", op: "upsert", doc: { role: "r" } }]);
+      const asked: string[] = [];
+      let settle: (v: string) => void = () => {};
+      const hung = new Promise<string>((r) => (settle = r));
+      const snapshot = (_s: SqlStorage, target: string) => (target === "org:z" ? [] : { wait: "w", ask: { of: ["1"], run: (k: string) => (asked.push(k), hung) } });
+      const r = await drainReplication(state.storage, env as never, { ...opts(t, snapshot), targetsPerTurn: 60 });
+      // The turn returned with the ask still out: org:z was delivered, and home 1 was asked once for the 50 orgs.
+      expect(r).toMatchObject({ delivered: 1 });
+      expect(t.state.get("org:z")?.rows.size).toBe(1);
+      expect(asked).toEqual(["1"]);
+      expect(r.asked).not.toBeNull();
+      // An admin resync of one org while the ask is out: that org's state is its own (no report written back).
+      requestSnapshot(sql, "org:w0");
+      settle("Auth shard 1: backfill running");
+      await r.asked;
+      const errors = replicationTargets(sql).filter((x) => x.target !== "org:z").map((x) => [x.target, x.last_error]).sort();
+      expect(errors).toEqual(orgs.map((o) => [o, o === "org:w0" ? null : "w; Auth shard 1: backfill running"]).sort());
+      expect(sql.exec(`SELECT reason FROM _ember_replication_waits WHERE target = 'org:w0'`).one().reason).toBe("w");
+      expect(replicationWaits(sql).count).toBe(50);
     });
   });
 });
@@ -315,8 +346,9 @@ describe("auth replication at N > 1: a member's user fields not current yet (#21
     sql.exec(`INSERT INTO member VALUES ('m1', 'o1', 'u1'), ('m2', 'o1', 'u2')`);
     ensureReplicationTables(sql);
     const current = new Set(["u1"]);
-    const asked: string[][] = [];
-    const shard = { self: 0, n: 2, homeOf: () => 0, replicaUser: (id: string) => (current.has(id) ? { name: id.toUpperCase() } : "stale" as const), askHomes: async (ids: readonly string[]) => (asked.push([...ids]), "asked"), read: () => ({}) };
+    const asked: number[] = [];
+    // Users homed on Auth shard 1, orgs here.
+    const shard = { self: 0, n: 2, homeOf: (id: string) => (id.startsWith("u") ? 1 : 0), replicaUser: (id: string) => (current.has(id) ? { name: id.toUpperCase() } : "stale" as const), askHome: async (k: number) => (asked.push(k), "asked"), read: () => ({}) };
     return { current, asked, reader: authReplicaReader(spec, () => shard as never) };
   };
 
@@ -327,10 +359,11 @@ describe("auth replication at N > 1: a member's user fields not current yet (#21
       // The users are read first: a wait reads no other table of the org (re-check B m-1), and asks the stale ones' homes.
       const seen: string[] = [];
       const spy = { exec: (q: string, ...p: unknown[]) => (seen.push(q), sql.exec(q, ...p)) } as unknown as SqlStorage;
-      const w = reader.snapshot(spy, "org:o1") as { wait: string; ask: () => Promise<string> };
+      const w = reader.snapshot(spy, "org:o1") as SnapshotWait;
       expect(w.wait).toBe("org:o1: 1 member(s) wait for their current fields from their Auth shard (D-94)");
       expect(seen.filter((q) => /organization"? |invitation|team/.test(q.replace(/"organizationId"/g, "")))).toEqual([]);
-      expect([await w.ask(), asked]).toEqual(["asked", [["u2"]]]);
+      expect(w.ask?.of).toEqual(["1"]);
+      expect([await w.ask!.run("1"), asked]).toEqual(["asked", [1]]);
       // A member's change while its user waits: the member row is queued and the org asks for its snapshot.
       sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, org, user_id, at) VALUES ('member', 'm2', 'upsert', 'o1', 'u2', 0), ('user', 'u2', 'upsert', NULL, NULL, 0)`);
       expect(reader.convert(sql)).toBe(2);
@@ -340,6 +373,32 @@ describe("auth replication at N > 1: a member's user fields not current yet (#21
       current.add("u2");
       const rows = reader.snapshot(sql, "org:o1") as Array<{ table: string; id: unknown; doc: unknown }>;
       expect(rows.filter((r) => r.table === "auth:user").map((r) => [r.id, r.doc])).toEqual([["u1", { name: "U1" }], ["u2", { name: "U2" }]]);
+    });
+  });
+
+  it("the last waiting member's fields arriving end the org's wait now, not on its backoff (re-check C nit-2)", async () => {
+    // Margin: no clock; `next_at` is compared with instants read around the conversion (30 s against 60 s).
+    const t = fakeTargets();
+    await runInDurableObject(box(), async (_i, state) => {
+      const sql = state.storage.sql;
+      const { current, reader } = world(sql);
+      sql.exec(`INSERT INTO member VALUES ('m3', 'o1', 'u3')`);
+      requestSnapshot(sql, "org:o1");
+      await (await drainReplication(state.storage, env as never, { ...opts(t, (s, target) => reader.snapshot(s, target)), snapshotWaitMs: 60_000 })).asked;
+      const nextAt = () => Number(replicationTargets(sql, { target: "org:o1" })[0]!.next_at);
+      const later = Date.now() + 30_000;
+      expect(nextAt()).toBeGreaterThan(later);
+      // u2 current, u3 still not: the org still waits.
+      current.add("u2");
+      sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, at) VALUES ('user', 'u2', 'upsert', 0)`);
+      reader.convert(sql);
+      expect(nextAt()).toBeGreaterThan(later);
+      // u3 too: its snapshot is due now.
+      current.add("u3");
+      sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, at) VALUES ('user', 'u3', 'upsert', 0)`);
+      reader.convert(sql);
+      expect(nextAt()).toBeLessThanOrEqual(Date.now());
+      expect(replicationTargets(sql, { target: "org:o1" })[0]).toMatchObject({ snapshot: 1 });
     });
   });
 });

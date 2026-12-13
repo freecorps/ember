@@ -17,7 +17,7 @@
 
 import type { ReplicaFieldSpec, ReplicaSnapshotRow, ReplicaTableSpec } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
-import { enqueueReplica, requestSnapshot, type ReplicaChange, type SnapshotWait } from "./replication.ts";
+import { enqueueReplica, requestSnapshot, snapshotWaits, type ReplicaChange, type SnapshotWait } from "./replication.ts";
 import type { AppSyncShard } from "./auth-sync-out.ts";
 
 const META = "_ember_replication_meta";
@@ -134,10 +134,17 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
     !!member &&
     sql.exec(`SELECT 1 FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ? AND ${col(member, "userId")} = ? LIMIT 1`, org, userId).toArray().length > 0;
 
+  /** Whether a member of `org` waits for its current fields (D-94); only at N > 1. */
+  const staleIn = (sql: SqlStorage, org: string): boolean => {
+    const s = sharded(sql);
+    return !!s && !!member && sql.exec(`SELECT DISTINCT ${col(member, "userId")} AS u FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?`, org).toArray().some((r) => s.replicaUser(String(r.u)) === "stale");
+  };
+
   /**
    * Every row of organization `org` (a resync of `<kind>:<org>`); at N > 1 `{ wait }` while a member's copy lacks the
    * current spec's fields (D-94): never a user row worse than N = 1's, nor one dropped meanwhile. The users are read
-   * first, so a wait reads nothing else (re-check B m-1); its `ask` asks their homes (`askHomes`).
+   * first, so a wait reads nothing else (re-check B m-1); its `ask` names their homes, each asked once a turn
+   * however many orgs wait on it (`askHome`, re-check C m-1).
    */
   const snapshot = (sql: SqlStorage, shard: string): ReplicaSnapshotRow[] | SnapshotWait => {
     const prefix = `${spec.shardKind}:`;
@@ -158,7 +165,10 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
       // Each by its primary key (a local read, no round trip): the member-user copy, or the user's row if homed here.
       const users = ids.map((r) => [String(r.u), s.replicaUser(String(r.u))] as const);
       const stale = users.flatMap(([id, u]) => (u === "stale" ? [id] : []));
-      if (stale.length) return { wait: `${shard}: ${stale.length} member(s) wait for their current fields from their Auth shard (D-94)`, ask: () => s.askHomes(stale) };
+      if (stale.length) {
+        const of = [...new Set(stale.map((u) => s.homeOf(u)))].filter((k) => k !== s.self).sort((a, b) => a - b);
+        return { wait: `${shard}: ${stale.length} member(s) wait for their current fields from their Auth shard (D-94)`, ask: { of: of.map(String), run: (k) => s.askHome(Number(k)) } };
+      }
       push("user", users.flatMap(([id, u]) => (u && u !== "stale" ? [docOf(user, { ...u, id })] : [])));
     } else if (user && member) push("user", where(sql, "user", `"id" IN (SELECT ${col(member, "userId")} FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?)`, org));
     const o = one(sql, "organization", org);
@@ -200,7 +210,11 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
         const cur = del ? null : one(sql, "user", id);
         if (!del && !cur) continue; // deleted since: its own delete row follows
         if (cur === "stale") continue; // its current fields journal it again when they arrive (D-94)
-        for (const org of orgsOf(sql, id)) out.push(cur ? { target: target(org), table: t.name, id, op: "upsert", doc: cur.doc } : { target: target(org), table: t.name, id, op: "delete" });
+        for (const org of orgsOf(sql, id)) {
+          out.push(cur ? { target: target(org), table: t.name, id, op: "upsert", doc: cur.doc } : { target: target(org), table: t.name, id, op: "delete" });
+          // The last of a waiting org's members current: its snapshot is taken now, not on its backoff (re-check C nit-2).
+          if (cur && sharded(sql) && snapshotWaits(sql, target(org)) && !staleIn(sql, org)) requestSnapshot(sql, target(org), now);
+        }
         continue;
       }
       // A row whose organization cannot be known (a team member removed with its team: the team's delete journaled it).

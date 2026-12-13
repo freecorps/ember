@@ -316,8 +316,11 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   const armForJournal = async (storage: DurableObjectStorage) => {
     if (reader!.journalPending(storage.sql) || !bootstrapped(storage.sql)) await armAt(storage, convertAt(storage.sql));
   };
-  /** One replication turn (alarm): bootstrap, journal → outbox, deliveries; re-arms for what is left. */
-  async function replicate(storage: DurableObjectStorage, env: Record<string, unknown>) {
+  /**
+   * One replication turn (alarm): bootstrap, journal → outbox, deliveries; re-arms for what is left. Answers the turn's
+   * asks (`ReplicationDrain.asked`), which the alarm awaits after its other work (re-check C m-1).
+   */
+  async function replicate(storage: DurableObjectStorage, env: Record<string, unknown>): Promise<Promise<void> | null> {
     const sql = storage.sql;
     ensureReplication(sql);
     const now = Date.now();
@@ -344,6 +347,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     let next = r.next;
     if (reader!.journalPending(sql) || !bootstrapped(sql)) next = Math.min(next ?? Infinity, convertAt(sql));
     if (next !== null) await armAt(storage, next);
+    return r.asked;
   }
 
   async function drain(storage: DurableObjectStorage, env: Record<string, unknown>, loadUser?: UserLoader, shard?: AppSyncShard) {
@@ -509,10 +513,12 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           const storage = hasWork ? noticingSetAlarm(this.ctx.storage, () => (rearmed = true)) : this.ctx.storage;
           const self = this as unknown as { userForSync?: UserLoader } & AppSyncOwner;
           await drain(storage, this.env, typeof self.userForSync === "function" ? (id) => self.userForSync!(id) : undefined, self[APP_SYNC]?.());
-          if (reader) await replicate(storage, this.env);
+          const asked = reader ? await replicate(storage, this.env) : null;
           // The Auth class's own alarm (the uniqueness directory's on Auth shards, #217 c2; none at N = 1), last: the
           // turns above may move the alarm later, and it moves it back to what it still needs.
           if (typeof own === "function") await own.call(this, info, hasWork ? (rearmed ? null : running) : undefined);
+          // A waiting snapshot's asks (one per home, each bounded) never hold the turns above (re-check C m-1).
+          await asked;
         }
         /** #217 c5c: this Auth shard's profile sync (`AppSyncShard`), or a refusal at N = 1. */
         #appSync(): AppSyncShard {

@@ -442,7 +442,7 @@ export function createRefs(h: RefsHost) {
     },
     /**
      * D-94: the replica fields of a user this shard references (this spec's physical columns), null (none, or off), or
-     * `stale`: the copy's `rep` lacks one of them (its home's backfill, or its home's deploy, brings it: `askHomes`). A
+     * `stale`: the copy's `rep` lacks one of them (its home's backfill, or its home's deploy, brings it: `askHome`). A
      * user homed here is read from its own row (D-95's fallback, whatever the copy holds).
      */
     replicaUser(userId: string): Record<string, unknown> | null | "stale" {
@@ -572,25 +572,19 @@ export function createRefs(h: RefsHost) {
       return { version: meta(REP_VERSION) ?? null, backfill: cursor() !== null };
     },
     /**
-     * O's side (re-check B): a snapshot waits on `stale` copies; their homes are asked, each call bounded and failing
-     * alone. The call boots an idle home, whose boot records a new fingerprint and arms its backfill. Answers what each
-     * home said, for the wait's report: its backfill still running, another spec than this shard's (the wait ends when
-     * the two run one spec), or no answer.
+     * O's side: asks home `k` for its state, bounded, never throwing, for a waiting snapshot's report; the drain asks
+     * each home once per turn (re-check C m-1). The call boots an idle home, whose boot records a new fingerprint and
+     * arms its backfill. Answers its backfill still running, another spec than this shard's (the wait ends when the two
+     * run one spec), done, or no answer.
      */
-    async askHomes(userIds: readonly string[]): Promise<string> {
-      const homes = [...new Set(userIds.map((u) => shardOf(u, n)))].filter((k) => k !== self).sort((a, b) => a - b);
+    async askHome(k: number): Promise<string> {
       const mine = meta(REP_VERSION) ?? null;
-      const said = await Promise.all(
-        homes.map(async (k) => {
-          try {
-            const st = await within(h.stub(k).repState(), DEADLINE_MS);
-            return `Auth shard ${k}: ${st.version !== mine ? `runs another replica spec (${st.version ?? "none"}; this shard ${mine ?? "none"})` : st.backfill ? "backfill running" : "on this spec, backfill done"}`;
-          } catch (e) {
-            return `Auth shard ${k}: no answer (${e instanceof Error ? e.message : String(e)})`;
-          }
-        }),
-      );
-      return said.join("; ");
+      try {
+        const st = await within(h.stub(k).repState(), DEADLINE_MS);
+        return `Auth shard ${k}: ${st.version !== mine ? `runs another replica spec (${st.version ?? "none"}; this shard ${mine ?? "none"})` : st.backfill ? "backfill running" : "on this spec, backfill done"}`;
+      } catch (e) {
+        return `Auth shard ${k}: no answer (${e instanceof Error ? e.message : String(e)})`;
+      }
     },
     /** When the next `prune` has something to remove, or null. */
     nextPrune(): number | null {

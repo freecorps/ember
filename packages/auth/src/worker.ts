@@ -837,7 +837,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           specs: tableSpecs(this.options),
           rep: rep.columns,
         });
-        this.#appSync = createAppSync({ sql: ctx.storage.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n, replicaUser: (id) => this.#ref().replicaUser(id), askHomes: (ids) => this.#ref().askHomes(ids) });
+        this.#appSync = createAppSync({ sql: ctx.storage.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n, replicaUser: (id) => this.#ref().replicaUser(id), askHome: (k) => this.#ref().askHome(k) });
       }
       // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
       // options themselves, before `betterAuth()` reads them, so its context holds the wrappers from the start (a throw

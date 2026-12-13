@@ -69,16 +69,22 @@ export interface ReplicationOptions {
 }
 
 /**
- * A snapshot that cannot be taken yet (#217 c5b2, re-check B). `ask`, run once the wait is recorded, asks whoever can
- * end it (bounded, failing alone) and answers what it said, for the wait's report.
+ * A snapshot that cannot be taken yet (#217 c5b2, re-check B). `ask`: whoever can end it (`of`, keys), and how to ask
+ * one (`run`, bounded, failing alone), for the wait's report. Each key is asked once per turn, however many targets
+ * wait on it, after the turn's deliveries (re-check C m-1).
  */
-export type SnapshotWait = { wait: string; ask?: () => Promise<string> };
+export type SnapshotWait = { wait: string; ask?: { of: readonly string[]; run: (key: string) => Promise<string> } };
 
 /** The waiting snapshots, per target: since when, how many waits (the backoff), the last report. */
 const REPLICATION_WAITS = "_ember_replication_waits";
 // Created by the first wait, which only N > 1 answers: N = 1's schema never has it.
 const WAITS_DDL = `CREATE TABLE IF NOT EXISTS ${REPLICATION_WAITS} (target TEXT PRIMARY KEY, since INTEGER NOT NULL, waits INTEGER NOT NULL DEFAULT 0, reason TEXT)`;
 const hasWaits = (sql: SqlStorage) => sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, REPLICATION_WAITS).toArray().length > 0;
+
+/** Whether `target`'s snapshot waits (its source ends the wait once what it waited for arrives: re-check C nit-2). */
+export function snapshotWaits(sql: SqlStorage, target: string): boolean {
+  return hasWaits(sql) && sql.exec(`SELECT 1 FROM ${REPLICATION_WAITS} WHERE target = ?`, target).toArray().length > 0;
+}
 
 /** How many targets' snapshots wait, since when the oldest, and its report (re-check B: not only `last_error`). */
 export function replicationWaits(sql: SqlStorage): { count: number; oldestSince: number | null; oldest: string | null } {
@@ -187,6 +193,8 @@ export interface ReplicationDrain {
   failed: number;
   /** When to run again (null: nothing left). */
   next: number | null;
+  /** The turn's asks (`SnapshotWait.ask`), started after its deliveries: the caller awaits it last. Never rejects. */
+  asked: Promise<void> | null;
 }
 
 export async function drainReplication(storage: DurableObjectStorage, env: EmberEnv, opts: ReplicationOptions): Promise<ReplicationDrain> {
@@ -216,7 +224,10 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
       now, opts.targetsPerTurn ?? 50,
     )
     .toArray() as Array<{ target: string; last_seq: number; snapshot: number; attempts: number }>;
-  const out: ReplicationDrain = { delivered: 0, snapshots: 0, failed: 0, next: null };
+  const out: ReplicationDrain = { delivered: 0, snapshots: 0, failed: 0, next: null, asked: null };
+  // The waits recorded this turn, and the one `run` per key they ask (re-check C m-1).
+  const waits: Array<{ target: string; n: number; wait: string; of: readonly string[] }> = [];
+  const runs = new Map<string, (key: string) => Promise<string>>();
 
   const fail = (t: { target: string; snapshot: number; attempts: number }, err: string, seqs: number[]) => {
     out.failed++;
@@ -249,11 +260,9 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
       const n = Number(sql.exec(`INSERT INTO ${REPLICATION_WAITS} (target, since, reason) VALUES (?, ?, ?) ON CONFLICT (target) DO UPDATE SET waits = waits + 1, reason = excluded.reason RETURNING waits`, t.target, now, rows.wait).toArray()[0]?.waits ?? 0);
       const delay = Math.min(opts.snapshotWaitMaxMs ?? 60_000, (opts.snapshotWaitMs ?? 1_000) * 2 ** Math.min(n, 20));
       sql.exec(`UPDATE ${REPLICATION_TARGETS} SET next_at = ?, last_error = ? WHERE target = ?`, now + delay, rows.wait, t.target);
-      const said = rows.ask ? await rows.ask().catch((e: unknown) => `asking failed: ${e instanceof Error ? e.message : String(e)}`) : "";
-      if (said) {
-        // Only while it still waits (a snapshot taken or requested meanwhile has its own state).
-        sql.exec(`UPDATE ${REPLICATION_WAITS} SET reason = ? WHERE target = ?`, `${rows.wait}; ${said}`, t.target);
-        sql.exec(`UPDATE ${REPLICATION_TARGETS} SET last_error = ? WHERE target = ? AND snapshot = 1 AND last_error = ?`, `${rows.wait}; ${said}`, t.target, rows.wait);
+      if (rows.ask?.of.length) {
+        waits.push({ target: t.target, n, wait: rows.wait, of: rows.ask.of });
+        for (const k of rows.ask.of) if (!runs.has(k)) runs.set(k, rows.ask.run);
       }
       return false;
     }
@@ -332,5 +341,28 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
   });
   await Promise.all(workers);
   out.next = nextReplicationAt(sql);
+  if (waits.length) out.asked = ask(sql, waits, runs);
   return out;
+}
+
+/**
+ * Each key asked once (its `run` bounds itself and fails alone), every waiting target's report written as its answers
+ * come: only while it is the same wait (the waits row's count, and the target still on that wait's error), so a
+ * snapshot taken, failed or requested meanwhile keeps its own state (re-check C m-1, nit-1).
+ */
+async function ask(sql: SqlStorage, waits: ReadonlyArray<{ target: string; n: number; wait: string; of: readonly string[] }>, runs: ReadonlyMap<string, (key: string) => Promise<string>>): Promise<void> {
+  const said = new Map<string, Promise<string>>();
+  for (const [k, run] of runs) said.set(k, run(k).catch((e: unknown) => `${k}: asking failed (${e instanceof Error ? e.message : String(e)})`));
+  await Promise.all(
+    waits.map(async (w) => {
+      const report = `${w.wait}; ${(await Promise.all(w.of.map((k) => said.get(k)!))).join("; ")}`;
+      if (!hasWaits(sql)) return;
+      // One synchronous step: the target still on this wait's error (no snapshot taken or requested since) and the
+      // waits row still at this wait's count, or neither report is written.
+      const same = sql
+        .exec(`UPDATE ${REPLICATION_TARGETS} SET last_error = ? WHERE target = ? AND snapshot = 1 AND last_error = ? AND EXISTS (SELECT 1 FROM ${REPLICATION_WAITS} WHERE target = ? AND waits = ?) RETURNING 1`, report, w.target, w.wait, w.target, w.n)
+        .toArray().length > 0;
+      if (same) sql.exec(`UPDATE ${REPLICATION_WAITS} SET reason = ? WHERE target = ?`, report, w.target);
+    }),
+  );
 }

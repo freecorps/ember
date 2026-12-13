@@ -22,8 +22,8 @@ export interface AppSyncShard {
   homeOf(id: string): number;
   /** D-94: a user's replica fields (physical columns), null, or `stale` while its copy waits for the current spec's. */
   replicaUser(userId: string): Record<string, unknown> | null | "stale";
-  /** Re-check B: asks the homes of `stale` users (bounded calls, each failing alone); answers what each said. */
-  askHomes(userIds: readonly string[]): Promise<string>;
+  /** Re-check B/C: asks Auth shard `k`, the home of `stale` users (bounded, never throwing); answers what it said. */
+  askHome(k: number): Promise<string>;
   read(userId: string): AppSyncRead;
 }
 
