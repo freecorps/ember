@@ -24,7 +24,7 @@ import { keyOf, type KeySpec } from "./directory.ts";
 import type { RouteTrace } from "./flag.ts";
 import { COPY_FIELDS, refusalOf } from "./refs.ts";
 import type { Mirrored } from "./mirror.ts";
-import { AUTH_BUSY, authBusy, within } from "./reservations.ts";
+import { AUTH_BUSY, authBusy, busySink, within } from "./reservations.ts";
 import { sendScope } from "./sends.ts";
 import { domainMatches, emailDomain, exactKey, hostnames, suffixes, type SsoCandidate, type SsoIndex, type SsoIndexSeed } from "./sso-domains.ts";
 
@@ -407,9 +407,10 @@ export interface RouterHost {
    * #403's (`joinedUser`): `join-home` reads a member's joined user on its home again; `copy-partial` answers a copy row
    * missing a projected column; `copy-unverified` answers the caller from the copy without a session read on its home;
    * `verify-any-shard` takes a session row read on any shard as that proof; `copy-any-join` answers every join's user
-   * (the session's too) from the copy. Absent in every deployment.
+   * (the session's too) from the copy. #407's `busy-unrecorded`: an AUTH_BUSY is not recorded as it is built. Absent in
+   * every deployment.
    */
-  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | SsoSeed;
+  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | "busy-unrecorded" | SsoSeed;
   /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
   onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
@@ -418,11 +419,10 @@ export interface RouterHost {
  * Test seams, seeded bugs of the SSO domain index's reads (#217 c5b4, D-99): `sso-scatter` answers the start's scan by
  * a scatter again; `sso-id-order` takes the candidates by id, not N = 1's order; `sso-skip-suffix` leaves the search's
  * second suffix out; `sso-partial` takes a home that did not answer as holding nothing (the next candidate);
- * `sso-unrecorded` throws AUTH_BUSY without recording it (an after-hook's is swallowed); `sso-pick-stale` keeps the
- * assignment's secret-free pick when its whole read finds it gone; `sso-no-recheck` takes the start's candidate without
- * checking its live domain. With the index's own (`SsoIndexSeed`).
+ * `sso-pick-stale` keeps the assignment's secret-free pick when its whole read finds it gone; `sso-no-recheck` takes
+ * the start's candidate without checking its live domain. With the index's own (`SsoIndexSeed`).
  */
-export type SsoSeed = "sso-scatter" | "sso-id-order" | "sso-skip-suffix" | "sso-partial" | "sso-unrecorded" | "sso-pick-stale" | "sso-no-recheck" | SsoIndexSeed;
+export type SsoSeed = "sso-scatter" | "sso-id-order" | "sso-skip-suffix" | "sso-partial" | "sso-pick-stale" | "sso-no-recheck" | SsoIndexSeed;
 
 /** What went wrong in a request, whatever Better Auth made of it: the Auth DO answers it as a 500 (AUTH_BUSY: a 503). */
 export interface RouterOutcome {
@@ -475,6 +475,8 @@ interface Span {
 interface Tx {
   span: Span;
   deferred: Array<{ shard: number; op: RemoteOp }>;
+  /** #407: the first AUTH_BUSY built in this run: dropped with it by a re-run, the transaction's failure otherwise. */
+  busy?: APIError;
   /** The app's send callbacks this run called (RC17): run once it commits, dropped when it rolls back. */
   sends: Array<() => Promise<unknown>>;
   needs: Need[];
@@ -632,6 +634,8 @@ export function createRouter(h: RouterHost) {
     return e;
   };
   const refuse = (why: string) => fail(notRoutable(why));
+  /** #407: an AUTH_BUSY as built (`busySink`): the request's failure, or in a transaction its run's (a re-run drops it). */
+  const busyBuilt = (e: APIError) => void (tx.getStore() ? (tx.getStore()!.busy ??= e) : fail(e));
   /** §4.2: no Auth RPC starts while a transaction of this shard is open (D-c4); one that does is a bug, refused. */
   const assertNoTx = (what: string) => {
     if (tx.getStore()) throw refuse(`${what} started inside a transaction on Auth shard ${self}: no cross-shard call runs inside one (D-c4, §4.2)`);
@@ -711,6 +715,8 @@ export function createRouter(h: RouterHost) {
     }
     if (a.ok) return a;
     const err = a.error;
+    // A remote AUTH_BUSY is this request's too (#407): rebuilt here, so it is recorded here.
+    if (err.kind === "api" && (err.body as { code?: unknown } | undefined)?.code === AUTH_BUSY) throw authBusy(String((err.body as { message?: unknown }).message));
     if (err.kind === "api") throw new APIError(err.status as ConstructorParameters<typeof APIError>[0], err.body as ConstructorParameters<typeof APIError>[1], err.headers);
     if (err.kind === "ember") throw ROUTER_ERRORS.has(err.code) ? fail(routerError(err.code, err.message)) : routerError(err.code, err.message);
     throw new Error(err.message);
@@ -1200,7 +1206,7 @@ export function createRouter(h: RouterHost) {
         const live = (await one(c, [], index.secretless))?.[col("domain")];
         if (typeof live !== "string" || (h.seeded !== "sso-no-recheck" && !domainMatches(hn, domain, live))) continue;
         const full = await one(c, stored(live));
-        if (!full) throw busy(`the provider this start picks changed while it was read: retry`);
+        if (!full) throw authBusy(`the provider this start picks changed while it was read: retry`);
         return [full];
       }
       return [];
@@ -1237,7 +1243,7 @@ export function createRouter(h: RouterHost) {
       const pick = [...owned].sort((a, b) => String(a[pid]).localeCompare(String(b[pid])))[0]!;
       const c = cands.find((x) => x.pid === String(pick[col("id")]))!;
       const full = (await read(c.home, { op: "findOne", args: { model: args.model, modelKey: args.modelKey, where: [{ field: col("id"), value: c.pid, operator: "eq", connector: "AND" }, ...(args.where ?? [])] } }, local)) as Record<string, unknown> | null;
-      if (!full && h.seeded !== "sso-pick-stale") throw busy(`the provider sso's assignment picks for this domain changed while it was read: retry`);
+      if (!full && h.seeded !== "sso-pick-stale") throw authBusy(`the provider sso's assignment picks for this domain changed while it was read: retry`);
       rows = rows.map((x) => (x === pick ? (full ?? x) : x));
     }
     return rows;
@@ -1252,11 +1258,9 @@ export function createRouter(h: RouterHost) {
     } catch (e) {
       // The seeded bug: a home that did not answer taken as holding nothing.
       if (h.seeded === "sso-partial") return op.op === "findMany" ? [] : null;
-      throw busy(`a provider the SSO domain index names needs Auth shard ${home}: ${e instanceof Error ? e.message : String(e)}`);
+      throw authBusy(`a provider the SSO domain index names needs Auth shard ${home}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
-  /** AUTH_BUSY, recorded (#407 M-1): sso's assignment runs in an after-hook, whose APIError Better Auth swallows. */
-  const busy = (why: string) => (h.seeded === "sso-unrecorded" ? authBusy(why) : fail(authBusy(why)));
 
   /**
    * §4.4's listed scatter (#217 c5b3): `invitation where email` on every shard at once, outside any transaction, each
@@ -1421,7 +1425,7 @@ export function createRouter(h: RouterHost) {
   async function inRequest<R>(fn: () => Promise<R>, routed: { apiKeyShard?: number | undefined; flow?: string | undefined } = {}): Promise<{ value: R; failure: Error | null } | { error: unknown; failure: Error | null }> {
     const r = newState(routed);
     try {
-      return { value: await request.run(r, fn), failure: r.failure };
+      return { value: await request.run(r, () => (h.seeded === "busy-unrecorded" ? fn() : busySink.run(busyBuilt, fn))), failure: r.failure };
     } catch (error) {
       return { error, failure: r.failure };
     } finally {
@@ -1527,12 +1531,14 @@ export function createRouter(h: RouterHost) {
             if (t.failure) throw t.failure;
             // A recorded need rolls the run back, whatever the callback made of its signal (a swallowed miss included).
             if (t.needs.length) throw rerunSignal(t.needs[0]!.kind);
+            if (t.busy) throw fail(t.busy);
           });
         // RC17: the app's send callbacks called in this run are queued in it (`sendScope`, `sends.ts`).
         result = await tx.run(t, () => (h.seeded === "eager-sends" ? run() : sendScope.run((send) => t.sends.push(send), run)));
         if (seen) seen.committed = true;
       } catch (e) {
         if (t.failure || !t.needs.length) {
+          if (t.busy) fail(t.busy);
           keptWrites(r, span, `its transaction failed (${e instanceof Error ? e.message : String(e)})`, true);
           throw e;
         }

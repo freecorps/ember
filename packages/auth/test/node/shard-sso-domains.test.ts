@@ -31,12 +31,13 @@ import { describe, expect, it } from "vitest";
 import { importPlaceKey } from "../../src/routing.ts";
 import type { RouteTrace } from "../../src/shards/flag.ts";
 import { routeRequest, type RouteHost } from "../../src/shards/route.ts";
-import { classify, type FieldNames, type SsoSeed } from "../../src/shards/router.ts";
+import { classify, type FieldNames, type RouterHost } from "../../src/shards/router.ts";
 import { hostnames, SSO_INDEX } from "../../src/shards/sso-domains.ts";
 import { GOOGLE_APIS, google, IDP, interceptFetch } from "../plugins/fakes.ts";
 import { cluster, KEY, ORIGIN, pluginsConfig, type Call, type Cluster } from "./directory-harness.ts";
 
 const N = 4;
+type Seed = NonNullable<RouterHost["seeded"]>;
 const PASSWORD = "password-1234";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SAML_CERT = readFileSync(join(HERE, "../plugins/fixtures/saml-idp.crt"), "utf8");
@@ -102,7 +103,7 @@ interface World {
 /**
  * `before`: plugins ahead of sso (their after-hooks run first); `noSsoOn`: a shard whose config has no sso (#407 m-1).
  */
-async function world(n: number, o: { verify?: boolean; seeded?: SsoSeed; mutateTrigger?: (s: string) => string; before?: BetterAuthPlugin[]; noSsoOn?: number } = {}): Promise<World> {
+async function world(n: number, o: { verify?: boolean; seeded?: Seed; mutateTrigger?: (s: string) => string; before?: BetterAuthPlugin[]; noSsoOn?: number } = {}): Promise<World> {
   const traces: World["traces"] = [];
   const picks: World["picks"] = [];
   const configOf = (withSso: boolean) =>
@@ -147,21 +148,27 @@ const verify = (w: World, o: Owner, ...providerIds: string[]) => {
 };
 
 /**
- * A provider registered after `first` whose id sorts before `first`'s (#401 m-1: the setup never matches the order by
- * construction): drawn by turns under a domain of its own, then moved to `domain` by sso's update (which keeps its
- * place: N = 1's rowid, the index's `(at, home, seq)`). Its providerId, `dup2` in the answers.
+ * Two providers, the later one's id sorting before the earlier one's (#401 m-1: the setup never matches the order by
+ * construction), both then moved to `domain` by sso's update, which keeps each one's place (N = 1's rowid, the index's
+ * `(at, home, seq)`). Drawn by turns under domains of their own: 8 on `o1` (`<a>-i`), then up to 64 on `o2` (`<b>-j`)
+ * until one sorts below the 8's highest, so with N = 1's random ids a draw fails only when all 64 sort above all 8
+ * (1 in C(72, 8) ≈ 10^10). `tick`: each write at its own instant (else the world's clock as it is). Their providerIds.
  */
-async function against(w: World, o: Owner, first: string, firstOwner: Owner, domain: string) {
-  for (let i = 0; i < 64; i++) {
-    const id = `dup2-${i}`;
-    await register(w, o, id, `draw-${i}.example`);
-    if (pidOf(w, o, id) >= pidOf(w, firstOwner, first)) continue;
-    w.tick();
-    const r = await o.b.send(o.k, o.b.request("/sso/update-provider", { providerId: id, domain }));
-    expect(r.status, r.text).toBe(200);
-    return id;
+async function pairAgainst(w: World, o1: Owner, o2: Owner, [a, b]: [string, string], domain: string, tick = true): Promise<[string, string]> {
+  for (let i = 0; i < 8; i++) await register(w, o1, `${a}-${i}`, `${a}-${i}.example`, tick);
+  const first = Array.from({ length: 8 }, (_, i) => `${a}-${i}`).reduce((x, y) => (pidOf(w, o1, y) > pidOf(w, o1, x) ? y : x));
+  for (let j = 0; j < 64; j++) {
+    const second = `${b}-${j}`;
+    await register(w, o2, second, `${second}.example`, tick);
+    if (pidOf(w, o2, second) >= pidOf(w, o1, first)) continue;
+    for (const [o, id] of [[o1, first], [o2, second]] as const) {
+      if (tick) w.tick();
+      const r = await o.b.send(o.k, o.b.request("/sso/update-provider", { providerId: id, domain }));
+      expect(r.status, r.text).toBe(200);
+    }
+    return [first, second];
   }
-  throw new Error("shard-sso-domains: no id sorting first among 64 draws");
+  throw new Error("shard-sso-domains: no id sorting below the first 8 among 64 draws");
 }
 
 /**
@@ -178,7 +185,7 @@ async function start(w: World, body: Record<string, string>): Promise<{ k: numbe
   const k = w.c.n === 1 ? 0 : (await routeRequest(host, req.clone(), "/sign-in/sso", {})).shard;
   const r = await b.send(k, req);
   const url = typeof r.json?.url === "string" ? new URL(r.json.url) : null;
-  const picked = url ? (url.pathname.match(/^\/saml\/(.+)\/sso$/)?.[1] ?? url.pathname).replace(/^dup2-\d+$/, "dup2") : null;
+  const picked = url ? (url.pathname.match(/^\/saml\/(.+)\/sso$/)?.[1] ?? url.pathname).replace(/^(dup[12])-\d+$/, "$1") : null;
   return { k, answer: [r.status, picked ?? String(r.json?.code ?? r.json?.message ?? r.text)] };
 }
 
@@ -209,11 +216,10 @@ async function providers(w: World) {
   // A duplicate domain (sso refuses none) in two organizations, the later one's id sorting first. At N = 4 an id's
   // tag is its organization's bucket: the first goes to the organization whose ids sort last.
   const [D1, D2] = w.c.n === 1 || A.id! > B.id! ? [A, B] : [B, A];
-  await register(w, D1, "dup1", "dup.test");
-  const dup2 = await against(w, D2, "dup1", D1, "dup.test");
+  const [dup1, dup2] = await pairAgainst(w, D1, D2, ["dup1", "dup2"], "dup.test");
   await register(w, C, "multi", " Multi.TEST, other-multi.test ");
   await register(w, C, "bad", "*.bad.test");
-  return { A, B, C, D1, D2, dup2 };
+  return { A, B, C, D1, D2, dup1, dup2 };
 }
 
 /** The starts of the matrix, by email or by domain. */
@@ -241,8 +247,8 @@ const UNVERIFIED = "Provider domain has not been verified";
  * match, one at the provider's home with one (none when the start runs there), never with another's secrets.
  */
 async function matrix(w: World, verified = false) {
-  const { A, B, C, D1, D2, dup2 } = await providers(w);
-  if (verified) for (const [o, ps] of [[A, ["exact", "parent"]], [D1, ["dup1"]], [D2, [dup2]], [C, ["multi"]]] as const) verify(w, o, ...ps);
+  const { A, B, C, D1, D2, dup1, dup2 } = await providers(w);
+  if (verified) for (const [o, ps] of [[A, ["exact", "parent"]], [D1, [dup1]], [D2, [dup2]], [C, ["multi"]]] as const) verify(w, o, ...ps);
   const home = new Map<string, number>([...["exact", "parent", "parent2"].map((p) => [p, A.k] as const), ...["child", "child2"].map((p) => [p, B.k] as const), ...["multi", "bad"].map((p) => [p, C.k] as const), ["dup1", D1.k], ["dup2", D2.k]]);
   const out: Array<[number, string]> = [];
   for (const body of STARTS) {
@@ -520,7 +526,7 @@ const gate = () => {
  * #407 M-1: the assignment's one candidate home held past its deadline: the callback answers 503 AUTH_BUSY with no
  * session cookie (its session row committed, c4a-12's shape); released, a new sign-in assigns as at N = 1.
  */
-async function busyCallback(n: number, seeded?: SsoSeed) {
+async function busyCallback(n: number, seeded?: Seed) {
   const w = await world(n, { verify: true, ...(seeded ? { seeded } : {}) });
   const A = await owner(w, 1, "orga");
   await register(w, A, "dl-a", "dl.test");
@@ -545,7 +551,7 @@ async function busyCallback(n: number, seeded?: SsoSeed) {
  * the organization's one; `ph-solo` on 0, none): 503 AUTH_BUSY, no session cookie; a new sign-in answers N = 1's after
  * the delete (no organization left to assign).
  */
-async function pickGone(seeded?: SsoSeed) {
+async function pickGone(seeded?: Seed) {
   const w = await world(N, { verify: true, ...(seeded ? { seeded } : {}) });
   const A = await owner(w, 1, "orga");
   const solo = await owner(w, 0, "solo", false);
@@ -571,24 +577,17 @@ async function pickGone(seeded?: SsoSeed) {
 }
 
 /** #407 m-3 (review A's P4): one home, one instant (a frozen clock), the later provider's id sorting first. */
-async function oneInstant(n: number, seeded?: SsoSeed) {
+async function oneInstant(n: number, seeded?: Seed) {
   const w = await world(n, seeded ? { seeded } : {});
   const A = await owner(w, 1, "orga");
-  w.tick();
-  await register(w, A, "first", "frz.test", false);
-  let second = "";
-  for (let i = 0; i < 64 && !second; i++) {
-    await register(w, A, `second-${i}`, `drawf-${i}.example`, false);
-    if (pidOf(w, A, `second-${i}`) < pidOf(w, A, "first")) second = `second-${i}`;
-  }
-  expect(second).not.toBe("");
-  const r = await A.b.send(A.k, A.b.request("/sso/update-provider", { providerId: second, domain: "frz.test" }));
-  expect(r.status, r.text).toBe(200);
-  return [(await start(w, { email: "u@sub.frz.test" })).answer, (await start(w, { email: "u@frz.test" })).answer];
+  w.tick(); // frozen: every write below commits at this one instant
+  const [first, second] = await pairAgainst(w, A, A, ["first", "second"], "frz.test", false);
+  const named = ([status, p]: [number, string]) => [status, p === first ? "first" : p === second ? "second" : p];
+  return [named((await start(w, { email: "u@sub.frz.test" })).answer), named((await start(w, { email: "u@frz.test" })).answer)];
 }
 
 /** #407 m-3: the home's clock goes back 5 s between two registers of one domain: the order stays the registration's. */
-async function clockBack(n: number, seeded?: SsoSeed) {
+async function clockBack(n: number, seeded?: Seed) {
   const w = await world(n, seeded ? { seeded } : {});
   const A = await owner(w, 1, "orga");
   await register(w, A, "before", "clk.test");
@@ -767,11 +766,11 @@ describe("#407 round 1", () => {
 });
 
 describe("seeded bugs are caught (#407)", () => {
-  it("sso-unrecorded: AUTH_BUSY thrown, not recorded: Better Auth's after-hook swallows it (the deadline, the pick gone)", async () => {
-    const busy = await busyCallback(N, "sso-unrecorded");
+  it("busy-unrecorded: AUTH_BUSY thrown, not recorded: Better Auth's after-hook swallows it (the deadline, the pick gone)", async () => {
+    const busy = await busyCallback(N, "busy-unrecorded");
     expect(busy.first).not.toEqual([503, "AUTH_BUSY", false, 1]);
     expect(busy.first[2]).toBe(true);
-    const gone = await pickGone("sso-unrecorded");
+    const gone = await pickGone("busy-unrecorded");
     expect(gone.first).not.toEqual([503, "AUTH_BUSY", false, 1]);
     expect(gone.first[2]).toBe(true);
   });
@@ -802,6 +801,88 @@ describe("seeded bugs are caught (#407)", () => {
   });
   it("sso-clock: `at` from the home's clock alone: its instants go back (the index invariant)", async () => {
     await expect(clockBack(N, "sso-clock")).rejects.toThrow(/instants go back by seq/);
+  });
+});
+
+/**
+ * #407 (the manager's follow-up): sso's assignment creates the member on O, which registers the user with its home
+ * first (`refAdd`, §6.2). That home held past the `refAdd` deadline: O answers AUTH_BUSY, which the callback's shard
+ * rebuilds and records (`authBusy`), so the swallowing after-hook still answers 503 with no cookie; released, a new
+ * sign-in assigns as at N = 1. The callback runs on 3, where the new user is homed; O is 1.
+ */
+async function refAddBusy(n: number, seeded?: Seed) {
+  const w = await world(n, { verify: true, ...(seeded ? { seeded } : {}) });
+  const A = await owner(w, 1, "orga");
+  await register(w, A, "rf-a", "rf.test");
+  verify(w, A, "rf-a");
+  const g = gate();
+  const held: string[] = [];
+  if (n > 1) {
+    w.c.hold = (call) => (call.op === "refAdd" ? (held.push(`${call.from}>${call.to}`), g.held) : undefined);
+    w.c.deadline = (of) => (of === "refAdd" ? Promise.resolve() : undefined);
+  }
+  const first = await answered(w, "g@rf.test", await callback(w, "g@rf.test", `code-rf1-${n}-${seeded}`));
+  const members = memberships(w, "g@rf.test");
+  g.open();
+  w.c.hold = () => undefined;
+  w.c.deadline = () => undefined;
+  if (n > 1) await w.c.alarms({ all: true, rounds: 2 });
+  const retry = await answered(w, "g@rf.test", await callback(w, "g@rf.test", `code-rf2-${n}-${seeded}`));
+  if (n > 1) await w.c.alarms({ all: true, rounds: 2 });
+  return { first, held: [...new Set(held)], members, retry, after: memberships(w, "g@rf.test") };
+}
+
+/** A response whole: status, body, headers (sorted). */
+const whole = async (res: Response) => ({ status: res.status, body: await res.text(), headers: [...res.headers].sort() });
+
+/**
+ * Two AUTH_BUSYs that reach Better Auth's answer (no library swallows them): the start's read past its deadline, and
+ * `/sso/providers`' scatter with a shard past its deadline. Each answer whole, recorded (`seeded` none) or not.
+ */
+async function propagated(seeded?: Seed) {
+  const w = await world(N, seeded ? { seeded } : {});
+  const [A, B] = [await owner(w, 1, "orga"), await owner(w, 2, "orgb")];
+  await register(w, A, "pp-a", "pp.test");
+  await register(w, B, "pp-b", "pp.test");
+  const { email, k } = await startAway(w, "pp.test", [A.k, B.k]);
+  const g = gate();
+  w.c.hold = (call) => (call.op === "remote" && call.to === A.k && (call.arg as { args: { model: string } }).args.model === "ssoProvider" ? g.held : undefined);
+  w.c.deadline = (of) => (of === "sso" || of === "scatter" ? Promise.resolve() : undefined);
+  const b = new Browser(w.c);
+  const start = await whole(await w.c.handle(k, b.request("/sign-in/sso", { email, callbackURL: "/home" })));
+  const list = await whole(await w.c.handle(B.k, B.b.request("/sso/providers")));
+  g.open();
+  w.c.hold = () => undefined;
+  w.c.deadline = () => undefined;
+  return { start, list };
+}
+
+describe("#407: every AUTH_BUSY recorded where it is built", () => {
+  it("the assignment's refAdd to the user's home past its deadline: 503 AUTH_BUSY, no session cookie; a new sign-in assigns as at N = 1", async () => {
+    const one = await refAddBusy(1);
+    expect(one).toEqual({ first: [302, "redirect", true, 1], held: [], members: [{ slug: "orga", role: "member" }], retry: [302, "redirect", true, 2], after: [{ slug: "orga", role: "member" }] });
+    expect(await refAddBusy(N)).toEqual({ first: [503, "AUTH_BUSY", false, 1], held: ["1>3"], members: [], retry: [302, "redirect", true, 2], after: one.after });
+  });
+
+  it("an AUTH_BUSY that reached Better Auth's answer is answered as before: the same status, body and headers, recorded or not", async () => {
+    const recorded = await propagated();
+    expect(recorded.start.status).toBe(503);
+    expect(recorded.list.status).toBe(503);
+    expect(JSON.parse(recorded.start.body).code).toBe("AUTH_BUSY");
+    expect(JSON.parse(recorded.list.body).code).toBe("AUTH_BUSY");
+    expect(recorded.start.headers).toContainEqual(["retry-after", "1"]);
+    // The messages name random ids (the start's email, the shards' providers): compared with them masked.
+    const masked = (x: Awaited<ReturnType<typeof propagated>>) => JSON.stringify(x).replace(/u\d+@pp\.test/g, "<email>");
+    expect(masked(await propagated("busy-unrecorded"))).toBe(masked(recorded));
+  });
+});
+
+describe("seeded bugs are caught (#407, the recording)", () => {
+  it("busy-unrecorded: the refAdd's AUTH_BUSY swallowed by the after-hook: 302 with the session cookie, no membership", async () => {
+    const got = await refAddBusy(N, "busy-unrecorded");
+    expect(got.first).not.toEqual([503, "AUTH_BUSY", false, 1]);
+    expect(got.first[2]).toBe(true);
+    expect(got.members).toEqual([]);
   });
 });
 

@@ -1597,8 +1597,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return this.#routed(
           () => this.#directory!.inRequest(keys, () => this.#serveOrg(request, plan, opts, activeOrg), true),
           // A partial commit's answer keeps the reset the refresh path set (#217 c4b, review A m2: its writes committed).
-          // AUTH_BUSY (sso's assignment, #407) as Better Auth answers it.
-          (f, r) => (isAPIError(f) ? busyAnswer(f) : withReset(Response.json({ code: f.name, message: f.message }, { status: 500 }), r?.headers.get(RESET_HEADER))),
+          // A recorded AUTH_BUSY (#407): Better Auth's own 503 when it answered one (the throw reached it), else its answer.
+          (f, r) => (isAPIError(f) ? (r?.status === 503 ? r : busyAnswer(f)) : withReset(Response.json({ code: f.name, message: f.message }, { status: 500 }), r?.headers.get(RESET_HEADER))),
           // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
           { ...keyShardOf(request.headers), flow: `${request.method} ${path}` },
         );
@@ -2279,7 +2279,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return bounded(() =>
         this.#routed(
           () => this.#api(endpoint, input),
-          (f) => ({ ok: false, error: isAPIError(f) ? { status: f.statusCode, code: String((f.body as { code?: unknown } | undefined)?.code), message: f.message } : { status: 500, code: f.name, message: f.message } }),
+          (f, v) => (isAPIError(f) ? (v && !v.ok && v.error.status === 503 ? v : { ok: false, error: { status: f.statusCode, code: String((f.body as { code?: unknown } | undefined)?.code), message: f.message } }) : { ok: false, error: { status: 500, code: f.name, message: f.message } }),
           // Built only on an Auth shard: `#routed` reads it only there (review A8 on #376).
           this.#adapterRouter ? { ...keyShardOf(new Headers(input.headers ?? []), input.body), flow: `api ${endpoint}` } : {},
         ),

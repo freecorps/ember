@@ -352,7 +352,7 @@ export async function cluster(
         return await routed(
           s,
           () => s.dir.inRequest(bodyKeys(path, body), () => s.auth.handler(request), true),
-          (f) => (isAPIError(f) ? busyAnswer(f) : Response.json({ code: f.name, message: f.message }, { status: 500 })),
+          (f, r) => (isAPIError(f) ? (r?.status === 503 ? r : busyAnswer(f)) : Response.json({ code: f.name, message: f.message }, { status: 500 })),
           apiKeyShardOf({ headers: request.headers, n, apiKeyHeader: "x-api-key" }),
           `${request.method} ${new URL(request.url).pathname}`,
         );
@@ -393,11 +393,11 @@ export async function cluster(
     if (o.checkEveryStep !== false && !o.plain) c.invariants();
   };
   /** The DO's `#routed`: a failure the router recorded answers `answer(failure)`, whatever Better Auth made of it. */
-  const routed = async <R>(s: Shard, fn: () => Promise<R>, answer: (f: Error) => R, apiKeyShard: number | undefined, flow: string): Promise<R> => {
+  const routed = async <R>(s: Shard, fn: () => Promise<R>, answer: (f: Error, answered?: R) => R, apiKeyShard: number | undefined, flow: string): Promise<R> => {
     if (!s.router) return fn();
     // The flow as `worker.ts` names it (`POST /api/auth/...`, `api <endpoint>`): the router decides on some (§6.4).
     const out = await s.router.inRequest(fn, { apiKeyShard, flow });
-    if (out.failure) return answer(out.failure);
+    if (out.failure) return answer(out.failure, "value" in out ? out.value : undefined);
     if ("error" in out) throw out.error;
     return out.value;
   };
@@ -599,7 +599,7 @@ export async function cluster(
     });
     // `plain`: no directory around a request (the Auth DO with no layout has none), its queue's tables unmade.
     if (o.plain) dir = Object.assign(dir, { inRequest: <R>(_wanted: unknown, fn: () => Promise<R>) => fn() });
-    refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs, rep: o.rep?.columns ?? null });
+    refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs, rep: o.rep?.columns ?? null, deadline: (of) => c.deadline?.(of) });
     mirror = createMirror({ sql: store.sql, options });
     if (!prior) {
       migrate(store.sql, options, o.plain ? {} : o.withReferences === false ? { withReferences: false } : { shards: true });

@@ -20,7 +20,14 @@ import { applySsoSet, createSsoIndex, SSO_SET, type SsoIndexSeed } from "./sso-d
 
 /** D-c14, §15 row 7: HTTP 503 with `Retry-After: 1`. */
 export const AUTH_BUSY = "AUTH_BUSY";
-export const authBusy = (message: string): APIError => new APIError("SERVICE_UNAVAILABLE", { code: AUTH_BUSY, message }, { "Retry-After": "1" });
+/** Where an AUTH_BUSY is recorded as it is built (#407): the router's, around each request it runs; none elsewhere. */
+export const busySink = new AsyncLocalStorage<(e: APIError) => void>();
+/** AUTH_BUSY, recorded in the request it is built in (`busySink`), so a library that swallows it still fails the request. */
+export const authBusy = (message: string): APIError => {
+  const e = new APIError("SERVICE_UNAVAILABLE", { code: AUTH_BUSY, message }, { "Retry-After": "1" });
+  busySink.getStore()?.(e);
+  return e;
+};
 
 /** The RPCs one Auth shard serves to the others (§12: counted per operation like every Auth RPC). */
 export interface DirectoryRpc {
