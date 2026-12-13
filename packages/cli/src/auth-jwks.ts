@@ -38,15 +38,17 @@ export function embeddedJwks(set: JwksAnswer, budget = EMBER_AUTH_JWKS_BUDGET): 
 
 /**
  * The value to write from a rotation or JWKS answer. At N Auth shards (`shards`, #217 c6c, auth-sharding.md §7.1) whose
- * every line says its order: each shard's live key first, then each shard's next key in turn (the retired ones by
- * rank, so by age), written in that order, stopping at the budget; a key left out is fetched by `kid` from its shard.
- * A line without its order (an older Auth DO) leaves the union's order unknown: `embeddedJwks` of it unordered, never a
- * cut on a guessed order. Without `shards` (N = 1): `embeddedJwks`, as before.
+ * every line says its order: each shard's live key first, then each shard's next key in turn (by rank: each shard's
+ * next newest), written in that order, stopping at the budget; a key left out is fetched by `kid` from its shard. A
+ * line marked `static` (a partial emergency's missing shard, its keys the Worker's current `EMBER_AUTH_JWKS`, which
+ * held them all) is taken in that set's order. A line without its order (an older Auth DO) leaves the union's order
+ * unknown: `embeddedJwks` of it unordered (the answer's own `order` kept), never a cut on a guessed order. Without
+ * `shards` (N = 1): `embeddedJwks`, as before.
  */
 export function embeddedJwksOf(set: JwksAnswer & { shards?: unknown }, budget = EMBER_AUTH_JWKS_BUDGET): EmbeddedJwks {
   if (!Array.isArray(set.shards)) return embeddedJwks(set, budget);
-  const lines = set.shards as Array<{ kids?: unknown; order?: unknown }>;
-  if (!lines.every((l) => l.order === "newest-first" && Array.isArray(l.kids))) return embeddedJwks({ keys: set.keys }, budget);
+  const lines = set.shards as Array<{ kids?: unknown; order?: unknown; static?: unknown }>;
+  if (!lines.every((l) => (l.order === "newest-first" || l.static === true) && Array.isArray(l.kids))) return embeddedJwks({ keys: set.keys, order: set.order }, budget);
   const at = new Map(set.keys.map((k, i) => [String(k.kid), i]));
   const ranks = lines.map((l) => (l.kids as unknown[]).flatMap((kid) => at.get(String(kid)) ?? []));
   const priority: number[] = [];
@@ -76,7 +78,7 @@ export function embeddedJwksNote(r: EmbeddedJwks): string | null {
   if (r.kept === r.total) return null;
   if (r.kept === 0) return `no key fits in EMBER_AUTH_JWKS (Cloudflare caps a secret at 5 KB): it was not written; the Worker verifies through the Auth DO`;
   const which = r.shards
-    ? `${r.kept} of the ${r.total} keys of ${r.shards} Auth shards (each shard's live key first, then their retired ones by age)`
+    ? `${r.kept} of the ${r.total} keys of ${r.shards} Auth shards (each shard's live key first, then by rank: each shard's next newest)`
     : r.ordered
       ? `the ${r.kept} newest of ${r.total} keys`
       : `${r.kept} of ${r.total} keys (the set came without its order: its first and last, then from the end)`;

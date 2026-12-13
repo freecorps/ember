@@ -35,7 +35,7 @@ describe("EMBER_AUTH_JWKS at N Auth shards (§7.1)", () => {
     const kids = held(fit.text);
     expect(kids.length).toBeLessThan(64);
     expect(kids).toEqual(Array.from({ length: kids.length }, (_, s) => kidOf(s, 0)));
-    expect(embeddedJwksNote(fit)).toBe(`EMBER_AUTH_JWKS holds ${kids.length} of the 128 keys of 64 Auth shards (each shard's live key first, then their retired ones by age) (Cloudflare caps a secret at 5 KB); the Worker verifies a token signed with another key through the Auth DO`);
+    expect(embeddedJwksNote(fit)).toBe(`EMBER_AUTH_JWKS holds ${kids.length} of the 128 keys of 64 Auth shards (each shard's live key first, then by rank: each shard's next newest) (Cloudflare caps a secret at 5 KB); the Worker verifies a token signed with another key through the Auth DO`);
   });
 
   it("the budget is exact: the set written fits, and the next key would not", () => {
@@ -55,6 +55,20 @@ describe("EMBER_AUTH_JWKS at N Auth shards (§7.1)", () => {
     const set = answer(8, 3);
     set.shards[5] = { ...set.shards[5]!, order: undefined } as never;
     expect(embeddedJwksOf(set)).toEqual(embeddedJwks({ keys: set.keys }));
+    // The answer's own order, when it says one, is kept (Mira 4905686098): a known order is never cut as an unknown one.
+    const big = answer(8, 6);
+    big.shards[5] = { ...big.shards[5]!, order: undefined } as never;
+    const ordered = { ...big, order: "newest-first" as const };
+    expect(embeddedJwksOf(ordered)).toEqual(embeddedJwks({ keys: big.keys, order: "newest-first" }));
+    expect(embeddedJwksOf(ordered)).not.toEqual(embeddedJwks({ keys: big.keys }));
+  });
+
+  it("a partial emergency's static line (its keys the Worker's current set) is taken in that set's order, in the round robin (M-1 on #419)", () => {
+    const set = answer(4, 12);
+    set.shards[2] = { shard: 2, wrappedUnder: null, kids: set.shards[2]!.kids, static: true } as never;
+    const r = embeddedJwksOf(set);
+    expect(r.ordered).toBe(true);
+    expect(held(r.text).slice(0, 4)).toEqual([0, 1, 2, 3].map((k) => kidOf(k, 0)));
   });
 
   it("N = 1 (no shards): byte-identical to embeddedJwks", () => {
