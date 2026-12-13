@@ -1,0 +1,77 @@
+// `ember auth shards status [--json]` (#217 c6a, docs/design/auth-sharding.md §9): every Auth shard's lines from
+// `GET /api/_ember/auth/status` (admin level 36, `auth/status-shards`), the shards that did not answer, and profile
+// sync's stuck users summed over the app shards. A shard or app shard that did not answer makes the exit status 1, so
+// a script never reads a partial answer as a complete one.
+
+import { adminRequest, type AdminTarget } from "./shards.ts";
+
+/** The admin feature this command needs (level 36). */
+export const STATUS_SHARDS_FEATURE = "auth/status-shards";
+
+export interface AuthShardLine {
+  shard: number;
+  objectId: string;
+  grantKey: string;
+  wrappedUnder: number | null;
+  users: number;
+  sessions?: number;
+  directoryEntries: number;
+  directoryPending: number;
+  outboxDepth: number;
+  stuckQueues: Array<{ target: number; since: number; attempts: number; error: string | null }>;
+  feedPages?: number;
+  reconfirmRate?: number;
+  beyondSupportedScale?: boolean;
+  sensitiveRate: number;
+  authBusy: number;
+  syncOutboxDepth?: number;
+}
+
+export interface AuthShardsStatus {
+  grantKey: string;
+  wrappedUnder: number | null;
+  shards: AuthShardLine[];
+  missingShards?: Array<{ shard: number; error: string }>;
+  authInbox?: {
+    stuck: number;
+    stuckProfileSync: Array<{ shard: string; userId: string; attempts: number; error: string | null }>;
+    targets: number;
+    truncated?: true;
+    missingTargets?: Array<{ shard: string; error: string }>;
+  };
+}
+
+/** The status, from a runtime that serves it per shard; an environment at N = 1 is refused (`ember keys status`). */
+export async function authShardsStatus(t: AdminTarget): Promise<AuthShardsStatus> {
+  const caps = await adminRequest<{ features?: unknown }>(t, "GET", "/api/_ember/capabilities");
+  if (!Array.isArray(caps.features) || !caps.features.includes(STATUS_SHARDS_FEATURE)) throw new Error(`the runtime predates ${STATUS_SHARDS_FEATURE} (admin level 36): deploy a newer runtime`);
+  const r = await adminRequest<Partial<AuthShardsStatus>>(t, "GET", "/api/_ember/auth/status");
+  if (!Array.isArray(r.shards)) throw new Error("this environment has one Auth DO (ember.shards is 1): `ember keys status` reports it");
+  return r as AuthShardsStatus;
+}
+
+const rate = (n: number | undefined) => (n === undefined ? "-" : n.toFixed(1));
+
+/** A table, one row per shard (as the runtime orders them: highest reconfirmation rate first), then what needs a look. */
+export function formatAuthShards(s: AuthShardsStatus): string {
+  const head = ["shard", "users", "sessions", "dir", "pending", "outbox", "sync", "feed", "reconfirm/s", "sensitive/s", "busy", "wrapped"];
+  const rows = s.shards.map((l) => [l.shard, l.users, l.sessions ?? "-", l.directoryEntries, l.directoryPending, l.outboxDepth, l.syncOutboxDepth ?? "-", l.feedPages ?? "-", rate(l.reconfirmRate), rate(l.sensitiveRate), l.authBusy, l.wrappedUnder ?? "-"].map(String));
+  const width = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i]!.length)));
+  const out = [head, ...rows].map((r) => r.map((c, i) => c.padStart(width[i]!)).join("  "));
+  out.push(`grant key ${s.grantKey}; key material wrapped under generation ${s.wrappedUnder ?? "unknown (a shard is missing or has none)"}`);
+  for (const l of s.shards) {
+    if (l.beyondSupportedScale) out.push(`shard ${l.shard}: reconfirmation rate beyond the supported scale (D-b22)`);
+    for (const q of l.stuckQueues) out.push(`shard ${l.shard}: queue to shard ${q.target} failing since ${new Date(q.since).toISOString()} (${q.attempts} attempts): ${q.error ?? "no error recorded"}`);
+  }
+  for (const m of s.missingShards ?? []) out.push(`MISSING shard ${m.shard}: ${m.error}`);
+  const inbox = s.authInbox;
+  if (inbox) {
+    out.push(`profile sync: ${inbox.stuck} stuck user(s) over ${inbox.targets} app shard(s)${inbox.truncated ? " (not every app shard was asked: an Auth shard listed only its first 100, or did not answer)" : ""}`);
+    for (const u of inbox.stuckProfileSync) out.push(`  ${u.shard} ${u.userId}: ${u.attempts} attempts: ${u.error ?? "-"} (ember auth events skip ${u.userId} --kind profile --app-shard ${u.shard})`);
+    for (const m of inbox.missingTargets ?? []) out.push(`MISSING app shard ${m.shard}: ${m.error}`);
+  }
+  return out.join("\n");
+}
+
+/** Exit status: 1 when an Auth shard or an app shard did not answer (the totals are then partial). */
+export const authShardsExitCode = (s: AuthShardsStatus): number => (s.missingShards?.length || s.authInbox?.missingTargets?.length ? 1 : 0);

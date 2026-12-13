@@ -38,6 +38,7 @@ import { importConvexDeltas } from "./import-convex-delta.ts";
 import { exportEmber, importEmber } from "./export.ts";
 import { keysStatus, rotateKeys, type RotateKind } from "./keys.ts";
 import { formatSkip, skipAuthEvents, skipExitCode } from "./auth-events.ts";
+import { authShardsExitCode, authShardsStatus, formatAuthShards } from "./auth-shards.ts";
 import { filesOrphans, parseDuration } from "./files.ts";
 import { destroy } from "./destroy.ts";
 import { catalogShards, formatShardReport, inspectShard } from "./shards.ts";
@@ -177,6 +178,10 @@ Commands:
                                           (status().authInbox.stuckProfileSync; N Auth shards only). Each app shard
                                           skips only a user it reports stuck; a stuck delete only with --force (the
                                           app keeps the user's data: remove it yourself). --kind session comes with #235
+  auth shards status [--env name | --url URL] [--json]
+                                          Every Auth shard (N > 1): users, sessions, directory and pending entries,
+                                          queues, rates, AUTH_BUSY count; profile sync's stuck users over the app
+                                          shards. Exits 1 when a shard or app shard did not answer
   replicas migrate --env name [--yes] [--resume | --abort | --unlock | --dry-run]
                                           Move the environment's .replicated() tables from push to the pull layout
                                           (R2 bucket ember-<project>-<env>-replicas): a PITR bookmark of global:main,
@@ -952,7 +957,18 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     }
     case "auth": {
       const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { kind: { type: "string" }, "app-shard": { type: "string" }, force: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" } } });
-      const usage = "usage: ember auth events skip <userId> --kind profile [--app-shard S] [--force] [--env name | --url URL] [--json]";
+      const usage = "usage: ember auth events skip <userId> --kind profile [--app-shard S] [--force] [--env name | --url URL] [--json] | ember auth shards status [--env name | --url URL] [--json]";
+      if (positionals[0] === "shards") {
+        if (positionals.length !== 2 || positionals[1] !== "status" || values.kind || values["app-shard"] || values.force) throw new Error(usage);
+        const project = loadProject();
+        const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+        if (!adminToken) throw new Error("ember auth shards status uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+        const env = values.env ? resolveEnv(project, values.env).name : undefined;
+        const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env } : {}) });
+        const s = await authShardsStatus({ url, adminToken, ...(env ? { headers: { "x-ember-env": env } } : {}) });
+        console.log(values.json ? JSON.stringify(s, null, 2) : formatAuthShards(s));
+        return authShardsExitCode(s);
+      }
       if (positionals.length !== 3 || positionals[0] !== "events" || positionals[1] !== "skip" || !positionals[2]) throw new Error(usage);
       if (!values.kind) throw new Error(`ember auth events skip needs --kind\n${usage}`);
       const project = loadProject();
