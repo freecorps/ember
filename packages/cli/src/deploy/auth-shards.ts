@@ -36,7 +36,7 @@ export interface AuthShardsDecision {
 
 /**
  * What the deploy does about Auth shards, decided before anything is created or uploaded; throws a refusal. `live`:
- * the active versions' records, read only at N > 1 on an existing Worker (N = 1 reads none: the key's presence says).
+ * the active versions' records, read only on an existing Worker at N > 1 or with the key (N = 1 without it reads none).
  */
 export async function decideAuthShards(o: {
   want: { n: number; locationHint?: string } | undefined;
@@ -52,7 +52,7 @@ export async function decideAuthShards(o: {
   const hasKey = o.secrets.includes(PLACE_KEY_SECRET);
   const refuse = (why: string) => new Error(`auth: ${why}; nothing was uploaded`);
   if (o.exists && (o.want || hasKey)) {
-    const live = o.want ? await o.live() : [null];
+    const live = await o.live();
     for (const r of live) {
       const was = r ?? (hasKey ? "unknown (N > 1, with no EMBER_AUTH_SHARDS record)" : "1");
       if (was !== want) throw refuse(`ember.shards cannot change on an existing environment (${named(was)} deployed, ${named(want)} asked): moving an environment from 1 to N Auth shards is #332, and no other change is supported (docs/design/auth-sharding.md §11.4)`);
