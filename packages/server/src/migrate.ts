@@ -39,7 +39,7 @@ import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from 
 import { shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
-import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE } from "./replica.ts";
+import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE, sourceFamilySql } from "./replica.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, keyColumn, tableLayout, type Layout, projectLayout } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
@@ -652,7 +652,7 @@ function planTable(
       .filter((o) => o.type === "table")
       .map((o) => `DROP TABLE IF EXISTS ${q(o.name)}`);
     // An emptied replica forgets how far its source got: the next delivery finds the gap and asks for a resync.
-    const resync = replica && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE "source" = ${lit(source)}`] : [];
+    const resync = replica && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE ${t.replica ? sourceFamilySql(t.replica.source) : `"source" = ${lit(source)}`}`] : [];
     return [
       { op: "rebuildTable", table, reason: rebuild, sql: [...dropOwned, `DROP TABLE ${q(table)}`, ...createTableDdl(table, t, kinds, compact && format), ...resync], ...(compact ? { compact: format } : {}) },
     ];
