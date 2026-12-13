@@ -343,7 +343,7 @@ Example: `accept-invitation` names `invitationId`, so it runs on O, and O reads 
 | `/sign-in/magic-link` | email, redirect | 1 (2) |
 | `/magic-link/verify` | the token's tag; probe for a legacy token | 1 |
 | `/sign-in/anonymous` | home hint, else a random shard. The anonymous user is homed there. | 1 |
-| `/siwe/nonce`, `/siwe/verify` | wallet key (`walletAddress:chainId`), redirect | 1 (2) |
+| `/siwe/nonce`, `/siwe/verify` | wallet key (the address, §5.1), redirect | 1 (2) |
 | `/multi-session/list-device-sessions`, `/multi-session/set-active`, `/multi-session/revoke` | the active session's tag. The other tokens come from their own cookies and are read by tag (§4.4). | 1, plus 1 per other shard |
 | `/api-key/*` | session tag, or the `organizationId` named in the body. `/api-key/verify` and API-key-authenticated requests use the key's suffix tag (legacy keys: shard 0). | 1 (2 for an org key created from another shard) |
 | `/one-time-token/generate` | session tag | 1 |
@@ -415,7 +415,7 @@ The router classifies each `where` clause:
 | A unique key derived from org-scoped rows (`teamMember.membershipKey`, `organization.slug`, `organizationRole(organizationId, role)`) | local on O; elsewhere, a slug through the directory and anything else `AuthNotRoutable` |
 | The placement field `IN (…)` | split by tag; each shard's part goes to that shard, and the results are merged in input order |
 | `user where id IN (…)` or a join from member to user, on O | local, served from O's member-user copy (§6.3) |
-| A directory key: `user.email`, `user.username`, `user.phoneNumber`, `account(providerId, accountId)`, `passkey.credentialID`, `walletAddress(address, chainId)`, `organization.slug`, `ssoProvider.providerId`, `user.stripeCustomerId`, `subscription.stripeSubscriptionId` | the directory's `(home, owner)` for that key: a local read on D(key), then a point read by `owner` at the home |
+| A directory key: `user.email`, `user.username`, `user.phoneNumber`, `account(providerId, accountId)`, `passkey.credentialID`, `walletAddress.address` (owned by its `userId`, #406), `organization.slug`, `ssoProvider.providerId`, `user.stripeCustomerId`, `subscription.stripeSubscriptionId` | the directory's `(home, owner)` for that key: a local read on D(key), then a point read by `owner` at the home |
 | `member where userId`, `teamMember where userId` (the organization plugin's `listOrganizations`, `listTeamsByUser`, `BA:plugins/organization/adapter.mjs:483,615`) | H's membership mirror (§6.4) |
 | `verification.identifier` | local. Routing (§3) put the request on the owning shard. |
 | Scans of models with no placement field: `deleteMany verification where expiresAt < now` (`BA:db/internal-adapter.mjs:836-842`), the expired-key sweep, rate-limit rows | local. These models are partitioned, not replicated, and each shard's scan cleans its own part (A-N5). |
@@ -460,7 +460,6 @@ The adapter then throws a signal. It is an `APIError` subclass so that Better Au
 - the keys `AUTH_ROUTES` names in the body:
   - sign-up: email and username;
   - phone verify: the phone;
-  - SIWE verify: the wallet;
   - org create: the slug;
   - SSO register: the providerId (its domain is no directory key: §5.5);
   - `/verify-email` with `updateTo`: the new email;
@@ -475,7 +474,7 @@ A miss that never reaches a transaction reserves nothing. A sign-in to an unknow
 | `/sign-up/email` | `BA:api/routes/sign-up.mjs:144` | email (co-located), username (pre-reserved) | 1 |
 | OAuth callbacks, idToken sign-in | `BA:oauth2/link-account.mjs:316-329` | email and account key, reserved from the lookups' misses at 111-130 | 1 |
 | SSO callbacks (SAML ACS, OIDC) | `@better-auth/sso` `index.mjs:3001`, `3945`: the lookups run inside the transaction | a new user: each key held elsewhere is a lookup need, then a reservation need; an existing user homed elsewhere: its reads, then the account link written first (D-77) | at most 5 (K = 4), a new user with both keys held elsewhere or an existing user whose account key's directory shard is H; an existing user whose account key's directory shard is the executing shard, 4 (its owner lookup answered here, and that answer kept for the re-runs: review A3 on #376); c3b as built, c3b-3 |
-| `/siwe/verify` | `BA:plugins/siwe/index.mjs:190` | wallet (pre-reserved), email of a new SIWE user (lookup miss) | 1 |
+| `/siwe/verify` | `BA:plugins/siwe/index.mjs:190` (a new wallet; a known address on a new chain creates its rows outside any transaction, on the user's home) | a new wallet: the address, the new user's placeholder email and the `siwe` account key, each a need when its directory shard is not the executing shard (nothing is pre-reserved: the signed message is not parsed before the endpoint, c3b-4; #406) | at most 4 (K = 3); 1 when every key's directory shard is the executing shard |
 | `/admin/create-user` | `BA:plugins/admin/routes.mjs:198` | email (routed to D(email), co-located) | 1 |
 | `/change-password` | `BA:api/routes/update-user.mjs:173` | none | 1 |
 | `/update-user` with a username, `/verify-email` with `updateTo`, `/email-otp/change-email` | the update | the new key (pre-reserved from the body or the token) | 1 |
@@ -522,7 +521,7 @@ A request's grants, cache, pinned ids and deferred writes live in the executing 
 | SSO providers listed (`/sso/providers`; #217 c5b3, D-97) | every shard's `ssoProvider` (no where), only inside that endpoint | each shard's rows in insertion order, shard after shard, cut to the read's page | N calls |
 | A user's SSO providers counted (`/sso/register`'s `providersLimit`; D-97) | every shard's `count ssoProvider where userId` | sum | N calls |
 
-Each is named in the router. A new scatter needs a design change, not a code change. D-97 is that change for the two SSO rows: both are authenticated and rare (an admin's page and an admin's register), so the per-shard load is a page's. sso's two other scans are not scatters: the anonymous start's scan of every provider (an email domain with no exact provider) and the verified-domain paging on every social callback would put per-sign-in load on every shard, quadratic in the paging. #402 (D-99) answers all three, the start's exact lookup by domain too, from the calling shard's SSO domain index (§5.5): no call without a match, one read per candidate home with one, plus the pick's whole read when the assignment has several candidates. Revision 1 listed "the organization plugin's check on sign-up" as a scatter; 1.7.28 has no such check (B20).
+Each is named in the router. A new scatter needs a design change, not a code change. D-97 is that change for the two SSO rows: both are authenticated and rare (an admin's page and an admin's register), so the per-shard load is a page's. sso's two other scans are not scatters: the anonymous start's scan of every provider (an email domain with no exact provider) and the verified-domain paging on every social callback would put per-sign-in load on every shard, quadratic in the paging. #402 (D-99) answers all three, the start's exact lookup by domain too, from the calling shard's SSO domain index (§5.5): no call without a match, one read per candidate home with one, plus the pick's whole read when the assignment has several candidates. Revision 1 listed "the organization plugin's check on sign-up" as a scatter; 1.7.28 has no such check (B20). Two sso scans are refused at N > 1 instead (500 `AuthNotRoutable`, nothing changed; #406, D-100): `/sso/delete-provider`'s `deleteMany account where providerId` inside its transaction, and `/sso/update-provider`'s count of the provider's linked accounts when the provider's identity changes (its issuer, or an OIDC or SAML identity field; `@better-auth/sso` `index.mjs:2418`). A scatter would not be safe: §6.6 says why, and #408's registry is the way to serve them.
 
 **Per-shard load** (A19). A scatter or a probe costs every shard one call per request, so each shard sees the global rate of that request, which does not shrink with N. Each call is a cheap read (≈ 0.2–0.34 ms), so the shared ceiling is ≈ 3,000 such calls/s across all of them, at any N. A mobile app hits the probe once per Expo OAuth sign-in (the proxy) and never on its other flows. Invitations and admin listings are pages, not per-request work.
 
@@ -551,7 +550,7 @@ Revision 1's `ver` column is gone (A9, B3, CodeRabbit r4826898059).
 | `phone` | E.164 | user |
 | `account` | `providerId ‖ accountId` | account (password accounts excluded: their key is the user id) |
 | `passkey` | `credentialID` | passkey |
-| `wallet` | `address ‖ chainId` | walletAddress |
+| `wallet` | `address`, as Better Auth stores it (EIP-55) | walletAddress, **owned by its `userId`** (#406, D-100): one user holds the address through one row per chain |
 | `slug` | organization slug | organization |
 | `ssoProvider` | providerId | ssoProvider |
 | `stripeCustomer`, `stripeSubscription` | Stripe ids | user or organization, subscription |
@@ -568,7 +567,8 @@ Revision 1's `ver` column is gone (A9, B3, CodeRabbit r4826898059).
 
 **Commit triggers.** Each owner model gets a trigger on INSERT and on UPDATE of a key column. The commit refuses (`RAISE(ABORT)`) unless `_ember_auth_bindings` has `(kind, new key, owner = NEW.id, bid)` with one of these:
 - a grant `(req = bid, kind, key)` in state `g`, which the trigger sets to `u`; or
-- when this home is D(key), a local entry `(kind, key, home = self, owner = NEW.id, req = bid)` written in the same transaction.
+- when this home is D(key), a local entry `(kind, key, home = self, owner = NEW.id, req = bid)` written in the same transaction; or
+- for a key owned by another column (`wallet`: `owner = NEW.userId`), another row of the same key and owner on this home already: a user's next chain binds nothing new and reserves nothing (`prepareWrite` skips a key its owner holds here; a key bound to another user is a conflict). Its release fires with the last such row (#406).
 
 The grant is therefore bound to its own request, not to any grant for the key (CodeRabbit r4826898018). A fenced or used grant cannot be reused, and a path that skips the adapter's check cannot commit a key it does not hold (the `commit-without-grant` seeded bug).
 
@@ -1018,6 +1018,7 @@ The replica contract (contracts.md "Auth": which models, which shard, ordered pe
 An SSO tenant's users are homed **by email**, like everyone else's. Only the org's rows (the provider, members, invitations, teams) live on O. Revision 1 homed them at O, which put a whole tenant on one shard (A8).
 - **SP-initiated sign-in with an email** (`/sign-in/sso` with `email`, the "enter your work email" form) routes by the email (§3.1). The start runs on the user's home (an existing user) or on D(email) (a new user), finds the provider by its domain in that shard's SSO domain index (§5.5), and reads the provider row from O by id. The callback follows the flow cookie back to that shard. `handleOAuthUserInfo` creates or updates the user and the account locally. The member provisioning on O is a deferred write (§4.2), checked first by a read of the member row at O (prefetched). Better Auth's `assignOrganization…` checks for an existing member before it creates one (`@better-auth/sso/dist/index.mjs:220-230`).
 - **IdP-initiated SAML, and starts by providerId without an email**, run on O, which the directory's `ssoProvider` entry names. A start by domain alone runs on the shard of `sso-start:` + the domain (trimmed, lowercased), a shard per domain, and reads the provider from its home as above (#402; it ran on O before). A start that runs on O creates a new user on O, with a `v` that keeps its email bucket's high bits (§2.3); a start by domain alone creates its new user on its own shard, its email claimed in the directory as any other. The users created on O stay tenant-concentrated on O in v1; the deferred rebalance would move them to their email's shard ([`auth-rebalance.md`](auth-rebalance.md)).
+- **Deleting a provider, or changing its identity, is refused at N > 1** (#406, D-100; 500 `AuthNotRoutable`, nothing changed). `/sso/delete-provider` deletes the provider's linked accounts by `providerId` inside its transaction, and `/sso/update-provider` counts them when the issuer or an OIDC or SAML identity field changes (`@better-auth/sso` `index.mjs:2418-2424,2449-2491`): both are scans of every shard, whose accounts live on their users' homes. A scatter would be unsafe: at N = 1 sso's callbacks lock the provider's row before they link an account (`index.mjs:3002,3946`), which serializes them against the delete; at N > 1 a callback off O serves that lock as a read plus a deferred no-op update (§4.2), which serializes nothing. A link that read the provider before the delete could then commit its account after the scatter passed its shard, and once the providerId's key was released a re-registered provider of that id would sign in through the surviving account (`findAccountOwnerByKey`), skipping the checks a new link makes. The way to serve them is a registry on O of the shards holding each provider's links, with the delete fanned out through the queues before the key's release (#408, after #250). An app deletes or re-points a provider through its own adapter path meanwhile (the tests do).
 
 **The per-tenant ceiling** (RA18, RB13). One shard carries a tenant's org endpoints, plus the users that IdP-initiated SAML homed on O, with their sign-ins, sessions and refreshes. `get-full-organization` reads:
 - the org;
@@ -1194,7 +1195,7 @@ The classes:
 | `bearer` | per shard | Injected by Ember. The bearer token is the session token, routed by its tag. |
 | `expo` | per shard, fan-out | `/expo-authorization-proxy` is probed by `state` and sets the flow cookie in the system browser, so the callback needs no second probe (§3.1, A7). The trusted-origin and cookie handling is local. |
 | `stripe` (`@better-auth/stripe`) | per shard, directory (customer id, subscription id) | Subscriptions take their `referenceId`'s tag (user or org). Webhooks route by customer or subscription id through the directory; the customer id is reserved when the plugin stores it on the user or org. |
-| `siwe` | per shard, directory (wallet) | The nonce identifier is `siwe:<address>:<chainId>`. Both endpoints route by wallet; verify pre-reserves the wallet. |
+| `siwe` | per shard, directory (wallet) | The nonce's identifier is `siwe:<nonce>`; the nonce endpoints route by session or home hint, verify by its flow cookie or the nonce's probe (c4a-3). The `wallet` key is the address alone, owned by its user (§5.1, #406): both of verify's lookups (this chain, then any chain) are the key's; a new wallet's keys are reserved by the re-run (§4.2), a known address's new chain is written on its user's home. N > 1 refuses the second of two concurrent first sign-ins of one address (c5b5 as built). |
 | `genericOAuth`, social providers, `oneTap`, `idToken` sign-in | per shard, directory (account, email) | §3.2. The callback runs where its state is: the user's home for a returning user with the home hint, a random shard otherwise. Existing users are found through the directory. A new user's email and account key are reserved on demand (§4.2). |
 | `oneTimeToken` | per shard, fan-out | Generated on H. Verification uses the probe. |
 | `customSession`, `haveIBeenPwned`, `captcha`, `openAPI`, `lastLoginMethod`, `additionalFields`, `twoFactor` hooks | per shard | No cross-user state. |
