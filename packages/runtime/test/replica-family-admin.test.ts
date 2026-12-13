@@ -61,12 +61,15 @@ describe("admin replicas at N Auth shards (#217 c5b2, D-95)", () => {
     expect(at).toEqual(["status one *", "resync one null", "resync one org:x3"]);
   });
 
-  it("a configured source named like an Auth shard's is refused, never overwritten by the family's answer (or overwriting it)", async () => {
+  it("a configured source named like an Auth shard's is refused before any call, never overwritten (or overwriting)", async () => {
+    const refused = { ok: false, error: { code: "ReplicationError", message: "replication source auth:2 is named like an Auth shard's (auth:<k>): refused before any call" } };
+    at.length = 0;
     for (const sources of [{ auth: single, "auth:2": () => member("own") }, { "auth:2": () => member("own"), auth: single }]) {
-      const status = await admin("GET", "replicas", undefined, sources);
-      expect(status).toEqual({ ok: false, error: { code: "ReplicationError", message: "replication source auth:2 answered twice: a configured source is named like an Auth shard's (auth:<k>)" } });
-      const resync = await admin("POST", "replicas/resync", { all: true }, sources);
-      expect(resync).toEqual({ ok: false, error: { code: "ReplicationError", message: "replication source auth:2 answered twice: a configured source is named like an Auth shard's (auth:<k>)" } });
+      expect(await admin("GET", "replicas", undefined, sources)).toEqual(refused);
+      expect(await admin("POST", "replicas/resync", { all: true }, sources)).toEqual(refused);
+      expect(await admin("POST", "replicas/resync", { shard: "org:x3", source: "auth:2" }, sources)).toEqual(refused);
     }
+    // No resync ran (re-check B nit-1: on dcde1568 both had run when the answer came).
+    expect(at).toEqual([]);
   });
 });
