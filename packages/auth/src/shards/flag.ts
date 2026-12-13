@@ -46,13 +46,13 @@ export interface TestShards {
 }
 
 /** The bounded waits a test's `deadline` can end. */
-export type AuthDeadline = "flush" | "lock" | "replicas" | "scatter" | "refAdd";
+export type AuthDeadline = "flush" | "lock" | "replicas" | "scatter" | "refAdd" | "sso";
 
 /** Where the router sent one operation: shards, the scatter, a key's directory, a refusal, or an answer it held. */
 export interface RouteTrace {
   op: string;
   model: string;
-  to: number[] | "scatter" | "directory" | "refused" | "copy" | "joined";
+  to: number[] | "scatter" | "directory" | "refused" | "copy" | "joined" | "index";
 }
 export type RouteObserver = (shard: number, t: RouteTrace) => void;
 

@@ -26,6 +26,7 @@ import { COPY_FIELDS, refusalOf } from "./refs.ts";
 import type { Mirrored } from "./mirror.ts";
 import { AUTH_BUSY, authBusy, within } from "./reservations.ts";
 import { sendScope } from "./sends.ts";
+import { domainMatches, emailDomain, exactKey, hostnames, suffixes, type SsoCandidate, type SsoIndex } from "./sso-domains.ts";
 
 /** §15 row 24: a deferred write failed after the local commit (the local part stays committed). */
 export const AUTH_PARTIAL_COMMIT = "AuthPartialCommit";
@@ -120,7 +121,17 @@ export type Target =
   | { t: "split"; field: string; at: number; parts: Map<number, unknown[]> }
   | { t: "directory"; kind: string; key: string }
   | { t: "scatter"; why: string }
-  | { t: "refused"; kind: RefusalKind; why: string };
+  | { t: "refused"; kind: RefusalKind; why: string }
+  | SsoTarget;
+
+/**
+ * #217 c5b4 (D-99): sso's reads by domain, answered from the SSO domain index (`sso-domains.ts`): the exact lookup
+ * (`domain = raw`), the start's scan of every provider (`/sign-in/sso` only: its exact lookup's domain, up its
+ * suffixes), and the verified-domain paging (a social callback's after-hook only: its user's email domain).
+ */
+export type SsoTarget = { t: "ssoDomain"; raw: string } | { t: "ssoWalk" } | { t: "ssoVerified" };
+/** The request an sso read runs in, by Better Auth's endpoint path: the SP start, or a social callback. */
+export type SsoFlow = "start" | "callback";
 
 /**
  * Why the classifier refuses a clause (§4.1, all `AuthNotRoutable`): a filter no owner, tagged id or directory key
@@ -216,7 +227,7 @@ const physicalOf = (names: FieldNames, modelKey: string, f: string) => {
  * §4.1's classifier for one operation at N shards. Pure: the directory's own state is read by the router
  * (`resolveDirectory`). `keys` are the directory keys of the tables (§5.1, physical columns).
  */
-export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNames, keys: readonly KeySpec[], listing = false): Target {
+export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNames, keys: readonly KeySpec[], listing = false, sso?: SsoFlow): Target {
   const modelKey = args.modelKey ?? args.model;
   if (LOCAL_MODELS.has(modelKey)) return { t: "local", why: `${modelKey} is partitioned, local to each shard` };
   const fields = ROUTE_FIELDS[modelKey] ?? OTHER_FIELDS;
@@ -282,8 +293,17 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
   const by = byField.get("userId");
   if (modelKey === "ssoProvider" && by && isEq(by) && op === "count" && all.length === 1) return { t: "scatter", why: "count ssoProvider where userId: every shard's own rows, summed" };
   // `/sso/providers`' read of every provider (D-97: `listing`, an authenticated page): every shard's, merged. The same
-  // read in the anonymous start (a domain's suffix match) and the verified-domain paging stay refused until #402.
+  // read in the anonymous start and the verified-domain paging go to the SSO domain index below (#402).
   if (modelKey === "ssoProvider" && op === "findMany" && all.length === 0 && listing && !args.sortBy) return { t: "scatter", why: "/sso/providers: every shard's providers, merged (D-97)" };
+  // #217 c5b4 (D-99): sso's reads by domain, from the SSO domain index; the two scans only in the request that makes them.
+  if (modelKey === "ssoProvider" && (op === "findOne" || op === "findMany")) {
+    const d = byField.get("domain");
+    if (d && all.length === 1 && isEq(d) && typeof d.value === "string") return { t: "ssoDomain", raw: d.value };
+    if (sso === "start" && op === "findMany" && all.length === 0 && !args.sortBy) return { t: "ssoWalk" };
+    const v = byField.get("domainVerified");
+    const sortBy = args.sortBy as { field?: string; direction?: string } | undefined;
+    if (sso === "callback" && op === "findMany" && all.length === 1 && v && isEq(v) && (v.value === true || v.value === 1) && sortBy?.field === "providerId" && sortBy.direction !== "desc") return { t: "ssoVerified" };
+  }
   const shown = `${op} ${modelKey} (${all.map((c) => `${c.connector === "OR" ? "or " : ""}${c.field} ${c.operator ?? "eq"}${c.mode === "insensitive" ? " insensitive" : ""}`).join(", ") || "no where"})`;
   const refused = (kind: RefusalKind, why: string): Target => ({ t: "refused", kind, why: `${shown}: ${why}` });
   if (!Object.hasOwn(ROUTE_FIELDS, modelKey) && !fields.some((f) => f !== "id" && names.has(modelKey, f))) return refused("model", `${modelKey} has none of the owner fields: only its own id routes it (§4.1)`);
@@ -353,8 +373,10 @@ export interface RouterHost {
    * answered from it on the user's home, and routed there from any other shard. Absent: the home's own rows answer.
    */
   mirror?: { rows(kind: "m" | "t", userId: string): Mirrored[]; shown(v: unknown): unknown };
-  /** Tests only (the `testShards` flag's `deadline`): a promise that ends a wait for a create-organization's lock or a scatter's call. */
-  deadline?(of: "lock" | "scatter"): Promise<unknown> | undefined;
+  /** Tests only (the `testShards` flag's `deadline`): a promise that ends a wait for a create-organization's lock, a scatter's call or a provider's read for the SSO domain index. */
+  deadline?(of: "lock" | "scatter" | "sso"): Promise<unknown> | undefined;
+  /** #217 c5b4 (D-99): this shard's SSO domain index (`sso-domains.ts`); absent or null: sso's reads by domain are refused. */
+  sso?(): SsoIndex | null;
   /** Test observer (the `testShards` flag's `observeRoutes`, §6.9's walk): where each operation went. */
   onRoute?(t: RouteTrace): void;
   /**
@@ -386,10 +408,17 @@ export interface RouterHost {
    * `verify-any-shard` takes a session row read on any shard as that proof; `copy-any-join` answers every join's user
    * (the session's too) from the copy. Absent in every deployment.
    */
-  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join";
+  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | SsoSeed;
   /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
   onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
+
+/**
+ * Test seams, seeded bugs of the SSO domain index's reads (#217 c5b4, D-99): `sso-scatter` answers the start's scan by
+ * a scatter again; `sso-id-order` takes the candidates by id, not N = 1's order; `sso-skip-suffix` leaves the search's
+ * second suffix out; `sso-partial` takes a home that did not answer as holding nothing (the next candidate).
+ */
+export type SsoSeed = "sso-scatter" | "sso-id-order" | "sso-skip-suffix" | "sso-partial";
 
 /** What went wrong in a request, whatever Better Auth made of it: the Auth DO answers it as a 500. */
 export interface RouterOutcome {
@@ -480,6 +509,12 @@ interface RequestState extends RouterOutcome {
   active?: string | null;
   /** #217 c5b3: remote reads `remember` made, each answered once more until the request's first write. */
   memo?: Map<string, unknown>;
+  /** #217 c5b4: the domain of the start's exact lookup (its scan walks it). */
+  ssoStart?: string;
+  /** #217 c5b4: a social callback's last `user` read by id (sso's canonical user, read just before its assignment). */
+  ssoUser?: Record<string, unknown>;
+  /** #217 c5b4: the verified providers of a domain, read once for every page of sso's paging. */
+  ssoVerified?: { domain: string; rows: Record<string, unknown>[] };
 }
 
 const RERUN = Symbol.for("ember.auth.rerun");
@@ -529,8 +564,15 @@ const limited = () => {
   return /^\/organization\/create\/?$/.test(e?.path ?? "") && typeof e?.context?.orgOptions?.organizationLimit === "number";
 };
 
+/** The running Better Auth endpoint's path (an HTTP request, an `api()` call and a hook's nested call alike). */
+const endpoint = () => (tryGetCurrentAuthEndpointContext() as { path?: string } | undefined)?.path ?? "";
 /** Whether the running endpoint is `/sso/providers`, whose read of every provider is a scatter (D-97). */
-const listing = () => /^\/sso\/providers\/?$/.test((tryGetCurrentAuthEndpointContext() as { path?: string } | undefined)?.path ?? "");
+const listing = () => /^\/sso\/providers\/?$/.test(endpoint());
+/** #217 c5b4: sso's SP start, or a social callback (`/callback/:id`, sso's after-hook matcher), else none. */
+const ssoFlow = (): SsoFlow | undefined => {
+  const p = endpoint();
+  return /^\/sign-in\/sso\/?$/.test(p) ? "start" : p.startsWith("/callback/") ? "callback" : undefined;
+};
 
 /** A row matching an `IN` part's order, for the merge in input order (§4.1). */
 const orderOf = (values: unknown[]) => {
@@ -962,8 +1004,9 @@ export function createRouter(h: RouterHost) {
       // Every lookup of the read's join (two invitations of one organization: §4.4's scatter), from the same answer.
       if (r) return trace("joined"), structuredClone(r);
     }
-    const target = classifyOp(n, op, args, names, h.keys(), listing());
-    if (h.onRoute) trace(target.t === "shard" ? [target.shard] : target.t === "split" ? [...target.parts.keys()] : target.t === "local" ? [self] : target.t);
+    const target = classifyOp(n, op, args, names, h.keys(), listing(), ssoFlow());
+    const indexed = target.t === "ssoDomain" || target.t === "ssoWalk" || target.t === "ssoVerified";
+    if (h.onRoute) trace(target.t === "shard" ? [target.shard] : target.t === "split" ? [...target.parts.keys()] : target.t === "local" ? [self] : indexed ? (h.seeded === "sso-scatter" && target.t === "ssoWalk" ? "scatter" : "index") : target.t);
     switch (target.t) {
       case "local":
         if (target.byApiKey && request.getStore()?.apiKeyShard !== self) {
@@ -984,6 +1027,12 @@ export function createRouter(h: RouterHost) {
         return split(op, args, target, local, names, inTx);
       case "scatter":
         return scatter(op, args, local, names, inTx);
+      case "ssoDomain":
+      case "ssoWalk":
+      case "ssoVerified":
+        if (inTx) throw refuse(`${op} ssoProvider by its domain inside a transaction on Auth shard ${self}: the SSO domain index is read outside one (D-99)`);
+        if (h.seeded === "sso-scatter" && target.t === "ssoWalk") return scatter(op, args, local, names, inTx);
+        return bySsoDomain(target, op, args, local, names);
       case "directory": {
         // A key the request reserved (sign-up's email, an organization's slug, a key a need reserved): a grant means no
         // other home holds it, a refusal is enforced by the write's binding step (c2's duplicate answers), so this
@@ -1100,6 +1149,101 @@ export function createRouter(h: RouterHost) {
       return row;
     };
     return Array.isArray(v) ? v.map(strip) : strip(v);
+  }
+
+  /**
+   * #217 c5b4 (D-99): sso's reads by domain, from the SSO domain index, outside any transaction. The index names
+   * candidates in N = 1's order (`(at, home, seq)`); each is read at its home by id with the read's own condition and
+   * re-checked there, so a provider changed or deleted since the index named it is skipped, and one it does not name yet
+   * is not found (the read as if it came first). A home that does not answer within its deadline answers AUTH_BUSY:
+   * never the next candidate, never a partial list. Only the provider the start picks, or the one sso's assignment
+   * picks, is read with its secrets.
+   */
+  async function bySsoDomain(target: SsoTarget, op: AdapterOp, args: OpArgs, local: InnerAdapter, names: FieldNames): Promise<unknown> {
+    const index = h.sso?.();
+    if (!index) throw refuse(`${op} ssoProvider by its domain on Auth shard ${self}: no SSO domain index here (D-99)`);
+    const r = request.getStore();
+    const hn = await hostnames();
+    const col = (f: string) => physicalOf(names, "ssoProvider", f);
+    const id = (pid: string, more: Clause[] = []): Clause[] => [{ field: col("id"), value: pid, operator: "eq", connector: "AND" }, ...more];
+    const one = (c: SsoCandidate, more?: Clause[]) => read(c.home, { op: "findOne", args: { model: args.model, modelKey: args.modelKey, where: id(c.pid, more) } }, local) as Promise<Record<string, unknown> | null>;
+    const ordered = (cs: SsoCandidate[]) => (h.seeded === "sso-id-order" ? [...cs].sort((a, b) => compare(a.pid, b.pid)) : cs);
+    const walk = (domain: string) => ordered(index.candidates(suffixes(domain).filter((_, i) => h.seeded !== "sso-skip-suffix" || i !== 1), true));
+    const page = (rows: unknown[]) => {
+      const offset = typeof args.offset === "number" ? args.offset : 0;
+      return rows.slice(offset, typeof args.limit === "number" ? offset + args.limit : undefined);
+    };
+    if (target.t === "ssoDomain") {
+      // sso's `findOne where domain`: the providers whose stored domain is exactly this one (SQL `=`), oldest first.
+      if (r && ssoFlow() === "start") r.ssoStart = target.raw;
+      const rows: Record<string, unknown>[] = [];
+      for (const c of ordered(index.candidates([exactKey(hn, target.raw)], false))) {
+        if (c.raw !== target.raw) continue;
+        const row = await one(c, args.where);
+        if (row) rows.push(row);
+        if (row && op === "findOne") break;
+      }
+      return op === "findOne" ? (rows[0] ?? null) : page(rows);
+    }
+    if (target.t === "ssoWalk") {
+      // The start's scan, then `.find(domainMatches)`: the first live provider of the domain's suffixes, alone.
+      const domain = r?.ssoStart;
+      if (domain === undefined) throw refuse(`findMany ssoProvider with no where in /sign-in/sso before its lookup by domain: the SSO domain index answers the scan for that domain only (D-99)`);
+      for (const c of walk(domain)) {
+        const row = await one(c);
+        if (row && domainMatches(hn, domain, String(row[col("domain")]))) return [row];
+      }
+      return [];
+    }
+    // sso's `findVerifiedDomainProviders`: its canonical user's email domain, every page from one read of them.
+    const email = r?.ssoUser?.[physicalOf(names, "user", "email")];
+    const domain = typeof email === "string" ? emailDomain(hn, email) : null;
+    if (!r || domain === null) throw refuse(`findMany ssoProvider where domainVerified in a callback with no user of a domain read first: the SSO domain index answers sso's assignment for its user's domain only (D-99)`);
+    if (r.ssoVerified?.domain !== domain) r.ssoVerified = { domain, rows: await verified(index.secretless, walk(domain), args, local, names, (row) => domainMatches(hn, domain, String(row[col("domain")]))) };
+    return page(r.ssoVerified.rows);
+  }
+  /**
+   * The verified providers among `cands`, by `providerId`: one read per home (`id IN`, the read's own `domainVerified`
+   * clause). One candidate is read whole; several are read without their secrets (`secretless`), then the one sso's
+   * assignment picks (one organization among those with one, the first `providerId`) is read whole, and a pick gone
+   * meanwhile answers AUTH_BUSY. sso reads nothing else of the others.
+   */
+  async function verified(secretless: readonly string[], cands: SsoCandidate[], args: OpArgs, local: InnerAdapter, names: FieldNames, matches: (row: Record<string, unknown>) => boolean): Promise<Record<string, unknown>[]> {
+    const col = (f: string) => physicalOf(names, "ssoProvider", f);
+    const homes = new Map<number, string[]>();
+    for (const c of cands) homes.set(c.home, [...(homes.get(c.home) ?? []), c.pid]);
+    const whole = cands.length === 1;
+    const reads = (home: number, pids: string[], select?: readonly string[]) =>
+      read(home, { op: "findMany", args: { model: args.model, modelKey: args.modelKey, where: [{ field: col("id"), value: pids, operator: "in", connector: "AND" }, ...(args.where ?? [])], ...(select ? { select: [...select] } : {}) } }, local) as Promise<Record<string, unknown>[]>;
+    const parts = await Promise.allSettled([...homes].map(([home, pids]) => reads(home, pids, whole ? undefined : secretless)));
+    const lost = parts.find((p): p is PromiseRejectedResult => p.status === "rejected");
+    if (lost) throw lost.reason;
+    let rows = parts.flatMap((p) => (p as PromiseFulfilledResult<Record<string, unknown>[]>).value).filter(matches);
+    const pid = col("providerId");
+    rows.sort((a, b) => compare(a[pid], b[pid]));
+    const org = col("organizationId");
+    const owned = rows.filter((x) => Boolean(x[org]));
+    if (!whole && new Set(owned.map((x) => x[org])).size === 1) {
+      const pick = [...owned].sort((a, b) => String(a[pid]).localeCompare(String(b[pid])))[0]!;
+      const c = cands.find((x) => x.pid === String(pick[col("id")]))!;
+      const full = (await read(c.home, { op: "findOne", args: { model: args.model, modelKey: args.modelKey, where: [{ field: col("id"), value: c.pid, operator: "eq", connector: "AND" }, ...(args.where ?? [])] } }, local)) as Record<string, unknown> | null;
+      if (!full) throw authBusy(`the provider sso's assignment picks for this domain changed while it was read: retry`);
+      rows = rows.map((x) => (x === pick ? full : x));
+    }
+    return rows;
+  }
+  /** One read at a provider's home for the SSO domain index: here, or one call within its deadline; a failure is AUTH_BUSY. */
+  async function read(home: number, op: RemoteOp, local: InnerAdapter): Promise<unknown> {
+    if (home === self) return local[op.op](op.args);
+    try {
+      const a = await within(h.remote(home, { ...op, from: self }), h.deadline?.("sso") ?? DEADLINE_MS);
+      if (a.ok && "value" in a) return a.value;
+      throw new Error(a.ok ? "a redirect" : JSON.stringify(a.error));
+    } catch (e) {
+      // The seeded bug: a home that did not answer taken as holding nothing.
+      if (h.seeded === "sso-partial") return op.op === "findMany" ? [] : null;
+      throw authBusy(`a provider the SSO domain index names needs Auth shard ${home}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /**
@@ -1229,7 +1373,7 @@ export function createRouter(h: RouterHost) {
     } else if (target.t === "split") {
       if ([...target.parts.keys()].some((s) => s !== self)) throw misrouted(`its ${target.field} names other shards`);
     } else if (target.t !== "scatter" && (target.t !== "shard" || target.shard !== self)) {
-      throw misrouted(target.t === "shard" ? `its ${target.field} names shard ${target.shard}` : target.t === "local" ? target.why : target.why);
+      throw misrouted(target.t === "shard" ? `its ${target.field} names shard ${target.shard}` : "why" in target ? target.why : "a read by domain is answered by the calling shard's SSO domain index (D-99)");
     }
     if (target.t === "shard" && target.field === "mirror:userId" && h.mirror && READS.has(op)) return { value: mirrored(op, args, names) };
     if (target.t === "scatter") return { value: await scatterPart(op, args, inner, names) };
@@ -1431,7 +1575,19 @@ export function createRouter(h: RouterHost) {
     wrap(inner: InnerAdapter, names: FieldNames, inTx: boolean): InnerAdapter {
       if (!inTx) base = { inner, names };
       const out = {} as InnerAdapter;
-      for (const op of Object.keys(inner) as AdapterOp[]) out[op] = (args) => route(op, args, inner, names, inTx);
+      for (const op of Object.keys(inner) as AdapterOp[]) {
+        out[op] = (args) => {
+          const v = route(op, args, inner, names, inTx);
+          // #217 c5b4: in a social callback, sso's canonical user (`findUserById`, just before its assignment by domain).
+          const w = args.where ?? [];
+          if (op !== "findOne" || (args.modelKey ?? args.model) !== "user" || w.length !== 1 || logicalOf(names, "user", w[0]!.field) !== "id" || ssoFlow() !== "callback") return v;
+          return v.then((row) => {
+            const r = request.getStore();
+            if (r && row && typeof row === "object") r.ssoUser = row as Record<string, unknown>;
+            return row;
+          });
+        };
+      }
       return out;
     },
     /**
