@@ -241,7 +241,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
         const target = (t: Record<string, unknown>) => ({ last_seq: 0, snapshot: 0, attempts: 0, next_at: 0, dead: 0, last_error: null, delivered_at: now - 30_000, pending: 0, oldest_at: null, ...t });
         return json({
           ok: true,
-          tables: [{ name: "auth:member", source: "auth" }, { name: "fxRates", source: "global:main" }],
+          tables: [{ name: "auth:member", source: "auth" }, { name: "fxRates", source: "global:main" }, ...(state.authShards ? [{ name: "fx:rates", source: "fx:3" }] : [])],
           sources: {
             auth: {
               enabled: true,
@@ -257,6 +257,8 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
               ? {
                   "auth:1": { ok: false, error: "Auth shard 1 did not answer in time" },
                   "auth:3": { enabled: true, journal: 0, convert: null, targets: [target({ target: "org:t3", last_seq: 9 })], next: null, outbox: { seq: 9, depth: 0, parked: 0, oldestAt: null }, maxAttempts: 10 },
+                  // A source that only looks like a family member: its name is its own.
+                  "fx:3": { enabled: true, journal: 0, convert: null, targets: [target({ target: "org:fx", last_seq: 4 })], next: null, outbox: { seq: 4, depth: 0, parked: 0, oldestAt: null }, maxAttempts: 10 },
                 }
               : {}),
             "global:main": { enabled: true, journal: 0, seq: 77, targets: [target({ target: "org:beta", kind: "org", last_seq: 70, scan_seq: 70, attempts: 2, pending: 7, oldest_at: now - 90_000, last_error: "timeout" })], next: now + 5000, outbox: { seq: 77, depth: 7, parked: 0, oldestAt: now - 90_000 }, maxAttempts: 10 },

@@ -85,7 +85,7 @@ function shapeOf(t: ReplicaFieldType): Shape {
 /** The manifest entry of a replica table (document shape, indexes, `replica`). */
 export function replicaTableManifest(spec: ReplicaTableSpec): TableManifest {
   if (!TABLE_NAME.test(spec.name)) throw new Error(`Replica table ${JSON.stringify(spec.name)}: use <source>:<table> ([a-z][A-Za-z0-9_]*:[A-Za-z][A-Za-z0-9_]*)`);
-  if (!/^[a-z][A-Za-z0-9_]*$/.test(spec.source)) throw new Error(`Replica table ${spec.name}: invalid source ${JSON.stringify(spec.source)} ([a-z][A-Za-z0-9_]*)`);
+  checkSourceName(spec.source, `Replica table ${spec.name}`);
   const fields: Record<string, FieldShape> = { id: { shape: { kind: spec.idType === "number" ? "number" : "string" }, optional: false } };
   for (const f of spec.fields) {
     if (!FIELD_NAME.test(f.name) || f.name === "id") throw new Error(`Replica table ${spec.name}: invalid field name ${JSON.stringify(f.name)}`);
@@ -128,16 +128,36 @@ export const MAX_AUTH_SHARDS = 64;
 const FAMILY_SUFFIX = /^(?:[1-9]|[1-5][0-9]|6[0-3])$/;
 /**
  * Whether a delivery from `actual` feeds a replica table declaring `declared` (#217 c5b2, D-95): the source itself, or
- * one of its family `<declared>:<k>`, k a canonical integer from 1 to 63 (one per Auth shard k > 0, D-c15). The applier's
- * state stays per actual source. `.replicated()` tables (`global:main`) are matched exactly, elsewhere.
+ * for `auth` one of its family `auth:<k>`, k a canonical integer from 1 to 63 (one per Auth shard k > 0, D-c15); no
+ * other source has a family. The applier's state stays per actual source. `.replicated()` tables (`global:main`) are
+ * matched exactly, elsewhere.
  */
 export function sourceMatches(declared: string, actual: string): boolean {
-  return actual === declared || (actual.startsWith(`${declared}:`) && FAMILY_SUFFIX.test(actual.slice(declared.length + 1)));
+  return actual === declared || (declared === "auth" && actual.startsWith("auth:") && FAMILY_SUFFIX.test(actual.slice(5)));
 }
 
-/** SQL true for the sources `sourceMatches(declared, ·)` accepts (`declared` is a replica table's: `[a-z][A-Za-z0-9_]*`). */
-export const sourceFamilySql = (declared: string): string =>
-  `("source" = '${declared}' OR "source" GLOB '${declared}:[1-9]' OR "source" GLOB '${declared}:[1-5][0-9]' OR "source" GLOB '${declared}:6[0-3]')`;
+/** A replica table's declared source: a plain name, the one rule the manifest and `sourceFamilySql` check. */
+const SOURCE_NAME = /^[a-z][A-Za-z0-9_]*$/;
+function checkSourceName(source: string, what: string): void {
+  if (!SOURCE_NAME.test(source)) throw new Error(`${what}: invalid source ${JSON.stringify(source)} ([a-z][A-Za-z0-9_]*)`);
+}
+
+/** Auth shard k's replication source name: `auth` for shard 0, `auth:<k>` for 0 < k < `MAX_AUTH_SHARDS`; throws outside. */
+export function authReplicaSource(k: number): string {
+  if (!Number.isInteger(k) || k < 0 || k >= MAX_AUTH_SHARDS) throw new Error(`Auth shard ${k} is outside 0..${MAX_AUTH_SHARDS - 1}: it has no replication source name (D-c15)`);
+  return k === 0 ? "auth" : `auth:${k}`;
+}
+
+/**
+ * SQL true for the sources `sourceMatches(declared, ·)` accepts. Text, not bound parameters: the migration plan that
+ * uses it is a list of SQL statements (`MigrationStep.sql`), run and shown as text. So `declared` is checked here, a
+ * plain name or a throw: no quote, and no GLOB metacharacter (`*`, `?`, `[`) to widen the pattern.
+ */
+export function sourceFamilySql(declared: string): string {
+  checkSourceName(declared, "sourceFamilySql");
+  if (declared !== "auth") return `("source" = '${declared}')`;
+  return `("source" = '${declared}' OR "source" GLOB '${declared}:[1-9]' OR "source" GLOB '${declared}:[1-5][0-9]' OR "source" GLOB '${declared}:6[0-3]')`;
+}
 
 /** Replica tables of `source`'s family in a manifest (and, for `global:main`, its `.replicated()` tables). */
 export function replicaTablesOf(m: Pick<SchemaManifest, "tables">, source?: string): string[] {
@@ -334,7 +354,8 @@ export type ReplicaApplyResult = { seq: number; applied: number; skipped: number
 
 /**
  * The pull row's source key (`global:main#pull`): its `snapshot` column holds `{ tl, g, at }` as JSON, written in the
- * same transaction as the mark. `readReplicaStatus` reads only the source's own row, so `replicaStatus` is unchanged.
+ * same transaction as the mark. `readReplicaStatus` reads the source's own row (with `auth`'s family), never this one, so
+ * `replicaStatus` is unchanged.
  */
 export const pullSourceOf = (source: string): string => `${source}#pull`;
 

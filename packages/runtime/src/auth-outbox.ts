@@ -10,7 +10,7 @@
 // `journalGraceMs` therefore belongs to a change whose hook never ran (crash, or a plugin writing around the hooks),
 // and the alarm turns it into an outbox row carrying the user's *current* state (delete: just the id).
 
-import { flattenFunctions, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { authReplicaSource, flattenFunctions, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { authReplicaReader, replicaTablesOfSpec, type AuthReplicaSpec } from "./auth-replicas.ts";
 import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
@@ -263,11 +263,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   };
 
   const reader = opts.replicate ? authReplicaReader(opts.replicate, (sql) => owners.get(sql)?.[APP_SYNC]?.()) : null;
-  /** §6.5 (#217 c5b2): shard 0 keeps the source name `auth`; Auth shard k > 0 sends as `auth:<k>`. */
-  const sourceOf = (sql: SqlStorage): string => {
-    const k = owners.get(sql)?.[APP_SYNC]?.()?.self ?? 0;
-    return k > 0 ? `auth:${k}` : "auth";
-  };
+  /** §6.5 (#217 c5b2): shard 0 keeps the source name `auth`; Auth shard k > 0 sends as `auth:<k>`; k outside 0..63 throws. */
+  const sourceOf = (sql: SqlStorage): string => authReplicaSource(owners.get(sql)?.[APP_SYNC]?.()?.self ?? 0);
   const META = "_ember_replication_meta";
   const ensureMeta = (sql: SqlStorage) => {
     if (metaReady.has(sql)) return;

@@ -44,8 +44,10 @@ interface ReplicasBody {
   sources: Record<string, SourceStatus | { ok: false; error: string }>;
 }
 
-/** The declared source of an actual one: Auth shard k > 0 sends as `auth:<k>` (k in 1..63), its tables say `auth`. */
-const declared = (name: string) => name.replace(/:(?:[1-9]|[1-5][0-9]|6[0-3])$/, "");
+/** Auth shard k > 0's source name, `auth:<k>` (k in 1..63, the server's family rule); its tables say `auth`. */
+const AUTH_SHARD = /^auth:(?:[1-9]|[1-5][0-9]|6[0-3])$/;
+/** The declared source of an actual one: `auth` for an Auth shard's, any other name as is (`fx:3` stays `fx:3`). */
+const declared = (name: string) => (AUTH_SHARD.test(name) ? "auth" : name);
 
 /** Targets the runtime lists per source (parked and retrying first). */
 const TARGETS_LISTED = 100;
@@ -168,7 +170,7 @@ function SourcePanel({ name, src: given, tables, filter, canResync, onResync }: 
       id={`source-${name}`}
       title={
         <>
-          Source <Mono>{name}</Mono> <span className="muted small">{SOURCE_LABEL[name] ?? (declared(name) === "auth" ? `Auth shard ${name.slice(5)} (organizations)` : "")}</span>
+          Source <Mono>{name}</Mono> <span className="muted small">{SOURCE_LABEL[name] ?? (AUTH_SHARD.test(name) ? `Auth shard ${name.slice(5)} (organizations)` : "")}</span>
         </>
       }
       actions={tables.length ? <span className="muted small">tables: {tables.join(", ")}</span> : undefined}

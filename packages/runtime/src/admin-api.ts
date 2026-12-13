@@ -1773,6 +1773,11 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
   // N Auth shards (#217 c5b2, D-95): `auth` is a family, a target reached at its home, `all` at each (`auth`, `auth:<k>`).
   const family = (name: string) => (name === "auth" ? deps.config.auth?.appSync?.replicas : undefined);
   const pick = (name: string | null): string[] | null => (name === null ? Object.keys(sources) : Object.hasOwn(sources, name) ? [name] : null);
+  // One answer per source name: a configured source named like an Auth shard's (`auth:1`) is refused, never overwritten.
+  const put = (into: Record<string, unknown>, k: string, v: unknown) => {
+    if (Object.hasOwn(into, k)) throw new Error(`replication source ${k} answered twice: a configured source is named like an Auth shard's (auth:<k>)`);
+    into[k] = v;
+  };
   try {
     if (url.pathname === "/api/_ember/replicas") {
       if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
@@ -1783,8 +1788,9 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
       const out: Record<string, unknown> = {};
       for (const n of names) {
         const f = family(n);
-        if (f && shard === undefined) Object.assign(out, await f.statusAll(deps.env));
-        else out[n] = await (f ? f.at(deps.env, shard!) : sources[n]!(deps.env)).replicaStatus(shard);
+        if (f && shard === undefined) for (const [k, v] of Object.entries(await f.statusAll(deps.env))) put(out, k, v);
+        else if (f && shard !== undefined) put(out, n, await f.at(deps.env, shard).replicaStatus(shard));
+        else put(out, n, await sources[n]!(deps.env).replicaStatus(shard));
       }
       const replicated = replicatedTablesOf(deps.config.schema.manifest).map((name) => ({ name, source: REPLICATED_SOURCE }));
       return deps.json({ ok: true, tables: [...(deps.config.replicas?.tables ?? []).map((t) => ({ name: t.name, source: t.source })), ...replicated], sources: out });
@@ -1799,8 +1805,9 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
     const results: Record<string, unknown> = {};
     for (const n of names) {
       const f = family(n);
-      if (f && shard === null) Object.assign(results, await f.resyncAll(deps.env));
-      else results[n] = await (f && shard !== null ? f.at(deps.env, shard) : sources[n]!(deps.env)).replicaResync(shard);
+      if (f && shard === null) for (const [k, v] of Object.entries(await f.resyncAll(deps.env))) put(results, k, v);
+      else if (f && shard !== null) put(results, n, await f.at(deps.env, shard).replicaResync(shard));
+      else put(results, n, await sources[n]!(deps.env).replicaResync(shard));
     }
     return deps.json({ ok: true, value: results });
   } catch (e) {

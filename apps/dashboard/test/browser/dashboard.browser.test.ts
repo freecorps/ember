@@ -1216,6 +1216,14 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
       await page.getByRole("dialog").getByRole("button", { name: "Resync", exact: true }).click();
       await page.getByText("Resync of org:t3 queued").waitFor();
       expect(prod.posts.at(-1)).toEqual({ path: "replicas/resync", body: { shard: "org:t3", source: "auth" } });
+      // `fx:3` is not an Auth shard: its own tables, no Auth label, its resync sent under its own name.
+      const fx = page.locator('section[aria-labelledby="source-fx:3"]');
+      expect(await fx.textContent()).toContain("tables: fx:rates");
+      expect(await fx.textContent()).not.toContain("Auth shard");
+      await page.getByRole("table", { name: "Targets of fx:3" }).getByRole("button", { name: "Resync org:fx" }).click();
+      await page.getByRole("dialog").getByRole("button", { name: "Resync", exact: true }).click();
+      await page.getByText("Resync of org:fx queued").waitFor();
+      expect(prod.posts.at(-1)).toEqual({ path: "replicas/resync", body: { shard: "org:fx", source: "fx:3" } });
       expect(problems).toEqual([]);
       await close();
     } finally {

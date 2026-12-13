@@ -8,6 +8,7 @@ import {
   internalMutationGeneric,
   makeId,
   MAX_AUTH_SHARDS,
+  authReplicaSource,
   queryGeneric,
   replicaApplyFunction,
   REPLICATED_SOURCE,
@@ -227,6 +228,24 @@ describe("the source family (auth, auth:<k>)", () => {
     const next = setup(changed, driver);
     expect(next.apply({ source: "auth:3", prev: 1, rows: [up(2, "m1", { userId: "u1", role: "member", createdAt: 5, required: "x" })] }).value).toMatchObject({ resync: true });
     expect(driver.db.prepare(`SELECT "source" FROM "_ember_replicas" ORDER BY 1`).all().map((r) => (r as { source: string }).source)).toEqual(["auth:64", "authx", REPLICATED_SOURCE]);
+  });
+
+  test("the SQL form takes a plain name only: a quote or a GLOB metacharacter throws, never reaches the statement", () => {
+    for (const source of ["auth'", "x') OR 1=1 --", "a*", "a?", "a[1]", "auth:3", "Auth", ""]) expect(() => sourceFamilySql(source), source).toThrow(`sourceFamilySql: invalid source ${JSON.stringify(source)}`);
+    expect(sourceFamilySql("auth")).toContain(`"source" = 'auth'`);
+  });
+
+  test("an Auth shard's source name: auth, auth:<k> for k in 1..63, a throw outside (never a name the applier refuses)", () => {
+    expect([0, 1, 9, 63].map(authReplicaSource)).toEqual(["auth", "auth:1", "auth:9", "auth:63"]);
+    for (let k = 0; k < MAX_AUTH_SHARDS; k++) expect(sourceMatches("auth", authReplicaSource(k))).toBe(true);
+    for (const k of [MAX_AUTH_SHARDS, 100, -1, 1.5, Number.NaN]) expect(() => authReplicaSource(k), String(k)).toThrow(`Auth shard ${k} is outside 0..63`);
+  });
+
+  test("only auth has a family: another declared source matches itself alone, in JS and in SQL", () => {
+    const { driver } = setup();
+    expect(["fx", "fx:1", "fx:3", "fx:63"].filter((a) => sourceMatches("fx", a))).toEqual(["fx"]);
+    const ok = driver.db.prepare(`SELECT "source" FROM (SELECT value AS "source" FROM json_each(?)) WHERE ${sourceFamilySql("fx")}`).all(JSON.stringify(["fx", "fx:1", "fx:63", "auth:1"])).map((r) => (r as { source: string }).source);
+    expect(ok).toEqual(["fx"]);
   });
 
   test("a replica table's declared source is a plain name: the family suffix is the runtime's, never declared", () => {

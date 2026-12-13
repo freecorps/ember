@@ -21,9 +21,9 @@ const single = () => {
   throw new Error("the single `auth` source is never used with a family");
 };
 
-async function admin(method: "GET" | "POST", path: string, body?: unknown) {
+async function admin(method: "GET" | "POST", path: string, body?: unknown, sources: Record<string, () => ReplicationSourceRpc> = { auth: single }, replicas: typeof family | null = family) {
   const deps = {
-    config: { ...config, replicas: { tables: [], sources: { auth: single } }, auth: { verify: () => null, appSync: { shards: 4, replicas: family } } },
+    config: { ...config, replicas: { tables: [], sources }, auth: { verify: () => null, ...(replicas ? { appSync: { shards: 4, replicas } } : {}) } },
     env: {},
     json: (b: unknown, status = 200) => Response.json(b, { status }),
     error: (status: number, code: string, message: string) => Response.json({ ok: false, error: { code, message } }, { status }),
@@ -50,5 +50,23 @@ describe("admin replicas at N Auth shards (#217 c5b2, D-95)", () => {
       value: { auth: { ok: true, targets: 2 }, "auth:1": { ok: false, error: "Auth shard 1 did not answer in time" }, "auth:2": { ok: true, targets: 0 }, "auth:3": { ok: true, targets: 1 } },
     });
     expect(at).toEqual(["resync auth:3 org:x3", "resyncAll"]);
+  });
+
+  it("N = 1 (no family in the auth hook): `auth` is its single source, for status and resync", async () => {
+    at.length = 0;
+    const one = { auth: () => member("one") };
+    expect((await admin("GET", "replicas", undefined, one, null)).sources).toEqual({ auth: { enabled: true, of: "one" } });
+    expect(await admin("POST", "replicas/resync", { all: true }, one, null)).toEqual({ ok: true, value: { auth: { ok: true, targets: 1 } } });
+    expect(await admin("POST", "replicas/resync", { shard: "org:x3" }, one, null)).toEqual({ ok: true, value: { auth: { ok: true, targets: 1 } } });
+    expect(at).toEqual(["status one *", "resync one null", "resync one org:x3"]);
+  });
+
+  it("a configured source named like an Auth shard's is refused, never overwritten by the family's answer (or overwriting it)", async () => {
+    for (const sources of [{ auth: single, "auth:2": () => member("own") }, { "auth:2": () => member("own"), auth: single }]) {
+      const status = await admin("GET", "replicas", undefined, sources);
+      expect(status).toEqual({ ok: false, error: { code: "ReplicationError", message: "replication source auth:2 answered twice: a configured source is named like an Auth shard's (auth:<k>)" } });
+      const resync = await admin("POST", "replicas/resync", { all: true }, sources);
+      expect(resync).toEqual({ ok: false, error: { code: "ReplicationError", message: "replication source auth:2 answered twice: a configured source is named like an Auth shard's (auth:<k>)" } });
+    }
   });
 });
