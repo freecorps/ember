@@ -14,6 +14,8 @@
  * - what stays served answers as at N = 1, a true N = 1 (`plain`: no layout, no router): a start for an organization
  *   with no provider, another organization's provider for a mismatched email, `/sso/providers` and the register's
  *   `providersLimit` count (D-97's two scatters);
+ * - #402 (D-99): a start by domain alone runs on D(`ssoDomain:` + domain), not O; its new user claims its email in the
+ *   directory there, and a second sign-up with that email on another shard is refused as at N = 1;
  * - #402 (D-99): the start's scan of every provider (an email whose domain has no exact provider: sso's subdomain
  *   match) is answered from the SSO domain index as at N = 1; the verified-domain paging outside a social callback is
  *   still refused (`AuthNotRoutable`). `shard-sso-domains.test.ts` holds the index's own matrix.
@@ -173,6 +175,43 @@ describe("SSO tenants homed by email at N = 4 (§6.6, #217 c5b3)", () => {
     expect(memberOn(c, O, u!.id)).toEqual([{ organizationId: org, role: "member" }]);
     expect(c.shards[D]!.store.peek(`SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, u!.id)).toEqual([{ shard: O, live: 1 }]);
     expect(c.inTx).toEqual([]);
+  });
+
+  it("#402: a start by domain alone runs on D(ssoDomain:domain), not O; its new user claims its email there, and a sign-up with that email on another shard is refused as at N = 1", async () => {
+    const answers: unknown[] = [];
+    for (const n of [1, N]) {
+      const { c } = await world(n);
+      const b = new Browser(c);
+      const start = b.request("/sign-in/sso", { body: { domain: DOMAIN, callbackURL: "/home" } });
+      // The Worker's route: the domain's own shard, S (no directory entry redirects it to O); O away from it.
+      const S = n === 1 ? 0 : await routed(start, "/sign-in/sso");
+      const O = n === 1 ? 0 : (S + 1) % N;
+      await tenant(c, O);
+      // An email whose directory shard is neither S nor O, and a third shard for the second sign-up.
+      const D = n === 1 ? 0 : [0, 1, 2, 3].find((k) => k !== S && k !== O)!;
+      const email = n === 1 ? `domain-only@${DOMAIN}` : await emailAt(c, D, "domain-only");
+      const X = n === 1 ? 0 : [0, 1, 2, 3].find((k) => k !== S && k !== D)!;
+      const s = await b.send(S, start);
+      expect(s.status, s.text).toBe(200);
+      const done = await b.send(S, b.request(`/sso/saml2/sp/acs/${PROVIDER}`, { form: await (await saml()).response(email) }));
+      expect(done.status, done.text).toBe(302);
+      const [u] = userOn(c, S, email);
+      expect(u, "the user on the start's shard").toBeDefined();
+      if (n === N) {
+        expect(shardOf(u!.id, N)).toBe(S);
+        // The email's entry on D(email): homed on S, owned by the user (pending until its confirm arrives).
+        expect(c.shards[D]!.store.peek(`SELECT "home", "owner" FROM "_ember_auth_dir" WHERE "kind" = 'email' AND "key" = ?`, email)).toEqual([{ home: S, owner: u!.id }]);
+      }
+      const again = new Browser(c);
+      const r = await again.send(X, again.request("/sign-up/email", { body: { email, password: PASSWORD, name: "Again" } }));
+      if (n === N) {
+        await c.alarms({ rounds: 2, all: true });
+        expect(c.shards[D]!.store.peek(`SELECT "home", "state", "owner" FROM "_ember_auth_dir" WHERE "kind" = 'email' AND "key" = ?`, email)).toEqual([{ home: S, state: 2, owner: u!.id }]);
+      }
+      answers.push([s.status, done.status, r.status, r.json?.code, c.shards.flatMap((sh) => userOn(c, sh.self, email)).length]);
+    }
+    expect(answers[1]).toEqual(answers[0]);
+    expect(answers[0]).toEqual([200, 302, 422, "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL", 1]);
   });
 
   it("SP-initiated, an existing user homed on H ≠ D(email): the start goes to D(email), whose owner is H; served on H, the account linked there", async () => {
