@@ -4,7 +4,8 @@
  * the answer is whole or thrown: a shard that fails before or after it rotated, or that does not confirm an emergency,
  * fails the call (`AuthRemoteUnavailable`, naming it, with the other shards' lines), never a partial answer read as done.
  * A re-run with the same rotation id replays the shards that rotated and rotates the one that did not: one key per shard
- * per id. c6a's refusal (`AuthNotRoutable`) is gone. Failures come from `SHARDS_ROTATE`/`SHARDS_DOWN` (test/worker.ts).
+ * per id. c6a's refusal (`AuthNotRoutable`) is gone. An emergency needs `shards: true` (M-2 on #419): without it nothing
+ * is asked of any shard. A failed emergency's lines carry each answering shard's public keys (M-1). Failures come from `SHARDS_ROTATE`/`SHARDS_DOWN` (test/worker.ts).
  */
 import { env } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
@@ -14,7 +15,7 @@ import type { RotatedShard } from "../src/shards/keys.ts";
 import { authStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { rnd } from "./helpers.ts";
-import { shardsAuth, shardsLazy, SHARDS_DOWN, SHARDS_ROTATE } from "./worker.ts";
+import { shardsAuth, shardsLazy, SHARDS_DOWN, SHARDS_ROTATE, SHARDS_RPCS } from "./worker.ts";
 
 const N = 4;
 const e = env as never;
@@ -108,7 +109,7 @@ describe("key operations at N = 4 (§7.3)", () => {
   it("an emergency: every shard confirms it, the deleted kids their union, none left; one shard that ran a plain rotation fails it (full and lazy)", async () => {
     for (const [, auth] of ENTRY) {
       const before = await kidsOf();
-      const r = (await auth.rotateKeys(e, { emergency: true })) as RotatedKeys;
+      const r = (await auth.rotateKeys(e, { emergency: true, shards: true })) as RotatedKeys;
       expect(r).toMatchObject({ emergency: true, embeddedJwksStale: true });
       expect(linesOf(r)).toEqual([0, 1, 2, 3]);
       expect([...r.deletedKids!].sort()).toEqual(before.flat().sort());
@@ -120,13 +121,54 @@ describe("key operations at N = 4 (§7.3)", () => {
     }
     SHARDS_ROTATE.set(3, "unconfirmed");
     for (const [, auth] of ENTRY) {
-      const err = await auth.rotateKeys(e, { emergency: true }).catch((x: unknown) => x);
+      const err = await auth.rotateKeys(e, { emergency: true, shards: true }).catch((x: unknown) => x);
       expect(err).toMatchObject({ code: "AuthRemoteUnavailable", missingShards: [{ shard: 3, error: "Auth shard 3 did not confirm the emergency (an older @freecorps/ember-auth)" }] });
-      expect((err as { shards: RotatedShard[] }).shards.map((s) => [s.shard, Array.isArray(s.deletedKids)])).toEqual([
-        [0, true],
-        [1, true],
-        [2, true],
+      // The three that confirmed it, and shard 3's line from the static set (M-1 on #419), never its own answer.
+      expect((err as { shards: RotatedShard[] }).shards.map((s) => [s.shard, Array.isArray(s.deletedKids), s.static === true])).toEqual([
+        [0, true, false],
+        [1, true, false],
+        [2, true, false],
+        [3, false, true],
       ]);
+    }
+  });
+
+  it("an emergency without `shards: true` (an older CLI through the runtime) is refused before any shard is asked: nothing changes (M-2 on #419)", async () => {
+    for (const [, auth] of ENTRY) {
+      const before = await kidsOf();
+      SHARDS_RPCS.length = 0;
+      const err = await auth.rotateKeys(e, { emergency: true }).catch((x: unknown) => x);
+      expect(err).toMatchObject({ code: "cli_outdated" });
+      expect((err as Error).message).toMatch(/^AuthCliOutdated: /);
+      expect(SHARDS_RPCS.filter(([, m]) => m.startsWith("rotateJwks"))).toEqual([]);
+      expect(await kidsOf()).toEqual(before);
+      // The plain rotation needs no opt-in.
+      expect(linesOf((await auth.rotateKeys(e)) as RotatedKeys)).toEqual([0, 1, 2, 3]);
+    }
+  });
+
+  it("a failed emergency's lines carry each answering shard's keys, now, and the missing shard's line is marked static (M-1 on #419)", async () => {
+    for (const [, auth] of ENTRY) {
+      const before = await kidsOf();
+      SHARDS_ROTATE.set(1, "before");
+      const err = await auth.rotateKeys(e, { emergency: true, shards: true }).catch((x: unknown) => x);
+      SHARDS_ROTATE.clear();
+      expect(err).toMatchObject({ code: "AuthRemoteUnavailable", missingShards: [{ shard: 1 }] });
+      const now = await kidsOf();
+      const lines = (err as { shards: RotatedShard[] }).shards;
+      expect(lines.map((l) => l.shard)).toEqual([0, 1, 2, 3]);
+      for (const l of lines) {
+        if (l.shard === 1) {
+          // AUTH_SHARDS' test env has no EMBER_AUTH_JWKS: the static line is empty (test/node/shards-keys.test.ts fills one).
+          expect(l).toEqual({ shard: 1, wrappedUnder: null, kids: [], keys: [], static: true });
+          expect(now[1]).toEqual(before[1]);
+          continue;
+        }
+        expect(l.static).toBeUndefined();
+        expect(l.keys!.map((k) => k.kid)).toEqual(now[l.shard]);
+        expect([...l.deletedKids!].sort()).toEqual([...before[l.shard]!].sort());
+        for (const k of l.keys!) expect(Object.keys(k).some((f) => ["d", "p", "q", "dp", "dq", "qi"].includes(f))).toBe(false);
+      }
     }
   });
 });

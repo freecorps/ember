@@ -16,10 +16,38 @@ export const ROTATE_CALL_MS = 10_000;
 type Layout = { n: number; deadline?: (of: AuthDeadline) => Promise<unknown> | undefined };
 
 /**
+ * M-2 on #419: at N > 1 an emergency rotation needs the caller's opt-in (`shards: true`), which only a caller that reads
+ * a partial failure's lines sends (`ember keys rotate` at level 38). Without it the call is refused before any shard is
+ * asked: an older CLI would read a partial emergency's failure as "run --resume", which would publish the keys of a
+ * shard that never rotated. `code` `cli_outdated` (the runtime's 400, which an older CLI reads as "nothing changed").
+ */
+export function needsShardsOptIn(): Error {
+  return Object.assign(
+    new Error("AuthCliOutdated: at N Auth shards an emergency rotation must be asked with { shards: true } by a caller that handles a shard that did not rotate (update @freecorps/ember-cli); nothing was changed"),
+    { code: "cli_outdated" },
+  );
+}
+
+/**
  * One shard's line (§15 row 12): its generation, its published `kids` (newest first with `order`, as its set said),
  * and an emergency's deleted kids and new grant key.
  */
-export type RotatedShard = { shard: number; wrappedUnder: number | null; kids: string[]; order?: "newest-first"; replayed?: true; deletedKids?: string[]; grantKid?: string };
+export type RotatedShard = {
+  shard: number;
+  wrappedUnder: number | null;
+  kids: string[];
+  order?: "newest-first";
+  replayed?: true;
+  deletedKids?: string[];
+  grantKid?: string;
+  /**
+   * A failed emergency only (M-1 on #419): the shard's public keys, so the CLI can rewrite `EMBER_AUTH_JWKS` without the
+   * deleted ones while a shard is missing. `static: true`: a missing shard's line, its keys those of the Worker's own
+   * static set (already published), never confirmed live.
+   */
+  keys?: Array<Record<string, unknown>>;
+  static?: true;
+};
 
 type Missing = Array<{ shard: number; error: string }>;
 
@@ -67,7 +95,11 @@ const unavailable = (what: string, missing: Missing, extra: object) =>
  * confirmed it (`deletedKids` their union). Otherwise `AuthRemoteUnavailable`, whose `shards` say what the answering
  * ones did: an emergency re-run rotates them again, an accepted cost in an incident.
  */
-export async function tierRotate(layout: Layout, rotate: (k: number) => Promise<RotatedJwks>, o: { emergency: boolean; shardOfKid: (kid: unknown) => number }): Promise<RotatedKeys> {
+export async function tierRotate(
+  layout: Layout,
+  rotate: (k: number) => Promise<RotatedJwks>,
+  o: { emergency: boolean; shardOfKid: (kid: unknown) => number; staticJwks?: () => { keys?: unknown } | null },
+): Promise<RotatedKeys> {
   const what = o.emergency ? "the emergency key rotation" : "the key rotation";
   const { got, missing } = await onEveryShard(
     layout,
@@ -76,15 +108,37 @@ export async function tierRotate(layout: Layout, rotate: (k: number) => Promise<
     ROTATE_CALL_MS,
   );
   const shards = got.map((g) => lineOf(g.shard, g.value));
-  if (missing.length) throw unavailable(what, missing, { shards });
+  if (missing.length) throw unavailable(what, missing, { shards: o.emergency ? emergencyLines(got, missing, o) : shards });
   const gens = shards.map((s) => s.wrappedUnder);
   return {
     keys: got.flatMap((g) => g.value.keys as Array<Record<string, unknown>>),
-    ...(gens.every((g) => g !== null) ? { wrappedUnder: Math.min(...(gens as number[])) } : {}),
+    ...(shards.length > 0 && gens.every((g) => g !== null) ? { wrappedUnder: Math.min(...(gens as number[])) } : {}),
     ...(shards.every((s) => s.replayed) ? { replayed: true as const } : {}),
     ...(o.emergency ? { emergency: true as const, deletedKids: shards.flatMap((s) => s.deletedKids ?? []), embeddedJwksStale: true as const } : {}),
     shards,
   };
+}
+
+/**
+ * A failed emergency's lines (M-1 on #419): each answering shard's with its public keys, and each missing shard's from
+ * the Worker's static set (`EMBER_AUTH_JWKS`, its keys by their kid's shard), marked `static`. The CLI rewrites
+ * `EMBER_AUTH_JWKS` from them without the deleted keys, so the leaked ones stop being trusted while a shard is down, and
+ * the missing shards' published keys stay in it (a cold isolate keeps verifying their tokens without an Auth RPC).
+ */
+function emergencyLines(got: Array<{ shard: number; value: RotatedJwks }>, missing: Missing, o: { shardOfKid: (kid: unknown) => number; staticJwks?: () => { keys?: unknown } | null }): RotatedShard[] {
+  let known: Array<Record<string, unknown>> = [];
+  try {
+    const set = o.staticJwks?.();
+    if (Array.isArray(set?.keys)) known = set.keys as Array<Record<string, unknown>>;
+  } catch {
+    // An unreadable static set: the missing shards' lines are empty (their keys fetched by kid), never a failed answer.
+  }
+  const lines: RotatedShard[] = got.map((g) => ({ ...lineOf(g.shard, g.value), keys: g.value.keys as Array<Record<string, unknown>> }));
+  for (const m of missing) {
+    const keys = known.filter((k) => o.shardOfKid(k.kid) === m.shard);
+    lines.push({ shard: m.shard, wrappedUnder: null, kids: keys.map((k) => String(k.kid)), keys, static: true });
+  }
+  return lines.sort((a, b) => a.shard - b.shard);
 }
 
 /**

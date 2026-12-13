@@ -6,7 +6,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OrderedJwks, RotatedJwks } from "../../src/refresh/keys.ts";
-import { ROTATE_CALL_MS, tierJwks, tierRotate } from "../../src/shards/keys.ts";
+import { ROTATE_CALL_MS, tierJwks, tierRotate, type RotatedShard } from "../../src/shards/keys.ts";
 
 const N = 4;
 /** Kids name their shard as tagged ids do (§7.1); here the shard is the kid's second character. */
@@ -58,6 +58,16 @@ describe("tierRotate (§7.3)", () => {
   it("a shard that answers another shard's keys is misrouted: missing, never merged", async () => {
     const err = await tierRotate(layout, async (k) => rotated(k === 1 ? 3 : k), { emergency: false, shardOfKid }).catch((e: unknown) => e);
     expect(err).toMatchObject({ code: "AuthRemoteUnavailable", missingShards: [{ shard: 1, error: "AuthMisrouted: Auth shard 1 answered key k3-1 of shard 3" }] });
+    // Its own live key first, one foreign kid later in the set: every key is checked, not the first (m-2 on #419).
+    const late = await tierRotate(layout, async (k) => rotated(k, k === 2 ? { keys: [key(2, 1), key(2, 0), key(0, 7)] } : {}), { emergency: false, shardOfKid }).catch((e: unknown) => e);
+    expect(late).toMatchObject({ code: "AuthRemoteUnavailable", missingShards: [{ shard: 2, error: "AuthMisrouted: Auth shard 2 answered key k0-7 of shard 0" }] });
+  });
+
+  it("no shard at all (N = 0): no generation, never Infinity (Mira 4905686081)", async () => {
+    const r = await tierRotate({ n: 0 }, async (k) => rotated(k), { emergency: false, shardOfKid });
+    expect(r.wrappedUnder).toBeUndefined();
+    expect("wrappedUnder" in r).toBe(false);
+    expect(r.shards).toEqual([]);
   });
 
   it("a shard that hangs is missing once the bound passes: the test's deadline, or 10 s", async () => {
@@ -86,8 +96,48 @@ describe("tierRotate (§7.3)", () => {
     // Shard 3 ran a plain rotation (an older auth package ignores the option): the emergency is not confirmed.
     const err = await tierRotate(layout, async (k) => (k === 3 ? rotated(k) : emergency(k)), { emergency: true, shardOfKid }).catch((e: unknown) => e);
     expect(err).toMatchObject({ code: "AuthRemoteUnavailable", missingShards: [{ shard: 3, error: "Auth shard 3 did not confirm the emergency (an older @freecorps/ember-auth)" }] });
-    expect((err as { shards: Array<{ shard: number; deletedKids: string[] }> }).shards.map((s) => [s.shard, s.deletedKids])).toEqual([0, 1, 2].map((k) => [k, [`k${k}-0`, `k${k}-9`]]));
+    // The three that confirmed, with what they deleted; shard 3's line is the static set's (none here), never its answer.
+    expect((err as { shards: RotatedShard[] }).shards.map((s) => [s.shard, s.deletedKids, s.static])).toEqual([...[0, 1, 2].map((k) => [k, [`k${k}-0`, `k${k}-9`], undefined]), [3, undefined, true]]);
     expect((err as Error).message).toMatch(/^AuthRemoteUnavailable: the emergency key rotation needs every Auth shard/);
+    // `emergency: true` without a `deletedKids` array confirms nothing either (m-2 on #419).
+    const noKids = await tierRotate(
+      layout,
+      async (k) => {
+        if (k !== 1) return emergency(k);
+        const { deletedKids: _none, ...rest } = emergency(k);
+        return rest;
+      },
+      { emergency: true, shardOfKid },
+    ).catch((e: unknown) => e);
+    expect(noKids).toMatchObject({ code: "AuthRemoteUnavailable", missingShards: [{ shard: 1, error: "Auth shard 1 did not confirm the emergency (an older @freecorps/ember-auth)" }] });
+  });
+
+  it("a failed emergency's lines (M-1 on #419): each answering shard's public keys; a missing shard's from the static set, marked static", async () => {
+    const emergency = (k: number): RotatedJwks => ({ keys: [key(k, 5)], order: "newest-first", wrappedUnder: 2, emergency: true, deletedKids: [`k${k}-0`, `k${k}-1`] });
+    // The Worker's static set: every shard's two keys, shard 2's among them.
+    const staticSet = { keys: [0, 1, 2, 3].flatMap((k) => [key(k, 1), key(k, 0)]) };
+    const err = await tierRotate(layout, async (k) => (k === 2 ? Promise.reject(new Error("down")) : emergency(k)), { emergency: true, shardOfKid, staticJwks: () => staticSet }).catch((e: unknown) => e);
+    const lines = (err as { shards: RotatedShard[] }).shards;
+    expect(lines.map((l) => [l.shard, l.static === true, l.kids, (l.keys ?? []).map((x) => x.kid)])).toEqual([
+      [0, false, ["k0-5"], ["k0-5"]],
+      [1, false, ["k1-5"], ["k1-5"]],
+      [2, true, ["k2-1", "k2-0"], ["k2-1", "k2-0"]],
+      [3, false, ["k3-5"], ["k3-5"]],
+    ]);
+    expect(lines[2]).toMatchObject({ wrappedUnder: null });
+    expect(lines[2]!.deletedKids).toBeUndefined();
+    // No static set, or one that cannot be read: the missing shard's line is empty, the failure the same.
+    for (const staticJwks of [() => null, () => { throw new Error("bad JSON"); }]) {
+      const e2 = await tierRotate(layout, async (k) => (k === 2 ? Promise.reject(new Error("down")) : emergency(k)), { emergency: true, shardOfKid, staticJwks }).catch((e: unknown) => e);
+      expect((e2 as { shards: RotatedShard[] }).shards[2]).toEqual({ shard: 2, wrappedUnder: null, kids: [], keys: [], static: true });
+    }
+    // A plain rotation's failure carries no keys: only an emergency rewrites EMBER_AUTH_JWKS from its lines.
+    const plain = await tierRotate(layout, async (k) => (k === 2 ? Promise.reject(new Error("down")) : rotated(k)), { emergency: false, shardOfKid, staticJwks: () => staticSet }).catch((e: unknown) => e);
+    expect((plain as { shards: RotatedShard[] }).shards.map((l) => [l.shard, "keys" in l])).toEqual([
+      [0, false],
+      [1, false],
+      [3, false],
+    ]);
   });
 });
 

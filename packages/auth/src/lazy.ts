@@ -35,7 +35,7 @@ import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import type { OrderedJwks } from "./refresh/keys.ts";
 import { isDisabledAuthPath } from "./disabled-paths.ts";
-import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
+import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
 import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } from "./refresh/wire.ts";
 import type { RefreshPath, ShardedRefresh, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
@@ -46,7 +46,7 @@ import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, rou
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { testShardsOf } from "./shards/flag.ts";
 import { tierStatus, tierUsers } from "./shards/admin.ts";
-import { tierJwks, tierRotate } from "./shards/keys.ts";
+import { needsShardsOptIn, tierJwks, tierRotate } from "./shards/keys.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
@@ -89,7 +89,7 @@ export interface EmberAuthLazy {
   stub(env?: AuthEnv): AuthRpc;
   api(endpoint: string, input?: AuthApiInput, env?: AuthEnv): Promise<AuthApiResult>;
   /** See `EmberAuth.rotateKeys` (`emergency`: confirmed by the Auth DO's answer, `embeddedJwksStale`). */
-  rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean }): Promise<RotatedKeys>;
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean; shards?: boolean }): Promise<RotatedKeys>;
   rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<RotatedKeys>;
   /** `GET /api/_ember/auth/status` (see `EmberAuth.status`); at N > 1 with `shards` and `missingShards` (§9). */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
@@ -487,8 +487,10 @@ export function emberAuthLazy(
       if (!active) return (await loadOnce()).rotateKeys(env, o);
       // N Auth shards (§7.3): every shard rotates, or the call fails naming the ones that did not.
       if (layout) {
+        if (o.emergency === true && o.shards !== true) throw needsShardsOptIn();
         const id = o.rotationId === undefined ? {} : { rotationId: o.rotationId };
-        return tierRotate(layout, (k) => stubOf(env, k).rotateJwks(o.emergency === true ? { emergency: true } : id), { emergency: o.emergency === true, shardOfKid: ownerShard }).finally(() => (verifier = null));
+        const staticJwks = () => settings.jwks ?? parseJwksEnv(env.EMBER_AUTH_JWKS);
+        return tierRotate(layout, (k) => stubOf(env, k).rotateJwks(o.emergency === true ? { emergency: true } : id), { emergency: o.emergency === true, shardOfKid: ownerShard, staticJwks }).finally(() => (verifier = null));
       }
       // §4.3: the emergency reaches the Auth DO, and its answer must confirm it (never a plain rotation read as one).
       if (o.emergency === true) {

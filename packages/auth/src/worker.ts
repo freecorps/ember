@@ -25,7 +25,7 @@ import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
-import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
+import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
   defaultHasher,
@@ -152,7 +152,7 @@ import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncSh
 import { dirHome, DIRECTORY_TABLES_DDL, directoryEntries, directoryPending, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, queueDepth, stuckQueues, type QueuedMsg } from "./shards/queues.ts";
 import { LIST_DEPTH, tierStatus, tierUsers, WindowRate, type AuthShardStatus } from "./shards/admin.ts";
-import { tierJwks, tierRotate } from "./shards/keys.ts";
+import { needsShardsOptIn, tierJwks, tierRotate } from "./shards/keys.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
 import { watchAccountCreateHooks } from "./shards/write-first.ts";
@@ -425,9 +425,11 @@ export interface EmberAuth {
   /**
    * Key rotation: retire the current JWT signing key(s) and mint a new one; returns the public JWKS and `wrappedUnder`,
    * the secret generation the key material is wrapped under (the CLI's confirmation before it deletes older ones).
-   * `rotationId`: idempotent per id (`AuthRpc.rotateJwks`); `replayed` when the id was already applied.
+   * `rotationId`: idempotent per id (`AuthRpc.rotateJwks`); `replayed` when the id was already applied. At N Auth shards
+   * (#217 c6c) an emergency needs `shards: true`, the caller's word that it handles a failure naming the shards that did
+   * not rotate (`AuthCliOutdated`, code `cli_outdated`, before any shard is asked, otherwise); ignored at N = 1.
    */
-  rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean }): Promise<RotatedKeys>;
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean; shards?: boolean }): Promise<RotatedKeys>;
   /** `POST /api/_ember/keys/rotate-once`: `rotateKeys` with the id required, through `AuthRpc.rotateJwksOnce`. */
   rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<RotatedKeys>;
   /** `GET /api/_ember/auth/status`: the grant key's state and `wrappedUnder`. */
@@ -2608,12 +2610,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * the answer must confirm it (`confirmEmergency`), and says `embeddedJwksStale`: this cannot rewrite the Worker's
      * `EMBER_AUTH_JWKS`, so run `ember keys rotate --jwt --emergency` (which does) or redeploy.
      */
-    rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string; emergency?: boolean } = {}): Promise<RotatedKeys> => {
+    rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string; emergency?: boolean; shards?: boolean } = {}): Promise<RotatedKeys> => {
       checkRotateOptions(o);
       // N Auth shards (§7.3): every shard rotates, or the call fails naming the ones that did not.
       if (layout) {
+        if (o.emergency === true && o.shards !== true) throw needsShardsOptIn();
         const id = o.rotationId === undefined ? {} : { rotationId: o.rotationId };
-        return tierRotate(layout, (k) => stubOf(env, k).rotateJwks(o.emergency === true ? { emergency: true } : id), { emergency: o.emergency === true, shardOfKid: ownerShard }).finally(() => (verifier = null));
+        const staticJwks = () => settings.jwks ?? parseJwksEnv(env.EMBER_AUTH_JWKS);
+        return tierRotate(layout, (k) => stubOf(env, k).rotateJwks(o.emergency === true ? { emergency: true } : id), { emergency: o.emergency === true, shardOfKid: ownerShard, staticJwks }).finally(() => (verifier = null));
       }
       if (o.emergency === true) {
         const r = await stubOf(env).rotateJwks({ emergency: true });

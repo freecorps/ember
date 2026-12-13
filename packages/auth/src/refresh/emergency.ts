@@ -29,7 +29,7 @@ export type RotatedKeys = {
  * `EmberAuth.rotateKeys`' options, checked before anything is sent: an emergency takes no rotation id (it is never
  * replayed), so one given with it is refused, never dropped (repeating the call would delete the keys again).
  */
-export function checkRotateOptions(o: { rotationId?: string; emergency?: boolean }): void {
+export function checkRotateOptions(o: { rotationId?: string; emergency?: boolean; shards?: boolean }): void {
   if (o.emergency === true && o.rotationId !== undefined) throw new TypeError("rotateKeys: an emergency rotation takes no rotation id");
 }
 
