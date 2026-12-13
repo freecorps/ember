@@ -107,6 +107,8 @@ export interface RemoteOp {
   from?: number;
   /** A part of `/sso/providers`' scatter (D-97): classified with `listing` set, as the calling shard did. */
   listing?: true;
+  /** #412: a `delete user where id` the home runs as Better Auth's whole `internalAdapter.deleteUser` (`RouterHost.deleteUser`). */
+  deleteUser?: true;
 }
 export type RemoteError = { kind: "api"; status: string | number; body: unknown; headers?: Record<string, string> } | { kind: "ember"; code: string; message: string } | { kind: "error"; message: string };
 /** `reset` (#217 c4b): the target's `Kc(token)` for the caller's colo grant, or `"1"` when its grant key is unreadable. */
@@ -404,6 +406,11 @@ export interface RouterHost {
     read(id: string): Promise<Record<string, unknown> | null>;
     written(event: "create" | "update" | "delete", user: Record<string, unknown>): void | Promise<void>;
   };
+  /**
+   * #412: Better Auth's own `internalAdapter.deleteUser` on this shard (its sessions, accounts and cascade, in its own
+   * transaction, with the hooks), which a served `deleteUser` op runs. Absent: that op is refused.
+   */
+  deleteUser?(userId: string): Promise<unknown>;
   /** Test seam: the classifier (default `classify`). */
   classify?: typeof classify;
   /**
@@ -416,9 +423,10 @@ export interface RouterHost {
    * missing a projected column; `copy-unverified` answers the caller from the copy without a session read on its home;
    * `verify-any-shard` takes a session row read on any shard as that proof; `copy-any-join` answers every join's user
    * (the session's too) from the copy. #407's `busy-unrecorded`: an AUTH_BUSY is not recorded as it is built. #404's
-   * `member-null-user`: a member joined to no user is answered as is. Absent in every deployment.
+   * `member-null-user`: a member joined to no user is answered as is. #412's `delete-user-unscoped`: a served `deleteUser`
+   * runs outside any reservation scope (its `userDeleted` waits for the alarm). Absent in every deployment.
    */
-  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | "busy-unrecorded" | "member-null-user" | SsoSeed;
+  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | "busy-unrecorded" | "member-null-user" | "delete-user-unscoped" | SsoSeed;
   /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
   onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
@@ -712,14 +720,17 @@ export function createRouter(h: RouterHost) {
     return r;
   }
 
-  /** One call to shard `shard`, bounded by the deadline; its errors come back as Better Auth's or the router's. */
-  async function call(shard: number, op: RemoteOp): Promise<RemoteAnswer & { ok: true }> {
+  /**
+   * One call to shard `shard`, bounded by the deadline; its errors come back as Better Auth's or the router's. A call
+   * that does not answer is `unavailable`'s (by default the request's `AuthRemoteUnavailable`).
+   */
+  async function call(shard: number, op: RemoteOp, unavailable = (why: string): Error => fail(routerError(AUTH_REMOTE_UNAVAILABLE, why))): Promise<RemoteAnswer & { ok: true }> {
     assertNoTx(`a remote ${op.op} of ${op.args.modelKey ?? op.args.model} to Auth shard ${shard}`);
     let a: RemoteAnswer;
     try {
       a = await within(h.remote(shard, { ...op, from: self }), DEADLINE_MS);
     } catch (e) {
-      throw fail(routerError(AUTH_REMOTE_UNAVAILABLE, `${op.op} ${op.args.modelKey ?? op.args.model} on Auth shard ${shard}: ${e instanceof Error ? e.message : String(e)}`));
+      throw unavailable(`${op.op} ${op.args.modelKey ?? op.args.model} on Auth shard ${shard}: ${e instanceof Error ? e.message : String(e)}`);
     }
     if (a.ok) return a;
     const err = a.error;
@@ -1383,11 +1394,33 @@ export function createRouter(h: RouterHost) {
     return prev ? keysOf(args.model, { ...prev, ...update }, prev) : [];
   }
 
+  /**
+   * #412: Better Auth's `internalAdapter.deleteUser` of `userId` (`ShardHooks.deleteUser`): here on its home, else one
+   * served `deleteUser` at the home, outside any transaction (the anonymous plugin's delete-on-link runs after the
+   * sign-in committed). A home that does not answer is AUTH_BUSY, recorded as it is built (#407), never a partial delete:
+   * the home's delete is its own transaction.
+   */
+  async function deleteUser(userId: string, own: (id: string) => Promise<unknown>): Promise<void> {
+    const home = shardOf(userId, n);
+    if (home === self) return void (await own(userId));
+    const op: RemoteOp = { op: "delete", args: { model: "user", where: [{ field: "id", value: userId, operator: "eq", connector: "AND" }] }, deleteUser: true };
+    await call(home, op, (why) => authBusy(`the delete of a user on its home did not answer (${why})`));
+  }
+
   /** Runs a remote operation here (`Auth.remote`), after checking that it routes here (§4.2: refuses a confused caller). */
   async function serveOp(m: RemoteOp): Promise<{ value: unknown } | { home: number }> {
     if (!base) throw new Error("auth: the router has no adapter yet (Better Auth's options did not resolve)");
     const { inner, names } = base;
     const { op, args } = m;
+    if (m.deleteUser) {
+      // #412: the user homed here, deleted by Better Auth's own `deleteUser` in a reservation scope whose end flushes the
+      // pair to the caller and every pair its delete queued `userDeleted` to (#404).
+      const id = args.where?.length === 1 && isEq(args.where[0]!) ? String(args.where[0]!.value) : "";
+      if (!h.deleteUser || !id || shardOf(id, n) !== self) throw refuse(`remote deleteUser reached Auth shard ${self}: not the home of a user named by id`);
+      const to = Number.isInteger(m.from) && m.from !== self ? m.from : undefined;
+      await (h.seeded === "delete-user-unscoped" ? h.deleteUser(id) : h.reserve([], () => h.deleteUser!(id), to));
+      return { value: null };
+    }
     const target = classifyOp(n, op, args, names, h.keys(), m.listing === true);
     if (target.t === "shard" && target.field === "mirror:userId" && READS.has(op) && OWN in args) {
       const { [OWN]: _, ...own } = args;
@@ -1649,6 +1682,7 @@ export function createRouter(h: RouterHost) {
     /** #403: this shard's member → user joins read on the user's home because the copy could not answer them whole. */
     stats: (): { copyFallbacks: number } => ({ copyFallbacks }),
     inRequest,
+    deleteUser,
     /** Runs `fn` in the request with its remote reads kept, each answered once more (`memoized`, #217 c5b3). */
     remember<R>(fn: () => Promise<R>): Promise<R> {
       const r = request.getStore();

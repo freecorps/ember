@@ -497,7 +497,21 @@ function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthO
   // Better Auth's own draws outside the adapter go through the context's generator (`ctx.context.generateId`).
   const tagged: BetterAuthPlugin = {
     id: "ember-shards",
-    init: () => ({ context: { generateId: ({ model }: { model: string }) => shards.generateId({ model }) } }),
+    init: (ctx) => {
+      // #412: `internalAdapter.deleteUser` routed by the user's home. Better Auth builds the context's `internalAdapter`
+      // again after every plugin's `init` (`context/helpers.mjs` `runPluginInit`): each one set is wrapped as it is set.
+      if (shards.deleteUser) {
+        type Adapter = { deleteUser(id: string): Promise<unknown> };
+        const wrap = (a: Adapter): Adapter => {
+          const own = a.deleteUser.bind(a);
+          a.deleteUser = (id) => shards.deleteUser!(id, own);
+          return a;
+        };
+        let current = wrap((ctx as unknown as { internalAdapter: Adapter }).internalAdapter);
+        Object.defineProperty(ctx, "internalAdapter", { configurable: true, enumerable: true, get: () => current, set: (a: Adapter) => void (current = wrap(a)) });
+      }
+      return { context: { generateId: ({ model }: { model: string }) => shards.generateId({ model }) } };
+    },
   };
   return {
     ...out,

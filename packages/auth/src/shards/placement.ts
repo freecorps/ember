@@ -34,6 +34,8 @@ export interface ShardHooks {
    * the hooks (the router's own check before each create still registers).
    */
   refAdd?(userId: string, organizationId: unknown): Promise<void>;
+  /** #412: Better Auth's `internalAdapter.deleteUser` (`own`, this shard's), for a user homed here or elsewhere (the router's). */
+  deleteUser?(userId: string, own: (id: string) => Promise<unknown>): Promise<void>;
 }
 
 /** Models whose rows are placed by the user's bucket (§2.3, §4.1's placement field `userId`). */
@@ -62,6 +64,8 @@ export function createPlacement(o: {
   pin?: (model: string, v: number, draw: () => string) => string;
   /** §6.2: the router's `refAdd` (the organization hooks' registration, `ShardHooks.refAdd`). */
   refAdd?: (userId: string) => Promise<void>;
+  /** #412: the router's `deleteUser` (`ShardHooks.deleteUser`). */
+  deleteUser?: ShardHooks["deleteUser"];
 }): ShardHooks {
   const { n } = o;
   // One scope per create, around the factory's create only: what `generateId` reads is that row's bucket.
@@ -143,6 +147,7 @@ export function createPlacement(o: {
     },
     magicLinkToken: () => taggedRandom(self()),
     apiKeySuffix: (owner) => apiKeySuffix(owner === undefined || owner === null ? randomBucketOf(self(), n) : ofOwner(owner)),
+    ...(o.deleteUser ? { deleteUser: o.deleteUser } : {}),
     ...(o.refAdd ? { refAdd: (userId: string, organizationId: unknown) => (organizationId === null || ofOwner(organizationId) % n === self() ? o.refAdd!(userId) : Promise.resolve()) } : {}),
   };
 }

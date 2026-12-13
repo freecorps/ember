@@ -507,6 +507,7 @@ export async function cluster(
     // The re-run's pinned ids (#217 c3b), through the router created below.
     let pin: Router["pin"] | undefined;
     let registerOf: Router["refAdd"] | undefined;
+    let deleteOf: Router["deleteUser"] | undefined;
     let refs: Refs | undefined;
     let mirror: Mirror | undefined;
     let writeFirst: () => boolean = () => false;
@@ -517,6 +518,8 @@ export async function cluster(
       pin: (model, v, draw) => (pin ? pin(model, v, draw) : draw()),
       // §6.2 (#217 c5a1): the organization hooks' registration, through the router (as the Auth DO does).
       ...(o.noRefHooks ? {} : { refAdd: (userId: string) => (registerOf ? registerOf(userId) : refs!.register(userId)) }),
+      // #412: Better Auth's `deleteUser` routed by the user's home (as the Auth DO does).
+      deleteUser: (userId, own) => (deleteOf ? deleteOf(userId, own) : own(userId).then(() => undefined)),
     });
     const router = ro
       ? createRouter({
@@ -537,6 +540,7 @@ export async function cluster(
             await ro.refAdd?.(self, userId);
             await refs!.register(userId);
           },
+          deleteUser: async (userId: string) => (await auth!.$context).internalAdapter.deleteUser(userId),
           refs: { registered: (u) => refs!.registered(u), registerHere: (u) => refs!.registerHere(u), copied: (ids) => refs!.copied(ids), referencing: (u) => refs!.referencing(u) },
           ...(o.noMirror ? {} : { mirror: { rows: (kind: "m" | "t", u: string) => mirror!.rows(kind, u), shown: (v: unknown) => mirror!.shown(v) } }),
           // D-77: off when asked, else from the hooks, the plugins' included, as the Auth DO decides (`worker.ts`).
@@ -554,6 +558,7 @@ export async function cluster(
       : null;
     if (router) pin = (model, v, draw) => router.pin(model, v, draw);
     if (router) registerOf = (userId) => router.refAdd(userId);
+    if (router) deleteOf = (userId, own) => router.deleteUser(userId, own);
     const sync = ro?.onUserChange;
     const options = resolveAuthOptions(o.configOf?.(self) ?? cfg, {
       project: "acme",
