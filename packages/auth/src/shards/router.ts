@@ -107,6 +107,8 @@ export interface RemoteOp {
   from?: number;
   /** A part of `/sso/providers`' scatter (D-97): classified with `listing` set, as the calling shard did. */
   listing?: true;
+  /** #412: a `delete user where id` the home runs as Better Auth's whole `internalAdapter.deleteUser` (`RouterHost.deleteUser`). */
+  deleteUser?: true;
 }
 export type RemoteError = { kind: "api"; status: string | number; body: unknown; headers?: Record<string, string> } | { kind: "ember"; code: string; message: string } | { kind: "error"; message: string };
 /** `reset` (#217 c4b): the target's `Kc(token)` for the caller's colo grant, or `"1"` when its grant key is unreadable. */
@@ -404,6 +406,8 @@ export interface RouterHost {
     read(id: string): Promise<Record<string, unknown> | null>;
     written(event: "create" | "update" | "delete", user: Record<string, unknown>): void | Promise<void>;
   };
+  /** #412: Better Auth's own `internalAdapter.deleteUser` here, unwrapped (`ownDeleteUser`), run by a served `deleteUser`. */
+  deleteUser?(userId: string): Promise<unknown>;
   /** Test seam: the classifier (default `classify`). */
   classify?: typeof classify;
   /**
@@ -416,9 +420,11 @@ export interface RouterHost {
    * missing a projected column; `copy-unverified` answers the caller from the copy without a session read on its home;
    * `verify-any-shard` takes a session row read on any shard as that proof; `copy-any-join` answers every join's user
    * (the session's too) from the copy. #407's `busy-unrecorded`: an AUTH_BUSY is not recorded as it is built. #404's
-   * `member-null-user`: a member joined to no user is answered as is. Absent in every deployment.
+   * `member-null-user`: a member joined to no user is answered as is. #412's `delete-user-unscoped`: a served `deleteUser`
+   * runs outside any reservation scope; `delete-user-any-home`: it goes to the shard two past the home, served there
+   * without the home check; `delete-user-loop`: the same, served with the wrapped delete. Absent in every deployment.
    */
-  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | "busy-unrecorded" | "member-null-user" | SsoSeed;
+  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | "busy-unrecorded" | "member-null-user" | "delete-user-unscoped" | "delete-user-any-home" | "delete-user-loop" | SsoSeed;
   /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
   onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
@@ -618,6 +624,9 @@ export function createRouter(h: RouterHost) {
   const recording = new AsyncLocalStorage<true>();
   /** Set once a transaction runs inside the host's reservation scope (`scoped`). */
   const scopedOnce = new AsyncLocalStorage<true>();
+  /** #412: set while an op is served here (`serve`): a `deleteUser` is never forwarded from it. */
+  const serving = new AsyncLocalStorage<true>();
+  const anyHome = h.seeded === "delete-user-any-home" || h.seeded === "delete-user-loop";
   /** The base inner adapter (no transaction) and its field names: what `serve` runs a remote operation with. */
   let base: { inner: InnerAdapter; names: FieldNames } | null = null;
   const dirOf = async (kind: string, key: string) => (await place(await h.placeKey(), `${kind}:${key}`)) % n;
@@ -712,14 +721,17 @@ export function createRouter(h: RouterHost) {
     return r;
   }
 
-  /** One call to shard `shard`, bounded by the deadline; its errors come back as Better Auth's or the router's. */
-  async function call(shard: number, op: RemoteOp): Promise<RemoteAnswer & { ok: true }> {
+  /**
+   * One call to shard `shard`, bounded by the deadline; its errors come back as Better Auth's or the router's. A call
+   * that does not answer is `unavailable`'s (by default the request's `AuthRemoteUnavailable`).
+   */
+  async function call(shard: number, op: RemoteOp, unavailable = (why: string): Error => fail(routerError(AUTH_REMOTE_UNAVAILABLE, why))): Promise<RemoteAnswer & { ok: true }> {
     assertNoTx(`a remote ${op.op} of ${op.args.modelKey ?? op.args.model} to Auth shard ${shard}`);
     let a: RemoteAnswer;
     try {
       a = await within(h.remote(shard, { ...op, from: self }), DEADLINE_MS);
     } catch (e) {
-      throw fail(routerError(AUTH_REMOTE_UNAVAILABLE, `${op.op} ${op.args.modelKey ?? op.args.model} on Auth shard ${shard}: ${e instanceof Error ? e.message : String(e)}`));
+      throw unavailable(`${op.op} ${op.args.modelKey ?? op.args.model} on Auth shard ${shard}: ${e instanceof Error ? e.message : String(e)}`);
     }
     if (a.ok) return a;
     const err = a.error;
@@ -1383,11 +1395,33 @@ export function createRouter(h: RouterHost) {
     return prev ? keysOf(args.model, { ...prev, ...update }, prev) : [];
   }
 
+  /**
+   * #412: Better Auth's `internalAdapter.deleteUser` (`ShardHooks.deleteUser`): on the user's home its own, else one
+   * served `deleteUser` there, outside any transaction, never from a served op. A home that does not answer is AUTH_BUSY
+   * (#407), never a partial delete: the home's delete is its own transaction.
+   */
+  async function deleteUser(userId: string, own: (id: string) => Promise<unknown>): Promise<void> {
+    const home = shardOf(userId, n);
+    if (home === self) return void (await own(userId));
+    if (serving.getStore()) throw refuse(`a deleteUser served on Auth shard ${self} names a user homed on ${home}`);
+    const op: RemoteOp = { op: "delete", args: { model: "user", where: [{ field: "id", value: userId, operator: "eq", connector: "AND" }] }, deleteUser: true };
+    await call(anyHome ? (home + 2) % n : home, op, (why) => authBusy(`the delete of a user on its home did not answer (${why})`));
+  }
+
   /** Runs a remote operation here (`Auth.remote`), after checking that it routes here (§4.2: refuses a confused caller). */
   async function serveOp(m: RemoteOp): Promise<{ value: unknown } | { home: number }> {
     if (!base) throw new Error("auth: the router has no adapter yet (Better Auth's options did not resolve)");
     const { inner, names } = base;
     const { op, args } = m;
+    if (m.deleteUser) {
+      // #412: the user homed here, deleted by Better Auth's own `deleteUser` in a reservation scope whose end flushes the
+      // pair to the caller and every pair its delete queued `userDeleted` to (#404).
+      const id = args.where?.length === 1 && isEq(args.where[0]!) ? String(args.where[0]!.value) : "";
+      if (!h.deleteUser || !id || (shardOf(id, n) !== self && !anyHome)) throw refuse(`remote deleteUser reached Auth shard ${self}: not the home of a user named by id`);
+      const to = Number.isInteger(m.from) && m.from !== self ? m.from : undefined;
+      await (h.seeded === "delete-user-unscoped" ? h.deleteUser(id) : h.reserve([], () => h.deleteUser!(id), to));
+      return { value: null };
+    }
     const target = classifyOp(n, op, args, names, h.keys(), m.listing === true);
     if (target.t === "shard" && target.field === "mirror:userId" && READS.has(op) && OWN in args) {
       const { [OWN]: _, ...own } = args;
@@ -1649,6 +1683,7 @@ export function createRouter(h: RouterHost) {
     /** #403: this shard's member → user joins read on the user's home because the copy could not answer them whole. */
     stats: (): { copyFallbacks: number } => ({ copyFallbacks }),
     inRequest,
+    deleteUser,
     /** Runs `fn` in the request with its remote reads kept, each answered once more (`memoized`, #217 c5b3). */
     remember<R>(fn: () => Promise<R>): Promise<R> {
       const r = request.getStore();
@@ -1703,7 +1738,7 @@ export function createRouter(h: RouterHost) {
     },
     /** `Auth.remote` (§4.2): runs the operation here, or names the key's home; errors as data. */
     async serve(m: RemoteOp): Promise<RemoteAnswer> {
-      const out = await inRequest(() => serveOp(m));
+      const out = await inRequest(() => serving.run(true, () => serveOp(m)));
       const e = "error" in out ? out.error : out.failure;
       if (!e) return { ok: true, ...(out as { value: { value: unknown } | { home: number } }).value };
       if (e instanceof APIError) return { ok: false, error: { kind: "api", status: e.status, body: e.body, headers: Object.fromEntries(new Headers(e.headers as HeadersInit | undefined)) } };

@@ -22,7 +22,7 @@ import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, t
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
-import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
 import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
@@ -654,6 +654,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             pin: (model, v, draw) => (this.#adapterRouter ? this.#adapterRouter.pin(model, v, draw) : draw()),
             // §6.2 (#217 c5a1): the organization hooks' registration with a user's home, through the router.
             refAdd: (userId) => (this.#adapterRouter ? this.#adapterRouter.refAdd(userId) : Promise.reject(notRoutable("refAdd on an object that is no Auth shard"))),
+            // #412: Better Auth's `deleteUser` routed by the user's home.
+            deleteUser: (userId, own) => (this.#adapterRouter ? this.#adapterRouter.deleteUser(userId, own) : Promise.reject(notRoutable("deleteUser on an object that is no Auth shard"))),
           })
         : null;
       // While the feed is served, the outermost transaction records its safe point (§3.2) as it opens, and drops it
@@ -730,6 +732,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               reserve: (wanted, fn, to) => this.#dir().withKeys(wanted, fn, to),
               // §6.2–§6.3 (#217 c5a1): the registration with a user's home, and this shard's references and copy.
               refAdd: (userId) => this.#ref().register(userId),
+              // #412: Better Auth's own delete, unwrapped: a served `deleteUser` is never routed again.
+              deleteUser: async (userId) => ownDeleteUser((await this.auth.$context).internalAdapter)!(userId),
               refs: {
                 registered: (userId) => this.#ref().registered(userId),
                 registerHere: (userId) => this.#ref().registerHere(userId),
