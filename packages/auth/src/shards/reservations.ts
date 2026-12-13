@@ -173,9 +173,9 @@ export function createDirectory(h: DirectoryHost) {
   const keys = keySpecsOf(h.specs);
   /** #217 c5b4 (D-99): the SSO domain index, written with its provider rows here (`prepareWrite`). */
   const sso = createSsoIndex({ sql, n: h.n, self, specs: h.specs, now: h.now, seeded: h.ssoSeeded });
-  /** The columns of `table` that hold a directory key or the provider's domain (an update that sets none needs no check). */
+  /** The columns of `table` that hold a directory key, its owner or the provider's domain (an update that sets none needs no check). */
   const keyColumns = (table: string): ReadonlySet<string> =>
-    new Set([...keys.filter((k) => k.table === table).flatMap((k) => k.columns), ...(sso && table === sso.table ? [sso.domain] : [])]);
+    new Set([...keys.filter((k) => k.table === table).flatMap((k) => [...k.columns, ...(k.owner ? [k.owner] : [])]), ...(sso && table === sso.table ? [sso.domain] : [])]);
   const scope = new AsyncLocalStorage<Scope>();
   const user = h.specs.find((t) => t.key === "user");
   const col = (field: string) => user?.columns.find((c) => c.field === field)?.name;
@@ -406,8 +406,9 @@ export function createDirectory(h: DirectoryHost) {
       for (const spec of keys) {
         if (spec.table !== table) continue;
         const key = keyOf(spec, row);
-        if (key === null || (prev && keyOf(spec, prev) === key)) continue;
         const owner = ownerOf(spec, row);
+        // An unchanged key and owner (a wallet's `userId` moved is a change, #411 MIN-1).
+        if (key === null || (prev && keyOf(spec, prev) === key && (!spec.owner || ownerOf(spec, prev) === owner))) continue;
         if (owner === null) throw notRoutable(`a ${spec.kind} written without its ${spec.owner ?? "row id"}`);
         // A key its owner holds here already, through another row (#406: a wallet's next chain): nothing to bind.
         if (spec.owner && boundTo(sql, spec.kind, key, owner)) continue;

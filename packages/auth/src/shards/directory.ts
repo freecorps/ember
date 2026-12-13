@@ -138,8 +138,9 @@ export function directoryTriggersDDL(specs: readonly TableSpec[], self: number):
       `INSERT INTO "${QUEUE_TABLE}" ("target", "msg", "at") SELECT "dir", json_object('t', 'release', 'kind', "kind", 'key', "key", 'home', ${self}, 'bid', "bid"), ${SQL_NOW_MS} FROM "${BINDINGS}" WHERE ${old} AND "dir" <> ${self};`,
       `DELETE FROM "${BINDINGS}" WHERE ${old};`,
     ].join("");
-    const cols = spec.columns.map(q).join(", ");
-    const changed = `${keyExpr(spec, "NEW")} IS NOT ${keyExpr(spec, "OLD")}`;
+    // An owner column is checked as a key column: a row moved to another owner needs that owner's binding (#411 MIN-1).
+    const cols = [...spec.columns, ...(spec.owner ? [spec.owner] : [])].map(q).join(", ");
+    const changed = `(${keyExpr(spec, "NEW")} IS NOT ${keyExpr(spec, "OLD")}${spec.owner ? ` OR ${own} IS NOT ${gone}` : ""})`;
     for (const [suffix, body] of [
       ["i", `BEFORE INSERT ON ${t} WHEN ${sets("NEW")} BEGIN ${check} END`],
       ["u", `BEFORE UPDATE OF ${cols} ON ${t} WHEN ${sets("NEW")} AND ${changed} BEGIN ${check} END`],
@@ -272,7 +273,7 @@ export function answerQuery(sql: SqlLike, keys: readonly KeySpec[], m: { kind: s
   if (b) {
     for (const spec of keys) {
       if (spec.kind !== m.kind) continue;
-      const rows = sql.exec(`SELECT * FROM ${q(spec.table)} WHERE ${q(spec.owner ?? "id")} = ?`, b.owner).toArray();
+      const rows = sql.exec(`SELECT * FROM ${q(spec.table)} x WHERE ${ownerExpr(spec, "x")} = ? AND ${keyExpr(spec, "x")} = ?`, b.owner, m.key).toArray();
       if (rows.some((row) => keyOf(spec, row) === m.key)) return { held: true, owner: String(b.owner) };
     }
   }

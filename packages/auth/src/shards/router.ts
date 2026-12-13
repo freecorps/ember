@@ -915,7 +915,7 @@ export function createRouter(h: RouterHost) {
     };
     // An update that names a key's columns sets that key only if it changes it (Better Auth's `updateAccount` passes
     // the row's own `providerId` and `accountId` back): its row tells, as `keysFor` reads it outside a transaction.
-    const keyColumns = new Set(h.keys().filter((k) => k.table === op.args.model).flatMap((k) => k.columns));
+    const keyColumns = new Set(h.keys().filter((k) => k.table === op.args.model).flatMap((k) => [...k.columns, ...(k.owner ? [k.owner] : [])]));
     const setsKey =
       op.op === "create"
         ? keysOf(op.args.model, op.args.data ?? {}).length > 0
@@ -1368,7 +1368,7 @@ export function createRouter(h: RouterHost) {
     for (const spec of h.keys()) {
       if (spec.table !== model) continue;
       const [key, owner] = [keyOf(spec, row), ownerOf(spec, row)];
-      if (key !== null && (!prev || keyOf(spec, prev) !== key) && owner !== null && !(spec.owner && boundTo(sql, spec.kind, key, owner))) out.push({ kind: spec.kind, key, owner });
+      if (key !== null && (!prev || keyOf(spec, prev) !== key || (!!spec.owner && ownerOf(spec, prev) !== owner)) && owner !== null && !(spec.owner && boundTo(sql, spec.kind, key, owner))) out.push({ kind: spec.kind, key, owner });
     }
     return out;
   }
