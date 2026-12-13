@@ -34,7 +34,7 @@ import {
   parseFunctionTotals,
 } from "./metrics-sql.ts";
 import { relayTail, workersTailConnector, type TailConnector } from "./tail.ts";
-import { environment, pass, probeCapabilities, projectAdmin, projectAdminRaw, requireFeature, type ProjectEnv, type Target } from "./projects.ts";
+import { environment, outdated, pass, probeCapabilities, projectAdmin, projectAdminRaw, requireFeature, type ProjectEnv, type Target } from "./projects.ts";
 import { checkConfirmation, checkWriteRequest, csrfToken, protectedEnvs } from "./security.ts";
 import { embedScopeProblem, embedUrl, serveEmbed } from "./embed.ts";
 
@@ -494,9 +494,11 @@ export const ROUTES: Route[] = [
       if (t instanceof Response) return t;
       // An opaque cursor or a shard needs a runtime that takes them (level 37): an older one reads the cursor as offset 0,
       // so "Next" would show the first page again (#217 c6b review A m3). Refused, naming the update, instead.
+      // Fail closed: capabilities that cannot be read forward no cursor either (re-check B nit 2).
       if (c.q.has("shard") || /[^\d]/.test(c.q.get("cursor") ?? "")) {
-        const old = await requireFeature(c.env, t.target, "auth/users-cursor", c.fetch);
-        if (old) return old;
+        const caps = await probeCapabilities(c.env, t.target, c.fetch);
+        if (!("caps" in caps)) return caps.error;
+        if (!caps.caps.features.includes("auth/users-cursor")) return outdated(t.target, "auth/users-cursor");
       }
       const fwd = new URLSearchParams();
       // The cursor at N Auth shards holds each shard's position (64 at most): up to 8 KiB.

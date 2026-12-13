@@ -880,6 +880,24 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     }
   });
 
+  it("users at N Auth shards when the runtime's capabilities cannot be read (#217 c6b, re-check B nit 2): the cursor is not forwarded", async () => {
+    prod.userShards({ n: 3, missing: [2], capsDown: true });
+    clearCapabilities();
+    try {
+      const { page, close } = await open("#/p/chat/prod/users");
+      const users = page.getByRole("table", { name: "Users" });
+      await expect.poll(() => users.locator("tbody tr").count()).toBe(2);
+      const asked = prod.userQueries.length;
+      await page.getByRole("button", { name: "Next →" }).click();
+      await page.getByText(/capabilities unavailable/).waitFor();
+      expect(prod.userQueries.slice(asked)).toEqual([]);
+      await close();
+    } finally {
+      prod.userShards(null);
+      clearCapabilities();
+    }
+  });
+
   it("remote auth: users and key rotation say where auth is handled, not an error", async () => {
     prod.remoteAuth("https://origin.example");
     clearCapabilities();
