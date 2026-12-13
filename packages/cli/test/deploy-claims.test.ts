@@ -34,6 +34,26 @@ describe("claimsVersionWarnings", () => {
     expect(seen).toEqual([{ url: `${URL_}/api/_ember/auth/status`, auth: "Bearer t0ken" }]);
   });
 
+  it("N Auth shards: a partial tier is said to be partial, and shards on different versions are named (review A m-3 on #415)", async () => {
+    const line = (shard: number, cv: string, o: Record<string, unknown> = {}) => ({ shard, claimsVersion: record({ cv }), ...o });
+    // One shard missing: no tier-wide sums; the answering shards' sessions and scale are still checked (re-check B m-B2).
+    const partial = { ok: true, claimsVersion: record(), shards: [line(0, "1", { sessions: 9_000, reconfirmRate: 250, beyondSupportedScale: true }), line(2, "1", { sessions: 6_000, reconfirmRate: 1, beyondSupportedScale: false })], missingShards: [{ shard: 1, error: "late" }] };
+    const head = "warning: auth claimsVersion checked on 2 of 3 Auth shards: shard 1 did not answer. The lines below are the answering shards' (their live sessions summed, their scale each); the missing shards' claims version, rollout, sessions and scale were not checked";
+    const scale = "warning: auth reconfirmation renewals on Auth shard 0 at 250.0/s, beyond the supported scale of Worker refresh (240/s, docs/design/auth-refresh.md D-b22): raise ember.refresh.reconfirmAfter";
+    expect((await warn(partial, { claimsVersion: "1", claimsRollout: 1_000 })).w).toEqual([head, scale]);
+    // A bump: 15,000 sessions on the answering shards need 100 s at 150/s.
+    expect((await warn(partial, { claimsVersion: "2", claimsRollout: 1_000 })).w).toEqual([
+      head,
+      expect.stringMatching(/^warning: auth claimsVersion 1 → 2 with claimsRollout 1000 ms: 15000 live sessions \(on the Auth shards that answered\) renew/),
+      scale,
+    ]);
+    const apart = { ok: true, claimsVersion: record(), sessions: 1, shards: [line(0, "1"), line(1, "2")] };
+    expect((await warn(apart, { claimsVersion: "1", claimsRollout: 1_000 })).w).toEqual([
+      "warning: Auth shards report different claims versions (shard 0: 1; shard 1: 2): a boot in progress or a shard on another build; compared against the lowest answering shard's",
+    ]);
+    expect((await warn({ ...apart, shards: [line(0, "1"), line(1, "1")] }, { claimsVersion: "1", claimsRollout: 1_000 })).w).toEqual([]);
+  });
+
   it("a bump whose claimsRollout is shorter than the live sessions at 150/s; auto never is", async () => {
     const body = { ok: true, claimsVersion: record(), sessions: 15_000, reconfirmRate: 0, beyondSupportedScale: false };
     // 15,000 sessions at 150/s: 100 s.

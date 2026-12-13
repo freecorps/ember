@@ -111,6 +111,9 @@ export interface EmberAuthHook {
     beyondSupportedScale?: boolean;
     /** #217 Q12: whether the Auth DO issues grant bodies, and why not when its boot turned it off. */
     getSession?: { on: boolean; why?: string };
+    /** N Auth shards (#217 c6, auth-sharding.md §9): each shard's lines, and the shards that did not answer. */
+    shards?: Array<Record<string, unknown>>;
+    missingShards?: Array<{ shard: number; error: string }>;
   }>;
   /**
    * `GET /api/_ember/keys/rotate-emergency` (`ember keys rotate --jwt --emergency --resume`): the Auth DO's current

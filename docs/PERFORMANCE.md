@@ -320,6 +320,30 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 - **N = 1 keeps (b)'s scan** (D-84): the same 2.0 MB, but a grant at the bottom of a full 16-page window costs ≈ 1.7 ms. On a loaded feed the scan takes 45–59 µs for 1 page, 113–121 µs for 2 and 924–1,026 µs for 16, against 0.2–0.8 µs and 1.3–7.9 µs by bisection; building the index costs 0.77–0.83 ms per full page, once per page copy (a microbench of `rowsHit` against `compactHit`, 3 runs). Moving N = 1 to the index is #384.
 - N = 1 unchanged (Q12, `bun run bench:get-session` in `packages/auth`, main `fb5a531a` → this branch, µs per request): Worker `/get-session` and Worker `/token` within noise in every cookie cache mode and request shape (cache off, bearer: 254 → 252 and 153 → 153; compact, cookie: 267 → 265 and 212 → 210; JWE, cookie: 319 → 317 and 340 → 339), Better Auth's own `/get-session` 430 → 428.
 
+## Auth shards: rows per user (#217 c6a, local)
+
+> Local Miniflare, this branch, one run per configuration under the heavy lock, 2,000 sign-ups through the Worker per run (8 in flight, each from its own address), Better Auth's limiter on (database storage), profile sync off. Each Auth DO sums workerd's `rowsWritten` over its SQL statements (index entries and trigger writes included); the count starts after a warm-up and ends once every queue between shards is empty. Command: `bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-rows.ts`.
+
+| `ember.refresh` mode | N = 1 | N = 8 |
+|---|---|---|
+| `"do"` | 15.00 rows per sign-up | 19.00 (2.21–2.55 per shard) |
+| `"worker"` | 16.00 | 20.00 (2.36–2.61 per shard) |
+
+- N = 8 adds exactly 4 rows per user, the same at every run. Per statement (`rowsWritten` per sign-up, mode `"do"`, 300 sign-ups; review A's probe on #415):
+
+| Statement | N = 1 | N = 8 | Why |
+|---|---|---|---|
+| `INSERT INTO "user"` | 4 | 5 | +1: at N > 1 a trigger bumps the user's meta row (`uver`, c5a2) |
+| `INSERT INTO "session"` | 4 | 4 | |
+| `INSERT INTO "rateLimit"` (the limiter) | 4 | 4 | |
+| `INSERT INTO "account"` | 3 | 3 | |
+| `INSERT INTO "_ember_auth_dir"` (the email's entry) | – | 2 | the row and its `(state, at)` index entry, written final (co-located: no queue message) |
+| `INSERT INTO "_ember_auth_bindings"` | – | 1 | |
+| **Total** | **15** | **19** | |
+
+  auth-sharding.md §13 predicted +2 (the entry and the binding) and is corrected to +4. An import seed (`importAuthTables`) at N = 8 was not measured.
+- B1's remote sign-up cost (22 rows, auth-sharding.md "B1 as run") counted the session's first grant with it; this counts the sign-up alone.
+
 ## Reproducing
 
 ```sh
@@ -335,6 +359,8 @@ bun --conditions=@freecorps/ember-source packages/offline/bench/cold.ts
 bun run --cwd packages/cli vitest run test/lazy-actions.test.ts --disableConsoleIntercept
 # Auth shards (#217 c4a): sign-up, sign-in and sensitive rates at N = 1, 4, 16 (env: SHARDS, CONCURRENCY, SECONDS, OUT)
 bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards.ts
+# Auth shards (#217 c6a): rows written per sign-up at N = 1 and 8, refresh "do" and "worker" (env: SHARDS, REFRESH, USERS, CONCURRENCY, OUT)
+bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-rows.ts
 # Auth shards (#217 c4b): isolate memory and Worker refresh at N = 1 … 64 with every window full (env: REFRESH_BENCH_N)
 (cd packages/auth && bun run bench:refresh-shards)
 # Auth refresh spill (#330): the prune's worst case and the filter rebuild in workerd against 100 ms each; numbers in docs/design/auth-refresh.md b3-4 (env: PRUNE_BENCH_RUNS)

@@ -161,13 +161,12 @@ describe("per-user admin and server-side api() at N = 4 (§9, review A F1)", () 
     }
   });
 
-  it("what needs every shard is refused at N > 1 until c6: the user list, key rotation, status, the JWKS", async () => {
+  it("what needs every shard is refused at N > 1 until its c6 slice: the user list, key rotation, the JWKS (the status is c6a's: test/shards-status.test.ts)", async () => {
     for (const auth of [shardsAuth, shardsLazy]) {
       const refused = { name: "AuthNotRoutable" };
       await expect(auth.admin.users(e)).rejects.toMatchObject(refused);
       await expect(auth.rotateKeys(e)).rejects.toMatchObject(refused);
       await expect(auth.rotateKeysOnce(e, "r-1")).rejects.toMatchObject(refused);
-      await expect(auth.status(e)).rejects.toMatchObject(refused);
       await expect(auth.jwks(e)).rejects.toMatchObject(refused);
     }
   });

@@ -55,6 +55,9 @@ type Status = {
   beyondSupportedScale?: unknown;
   /** #217 Q12: the Auth DO's effective `/get-session` state (an older one reports none). */
   getSession?: { on?: unknown; why?: unknown };
+  /** N Auth shards (#217 c6a): each shard's line, and the ones that did not answer (then no tier-wide sums). */
+  shards?: Array<{ shard?: unknown; claimsVersion?: { cv?: unknown }; sessions?: unknown; reconfirmRate?: unknown; beyondSupportedScale?: unknown }>;
+  missingShards?: Array<{ shard?: unknown }>;
 };
 
 /** The lines `ember deploy` prints: a claimsRollout too short for the live sessions, a third bump, D-b22's scale. */
@@ -69,6 +72,20 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
     return [`warning: auth claimsVersion not checked (GET /api/_ember/auth/status failed: ${(e as Error).message})`];
   }
   const out: string[] = [];
+  // N Auth shards (review A m-3 on #415): the record is the lowest answering shard's; say what these lines did not see.
+  // With one missing the tier has no sums: the lines below are the answering shards' (re-check B m-B2).
+  const missing = Array.isArray(body.missingShards) ? body.missingShards.map((m) => String(m.shard)) : [];
+  const lines = Array.isArray(body.shards) ? body.shards : [];
+  if (missing.length) {
+    out.push(
+      `warning: auth claimsVersion checked on ${lines.length} of ${lines.length + missing.length} Auth shards: ${missing.map((k) => `shard ${k}`).join(", ")} did not answer. ` +
+        "The lines below are the answering shards' (their live sessions summed, their scale each); the missing shards' claims version, rollout, sessions and scale were not checked",
+    );
+  }
+  const cvs = (Array.isArray(body.shards) ? body.shards : []).flatMap((l) => (typeof l.claimsVersion?.cv === "string" ? [{ shard: String(l.shard), cv: l.claimsVersion.cv }] : []));
+  if (new Set(cvs.map((c) => c.cv)).size > 1) {
+    out.push(`warning: Auth shards report different claims versions (${cvs.map((c) => `shard ${c.shard}: ${c.cv}`).join("; ")}): a boot in progress or a shard on another build; compared against the lowest answering shard's`);
+  }
   const cv = body.claimsVersion?.cv;
   // Q12 asked for, but the deployed Auth DO's boot turns it off (Better Auth's resolved options, a plugin's `init`,
   // which the build cannot see): the DO records its claims version without the `~b` suffix on every boot, so that is
@@ -85,7 +102,8 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
   // An older auth package or a DO that does not serve the mode yet reports no record: nothing to compare. An unchanged
   // version makes no new one: no rollout to size and no third version, so `previousOpen` matters only for a bump.
   if (typeof cv === "string" && withoutEpoch(cv) !== expected) {
-    const n = typeof body.sessions === "number" ? body.sessions : null;
+    const answered = lines.filter((l) => typeof l.sessions === "number");
+    const n = typeof body.sessions === "number" ? body.sessions : missing.length && answered.length ? answered.reduce((t, l) => t + (l.sessions as number), 0) : null;
     // Both sides in ms: claimsRollout against ceil(n · 1000 / ROLLOUT_RATE), the time n live sessions take at that rate.
     const w = o.refresh.claimsRollout;
     // Q12 turned on or off adds or drops only the `~b` suffix: the Auth DO takes no rollout for it (W null, G11).
@@ -105,7 +123,7 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
     }
     if (!toggled && w !== "auto" && n !== null && w < Math.ceil((n * 1000) / ROLLOUT_RATE)) {
       out.push(
-        `warning: auth claimsVersion ${cv} → ${expected} with claimsRollout ${w} ms: ${n} live sessions renew at the Auth DO within it, ` +
+        `warning: auth claimsVersion ${cv} → ${expected} with claimsRollout ${w} ms: ${n} live sessions${typeof body.sessions === "number" ? "" : " (on the Auth shards that answered)"} renew at the Auth DO within it, ` +
           `more than ${ROLLOUT_RATE}/s on top of the steady load (docs/design/auth-refresh.md §6.3); "auto" spreads them at ${ROLLOUT_RATE}/s`,
       );
     }
@@ -116,9 +134,9 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
       );
     }
   }
-  if (body.beyondSupportedScale === true) {
-    const rate = typeof body.reconfirmRate === "number" ? body.reconfirmRate.toFixed(1) : "?";
-    out.push(`warning: auth reconfirmation renewals at ${rate}/s, beyond the supported scale of Worker refresh (240/s, docs/design/auth-refresh.md D-b22): raise ember.refresh.reconfirmAfter`);
-  }
+  const scale = (where: string, r: unknown) =>
+    `warning: auth reconfirmation renewals${where} at ${typeof r === "number" ? r.toFixed(1) : "?"}/s, beyond the supported scale of Worker refresh (240/s, docs/design/auth-refresh.md D-b22): raise ember.refresh.reconfirmAfter`;
+  if (body.beyondSupportedScale === true) out.push(scale("", body.reconfirmRate));
+  else if (missing.length) for (const l of lines) if (l.beyondSupportedScale === true) out.push(scale(` on Auth shard ${String(l.shard)}`, l.reconfirmRate));
   return out;
 }

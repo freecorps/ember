@@ -148,8 +148,9 @@ import { authReplicaSpec } from "./codegen.ts";
 import { createRefs, REF_TABLES, refsDDL, repSpecOf, type RefAddAnswer, type RefAddMsg, type Refs, type RepState } from "./shards/refs.ts";
 import { createMirror, mirrorDDL, type Mirror } from "./shards/mirror.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncShard, type ReplicaFamily, type SyncRead } from "./shards/app-sync.ts";
-import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
-import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
+import { dirHome, DIRECTORY_TABLES_DDL, directoryEntries, directoryPending, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
+import { QUEUE_DDL, queueDepth, stuckQueues, type QueuedMsg } from "./shards/queues.ts";
+import { tierStatus, WindowRate, type AuthShardStatus } from "./shards/admin.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
 import { watchAccountCreateHooks } from "./shards/write-first.ts";
@@ -615,6 +616,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     readonly #reconfirm = new ReconfirmRate();
     /** The status endpoint's last bounded live count (m3): at most one per `LIVE_COUNT_TTL_MS`. */
     #liveCount: { at: number; n: number } | null = null;
+    /** §9's status on an Auth shard (#217 c6): its user and directory counts (each a scan, at most one per `LIVE_COUNT_TTL_MS`), `sensitive` checks, 503s. */
+    #counts: { at: number; users: number | undefined; entries: number } | null = null;
+    readonly #sensitive = new WindowRate();
+    #busy = 0;
     #scaleLogged = false;
     private applied: string[] = [];
     /**
@@ -1447,8 +1452,38 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
     }
 
-    /** Reports only: an unreadable grant key is counted where something is refused (`grantKeyUnreadable`). */
+    /**
+     * Reports only: an unreadable grant key is counted where something is refused (`grantKeyUnreadable`). On an Auth
+     * shard (N > 1) an `AuthShardStatus`: the key status and this shard's own lines (§9, #217 c6).
+     */
     async authStatus(): Promise<AuthKeyStatus> {
+      const status = await this.#keyStatus();
+      if (typeof this.#shard !== "number") return status;
+      const sql = this.ctx.storage.sql;
+      const now = Date.now();
+      // The two counts read every row of their tables' smallest index: kept for 5 minutes, as the live count below.
+      if (!this.#counts || now - this.#counts.at >= LIVE_COUNT_TTL_MS) {
+        const user = tableSpecs(this.options).find((t) => t.key === "user")?.name;
+        this.#counts = { at: now, users: user === undefined ? undefined : Number(sql.exec(`SELECT COUNT(*) AS n FROM "${user.replaceAll('"', '""')}"`).one().n), entries: directoryEntries(sql) };
+      }
+      const shard: AuthShardStatus = {
+        ...status,
+        shard: this.#shard,
+        objectId: this.ctx.id.toString(),
+        ...(this.#counts.users === undefined ? {} : { users: this.#counts.users }),
+        directoryEntries: this.#counts.entries,
+        countedAt: this.#counts.at,
+        directoryPending: directoryPending(sql, now),
+        outboxDepth: queueDepth(sql),
+        stuckQueues: stuckQueues(sql, now),
+        ...(this.#refresh && this.#serving ? { feedPages: this.#feedPages() } : {}),
+        sensitiveRate: this.#sensitive.rate(now),
+        authBusy: this.#busy,
+      };
+      return shard;
+    }
+
+    async #keyStatus(): Promise<AuthKeyStatus> {
       // With Q12 on, the effective state and the claims version come from the read of Better Auth's resolved options:
       // what `ember deploy` compares against. A read that fails reports what the boot knew.
       if (this.#refresh?.getSession) await this.#tokenServed().catch(() => undefined);
@@ -1560,7 +1595,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }));
     }
 
-    async handle(request: Request, plan?: PasswordPlan, opts?: AuthHandleOptions) {
+    async handle(request: Request, plan?: PasswordPlan, opts?: AuthHandleOptions): Promise<Response> {
+      const res = await this.#handle(request, plan, opts);
+      // §9's status (#407): every 503 an Auth shard answers (AUTH_BUSY, AuthRemoteUnavailable) is counted.
+      if (res.status === 503 && typeof this.#shard === "number") this.#busy++;
+      return res;
+    }
+
+    async #handle(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined): Promise<Response> {
       let activeOrg = false;
       if (this.#shard !== undefined) {
         const h = request.headers.get(ROUTED_SHARD_HEADER);
@@ -2203,6 +2245,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const refused = this.#misrouted(lookupShard(q), "lookupSession");
       if (refused) throw refused;
       if ("sessionId" in q) {
+        // §9's status: a lookup by session id is a `sensitive` check (an Auth shard's rate, in memory).
+        if (typeof this.#shard === "number") this.#sensitive.note(Date.now());
         const n = this.names();
         if (n) {
           // The session row and its user in one statement (`adapter.findOne` + `findUserById`).
@@ -2562,10 +2606,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
-    status: async (env: AuthEnv = getEnv()) => {
-      wholeTier("the Auth status", "c6");
-      return stubOf(env).authStatus();
-    },
+    /** `EmberAuthHook.status`; at N > 1 every shard's (§9, `ShardedAuthStatus`), each call bounded, the missing ones listed. */
+    status: async (env: AuthEnv = getEnv()): Promise<AuthKeyStatus> => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
     jwks: async (env: AuthEnv = getEnv()) => {
       wholeTier("the JWKS union", "c6");
       return stubOf(env).getJwks();

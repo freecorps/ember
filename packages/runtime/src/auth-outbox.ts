@@ -119,6 +119,8 @@ export interface AuthOutbox {
 /** Per Auth DO instance (its `SqlStorage`): what is known to exist, so a request does not probe or run DDL again. */
 const journalSeen = new WeakSet<SqlStorage>();
 const outboxReady = new WeakSet<SqlStorage>();
+/** The app shards an Auth shard's status lists (§9, #217 c6): the endpoint asks each for its inbox. */
+export const SYNC_TARGETS_LISTED = 100;
 const metaReady = new WeakSet<SqlStorage>();
 const replicationReady = new WeakSet<SqlStorage>();
 
@@ -531,6 +533,28 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         async appSyncRow(userId: string) {
           const r = this.#appSync().read(userId);
           return "deleted" in r ? r : { user: plainUser(r.user), uver: r.uver };
+        }
+        /**
+         * `GET /api/_ember/auth/status` at N > 1 (§9, #217 c6): the Auth shard's status with profile sync's lines, which
+         * this wrap writes: the rows waiting to leave, and the app shards it sends to (the first `SYNC_TARGETS_LISTED`,
+         * one index seek each), whose `status().authInbox` the endpoint sums.
+         */
+        async authStatus(): Promise<object> {
+          const own = (Auth.prototype as { authStatus?: () => Promise<object> }).authStatus;
+          if (typeof own !== "function") throw new Error("authStatus: this Auth class does not report its status");
+          const status = await own.call(this);
+          if (!(this as AppSyncOwner)[APP_SYNC]?.() || !isEnabled()) return status;
+          const sql = this.ctx.storage.sql;
+          // The status writes nothing: an outbox the boot could not set up is reported as unknown, never built here.
+          if (!outboxReady.has(sql)) return { ...status, syncTargets: { shards: [], truncated: true } };
+          const shards: string[] = [];
+          for (let after = ""; shards.length <= SYNC_TARGETS_LISTED; ) {
+            const t = sql.exec(`SELECT MIN("target") AS "t" FROM "_ember_auth_user_sev" WHERE "target" > ?`, after).one().t;
+            if (t === null) break;
+            shards.push((after = String(t)));
+          }
+          const depth = Number(sql.exec("SELECT COUNT(*) AS n FROM _ember_outbox WHERE dead = 0").one().n);
+          return { ...status, syncOutboxDepth: depth, syncTargets: { shards: shards.slice(0, SYNC_TARGETS_LISTED), truncated: shards.length > SYNC_TARGETS_LISTED } };
         }
         /** The app shards this shard sent a user's profile rows to (`ember auth events skip` without `--app-shard`). */
         async appSyncTargets(userId: string): Promise<string[]> {
