@@ -406,10 +406,7 @@ export interface RouterHost {
     read(id: string): Promise<Record<string, unknown> | null>;
     written(event: "create" | "update" | "delete", user: Record<string, unknown>): void | Promise<void>;
   };
-  /**
-   * #412: Better Auth's own `internalAdapter.deleteUser` on this shard (its sessions, accounts and cascade, in its own
-   * transaction, with the hooks), which a served `deleteUser` op runs. Absent: that op is refused.
-   */
+  /** #412: Better Auth's own `internalAdapter.deleteUser` here, unwrapped (`ownDeleteUser`), run by a served `deleteUser`. */
   deleteUser?(userId: string): Promise<unknown>;
   /** Test seam: the classifier (default `classify`). */
   classify?: typeof classify;
@@ -424,9 +421,10 @@ export interface RouterHost {
    * `verify-any-shard` takes a session row read on any shard as that proof; `copy-any-join` answers every join's user
    * (the session's too) from the copy. #407's `busy-unrecorded`: an AUTH_BUSY is not recorded as it is built. #404's
    * `member-null-user`: a member joined to no user is answered as is. #412's `delete-user-unscoped`: a served `deleteUser`
-   * runs outside any reservation scope (its `userDeleted` waits for the alarm). Absent in every deployment.
+   * runs outside any reservation scope; `delete-user-any-home`: it goes to the shard two past the home, served there
+   * without the home check; `delete-user-loop`: the same, served with the wrapped delete. Absent in every deployment.
    */
-  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | "busy-unrecorded" | "member-null-user" | "delete-user-unscoped" | SsoSeed;
+  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | "busy-unrecorded" | "member-null-user" | "delete-user-unscoped" | "delete-user-any-home" | "delete-user-loop" | SsoSeed;
   /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
   onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
@@ -626,6 +624,9 @@ export function createRouter(h: RouterHost) {
   const recording = new AsyncLocalStorage<true>();
   /** Set once a transaction runs inside the host's reservation scope (`scoped`). */
   const scopedOnce = new AsyncLocalStorage<true>();
+  /** #412: set while an op is served here (`serve`): a `deleteUser` is never forwarded from it. */
+  const serving = new AsyncLocalStorage<true>();
+  const anyHome = h.seeded === "delete-user-any-home" || h.seeded === "delete-user-loop";
   /** The base inner adapter (no transaction) and its field names: what `serve` runs a remote operation with. */
   let base: { inner: InnerAdapter; names: FieldNames } | null = null;
   const dirOf = async (kind: string, key: string) => (await place(await h.placeKey(), `${kind}:${key}`)) % n;
@@ -1395,16 +1396,16 @@ export function createRouter(h: RouterHost) {
   }
 
   /**
-   * #412: Better Auth's `internalAdapter.deleteUser` of `userId` (`ShardHooks.deleteUser`): here on its home, else one
-   * served `deleteUser` at the home, outside any transaction (the anonymous plugin's delete-on-link runs after the
-   * sign-in committed). A home that does not answer is AUTH_BUSY, recorded as it is built (#407), never a partial delete:
-   * the home's delete is its own transaction.
+   * #412: Better Auth's `internalAdapter.deleteUser` (`ShardHooks.deleteUser`): on the user's home its own, else one
+   * served `deleteUser` there, outside any transaction, never from a served op. A home that does not answer is AUTH_BUSY
+   * (#407), never a partial delete: the home's delete is its own transaction.
    */
   async function deleteUser(userId: string, own: (id: string) => Promise<unknown>): Promise<void> {
     const home = shardOf(userId, n);
     if (home === self) return void (await own(userId));
+    if (serving.getStore()) throw refuse(`a deleteUser served on Auth shard ${self} names a user homed on ${home}`);
     const op: RemoteOp = { op: "delete", args: { model: "user", where: [{ field: "id", value: userId, operator: "eq", connector: "AND" }] }, deleteUser: true };
-    await call(home, op, (why) => authBusy(`the delete of a user on its home did not answer (${why})`));
+    await call(anyHome ? (home + 2) % n : home, op, (why) => authBusy(`the delete of a user on its home did not answer (${why})`));
   }
 
   /** Runs a remote operation here (`Auth.remote`), after checking that it routes here (§4.2: refuses a confused caller). */
@@ -1416,7 +1417,7 @@ export function createRouter(h: RouterHost) {
       // #412: the user homed here, deleted by Better Auth's own `deleteUser` in a reservation scope whose end flushes the
       // pair to the caller and every pair its delete queued `userDeleted` to (#404).
       const id = args.where?.length === 1 && isEq(args.where[0]!) ? String(args.where[0]!.value) : "";
-      if (!h.deleteUser || !id || shardOf(id, n) !== self) throw refuse(`remote deleteUser reached Auth shard ${self}: not the home of a user named by id`);
+      if (!h.deleteUser || !id || (shardOf(id, n) !== self && !anyHome)) throw refuse(`remote deleteUser reached Auth shard ${self}: not the home of a user named by id`);
       const to = Number.isInteger(m.from) && m.from !== self ? m.from : undefined;
       await (h.seeded === "delete-user-unscoped" ? h.deleteUser(id) : h.reserve([], () => h.deleteUser!(id), to));
       return { value: null };
@@ -1737,7 +1738,7 @@ export function createRouter(h: RouterHost) {
     },
     /** `Auth.remote` (§4.2): runs the operation here, or names the key's home; errors as data. */
     async serve(m: RemoteOp): Promise<RemoteAnswer> {
-      const out = await inRequest(() => serveOp(m));
+      const out = await inRequest(() => serving.run(true, () => serveOp(m)));
       const e = "error" in out ? out.error : out.failure;
       if (!e) return { ok: true, ...(out as { value: { value: unknown } | { home: number } }).value };
       if (e instanceof APIError) return { ok: false, error: { kind: "api", status: e.status, body: e.body, headers: Object.fromEntries(new Headers(e.headers as HeadersInit | undefined)) } };

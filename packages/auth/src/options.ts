@@ -466,6 +466,10 @@ type SessionCreateBefore = NonNullable<NonNullable<NonNullable<NonNullable<Bette
  * hook run after the app's own, so a session's id and token are always in its user's bucket; the magic-link plugin's
  * endpoints rebuilt with a tagged `generateToken`.
  */
+const unwrapped = new WeakMap<object, (id: string) => Promise<unknown>>();
+/** #412: Better Auth's own `deleteUser` of an adapter the shard hooks wrapped: what a served `deleteUser` runs, never routed. */
+export const ownDeleteUser = (adapter: object): ((id: string) => Promise<unknown>) | undefined => unwrapped.get(adapter);
+
 function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthOptions {
   const advanced = out.advanced as (BetterAuthOptions["advanced"] & { generateId?: unknown }) | undefined;
   if (advanced?.generateId !== undefined || advanced?.database?.generateId !== undefined) {
@@ -498,13 +502,14 @@ function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthO
   const tagged: BetterAuthPlugin = {
     id: "ember-shards",
     init: (ctx) => {
-      // #412: `internalAdapter.deleteUser` routed by the user's home. Better Auth builds the context's `internalAdapter`
-      // again after every plugin's `init` (`context/helpers.mjs` `runPluginInit`): each one set is wrapped as it is set.
+      // #412: `deleteUser` routed by the user's home. Better Auth builds `internalAdapter` again after the plugins' `init`
+      // (`runPluginInit`): each adapter set is wrapped, once (departure #412-1), its own delete kept for `ownDeleteUser`.
       if (shards.deleteUser) {
         type Adapter = { deleteUser(id: string): Promise<unknown> };
         const wrap = (a: Adapter): Adapter => {
-          const own = a.deleteUser.bind(a);
-          a.deleteUser = (id) => shards.deleteUser!(id, own);
+          if (unwrapped.has(a)) return a;
+          unwrapped.set(a, a.deleteUser.bind(a));
+          a.deleteUser = (id) => shards.deleteUser!(id, unwrapped.get(a)!);
           return a;
         };
         let current = wrap((ctx as unknown as { internalAdapter: Adapter }).internalAdapter);
