@@ -120,6 +120,8 @@ export function createSsoIndex(h: { sql: SqlLike; n: number; self: number; specs
           ["u", `AFTER UPDATE OF ${q(domain)} ON ${q(spec.name)} WHEN NEW.${q(domain)} IS NOT OLD.${q(domain)} BEGIN ${posted} END`],
         ] as const
       ).flatMap(([s, body]) => [`DROP TRIGGER IF EXISTS "_ember_auth_sso_${s}"`, `CREATE TRIGGER "_ember_auth_sso_${s}" ${body}`]),
+      // The removed `ssoDomain` kind's commit triggers (`directoryTriggersDDL`), which would refuse every domain unbound.
+      ...["i", "u", "d", "r"].map((s) => `DROP TRIGGER IF EXISTS "_ember_auth_dir_ssoDomain_${spec.name.replace(/[^A-Za-z0-9_]/g, "_")}_${s}"`),
     ],
     /**
      * The adapter's step for a write of `row` (physical columns) to the provider table that sets its domain (a create,

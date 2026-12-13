@@ -404,6 +404,23 @@ describe("SSO domain lookups through the index at N = 4, as at N = 1 (#402, D-99
     ]);
   });
 
+  it("a database made before #402 loses the removed ssoDomain kind's commit triggers at boot (the index's DDL drops them)", async () => {
+    const w = await world(N);
+    const A = await owner(w, 1, "orga");
+    const db = w.c.shards[A.k]!.store.sql;
+    // c5b3's trigger names for the kind, with the refusal they made of a domain written with no binding.
+    for (const s of ["i", "u"]) db.exec(`CREATE TRIGGER "_ember_auth_dir_ssoDomain_ssoProvider_${s}" BEFORE ${s === "i" ? "INSERT" : "UPDATE OF \"domain\""} ON "ssoProvider" BEGIN SELECT RAISE(ABORT, 'AuthDirectory: ssoDomain set without a grant of its own request'); END`);
+    w.tick();
+    const refused = await A.b.send(A.k, A.b.request("/sso/register", { providerId: "old", issuer: `${IDP}/saml/old`, domain: "old.test", organizationId: A.id, samlConfig: { entryPoint: `${IDP}/saml/old/sso`, cert: SAML_CERT, callbackUrl: "/home", idpMetadata: { entityID: `${IDP}/saml/old` }, spMetadata: { entityID: "sp-old" } } }));
+    expect(refused.status).toBe(500);
+    // The Auth DO's boot runs the index's DDL with the directory's.
+    for (const stmt of w.c.shards[A.k]!.dir.sso!.ddl()) db.exec(stmt);
+    expect(w.c.shards[A.k]!.store.peek(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '_ember_auth_dir_ssoDomain_%'`)).toEqual([]);
+    // A new providerId: the refused register's reservation of "old" stands until its grant is fenced and released.
+    await register(w, A, "after", "old.test");
+    expect((await start(w, { email: "u@old.test" })).answer).toEqual([200, "after"]);
+  });
+
   it("a held delivery: the start on a lagging shard answers as if it came before the register, then the provider once it lands", async () => {
     const w = await world(N);
     const A = await owner(w, 1, "orga");
