@@ -737,7 +737,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   } else if (refreshOpts && current.exists) {
     const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
     if (!adminToken || !base) log(`  warning: auth claimsVersion not checked (${!adminToken ? "no EMBER_ADMIN_TOKEN" : "no deployment URL: pass --url"})`);
-    else for (const w of await claimsVersionWarnings({ url: base, adminToken, refresh: refreshOpts, ...(opts.fetch ? { fetch: opts.fetch } : {}) })) log(`  ${w}`);
+    else for (const w of await claimsVersionWarnings({ url: base, adminToken, refresh: refreshOpts, env: env.name, ...(opts.fetch ? { fetch: opts.fetch } : {}) })) log(`  ${w}`);
   }
   // The allowance is never built for an upload the guard did not fully check (CodeRabbit advisory a, round 7): a
   // schema-less prebuilt input (nothing to plan), a first deploy (no Worker to ask), or any path above that did not

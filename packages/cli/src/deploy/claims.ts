@@ -61,11 +61,11 @@ type Status = {
 };
 
 /** The lines `ember deploy` prints: a claimsRollout too short for the live sessions, a third bump, D-b22's scale. */
-export async function claimsVersionWarnings(o: { url: string; adminToken: string; refresh: RefreshDeployOptions; fetch?: typeof fetch }): Promise<string[]> {
+export async function claimsVersionWarnings(o: { url: string; adminToken: string; refresh: RefreshDeployOptions; fetch?: typeof fetch; env?: string }): Promise<string[]> {
   let body: Status;
   try {
     // The admin token goes only to https (http only to this machine) (CWE-319): a refused URL is a "not checked".
-    const r = await (o.fetch ?? fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${o.adminToken}` } });
+    const r = await (o.fetch ?? fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${o.adminToken}`, ...(o.env ? { "x-ember-env": o.env } : {}) } });
     body = (await r.json().catch(() => ({}))) as Status;
     if (!r.ok || !body.ok) return [`warning: auth claimsVersion not checked (GET /api/_ember/auth/status answered HTTP ${r.status})`];
   } catch (e) {

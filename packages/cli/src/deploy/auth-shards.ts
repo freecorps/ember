@@ -7,7 +7,8 @@
 // names it. A version without the var but with the key (deployed without `ember deploy`, or a var that is not a record)
 // is settled by the Auth shards' boot records (N and hint), read through the admin status of this environment.
 import { randomBytes } from "node:crypto";
-import { closeSync, fstatSync, openSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, unlinkSync, writeSync } from "node:fs";
+import { LOCATION_HINTS } from "@freecorps/ember-server";
 import type { CfClient } from "./cf.ts";
 
 export const PLACE_KEY_SECRET = "EMBER_AUTH_PLACE_KEY";
@@ -46,8 +47,15 @@ export interface PlaceKeyFile {
   ino: number;
 }
 
-/** A record `ember deploy` writes (`"<n>"` or `"<n>@<hint>"`); any other value is no record (n-B1 on #420). */
-const RECORD = /^[1-9][0-9]*(@[a-z]+)?$/;
+/**
+ * A record `ember deploy` writes (`"<n>"` or `"<n>@<hint>"`, the hint one of `LOCATION_HINTS`, the list
+ * `ember.locationHint` is checked against: a test holds `defineAuth`'s equal to it); any other value is no record (n-B1,
+ * M-C1 on #420).
+ */
+function isShardsRecord(raw: string): boolean {
+  const m = /^[1-9][0-9]*(?:@(.+))?$/.exec(raw);
+  return m !== null && (m[1] === undefined || (LOCATION_HINTS as readonly string[]).includes(m[1]));
+}
 
 /** What the deploy reads of the Auth shards' boot records (`ember auth shards status`'s answer). */
 export interface ShardRecords {
@@ -98,7 +106,7 @@ export async function decideAuthShards(o: {
       return r.record;
     };
     for (const raw of live) {
-      const r = raw !== null && RECORD.test(raw) ? raw : null;
+      const r = raw !== null && isShardsRecord(raw) ? raw : null;
       const was = r ?? (hasKey ? (recovered ??= await fromRecords()) : "1");
       if (was !== want) throw refuse(`ember.shards cannot change on an existing environment (${named(was)} deployed, ${named(want)} asked): moving an environment from 1 to N Auth shards is #332, and no other change is supported (docs/design/auth-sharding.md §11.4)`);
     }
@@ -118,7 +126,7 @@ export async function decideAuthShards(o: {
       placeKeyFile = { path: o.placeKeyOut, fd, dev: st.dev, ino: st.ino };
     } catch (e) {
       const code = (e as { code?: string }).code;
-      throw refuse(code === "EEXIST" ? `--place-key-out ${o.placeKeyOut} exists (a deploy never writes over a file, and one that fails before its upload removes the empty file it created: keep the key a file holds, and delete an empty one no deploy used)` : `--place-key-out ${o.placeKeyOut} cannot be created (${code ?? "error"})`);
+      throw refuse(code === "EEXIST" ? `--place-key-out ${o.placeKeyOut} exists (a deploy never writes over a file, and one that fails before writing the key removes the empty file it created: keep a file holding a key if that deploy's upload completed (\`ember auth shards status\` shows its fingerprint), and delete an empty one no deploy used)` : `--place-key-out ${o.placeKeyOut} cannot be created (${code ?? "error"})`);
     }
   }
   return { vars, placeKey: randomBytes(32).toString("hex"), ...(placeKeyFile === undefined ? {} : { placeKeyFile }) };
@@ -134,7 +142,7 @@ export function releasePlaceKeyOut(f: PlaceKeyFile | undefined): void {
   try {
     closeSync(f.fd);
     f.fd = -1;
-    const st = statSync(f.path);
+    const st = lstatSync(f.path);
     if (st.dev === f.dev && st.ino === f.ino && st.size === 0) unlinkSync(f.path);
   } catch {
     // Already gone, or replaced: left as it is.

@@ -201,7 +201,7 @@ function assertEmberExtras(ember: unknown): void {
   }
 }
 
-/** Cloudflare's Durable Object location hints (as `@freecorps/ember-server`'s `LOCATION_HINTS`). */
+/** Cloudflare's Durable Object location hints: `@freecorps/ember-server`'s `LOCATION_HINTS`, which the CLI's record check uses (a test holds them equal). */
 const LOCATION_HINTS: readonly string[] = ["wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me"];
 
 /** The plugins §8 refuses at N > 1, with the reason the refusal gives. */
