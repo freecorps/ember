@@ -26,16 +26,17 @@ export interface AuthShardLine {
   sensitiveRate: number;
   authBusy: number;
   syncOutboxDepth?: number;
-  /** #217 c6d: the fingerprint of the place key this shard first booted with, and why it serves nothing, if it does not. */
+  /** #217 c6d: the N and the fingerprint of the place key this shard first booted with. */
+  bootShards?: number;
   placeKeyFp?: string;
-  shardsChanged?: string;
 }
 
 export interface AuthShardsStatus {
   grantKey: string;
   wrappedUnder: number | null;
   shards: AuthShardLine[];
-  missingShards?: Array<{ shard: number; error: string }>;
+  /** A shard that serves nothing (`AuthShardsChanged: <why>`, #217 c6d) is missing, with its boot record's N and fingerprint. */
+  missingShards?: Array<{ shard: number; error: string; bootShards?: number; placeKeyFp?: string }>;
   authInbox?: {
     stuck: number;
     stuckProfileSync: Array<{ shard: string; userId: string; attempts: number; error: string | null }>;
@@ -57,6 +58,7 @@ export async function authShardsStatus(t: AdminTarget, o: { inbox?: boolean } = 
   return r as AuthShardsStatus;
 }
 
+const CHANGED = "AuthShardsChanged: ";
 const rate = (n: number | undefined) => (n === undefined ? "-" : n.toFixed(1));
 
 /** A table, one row per shard (as the runtime orders them: highest reconfirmation rate first), then what needs a look. */
@@ -70,8 +72,7 @@ export function formatAuthShards(s: AuthShardsStatus): string {
     if (l.beyondSupportedScale) out.push(`shard ${l.shard}: reconfirmation rate beyond the supported scale (D-b22)`);
     for (const q of l.stuckQueues) out.push(`shard ${l.shard}: queue to shard ${q.target} failing since ${new Date(q.since).toISOString()} (${q.attempts} attempts): ${q.error ?? "no error recorded"}`);
   }
-  for (const l of s.shards) if (l.shardsChanged) out.push(`SERVES NOTHING shard ${l.shard} (AuthShardsChanged): ${l.shardsChanged}`);
-  for (const m of s.missingShards ?? []) out.push(`MISSING shard ${m.shard}: ${m.error}`);
+  for (const m of s.missingShards ?? []) out.push(m.error.startsWith(CHANGED) ? `SERVES NOTHING shard ${m.shard} (AuthShardsChanged): ${m.error.slice(CHANGED.length)}` : `MISSING shard ${m.shard}: ${m.error}`);
   const inbox = s.authInbox;
   if (inbox) {
     const causes: Record<string, string> = {
@@ -91,19 +92,25 @@ export function formatAuthShards(s: AuthShardsStatus): string {
 }
 
 /** Exit status: 1 when the answer is partial (an Auth or app shard missing or without an inbox, a truncated sum), else 0. */
-export const authShardsExitCode = (s: AuthShardsStatus): number => (s.missingShards?.length || s.shards.some((l) => l.shardsChanged) || s.authInbox?.missingTargets?.length || s.authInbox?.notSyncing?.length || s.authInbox?.truncated ? 1 : 0);
+export const authShardsExitCode = (s: AuthShardsStatus): number => (s.missingShards?.length || s.authInbox?.missingTargets?.length || s.authInbox?.notSyncing?.length || s.authInbox?.truncated ? 1 : 0);
 
 /**
  * `ember auth shards restore-place-key` (#217 c6d, docs/design/auth-sharding.md §11.1): sets `EMBER_AUTH_PLACE_KEY`
- * again only when `key` has the fingerprint Auth shard 0 recorded at its first boot; otherwise it writes nothing. No
- * message names the key.
+ * again only when `key`'s fingerprint is the one every Auth shard with a boot record recorded (m-2 on #420); a shard that
+ * did not answer, records that disagree or another key write nothing. No shard with a record (none booted with a key)
+ * places no user: any 32-byte key is set. No message names the key.
  */
 export async function restorePlaceKey(o: { status: () => Promise<AuthShardsStatus>; key: string; fingerprint: (key: string) => Promise<string>; put: (key: string) => Promise<void> }): Promise<void> {
-  const zero = (await o.status()).shards.find((l) => l.shard === 0);
-  if (!zero?.placeKeyFp) throw new Error("restore-place-key: Auth shard 0 reports no boot record (it did not answer, or its runtime predates #217 c6d); nothing was written");
+  const nothing = "; nothing was written";
+  const s = await o.status();
   const key = o.key.trim();
   const fp = await o.fingerprint(key).catch(() => null);
-  if (fp === null) throw new Error("restore-place-key: the key read is not 32 bytes (64 hex characters, or base64url); nothing was written");
-  if (fp !== zero.placeKeyFp) throw new Error("restore-place-key: this is not the key Auth shard 0 first booted with (its fingerprint differs); nothing was written");
+  if (fp === null) throw new Error(`restore-place-key: the key read is not 32 bytes (64 hex characters, or base64url)${nothing}`);
+  const silent = (s.missingShards ?? []).filter((m) => !m.error.startsWith(CHANGED));
+  if (silent.length) throw new Error(`restore-place-key: every Auth shard's boot record is needed, and ${silent.map((m) => `shard ${m.shard} did not answer (${m.error})`).join("; ")}${nothing}`);
+  const older = s.shards.filter((l) => l.placeKeyFp === undefined);
+  if (older.length) throw new Error(`restore-place-key: Auth shard ${older.map((l) => l.shard).join(", ")} reports no boot record while it serves (a runtime before #217 c6d)${nothing}`);
+  const others = [...s.shards, ...(s.missingShards ?? [])].filter((l) => l.placeKeyFp !== undefined && l.placeKeyFp !== fp).map((l) => l.shard);
+  if (others.length) throw new Error(`restore-place-key: this is not the key Auth shard ${others.sort((a, b) => a - b).join(", ")} first booted with (its fingerprint differs)${nothing}`);
   await o.put(key);
 }

@@ -185,8 +185,8 @@ Commands:
                                           app shards (wakes each one). Exits 1 on a partial answer (a shard or app
                                           shard missing or without an inbox, a sum that did not ask every app shard)
   auth shards restore-place-key --env name  Set EMBER_AUTH_PLACE_KEY again (read from stdin, or a hidden prompt), only
-                                          when its fingerprint matches Auth shard 0's boot record; else nothing is
-                                          written. The first deploy at ember.shards > 1 generated it (--place-key-out)
+                                          when its fingerprint matches every Auth shard's boot record; else nothing
+                                          is written. The first deploy at ember.shards > 1 generated it (--place-key-out)
   replicas migrate --env name [--yes] [--resume | --abort | --unlock | --dry-run]
                                           Move the environment's .replicated() tables from push to the pull layout
                                           (R2 bucket ember-<project>-<env>-replicas): a PITR bookmark of global:main,
@@ -969,7 +969,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (positionals.length !== 2 || !values.env || values.kind || values["app-shard"] || values.force || values.inbox || values.json) throw new Error(usage);
         const project = loadProject();
         const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
-        if (!adminToken) throw new Error("ember auth shards restore-place-key reads Auth shard 0's boot record through the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+        if (!adminToken) throw new Error("ember auth shards restore-place-key reads the Auth shards' boot records through the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
         const env = resolveEnv(project, values.env).name;
         const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env });
         const worker = workerName(project.config.project, env);

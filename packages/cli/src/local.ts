@@ -98,7 +98,8 @@ export function miniflareOptions(project: Project, build: WorkerBuild, opts: Loc
     ? {
         EMBER_AUTH_SECRET: `ember-dev-only-secret-${c.project}-do-not-use-in-production`,
         ...(opts.port ? { EMBER_AUTH_URL: `http://${host}:${opts.port}` } : {}),
-        ...(build.authShards ? { EMBER_AUTH_PLACE_KEY: devPlaceKey(project) } : {}),
+        // `ember.shards` (#217 c6d): the key kept on this machine, and the record `ember deploy` writes (B-1 on #420).
+        ...(build.authShards ? { EMBER_AUTH_PLACE_KEY: devPlaceKey(project), EMBER_AUTH_SHARDS: `${build.authShards.n}${build.authShards.locationHint ? `@${build.authShards.locationHint}` : ""}` } : {}),
       }
     : {};
   // Miniflare 5 takes a new config shape; the v4 (flat) options are converted by miniflare itself.
