@@ -41,7 +41,8 @@ export class AlarmProbe extends DurableObject {
   }
 
   async alarm(info) {
-    const run = { start: rel(await this.ctx.storage.getAlarm()), info: info ?? null, startedAt: Date.now() };
+    // `info` is an `AlarmInvocationInfo`, which RPC cannot serialize (DataCloneError): its fields are copied.
+    const run = { start: rel(await this.ctx.storage.getAlarm()), info: info ? { isRetry: info.isRetry, retryCount: info.retryCount } : null, startedAt: Date.now() };
     this.#runs.push(run);
     if (this.#runs.length > 1) return; // a retry: recorded, nothing else
     if (this.#mode === "rearmSameTime") {

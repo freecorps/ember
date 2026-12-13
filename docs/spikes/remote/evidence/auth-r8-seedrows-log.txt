@@ -1,0 +1,20 @@
+[2026-12-13T15:16:49.673Z] local N = 1: app and load generator on Miniflare (build 1338106ca0d4, 2045089 bytes)
+[2026-12-13T15:16:54.833Z] seed here: 8 / 8 (slowest shard 8 ms)
+[2026-12-13T15:16:55.839Z] seeded here 0 → 8: {"cls":"here","from":0,"to":8,"imported":8,"skippedRows":0,"perShard":{"0":8},"wallMs":18,"slowestBatchMs":8,"rowsWritten":96,"rowsPerUser":12,"rowsPerShard":[96],"requests":{"importAuthTables":1}}
+[2026-12-13T15:16:55.902Z] seed here: 258 / 4008 (slowest shard 44 ms)
+[2026-12-13T15:16:56.066Z] seed here: 1508 / 4008 (slowest shard 29 ms)
+[2026-12-13T15:16:56.229Z] seed here: 2758 / 4008 (slowest shard 29 ms)
+[2026-12-13T15:16:56.396Z] seed here: 4008 / 4008 (slowest shard 33 ms)
+[2026-12-13T15:16:57.405Z] seeded here 8 → 4008: {"cls":"here","from":8,"to":4008,"imported":4000,"skippedRows":0,"perShard":{"0":4000},"wallMs":553,"slowestBatchMs":44,"rowsWritten":48000,"rowsPerUser":12,"rowsPerShard":[48000],"requests":{"importAuthTables":16}}
+[2026-12-13T15:16:58.913Z] seed rows at N = 1: {"perUser":12,"total":48000,"perShard":[12],"requests":{"importAuthTables":16},"wallMs":3070}
+[2026-12-13T15:16:59.747Z] local N = 8: app and load generator on Miniflare (build d4e2ffc81fb0, 2045185 bytes)
+[2026-12-13T15:17:04.987Z] seed here: 64 / 64 (slowest shard 21 ms)
+[2026-12-13T15:17:06.015Z] seeded here 0 → 64: {"cls":"here","from":0,"to":64,"imported":64,"skippedRows":0,"perShard":{"0":13,"1":5,"2":6,"3":5,"4":7,"5":12,"6":8,"7":8},"wallMs":91,"slowestBatchMs":21,"rowsWritten":1059,"rowsPerUser":16.547,"rowsPerShard":[208,85,101,85,117,197,133,133],"requests":{"importAuthTables":8}}
+[2026-12-13T15:17:06.077Z] seed here: 314 / 4064 (slowest shard 53 ms)
+[2026-12-13T15:17:06.307Z] seed here: 1564 / 4064 (slowest shard 44 ms)
+[2026-12-13T15:17:06.542Z] seed here: 2814 / 4064 (slowest shard 44 ms)
+[2026-12-13T15:17:06.793Z] seed here: 4064 / 4064 (slowest shard 52 ms)
+[2026-12-13T15:17:07.804Z] seeded here 64 → 4064: {"cls":"here","from":64,"to":4064,"imported":4000,"skippedRows":0,"perShard":{"0":502,"1":475,"2":486,"3":475,"4":514,"5":533,"6":499,"7":516},"wallMs":776,"slowestBatchMs":53,"rowsWritten":64000,"rowsPerUser":16,"rowsPerShard":[8032,7600,7776,7600,8224,8528,7984,8256],"requests":{"importAuthTables":128}}
+[2026-12-13T15:17:09.335Z] seed elsewhere: 20 / 20 (slowest shard 19 ms)
+[2026-12-13T15:17:10.343Z] seeded elsewhere 0 → 20: {"cls":"elsewhere","from":0,"to":20,"imported":20,"skippedRows":0,"perShard":{"0":4,"1":4,"2":5,"3":2,"4":2,"5":1,"6":1,"7":1},"wallMs":21,"slowestBatchMs":19,"rowsWritten":548,"rowsPerUser":27.4,"rowsPerShard":[109,115,118,55,49,28,28,46],"requests":{"importAuthTables":8,"reserve":20,"deliver":8}}
+[2026-12-13T15:17:11.852Z] seed rows at N = 8: {"perUser":16,"total":64000,"perShard":[2.008,1.9,1.944,1.9,2.056,2.132,1.996,2.064],"requests":{"importAuthTables":128},"wallMs":3295,"elsewherePerUser":27.4}

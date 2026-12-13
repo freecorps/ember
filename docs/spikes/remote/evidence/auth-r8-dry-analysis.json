@@ -1,0 +1,1075 @@
+{
+  "dry": true,
+  "at": "2026-12-13T16:28:28.920Z",
+  "n": {
+    "1": {
+      "n": 1,
+      "users": 500,
+      "seedPerHome": {
+        "0": 500
+      },
+      "rowsPerSeededUser": [
+        {
+          "from": 0,
+          "to": 500,
+          "perUser": 12,
+          "source": "probe"
+        }
+      ],
+      "ops": {
+        "gs": {
+          "op": "gs",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 1,
+            "requests": {
+              "handle": 24
+            }
+          },
+          "perShard": {},
+          "p50": 3.5,
+          "p99": 4.5,
+          "ok": 24,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 24
+          },
+          "rate": 4,
+          "grants": 24,
+          "renewals": 0
+        },
+        "r": {
+          "op": "r",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 1,
+            "requests": {
+              "handle": 24
+            }
+          },
+          "perShard": {},
+          "p50": 4.5,
+          "p99": 4.5,
+          "ok": 24,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 24
+          },
+          "rate": 4,
+          "grants": 24,
+          "renewals": 0
+        },
+        "si": {
+          "op": "si",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 9,
+            "authRequestsPerOk": 2,
+            "requests": {
+              "handle": 12,
+              "credentialHash": 12
+            }
+          },
+          "perShard": {},
+          "p50": 38.5,
+          "p99": 39.5,
+          "ok": 12,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 12
+          },
+          "rate": 2,
+          "grants": 0,
+          "renewals": 0
+        },
+        "su": {
+          "op": "su",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 16,
+            "authRequestsPerOk": 1,
+            "requests": {
+              "handle": 6
+            }
+          },
+          "perShard": {},
+          "p50": 37.5,
+          "p99": 39.5,
+          "ok": 6,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 6
+          },
+          "rate": 1,
+          "grants": 0,
+          "renewals": 0
+        },
+        "lk": {
+          "op": "lk",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 1,
+            "requests": {
+              "lookupSession": 36
+            }
+          },
+          "perShard": {},
+          "p50": 3.5,
+          "p99": 5.5,
+          "ok": 36,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 36
+          },
+          "rate": 6,
+          "grants": 0,
+          "renewals": 0
+        },
+        "se": {
+          "op": "se",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 1,
+            "requests": {
+              "lookupSession": 36
+            }
+          },
+          "perShard": {},
+          "p50": 7.5,
+          "p99": 21.5,
+          "ok": 36,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 36
+          },
+          "rate": 6,
+          "grants": 0,
+          "renewals": 0
+        },
+        "gsW": {
+          "op": "gsW",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 0.083,
+            "requests": {
+              "invalidations": 2
+            }
+          },
+          "perShard": {},
+          "p50": 4.5,
+          "p99": 11.5,
+          "ok": 24,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 24
+          },
+          "rate": 4,
+          "grants": 24,
+          "renewals": 0
+        },
+        "rW": {
+          "op": "rW",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 0.083,
+            "requests": {
+              "handle": 1,
+              "invalidations": 1
+            }
+          },
+          "perShard": {},
+          "p50": 4.5,
+          "p99": 17.5,
+          "ok": 24,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 24
+          },
+          "rate": 4,
+          "grants": 24,
+          "renewals": 0
+        }
+      },
+      "ramp": [
+        {
+          "u": 0.005,
+          "offeredPerSec": 5.8,
+          "okPerSec": 5.8,
+          "served": 1,
+          "errorRate": 0,
+          "gsP50": 10.5,
+          "okByShard": {
+            "0": 35
+          },
+          "cpuSPerSByShard": {},
+          "cpuSPerSTotal": null,
+          "maxOverMean": null,
+          "okMaxOverMean": 1,
+          "probe": {
+            "rowsWritten": 34,
+            "authRequests": 37
+          }
+        },
+        {
+          "u": 0.01,
+          "offeredPerSec": 11.2,
+          "okPerSec": 11.2,
+          "served": 1,
+          "errorRate": 0,
+          "gsP50": 9.5,
+          "okByShard": {
+            "0": 67
+          },
+          "cpuSPerSByShard": {},
+          "cpuSPerSTotal": null,
+          "maxOverMean": null,
+          "okMaxOverMean": 1,
+          "probe": {
+            "rowsWritten": 43,
+            "authRequests": 70
+          }
+        },
+        {
+          "u": 0.02,
+          "offeredPerSec": 22.2,
+          "okPerSec": 22.2,
+          "served": 1,
+          "errorRate": 0,
+          "gsP50": 9.5,
+          "okByShard": {
+            "0": 133
+          },
+          "cpuSPerSByShard": {},
+          "cpuSPerSTotal": null,
+          "maxOverMean": null,
+          "okMaxOverMean": 1,
+          "probe": {
+            "rowsWritten": 70,
+            "authRequests": 136
+          }
+        }
+      ],
+      "T": 22.2,
+      "saturatedAt": null,
+      "rampPlan": {
+        "us": [
+          0.005,
+          0.01,
+          0.02
+        ],
+        "mandatory": []
+      },
+      "q12": {
+        "gs": {
+          "authRequestsPerOp": 1,
+          "p50": 3.5,
+          "p99": 4.5,
+          "grants": 24,
+          "renewals": 0,
+          "ok": 24
+        },
+        "gsW": {
+          "authRequestsPerOp": 0.083,
+          "p50": 4.5,
+          "p99": 11.5,
+          "grants": 24,
+          "renewals": 0,
+          "ok": 24
+        },
+        "r": {
+          "authRequestsPerOp": 1,
+          "p50": 4.5,
+          "p99": 4.5,
+          "grants": 24,
+          "renewals": 0,
+          "ok": 24
+        },
+        "rW": {
+          "authRequestsPerOp": 0.083,
+          "p50": 4.5,
+          "p99": 17.5,
+          "grants": 24,
+          "renewals": 0,
+          "ok": 24
+        }
+      },
+      "timing": {
+        "agent": {
+          "hereVsUnknown": {
+            "n": [
+              40,
+              40
+            ],
+            "medians": [
+              33,
+              33
+            ],
+            "diffMs": 0,
+            "z": -1.15,
+            "p": 0.251,
+            "distinguishable": false
+          },
+          "samplesSha256": "37b03a9b694a25cd2e052c8ea673fd9dde099b537db885401e41a68a0f148718"
+        },
+        "orchestrator": {
+          "hereVsUnknown": {
+            "n": [
+              40,
+              40
+            ],
+            "medians": [
+              33.68,
+              33.418
+            ],
+            "diffMs": 0.262,
+            "z": 1.35,
+            "p": 0.178,
+            "distinguishable": false
+          },
+          "samplesSha256": "ae9d72b75edcdc109e8ee48ae5495d1be0a61e472cdcb87c64288158af324a54"
+        },
+        "statuses": {
+          "agent": {
+            "here 401": 40,
+            "unknown 401": 40
+          },
+          "orchestrator": {
+            "unknown 401": 40,
+            "here 401": 40
+          }
+        }
+      },
+      "alarmProbe": {
+        "platform": "miniflare (workerd)",
+        "status": 200,
+        "ms": 20599,
+        "answer": {
+          "at": "2026-12-13T16:22:17.008Z",
+          "colo": null,
+          "cases": [
+            {
+              "mode": "plain",
+              "started": {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797178916415
+              },
+              "peek": {
+                "held": true,
+                "midRun": null,
+                "afterSet": null
+              },
+              "after": {
+                "runs": [
+                  {
+                    "start": null,
+                    "info": {
+                      "isRetry": false,
+                      "retryCount": 0
+                    },
+                    "startedAt": 1797178916415,
+                    "end": null
+                  }
+                ],
+                "alarm": null
+              }
+            },
+            {
+              "mode": "setDuringRun",
+              "started": {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797178917538
+              },
+              "peek": {
+                "held": true,
+                "midRun": null,
+                "afterSet": 60000
+              },
+              "after": {
+                "runs": [
+                  {
+                    "start": null,
+                    "info": {
+                      "isRetry": false,
+                      "retryCount": 0
+                    },
+                    "startedAt": 1797178917538,
+                    "end": 60000
+                  }
+                ],
+                "alarm": 58985
+              }
+            },
+            {
+              "mode": "setDuringRunThenThrow",
+              "started": {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797178918656
+              },
+              "peek": {
+                "held": true,
+                "midRun": null,
+                "afterSet": 60000
+              },
+              "after": {
+                "runs": [
+                  {
+                    "start": null,
+                    "info": {
+                      "isRetry": false,
+                      "retryCount": 0
+                    },
+                    "startedAt": 1797178918656,
+                    "end": 60000
+                  }
+                ],
+                "alarm": 44937
+              }
+            },
+            {
+              "mode": "rearmSameTime",
+              "runs": [
+                {
+                  "start": null,
+                  "info": {
+                    "isRetry": false,
+                    "retryCount": 0
+                  },
+                  "startedAt": 1797178933823,
+                  "afterSet": 0
+                },
+                {
+                  "start": null,
+                  "info": {
+                    "isRetry": false,
+                    "retryCount": 0
+                  },
+                  "startedAt": 1797178933826
+                }
+              ],
+              "alarm": null
+            }
+          ]
+        }
+      },
+      "totals": null,
+      "budgetStop": null,
+      "failure": null
+    },
+    "8": {
+      "n": 8,
+      "users": 500,
+      "seedPerHome": {
+        "0": 77,
+        "1": 60,
+        "2": 51,
+        "3": 61,
+        "4": 66,
+        "5": 63,
+        "6": 63,
+        "7": 59
+      },
+      "rowsPerSeededUser": [
+        {
+          "from": 0,
+          "to": 500,
+          "perUser": 16,
+          "source": "probe"
+        }
+      ],
+      "ops": {
+        "gs": {
+          "op": "gs",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 1,
+            "requests": {
+              "handle": 24
+            }
+          },
+          "perShard": {},
+          "p50": 9.5,
+          "p99": 13.5,
+          "ok": 24,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 2,
+            "1": 2,
+            "2": 5,
+            "3": 4,
+            "4": 3,
+            "5": 1,
+            "6": 3,
+            "7": 4
+          },
+          "rate": 4,
+          "grants": 24,
+          "renewals": 0
+        },
+        "r": {
+          "op": "r",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 1,
+            "requests": {
+              "handle": 22,
+              "invalidations": 2
+            }
+          },
+          "perShard": {},
+          "p50": 12.5,
+          "p99": 20.5,
+          "ok": 24,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 3,
+            "1": 3,
+            "2": 2,
+            "3": 4,
+            "4": 4,
+            "5": 5,
+            "6": 2,
+            "7": 1
+          },
+          "rate": 4,
+          "grants": 24,
+          "renewals": 0
+        },
+        "si": {
+          "op": "si",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 9,
+            "authRequestsPerOk": 3.917,
+            "requests": {
+              "handle": 12,
+              "credentialHash": 24,
+              "consume": 11
+            }
+          },
+          "perShard": {},
+          "p50": 59.5,
+          "p99": 73.5,
+          "ok": 12,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 1,
+            "1": 1,
+            "3": 4,
+            "4": 2,
+            "5": 3,
+            "7": 1
+          },
+          "rate": 2,
+          "grants": 0,
+          "renewals": 0
+        },
+        "su": {
+          "op": "su",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 20,
+            "authRequestsPerOk": 2,
+            "requests": {
+              "handle": 6,
+              "consume": 6
+            }
+          },
+          "perShard": {},
+          "p50": 60.5,
+          "p99": 66.5,
+          "ok": 6,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "2": 2,
+            "3": 1,
+            "6": 1,
+            "7": 2
+          },
+          "rate": 1,
+          "grants": 0,
+          "renewals": 0
+        },
+        "lk": {
+          "op": "lk",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 1,
+            "requests": {
+              "lookupSession": 36
+            }
+          },
+          "perShard": {},
+          "p50": 3.5,
+          "p99": 5.5,
+          "ok": 36,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 8,
+            "1": 5,
+            "2": 5,
+            "3": 3,
+            "4": 6,
+            "5": 2,
+            "6": 3,
+            "7": 4
+          },
+          "rate": 6,
+          "grants": 0,
+          "renewals": 0
+        },
+        "se": {
+          "op": "se",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 1.167,
+            "requests": {
+              "getJwks": 6,
+              "lookupSession": 36
+            }
+          },
+          "perShard": {},
+          "p50": 6.5,
+          "p99": 20.5,
+          "ok": 36,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 5,
+            "1": 1,
+            "2": 6,
+            "3": 6,
+            "4": 9,
+            "5": 4,
+            "7": 5
+          },
+          "rate": 6,
+          "grants": 0,
+          "renewals": 0
+        },
+        "gsW": {
+          "op": "gsW",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 0.333,
+            "requests": {
+              "invalidations": 8
+            }
+          },
+          "perShard": {},
+          "p50": 4.5,
+          "p99": 11.5,
+          "ok": 24,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 4,
+            "1": 6,
+            "2": 2,
+            "3": 4,
+            "4": 4,
+            "5": 2,
+            "6": 1,
+            "7": 1
+          },
+          "rate": 4,
+          "grants": 24,
+          "renewals": 0
+        },
+        "rW": {
+          "op": "rW",
+          "minutes": 0,
+          "doCpuMs": null,
+          "doCpuMsMin": null,
+          "doCpuMsMax": null,
+          "rowsWrittenPerOp": null,
+          "probe": {
+            "rowsPerOk": 0,
+            "authRequestsPerOk": 0.333,
+            "requests": {
+              "invalidations": 8
+            }
+          },
+          "perShard": {},
+          "p50": 5.5,
+          "p99": 12.5,
+          "ok": 24,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 4,
+            "1": 4,
+            "2": 1,
+            "3": 3,
+            "4": 3,
+            "5": 2,
+            "6": 5,
+            "7": 2
+          },
+          "rate": 4,
+          "grants": 24,
+          "renewals": 0
+        }
+      },
+      "ramp": [
+        {
+          "u": 0.043,
+          "offeredPerSec": 47.3,
+          "okPerSec": 47.3,
+          "served": 1,
+          "errorRate": 0,
+          "gsP50": 12.5,
+          "okByShard": {
+            "0": 47,
+            "1": 31,
+            "2": 28,
+            "3": 39,
+            "4": 34,
+            "5": 38,
+            "6": 37,
+            "7": 30
+          },
+          "cpuSPerSByShard": {},
+          "cpuSPerSTotal": null,
+          "maxOverMean": null,
+          "okMaxOverMean": 1.324,
+          "probe": {
+            "rowsWritten": 148,
+            "authRequests": 319
+          }
+        },
+        {
+          "u": 0.129,
+          "offeredPerSec": 141.7,
+          "okPerSec": 141.7,
+          "served": 1,
+          "errorRate": 0,
+          "gsP50": 14.5,
+          "okByShard": {
+            "0": 128,
+            "1": 95,
+            "2": 71,
+            "3": 104,
+            "4": 104,
+            "5": 139,
+            "6": 104,
+            "7": 105
+          },
+          "cpuSPerSByShard": {},
+          "cpuSPerSTotal": null,
+          "maxOverMean": null,
+          "okMaxOverMean": 1.308,
+          "probe": {
+            "rowsWritten": 404,
+            "authRequests": 941
+          }
+        },
+        {
+          "u": 0.171,
+          "offeredPerSec": 189.3,
+          "okPerSec": 189.3,
+          "served": 1,
+          "errorRate": 0,
+          "gsP50": 12.5,
+          "okByShard": {
+            "0": 183,
+            "1": 128,
+            "2": 103,
+            "3": 128,
+            "4": 152,
+            "5": 139,
+            "6": 160,
+            "7": 143
+          },
+          "cpuSPerSByShard": {},
+          "cpuSPerSTotal": null,
+          "maxOverMean": null,
+          "okMaxOverMean": 1.289,
+          "probe": {
+            "rowsWritten": 532,
+            "authRequests": 1234
+          }
+        }
+      ],
+      "T": 189.3,
+      "saturatedAt": null,
+      "rampPlan": {
+        "us": [
+          0.043,
+          0.129,
+          0.171
+        ],
+        "mandatory": [
+          0.043,
+          0.129
+        ],
+        "t1": 22.2,
+        "t1LowerBound": true,
+        "uVerdict": 0.129
+      },
+      "q12": {
+        "gs": {
+          "authRequestsPerOp": 1,
+          "p50": 9.5,
+          "p99": 13.5,
+          "grants": 24,
+          "renewals": 0,
+          "ok": 24
+        },
+        "gsW": {
+          "authRequestsPerOp": 0.333,
+          "p50": 4.5,
+          "p99": 11.5,
+          "grants": 24,
+          "renewals": 0,
+          "ok": 24
+        },
+        "r": {
+          "authRequestsPerOp": 1,
+          "p50": 12.5,
+          "p99": 20.5,
+          "grants": 24,
+          "renewals": 0,
+          "ok": 24
+        },
+        "rW": {
+          "authRequestsPerOp": 0.333,
+          "p50": 5.5,
+          "p99": 12.5,
+          "grants": 24,
+          "renewals": 0,
+          "ok": 24
+        }
+      },
+      "timing": {
+        "agent": {
+          "elsewhereVsUnknown": {
+            "n": [
+              40,
+              40
+            ],
+            "medians": [
+              33,
+              33
+            ],
+            "diffMs": 0,
+            "z": 0.01,
+            "p": 0.995,
+            "distinguishable": false
+          },
+          "elsewhereVsHere": {
+            "n": [
+              40,
+              40
+            ],
+            "medians": [
+              33,
+              33
+            ],
+            "diffMs": 0,
+            "z": -0.52,
+            "p": 0.601,
+            "distinguishable": false
+          },
+          "hereVsUnknown": {
+            "n": [
+              40,
+              40
+            ],
+            "medians": [
+              33,
+              33
+            ],
+            "diffMs": 0,
+            "z": 0.53,
+            "p": 0.593,
+            "distinguishable": false
+          },
+          "samplesSha256": "21bd6b27c92b892f06abacfa2e0c17e94d1af243218a4df536e531a127125e5d"
+        },
+        "orchestrator": {
+          "elsewhereVsUnknown": {
+            "n": [
+              40,
+              40
+            ],
+            "medians": [
+              32.646,
+              32.71
+            ],
+            "diffMs": -0.064,
+            "z": -1.6,
+            "p": 0.109,
+            "distinguishable": false
+          },
+          "elsewhereVsHere": {
+            "n": [
+              40,
+              40
+            ],
+            "medians": [
+              32.646,
+              32.61
+            ],
+            "diffMs": 0.036,
+            "z": 0.91,
+            "p": 0.363,
+            "distinguishable": false
+          },
+          "hereVsUnknown": {
+            "n": [
+              40,
+              40
+            ],
+            "medians": [
+              32.61,
+              32.71
+            ],
+            "diffMs": -0.1,
+            "z": -2.6,
+            "p": 0.00924,
+            "distinguishable": true
+          },
+          "samplesSha256": "7ff2df77605bb5f9128027f176540bf9b34ba0310d1b1da26746a0669d5696ba"
+        },
+        "statuses": {
+          "agent": {
+            "here 401": 40,
+            "elsewhere 401": 40,
+            "unknown 401": 40
+          },
+          "orchestrator": {
+            "elsewhere 401": 40,
+            "here 401": 40,
+            "unknown 401": 40
+          }
+        }
+      },
+      "alarmProbe": null,
+      "totals": null,
+      "budgetStop": null,
+      "failure": null
+    }
+  },
+  "verdict": {
+    "T1": 22.2,
+    "T1Saturated": false,
+    "uVerdict": 0.129,
+    "offeredAtVerdict": 141.7,
+    "requiredOkPerSec": 133.2,
+    "servedAtVerdict": 1,
+    "errorsAtVerdict": 0,
+    "T8": 189.3,
+    "T8Saturated": false,
+    "ratio": 8.527,
+    "ratioIsLowerBound": true,
+    "efficiency": 1.066,
+    "result": "incomplete",
+    "perOpScaling": {
+      "gs": null,
+      "r": null,
+      "si": null,
+      "su": null,
+      "lk": null,
+      "se": null,
+      "gsW": null,
+      "rW": null
+    },
+    "mixSum": 1095.6
+  }
+}

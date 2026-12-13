@@ -1,0 +1,257 @@
+# R8's local dry run (issue #250)
+
+The dry run of [`auth-shards-r8.md`](auth-shards-r8.md)'s harness, on Miniflare, on 2026-12-13. Nothing was deployed
+and no Cloudflare API was called.
+
+`scripts/auth-r8.ts dry` ran the whole harness at a tiny scale: N = 1, then N = 8, 500 seeded users each. It ran every
+step of the remote run except:
+
+- the deploy, and the teardown's Cloudflare side (the same `finish` runs, with the Miniflares as the account: below);
+- Cloudflare's counters, which the dry run replaces with a probe in the app (below);
+- DNS, which the plan does not use.
+
+`scripts/auth-r8.ts seedrows` measured D-103's prerequisite, rows per seeded user, at 4,000 users per N. Both ran
+under the heavy lock, one run per acquisition.
+
+**Result.**
+
+- **Every step passed at both N:** 0 errors, 0 skipped, 0 lagged, 0 late requests.
+- **The seeded users landed on their real home shards.** At N = 8 they spread 51–77 per shard over 500 users, and
+  the sample check reached all 8 shards.
+- **The verdict path ran end to end.** It answered "incomplete", as it must: a dry N = 1 ramp at 22 ops/s never
+  saturates.
+- **The teardown test passed** for all seven faults: a failure mid-seed, the hard stop, a failed analytics read, a
+  SIGTERM, a failure whose teardown leaves a resource (exit 3, the failure still recorded), a SIGTERM during the
+  teardown (143, one teardown, verified), and two (forced exit 3, recorded). Its first try found a sixth bug, in the SIGTERM path (below).
+- **The dry run found five bugs, all fixed** (last section). One was in #413's probe Worker: as committed, it would
+  have failed on Cloudflare too.
+
+## What ran
+
+- **The app.** The CLI's `init()` sample, with the plan's patches, built by the CLI's `codegen` + `buildWorker`
+  exactly as `deploy()` builds it (minified, the shim aliased, the adapter's define), and served by the CLI's
+  `miniflareOptions`.
+  - Two of its vars are overridden: `EMBER_LOCAL_DEV` = `0`, so Better Auth's rate limiter is on, as deployed; and
+    the admin token.
+  - Build digests (SHA-256 of the bundle, `evidence/auth-r8-dry-n*.json` `build`): N = 1 `5299a767…d971`, N = 8
+    `7f24924b…2f45`, 52 modules each. Mechanism: `testShards` (the adapter's today).
+- **The load generator** is `auth-r8/loadgen.ts`, bundled by esbuild and served by a second Miniflare. Its agents
+  are Durable Objects, as deployed, driving the app over HTTP.
+- **#413's probe** is `workers/alarm-probe.js` on a third Miniflare.
+- **The probe** replaces the counters that only Cloudflare has. Only in the dry run's build, it counts three things:
+  - each Auth shard's rows written (every SQL cursor's `rowsWritten`, PR #415's probe);
+  - each Auth shard's method calls;
+  - every call through the package's Auth stubs: the Worker's and one shard's to another. That is the Auth
+    namespace's requests, which Cloudflare's invocation dataset counts remotely.
+- **The dry plan.** 500 users, 40 timing samples per class, 6-s steps, ramp u = 0.005, 0.01, 0.02 at N = 1, and the
+  hard stop scaled to 60,000 rows (`DRY` in the script).
+- **N = 8's ramp** was sized by the same formula as the remote run, from N = 1's T1. The dry T1 is only a lower
+  bound, so N = 8's steps are flagged `t1LowerBound`.
+
+## Rows per seeded user (D-103's prerequisite)
+
+`seedrows`: 4,000 users through the seed route (each home shard's `importAuthTables`), after a warm-up import outside
+the count, profile sync off, `refresh.mode` `worker`. Evidence in `evidence/auth-r8-seedrows.json`.
+
+| | Rows per user | Auth requests per 4,000 users | Notes |
+|---|---|---|---|
+| N = 1 | **12** | 16 `importAuthTables` (one per 250-user half-batch) | B1's 12, exactly |
+| N = 8 | **16** | 128 (16 batches × 8 shards) | +4: the directory entry and its index, the binding, the user-meta row. Per shard: 1.90–2.13 rows per seeded user |
+| N = 8, `elsewhere` | 27.4 | + 8 `importAuthTables`, 20 `reserve`, 8 `deliver` | the directory reservation on another shard; the timing pairs' 40 users only |
+
+**D-103's 40k users is confirmed** (the plan's "Rows per seeded user" and "Budget and cost").
+
+## The steps
+
+Per step: offered = ok at every step (0 failed, skipped, lagged or late), p50 / p99 in ms on the agents' clocks, and
+the probe's rows and Auth requests per completed operation.
+
+| Step | N = 1: p50 / p99 | rows/op | Auth req/op | N = 8: p50 / p99 | rows/op | Auth req/op |
+|---|---|---|---|---|---|---|
+| `gs` (DO path) | 3.5 / 4.5 | 0 | 1 | 9.5 / 13.5 | 0 | 1 |
+| `r` (DO-path refresh) | 4.5 / 4.5 | 0 | 1 | 12.5 / 20.5 | 0 | 1 |
+| `si` | 38.5 / 39.5 | **9** | 2 | 59.5 / 73.5 | **9** | **3.92** |
+| `su` | 37.5 / 39.5 | **16** | 1 | 60.5 / 66.5 | **20** | 2 |
+| `lk` | 3.5 / 5.5 | 0 | 1 | 3.5 / 5.5 | 0 | 1 |
+| `se` | 7.5 / 21.5 | 0 | 1 | 6.5 / 20.5 | 0 | 1.17 |
+| `gsW` (Q12's Worker path) | 4.5 / 11.5 | 0 | **0.083** | 4.5 / 11.5 | 0 | **0.33** |
+| `rW` (Worker refresh) | 4.5 / 17.5 | 0 | **0.083** | 5.5 / 12.5 | 0 | **0.33** |
+| wrong-password sign-in (timing) | | **4** | 2 | | **4** | 3.88 |
+
+**What the probe says about the paths:**
+
+- **Sign-in at N = 8 is ≈ 4 Auth requests against 2.** The extra two are the pad's second `credentialHash` (24 for
+  12 sign-ins) and the limiter's `consume` on the address's shard (11 of 12 remote).
+  - This is the operation the plan expects to scale worst.
+  - Its rows are the same: 9, B1's 9. B1's ≈ 3 deferred bucket rows fall outside a 6-s step.
+- **Sign-up: 16 rows at N = 1 and 20 at N = 8**, PR #415's numbers for `refresh.mode` `worker`. At N = 8 a remote
+  `consume` makes it 2 requests.
+- **`se` at N = 8:** 6 `getJwks` for 36 checks. The Worker reads the shards' JWKS union once per isolate.
+- **Q12 (D-74).** The Worker paths make no Auth request per operation, and every answer carried a grant:
+  - 24 of 24 per step, 0 renewals;
+  - their only Auth calls are the refresh tier's `invalidations` feed reads (plus one `handle` in N = 1's `rW`):
+    2 at N = 1, 8 at N = 8 (one per shard), per tier refresh, not per request;
+  - 0 rows (D-67: no `consume` on the Worker `/get-session`);
+  - p50 4.5–5.5 ms. The DO path's was 3.5–4.5 at N = 1 and 9.5–12.5 at N = 8; on one laptop that is noise
+    as much as path, and the remote run is what measures it.
+- **Locally the tier is per isolate**, as on `workers.dev`. Remotely, the feed reads per operation fall as the rate
+  rises.
+
+## The timing pairs
+
+40 per class, interleaved in a seeded order, each from its own address. Every one of the samples per vantage (120 at N = 8, three classes of 40; 80 at N = 1)
+answered 401 (statuses in the evidence). Medians in ms, Mann-Whitney U (two-sided, tie-corrected):
+
+| Pair | Agent (workerd clock): medians, z, p | Orchestrator (µs clock): diff, z, p |
+|---|---|---|
+| N = 1 here − unknown | 33 / 33, z −1.15, p 0.25 | +0.262 ms, z 1.35, p 0.18 |
+| N = 8 elsewhere − unknown | 33 / 33, z 0.01, p 0.995 | −0.064 ms, z −1.60, p 0.11 |
+| N = 8 elsewhere − here | 33 / 33, z −0.52, p 0.60 | +0.036 ms, z 0.91, p 0.36 |
+| N = 8 here − unknown | 33 / 33, z 0.53, p 0.59 | −0.100 ms, z −2.60, p 0.009 |
+
+**This is plumbing, not a result.** 40 samples per class, the whole stack on one laptop, and a 1-ms agent clock.
+
+- **The agent's samples are all 33 ms.** That is the 1-ms granularity of workerd's clock, which only advances on
+  I/O. Its samples cannot separate sub-ms classes locally; remotely its value is the coarse view an attacker inside
+  Cloudflare would have.
+- **On the orchestrator's clock the gaps move between runs.** This run: N = 8's here − unknown at −0.10 ms
+  (p 0.009), nothing elsewhere. The PR's first dry run: unknown ≈ 0.15–0.19 ms slower than registered at both N,
+  N = 1 included. At 40 samples on a shared laptop that is noise, not a property of a path.
+  - D-83's local measurement found 0.04 ms at N = 1 over 1,200 samples per class.
+- **The registered-elsewhere pairs**, the sharded path's own, show nothing in either run.
+- **Remotely the run takes 1,000 per class.** It compares the elsewhere pairs against N = 1's here − unknown, as
+  D-83 does.
+
+## #413's probe on workerd
+
+The probe Worker as committed answered **500**:
+
+```
+DataCloneError: Could not serialize object of type "AlarmInvocationInfo". This type does not support serialization.
+```
+
+It stored the handler's `info` argument and returned it over RPC (`stub.state()`). The fix copies the two fields
+(`{ isRetry, retryCount }`). Cloudflare's runtime would have refused it the same way, so the remote probe would have
+failed.
+
+Workerd's answers after the fix, ms relative to each read (`evidence/auth-r8-dry-n1.json` `alarmProbe`). They match
+the probe's header comment:
+
+| Case | `getAlarm()` as the handler starts | mid-run, from a request | at the handler's end | left after it returns |
+|---|---|---|---|---|
+| `plain` | null | null | null | null |
+| `setDuringRun` (a request sets +60 s mid-run) | null | null, then 60,000 after the set | 60,000 | kept (58,985) |
+| `setDuringRunThenThrow` | null | null, then 60,000 | 60,000 | kept (44,937 at the read 15 s later), **no retry** |
+| `rearmSameTime` (the handler sets its own start time) | null | | 0 after the set | the alarm **ran again** (2 runs), then null |
+
+Every `info` was `{ isRetry: false, retryCount: 0 }`. The remote run records Cloudflare's answers in the same shape,
+for `docs/design/auth-sharding.md` c2-15.
+
+## The ramp and the verdict
+
+| N | u | offered / ok per s | Auth requests per op | ok per shard, max / mean |
+|---|---|---|---|---|
+| 1 | 0.005, 0.01, 0.02 | 5.8, 11.2, 22.2, all served | 1.06, 1.04, 1.02 | 1 |
+| 8 | 0.043 (warm), **0.129 (verdict)**, 0.171 (efficiency) | 47.3, 141.7, 189.3, all served | 1.12, 1.11, 1.09 | 1.32, 1.31, 1.29 |
+
+- **The verdict.** `scripts/auth-r8-analyze.ts --dry` (`evidence/auth-r8-dry-analysis.json`):
+  - T1 = 22.2, flagged unsaturated;
+  - u_v = ⌈6 · 22.2 / (1,095.6 · 0.95)⌉ = 0.129;
+  - required 133.2 ok/s, served 141.7 (100 %);
+  - result **"incomplete"**, because T1 is a lower bound. That is the rule's own guard, and it fired.
+- **The dry run cannot measure CPU** (no counter). `perOpScaling` is null, and the ramp's CPU columns are empty.
+- **Ok per shard: max / mean 1.29–1.32** over a few hundred operations (this run's seed key put 77 of 500 users on
+  shard 0, the most loaded). The keyed hash spreads them; at 40k users and
+  thousands of operations per step, it narrows.
+
+## The teardown test
+
+PR #417's first review found that a failed analytics read skipped the teardown. Every run now ends through one
+`finish` (the plan's "Teardown and its verification"), and `scripts/auth-r8.ts teardown-test` checks it locally. It
+runs one child `dry --n 1 --inject <fault>` per fault, each its own process, with that run's three Miniflares as its
+account (a Miniflare is a live resource while its URL answers). Each child must:
+
+- exit with its fault's code;
+- record its own outcome (`outcome`), whatever the teardown did;
+- run exactly one teardown, whatever signals arrived, with a signal recorded in the phase it arrived in (the run or
+  the teardown);
+- report exactly what its teardown left: nothing (every Miniflare live before, none after), or the leftover case's one;
+  or, when a second signal forced the exit, record the interruption;
+- leave none of them answering once it has exited, as the parent checks from outside.
+
+| Fault | Where | Exit (expected) | Outcome recorded | Live before | Live after | Answering after exit |
+|---|---|---|---|---|---|---|
+| `seed` | an exception after the first seed batch | 1 (1) | `failure` | 3 | 0 | 0 of 3 |
+| `budget` | `BudgetStop` at the "before seeding" check | 2 (2) | `budgetStop` | 3 | 0 | 0 of 3 |
+| `analytics` | the analytics read throws, after a run that succeeded | 1 (1) | `analyticsFailure` | 3 | 0 | 0 of 3 |
+| `sigterm` | a real SIGTERM to the process after the first seed batch | 143 (143) | `signal` | 3 | 0 | 0 of 3 |
+| `leftover` | the `seed` failure, and a teardown that leaves the load generator running | **3** (3) | `failure` | 3 | **1** (the load generator) | 0 of 3 |
+| `sigterm-teardown` | the `seed` failure, and a SIGTERM during its teardown | **143** (143) | `failure`, signal during the teardown | 3 | 0 | 0 of 3 |
+| `sigterm-twice` | the same, and a second SIGTERM 0.5 s later | **3** (3) | `failure`, plus `forcedExit` (SIGTERM, 3) | 3 | not verified | 0 of 3 |
+
+All seven passed, each with one teardown run (`evidence/auth-r8-dry-teardown.json`). The leftover case shows the exit-code precedence (the plan's
+"Reproduce"): the leftover takes the exit (3), and the run's own failure is still printed next to it and recorded:
+
+```
+TEARDOWN INCOMPLETE: ember-bench-auth-r8n1-loadgen
+the run's own outcome: failure (injected fault: a failure mid-seed), exit 1 without the leftover
+```
+
+The load generator it left stopped when the child exited (Miniflare's exit hook), so nothing answered afterwards.
+
+**Signals during the teardown** (PR #417's review: the first version let such a signal's code be lost). The
+`sigterm-teardown` child's log, in order: the teardown's inventory; the SIGTERM ("it runs to its end first"); "teardown
+verified"; then "SIGTERM arrived during the teardown, which ran to its end: exit 143 (the run's own outcome:
+failure)". In `sigterm-twice` the second SIGTERM forced the exit with 3 and "teardown interrupted: verify the account
+by hand", and the evidence keeps both the run's own `outcome` (`failure`, from the same source as a normal end) and
+`forcedExit`: the plan's "Reproduce" says why 3 and not 143.
+
+The SIGTERM case failed on its first try, and that failure was a real bug. The child exited 143 with no teardown:
+Miniflare's own exit hook calls `process.exit(143)` synchronously on SIGTERM, before an async teardown can start. So
+while a run is open, the teardown now owns SIGINT, SIGTERM and SIGHUP, and any other module's listener for them is
+held back. Remote runs create no Miniflare, but the rule covers any module that does the same.
+
+## What the dry run does not check
+
+These need Cloudflare and run only remotely:
+
+- Cloudflare's counters, and the analytics reading them: GraphQL periodic events per object, invocations per
+  minute, totals. The probe stands in for them, and the budget's local check runs on the probe's rows.
+- **The deploy.** The build is the same code path. `deploy()` is the CLI's own, as B1's harness used it.
+- **The teardown's Cloudflare side:** `ember destroy`, the deletes by name and the account's inventory
+  (`cloudflareDestroy`, `inventory`: B1's, with the probe Worker's name added). The path around them, `finish`, is the
+  one the teardown test exercises.
+- **Placement:** the agents' and shards' colos, which are null locally.
+- **The `build` phase** (`deploy({ dryRun: true })`). The harness connects to the account first, so it needs a
+  token. It is the manager's first remote step.
+- **The adapter's `ember.shards` branch.** It is c6d's, not merged. The switch checklist re-runs this dry run.
+
+## Bugs the dry run found, all fixed in this PR
+
+1. **The probe mixin read the lazy Auth class's private `inner` getter off the prototype.** It threw a private-field
+   `TypeError` at module load. It now wraps methods only.
+2. **The relay task carried no K_place**, and the agent built its layout before handling `relay`. It now handles
+   `relay` first.
+3. **The probe's counts lived on each DO instance**, and workerd evicts idle objects, so some deltas came out
+   negative. They now live in module scope per object id, and a count going backwards voids its delta.
+4. **#413's probe Worker:** `DataCloneError` (above). Fixed in `workers/alarm-probe.js`.
+5. **N = 8's ramp refused to start after an unsaturated N = 1 ramp.** That is right remotely, where it stays. The
+   dry run alone sizes N = 8 from the lower bound, flagged.
+
+One remote gap the dry run made visible: at N = 1 the Auth shard has no location hint, and `/api/auth/ok` may never
+reach it. `ready()` now also relays a DO-path `/get-session` from the agents' location, so the Auth object is created
+where the load comes from. The dry run exercised it (200).
+
+## Evidence
+
+| File | Content |
+|---|---|
+| `evidence/auth-r8-dry-n1.json`, `evidence/auth-r8-dry-n8.json` | the remote run's format: build digest, smoke, #413 (N = 1), seeding with the probe's rows, seed digest, sample checks, every step with its probe delta, timing (medians, tests, raw samples in ms and their SHA-256), ramp plan and rows, local budget checks |
+| `evidence/auth-r8-dry-analysis.json` | `auth-r8-analyze.ts --dry` |
+| `evidence/auth-r8-dry-log.txt` | the log |
+| `evidence/auth-r8-seedrows.json`, `evidence/auth-r8-seedrows-log.txt` | rows per seeded user |
+| `evidence/auth-r8-dry-teardown.json`, `evidence/auth-r8-dry-teardown-log.txt` | the teardown test: per fault, the exit, the teardown's inventories (names), what answered after the exit |
+
+- Counts and digests only.
+- The synthetic users' emails, ids and tokens are derived from a seed key drawn per process and never written.
+- The logs are redacted as the remote run's: tokens, keys, JWTs, emails, addresses, local paths.

@@ -1,0 +1,419 @@
+// R8's open-loop load generator (docs/spikes/remote/auth-shards-r8.md), extended from B1's `workers/authgen-b1.js`.
+// Bundled by scripts/auth-r8.ts (esbuild, with `derive.ts`) and deployed as `ember-bench-auth-r8n<N>-loadgen` next
+// to the target, or run on Miniflare in the dry run. Every agent is a Durable Object (`locationHint` from the
+// request) that drives the target over its public URL. As B1's:
+//   - fixed rate, not fixed concurrency: request k is sent at startAt + k * 1000 / rate whatever the earlier ones are
+//     doing, up to MAX_INFLIGHT in flight (a Worker invocation holds at most 6 connections); a tick that finds them all
+//     busy is `skipped` (the target is not keeping up), a tick the agent itself sends over LAG_MS late is `lagged` (the
+//     agent's own delay), requests still in flight DRAIN_MS after the end are aborted and counted `late`;
+//   - `start` stores the task and arms an alarm; the alarm runs the loop and stores the result, which `/collect` reads;
+//   - per-minute buckets of completed operations (Cloudflare's per-minute counters divide by exact counts).
+// New in R8:
+//   - every completion is counted per Auth shard too (`okByShard`): the shard the request's user, session or email
+//     names (derive.ts), so each shard's counters divide by its own operations;
+//   - the Worker paths of `ember.refresh.mode: "worker"` (Q12, D-74): `prime` takes one DO-path grant per session of
+//     the agent's slice and keeps them in the agent's storage; `getSessionW` and `refreshW` then send each session's
+//     newest grant (`x-ember-grant`), which the Worker answers without the Auth DO;
+//   - `timing`: the c4a-11 pairs (D-83), wrong-password sign-ins one at a time, the classes interleaved in a seeded
+//     order, each from its own address, timed by this agent's clock (workerd's: it advances on I/O);
+//   - `relay`: one request from the agent's location (the first contact of a fresh deployment, so Durable Objects
+//     created by it are placed where the load comes from).
+//
+// POST /start   { target, hint, tasks: [{ agent, step, kind, ... }] }   → { results: [{ armed } | inline answer] }
+// POST /collect { step, agents: [name] }                                 → { results: [result | null] }
+// (Authorization: Bearer <LOADGEN_TOKEN> on both.)
+//
+// Task kinds (timed ones: { rate (/s), durationMs, startAt, seed }; `seed` required, a positive integer):
+//   getSession  { key, users, run, n, placeKey? }    GET /api/auth/get-session, `x-ember-grant: none`: the DO path
+//   refresh     { key, users, run, n, placeKey? }    GET /api/auth/token without a grant: the DO-path refresh
+//   getSessionW { key, run, n, placeKey?, lo, hi }   GET /api/auth/get-session with the session's newest grant
+//   refreshW    { key, run, n, placeKey?, lo, hi }   GET /api/auth/token with the session's newest grant
+//   signIn      { run, users, password, ipBase, n, placeKey? }  POST /api/auth/sign-in/email of a random seeded user
+//   signUp      { run, password, prefix, ipBase, n, placeKey? }  POST /api/auth/sign-up/email of a new user
+//   lookup      { key, users, run, n, placeKey?, admin }  `Auth.lookupSession` of a random seeded session id
+//   sensitive   { creds: [{ jwt, appShard, home }], fn }  POST /api/mutation of a `sensitive: true` mutation
+//   timing      { run, n, placeKey?, classes: [{ cls, count }], perClass, ipBase }  (untimed loop; see above)
+// Inline kinds (answered by /start): prime { key, run, n, placeKey?, lo, hi } → { primed, errors }; mint { key, run,
+// n, placeKey?, ids } → { jwts, errors }; relay { path, method?, headers?, body? } → { status, body }.
+import { DurableObject } from "cloudflare:workers";
+import { dirOf, emailOf, layoutOf, valueOf, type Layout, type UserClass } from "./derive.ts";
+
+const MAX_INFLIGHT = 6;
+const LAG_MS = 50;
+const DRAIN_MS = 2000;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type Task = Record<string, any> & { kind: string; agent: string; step: string };
+type Env = { AGENT: DurableObjectNamespace; LOADGEN_TOKEN?: string };
+
+// Latency histogram: 1 ms buckets to 1 s, 10 ms to 10 s, one overflow. Mergeable across agents.
+const bucketOf = (ms: number) => (ms < 1000 ? Math.floor(ms) : ms < 10000 ? 1000 + Math.floor((ms - 1000) / 10) : 1900);
+
+function recorder() {
+  const hist: Record<number, number> = {};
+  const okByMinute: Record<string, number> = {};
+  const okByShard: Record<number, number> = {};
+  const errors: Record<string, number> = {};
+  const n = { ok: 0, failed: 0, skipped: 0, lagged: 0, late: 0, maxLagMs: 0, grants: 0, renewals: 0 };
+  return {
+    ok(ms: number, t: number, shard: number) {
+      n.ok++;
+      const b = bucketOf(ms);
+      hist[b] = (hist[b] ?? 0) + 1;
+      const m = new Date(t).toISOString().slice(0, 16);
+      okByMinute[m] = (okByMinute[m] ?? 0) + 1;
+      okByShard[shard] = (okByShard[shard] ?? 0) + 1;
+    },
+    fail(k: string) {
+      n.failed++;
+      errors[k] = (errors[k] ?? 0) + 1;
+    },
+    skip: () => void n.skipped++,
+    lag(ms: number) {
+      if (ms > n.maxLagMs) n.maxLagMs = ms;
+      if (ms > LAG_MS) n.lagged++;
+    },
+    late: () => void n.late++,
+    grant: () => void n.grants++,
+    renewal: () => void n.renewals++,
+    out: () => ({ ...n, errors, hist, okByMinute, okByShard }),
+  };
+}
+type Rec = ReturnType<typeof recorder>;
+
+const errKey = async (r: Response) => `${r.status} ${(await r.text().catch(() => "")).slice(0, 120)}`;
+
+/** A seeded xorshift, so agents do not all pick the same users. */
+function rng(seed: number) {
+  let x = seed >>> 0 || 1;
+  return () => {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    return (x >>> 0) / 4294967296;
+  };
+}
+/** Client addresses from 198.18.0.0/15 (RFC 2544): `base` + a counter. */
+const ipOf = (base: number, k: number) => {
+  const v = base + (k % 131072);
+  return `198.${18 + ((v >> 16) & 1)}.${(v >> 8) & 255}.${v & 255}`;
+};
+
+/** One request of the task: resolves to undefined, records into `rec`. `signal` aborts it at the drain deadline. */
+/** `atEnd`: what the op leaves for the end of its step (the Worker-path grants, written once, not per request). */
+async function makeOp(target: string, task: Task, layout: Layout, seed: number, signal: AbortSignal, storage: DurableObjectStorage, atEnd: Array<() => Promise<void>>): Promise<(rec: Rec) => Promise<void>> {
+  const rand = rng(seed);
+  let k = 0;
+  const user = () => Math.floor(rand() * task.users);
+  switch (task.kind) {
+    case "getSession":
+    case "refresh": {
+      const path = task.kind === "refresh" ? "token" : "get-session";
+      return async (rec) => {
+        const { value: token, home } = await valueOf(task.key, layout, task.run, user(), "t");
+        const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+        // The client's `fresh`: Q12's DO path (a renewal). `/token` without a grant is the DO-path refresh.
+        if (task.kind === "getSession") headers["x-ember-grant"] = "none";
+        const t = performance.now();
+        const at = Date.now();
+        const r = await fetch(`${target}/api/auth/${path}`, { headers, signal });
+        if (r.status !== 200) return rec.fail(await errKey(r));
+        const b = (await r.json().catch(() => null)) as any;
+        const good = task.kind === "refresh" ? typeof b?.token === "string" && b.token.split(".").length === 3 : typeof b?.session?.id === "string";
+        if (!good) return rec.fail(`200 without ${task.kind === "refresh" ? "a JWT" : "a session"}`);
+        if (r.headers.get("set-auth-grant")) rec.grant();
+        rec.ok(performance.now() - t, at, home);
+      };
+    }
+    case "getSessionW":
+    case "refreshW": {
+      // The agent's slice [lo, hi), in turn; each session's newest grant (from `prime`, then from every answer).
+      const path = task.kind === "refreshW" ? "token" : "get-session";
+      const grants = ((await storage.get<Record<number, string>>("grants")) ?? {}) as Record<number, string>;
+      const span = task.hi - task.lo;
+      let next = Math.floor(rand() * span);
+      // The grants renewed during the step are written back once, at its end (in the drain, before the result): the
+      // next Worker-path step of this agent starts from the newest ones, never from `prime`'s, even after an eviction.
+      atEnd.push(() => storage.put("grants", grants));
+      return async (rec) => {
+        const i = task.lo + (next++ % span);
+        const { value: token, home } = await valueOf(task.key, layout, task.run, i, "t");
+        const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+        const g = grants[i];
+        if (g) headers["x-ember-grant"] = g;
+        else rec.renewal();
+        const t = performance.now();
+        const at = Date.now();
+        const r = await fetch(`${target}/api/auth/${path}`, { headers, signal });
+        if (r.status !== 200) return rec.fail(await errKey(r));
+        const b = (await r.json().catch(() => null)) as any;
+        const good = task.kind === "refreshW" ? typeof b?.token === "string" && b.token.split(".").length === 3 : typeof b?.session?.id === "string";
+        if (!good) return rec.fail(`200 without ${task.kind === "refreshW" ? "a JWT" : "a session"}`);
+        const ng = r.headers.get("set-auth-grant");
+        if (ng) {
+          grants[i] = ng;
+          rec.grant();
+        } else if (ng === "") delete grants[i];
+        rec.ok(performance.now() - t, at, home);
+      };
+    }
+    case "lookup":
+      return async (rec) => {
+        const { value: sid, home } = await valueOf(task.key, layout, task.run, user(), "s");
+        const t = performance.now();
+        const at = Date.now();
+        // No `origin` header, on purpose: the shim answers `/_bench/*` before Better Auth's handler (its own
+        // `x-bench-token` check only), so no origin/CSRF check applies to this GET. The dry run's lk was all ok.
+        const r = await fetch(`${target}/api/auth/_bench/lookup`, { headers: { "x-bench-token": task.admin, "x-bench-sid": sid }, signal });
+        if (r.status !== 200) return rec.fail(await errKey(r));
+        const b = (await r.json().catch(() => null)) as any;
+        if (!b?.found) return rec.fail("session not found");
+        rec.ok(performance.now() - t, at, home);
+      };
+    case "signIn":
+      return async (rec) => {
+        const i = user();
+        const email = emailOf(task.run, i);
+        const home = await dirOf(layout, email);
+        const t = performance.now();
+        const at = Date.now();
+        const r = await fetch(`${target}/api/auth/sign-in/email`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: target, "x-bench-ip": ipOf(task.ipBase, k++) },
+          body: JSON.stringify({ email, password: task.password }),
+          signal,
+        });
+        if (r.status !== 200) return rec.fail(await errKey(r));
+        await r.arrayBuffer();
+        if (!r.headers.get("set-auth-token")) return rec.fail("200 without set-auth-token");
+        rec.ok(performance.now() - t, at, home);
+      };
+    case "signUp":
+      // `task.prefix` is unique per agent, step and orchestrator process, so `k` restarting at 0 never repeats an email.
+      return async (rec) => {
+        const n = k++;
+        const email = `bench-${task.run}-${task.prefix}-${n}@example.com`;
+        const home = await dirOf(layout, email);
+        const t = performance.now();
+        const at = Date.now();
+        const r = await fetch(`${target}/api/auth/sign-up/email`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: target, "x-bench-ip": ipOf(task.ipBase, n) },
+          body: JSON.stringify({ email, password: task.password, name: `bench ${task.prefix} ${n}` }),
+          signal,
+        });
+        if (r.status !== 200) return rec.fail(await errKey(r));
+        await r.arrayBuffer();
+        if (!r.headers.get("set-auth-token")) return rec.fail("200 without set-auth-token");
+        rec.ok(performance.now() - t, at, home);
+      };
+    case "sensitive":
+      return async (rec) => {
+        const c = task.creds[Math.floor(rand() * task.creds.length)];
+        const t = performance.now();
+        const at = Date.now();
+        const r = await fetch(`${target}/api/mutation`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${c.jwt}` },
+          body: JSON.stringify({ fn: task.fn, args: {}, shard: c.appShard }),
+          signal,
+        });
+        if (r.status !== 200) return rec.fail(await errKey(r));
+        const b = (await r.json().catch(() => null)) as any;
+        if (!b?.ok) return rec.fail(`200 ${JSON.stringify(b?.error ?? null).slice(0, 120)}`);
+        rec.ok(performance.now() - t, at, c.home);
+      };
+    default:
+      throw new Error(`unknown task kind ${JSON.stringify(task.kind)}`);
+  }
+}
+
+async function runFixedRate(target: string, task: Task, layout: Layout, storage: DurableObjectStorage) {
+  const rec = recorder();
+  const interval = 1000 / task.rate;
+  const start = task.startAt;
+  const end = start + task.durationMs;
+  const drain = new AbortController();
+  const atEnd: Array<() => Promise<void>> = [];
+  const op = await makeOp(target, task, layout, task.seed, drain.signal, storage, atEnd);
+  let inflight = 0;
+  let k = 0;
+  const pending = new Set<Promise<void>>();
+  await sleep(Math.max(0, start - Date.now()));
+  for (;;) {
+    const due = start + k * interval;
+    if (due >= end) break;
+    const now = Date.now();
+    if (due > now) await sleep(due - now);
+    rec.lag(Date.now() - due);
+    k++;
+    if (inflight >= MAX_INFLIGHT) {
+      rec.skip();
+      continue;
+    }
+    inflight++;
+    const p: Promise<void> = op(rec)
+      .catch((e) => (drain.signal.aborted ? rec.late() : rec.fail(String(e).slice(0, 120))))
+      .finally(() => {
+        inflight--;
+        pending.delete(p);
+      });
+    pending.add(p);
+  }
+  const timer = setTimeout(() => drain.abort(), Math.max(0, end + DRAIN_MS - Date.now()));
+  // Bounded: the abort reaches the fetches only, so an op stuck elsewhere (its HMAC derivation, a body read) cannot
+  // hold the alarm past the drain deadline and a second; what is still pending then counts as late.
+  const bound = new Promise<"timeout">((ok) => setTimeout(() => ok("timeout"), Math.max(0, end + DRAIN_MS + 1_000 - Date.now())));
+  const settled = await Promise.race([Promise.allSettled([...pending]).then(() => "settled" as const), bound]);
+  clearTimeout(timer);
+  const out = { ...rec.out(), offered: k, seed: task.seed, startedAt: start, endedAt: Date.now() };
+  if (settled === "timeout") out.late += pending.size;
+  for (const f of atEnd) await f();
+  return out;
+}
+
+/**
+ * The c4a-11 pairs: `perClass` wrong-password sign-ins per class, one at a time, in a seeded interleaved order, each
+ * from its own address. Every sample is the request's wall time on this agent's clock, in ms.
+ */
+async function runTiming(target: string, task: Task, layout: Layout) {
+  const rand = rng(task.seed);
+  const order: Array<{ cls: UserClass; i: number }> = [];
+  for (const c of task.classes as Array<{ cls: UserClass; count: number }>) for (let j = 0; j < task.perClass; j++) order.push({ cls: c.cls, i: j % c.count });
+  for (let j = order.length - 1; j > 0; j--) {
+    const x = Math.floor(rand() * (j + 1));
+    [order[j], order[x]] = [order[x]!, order[j]!];
+  }
+  const samples: Record<string, number[]> = {};
+  const statuses: Record<string, number> = {};
+  let k = 0;
+  const wrong = `wrong-${task.seed}-password`;
+  for (const { cls, i } of order) {
+    const t = performance.now();
+    const r = await fetch(`${target}/api/auth/sign-in/email`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: target, "x-bench-ip": ipOf(task.ipBase, k++) },
+      body: JSON.stringify({ email: emailOf(task.run, i, cls), password: wrong }),
+    });
+    await r.arrayBuffer();
+    const ms = performance.now() - t;
+    statuses[`${cls} ${r.status}`] = (statuses[`${cls} ${r.status}`] ?? 0) + 1;
+    (samples[cls] ??= []).push(+ms.toFixed(3));
+  }
+  return { samples, statuses, seed: task.seed };
+}
+
+async function runPrime(target: string, task: Task, layout: Layout, storage: DurableObjectStorage) {
+  const grants: Record<number, string> = {};
+  const errors: Record<string, number> = {};
+  for (let i = task.lo; i < task.hi; i++) {
+    const { value: token } = await valueOf(task.key, layout, task.run, i, "t");
+    const r = await fetch(`${target}/api/auth/get-session`, { headers: { authorization: `Bearer ${token}`, "x-ember-grant": "none" } }).catch((e) => e as Error);
+    if (r instanceof Error) {
+      errors[String(r).slice(0, 120)] = (errors[String(r).slice(0, 120)] ?? 0) + 1;
+      continue;
+    }
+    const g = r.status === 200 ? r.headers.get("set-auth-grant") : null;
+    await r.arrayBuffer();
+    if (g) grants[i] = g;
+    else errors[`${r.status} ${g === null ? "no set-auth-grant" : "empty"}`] = (errors[`${r.status} ${g === null ? "no set-auth-grant" : "empty"}`] ?? 0) + 1;
+  }
+  await storage.put("grants", grants);
+  return { kind: "prime", primed: Object.keys(grants).length, errors };
+}
+
+async function runMint(target: string, task: Task, layout: Layout) {
+  const jwts: Array<string | null> = [];
+  const errors: Record<string, number> = {};
+  for (const i of task.ids as number[]) {
+    try {
+      const { value: token } = await valueOf(task.key, layout, task.run, i, "t");
+      const r = await fetch(`${target}/api/auth/token`, { headers: { authorization: `Bearer ${token}` } });
+      if (r.status === 200) jwts.push(((await r.json()) as any).token ?? null);
+      else {
+        jwts.push(null);
+        const e = await errKey(r);
+        errors[e] = (errors[e] ?? 0) + 1;
+      }
+    } catch (e) {
+      jwts.push(null);
+      errors[String(e).slice(0, 120)] = (errors[String(e).slice(0, 120)] ?? 0) + 1;
+    }
+  }
+  return { kind: "mint", jwts, errors };
+}
+
+/** The agent's colo (Cloudflare's trace); none in the dry run (`local`: no Internet request from Miniflare). */
+async function colo(task: Task): Promise<string | null> {
+  if (task.local) return null;
+  try {
+    return /colo=(\w+)/.exec(await (await fetch("https://cloudflare.com/cdn-cgi/trace")).text())?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export class Agent extends DurableObject<Env> {
+  /** Stores the task and arms the alarm; `prime`, `mint` and `relay` run inline. */
+  async start(target: string, task: Task) {
+    if (task.kind === "relay") {
+      const r = await fetch(`${target}${task.path}`, { method: task.method ?? "GET", headers: task.headers ?? {}, ...(task.body ? { body: JSON.stringify(task.body) } : {}) });
+      return { kind: "relay", status: r.status, body: (await r.text()).slice(0, 2000), colo: await colo(task) };
+    }
+    const layout = await layoutOf(task.n ?? 1, task.placeKey);
+    if (task.kind === "prime") return { ...(await runPrime(target, task, layout, this.ctx.storage)), colo: await colo(task) };
+    if (task.kind === "mint") return { ...(await runMint(target, task, layout)), colo: await colo(task) };
+    if (!Number.isInteger(task.seed) || task.seed <= 0) throw new Error(`task ${task.agent}/${task.step}: a positive integer seed is required`);
+    // A malformed task fails its arm, not every request of its step.
+    if (task.kind === "sensitive" && !(Array.isArray(task.creds) && task.creds.length && task.creds.every((c: any) => typeof c?.jwt === "string" && typeof c?.appShard === "string"))) throw new Error(`task ${task.agent}/${task.step}: sensitive needs creds ({ jwt, appShard, home })`);
+    await this.ctx.storage.put("task", { target, task });
+    await this.ctx.storage.delete(`result:${task.step}`);
+    await this.ctx.storage.setAlarm(Math.max(Date.now() + 50, (task.startAt ?? Date.now()) - 3000));
+    return { armed: true };
+  }
+  override async alarm() {
+    const job = await this.ctx.storage.get<{ target: string; task: Task }>("task");
+    if (!job) return;
+    const { target, task } = job;
+    let result: Record<string, unknown>;
+    try {
+      const layout = await layoutOf(task.n ?? 1, task.placeKey);
+      const where = await colo(task);
+      result = task.kind === "timing" ? { kind: "timing", ...(await runTiming(target, task, layout)), colo: where } : { kind: task.kind, ...(await runFixedRate(target, task, layout, this.ctx.storage)), colo: where };
+    } catch (e) {
+      result = { kind: task.kind, failedAgent: String(e && (e as Error).stack ? (e as Error).stack : e).slice(0, 400) };
+    }
+    // Disarmed whatever happens to the write: a retried alarm must never run the step's load again. A failed write
+    // leaves a marker (a small one, which a full write's failure does not imply), so `/collect` answers "lost", not null.
+    try {
+      await this.ctx.storage.put(`result:${task.step}`, result);
+    } catch (e) {
+      await this.ctx.storage.put(`result:${task.step}`, { kind: task.kind, failedAgent: `result write failed: ${String(e).slice(0, 200)}` }).catch(() => {});
+    } finally {
+      await this.ctx.storage.delete("task");
+    }
+  }
+  async result(step: string) {
+    return (await this.ctx.storage.get(`result:${step}`)) ?? null;
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (!env.LOADGEN_TOKEN || request.headers.get("authorization") !== `Bearer ${env.LOADGEN_TOKEN}`) return new Response("no", { status: 401 });
+    if (request.method !== "POST") return new Response("not found", { status: 404 });
+    const body = (await request.json()) as any;
+    const stubOf = (name: string) => env.AGENT.get(env.AGENT.idFromName(name), body.hint ? { locationHint: body.hint } : undefined) as unknown as Agent;
+    if (url.pathname === "/start") {
+      // Each task alone, the stub made inside its own promise: a bad hint or task fails that agent, not the batch.
+      const results = await Promise.all((body.tasks as Task[]).map((t) => Promise.resolve().then(() => stubOf(t.agent).start(body.target, t)).catch((e: unknown) => ({ failedAgent: String(e) }))));
+      return Response.json({ results, coordinator: (request as any).cf?.colo ?? null });
+    }
+    if (url.pathname === "/collect") {
+      const results = await Promise.all((body.agents as string[]).map((a) => Promise.resolve().then(() => stubOf(a).result(body.step)).catch((e: unknown) => ({ failedAgent: String(e) }))));
+      return Response.json({ results });
+    }
+    return new Response("not found", { status: 404 });
+  },
+};
