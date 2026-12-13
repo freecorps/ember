@@ -47,9 +47,11 @@ export interface ReplicationOptions {
    * Every row `target` should hold now, read synchronously from the source's own SQLite (a resync); or `{ wait }`:
    * not yet (the target keeps its rows and its pending changes, and is asked again `snapshotWaitMs` later, never parked).
    */
-  snapshot(sql: SqlStorage, target: string): ReplicaSnapshotRow[] | { wait: string };
-  /** How long a snapshot that answered `{ wait }` waits before it is asked again. Default 1 s. */
+  snapshot(sql: SqlStorage, target: string): ReplicaSnapshotRow[] | SnapshotWait;
+  /** How long a snapshot that answered `{ wait }` first waits before it is asked again; doubled at each wait. Default 1 s. */
   snapshotWaitMs?: number;
+  /** The longest of those waits. Default 60 s. */
+  snapshotWaitMaxMs?: number;
   /** Attempts before a batch (or a resync) is parked. Default 10. */
   maxAttempts?: number;
   backoffBaseMs?: number;
@@ -64,6 +66,25 @@ export interface ReplicationOptions {
   concurrency?: number;
   /** Test hook: what delivers one call (default: the target shard's `mutation` RPC). */
   deliver?: (env: EmberEnv, target: string, args: ReplicaApplyArgs) => Promise<ReplicaApplyResult>;
+}
+
+/**
+ * A snapshot that cannot be taken yet (#217 c5b2, re-check B). `ask`, run once the wait is recorded, asks whoever can
+ * end it (bounded, failing alone) and answers what it said, for the wait's report.
+ */
+export type SnapshotWait = { wait: string; ask?: () => Promise<string> };
+
+/** The waiting snapshots, per target: since when, how many waits (the backoff), the last report. */
+const REPLICATION_WAITS = "_ember_replication_waits";
+// Created by the first wait, which only N > 1 answers: N = 1's schema never has it.
+const WAITS_DDL = `CREATE TABLE IF NOT EXISTS ${REPLICATION_WAITS} (target TEXT PRIMARY KEY, since INTEGER NOT NULL, waits INTEGER NOT NULL DEFAULT 0, reason TEXT)`;
+const hasWaits = (sql: SqlStorage) => sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, REPLICATION_WAITS).toArray().length > 0;
+
+/** How many targets' snapshots wait, since when the oldest, and its report (re-check B: not only `last_error`). */
+export function replicationWaits(sql: SqlStorage): { count: number; oldestSince: number | null; oldest: string | null } {
+  if (!hasWaits(sql)) return { count: 0, oldestSince: null, oldest: null };
+  const r = sql.exec(`SELECT (SELECT COUNT(*) FROM ${REPLICATION_WAITS}) AS n, since, reason FROM ${REPLICATION_WAITS} ORDER BY since, target LIMIT 1`).toArray()[0];
+  return r ? { count: Number(r.n), oldestSince: Number(r.since), oldest: r.reason === null ? null : String(r.reason) } : { count: 0, oldestSince: null, oldest: null };
 }
 
 export type ReplicationTargetRow = {
@@ -222,7 +243,18 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
     const cut = currentSeq(sql);
     const rows = opts.snapshot(sql, t.target);
     if (!Array.isArray(rows)) {
-      sql.exec(`UPDATE ${REPLICATION_TARGETS} SET next_at = ?, last_error = ? WHERE target = ?`, Date.now() + (opts.snapshotWaitMs ?? 1_000), rows.wait, t.target);
+      // Asked again later, backing off (1 s, 2 s, … up to 60 s), never an attempt: never parked (re-check B m-1).
+      const now = Date.now();
+      sql.exec(WAITS_DDL);
+      const n = Number(sql.exec(`INSERT INTO ${REPLICATION_WAITS} (target, since, reason) VALUES (?, ?, ?) ON CONFLICT (target) DO UPDATE SET waits = waits + 1, reason = excluded.reason RETURNING waits`, t.target, now, rows.wait).toArray()[0]?.waits ?? 0);
+      const delay = Math.min(opts.snapshotWaitMaxMs ?? 60_000, (opts.snapshotWaitMs ?? 1_000) * 2 ** Math.min(n, 20));
+      sql.exec(`UPDATE ${REPLICATION_TARGETS} SET next_at = ?, last_error = ? WHERE target = ?`, now + delay, rows.wait, t.target);
+      const said = rows.ask ? await rows.ask().catch((e: unknown) => `asking failed: ${e instanceof Error ? e.message : String(e)}`) : "";
+      if (said) {
+        // Only while it still waits (a snapshot taken or requested meanwhile has its own state).
+        sql.exec(`UPDATE ${REPLICATION_WAITS} SET reason = ? WHERE target = ?`, `${rows.wait}; ${said}`, t.target);
+        sql.exec(`UPDATE ${REPLICATION_TARGETS} SET last_error = ? WHERE target = ? AND snapshot = 1 AND last_error = ?`, `${rows.wait}; ${said}`, t.target, rows.wait);
+      }
       return false;
     }
     const id = crypto.randomUUID();
@@ -237,6 +269,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
         `UPDATE ${REPLICATION_TARGETS} SET snapshot = 0, last_seq = MAX(last_seq, ?), attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ?`,
         cut, Date.now(), t.target,
       );
+      if (hasWaits(sql)) sql.exec(`DELETE FROM ${REPLICATION_WAITS} WHERE target = ?`, t.target);
     });
     out.snapshots++;
     return true;
@@ -247,6 +280,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
       try {
         if (!(await snapshot(t))) return;
       } catch (e) {
+        if (hasWaits(sql)) sql.exec(`DELETE FROM ${REPLICATION_WAITS} WHERE target = ?`, t.target); // failing, not waiting
         fail(t, e instanceof Error ? e.message : String(e), []);
         return;
       }

@@ -28,6 +28,7 @@ export {
   nextReplicationAt,
   replicationOutbox,
   replicationTargets,
+  replicationWaits,
   requestSnapshot,
   REPLICA_APPLY_FN,
   REPLICATION_DDL,
@@ -36,6 +37,7 @@ export {
   type ReplicationOptions,
   type ReplicationOutbox,
   type ReplicationTargetRow,
+  type SnapshotWait,
 } from "./replication.ts";
 export {
   broadcastStatus,

@@ -17,7 +17,7 @@
 
 import type { ReplicaFieldSpec, ReplicaSnapshotRow, ReplicaTableSpec } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
-import { enqueueReplica, requestSnapshot, type ReplicaChange } from "./replication.ts";
+import { enqueueReplica, requestSnapshot, type ReplicaChange, type SnapshotWait } from "./replication.ts";
 import type { AppSyncShard } from "./auth-sync-out.ts";
 
 const META = "_ember_replication_meta";
@@ -135,10 +135,11 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
     sql.exec(`SELECT 1 FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ? AND ${col(member, "userId")} = ? LIMIT 1`, org, userId).toArray().length > 0;
 
   /**
-   * Every row of organization `org` (a resync of `<kind>:<org>`); at N > 1 `{ wait }` while a member's copy waits for
-   * the current spec's fields (D-94's backfill): never a user row worse than N = 1's, nor one dropped meanwhile.
+   * Every row of organization `org` (a resync of `<kind>:<org>`); at N > 1 `{ wait }` while a member's copy lacks the
+   * current spec's fields (D-94): never a user row worse than N = 1's, nor one dropped meanwhile. The users are read
+   * first, so a wait reads nothing else (re-check B m-1); its `ask` asks their homes (`askHomes`).
    */
-  const snapshot = (sql: SqlStorage, shard: string): ReplicaSnapshotRow[] | { wait: string } => {
+  const snapshot = (sql: SqlStorage, shard: string): ReplicaSnapshotRow[] | SnapshotWait => {
     const prefix = `${spec.shardKind}:`;
     if (!shard.startsWith(prefix)) return [];
     const org = shard.slice(prefix.length);
@@ -151,6 +152,15 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
       const t = byModel.get(model);
       if (t) for (const r of list) rows.push({ table: t.name, id: r.id, doc: r.doc });
     };
+    const user = byModel.get("user");
+    if (user && member && s) {
+      const ids = sql.exec(`SELECT DISTINCT ${col(member, "userId")} AS u FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?`, org).toArray();
+      // Each by its primary key (a local read, no round trip): the member-user copy, or the user's row if homed here.
+      const users = ids.map((r) => [String(r.u), s.replicaUser(String(r.u))] as const);
+      const stale = users.flatMap(([id, u]) => (u === "stale" ? [id] : []));
+      if (stale.length) return { wait: `${shard}: ${stale.length} member(s) wait for their current fields from their Auth shard (D-94)`, ask: () => s.askHomes(stale) };
+      push("user", users.flatMap(([id, u]) => (u && u !== "stale" ? [docOf(user, { ...u, id })] : [])));
+    } else if (user && member) push("user", where(sql, "user", `"id" IN (SELECT ${col(member, "userId")} FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?)`, org));
     const o = one(sql, "organization", org);
     if (o && o !== "stale") push("organization", [o]);
     for (const model of ["member", "invitation", "team"]) {
@@ -159,15 +169,6 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
     }
     const tm = byModel.get("teamMember");
     if (tm && team) push("teamMember", where(sql, "teamMember", `${col(tm, "teamId")} IN (SELECT "id" FROM ${q(team.table)} WHERE ${col(team, "organizationId")} = ?)`, org));
-    const user = byModel.get("user");
-    if (user && member && s) {
-      const ids = sql.exec(`SELECT DISTINCT ${col(member, "userId")} AS u FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?`, org).toArray();
-      // Each by its primary key (a local read, no round trip): the member-user copy, or the user's row if homed here.
-      const users = ids.map((r) => [r.u, s.replicaUser(String(r.u))] as const);
-      const waiting = users.filter(([, u]) => u === "stale").length;
-      if (waiting) return { wait: `${shard}: ${waiting} member(s) wait for their current fields from their Auth shard (D-94's backfill)` };
-      push("user", users.flatMap(([id, u]) => (u && u !== "stale" ? [docOf(user, { ...u, id })] : [])));
-    } else if (user && member) push("user", where(sql, "user", `"id" IN (SELECT ${col(member, "userId")} FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?)`, org));
     return rows;
   };
 

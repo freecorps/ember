@@ -13,7 +13,7 @@
 import { authReplicaSource, flattenFunctions, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { authReplicaReader, replicaTablesOfSpec, type AuthReplicaSpec } from "./auth-replicas.ts";
 import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
-import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
+import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
 import type { Shard } from "./shard.ts";
 import { shardStub, singletonStub } from "./stubs.ts";
 import { APP_SYNC, AUDIT_PAGE, auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, recordSync, SYNC_OUT_DDL, type AppSyncShard, type AuditCursor, type AuditPage } from "./auth-sync-out.ts";
@@ -98,6 +98,8 @@ export interface AuthReplicationStatus {
   outbox: ReplicationOutbox;
   /** Attempts before a batch (or a resync) is parked. */
   maxAttempts: number;
+  /** Re-check B: snapshots waiting for their members' current fields (D-94), the oldest's start and report. */
+  waiting: { count: number; oldestSince: number | null; oldest: string | null };
 }
 
 export interface AuthOutbox {
@@ -573,10 +575,10 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         async replicaStatus(shard?: string): Promise<AuthReplicationStatus> {
           const sql = this.ctx.storage.sql;
           const maxAttempts = opts.replication?.maxAttempts ?? 10;
-          if (!reader) return { enabled: false, journal: 0, convert: null, targets: [], next: null, outbox: { seq: 0, depth: 0, parked: 0, oldestAt: null }, maxAttempts };
+          if (!reader) return { enabled: false, journal: 0, convert: null, targets: [], next: null, outbox: { seq: 0, depth: 0, parked: 0, oldestAt: null }, maxAttempts, waiting: { count: 0, oldestSince: null, oldest: null } };
           ensureReplication(sql);
           const journal = reader.journalCount(sql);
-          return { enabled: true, journal, convert: convertFailure(sql, true), targets: replicationTargets(sql, shard ? { target: shard } : {}), next: nextReplicationAt(sql), outbox: replicationOutbox(sql), maxAttempts };
+          return { enabled: true, journal, convert: convertFailure(sql, true), targets: replicationTargets(sql, shard ? { target: shard } : {}), next: nextReplicationAt(sql), outbox: replicationOutbox(sql), maxAttempts, waiting: replicationWaits(sql) };
         }
         /** Pending and parked rows (inspection, tests). */
         async outbox(): Promise<OutboxRow[]> {
