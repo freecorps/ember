@@ -83,9 +83,13 @@ describe("ember auth shards status", () => {
 
   it("a sum that did not ask every app shard, or met one without an inbox, is partial: said so, and exit 1 (review A m-1)", () => {
     const base: AuthShardsStatus = { grantKey: "ok", wrappedUnder: 1, shards: [line(0)], authInbox: { stuck: 0, stuckProfileSync: [], targets: 1000 } };
-    const budget: AuthShardsStatus = { ...base, authInbox: { ...base.authInbox!, truncated: true, notAsked: 13 } };
+    const budget: AuthShardsStatus = { ...base, authInbox: { ...base.authInbox!, truncated: true, truncatedBy: ["budget"], notAsked: 13 } };
     expect(formatAuthShards(budget).split("\n").at(-1)).toBe("profile sync: 0 stuck user(s) over 1000 app shard(s) (PARTIAL: not every app shard was asked: 13 not asked within the invocation's Durable Object call budget)");
-    expect(formatAuthShards({ ...base, authInbox: { ...base.authInbox!, truncated: true } }).split("\n").at(-1)).toContain("(PARTIAL: not every app shard was asked: an Auth shard listed only its first 100, or did not answer)");
+    // Every cause the runtime names (re-check B n-5).
+    const all = { ...base.authInbox!, truncated: true as const, truncatedBy: ["auth-shard-missing", "budget", "invalid-target", "no-targets", "targets-listed"], notAsked: 2 };
+    expect(formatAuthShards({ ...base, authInbox: all }).split("\n").at(-1)).toBe(
+      "profile sync: 0 stuck user(s) over 1000 app shard(s) (PARTIAL: not every app shard was asked: an Auth shard did not answer; 2 not asked within the invocation's Durable Object call budget; an Auth shard named an invalid one; an Auth shard named none while others did; an Auth shard listed only its first 100)",
+    );
     const idle: AuthShardsStatus = { ...base, authInbox: { ...base.authInbox!, notSyncing: ["org:z"] } };
     expect(formatAuthShards(idle).split("\n").at(-1)).toBe("NOT SYNCING app shard org:z: it answered without profile sync's inbox (its stuck users are not counted)");
     expect([base, budget, idle].map(authShardsExitCode)).toEqual([0, 1, 1]);

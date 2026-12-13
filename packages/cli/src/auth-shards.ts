@@ -38,6 +38,7 @@ export interface AuthShardsStatus {
     stuckProfileSync: Array<{ shard: string; userId: string; attempts: number; error: string | null }>;
     targets: number;
     truncated?: true;
+    truncatedBy?: string[];
     notAsked?: number;
     missingTargets?: Array<{ shard: string; error: string }>;
     notSyncing?: string[];
@@ -69,7 +70,14 @@ export function formatAuthShards(s: AuthShardsStatus): string {
   for (const m of s.missingShards ?? []) out.push(`MISSING shard ${m.shard}: ${m.error}`);
   const inbox = s.authInbox;
   if (inbox) {
-    const cut = inbox.notAsked ? `${inbox.notAsked} not asked within the invocation's Durable Object call budget` : "an Auth shard listed only its first 100, or did not answer";
+    const causes: Record<string, string> = {
+      "targets-listed": "an Auth shard listed only its first 100",
+      "invalid-target": "an Auth shard named an invalid one",
+      "no-targets": "an Auth shard named none while others did",
+      "auth-shard-missing": "an Auth shard did not answer",
+      budget: `${inbox.notAsked ?? "some"} not asked within the invocation's Durable Object call budget`,
+    };
+    const cut = (inbox.truncatedBy ?? []).map((c) => causes[c] ?? c).join("; ") || "unknown";
     out.push(`profile sync: ${inbox.stuck} stuck user(s) over ${inbox.targets} app shard(s)${inbox.truncated ? ` (PARTIAL: not every app shard was asked: ${cut})` : ""}`);
     for (const u of inbox.stuckProfileSync) out.push(`  ${u.shard} ${u.userId}: ${u.attempts} attempts: ${u.error ?? "-"} (ember auth events skip ${u.userId} --kind profile --app-shard ${u.shard})`);
     for (const m of inbox.missingTargets ?? []) out.push(`MISSING app shard ${m.shard}: ${m.error}`);
