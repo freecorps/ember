@@ -1220,18 +1220,22 @@ export function createRouter(h: RouterHost) {
   }
   /**
    * The verified providers among `cands`, by `providerId`: one read per home (`id IN`, the read's own `domainVerified`
-   * clause). One candidate is read whole; several are read without their secrets (`secretless`), then the one sso's
-   * assignment picks (one organization among those with one, the first `providerId`) is read whole, and a pick gone
-   * meanwhile answers AUTH_BUSY. sso reads nothing else of the others.
+   * clause). One candidate is read whole under the domain the index names; several, or one whose row no longer stores
+   * it, are read without their secrets (`secretless`), then the one sso's assignment picks (one organization among
+   * those with one, the first `providerId`) is read whole under its domain read, and a pick gone or changed meanwhile
+   * answers AUTH_BUSY (#407 re-check B m-3). sso reads nothing else of the others.
    */
   async function verified(secretless: readonly string[], cands: SsoCandidate[], args: OpArgs, local: InnerAdapter, names: FieldNames, matches: (row: Record<string, unknown>) => boolean): Promise<Record<string, unknown>[]> {
     const col = (f: string) => physicalOf(names, "ssoProvider", f);
     const homes = new Map<number, string[]>();
     for (const c of cands) homes.set(c.home, [...(homes.get(c.home) ?? []), c.pid]);
-    const whole = cands.length === 1;
-    const reads = (home: number, pids: string[], select?: readonly string[]) =>
-      read(home, { op: "findMany", args: { model: args.model, modelKey: args.modelKey, where: [{ field: col("id"), value: pids, operator: "in", connector: "AND" }, ...(args.where ?? [])], ...(select ? { select: [...select] } : {}) } }, local) as Promise<Record<string, unknown>[]>;
-    const parts = await Promise.allSettled([...homes].map(([home, pids]) => reads(home, pids, whole ? undefined : secretless)));
+    const stored = (d: unknown): Clause[] => [{ field: col("domain"), value: String(d), operator: "eq", connector: "AND" }];
+    const reads = (home: number, pids: string[], select?: readonly string[], more: Clause[] = []) =>
+      read(home, { op: "findMany", args: { model: args.model, modelKey: args.modelKey, where: [{ field: col("id"), value: pids, operator: "in", connector: "AND" }, ...(args.where ?? []), ...more], ...(select ? { select: [...select] } : {}) } }, local) as Promise<Record<string, unknown>[]>;
+    const lone = cands.length === 1 ? cands[0]! : undefined;
+    const hit = lone ? (await reads(lone.home, [lone.pid], undefined, stored(lone.raw))).filter(matches) : [];
+    if (hit.length) return hit;
+    const parts = await Promise.allSettled([...homes].map(([home, pids]) => reads(home, pids, secretless)));
     const lost = parts.find((p): p is PromiseRejectedResult => p.status === "rejected");
     if (lost) throw lost.reason;
     let rows = parts.flatMap((p) => (p as PromiseFulfilledResult<Record<string, unknown>[]>).value).filter(matches);
@@ -1239,10 +1243,10 @@ export function createRouter(h: RouterHost) {
     rows.sort((a, b) => compare(a[pid], b[pid]));
     const org = col("organizationId");
     const owned = rows.filter((x) => Boolean(x[org]));
-    if (!whole && new Set(owned.map((x) => x[org])).size === 1) {
+    if (new Set(owned.map((x) => x[org])).size === 1) {
       const pick = [...owned].sort((a, b) => String(a[pid]).localeCompare(String(b[pid])))[0]!;
       const c = cands.find((x) => x.pid === String(pick[col("id")]))!;
-      const full = (await read(c.home, { op: "findOne", args: { model: args.model, modelKey: args.modelKey, where: [{ field: col("id"), value: c.pid, operator: "eq", connector: "AND" }, ...(args.where ?? [])] } }, local)) as Record<string, unknown> | null;
+      const full = (await read(c.home, { op: "findOne", args: { model: args.model, modelKey: args.modelKey, where: [{ field: col("id"), value: c.pid, operator: "eq", connector: "AND" }, ...(args.where ?? []), ...stored(pick[col("domain")])] } }, local)) as Record<string, unknown> | null;
       if (!full && h.seeded !== "sso-pick-stale") throw authBusy(`the provider sso's assignment picks for this domain changed while it was read: retry`);
       rows = rows.map((x) => (x === pick ? (full ?? x) : x));
     }

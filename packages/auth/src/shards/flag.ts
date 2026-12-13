@@ -43,6 +43,8 @@ export interface TestShards {
   deadline?: (of: AuthDeadline) => Promise<unknown> | undefined;
   /** Test observer (#217 c5b3, §6.9's walk): every adapter operation a shard's router routed, and where it went. */
   observeRoutes?: RouteObserver;
+  /** Test seam (#407): `busy-no-reset` answers a recorded AUTH_BUSY without the refresh reset its writes set. */
+  seeded?: () => "busy-no-reset" | undefined;
 }
 
 /** The bounded waits a test's `deadline` can end. */
@@ -75,6 +77,7 @@ export interface ShardLayout {
   observeRpc?: RpcObserver;
   deadline?: (of: AuthDeadline) => Promise<unknown> | undefined;
   observeRoutes?: RouteObserver;
+  seeded?: () => "busy-no-reset" | undefined;
 }
 
 /** The Worker refresh paths' test knobs (`RefreshPathOptions`' `waits` and `now`). */
@@ -92,7 +95,7 @@ export type RefreshKnobs = { waits?: { tierMs: number; coldMs: number; stuckMs?:
 export function testShardsOf(settings: object): { layout: ShardLayout | null; refreshKnobs: RefreshKnobs } {
   const f = (settings as { [TEST_SHARDS]?: unknown })[TEST_SHARDS];
   if (f === undefined) return { layout: null, refreshKnobs: {} };
-  const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits, refreshNow, deadline, observeRoutes } = (f ?? {}) as Partial<TestShards>;
+  const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits, refreshNow, deadline, observeRoutes, seeded } = (f ?? {}) as Partial<TestShards>;
   if (!isAuthShardCount(shards)) throw new Error(`auth: testShards.shards must be a power of two from 1 to 64 (got ${String(shards)})`);
   if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs) && (refreshWaits?.stuckMs === undefined || (Number.isSafeInteger(refreshWaits.stuckMs) && refreshWaits.stuckMs > 0)))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs, stuckMs? > 0 } in ms");
   if (refreshNow !== undefined && typeof refreshNow !== "function") throw new Error("auth: testShards.refreshNow must be a clock (() => ms)");
@@ -113,6 +116,7 @@ export function testShardsOf(settings: object): { layout: ShardLayout | null; re
     ...(typeof observeRpc === "function" ? { observeRpc } : {}),
     ...(deadline ? { deadline } : {}),
     ...(observeRoutes ? { observeRoutes } : {}),
+    ...(typeof seeded === "function" ? { seeded } : {}),
   };
   return { layout, refreshKnobs };
 }

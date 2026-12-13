@@ -1597,8 +1597,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return this.#routed(
           () => this.#directory!.inRequest(keys, () => this.#serveOrg(request, plan, opts, activeOrg), true),
           // A partial commit's answer keeps the reset the refresh path set (#217 c4b, review A m2: its writes committed).
-          // A recorded AUTH_BUSY (#407): Better Auth's own 503 when it answered one (the throw reached it), else its answer.
-          (f, r) => (isAPIError(f) ? (r?.status === 503 ? r : busyAnswer(f)) : withReset(Response.json({ code: f.name, message: f.message }, { status: 500 }), r?.headers.get(RESET_HEADER))),
+          // A recorded AUTH_BUSY (#407): Better Auth's own 503 when it answered one (the throw reached it), else its answer,
+          // with the reset too (re-check B m-1). The active organization's shard is dropped, as the 500's: the cookie only picks.
+          (f, r) => withReset(!isAPIError(f) ? Response.json({ code: f.name, message: f.message }, { status: 500 }) : r?.status === 503 ? r : busyAnswer(f), layout?.seeded?.() === "busy-no-reset" ? null : r?.headers.get(RESET_HEADER)),
           // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
           { ...keyShardOf(request.headers), flow: `${request.method} ${path}` },
         );

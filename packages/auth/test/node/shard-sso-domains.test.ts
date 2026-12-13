@@ -398,14 +398,15 @@ describe("SSO domain lookups through the index at N = 4, as at N = 1 (#402, D-99
         await googleSignIn(w, 3, email);
         out.push([email, memberships(w, email)]);
         if (n === 1) continue;
-        // One read per candidate home: whole for a lone candidate; else without secrets, then the pick's row whole.
+        // One read per candidate home: whole under its indexed domain for a lone candidate; else without secrets, then
+        // the pick's row whole under the domain read (#407 re-check B m-3). An unverified lone candidate costs one more.
         const expected: Record<string, string[]> = {
-          "g@corp-a.test": [`${A.k}:findMany+secrets`],
+          "g@corp-a.test": [`${A.k}:findMany+secrets@corp-a.test`],
           "g@amb.test": [`${A.k}:findMany`, `${B.k}:findMany`],
-          "g@sub.two.test": [`${A.k}:findMany`, `${A.k}:findOne+secrets`, `${solo.k}:findMany`],
-          "g@unverified.test": [`${A.k}:findMany+secrets`],
+          "g@sub.two.test": [`${A.k}:findMany`, `${A.k}:findOne+secrets@two.test`, `${solo.k}:findMany`],
+          "g@unverified.test": [`${A.k}:findMany+secrets@unverified.test`, `${A.k}:findMany`],
         };
-        expect(reads(w.c, mark).sort(), email).toEqual(expected[email]!.sort());
+        expect(reads(w.c, mark, undefined, true).sort(), email).toEqual(expected[email]!.sort());
       }
       out.push(w.picks);
       outcomes.push(out);
@@ -874,6 +875,77 @@ describe("#407: every AUTH_BUSY recorded where it is built", () => {
     // The messages name random ids (the start's email, the shards' providers): compared with them masked.
     const masked = (x: Awaited<ReturnType<typeof propagated>>) => JSON.stringify(x).replace(/u\d+@pp\.test/g, "<email>");
     expect(masked(await propagated("busy-unrecorded"))).toBe(masked(recorded));
+  });
+});
+
+/**
+ * #407 re-check B m-3: the assignment's lone candidate `ls-a` changed from `from` to `to` on its home (and verified
+ * again: sso's update resets it) while the callback's shard (3) lags. Its whole read is conditioned on the domain the
+ * index names, so a stale one ships no secret; its live row comes without, and is read whole only if it still matches.
+ */
+async function loneStale(n: number, from: string, to: string, email: string) {
+  const w = await world(n, { verify: true });
+  const A = await owner(w, 1, "orga");
+  await register(w, A, "ls-a", from);
+  verify(w, A, "ls-a");
+  const g = gate();
+  if (n > 1) {
+    w.c.hold = (call) => (call.op === "deliver" && call.from === A.k && call.to === 3 ? g.held : undefined);
+    w.c.deadline = (of) => (of === "flush" ? Promise.resolve() : undefined);
+  }
+  w.tick();
+  expect((await A.b.send(A.k, A.b.request("/sso/update-provider", { providerId: "ls-a", domain: to }))).status).toBe(200);
+  verify(w, A, "ls-a");
+  const mark = w.c.log.length;
+  const first = await answered(w, email, await callback(w, email, `code-ls-${n}-${to}`));
+  const pinned = reads(w.c, mark, undefined, true);
+  g.open();
+  w.c.hold = () => undefined;
+  w.c.deadline = () => undefined;
+  return { first, pinned, members: memberships(w, email), picks: w.picks };
+}
+
+describe("#407 round 2 (re-check B)", () => {
+  it("m-3: the assignment's lone candidate under a stale index: no secret crosses unless it still matches; the answer is N = 1's", async () => {
+    for (const [from, to, email] of [
+      ["one.test", "elsewhere.test", "g@one.test"],
+      ["x.mv.test", "mv.test", "g@y.x.mv.test"],
+    ] as const) {
+      const one = await loneStale(1, from, to, email);
+      const four = await loneStale(N, from, to, email);
+      expect({ ...four, pinned: [] }, email).toEqual(one);
+      // The index still names `from` on 3: the whole read under it finds nothing; the live row comes without secrets.
+      expect(four.pinned, email).toEqual(to === "elsewhere.test" ? ["1:findMany+secrets@one.test", "1:findMany"] : ["1:findMany+secrets@x.mv.test", "1:findMany", "1:findOne+secrets@mv.test"]);
+    }
+  });
+
+  it("nit-1: the start's stale candidate changed again between its secret-free and its whole read: 503 AUTH_BUSY, no secret read", async () => {
+    const w = await world(N);
+    const [A, B] = [await owner(w, 1, "orga"), await owner(w, 2, "orgb")];
+    await register(w, A, "p-old", "c5.test");
+    await register(w, B, "p-new", "c5.test");
+    const { email, k } = await startAway(w, "x.c5.test", [A.k, B.k]);
+    const g = gate();
+    w.c.hold = (call) => (call.op === "deliver" && call.from === A.k && call.to === k ? g.held : undefined);
+    w.c.deadline = (of) => (of === "flush" ? Promise.resolve() : undefined);
+    w.tick();
+    // Still matching (x.c5.test): the walk reads it whole under x.c5.test; that read held, the domain changes again.
+    expect((await A.b.send(A.k, A.b.request("/sso/update-provider", { providerId: "p-old", domain: "x.c5.test" }))).status).toBe(200);
+    const third = gate();
+    let seen = 0;
+    const lagging = w.c.hold;
+    w.c.hold = (call) => (providerRead(A.k)(call) && call.from === k && ++seen === 3 ? (third.reached(), third.held) : lagging(call));
+    const mark = w.c.log.length;
+    const s = start(w, { email });
+    await third.at;
+    w.tick();
+    expect((await A.b.send(A.k, A.b.request("/sso/update-provider", { providerId: "p-old", domain: "gone.test" }))).status).toBe(200);
+    third.open();
+    expect((await s).answer).toEqual([503, "AUTH_BUSY"]);
+    expect(reads(w.c, mark, k, true)).toEqual([`${A.k}:findOne+secrets@c5.test`, `${A.k}:findOne`, `${A.k}:findOne+secrets@x.c5.test`]);
+    g.open();
+    w.c.hold = () => undefined;
+    w.c.deadline = () => undefined;
   });
 });
 

@@ -23,7 +23,7 @@ import { getCurrentAdapter, runWithTransaction } from "@better-auth/core/context
 import { getWithHooks } from "better-auth/db";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { bucketOfTag, shardOf, taggedRandom } from "../../src/routing.ts";
-import { bodyKeys } from "../../src/shards/reservations.ts";
+import { authBusy, bodyKeys } from "../../src/shards/reservations.ts";
 import { GOOGLE_APIS, google, interceptFetch } from "../plugins/fakes.ts";
 import { cluster, pluginsConfig, ORIGIN, type Cluster, type RouterOptions } from "./directory-harness.ts";
 
@@ -464,6 +464,40 @@ describe("the re-run (#217 c3b, §4.2)", () => {
     expect(c.shards[X]!.store.peek(`SELECT "home" FROM "_ember_auth_ref_pending" WHERE "userId" = ?`, u)).toEqual([{ home: H }]);
     expect(c.shards[H]!.store.peek(`SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, u)).toEqual([{ shard: X, live: 1 }]);
     expect(c.inTx).toEqual([]);
+  });
+
+  /**
+   * #407's one exception to "every AUTH_BUSY is the request's" (re-check B m-2): one built in a transaction run is that
+   * run's. A library swallows it (`authBusy`, the builder every site uses); the run also reads a user on H (a need) in
+   * `needs` runs, then answers. Re-run for a need, the AUTH_BUSY is dropped with the run; ended without one, recorded.
+   */
+  const swallowedInRun = async (needs: number) => {
+    const c = await two();
+    const ctx = await c.shards[X]!.auth.$context;
+    const id = `busy-${needs}`;
+    let runs = 0;
+    const out = await c.shards[X]!.router!.inRequest(() =>
+      runWithTransaction(ctx.adapter, async () => {
+        const a = await getCurrentAdapter(ctx.adapter);
+        await a.create({ model: "verification", data: { identifier: id, value: "v", expiresAt: new Date(Date.now() + 60_000) } });
+        if (++runs === 1)
+          try {
+            throw authBusy("test: a library's AUTH_BUSY, swallowed in the run");
+          } catch {}
+        if (runs <= needs) await a.findOne({ model: "user", where: [{ field: "id", value: idOn(H) }] }).catch(() => null);
+        return runs;
+      }),
+    );
+    const failure = out.failure as { statusCode?: number; body?: { code?: string } } | null;
+    return { runs, value: "value" in out ? out.value : null, failure: failure && [failure.statusCode, failure.body?.code], committed: c.shards[X]!.store.peek(`SELECT 1 FROM "verification" WHERE "identifier" = ?`, id).length };
+  };
+
+  it("#407: an AUTH_BUSY swallowed in a run re-run for a need is dropped with that run: the re-run commits, the request succeeds", async () => {
+    expect(await swallowedInRun(1)).toEqual({ runs: 2, value: 2, failure: null, committed: 1 });
+  });
+
+  it("#407: an AUTH_BUSY swallowed in a run that ends without a need is the request's: 503 AUTH_BUSY, nothing committed", async () => {
+    expect(await swallowedInRun(0)).toEqual({ runs: 1, value: null, failure: [503, "AUTH_BUSY"], committed: 0 });
   });
 
   it("/update-user's username is reserved from the body, as sign-up's", () => {

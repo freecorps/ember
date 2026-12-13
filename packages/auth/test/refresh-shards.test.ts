@@ -22,7 +22,7 @@ import { isRemoteRead, type RemoteOp } from "../src/shards/router.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { Client, ORIGIN, rnd, worker } from "./helpers.ts";
-import { SHARDS_REFRESH_LOSE, SHARDS_REFRESH_PLACE_KEY, SHARDS_REFRESH_REMOTES, SHARDS_REFRESH_RPCS, shardsRefreshAuth, shardsRefreshLazy } from "./worker.ts";
+import { SHARDS_REFRESH_LOSE, SHARDS_REFRESH_PLACE_KEY, SHARDS_REFRESH_SEED, SHARDS_REFRESH_REMOTES, SHARDS_REFRESH_RPCS, shardsRefreshAuth, shardsRefreshLazy } from "./worker.ts";
 
 const N = 4;
 const PASSWORD = "password-123456";
@@ -93,6 +93,7 @@ beforeEach(() => {
   SHARDS_REFRESH_RPCS.length = 0;
   SHARDS_REFRESH_REMOTES.length = 0;
   SHARDS_REFRESH_LOSE.clear();
+  delete SHARDS_REFRESH_SEED.of;
 });
 
 describe("mode \"worker\" at N = 4 (c1-9 lifted)", () => {
@@ -344,5 +345,36 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
     }
     // Readable again: the caller's own value.
     expect(await raw(H).remote(op("t-readable"))).toMatchObject({ ok: true, reset: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+  });
+});
+
+/**
+ * #407 round 2 (re-check B m-1, nit-2): a recorded AUTH_BUSY through the real Auth DO's `handle` and `api`, not the Node
+ * harness's copy. `/test/touch-busy` writes the session's own row (a refresh reset), then builds an AUTH_BUSY a library
+ * swallows (`thrown: false`: the router's recording answers it) or throws (Better Auth's own 503 answers it).
+ */
+async function touchBusy(k: number, thrown: boolean) {
+  const u = await userOn(k);
+  const res = await raw(k).handle(
+    new Request(`${ORIGIN}/api/auth/test/touch-busy`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json", authorization: `Bearer ${u.token}`, "x-ember-auth-shard": String(k) }, body: JSON.stringify({ thrown }) }),
+    undefined,
+    { refresh: false },
+  );
+  const reset = res.headers.get("x-ember-grant-reset");
+  const handle = [res.status, ((await res.json()) as { code?: string }).code, res.headers.get("retry-after"), reset === null ? null : /^[A-Za-z0-9_-]{43}$/.test(reset) ? "Kc" : reset];
+  const api = await raw(k).api("touchBusy", { body: { thrown }, headers: [["authorization", `Bearer ${u.token}`]] });
+  return { handle, api };
+}
+
+describe("#407: a recorded AUTH_BUSY through the Auth DO's handle and api", () => {
+  const busy = { ok: false, error: { status: 503, code: "AUTH_BUSY", message: "test: a library's AUTH_BUSY after a committed write" } };
+  it("swallowed after an own-row write: 503 AUTH_BUSY with the refresh reset (re-check B m-1); thrown: Better Auth's 503, its reset as before", async () => {
+    expect(await touchBusy(2, false)).toEqual({ handle: [503, "AUTH_BUSY", "1", "Kc"], api: busy });
+    expect(await touchBusy(2, true)).toEqual({ handle: [503, "AUTH_BUSY", "1", "Kc"], api: busy });
+  });
+
+  it("seeded bug (busy-no-reset): the swallowed AUTH_BUSY's 503 without its reset, caught", async () => {
+    SHARDS_REFRESH_SEED.of = "busy-no-reset";
+    expect((await touchBusy(2, false)).handle).toEqual([503, "AUTH_BUSY", "1", null]);
   });
 });
