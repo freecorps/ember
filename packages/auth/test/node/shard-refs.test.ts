@@ -133,7 +133,10 @@ async function armedWorld(o: Omit<ClusterOptions, "config"> = {}, armed = true) 
   await w.c.alarms({ all: true });
   const Hs = w.c.shards[H]!;
   expect(Hs.alarmAt === null || Hs.alarmAt > w.c.now(H)).toBe(true);
-  await deleteInvitee(w, false);
+  // A delete in a scope that does not flush (the import's and an operator's path, `inRequest`): the alarm alone delivers
+  // its userDeleted. A request's own delete flushes it before it answers (#404, `shard-deleted-user.test.ts`).
+  const ctx = await w.c.shards[H]!.auth.$context;
+  await w.c.shards[H]!.router!.inRequest(() => ctx.internalAdapter.deleteUser(w.invitee.id));
   // (With a release of the invitee's directory keys, when one's directory shard is O.)
   expect(Hs.store.peek(`SELECT "msg" FROM "_ember_auth_queue" WHERE "target" = ? AND json_extract("msg", '$.t') = 'userDeleted'`, O).map((r) => JSON.parse(String(r.msg)))).toEqual([{ t: "userDeleted", u: w.invitee.id }]);
   if (armed) expect(Hs.alarmAt !== null && Hs.alarmAt <= w.c.now(H)).toBe(true);

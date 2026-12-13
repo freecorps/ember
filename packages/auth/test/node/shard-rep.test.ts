@@ -130,11 +130,13 @@ describe("D-94: the member-user copy's rep (#217 c5b2)", () => {
     expect(journal(c, O).length).toBe(j2);
   });
 
-  it("a delete strips rep from the userRows still queued, with the row", async () => {
+  it("a delete strips rep from the userRows still queued (O unreachable), with the row", async () => {
     const { c, invitee } = await world();
     await c.alarms({ all: true, rounds: 2 });
     await c.call(H, "updateUser", { body: { nickname: "nick3" }, headers: invitee.headers });
     expect(userRows(c, invitee.id)[0]).toHaveProperty("rep");
+    // O unreachable: the delete's flush (#404) fails, and its rows stay queued.
+    c.down.add(O);
     const res = await c.handle(H, post("/delete-user", { password: PASSWORD }, invitee.headers));
     expect(res.status, await res.clone().text()).toBe(200);
     expect(userRows(c, invitee.id)).toEqual([{ t: "userRow", u: invitee.id, uver: expect.any(Number) }]);

@@ -423,8 +423,9 @@ export class Wallet {
   static all = new Map<string, Wallet>();
   readonly address: string;
   private readonly secret = crypto.getRandomValues(new Uint8Array(32));
-  constructor() {
-    this.address = `0x${[...crypto.getRandomValues(new Uint8Array(20))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+  /** `address`: a fixed one (a deterministic scenario), else a random one. */
+  constructor(address?: string) {
+    this.address = address ?? `0x${[...crypto.getRandomValues(new Uint8Array(20))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
     Wallet.all.set(this.address.toLowerCase(), this);
   }
   /** The EIP-4361 message a dapp asks the wallet to sign. */

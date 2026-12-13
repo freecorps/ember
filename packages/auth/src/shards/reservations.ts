@@ -8,12 +8,13 @@
  * writes only read the grant the request already holds, and the confirm, cancel and release travel in the queues.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { APIError } from "better-auth/api";
 import type { SqlLike, TableSpec } from "../ddl.ts";
 import { notRoutable, place, type PlaceKey } from "../routing.ts";
 import {
-  activeElsewhere, answerQuery, bind, colocate, dirAnswer, dirApply, dirDue, dirNextCheck, dirReserve, dirSample, dispute, fence,
-  keyOf, keySpecsOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
+  activeElsewhere, answerQuery, bind, boundTo, colocate, dirAnswer, dirApply, dirDue, dirNextCheck, dirReserve, dirSample, dispute, fence,
+  keyOf, keySpecsOf, ownerOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
 } from "./directory.ts";
 import { drainQueues, enqueue, nextQueueDue, QUEUE_TABLE, queuedTargets, receive, stuckQueues, type QueuedMsg, type QueueMsg } from "./queues.ts";
 import { applySsoSet, createSsoIndex, SSO_SET, type SsoIndexSeed } from "./sso-domains.ts";
@@ -79,6 +80,10 @@ export interface DirectoryHost {
   flushTargets?(own: ReadonlyArray<readonly [number, number]>): Map<number, number>;
   /** Tests only (the `testShards` flag's `deadline`): a promise that ends a flush instead of its budget. */
   flushDeadline?(): Promise<unknown> | undefined;
+  /** Tests only: the reserve's retry waits (§5.2 step 5), real `setTimeout` sleeps by default. */
+  sleep?(ms: number): Promise<void>;
+  /** Test seam (#404): `userDeleted` left out of the flush (`flush-skip-deleted`), or of a served write's (`flush-served-k`). */
+  flushSeeded?: "flush-skip-deleted" | "flush-served-k" | undefined;
 }
 
 /** §4.2: a remote call has a 2 s deadline. §5.2 step 5: two retries with a new id, after 200 and 800 ms. */
@@ -171,9 +176,9 @@ export function createDirectory(h: DirectoryHost) {
   const keys = keySpecsOf(h.specs);
   /** #217 c5b4 (D-99): the SSO domain index, written with its provider rows here (`prepareWrite`). */
   const sso = createSsoIndex({ sql, n: h.n, self, specs: h.specs, now: h.now, seeded: h.ssoSeeded });
-  /** The columns of `table` that hold a directory key or the provider's domain (an update that sets none needs no check). */
+  /** The columns of `table` that hold a directory key, its owner or the provider's domain (an update that sets none needs no check). */
   const keyColumns = (table: string): ReadonlySet<string> =>
-    new Set([...keys.filter((k) => k.table === table).flatMap((k) => k.columns), ...(sso && table === sso.table ? [sso.domain] : [])]);
+    new Set([...keys.filter((k) => k.table === table).flatMap((k) => [...k.columns, ...(k.owner ? [k.owner] : [])]), ...(sso && table === sso.table ? [sso.domain] : [])]);
   const scope = new AsyncLocalStorage<Scope>();
   const user = h.specs.find((t) => t.key === "user");
   const col = (field: string) => user?.columns.find((c) => c.field === field)?.name;
@@ -184,7 +189,11 @@ export function createDirectory(h: DirectoryHost) {
     if (h.inTransaction?.()) throw notRoutable(`${what} started inside a transaction on Auth shard ${self}: no cross-shard call runs inside one (D-c4, §4.2)`);
   };
 
-  const conflict = (kind: string): APIError => {
+  const conflict = (kind: string, key: string): APIError => {
+    // D-102: a SIWE sign-in that lost its address's race (the address, or the placeholder email made of it) answers the
+    // address's conflict, whatever key met it first.
+    const path = (tryGetCurrentAuthEndpointContext() as { path?: string } | undefined)?.path;
+    if (kind === "email" && path === "/siwe/verify" && /^0x[0-9a-f]{40}@/i.test(key)) kind = "wallet";
     const [status, code, message] = CONFLICTS[kind] ?? ["UNPROCESSABLE_ENTITY", "KEY_ALREADY_EXISTS", `This ${kind} is already taken`];
     // Sign-up turns a 403 into its generic duplicate answer (`sign-up.mjs`), which hides that the email exists.
     return new APIError(kind === "email" && h.genericDuplicates ? "FORBIDDEN" : status, { code, message });
@@ -199,7 +208,7 @@ export function createDirectory(h: DirectoryHost) {
         return await within(h.stub(dir).reserve(m), Math.max(1, end - h.now()));
       } catch {
         if (h.now() >= end) return "unavailable";
-        await sleep(50);
+        await (h.sleep ?? sleep)(50);
       }
     }
   }
@@ -210,7 +219,7 @@ export function createDirectory(h: DirectoryHost) {
     let last: ReserveAnswer | "unavailable" = "unavailable";
     try {
       for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
-        if (attempt) await sleep(RETRY_MS[attempt - 1]!);
+        if (attempt) await (h.sleep ?? sleep)(RETRY_MS[attempt - 1]!);
         const r = newRequestId();
         s.sent.set(r, { kind, key, dir });
         last = await send(dir, { kind, key, home: self, r, owner, sentAt: h.now() });
@@ -250,8 +259,16 @@ export function createDirectory(h: DirectoryHost) {
     if (s.flush === false || !s.own.length) return;
     const t = h.flushTargets?.(s.own) ?? new Map<number, number>();
     // D-99: a provider's index rows reach every shard before the write that changed them answers, as the mirror's do.
-    for (const [k, last] of queuedTargets(sql, s.own, [SSO_SET])) t.set(k, Math.max(t.get(k) ?? 0, last));
-    await (s.flush === true ? flush(t, DEADLINE_MS) : flush(new Map([...t].filter(([k]) => k === s.flush)), DEADLINE_MS / 2));
+    const add = (m: Map<number, number>, kinds: string[]) => {
+      for (const [k, last] of queuedTargets(sql, s.own, kinds)) m.set(k, Math.max(m.get(k) ?? 0, last));
+      return m;
+    };
+    add(t, [SSO_SET]);
+    // #404 (D-100): a user's delete reaches every shard holding a row naming it before it answers, a write served for
+    // shard k too (the anonymous plugin's delete from the sign-in's shard): no member check there passes it after.
+    const gone = h.flushSeeded === "flush-skip-deleted" ? [] : ["userDeleted"];
+    if (s.flush === true) return flush(add(t, gone), DEADLINE_MS);
+    await flush(add(new Map([...t].filter(([k]) => k === s.flush)), h.flushSeeded === "flush-served-k" ? [] : gone), DEADLINE_MS / 2);
   }
 
   /**
@@ -396,9 +413,12 @@ export function createDirectory(h: DirectoryHost) {
       for (const spec of keys) {
         if (spec.table !== table) continue;
         const key = keyOf(spec, row);
-        if (key === null || (prev && keyOf(spec, prev) === key)) continue;
-        if (row.id === undefined || row.id === null) throw notRoutable(`a ${spec.kind} written without its row id`);
-        const owner = String(row.id);
+        const owner = ownerOf(spec, row);
+        // An unchanged key and owner (a wallet's `userId` moved is a change, #411 MIN-1).
+        if (key === null || (prev && keyOf(spec, prev) === key && (!spec.owner || ownerOf(spec, prev) === owner))) continue;
+        if (owner === null) throw notRoutable(`a ${spec.kind} written without its ${spec.owner ?? "row id"}`);
+        // A key its owner holds here already, through another row (#406: a wallet's next chain): nothing to bind.
+        if (spec.owner && boundTo(sql, spec.kind, key, owner)) continue;
         const dir = await dirOf(spec.kind, key);
         const s = scope.getStore();
         if (dir === self) {
@@ -406,9 +426,9 @@ export function createDirectory(h: DirectoryHost) {
             const r = newRequestId();
             if (!colocate(sql, self, spec.kind, key, owner, r, h.now())) {
               if (activeElsewhere(sql, self, spec.kind, key)) s?.disputes.push([spec.kind, key]);
-              throw conflict(spec.kind);
+              throw conflict(spec.kind, key);
             }
-            if (!bind(sql, { self, kind: spec.kind, key, owner, bid: r, dir, now: h.now() })) throw conflict(spec.kind);
+            if (!bind(sql, { self, kind: spec.kind, key, owner, bid: r, dir, now: h.now() })) throw conflict(spec.kind, key);
           });
           continue;
         }
@@ -424,10 +444,10 @@ export function createDirectory(h: DirectoryHost) {
           const rerun = s && o?.inTransaction ? h.need?.(spec.kind, key, owner) : null;
           throw rerun ?? notRoutable(`a ${spec.kind} set on Auth shard ${self} needs its reservation at shard ${dir} before the transaction`);
         }
-        if (g.answer === "conflict") throw conflict(spec.kind);
+        if (g.answer === "conflict") throw conflict(spec.kind, key);
         if (g.answer !== "grant") throw authBusy(`the ${spec.kind} could not be reserved (${g.answer})`);
         steps.push(() => {
-          if (!bind(sql, { self, kind: spec.kind, key, owner, bid: g.r!, dir, now: h.now() })) throw conflict(spec.kind);
+          if (!bind(sql, { self, kind: spec.kind, key, owner, bid: g.r!, dir, now: h.now() })) throw conflict(spec.kind, key);
         });
       }
       // D-99: a provider's domain, posted to the SSO domain index in the same transaction (no reservation: not unique).

@@ -10,9 +10,10 @@
  * of the forced scenario ran again after its first run, nothing was sent from inside a transaction, and the
  * after-commit hooks and the app's send callbacks ran as often as in the baseline: none of them twice.
  *
- * Three sites are not re-run: `createOAuthUser`'s has no caller in 1.7.28, and two are refused by c3a before or inside
- * their transaction, a scan the re-run does not serve (§4.1): siwe's new wallet (`walletAddress where address`, any
- * chain) and sso's delete-provider (its linked accounts by `providerId`, on every shard). Each refusal is pinned below.
+ * Two sites are not re-run: `createOAuthUser`'s has no caller in 1.7.28, and sso's delete-provider is refused inside its
+ * transaction at N > 1 (its linked accounts by `providerId`, on every shard: a scan the re-run does not serve, §4.1;
+ * #406, D-100: refused until #408), as is update-provider's identity change (the same accounts, counted). Both refusals
+ * are pinned below. siwe's new wallet, refused before its transaction until #406, runs (its address is a directory key).
  */
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -48,9 +49,8 @@ const SITES = [
   { pkg: "better-auth", file: "utils/password.mjs", line: 32, flow: "reset password" },
   { pkg: "better-auth", file: "api/routes/update-user.mjs", line: 173, flow: "change-password, other sessions revoked" },
   { pkg: "better-auth", file: "plugins/admin/routes.mjs", line: 198, flow: "admin create-user" },
-  // Blocked before its transaction at N > 1: a new wallet's `findOne walletAddress where address` (any chain,
-  // siwe/index.mjs:147) is a scan c3a refuses (§4.1), not a need; pinned by the last test below.
-  { pkg: "better-auth", file: "plugins/siwe/index.mjs", line: 190, flow: null },
+  // #406 (D-100): a new wallet's lookup on any chain (siwe/index.mjs:147) is the `wallet` key's, its address.
+  { pkg: "better-auth", file: "plugins/siwe/index.mjs", line: 190, flow: "siwe verify, a new wallet" },
   { pkg: "better-auth", file: "plugins/organization/adapter.mjs", line: 312, flow: "remove-member" },
   { pkg: "better-auth", file: "plugins/organization/adapter.mjs", line: 378, flow: "delete organization" },
   { pkg: "better-auth", file: "plugins/organization/adapter.mjs", line: 641, flow: "create organization (its default team)" },
@@ -59,7 +59,7 @@ const SITES = [
   { pkg: "better-auth", file: "plugins/organization/routes/crud-team.mjs", line: 189, flow: "remove-team" },
   { pkg: "@better-auth/sso", file: "index.mjs", line: 2367, flow: "sso update-provider" },
   // Refused inside its transaction at N > 1: it deletes the provider's linked accounts by `providerId` alone, on every
-  // shard, a scan c3a refuses (§4.1), not a need; pinned by the last test below.
+  // shard, a scan c3a refuses (§4.1), not a need (#406, D-100: until #408); pinned by the last tests below.
   { pkg: "@better-auth/sso", file: "index.mjs", line: 2467, flow: null },
   { pkg: "@better-auth/sso", file: "index.mjs", line: 3001, flow: "SAML ACS" },
   { pkg: "@better-auth/sso", file: "index.mjs", line: 3945, flow: "OIDC callback" },
@@ -267,6 +267,18 @@ async function scenario(force: boolean) {
   opened.set("a verification value consumed (the passkey challenge)", passkeyTxs.slice(0, 1));
   opened.set("passkey registration with a session", passkeyTxs.slice(1));
 
+  // SIWE: a new wallet's sign-in (siwe/index.mjs:190, #406), its nonce consumed first in a transaction of its own.
+  const dapp = new Browser(c, X);
+  // A fixed address: both scenarios place its keys (wallet, email, account) on the same shards.
+  const wallet = new Wallet(`0x${"5e".repeat(20)}`);
+  const nonce = (await dapp.ok("/siwe/nonce", { body: {} })).json.nonce as string;
+  const message = wallet.message({ domain: SIWE_DOMAIN, uri: ORIGIN, nonce });
+  const signature = await wallet.sign(message);
+  await step("siwe verify, a new wallet", () => dapp.ok("/siwe/verify", { body: { message, signature } }));
+  const siweTxs = opened.get("siwe verify, a new wallet")!;
+  expect(siweTxs).toHaveLength(2);
+  opened.set("siwe verify, a new wallet", siweTxs.slice(1));
+
   // SSO: a sign-in through the OIDC provider (sso index.mjs:3945) and an IdP-initiated SAML one (3001); a provider of an
   // organization, imported as rows (as `importAuthTables` writes them), updated (2367) and deleted (2467).
   idp.clients.set("rr-client", "rr-secret");
@@ -284,6 +296,12 @@ async function scenario(force: boolean) {
     }),
   );
   await step("sso update-provider", () => owner.ok("/sso/update-provider", { body: { providerId: "rr-imported", issuer: IDP } }));
+  // An identity change counts the provider's linked accounts first (index.mjs:2418): refused at N > 1 (#406, D-100).
+  const identity = c.transactions.length;
+  const moved = await owner.req("/sso/update-provider", { body: { providerId: "rr-imported", issuer: "https://other-idp.test" } });
+  expect(moved.status).toBe(500);
+  expect(moved.json).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("findOne account (providerId eq): names no owner") });
+  opened.set("sso update-provider, its identity changed (refused)", c.transactions.slice(identity));
   const before = c.transactions.length;
   const deleted = await owner.req("/sso/delete-provider", { body: { providerId: "rr-imported" } });
   expect(deleted.json).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("deleteMany account (providerId eq): names no owner") });
@@ -328,7 +346,7 @@ describe("a re-run of every audited transaction (§18 c3b)", () => {
     // The same transactions in the same order; each forced one ran at least twice, and at most one run more than its
     // baseline (whose own needs, a key held on the other shard, re-run it too: the probe joins its first run's needs).
     expect(forced.c.transactions.length).toBe(base.c.transactions.length);
-    const refused = new Set(forced.opened.get("sso delete-provider (refused)"));
+    const refused = new Set([...forced.opened.get("sso delete-provider (refused)")!, ...forced.opened.get("sso update-provider, its identity changed (refused)")!]);
     forced.c.transactions.forEach((t, i) => {
       const b = base.c.transactions[i]!.runs;
       if (refused.has(t)) return expect(t.runs).toBe(1); // refused in its first run (below)
@@ -355,30 +373,17 @@ describe("a re-run of every audited transaction (§18 c3b)", () => {
   });
 });
 
-describe("the sites blocked before the re-run (c3a's scan refusals, outside c3b)", () => {
-  it("sso delete-provider is refused inside its transaction (its linked accounts by providerId on every shard), nothing deleted", async () => {
+describe("the sites refused at N > 1 (#406, D-100: until #408)", () => {
+  it("sso delete-provider is refused inside its transaction (its linked accounts by providerId on every shard), nothing deleted; update-provider's identity change likewise, nothing changed", async () => {
     const forced = await scenario(true);
-    const at = forced.opened.get("sso delete-provider (refused)")!;
-    expect(at).toHaveLength(1);
-    // Its first run failed on the refusal: no re-run, and the provider is still there.
-    expect(at[0]!.runs).toBe(1);
-    expect(forced.c.shards[0]!.store.peek(`SELECT 1 FROM "ssoProvider" WHERE "providerId" = 'rr-imported'`)).toHaveLength(1);
-  });
-});
-
-describe("siwe's new wallet at N > 1", () => {
-  it("is refused before its transaction: the wallet's lookup on any chain is a scan (§4.1), outside the re-run's needs", async () => {
-    const counts: Counts = {};
-    const c = await cluster(2, { config: configOf(counts, {}), withReferences: false, router: { countRuns: true } });
-    const wallet = new Wallet();
-    const dapp = new Browser(c, 0);
-    const nonce = (await dapp.ok("/siwe/nonce", { body: {} })).json.nonce as string;
-    const message = wallet.message({ domain: SIWE_DOMAIN, uri: ORIGIN, nonce });
-    const r = await dapp.req("/siwe/verify", { body: { message, signature: await wallet.sign(message) } });
-    expect(r.status).toBe(500);
-    expect(r.json).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("findOne walletAddress (address eq): names no owner, tagged id or directory key: a scan of every shard") });
-    // Its nonce was consumed in a transaction (internal-adapter.mjs:909); the sign-in's own (siwe/index.mjs:190) never opened.
-    expect(c.transactions).toHaveLength(1);
+    for (const flow of ["sso delete-provider (refused)", "sso update-provider, its identity changed (refused)"]) {
+      const at = forced.opened.get(flow)!;
+      expect(at, flow).toHaveLength(1);
+      // Its first run failed on the refusal: no re-run.
+      expect(at[0]!.runs, flow).toBe(1);
+    }
+    // The provider is still there, with its issuer.
+    expect(forced.c.shards[0]!.store.peek(`SELECT "issuer" FROM "ssoProvider" WHERE "providerId" = 'rr-imported'`)).toEqual([{ issuer: IDP }]);
   });
 });
 

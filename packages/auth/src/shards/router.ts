@@ -20,7 +20,7 @@ import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { APIError } from "better-auth/api";
 import { ORG_USER_REFS, type SqlLike } from "../ddl.ts";
 import { AUTH_NOT_ROUTABLE, bucketOfTag, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
-import { keyOf, type KeySpec } from "./directory.ts";
+import { boundTo, keyOf, ownerOf, type KeySpec } from "./directory.ts";
 import type { RouteTrace } from "./flag.ts";
 import { COPY_FIELDS, refusalOf } from "./refs.ts";
 import type { Mirrored } from "./mirror.ts";
@@ -201,6 +201,14 @@ export interface FieldNames {
   table?(modelKey: string): string;
 }
 
+/** Whether `x` names schema key `key`, by key or table (a key the schema lacks, the organization's without it, names none). */
+function isModel(names: FieldNames | undefined, x: string, key: string): boolean {
+  try {
+    return x === key || names?.table?.(key) === x;
+  } catch {
+    return false;
+  }
+}
 const isAnd = (c: Clause) => c.connector !== "OR";
 const isEq = (c: Clause) => (c.operator ?? "eq") === "eq" && c.mode !== "insensitive";
 /** A value that names a shard: a tagged id or token by its tag; any other string or a number (a legacy id) is shard 0's. */
@@ -407,10 +415,10 @@ export interface RouterHost {
    * #403's (`joinedUser`): `join-home` reads a member's joined user on its home again; `copy-partial` answers a copy row
    * missing a projected column; `copy-unverified` answers the caller from the copy without a session read on its home;
    * `verify-any-shard` takes a session row read on any shard as that proof; `copy-any-join` answers every join's user
-   * (the session's too) from the copy. #407's `busy-unrecorded`: an AUTH_BUSY is not recorded as it is built. Absent in
-   * every deployment.
+   * (the session's too) from the copy. #407's `busy-unrecorded`: an AUTH_BUSY is not recorded as it is built. #404's
+   * `member-null-user`: a member joined to no user is answered as is. Absent in every deployment.
    */
-  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | "busy-unrecorded" | SsoSeed;
+  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join" | "busy-unrecorded" | "member-null-user" | SsoSeed;
   /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
   onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
@@ -843,7 +851,7 @@ export function createRouter(h: RouterHost) {
   function memberJoin(names: FieldNames): boolean {
     const of = joins.getStore()?.of;
     if (!of) return false;
-    const is = (x: string, key: string) => x === key || names.table?.(key) === x;
+    const is = (x: string, key: string) => isModel(names, x, key);
     return h.seeded === "copy-any-join" || (is(of.model, "member") && of.joins.some((j) => is(j, "user")));
   }
   /**
@@ -907,7 +915,7 @@ export function createRouter(h: RouterHost) {
     };
     // An update that names a key's columns sets that key only if it changes it (Better Auth's `updateAccount` passes
     // the row's own `providerId` and `accountId` back): its row tells, as `keysFor` reads it outside a transaction.
-    const keyColumns = new Set(h.keys().filter((k) => k.table === op.args.model).flatMap((k) => k.columns));
+    const keyColumns = new Set(h.keys().filter((k) => k.table === op.args.model).flatMap((k) => [...k.columns, ...(k.owner ? [k.owner] : [])]));
     const setsKey =
       op.op === "create"
         ? keysOf(op.args.model, op.args.data ?? {}).length > 0
@@ -1351,13 +1359,16 @@ export function createRouter(h: RouterHost) {
     throw refuse(`${op} ${args.modelKey ?? args.model} with ${t.field} IN (…) over ${shards.length} Auth shards: a one-row operation names one row`);
   }
 
-  /** The keys a write sets (§5.1), owned by the row's id: reserved by the shard that commits it (§4.2, RB3-3). */
+  /**
+   * The keys a write sets (§5.1), owned by the row's id (a wallet's by its user, #406): reserved by the shard that
+   * commits it (§4.2, RB3-3). Not a shared key its owner already holds here (a wallet's next chain).
+   */
   function keysOf(model: string, row: Record<string, unknown>, prev?: Record<string, unknown>): Array<{ kind: string; key: string; owner: string }> {
     const out: Array<{ kind: string; key: string; owner: string }> = [];
     for (const spec of h.keys()) {
       if (spec.table !== model) continue;
-      const key = keyOf(spec, row);
-      if (key !== null && (!prev || keyOf(spec, prev) !== key) && row.id !== undefined && row.id !== null) out.push({ kind: spec.kind, key, owner: String(row.id) });
+      const [key, owner] = [keyOf(spec, row), ownerOf(spec, row)];
+      if (key !== null && (!prev || keyOf(spec, prev) !== key || (!!spec.owner && ownerOf(spec, prev) !== owner)) && owner !== null && !(spec.owner && boundTo(sql, spec.kind, key, owner))) out.push({ kind: spec.kind, key, owner });
     }
     return out;
   }
@@ -1625,7 +1636,16 @@ export function createRouter(h: RouterHost) {
      * Runs one read of the factory that asked for a join (`adapter.ts`): the parent rows a mirror read brings answer its
      * fallback join's `findOne <parent> where id`, within this call only (§6.4, §4.4).
      */
-    joining: <R>(fn: () => Promise<R>, of?: JoinOf): Promise<R> => joins.run({ rows: new Map(), of }, fn),
+    joining: async <R>(fn: () => Promise<R>, of?: JoinOf): Promise<R> => {
+      const v = await joins.run({ rows: new Map(), of }, fn);
+      // #404 (D-100): a member joined to no user is a deleted user's (its home answers none, and an id is never reused):
+      // no member, N = 1's answer (the cascade took it there), not Better Auth reading the missing user's id (a 500).
+      const is = (x: string, key: string) => isModel(base?.names, x, key);
+      const user = of && is(of.model, "member") ? of.joins.find((j) => is(j, "user")) : undefined;
+      if (user === undefined || h.seeded === "member-null-user") return v;
+      const alive = (r: unknown) => !r || typeof r !== "object" || (r as Record<string, unknown>)[user] != null;
+      return (Array.isArray(v) ? v.filter(alive) : alive(v) ? v : null) as R;
+    },
     /** #403: this shard's member → user joins read on the user's home because the copy could not answer them whole. */
     stats: (): { copyFallbacks: number } => ({ copyFallbacks }),
     inRequest,
