@@ -170,20 +170,24 @@ describe("/admin/list-users at N = 4: §9's listed scatter (#217 c6b)", () => {
         }
       }
     }
-    // The walks above catch a shard cutting its ties in its own order only for some of the random ids Better Auth
-    // draws. This one, for any: shard 1's first two users (odd1, then odd5, in its row order) tie first, in the
-    // direction where the merge's id order puts odd1 second. A shard cutting by `name` alone answers odd1 on page 0
-    // and again on page 1.
+    // The walks above catch a shard cutting its ties in another order than the merge's only for this fixture's ids:
+    // their tags are an HMAC of the email under the harness's fixed key, so their order is fixed, but not chosen. This
+    // case holds for any ids: shard 1's first two users (odd1, then odd5, in its row order) tie first, in each
+    // direction. In the one where the merge's id order puts odd1 second, a shard cutting by `name` alone answers odd1
+    // on pages 0 and 1; in the other, a shard whose id tie runs one way only (always ascending) does.
     const [x, y] = ["odd1@list.test", "odd5@list.test"].map((m) => String(four.shards[1]!.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, m)[0]!.id));
-    const asc = x! > y!;
-    for (const s of four.shards) {
-      for (const r of s.store.peek(`SELECT "id", "email" FROM "user"`) as Array<{ id: string; email: string }>) {
-        s.store.sql.exec(`UPDATE "user" SET "name" = ? WHERE "id" = ?`, r.id === x || r.id === y ? (asc ? "a tie" : "z tie") : `n ${r.email}`, r.id);
+    for (const dir of ["asc", "desc"] as const) {
+      for (const s of four.shards) {
+        for (const r of s.store.peek(`SELECT "id", "email" FROM "user"`) as Array<{ id: string; email: string }>) {
+          s.store.sql.exec(`UPDATE "user" SET "name" = ? WHERE "id" = ?`, r.id === x || r.id === y ? (dir === "asc" ? "a tie" : "z tie") : `n ${r.email}`, r.id);
+        }
       }
+      const got: string[] = [];
+      for (let offset = 0; offset < 11; offset++) got.push(...(await list(four, a4.admin, `sortBy=name&sortDirection=${dir}&limit=1&offset=${offset}`)).body.users!.map((u) => String(u.email)));
+      // The merge's order of the pair: by id, in the page's direction.
+      const first = (x! > y!) === (dir === "asc") ? ["odd5@list.test", "odd1@list.test"] : ["odd1@list.test", "odd5@list.test"];
+      expect([got.slice(0, 2), new Set(got).size], dir).toEqual([first, 11]);
     }
-    const got: string[] = [];
-    for (let offset = 0; offset < 11; offset++) got.push(...(await list(four, a4.admin, `sortBy=name&sortDirection=${asc ? "asc" : "desc"}&limit=1&offset=${offset}`)).body.users!.map((u) => String(u.email)));
-    expect([got.slice(0, 2), new Set(got).size]).toEqual([["odd5@list.test", "odd1@list.test"], 11]);
   });
 
   it("a page N = 1's SQLite refuses (a fractional limit or offset, an unknown field) answers Better Auth's empty list before any shard is asked, never an AUTH_BUSY (review A m2)", async () => {

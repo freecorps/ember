@@ -42,7 +42,8 @@ beforeAll(async () => {
   }
   // Three instants for fourteen users, by their order of sign-up, never by their random ids: ties within a shard and
   // across shards. The newest five (shards 0, 3, 2, 1, 0) tie, so the first two pages of three always hold one of
-  // shard 2's users, and shard 2 keeps two older ones for after it is down (the mid-walk test's non-vacuity).
+  // shard 2's users, and shard 2 keeps one or two older ones for after it is down (one when its middle user's id is
+  // the highest of the middle five, which then also comes on page 1): the mid-walk test's non-vacuity.
   const rows: Array<[string, string]> = [];
   for (const [i, [id, k]] of [...homes].entries()) {
     const at = new Date(Date.UTC(2026, 0, 1) + (2 - Math.min(2, Math.floor(i / 5))) * 1000).toISOString();

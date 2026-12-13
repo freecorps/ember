@@ -259,7 +259,7 @@ describe("tierUsers without `partial`: N = 1's whole answer at every N (D-105)",
 /**
  * D-105's types (re-check C BL-C1), checked by `tsgo -b`, never called. A query whose `partial` may be true (a
  * `UserListQuery`, spread or not) matches no overload: never typed as the whole answer. `partial: true` is `UserList`;
- * a literal `partial: false` is `UserList` too (the wider type, never claimed whole); `ReturnType` stays N = 1's.
+ * an explicit `partial: false` is the whole answer, as without it (re-check D nit 1); `ReturnType` stays N = 1's.
  */
 function typePins(users: EmberAuth["admin"]["users"], env: AuthEnv, q: UserListQuery): void {
   // @ts-expect-error a `UserListQuery` is never the whole answer's call
@@ -267,12 +267,11 @@ function typePins(users: EmberAuth["admin"]["users"], env: AuthEnv, q: UserListQ
   // @ts-expect-error nor spread into one
   void users(env, { ...q, limit: 5 });
   const asked: Promise<UserList> = users(env, { ...q, partial: true });
-  const off = users(env, { partial: false });
-  const offList: Promise<UserList> = off;
-  // @ts-expect-error `partial: false` is typed `UserList`: no `total: number`
-  const offWhole: Promise<{ total: number }> = off;
+  // @ts-expect-error `partial: true` is typed `UserList`: no `total: number`
+  const askedWhole: Promise<{ total: number }> = users(env, { partial: true });
+  const off: Promise<{ users: AdminUser[]; total: number; next: number | null }> = users(env, { partial: false });
   // `ReturnType` reads the last overload: N = 1's answer (a `UserList` here would not compile).
   const whole: { users: AdminUser[]; total: number; next: number | null } = {} as Awaited<ReturnType<typeof users>>;
-  void [asked, offList, offWhole, whole];
+  void [asked, askedWhole, off, whole];
 }
 void typePins;

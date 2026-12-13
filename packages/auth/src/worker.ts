@@ -440,7 +440,11 @@ export interface EmberAuth {
      * `shard`, `missingShards`, `total` only when every shard answered); without it N = 1's whole answer at every N
      * (an offset `next`, at N Auth shards within N × (offset + limit) ≤ 10,000 rows), a missing shard thrown
      * (`AuthRemoteUnavailable`).
+     *
+     * The types hold only for the query as written: never widen a `UserListQuery` to `UserQuery`, nor pass one through a
+     * generic `T extends UserQuery`, since its `partial: true` would then take the partial path typed as the whole answer.
      */
+    users(env: AuthEnv, q: UserQuery & { partial: false }): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
     users(env: AuthEnv, q: UserQuery & { partial: true }): Promise<UserList>;
     users(env: AuthEnv, q: UserQuery & { partial: boolean }): Promise<UserList>;
     // Last: `ReturnType` and `Parameters` read it, so they keep N = 1's answer type (re-check B nit 1). `partial?: false`:
