@@ -5,8 +5,10 @@
  * active: the rows a member homed off O pays for, re-check B m-2), a digit a directory shard. The target is a shard, or
  * `directory` (a key's directory shard, then its home), `copy` (O's member-user copy, §6.3), `joined` (the join
  * memo, §6.4) or `scatter` (§4.4). Checked against §6.9's table, amended to as built after re-check B on #401:
- * set-active-team runs on O, routed by its `teamId`; a member read joined to its user is a point read on the user's
- * home (+1 per member homed off O, #403).
+ * set-active-team runs on O, routed by its `teamId`. #403 (D-98): a member read joined to its user homed off O reads O's
+ * copy, the caller's own once the request read the caller's session on H (every walked request does); `target`, the
+ * owner (homed on O) acting on that member, reads the target's user from the copy too. `update-member-role`'s
+ * `findUserById` (the hook's user, every column) stays on the user's home.
  */
 export const TRACE: Record<string, readonly string[]> = {
   "member /organization/create": ["O:session.findOne>O", "O:user.findOne>O", "O:member.findMany>O", "O:organization.findOne>joined", "O:organization.findOne>directory"],
@@ -62,13 +64,16 @@ export const TRACE: Record<string, readonly string[]> = {
   "invitee /organization/list-user-invitations": ["H:session.findOne>H", "H:user.findOne>H", "H:invitation.findMany>scatter", "H:organization.findOne>joined"],
   "invitee /organization/accept-invitation": ["O:session.findOne>H", "O:user.findOne>H", "O:invitation.findOne>O", "O:member.count>O", "O:organization.findOne>O", "O:invitation.incrementOne>O", "O:member.create>O", "O:session.update>H"],
   "accepted /organization/get-full-organization": ["O:session.findOne>H", "O:user.findOne>H", "O:organization.findOne>O", "O:invitation.findMany>O", "O:member.findMany>O", "O:team.findMany>O", "O:user.findMany>O", "O:user.findMany>copy", "O:member.findOne>O"],
-  "accepted /organization/list-members": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>H", "O:member.findMany>O", "O:member.count>O", "O:user.findMany>O", "O:user.findMany>copy"],
-  "accepted /organization/has-permission": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>H"],
-  "accepted /organization/get-active-member": ["H:session.findOne>H", "H:user.findOne>H", "O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>H"],
-  "accepted /organization/get-active-member-role": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>H"],
-  "accepted /organization/invite-member": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>H", "O:user.findOne>directory", "O:invitation.findMany>O", "O:organization.findOne>O", "O:invitation.findMany>O", "O:team.findOne>O", "O:invitation.create>O"],
-  "accepted /organization/create-team": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>H", "O:team.findMany>O", "O:organization.findOne>O", "O:team.create>O"],
-  "accepted /organization/list-teams": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>H", "O:team.findMany>O"],
+  "accepted /organization/list-members": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>copy", "O:member.findMany>O", "O:member.count>O", "O:user.findMany>O", "O:user.findMany>copy"],
+  "accepted /organization/has-permission": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>copy"],
+  "accepted /organization/get-active-member": ["H:session.findOne>H", "H:user.findOne>H", "O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>copy"],
+  "accepted /organization/get-active-member-role": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>copy", "O:member.findOne>O", "O:user.findOne>copy"],
+  "accepted /organization/invite-member": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>copy", "O:user.findOne>directory", "O:invitation.findMany>O", "O:organization.findOne>O", "O:invitation.findMany>O", "O:team.findOne>O", "O:invitation.create>O"],
+  "accepted /organization/create-team": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>copy", "O:team.findMany>O", "O:organization.findOne>O", "O:team.create>O"],
+  "accepted /organization/list-teams": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>copy", "O:team.findMany>O"],
   "accepted /organization/set-active-team": ["O:session.findOne>H", "O:user.findOne>H", "O:team.findOne>O", "O:teamMember.findOne>O", "O:session.update>H"],
-  "accepted /organization/update-member-role": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>H", "O:organization.findOne>O", "O:user.findOne>H", "O:member.update>O"],
+  "accepted /organization/update-member-role": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>copy", "O:organization.findOne>O", "O:user.findOne>H", "O:member.update>O"],
+  "target /organization/get-active-member-role": ["O:session.findOne>O", "O:user.findOne>O", "O:organization.findOne>directory", "O:member.findOne>O", "O:user.findOne>O", "O:member.findOne>O", "O:user.findOne>copy"],
+  "target /organization/update-member-role": ["O:session.findOne>O", "O:user.findOne>O", "O:member.findOne>O", "O:user.findOne>O", "O:member.findOne>O", "O:user.findOne>copy", "O:organization.findOne>O", "O:user.findOne>H", "O:member.update>O"],
+  "target /organization/remove-member": ["O:session.findOne>O", "O:user.findOne>O", "O:member.findOne>O", "O:user.findOne>O", "O:member.findOne>O", "O:user.findOne>copy", "O:organization.findOne>O", "O:user.findOne>H", "O:member.delete>O", "O:team.findMany>O", "O:teamMember.deleteMany>O", "O:teamMember.deleteMany>O", "O:team.incrementOne>O", "O:teamMember.deleteMany>O", "O:teamMember.deleteMany>O"],
 };

@@ -216,7 +216,7 @@ describe("§3.2's walk at N = 4", () => {
     const traced: string[] = [];
     const fetchWorker = (await import("./helpers.ts")).worker;
     /** One row as `who`, asserted against `LATER` and `STATUS`. */
-    async function walk(route: string, rule: AuthRoute, who: "member" | "invitee" | "accepted", token: string, fx: Record<string, unknown>) {
+    async function walk(route: string, rule: AuthRoute, who: "member" | "invitee" | "accepted" | "target", token: string, fx: Record<string, unknown>) {
       // A plugin this config does not have answers Better Auth's 404; a route the Worker refuses is walked anyway.
       const ep = endpoints.get(route) ?? (rule.pending ? { options: { method: "GET" } } : undefined);
       if (!ep) return;
@@ -328,6 +328,9 @@ describe("§3.2's walk at N = 4", () => {
     const [own] = (await sql(1, `SELECT "id" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, org.id, other.id)) as Array<{ id: string }>;
     const accepted = { ...theirs, email: `walk-invited-${rnd()}@walk.test`, memberId: own!.id, name: "I-team" };
     for (const route of ["has-permission", "get-active-member", "get-active-member-role", "invite-member", "create-team", "list-teams", "set-active-team", "update-member-role"]) await walk(`/organization/${route}`, AUTH_ROUTES[`/organization/${route}`]!, "accepted", other.token, accepted);
+    // #403: the owner (homed on O) on that member as its target: the target's user read from O's copy. The removal last.
+    const target = { ...mine, userId: other.id, memberId: own!.id, memberIdOrEmail: own!.id, role: "member" };
+    for (const route of ["get-active-member-role", "update-member-role", "remove-member"]) await walk(`/organization/${route}`, AUTH_ROUTES[`/organization/${route}`]!, "target", owner.json.token as string, target);
     // Every pinned row was walked, and no row went unpinned; every organization row's trace was pinned and walked.
     expect(Object.keys(outcomes).filter((r) => !LATER[r]).sort()).toEqual(Object.keys(STATUS).sort());
     expect(traced.sort()).toEqual(Object.keys(TRACE).sort());
@@ -448,6 +451,9 @@ const STATUS: Record<string, number> = {
   "accepted /organization/list-teams": 200,
   "accepted /organization/set-active-team": 200,
   "accepted /organization/update-member-role": 200,
+  "target /organization/get-active-member-role": 200,
+  "target /organization/update-member-role": 200,
+  "target /organization/remove-member": 200,
   "invitee /organization/create-team": 403,
   "invitee /organization/update-team": 403,
   "invitee /organization/list-teams": 403,

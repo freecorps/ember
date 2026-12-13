@@ -168,6 +168,13 @@ const SWEEPS: Readonly<Record<string, string>> = { apikey: "expiresAt" };
 const ROUTED_LOOKUPS: Readonly<Record<string, string>> = { apikey: "key" };
 /** Another plugin's model: the owner rule's fields in order (§2.3), then its id. */
 const OTHER_FIELDS = ["organizationId", "referenceId", "userId", "id"];
+/** The member-user copy's columns Better Auth's member → user joins project (§6.3, #403, D-98 Q2): `adapter.mjs:263,284`. */
+const PROJECTED = ["id", "name", "email", "image"] as const;
+/** The read that opened a `joining` scope (`adapter.ts` `joinedReads`): its model and the models it joins, as given. */
+export interface JoinOf {
+  model: string;
+  joins: readonly string[];
+}
 /** The membership mirror's clauses (§6.4): `<model> where userId` with no placement field. */
 const MIRROR: ReadonlySet<string> = new Set(["member", "teamMember"]);
 
@@ -374,9 +381,11 @@ export interface RouterHost {
    * once, in the run that called it; `no-ref-check` skips the registration check before a create of a row naming a user
    * (§6.2: the commit triggers are left alone to refuse it); `unscoped-write` runs a write outside a transaction that
    * sets no key with no reservation scope, as before #217 c5a2's review A m1 (what its triggers queue is not armed).
-   * Absent in every deployment.
+   * #403's (`joinedUser`): `join-home` reads a member's joined user on its home again; `copy-partial` answers a copy row
+   * missing a projected column; `copy-unverified` answers the caller from the copy without a session read on its home;
+   * `copy-any-join` answers every join's user (the session's too) from the copy. Absent in every deployment.
    */
-  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write";
+  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "copy-any-join";
   /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
   onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
@@ -462,6 +471,8 @@ interface RequestState extends RouterOutcome {
   misses: Map<string, { kind: string; key: string }>;
   /** Users the request registered with their homes (`refAdd`, §6.2). */
   refs: Set<string>;
+  /** #403 (D-98): the users one of whose session rows the request read on their home, so they existed then. */
+  verified: Set<string>;
   /** D-96: the users whose create-organization lock it holds, each with its release (when the request ends). */
   held: Map<string, () => void>;
   /** #217 c5b3: the `activeOrganizationId` the request's session update set (null: cleared), for the `auth_org` cookie. */
@@ -536,9 +547,14 @@ export function createRouter(h: RouterHost) {
   const tx = new AsyncLocalStorage<Tx>();
   /**
    * The organization and team rows a mirror read brought, by `model\0id`, for the factory's fallback join of the same
-   * read (`joining`): its `findOne <parent> where id` is answered from them, once, instead of from O (§6.4).
+   * read (`joining`): its `findOne <parent> where id` is answered from them, once, instead of from O (§6.4). `of`: the
+   * read that opened the scope (#403: a member's join to its user may be answered from the copy).
    */
-  const joins = new AsyncLocalStorage<Map<string, Record<string, unknown>>>();
+  const joins = new AsyncLocalStorage<{ rows: Map<string, Record<string, unknown>>; of?: JoinOf | undefined }>();
+  /** The rest of a copy read (`fromCopy`), routed as is. */
+  const rest = new WeakSet<OpArgs>();
+  /** #403: member → user joins the copy could not answer whole (no row, or a projected column missing), read on H. */
+  let copyFallbacks = 0;
   /** Set while `remember` runs: its remote reads are kept in the request's `memo`. */
   const recording = new AsyncLocalStorage<true>();
   /** Set once a transaction runs inside the host's reservation scope (`scoped`). */
@@ -554,6 +570,7 @@ export function createRouter(h: RouterHost) {
     pins: new Map(),
     misses: new Map(),
     refs: new Set(),
+    verified: new Set(),
     held: new Map(),
   });
 
@@ -739,15 +756,21 @@ export function createRouter(h: RouterHost) {
     const where = args.where ?? [];
     const c = where[0];
     if (!h.refs || where.length !== 1 || !c || c.operator !== "in" || c.connector === "OR" || c.mode === "insensitive" || !Array.isArray(c.value)) return undefined;
-    if (logicalOf(names, "user", c.field) !== "id" || args.sortBy !== undefined || args.join !== undefined) return undefined;
+    if (logicalOf(names, "user", c.field) !== "id" || args.sortBy !== undefined || args.join !== undefined || rest.has(args)) return undefined;
     // The copy holds §6.3's fields only: a read naming another field goes to the user's home.
     if (Array.isArray(args.select) && (args.select as string[]).some((f) => !(COPY_FIELDS as readonly string[]).includes(f))) return undefined;
     const values = c.value as unknown[];
-    const elsewhere = values.filter((v) => nonEmpty(v) && shardOf(v, n) !== self).map(String);
+    // #403 (D-98): a member's join to its users (the native-joins path) under the join's rules (`joinedUser`).
+    const joined = memberJoin(names);
+    if (joined && h.seeded === "join-home") return undefined;
+    const elsewhere = values.filter((v) => nonEmpty(v) && shardOf(v, n) !== self).map(String).filter((u) => !joined || copyable(u));
     const hits = elsewhere.length ? h.refs.copied(elsewhere) : new Map<string, Record<string, unknown>>();
+    if (joined) for (const u of elsewhere) if (!complete(hits.get(u), names)) hits.delete(u);
     if (!hits.size) return undefined;
-    const rest = values.filter((v) => !hits.has(String(v)));
-    const others = rest.length ? ((await route("findMany", { ...args, where: [{ ...c, value: rest }], limit: rest.length, offset: 0, select: undefined }, local, names, inTx)) as Record<string, unknown>[]) : [];
+    const left = values.filter((v) => !hits.has(String(v)));
+    const leftArgs: OpArgs = { ...args, where: [{ ...c, value: left }], limit: left.length, offset: 0, select: undefined };
+    rest.add(leftArgs);
+    const others = left.length ? ((await route("findMany", leftArgs, local, names, inTx)) as Record<string, unknown>[]) : [];
     const id = physicalOf(names, "user", "id");
     const at = orderOf(values);
     const offset = typeof args.offset === "number" ? args.offset : 0;
@@ -755,6 +778,53 @@ export function createRouter(h: RouterHost) {
     const rows = [...hits.values(), ...others].sort((a, b) => at(a, id) - at(b, id)).slice(offset, limit === undefined ? undefined : offset + limit);
     const select = Array.isArray(args.select) && args.select.length ? (args.select as string[]).map((f) => physicalOf(names, "user", f)) : null;
     return select ? rows.map((r) => Object.fromEntries(select.map((col) => [col, r[col]]))) : rows;
+  }
+
+  /**
+   * #403 (D-98): whether the running read is a member's join to its user, which the copy may answer: the scope of a
+   * `member` read joined to `user` (by schema key or table), never another's (the session's needs every column).
+   */
+  function memberJoin(names: FieldNames): boolean {
+    const of = joins.getStore()?.of;
+    if (!of) return false;
+    const is = (x: string, key: string) => x === key || names.table?.(key) === x;
+    return h.seeded === "copy-any-join" || (is(of.model, "member") && of.joins.some((j) => is(j, "user")));
+  }
+  /**
+   * D-98: the copy answers user `u` of a member's join unless `u` is the caller Better Auth resolved and no session row of
+   * `u` was read on its home in this request (`verify`): a cookie-cached session proves nothing, and a deleted user's
+   * member rows outlive it on O until `userDeleted` arrives (§6.2).
+   */
+  function copyable(u: string): boolean {
+    const e = tryGetCurrentAuthEndpointContext() as { context?: { session?: { user?: { id?: unknown } } | null } } | undefined;
+    return h.seeded === "copy-unverified" || e?.context?.session?.user?.id !== u || request.getStore()?.verified.has(u) === true;
+  }
+  /** A copy row with every column the join projects (#403: never a partial row); else its home reads it, counted. */
+  function complete(row: Record<string, unknown> | undefined, names: FieldNames): row is Record<string, unknown> {
+    const ok = !!row && (h.seeded === "copy-partial" || PROJECTED.every((f) => Object.hasOwn(row, physicalOf(names, "user", f))));
+    if (!ok) copyFallbacks++;
+    return ok;
+  }
+  /**
+   * #403 (§6.3, D-98): a member's join to its user, the factory's fallback `findOne user where id = U`, answered from
+   * this shard's member-user copy when U is homed elsewhere. Undefined: not such a read, or U's home answers it.
+   */
+  function joinedUser(args: OpArgs, names: FieldNames): Record<string, unknown> | undefined {
+    const c = args.where?.[0];
+    if (h.seeded === "join-home" || !h.refs || args.where?.length !== 1 || !c || !isEq(c) || c.connector === "OR" || args.select !== undefined || args.join !== undefined) return undefined;
+    if (logicalOf(names, "user", c.field) !== "id" || !nonEmpty(c.value) || shardOf(c.value, n) === self || !memberJoin(names) || !copyable(String(c.value))) return undefined;
+    const row = h.refs.copied([String(c.value)]).get(String(c.value));
+    return complete(row, names) ? row : undefined;
+  }
+  /** D-98: the users whose session rows a read answered on their home, so they existed then (a miss proves nothing). */
+  function verify(v: unknown, shard: number, names: FieldNames): unknown {
+    const r = request.getStore();
+    const col = physicalOf(names, "session", "userId");
+    for (const row of Array.isArray(v) ? v : [v]) {
+      const u = row && typeof row === "object" ? (row as Record<string, unknown>)[col] : undefined;
+      if (r && nonEmpty(u) && shardOf(u, n) === shard) r.verified.add(String(u));
+    }
+    return v;
   }
 
   /** `op` on shard `shard`: here, remote (outside a transaction), or inside one: kept, a need, deferred or refused. */
@@ -876,7 +946,9 @@ export function createRouter(h: RouterHost) {
       const copied = await fromCopy(args, local, names, inTx);
       if (copied !== undefined) return trace("copy"), copied;
     }
-    const memo = op === "findOne" ? joins.getStore() : undefined;
+    const joined = op === "findOne" && model === "user" ? joinedUser(args, names) : undefined;
+    if (joined) return trace("copy"), joined;
+    const memo = op === "findOne" ? joins.getStore()?.rows : undefined;
     if (memo) {
       const c = args.where?.[0];
       const r = args.where?.length === 1 && c && isEq(c) && !args.select && logicalOf(names, model, c.field) === "id" ? memo.get(`${model}\0${String(c.value)}`) : undefined;
@@ -900,7 +972,7 @@ export function createRouter(h: RouterHost) {
           if (h.mirror && READS.has(op)) return unjoin(args, names, target.shard === self ? mirrored(op, args, names) : await on(target.shard, { op, args }, local, inTx));
           if (target.shard !== self) throw refuse(`${op} ${args.modelKey} where userId: ${h.mirror ? "the membership mirror answers reads only" : "no membership mirror here: only the user's home answers it"} (§6.4)`);
         }
-        return on(target.shard, { op, args }, local, inTx);
+        return model === "session" && READS.has(op) ? verify(await on(target.shard, { op, args }, local, inTx), target.shard, names) : on(target.shard, { op, args }, local, inTx);
       case "split":
         return split(op, args, target, local, names, inTx);
       case "scatter":
@@ -1012,7 +1084,7 @@ export function createRouter(h: RouterHost) {
   }
   /** A mirror read's answer without its parent rows, which go to the request's join memo when one is open (`joining`). */
   function unjoin(args: OpArgs, names: FieldNames, v: unknown, parent = (args.modelKey ?? args.model) === "member" ? "organization" : "team"): unknown {
-    const memo = joins.getStore();
+    const memo = joins.getStore()?.rows;
     const strip = (r: unknown) => {
       if (typeof r !== "object" || r === null || !(JOINED in r)) return r;
       const { [JOINED]: joined, ...row } = r as Record<string, unknown>;
@@ -1367,7 +1439,9 @@ export function createRouter(h: RouterHost) {
      * Runs one read of the factory that asked for a join (`adapter.ts`): the parent rows a mirror read brings answer its
      * fallback join's `findOne <parent> where id`, within this call only (§6.4, §4.4).
      */
-    joining: <R>(fn: () => Promise<R>): Promise<R> => joins.run(new Map(), fn),
+    joining: <R>(fn: () => Promise<R>, of?: JoinOf): Promise<R> => joins.run({ rows: new Map(), of }, fn),
+    /** #403: this shard's member → user joins read on the user's home because the copy could not answer them whole. */
+    stats: (): { copyFallbacks: number } => ({ copyFallbacks }),
     inRequest,
     /** Runs `fn` in the request with its remote reads kept, each answered once more (`memoized`, #217 c5b3). */
     remember<R>(fn: () => Promise<R>): Promise<R> {

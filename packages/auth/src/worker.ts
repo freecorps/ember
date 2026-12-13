@@ -342,6 +342,8 @@ export type AuthStats = {
   tokenSelfInvalidations: number;
   /** DO renewals whose signed claims differ from the grant they renewed, with no row or version bump to explain it (§2.5). */
   claimsDrift: number;
+  /** On an Auth shard (N > 1, #403): member → user joins its member-user copy could not answer whole, read on the user's home. */
+  copyJoinFallbacks?: number;
 };
 
 export type { AuthFeedPage, AuthFeedSpill, AuthKeyStatus, AuthSigningKey, RotatedJwks };
@@ -2420,7 +2422,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async stats(): Promise<AuthStats> {
-      return { ...this.counters, migration: this.applied };
+      const router = this.#adapterRouter;
+      return { ...this.counters, migration: this.applied, ...(router ? { copyJoinFallbacks: router.stats().copyFallbacks } : {}) };
     }
   }
 
