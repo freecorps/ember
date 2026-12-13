@@ -83,7 +83,12 @@ export interface AuthShardStatus extends AuthKeyStatus {
 }
 
 /** The status hook's answer at N > 1: the whole tier's key fields, each shard's, and the shards that did not answer. */
-export type ShardedAuthStatus = AuthKeyStatus & { shards: AuthShardStatus[]; missingShards?: Array<{ shard: number; error: string }> };
+export type ShardedAuthStatus = AuthKeyStatus & {
+  shards: AuthShardStatus[];
+  missingShards?: Array<{ shard: number; error: string }>;
+  /** #217 c6c (B-1 on #419): the serving isolate's static set's fingerprint (`staticFingerprint`), null without one. */
+  staticJwks?: string | null;
+};
 
 const GRANT_RANK: Record<AuthKeyStatus["grantKey"], number> = { ok: 0, absent: 1, unreadable: 2 };
 const grantKeyOf = (g: unknown): AuthKeyStatus["grantKey"] => (typeof g === "string" && Object.hasOwn(GRANT_RANK, g) ? (g as AuthKeyStatus["grantKey"]) : "unreadable");

@@ -46,7 +46,7 @@ import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, rou
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { testShardsOf } from "./shards/flag.ts";
 import { tierStatus, tierUsers } from "./shards/admin.ts";
-import { needsShardsOptIn, tierJwks, tierRotate } from "./shards/keys.ts";
+import { needsShardsOptIn, tierJwks, tierRotate, withStaticFingerprint } from "./shards/keys.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
@@ -502,7 +502,7 @@ export function emberAuthLazy(
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
-    status: async (env = getEnv()) => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
+    status: async (env = getEnv()) => (layout ? withStaticFingerprint(tierStatus(layout, (k) => stubOf(env, k).authStatus()), () => settings.jwks ?? parseJwksEnv(env.EMBER_AUTH_JWKS)) : stubOf(env).authStatus()),
     jwks: async (env = getEnv()) => (layout ? tierJwks(layout, (k) => stubOf(env, k).getJwks(), ownerShard) : stubOf(env).getJwks()),
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     admin: {

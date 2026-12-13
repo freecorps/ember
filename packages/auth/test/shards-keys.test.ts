@@ -160,7 +160,7 @@ describe("key operations at N = 4 (§7.3)", () => {
       for (const l of lines) {
         if (l.shard === 1) {
           // AUTH_SHARDS' test env has no EMBER_AUTH_JWKS: the static line is empty (test/node/shards-keys.test.ts fills one).
-          expect(l).toEqual({ shard: 1, wrappedUnder: null, kids: [], keys: [], static: true });
+          expect(l).toEqual({ shard: 1, wrappedUnder: null, kids: [], keys: [], static: true, staticJwks: null });
           expect(now[1]).toEqual(before[1]);
           continue;
         }

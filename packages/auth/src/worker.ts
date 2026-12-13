@@ -152,7 +152,7 @@ import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncSh
 import { dirHome, DIRECTORY_TABLES_DDL, directoryEntries, directoryPending, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, queueDepth, stuckQueues, type QueuedMsg } from "./shards/queues.ts";
 import { LIST_DEPTH, tierStatus, tierUsers, WindowRate, type AuthShardStatus } from "./shards/admin.ts";
-import { needsShardsOptIn, tierJwks, tierRotate } from "./shards/keys.ts";
+import { needsShardsOptIn, tierJwks, tierRotate, withStaticFingerprint } from "./shards/keys.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
 import { watchAccountCreateHooks } from "./shards/write-first.ts";
@@ -2636,7 +2636,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return jwks as unknown as RotatedKeys;
     },
     /** `EmberAuthHook.status`; at N > 1 every shard's (§9, `ShardedAuthStatus`), each call bounded, the missing ones listed. */
-    status: async (env: AuthEnv = getEnv()): Promise<AuthKeyStatus> => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
+    status: async (env: AuthEnv = getEnv()): Promise<AuthKeyStatus> => (layout ? withStaticFingerprint(tierStatus(layout, (k) => stubOf(env, k).authStatus()), () => settings.jwks ?? parseJwksEnv(env.EMBER_AUTH_JWKS)) : stubOf(env).authStatus()),
     jwks: async (env: AuthEnv = getEnv()) => (layout ? tierJwks(layout, (k) => stubOf(env, k).getJwks(), ownerShard) : stubOf(env).getJwks()),
     verifier: getVerifier,
     workerStats: (): EmberAuthWorkerStats => ({

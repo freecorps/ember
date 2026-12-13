@@ -47,6 +47,8 @@ export type RotatedShard = {
    */
   keys?: Array<Record<string, unknown>>;
   static?: true;
+  /** A `static` line's: the fingerprint of the set it came from (`staticFingerprint`), for the CLI's staleness check (B-1). */
+  staticJwks?: string | null;
 };
 
 type Missing = Array<{ shard: number; error: string }>;
@@ -108,7 +110,7 @@ export async function tierRotate(
     ROTATE_CALL_MS,
   );
   const shards = got.map((g) => lineOf(g.shard, g.value));
-  if (missing.length) throw unavailable(what, missing, { shards: o.emergency ? emergencyLines(got, missing, o) : shards });
+  if (missing.length) throw unavailable(what, missing, { shards: o.emergency ? await emergencyLines(got, missing, o) : shards });
   const gens = shards.map((s) => s.wrappedUnder);
   return {
     keys: got.flatMap((g) => g.value.keys as Array<Record<string, unknown>>),
@@ -125,20 +127,51 @@ export async function tierRotate(
  * `EMBER_AUTH_JWKS` from them without the deleted keys, so the leaked ones stop being trusted while a shard is down, and
  * the missing shards' published keys stay in it (a cold isolate keeps verifying their tokens without an Auth RPC).
  */
-function emergencyLines(got: Array<{ shard: number; value: RotatedJwks }>, missing: Missing, o: { shardOfKid: (kid: unknown) => number; staticJwks?: () => { keys?: unknown } | null }): RotatedShard[] {
-  let known: Array<Record<string, unknown>> = [];
-  try {
-    const set = o.staticJwks?.();
-    if (Array.isArray(set?.keys)) known = set.keys as Array<Record<string, unknown>>;
-  } catch {
-    // An unreadable static set: the missing shards' lines are empty (their keys fetched by kid), never a failed answer.
-  }
-  const lines: RotatedShard[] = got.map((g) => ({ ...lineOf(g.shard, g.value), keys: g.value.keys as Array<Record<string, unknown>> }));
+async function emergencyLines(got: Array<{ shard: number; value: RotatedJwks }>, missing: Missing, o: { shardOfKid: (kid: unknown) => number; staticJwks?: () => { keys?: unknown } | null }): Promise<RotatedShard[]> {
+  const set = readStatic(o.staticJwks);
+  const known = set ? set.keys.map(publicJwk) : [];
+  // Which set the static lines came from (B-1 on #419): the CLI rewrites from them only while the Worker serves that set.
+  const staticJwks = await staticFingerprint(set);
+  const lines: RotatedShard[] = got.map((g) => ({ ...lineOf(g.shard, g.value), keys: (g.value.keys as Array<Record<string, unknown>>).map(publicJwk) }));
   for (const m of missing) {
     const keys = known.filter((k) => o.shardOfKid(k.kid) === m.shard);
-    lines.push({ shard: m.shard, wrappedUnder: null, kids: keys.map((k) => String(k.kid)), keys, static: true });
+    lines.push({ shard: m.shard, wrappedUnder: null, kids: keys.map((k) => String(k.kid)), keys, static: true, staticJwks });
   }
   return lines.sort((a, b) => a.shard - b.shard);
+}
+
+/** The static set, or null when there is none or it cannot be read (never a failed answer: its keys are then fetched by kid). */
+function readStatic(read?: () => { keys?: unknown } | null): { keys: Array<Record<string, unknown>> } | null {
+  try {
+    const set = read?.();
+    return Array.isArray(set?.keys) ? { keys: set.keys as Array<Record<string, unknown>> } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A JWK's public members only (B-3 on #419): a private one (`d`, `p`, `q`, `dp`, `dq`, `qi`, `k`, `oth`) never leaves the Worker. */
+const PUBLIC_JWK = ["kty", "crv", "x", "y", "n", "e", "kid", "alg", "use", "key_ops"] as const;
+export function publicJwk(k: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(PUBLIC_JWK.filter((f) => Object.hasOwn(k, f)).map((f) => [f, k[f]]));
+}
+
+/**
+ * The fingerprint of a static set (B-1 on #419): SHA-256, hex, of its kids sorted by code unit and joined by "\n"; null
+ * without one. The serving isolate's is in `auth/status` at N > 1 (`staticJwks`) and on a failed emergency's static
+ * lines, and the CLI computes the same of what it writes to `EMBER_AUTH_JWKS` (contracts.md "Auth shards: the key
+ * operations").
+ */
+export async function staticFingerprint(set: { keys: Array<Record<string, unknown>> } | null): Promise<string | null> {
+  if (!set) return null;
+  const kids = set.keys.map((k) => String(k.kid)).sort();
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(kids.join("\n")));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** `EmberAuthHook.status` at N > 1: the tier's status plus the serving isolate's static set's fingerprint. */
+export async function withStaticFingerprint<T extends object>(status: Promise<T>, read: () => { keys?: unknown } | null): Promise<T & { staticJwks: string | null }> {
+  return { ...(await status), staticJwks: await staticFingerprint(readStatic(read)) };
 }
 
 /**

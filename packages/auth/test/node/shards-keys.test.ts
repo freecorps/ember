@@ -4,9 +4,10 @@
  * does not confirm an emergency fails the call (`AuthRemoteUnavailable`, naming it, with the lines of the shards that
  * answered), never a partial answer. No wall clock: a hanging shard is ended by the test's `deadline`, or by fake timers.
  */
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OrderedJwks, RotatedJwks } from "../../src/refresh/keys.ts";
-import { ROTATE_CALL_MS, tierJwks, tierRotate, type RotatedShard } from "../../src/shards/keys.ts";
+import { ROTATE_CALL_MS, staticFingerprint, tierJwks, tierRotate, withStaticFingerprint, type RotatedShard } from "../../src/shards/keys.ts";
 
 const N = 4;
 /** Kids name their shard as tagged ids do (§7.1); here the shard is the kid's second character. */
@@ -129,8 +130,13 @@ describe("tierRotate (§7.3)", () => {
     // No static set, or one that cannot be read: the missing shard's line is empty, the failure the same.
     for (const staticJwks of [() => null, () => { throw new Error("bad JSON"); }]) {
       const e2 = await tierRotate(layout, async (k) => (k === 2 ? Promise.reject(new Error("down")) : emergency(k)), { emergency: true, shardOfKid, staticJwks }).catch((e: unknown) => e);
-      expect((e2 as { shards: RotatedShard[] }).shards[2]).toEqual({ shard: 2, wrappedUnder: null, kids: [], keys: [], static: true });
+      expect((e2 as { shards: RotatedShard[] }).shards[2]).toEqual({ shard: 2, wrappedUnder: null, kids: [], keys: [], static: true, staticJwks: null });
     }
+    // The static line names the set it came from (B-1 on #419): SHA-256 of its kids, sorted, joined by "\n", as the CLI computes it.
+    const kids = staticSet.keys.map((k) => k.kid);
+    expect(lines[2]!.staticJwks).toBe(createHash("sha256").update([...kids].sort().join("\n")).digest("hex"));
+    expect(lines[2]!.staticJwks).toBe(await staticFingerprint({ keys: [...staticSet.keys].reverse() }));
+    expect(await staticFingerprint(null)).toBeNull();
     // A plain rotation's failure carries no keys: only an emergency rewrites EMBER_AUTH_JWKS from its lines.
     const plain = await tierRotate(layout, async (k) => (k === 2 ? Promise.reject(new Error("down")) : rotated(k)), { emergency: false, shardOfKid, staticJwks: () => staticSet }).catch((e: unknown) => e);
     expect((plain as { shards: RotatedShard[] }).shards.map((l) => [l.shard, "keys" in l])).toEqual([
@@ -138,6 +144,28 @@ describe("tierRotate (§7.3)", () => {
       [1, false],
       [3, false],
     ]);
+  });
+});
+
+describe("a failed emergency's lines carry public members only (B-3 on #419)", () => {
+  it("a private member in the static set or a shard's answer never leaves the Worker", async () => {
+    const priv = { d: "D", p: "P", q: "Q", dp: "DP", dq: "DQ", qi: "QI", k: "K", oth: [{}] };
+    const full = (shard: number, i: number) => ({ ...key(shard, i), alg: "EdDSA", use: "sig", key_ops: ["verify"], y: "y", n: "n", e: "e", ...priv });
+    const staticSet = { keys: [full(2, 1), full(2, 0)] };
+    const err = await tierRotate(layout, async (k) => (k === 2 ? Promise.reject(new Error("down")) : { keys: [full(k, 5)], order: "newest-first", wrappedUnder: 2, emergency: true, deletedKids: [`k${k}-0`] }), { emergency: true, shardOfKid, staticJwks: () => staticSet }).catch((e: unknown) => e);
+    const lines = (err as { shards: RotatedShard[] }).shards;
+    const members = lines.flatMap((l) => (l.keys ?? []).map((x) => Object.keys(x).sort()));
+    expect(members).toHaveLength(5);
+    for (const m of members) expect(m).toEqual(["alg", "crv", "e", "key_ops", "kid", "kty", "n", "use", "x", "y"]);
+    expect(JSON.stringify(err)).not.toMatch(/"(d|p|q|dp|dq|qi|k|oth)":/);
+  });
+
+  it("the status at N > 1 carries the serving isolate's static set's fingerprint, null without one (B-1 on #419)", async () => {
+    const status = Promise.resolve({ grantKey: "ok", wrappedUnder: 2, shards: [] });
+    const set = { keys: [key(0, 1), key(1, 1)] };
+    expect(await withStaticFingerprint(status, () => set)).toEqual({ grantKey: "ok", wrappedUnder: 2, shards: [], staticJwks: await staticFingerprint(set) });
+    expect((await withStaticFingerprint(status, () => null)).staticJwks).toBeNull();
+    expect((await withStaticFingerprint(status, () => { throw new Error("bad JSON"); })).staticJwks).toBeNull();
   });
 });
 
