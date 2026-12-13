@@ -82,6 +82,8 @@ export const COPY_FIELDS = ["id", "name", "email", "image", "emailVerified", "cr
 const REFUSAL_RE = new RegExp(`(?:^|: )${REFUSAL}: (deleted|unregistered|changed)(?=$|:)`);
 
 export const REFS_TABLES_DDL = [
+  // D-94's version and backfill cursor (#217 c5b2): the Auth DO's own meta table, as its boot creates it.
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`,
   // H: the shards that hold a row naming one of its users; `live` 0 is a `refDel` tombstone keeping its `v` (D-85).
   `CREATE TABLE IF NOT EXISTS "${REFS}" ("userId" TEXT NOT NULL, "shard" INTEGER NOT NULL, "v" INTEGER NOT NULL, "live" INTEGER NOT NULL, "at" INTEGER NOT NULL, PRIMARY KEY ("userId", "shard")) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS "${REFS}_dead" ON "${REFS}" ("at") WHERE "live" = 0`,
