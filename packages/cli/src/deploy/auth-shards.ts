@@ -4,10 +4,10 @@
 // "<n>@<hint>", only at N > 1; the Auth DOs refuse to serve without it, B-1 on #420) next to the `EMBER_AUTH_PLACE_KEY`
 // secret, which the first N > 1 deploy generates and never rotates. The key is written once to `--place-key-out` (0600,
 // created before anything else, never over a file) or printed once on a terminal; it is never logged, and no error
-// names it. A version without the var but with the key (deployed without `ember deploy`) is settled by the Auth shards'
-// boot records, read through the admin status.
+// names it. A version without the var but with the key (deployed without `ember deploy`, or a var that is not a record)
+// is settled by the Auth shards' boot records (N and hint), read through the admin status of this environment.
 import { randomBytes } from "node:crypto";
-import { closeSync, openSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, openSync, statSync, unlinkSync, writeSync } from "node:fs";
 import type { CfClient } from "./cf.ts";
 
 export const PLACE_KEY_SECRET = "EMBER_AUTH_PLACE_KEY";
@@ -34,26 +34,37 @@ export interface AuthShardsDecision {
   vars: Record<string, string>;
   /** A place key generated now (the first N > 1 deploy), to upload, write or print once. */
   placeKey?: string;
-  /** `--place-key-out`, created (empty, 0600) when the key was decided; `handOverPlaceKey` writes it. */
-  placeKeyFd?: number;
+  /** `--place-key-out`, created (empty, 0600) when the key was decided; `handOverPlaceKey` writes it, else `releasePlaceKeyOut` removes it. */
+  placeKeyFile?: PlaceKeyFile;
 }
+
+/** The file this run created (`fd` -1 once closed), and its identity, to remove it only if it is still that empty file. */
+export interface PlaceKeyFile {
+  path: string;
+  fd: number;
+  dev: number;
+  ino: number;
+}
+
+/** A record `ember deploy` writes (`"<n>"` or `"<n>@<hint>"`); any other value is no record (n-B1 on #420). */
+const RECORD = /^[1-9][0-9]*(@[a-z]+)?$/;
 
 /** What the deploy reads of the Auth shards' boot records (`ember auth shards status`'s answer). */
 export interface ShardRecords {
-  shards: Array<{ shard: number; bootShards?: number; placeKeyFp?: string }>;
-  missingShards?: Array<{ shard: number; error: string; bootShards?: number; placeKeyFp?: string }>;
+  shards: Array<{ shard: number; bootShards?: number; bootHint?: string; placeKeyFp?: string }>;
+  missingShards?: Array<{ shard: number; error: string; bootShards?: number; bootHint?: string; placeKeyFp?: string }>;
 }
 
-/** The N every boot record names, or why the records do not settle it (m-1 on #420). */
-function recordedN(s: ShardRecords): number | string {
+/** The record (N and hint) every boot record names, or why the records do not settle it (m-1, B-B1 on #420). */
+function recorded(s: ShardRecords): { record: string } | { why: string } {
   const all = [...s.shards, ...(s.missingShards ?? [])];
   const silent = (s.missingShards ?? []).filter((m) => !m.error.startsWith("AuthShardsChanged: "));
-  if (silent.length) return `Auth shard ${silent.map((m) => `${m.shard} did not answer (${m.error})`).join("; shard ")}`;
-  const ns = [...new Set(all.flatMap((l) => (l.bootShards === undefined ? [] : [l.bootShards])))];
+  if (silent.length) return { why: `Auth shard ${silent.map((m) => `${m.shard} did not answer (${m.error})`).join("; shard ")}` };
+  const rs = [...new Set(all.flatMap((l) => (l.bootShards === undefined ? [] : [recordOf({ n: l.bootShards, ...(l.bootHint ? { locationHint: l.bootHint } : {}) })])))];
   const fps = new Set(all.flatMap((l) => (l.placeKeyFp === undefined ? [] : [l.placeKeyFp])));
-  if (ns.length !== 1) return ns.length ? `the boot records name ${ns.join(" and ")} Auth shards` : "no Auth shard has a boot record";
-  if (fps.size !== 1) return "the boot records name different place keys";
-  return ns[0]!;
+  if (rs.length !== 1) return { why: rs.length ? `the boot records name ${rs.map(named).join(" and ")}` : "no Auth shard has a boot record" };
+  if (fps.size !== 1) return { why: "the boot records name different place keys" };
+  return { record: rs[0]! };
 }
 
 /**
@@ -80,12 +91,14 @@ export async function decideAuthShards(o: {
     let recovered: string | undefined;
     const fromRecords = async () => {
       if (!o.records) throw refuse(`${o.env}'s active version has ${PLACE_KEY_SECRET} but no ${AUTH_SHARDS_VAR} (deployed without \`ember deploy\`): with an admin token (EMBER_ADMIN_TOKEN or --admin-token) the deploy reads ember.shards from the Auth shards' boot records and writes it back`);
-      const n = recordedN(await o.records());
-      if (typeof n === "string") throw refuse(`${o.env}'s active version has ${PLACE_KEY_SECRET} but no ${AUTH_SHARDS_VAR}, and the Auth shards' boot records do not settle ember.shards (${n})`);
-      // The hint is no part of a boot record: N settles it, and the hint asked is written (c6d-7).
-      return n === o.want?.n ? want : String(n);
+      const unsettled = (why: string) => refuse(`${o.env}'s active version has ${PLACE_KEY_SECRET} but no ${AUTH_SHARDS_VAR}, and the Auth shards' boot records do not settle ember.shards (${why})`);
+      const read = await o.records().catch((e: unknown) => Promise.reject(unsettled(`they could not be read: ${(e as Error).message}`)));
+      const r = recorded(read);
+      if ("why" in r) throw unsettled(r.why);
+      return r.record;
     };
-    for (const r of live) {
+    for (const raw of live) {
+      const r = raw !== null && RECORD.test(raw) ? raw : null;
       const was = r ?? (hasKey ? (recovered ??= await fromRecords()) : "1");
       if (was !== want) throw refuse(`ember.shards cannot change on an existing environment (${named(was)} deployed, ${named(want)} asked): moving an environment from 1 to N Auth shards is #332, and no other change is supported (docs/design/auth-sharding.md §11.4)`);
     }
@@ -97,24 +110,49 @@ export async function decideAuthShards(o: {
   if (o.gradual) throw refuse(`a --gradual deploy cannot turn ${named(want)} on: deploy it at 100% (a first deploy is never split)`);
   if (o.placeKeyOut === undefined && !o.interactive) throw refuse(`the first deploy at ${named(want)} generates ${PLACE_KEY_SECRET}, which only it shows: pass --place-key-out <file> (not on a terminal)`);
   // Created now, before anything is created or uploaded (m-3 on #420): a path that cannot be written refuses here.
-  let placeKeyFd: number | undefined;
+  let placeKeyFile: PlaceKeyFile | undefined;
   if (o.placeKeyOut !== undefined) {
     try {
-      placeKeyFd = openSync(o.placeKeyOut, "wx", 0o600);
+      const fd = openSync(o.placeKeyOut, "wx", 0o600);
+      const st = fstatSync(fd);
+      placeKeyFile = { path: o.placeKeyOut, fd, dev: st.dev, ino: st.ino };
     } catch (e) {
       const code = (e as { code?: string }).code;
-      throw refuse(code === "EEXIST" ? `--place-key-out ${o.placeKeyOut} exists (a deploy never writes over a file; one that failed before its upload leaves its file, empty: delete it if no deploy used it)` : `--place-key-out ${o.placeKeyOut} cannot be created (${code ?? "error"})`);
+      throw refuse(code === "EEXIST" ? `--place-key-out ${o.placeKeyOut} exists (a deploy never writes over a file, and one that fails before its upload removes the empty file it created: keep the key a file holds, and delete an empty one no deploy used)` : `--place-key-out ${o.placeKeyOut} cannot be created (${code ?? "error"})`);
     }
   }
-  return { vars, placeKey: randomBytes(32).toString("hex"), ...(placeKeyFd === undefined ? {} : { placeKeyFd }) };
+  return { vars, placeKey: randomBytes(32).toString("hex"), ...(placeKeyFile === undefined ? {} : { placeKeyFile }) };
+}
+
+/**
+ * A deploy that ends before `handOverPlaceKey` (a refusal or a throw after the decision, Mira on #420): closes the file
+ * and removes it while it is still the empty file this run created (same device and inode), so the next deploy may use
+ * the path. Never throws.
+ */
+export function releasePlaceKeyOut(f: PlaceKeyFile | undefined): void {
+  if (!f || f.fd < 0) return;
+  try {
+    closeSync(f.fd);
+    f.fd = -1;
+    const st = statSync(f.path);
+    if (st.dev === f.dev && st.ino === f.ino && st.size === 0) unlinkSync(f.path);
+  } catch {
+    // Already gone, or replaced: left as it is.
+  }
 }
 
 /** Writes or prints the generated key once, before its upload: `--place-key-out` (the file the decision created), else the terminal. */
-export function handOverPlaceKey(key: string, o: { placeKeyOut?: string; placeKeyFd?: number; print: (line: string) => void; log: (line: string) => void }): void {
-  if (o.placeKeyOut !== undefined && o.placeKeyFd !== undefined) {
-    writeSync(o.placeKeyFd, `${key}\n`);
-    closeSync(o.placeKeyFd);
-    o.log(`  auth: ${PLACE_KEY_SECRET} generated and written to ${o.placeKeyOut} (keep it: it is never rotated, and \`ember auth shards restore-place-key\` needs it if the secret is lost)`);
+export function handOverPlaceKey(key: string, o: { placeKeyFile?: PlaceKeyFile; print: (line: string) => void; log: (line: string) => void }): void {
+  const f = o.placeKeyFile;
+  if (f) {
+    const fd = f.fd;
+    f.fd = -1;
+    try {
+      writeSync(fd, `${key}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    o.log(`  auth: ${PLACE_KEY_SECRET} generated and written to ${f.path} (keep it: it is never rotated, and \`ember auth shards restore-place-key\` needs it if the secret is lost)`);
     return;
   }
   o.print(`${PLACE_KEY_SECRET} (shown once; keep it: it is never rotated, and \`ember auth shards restore-place-key\` needs it if the secret is lost): ${key}`);

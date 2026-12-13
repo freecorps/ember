@@ -16,7 +16,7 @@ import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComp
 import { buildMetadata, componentBindings, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, redactMetadata, versionMetadata, type CurrentState, type DeployPlan, type WorkerMetadata } from "./plan.ts";
 import { waitForShards, type WaitOptions } from "./wait.ts";
 import { interactive } from "../prompt.ts";
-import { AUTH_SHARDS_VAR, decideAuthShards, handOverPlaceKey, liveAuthShards, PLACE_KEY_SECRET, type AuthShardsDecision } from "./auth-shards.ts";
+import { AUTH_SHARDS_VAR, decideAuthShards, handOverPlaceKey, liveAuthShards, PLACE_KEY_SECRET, releasePlaceKeyOut, type AuthShardsDecision, type PlaceKeyFile } from "./auth-shards.ts";
 import { authShardsStatus } from "../auth-shards.ts";
 import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredPartitionQueues, drainingValue, isPartitionReserved, prunePartitionQueues, QUEUE_PARTITIONS_VAR, readDeploymentGate, scanPartitionQueues, versionReader, wirePartitionQueues, type LiveBindings, type PartitionState, type PartitionSpec, type PruneResult } from "./partitions.ts";
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
@@ -314,6 +314,16 @@ async function listShardNamespace(client: CfClient, worker: string): Promise<str
 }
 
 export async function deploy(project: Project, opts: DeployOptions = {}): Promise<DeployResult> {
+  // `--place-key-out`'s file, created at the Auth shards' decision: removed (while empty) when the deploy ends before writing it.
+  const held: { file?: PlaceKeyFile } = {};
+  try {
+    return await deployOnce(project, opts, held);
+  } finally {
+    releasePlaceKeyOut(held.file);
+  }
+}
+
+async function deployOnce(project: Project, opts: DeployOptions, held: { file?: PlaceKeyFile }): Promise<DeployResult> {
   const log = opts.log ?? ((l: string) => console.log(l));
   const env = resolveEnv(project, opts.env);
   const c = project.config;
@@ -622,12 +632,13 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
               records: async () => {
                 const url = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
                 if (!url) throw new Error("auth: no deployment URL to read the Auth shards' boot records: pass --url; nothing was uploaded");
-                return authShardsStatus({ url, adminToken, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
+                return authShardsStatus({ url, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
               },
             }
           : {}),
       })
     : { vars: {} };
+  if (authShards.placeKeyFile) held.file = authShards.placeKeyFile;
   if (build.authShards && build.auth?.kind === "local" && build.auth.profileSync !== false && build.auth.syncShard === "global:main") {
     log(`  warning: profile sync delivers every user change to global:main, one mutation each (≈ 1,000/s, shared with all it serves): with ${build.authShards.n} Auth shards, sign-ups above that queue there (D-c16); set auth.syncShard in ember.json to another shard`);
   }
@@ -924,7 +935,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     }
     // The result carries no secret value (callers keep results as evidence: P-1 on #420); the upload below sends them.
     shownPlan = { ...plan, metadata: redactMetadata(plan.metadata) };
-    if (authShards.placeKey) handOverPlaceKey(authShards.placeKey, { ...(opts.placeKeyOut !== undefined ? { placeKeyOut: opts.placeKeyOut } : {}), ...(authShards.placeKeyFd !== undefined ? { placeKeyFd: authShards.placeKeyFd } : {}), print: opts.printSecret ?? ((l) => void process.stdout.write(`${l}\n`)), log });
+    if (authShards.placeKey) handOverPlaceKey(authShards.placeKey, { ...(authShards.placeKeyFile ? { placeKeyFile: authShards.placeKeyFile } : {}), print: opts.printSecret ?? ((l) => void process.stdout.write(`${l}\n`)), log });
     for (const step of plan.steps) {
       switch (step.kind) {
         case "upload-script": {
