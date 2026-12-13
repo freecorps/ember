@@ -68,7 +68,7 @@ export interface EmberAuthVerifyOptions {
  * N Auth shards (#217 c6c, auth-sharding.md §7.3, §15 row 12): each shard's line of a rotation or JWKS answer, in shard
  * order: its published `kids` (newest first with `order`), its generation, an emergency's deleted kids and grant key.
  */
-export type AuthKeyShards = Array<{ shard: number; kids: string[]; order?: "newest-first"; wrappedUnder?: number | null; replayed?: true; deletedKids?: string[]; grantKid?: string; keys?: Array<Record<string, unknown>>; static?: true }>;
+export type AuthKeyShards = Array<{ shard: number; kids: string[]; order?: "newest-first"; wrappedUnder?: number | null; replayed?: true; deletedKids?: string[]; grantKid?: string; keys?: Array<Record<string, unknown>>; static?: true; staticJwks?: string | null }>;
 
 export interface EmberAuthHook {
   /**
@@ -121,6 +121,8 @@ export interface EmberAuthHook {
     getSession?: { on: boolean; why?: string };
     /** N Auth shards (#217 c6, auth-sharding.md §9): each shard's lines, and the shards that did not answer. */
     shards?: Array<Record<string, unknown>>;
+    /** N Auth shards (#217 c6c): the serving isolate's static JWKS fingerprint (SHA-256 of its sorted kids), null without one. */
+    staticJwks?: string | null;
     missingShards?: Array<{ shard: number; error: string }>;
   }>;
   /**

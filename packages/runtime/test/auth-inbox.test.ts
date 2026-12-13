@@ -565,6 +565,16 @@ describe("GET /api/_ember/auth/status at N Auth shards (level 36, `auth/status-s
     });
   });
 
+  it("passes the serving isolate's static set's fingerprint at N Auth shards only, when well-typed (B-1 on #419)", async () => {
+    const fp = "ab".repeat(32);
+    for (const staticJwks of [fp, null]) {
+      expect((await get({ grantKey: "ok", wrappedUnder: 0, shards: [], staticJwks }, undefined, "")).body).toEqual({ ok: true, grantKey: "ok", wrappedUnder: 0, shards: [], staticJwks });
+    }
+    expect((await get({ grantKey: "ok", wrappedUnder: 0, shards: [], staticJwks: 3 }, undefined, "")).body).toEqual({ ok: true, grantKey: "ok", wrappedUnder: 0, shards: [] });
+    // N = 1 (no `shards`): never passed, whatever the hook says.
+    expect((await get({ grantKey: "ok", wrappedUnder: 0, staticJwks: fp }, undefined, "")).body).toEqual({ ok: true, grantKey: "ok", wrappedUnder: 0 });
+  });
+
   it("without ?inbox=1 (the key and deploy checks) no app shard is asked and no sum reported (review A M-2)", async () => {
     const lines = [{ shard: 0, syncOutboxDepth: 1, syncTargets: { shards: ["org:a"], truncated: false } }];
     for (const query of ["", "?inbox=0"]) {
