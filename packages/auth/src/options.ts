@@ -68,7 +68,7 @@ export interface ResolveOptions {
    */
   captureSession?: SessionCapture;
   /**
-   * N > 1 Auth shards (#217 c1, docs/design/auth-sharding.md §2.2; only under the internal `testShards` flag until c6):
+   * N > 1 Auth shards (#217 c1, docs/design/auth-sharding.md §2.2; at `ember.shards` > 1 since c6d):
    * tagged ids from Ember's generator, session ids and tokens in their user's bucket, tagged magic-link tokens. Absent
    * (N = 1): none of it, and the options are exactly today's.
    */
