@@ -299,7 +299,8 @@ async function scenario(force: boolean) {
   // An identity change counts the provider's linked accounts first (index.mjs:2418): refused at N > 1 (#406, D-100).
   const identity = c.transactions.length;
   const moved = await owner.req("/sso/update-provider", { body: { providerId: "rr-imported", issuer: "https://other-idp.test" } });
-  expect([moved.status, moved.json]).toMatchObject([500, { code: "AuthNotRoutable", message: expect.stringContaining("findOne account (providerId eq): names no owner") }]);
+  expect(moved.status).toBe(500);
+  expect(moved.json).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("findOne account (providerId eq): names no owner") });
   opened.set("sso update-provider, its identity changed (refused)", c.transactions.slice(identity));
   const before = c.transactions.length;
   const deleted = await owner.req("/sso/delete-provider", { body: { providerId: "rr-imported" } });

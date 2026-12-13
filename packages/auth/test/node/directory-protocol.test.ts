@@ -127,13 +127,12 @@ function leftovers(c: Cluster, kind: string, key: string) {
   };
 }
 
-/** The row that holds `key` for `kind`, on whichever shard holds it. */
-/** The shard and owner (its row's id, a wallet's user, #406) of the row holding `key`. */
+/** The row holding `key` for `kind`, on whichever shard holds it: its shard, its id, and its owner (its id, a wallet's user, #406). */
 function holder(c: Cluster, kind: string, key: string) {
   const spec = c.keys.filter((k) => k.kind === kind);
   for (const s of c.shards)
     for (const k of spec)
-      for (const row of s.store.peek(`SELECT * FROM "${k.table}"`)) if (k.columns.map((col) => String(row[col])).join("\u001f") === key) return { shard: s.self, id: ownerOf(k, row) };
+      for (const row of s.store.peek(`SELECT * FROM "${k.table}"`)) if (k.columns.map((col) => String(row[col])).join("\u001f") === key) return { shard: s.self, id: String(row.id), owner: ownerOf(k, row) };
   return null;
 }
 
@@ -162,7 +161,7 @@ describe("two racers per key, every kind (U1 and U2 after each step)", () => {
         expect(h.shard).toBe(results[0]!.status === "fulfilled" ? a : b);
         const left = leftovers(c, cr.kind, key);
         // The confirm set the owner: one active entry, naming the committed row.
-        expect(left.entries.map((e) => [e.home, e.state, e.owner])).toEqual([[h.shard, 2, h.id]]);
+        expect(left.entries.map((e) => [e.home, e.state, e.owner])).toEqual([[h.shard, 2, h.owner]]);
         expect(left.unusedGrants).toEqual([]);
         expect(left.queued).toEqual([]);
         // Every other key the racers reserved settled too (the phone creator's email, the SSO creators' other key):
@@ -455,7 +454,7 @@ describe("faults: loss, duplicate, delay, abort, crash", () => {
       const email = `faulty-${k}@example.com`;
       const h = holder(c, "email", email);
       const left = leftovers(c, "email", email);
-      expect(left.entries.map((e) => [e.home, e.state, e.owner])).toEqual(h ? [[h.shard, 2, h.id]] : []);
+      expect(left.entries.map((e) => [e.home, e.state, e.owner])).toEqual(h ? [[h.shard, 2, h.owner]] : []);
       expect(left.unusedGrants).toEqual([]);
     }
     expect(leftovers(c, "email", "").queued).toEqual([]);

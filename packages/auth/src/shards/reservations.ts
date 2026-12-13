@@ -8,6 +8,7 @@
  * writes only read the grant the request already holds, and the confirm, cancel and release travel in the queues.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { APIError } from "better-auth/api";
 import type { SqlLike, TableSpec } from "../ddl.ts";
 import { notRoutable, place, type PlaceKey } from "../routing.ts";
@@ -79,6 +80,8 @@ export interface DirectoryHost {
   flushTargets?(own: ReadonlyArray<readonly [number, number]>): Map<number, number>;
   /** Tests only (the `testShards` flag's `deadline`): a promise that ends a flush instead of its budget. */
   flushDeadline?(): Promise<unknown> | undefined;
+  /** Tests only: the reserve's retry waits (§5.2 step 5), real `setTimeout` sleeps by default. */
+  sleep?(ms: number): Promise<void>;
   /** Test seam (#404): `userDeleted` left out of the flush (`flush-skip-deleted`), or of a served write's (`flush-served-k`). */
   flushSeeded?: "flush-skip-deleted" | "flush-served-k" | undefined;
 }
@@ -186,7 +189,11 @@ export function createDirectory(h: DirectoryHost) {
     if (h.inTransaction?.()) throw notRoutable(`${what} started inside a transaction on Auth shard ${self}: no cross-shard call runs inside one (D-c4, §4.2)`);
   };
 
-  const conflict = (kind: string): APIError => {
+  const conflict = (kind: string, key: string): APIError => {
+    // D-102: a SIWE sign-in that lost its address's race (the address, or the placeholder email made of it) answers the
+    // address's conflict, whatever key met it first.
+    const path = (tryGetCurrentAuthEndpointContext() as { path?: string } | undefined)?.path;
+    if (kind === "email" && path === "/siwe/verify" && /^0x[0-9a-f]{40}@/i.test(key)) kind = "wallet";
     const [status, code, message] = CONFLICTS[kind] ?? ["UNPROCESSABLE_ENTITY", "KEY_ALREADY_EXISTS", `This ${kind} is already taken`];
     // Sign-up turns a 403 into its generic duplicate answer (`sign-up.mjs`), which hides that the email exists.
     return new APIError(kind === "email" && h.genericDuplicates ? "FORBIDDEN" : status, { code, message });
@@ -201,7 +208,7 @@ export function createDirectory(h: DirectoryHost) {
         return await within(h.stub(dir).reserve(m), Math.max(1, end - h.now()));
       } catch {
         if (h.now() >= end) return "unavailable";
-        await sleep(50);
+        await (h.sleep ?? sleep)(50);
       }
     }
   }
@@ -212,7 +219,7 @@ export function createDirectory(h: DirectoryHost) {
     let last: ReserveAnswer | "unavailable" = "unavailable";
     try {
       for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
-        if (attempt) await sleep(RETRY_MS[attempt - 1]!);
+        if (attempt) await (h.sleep ?? sleep)(RETRY_MS[attempt - 1]!);
         const r = newRequestId();
         s.sent.set(r, { kind, key, dir });
         last = await send(dir, { kind, key, home: self, r, owner, sentAt: h.now() });
@@ -419,9 +426,9 @@ export function createDirectory(h: DirectoryHost) {
             const r = newRequestId();
             if (!colocate(sql, self, spec.kind, key, owner, r, h.now())) {
               if (activeElsewhere(sql, self, spec.kind, key)) s?.disputes.push([spec.kind, key]);
-              throw conflict(spec.kind);
+              throw conflict(spec.kind, key);
             }
-            if (!bind(sql, { self, kind: spec.kind, key, owner, bid: r, dir, now: h.now() })) throw conflict(spec.kind);
+            if (!bind(sql, { self, kind: spec.kind, key, owner, bid: r, dir, now: h.now() })) throw conflict(spec.kind, key);
           });
           continue;
         }
@@ -437,10 +444,10 @@ export function createDirectory(h: DirectoryHost) {
           const rerun = s && o?.inTransaction ? h.need?.(spec.kind, key, owner) : null;
           throw rerun ?? notRoutable(`a ${spec.kind} set on Auth shard ${self} needs its reservation at shard ${dir} before the transaction`);
         }
-        if (g.answer === "conflict") throw conflict(spec.kind);
+        if (g.answer === "conflict") throw conflict(spec.kind, key);
         if (g.answer !== "grant") throw authBusy(`the ${spec.kind} could not be reserved (${g.answer})`);
         steps.push(() => {
-          if (!bind(sql, { self, kind: spec.kind, key, owner, bid: g.r!, dir, now: h.now() })) throw conflict(spec.kind);
+          if (!bind(sql, { self, kind: spec.kind, key, owner, bid: g.r!, dir, now: h.now() })) throw conflict(spec.kind, key);
         });
       }
       // D-99: a provider's domain, posted to the SSO domain index in the same transaction (no reservation: not unique).
