@@ -15,7 +15,7 @@
 import { organization } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
 import { authReplicaSpec } from "../../src/codegen.ts";
-import { replicaJournalDDL } from "../../src/ddl.ts";
+import { replicaJournalDDL, userJournalDDL } from "../../src/ddl.ts";
 import { shardOf } from "../../src/routing.ts";
 import { REF_TABLES, repSpecOf } from "../../src/shards/refs.ts";
 import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
@@ -154,6 +154,22 @@ describe("D-94: the member-user copy's rep (#217 c5b2)", () => {
     await c.alarms({ rounds: 3 });
     expect(Object.keys(repOf(c, invitee.id)).sort()).toEqual(rep.columns);
   });
+
+  it("the backfill is a change of the user (re-check B M-1): uver bumped once, one profile-sync journal row (c5c)", async () => {
+    const { c, rep, invitee } = await world();
+    await c.alarms({ all: true, rounds: 2 });
+    // The user journal (the profile sync's: its recovery sends the user's current state to its app shard once).
+    for (const stmt of userJournalDDL(c.shards[H]!.auth.options)) c.shards[H]!.store.sql.exec(stmt);
+    const uver = (s: number) => Number(c.shards[s]!.store.peek(`SELECT "uver" FROM "${s === H ? "_ember_auth_user_meta" : REF_TABLES.copy}" WHERE "${s === H ? "userId" : "id"}" = ?`, invitee.id)[0]!.uver);
+    const before = uver(H);
+    expect(uver(O)).toBe(before);
+    Object.assign(rep, { columns: REP.filter((x) => x !== "nickname"), version: `${spec.version}-without-nickname` });
+    await c.restart(H);
+    await c.restart(O);
+    await c.alarms({ rounds: 3 });
+    expect([uver(H), uver(O)]).toEqual([before + 1, before + 1]);
+    expect(c.shards[H]!.store.peek(`SELECT "event" FROM "_ember_user_journal" WHERE "user_id" = ?`, invitee.id)).toEqual([{ event: "update" }]);
+  });
 });
 
 /**
@@ -204,6 +220,18 @@ describe("right after a spec change, O's reader waits for D-94's backfill (revie
     await restart(c, rep, CURRENT);
     expect(atO(c, invitee.id)).toEqual(["stale"]);
     await c.alarms({ rounds: 4 });
+    expect(atO(c, invitee.id)[0]).toMatchObject({ nickname: "nick" });
+  });
+
+  it("skew (re-check B M-1): H backfills on the new spec while O runs the old one; O serves its own fields, then the new one", async () => {
+    const { c, rep, invitee } = await world({ ...NICKLESS });
+    await c.alarms({ all: true, rounds: 3 });
+    Object.assign(rep, CURRENT);
+    await c.restart(H);
+    // H's backfill reaches O, which still runs the old spec: stored, and O's own fields served meanwhile.
+    await c.alarms({ rounds: 4 });
+    expect(keysOf(atO(c, invitee.id)[0])).toEqual(nickless);
+    await c.restart(O);
     expect(atO(c, invitee.id)[0]).toMatchObject({ nickname: "nick" });
   });
 

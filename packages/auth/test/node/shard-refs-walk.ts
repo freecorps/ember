@@ -115,7 +115,7 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
     for (const s of [o, h]) s.sql.exec(`INSERT INTO "_ember_auth_refs" ("userId", "shard", "v", "live", "at") VALUES (?, ?, 5, 0, ?)`, u, O, born);
   }
   const host = (s: typeof o, self: number, stub: (k: number) => { refAdd(m: RefAddMsg): Promise<RefAddAnswer> }) =>
-    createRefs({ n: N, self, sql: s.sql, tx: s.tx, now: () => born, stub, specs: SPECS, rep: REP });
+    createRefs({ n: N, self, sql: s.sql, tx: s.tx, now: () => born, stub: (k) => ({ ...stub(k), repState: () => Promise.reject(new Error("the walk asks no home")) }), specs: SPECS, rep: REP });
   const hRefs = host(h, H, () => {
     throw new Error("H calls no refAdd here");
   });

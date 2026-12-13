@@ -380,6 +380,9 @@ export function emberAuthLazy(
     async refAdd(...args: Parameters<AuthRpc["refAdd"]>) {
       return this.inner.refAdd(...args);
     }
+    async repState() {
+      return this.inner.repState();
+    }
     async remote(...args: Parameters<AuthRpc["remote"]>) {
       return this.inner.remote(...args);
     }

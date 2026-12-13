@@ -141,7 +141,7 @@ import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type Cons
 import { testShardsOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { authReplicaSpec } from "./codegen.ts";
-import { createRefs, REF_TABLES, refsDDL, repSpecOf, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
+import { createRefs, REF_TABLES, refsDDL, repSpecOf, type RefAddAnswer, type RefAddMsg, type Refs, type RepState } from "./shards/refs.ts";
 import { createMirror, mirrorDDL, type Mirror } from "./shards/mirror.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncShard, type ReplicaFamily, type SyncRead } from "./shards/app-sync.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
@@ -306,6 +306,8 @@ export interface AuthRpc {
    * naming the user; answers the user's row, `deleted`, or `stale` (register again).
    */
   refAdd(m: RefAddMsg): Promise<RefAddAnswer>;
+  /** Auth shards (#217 c5b2, re-check B): this shard's replica fingerprint and whether its backfill still runs. */
+  repState(): Promise<RepState>;
   /** Internal (#217 c3a, §4.2): one adapter operation another Auth shard routed here; errors come back as data. */
   remote(m: RemoteOp): Promise<RemoteAnswer>;
 }
@@ -835,7 +837,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           specs: tableSpecs(this.options),
           rep: rep.columns,
         });
-        this.#appSync = createAppSync({ sql: ctx.storage.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n, replicaUser: (id) => this.#ref().replicaUser(id) });
+        this.#appSync = createAppSync({ sql: ctx.storage.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n, replicaUser: (id) => this.#ref().replicaUser(id), askHomes: (ids) => this.#ref().askHomes(ids) });
       }
       // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
       // options themselves, before `betterAuth()` reads them, so its context holds the wrappers from the start (a throw
@@ -912,6 +914,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     async refAdd(m: RefAddMsg): Promise<RefAddAnswer> {
       return this.#ref().refAdd(m);
+    }
+
+    async repState(): Promise<RepState> {
+      return this.#ref().repState();
     }
 
     async remote(m: RemoteOp): Promise<RemoteAnswer> {

@@ -118,7 +118,7 @@ export function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: 
   return { db, sql, peek, executor, tx };
 }
 
-export type Op = "reserve" | "queryKey" | "deliver" | "remote" | "refAdd";
+export type Op = "reserve" | "queryKey" | "deliver" | "remote" | "refAdd" | "repState";
 /** What the transport does with one call: drop it, lose its answer after it ran, run it twice, or hold it. */
 export type Fault = "loss" | "lose-answer" | "duplicate" | { delay: number };
 export interface Call {
@@ -426,6 +426,7 @@ export async function cluster(
       queryKey: (m) => via("queryKey", m, (s, a) => s.dir.queryKey(a)),
       deliver: (m) => via("deliver", m, (s, a) => s.dir.deliver(a)),
       refAdd: (m) => via("refAdd", m, (s, a) => s.refs.refAdd(a)),
+      repState: () => via("repState", {}, async (s) => s.refs.repState()),
     };
   };
   /** `Auth.remote` through the same transport and fault plan (#217 c3a). */

@@ -103,8 +103,10 @@ export interface AppSyncShard {
   n: number;
   /** The Auth shard an id is homed on (its tag): an org's replicas come from there alone (#217 c5b2, D-95). */
   homeOf(id: string): number;
-  /** D-94: a user's replica fields from this shard's member-user copy (physical columns), or null. */
+  /** D-94: a user's replica fields from this shard's member-user copy (physical columns), null, or `stale`. */
   replicaUser(userId: string): Record<string, unknown> | null | "stale";
+  /** Re-check B: asks the homes of `stale` users (bounded calls, each failing alone); answers what each said. */
+  askHomes(userIds: readonly string[]): Promise<string>;
   /** The consistent read of a user homed here (`AuthMisrouted` otherwise: a user homed elsewhere is never answered `deleted`). */
   read(userId: string): SyncRead;
 }
@@ -130,7 +132,7 @@ export function userJsonSql(user: TableSpec, hidden: ReadonlySet<string>, alias:
   return chunks.reduce((a, b) => `json_patch(${a}, ${b})`);
 }
 
-export function createAppSync(o: { sql: SqlLike; specs: readonly TableSpec[]; hidden: () => ReadonlySet<string>; self: number; n: number; replicaUser?: (userId: string) => Record<string, unknown> | null | "stale" }): AppSyncShard {
+export function createAppSync(o: { sql: SqlLike; specs: readonly TableSpec[]; hidden: () => ReadonlySet<string>; self: number; n: number; replicaUser?: (userId: string) => Record<string, unknown> | null | "stale"; askHomes?: (userIds: readonly string[]) => Promise<string> }): AppSyncShard {
   const user = o.specs.find((t) => t.key === "user");
   const id = user?.columns.find((c) => c.field === "id")?.name;
   if (!user || !id) throw new Error("auth: no user table for profile sync");
@@ -141,6 +143,7 @@ export function createAppSync(o: { sql: SqlLike; specs: readonly TableSpec[]; hi
     n: o.n,
     homeOf: (id) => shardOf(id, o.n),
     replicaUser: o.replicaUser ?? (() => null),
+    askHomes: o.askHomes ?? (async () => ""),
     read(userId) {
       if (shardOf(userId, o.n) !== o.self) throw Object.assign(new Error(`${AUTH_MISROUTED}: user ${userId} is not homed on Auth shard ${o.self}`), { name: AUTH_MISROUTED });
       const hidden = o.hidden();

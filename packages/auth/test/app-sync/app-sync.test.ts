@@ -47,7 +47,7 @@ function pair(seed: Seed = {}) {
   const app = open(seed, [...INBOX_DDL, ...APP_TABLES]);
   const clock = { now: T0 };
   const shard = createAppSync({ sql: h.sql, specs: SPECS, hidden: () => new Set(), self: H, n: N });
-  const refs = createRefs({ n: N, self: H, sql: h.sql, tx: h.tx, now: () => clock.now, stub: () => ({ refAdd: () => Promise.reject(new Error("no refAdd here")) }), specs: SPECS });
+  const refs = createRefs({ n: N, self: H, sql: h.sql, tx: h.tx, now: () => clock.now, stub: () => ({ refAdd: () => Promise.reject(new Error("no refAdd here")), repState: () => Promise.reject(new Error("no repState here")) }), specs: SPECS });
   /** The app's `internal.users.sync`: throws for U while `throws` lasts. */
   const subscriber = { throws: 0, runs: 0, events: [] as string[] };
   const write = (q: string, ...p: unknown[]) => h.tx(() => h.sql.exec(q, ...p));
