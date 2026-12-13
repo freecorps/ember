@@ -676,7 +676,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const proto = Auth.prototype as unknown as Record<string, (...a: unknown[]) => unknown>;
       for (const m of Object.getOwnPropertyNames(Auth.prototype)) {
         const f = Object.getOwnPropertyDescriptor(Auth.prototype, m)?.value as unknown;
-        if (typeof f !== "function" || ["constructor", "boot", "authStatus", "fetch"].includes(m)) continue;
+        if (typeof f !== "function" || ["constructor", "boot", "migrate", "authStatus", "fetch"].includes(m)) continue;
         proto[m] = function (this: Auth, ...a: unknown[]) {
           if (!this.#stop) return (f as (...a: unknown[]) => unknown).apply(this, a);
           return m === "alarm" ? Promise.resolve() : Promise.reject(shardsChanged(this.#stop.why));

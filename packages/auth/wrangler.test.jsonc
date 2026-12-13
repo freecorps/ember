@@ -25,7 +25,8 @@
       { "name": "AUTH_RERUN", "class_name": "RerunAuth" },
       { "name": "AUTH_SHARDS_RL", "class_name": "ShardsRateLimitAuth" },
       { "name": "AUTH_SHARDS_REFRESH", "class_name": "ShardsRefreshAuth" },
-      { "name": "AUTH_SHARDS_OFF", "class_name": "ShardsOffAuth" }
+      { "name": "AUTH_SHARDS_OFF", "class_name": "ShardsOffAuth" },
+      { "name": "AUTH_OPTION", "class_name": "OptionAuth" }
     ]
   },
   "migrations": [
@@ -41,11 +42,14 @@
     { "tag": "v10", "new_sqlite_classes": ["RerunAuth"] },
     { "tag": "v11", "new_sqlite_classes": ["ShardsRateLimitAuth"] },
     { "tag": "v12", "new_sqlite_classes": ["ShardsOffAuth"] },
-    { "tag": "v13", "new_sqlite_classes": ["ShardsRefreshAuth"] }
+    { "tag": "v13", "new_sqlite_classes": ["ShardsRefreshAuth"] },
+    { "tag": "v14", "new_sqlite_classes": ["OptionAuth"] }
   ],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",
     "EMBER_AUTH_URL": "http://localhost:8787",
-    "AUTH_TEST_BLOCKED": "blocked.test"
+    "AUTH_TEST_BLOCKED": "blocked.test",
+    // #217 c6d: AUTH_OPTION's K_place (ember.shards: 2 without the test flag). Test-only, like the secret above.
+    "EMBER_AUTH_PLACE_KEY": "5e0b7c2d9a4f6e81b3c5d7e9f1a2b4c6d8e0f2a4b6c8d0e2f4a6b8c0d2e4f6a8"
   }
 }

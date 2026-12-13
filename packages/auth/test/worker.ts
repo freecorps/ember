@@ -714,6 +714,15 @@ export const rerunAuth = emberAuth(
 );
 export const RerunAuth = rerunAuth.Auth;
 
+/**
+ * #217 c6d: the public option, no test flag (`ember.shards: 2` with a hint; `EMBER_AUTH_PLACE_KEY` from the test vars)
+ * on `AUTH_OPTION`, both entry points (test/shards-option.test.ts).
+ */
+export const optionConfig = defineAuth({ emailAndPassword: { enabled: true }, ember: { shards: 2, locationHint: "weur" } });
+export const optionAuth = emberAuth(optionConfig, { project: "acme", binding: "AUTH_OPTION" });
+export const optionLazy = emberAuthLazy(async () => ({ default: optionConfig }), { project: "acme", binding: "AUTH_OPTION", static: authStaticSettings(optionConfig)! });
+export const OptionAuth = optionAuth.Auth;
+
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */
 export const pwUserEvents: { event: string; user: Record<string, unknown> }[] = [];
 
