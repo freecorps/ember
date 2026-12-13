@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Miniflare } from "miniflare";
+import { Miniflare, Response as MfResponse, type Request as MfRequest } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildWorker, runtimeVersion } from "../src/build.ts";
 import { codegen } from "../src/codegen/index.ts";
@@ -13,7 +13,7 @@ import { CfClient } from "../src/deploy/cf.ts";
 import { checkEnvArgs, ensureGitignore, envGet, envList, envRm, envSet, loadDevVars, parseDevVars, type EnvTarget } from "../src/env.ts";
 import { main } from "../src/main.ts";
 import { init } from "../src/init.ts";
-import { startLocal } from "../src/local.ts";
+import { miniflareOptions } from "../src/local.ts";
 import { cleanup, sampleProject, TMP } from "./helpers.ts";
 
 const RUNTIME_VERSION = (JSON.parse(readFileSync(new URL("../../runtime/package.json", import.meta.url), "utf8")) as { version: string }).version;
@@ -229,6 +229,29 @@ describe("ember dev: .dev.vars + auth.turnstile + admin reveal (Miniflare)", () 
   let mf: Miniflare;
   let url: URL;
   const PASS = "1x0000000000000000000000000000000AA";
+  const SITEVERIFY = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+  /** Every siteverify call the Worker made, answered by the fake below. */
+  const siteverify: Array<{ method: string; body: Record<string, unknown> }> = [];
+  /** Any other outbound request: none is expected. */
+  const unexpected: string[] = [];
+  /**
+   * Siteverify answered in the test, never by Cloudflare (a real call failed once on that service's internal error,
+   * #330): Turnstile's documented contract for its test secrets, the always-pass secret accepting any token. The
+   * Worker's every outbound `fetch` reaches this handler (Miniflare's `outboundService`).
+   */
+  async function outbound(request: MfRequest): Promise<MfResponse> {
+    if (request.url !== SITEVERIFY) {
+      unexpected.push(`${request.method} ${request.url}`);
+      return new MfResponse("no network in this test", { status: 599 });
+    }
+    const body = (await request.json()) as Record<string, unknown>;
+    siteverify.push({ method: request.method, body });
+    const pass = body.secret === PASS && typeof body.response === "string" && body.response !== "";
+    const answer = pass
+      ? { success: true, "error-codes": [], challenge_ts: new Date(0).toISOString(), hostname: "example.com", action: "", cdata: "" }
+      : { success: false, "error-codes": ["invalid-input-secret"] };
+    return MfResponse.json(answer);
+  }
 
   beforeAll(async () => {
     const dir = join(TMP, `envdev-${process.pid}`);
@@ -246,7 +269,12 @@ describe("ember dev: .dev.vars + auth.turnstile + admin reveal (Miniflare)", () 
     const build = await buildWorker(project);
     expect(build.auth).toMatchObject({ kind: "local", turnstile: true });
     expect(readFileSync(build.entry, "utf8")).toContain(`turnstile: true`);
-    ({ mf, url } = await startLocal(project, build, { persist: false, vars: { ...loadDevVars(project).vars, EMBER_ADMIN_TOKEN: "admin-dev", BETTER_AUTH_SECRET: "legacy-auth-secret-0123456789abcdef" } }));
+    // `ember dev`'s own options (what `startLocal` runs), with the Worker's outbound requests answered by `outbound`.
+    const options = miniflareOptions(project, build, { persist: false, vars: { ...loadDevVars(project).vars, EMBER_ADMIN_TOKEN: "admin-dev", BETTER_AUTH_SECRET: "legacy-auth-secret-0123456789abcdef" } });
+    const [worker] = options.workers;
+    worker!.dev = { ...worker!.dev, outboundService: { type: "fetcher", handler: outbound } };
+    mf = new Miniflare(options);
+    url = await mf.ready;
   });
   afterAll(async () => {
     await mf?.dispose();
@@ -275,9 +303,14 @@ describe("ember dev: .dev.vars + auth.turnstile + admin reveal (Miniflare)", () 
   it("sign-up needs the Turnstile token; Turnstile's always-pass test secret from .dev.vars accepts the dummy token", async () => {
     const body = { email: `t-${Date.now()}@vip.test`, password: "correct horse battery staple", name: "T" };
     expect(await call("/api/auth/sign-up/email", body)).toMatchObject({ status: 400, json: { code: "MISSING_RESPONSE" } });
+    // No token, no siteverify call.
+    expect(siteverify).toEqual([]);
     const ok = await call("/api/auth/sign-up/email", body, { "x-captcha-response": "XXXX.DUMMY.TOKEN.XXXX" });
     expect(ok.status).toBe(200);
     expect(ok.json.user.email).toBe(body.email);
+    // One siteverify call, with the secret from .dev.vars, the request's token and Miniflare's client address.
+    expect(siteverify).toEqual([{ method: "POST", body: { secret: PASS, response: "XXXX.DUMMY.TOKEN.XXXX", remoteip: "127.0.0.1" } }]);
+    expect(unexpected).toEqual([]);
   });
 
   it("POST /api/_ember/env/reveal: admin only, user names only, no-store", async () => {

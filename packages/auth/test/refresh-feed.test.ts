@@ -417,6 +417,8 @@ describe("the serialization probe (D-b7)", () => {
       return ctx.adapter.transaction(async (tx) => {
         const t0 = Date.now();
         await tx.update({ model: "session", where: [{ field: "id", value: session.id }], update: { activeOrganizationId: "org-probe" } });
+        // The awaits under test. The RPC is already queued behind this request (below), so their length orders
+        // nothing: it runs after "tx-end" only because workerd holds it until the transaction ends.
         await new Promise((r) => setTimeout(r, 50));
         await fetch("https://ember-probe.invalid/").catch(() => null);
         // The row is allocated (visible on this connection) but not committed: the safe point stays at the open.
@@ -425,7 +427,11 @@ describe("the serialization probe (D-b7)", () => {
         return { p, t0 };
       });
     });
-    await new Promise((r) => setTimeout(r, 10));
+    // Sent at once, on the same stub, after the request that runs the transaction: a Durable Object receives one
+    // stub's calls in the order they were made (E-order), so the RPC is queued behind it from the start, with no head
+    // start on the clock. (It can't be sent from a promise the transaction resolves: that continuation runs in this
+    // object's I/O context, where the test's stub refuses to be used.) Had it run before the transaction opened, its
+    // head would be `before`, not `before + 1`.
     const outside = stub.invalidations({ from: 0 }).then((p) => (order.push("rpc"), (p as AuthFeedPage[]).at(-1)!));
     const { p, t0 } = await inTx;
     const after = await outside;
