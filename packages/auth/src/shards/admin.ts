@@ -88,6 +88,8 @@ export type ShardedAuthStatus = AuthKeyStatus & {
   missingShards?: Array<{ shard: number; error: string }>;
   /** #217 c6c (B-1 on #419): the serving isolate's static set's fingerprint (`staticFingerprint`), null without one. */
   staticJwks?: string | null;
+  /** Where that set comes from (C-2 on #419): the `jwks` option in code, `EMBER_AUTH_JWKS`, or none. */
+  staticSource?: "settings" | "env" | null;
 };
 
 const GRANT_RANK: Record<AuthKeyStatus["grantKey"], number> = { ok: 0, absent: 1, unreadable: 2 };

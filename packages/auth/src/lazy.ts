@@ -502,7 +502,7 @@ export function emberAuthLazy(
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
-    status: async (env = getEnv()) => (layout ? withStaticFingerprint(tierStatus(layout, (k) => stubOf(env, k).authStatus()), () => settings.jwks ?? parseJwksEnv(env.EMBER_AUTH_JWKS)) : stubOf(env).authStatus()),
+    status: async (env = getEnv()) => (layout ? withStaticFingerprint(tierStatus(layout, (k) => stubOf(env, k).authStatus()), settings.jwks, () => parseJwksEnv(env.EMBER_AUTH_JWKS)) : stubOf(env).authStatus()),
     jwks: async (env = getEnv()) => (layout ? tierJwks(layout, (k) => stubOf(env, k).getJwks(), ownerShard) : stubOf(env).getJwks()),
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     admin: {

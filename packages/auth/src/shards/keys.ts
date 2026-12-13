@@ -144,7 +144,8 @@ async function emergencyLines(got: Array<{ shard: number; value: RotatedJwks }>,
 function readStatic(read?: () => { keys?: unknown } | null): { keys: Array<Record<string, unknown>> } | null {
   try {
     const set = read?.();
-    return Array.isArray(set?.keys) ? { keys: set.keys as Array<Record<string, unknown>> } : null;
+    // A malformed entry (`{"keys":[null]}`, an operator's slip) is skipped, never a failed status (C-n2 on #419).
+    return Array.isArray(set?.keys) ? { keys: (set.keys as unknown[]).filter((k): k is Record<string, unknown> => typeof k === "object" && k !== null) } : null;
   } catch {
     return null;
   }
@@ -153,7 +154,7 @@ function readStatic(read?: () => { keys?: unknown } | null): { keys: Array<Recor
 /** A JWK's public members only (B-3 on #419): a private one (`d`, `p`, `q`, `dp`, `dq`, `qi`, `k`, `oth`) never leaves the Worker. */
 const PUBLIC_JWK = ["kty", "crv", "x", "y", "n", "e", "kid", "alg", "use", "key_ops"] as const;
 export function publicJwk(k: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(PUBLIC_JWK.filter((f) => Object.hasOwn(k, f)).map((f) => [f, k[f]]));
+  return Object.fromEntries(Object.entries(k).filter(([f]) => (PUBLIC_JWK as readonly string[]).includes(f)));
 }
 
 /**
@@ -169,9 +170,18 @@ export async function staticFingerprint(set: { keys: Array<Record<string, unknow
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** `EmberAuthHook.status` at N > 1: the tier's status plus the serving isolate's static set's fingerprint. */
-export async function withStaticFingerprint<T extends object>(status: Promise<T>, read: () => { keys?: unknown } | null): Promise<T & { staticJwks: string | null }> {
-  return { ...(await status), staticJwks: await staticFingerprint(readStatic(read)) };
+/**
+ * `EmberAuthHook.status` at N > 1: the tier's status plus the serving isolate's static set's fingerprint, and where that
+ * set comes from (C-2 on #419): `settings` (the `jwks` option, set in code: `EMBER_AUTH_JWKS` is then not what the Worker
+ * trusts), `env` (`EMBER_AUTH_JWKS`), or null (none).
+ */
+export async function withStaticFingerprint<T extends object>(
+  status: Promise<T>,
+  inCode: { keys?: unknown } | null | undefined,
+  fromEnv: () => { keys?: unknown } | null,
+): Promise<T & { staticJwks: string | null; staticSource: "settings" | "env" | null }> {
+  const set = readStatic(inCode ? () => inCode : fromEnv);
+  return { ...(await status), staticJwks: await staticFingerprint(set), staticSource: inCode ? "settings" : set ? "env" : null };
 }
 
 /**

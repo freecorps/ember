@@ -158,14 +158,24 @@ describe("a failed emergency's lines carry public members only (B-3 on #419)", (
     expect(members).toHaveLength(5);
     for (const m of members) expect(m).toEqual(["alg", "crv", "e", "key_ops", "kid", "kty", "n", "use", "x", "y"]);
     expect(JSON.stringify(err)).not.toMatch(/"(d|p|q|dp|dq|qi|k|oth)":/);
+    // Each key keeps its own member order (C-n3 on #419): a set without private members is passed on as answered.
+    for (const l of lines) for (const k of l.keys ?? []) expect(Object.keys(k)).toEqual(["kid", "kty", "crv", "x", "alg", "use", "key_ops", "y", "n", "e"]);
   });
 
-  it("the status at N > 1 carries the serving isolate's static set's fingerprint, null without one (B-1 on #419)", async () => {
+  it("the status at N > 1 carries the serving isolate's static set's fingerprint and its source, null without one (B-1, C-2 on #419)", async () => {
     const status = Promise.resolve({ grantKey: "ok", wrappedUnder: 2, shards: [] });
     const set = { keys: [key(0, 1), key(1, 1)] };
-    expect(await withStaticFingerprint(status, () => set)).toEqual({ grantKey: "ok", wrappedUnder: 2, shards: [], staticJwks: await staticFingerprint(set) });
-    expect((await withStaticFingerprint(status, () => null)).staticJwks).toBeNull();
-    expect((await withStaticFingerprint(status, () => { throw new Error("bad JSON"); })).staticJwks).toBeNull();
+    const other = { keys: [key(2, 1)] };
+    // EMBER_AUTH_JWKS: its fingerprint, source `env`.
+    expect(await withStaticFingerprint(status, undefined, () => set)).toEqual({ grantKey: "ok", wrappedUnder: 2, shards: [], staticJwks: await staticFingerprint(set), staticSource: "env" });
+    // The `jwks` option in code wins, whatever the secret holds: its fingerprint, source `settings` (C-2).
+    expect(await withStaticFingerprint(status, other, () => set)).toEqual({ grantKey: "ok", wrappedUnder: 2, shards: [], staticJwks: await staticFingerprint(other), staticSource: "settings" });
+    expect(await withStaticFingerprint(status, undefined, () => null)).toMatchObject({ staticJwks: null, staticSource: null });
+    expect(await withStaticFingerprint(status, undefined, () => { throw new Error("bad JSON"); })).toMatchObject({ staticJwks: null, staticSource: null });
+    // A malformed entry is skipped, never a failed status (C-n2): the fingerprint of the well-formed keys.
+    const malformed = { keys: [null, 3, key(0, 1), "x", key(1, 1)] };
+    expect((await withStaticFingerprint(status, undefined, () => malformed)).staticJwks).toBe(await staticFingerprint(set));
+    expect((await withStaticFingerprint(status, undefined, () => ({ keys: [null] }))).staticJwks).toBe(await staticFingerprint({ keys: [] }));
   });
 });
 

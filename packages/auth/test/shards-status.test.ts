@@ -72,10 +72,12 @@ describe("EmberAuth.status at N = 4 (§9)", () => {
       expect(s.wrappedUnder).toBe(gens.some((g) => g === null) ? null : Math.min(...(gens as number[])));
       // The serving isolate's static set (B-1 on #419): none in this Worker, so null; its fingerprint once the env holds one.
       expect(s.staticJwks).toBeNull();
+      expect(s.staticSource).toBeNull();
       const set = { keys: [{ kid: "b", kty: "OKP", crv: "Ed25519", x: "x" }, { kid: "a", kty: "OKP", crv: "Ed25519", x: "x" }] };
       const withSet = (await auth.status({ ...bindings, EMBER_AUTH_JWKS: JSON.stringify(set) } as never)) as ShardedAuthStatus;
       expect(withSet.staticJwks).toBe(await staticFingerprint(set));
       expect(withSet.staticJwks).toMatch(/^[0-9a-f]{64}$/);
+      expect(withSet.staticSource).toBe("env");
     }
   });
 
