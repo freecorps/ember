@@ -147,7 +147,8 @@ export function joinedReads(adapter: DBAdapter<BetterAuthOptions>, joining: Rout
   // Every argument passed on as given (a later Better Auth's options among them). The scope names the read and the
   // models it joins (#403: a member's join to its user may be answered from the member-user copy).
   type Read = (args: { model?: unknown; join?: unknown }, ...rest: unknown[]) => Promise<unknown>;
-  const of = (args: { model?: unknown; join?: unknown }) => ({ model: String(args.model), joins: Object.entries(args.join as object).flatMap(([k, v]) => (v ? [k] : [])) });
+  // A join that is not an object of models (a later Better Auth's) names none: no member → user join, never a throw.
+  const of = (args: { model?: unknown; join?: unknown }) => ({ model: String(args.model), joins: typeof args.join === "object" && args.join !== null ? Object.entries(args.join).flatMap(([k, v]) => (v ? [k] : [])) : [] });
   const wrap = (f: Read): Read => (args, ...rest) => (args.join ? joining(() => f(args, ...rest), of(args)) : f(args, ...rest));
   adapter.findMany = wrap(adapter.findMany.bind(adapter) as Read) as typeof adapter.findMany;
   adapter.findOne = wrap(adapter.findOne.bind(adapter) as Read) as typeof adapter.findOne;

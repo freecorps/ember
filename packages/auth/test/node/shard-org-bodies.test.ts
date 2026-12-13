@@ -76,7 +76,7 @@ const keep = (u: User, h: Headers) => {
 /** Where the Worker sends a request (§3.2): O for an organization's rows, H for the caller's own, D for a slug. */
 type To = "O" | "H" | { dir: string };
 
-async function scenario(c: Cluster, at: (k: number) => number, plain = false) {
+async function scenario(c: Cluster, at: (k: number) => number) {
   vi.setSystemTime((clock = vi.getRealSystemTime()));
   drifts = [];
   const n = c.n;
@@ -114,7 +114,7 @@ async function scenario(c: Cluster, at: (k: number) => number, plain = false) {
     return r.body as Record<string, unknown>;
   };
   /** The shards' queues delivered (a true N = 1 has none: one shard, nothing to send). */
-  const settle = async () => (plain ? undefined : c.alarms({ all: true, rounds: 2 }));
+  const settle = async () => (c.n === 1 ? undefined : c.alarms({ all: true, rounds: 2 }));
   const orgOf = (o: { id: string }, owner: User) => (orgShard.set(o.id, home.get(owner.id)!), o.id);
   /** `u` without its cookie cache (#403, D-98): Better Auth reads its session row, on its home. */
   const uncached = (u: User): User => ({ ...u, jar: new Map([...u.jar].filter(([k]) => !k.endsWith("session_data"))) });
@@ -238,11 +238,12 @@ const memberOf = async (c: Cluster, k: number, org: string, user: string) =>
 
 describe("§6.9's endpoints answer the same bodies at N = 1 and N = 4 (#217 c5b3)", () => {
   it("every organization endpoint, app fields included and a returned: false one never", async () => {
-    const one = await scenario(await cluster(1, { config: config(), plain: true }), () => 0, true);
+    const one = await scenario(await cluster(1, { config: config(), plain: true }), () => 0);
     // #403: which rows A's shard answered from its member-user copy, so the comparison covers that path.
     const copied: string[] = [];
     const four = await scenario(await cluster(4, { router: { trace: (s, t) => s === 0 && t.model === "user" && t.to === "copy" && copied.push(t.op) }, config: config() }), (k) => k);
-    expect(copied.filter((op) => op === "findOne").length).toBeGreaterThanOrEqual(3);
+    // Every read A's shard answered from the copy, in the scenario's order: member → user joins (`findOne`), `user where id IN` (`findMany`).
+    expect(copied).toEqual(["findOne", "findMany", "findMany", "findMany", "findOne", "findOne", "findOne", "findMany", "findOne", "findMany", "findOne", "findOne"]);
     // The homes and organizations are the scenario's: A on 0, B on 2, the four users on 0 to 3.
     expect([four.homes, shardOf(four.orgs.A, 4), shardOf(four.orgs.B, 4)]).toEqual([[0, 1, 2, 3], 0, 2]);
     expect(Object.keys(four.bodies)).toEqual(Object.keys(one.bodies));

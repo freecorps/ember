@@ -383,9 +383,10 @@ export interface RouterHost {
    * sets no key with no reservation scope, as before #217 c5a2's review A m1 (what its triggers queue is not armed).
    * #403's (`joinedUser`): `join-home` reads a member's joined user on its home again; `copy-partial` answers a copy row
    * missing a projected column; `copy-unverified` answers the caller from the copy without a session read on its home;
-   * `copy-any-join` answers every join's user (the session's too) from the copy. Absent in every deployment.
+   * `verify-any-shard` takes a session row read on any shard as that proof; `copy-any-join` answers every join's user
+   * (the session's too) from the copy. Absent in every deployment.
    */
-  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "copy-any-join";
+  seeded?: "unpinned" | "any-write" | "eager-sends" | "no-ref-check" | "unscoped-write" | "join-home" | "copy-partial" | "copy-unverified" | "verify-any-shard" | "copy-any-join";
   /** Test observer: called once per transaction as it ends, with its runs and whether it committed (review A2 on #376). */
   onTransaction?(t: { flow: string | undefined; runs: number; committed: boolean }): void;
 }
@@ -763,9 +764,10 @@ export function createRouter(h: RouterHost) {
     // #403 (D-98): a member's join to its users (the native-joins path) under the join's rules (`joinedUser`).
     const joined = memberJoin(names);
     if (joined && h.seeded === "join-home") return undefined;
-    const elsewhere = values.filter((v) => nonEmpty(v) && shardOf(v, n) !== self).map(String).filter((u) => !joined || copyable(u));
-    const hits = elsewhere.length ? h.refs.copied(elsewhere) : new Map<string, Record<string, unknown>>();
-    if (joined) for (const u of elsewhere) if (!complete(hits.get(u), names)) hits.delete(u);
+    const elsewhere = values.filter((v) => nonEmpty(v) && shardOf(v, n) !== self).map(String);
+    const asked = joined ? elsewhere.filter(copyable) : elsewhere;
+    const hits = asked.length ? h.refs.copied(asked) : new Map<string, Record<string, unknown>>();
+    if (joined) for (const u of elsewhere) if (!whole(hits.get(u), names)) hits.delete(u);
     if (!hits.size) return undefined;
     const left = values.filter((v) => !hits.has(String(v)));
     const leftArgs: OpArgs = { ...args, where: [{ ...c, value: left }], limit: left.length, offset: 0, select: undefined };
@@ -799,8 +801,11 @@ export function createRouter(h: RouterHost) {
     const e = tryGetCurrentAuthEndpointContext() as { context?: { session?: { user?: { id?: unknown } } | null } } | undefined;
     return h.seeded === "copy-unverified" || e?.context?.session?.user?.id !== u || request.getStore()?.verified.has(u) === true;
   }
-  /** A copy row with every column the join projects (#403: never a partial row); else its home reads it, counted. */
-  function complete(row: Record<string, unknown> | undefined, names: FieldNames): row is Record<string, unknown> {
+  /**
+   * A copy row with every column the join projects (#403: never a partial row). Else the user's home reads it, counted:
+   * no row, a partial one, or none asked (`copyable`), so the counter is the member → user joins that went to the home.
+   */
+  function whole(row: Record<string, unknown> | undefined, names: FieldNames): row is Record<string, unknown> {
     const ok = !!row && (h.seeded === "copy-partial" || PROJECTED.every((f) => Object.hasOwn(row, physicalOf(names, "user", f))));
     if (!ok) copyFallbacks++;
     return ok;
@@ -812,9 +817,11 @@ export function createRouter(h: RouterHost) {
   function joinedUser(args: OpArgs, names: FieldNames): Record<string, unknown> | undefined {
     const c = args.where?.[0];
     if (h.seeded === "join-home" || !h.refs || args.where?.length !== 1 || !c || !isEq(c) || c.connector === "OR" || args.select !== undefined || args.join !== undefined) return undefined;
-    if (logicalOf(names, "user", c.field) !== "id" || !nonEmpty(c.value) || shardOf(c.value, n) === self || !memberJoin(names) || !copyable(String(c.value))) return undefined;
-    const row = h.refs.copied([String(c.value)]).get(String(c.value));
-    return complete(row, names) ? row : undefined;
+    if (logicalOf(names, "user", c.field) !== "id" || !nonEmpty(c.value) || shardOf(c.value, n) === self || !memberJoin(names)) return undefined;
+    // The inner adapter's rows are keyed by physical column, as the copy's are: the factory maps them to the fields.
+    const u = String(c.value);
+    const row = copyable(u) ? h.refs.copied([u]).get(u) : undefined;
+    return whole(row, names) ? row : undefined;
   }
   /** D-98: the users whose session rows a read answered on their home, so they existed then (a miss proves nothing). */
   function verify(v: unknown, shard: number, names: FieldNames): unknown {
@@ -822,7 +829,7 @@ export function createRouter(h: RouterHost) {
     const col = physicalOf(names, "session", "userId");
     for (const row of Array.isArray(v) ? v : [v]) {
       const u = row && typeof row === "object" ? (row as Record<string, unknown>)[col] : undefined;
-      if (r && nonEmpty(u) && shardOf(u, n) === shard) r.verified.add(String(u));
+      if (r && nonEmpty(u) && (shardOf(u, n) === shard || h.seeded === "verify-any-shard")) r.verified.add(String(u));
     }
     return v;
   }

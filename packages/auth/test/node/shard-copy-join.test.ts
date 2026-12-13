@@ -8,13 +8,18 @@
  * - a target member's join from the copy, always;
  * - the fallbacks to H, each counted: a copy row missing a projected column, no copy row (a registration pending is not
  *   one), the user tombstoned on O (H answers it gone: `MEMBER_NOT_FOUND`, as at N = 1);
+ * - the proof is a session row of the caller read on its home in this request: one read elsewhere, or in another
+ *   request, proves nothing;
  * - the session's own join to its user is never answered from the copy (it needs every column);
  * - the same rules on the native-joins path (`advanced.database.joins`), `list-members` unchanged;
- * - the copy's lag after a profile change on H (§6.3), and #404's known window, pinned as today's behaviour;
- * - the four seeds of `RouterHost.seeded`, each caught.
+ * - renamed columns (the router and the copy hold physical columns; Better Auth's factory maps them to fields);
+ * - the copy's lag after a profile change on H (§6.3), #404's known window and the no-copy-row race's 500 (a known
+ *   difference from N = 1), pinned as today's behaviour;
+ * - the five seeds of `RouterHost.seeded`, each caught.
  */
 import { organization } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
+import { joinedReads } from "../../src/adapter.ts";
 import { shardOf } from "../../src/routing.ts";
 import type { RouteTrace } from "../../src/shards/flag.ts";
 import { COPY_FIELDS } from "../../src/shards/refs.ts";
@@ -26,11 +31,12 @@ const H = 1;
 const PASSWORD = "password-1234";
 const COPY = "_ember_auth_member_users";
 
-/** The organization plugin, users that may delete themselves, an app-defined user field. */
-const config = (joins = false) => {
+/** The organization plugin, users that may delete themselves, an app-defined user field; `renamed`: two columns renamed. */
+const config = (joins = false, renamed = false) => {
   const base = pluginsConfig();
   return pluginsConfig({
-    user: { deleteUser: { enabled: true }, additionalFields: { nickname: { type: "string", required: false } } },
+    user: { deleteUser: { enabled: true }, additionalFields: { nickname: { type: "string", required: false } }, ...(renamed ? { fields: { name: "full_name" } } : {}) },
+    ...(renamed ? { session: { fields: { userId: "user_id" } } } : {}),
     ...(joins ? { advanced: { database: { joins: true } } } : {}),
     plugins: [...(base.plugins ?? []).filter((p) => p.id !== "organization"), organization({ async sendInvitationEmail() {} })],
   });
@@ -54,10 +60,11 @@ type Seed = RouterHost["seeded"];
  * W homed on O owns the organization; M homed on H (N = 2) is its admin. At N = 1 (`plain`, a true N = 1) both on the
  * one shard. `trace`: every operation O's router routed in the last request (`run`).
  */
-async function world(o: { n?: 1 | 2; seeded?: Seed; joins?: boolean } = {}) {
+async function world(o: { n?: 1 | 2; seeded?: Seed; joins?: boolean; renamed?: boolean } = {}) {
   const n = o.n ?? 2;
   const traces: string[] = [];
-  const c = await cluster(n, n === 1 ? { config: config(o.joins), plain: true } : { config: config(o.joins), router: { ...(o.seeded ? { seeded: o.seeded } : {}), trace: (s: number, t: RouteTrace) => s === O && traces.push(`${t.model}.${t.op}>${Array.isArray(t.to) ? t.to.join(",") : t.to}`) } });
+  const sessionUser = o.renamed ? "user_id" : "userId";
+  const c = await cluster(n, n === 1 ? { config: config(o.joins, o.renamed), plain: true } : { config: config(o.joins, o.renamed), router: { ...(o.seeded ? { seeded: o.seeded } : {}), trace: (s: number, t: RouteTrace) => s === O && traces.push(`${t.model}.${t.op}>${Array.isArray(t.to) ? t.to.join(",") : t.to}`) } });
   const home = (k: number) => (n === 1 ? 0 : k);
   const sign = async (k: number, name: string): Promise<User> => {
     const r = await c.call(home(k), "signUpEmail", { body: { email: `${name}@example.com`, password: PASSWORD, name, image: `https://img.example/${name}.png`, nickname: `nick-${name}` }, returnHeaders: true });
@@ -70,7 +77,7 @@ async function world(o: { n?: 1 | 2; seeded?: Seed; joins?: boolean } = {}) {
   const org = (await c.call(home(O), "createOrganization", { body: { name: "o", slug: "org-o" }, headers: new Headers({ cookie: W.token }) })) as { id: string };
   await c.call(home(O), "addMember", { body: { userId: M.id, organizationId: org.id, role: "admin" } });
   // M's session with the organization active (`get-active-member` reads it): the cookie cache minted at sign-up predates it.
-  c.shards[home(H)]!.store.sql.exec(`UPDATE "session" SET "activeOrganizationId" = ? WHERE "userId" = ?`, org.id, M.id);
+  c.shards[home(H)]!.store.sql.exec(`UPDATE "session" SET "activeOrganizationId" = ? WHERE "${sessionUser}" = ?`, org.id, M.id);
   /** One request to O (or `at`), its status, body and O's trace; `cached`: with the cookie cache. */
   const run = async (u: User, method: "GET" | "POST", path: string, body?: unknown, opt: { cached?: boolean; at?: number } = {}) => {
     traces.length = 0;
@@ -89,7 +96,7 @@ async function world(o: { n?: 1 | 2; seeded?: Seed; joins?: boolean } = {}) {
   };
   const fallbacks = () => c.shards[home(O)]!.router?.stats().copyFallbacks ?? 0;
   const has = (u: User, cached = false) => run(u, "POST", "/organization/has-permission", { organizationId: org.id, permissions: { member: ["update"] } }, { cached });
-  return { c, W, M, org, run, has, memberId, deleteM, fallbacks, copy: (sql: string) => c.shards[O]!.store.sql.exec(sql, M.id) };
+  return { c, W, M, org, run, has, memberId, deleteM, fallbacks, sessionUser, copy: (sql: string) => c.shards[O]!.store.sql.exec(sql, M.id) };
 }
 
 const userOf = (body: Record<string, any> | null) => body?.user as Record<string, unknown> | undefined;
@@ -131,6 +138,8 @@ describe("#403: a member's join to its user from O's member-user copy", () => {
     const live = await w.has(w.M, true);
     expect(live.status, JSON.stringify(live.body)).toBe(200);
     expect(live.trace).toEqual([`member.findOne>${O}`, `user.findOne>${H}`]);
+    // Counted: the counter is the joins that went to H.
+    expect(w.fallbacks()).toBe(1);
 
     const outcome = async (o: { n?: 1 | 2; seeded?: Seed; joins?: boolean }) => {
       const x = await world(o);
@@ -171,16 +180,52 @@ describe("#403: a member's join to its user from O's member-user copy", () => {
     expect(seeded.user?.nickname).toBeUndefined();
   });
 
-  it("a copy row missing a projected column is read on H, counted (seeded copy-partial caught)", async () => {
-    const read = async (seeded?: Seed) => {
-      const w = await world(seeded ? { seeded } : {});
+  it("a copy row missing a projected column is read on H, counted, on both paths (seeded copy-partial caught on both)", async () => {
+    const read = async (o: { seeded?: Seed; joins?: boolean }) => {
+      const w = await world(o);
       w.copy(`UPDATE "${COPY}" SET "row" = json_remove("row", '$.image') WHERE "id" = ?`);
       const r = await w.run(w.M, "GET", "/organization/get-active-member");
       return { user: userOf(r.body), last: r.trace.at(-1), fallbacks: w.fallbacks() };
     };
-    expect(await read()).toEqual({ user: { id: expect.any(String), name: "m", email: "m@example.com", image: "https://img.example/m.png" }, last: `user.findOne>${H}`, fallbacks: 1 });
-    const seeded = await read("copy-partial");
-    expect([seeded.last, seeded.user?.image]).toEqual(["user.findOne>copy", undefined]);
+    const whole = { id: expect.any(String), name: "m", email: "m@example.com", image: "https://img.example/m.png" };
+    expect(await read({})).toEqual({ user: whole, last: `user.findOne>${H}`, fallbacks: 1 });
+    expect(await read({ joins: true })).toEqual({ user: whole, last: `user.findMany>${H}`, fallbacks: 1 });
+    // The seed answers the partial row from the copy, and counts nothing: no read went to H.
+    for (const [joins, last] of [[false, "user.findOne>copy"], [true, "user.findMany>copy"]] as const) {
+      const seeded = await read({ seeded: "copy-partial", joins });
+      expect([seeded.last, seeded.user?.image, seeded.fallbacks]).toEqual([last, undefined, 0]);
+    }
+  });
+
+  it("the proof is a session row of the caller read on its home: one read on another shard proves nothing (seeded verify-any-shard caught)", async () => {
+    const read = async (seeded?: Seed) => {
+      const w = await world(seeded ? { seeded } : {});
+      // W's session row (on O, its token tagged O) made M's: the request reads a session row of M, on O, not on H. M has
+      // no user row on O for the foreign key to find, so it is off for this one write.
+      const sql = w.c.shards[O]!.store.sql;
+      sql.exec("PRAGMA foreign_keys = OFF");
+      sql.exec(`UPDATE "session" SET "${w.sessionUser}" = ? WHERE "${w.sessionUser}" = ?`, w.M.id, w.W.id);
+      sql.exec("PRAGMA foreign_keys = ON");
+      const r = await w.has(w.W);
+      return { status: r.status, trace: r.trace, fallbacks: w.fallbacks() };
+    };
+    expect(await read()).toEqual({ status: 200, trace: [`session.findOne>${O}`, `user.findOne>${H}`, `member.findOne>${O}`, `user.findOne>${H}`], fallbacks: 1 });
+    expect((await read("verify-any-shard")).trace.at(-1)).toBe("user.findOne>copy");
+  });
+
+  it("the proof is per request: a verified request leaves none for the next one, nor for one running beside it", async () => {
+    const w = await world();
+    expect((await w.has(w.M)).trace.at(-1)).toBe("user.findOne>copy");
+    expect((await w.has(w.M, true)).trace.at(-1)).toBe(`user.findOne>${H}`);
+    expect(w.fallbacks()).toBe(1);
+    // Side by side, in whatever interleaving: the cookie-cached one alone goes to H (one more fallback).
+    const both = await Promise.all([w.has(w.M), w.has(w.M, true)]);
+    expect([both.map((r) => r.status), w.fallbacks()]).toEqual([[200, 200], 2]);
+    // A verified request, then M deleted on H: the next cookie-cached request is refused, as at N = 1.
+    const x = await world();
+    expect((await x.has(x.M)).status).toBe(200);
+    await x.deleteM();
+    expect((await x.has(x.M, true)).status).not.toBe(200);
   });
 
   it("no copy row (a registration pending is not one) is read on H, counted", async () => {
@@ -222,7 +267,59 @@ describe("#403: a member's join to its user from O's member-user copy", () => {
     // A cookie-cached caller's list: its own join on H, then the members' users as before #403 (W's here, M's from the copy).
     const list = await w.run(w.M, "GET", `/organization/list-members?organizationId=${w.org.id}`, undefined, { cached: true });
     expect([list.status, list.trace.filter((t) => t.startsWith("user."))]).toEqual([200, [`user.findMany>${H}`, `user.findMany>${O}`, "user.findMany>copy"]]);
-    expect(w.fallbacks()).toBe(0);
+    // Counted: the two cookie-cached callers' own joins, on H; list-members' read of the members' users is no join.
+    expect(w.fallbacks()).toBe(2);
+  });
+
+  it("the no-copy-row race on a deleted target, pinned as today's known difference from N = 1 (#404): update-member-role and remove-member answer 500 where N = 1 answers 400 MEMBER_NOT_FOUND", async () => {
+    type W = Awaited<ReturnType<typeof world>>;
+    const act = async (x: W, route: string) => {
+      const body = route === "update-member-role" ? { memberId: x.memberId, role: "member", organizationId: x.org.id } : { memberIdOrEmail: x.memberId, organizationId: x.org.id };
+      const r = await x.run(x.W, "POST", `/organization/${route}`, body);
+      return { status: r.status, code: r.body?.code, last: r.trace.filter((t) => t.startsWith("user.")).at(-1) };
+    };
+    for (const route of ["update-member-role", "remove-member"]) {
+      const one = await world({ n: 1 });
+      await one.deleteM();
+      expect(await act(one, route), route).toMatchObject({ status: 400, code: "MEMBER_NOT_FOUND" });
+      const w = await world();
+      await w.deleteM();
+      // The member row still read, then the delivery's state: no copy row, a tombstone. H answers no user: Better Auth's
+      // `findMemberById` reads the null user's id (a TypeError), where N = 1 found no member row.
+      w.copy(`DELETE FROM "${COPY}" WHERE "id" = ?`);
+      w.copy(`INSERT INTO "_ember_auth_ref_tombs" ("userId", "at") VALUES (?, 0)`);
+      expect(await act(w, route), route).toMatchObject({ status: 500, last: `user.findOne>${H}` });
+      expect(w.fallbacks(), route).toBe(1);
+    }
+  });
+
+  it("renamed columns (user.name → full_name, session.userId → user_id): the copy and the router hold physical columns, the factory maps them; both paths answer the verified caller and a target from the copy with N = 1's bodies", async () => {
+    const bodies = async (n: 1 | 2, joins: boolean) => {
+      const w = await world({ n, joins, renamed: true });
+      const own = await w.run(w.M, "GET", "/organization/get-active-member");
+      const role = await w.run(w.W, "GET", `/organization/get-active-member-role?userId=${w.M.id}&organizationId=${w.org.id}`);
+      if (n === 2) {
+        const via = joins ? "user.findMany>copy" : "user.findOne>copy";
+        expect([own.trace.at(-1), role.trace.at(-1), w.fallbacks()]).toEqual([via, via, 0]);
+        // The copy's row is the physical row: `full_name`, no `name`.
+        const row = JSON.parse(String(w.copy(`SELECT "row" FROM "${COPY}" WHERE "id" = ?`).toArray()[0]!.row)) as Record<string, unknown>;
+        expect([row.full_name, "name" in row]).toEqual(["m", false]);
+      }
+      const ids = (v: unknown) => JSON.parse(JSON.stringify(v, (k, x) => (k === "createdAt" ? null : x)).replaceAll(w.M.id, "M").replaceAll(w.org.id, "ORG").replaceAll(w.memberId, "MEMBER"));
+      return ids({ own: [own.status, own.body], role: [role.status, role.body] });
+    };
+    const one = await bodies(1, false);
+    expect(one.own[1].user).toEqual({ id: "M", name: "m", email: "m@example.com", image: "https://img.example/m.png" });
+    for (const joins of [false, true]) expect(await bodies(2, joins), `joins: ${joins}`).toEqual(one);
+  });
+
+  it("a join that is not an object of models names none: no member → user join, never a throw", async () => {
+    const scopes: unknown[] = [];
+    const read = async (args: unknown) => args;
+    const adapter = joinedReads({ findOne: read, findMany: read } as unknown as Parameters<typeof joinedReads>[0], (fn, of) => (scopes.push(of), fn()));
+    for (const join of [true, "user", 1]) await expect(adapter.findOne({ model: "member", where: [], join } as never)).resolves.toMatchObject({ join });
+    await adapter.findMany({ model: "member", where: [], join: { user: true, team: false } } as never);
+    expect(scopes).toEqual([...Array.from({ length: 3 }, () => ({ model: "member", joins: [] })), { model: "member", joins: ["user"] }]);
   });
 
   it("§6.3's lag: after a profile change on H, the member's joined read on O shows the old row until H's queue delivers it", async () => {
