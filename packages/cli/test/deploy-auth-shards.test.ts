@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { join } from "node:path";
 import { placeKeyFingerprint } from "@freecorps/ember-auth";
 import { afterAll, describe, expect, it } from "vitest";
-import { restorePlaceKey, type AuthShardsStatus } from "../src/auth-shards.ts";
+import { authShardsExitCode, formatAuthShards, restorePlaceKey, type AuthShardsStatus } from "../src/auth-shards.ts";
 import { runtimeAuthShards, type WorkerBuild } from "../src/build.ts";
 import { loadProject } from "../src/config.ts";
 import { deploy, type DeployOptions } from "../src/deploy/index.ts";
@@ -24,15 +24,22 @@ const WORKER = "ember-app-prod";
 let n = 0;
 
 /** A project and a fake account; `go` deploys a local-auth build with `shards` (absent: N = 1). */
-function setup(o: { vars?: Record<string, string>; syncShard?: string } = {}) {
+function setup(o: { vars?: Record<string, string>; syncShard?: string; status?: () => unknown } = {}) {
   const cf = fakeAccount({ versions: true });
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "app", account: "acc", compatibilityDate: "2026-10-01", environments: { prod: o.vars ? { vars: o.vars } : {} } }, null, 2));
   const project = loadProject(dir);
+  const asked: string[] = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
     // A local-auth deploy reads the new Worker's JWKS.
-    if (new URL(String(input)).pathname === "/api/auth/jwks") return new Response(JSON.stringify({ keys: [{ kid: "k1", kty: "OKP", crv: "Ed25519", x: "AAAA" }] }), { status: 200 });
+    if (path === "/api/auth/jwks") return new Response(JSON.stringify({ keys: [{ kid: "k1", kty: "OKP", crv: "Ed25519", x: "AAAA" }] }), { status: 200 });
+    // The Auth shards' status (the boot records), with an admin token.
+    if (path === "/api/_ember/capabilities" || path === "/api/_ember/auth/status") {
+      asked.push(path);
+      return new Response(JSON.stringify(path.endsWith("capabilities") ? { ok: true, features: ["auth/status-shards"] } : { ok: true, ...(o.status?.() as object) }), { status: 200, headers: { "content-type": "application/json" } });
+    }
     return cf.fetchImpl(input, init);
   }) as typeof fetch;
   const lines: string[] = [];
@@ -44,7 +51,12 @@ function setup(o: { vars?: Record<string, string>; syncShard?: string } = {}) {
   };
   const writes = () => cf.calls.filter((c) => c.method !== "GET").length;
   const uploaded = () => cf.calls.findLast((c) => c.metadata)!.metadata.bindings as Array<{ type: string; name: string; text?: string }>;
-  return { cf, dir, go, lines, printed, writes, uploaded, key: () => cf.secretsOf(WORKER).get("EMBER_AUTH_PLACE_KEY") };
+  /** The active versions as a deploy outside `ember deploy` (wrangler, an older CLI) leaves them: no EMBER_AUTH_SHARDS. */
+  const dropRecord = () => {
+    const versions = cf.versionsOf.get(WORKER)!;
+    for (const [id, b] of versions) versions.set(id, (b as Array<{ name?: string }>).filter((x) => x.name !== "EMBER_AUTH_SHARDS"));
+  };
+  return { cf, dir, go, lines, printed, writes, uploaded, asked, dropRecord, key: () => cf.secretsOf(WORKER).get("EMBER_AUTH_PLACE_KEY") };
 }
 const refusedWith = async (p: Promise<unknown>) => p.then(() => null, (e: unknown) => e as Error);
 
@@ -154,9 +166,70 @@ describe("ember deploy with ember.shards (#217 c6d)", () => {
     expect(t.lines.filter((l) => /EMBER_AUTH_SHARDS|PLACE_KEY|ember\.shards|Auth shard/.test(l))).toEqual([]);
   });
 
-  it("EMBER_AUTH_SHARDS is the deploy's: an ember.json var of that name is refused", async () => {
-    const t = setup({ vars: { EMBER_AUTH_SHARDS: "8" } });
-    expect((await refusedWith(t.go()))?.message).toBe("ember.json vars: EMBER_AUTH_SHARDS is set by ember deploy from ember.shards (auth.config.ts); remove it");
+  it("EMBER_AUTH_SHARDS and EMBER_AUTH_PLACE_KEY are the deploy's: an ember.json var of either name is refused (review A n-3)", async () => {
+    for (const name of ["EMBER_AUTH_SHARDS", "EMBER_AUTH_PLACE_KEY"]) {
+      const t = setup({ vars: { [name]: "8" } });
+      expect((await refusedWith(t.go()))?.message).toBe(`ember.json vars: ${name} is set by ember deploy from ember.shards (auth.config.ts); remove it`);
+    }
+  });
+
+  it("M-1/m-1 on #420: a version with the key but no EMBER_AUTH_SHARDS is settled by the shards' boot records: written back when they name the N asked, else refused with nothing written", async () => {
+    const fpA = "a".repeat(32);
+    let records: unknown = { grantKey: "ok", wrappedUnder: 0, shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }], missingShards: [{ shard: 1, error: "AuthShardsChanged: this Worker runs ember.shards 2@weur, but its EMBER_AUTH_SHARDS is not set: …", bootShards: 2, placeKeyFp: fpA }] };
+    const t = setup({ status: () => records });
+    await t.go({ n: 2, locationHint: "weur" }, { placeKeyOut: join(t.dir, "k") });
+    t.dropRecord();
+    const before = t.writes();
+    const token = { adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" };
+    // No admin token: refused, naming what would settle it.
+    expect((await refusedWith(t.go({ n: 2, locationHint: "weur" })))?.message).toBe("auth: prod's active version has EMBER_AUTH_PLACE_KEY but no EMBER_AUTH_SHARDS (deployed without `ember deploy`): with an admin token (EMBER_ADMIN_TOKEN or --admin-token) the deploy reads ember.shards from the Auth shards' boot records and writes it back; nothing was uploaded");
+    // Records naming another N, records that disagree, a shard that did not answer, no record: refused.
+    const unsettled = "auth: prod's active version has EMBER_AUTH_PLACE_KEY but no EMBER_AUTH_SHARDS, and the Auth shards' boot records do not settle ember.shards";
+    for (const [r, why] of [
+      [{ shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }, { shard: 1, bootShards: 4, placeKeyFp: fpA }] }, `${unsettled} (the boot records name 2 and 4 Auth shards); nothing was uploaded`],
+      [{ shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }, { shard: 1, bootShards: 2, placeKeyFp: "b".repeat(32) }] }, `${unsettled} (the boot records name different place keys); nothing was uploaded`],
+      [{ shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }], missingShards: [{ shard: 1, error: "timeout" }] }, `${unsettled} (Auth shard 1 did not answer (timeout)); nothing was uploaded`],
+      [{ shards: [], missingShards: [{ shard: 0, error: "AuthShardsChanged: EMBER_AUTH_PLACE_KEY is not set, or is not 32 bytes" }] }, `${unsettled} (no Auth shard has a boot record); nothing was uploaded`],
+      [{ shards: [{ shard: 0, bootShards: 4, placeKeyFp: fpA }] }, "auth: ember.shards cannot change on an existing environment (ember.shards 4 deployed, ember.shards 2 with ember.locationHint weur asked): moving an environment from 1 to N Auth shards is #332, and no other change is supported (docs/design/auth-sharding.md §11.4); nothing was uploaded"],
+    ] as const) {
+      records = { grantKey: "ok", wrappedUnder: 0, ...r };
+      expect((await refusedWith(t.go({ n: 2, locationHint: "weur" }, token)))?.message).toBe(why);
+    }
+    // The same N at the deployed N > 1 asked at 1: a change.
+    records = { grantKey: "ok", wrappedUnder: 0, shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }] };
+    expect((await refusedWith(t.go(undefined, token)))?.message).toMatch(/^auth: ember\.shards cannot change on an existing environment \(ember\.shards 2 deployed, ember\.shards 1 asked\)/);
+    expect(t.writes()).toBe(before);
+    // Records naming the N asked: deployed, the var written back.
+    records = { grantKey: "ok", wrappedUnder: 0, shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }, { shard: 1, bootShards: 2, placeKeyFp: fpA }] };
+    await t.go({ n: 2, locationHint: "weur" }, token);
+    expect(t.uploaded()).toContainEqual({ type: "plain_text", name: "EMBER_AUTH_SHARDS", text: "2@weur" });
+    expect(t.asked).toContain("/api/_ember/auth/status");
+  });
+
+  it("m-3 on #420: a --place-key-out that cannot be created is refused before anything is created or uploaded", async () => {
+    const t = setup();
+    const out = join(t.dir, "missing-dir", "k");
+    expect((await refusedWith(t.go({ n: 2 }, { placeKeyOut: out })))?.message).toBe(`auth: --place-key-out ${out} cannot be created (ENOENT); nothing was uploaded`);
+    expect(t.writes()).toBe(0);
+    expect(t.key()).toBeUndefined();
+  });
+
+  it("P-1 on #420: a deploy result carries no secret value at any N (EMBER_AUTH_SECRET on a first deploy included); --dry-run says the shards are checked by the real deploy (review A n-2)", async () => {
+    const t = setup();
+    const r = await t.go();
+    const secret = t.cf.secretsOf(WORKER).get("EMBER_AUTH_SECRET");
+    expect(secret).toBeTruthy();
+    expect(JSON.stringify(r)).not.toContain(secret);
+    expect(r.plan.metadata.bindings.filter((b) => b.type === "secret_text").every((b) => (b as { text?: string }).text === "<redacted>")).toBe(true);
+    const dry = await t.go({ n: 2, locationHint: "weur" }, { dryRun: true });
+    expect(t.lines).toContain("  auth shards: ember.shards 2 (weur) is checked by the real deploy (it reads the Worker; the first deploy at N > 1 generates EMBER_AUTH_PLACE_KEY)");
+    expect(dry.plan.metadata.bindings.filter((b) => b.type === "secret_text").every((b) => (b as { text?: string }).text === "<redacted>")).toBe(true);
+  });
+
+  it("ember auth shards status names a shard that serves nothing (a missing line with AuthShardsChanged), and exits 1", () => {
+    const s: AuthShardsStatus = { grantKey: "unreadable", wrappedUnder: null, shards: [], missingShards: [{ shard: 1, error: "AuthShardsChanged: EMBER_AUTH_PLACE_KEY is not set, or is not 32 bytes" }, { shard: 2, error: "timeout" }] };
+    expect(formatAuthShards(s).split("\n").slice(-2)).toEqual(["SERVES NOTHING shard 1 (AuthShardsChanged): EMBER_AUTH_PLACE_KEY is not set, or is not 32 bytes", "MISSING shard 2: timeout"]);
+    expect(authShardsExitCode(s)).toBe(1);
   });
 
   it("the runtime's marker: this repo's runtime runs Auth shards; a runtime without it does not", () => {
@@ -170,30 +243,45 @@ describe("ember deploy with ember.shards (#217 c6d)", () => {
 
 describe("ember auth shards restore-place-key (#217 c6d, §11.1)", () => {
   const KEY = "3c".repeat(32);
-  const status = async (fp?: string): Promise<AuthShardsStatus> => ({ grantKey: "ok", wrappedUnder: 0, shards: [{ shard: 0, ...(fp ? { placeKeyFp: fp } : {}) } as AuthShardsStatus["shards"][number]] });
-  const attempt = async (key: string, fp?: string) => {
+  type Line = { shard: number; placeKeyFp?: string; error?: string };
+  /** A status: a line per serving shard, a missing entry per `error`. */
+  const status = (lines: Line[]): AuthShardsStatus => ({
+    grantKey: "ok",
+    wrappedUnder: 0,
+    shards: lines.filter((l) => !l.error).map((l) => ({ shard: l.shard, ...(l.placeKeyFp ? { placeKeyFp: l.placeKeyFp } : {}) }) as AuthShardsStatus["shards"][number]),
+    missingShards: lines.filter((l) => l.error).map((l) => ({ shard: l.shard, error: l.error!, ...(l.placeKeyFp ? { placeKeyFp: l.placeKeyFp } : {}) })),
+  });
+  const attempt = async (key: string, lines: Line[]) => {
     const put: string[] = [];
-    const e = await refusedWith(restorePlaceKey({ status: () => status(fp), key, fingerprint: placeKeyFingerprint, put: async (k) => void put.push(k) }));
+    const e = await refusedWith(restorePlaceKey({ status: async () => status(lines), key, fingerprint: placeKeyFingerprint, put: async (k) => void put.push(k) }));
     return { e, put };
   };
+  const refusedKey = "AuthShardsChanged: EMBER_AUTH_PLACE_KEY is not set, or is not 32 bytes";
 
-  it("sets the key again only when its fingerprint matches shard 0's boot record (hex or base64url, a trailing newline dropped)", async () => {
+  it("sets the key again only when its fingerprint matches every shard's boot record (hex or base64url, a trailing newline dropped); with no record anywhere, any 32-byte key", async () => {
     const fp = await placeKeyFingerprint(KEY);
-    expect(await attempt(`${KEY}\n`, fp)).toEqual({ e: null, put: [KEY] });
+    // The usual case: the key lost, every shard refusing, each with its record.
+    const lost = [{ shard: 0, placeKeyFp: fp, error: refusedKey }, { shard: 1, placeKeyFp: fp, error: refusedKey }];
+    expect(await attempt(`${KEY}\n`, lost)).toEqual({ e: null, put: [KEY] });
     const b64 = Buffer.from(KEY, "hex").toString("base64url");
-    expect(await attempt(b64, fp)).toEqual({ e: null, put: [b64] });
+    expect(await attempt(b64, [{ shard: 0, placeKeyFp: fp }, { shard: 1, placeKeyFp: fp }])).toEqual({ e: null, put: [b64] });
+    // A shard that never booted with a key holds no user (m-2 on #420: shard 0 need not be the one with the record).
+    expect(await attempt(KEY, [{ shard: 0, error: refusedKey }, { shard: 1, placeKeyFp: fp, error: refusedKey }])).toEqual({ e: null, put: [KEY] });
+    expect(await attempt(KEY, [{ shard: 0, error: refusedKey }, { shard: 1, error: refusedKey }])).toEqual({ e: null, put: [KEY] });
   });
 
-  it("a wrong key, a malformed one, or no boot record: refused, nothing written, and no message names the key", async () => {
+  it("a wrong key (on any shard), a malformed one, a shard that did not answer, or a serving shard without a record: refused, nothing written, no message names the key", async () => {
     const fp = await placeKeyFingerprint(KEY);
     const wrong = "4d".repeat(32);
-    const cases = [
-      [wrong, fp, "restore-place-key: this is not the key Auth shard 0 first booted with (its fingerprint differs); nothing was written"],
-      ["4d".repeat(16), fp, "restore-place-key: the key read is not 32 bytes (64 hex characters, or base64url); nothing was written"],
-      [KEY, undefined, "restore-place-key: Auth shard 0 reports no boot record (it did not answer, or its runtime predates #217 c6d); nothing was written"],
-    ] as const;
-    for (const [key, record, message] of cases) {
-      const { e, put } = await attempt(key, record);
+    const cases: Array<[string, Line[], string]> = [
+      [wrong, [{ shard: 0, placeKeyFp: fp }], "restore-place-key: this is not the key Auth shard 0 first booted with (its fingerprint differs); nothing was written"],
+      [KEY, [{ shard: 0, placeKeyFp: fp }, { shard: 1, placeKeyFp: await placeKeyFingerprint(wrong), error: refusedKey }, { shard: 3, placeKeyFp: await placeKeyFingerprint(wrong) }], "restore-place-key: this is not the key Auth shard 1, 3 first booted with (its fingerprint differs); nothing was written"],
+      ["4d".repeat(16), [{ shard: 0, placeKeyFp: fp }], "restore-place-key: the key read is not 32 bytes (64 hex characters, or base64url); nothing was written"],
+      [KEY, [{ shard: 0, placeKeyFp: fp }, { shard: 1, error: "no answer within 2 s" }], "restore-place-key: every Auth shard's boot record is needed, and shard 1 did not answer (no answer within 2 s); nothing was written"],
+      [KEY, [{ shard: 0 }], "restore-place-key: Auth shard 0 reports no boot record while it serves (a runtime before #217 c6d); nothing was written"],
+    ];
+    for (const [key, lines, message] of cases) {
+      const { e, put } = await attempt(key, lines);
       expect(e?.message).toBe(message);
       expect(put).toEqual([]);
       expect(`${e?.message}\n${e?.stack}`).not.toContain(key);
@@ -216,5 +304,10 @@ describe("ember dev at ember.shards > 1 (#217 c6d)", () => {
     const file = join(project.stateDir, "auth-place-key");
     expect(readFileSync(file, "utf8").trim()).toBe(key);
     expect(statSync(file).mode & 0o777).toBe(0o600);
+    // The record `ember deploy` writes (B-1 on #420), which the Auth DOs check.
+    const varOf = (b: WorkerBuild) => (miniflareOptions(project, b, { persist: false }) as unknown as { workers: Array<{ config: { env: Record<string, { value?: string } | undefined> } }> }).workers[0]!.config.env.EMBER_AUTH_SHARDS?.value;
+    expect(varOf(build({ n: 2, locationHint: "weur" }))).toBe("2@weur");
+    expect(varOf(build({ n: 4 }))).toBe("4");
+    expect(varOf(build())).toBeUndefined();
   });
 });
