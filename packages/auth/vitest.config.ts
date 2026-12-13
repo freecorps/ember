@@ -9,6 +9,7 @@ import { weightedShardSequencer, workerdSourceResolve } from "../../vitest.share
 
 // Recorded durations (seconds, including cold-import cost for isolated files) so `--shard=1/2` / `2/2` stay balanced.
 const AUTH_WEIGHTS: Record<string, number> = {
+  "test/alarm-invariant.test.ts": 37,
   "test/refresh-spill.test.ts": 10.5,
   "test/directory.test.ts": 10,
   "test/rerun.test.ts": 9,
@@ -55,6 +56,7 @@ function bundleSamlify(): string {
 // Files that exercise multi-shard Auth DOs (AUTH_SHARDS / AUTH_RERUN) or evict the default "auth" DO and therefore
 // require fresh DO/storage isolation.
 const ISOLATED_AUTH = [
+  "test/alarm-invariant.test.ts",
   "test/directory.test.ts",
   "test/flows.test.ts",
   "test/org-endpoints.test.ts",
