@@ -1198,6 +1198,31 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     await r.close();
   });
 
+  it("replication at N Auth shards (#217 c5b2): one panel per Auth shard with its tables, a silent shard reported, a resync sent to `auth`", async () => {
+    prod.authShards(true);
+    try {
+      const { page, problems, close } = await open("#/p/chat/prod/replication");
+      const t3 = page.getByRole("table", { name: "Targets of auth:3" });
+      await t3.getByText("org:t3", { exact: true }).waitFor();
+      // Each source's section is labelled by its heading (`aria-labelledby`).
+      const panel = page.locator('section[aria-labelledby="source-auth:3"]');
+      expect(await panel.textContent()).toContain("Auth shard 3 (organizations)");
+      expect(await panel.textContent()).toContain("tables: auth:member");
+      // A shard that did not answer is its own panel's error; the others still render.
+      await page.locator('section[aria-labelledby="source-auth:1"]').getByText("Auth shard 1 did not answer in time").waitFor();
+      await page.getByRole("table", { name: "Targets of auth" }).getByText("org:down", { exact: true }).waitFor();
+      // The runtime knows `auth`, never `auth:3`: it routes the target to its home.
+      await t3.getByRole("button", { name: "Resync org:t3" }).click();
+      await page.getByRole("dialog").getByRole("button", { name: "Resync", exact: true }).click();
+      await page.getByText("Resync of org:t3 queued").waitFor();
+      expect(prod.posts.at(-1)).toEqual({ path: "replicas/resync", body: { shard: "org:t3", source: "auth" } });
+      expect(problems).toEqual([]);
+      await close();
+    } finally {
+      prod.authShards(false);
+    }
+  });
+
   it("storage cleanup: R2 orphans scanned page by page with totals, selected ones deleted after the typed confirmation; stuck uploads queued for GC", async () => {
     const { page, problems, close } = await open("#/p/chat/prod/storage");
     const before = prod.posts.length;
