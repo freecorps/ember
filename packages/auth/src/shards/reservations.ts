@@ -61,6 +61,14 @@ export interface DirectoryHost {
   /** Their retention, in the alarm's transaction with the directory's, and when it next has work (null: none). */
   prune?(now: number): void;
   nextPrune?(): number | null;
+  /**
+   * The pairs to send at once when a request ends, each with the last row to see acknowledged, given the queue's
+   * sequence ranges its own statements appended (#217 c5b1: the membership mirror's changes, `mirror.ts`), after its
+   * writes committed and the alarm is armed for them.
+   */
+  flushTargets?(own: ReadonlyArray<readonly [number, number]>): Map<number, number>;
+  /** Tests only (the `testShards` flag's `deadline`): a promise that ends a flush instead of its budget. */
+  flushDeadline?(): Promise<unknown> | undefined;
 }
 
 /** §4.2: a remote call has a 2 s deadline. §5.2 step 5: two retries with a new id, after 200 and 800 ms. */
@@ -82,9 +90,11 @@ const CHECK_PAGES = 8;
 const CHECK_HOMES = 8;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-function within<T>(p: Promise<T>, ms: number): Promise<T> {
+/** `p`, or a rejection after `ms` (or when a test's deadline, a promise, settles). */
+export function within<T>(p: Promise<T>, ms: number | Promise<unknown>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const t = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms)));
+  const late = () => new Error(typeof ms === "number" ? `no answer within ${ms} ms` : "no answer before the test's deadline");
+  const t = typeof ms === "number" ? new Promise<never>((_, reject) => (timer = setTimeout(() => reject(late()), ms))) : ms.then(() => Promise.reject(late()), () => Promise.reject(late()));
   return Promise.race([p, t]).finally(() => clearTimeout(timer));
 }
 /** A request id: 128 random bits, drawn in memory outside any transaction, never reused (§5.1). */
@@ -135,6 +145,13 @@ interface Scope {
   pending: Set<string>;
   /** The queue's sequence when the request began: a commit trigger's `release` moves it. */
   queued: number;
+  /**
+   * Whether its end flushes the mirror's pairs (#217 c5b1): a request's own scope all of them; one a write served for
+   * shard k opens, the pair to k only, within half the deadline (k is up, and a third home's 2 s would spend k's).
+   */
+  flush: boolean | number;
+  /** The queue's sequence ranges `(after, upTo]` its own statements appended (`own`): what its flush sends. */
+  own: Array<[number, number]>;
 }
 
 export type Directory = ReturnType<typeof createDirectory>;
@@ -213,7 +230,36 @@ export function createDirectory(h: DirectoryHost) {
     });
     const due = [nextQueueDue(sql), dirNextCheck(sql, now), h.nextPrune?.() ?? null].filter((x): x is number => x !== null);
     if (due.length) await h.arm(Math.min(...due));
+    // §6.4's send before the answer: outside any transaction, each pair bounded by the deadline; a pair that fails
+    // backs off and stays armed (the alarm sends it), and the request still answers.
+    if (s.flush === false || !s.own.length) return;
+    const t = h.flushTargets?.(s.own) ?? new Map<number, number>();
+    await (s.flush === true ? flush(t, DEADLINE_MS) : flush(new Map([...t].filter(([k]) => k === s.flush)), DEADLINE_MS / 2));
   }
+
+  /**
+   * §6.4's send before the answer: each pair, in batches, until its row `last` is acknowledged, a send fails (the pair
+   * backs off, the alarm sends it) or the deadline passes, all pairs at once; whatever happens, the request answers.
+   */
+  async function flush(targets: Map<number, number>, budget: number): Promise<void> {
+    // A test's deadline (`flushDeadline`), or the budget.
+    const gate = h.flushDeadline?.();
+    let over = false;
+    void gate?.then(() => (over = true), () => (over = true));
+    const until = gate ? Infinity : Date.now() + budget;
+    const head = (t: number) => Number(sql.exec(`SELECT MIN("seq") AS "s" FROM "${QUEUE_TABLE}" WHERE "target" = ?`, t).toArray()[0]?.s ?? Infinity);
+    await Promise.all(
+      [...targets].map(async ([t, last]) => {
+        for (let sent = -1, at = head(t); at <= last && at !== sent && !over && Date.now() < until; sent = at, at = head(t)) {
+          await drain([t], gate ?? until - Date.now()).catch((e) => console.warn(`ember: auth flush from shard ${self} failed: ${e instanceof Error ? e.message : String(e)}`));
+        }
+      }),
+    );
+  }
+
+  /** The queues' delivery pass (the alarm's, or a request's flush of `targets` within `deadline`: ms, or a test's gate). */
+  const drain = (targets?: readonly number[], deadline: number | Promise<unknown> = DEADLINE_MS) =>
+    drainQueues({ sql, tx: (fn) => h.tx(fn), now: h.now, send: (t, batch) => within(h.stub(t).deliver({ source: self, batch }), deadline), ...(targets ? { targets } : {}) });
 
   /** The holder's answer (local when this shard is the holder). */
   const ask = (home: number, m: { kind: string; key: string; r: string }): Promise<QueryAnswer> => {
@@ -226,10 +272,12 @@ export function createDirectory(h: DirectoryHost) {
     keys,
     /**
      * Runs `fn` (one request) in a reservation scope: the remote keys of `wanted` are reserved first, outside any
-     * transaction; when `fn` ends, by an answer or a throw, every grant no commit used is fenced and cancelled.
+     * transaction; when `fn` ends, by an answer or a throw, every grant no commit used is fenced and cancelled, and
+     * (`flush`: true in a request's own scope, the HTTP request or the API call; shard k's index for a write served for
+     * k, that pair only) the membership mirror's pairs it queued to are sent. Any other scope (an import) never flushes.
      */
-    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>): Promise<R> {
-      const s: Scope = { sent: new Map(), got: new Map(), disputes: [], pending: new Set(), queued: queueSeq() };
+    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>, flush: boolean | number = false): Promise<R> {
+      const s: Scope = { sent: new Map(), got: new Map(), disputes: [], pending: new Set(), queued: queueSeq(), flush, own: [] };
       try {
         // A few workers over the list: each reserve's deadline starts when it is sent, not when the request began. Every
         // worker is done before the request runs or ends: a failed one does not leave the others recording grants
@@ -257,11 +305,11 @@ export function createDirectory(h: DirectoryHost) {
      * Runs `fn` (one write, outside any transaction) with `wanted` reserved by this shard, the one that commits the row
      * (§4.2, RB3-3; #217 c3a): in the running request's scope, the keys it has not reserved yet (its end fences what no
      * commit used, as for the body's keys); with no request scope (a write another shard routed here), in a scope of its
-     * own (`inRequest`).
+     * own (`inRequest`; `flushTo`: a write served for that shard, its pair flushed).
      */
-    async withKeys<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>): Promise<R> {
+    async withKeys<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>, flushTo?: number): Promise<R> {
       const s = scope.getStore();
-      if (!s) return this.inRequest(wanted, fn);
+      if (!s) return this.inRequest(wanted, fn, flushTo ?? false);
       for (const w of wanted) {
         const k = kk(w.kind, w.key);
         if (s.got.has(k) || s.pending.has(k)) continue;
@@ -281,6 +329,24 @@ export function createDirectory(h: DirectoryHost) {
      * Runs `fn` in the running request's reservation scope, or in one of its own (#217 c3b): the grants a transaction's
      * needs reserve must outlive each need, up to the run that commits (a rollback for a re-run is not an abort, RB4).
      */
+    /**
+     * Runs one write statement of the adapter's: the queue rows its triggers append are the running request's own, for
+     * its flush (#217 c5b1). Synchronous, so no other request's row falls in the range. A transaction (a promise) that
+     * rolls back (a re-run's) drops the ranges recorded since it began: another request may reuse their numbers.
+     */
+    own<R>(fn: () => R): R {
+      const s = scope.getStore();
+      if (!s || s.flush === false) return fn();
+      const [n, before] = [s.own.length, queueSeq()];
+      let r: R;
+      try {
+        r = fn();
+      } finally {
+        const after = queueSeq();
+        if (after > before) s.own.push([before, after]);
+      }
+      return r instanceof Promise ? (r.catch((e: unknown) => ((s.own.length = n), Promise.reject(e))) as R) : r;
+    },
     scoped<R>(fn: () => Promise<R>): Promise<R> {
       return scope.getStore() ? fn() : this.inRequest([], fn);
     },
@@ -390,7 +456,7 @@ export function createDirectory(h: DirectoryHost) {
     },
     /** The alarm: the queues, D's check (§5.2 step 7), the daily audit (§5.3), the retention; re-armed for what is left. */
     async alarm(): Promise<void> {
-      let next = await drainQueues({ sql, tx: (fn) => h.tx(fn), now: h.now, send: (t, batch) => within(h.stub(t).deliver({ source: self, batch }), DEADLINE_MS) });
+      let next = await drain();
       const down = new Set<number>();
       const asked = new Set<string>();
       for (let page = 0; page < CHECK_PAGES; page++) {

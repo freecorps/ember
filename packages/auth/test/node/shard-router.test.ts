@@ -5,8 +5,8 @@
  *   each asserted to its shard, and `AuthNotRoutable` for each unlisted kind of clause;
  * - the adapter suite's disabled list at N = 2 (`adapter-suite-disabled.ts`), pinned;
  * - on two in-process Auth shards (`directory-harness.ts` with the router): an `IN` split, remote reads and writes,
- *   accept-invitation's deferred session write and its injected failure (`AuthPartialCommit`), the membership mirror's
- *   gap until c5b, hook locality (the profile sync on the user's home, once), RB3-3 (a remote write's key reserved by
+ *   accept-invitation's deferred session write and its injected failure (`AuthPartialCommit`), the membership mirror (#217 c5b1),
+ *   hook locality (the profile sync on the user's home, once), RB3-3 (a remote write's key reserved by
  *   the committing shard), and the seeded bugs each of those tests catches.
  */
 import { initGetDefaultFieldName, initGetFieldName } from "@better-auth/core/db/adapter";
@@ -373,17 +373,19 @@ describe("two Auth shards through the router", () => {
     expect(c.shards[1]!.store.peek(`SELECT "activeOrganizationId" FROM "session" WHERE "token" = ?`, invitee.token)).toEqual([{ activeOrganizationId: org.id }]);
   });
 
-  it("until c5b: an org homed on another shard is missing from the user's list, and O refuses the user's list", async () => {
+  it("c5b1 (the gap c3a-6 left): an org homed on another shard is listed on H once the accept answers, with no alarm run, and O's list of the user reads H's mirror", async () => {
     const c = await routerCluster();
     const { org, invitee, inv } = await orgAndInvitee(c, 0, 1, "gap");
     await c.call(0, "acceptInvitation", { body: { invitationId: inv.id }, headers: invitee.headers });
     const own = (await c.call(1, "createOrganization", { body: { name: "own", slug: "org-gap-own" }, headers: invitee.headers })) as { id: string };
-    // On H: member where userId is H's own rows, so the org on O (whose member row is on O) is missing.
+    // On H: the mirror holds the membership on O (the accept's flush delivered it) and the user's own org.
     const listed = (await c.call(1, "listOrganizations", { headers: invitee.headers })) as Array<{ id: string }>;
-    expect(listed.map((o) => o.id)).toEqual([own.id]);
-    expect(listed.map((o) => o.id)).not.toContain(org.id);
-    // On O: the user's mirror clause is refused (only H answers it until c5b).
-    await expect(c.call(0, "listOrganizations", { headers: invitee.headers })).rejects.toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("c5b") });
+    expect(listed.map((o) => o.id)).toEqual([org.id, own.id]);
+    // On O: the user's clause is read on H (one remote read there), the same list.
+    const before = c.log.length;
+    const fromO = (await c.call(0, "listOrganizations", { headers: invitee.headers })) as Array<{ id: string }>;
+    expect(fromO).toEqual(listed);
+    expect(c.log.slice(before).filter((l) => l.op === "remote" && String((l.arg.args as { modelKey?: string }).modelKey) === "member").map((l) => `${l.from}>${l.to}`)).toEqual(["0>1"]);
   });
 
   it("hook locality: the profile-sync journal row lands in the home's outbox exactly once, and nothing in the executing shard's (a seeded hook on every shard is caught)", async () => {

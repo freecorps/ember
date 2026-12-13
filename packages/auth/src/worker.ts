@@ -141,6 +141,7 @@ import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type Cons
 import { testShardsOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { createRefs, refsDDL, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
+import { createMirror, mirrorDDL, type Mirror } from "./shards/mirror.ts";
 import { APP_SYNC, appSyncHook, createAppSync, type AppSyncShard, type SyncRead } from "./shards/app-sync.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
@@ -709,14 +710,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
                 if (scope && typeof reset === "string" && (scope.reset === null || scope.reset === "1")) scope.reset = reset;
                 return answer;
               },
-              reserve: (wanted, fn) => this.#dir().withKeys(wanted, fn),
+              reserve: (wanted, fn, to) => this.#dir().withKeys(wanted, fn, to),
               // §6.2–§6.3 (#217 c5a1): the registration with a user's home, and this shard's references and copy.
               refAdd: (userId) => this.#ref().register(userId),
               refs: {
                 registered: (userId) => this.#ref().registered(userId),
                 registerHere: (userId) => this.#ref().registerHere(userId),
                 copied: (ids) => this.#ref().copied(ids),
+                referencing: (u) => this.#ref().referencing(u),
               },
+              // §6.4 (#217 c5b1): the membership mirror answers `member` and `teamMember where userId`.
+              mirror: { rows: (kind, userId) => this.#mir().rows(kind, userId), shown: (v) => this.#mir().shown(v) },
+              ...(layout.deadline ? { deadline: layout.deadline } : {}),
               reserved: (kind, key) => this.#dir().reserved(kind, key),
               scoped: (fn) => this.#dir().scoped(fn),
               // D-77: an account create hook (the app's, or one a plugin's `init` returns) could change the row written
@@ -763,6 +768,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // `#ref()` throws until the refs exist (they do before any request: both are built in this constructor), so a
           // delete can never skip its stamp: the adapter asks before it deletes, and the delete fails closed (Mira r4898984246).
           ...(placement ? { afterDelete: (t: string) => this.#ref().afterDelete(t) } : {}),
+          // §6.4 (#217 c5b1): the queue rows a request's own writes append, which its flush sends.
+          ...(placement ? { ownWrites: <R>(fn: () => R) => (this.#directory ? this.#directory.own(fn) : fn()) } : {}),
         }),
         password,
         ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env }) } : {}),
@@ -803,10 +810,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // The re-run (#217 c3b): a key a transaction writes without a grant is its need; no RPC inside a transaction.
           ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
           // §6.2 (#217 c5a1): the references' queue kinds and their retention.
-          apply: (msg) => this.#ref().apply(msg),
+          apply: (msg) => this.#ref().apply(msg) || (this.#mirror?.apply(msg) ?? false),
           prune: (now) => this.#ref().prune(now),
           nextPrune: () => this.#ref().nextPrune(),
+          // §6.4 (#217 c5b1): a request's membership changes reach their users' homes before it answers.
+          flushTargets: (own) => this.#mir().flushTargets(own),
+          // Tests only (the `testShards` flag's knob): the flush's deadline as a gate the test settles.
+          ...(layout.deadline ? { flushDeadline: () => layout.deadline!("flush") } : {}),
         });
+        this.#mirror = createMirror({ sql: ctx.storage.sql, options: this.options });
         this.#refs = createRefs({
           n: layout.n,
           self,
@@ -847,6 +859,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #ref(): Refs {
       if (!this.#refs) throw notRoutable("the organization tier's references exist only on Auth shards (#217 c5a1)");
       return this.#refs;
+    }
+
+    /** The membership mirror (§6.4, #217 c5b1): on an Auth shard only. */
+    #mirror: Mirror | null = null;
+    #mir(): Mirror {
+      if (!this.#mirror) throw notRoutable("the membership mirror exists only on Auth shards (#217 c5b1)");
+      return this.#mirror;
     }
 
     /** Moves the alarm to `at`, never later than one already set (the runtime's outbox shares it). */
@@ -1081,7 +1100,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const replica = replicate ? replicaJournalDDL(this.options) : replicaJournalDropDDL();
       // The directory (§5.1, #217 c2): its tables and commit triggers, on Auth shards only.
       if (this.#directory && typeof this.#shard === "number") {
-        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard)];
+        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard), ...mirrorDDL(this.options, this.#shard)];
         if (!triggersCurrent(storage.sql, dir)) storage.transactionSync(() => { for (const stmt of dir) storage.sql.exec(stmt); });
         await this.#armAt(Date.now());
       }
@@ -1545,7 +1564,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const route = path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") || "/" : null;
         const keys = await this.#bodyKeys(request, route);
         return this.#routed(
-          () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts)),
+          () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts), true),
           // A partial commit's answer keeps the reset the refresh path set (#217 c4b, review A m2: its writes committed).
           (f, r) => withReset(Response.json({ code: f.name, message: f.message }, { status: 500 }), r?.headers.get(RESET_HEADER)),
           // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
@@ -2212,7 +2231,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             headers: asHeaders(input.headers ?? []),
           });
         const path = (fn as { path?: unknown }).path;
-        const value = this.#directory ? await this.#directory.inRequest(typeof path === "string" ? bodyKeys(path, input.body, this.#usernameNormalization) : [], call) : await call();
+        const value = this.#directory ? await this.#directory.inRequest(typeof path === "string" ? bodyKeys(path, input.body, this.#usernameNormalization) : [], call, true) : await call();
         // Over RPC: plain data only (a Response, should an endpoint answer one, is read as JSON).
         return { ok: true, value: value instanceof Response ? await value.json().catch(() => null) : value };
       } catch (e) {

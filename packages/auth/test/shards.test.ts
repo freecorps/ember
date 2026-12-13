@@ -273,7 +273,7 @@ describe("DDL (§2.1, §18 c1 row)", () => {
     );
   };
 
-  it("the flag off gives today's DDL, the flag at N = 1 the same, and N > 1 adds exactly c2's directory, c5a1's and c5a2's references and c5c's profile-sync record", async () => {
+  it("the flag off gives today's DDL, the flag at N = 1 the same, and N > 1 adds exactly c2's directory, c5a1's and c5a2's references, c5c's profile-sync record and c5b1's membership mirror", async () => {
     // AUTH_NOSYNC: the same config with no profile sync, as the shards' (no user journal triggers).
     const today = await schemaOf("AUTH_NOSYNC", `ddl-${rnd()}`);
     expect(today.some((r) => r.name === "user" && r.type === "table")).toBe(true);
@@ -290,6 +290,9 @@ describe("DDL (§2.1, §18 c1 row)", () => {
     // meta row with its index and the user table's triggers, and the registrations in flight. c5c (§5.2): the record of
     // each user's last profile row per app shard (`_ember_auth_user_sev`) and its index.
     const refs = (r: Row) => /^_ember_auth_(refs|member_users|ref_|user_meta|user_sev)/.test(r.name) || r.name.endsWith("__ember_user_cascade");
+    // c5b1 (§6.4): the membership mirror's two tables and their indexes, and its triggers (insert, update, delete per
+    // row table, one per parent table, and the user's delete).
+    const mirror = (r: Row) => /^_ember_auth_(memberships|team_memberships|mirror_)/.test(r.name);
     const orgUser = ["member", "teamMember", "invitation", "ssoProvider"];
     const byName = (a: Row, b: Row) => `${a.type}\0${a.name}`.localeCompare(`${b.type}\0${b.name}`);
     const expected = off
@@ -304,7 +307,19 @@ describe("DDL (§2.1, §18 c1 row)", () => {
     expect(expected.filter((r) => orgUser.includes(r.tbl_name) && r.type === "table").length).toBeGreaterThan(0);
     for (const k of [0, 3]) {
       const shard = await schemaOf("AUTH_SHARDS", "auth", k);
-      expect(shard.filter((r) => !directory(r) && !refs(r)).sort(byName)).toEqual(expected);
+      expect(shard.filter((r) => !directory(r) && !refs(r) && !mirror(r)).sort(byName)).toEqual(expected);
+      expect(shard.filter(mirror).map((r) => `${r.type} ${r.name}`).sort()).toEqual(
+        [
+          "index _ember_auth_memberships_org",
+          "index _ember_auth_team_memberships_team",
+          "table _ember_auth_memberships",
+          "table _ember_auth_team_memberships",
+          "trigger _ember_auth_mirror_user_d",
+          ...["member", "teamMember"].flatMap((t) => ["d", "i", "p", "u"].map((x) => `trigger _ember_auth_mirror_${t}_${x}`)),
+        ].sort(),
+      );
+      // Each trigger that queues names this shard (a user homed here is written in place, never queued).
+      for (const t of ["member", "teamMember"]) expect(shard.find((r) => r.name === `_ember_auth_mirror_${t}_p`)!.sql, t).toContain(`cp."home" <> ${k} GROUP BY`);
       expect(shard.filter((r) => r.type === "table" && refs(r)).map((r) => r.name).sort()).toEqual(
         ["_ember_auth_member_users", "_ember_auth_ref_inflight", "_ember_auth_ref_pending", "_ember_auth_ref_tombs", "_ember_auth_ref_v", "_ember_auth_refs", "_ember_auth_user_meta", "_ember_auth_user_sev"],
       );

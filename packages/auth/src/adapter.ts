@@ -95,12 +95,16 @@ export type DOSqliteAdapterConfig = {
    * adapter the factory makes (so the factory's fallback joins go through it too), the joins `applyJoins` reads, and
    * each transaction Better Auth opens (its deferred writes are sent after the commit).
    */
-  router?: Pick<Router, "wrap" | "transaction">;
+  router?: Pick<Router, "wrap" | "transaction"> & Partial<Pick<Router, "joining">>;
   /**
    * A statement to run right after a delete from this physical table, in the delete's transaction (one is opened for a
    * delete outside Better Auth's): the Auth DO's stamp of a deleted user's meta tombstone at N > 1 (#217 c5a2, D-c18).
    */
   afterDelete?: (table: string) => { sql: string; params: SqlValue[] } | null;
+  /**
+   * Runs each write statement (the request's own queue rows, which its flush sends: the directory's `own`, #217 c5b1).
+   */
+  ownWrites?: <R>(fn: () => R) => R;
 };
 
 /**
@@ -131,6 +135,20 @@ function wholeTableReads(adapter: DBAdapter<BetterAuthOptions>, options: BetterA
   const findMany = adapter.findMany.bind(adapter);
   type FindMany = DBAdapter<BetterAuthOptions>["findMany"];
   adapter.findMany = ((args: Parameters<FindMany>[0]) => findMany(args.limit === undefined && names.has(args.model) ? { ...args, limit: ALL_ROWS } : args)) as FindMany;
+  return adapter;
+}
+
+/**
+ * At N > 1 (#217 c5b1): a read that asks for a join runs in the router's `joining` scope, so the factory's fallback join
+ * of a membership mirror read takes the organization or team rows the mirror holds, not one read of O per row (§6.4).
+ */
+export function joinedReads(adapter: DBAdapter<BetterAuthOptions>, joining: Router["joining"] | undefined): DBAdapter<BetterAuthOptions> {
+  if (!joining) return adapter;
+  // Every argument passed on as given (a later Better Auth's options among them).
+  type Read = (args: { join?: unknown }, ...rest: unknown[]) => Promise<unknown>;
+  const wrap = (f: Read): Read => (args, ...rest) => (args.join ? joining(() => f(args, ...rest)) : f(args, ...rest));
+  adapter.findMany = wrap(adapter.findMany.bind(adapter) as Read) as typeof adapter.findMany;
+  adapter.findOne = wrap(adapter.findOne.bind(adapter) as Read) as typeof adapter.findOne;
   return adapter;
 }
 
@@ -206,7 +224,19 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
     return adapter;
   };
 
-  const build = (exec: SqlExecutor, inTransaction: boolean): ((o: BetterAuthOptions) => DBAdapter<BetterAuthOptions>) => {
+  // `x` with each write statement run through `ownWrites`, each transaction and its executor too (one wrapper per executor).
+  const own = config.ownWrites;
+  const owned = new WeakMap<SqlExecutor, SqlExecutor>();
+  const mine = (x: SqlExecutor): SqlExecutor => {
+    const hit = own ? owned.get(x) : x;
+    if (hit || !own) return hit ?? x;
+    const w: SqlExecutor = { ...x, exec: (q, p, o) => (/^\s*select/i.test(q) ? x.exec(q, p, o) : own(() => x.exec(q, p, o))) };
+    if (x.transaction) w.transaction = (fn) => own(() => x.transaction!((tx) => fn(mine(tx))));
+    owned.set(x, w).set(w, w);
+    return w;
+  };
+  const build = (raw: SqlExecutor, inTransaction: boolean): ((o: BetterAuthOptions) => DBAdapter<BetterAuthOptions>) => {
+    const exec = mine(raw);
     const factory = createAdapterFactory({
       config: {
         adapterId: "do-sqlite",
@@ -536,7 +566,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
       },
     });
     return (o) => {
-      const adapter = wholeTableReads(factory(o), o);
+      const adapter = joinedReads(wholeTableReads(factory(o), o), config.router?.joining);
       const around = config.placement?.aroundCreate;
       if (!around) return adapter;
       const create = adapter.create.bind(adapter);

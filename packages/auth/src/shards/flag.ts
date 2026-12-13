@@ -36,6 +36,8 @@ export interface TestShards {
    * moves a snapshot's age past A itself instead of sleeping. Production's is `Date.now`.
    */
   refreshNow?: () => number;
+  /** Test knob (N > 1): a promise that ends a membership flush (§6.4) or a wait for D-96's lock; absent: their 2 s. */
+  deadline?: (of: "flush" | "lock") => Promise<unknown> | undefined;
 }
 
 export type RpcObserver = (shard: number, method: string) => void;
@@ -55,6 +57,7 @@ export interface ShardLayout {
   locationHint?: string;
   observeTransactions?: TransactionObserver;
   observeRpc?: RpcObserver;
+  deadline?: (of: "flush" | "lock") => Promise<unknown> | undefined;
 }
 
 /** The Worker refresh paths' test knobs (`RefreshPathOptions`' `waits` and `now`). */
@@ -72,10 +75,11 @@ export type RefreshKnobs = { waits?: { tierMs: number; coldMs: number; stuckMs?:
 export function testShardsOf(settings: object): { layout: ShardLayout | null; refreshKnobs: RefreshKnobs } {
   const f = (settings as { [TEST_SHARDS]?: unknown })[TEST_SHARDS];
   if (f === undefined) return { layout: null, refreshKnobs: {} };
-  const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits, refreshNow } = (f ?? {}) as Partial<TestShards>;
+  const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits, refreshNow, deadline } = (f ?? {}) as Partial<TestShards>;
   if (!isAuthShardCount(shards)) throw new Error(`auth: testShards.shards must be a power of two from 1 to 64 (got ${String(shards)})`);
   if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs) && (refreshWaits?.stuckMs === undefined || (Number.isSafeInteger(refreshWaits.stuckMs) && refreshWaits.stuckMs > 0)))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs, stuckMs? > 0 } in ms");
   if (refreshNow !== undefined && typeof refreshNow !== "function") throw new Error("auth: testShards.refreshNow must be a clock (() => ms)");
+  if (deadline !== undefined && typeof deadline !== "function") throw new Error("auth: testShards.deadline must be a function (() => Promise | undefined)");
   const refreshKnobs: RefreshKnobs = {
     ...(refreshWaits ? { waits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs, ...(refreshWaits.stuckMs !== undefined ? { stuckMs: refreshWaits.stuckMs } : {}) } } : {}),
     ...(refreshNow ? { now: refreshNow } : {}),
@@ -89,6 +93,7 @@ export function testShardsOf(settings: object): { layout: ShardLayout | null; re
     ...(locationHint ? { locationHint } : {}),
     ...(typeof observeTransactions === "function" ? { observeTransactions } : {}),
     ...(typeof observeRpc === "function" ? { observeRpc } : {}),
+    ...(deadline ? { deadline } : {}),
   };
   return { layout, refreshKnobs };
 }

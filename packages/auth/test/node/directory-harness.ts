@@ -29,6 +29,7 @@ import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
 import { createRefs, refsDDL, type Refs, type RefsRpc } from "../../src/shards/refs.ts";
+import { createMirror, mirrorDDL, type Mirror } from "../../src/shards/mirror.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
 import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router, type RouterHost } from "../../src/shards/router.ts";
@@ -163,6 +164,10 @@ export interface Shard {
   router: Router | null;
   /** The organization tier's references (§6.2–§6.3, #217 c5a1). */
   refs: Refs;
+  /** The membership mirror (§6.4, #217 c5b1). */
+  mirror: Mirror;
+  /** How many scope ends asked for the mirror's flush targets (#217 c5b1: only a request's own scope does). */
+  flushes: number;
 }
 
 /** Options of the adapter's router in a cluster (#217 c3a). */
@@ -184,6 +189,8 @@ export interface RouterOptions {
   writeFirst?: boolean;
   /** A seeded bug of the re-run (#217 c3b, `RouterHost.seeded`). */
   seeded?: RouterHost["seeded"];
+  /** Seeded (#217 c5b1's arming): a transaction outside any request runs in no reservation scope (no `scoped`). */
+  unscopedTx?: boolean;
   /** Seeded: the app's send callbacks are not deferred to the committing run (no `deferSends`). */
   eagerSends?: boolean;
   /**
@@ -211,6 +218,8 @@ export interface Cluster {
   fault: (c: Call) => Fault | undefined;
   /** Holds a call before its delivery until the promise it returns settles (an interleaving, no timing). */
   hold: (c: Call) => Promise<void> | undefined;
+  /** A test's deadline for the shards' bounded waits (a flush, D-96's lock): a promise; none, their 2 s. */
+  deadline?: (of: "flush" | "lock") => Promise<unknown> | undefined;
   /** Holds a call's answer after it ran at its target, before its sender gets it, until the promise settles (#217 c5a2). */
   after: (c: Call) => Promise<void> | undefined;
   /** Every call the transport saw, with its outcome. */
@@ -271,6 +280,12 @@ export async function cluster(
      * would before its constructor built them. `"throw"` is the worker's wiring (`#ref()`); `"skip"`, the seeded `?.`.
      */
     refsMissing?: "throw" | "skip";
+    /** No membership mirror (#217 c5b1): its tables, triggers and reads left out, as before it. */
+    noMirror?: boolean;
+    /** A seeded bug (#217 c5b1): a request's membership changes are not sent before it answers (the alarm sends them). */
+    noFlush?: boolean;
+    /** A seeded bug (#217 c5b1, m-B2): a membership write served for another shard does not flush the pair to it. */
+    noServedFlush?: boolean;
   } = {},
 ): Promise<Cluster> {
   const cfg = o.config ?? pluginsConfig();
@@ -298,11 +313,12 @@ export async function cluster(
         const headers = new Headers((input as { headers?: HeadersInit } | undefined)?.headers);
         return await routed(
           s,
-          () => s.dir.inRequest(typeof fn.path === "string" ? bodyKeys(fn.path, body) : [], () => fn(input)),
+          () => s.dir.inRequest(typeof fn.path === "string" ? bodyKeys(fn.path, body) : [], () => fn(input), true),
           (f) => {
             throw f;
           },
           apiKeyShardOf({ headers, body, n, apiKeyHeader: "x-api-key" }),
+          `api ${name}`,
         );
       } finally {
         step();
@@ -315,9 +331,10 @@ export async function cluster(
       try {
         return await routed(
           s,
-          () => s.dir.inRequest(bodyKeys(path, body), () => s.auth.handler(request)),
+          () => s.dir.inRequest(bodyKeys(path, body), () => s.auth.handler(request), true),
           (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
           apiKeyShardOf({ headers: request.headers, n, apiKeyHeader: "x-api-key" }),
+          `${request.method} ${new URL(request.url).pathname}`,
         );
       } finally {
         step();
@@ -356,9 +373,10 @@ export async function cluster(
     if (o.checkEveryStep !== false) c.invariants();
   };
   /** The DO's `#routed`: a failure the router recorded answers `answer(failure)`, whatever Better Auth made of it. */
-  const routed = async <R>(s: Shard, fn: () => Promise<R>, answer: (f: Error) => R, apiKeyShard: number | undefined): Promise<R> => {
+  const routed = async <R>(s: Shard, fn: () => Promise<R>, answer: (f: Error) => R, apiKeyShard: number | undefined, flow: string): Promise<R> => {
     if (!s.router) return fn();
-    const out = await s.router.inRequest(fn, { apiKeyShard });
+    // The flow as `worker.ts` names it (`POST /api/auth/...`, `api <endpoint>`): the router decides on some (§6.4).
+    const out = await s.router.inRequest(fn, { apiKeyShard, flow });
     if (out.failure) return answer(out.failure);
     if ("error" in out) throw out.error;
     return out.value;
@@ -424,6 +442,7 @@ export async function cluster(
       try {
         if (f === "loss") throw new Error("lost in the network");
         if (typeof f === "object") await sleep(f.delay);
+        await c.hold(call);
         const r = await deliver();
         if (f === "duplicate") await deliver().catch(() => undefined);
         if (f === "lose-answer") throw new Error("the answer was lost");
@@ -438,8 +457,9 @@ export async function cluster(
 
   let probes = 0;
   /** The router the adapter runs its transactions through, each one re-run once (`forceRerun`). */
-  const forcing = (self: number, router: Router, force: boolean): Pick<Router, "wrap" | "transaction"> => ({
+  const forcing = (self: number, router: Router, force: boolean): Pick<Router, "wrap" | "transaction" | "joining"> => ({
     wrap: router.wrap,
+    joining: router.joining,
     transaction: (go) => {
       const rec: TxRecord = { shard: self, runs: 0 };
       c.transactions.push(rec);
@@ -462,6 +482,7 @@ export async function cluster(
     let pin: Router["pin"] | undefined;
     let registerOf: Router["refAdd"] | undefined;
     let refs: Refs | undefined;
+    let mirror: Mirror | undefined;
     let writeFirst: () => boolean = () => false;
     const placement = createPlacement({
       n,
@@ -479,15 +500,17 @@ export async function cluster(
           sql: store.sql,
           keys: () => dir!.keys,
           remote: (to, m) => viaRemote(self, to, m),
-          reserve: ro.reserve ? (w, fn) => ro.reserve!(dir!)(w, fn) : (w, fn) => dir!.withKeys(w, fn),
+          reserve: ro.reserve ? (w, fn) => ro.reserve!(dir!)(w, fn) : (w, fn, to) => dir!.withKeys(w, fn, o.noServedFlush ? undefined : to),
+          deadline: (of) => c.deadline?.(of),
           reserved: (kind, key) => dir!.reserved(kind, key),
-          scoped: (fn) => dir!.scoped(fn),
+          ...(ro.unscopedTx ? {} : { scoped: <R>(fn: () => Promise<R>) => dir!.scoped(fn) }),
           ...(ro.classify ? { classify: ro.classify } : {}),
           refAdd: async (userId: string) => {
             await ro.refAdd?.(self, userId);
             await refs!.register(userId);
           },
-          refs: { registered: (u) => refs!.registered(u), registerHere: (u) => refs!.registerHere(u), copied: (ids) => refs!.copied(ids) },
+          refs: { registered: (u) => refs!.registered(u), registerHere: (u) => refs!.registerHere(u), copied: (ids) => refs!.copied(ids), referencing: (u) => refs!.referencing(u) },
+          ...(o.noMirror ? {} : { mirror: { rows: (kind: "m" | "t", u: string) => mirror!.rows(kind, u), shown: (v: unknown) => mirror!.shown(v) } }),
           // D-77: off when asked, else from the hooks, the plugins' included, as the Auth DO decides (`worker.ts`).
           writeFirst: ro.writeFirst === false ? false : () => writeFirst(),
           ...(ro.seeded ? { seeded: ro.seeded } : {}),
@@ -511,6 +534,7 @@ export async function cluster(
       database: doSqliteAdapter(store.executor, {
         placement,
         directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) },
+        ownWrites: (fn) => (dir ? dir.own(fn) : fn()),
         ...(router ? { router: ro?.forceRerun || ro?.countRuns ? forcing(self, router, !!ro.forceRerun) : router } : {}),
         // As `worker.ts`: the refs are asked for, never optional (a missing one fails the delete closed).
         ...(o.noStamp
@@ -528,7 +552,7 @@ export async function cluster(
       ...(sync ? { onUserChange: ro?.hooksEverywhere ? (event, user) => sync(self, event, user) : homeUsersOnly(n, self, (event, user) => sync(self, event, user)) } : {}),
     });
     const specs = tableSpecs(options);
-    const shard = { self, store, alarmAt: null, router } as Shard;
+    const shard = { self, store, alarmAt: null, router, flushes: 0 } as Shard;
     dir = createDirectory({
       n,
       self,
@@ -543,15 +567,18 @@ export async function cluster(
       },
       genericDuplicates: false,
       ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
-      apply: (msg) => refs!.apply(msg),
+      apply: (msg) => refs!.apply(msg) || mirror!.apply(msg),
       prune: (now) => refs!.prune(now),
       nextPrune: () => refs!.nextPrune(),
+      ...(o.noFlush ? {} : { flushTargets: (own: ReadonlyArray<readonly [number, number]>) => (shard.flushes++, mirror!.flushTargets(own)) }),
+      flushDeadline: () => c.deadline?.("flush"),
     });
     refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs });
+    mirror = createMirror({ sql: store.sql, options });
     if (!prior) {
       migrate(store.sql, options, o.withReferences === false ? { withReferences: false } : { shards: true });
       store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
-      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self)].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
+      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self), ...(o.noMirror ? [] : mirrorDDL(options, self))].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
       // With a profile-sync hook: the user journal's triggers, as the Auth DO's boot installs them.
       if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
     }
@@ -560,7 +587,7 @@ export async function cluster(
     if (router && !ro?.eagerSends) deferSends(options);
     if (router) writeFirst = watchAccountCreateHooks(options);
     auth = betterAuth(options);
-    return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir, refs: refs! });
+    return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir, refs: refs!, mirror: mirror! });
   }
 
   for (let i = 0; i < n; i++) c.shards.push(await build(i));

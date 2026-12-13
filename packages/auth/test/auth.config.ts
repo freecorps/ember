@@ -6,6 +6,8 @@ import { defineAuth } from "../src/index.ts";
 export type Mail = { kind: "verify" | "reset" | "invite" | "magic-link" | "otp"; email: string; token: string; url?: string };
 /** Captured "sender" (same isolate as the tests). */
 export const mailbox: Mail[] = [];
+/** The organization plugin's `organizationLimit` here and on the test's Auth shards, while a test sets it (D-96's tests). */
+export const ORG_LIMIT: { n?: number } = {};
 export const takeMail = (kind: Mail["kind"], email: string) => {
   const i = mailbox.findLastIndex((m) => m.kind === kind && m.email === email);
   if (i < 0) throw new Error(`no ${kind} mail for ${email}`);
@@ -56,6 +58,10 @@ const config = defineAuth((env) => ({
     organization({
       async sendInvitationEmail(data) {
         mailbox.push({ kind: "invite", email: data.email, token: data.id });
+      },
+      // Read per request (Better Auth keeps these options as given).
+      get organizationLimit() {
+        return ORG_LIMIT.n;
       },
     }),
     twoFactor(),
