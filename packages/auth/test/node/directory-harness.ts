@@ -588,10 +588,13 @@ export async function cluster(
       if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
     }
     if (o.rep) {
-      // As the Auth DO's boot: the refs' triggers for the current columns, then the version (D-94's backfill), armed.
+      // As the Auth DO's boot: the refs' triggers for the current columns, then the version (D-94's backfill). The DO
+      // also arms its alarm at every boot; here the alarm is armed only at what is due (`nextPrune`, which holds the
+      // backfill's cursor), so a test running due alarms sees a backfill that a change failed to arm.
       if (prior) await store.tx(() => { for (const stmt of refsDDL(specs, self, o.rep!.columns)) store.sql.exec(stmt); });
       await store.tx(() => refs!.repVersion(o.rep!.version));
-      shard.alarmAt = c.now(self);
+      const due = refs.nextPrune();
+      if (due !== null) shard.alarmAt = Math.min(shard.alarmAt ?? due, due);
     }
     if (!c.keys.length) c.keys = keySpecsOf(specs);
     // RC17: the send callbacks wrapped before `betterAuth()` reads the options, as the Auth DO does (`worker.ts`).

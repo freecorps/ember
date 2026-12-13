@@ -17,7 +17,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { selfFetch } from "@freecorps/ember-example-testing";
 import { fromInternet } from "@freecorps/ember-example-testing/edge";
-import type { AuthReplicationStatus } from "@freecorps/ember-runtime";
+import { requestSnapshot, type AuthReplicationStatus } from "@freecorps/ember-runtime";
 import { describe, expect, it } from "vitest";
 import { importPlaceKey, shardOf } from "../../../packages/auth/src/routing.ts";
 import { REPLICAS_DEADLINE, SHARDS_PLACE_KEY, SHARDS_RPCS, shardsAuth } from "./worker.ts";
@@ -77,12 +77,34 @@ async function world(sharded: boolean, at: { owner: number; member: number } = {
   return { owner, member, org: org.id };
 }
 
-/** Runs the alarm handler of every Auth shard (or `only`) until each journal is converted and each target delivered. */
+/**
+ * What an Auth shard still has to deliver, read from its tables: the directory's queue (a userRow on its way to O), the
+ * replica journal not yet converted, and per outbox target the changes not acknowledged, a snapshot owed or a parked row.
+ */
+async function backlog(s: AuthShard): Promise<number> {
+  const rows = await runInDurableObject(s, (_i, st) => {
+    const count = (table: string) => {
+      try {
+        return Number(st.storage.sql.exec(`SELECT COUNT(*) AS "n" FROM "${table}"`).one().n);
+      } catch (e) {
+        if (/no such table/.test(String(e))) return 0; // the N = 1 Auth has no directory queue
+        throw e;
+      }
+    };
+    return count("_ember_auth_queue") + count("_ember_replica_journal");
+  });
+  return rows + (await s.replicaStatus()).targets.reduce((a, t) => a + t.pending + t.snapshot + t.dead, 0);
+}
+
+/**
+ * Runs the alarm handler of every Auth shard (or `only`), awaited one after the other, until no shard has a backlog
+ * (`backlog`): a condition read from table state once every handler has returned, so a delivery still on its way
+ * keeps its row and another round runs. Bounded (50 rounds, a throw); no timer, no clock, no alarm state (#372).
+ */
 async function settle(shards: AuthShard[] = Array.from({ length: N }, (_, k) => authAt(k))) {
   for (let round = 0; round < 50; round++) {
     for (const s of shards) await runInDurableObject(s, (i) => (i as unknown as { alarm(): Promise<void> }).alarm());
-    const all = await Promise.all(shards.map((s) => s.replicaStatus()));
-    if (all.every((s) => s.journal === 0 && s.targets.every((t) => t.pending === 0 && t.snapshot === 0 && t.dead === 0))) return;
+    if ((await Promise.all(shards.map(backlog))).every((n) => n === 0)) return;
   }
   throw new Error("replication did not settle in 50 rounds");
 }
@@ -137,6 +159,15 @@ describe("the replica family at N = 4 (#217 c5b2)", () => {
     expect(await authAt(0).replicaResync(`org:${w.org}`)).toEqual({ ok: false, error: `org:${w.org} is homed on Auth shard 3, not 0: only its home snapshots it (D-95)` });
     await settle();
     expect((await sql(w.org, `SELECT "userId" FROM "auth:member"`)).length).toBe(members);
+    // The reader's own guard, the one every automatic path meets (bootstrap, a gap, a parked batch, the journal's
+    // `resync`): a snapshot of org:X asked of shard 0's outbox and served by its alarm fails there; the rows stay.
+    const guarded = `org:${w.org} is homed on Auth shard 3, not 0: only its home snapshots it (D-95)`;
+    await runInDurableObject(authAt(0), (_i, st) => requestSnapshot(st.storage.sql, `org:${w.org}`));
+    await runInDurableObject(authAt(0), (i) => (i as unknown as { alarm(): Promise<void> }).alarm());
+    expect((await authAt(0).replicaStatus()).targets.find((t) => t.target === `org:${w.org}`)).toMatchObject({ snapshot: 1, attempts: 1, last_error: guarded });
+    expect((await sql(w.org, `SELECT "userId" FROM "auth:member"`)).length).toBe(members);
+    // Cleared, so the next `settle` finds no backlog on shard 0.
+    await runInDurableObject(authAt(0), (_i, st) => void st.storage.sql.exec(`DELETE FROM "_ember_replication_targets" WHERE "target" = ?`, `org:${w.org}`));
 
     const family = shardsAuth.appSync!.replicas!;
     SHARDS_RPCS.length = 0;

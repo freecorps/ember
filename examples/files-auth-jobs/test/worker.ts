@@ -61,7 +61,7 @@ export const ShardsAuth = outbox.wrap(shardsAuth.Auth);
 
 /** Alarm runs of each Auth object (by `id.toString()`), counted around the outbox's handler (profile-sync-off.test.ts). */
 export const authAlarms = new Map<string, number>();
-for (const C of [Auth, LazyAuth]) {
+for (const C of [Auth, LazyAuth, ShardsAuth]) {
   const proto = C.prototype as unknown as { alarm(): Promise<void> };
   const alarm = proto.alarm;
   proto.alarm = async function (this: { ctx: DurableObjectState }) {
