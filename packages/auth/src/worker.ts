@@ -9,7 +9,7 @@
  *   export default createEmberWorker({ ..., auth });   // auth.verify(token)
  *   // and in fetch: (await auth.fetch(request, env)) ?? <ember routes>
  */
-import { OWN_ALARM } from "./own-alarm.ts";
+import { AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
@@ -144,7 +144,7 @@ import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { ownsVerification } from "./shards/probe.ts";
 import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type ConsumeRpcAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
 import { checkBootRecord, shardsChanged, type ShardsBootRecord } from "./shards/boot.ts";
-import { placeKeyIn, testShardsOf, withShardsOption, type RouteTrace } from "./shards/flag.ts";
+import { deployedMismatch, placeKeyIn, testShardsOf, withShardsOption, type RouteTrace } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { authReplicaSpec } from "./codegen.ts";
 import { createRefs, REF_TABLES, refsDDL, repSpecOf, type RefAddAnswer, type RefAddMsg, type Refs, type RepState } from "./shards/refs.ts";
@@ -552,7 +552,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
   // Auth shards (#217 c1, c6d): `ember.shards` > 1 (or the internal `testShards` flag's N > 1); null otherwise, and then
   // every stub, option and hook below is exactly today's. The flag's refresh knobs apply at every N (tests only).
-  const { layout, refreshKnobs } = withShardsOption(testShardsOf(settings), staticSettings);
+  const { layout, refreshKnobs } = withShardsOption(testShardsOf(settings), (config as { ember?: { shards?: number; locationHint?: string } }).ember);
   const at = (shard: number): AuthShardAt | undefined =>
     layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}), ...(layout.observeRpc ? { observe: (m: string) => layout.observeRpc!(shard, m) } : {}) } : undefined;
   const stubOf = (env: AuthEnv, shard = 0): AuthRpc => authStub<AuthRpc>(env, bindingName, instance, at(shard));
@@ -666,9 +666,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #directory: Directory | null = null;
     /** The adapter's router (§4.1, #217 c3a): on an Auth shard only; null at N = 1. */
     #adapterRouter: Router | null = null;
-    /** The boot record (§11.1, #217 c6d), and why this object serves nothing (`halt`: its boot stopped before `migrate()`). */
+    /** The boot record (§11.1, #217 c6d), and why this object serves nothing (its boot stopped before `migrate()`). */
     #bootRecord: ShardsBootRecord | null = null;
-    #stop: { why: string; halt: boolean } | null = null;
+    #stop: { why: string } | null = null;
 
     // #217 c6d: once the boot refused (`AuthShardsChanged`), every method serves nothing but the status, and the alarm
     // does nothing (no retry).
@@ -1054,6 +1054,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.#directory !== null;
     }
 
+    /** Why this shard serves nothing (§11.1, #217 c6d), or null: the runtime's outbox wrap refuses its own calls too. */
+    [AUTH_STOPPED](): string | null {
+      return this.#stop?.why ?? null;
+    }
+
     /** The runtime's profile sync at N > 1 (#217 c5c): this shard's consistent read; undefined at N = 1. Not an RPC. */
     [APP_SYNC](): AppSyncShard | undefined {
       return this.#appSync ?? undefined;
@@ -1103,11 +1108,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
       // §11.1 (#217 c6d): N, the index and K_place are sticky; read (and written at a shard's first boot) before anything else.
-      const b = await checkBootRecord(this.ctx.storage.sql, { n: layout?.n ?? 1, k: this.#shard, placeKey: () => placeKeyIn(layout!, getEnv()) });
+      // `placeKey` is read only at N > 1 (`checkBootRecord`), so `layout` is set where it runs.
+      const b = await checkBootRecord(this.ctx.storage.sql, { n: layout?.n ?? 1, k: this.#shard, placeKey: () => placeKeyIn(layout!, getEnv()), deployed: deployedMismatch(layout, getEnv()) });
       this.#bootRecord = b.record;
-      this.#stop = b.refused === null ? null : { why: b.refused, halt: b.halt };
-      if (this.#stop) console.error(`ember: auth ${shardsChanged(this.#stop.why).message}`);
-      if (b.halt) return;
+      this.#stop = b.refused === null ? null : { why: b.refused };
+      if (this.#stop) return console.error(`ember: auth ${shardsChanged(this.#stop.why).message}`);
       this.#refresh = refreshSettingsOf(settings, config, this.options);
       this.#body = this.#refresh?.getSession ? { hidden: new Set(outputSchemaOf(this.options)[2]) } : null;
       // Q12 against Better Auth's resolved options (a plugin's `init`): decided in #358's one read (`#tokenServed`),
@@ -1500,7 +1505,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * shard (N > 1) an `AuthShardStatus`: the key status and this shard's own lines (§9, #217 c6).
      */
     async authStatus(): Promise<AuthKeyStatus> {
-      if (this.#stop?.halt) throw shardsChanged(this.#stop.why);
+      // A refused shard (§11.1) answers why, and its record's N and fingerprint, nothing else (its boot read nothing more).
+      if (this.#stop) {
+        if (typeof this.#shard !== "number") throw shardsChanged(this.#stop.why);
+        const r = this.#bootRecord;
+        return { grantKey: "unreadable", wrappedUnder: null, shard: this.#shard, shardsChanged: this.#stop.why, ...(r ? { placeKeyFp: r.fp, bootShards: r.n } : {}) } as AuthKeyStatus;
+      }
       const status = await this.#keyStatus();
       if (typeof this.#shard !== "number") return status;
       const sql = this.ctx.storage.sql;
@@ -1523,8 +1533,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(this.#refresh && this.#serving ? { feedPages: this.#feedPages() } : {}),
         sensitiveRate: this.#sensitive.rate(now),
         authBusy: this.#busy,
-        ...(this.#bootRecord ? { placeKeyFp: this.#bootRecord.fp } : {}),
-        ...(this.#stop ? { shardsChanged: this.#stop.why } : {}),
+        ...(this.#bootRecord ? { placeKeyFp: this.#bootRecord.fp, bootShards: this.#bootRecord.n } : {}),
       };
       return shard;
     }

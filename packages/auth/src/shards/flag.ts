@@ -78,6 +78,8 @@ export interface ShardLayout {
   n: number;
   placeKey?: string;
   locationHint?: string;
+  /** From `ember.shards` only: the deploy's record (`EMBER_AUTH_SHARDS`, `"<n>"` or `"<n>@<hint>"`) this Worker must carry. */
+  record?: string;
   observeTransactions?: TransactionObserver;
   observeRpc?: RpcObserver;
   deadline?: (of: AuthDeadline) => Promise<unknown> | undefined;
@@ -134,18 +136,37 @@ export const refreshKnobsOf = (settings: object): RefreshKnobs => testShardsOf(s
 
 /**
  * The layout with `ember.shards` (#217 c6d): the flag's when it sets N > 1, else N and the hint of `option` (the config's
- * `ember`, or the build's static settings), with no test knob. Throws when the flag and the option disagree on N.
+ * `ember`, or the build's static settings), with no test knob, and the deploy's record it needs (`record`). Throws when
+ * the flag and an explicit option disagree on N or on the hint.
  */
 export function withShardsOption(t: { layout: ShardLayout | null; refreshKnobs: RefreshKnobs }, option: { shards?: number; locationHint?: string } | null | undefined): { layout: ShardLayout | null; refreshKnobs: RefreshKnobs } {
   const n = option?.shards ?? 1;
   if (!isAuthShardCount(n)) throw new Error(`auth: ember.shards must be a power of two from 1 to 64 (got ${String(n)})`);
-  if (t.layout && n !== 1 && n !== t.layout.n) throw new Error(`auth: testShards.shards (${t.layout.n}) and ember.shards (${n}) disagree`);
+  if (t.layout && ((option?.shards !== undefined && n !== t.layout.n) || (option?.locationHint !== undefined && option.locationHint !== t.layout.locationHint))) {
+    throw new Error(`auth: testShards (${t.layout.n}${t.layout.locationHint ? ` ${t.layout.locationHint}` : ""}) and ember.shards (${n}${option?.locationHint ? ` ${option.locationHint}` : ""}) disagree`);
+  }
   if (t.layout || n === 1) return t;
-  return { ...t, layout: { n, ...(option?.locationHint ? { locationHint: option.locationHint } : {}) } };
+  return { ...t, layout: { n, ...(option?.locationHint ? { locationHint: option.locationHint } : {}), record: shardsRecord(n, option?.locationHint) } };
+}
+
+/** The deploy's record of `ember.shards` (the `EMBER_AUTH_SHARDS` var `ember deploy` writes): `"<n>"` or `"<n>@<hint>"`. */
+export const shardsRecord = (n: number, hint?: string): string => `${n}${hint ? `@${hint}` : ""}`;
+
+/**
+ * Why this Worker may not run `layout` (null: it may). B-1 on #420: N is sticky only when every deploy goes through
+ * `ember deploy`'s check, which writes `EMBER_AUTH_SHARDS`; a Worker deployed otherwise (an older CLI, wrangler) does
+ * not carry the build's record, and serves nothing at N > 1.
+ */
+export function deployedMismatch(layout: ShardLayout | null, env: Record<string, unknown>): string | null {
+  if (layout?.record === undefined || env.EMBER_AUTH_SHARDS === layout.record) return null;
+  const got = env.EMBER_AUTH_SHARDS;
+  return `this Worker runs ember.shards ${layout.record}, but its EMBER_AUTH_SHARDS ${typeof got === "string" ? `is ${got}` : "is not set"}: deploy it with \`ember deploy\`, which records ember.shards and refuses to change it (see #332)`;
 }
 
 /** `K_place` (§2.2): the flag's, else the `EMBER_AUTH_PLACE_KEY` secret. Never logged, never in an error. */
 export function placeKeyIn(layout: ShardLayout, env: Record<string, unknown>): string {
+  const skew = deployedMismatch(layout, env);
+  if (skew !== null) throw new Error(`AuthShardsChanged: ${skew}`);
   const k = layout.placeKey ?? env.EMBER_AUTH_PLACE_KEY;
   if (typeof k !== "string" || !k) throw new Error("auth: ember.shards > 1 needs the EMBER_AUTH_PLACE_KEY secret, which this Worker does not have (ember auth shards restore-place-key sets it again)");
   return k;

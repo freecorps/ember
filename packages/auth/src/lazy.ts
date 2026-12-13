@@ -40,7 +40,7 @@ import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } fr
 import type { RefreshPath, ShardedRefresh, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
-import { OWN_ALARM } from "./own-alarm.ts";
+import { AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./shards/app-sync.ts";
 import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
@@ -181,7 +181,7 @@ export function emberAuthLazy(
       const auth = m.emberAuth(c.default as Parameters<typeof m.emberAuth>[0], rest);
       // §2.1 (#217 c6d): the Worker routed with the build's N; a config that resolves to another N or hint serves nothing.
       const [got, want] = [auth.staticSettings, known ?? null];
-      if ((got.shards ?? 1) !== (want?.shards ?? 1) || got.locationHint !== want?.locationHint) {
+      if ((got.shards ?? 1) !== (want?.shards ?? 1) || (got.locationHint ?? null) !== (want?.locationHint ?? null)) {
         throw new Error(`auth: ember.shards resolved to ${got.shards ?? 1}${got.locationHint ? ` (${got.locationHint})` : ""} at runtime, but the build embedded ${want?.shards ?? 1}${want?.locationHint ? ` (${want.locationHint})` : ""}: set ember.shards in defineAuth({ ... })'s object form, not from the env, and redeploy`);
       }
       isLoaded = true;
@@ -399,6 +399,10 @@ export function emberAuthLazy(
     /** The full class's (the directory's, #217 c2: nothing at N = 1), with the running alarm the outbox wrap passes. */
     [OWN_ALARM](): boolean {
       return this.inner[OWN_ALARM]?.() === true;
+    }
+    /** The full class's refusal (#217 c6d), for the outbox wrap; null before the full class is built. */
+    [AUTH_STOPPED](): string | null {
+      return (this.#inner as { [AUTH_STOPPED]?(): string | null } | null)?.[AUTH_STOPPED]?.() ?? null;
     }
     /**
      * The full class's consistent read (#217 c5c), for the outbox wrap's profile sync at N > 1; undefined at N = 1, and

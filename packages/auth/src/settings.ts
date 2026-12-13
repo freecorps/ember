@@ -305,6 +305,8 @@ export function staticSettingsOfResolved(config: {
   // Auth's substring test); a value Better Auth cannot read (null here) turns the refresh off (`refreshStaticOf`).
   const d = disabledPathsOf(config.disabledPaths);
   const disabledPaths = d === null || typeof d === "string" ? d : [...new Set(d)].sort();
+  const shards = config.ember?.shards ?? 1;
+  const hint = config.ember?.locationHint;
   return {
     basePath: config.basePath ?? DEFAULT_BASE_PATH,
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
@@ -318,7 +320,7 @@ export function staticSettingsOfResolved(config: {
     },
     ...(refresh ? { refresh } : {}),
     ...(disabledPaths === null || disabledPaths.length ? { disabledPaths } : {}),
-    ...((config.ember?.shards ?? 1) > 1 ? { shards: config.ember!.shards!, ...(config.ember!.locationHint ? { locationHint: config.ember!.locationHint } : {}) } : {}),
+    ...(shards > 1 ? { shards, ...(hint ? { locationHint: hint } : {}) } : {}),
   };
 }
 

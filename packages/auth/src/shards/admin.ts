@@ -80,16 +80,18 @@ export interface AuthShardStatus extends AuthKeyStatus {
   /** With profile sync (the runtime's outbox): rows waiting to leave, and the app shards this shard sends to. */
   syncOutboxDepth?: number;
   syncTargets?: { shards: string[]; truncated: boolean };
-  /** #217 c6d (§11.1): the fingerprint of the `EMBER_AUTH_PLACE_KEY` this shard first booted with (never the key). */
+  /** #217 c6d (§11.1): the N and the fingerprint of the `EMBER_AUTH_PLACE_KEY` this shard first booted with (never the key). */
+  bootShards?: number;
   placeKeyFp?: string;
-  /** Why this shard serves nothing (`AuthShardsChanged`): its key is missing or not the one of its boot record. */
+  /** Why this shard serves nothing (`AuthShardsChanged`); `mergeStatus` lists such a shard in `missingShards`. */
   shardsChanged?: string;
 }
 
 /** The status hook's answer at N > 1: the whole tier's key fields, each shard's, and the shards that did not answer. */
 export type ShardedAuthStatus = AuthKeyStatus & {
   shards: AuthShardStatus[];
-  missingShards?: Array<{ shard: number; error: string }>;
+  /** A shard that serves nothing (`AuthShardsChanged`, #217 c6d) is missing too, with its boot record's N and fingerprint. */
+  missingShards?: Array<{ shard: number; error: string; bootShards?: number; placeKeyFp?: string }>;
   /** #217 c6c (B-1 on #419): the serving isolate's static set's fingerprint (`staticFingerprint`), null without one. */
   staticJwks?: string | null;
   /** Where that set comes from (C-2 on #419): the `jwks` option in code, `EMBER_AUTH_JWKS`, or none. */
@@ -112,15 +114,19 @@ const grantKeyOf = (g: unknown): AuthKeyStatus["grantKey"] => (typeof g === "str
  */
 export function mergeStatus(answers: ShardAnswer<AuthShardStatus>[]): ShardedAuthStatus {
   const shards: AuthShardStatus[] = [];
-  const missing: Array<{ shard: number; error: string }> = [];
+  const missing: NonNullable<ShardedAuthStatus["missingShards"]> = [];
   for (const a of answers) {
     if (!a.ok) missing.push({ shard: a.shard, error: a.error });
     else if (a.value.shard !== a.shard) {
       const got = typeof a.value.shard === "number" ? `AuthMisrouted: Auth shard ${a.shard} answered as shard ${a.value.shard}` : `Auth shard ${a.shard} answered without its shard lines (an older @freecorps/ember-auth)`;
       missing.push({ shard: a.shard, error: got });
+    } else if (typeof a.value.shardsChanged === "string") {
+      const { bootShards, placeKeyFp } = a.value;
+      missing.push({ shard: a.shard, error: `AuthShardsChanged: ${a.value.shardsChanged}`, ...(bootShards === undefined ? {} : { bootShards }), ...(placeKeyFp === undefined ? {} : { placeKeyFp }) });
     } else shards.push({ ...a.value, grantKey: grantKeyOf(a.value.grantKey), wrappedUnder: typeof a.value.wrappedUnder === "number" ? a.value.wrappedUnder : null });
   }
-  if (!shards.length) throw Object.assign(new Error(`AuthRemoteUnavailable: no Auth shard answered (${missing.map((m) => `${m.shard}: ${m.error}`).join("; ")})`), { code: "AuthRemoteUnavailable" });
+  // A shard that serves nothing still answered (its line is in `missing`): the tier's status says why (#217 c6d).
+  if (!shards.length && !missing.some((m) => m.error.startsWith("AuthShardsChanged: "))) throw Object.assign(new Error(`AuthRemoteUnavailable: no Auth shard answered (${missing.map((m) => `${m.shard}: ${m.error}`).join("; ")})`), { code: "AuthRemoteUnavailable" });
   const gens = shards.map((s) => s.wrappedUnder);
   const has = <K extends keyof AuthShardStatus>(k: K) => shards.filter((s) => s[k] !== undefined);
   const cvs = has("claimsVersion").map((s) => s.claimsVersion!);
@@ -129,7 +135,7 @@ export function mergeStatus(answers: ShardAnswer<AuthShardStatus>[]): ShardedAut
   const rate = (s: AuthShardStatus) => s.reconfirmRate ?? 0;
   const whole = missing.length === 0;
   return {
-    grantKey: shards.reduce<AuthKeyStatus["grantKey"]>((w, s) => (GRANT_RANK[s.grantKey] > GRANT_RANK[w] ? s.grantKey : w), "ok"),
+    grantKey: shards.length ? shards.reduce<AuthKeyStatus["grantKey"]>((w, s) => (GRANT_RANK[s.grantKey] > GRANT_RANK[w] ? s.grantKey : w), "ok") : "unreadable",
     wrappedUnder: !whole || gens.some((g) => g === null) ? null : Math.min(...(gens as number[])),
     ...(cvs.length ? { claimsVersion: { ...cvs[0]!, open: cvs.some((c) => c.open), previousOpen: cvs.some((c) => c.previousOpen) } } : {}),
     ...(whole && has("sessions").length ? { sessions: shards.reduce((t, s) => t + (s.sessions ?? 0), 0) } : {}),
