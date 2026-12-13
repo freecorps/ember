@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EMBER_AUTH_JWKS_BUDGET, embeddedJwks, embeddedJwksNote } from "../src/auth-jwks.ts";
-import { generations, keysStatus, planRotation, rotateKeys } from "../src/keys.ts";
+import { generations, keysStatus, keysStatusExitCode, planRotation, rotateKeys } from "../src/keys.ts";
 import { main } from "../src/main.ts";
 import { cleanup, sampleProject } from "./helpers.ts";
 
@@ -550,6 +550,19 @@ describe("key rotation by secret generation", () => {
     const d = deployment({ names: R123, racer: "EMBER_AUTH_SECRET_R3" });
     await expect(d.rotate()).rejects.toThrow(/EMBER_AUTH_SECRET_R3 appeared meanwhile.*must not run concurrently.*not changed/);
     expect(d.log).toEqual(["status → 2"]);
+  });
+
+  it("ember keys status at N Auth shards with one missing: names it, says the grant key is the answering shards', exits 1 (re-check B m-B3)", async () => {
+    const lines: string[] = [];
+    const fetchImpl = (async () => Response.json({ ok: true, grantKey: "ok", wrappedUnder: null, shards: [{ shard: 0 }, { shard: 2 }], missingShards: [{ shard: 1, error: "late" }] })) as unknown as typeof fetch;
+    const st = await keysStatus({ url: "https://w.example", adminToken: "a", fetch: fetchImpl, log: (l) => void lines.push(l) });
+    expect(st).toEqual({ grantKey: "ok", wrappedUnder: null, missingShards: [1] });
+    expect(lines).toEqual([
+      "  grant key: ok on the Auth shards that answered; unknown on shard 1 (no answer)",
+      "  key material wrapped under: -",
+      "  warning: Auth shard 1 did not answer: this status is partial (`ember auth shards status` lists each shard)",
+    ]);
+    expect([st, { grantKey: "ok" as const, wrappedUnder: 2 }, { grantKey: "unreadable" as const, wrappedUnder: 2 }].map(keysStatusExitCode)).toEqual([1, 0, 1]);
   });
 
   it("ember keys status prints the grant key's state and the generation, next to the newest bound one", async () => {

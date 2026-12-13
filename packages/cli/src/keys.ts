@@ -560,14 +560,14 @@ async function readAuthStatus(
   f: typeof fetch,
   url: string,
   adminToken: string,
-): Promise<{ ok: true; status: AuthKeyStatus; sharded: boolean } | { ok: false; message: string; permanent: boolean; network?: true }> {
+): Promise<{ ok: true; status: AuthKeyStatus; sharded: boolean; missing: number[] } | { ok: false; message: string; permanent: boolean; network?: true }> {
   let r: Response;
   try {
     r = await f(apiUrl(url, "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${adminToken}` } });
   } catch (e) {
     return { ok: false, message: `GET /api/_ember/auth/status failed: ${(e as Error).message}`, permanent: false, network: true };
   }
-  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; shards?: unknown; error?: { code: string; message: string } };
+  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; shards?: unknown; missingShards?: unknown; error?: { code: string; message: string } };
   if (!r.ok || !body.ok) {
     if (r.status === 404 && body.error?.code === "not_found") return { ok: false, message: "this runtime has no auth/status endpoint (an older @freecorps/ember-runtime): update it and redeploy", permanent: true };
     if (r.status === 501) return { ok: false, message: "this @freecorps/ember-auth does not report its key status: update it and redeploy", permanent: true };
@@ -578,7 +578,8 @@ async function readAuthStatus(
   const grantKey = body.grantKey === "ok" || body.grantKey === "unreadable" || body.grantKey === "absent" ? body.grantKey : null;
   const wrappedUnder = typeof body.wrappedUnder === "number" ? body.wrappedUnder : body.wrappedUnder === null ? null : undefined;
   if (!grantKey || wrappedUnder === undefined) return { ok: false, message: "unexpected answer from GET /api/_ember/auth/status", permanent: true };
-  return { ok: true, status: { grantKey, wrappedUnder }, sharded: Array.isArray(body.shards) };
+  const missing = Array.isArray(body.missingShards) ? body.missingShards.map((m: { shard?: unknown }) => Number(m.shard)) : [];
+  return { ok: true, status: { grantKey, wrappedUnder }, sharded: Array.isArray(body.shards), missing };
 }
 
 /** The Auth DO's key material (`AuthKeyStatus` of `@freecorps/ember-auth`). */
@@ -599,19 +600,24 @@ export interface KeysStatus {
   wrappedUnder: number | null;
   /** The newest `EMBER_AUTH_SECRET` generation bound to the Worker, when the Cloudflare client was given. */
   newestGeneration?: number;
+  /** N Auth shards: the ones that did not answer (`grantKey` is then the answering shards' worst, not the tier's). */
+  missingShards?: number[];
 }
 
 /**
  * `ember keys status`: the grant key's state and the generation the Auth DO's readable key material is wrapped under.
  * The caller exits non-zero when `grantKey` is `"unreadable"`.
  */
+/** `ember keys status`'s exit status: 1 for an unreadable grant key, or a partial answer at N Auth shards (as `ember auth shards status`). */
+export const keysStatusExitCode = (s: KeysStatus): number => (s.grantKey === "unreadable" || s.missingShards?.length ? 1 : 0);
+
 export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
   const log = o.log ?? ((l: string) => console.log(l));
   checkCredentialUrl(o.url);
   const st = await readAuthStatus(o.fetch ?? fetch, o.url, o.adminToken);
   if (!st.ok) throw new Error(`keys status: ${st.message}`);
   const { grantKey, wrappedUnder } = st.status;
-  const out: KeysStatus = { grantKey, wrappedUnder };
+  const out: KeysStatus = { grantKey, wrappedUnder, ...(st.missing.length ? { missingShards: st.missing } : {}) };
   if (o.client && o.worker) {
     try {
       const gens = generations(await secretNames(o.client, o.worker), "EMBER_AUTH_SECRET");
@@ -620,11 +626,13 @@ export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
       log(`  (the bound generations could not be listed: ${(e as Error).message})`);
     }
   }
-  log(`  grant key: ${grantKey === "absent" ? "none yet (Worker-side refresh not used)" : grantKey}`);
+  const partial = st.missing.length ? ` on the Auth shards that answered; unknown on shard ${st.missing.join(", ")} (no answer)` : "";
+  log(`  grant key: ${grantKey === "absent" ? "none yet (Worker-side refresh not used)" : grantKey}${partial}`);
   log(`  key material wrapped under: ${wrappedUnder === null ? "-" : `auth secret generation ${wrappedUnder}`}${out.newestGeneration !== undefined ? ` (newest bound: ${out.newestGeneration})` : ""}`);
   if (wrappedUnder !== null && out.newestGeneration !== undefined && wrappedUnder < out.newestGeneration) {
     log("  note: older than the newest bound generation; the Auth DO re-wraps it at its next boot or key rotation. Do not delete older generations by hand");
   }
+  if (st.missing.length) log(`  warning: Auth shard ${st.missing.join(", ")} did not answer: this status is partial (\`ember auth shards status\` lists each shard)`);
   if (grantKey === "unreadable") {
     log("  warning: the grant key cannot be unwrapped (a secret generation was deleted or overwritten by hand): no grant is issued, every JWT refresh takes the Auth DO path, and `keys rotate --auth-secret` refuses to run; it reads again only once the generation it is wrapped under is bound again with its old value");
   }

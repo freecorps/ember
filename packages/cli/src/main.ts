@@ -36,7 +36,7 @@ import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
 import { importConvex, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { importConvexDeltas } from "./import-convex-delta.ts";
 import { exportEmber, importEmber } from "./export.ts";
-import { keysStatus, rotateKeys, type RotateKind } from "./keys.ts";
+import { keysStatus, keysStatusExitCode, rotateKeys, type RotateKind } from "./keys.ts";
 import { formatSkip, skipAuthEvents, skipExitCode } from "./auth-events.ts";
 import { authShardsExitCode, authShardsStatus, formatAuthShards } from "./auth-shards.ts";
 import { filesOrphans, parseDuration } from "./files.ts";
@@ -1713,7 +1713,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env: env.name }),
           adminToken,
         });
-        return st.grantKey === "unreadable" ? 1 : 0;
+        return keysStatusExitCode(st);
       }
       const kinds: RotateKind[] = [...(values.jwt ? ["jwt" as const] : []), ...(values.files ? ["files" as const] : []), ...(values["auth-secret"] ? ["auth-secret" as const] : [])];
       const worker = workerName(project.config.project, env.name);
