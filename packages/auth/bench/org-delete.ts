@@ -1,0 +1,95 @@
+/**
+ * #217 c5b3 (docs/design/auth-sharding.md D-92 Q7): an organization's deletion at 1,000 members, N = 4 vs N = 1, on
+ * in-process Auth shards (`test/node/directory-harness.ts`: real Better Auth on Ember's adapter and router, SQLite in
+ * Node). Times the `/organization/delete` request on O (its transaction: the member, invitation and team deletes, and at
+ * N = 4 one queued `mDel` per member homed elsewhere, next to c5a1's `refDel`), and pins what it sends: one `mDel` per
+ * such member, each home's queue delivered 32 rows per RPC. c5b1 measured the same transaction (6.7 ms with the mirror,
+ * "c5b1 as built"); this re-measures it with c5b3's router and adds the N = 1 baseline through the HTTP handler.
+ *
+ * Plain Node, never part of `bun run check`; run alone under the heavy lock: `bun run bench:org-delete` in packages/auth
+ * (`ORG_DELETE_RUNS`, default 3, fresh clusters). Prints each run, then the median and range. Informational: it asserts
+ * the counts, never a time.
+ */
+import { organization } from "better-auth/plugins";
+import { expect, it } from "vitest";
+import { shardOf } from "../src/routing.ts";
+import { cluster, ORIGIN, pluginsConfig, type Cluster, type Shard } from "../test/node/directory-harness.ts";
+
+const MEMBERS = 1_000;
+const RUNS = Number(process.env.ORG_DELETE_RUNS ?? 3);
+if (!Number.isInteger(RUNS) || RUNS < 1) throw new Error("ORG_DELETE_RUNS must be a positive integer");
+const BATCH = 32;
+
+const config = () => {
+  const base = pluginsConfig();
+  // 1,000 members in one organization: past Better Auth's default `membershipLimit` (100).
+  return pluginsConfig({ plugins: [...(base.plugins ?? []).filter((p) => p.id !== "organization"), organization({ async sendInvitationEmail() {}, membershipLimit: 2_000 })] });
+};
+const med = (xs: number[]) => {
+  const s = [...xs].sort((a, b) => a - b);
+  return s.length % 2 ? s[s.length >> 1]! : (s[s.length / 2 - 1]! + s[s.length / 2]!) / 2;
+};
+const ctxOf = async (s: Shard) => (await s.auth.$context) as unknown as { adapter: { create(a: unknown): Promise<{ id: string }> }; options: { organization?: unknown } };
+
+/** `count` users homed on shard `k` (created there through the adapter, their emails reserved as a sign-up's are). */
+async function usersOn(c: Cluster, k: number, count: number, tag: string): Promise<string[]> {
+  const ids: string[] = [];
+  for (let i = 0; i < count; i += 50) {
+    const emails = Array.from({ length: Math.min(50, count - i) }, (_, j) => `m-${tag}-${k}-${i + j}@bench.test`);
+    ids.push(
+      ...(await c.inRequest(k, emails.map((key) => ({ kind: "email", key })), async (s) => {
+        const ctx = await ctxOf(s);
+        const out: string[] = [];
+        for (const email of emails) out.push((await ctx.adapter.create({ model: "user", data: { email, name: email, emailVerified: true, createdAt: new Date(), updatedAt: new Date() } })).id);
+        return out;
+      })),
+    );
+  }
+  return ids;
+}
+
+async function run(n: number, tag: string) {
+  const c = await cluster(n, { config: config(), ...(n > 1 ? { router: {}, noFlush: true } : { noMirror: true }) });
+  const up = await c.call(0, "signUpEmail", { body: { email: `owner-${tag}@bench.test`, password: "password-1234", name: "Owner" }, returnHeaders: true });
+  const cookie = (up.headers as Headers).getSetCookie().map((s) => s.split(";")[0]).join("; ");
+  const org = (await c.call(0, "createOrganization", { body: { name: "Big", slug: `big-${tag}` }, headers: new Headers({ cookie }) })) as { id: string };
+  // The members homed round the shards (at N = 4: 250 per shard, 250 of them on O itself).
+  const ids: string[] = [];
+  for (let k = 0; k < n; k++) ids.push(...(await usersOn(c, k, MEMBERS / n, tag)));
+  for (const userId of ids) await c.call(0, "addMember", { body: { userId, organizationId: org.id, role: "member" } });
+  await c.alarms({ all: true, rounds: 2 });
+  const queued = () => Number(c.shards[0]!.store.peek(`SELECT COUNT(*) AS n FROM "_ember_auth_queue" WHERE json_extract("msg", '$.t') = 'mDel'`)[0]?.n ?? 0);
+  const t0 = performance.now();
+  const res = await c.handle(0, new Request(`${ORIGIN}/api/auth/organization/delete`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, cookie }, body: JSON.stringify({ organizationId: org.id }) }));
+  const ms = performance.now() - t0;
+  expect(res.status, await res.text()).toBe(200);
+  expect(c.shards[0]!.store.peek(`SELECT COUNT(*) AS n FROM "member" WHERE "organizationId" = ?`, org.id)).toEqual([{ n: 0 }]);
+  const elsewhere = ids.filter((id) => shardOf(id, n) !== 0).length;
+  let deliveries = 0;
+  if (n > 1) {
+    expect(queued()).toBe(elsewhere);
+    // Each home's pair carries its members' `mDel` and `refDel` (c5a1), 32 per delivery RPC, one batch per alarm pass.
+    const rows = c.shards[0]!.store.peek(`SELECT "target", COUNT(*) AS n FROM "_ember_auth_queue" GROUP BY "target"`) as Array<{ target: number; n: number }>;
+    const from = c.log.length;
+    for (let pass = 0; pass < 100 && Number(c.shards[0]!.store.peek(`SELECT COUNT(*) AS n FROM "_ember_auth_queue"`)[0]!.n) > 0; pass++) await c.alarms({ all: true });
+    deliveries = c.log.slice(from).filter((l) => l.op === "deliver" && l.from === 0).length;
+    expect(deliveries).toBe(rows.reduce((a, r) => a + Math.ceil(Number(r.n) / BATCH), 0));
+    for (const s of c.shards) expect(s.store.peek(`SELECT COUNT(*) AS n FROM "_ember_auth_memberships" WHERE "orgId" = ?`, org.id)).toEqual([{ n: 0 }]);
+  }
+  return { ms, mDel: n > 1 ? elsewhere : 0, deliveries };
+}
+
+it(`an organization's deletion at ${MEMBERS} members, N = 4 vs N = 1, ${RUNS} runs`, async () => {
+  const lines = ["| N | run | delete request (ms) | mDel queued | delivery RPCs (mDel + refDel) |", "|---|---|---|---|---|"];
+  const summary: string[] = [];
+  for (const n of [1, 4]) {
+    const t: number[] = [];
+    for (let r = 0; r < RUNS; r++) {
+      const x = await run(n, `${n}-${r}`);
+      t.push(x.ms);
+      lines.push(`| ${n} | ${r + 1} | ${x.ms.toFixed(1)} | ${x.mDel} | ${x.deliveries} |`);
+    }
+    summary.push(`N = ${n}: median ${med(t).toFixed(1)} ms (range ${Math.min(...t).toFixed(1)}–${Math.max(...t).toFixed(1)})`);
+  }
+  console.log([...lines, "", ...summary].join("\n"));
+});
