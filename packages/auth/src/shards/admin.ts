@@ -220,7 +220,7 @@ export async function tierUsers(layout: Layout, q: UserListQuery, page: PageOf):
   const limit = Number.isNaN(asked) ? 50 : Math.max(1, Math.min(200, asked));
   const s = q.shard ?? null;
   if (s !== null && !(Number.isInteger(s) && s >= 0 && s < n)) throw coded("AuthBadCursor", `shard must be one of the ${n} Auth shards (0 to ${n - 1})`);
-  if (!q.partial) return wholeUsers(layout, q, limit, page);
+  if (q.partial !== true) return wholeUsers(layout, q, limit, page);
   // A cursor page holds N × (per + 1) rows: within §9's bound, so at most 155 users a page at N = 64 (a page shorter
   // than `limit` still carries `next`).
   const per = Math.max(1, Math.min(limit, Math.floor(LIST_DEPTH / n) - 1));

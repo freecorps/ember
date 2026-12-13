@@ -438,12 +438,14 @@ export interface EmberAuth {
     /**
      * Newest first. D-105: with `partial: true` the answer of every N (`UserList`: at N Auth shards §9's opaque cursor,
      * `shard`, `missingShards`, `total` only when every shard answered); without it N = 1's whole answer at every N
-     * (an offset `next`, at N Auth shards within 10,000 rows of each shard), a missing shard thrown (`AuthRemoteUnavailable`).
+     * (an offset `next`, at N Auth shards within N × (offset + limit) ≤ 10,000 rows), a missing shard thrown
+     * (`AuthRemoteUnavailable`).
      */
     users(env: AuthEnv, q: UserQuery & { partial: true }): Promise<UserList>;
     users(env: AuthEnv, q: UserQuery & { partial: boolean }): Promise<UserList>;
-    // Last: `ReturnType` and `Parameters` read it, so they keep N = 1's answer type (re-check B nit 1).
-    users(env: AuthEnv, q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
+    // Last: `ReturnType` and `Parameters` read it, so they keep N = 1's answer type (re-check B nit 1). `partial?: false`:
+    // a query whose `partial` may be true (a `UserListQuery`) matches no overload, never this one (re-check C BL-C1).
+    users(env: AuthEnv, q?: UserQuery & { partial?: false }): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
     sessions(env: AuthEnv, userId: string): Promise<AdminSession[]>;
     revoke(env: AuthEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]>; partial?: string[] }>;
   };

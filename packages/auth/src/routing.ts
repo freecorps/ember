@@ -544,7 +544,7 @@ export function notRoutable(message: string): Error {
   return e;
 }
 
-/** The error code of a list page the router refuses (§9): unbounded, or deeper than 10,000 rows of each shard. A 400. */
+/** The error code of a list page the router refuses (§9): unbounded, or holding past N × (offset + limit) = 10,000 rows. A 400. */
 export const AUTH_LIST_TOO_DEEP = "AuthListTooDeep";
 
 /** An `AuthListTooDeep` error: a client's page, refused before any shard is asked. */

@@ -8,8 +8,10 @@
  */
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { listShardUsers, type ShardUsersPage, type UserPosition, type UserQuery } from "../../src/admin.ts";
+import { listShardUsers, type AdminUser, type ShardUsersPage, type UserList, type UserListQuery, type UserPosition, type UserQuery } from "../../src/admin.ts";
+import type { AuthEnv } from "../../src/define.ts";
 import { LIST_DEPTH, tierUsers, type TierUsers, type WholeUsers } from "../../src/shards/admin.ts";
+import type { EmberAuth } from "../../src/worker.ts";
 
 const DDL = `CREATE TABLE "user" ("id" TEXT PRIMARY KEY, "email" TEXT, "name" TEXT, "emailVerified" INTEGER, "image" TEXT, "createdAt" TEXT NOT NULL, "updatedAt" TEXT);
 CREATE INDEX "user_createdAt_idx" ON "user" ("createdAt");`;
@@ -253,3 +255,24 @@ describe("tierUsers without `partial`: N = 1's whole answer at every N (D-105)",
     expect((await paged({ n: 4 }, { limit: 200 }, pageOf(world(41, 4, 300, 3)))).users.length).toBe(200);
   });
 });
+
+/**
+ * D-105's types (re-check C BL-C1), checked by `tsgo -b`, never called. A query whose `partial` may be true (a
+ * `UserListQuery`, spread or not) matches no overload: never typed as the whole answer. `partial: true` is `UserList`;
+ * a literal `partial: false` is `UserList` too (the wider type, never claimed whole); `ReturnType` stays N = 1's.
+ */
+function typePins(users: EmberAuth["admin"]["users"], env: AuthEnv, q: UserListQuery): void {
+  // @ts-expect-error a `UserListQuery` is never the whole answer's call
+  void users(env, q);
+  // @ts-expect-error nor spread into one
+  void users(env, { ...q, limit: 5 });
+  const asked: Promise<UserList> = users(env, { ...q, partial: true });
+  const off = users(env, { partial: false });
+  const offList: Promise<UserList> = off;
+  // @ts-expect-error `partial: false` is typed `UserList`: no `total: number`
+  const offWhole: Promise<{ total: number }> = off;
+  // `ReturnType` reads the last overload: N = 1's answer (a `UserList` here would not compile).
+  const whole: { users: AdminUser[]; total: number; next: number | null } = {} as Awaited<ReturnType<typeof users>>;
+  void [asked, offList, offWhole, whole];
+}
+void typePins;
