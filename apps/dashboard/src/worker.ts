@@ -492,6 +492,12 @@ export const ROUTES: Route[] = [
     async run(c) {
       const t = await targetOf(c, "auth/users");
       if (t instanceof Response) return t;
+      // An opaque cursor or a shard needs a runtime that takes them (level 37): an older one reads the cursor as offset 0,
+      // so "Next" would show the first page again (#217 c6b review A m3). Refused, naming the update, instead.
+      if (c.q.has("shard") || /[^\d]/.test(c.q.get("cursor") ?? "")) {
+        const old = await requireFeature(c.env, t.target, "auth/users-cursor", c.fetch);
+        if (old) return old;
+      }
       const fwd = new URLSearchParams();
       // The cursor at N Auth shards holds each shard's position (64 at most): up to 8 KiB.
       for (const k of ["q", "cursor", "limit", "shard"]) for (const v of c.q.getAll(k)) fwd.append(k, v.slice(0, k === "cursor" ? 8192 : 100));

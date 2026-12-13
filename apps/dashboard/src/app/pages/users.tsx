@@ -75,7 +75,8 @@ export function Users({ project, env, initialQuery }: { project: string; env: st
   const users = useApi<Page>(path("/api/users", { project, env, q, cursor: cursor || null, shard }));
   const n = users.data?.shards;
   const missing = users.data?.missingShards ?? [];
-  const asked = shard === null ? (n ?? 1) : 1;
+  // The shards this page asked: the one picked, else every shard the answer names (never fewer than it says missing).
+  const asked = shard !== null ? 1 : Math.max(n ?? 1, missing.length);
   const [open, setOpen] = useState<User | null>(null);
   return (
     <>

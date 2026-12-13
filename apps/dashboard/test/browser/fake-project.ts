@@ -134,7 +134,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
   ];
   const json = (b: unknown, status = 200) => Response.json(b, { status });
   /** Remote auth (`remoteAuth`): users, sessions and keys live at this origin; the runtime answers no_local_auth. */
-  const state: { authFrom: string | null; directory: "global" | "buckets" | null; authShards: boolean; userShards: { n: number; missing: number[] } | null } = { authFrom: null, directory: null, authShards: false, userShards: null };
+  const state: { authFrom: string | null; directory: "global" | "buckets" | null; authShards: boolean; userShards: { n: number; missing: number[]; old?: true } | null } = { authFrom: null, directory: null, authShards: false, userShards: null };
   /** Every `auth/users` query the project got (#217 c6b: the cursor and the shard forwarded as given). */
   const userQueries: Array<Record<string, string>> = [];
   const noLocalAuth = () =>
@@ -215,7 +215,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       }
       if (p === "capabilities") {
         if (o.legacy) return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
-        return json({ ok: true, level: 3, features: ["capabilities", "status", "data", "crons", "inspect", "bookmarks", "bookmark", "restore", "schema", "data/list", "data/insert", "data/patch", "data/replace", "data/delete", "functions", "run", "reactivity", "reactivity/profile", "jobs/run", "jobs/cancel", "crons/run", "files/content", "files/upload", "files/delete", "env/reveal", "keys/rotate", "env", "auth/users", "auth/sessions", "auth/revoke", "dashboards", "dashboards/query", "dashboards/run", "sql", "dashboards/embed", "replicas", "replicas/resync", "replicas/lag", "files/orphans", "files/orphans/delete", "files/stuck", "files/stuck/delete", "metrics/singletons"], auth: !state.authFrom, ...(state.authFrom ? { authFrom: state.authFrom } : {}), files: true, system: true, ...(state.directory ? { directory: { layout: state.directory, n: state.directory === "buckets" ? 32 : null, protocol: 1, gen: 0, born: state.directory === "buckets", instance: null } } : {}) });
+        return json({ ok: true, level: 3, features: ["capabilities", "status", "data", "crons", "inspect", "bookmarks", "bookmark", "restore", "schema", "data/list", "data/insert", "data/patch", "data/replace", "data/delete", "functions", "run", "reactivity", "reactivity/profile", "jobs/run", "jobs/cancel", "crons/run", "files/content", "files/upload", "files/delete", "env/reveal", "keys/rotate", "env", "auth/users", "auth/sessions", "auth/revoke", "dashboards", "dashboards/query", "dashboards/run", "sql", "dashboards/embed", "replicas", "replicas/resync", "replicas/lag", "files/orphans", "files/orphans/delete", "files/stuck", "files/stuck/delete", "metrics/singletons", ...(state.userShards?.old ? [] : ["auth/users-cursor"])], auth: !state.authFrom, ...(state.authFrom ? { authFrom: state.authFrom } : {}), files: true, system: true, ...(state.directory ? { directory: { layout: state.directory, n: state.directory === "buckets" ? 32 : null, protocol: 1, gen: 0, born: state.directory === "buckets", instance: null } } : {}) });
       }
       if (p === "dashboards") return json({ ok: true, dashboards: o.legacy ? [] : [POOL_SPEC, LAB_SPEC] });
       if (p === "dashboards/embed") {
@@ -468,5 +468,5 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
     },
   };
-  return { svc, posts, lists, dashQueries, calls, remoteAuth: (from: string | null) => void (state.authFrom = from), directory: (layout: "global" | "buckets" | null) => void (state.directory = layout), authShards: (on: boolean) => void (state.authShards = on), userShards: (v: { n: number; missing: number[] } | null) => void (state.userShards = v), userQueries, held, release: () => held.splice(0).forEach((r) => r()) };
+  return { svc, posts, lists, dashQueries, calls, remoteAuth: (from: string | null) => void (state.authFrom = from), directory: (layout: "global" | "buckets" | null) => void (state.directory = layout), authShards: (on: boolean) => void (state.authShards = on), userShards: (v: { n: number; missing: number[]; old?: true } | null) => void (state.userShards = v), userQueries, held, release: () => held.splice(0).forEach((r) => r()) };
 }

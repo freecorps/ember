@@ -860,6 +860,26 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     }
   });
 
+  it("users at N Auth shards against a runtime without auth/users-cursor (#217 c6b, review A m3): Next names the update, never page 1 again", async () => {
+    // An older runtime reads an opaque cursor as offset 0: following it would show the first page forever.
+    prod.userShards({ n: 3, missing: [2], old: true });
+    clearCapabilities();
+    try {
+      const { page, close } = await open("#/p/chat/prod/users");
+      const users = page.getByRole("table", { name: "Users" });
+      await expect.poll(() => users.locator("tbody tr").count()).toBe(2);
+      const asked = prod.userQueries.length;
+      await page.getByRole("button", { name: "Next →" }).click();
+      await page.getByText(/without \/api\/_ember\/auth\/users-cursor: update the runtime and redeploy the project/).waitFor();
+      // The cursor never reached the runtime.
+      expect(prod.userQueries.slice(asked)).toEqual([]);
+      await close();
+    } finally {
+      prod.userShards(null);
+      clearCapabilities();
+    }
+  });
+
   it("remote auth: users and key rotation say where auth is handled, not an error", async () => {
     prod.remoteAuth("https://origin.example");
     clearCapabilities();
