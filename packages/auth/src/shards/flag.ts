@@ -160,7 +160,9 @@ export const shardsRecord = (n: number, hint?: string): string => `${n}${hint ? 
 export function deployedMismatch(layout: ShardLayout | null, env: Record<string, unknown>): string | null {
   if (layout?.record === undefined || env.EMBER_AUTH_SHARDS === layout.record) return null;
   const got = env.EMBER_AUTH_SHARDS;
-  return `this Worker runs ember.shards ${layout.record}, but its EMBER_AUTH_SHARDS ${typeof got === "string" ? `is ${got}` : "is not set"}: deploy it with \`ember deploy\`, which records ember.shards and refuses to change it (see #332)`;
+  // The value is the operator's (not a secret), quoted at most 32 characters long.
+  const is = typeof got === "string" ? `is ${got.length > 32 ? `${got.slice(0, 32)}…` : got}` : got === undefined ? "is not set" : "is not a string";
+  return `this Worker runs ember.shards ${layout.record}, but its EMBER_AUTH_SHARDS ${is}: deploy it with \`ember deploy\`, which records ember.shards and refuses to change it (see #332)`;
 }
 
 /** `K_place` (§2.2): the flag's, else the `EMBER_AUTH_PLACE_KEY` secret. Never logged, never in an error. */

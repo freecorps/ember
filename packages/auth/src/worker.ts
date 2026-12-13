@@ -143,7 +143,7 @@ import {
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { ownsVerification } from "./shards/probe.ts";
 import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type ConsumeRpcAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
-import { checkBootRecord, shardsChanged, type ShardsBootRecord } from "./shards/boot.ts";
+import { bootLines, checkBootRecord, shardsChanged, type ShardsBootRecord, type ShardZero } from "./shards/boot.ts";
 import { deployedMismatch, placeKeyIn, testShardsOf, withShardsOption, type RouteTrace } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { authReplicaSpec } from "./codegen.ts";
@@ -676,7 +676,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const proto = Auth.prototype as unknown as Record<string, (...a: unknown[]) => unknown>;
       for (const m of Object.getOwnPropertyNames(Auth.prototype)) {
         const f = Object.getOwnPropertyDescriptor(Auth.prototype, m)?.value as unknown;
-        if (typeof f !== "function" || ["constructor", "boot", "migrate", "authStatus", "fetch"].includes(m)) continue;
+        if (typeof f !== "function" || ["constructor", "boot", "authStatus", "fetch"].includes(m)) continue;
         proto[m] = function (this: Auth, ...a: unknown[]) {
           if (!this.#stop) return (f as (...a: unknown[]) => unknown).apply(this, a);
           return m === "alarm" ? Promise.resolve() : Promise.reject(shardsChanged(this.#stop.why));
@@ -1108,8 +1108,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
       // §11.1 (#217 c6d): N, the index and K_place are sticky; read (and written at a shard's first boot) before anything else.
-      // `placeKey` is read only at N > 1 (`checkBootRecord`), so `layout` is set where it runs.
-      const b = await checkBootRecord(this.ctx.storage.sql, { n: layout?.n ?? 1, k: this.#shard, placeKey: () => placeKeyIn(layout!, getEnv()), deployed: deployedMismatch(layout, getEnv()) });
+      // `placeKey` is read only at N > 1 (`checkBootRecord`), so `layout` is set where it runs. From `ember.shards` only, a
+      // shard k > 0's first boot asks shard 0's record (m-B3 on #420; shard 0 never asks, so no cycle).
+      const zero = layout?.record === undefined ? {} : { shardZero: () => stubOf(this.env, 0).authStatus() as unknown as Promise<ShardZero> };
+      const b = await checkBootRecord(this.ctx.storage.sql, { n: layout?.n ?? 1, k: this.#shard, ...(layout?.locationHint ? { h: layout.locationHint } : {}), placeKey: () => placeKeyIn(layout!, getEnv()), deployed: deployedMismatch(layout, getEnv()), ...zero });
       this.#bootRecord = b.record;
       this.#stop = b.refused === null ? null : { why: b.refused };
       if (this.#stop) return console.error(`ember: auth ${shardsChanged(this.#stop.why).message}`);
@@ -1509,7 +1511,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (this.#stop) {
         if (typeof this.#shard !== "number") throw shardsChanged(this.#stop.why);
         const r = this.#bootRecord;
-        return { grantKey: "unreadable", wrappedUnder: null, shard: this.#shard, shardsChanged: this.#stop.why, ...(r ? { placeKeyFp: r.fp, bootShards: r.n } : {}) } as AuthKeyStatus;
+        return { grantKey: "unreadable", wrappedUnder: null, shard: this.#shard, shardsChanged: this.#stop.why, ...(r ? bootLines(r) : {}) } as AuthKeyStatus;
       }
       const status = await this.#keyStatus();
       if (typeof this.#shard !== "number") return status;
@@ -1533,7 +1535,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(this.#refresh && this.#serving ? { feedPages: this.#feedPages() } : {}),
         sensitiveRate: this.#sensitive.rate(now),
         authBusy: this.#busy,
-        ...(this.#bootRecord ? { placeKeyFp: this.#bootRecord.fp, bootShards: this.#bootRecord.n } : {}),
+        ...(this.#bootRecord ? bootLines(this.#bootRecord) : {}),
       };
       return shard;
     }
