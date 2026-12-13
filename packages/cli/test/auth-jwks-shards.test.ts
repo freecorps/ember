@@ -65,6 +65,16 @@ describe("EMBER_AUTH_JWKS at N Auth shards (§7.1)", () => {
     expect(embeddedJwksOf({ keys: big.keys, order: "newest-first" })).toEqual(embeddedJwks({ keys: big.keys, order: "newest-first" }));
   });
 
+  it("a sharded answer is written with each key's public members only, in its own order, whatever path wrote it (C-n3 on #419)", () => {
+    const set = answer(2, 2);
+    const priv = { ...set, keys: set.keys.map((k, i) => (i === 1 ? { ...k, d: "PRIVATE", p: "P", use: "sig" } : k)) };
+    const fit = embeddedJwksOf(priv);
+    expect(fit.text).not.toMatch(/PRIVATE|"d"|"p"/);
+    expect(JSON.parse(fit.text!).keys[2]).toEqual({ alg: "EdDSA", crv: "Ed25519", kty: "OKP", x: set.keys[1]!.x, kid: set.keys[1]!.kid, use: "sig" });
+    // Without private members: byte for byte what the answer held.
+    expect(embeddedJwksOf(set).text).toBe(JSON.stringify({ keys: [0, 2, 1, 3].map((i) => set.keys[i]) }));
+  });
+
   it("a partial emergency's static line (its keys the Worker's current set) is taken in that set's order, in the round robin (M-1 on #419)", () => {
     const set = answer(4, 12);
     set.shards[2] = { shard: 2, wrappedUnder: null, kids: set.shards[2]!.kids, static: true } as never;

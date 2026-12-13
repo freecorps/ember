@@ -36,17 +36,24 @@ export function embeddedJwks(set: JwksAnswer, budget = EMBER_AUTH_JWKS_BUDGET): 
   return fit(keys, priority, ordered, budget);
 }
 
+/** A JWK's public members only (B-3 on #419): a private one (`d`, `p`, `q`, `dp`, `dq`, `qi`, `k`, `oth`) never goes into `EMBER_AUTH_JWKS`. */
+const PUBLIC_JWK = ["kty", "crv", "x", "y", "n", "e", "kid", "alg", "use", "key_ops"];
+/** Kept in the key's own member order: a set without private members is written byte for byte as answered. */
+export const publicJwk = (k: Record<string, unknown>) => Object.fromEntries(Object.entries(k).filter(([m]) => PUBLIC_JWK.includes(m)));
+
 /**
  * The value to write from a rotation or JWKS answer. At N Auth shards (`shards`, #217 c6c, auth-sharding.md §7.1) whose
  * every line says its order: each shard's live key first, then each shard's next key in turn (by rank: each shard's
  * next newest), written in that order, stopping at the budget; a key left out is fetched by `kid` from its shard. A
  * line marked `static` (a partial emergency's missing shard, its keys the Worker's current `EMBER_AUTH_JWKS`, which
  * held them all) is taken in that set's order. A line without its order (an older Auth DO) leaves the union's order
- * unknown: `embeddedJwks` of it unordered (a top-level `order` ignored: the union has none), never a cut on a guessed order. Without
- * `shards` (N = 1): `embeddedJwks`, as before.
+ * unknown: `embeddedJwks` of it unordered (a top-level `order` ignored: the union has none), never a cut on a guessed order.
+ * Every key keeps its public members only (`publicJwk`, B-3 and C-n3 on #419), whatever path wrote it. Without `shards`
+ * (N = 1): `embeddedJwks`, as before.
  */
-export function embeddedJwksOf(set: JwksAnswer & { shards?: unknown }, budget = EMBER_AUTH_JWKS_BUDGET): EmbeddedJwks {
-  if (!Array.isArray(set.shards)) return embeddedJwks(set, budget);
+export function embeddedJwksOf(answer: JwksAnswer & { shards?: unknown }, budget = EMBER_AUTH_JWKS_BUDGET): EmbeddedJwks {
+  if (!Array.isArray(answer.shards)) return embeddedJwks(answer, budget);
+  const set = { ...answer, keys: answer.keys.map(publicJwk) };
   const lines = set.shards as Array<{ kids?: unknown; order?: unknown; static?: unknown }>;
   // A per-shard interleave has no union order, whatever a top-level `order` says (Mira 4905818188): cut it unordered.
   if (!lines.every((l) => (l.order === "newest-first" || l.static === true) && Array.isArray(l.kids))) return embeddedJwks({ keys: set.keys }, budget);
