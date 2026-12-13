@@ -46,6 +46,7 @@ import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, rou
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { testShardsOf } from "./shards/flag.ts";
 import { tierStatus, tierUsers } from "./shards/admin.ts";
+import { tierJwks, tierRotate } from "./shards/keys.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
@@ -138,12 +139,9 @@ export function emberAuthLazy(
   const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
   // Routed as `emberAuth` routes them (`worker.ts`): per-user admin by the user id's tag, `api()` by `apiShard`, and
-  // what needs every shard refused at N > 1 until its slice.
+  // what needs every shard on each of them (`shards/admin.ts`, `shards/keys.ts`).
   const ownerShard = (id: unknown): number => (layout ? shardOf(id, layout.n) : 0);
   const apiShardOf = (input: AuthApiInput): number => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
-  const wholeTier = (what: string, slice: string): void => {
-    if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
-  };
   /** The Worker's routing at N > 1, the one `emberAuth` uses (`shards/route.ts`, review A-1 on #374). */
   let placeKey: Promise<PlaceKey> | null = null;
   const routeHost: RouteHost | null = layout
@@ -477,17 +475,21 @@ export function emberAuthLazy(
       return stubOf(env, apiShardOf(input ?? {})).api(endpoint, input);
     },
     async rotateKeysOnce(env, rotationId) {
-      wholeTier("key rotation", "c6");
       if (!active) return (await loadOnce()).rotateKeysOnce(env, rotationId);
+      if (layout) return tierRotate(layout, (k) => stubOf(env, k).rotateJwksOnce(rotationId), { emergency: false, shardOfKid: ownerShard }).finally(() => (verifier = null));
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
     async rotateKeys(env = getEnv(), o = {}) {
-      wholeTier("key rotation", "c6");
       checkRotateOptions(o);
       // Without static settings the full verifier is the one in use: let it drop its cached keys itself.
       if (!active) return (await loadOnce()).rotateKeys(env, o);
+      // N Auth shards (§7.3): every shard rotates, or the call fails naming the ones that did not.
+      if (layout) {
+        const id = o.rotationId === undefined ? {} : { rotationId: o.rotationId };
+        return tierRotate(layout, (k) => stubOf(env, k).rotateJwks(o.emergency === true ? { emergency: true } : id), { emergency: o.emergency === true, shardOfKid: ownerShard }).finally(() => (verifier = null));
+      }
       // §4.3: the emergency reaches the Auth DO, and its answer must confirm it (never a plain rotation read as one).
       if (o.emergency === true) {
         const r = await stubOf(env).rotateJwks({ emergency: true });
@@ -499,10 +501,7 @@ export function emberAuthLazy(
       return jwks as unknown as RotatedKeys;
     },
     status: async (env = getEnv()) => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
-    async jwks(env = getEnv()) {
-      wholeTier("the JWKS union", "c6");
-      return stubOf(env).getJwks();
-    },
+    jwks: async (env = getEnv()) => (layout ? tierJwks(layout, (k) => stubOf(env, k).getJwks(), ownerShard) : stubOf(env).getJwks()),
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     admin: {
       users: ((env: AuthEnv, q?: UserListQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q))) as EmberAuth["admin"]["users"],

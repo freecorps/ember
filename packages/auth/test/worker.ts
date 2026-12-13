@@ -426,6 +426,12 @@ export const SHARDS_DOWN: { getJwks: Set<number>; consume: Set<number>; credenti
   authStatus: new Set(),
   adminUsersPage: new Set(),
 };
+/**
+ * #217 c6c's key operations (test/shards-keys.test.ts): how shard k's `rotateJwks` fails. `before`: it throws before
+ * rotating, as an unreachable shard would; `after`: it rotates, then throws, as an answer lost on the way back would;
+ * `unconfirmed`: it runs a plain rotation for an emergency, as an older Auth DO that ignores the option would.
+ */
+export const SHARDS_ROTATE = new Map<number, "before" | "after" | "unconfirmed">();
 /** The test config with Ember's `apiKey` (D-71): at N > 1 one imported from `@better-auth/api-key` is refused. */
 /**
  * #217 c2's workerd tests (test/directory.test.ts): a test may set `globalThis[DIRECTORY_USER_HOOK]` (run before a
@@ -546,6 +552,14 @@ export class ShardsAuth extends shardsAuth.Auth {
   override async getJwks() {
     if (this.#k !== undefined && SHARDS_DOWN.getJwks.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);
     return super.getJwks();
+  }
+  override async rotateJwks(o?: Parameters<InstanceType<typeof shardsAuth.Auth>["rotateJwks"]>[0]) {
+    const fail = this.#k === undefined ? undefined : SHARDS_ROTATE.get(this.#k);
+    if (fail === "before") throw new Error(`test: Auth shard ${this.#k} is down`);
+    if (fail === "unconfirmed") return super.rotateJwks({});
+    const r = await super.rotateJwks(o);
+    if (fail === "after") throw new Error(`test: Auth shard ${this.#k}'s answer was lost`);
+    return r;
   }
   override async credentialHash(lookup: Parameters<InstanceType<typeof shardsAuth.Auth>["credentialHash"]>[0]) {
     if (this.#k !== undefined && SHARDS_DOWN.credentialHash.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);

@@ -12,8 +12,8 @@
  *   (`AUTH_SHARDS_OFF`): that config adds organization teams (review B-6 on #381), whose tables and session column the
  *   base config has not, so only the same config with sharding off isolates what the flag adds;
  * - every shard's RPCs are counted per operation under `auth`, with the location hint on every shard's stub;
- * - per-user admin RPCs and server-side `api()` route by the owner's tag, a shard refuses another shard's user, and
- *   what needs every shard is refused at N > 1 until c6 (review A F1);
+ * - per-user admin RPCs and server-side `api()` route by the owner's tag, and a shard refuses another shard's user (what
+ *   needs every shard runs on every shard since c6: test/shards-status.test.ts, shards-users.test.ts, shards-keys.test.ts);
  * - API keys carry their owner's shard suffix and verify on that shard (D-71).
  */
 import { env, runInDurableObject } from "cloudflare:test";
@@ -158,15 +158,6 @@ describe("per-user admin and server-side api() at N = 4 (§9, review A F1)", () 
       // at N > 1 (memberships live on the orgs' shards).
       expect(await auth.admin.revoke(e, { userId: s.user.id })).toEqual({ revoked: 1, claims: { email: [s.email], name: ["S"], emailVerified: [], sid: sids, plan: ["free"] } });
       expect(await shardStub(2).lookupSession({ token: s.token })).toBeNull();
-    }
-  });
-
-  it("what needs every shard is refused at N > 1 until its c6 slice: key rotation, the JWKS (the status is c6a's: test/shards-status.test.ts; the user list c6b's: test/shards-users.test.ts)", async () => {
-    for (const auth of [shardsAuth, shardsLazy]) {
-      const refused = { name: "AuthNotRoutable" };
-      await expect(auth.rotateKeys(e)).rejects.toMatchObject(refused);
-      await expect(auth.rotateKeysOnce(e, "r-1")).rejects.toMatchObject(refused);
-      await expect(auth.jwks(e)).rejects.toMatchObject(refused);
     }
   });
 

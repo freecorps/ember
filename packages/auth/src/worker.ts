@@ -152,6 +152,7 @@ import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncSh
 import { dirHome, DIRECTORY_TABLES_DDL, directoryEntries, directoryPending, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, queueDepth, stuckQueues, type QueuedMsg } from "./shards/queues.ts";
 import { LIST_DEPTH, tierStatus, tierUsers, WindowRate, type AuthShardStatus } from "./shards/admin.ts";
+import { tierJwks, tierRotate } from "./shards/keys.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
 import { watchAccountCreateHooks } from "./shards/write-first.ts";
@@ -580,10 +581,6 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const routeHost: RouteHost | null = layout
     ? { n: layout.n, project: settings.project, apiKeyHeader, placeKey: () => placeKeyOf(layout.placeKey), secret: (env) => secretOf(settings, env as AuthEnv), stub: (env, k) => stubOf(env as AuthEnv, k), stats: { padFailures: 0 } }
     : null;
-  /** A Worker-side call that needs every shard (§7.3, §9): refused at N > 1 until its slice, never answered by one. */
-  const wholeTier = (what: string, slice: string): void => {
-    if (layout) throw notRoutable(`${what} across Auth shards lands with #217 ${slice}`);
-  };
 
   const planStore = new AsyncLocalStorage<PasswordPlan | undefined>();
   /**
@@ -2612,8 +2609,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * `EMBER_AUTH_JWKS`, so run `ember keys rotate --jwt --emergency` (which does) or redeploy.
      */
     rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string; emergency?: boolean } = {}): Promise<RotatedKeys> => {
-      wholeTier("key rotation", "c6");
       checkRotateOptions(o);
+      // N Auth shards (§7.3): every shard rotates, or the call fails naming the ones that did not.
+      if (layout) {
+        const id = o.rotationId === undefined ? {} : { rotationId: o.rotationId };
+        return tierRotate(layout, (k) => stubOf(env, k).rotateJwks(o.emergency === true ? { emergency: true } : id), { emergency: o.emergency === true, shardOfKid: ownerShard }).finally(() => (verifier = null));
+      }
       if (o.emergency === true) {
         const r = await stubOf(env).rotateJwks({ emergency: true });
         verifier = null;
@@ -2625,17 +2626,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     },
     /** `EmberAuthHook.rotateKeysOnce`: `rotateKeys` with the id required, applied once (`AuthRpc.rotateJwksOnce`). */
     rotateKeysOnce: async (env: AuthEnv, rotationId: string) => {
-      wholeTier("key rotation", "c6");
+      if (layout) return tierRotate(layout, (k) => stubOf(env, k).rotateJwksOnce(rotationId), { emergency: false, shardOfKid: ownerShard }).finally(() => (verifier = null));
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
     /** `EmberAuthHook.status`; at N > 1 every shard's (§9, `ShardedAuthStatus`), each call bounded, the missing ones listed. */
     status: async (env: AuthEnv = getEnv()): Promise<AuthKeyStatus> => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
-    jwks: async (env: AuthEnv = getEnv()) => {
-      wholeTier("the JWKS union", "c6");
-      return stubOf(env).getJwks();
-    },
+    jwks: async (env: AuthEnv = getEnv()) => (layout ? tierJwks(layout, (k) => stubOf(env, k).getJwks(), ownerShard) : stubOf(env).getJwks()),
     verifier: getVerifier,
     workerStats: (): EmberAuthWorkerStats => ({
       ...workerStats,
