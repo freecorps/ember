@@ -494,7 +494,7 @@ export function emberAuthLazy(
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
-    status: (env = getEnv()) => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
+    status: async (env = getEnv()) => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
     async jwks(env = getEnv()) {
       wholeTier("the JWKS union", "c6");
       return stubOf(env).getJwks();

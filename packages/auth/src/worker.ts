@@ -2607,7 +2607,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return jwks as unknown as RotatedKeys;
     },
     /** `EmberAuthHook.status`; at N > 1 every shard's (§9, `ShardedAuthStatus`), each call bounded, the missing ones listed. */
-    status: (env: AuthEnv = getEnv()): Promise<AuthKeyStatus> => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
+    status: async (env: AuthEnv = getEnv()): Promise<AuthKeyStatus> => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
     jwks: async (env: AuthEnv = getEnv()) => {
       wholeTier("the JWKS union", "c6");
       return stubOf(env).getJwks();
