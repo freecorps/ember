@@ -3,8 +3,12 @@
  * in-process Auth shards (`test/node/directory-harness.ts`: real Better Auth on Ember's adapter and router, SQLite in
  * Node). Times the `/organization/delete` request on O (its transaction: the member, invitation and team deletes, and at
  * N = 4 one queued `mDel` per member homed elsewhere, next to c5a1's `refDel`), and pins what it sends: one `mDel` per
- * such member, each home's queue delivered 32 rows per RPC. c5b1 measured the same transaction (6.7 ms with the mirror,
- * "c5b1 as built"); this re-measures it with c5b3's router and adds the N = 1 baseline through the HTTP handler.
+ * such member, each home's queue delivered 32 rows per RPC. At N = 4 twice (review A m-4 on #401): with the request's
+ * own flush off (the transaction and Better Auth's handler; the queue delivered by alarms after the timing) and on, the
+ * default (the flush's deliveries sent before the request answers, inside the timing). The shards are in process, so a
+ * delivery "RPC" costs a function call: the flush-on time is a floor of workerd's. The bound: one transaction of O(m)
+ * rows, m ≤ `membershipLimit` (2,000 here, Better Auth's default 100). c5b1 measured the same transaction (6.7 ms with
+ * the mirror, "c5b1 as built"); this re-measures it with c5b3's router and adds the N = 1 baseline through the handler.
  *
  * Plain Node, never part of `bun run check`; run alone under the heavy lock: `bun run bench:org-delete` in packages/auth
  * (`ORG_DELETE_RUNS`, default 3, fresh clusters). Prints each run, then the median and range. Informational: it asserts
@@ -48,8 +52,10 @@ async function usersOn(c: Cluster, k: number, count: number, tag: string): Promi
   return ids;
 }
 
-async function run(n: number, tag: string) {
-  const c = await cluster(n, { config: config(), ...(n > 1 ? { router: {}, noFlush: true } : { noMirror: true }) });
+async function run(n: number, tag: string, flush = false) {
+  // The cluster's invariants (every table of every shard) are checked once, after the timing, not after each RPC: a
+  // check per delivery inside the timed request would be the bench's own cost.
+  const c = await cluster(n, { config: config(), checkEveryStep: false, ...(n > 1 ? { router: {}, ...(flush ? {} : { noFlush: true }) } : { noMirror: true }) });
   const up = await c.call(0, "signUpEmail", { body: { email: `owner-${tag}@bench.test`, password: "password-1234", name: "Owner" }, returnHeaders: true });
   const cookie = (up.headers as Headers).getSetCookie().map((s) => s.split(";")[0]).join("; ");
   const org = (await c.call(0, "createOrganization", { body: { name: "Big", slug: `big-${tag}` }, headers: new Headers({ cookie }) })) as { id: string };
@@ -59,14 +65,21 @@ async function run(n: number, tag: string) {
   for (const userId of ids) await c.call(0, "addMember", { body: { userId, organizationId: org.id, role: "member" } });
   await c.alarms({ all: true, rounds: 2 });
   const queued = () => Number(c.shards[0]!.store.peek(`SELECT COUNT(*) AS n FROM "_ember_auth_queue" WHERE json_extract("msg", '$.t') = 'mDel'`)[0]?.n ?? 0);
+  const sent = c.log.length;
   const t0 = performance.now();
   const res = await c.handle(0, new Request(`${ORIGIN}/api/auth/organization/delete`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, cookie }, body: JSON.stringify({ organizationId: org.id }) }));
   const ms = performance.now() - t0;
   expect(res.status, await res.text()).toBe(200);
+  if (n > 1) c.invariants();
   expect(c.shards[0]!.store.peek(`SELECT COUNT(*) AS n FROM "member" WHERE "organizationId" = ?`, org.id)).toEqual([{ n: 0 }]);
   const elsewhere = ids.filter((id) => shardOf(id, n) !== 0).length;
   let deliveries = 0;
-  if (n > 1) {
+  if (n > 1 && flush) {
+    // The request's own flush sent every pair before it answered: nothing left queued, no membership of it anywhere.
+    deliveries = c.log.slice(sent).filter((l) => l.op === "deliver" && l.from === 0).length;
+    expect(c.shards[0]!.store.peek(`SELECT COUNT(*) AS n FROM "_ember_auth_queue"`)).toEqual([{ n: 0 }]);
+    for (const s of c.shards) expect(s.store.peek(`SELECT COUNT(*) AS n FROM "_ember_auth_memberships" WHERE "orgId" = ?`, org.id)).toEqual([{ n: 0 }]);
+  } else if (n > 1) {
     expect(queued()).toBe(elsewhere);
     // Each home's pair carries its members' `mDel` and `refDel` (c5a1), 32 per delivery RPC, one batch per alarm pass.
     const rows = c.shards[0]!.store.peek(`SELECT "target", COUNT(*) AS n FROM "_ember_auth_queue" GROUP BY "target"`) as Array<{ target: number; n: number }>;
@@ -79,17 +92,17 @@ async function run(n: number, tag: string) {
   return { ms, mDel: n > 1 ? elsewhere : 0, deliveries };
 }
 
-it(`an organization's deletion at ${MEMBERS} members, N = 4 vs N = 1, ${RUNS} runs`, async () => {
-  const lines = ["| N | run | delete request (ms) | mDel queued | delivery RPCs (mDel + refDel) |", "|---|---|---|---|---|"];
-  const summary: string[] = [];
-  for (const n of [1, 4]) {
+// One \`it\` per configuration (three runs of 1,000 members each take ≈ 2–3 minutes, under the 600 s timeout).
+for (const [n, flush] of [[1, false], [4, false], [4, true]] as const) {
+  const f = n === 1 ? "—" : flush ? "on (in the request)" : "off (alarms, after)";
+  it(`an organization's deletion at ${MEMBERS} members, N = ${n}, flush ${f}, ${RUNS} runs`, async () => {
+    const lines = ["| N | flush | run | delete request (ms) | mDel | delivery RPCs (mDel + refDel) |", "|---|---|---|---|---|---|"];
     const t: number[] = [];
     for (let r = 0; r < RUNS; r++) {
-      const x = await run(n, `${n}-${r}`);
+      const x = await run(n, `${n}-${flush}-${r}`, flush);
       t.push(x.ms);
-      lines.push(`| ${n} | ${r + 1} | ${x.ms.toFixed(1)} | ${x.mDel} | ${x.deliveries} |`);
+      lines.push(`| ${n} | ${f} | ${r + 1} | ${x.ms.toFixed(1)} | ${x.mDel} | ${x.deliveries} |`);
     }
-    summary.push(`N = ${n}: median ${med(t).toFixed(1)} ms (range ${Math.min(...t).toFixed(1)}–${Math.max(...t).toFixed(1)})`);
-  }
-  console.log([...lines, "", ...summary].join("\n"));
-});
+    console.log([...lines, "", `N = ${n}, flush ${f}: median ${med(t).toFixed(1)} ms (range ${Math.min(...t).toFixed(1)}–${Math.max(...t).toFixed(1)})`].join("\n"));
+  });
+}

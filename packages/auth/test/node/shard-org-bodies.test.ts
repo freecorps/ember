@@ -100,6 +100,13 @@ async function scenario(c: Cluster, at: (k: number) => number) {
     return r.body as Record<string, unknown>;
   };
   const orgOf = (o: { id: string }, owner: User) => (orgShard.set(o.id, home.get(owner.id)!), o.id);
+  /** The rows the scenario makes without an answer naming them (members, a team member, a role, a default team). */
+  const named: Array<readonly [string, string]> = [];
+  const name = (label: string, org: string, q: string, ...p: unknown[]) => {
+    const rows = c.shards[orgShard.get(org)!]!.store.peek(q, ...p);
+    expect(rows.length, label).toBe(1);
+    named.push([String(rows[0]!.id), label]);
+  };
 
   // W homed on 0 owns A; X homed on 2 owns B; U homed on 1 is A's member; I homed on 3 is invited to both, by an
   // email written in mixed case.
@@ -109,19 +116,26 @@ async function scenario(c: Cluster, at: (k: number) => number) {
   const I = await signUp(3, "i", "I.Mixed@Example.com");
   const A = orgOf((await step("create", W, "POST", "/organization/create", "H", null, { name: "A", slug: "a", plan: "pro", secret: "s-a" })) as { id: string }, W);
   const B = orgOf((await step("create B", X, "POST", "/organization/create", "H", null, { name: "B", slug: "b", plan: "free", secret: "s-b" })) as { id: string }, X);
+  name("mW", A, `SELECT "id" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, A, W.id);
+  name("mX", B, `SELECT "id" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, B, X.id);
+  name("teamA", A, `SELECT "id" FROM "team" WHERE "organizationId" = ?`, A);
   await step("check-slug", W, "POST", "/organization/check-slug", { dir: "fresh" }, null, { slug: "fresh" });
   await step("check-slug taken", W, "POST", "/organization/check-slug", { dir: "a" }, null, { slug: "a" }, 400);
   tick();
   await c.call(orgShard.get(A)!, "addMember", { body: { userId: U.id, organizationId: A, role: "member", title: "eng", note: "n-u" } });
+  name("mU", A, `SELECT "id" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, A, U.id);
   await step("update", W, "POST", "/organization/update", "O", A, { organizationId: A, data: { name: "A2", plan: "max", secret: "s-a2" } });
   const tA = (await step("create-team", W, "POST", "/organization/create-team", "O", A, { name: "ta", organizationId: A, color: "red", code: "k-ta" })) as { id: string };
   await step("add-team-member", W, "POST", "/organization/add-team-member", "O", A, { teamId: tA.id, userId: U.id, organizationId: A });
+  name("tmU", A, `SELECT "id" FROM "teamMember" WHERE "teamId" = ? AND "userId" = ?`, tA.id, U.id);
   await step("update-team", W, "POST", "/organization/update-team", "O", A, { teamId: tA.id, data: { name: "ta2", color: "blue", code: "k-ta2", organizationId: A } });
-  const toA = (await step("invite-member", W, "POST", "/organization/invite-member", "O", A, { email: "I.Mixed@Example.com", role: "member", organizationId: A, seat: "s1", hint: "h-1" })) as { id: string };
+  // B's invitation (on 2) before A's (on 0): the scatter's shard order is not the list's (review A m-1).
   const toB = (await step("invite-member B", X, "POST", "/organization/invite-member", "O", B, { email: I.email, role: "admin", organizationId: B, seat: "s2", hint: "h-2" })) as { id: string };
+  const toA = (await step("invite-member", W, "POST", "/organization/invite-member", "O", A, { email: "I.Mixed@Example.com", role: "member", organizationId: A, seat: "s1", hint: "h-1" })) as { id: string };
   const spare = (await step("invite-member spare", W, "POST", "/organization/invite-member", "O", A, { email: "spare@example.com", role: "member", organizationId: A })) as { id: string };
   await step("cancel-invitation", W, "POST", "/organization/cancel-invitation", "O", A, { invitationId: spare.id });
   await step("create-role", W, "POST", "/organization/create-role", "O", A, { organizationId: A, role: "auditor", permission: { member: ["update"] } });
+  name("auditor", A, `SELECT "id" FROM "organizationRole" WHERE "organizationId" = ? AND "role" = 'auditor'`, A);
   // The mirror's org and team updates (§6.4: not flushed, seconds), delivered.
   await c.alarms({ all: true, rounds: 2 });
 
@@ -150,6 +164,7 @@ async function scenario(c: Cluster, at: (k: number) => number) {
 
   // The writes after them: accept, reject, roles changed, a team member and a member removed, a leave, a deletion.
   await step("accept-invitation", I, "POST", "/organization/accept-invitation", "O", A, { invitationId: toA.id });
+  name("mI", A, `SELECT "id" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, A, I.id);
   await step("reject-invitation", I, "POST", "/organization/reject-invitation", "O", B, { invitationId: toB.id });
   await step("list invitee", I, "GET", "/organization/list", "H", null);
   await step("set-active invitee", I, "POST", "/organization/set-active", "H", null, { organizationId: A });
@@ -162,16 +177,25 @@ async function scenario(c: Cluster, at: (k: number) => number) {
   await step("remove-team", W, "POST", "/organization/remove-team", "O", A, { teamId: tA.id, organizationId: A });
   await c.alarms({ all: true, rounds: 2 });
   await step("list after", U, "GET", "/organization/list", "H", null);
+  await step("create-role B", X, "POST", "/organization/create-role", "O", B, { organizationId: B, role: "viewer", permission: { member: ["update"] } });
+  name("viewer", B, `SELECT "id" FROM "organizationRole" WHERE "organizationId" = ? AND "role" = 'viewer'`, B);
   await step("delete", X, "POST", "/organization/delete", "O", B, { organizationId: B });
   await c.alarms({ all: true, rounds: 2 });
+  // Nothing of B left on any shard, its role included (nit-3 on #401).
+  for (const sh of c.shards) for (const [t, col] of [["organization", "id"], ["member", "organizationId"], ["invitation", "organizationId"], ["organizationRole", "organizationId"], ["team", "organizationId"]] as const) expect(sh.store.peek(`SELECT COUNT(*) AS n FROM "${t}" WHERE "${col}" = ?`, B), `${t} on ${sh.self}`).toEqual([{ n: 0 }]);
   await step("list after delete", X, "GET", "/organization/list", "H", null);
   await step("list-user-invitations after", I, "GET", "/organization/list-user-invitations", "H", null);
 
   const labels = new Map<string, string>();
-  const id = (x: string) => labels.get(x) ?? (labels.set(x, `#${labels.size}`), labels.get(x)!);
-  for (const [x, l] of [[W.id, "W"], [U.id, "U"], [X.id, "X"], [I.id, "I"], [A, "A"], [B, "B"], [tA.id, "tA"], [toA.id, "toA"], [toB.id, "toB"]] as const) labels.set(x, l);
+  // Every id a body holds is one the scenario made and named (Mira r4902676946): an id left unnamed fails, so two runs
+  // answering different rows never compare equal by their order of appearance.
+  const unnamed = new Set<string>();
+  const id = (x: string) => labels.get(x) ?? (unnamed.add(x), x);
+  for (const [x, l] of [[W.id, "W"], [U.id, "U"], [X.id, "X"], [I.id, "I"], [A, "A"], [B, "B"], [tA.id, "tA"], [toA.id, "toA"], [toB.id, "toB"], [spare.id, "spare"], ...named] as const) labels.set(x, l);
   const norm = (v: unknown) => JSON.parse(JSON.stringify(v, (k, x: unknown) => (typeof x === "string" && (labels.has(x) || /^(id|\w+Id)$/.test(k)) ? id(x) : x))) as unknown;
-  return { users: { W, U, X, I }, orgs: { A, B }, shards: { A: orgShard.get(A)!, B: orgShard.get(B)! }, homes: [W, U, X, I].map((u) => home.get(u.id)!), bodies: norm(bodies) as Record<string, unknown>, n };
+  const normalized = norm(bodies) as Record<string, unknown>;
+  expect([...unnamed], "ids no step named").toEqual([]);
+  return { users: { W, U, X, I }, orgs: { A, B }, shards: { A: orgShard.get(A)!, B: orgShard.get(B)! }, homes: [W, U, X, I].map((u) => home.get(u.id)!), bodies: normalized, n };
 }
 
 const memberOf = async (c: Cluster, k: number, org: string, user: string) =>
@@ -190,7 +214,7 @@ describe("§6.9's endpoints answer the same bodies at N = 1 and N = 4 (#217 c5b3
     expect(`${b["get-full-organization"].name}:${b["get-full-organization"].plan}`).toBe("A2:max");
     expect(b["get-full-organization"].members.map((m: { user: { name: string }; title: string | null }) => `${m.user.name}:${m.title}`)).toEqual(["w:null", "u:eng"]);
     expect(b["get-full-organization"].teams.map((t: { name: string; color: string | null }) => `${t.name}:${t.color}`)).toEqual(["A:null", "ta2:blue"]);
-    expect(b["list-user-invitations"].map((i: { organizationName: string; seat: string; email: string }) => `${i.organizationName}:${i.seat}:${i.email}`)).toEqual(["A2:s1:i.mixed@example.com", "B:s2:i.mixed@example.com"]);
+    expect(b["list-user-invitations"].map((i: { organizationName: string; seat: string; email: string }) => `${i.organizationName}:${i.seat}:${i.email}`)).toEqual(["B:s2:i.mixed@example.com", "A2:s1:i.mixed@example.com"]);
     expect(b["list"].map((o: { name: string; plan: string }) => `${o.name}:${o.plan}`)).toEqual(["A2:max"]);
     expect(b["list-user-teams"].map((t: { name: string; color: string }) => `${t.name}:${t.color}`)).toEqual(["ta2:blue"]);
     expect(b["list after"]).toEqual([]);
@@ -202,5 +226,30 @@ describe("§6.9's endpoints answer the same bodies at N = 1 and N = 4 (#217 c5b3
     // at N = 1, and the same at N = 4: compared above, not checked here.
     const mirrored = ["list", "list invitee", "list-user-teams", "list-user-teams ?userId=", "get-full-organization"].map((k) => [one.bodies[k], four.bodies[k]]);
     expect(JSON.stringify(mirrored)).not.toMatch(/"s-[ab]2?"|"k-ta2?"|"n-u"|"h-\d"|"secret"|"code"|"note"|"hint"/);
+  });
+
+  it("N > 1's list-user-invitations order is (createdAt, id): a createdAt tie is decided by the id, not by a shard's row order", async () => {
+    const c = await cluster(4, { router: {}, config: config() });
+    vi.setSystemTime((clock = start));
+    // Q, on 3 (its owner's home), has two invitations of I's email at one instant (written by the adapter: Better
+    // Auth's invite refuses a second), the larger id inserted first.
+    const owner = await c.call(3, "signUpEmail", { body: { email: "q@example.com", password: PASSWORD, name: "q" } });
+    tick();
+    const q = ((await c.call(3, "createOrganization", { body: { name: "q", slug: "q", userId: owner.user.id } })) as { id: string }).id;
+    const at = new Date(clock + 60_000);
+    // Q's tag (its bucket, on 3) for both: the suffix alone orders them.
+    const ids = ["z", "0"].map((x) => q.slice(0, 4) + x.repeat(29));
+    for (const id of ids) expect(shardOf(id, 4)).toBe(3);
+    for (const id of ids) {
+      await c.inRequest(3, [], async (sh) => {
+        const ctx = (await sh.auth.$context) as unknown as { adapter: { create(a: unknown): Promise<unknown> } };
+        await ctx.adapter.create({ model: "invitation", forceAllowId: true, data: { id, organizationId: q, email: "i@example.com", role: "member", status: "pending", inviterId: owner.user.id, expiresAt: new Date(clock + 86_400_000), createdAt: at } });
+      });
+    }
+    expect(c.shards[3]!.store.peek(`SELECT "id" FROM "invitation" ORDER BY rowid`).map((r) => r.id)).toEqual(ids);
+    // Server-side, by the email (Better Auth's own form): the same scatter as I's session would start, from I's home.
+    const got = (await c.call(2, "listUserInvitations", { query: { email: "i@example.com" } })) as Array<{ id: string }>;
+    // Seeded (the id tie-break dropped): shard 3's row order, [z, 0], caught here.
+    expect(got.map((g) => g.id)).toEqual([...ids].reverse());
   });
 });

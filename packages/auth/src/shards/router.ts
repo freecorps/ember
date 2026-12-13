@@ -104,6 +104,8 @@ export interface RemoteOp {
   reset?: string;
   /** The calling shard (#217 c5b1): a membership write served here flushes the pair to it (`serveOp`). */
   from?: number;
+  /** A part of `/sso/providers`' scatter (D-97): classified with `listing` set, as the calling shard did. */
+  listing?: true;
 }
 export type RemoteError = { kind: "api"; status: string | number; body: unknown; headers?: Record<string, string> } | { kind: "ember"; code: string; message: string } | { kind: "error"; message: string };
 /** `reset` (#217 c4b): the target's `Kc(token)` for the caller's colo grant, or `"1"` when its grant key is unreadable. */
@@ -207,7 +209,7 @@ const physicalOf = (names: FieldNames, modelKey: string, f: string) => {
  * §4.1's classifier for one operation at N shards. Pure: the directory's own state is read by the router
  * (`resolveDirectory`). `keys` are the directory keys of the tables (§5.1, physical columns).
  */
-export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNames, keys: readonly KeySpec[]): Target {
+export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNames, keys: readonly KeySpec[], listing = false): Target {
   const modelKey = args.modelKey ?? args.model;
   if (LOCAL_MODELS.has(modelKey)) return { t: "local", why: `${modelKey} is partitioned, local to each shard` };
   const fields = ROUTE_FIELDS[modelKey] ?? OTHER_FIELDS;
@@ -272,10 +274,9 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
   // sso's `providersLimit` (/sso/register): a user's providers live on each organization's shard and on the user's home.
   const by = byField.get("userId");
   if (modelKey === "ssoProvider" && by && isEq(by) && op === "count" && all.length === 1) return { t: "scatter", why: "count ssoProvider where userId: every shard's own rows, summed" };
-  // sso's provider scans: the start's match by domain suffix and `/sso/providers` (no where), the verified-domain
-  // assignment (`domainVerified`, paged): every shard's providers, merged (an org's live on O, a user's on its home).
-  const verified = byField.get("domainVerified");
-  if (modelKey === "ssoProvider" && op === "findMany" && (all.length === 0 || (all.length === 1 && verified && isEq(verified)))) return { t: "scatter", why: "findMany ssoProvider: every shard's providers, merged" };
+  // `/sso/providers`' read of every provider (D-97: `listing`, an authenticated page): every shard's, merged. The same
+  // read in the anonymous start (a domain's suffix match) and the verified-domain paging stay refused until #402.
+  if (modelKey === "ssoProvider" && op === "findMany" && all.length === 0 && listing && !args.sortBy) return { t: "scatter", why: "/sso/providers: every shard's providers, merged (D-97)" };
   const shown = `${op} ${modelKey} (${all.map((c) => `${c.connector === "OR" ? "or " : ""}${c.field} ${c.operator ?? "eq"}${c.mode === "insensitive" ? " insensitive" : ""}`).join(", ") || "no where"})`;
   const refused = (kind: RefusalKind, why: string): Target => ({ t: "refused", kind, why: `${shown}: ${why}` });
   if (!Object.hasOwn(ROUTE_FIELDS, modelKey) && !fields.some((f) => f !== "id" && names.has(modelKey, f))) return refused("model", `${modelKey} has none of the owner fields: only its own id routes it (§4.1)`);
@@ -511,6 +512,8 @@ const OWN = "__emberOwn";
  * decides, so it reads every shard's own rows, as N = 1 does (`counted`; the function form ignores the count). Better
  * Auth's endpoint context, so an HTTP request, an `api()` call and a hook's nested call alike.
  */
+/** Whether the running endpoint is `/sso/providers`, whose read of every provider is a scatter (D-97). */
+const listing = () => /^\/sso\/providers\/?$/.test((tryGetCurrentAuthEndpointContext() as { path?: string } | undefined)?.path ?? "");
 const limited = () => {
   const e = tryGetCurrentAuthEndpointContext() as { path?: string; context?: { orgOptions?: { organizationLimit?: unknown } } } | undefined;
   return /^\/organization\/create\/?$/.test(e?.path ?? "") && typeof e?.context?.orgOptions?.organizationLimit === "number";
@@ -879,7 +882,7 @@ export function createRouter(h: RouterHost) {
       // Every lookup of the read's join (two invitations of one organization: §4.4's scatter), from the same answer.
       if (r) return trace("joined"), structuredClone(r);
     }
-    const target = classifyOp(n, op, args, names, h.keys());
+    const target = classifyOp(n, op, args, names, h.keys(), listing());
     if (h.onRoute) trace(target.t === "shard" ? [target.shard] : target.t === "split" ? [...target.parts.keys()] : target.t === "local" ? [self] : target.t);
     switch (target.t) {
       case "local":
@@ -1024,35 +1027,30 @@ export function createRouter(h: RouterHost) {
    * shard's own rows with their organization (on the same shard: an invitation lives on its organization's) for the
    * read's join (`unjoin`), so the list costs N calls and no more. Merged by `(createdAt, id)` (D-92); one shard that
    * fails or does not answer within its deadline fails the whole list (AUTH_BUSY), never a partial one. A count (sso's
-   * providers by user) is each shard's, summed, under the same rule.
+   * providers by user) is each shard's, summed, under the same rule. `/sso/providers`' read (D-97) is each shard's
+   * rows in its own insertion order (its SQL's, as at N = 1), shard after shard, cut to the read's page: a provider
+   * has no `createdAt`, so the order across shards is the shards'.
    */
   async function scatter(op: AdapterOp, args: OpArgs, local: InnerAdapter, names: FieldNames, inTx: boolean): Promise<unknown> {
     const what = `${op} ${args.modelKey ?? args.model}`;
     if (inTx) throw refuse(`${what} inside a transaction on Auth shard ${self}: a scatter runs outside one (§4.4)`);
     assertNoTx(`the scatter of ${what}`);
     const invitations = (args.modelKey ?? args.model) === "invitation";
-    // A page of the merge: each shard's first `offset + limit` rows (sso's verified providers, by `providerId`).
+    // A page of the merge: each shard's first `offset + limit` rows.
     const limit = typeof args.limit === "number" ? args.limit : undefined;
     const offset = typeof args.offset === "number" ? args.offset : 0;
     const each: OpArgs = invitations ? args : { ...args, ...(limit !== undefined ? { limit: limit + offset } : {}), offset: undefined };
     const one = (k: number): Promise<unknown> =>
       k === self
         ? scatterPart(op, each, local, names)
-        : within(h.remote(k, { op, args: each, from: self }), h.deadline?.("scatter") ?? DEADLINE_MS).then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))));
+        : within(h.remote(k, { op, args: each, from: self, ...(listing() ? { listing: true as const } : {}) }), h.deadline?.("scatter") ?? DEADLINE_MS).then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))));
     const parts = await Promise.allSettled(Array.from({ length: n }, (_, k) => one(k)));
     const lost = parts.findIndex((p) => p.status === "rejected");
     if (lost !== -1) throw authBusy(`the scatter of ${what} needs every Auth shard, and shard ${lost} failed: ${String((parts[lost] as PromiseRejectedResult).reason)}`);
     if (op === "count") return parts.reduce((sum, p) => sum + Number((p as PromiseFulfilledResult<unknown>).value), 0);
     const rows = parts.flatMap((p) => (p as PromiseFulfilledResult<unknown>).value as Record<string, unknown>[]);
-    const model = args.modelKey ?? args.model;
-    const id = physicalOf(names, model, "id");
-    if (!invitations) {
-      const sortBy = args.sortBy as { field: string; direction?: string } | undefined;
-      const f = sortBy ? physicalOf(names, model, sortBy.field) : id;
-      const sign = sortBy?.direction === "desc" ? -1 : 1;
-      rows.sort((a, b) => sign * compare(a[f], b[f]) || compare(a[id], b[id]));
-      return rows.slice(offset, limit === undefined ? undefined : offset + limit);
-    }
+    if (!invitations) return rows.slice(offset, limit === undefined ? undefined : offset + limit);
+    const id = physicalOf(names, "invitation", "id");
     const c = physicalOf(names, "invitation", "createdAt");
     rows.sort((a, b) => compare(a[c], b[c]) || compare(a[id], b[id]));
     return unjoin(args, names, rows, "organization");
@@ -1135,7 +1133,7 @@ export function createRouter(h: RouterHost) {
     if (!base) throw new Error("auth: the router has no adapter yet (Better Auth's options did not resolve)");
     const { inner, names } = base;
     const { op, args } = m;
-    const target = classifyOp(n, op, args, names, h.keys());
+    const target = classifyOp(n, op, args, names, h.keys(), m.listing === true);
     if (target.t === "shard" && target.field === "mirror:userId" && READS.has(op) && OWN in args) {
       const { [OWN]: _, ...own } = args;
       return { value: h.mirror ? h.mirror.shown(await inner[op](own as OpArgs)) : await inner[op](own as OpArgs) };

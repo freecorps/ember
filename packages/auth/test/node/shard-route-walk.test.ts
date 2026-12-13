@@ -67,7 +67,9 @@ async function routeCookies(): Promise<{ flow: (k: number) => Promise<string>; h
     const w = world({ answer: () => new Response("{}", { headers: { [ORG_SHARD_HEADER]: String(k) } }) });
     const r = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/organization/set-active`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${onShard(1)}` } }), "/organization/set-active", {}, null);
     expect(r.headers.has(ORG_SHARD_HEADER)).toBe(false);
-    return r.headers.getSetCookie().find((c) => c.startsWith("acme.auth_org="))!.split(";")[0]!;
+    const cookie = r.headers.getSetCookie().find((c) => c.startsWith("acme.auth_org="))?.split(";")[0];
+    expect(cookie, `no auth_org cookie (status ${r.status})`).toBeDefined();
+    return cookie!;
   };
   return { flow, home, org };
 }
@@ -822,6 +824,9 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     const [name, value] = valid.split("=") as [string, string];
     const [k, mac] = value.split(".") as [string, string];
     const forged = `${name}=${k}.${mac[0] === "A" ? "B" : "A"}${mac.slice(1)}`;
+    // The MAC alone differs: the cookie keeps its shape, so it is refused by the MAC check, not by its form.
+    expect(forged).not.toBe(valid);
+    expect(forged.length).toBe(valid.length);
     const w = world();
     await routedFetch(w.host, req(forged), ACTIVE, {}, null);
     expect(w.handled()).toEqual([2]);
@@ -849,5 +854,33 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     const fresh = await routedFetch(none.host, req(), ACTIVE, {}, null);
     expect(fresh.headers.getSetCookie()).toEqual([]);
     expect(fresh.headers.has(ORG_SHARD_HEADER)).toBe(false);
+  });
+
+  it("a legacy (untagged) session token: a valid cookie is not followed; the token's own shard checks (Mira r4902676948)", async () => {
+    const valid = await (await routeCookies()).org(3);
+    const legacy = "LegacyToken0123456789abcdefABCDEF";
+    const w = world();
+    await routedFetch(w.host, new Request(`${ORIGIN}/api/auth${ACTIVE}`, { headers: { authorization: `Bearer ${legacy}`, cookie: valid } }), ACTIVE, {}, null);
+    // Seeded (the cookie taken beside any session): shard 3 would be asked, caught here.
+    expect(w.handled()).toEqual([0]);
+    expect(w.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(true);
+  });
+
+  it("the cookie is set only when the answer moves it from the one the request carried, whichever key routed it (Mira r4902676953)", async () => {
+    const cookies = await routeCookies();
+    const naming = (k: number) => world({ answer: () => new Response("{}", { headers: { [ORG_SHARD_HEADER]: String(k) } }) });
+    const byId = (cookie?: string) => new Request(`${ORIGIN}/api/auth${ACTIVE}?organizationId=${onShard(0)}`, { headers: { authorization: `Bearer ${onShard(2)}`, ...(cookie ? { cookie } : {}) } });
+    // Routed by the id to 0, the cookie already naming 0: nothing moved, no Set-Cookie.
+    const same = await routedFetch(naming(0).host, byId(await cookies.org(0)), ACTIVE, {}, null);
+    expect(same.headers.getSetCookie()).toEqual([]);
+    expect(same.headers.has(ORG_SHARD_HEADER)).toBe(false);
+    // The same with the cookie naming 3: moved, set to 0.
+    const moved = await routedFetch(naming(0).host, byId(await cookies.org(3)), ACTIVE, {}, null);
+    expect(orgCookie(moved)).toMatch(/^acme\.auth_org=0\./);
+    // A browser with none gets it the first time, and not again once it carries it.
+    const first = await routedFetch(naming(2).host, req(), ACTIVE, {}, null);
+    expect(orgCookie(first)).toMatch(/^acme\.auth_org=2\./);
+    const after = await routedFetch(naming(2).host, req(orgCookie(first)), ACTIVE, {}, null);
+    expect(after.headers.getSetCookie()).toEqual([]);
   });
 });

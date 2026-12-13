@@ -1626,7 +1626,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         }
       }
       const res = await this.#serve(request, plan, opts);
-      const set = res.status < 400 ? router.activeSet() : undefined;
+      // Whatever the status: Better Auth's 403 for a non-member clears the active organization first (nit-1 on #401).
+      const set = router.activeSet();
       const shard = set !== undefined ? (set === null ? null : shardOf(set, layout!.n)) : checked;
       if (shard === undefined) return res;
       const headers = new Headers(res.headers);

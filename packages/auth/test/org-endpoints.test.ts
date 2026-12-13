@@ -23,6 +23,7 @@ const hooks = globalThis as unknown as Record<symbol, ((m: unknown, shard?: numb
 afterEach(() => {
   for (const h of [SHARDS_HANDLE_HOOK, SHARDS_REFADD_HOOK, SHARDS_REMOTE_HOOK]) delete hooks[h];
   delete SHARDS_DEADLINE.of;
+  SHARDS_RPCS.length = 0;
 });
 
 /**
@@ -41,11 +42,13 @@ function gate<T = void>() {
 /** An email whose directory shard (its new user's home, D-c3) is `d`; `prefix` keeps mixed case (§2.2 lowercases it). */
 async function emailAt(d: number, prefix = "u"): Promise<string> {
   const key = await importPlaceKey(SHARDS_PLACE_KEY);
-  for (;;) {
+  // A quarter of the draws land on d: 512 of them all missing it is (3/4)^512, never a flake.
+  for (let i = 0; i < 512; i++) {
     const email = `${prefix}${rnd()}@Org.Test`;
     const v = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`email:${email.toLowerCase()}`)));
     if ((((v[0]! << 8) | v[1]!) % 4096) % N === d) return email;
   }
+  throw new Error(`org-endpoints: no email among 512 on directory shard ${d}`);
 }
 
 type User = { c: Client; token: string; id: string; email: string; home: number };
@@ -185,6 +188,9 @@ describe("the auth_org cookie and the active-org check (§3.1 step 4.3, §6.9 'a
     expect([copied.r.status, copied.r.text]).toEqual([own.status, own.text]);
     const byId = await cli(D, orgCookie(b)).call(`/organization/get-full-organization?organizationId=${Y.id}`);
     expect([byId.status, byId.json?.code]).toEqual([403, (await cli(D).call(`/organization/get-full-organization?organizationId=${Y.id}`)).json?.code]);
+    // Better Auth clears the active organization before its 403 (a committed write): the same answer clears the cookie
+    // the request carried (nit-1 on #401). Seeded (only a 2xx's write taken): the cookie kept, caught here.
+    expect(byId.headers.getSetCookie().find((c) => c.startsWith("acme.auth_org=")), "the 403 clears auth_org").toMatch(/^acme\.auth_org=; .*Max-Age=0/);
   });
 
   it("one redirect at most: a set-active that races the redirect is served by the shard redirected to with remote reads, never redirected again", async () => {
@@ -227,6 +233,10 @@ describe("the invitations scatter (§4.4, §6.7): every shard's own rows, N call
     const ids: string[] = [];
     for (const [i, o] of orgs.entries()) ids.push(await invite(owners[i]!, o.id, E.email.toUpperCase()));
     for (const [i, o] of orgs.entries()) expect(await sql(shardOf(o.id, N), `SELECT "email" FROM "invitation" WHERE "id" = ?`, ids[i])).toEqual([{ email: E.email.toLowerCase() }]);
+    // Their createdAt (the test's own instants, stored as the adapter stores a Date): 3's first, then 0's, then 1's,
+    // so the shards' order is not the list's (review A m-1). Seeded (no sort): [0, 1, 3]'s, caught below.
+    const t0 = Date.UTC(2026, 0, 1);
+    for (const [i, at] of [1, 2, 0].entries()) await sql(shardOf(orgs[i]!.id, N), `UPDATE "invitation" SET "createdAt" = ? WHERE "id" = ?`, new Date(t0 + at * 1000).toISOString(), ids[i]);
     const list = await handled(() => cli(E).call("/organization/list-user-invitations"));
     expect(list.r.status, list.r.text).toBe(200);
     expect(list.shards).toEqual([2]);
@@ -234,8 +244,7 @@ describe("the invitations scatter (§4.4, §6.7): every shard's own rows, N call
     expect(list.remotes.map(([k]) => k).sort()).toEqual([0, 1, 3]);
     const got = list.r.json as Array<{ id: string; createdAt: string; organizationName: string; organizationId: string }>;
     expect(got.map((g) => g.id).sort()).toEqual([...ids].sort());
-    const order = [...got].sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    expect(got).toEqual(order);
+    expect(got.map((g) => g.id)).toEqual([ids[2], ids[0], ids[1]]);
     for (const g of got) expect(g.organizationName).toMatch(/^Org /);
     // Shard 3 holds its part until the scatter's deadline (the test's promise) ends the call: 503, no list.
     const held = gate();
@@ -247,7 +256,10 @@ describe("the invitations scatter (§4.4, §6.7): every shard's own rows, N call
       }
     };
     SHARDS_DEADLINE.of = (of) => (of === "scatter" ? deadline.p : undefined);
-    const busy = await cli(E).call("/organization/list-user-invitations");
+    // The call raced against the hold (Mira r4902676927): a scatter that never reaches 3 fails here, not by a timeout.
+    const busyP = cli(E).call("/organization/list-user-invitations");
+    expect(await reached(deadline.p, busyP), "the scatter reached shard 3").toBe(true);
+    const busy = await busyP;
     held.open();
     // Seeded (a failure dropped from the merge): 200 with two invitations, caught here.
     expect(busy.status, busy.text).toBe(503);
@@ -334,13 +346,20 @@ describe("an organization's deletion (§6.8, D-92): nothing brings it back", () 
     release.open();
     const late = await accept;
     expect([late.status, late.json?.code]).toEqual([400, "INVITATION_NOT_FOUND"]);
-    // Nothing of X on any shard: its row, members, invitations, teams, and the mirror's rows of it (the request's own
-    // flush sent them before it answered, §6.4).
+    // Nothing of X on any shard: its row, members, invitations, teams, team members, and the mirror's rows of it (the
+    // request's own flush sent them before it answered, §6.4). Its roles: `shard-org-bodies.test.ts` (dynamic roles).
+    const T = team.json.id as string;
     for (const k of [0, 1, 2, 3]) {
-      for (const [t, c] of [["organization", "id"], ["member", "organizationId"], ["invitation", "organizationId"], ["team", "organizationId"], ["_ember_auth_memberships", "orgId"]] as const) {
-        expect(await sql(k, `SELECT COUNT(*) AS n FROM "${t}" WHERE "${c}" = ?`, X.id), `${t} on ${k}`).toEqual([{ n: 0 }]);
+      for (const [t, c, v] of [["organization", "id", X.id], ["member", "organizationId", X.id], ["invitation", "organizationId", X.id], ["team", "organizationId", X.id], ["teamMember", "teamId", T], ["_ember_auth_memberships", "orgId", X.id], ["_ember_auth_team_memberships", "teamId", T]] as const) {
+        expect(await sql(k, `SELECT COUNT(*) AS n FROM "${t}" WHERE "${c}" = ?`, v), `${t} on ${k}`).toEqual([{ n: 0 }]);
       }
     }
+    // O's copy of M's user row and M's home's reference to O (nit-3 on #401): what the deletion's refDel left.
+    expect(await sql(1, `SELECT COUNT(*) AS n FROM "_ember_auth_member_users" WHERE "id" IN (?, ?)`, M.id, P.id)).toEqual([{ n: 0 }]);
+    expect(await sql(2, `SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, M.id)).toEqual([{ shard: 1, live: 0 }]);
+    // P's accept registered it on its home before the deletion won: §6.2's "registration without a commit", a harmless
+    // superset (c5a2-2: O's `refDel` ends it at P's next profile update), not a membership.
+    expect(await sql(3, `SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, P.id)).toEqual([{ shard: 1, live: 1 }]);
     // Its slug is free again (through its directory shard).
     const check = await A.c.req("/api/auth/organization/check-slug", { headers: bearer(A), body: { slug: X.slug } });
     expect([check.status, check.json]).toEqual([200, { status: true }]);

@@ -11,7 +11,11 @@
  * - SP-initiated, an existing user homed on H ≠ D(email): the start is redirected to H, the account linked there;
  * - IdP-initiated, a new user: created on O (§6.6: the only shard that finds the provider); an existing user homed on
  *   H: the account linked on H (c3b's re-run);
- * - Better Auth's own refusal (no provider for the email's domain) answers as at N = 1.
+ * - what stays served answers as at N = 1, a true N = 1 (`plain`: no layout, no router): a start for an organization
+ *   with no provider, another organization's provider for a mismatched email, `/sso/providers` and the register's
+ *   `providersLimit` count (D-97's two scatters);
+ * - D-97: the start's scan of every provider (an email whose domain has no exact provider: sso's subdomain match) and
+ *   the verified-domain paging are refused at N > 1 (`AuthNotRoutable`), until #402's walk of the domain's suffixes.
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -47,10 +51,11 @@ const host: RouteHost = {
   },
 };
 
-async function world(n: number, providersLimit?: number) {
+/** N shards; at n = 1 a true N = 1 (`plain`: the Auth DO with no layout, no router), the baseline. */
+async function world(n: number, providersLimit?: number, findManyLimit?: number) {
   const traces: Array<[number, RouteTrace]> = [];
-  const config = pluginsConfig({ plugins: [organization({ async sendInvitationEmail() {} }), sso({ saml: { allowIdpInitiated: true }, domainVerification: { enabled: true }, ...(providersLimit ? { providersLimit } : {}) })] });
-  const c = await cluster(n, { config, router: { trace: (k, t) => void traces.push([k, t]) }, withReferences: true });
+  const config = pluginsConfig({ ...(findManyLimit ? { advanced: { database: { defaultFindManyLimit: findManyLimit } } } : {}), plugins: [organization({ async sendInvitationEmail() {} }), sso({ saml: { allowIdpInitiated: true }, domainVerification: { enabled: true }, ...(providersLimit ? { providersLimit } : {}) })] });
+  const c = await cluster(n, n === 1 ? { config, plain: true } : { config, router: { trace: (k, t) => void traces.push([k, t]) }, withReferences: true });
   return { c, traces };
 }
 
@@ -226,52 +231,91 @@ describe("SSO tenants homed by email at N = 4 (§6.6, #217 c5b3)", () => {
     expect(c.inTx).toEqual([]);
   });
 
-  it("the starts Better Auth answers by a scan of the providers (a domain with none, a subdomain) and by an organization's slug with none answer as at N = 1", async () => {
-    const answers: Array<Array<[number, unknown]>> = [];
+  it("what stays served answers as at N = 1 (no router): an organization with no provider, another organization's provider for a mismatched email and its callback", async () => {
+    const answers: unknown[] = [];
     for (const n of [1, N]) {
       const { c } = await world(n);
-      await tenant(c, n === 1 ? 0 : 2);
+      const at = (k: number) => (n === 1 ? 0 : k);
+      await tenant(c, at(2));
       // A second organization, on 3 at N = 4, with no provider.
       const other = new Browser(c);
-      const k = n === 1 ? 0 : 3;
-      await other.send(k, other.request("/sign-up/email", { body: { email: "other@example.com", password: PASSWORD, name: "Other" } }));
-      expect((await other.send(k, other.request("/organization/create", { body: { name: "Bare", slug: "bare" } }))).status).toBe(200);
+      await other.send(at(3), other.request("/sign-up/email", { body: { email: "other@example.com", password: PASSWORD, name: "Other" } }));
+      expect((await other.send(at(3), other.request("/organization/create", { body: { name: "Bare", slug: "bare" } }))).status).toBe(200);
+      const out: unknown[] = [];
       const b = new Browser(c);
-      const out: Array<[number, unknown]> = [];
-      for (const body of [{ email: "someone@elsewhere.test" }, { email: `someone@eu.${DOMAIN}` }, { organizationSlug: "bare" }]) {
-        const start = b.request("/sign-in/sso", { body: { ...body, callbackURL: "/home" } });
-        const r = await b.send(n === 1 ? 0 : await routed(start, "/sign-in/sso"), start);
-        out.push([r.status, r.json?.code ?? r.json?.message ?? (r.json?.url ? "url" : r.text)]);
-      }
+      const bare = b.request("/sign-in/sso", { body: { organizationSlug: "bare", callbackURL: "/home" } });
+      const r = await b.send(n === 1 ? 0 : await routed(bare, "/sign-in/sso"), bare);
+      out.push([r.status, r.json?.code ?? r.json?.message ?? r.text]);
+      // corp.test's provider named for an email of another domain: the start, then the IdP's answer for that email.
+      const email = "someone@elsewhere.test";
+      const m = new Browser(c);
+      const start = m.request("/sign-in/sso", { body: { email, providerId: PROVIDER, callbackURL: "/home" } });
+      const k = n === 1 ? 0 : await routed(start, "/sign-in/sso");
+      const s = await m.send(k, start);
+      out.push([s.status, s.json?.code ?? s.json?.message ?? (s.json?.url ? "url" : s.text)]);
+      const done = await m.send(k, m.request(`/sso/saml2/sp/acs/${PROVIDER}`, { form: await (await saml()).response(email) }));
+      out.push([done.status, done.location?.replace(/\?.*$/, "") ?? done.text, c.shards.flatMap((sh) => userOn(c, sh.self, email)).length]);
       answers.push(out);
     }
     expect(answers[1]).toEqual(answers[0]);
-    expect(answers[0]).toEqual([[404, "No provider found for the issuer"], [200, "url"], [404, "No provider found for the issuer"]]);
+    // Better Auth's own answer at N = 1: the named provider serves an email outside its domain (one user, signed in).
+    expect(answers[0]).toEqual([[404, "No provider found for the issuer"], [200, "url"], [302, "/home", 1]]);
   });
 
-  it("the providers' scans are every shard's providers, merged: a page by providerId (the verified-domain lookup's) is N = 1's page", async () => {
-    const pages: unknown[] = [];
-    for (const n of [1, N]) {
-      const { c } = await world(n);
-      // Five user-owned providers (each on its user's home: 0, 1, 1, 3, 3 at N = 4), the verified ones a, c, d, e.
-      for (const [i, home] of [0, 1, 1, 3, 3].entries()) {
-        const b = new Browser(c);
-        const k = n === 1 ? 0 : home;
-        expect((await b.send(k, b.request("/sign-up/email", { body: { email: `p${i}@example.com`, password: PASSWORD, name: `P${i}` } }))).status).toBe(200);
-        const id = "edacb"[i]!;
-        const r = await b.send(k, b.request("/sso/register", { body: { providerId: `p-${id}`, issuer: SAML_IDP, domain: `${id}.test`, samlConfig: { entryPoint: SAML_ENTRY, cert: SAML_CERT, callbackUrl: "/home", idpMetadata: { entityID: SAML_IDP }, spMetadata: { entityID: `sp-${id}` } } } }));
-        expect(r.status, r.text).toBe(200);
-        if (id !== "b") c.shards[k]!.store.sql.exec(`UPDATE "ssoProvider" SET "domainVerified" = 1 WHERE "providerId" = ?`, `p-${id}`);
-      }
-      const read = (limit: number, offset: number) =>
-        c.inRequest(n === 1 ? 0 : 2, [], async (s) => {
-          const ctx = (await s.auth.$context) as unknown as { adapter: { findMany(a: unknown): Promise<Array<{ providerId: string }>> } };
-          return (await ctx.adapter.findMany({ model: "ssoProvider", where: [{ field: "domainVerified", value: true }], limit, offset, sortBy: { field: "providerId", direction: "asc" } })).map((p) => p.providerId);
-        });
-      pages.push([await read(2, 0), await read(2, 2), await read(2, 4), await read(10, 1)]);
+  it("D-97: the start's scan of every provider and the verified-domain paging are refused at N > 1 (#402), not scattered", async () => {
+    const { c, traces } = await world(N);
+    await tenant(c, 2);
+    // An email whose domain has no exact provider: sso scans every provider for a suffix match (at N = 1, eu.corp.test
+    // finds corp.test's). At N > 1 that read names no owner: refused, on the start's shard alone.
+    for (const email of ["someone@elsewhere.test", `someone@eu.${DOMAIN}`]) {
+      const b = new Browser(c);
+      const start = b.request("/sign-in/sso", { body: { email, callbackURL: "/home" } });
+      const k = await routed(start, "/sign-in/sso");
+      traces.length = 0;
+      const r = await b.send(k, start);
+      expect(r.status, r.text).toBe(500);
+      expect(traces.filter(([, t]) => t.model === "ssoProvider").map(([at, t]) => `${at}:${t.op}>${Array.isArray(t.to) ? t.to.join(",") : t.to}`)).toEqual([`${k}:findOne>directory`, `${k}:findMany>refused`]);
     }
-    expect(pages[1]).toEqual(pages[0]);
-    expect(pages[0]).toEqual([["p-a", "p-c"], ["p-d", "p-e"], [], ["p-c", "p-d", "p-e"]]);
+    // sso's `findVerifiedDomainProviders` (the social callback's organization assignment): refused, its page unread.
+    traces.length = 0;
+    const read = c.inRequest(1, [], async (s) => {
+      const ctx = (await s.auth.$context) as unknown as { adapter: { findMany(a: unknown): Promise<unknown[]> } };
+      return ctx.adapter.findMany({ model: "ssoProvider", where: [{ field: "domainVerified", value: true }], limit: 100, offset: 0, sortBy: { field: "providerId", direction: "asc" } });
+    });
+    await expect(read).rejects.toMatchObject({ name: "AuthNotRoutable" });
+    expect(traces.map(([at, t]) => `${at}:${t.model}:${t.op}>${String(t.to)}`)).toEqual(["1:ssoProvider:findMany>refused"]);
+  });
+
+  it.each([
+    [undefined, ["p-z", "p-a", "p-m", "p-org"]],
+    // A page of 2 (Better Auth's `defaultFindManyLimit`): N = 1's first two rows; at N = 4 the merge is cut to them.
+    [2, ["p-z", "p-a"]],
+  ] as const)("/sso/providers reads every shard's providers (D-97's scatter), a page of %s: the list is N = 1's, each shard's in its insertion order", async (limit, expected) => {
+    const lists: unknown[] = [];
+    for (const n of [1, N]) {
+      const { c, traces } = await world(n, undefined, limit);
+      const at = (k: number) => (n === 1 ? 0 : k);
+      // The caller owns an organization on 3 and providers of its own (on its home, 1); others' are not listed.
+      const me = new Browser(c);
+      expect((await me.send(at(1), me.request("/sign-up/email", { body: { email: "me@example.com", password: PASSWORD, name: "Me" } }))).status).toBe(200);
+      const someone = new Browser(c);
+      expect((await someone.send(at(3), someone.request("/sign-up/email", { body: { email: "w@example.com", password: PASSWORD, name: "W" } }))).status).toBe(200);
+      const org = (await someone.send(at(3), someone.request("/organization/create", { body: { name: "W", slug: "w" } }))).json as { id: string };
+      await c.call(at(3), "addMember", { body: { userId: (await me.send(at(1), me.request("/get-session"))).json.user.id, organizationId: org.id, role: "admin" } });
+      const register = (b: Browser, k: number, providerId: string, organizationId?: string) =>
+        b.send(at(k), b.request("/sso/register", { body: { providerId, issuer: SAML_IDP, domain: `${providerId}.test`, ...(organizationId ? { organizationId } : {}), samlConfig: { entryPoint: SAML_ENTRY, cert: SAML_CERT, callbackUrl: "/home", idpMetadata: { entityID: SAML_IDP }, spMetadata: { entityID: `sp-${providerId}` } } } }));
+      // Shard 1's in an order their ids do not sort in, then the organization's on 3.
+      for (const id of ["p-z", "p-a", "p-m"]) expect((await register(me, 1, id)).status).toBe(200);
+      expect((await register(someone, 3, "p-org", org.id)).status).toBe(200);
+      expect((await register(someone, 3, "p-theirs")).status).toBe(200);
+      traces.length = 0;
+      const r = await me.send(at(1), me.request("/sso/providers"));
+      expect(r.status, r.text).toBe(200);
+      lists.push((r.json.providers as Array<{ providerId: string }>).map((p) => p.providerId));
+      if (n === N) expect(traces.filter(([, t]) => t.model === "ssoProvider").map(([k, t]) => `${k}:${t.op}>${String(t.to)}`)).toEqual(["1:findMany>scatter"]);
+    }
+    expect(lists[1]).toEqual(lists[0]);
+    expect(lists[0]).toEqual(expected);
   });
 
   it("sso's providersLimit counts a user's providers on every shard: an admin's second provider, for an organization on another shard, is refused as at N = 1", async () => {

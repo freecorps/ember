@@ -101,8 +101,6 @@ export interface Routed {
   body?: string;
   /** #217 c5b3: routed by the session's active organization (`auth_org`, else the session): the shard reached checks it. */
   activeOrg?: true;
-  /** #217 c5b3: the shard the request's `auth_org` cookie named (valid MAC), so the answer re-sets it only when it moves. */
-  orgCookie?: number;
 }
 
 const utf8 = new TextEncoder();
@@ -282,8 +280,11 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
       }
       case "activeOrg": {
         // #217 c5b3 (§3.1 step 4.3): the cookie only picks the shard; the shard reached checks the session's active org.
-        const k = await cookieShard(await key(), "org", named(request.headers, host.project, "auth_org"), host.n);
-        if (k !== undefined && requestCredential(request.headers, host.project, host.apiKeyHeader).session !== undefined) return done(k, { activeOrg: true, orgCookie: k });
+        // Only beside a tagged session token: a legacy one goes by the `session` key, as its credential does (Mira
+        // r4902676948). The cookie names O, the token's tag H: they differ by design, the check settles which serves.
+        const session = requestCredential(request.headers, host.project, host.apiKeyHeader).session;
+        const k = session !== undefined && bucketOfTag(session) !== undefined ? await cookieShard(await key(), "org", named(request.headers, host.project, "auth_org"), host.n) : undefined;
+        if (k !== undefined) return done(k, { activeOrg: true });
         break;
       }
       case "id": {
@@ -425,9 +426,11 @@ async function withRouteCookies(host: RouteHost, r: Routed, res: Response, shard
   // #217 c5b3: the active organization's shard the DO answered (empty: none), never forwarded.
   const org = res.headers.get(ORG_SHARD_HEADER);
   const orgShard = org !== null && /^\d{1,2}$/.test(org) && Number(org) < host.n ? Number(org) : null;
-  // Set when it names another shard than the request's cookie; cleared only when the request carried one.
-  const orgMoves = org !== null && (orgShard === null ? named(r.request.headers, host.project, "auth_org") !== null : orgShard !== r.orgCookie);
   if (!flow && !token && org === null) return res;
+  // Set when it names another shard than the cookie the request carried (valid MAC; whichever key routed it), so a
+  // browser with none gets it once (Mira r4902676953); cleared only when the request carried one.
+  const carried = named(r.request.headers, host.project, "auth_org");
+  const orgMoves = org !== null && (orgShard === null ? carried !== null : orgShard !== (await cookieShard(await cookieKey(host.secret(env)), "org", carried, host.n)));
   const headers = new Headers(res.headers);
   headers.delete(ORG_SHARD_HEADER);
   if (!flow && !token && !orgMoves) return new Response(res.body, { status: res.status, statusText: res.statusText, headers });

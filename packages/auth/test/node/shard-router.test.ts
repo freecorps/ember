@@ -170,6 +170,13 @@ describe("AuthNotRoutable for each clause no rule answers (§4.1)", async () => 
     // sso's `providersLimit` (/sso/register): a count only, by the user alone (a findOne stays a scan, above).
     expect(refusal("count", "ssoProvider", [eq("userId", taggedRandom(1))])).toMatchObject({ t: "scatter" });
     expect(refusal("count", "ssoProvider", [eq("userId", taggedRandom(1)), eq("issuer", "x")])).toMatchObject({ t: "refused" });
+    // D-97: every provider is a scatter in `/sso/providers` only (`listing`); the start's scan and the verified-domain
+    // paging stay refused (#402), the latter even inside a listing.
+    const all = op("findMany", "ssoProvider", []).args;
+    expect(classify(N, "findMany", all, names, c.keys, true)).toMatchObject({ t: "scatter" });
+    expect(classify(N, "findMany", all, names, c.keys)).toMatchObject({ t: "refused", kind: "scan" });
+    const verified = op("findMany", "ssoProvider", [eq("domainVerified", true)], { limit: 100, offset: 0, sortBy: { field: "providerId", direction: "asc" } }).args;
+    for (const listing of [false, true]) expect(classify(N, "findMany", verified, names, c.keys, listing)).toMatchObject({ t: "refused", kind: "scan" });
   });
 
   it("model: a model with none of the owner fields, read by another field than its id", () => {
