@@ -33,7 +33,14 @@ describe("defineAuth with ember.shards (§2.1, §8, D-c10)", () => {
 
   it("the hints are @freecorps/ember-server's LOCATION_HINTS, the list ember deploy reads a record's hint against (M-C1 on #420)", () => {
     for (const h of LOCATION_HINTS) expect(() => defineAuth({ ember: { shards: 2, locationHint: h } })).not.toThrow();
-    expect(() => defineAuth({ ember: { shards: 2, locationHint: "mars" } })).toThrow(`defineAuth: ember.locationHint must be one of ${LOCATION_HINTS.join(", ")}`);
+    // The whole message, not a part of it: a hint in defineAuth's list alone fails too (re-check D m-D1).
+    let message: string | undefined;
+    try {
+      defineAuth({ ember: { shards: 2, locationHint: "mars" } });
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).toBe(`defineAuth: ember.locationHint must be one of ${LOCATION_HINTS.join(", ")}`);
   });
 
   const refused: Array<[string, Record<string, unknown>, string, string]> = [
