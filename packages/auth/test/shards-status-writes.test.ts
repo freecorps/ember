@@ -2,10 +2,13 @@
  * The status writes nothing (#217 c6a, review A m-6 on #415; contracts.md "Auth shards: the status"): at N = 4, two
  * calls through each entry point leave every shard's SQLite as it was (workerd's own `rowsWritten` over every
  * `sql.exec` of the object, index entries and triggers included, is 0; `sqlite_master` unchanged) and its alarm where it
- * was, read with #414's guard (`alarmGuard`: inside the shard, once no alarm run of it is in flight).
+ * was. Two namespaces: `AUTH_SHARDS`, its alarm read with #414's guard (`alarmGuard`: inside the shard, once no alarm
+ * run of it is in flight); `AUTH_SHARDS_REFRESH`, Worker refresh on (the live count, the feed's pages, the key status's
+ * reads), which the guard's hook does not cover, its alarm read inside the object.
  *
- * Its own file (vitest.config.ts `ISOLATED_AUTH`): new shards, no delivery or alarm of another test in flight. Before
- * the window, one call boots the shards and each shard's due alarm is run (the guard checks the invariant as it ends):
+ * Its own file (vitest.config.ts `ISOLATED_AUTH`): new shards in both namespaces, no delivery or alarm of another test
+ * in flight, and no count kept (5 minutes) by another test's status. Before each window, one call boots the shards (with
+ * refresh, a boot's first key read records the claims version once, as at N = 1) and each shard's due alarm is run:
  * nothing of the boot falls in the window, and none of this file's reads decides anything from the alarm.
  */
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
@@ -13,20 +16,21 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { alarmGuard } from "./alarm-invariant.ts";
-import { shardsAuth, shardsLazy, SHARDS_ALARM_RUN_HOOK } from "./worker.ts";
+import { shardsAuth, shardsLazy, shardsRefreshAuth, shardsRefreshLazy, SHARDS_ALARM_RUN_HOOK } from "./worker.ts";
 
 const bindings = env as unknown as Record<string, unknown>;
 const e = env as never;
-const stub = (k: number) => uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, "AUTH_SHARDS", "auth", { shard: k });
+const stubIn = (binding: string, k: number) => uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, binding, "auth", { shard: k });
+const stub = (k: number) => stubIn("AUTH_SHARDS", k);
 const guard = alarmGuard(SHARDS_ALARM_RUN_HOOK, stub);
 
 beforeAll(() => guard.install());
 afterAll(() => guard.uninstall());
 
 /** Shard `k`'s statements while `run` runs: every `sql.exec` of the object, wrapped inside it and restored after. */
-async function statementsDuring(k: number, run: () => Promise<unknown>) {
+async function statementsDuring(binding: string, k: number, run: () => Promise<unknown>) {
   const cursors: Array<{ rowsWritten: number }> = [];
-  const restore = await runInDurableObject(stub(k), (_i, state) => {
+  const restore = await runInDurableObject(stubIn(binding, k), (_i, state) => {
     const sql = state.storage.sql;
     const exec = sql.exec;
     sql.exec = function (this: SqlStorage, ...a: Parameters<SqlStorage["exec"]>) {
@@ -34,7 +38,7 @@ async function statementsDuring(k: number, run: () => Promise<unknown>) {
       cursors.push(c);
       return c;
     } as SqlStorage["exec"];
-    return () => runInDurableObject(stub(k), () => void (sql.exec = exec));
+    return () => runInDurableObject(stubIn(binding, k), () => void (sql.exec = exec));
   });
   try {
     await run();
@@ -44,16 +48,17 @@ async function statementsDuring(k: number, run: () => Promise<unknown>) {
   return { statements: cursors.length, rowsWritten: cursors.reduce((t, c) => t + c.rowsWritten, 0) };
 }
 
-const look = (k: number) => guard.quiet(k, async (state) => ({ schema: state.storage.sql.exec(`SELECT type, name, sql FROM sqlite_master ORDER BY name`).toArray(), alarm: await state.storage.getAlarm() }));
+const reading = async (state: DurableObjectState) => ({ schema: state.storage.sql.exec(`SELECT type, name, sql FROM sqlite_master ORDER BY name`).toArray(), alarm: await state.storage.getAlarm() });
+const look = (k: number) => guard.quiet(k, reading);
 
 describe("EmberAuth.status at N = 4 writes nothing (§9)", () => {
-  it("on every shard: no row, no table, the alarm where it was", async () => {
+  it("on every shard: no row, no table, the alarm where it was (AUTH_SHARDS, with #414's guard)", async () => {
     await shardsAuth.status(e);
     for (let k = 0; k < 4; k++) await runDurableObjectAlarm(stub(k));
     for (let k = 0; k < 4; k++) expect(await guard.settled(k)).toBeNull();
     for (let k = 0; k < 4; k++) {
       const before = await look(k);
-      const w = await statementsDuring(k, async () => {
+      const w = await statementsDuring("AUTH_SHARDS", k, async () => {
         for (const auth of [shardsAuth, shardsLazy]) for (let i = 0; i < 2; i++) await auth.status(e);
       });
       expect(w.statements, `shard ${k} read its tables`).toBeGreaterThan(0);
@@ -62,5 +67,19 @@ describe("EmberAuth.status at N = 4 writes nothing (§9)", () => {
       expect(await guard.settled(k)).toBeNull();
     }
     expect(guard.violations()).toEqual([]);
+  });
+
+  it("with Worker refresh on (AUTH_SHARDS_REFRESH: the feed, the live count): no row, no table, the alarm where it was", async () => {
+    await shardsRefreshAuth.status(e);
+    for (let k = 0; k < 4; k++) await runDurableObjectAlarm(stubIn("AUTH_SHARDS_REFRESH", k));
+    for (let k = 0; k < 4; k++) {
+      const before = await runInDurableObject(stubIn("AUTH_SHARDS_REFRESH", k), (_i, state) => reading(state));
+      const w = await statementsDuring("AUTH_SHARDS_REFRESH", k, async () => {
+        for (const auth of [shardsRefreshAuth, shardsRefreshLazy]) for (let i = 0; i < 2; i++) await auth.status(e);
+      });
+      expect(w.statements, `shard ${k} read its tables`).toBeGreaterThan(0);
+      expect(w.rowsWritten, `shard ${k}`).toBe(0);
+      expect(await runInDurableObject(stubIn("AUTH_SHARDS_REFRESH", k), (_i, state) => reading(state))).toEqual(before);
+    }
   });
 });
