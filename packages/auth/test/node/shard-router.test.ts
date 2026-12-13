@@ -159,9 +159,17 @@ describe("AuthNotRoutable for each clause no rule answers (§4.1)", async () => 
     ["scan", "findOne", "ssoProvider", [eq("userId", taggedRandom(1))]],
     ["or", "findMany", "user", [{ ...eq("id", taggedRandom(0)), connector: "OR" }, { ...eq("id", taggedRandom(1)), connector: "OR" }]],
     ["insensitive", "findOne", "user", [{ ...eq("email", "A@B.C"), mode: "insensitive" }]],
-    ["invitation-email", "findMany", "invitation", [eq("email", "a@b.c")]],
+    ["scan", "count", "invitation", [eq("email", "a@b.c")]],
   ] as const)("%s: %s %s", (kind, o, model, w) => {
     expect(refusal(o, model, [...w])).toMatchObject({ t: "refused", kind });
+  });
+
+  it("invitation where email is §4.4's listed scatter (#217 c5b3), a findMany only; with its organization, O's", () => {
+    expect(refusal("findMany", "invitation", [eq("email", "a@b.c")])).toMatchObject({ t: "scatter" });
+    expect(refusal("findMany", "invitation", [eq("email", "a@b.c"), eq("organizationId", taggedRandom(1))])).toMatchObject({ t: "shard", shard: 1 });
+    // sso's `providersLimit` (/sso/register): a count only, by the user alone (a findOne stays a scan, above).
+    expect(refusal("count", "ssoProvider", [eq("userId", taggedRandom(1))])).toMatchObject({ t: "scatter" });
+    expect(refusal("count", "ssoProvider", [eq("userId", taggedRandom(1)), eq("issuer", "x")])).toMatchObject({ t: "refused" });
   });
 
   it("model: a model with none of the owner fields, read by another field than its id", () => {
@@ -175,7 +183,6 @@ describe("AuthNotRoutable for each clause no rule answers (§4.1)", async () => 
     for (const [o, args] of [
       ["findMany", { model: "user", where: [] }],
       ["count", { model: "session", where: [] }],
-      ["findMany", { model: "invitation", where: [{ field: "email", value: "a@b.c" }] }],
       ["findOne", { model: "user", where: [{ field: "email", value: "A@B.C", mode: "insensitive" }] }],
       ["findMany", { model: "user", where: [{ field: "id", value: taggedRandom(0), connector: "OR" }, { field: "id", value: taggedRandom(1), connector: "OR" }] }],
     ] as const) {

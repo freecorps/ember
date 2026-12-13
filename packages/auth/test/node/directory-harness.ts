@@ -27,6 +27,7 @@ import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
 import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
+import type { AuthDeadline, RouteTrace } from "../../src/shards/flag.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
 import { createRefs, refsDDL, type Refs, type RefsRpc } from "../../src/shards/refs.ts";
 import { createMirror, mirrorDDL, type Mirror } from "../../src/shards/mirror.ts";
@@ -200,6 +201,8 @@ export interface RouterOptions {
   forceRerun?: boolean;
   /** Records every transaction and its runs (`Cluster.transactions`), forcing nothing. */
   countRuns?: boolean;
+  /** #217 c5b3: every operation each shard's router routed, and where (`RouterHost.onRoute`). */
+  trace?: (shard: number, t: RouteTrace) => void;
 }
 
 /** A transaction a shard's adapter opened (with `forceRerun` or `countRuns`), and how many runs it took. */
@@ -219,7 +222,7 @@ export interface Cluster {
   /** Holds a call before its delivery until the promise it returns settles (an interleaving, no timing). */
   hold: (c: Call) => Promise<void> | undefined;
   /** A test's deadline for the shards' bounded waits (a flush, D-96's lock): a promise; none, their 2 s. */
-  deadline?: (of: "flush" | "lock" | "replicas") => Promise<unknown> | undefined;
+  deadline?: (of: AuthDeadline) => Promise<unknown> | undefined;
   /** Holds a call's answer after it ran at its target, before its sender gets it, until the promise settles (#217 c5a2). */
   after: (c: Call) => Promise<void> | undefined;
   /** Every call the transport saw, with its outcome. */
@@ -508,6 +511,7 @@ export async function cluster(
           remote: (to, m) => viaRemote(self, to, m),
           reserve: ro.reserve ? (w, fn) => ro.reserve!(dir!)(w, fn) : (w, fn, to) => dir!.withKeys(w, fn, o.noServedFlush ? undefined : to),
           deadline: (of) => c.deadline?.(of),
+          ...(ro.trace ? { onRoute: (t: RouteTrace) => ro.trace!(self, t) } : {}),
           reserved: (kind, key) => dir!.reserved(kind, key),
           ...(ro.unscopedTx ? {} : { scoped: <R>(fn: () => Promise<R>) => dir!.scoped(fn) }),
           ...(ro.classify ? { classify: ro.classify } : {}),

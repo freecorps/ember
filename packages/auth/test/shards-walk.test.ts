@@ -17,7 +17,8 @@ import { importPlaceKey } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { Client, ORIGIN, rnd } from "./helpers.ts";
-import { SHARDS_PLACE_KEY, SHARDS_RPCS } from "./worker.ts";
+import type { RouteTrace } from "../src/shards/flag.ts";
+import { SHARDS_PLACE_KEY, SHARDS_ROUTES, SHARDS_RPCS } from "./worker.ts";
 
 const N = 4;
 const bindings = env as unknown as Record<string, unknown>;
@@ -31,9 +32,10 @@ const sql = (k: number, q: string, ...p: unknown[]) => runInDurableObject(raw(k)
 const LATER: Record<string, "c5b" | "c6"> = {
   // §9: the whole tier's user list; the Worker refuses it.
   "member /admin/list-users": "c6",
-  // §4.4: the invitations by the session's email, a scatter over the organizations' shards (review A-4 on #381).
-  "invitee /organization/list-user-invitations": "c5b",
 };
+
+/** The organization tier's models (§6): a served row reads them on the organization's shard, or its home's copies. */
+const ORG_MODELS = new Set(["organization", "member", "invitation", "team", "teamMember", "organizationRole"]);
 
 /** The organization tier's rows, whole: a status changed in place changes no count (D-82). */
 const ORG_ROWS = ["member", "invitation", "teamMember"];
@@ -218,7 +220,9 @@ describe("§3.2's walk at N = 4", () => {
       const expected = (await routeRequest(host, req(), route.includes(":") ? path : route, bindings)).shard;
       const before = later ? await snapshot() : "";
       SHARDS_RPCS.length = 0;
-      const res = await fetchWorker.fetch(req());
+      const traces: Array<[number, RouteTrace]> = [];
+      SHARDS_ROUTES.on = (k, t) => void traces.push([k, t]);
+      const res = await fetchWorker.fetch(req()).finally(() => delete SHARDS_ROUTES.on);
       const handled = SHARDS_RPCS.filter(([, m]) => m === "handle").map(([k]) => k);
       const text = await res.text();
       let code: string | undefined;
@@ -245,6 +249,15 @@ describe("§3.2's walk at N = 4", () => {
       }
       expect.soft(code, `${row}: ${text}`).not.toBe("AuthNotRoutable");
       expect.soft(res.status, `${row}: ${text}`).toBe(STATUS[row]);
+      // #217 c5b3 (§6.9): what the router did on every shard. Nothing refused; the organization tier read on the
+      // organization's shard (1), the user's home (the invitee's own organization, created on 2), its copies, the
+      // directory, or (the invitations by email, §4.4) every shard.
+      const seen = traces.map(([k, t]) => `${k}:${t.op} ${t.model}>${Array.isArray(t.to) ? t.to.join(",") : t.to}`);
+      expect.soft(seen.filter((l) => l.endsWith(">refused")), row).toEqual([]);
+      const homes = who === "member" ? [1] : [1, 2];
+      const astray = traces.filter(([, t]) => ORG_MODELS.has(t.model) && Array.isArray(t.to) && t.to.some((k) => !homes.includes(k)));
+      expect.soft(astray, `${row}: ${seen.join(" ")}`).toEqual([]);
+      if (row === "invitee /organization/list-user-invitations") expect.soft(seen, row).toContain(`${handled[0]}:findMany invitation>scatter`);
       // The Worker answers `/jwks` itself, from every shard's keys (`getJwks`, §15 row 10): no shard serves it.
       if (route === "/jwks") expect.soft(handled, row).toEqual([]);
       // The shard the route keys name served it; a redirect rule's first shard is the key's directory shard, and the
@@ -387,6 +400,8 @@ const STATUS: Record<string, number> = {
   "invitee /organization/get-invitation": 200,
   "invitee /organization/accept-invitation": 200,
   "invitee /organization/list": 200,
+  // #217 c5b3 (§4.4): every shard's invitations to the session's email, gathered on its home.
+  "invitee /organization/list-user-invitations": 200,
   "invitee /organization/create-team": 403,
   "invitee /organization/update-team": 403,
   "invitee /organization/list-teams": 403,

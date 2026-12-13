@@ -12,7 +12,7 @@
  */
 import { exportJWK, generateKeyPair, SignJWT, type JSONWebKeySet } from "jose";
 import { describe, expect, it, vi } from "vitest";
-import { AUTH_ROUTES, importPlaceKey, noRouteRedirect, place, ROUTE_KEY_HEADER, ROUTE_REDIRECT_HEADER, ROUTED_SHARD_HEADER, taggedRandom, withoutRoutingHeaders, type AuthRoute, type AuthRouteKey } from "../../src/routing.ts";
+import { ACTIVE_ORG_HEADER, AUTH_ROUTES, importPlaceKey, noRouteRedirect, ORG_SHARD_HEADER, place, ROUTE_KEY_HEADER, ROUTE_REDIRECT_HEADER, ROUTED_SHARD_HEADER, taggedRandom, withoutRoutingHeaders, type AuthRoute, type AuthRouteKey } from "../../src/routing.ts";
 import type { CredentialLookup } from "../../src/password.ts";
 import { routedFetch, routeRequest, sendRouted, type RouteHost, type RouteStub } from "../../src/shards/route.ts";
 import { busyAnswer, lazyConsume, localConsume, routedRateLimit, type RateLimitContext } from "../../src/shards/rate-limit.ts";
@@ -51,7 +51,7 @@ function world(o: { answer?: (shard: number, r: Request) => Response | Promise<R
 }
 
 /** A route cookie the Worker sets, as a browser sends it back: through a request the Worker answers. */
-async function routeCookies(): Promise<{ flow: (k: number) => Promise<string>; home: (k: number) => Promise<string> }> {
+async function routeCookies(): Promise<{ flow: (k: number) => Promise<string>; home: (k: number) => Promise<string>; org: (k: number) => Promise<string> }> {
   const flow = async (k: number) => {
     const w = world();
     const r = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/sign-in/social`, { method: "POST", headers: { authorization: `Bearer ${onShard(k)}` } }), "/sign-in/social", {}, null);
@@ -62,7 +62,14 @@ async function routeCookies(): Promise<{ flow: (k: number) => Promise<string>; h
     const r = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/get-session`), "/get-session", {}, null);
     return r.headers.getSetCookie().find((c) => c.startsWith("acme.auth_home="))!.split(";")[0]!;
   };
-  return { flow, home };
+  // #217 c5b3: the DO names the active organization's shard (`ORG_SHARD_HEADER`) and the Worker turns it into `auth_org`.
+  const org = async (k: number) => {
+    const w = world({ answer: () => new Response("{}", { headers: { [ORG_SHARD_HEADER]: String(k) } }) });
+    const r = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/organization/set-active`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${onShard(1)}` } }), "/organization/set-active", {}, null);
+    expect(r.headers.has(ORG_SHARD_HEADER)).toBe(false);
+    return r.headers.getSetCookie().find((c) => c.startsWith("acme.auth_org="))!.split(";")[0]!;
+  };
+  return { flow, home, org };
 }
 
 /** A path for a route (its `:param`s filled) and the param values. */
@@ -108,6 +115,11 @@ describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", (
         return { headers, body, shard: 2 };
       case "homeHint":
         headers.set("cookie", await cookies.home(3));
+        return { headers, body, shard: 3 };
+      case "activeOrg":
+        // The cookie picks a shard only beside a session, whose shard (1) it then wins over.
+        headers.set("cookie", await cookies.org(3));
+        headers.set("authorization", `Bearer ${onShard(1)}`);
         return { headers, body, shard: 3 };
       case "stripe":
         body.data = { object: { customer: "cus_walk" } };
@@ -771,5 +783,71 @@ describe("review A and Mira's third round on #381", () => {
     expect(await leaked.json()).toMatchObject({ code: "AuthRouteLoop" });
     const ok = new Response("ok");
     expect(noRouteRedirect(ok)).toBe(ok);
+  });
+});
+
+describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the shard that checks the session's active org", () => {
+  const ACTIVE = "/organization/get-full-organization";
+  const req = (cookie?: string) =>
+    new Request(`${ORIGIN}/api/auth${ACTIVE}`, { headers: { authorization: `Bearer ${onShard(2)}`, ...(cookie ? { cookie } : {}) } });
+  /** Shards answering as the DO does: `from` redirects to `to` when the request carries the check; `to` serves. */
+  const redirecting = (from: number, to: number) =>
+    world({
+      answer: (k, r) =>
+        k === from && r.headers.has(ACTIVE_ORG_HEADER) ? new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(to) } }) : new Response("{}", r.headers.has(ACTIVE_ORG_HEADER) ? { headers: { [ORG_SHARD_HEADER]: String(k) } } : {}),
+    });
+  const orgCookie = (res: Response) => res.headers.getSetCookie().find((c) => c.startsWith("acme.auth_org="))?.split(";")[0];
+
+  it("no cookie: the session's shard checks and redirects once; the re-send carries no check, and the answer sets the cookie to the org's shard", async () => {
+    const w = redirecting(2, 1);
+    const res = await routedFetch(w.host, req(), ACTIVE, {}, null);
+    expect(res.status).toBe(200);
+    expect(w.handled()).toEqual([2, 1]);
+    // Seeded (the re-send keeps the check, so it may redirect again): the second request carries it, caught here.
+    expect(w.calls.map((c) => c.request?.headers.has(ACTIVE_ORG_HEADER))).toEqual([true, false]);
+    expect(res.headers.has(ORG_SHARD_HEADER)).toBe(false);
+    const cookie = orgCookie(res)!;
+    expect(cookie).toMatch(/^acme\.auth_org=1\./);
+    // With it, straight to shard 1, which checks: one call, and no new cookie (it already names 1).
+    const again = redirecting(2, 1);
+    const res2 = await routedFetch(again.host, req(cookie), ACTIVE, {}, null);
+    expect(again.handled()).toEqual([1]);
+    expect(again.calls[0]!.request!.headers.get(ACTIVE_ORG_HEADER)).toBe("1");
+    expect(orgCookie(res2)).toBeUndefined();
+  });
+
+  it("a forged MAC (its first character changed, #391), or no session beside it: the cookie is ignored, the session decides", async () => {
+    const cookie = (await routeCookies()).org;
+    const valid = await cookie(3);
+    const [name, value] = valid.split("=") as [string, string];
+    const [k, mac] = value.split(".") as [string, string];
+    const forged = `${name}=${k}.${mac[0] === "A" ? "B" : "A"}${mac.slice(1)}`;
+    const w = world();
+    await routedFetch(w.host, req(forged), ACTIVE, {}, null);
+    expect(w.handled()).toEqual([2]);
+    // No session: no shard is asked to check an active org (Better Auth's 401 comes from shard 0).
+    const w2 = world();
+    await routedFetch(w2.host, new Request(`${ORIGIN}/api/auth${ACTIVE}`, { headers: { cookie: valid } }), ACTIVE, {}, null);
+    expect(w2.handled()).toEqual([0]);
+    expect(w2.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
+  });
+
+  it("an id or slug the request names wins over the cookie and carries no check; a client's own check header is dropped", async () => {
+    const valid = await (await routeCookies()).org(3);
+    const w = world();
+    const id = onShard(0);
+    await routedFetch(w.host, new Request(`${ORIGIN}/api/auth${ACTIVE}?organizationId=${id}`, { headers: { authorization: `Bearer ${onShard(2)}`, cookie: valid, [ACTIVE_ORG_HEADER]: "1" } }), ACTIVE, {}, null);
+    expect(w.handled()).toEqual([0]);
+    expect(w.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
+  });
+
+  it("an answer naming no active org clears a cookie the request carried; one naming none without a cookie sets nothing", async () => {
+    const valid = await (await routeCookies()).org(3);
+    const none = world({ answer: () => new Response("null", { headers: { [ORG_SHARD_HEADER]: "" } }) });
+    const cleared = await routedFetch(none.host, req(valid), ACTIVE, {}, null);
+    expect(cleared.headers.getSetCookie().find((c) => c.startsWith("acme.auth_org="))).toMatch(/^acme\.auth_org=; .*Max-Age=0/);
+    const fresh = await routedFetch(none.host, req(), ACTIVE, {}, null);
+    expect(fresh.headers.getSetCookie()).toEqual([]);
+    expect(fresh.headers.has(ORG_SHARD_HEADER)).toBe(false);
   });
 });
