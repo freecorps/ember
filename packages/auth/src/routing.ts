@@ -202,8 +202,6 @@ export interface AuthRoute {
   /** The answer sets the flow cookie `auth_route` (§3.1 step 4.1). */
   flow?: true;
   probe?: AuthProbeKind;
-  /** A route that needs every shard (§9): the Worker refuses it at N > 1, `AuthNotRoutable` naming the slice that builds it. */
-  pending?: string;
 }
 
 const SESSION: AuthRoute = { by: ["session"] };
@@ -269,9 +267,10 @@ export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
   "/jwks": { by: ["shard0"] },
   "/ok": { by: ["shard0"] },
   "/error": { by: ["shard0"] },
-  // admin: the user an action names, else the admin's own session; the user list is §9's scatter (c6).
+  // admin: the user an action names, else the admin's own session; the user list is §9's scatter (#217 c6b), run on
+  // the admin's home after the plugin's own check (the router's `listing`).
   "/admin/create-user": { by: ["email"], reserves: ["email"] },
-  "/admin/list-users": { by: ["shard0"], pending: "c6" },
+  "/admin/list-users": SESSION,
   "/admin/get-user": { by: ["id", "session"], ids: ["id"] },
   "/admin/set-role": BY_USER,
   "/admin/ban-user": BY_USER,
@@ -544,6 +543,19 @@ export function notRoutable(message: string): Error {
   e.name = AUTH_NOT_ROUTABLE;
   return e;
 }
+
+/** The error code of a list page the router refuses (§9): unbounded, or holding past N × (offset + limit) = 10,000 rows. A 400. */
+export const AUTH_LIST_TOO_DEEP = "AuthListTooDeep";
+
+/** An `AuthListTooDeep` error: a client's page, refused before any shard is asked. */
+export function listTooDeep(message: string): Error {
+  const e = new Error(`${AUTH_LIST_TOO_DEEP}: ${message}`);
+  e.name = AUTH_LIST_TOO_DEEP;
+  return e;
+}
+
+/** The HTTP status of a failure the router recorded that is no Better Auth `APIError`: a client's page 400, else 500. */
+export const failureStatus = (f: Error): number => (f.name === AUTH_LIST_TOO_DEEP ? 400 : 500);
 
 /**
  * #217 c5b3 (§3.1 step 4.3): the Worker routed an organization request by the session's active organization (the

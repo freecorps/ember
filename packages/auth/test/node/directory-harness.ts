@@ -27,7 +27,7 @@ import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adap
 import { migrate, tableSpecs, userJournalDDL, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { ownDeleteUser, resolveAuthOptions } from "../../src/options.ts";
-import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
+import { apiKeyShardOf, failureStatus, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, ownerOf, type KeySpec } from "../../src/shards/directory.ts";
 import type { AuthDeadline, RouteTrace } from "../../src/shards/flag.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
@@ -356,7 +356,7 @@ export async function cluster(
         return await routed(
           s,
           () => s.dir.inRequest(bodyKeys(path, body), () => s.auth.handler(request), true),
-          (f, r) => (isAPIError(f) ? (r?.status === 503 ? r : busyAnswer(f)) : Response.json({ code: f.name, message: f.message }, { status: 500 })),
+          (f, r) => (isAPIError(f) ? (r?.status === 503 ? r : busyAnswer(f)) : Response.json({ code: f.name, message: f.message }, { status: failureStatus(f) })),
           apiKeyShardOf({ headers: request.headers, n, apiKeyHeader: "x-api-key" }),
           `${request.method} ${new URL(request.url).pathname}`,
         );

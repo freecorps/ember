@@ -61,4 +61,4 @@ export type { Identity } from "./types.ts";
 export type { AuthKeyStatus, AuthSigningKey, RotatedJwks } from "./refresh/keys.ts";
 export type { RotatedKeys } from "./refresh/emergency.ts";
 
-export { toAdminSession, toAdminUser, type AdminSession, type AdminUser, type UserQuery } from "./admin.ts";
+export { toAdminSession, toAdminUser, type AdminSession, type AdminUser, type UserList, type UserListQuery, type UserQuery } from "./admin.ts";

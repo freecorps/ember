@@ -454,7 +454,13 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             const w = whereSql(modelKey, where);
             let sql = `SELECT ${selectList(modelKey, select)} FROM ${q(model)}${w.sql}`;
             const params = [...w.params];
-            if (sortBy?.field) sql += ` ORDER BY ${col(modelKey, sortBy.field)} ${sortBy.direction === "desc" ? "DESC" : "ASC"}`;
+            if (sortBy?.field) {
+              const dir = sortBy.direction === "desc" ? "DESC" : "ASC";
+              // `tie` (#217 c6b): the router's users scatter orders ties by a second field (the id), so each shard's
+              // cut is the merge's. Better Auth never sends it.
+              const tie = (sortBy as { tie?: unknown }).tie;
+              sql += ` ORDER BY ${col(modelKey, sortBy.field)} ${dir}${typeof tie === "string" ? `, ${col(modelKey, tie)} ${dir}` : ""}`;
+            }
             if (limit !== undefined || offset !== undefined) {
               sql += " LIMIT ? OFFSET ?";
               params.push(limit ?? -1, offset ?? 0);

@@ -19,9 +19,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { APIError } from "better-auth/api";
 import { ORG_USER_REFS, type SqlLike } from "../ddl.ts";
-import { AUTH_NOT_ROUTABLE, bucketOfTag, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
+import { AUTH_NOT_ROUTABLE, bucketOfTag, listTooDeep, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
+import { LIST_DEPTH, sqliteOrder } from "./admin.ts";
 import { boundTo, keyOf, ownerOf, type KeySpec } from "./directory.ts";
 import type { RouteTrace } from "./flag.ts";
+
+export { LIST_DEPTH };
 import { COPY_FIELDS, refusalOf } from "./refs.ts";
 import type { Mirrored } from "./mirror.ts";
 import { AUTH_BUSY, authBusy, busySink, within } from "./reservations.ts";
@@ -105,8 +108,8 @@ export interface RemoteOp {
   reset?: string;
   /** The calling shard (#217 c5b1): a membership write served here flushes the pair to it (`serveOp`). */
   from?: number;
-  /** A part of `/sso/providers`' scatter (D-97): classified with `listing` set, as the calling shard did. */
-  listing?: true;
+  /** A part of `/sso/providers`' scatter (D-97), or of `/admin/list-users`' (`"users"`, §9): classified as the calling shard did. */
+  listing?: true | "users";
   /** #412: a `delete user where id` the home runs as Better Auth's whole `internalAdapter.deleteUser` (`RouterHost.deleteUser`). */
   deleteUser?: true;
 }
@@ -237,9 +240,11 @@ const physicalOf = (names: FieldNames, modelKey: string, f: string) => {
  * §4.1's classifier for one operation at N shards. Pure: the directory's own state is read by the router
  * (`resolveDirectory`). `keys` are the directory keys of the tables (§5.1, physical columns).
  */
-export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNames, keys: readonly KeySpec[], listing = false, sso?: SsoFlow): Target {
+export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNames, keys: readonly KeySpec[], listing: boolean | "users" = false, sso?: SsoFlow): Target {
   const modelKey = args.modelKey ?? args.model;
   if (LOCAL_MODELS.has(modelKey)) return { t: "local", why: `${modelKey} is partitioned, local to each shard` };
+  // §4.4, §9 (#217 c6b): `/admin/list-users`' page and count, after the admin plugin's own check: every shard's users.
+  if (listing === "users" && modelKey === "user" && (op === "findMany" || op === "count")) return { t: "scatter", why: "/admin/list-users: every shard's users, merged (§9)" };
   const fields = ROUTE_FIELDS[modelKey] ?? OTHER_FIELDS;
   if (op === "create") {
     // A create goes where its owner is (§2.3): the placement put its id in that bucket. Without an owner, here.
@@ -304,7 +309,7 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
   if (modelKey === "ssoProvider" && by && isEq(by) && op === "count" && all.length === 1) return { t: "scatter", why: "count ssoProvider where userId: every shard's own rows, summed" };
   // `/sso/providers`' read of every provider (D-97: `listing`, an authenticated page): every shard's, merged. The same
   // read in the anonymous start and the verified-domain paging go to the SSO domain index below (#402).
-  if (modelKey === "ssoProvider" && op === "findMany" && all.length === 0 && listing && !args.sortBy) return { t: "scatter", why: "/sso/providers: every shard's providers, merged (D-97)" };
+  if (modelKey === "ssoProvider" && op === "findMany" && all.length === 0 && listing === true && !args.sortBy) return { t: "scatter", why: "/sso/providers: every shard's providers, merged (D-97)" };
   // #217 c5b4 (D-99): sso's reads by domain, from the SSO domain index; the two scans only in the request that makes them.
   // Only the shapes sso 1.7.28 sends: no `select`, no `join`, the exact lookup a `findOne` with no `sortBy` (#407 m-6).
   if (modelKey === "ssoProvider" && (op === "findOne" || op === "findMany") && !args.select && !args.join) {
@@ -568,8 +573,6 @@ const isMiss = (op: AdapterOp, v: unknown) => v === null || v === undefined || (
 /** The columns a write-first comparison skips: the times Better Auth stamps on every run. */
 const STAMPS: ReadonlySet<string> = new Set(["createdAt", "updatedAt"]);
 
-/** SQLite's ascending order of two values, NULLs first (a merge's `ORDER BY`). */
-const compare = (x: unknown, y: unknown) => (x === y ? 0 : x === null || x === undefined ? -1 : y === null || y === undefined ? 1 : (x as never) < (y as never) ? -1 : 1);
 /** The key a mirror read's rows carry their organization or team row under, to the request's join memo (§6.4). */
 const JOINED = "__emberJoined";
 /** A remote `member where userId` answered from the shard's own rows, not from a mirror (`counted`). */
@@ -586,8 +589,8 @@ const limited = () => {
 
 /** The running Better Auth endpoint's path (an HTTP request, an `api()` call and a hook's nested call alike). */
 const endpoint = () => (tryGetCurrentAuthEndpointContext() as { path?: string } | undefined)?.path ?? "";
-/** Whether the running endpoint is `/sso/providers`, whose read of every provider is a scatter (D-97). */
-const listing = () => /^\/sso\/providers\/?$/.test(endpoint());
+/** The running endpoint's listed scatter: `/sso/providers`' (D-97), or `/admin/list-users`' (`"users"`, §9). */
+const listing = (): boolean | "users" => (/^\/admin\/list-users\/?$/.test(endpoint()) ? "users" : /^\/sso\/providers\/?$/.test(endpoint()));
 /** The user of the session the running endpoint created (a callback's `newSession`), whose canonical read sso's assignment makes. */
 const newSessionUser = () => (tryGetCurrentAuthEndpointContext() as { context?: { newSession?: { user?: { id?: unknown } } | null } } | undefined)?.context?.newSession?.user?.id;
 /** #217 c5b4: sso's SP start, or a social callback (`/callback/:id`, sso's after-hook matcher), else none. */
@@ -1118,7 +1121,7 @@ export function createRouter(h: RouterHost) {
     if (sortBy?.field) {
       const col = physicalOf(names, modelKey, sortBy.field);
       const sign = sortBy.direction === "desc" ? -1 : 1;
-      rows = [...rows].sort((a, b) => sign * compare(a.row[col], b.row[col]));
+      rows = [...rows].sort((a, b) => sign * sqliteOrder(a.row[col], b.row[col]));
     }
     const offset = typeof args.offset === "number" ? args.offset : 0;
     const limit = op === "findOne" ? 1 : typeof args.limit === "number" ? args.limit : undefined;
@@ -1144,7 +1147,7 @@ export function createRouter(h: RouterHost) {
     if (op === "count") return parts.reduce((a: number, b) => a + Number(b), 0);
     const rows = parts.flatMap((p) => (Array.isArray(p) ? p : p ? [p] : [])) as Array<Record<string, unknown>>;
     const [c, id] = [physicalOf(base!.names, args.modelKey ?? args.model, "createdAt"), physicalOf(base!.names, args.modelKey ?? args.model, "id")];
-    rows.sort((a, b) => compare(a[c], b[c]) || compare(a[id], b[id]));
+    rows.sort((a, b) => sqliteOrder(a[c], b[c]) || sqliteOrder(a[id], b[id]));
     return op === "findOne" ? (rows[0] ?? null) : rows;
   }
   /**
@@ -1200,7 +1203,7 @@ export function createRouter(h: RouterHost) {
     const id = (pid: string, more: Clause[] = []): Clause[] => [{ field: col("id"), value: pid, operator: "eq", connector: "AND" }, ...more];
     const one = (c: SsoCandidate, more?: Clause[], select?: readonly string[]) => read(c.home, { op: "findOne", args: { model: args.model, modelKey: args.modelKey, where: id(c.pid, more), ...(select ? { select: [...select] } : {}) } }, local) as Promise<Record<string, unknown> | null>;
     const stored = (d: string): Clause[] => [{ field: col("domain"), value: d, operator: "eq", connector: "AND" }];
-    const ordered = (cs: SsoCandidate[]) => (h.seeded === "sso-id-order" ? [...cs].sort((a, b) => compare(a.pid, b.pid)) : cs);
+    const ordered = (cs: SsoCandidate[]) => (h.seeded === "sso-id-order" ? [...cs].sort((a, b) => sqliteOrder(a.pid, b.pid)) : cs);
     const walk = (domain: string) => ordered(index.candidates(suffixes(domain).filter((_, i) => h.seeded !== "sso-skip-suffix" || i !== 1), true));
     const page = (rows: unknown[]) => {
       const offset = typeof args.offset === "number" ? args.offset : 0;
@@ -1260,7 +1263,7 @@ export function createRouter(h: RouterHost) {
     if (lost) throw lost.reason;
     let rows = parts.flatMap((p) => (p as PromiseFulfilledResult<Record<string, unknown>[]>).value).filter(matches);
     const pid = col("providerId");
-    rows.sort((a, b) => compare(a[pid], b[pid]));
+    rows.sort((a, b) => sqliteOrder(a[pid], b[pid]));
     const org = col("organizationId");
     const owned = rows.filter((x) => Boolean(x[org]));
     if (new Set(owned.map((x) => x[org])).size === 1) {
@@ -1300,23 +1303,45 @@ export function createRouter(h: RouterHost) {
     if (inTx) throw refuse(`${what} inside a transaction on Auth shard ${self}: a scatter runs outside one (§4.4)`);
     assertNoTx(`the scatter of ${what}`);
     const invitations = (args.modelKey ?? args.model) === "invitation";
-    // A page of the merge: each shard's first `offset + limit` rows.
+    // A page of the merge: each shard's first `offset + limit` rows; `/admin/list-users` within §9's 10,000 rows held, N × (offset + limit).
     const limit = typeof args.limit === "number" ? args.limit : undefined;
-    const offset = typeof args.offset === "number" ? args.offset : 0;
-    const each: OpArgs = invitations ? args : { ...args, ...(limit !== undefined ? { limit: limit + offset } : {}), offset: undefined };
+    const users = (args.modelKey ?? args.model) === "user" && op === "findMany";
+    if (users && !((limit === undefined || Number.isInteger(limit)) && Number.isInteger(args.offset ?? 0))) {
+      // N = 1's SQLite refuses a LIMIT or OFFSET that is no integer, and Better Auth answers its empty list: the same
+      // here, unrecorded (a client's input, never an AUTH_BUSY), before any shard is asked.
+      throw new Error(`${what}: limit and offset are integers (the page N = 1's SQLite refuses)`);
+    }
+    // A negative OFFSET reads as 0 in SQLite (N = 1); a negative LIMIT, or none (the factory always sends one), reads
+    // every row: refused (400), as a page whose N × (offset + limit) rows the home would hold past §9's 10,000, after
+    // the admin plugin's own check.
+    const offset = Math.max(0, typeof args.offset === "number" ? args.offset : 0);
+    if (users && (limit === undefined || limit < 1 || n * (offset + limit) > LIST_DEPTH)) throw fail(listTooDeep(`/admin/list-users holds offset + limit rows of each of the ${n} Auth shards: a limit of 1 or more, at most ${LIST_DEPTH} rows in all (the dashboard's list pages by cursor: GET /api/_ember/auth/users, §9)`));
+    // Each shard cuts its rows in the merge's own total order, `sortBy` then id in its direction (the adapter's `tie`):
+    // its first `offset + limit` are then the merge's, ties included, so no page skips or repeats a user.
+    const sorted = users && (args.sortBy as { field?: string } | undefined)?.field ? { sortBy: { ...(args.sortBy as object), tie: "id" } } : {};
+    const each: OpArgs = invitations ? args : { ...args, ...sorted, ...(limit !== undefined ? { limit: limit + offset } : {}), offset: undefined };
     const one = (k: number): Promise<unknown> =>
       k === self
         ? scatterPart(op, each, local, names)
-        : within(h.remote(k, { op, args: each, from: self, ...(listing() ? { listing: true as const } : {}) }), h.deadline?.("scatter") ?? DEADLINE_MS).then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))));
-    const parts = await Promise.allSettled(Array.from({ length: n }, (_, k) => one(k)));
+        : within(h.remote(k, { op, args: each, from: self, ...(listing() ? { listing: listing() as true | "users" } : {}) }), h.deadline?.("scatter") ?? DEADLINE_MS).then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))));
+    // The user list's own part first: a query the home's SQLite refuses (an unknown field) is refused as at N = 1 (Better
+    // Auth's empty list), unrecorded and before any shard is asked: a client's input, never an AUTH_BUSY (review A m2).
+    const own = users ? await scatterPart(op, each, local, names) : undefined;
+    const parts = await Promise.allSettled(Array.from({ length: n }, (_, k) => (users && k === self ? Promise.resolve(own) : one(k))));
     const lost = parts.findIndex((p) => p.status === "rejected");
     if (lost !== -1) throw authBusy(`the scatter of ${what} needs every Auth shard, and shard ${lost} failed: ${String((parts[lost] as PromiseRejectedResult).reason)}`);
     if (op === "count") return parts.reduce((sum, p) => sum + Number((p as PromiseFulfilledResult<unknown>).value), 0);
     const rows = parts.flatMap((p) => (p as PromiseFulfilledResult<unknown>).value as Record<string, unknown>[]);
+    const by = users ? (args.sortBy as { field: string; direction?: string } | undefined) : undefined;
+    if (by) {
+      // Better Auth's order, its ties by id (SQLite's at N = 1 is the table's): the shards' rows merged.
+      const [col, id, sign] = [physicalOf(names, "user", by.field), physicalOf(names, "user", "id"), by.direction === "desc" ? -1 : 1];
+      rows.sort((a, b) => sign * (sqliteOrder(a[col], b[col]) || sqliteOrder(a[id], b[id])));
+    }
     if (!invitations) return rows.slice(offset, limit === undefined ? undefined : offset + limit);
     const id = physicalOf(names, "invitation", "id");
     const c = physicalOf(names, "invitation", "createdAt");
-    rows.sort((a, b) => compare(a[c], b[c]) || compare(a[id], b[id]));
+    rows.sort((a, b) => sqliteOrder(a[c], b[c]) || sqliteOrder(a[id], b[id]));
     return unjoin(args, names, rows, "organization");
   }
   /** One shard's part of a scatter: a count, a model's rows, or the invitations with their organizations. */
@@ -1355,7 +1380,7 @@ export function createRouter(h: RouterHost) {
         // The same order as one shard's `ORDER BY`, NULLs first ascending as SQLite has them (a stable sort keeps each
         // part's own order among equal values).
         const sign = sortBy.direction === "desc" ? -1 : 1;
-        rows.sort((a, b) => sign * compare(a[col], b[col]));
+        rows.sort((a, b) => sign * sqliteOrder(a[col], b[col]));
       } else {
         const at = orderOf((args.where ?? [])[t.at]!.value as unknown[]);
         rows.sort((a, b) => at(a, col) - at(b, col));
@@ -1422,7 +1447,7 @@ export function createRouter(h: RouterHost) {
       await (h.seeded === "delete-user-unscoped" ? h.deleteUser(id) : h.reserve([], () => h.deleteUser!(id), to));
       return { value: null };
     }
-    const target = classifyOp(n, op, args, names, h.keys(), m.listing === true);
+    const target = classifyOp(n, op, args, names, h.keys(), m.listing === "users" ? "users" : m.listing === true);
     if (target.t === "shard" && target.field === "mirror:userId" && READS.has(op) && OWN in args) {
       const { [OWN]: _, ...own } = args;
       return { value: h.mirror ? h.mirror.shown(await inner[op](own as OpArgs)) : await inner[op](own as OpArgs) };

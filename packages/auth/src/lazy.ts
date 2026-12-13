@@ -45,10 +45,11 @@ import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./s
 import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { testShardsOf } from "./shards/flag.ts";
-import { tierStatus } from "./shards/admin.ts";
+import { tierStatus, tierUsers } from "./shards/admin.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
+import type { UserListQuery } from "./admin.ts";
 import type {
   AuthKeyStatus,
   AuthApiInput,
@@ -363,6 +364,9 @@ export function emberAuthLazy(
     adminUsers(...args: Parameters<AuthRpc["adminUsers"]>) {
       return this.inner.adminUsers(...args);
     }
+    adminUsersPage(...args: Parameters<AuthRpc["adminUsersPage"]>) {
+      return this.inner.adminUsersPage(...args);
+    }
     adminSessions(...args: Parameters<AuthRpc["adminSessions"]>) {
       return this.inner.adminSessions(...args);
     }
@@ -501,10 +505,7 @@ export function emberAuthLazy(
     },
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     admin: {
-      async users(env, q) {
-        wholeTier("the user list", "c6 (§9's merge)");
-        return stubOf(env).adminUsers(q);
-      },
+      users: ((env: AuthEnv, q?: UserListQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q))) as EmberAuth["admin"]["users"],
       sessions: (env, userId) => stubOf(env, ownerShard(userId)).adminSessions(userId),
       async revoke(env, o) {
         if (o.sessionId !== undefined && ownerShard(o.sessionId) !== ownerShard(o.userId)) throw notRoutable("adminRevoke: the session is not on its user's Auth shard");

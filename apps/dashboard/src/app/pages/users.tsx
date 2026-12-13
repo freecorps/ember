@@ -1,5 +1,6 @@
 // Users and sessions of the project's Auth Durable Object: search, see a user's sessions (never their tokens) and
-// revoke one or all. Revoking deletes the sessions (no new token is issued for them) and cuts the user's live sockets
+// revoke one or all. At N Auth shards (#217 c6b) the list pages by the runtime's opaque cursor, picks one shard or all,
+// and says when a shard did not answer: its users come on a later page, and the count is not shown. Revoking deletes the sessions (no new token is issued for them) and cuts the user's live sockets
 // on the catalog's shards; a JWT already issued expires within minutes.
 
 import { useEffect, useState } from "react";
@@ -55,11 +56,15 @@ function revokeNotes(v: RevokeAnswer): string {
   return notes.length ? ` (${notes.join("; ")})` : "";
 }
 
+/** A page: at N Auth shards `next` is an opaque cursor, `shards` is N, and `total` is absent when a shard did not answer. */
+type Page = { users: User[]; total?: number; next: number | string | null; shards?: number; missingShards?: Array<{ shard: number; error: string }> };
+
 export function Users({ project, env, initialQuery }: { project: string; env: string; initialQuery?: string }) {
   // `initialQuery`: the route's search (`users/<email>`, the command palette's link).
   const [draft, setDraft] = useState(initialQuery ?? "");
   const [q, setQ] = useState(initialQuery ?? "");
-  const [cursor, setCursor] = useState(0);
+  const [cursor, setCursor] = useState<number | string>(0);
+  const [shard, setShard] = useState<number | null>(null);
   useEffect(() => {
     const t = setTimeout(() => {
       setQ(draft.trim());
@@ -67,13 +72,34 @@ export function Users({ project, env, initialQuery }: { project: string; env: st
     }, 250);
     return () => clearTimeout(t);
   }, [draft]);
-  const users = useApi<{ users: User[]; total: number; next: number | null }>(path("/api/users", { project, env, q, cursor: cursor || null }));
+  const users = useApi<Page>(path("/api/users", { project, env, q, cursor: cursor || null, shard }));
+  const n = users.data?.shards;
+  const missing = users.data?.missingShards ?? [];
+  // The shards this page asked: the one picked, else every shard the answer names (never fewer than it says missing).
+  const asked = shard !== null ? 1 : Math.max(n ?? 1, missing.length);
   const [open, setOpen] = useState<User | null>(null);
   return (
     <>
       <div className="toolbar">
         <input type="search" placeholder="Search email or name…" value={draft} onChange={(e) => setDraft(e.target.value)} aria-label="Search users" />
-        {users.data && <span className="muted small">{fmtNum(users.data.total)} users</span>}
+        {n !== undefined && (
+          <select
+            aria-label="Auth shard"
+            value={shard ?? ""}
+            onChange={(e) => {
+              setShard(e.target.value === "" ? null : Number(e.target.value));
+              setCursor(0);
+            }}
+          >
+            <option value="">All {n} Auth shards</option>
+            {Array.from({ length: n }, (_, k) => (
+              <option key={k} value={k}>
+                Shard {k}
+              </option>
+            ))}
+          </select>
+        )}
+        {users.data?.total !== undefined && <span className="muted small">{fmtNum(users.data.total)} users</span>}
         <span className="spacer" />
         <button type="button" onClick={users.reload}>
           Refresh
@@ -85,6 +111,12 @@ export function Users({ project, env, initialQuery }: { project: string; env: st
         <Loading lines={6} />
       ) : (
         <>
+          {missing.length > 0 && (
+            <div className="notice warn" role="status">
+              Partial page: {asked - missing.length} of {asked} Auth shard{asked === 1 ? "" : "s"} answered; {missing.map((m) => `shard ${m.shard}`).join(", ")} did not. Their users come on a
+              later page, and the count is unknown until every shard answers.
+            </div>
+          )}
           <Table
             label="Users"
             empty={q ? "No user matches." : "No users yet."}

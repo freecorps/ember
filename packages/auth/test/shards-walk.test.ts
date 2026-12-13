@@ -30,10 +30,7 @@ const sql = (k: number, q: string, ...p: unknown[]) => runInDurableObject(raw(k)
  * Rows a later slice completes at N > 1, with that slice: the walk asserts their clean refusal. Remove a row when its
  * slice lands (the walk then asserts it is served).
  */
-const LATER: Record<string, "c5b" | "c6"> = {
-  // §9: the whole tier's user list; the Worker refuses it.
-  "member /admin/list-users": "c6",
-};
+const LATER: Record<string, "c5b" | "c6"> = {};
 
 /** The organization tier's models (§6): a served row reads them on the organization's shard, or its home's copies. */
 const ORG_MODELS = new Set(["organization", "member", "invitation", "team", "teamMember", "organizationRole"]);
@@ -218,7 +215,7 @@ describe("§3.2's walk at N = 4", () => {
     /** One row as `who`, asserted against `LATER` and `STATUS`. */
     async function walk(route: string, rule: AuthRoute, who: "member" | "invitee" | "accepted" | "target", token: string, fx: Record<string, unknown>) {
       // A plugin this config does not have answers Better Auth's 404; a route the Worker refuses is walked anyway.
-      const ep = endpoints.get(route) ?? (rule.pending ? { options: { method: "GET" } } : undefined);
+      const ep = endpoints.get(route);
       if (!ep) return;
       const path = route.replace(/:([A-Za-z]+)/g, (_m, p: string) => PARAMS[p] ?? `walk-${p}`);
       const row = `${who} ${route}`;
@@ -267,9 +264,8 @@ describe("§3.2's walk at N = 4", () => {
         expect.soft(code, row).toBe("AuthNotRoutable");
         expect.soft(text, row).toContain(`#217 ${later}`);
         expect.soft(await snapshot(), `${row} committed nothing`).toBe(before);
-        // A Worker-side refusal reaches no shard; one a shard makes reached the row's.
-        if (rule.pending) expect.soft(handled, row).toEqual([]);
-        else expect.soft(handled[0], row).toBe(expected);
+        // A shard's refusal reached the row's shard.
+        expect.soft(handled[0], row).toBe(expected);
         return;
       }
       expect.soft(code, `${row}: ${text}`).not.toBe("AuthNotRoutable");

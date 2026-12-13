@@ -144,7 +144,6 @@ describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", (
     const cookies = await routeCookies();
     let rows = 0;
     for (const [route, rule] of Object.entries(AUTH_ROUTES)) {
-      if (rule.pending) continue;
       rows++;
       const path = pathOf(route);
       for (const by of rule.by) {
@@ -184,13 +183,6 @@ describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", (
     expect(sent.headers.get(ROUTE_KEY_HEADER)).toBeNull();
   });
 
-  it("a whole-tier route is refused, naming its slice, and reaches no shard (gotcha 23)", async () => {
-    const w = world();
-    const res = await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/admin/list-users`), "/admin/list-users", {}, null);
-    expect(res.status).toBe(500);
-    expect(await res.json()).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("#217 c6") });
-    expect(w.calls).toEqual([]);
-  });
 });
 
 describe("the routed body's 1 MiB cap (§3)", () => {

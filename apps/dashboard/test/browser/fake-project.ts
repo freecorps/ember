@@ -18,6 +18,8 @@ export const FILES = [
 
 const str = { shape: { kind: "string" }, optional: false };
 const status = { shape: { kind: "union", members: [{ kind: "literal", value: "pending" }, { kind: "literal", value: "running" }, { kind: "literal", value: "failed" }] }, optional: true };
+/** An opaque cursor of N Auth shards' positions (#217 c6b): longer than the 100 characters other parameters keep. */
+export const LONG_CURSOR = `eyJ2IjoxLCJwIjpbXX0${"A".repeat(400)}`;
 /** A component's screens as the runtime lists them (`GET /api/_ember/dashboards`): a work pool. */
 export const POOL_SPEC = {
   key: "pool",
@@ -132,7 +134,9 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
   ];
   const json = (b: unknown, status = 200) => Response.json(b, { status });
   /** Remote auth (`remoteAuth`): users, sessions and keys live at this origin; the runtime answers no_local_auth. */
-  const state: { authFrom: string | null; directory: "global" | "buckets" | null; authShards: boolean } = { authFrom: null, directory: null, authShards: false };
+  const state: { authFrom: string | null; directory: "global" | "buckets" | null; authShards: boolean; userShards: { n: number; missing: number[]; old?: true; capsDown?: true } | null } = { authFrom: null, directory: null, authShards: false, userShards: null };
+  /** Every `auth/users` query the project got (#217 c6b: the cursor and the shard forwarded as given). */
+  const userQueries: Array<Record<string, string>> = [];
   const noLocalAuth = () =>
     json({ ok: false, error: { code: "no_local_auth", message: `auth is handled by ${state.authFrom}: users, sessions, revocation and key rotation live there (remote auth, no local Auth DO)` } }, 404);
   /** Every admin call the project got (`<METHOD> <path>[?shard=...]`): the dashboard's cost to the project. */
@@ -209,9 +213,10 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
         if (p === "files/stuck/delete") return json({ ok: true, value: { queued: (body.ids as string[]).filter((id) => id !== "_storage_used"), refused: [], graceMs: body.graceMs } });
         if (p === "restore") return json({ ok: true, shard: body.shard, restoredTo: body.bookmark, undo: "0000000a-0000000b-0000000c-feedfacefeedface", version: 9, epoch: "e2", schemaVersion: "abc" });
       }
+      if (p === "capabilities" && state.userShards?.capsDown) return json({ ok: false, error: { code: "internal", message: "capabilities unavailable" } }, 500);
       if (p === "capabilities") {
         if (o.legacy) return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
-        return json({ ok: true, level: 3, features: ["capabilities", "status", "data", "crons", "inspect", "bookmarks", "bookmark", "restore", "schema", "data/list", "data/insert", "data/patch", "data/replace", "data/delete", "functions", "run", "reactivity", "reactivity/profile", "jobs/run", "jobs/cancel", "crons/run", "files/content", "files/upload", "files/delete", "env/reveal", "keys/rotate", "env", "auth/users", "auth/sessions", "auth/revoke", "dashboards", "dashboards/query", "dashboards/run", "sql", "dashboards/embed", "replicas", "replicas/resync", "replicas/lag", "files/orphans", "files/orphans/delete", "files/stuck", "files/stuck/delete", "metrics/singletons"], auth: !state.authFrom, ...(state.authFrom ? { authFrom: state.authFrom } : {}), files: true, system: true, ...(state.directory ? { directory: { layout: state.directory, n: state.directory === "buckets" ? 32 : null, protocol: 1, gen: 0, born: state.directory === "buckets", instance: null } } : {}) });
+        return json({ ok: true, level: 3, features: ["capabilities", "status", "data", "crons", "inspect", "bookmarks", "bookmark", "restore", "schema", "data/list", "data/insert", "data/patch", "data/replace", "data/delete", "functions", "run", "reactivity", "reactivity/profile", "jobs/run", "jobs/cancel", "crons/run", "files/content", "files/upload", "files/delete", "env/reveal", "keys/rotate", "env", "auth/users", "auth/sessions", "auth/revoke", "dashboards", "dashboards/query", "dashboards/run", "sql", "dashboards/embed", "replicas", "replicas/resync", "replicas/lag", "files/orphans", "files/orphans/delete", "files/stuck", "files/stuck/delete", "metrics/singletons", ...(state.userShards?.old ? [] : ["auth/users-cursor"])], auth: !state.authFrom, ...(state.authFrom ? { authFrom: state.authFrom } : {}), files: true, system: true, ...(state.directory ? { directory: { layout: state.directory, n: state.directory === "buckets" ? 32 : null, protocol: 1, gen: 0, born: state.directory === "buckets", instance: null } } : {}) });
       }
       if (p === "dashboards") return json({ ok: true, dashboards: o.legacy ? [] : [POOL_SPEC, LAB_SPEC] });
       if (p === "dashboards/embed") {
@@ -283,6 +288,22 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
         return json({ ok: true, value: { rows, cursor: null, done: true, totals: { count: 2, bytes: 4096, referenced: 1 }, graceMs: Number(url.searchParams.get("graceMs") ?? 86_400_000) } });
       }
       if (p === "env") return json({ ok: true, vars: [{ name: "EMBER_ADMIN_TOKEN_DASHBOARD", managed: true }, { name: "EMBER_PROJECT", managed: true }, { name: "SMTP_PASSWORD", managed: false }] });
+      if (p === "auth/users" && state.userShards) {
+        // At N Auth shards (#217 c6b): an opaque cursor, one shard or all; a missing shard's users only after the first page.
+        userQueries.push(Object.fromEntries(url.searchParams));
+        const { n, missing } = state.userShards;
+        const cursor = url.searchParams.get("cursor");
+        const shard = url.searchParams.get("shard");
+        const all = [
+          { id: "user_ana", shard: 0, email: "ana@acme.test" },
+          { id: "user_bo", shard: 1, email: "bo@acme.test" },
+          { id: "user_cy", shard: 2, email: "cy@acme.test" },
+        ].map(({ shard: k, ...u }) => ({ k, user: { ...u, name: null, emailVerified: true, image: null, createdAt: Date.now() - 60_000, updatedAt: null } }));
+        const out = (k: number) => !cursor && shard === null && missing.includes(k);
+        const users = all.filter((u) => (shard === null || u.k === Number(shard)) && (cursor ? missing.includes(u.k) : !out(u.k))).map((u) => u.user);
+        const gone = missing.filter(out);
+        return json({ ok: true, users, ...(gone.length ? { missingShards: gone.map((k) => ({ shard: k, error: `Auth shard ${k} did not answer in time` })) } : { total: all.length }), next: gone.length ? LONG_CURSOR : null, shards: n });
+      }
       if (p === "auth/users") {
         const q = url.searchParams.get("q") ?? "";
         const all = [
@@ -448,5 +469,5 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
     },
   };
-  return { svc, posts, lists, dashQueries, calls, remoteAuth: (from: string | null) => void (state.authFrom = from), directory: (layout: "global" | "buckets" | null) => void (state.directory = layout), authShards: (on: boolean) => void (state.authShards = on), held, release: () => held.splice(0).forEach((r) => r()) };
+  return { svc, posts, lists, dashQueries, calls, remoteAuth: (from: string | null) => void (state.authFrom = from), directory: (layout: "global" | "buckets" | null) => void (state.directory = layout), authShards: (on: boolean) => void (state.authShards = on), userShards: (v: { n: number; missing: number[]; old?: true; capsDown?: true } | null) => void (state.userShards = v), userQueries, held, release: () => held.splice(0).forEach((r) => r()) };
 }

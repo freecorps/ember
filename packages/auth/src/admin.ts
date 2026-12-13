@@ -74,14 +74,67 @@ export function toAdminSession(s: Record<string, unknown>, now = Date.now()): Ad
 export interface UserQuery {
   /** Part of the email or name (any case). */
   q?: string;
-  /** Offset of the page (the previous answer's `next`). */
-  cursor?: number;
+  /** Offset of the page (the previous answer's `next`); at N Auth shards the opaque cursor it answered (§9). */
+  cursor?: number | string;
   limit?: number;
+  /** At N Auth shards: list this shard's users only (the dashboard's picker); `partial`'s. */
+  shard?: number;
+}
+
+/**
+ * D-105: `partial: true` asks for the answer at every N, partial-capable (`UserList`): at N Auth shards the opaque
+ * cursor, `shard`, and while a shard is missing its users later, `missingShards` and no `total` (§9). Without it the
+ * answer is N = 1's, whole (`total` a number, `next` an offset), and at N Auth shards a missing shard throws
+ * `AuthRemoteUnavailable`. Not a `UserQuery` field, so a `UserQuery` keeps N = 1's answer type.
+ */
+export type UserListQuery = UserQuery & { partial?: boolean };
+
+/** `admin.users` with `partial: true` (D-105): N = 1's answer, or at N Auth shards §9's page (`TierUsers`). */
+export interface UserList {
+  users: AdminUser[];
+  /** Absent while a shard is missing: a partial sum is never a total. */
+  total?: number;
+  /** N = 1's offset, or at N Auth shards the opaque cursor; null at the end. */
+  next: number | string | null;
+  /** At N Auth shards: N. */
+  shards?: number;
+  missingShards?: Array<{ shard: number; error: string }>;
+}
+
+/** A user's place in the order of the list at N Auth shards (§9): its stored `createdAt` and its id. */
+export type UserPosition = [at: string | number, id: string];
+
+/** One Auth shard's page at N > 1 (§9): its users after the position asked, each with its position, and its count. */
+export interface ShardUsersPage {
+  shard: number;
+  users: AdminUser[];
+  at: UserPosition[];
+  total: number;
+}
+
+type Rows = { exec(sql: string, ...p: unknown[]): { toArray(): Record<string, unknown>[] } };
+const ident = (s: string) => `"${s.replaceAll('"', '""')}"`;
+
+/**
+ * An Auth shard's own users after `after` (§9), newest first, ties by id, both descending as SQLite orders them, read
+ * from its own table: `listUsers`' adapter is the router's at N > 1, which never reads a whole table. The page walks the
+ * `user(createdAt)` index; `q` matches as `listUsers`' does (the adapter's insensitive `contains`, on the email or name).
+ */
+export function listShardUsers(sql: Rows, t: { table: string; col: (field: string) => string }, o: { q?: string | undefined; limit: number; after?: UserPosition | null | undefined }): Omit<ShardUsersPage, "shard"> {
+  const [id, at] = [ident(t.col("id")), ident(t.col("createdAt"))];
+  const q = o.q?.trim().slice(0, 100).toLowerCase();
+  const match = q ? `(instr(LOWER(${ident(t.col("email"))}), ?) > 0 OR instr(LOWER(${ident(t.col("name"))}), ?) > 0)` : "";
+  const where = [...(o.after ? [`(${at}, ${id}) < (?, ?)`] : []), ...(match ? [match] : [])];
+  const rows = sql.exec(`SELECT * FROM ${ident(t.table)}${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ${at} DESC, ${id} DESC LIMIT ?`, ...(o.after ?? []), ...(q ? [q, q] : []), o.limit).toArray();
+  // A first page that is short holds every match: its length is the count, without a second scan (as `listUsers`).
+  const total = !o.after && rows.length < o.limit ? rows.length : Number(sql.exec(`SELECT COUNT(*) AS n FROM ${ident(t.table)}${match ? ` WHERE ${match}` : ""}`, ...(q ? [q, q] : [])).toArray()[0]?.n ?? 0);
+  const field = (r: Record<string, unknown>) => Object.fromEntries(["id", "email", "name", "emailVerified", "image", "createdAt", "updatedAt"].map((f) => [f, r[t.col(f)]]));
+  return { users: rows.map((r) => toAdminUser(field(r))), at: rows.map((r) => [r[t.col("createdAt")] as UserPosition[0], String(r[t.col("id")])]), total };
 }
 
 export async function listUsers(adapter: AdminAdapter, o: UserQuery = {}): Promise<{ users: AdminUser[]; total: number; next: number | null }> {
   const limit = Math.max(1, Math.min(200, Math.floor(o.limit ?? 50)));
-  const offset = Math.max(0, Math.floor(o.cursor ?? 0));
+  const offset = Math.max(0, Math.floor(Number(o.cursor) || 0));
   const q = o.q?.trim().slice(0, 100);
   const where = q
     ? [
