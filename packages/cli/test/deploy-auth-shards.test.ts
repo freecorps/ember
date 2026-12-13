@@ -24,21 +24,27 @@ const WORKER = "ember-app-prod";
 let n = 0;
 
 /** A project and a fake account; `go` deploys a local-auth build with `shards` (absent: N = 1). */
-function setup(o: { vars?: Record<string, string>; syncShard?: string; status?: () => unknown } = {}) {
+function setup(o: { vars?: Record<string, string>; syncShard?: string; status?: (env: string | null) => unknown } = {}) {
   const cf = fakeAccount({ versions: true });
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "app", account: "acc", compatibilityDate: "2026-10-01", environments: { prod: o.vars ? { vars: o.vars } : {} } }, null, 2));
   const project = loadProject(dir);
   const asked: string[] = [];
+  /** `x-ember-env` of each status read; `noSubdomain`: the account has no workers.dev subdomain (a refusal after the decision). */
+  const envs: Array<string | null> = [];
+  const flags = { noSubdomain: false };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
+    if (flags.noSubdomain && path.endsWith("/workers/subdomain")) return new Response(JSON.stringify({ success: false, errors: [{ code: 10007, message: "no subdomain" }], result: null }), { status: 404 });
     // A local-auth deploy reads the new Worker's JWKS.
     if (path === "/api/auth/jwks") return new Response(JSON.stringify({ keys: [{ kid: "k1", kty: "OKP", crv: "Ed25519", x: "AAAA" }] }), { status: 200 });
     // The Auth shards' status (the boot records), with an admin token.
     if (path === "/api/_ember/capabilities" || path === "/api/_ember/auth/status") {
       asked.push(path);
-      return new Response(JSON.stringify(path.endsWith("capabilities") ? { ok: true, features: ["auth/status-shards"] } : { ok: true, ...(o.status?.() as object) }), { status: 200, headers: { "content-type": "application/json" } });
+      const h = new Headers(init?.headers).get("x-ember-env");
+      if (!path.endsWith("capabilities")) envs.push(h);
+      return new Response(JSON.stringify(path.endsWith("capabilities") ? { ok: true, features: ["auth/status-shards"] } : { ok: true, ...(o.status?.(h) as object) }), { status: 200, headers: { "content-type": "application/json" } });
     }
     return cf.fetchImpl(input, init);
   }) as typeof fetch;
@@ -52,11 +58,11 @@ function setup(o: { vars?: Record<string, string>; syncShard?: string; status?: 
   const writes = () => cf.calls.filter((c) => c.method !== "GET").length;
   const uploaded = () => cf.calls.findLast((c) => c.metadata)!.metadata.bindings as Array<{ type: string; name: string; text?: string }>;
   /** The active versions as a deploy outside `ember deploy` (wrangler, an older CLI) leaves them: no EMBER_AUTH_SHARDS. */
-  const dropRecord = () => {
+  const dropRecord = (text?: string) => {
     const versions = cf.versionsOf.get(WORKER)!;
-    for (const [id, b] of versions) versions.set(id, (b as Array<{ name?: string }>).filter((x) => x.name !== "EMBER_AUTH_SHARDS"));
+    for (const [id, b] of versions) versions.set(id, (b as Array<{ name?: string }>).map((x) => (x.name === "EMBER_AUTH_SHARDS" && text !== undefined ? { ...x, text } : x)).filter((x) => text !== undefined || x.name !== "EMBER_AUTH_SHARDS"));
   };
-  return { cf, dir, go, lines, printed, writes, uploaded, asked, dropRecord, key: () => cf.secretsOf(WORKER).get("EMBER_AUTH_PLACE_KEY") };
+  return { cf, dir, go, lines, printed, writes, uploaded, asked, envs, flags, dropRecord, key: () => cf.secretsOf(WORKER).get("EMBER_AUTH_PLACE_KEY") };
 }
 const refusedWith = async (p: Promise<unknown>) => p.then(() => null, (e: unknown) => e as Error);
 
@@ -127,7 +133,7 @@ describe("ember deploy with ember.shards (#217 c6d)", () => {
     const t = setup();
     const out = join(t.dir, "taken.key");
     writeFileSync(out, "mine\n");
-    expect((await refusedWith(t.go({ n: 2 }, { placeKeyOut: out })))?.message).toMatch(/^auth: --place-key-out .*taken\.key exists \(a deploy never writes over a file;/);
+    expect((await refusedWith(t.go({ n: 2 }, { placeKeyOut: out })))?.message).toMatch(/^auth: --place-key-out .*taken\.key exists \(a deploy never writes over a file, and one that fails before its upload removes the empty file it created: keep the key a file holds, and delete an empty one no deploy used\); nothing was uploaded$/);
     expect(readFileSync(out, "utf8")).toBe("mine\n");
     expect((await refusedWith(t.go({ n: 2 }, { placeKeyOut: join(t.dir, "new.key"), gradual: 10 })))?.message).toBe("auth: a --gradual deploy cannot turn ember.shards 2 on: deploy it at 100% (a first deploy is never split); nothing was uploaded");
     expect(existsSync(join(t.dir, "new.key"))).toBe(false);
@@ -175,7 +181,7 @@ describe("ember deploy with ember.shards (#217 c6d)", () => {
 
   it("M-1/m-1 on #420: a version with the key but no EMBER_AUTH_SHARDS is settled by the shards' boot records: written back when they name the N asked, else refused with nothing written", async () => {
     const fpA = "a".repeat(32);
-    let records: unknown = { grantKey: "ok", wrappedUnder: 0, shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }], missingShards: [{ shard: 1, error: "AuthShardsChanged: this Worker runs ember.shards 2@weur, but its EMBER_AUTH_SHARDS is not set: …", bootShards: 2, placeKeyFp: fpA }] };
+    let records: unknown = { grantKey: "ok", wrappedUnder: 0, shards: [{ shard: 0, bootShards: 2, bootHint: "weur", placeKeyFp: fpA }], missingShards: [{ shard: 1, error: "AuthShardsChanged: this Worker runs ember.shards 2@weur, but its EMBER_AUTH_SHARDS is not set: …", bootShards: 2, bootHint: "weur", placeKeyFp: fpA }] };
     const t = setup({ status: () => records });
     await t.go({ n: 2, locationHint: "weur" }, { placeKeyOut: join(t.dir, "k") });
     t.dropRecord();
@@ -186,9 +192,15 @@ describe("ember deploy with ember.shards (#217 c6d)", () => {
     // Records naming another N, records that disagree, a shard that did not answer, no record: refused.
     const unsettled = "auth: prod's active version has EMBER_AUTH_PLACE_KEY but no EMBER_AUTH_SHARDS, and the Auth shards' boot records do not settle ember.shards";
     for (const [r, why] of [
-      [{ shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }, { shard: 1, bootShards: 4, placeKeyFp: fpA }] }, `${unsettled} (the boot records name 2 and 4 Auth shards); nothing was uploaded`],
-      [{ shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }, { shard: 1, bootShards: 2, placeKeyFp: "b".repeat(32) }] }, `${unsettled} (the boot records name different place keys); nothing was uploaded`],
-      [{ shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }], missingShards: [{ shard: 1, error: "timeout" }] }, `${unsettled} (Auth shard 1 did not answer (timeout)); nothing was uploaded`],
+      [{ shards: [{ shard: 0, bootShards: 2, bootHint: "weur", placeKeyFp: fpA }, { shard: 1, bootShards: 4, bootHint: "weur", placeKeyFp: fpA }] }, `${unsettled} (the boot records name ember.shards 2 with ember.locationHint weur and ember.shards 4 with ember.locationHint weur); nothing was uploaded`],
+      [{ shards: [{ shard: 0, bootShards: 2, bootHint: "weur", placeKeyFp: fpA }, { shard: 1, bootShards: 2, placeKeyFp: fpA }] }, `${unsettled} (the boot records name ember.shards 2 with ember.locationHint weur and ember.shards 2); nothing was uploaded`],
+      [{ shards: [{ shard: 0, bootShards: 2, bootHint: "weur", placeKeyFp: fpA }, { shard: 1, bootShards: 2, bootHint: "weur", placeKeyFp: "b".repeat(32) }] }, `${unsettled} (the boot records name different place keys); nothing was uploaded`],
+      // B-B1: the records' hint is the deployed one; another hint asked is a change.
+      [{ shards: [{ shard: 0, bootShards: 2, bootHint: "apac", placeKeyFp: fpA }, { shard: 1, bootShards: 2, bootHint: "apac", placeKeyFp: fpA }] }, "auth: ember.shards cannot change on an existing environment (ember.shards 2 with ember.locationHint apac deployed, ember.shards 2 with ember.locationHint weur asked): moving an environment from 1 to N Auth shards is #332, and no other change is supported (docs/design/auth-sharding.md §11.4); nothing was uploaded"],
+      [{ shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }] }, "auth: ember.shards cannot change on an existing environment (ember.shards 2 deployed, ember.shards 2 with ember.locationHint weur asked): moving an environment from 1 to N Auth shards is #332, and no other change is supported (docs/design/auth-sharding.md §11.4); nothing was uploaded"],
+      [{ shards: [{ shard: 0, bootShards: 2, bootHint: "weur", placeKeyFp: fpA }], missingShards: [{ shard: 1, error: "timeout" }] }, `${unsettled} (Auth shard 1 did not answer (timeout)); nothing was uploaded`],
+      // An environment whose Worker runs N = 1 (a wrangler bundle over it, review B n-B2): its status has no shard lines.
+      [{ shards: undefined }, `${unsettled} (they could not be read: this environment has one Auth DO (ember.shards is 1): \`ember keys status\` reports it); nothing was uploaded`],
       [{ shards: [], missingShards: [{ shard: 0, error: "AuthShardsChanged: EMBER_AUTH_PLACE_KEY is not set, or is not 32 bytes" }] }, `${unsettled} (no Auth shard has a boot record); nothing was uploaded`],
       [{ shards: [{ shard: 0, bootShards: 4, placeKeyFp: fpA }] }, "auth: ember.shards cannot change on an existing environment (ember.shards 4 deployed, ember.shards 2 with ember.locationHint weur asked): moving an environment from 1 to N Auth shards is #332, and no other change is supported (docs/design/auth-sharding.md §11.4); nothing was uploaded"],
     ] as const) {
@@ -199,11 +211,46 @@ describe("ember deploy with ember.shards (#217 c6d)", () => {
     records = { grantKey: "ok", wrappedUnder: 0, shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }] };
     expect((await refusedWith(t.go(undefined, token)))?.message).toMatch(/^auth: ember\.shards cannot change on an existing environment \(ember\.shards 2 deployed, ember\.shards 1 asked\)/);
     expect(t.writes()).toBe(before);
-    // Records naming the N asked: deployed, the var written back.
-    records = { grantKey: "ok", wrappedUnder: 0, shards: [{ shard: 0, bootShards: 2, placeKeyFp: fpA }, { shard: 1, bootShards: 2, placeKeyFp: fpA }] };
+    // Records naming the N and hint asked: deployed, the var written back; the status was asked of this environment.
+    records = { grantKey: "ok", wrappedUnder: 0, shards: [{ shard: 0, bootShards: 2, bootHint: "weur", placeKeyFp: fpA }, { shard: 1, bootShards: 2, bootHint: "weur", placeKeyFp: fpA }] };
     await t.go({ n: 2, locationHint: "weur" }, token);
     expect(t.uploaded()).toContainEqual({ type: "plain_text", name: "EMBER_AUTH_SHARDS", text: "2@weur" });
     expect(t.asked).toContain("/api/_ember/auth/status");
+    expect(new Set(t.envs)).toEqual(new Set(["prod"]));
+    // A var that is not a record (hand-edited, review B n-B1) reads as none: the records settle it again.
+    t.dropRecord("2@weur ");
+    await t.go({ n: 2, locationHint: "weur" }, token);
+    expect(t.uploaded()).toContainEqual({ type: "plain_text", name: "EMBER_AUTH_SHARDS", text: "2@weur" });
+  });
+
+  it("M-B1 on #420: the recovery reads this environment's boot records (x-ember-env), never those of another environment at the same URL", async () => {
+    const fpA = "a".repeat(32);
+    const line = (n: number, k: number) => ({ shard: k, bootShards: n, bootHint: "weur", placeKeyFp: fpA });
+    // The URL answers prod's records (2 shards) only when asked for prod; any other read gets another environment's (4).
+    const t = setup({ status: (env) => ({ grantKey: "ok", wrappedUnder: 0, shards: env === "prod" ? [line(2, 0), line(2, 1)] : [0, 1, 2, 3].map((k) => line(4, k)) }) });
+    await t.go({ n: 2, locationHint: "weur" }, { placeKeyOut: join(t.dir, "k") });
+    t.dropRecord();
+    const before = t.writes();
+    expect((await refusedWith(t.go({ n: 4, locationHint: "weur" }, { adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" })))?.message).toBe("auth: ember.shards cannot change on an existing environment (ember.shards 2 with ember.locationHint weur deployed, ember.shards 4 with ember.locationHint weur asked): moving an environment from 1 to N Auth shards is #332, and no other change is supported (docs/design/auth-sharding.md §11.4); nothing was uploaded");
+    expect(t.envs).toEqual(["prod"]);
+    expect(t.writes()).toBe(before);
+  });
+
+  it("Mira on #420: a deploy that ends after the decision removes the empty --place-key-out file it created, so the next deploy may use the path", async () => {
+    const t = setup();
+    const out = join(t.dir, "place.key");
+    t.flags.noSubdomain = true;
+    expect((await refusedWith(t.go({ n: 2 }, { placeKeyOut: out })))?.message).toBe("auth: no public URL for ember-app-prod (no workers.dev subdomain): set \"auth\": { \"url\": ... } in ember.json");
+    expect(existsSync(out)).toBe(false);
+    expect(t.key()).toBeUndefined();
+    // A file someone else put at the path meanwhile is never removed.
+    const theirs = join(t.dir, "theirs.key");
+    writeFileSync(theirs, "");
+    expect((await refusedWith(t.go({ n: 2 }, { placeKeyOut: theirs })))?.message).toMatch(/^auth: --place-key-out .*theirs\.key exists/);
+    expect(existsSync(theirs)).toBe(true);
+    t.flags.noSubdomain = false;
+    await t.go({ n: 2 }, { placeKeyOut: out });
+    expect(readFileSync(out, "utf8").trim()).toBe(t.key());
   });
 
   it("m-3 on #420: a --place-key-out that cannot be created is refused before anything is created or uploaded", async () => {
