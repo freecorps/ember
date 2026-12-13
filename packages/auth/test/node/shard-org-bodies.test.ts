@@ -18,6 +18,9 @@ const PASSWORD = "password-1234";
 const config = () => {
   const base = pluginsConfig();
   return pluginsConfig({
+    // #403: an app-defined user field, and a hidden one: neither is in a member's user (Better Auth projects id, name,
+    // email and image from the join), at N = 1 as at N = 4.
+    user: { additionalFields: { nickname: { type: "string", required: false }, pin: { type: "string", required: false, returned: false } } },
     plugins: [
       ...(base.plugins ?? []).filter((p) => p.id !== "organization"),
       organization({
@@ -81,7 +84,7 @@ async function scenario(c: Cluster, at: (k: number) => number) {
   const orgShard = new Map<string, number>();
   const signUp = async (k: number, name: string, email = `${name}@example.com`): Promise<User> => {
     tick();
-    const r = await c.call(at(k), "signUpEmail", { body: { email, password: PASSWORD, name }, returnHeaders: true });
+    const r = await c.call(at(k), "signUpEmail", { body: { email, password: PASSWORD, name, image: `https://img.example/${name}.png`, nickname: `nick-${name}`, pin: `p-${name}` }, returnHeaders: true });
     const u: User = { id: (r.response.user as { id: string }).id, email: email.toLowerCase(), jar: new Map() };
     keep(u, r.headers);
     home.set(u.id, at(k));
@@ -110,7 +113,11 @@ async function scenario(c: Cluster, at: (k: number) => number) {
     bodies[name] = r.body;
     return r.body as Record<string, unknown>;
   };
+  /** The shards' queues delivered (a true N = 1 has none: one shard, nothing to send). */
+  const settle = async () => (c.n === 1 ? undefined : c.alarms({ all: true, rounds: 2 }));
   const orgOf = (o: { id: string }, owner: User) => (orgShard.set(o.id, home.get(owner.id)!), o.id);
+  /** `u` without its cookie cache (#403, D-98): Better Auth reads its session row, on its home. */
+  const uncached = (u: User): User => ({ ...u, jar: new Map([...u.jar].filter(([k]) => !k.endsWith("session_data"))) });
   /** The rows the scenario makes without an answer naming them (members, a team member, a role, a default team). */
   const named: Array<readonly [string, string]> = [];
   const name = (label: string, org: string, q: string, ...p: unknown[]) => {
@@ -148,7 +155,7 @@ async function scenario(c: Cluster, at: (k: number) => number) {
   await step("create-role", W, "POST", "/organization/create-role", "O", A, { organizationId: A, role: "auditor", permission: { member: ["update"] } });
   name("auditor", A, `SELECT "id" FROM "organizationRole" WHERE "organizationId" = ? AND "role" = 'auditor'`, A);
   // The mirror's org and team updates (§6.4: not flushed, seconds), delivered.
-  await c.alarms({ all: true, rounds: 2 });
+  await settle();
 
   // The reads, each where it runs (§6.9).
   await step("get-full-organization", W, "GET", `/organization/get-full-organization?organizationId=${A}`, "O", A);
@@ -163,6 +170,11 @@ async function scenario(c: Cluster, at: (k: number) => number) {
   await step("get-active-member", U, "GET", "/organization/get-active-member", "O", A);
   await step("get-active-member-role", U, "GET", "/organization/get-active-member-role", "O", A);
   await step("has-permission", U, "POST", "/organization/has-permission", "O", A, { permissions: { member: ["update"] } });
+  // #403: U (homed off A's shard at N = 4) read with its session row, so its own join is answered from A's copy; and as
+  // a target of W's.
+  await step("get-active-member verified", uncached(U), "GET", "/organization/get-active-member", "O", A);
+  await step("has-permission verified", uncached(U), "POST", "/organization/has-permission", "O", A, { permissions: { member: ["update"] } });
+  await step("get-active-member-role ?userId=", W, "GET", `/organization/get-active-member-role?userId=${U.id}&organizationId=${A}`, "O", A);
   await step("list-members", W, "GET", `/organization/list-members?organizationId=${A}`, "O", A);
   await step("list-invitations", W, "GET", `/organization/list-invitations?organizationId=${A}`, "O", A);
   await step("list-user-invitations", I, "GET", "/organization/list-user-invitations", "H", null);
@@ -189,12 +201,12 @@ async function scenario(c: Cluster, at: (k: number) => number) {
   await step("remove-member", W, "POST", "/organization/remove-member", "O", A, { memberIdOrEmail: I.email, organizationId: A });
   await step("leave", U, "POST", "/organization/leave", "O", A, { organizationId: A });
   await step("remove-team", W, "POST", "/organization/remove-team", "O", A, { teamId: tA.id, organizationId: A });
-  await c.alarms({ all: true, rounds: 2 });
+  await settle();
   await step("list after", U, "GET", "/organization/list", "H", null);
   await step("create-role B", X, "POST", "/organization/create-role", "O", B, { organizationId: B, role: "viewer", permission: { member: ["update"] } });
   name("viewer", B, `SELECT "id" FROM "organizationRole" WHERE "organizationId" = ? AND "role" = 'viewer'`, B);
   await step("delete", X, "POST", "/organization/delete", "O", B, { organizationId: B });
-  await c.alarms({ all: true, rounds: 2 });
+  await settle();
   // Nothing of B left on any shard, its role included (nit-3 on #401).
   for (const sh of c.shards) for (const [t, col] of [["organization", "id"], ["member", "organizationId"], ["invitation", "organizationId"], ["organizationRole", "organizationId"], ["team", "organizationId"]] as const) expect(sh.store.peek(`SELECT COUNT(*) AS n FROM "${t}" WHERE "${col}" = ?`, B), `${t} on ${sh.self}`).toEqual([{ n: 0 }]);
   await step("list after delete", X, "GET", "/organization/list", "H", null);
@@ -226,8 +238,12 @@ const memberOf = async (c: Cluster, k: number, org: string, user: string) =>
 
 describe("§6.9's endpoints answer the same bodies at N = 1 and N = 4 (#217 c5b3)", () => {
   it("every organization endpoint, app fields included and a returned: false one never", async () => {
-    const one = await scenario(await cluster(1, { config: config(), noMirror: true }), () => 0);
-    const four = await scenario(await cluster(4, { router: {}, config: config() }), (k) => k);
+    const one = await scenario(await cluster(1, { config: config(), plain: true }), () => 0);
+    // #403: which rows A's shard answered from its member-user copy, so the comparison covers that path.
+    const copied: string[] = [];
+    const four = await scenario(await cluster(4, { router: { trace: (s, t) => s === 0 && t.model === "user" && t.to === "copy" && copied.push(t.op) }, config: config() }), (k) => k);
+    // Every read A's shard answered from the copy, in the scenario's order: member → user joins (`findOne`), `user where id IN` (`findMany`).
+    expect(copied).toEqual(["findOne", "findMany", "findMany", "findMany", "findOne", "findOne", "findOne", "findMany", "findOne", "findMany", "findOne", "findOne"]);
     // The homes and organizations are the scenario's: A on 0, B on 2, the four users on 0 to 3.
     expect([four.homes, shardOf(four.orgs.A, 4), shardOf(four.orgs.B, 4)]).toEqual([[0, 1, 2, 3], 0, 2]);
     expect(Object.keys(four.bodies)).toEqual(Object.keys(one.bodies));
@@ -247,6 +263,11 @@ describe("§6.9's endpoints answer the same bodies at N = 1 and N = 4 (#217 c5b3
     expect(`${b["get-organization"].name}:${b["get-organization"].plan}:${"secret" in b["get-organization"]}`).toBe("A2:max:false");
     expect(b["get-organization active"]).toEqual(b["get-organization"]);
     expect(b["get-full-organization invitee"].members.map((m: { user: { name: string } }) => m.user.name)).toEqual(["w", "u", "i"]);
+    // #403: a member's user is the four projected fields, the app's own (and the hidden one) at neither N.
+    expect(b["get-active-member verified"].user).toEqual({ id: "U", name: "u", email: "u@example.com", image: "https://img.example/u.png" });
+    expect(b["get-active-member"].user).toEqual(b["get-active-member verified"].user);
+    expect(b["get-active-member-role ?userId="]).toEqual({ role: "member" });
+    expect(JSON.stringify(one.bodies)).not.toMatch(/nick-|"p-[wuxi]"/);
     // A hidden field is never answered from H's mirror (§6.4). Better Auth's own answers on O echo some (`hint`, `note`)
     // at N = 1, and the same at N = 4: compared above, not checked here.
     const mirrored = ["list", "list invitee", "list-user-teams", "list-user-teams ?userId=", "get-full-organization"].map((k) => [one.bodies[k], four.bodies[k]]);
