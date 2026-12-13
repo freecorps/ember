@@ -276,6 +276,25 @@ describe("what O queues for the mirror, pinned per write (§6.4, A4-7, D-92 Q7)"
     expect(c.log.slice(from).filter((l) => l.op === "deliver" && l.from === 0).map((l) => l.to).sort()).toEqual([1, 2, 3]);
     for (const s of c.shards) expect(s.store.peek(`SELECT 1 FROM "_ember_auth_memberships" WHERE "orgId" = ?`, A.id)).toEqual([]);
   });
+
+  it("#217 c5b3: an org update and a role change still queued when the org is deleted go first, per home (FIFO), so none brings a row back", async () => {
+    const c = await cluster(4, { router: {}, config: config(), noFlush: true });
+    const { W, A, members } = await orgWith(c, [1, 3]);
+    await c.alarms({ all: true });
+    tick();
+    await ok(post(c, 0, "/organization/update", { organizationId: A.id, data: { name: "A2", plan: "max" } }, W));
+    tick();
+    await ok(post(c, 0, "/organization/update-member-role", { memberId: String(c.shards[0]!.store.peek(`SELECT "id" FROM "member" WHERE "userId" = ?`, members[1]!.id)[0]!.id), role: "admin", organizationId: A.id }, W));
+    tick();
+    await ok(post(c, 0, "/organization/delete", { organizationId: A.id }, W));
+    // Per home, in the queue's order: the earlier changes, then the delete.
+    const q = queued(c, 0);
+    expect(q.filter((m) => m.endsWith(">1"))).toEqual(["mOrg>1", "mDel>1"]);
+    expect(q.filter((m) => m.endsWith(">3"))).toEqual(["mOrg>3", "mUp>3", "mDel>3"]);
+    await c.alarms({ all: true, rounds: 2 });
+    for (const s of c.shards) expect(s.store.peek(`SELECT 1 FROM "_ember_auth_memberships" WHERE "orgId" = ?`, A.id)).toEqual([]);
+    for (const u of members) expect(mirror(c, shardOf(u.id, 4), u.id)).toEqual([]);
+  });
 });
 
 describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, r4900593875)", () => {

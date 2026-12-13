@@ -79,6 +79,8 @@
     "bench:get-session": "vitest run -c bench/vitest.config.ts",
     "bench:refresh-shards": "AUTH_BENCH=bench/refresh-shards.ts vitest run -c bench/vitest.config.ts",
     "bench:refresh-prune": "vitest run -c bench/vitest.workerd.config.ts",
+    "bench:org-full": "AUTH_BENCH=bench/org-full.ts vitest run -c bench/vitest.workerd.config.ts",
+    "bench:org-delete": "AUTH_BENCH=bench/org-delete.ts vitest run -c bench/vitest.config.ts",
     "test:model:directory": "bun test/directory-model/job.ts"
   },
   "dependencies": {

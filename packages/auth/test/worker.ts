@@ -3,7 +3,7 @@ import { emberAuth, type AuthDurableObject, type AuthRpc, type EmberAuth, type E
 import type { InternalRefreshForTests } from "../src/refresh/test-flag.ts";
 import { emberAuthLazy, type EmberAuthLazy } from "../src/lazy.ts";
 import { withInternalRefreshForTests, withRotationDelayForTests } from "../src/refresh/test-flag.ts";
-import { withTestShards } from "../src/shards/flag.ts";
+import { withTestShards, type AuthDeadline, type RouteTrace } from "../src/shards/flag.ts";
 import { authStub } from "../src/stub.ts";
 import { defineAuth, resolveAuthConfig, type EmberAuthConfig } from "../src/define.ts";
 import { authStaticSettings, secretOf, staticIssuer, staticSettingsOfResolved } from "../src/settings.ts";
@@ -16,7 +16,7 @@ import { sso } from "@better-auth/sso";
 import { expo } from "@better-auth/expo";
 import type { BetterAuthPlugin } from "better-auth";
 import { organization } from "better-auth/plugins";
-import config, { mailbox, ORG_LIMIT } from "./auth.config.ts";
+import config, { mailbox, MEMBERSHIP_LIMIT, ORG_LIMIT } from "./auth.config.ts";
 import passwordsConfig from "./passwords.config.ts";
 
 export const userEvents: { event: string; email: unknown }[] = [];
@@ -403,13 +403,16 @@ export const SHARDS_RPCS: Array<[shard: number, method: string]> = [];
  * #217 c5b1's tests (test/org-refs.test.ts): while `of` is set, its answer ends a membership flush or a wait for D-96's
  * lock instead of their 2 s (the flag's `deadline`), so the test decides when a hanging home's send or a wait fails.
  */
-export const SHARDS_DEADLINE: { of?: (of: "flush" | "lock" | "replicas") => Promise<unknown> | undefined } = {};
+export const SHARDS_DEADLINE: { of?: (of: AuthDeadline) => Promise<unknown> | undefined } = {};
+/** #217 c5b3's walk (§6.9): every adapter operation each shard's router routed, while `on` is set. */
+export const SHARDS_ROUTES: { on?: (shard: number, t: RouteTrace) => void } = {};
 const shardsFlag = {
   shards: 4,
   placeKey: SHARDS_PLACE_KEY,
   locationHint: "weur",
   observeRpc: (shard: number, method: string) => void SHARDS_RPCS.push([shard, method]),
-  deadline: (of: "flush" | "lock" | "replicas") => SHARDS_DEADLINE.of?.(of),
+  deadline: (of: AuthDeadline) => SHARDS_DEADLINE.of?.(of),
+  observeRoutes: (shard: number, t: RouteTrace) => SHARDS_ROUTES.on?.(shard, t),
 };
 /**
  * Shards whose RPC `getJwks` (or `consume`, or `credentialHash`) throws, as an unreachable shard would (#217 c4a's
@@ -431,6 +434,10 @@ export const DIRECTORY_DELIVER_HOOK = Symbol.for("ember.test.directoryDeliverHoo
 export const DIRECTORY_ALARM_HOOK = Symbol.for("ember.test.directoryAlarmHook");
 /** D-96's test: `globalThis[SHARDS_REMOTE_HOOK]`, awaited with each `remote` and its shard before it is served. */
 export const SHARDS_REMOTE_HOOK = Symbol.for("ember.test.shardsRemoteHook");
+/** #217 c5b3's accept races: `globalThis[SHARDS_REFADD_HOOK]`, awaited with each `refAdd` a home receives, and its shard. */
+export const SHARDS_REFADD_HOOK = Symbol.for("ember.test.shardsRefAddHook");
+/** #217 c5b3's redirect race: `globalThis[SHARDS_HANDLE_HOOK]`, awaited with each request a shard is sent, and its shard. */
+export const SHARDS_HANDLE_HOOK = Symbol.for("ember.test.shardsHandleHook");
 const testHooks = globalThis as unknown as Record<symbol, ((a: unknown, shard?: number) => unknown) | undefined>;
 export const SHARDS_GOOGLE_CLIENT_ID = "ember-shards.apps.googleusercontent.com";
 const shardsConfig = defineAuth((e) => {
@@ -452,6 +459,10 @@ const shardsConfig = defineAuth((e) => {
                 },
                 get organizationLimit() {
                   return ORG_LIMIT.n;
+                },
+                // bench/org-full.ts (#217 c5b3): 1,000 members; Better Auth's default (100) otherwise.
+                get membershipLimit() {
+                  return MEMBERSHIP_LIMIT.n;
                 },
               })
             : p,
@@ -497,6 +508,14 @@ export class ShardsAuth extends shardsAuth.Auth {
   override async deliver(m: Parameters<InstanceType<typeof shardsAuth.Auth>["deliver"]>[0]): Promise<number> {
     await testHooks[DIRECTORY_DELIVER_HOOK]?.(m, this.#k);
     return super.deliver(m);
+  }
+  override async handle(...a: Parameters<InstanceType<typeof shardsAuth.Auth>["handle"]>) {
+    await testHooks[SHARDS_HANDLE_HOOK]?.(a[0], this.#k);
+    return super.handle(...a);
+  }
+  override async refAdd(m: Parameters<InstanceType<typeof shardsAuth.Auth>["refAdd"]>[0]) {
+    await testHooks[SHARDS_REFADD_HOOK]?.(m, this.#k);
+    return super.refAdd(m);
   }
   override async getJwks() {
     if (this.#k !== undefined && SHARDS_DOWN.getJwks.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);

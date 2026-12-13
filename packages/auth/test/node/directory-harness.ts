@@ -27,6 +27,7 @@ import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
 import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
+import type { AuthDeadline, RouteTrace } from "../../src/shards/flag.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
 import { createRefs, refsDDL, type Refs, type RefsRpc } from "../../src/shards/refs.ts";
 import { createMirror, mirrorDDL, type Mirror } from "../../src/shards/mirror.ts";
@@ -200,6 +201,8 @@ export interface RouterOptions {
   forceRerun?: boolean;
   /** Records every transaction and its runs (`Cluster.transactions`), forcing nothing. */
   countRuns?: boolean;
+  /** #217 c5b3: every operation each shard's router routed, and where (`RouterHost.onRoute`). */
+  trace?: (shard: number, t: RouteTrace) => void;
 }
 
 /** A transaction a shard's adapter opened (with `forceRerun` or `countRuns`), and how many runs it took. */
@@ -219,7 +222,7 @@ export interface Cluster {
   /** Holds a call before its delivery until the promise it returns settles (an interleaving, no timing). */
   hold: (c: Call) => Promise<void> | undefined;
   /** A test's deadline for the shards' bounded waits (a flush, D-96's lock): a promise; none, their 2 s. */
-  deadline?: (of: "flush" | "lock" | "replicas") => Promise<unknown> | undefined;
+  deadline?: (of: AuthDeadline) => Promise<unknown> | undefined;
   /** Holds a call's answer after it ran at its target, before its sender gets it, until the promise settles (#217 c5a2). */
   after: (c: Call) => Promise<void> | undefined;
   /** Every call the transport saw, with its outcome. */
@@ -282,6 +285,11 @@ export async function cluster(
     refsMissing?: "throw" | "skip";
     /** No membership mirror (#217 c5b1): its tables, triggers and reads left out, as before it. */
     noMirror?: boolean;
+    /**
+     * A true N = 1 (#217 c5b3, D-97 m-2): one shard wired as the Auth DO with no layout (`worker.ts`): no placement,
+     * directory, references, mirror or router, and `migrate()` without `shards`. Only `n = 1`, with no `router`.
+     */
+    plain?: boolean;
     /** A seeded bug (#217 c5b1): a request's membership changes are not sent before it answers (the alarm sends them). */
     noFlush?: boolean;
     /** A seeded bug (#217 c5b1, m-B2): a membership write served for another shard does not flush the pair to it. */
@@ -293,6 +301,7 @@ export async function cluster(
     rep?: { columns: readonly string[] | null; version: string };
   } = {},
 ): Promise<Cluster> {
+  if (o.plain && (n !== 1 || o.router)) throw new Error("directory-harness: plain is one shard with no router");
   const cfg = o.config ?? pluginsConfig();
   const placeKey = importPlaceKey(KEY);
   const k = await placeKey;
@@ -375,7 +384,7 @@ export async function cluster(
     now: (i) => c.clock.at[i] ?? Date.now() + c.clock.skew[i]!,
   };
   const step = () => {
-    if (o.checkEveryStep !== false) c.invariants();
+    if (o.checkEveryStep !== false && !o.plain) c.invariants();
   };
   /** The DO's `#routed`: a failure the router recorded answers `answer(failure)`, whatever Better Auth made of it. */
   const routed = async <R>(s: Shard, fn: () => Promise<R>, answer: (f: Error) => R, apiKeyShard: number | undefined, flow: string): Promise<R> => {
@@ -508,6 +517,7 @@ export async function cluster(
           remote: (to, m) => viaRemote(self, to, m),
           reserve: ro.reserve ? (w, fn) => ro.reserve!(dir!)(w, fn) : (w, fn, to) => dir!.withKeys(w, fn, o.noServedFlush ? undefined : to),
           deadline: (of) => c.deadline?.(of),
+          ...(ro.trace ? { onRoute: (t: RouteTrace) => ro.trace!(self, t) } : {}),
           reserved: (kind, key) => dir!.reserved(kind, key),
           ...(ro.unscopedTx ? {} : { scoped: <R>(fn: () => Promise<R>) => dir!.scoped(fn) }),
           ...(ro.classify ? { classify: ro.classify } : {}),
@@ -538,12 +548,12 @@ export async function cluster(
       secret: SECRET,
       baseURL: ORIGIN,
       database: doSqliteAdapter(store.executor, {
-        placement,
-        directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) },
-        ownWrites: (fn) => (dir ? dir.own(fn) : fn()),
+        ...(o.plain ? {} : { placement }),
+        ...(o.plain ? {} : { directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) } }),
+        ...(o.plain ? {} : { ownWrites: <R>(fn: () => R): R => (dir ? dir.own(fn) : fn()) }),
         ...(router ? { router: ro?.forceRerun || ro?.countRuns ? forcing(self, router, !!ro.forceRerun) : router } : {}),
         // As `worker.ts`: the refs are asked for, never optional (a missing one fails the delete closed).
-        ...(o.noStamp
+        ...(o.noStamp || o.plain
           ? {}
           : {
               afterDelete: (t: string) => {
@@ -554,7 +564,7 @@ export async function cluster(
               },
             }),
       }),
-      shards: placement,
+      ...(o.plain ? {} : { shards: placement }),
       ...(sync ? { onUserChange: ro?.hooksEverywhere ? (event, user) => sync(self, event, user) : homeUsersOnly(n, self, (event, user) => sync(self, event, user)) } : {}),
     });
     const specs = tableSpecs(options);
@@ -579,12 +589,14 @@ export async function cluster(
       ...(o.noFlush ? {} : { flushTargets: (own: ReadonlyArray<readonly [number, number]>) => (shard.flushes++, mirror!.flushTargets(own)) }),
       flushDeadline: () => c.deadline?.("flush"),
     });
+    // `plain`: no directory around a request (the Auth DO with no layout has none), its queue's tables unmade.
+    if (o.plain) dir = Object.assign(dir, { inRequest: <R>(_wanted: unknown, fn: () => Promise<R>) => fn() });
     refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs, rep: o.rep?.columns ?? null });
     mirror = createMirror({ sql: store.sql, options });
     if (!prior) {
-      migrate(store.sql, options, o.withReferences === false ? { withReferences: false } : { shards: true });
+      migrate(store.sql, options, o.plain ? {} : o.withReferences === false ? { withReferences: false } : { shards: true });
       store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
-      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self, o.rep?.columns ?? null), ...(o.noMirror ? [] : mirrorDDL(options, self))].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
+      if (!o.plain) for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self, o.rep?.columns ?? null), ...(o.noMirror ? [] : mirrorDDL(options, self))].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
       // With a profile-sync hook: the user journal's triggers, as the Auth DO's boot installs them.
       if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
     }

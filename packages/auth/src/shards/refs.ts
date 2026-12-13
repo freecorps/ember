@@ -41,7 +41,7 @@ import { APIError } from "better-auth/api";
 import { ORG_USER_REFS, USER_JOURNAL_TABLE, type SqlLike, type TableSpec } from "../ddl.ts";
 import { notRoutable, shardOf } from "../routing.ts";
 import { enqueue, QUEUE_TABLE, SQL_NOW_MS, type QueueMsg } from "./queues.ts";
-import { authBusy } from "./reservations.ts";
+import { authBusy, within } from "./reservations.ts";
 import { USER_SEV_DDL, USER_SEV_TABLE } from "./app-sync.ts";
 
 const REFS = "_ember_auth_refs";
@@ -255,6 +255,8 @@ export interface RefsHost {
   specs: readonly TableSpec[];
   /** D-94 (#217 c5b2): the replica spec's user columns while `user` replication is on; null (or absent) when off. */
   rep?: readonly string[] | null;
+  /** Tests only (the `testShards` flag's `deadline`): a promise that ends a `refAdd`'s wait instead of its 2 s. */
+  deadline?(of: "refAdd"): Promise<unknown> | undefined;
 }
 
 /** The answer to a row naming a user who is gone: Better Auth's own code for a missing user. */
@@ -271,12 +273,6 @@ export function refusalOf(e: unknown): Error | null {
   if (kind === "deleted") return userGone();
   if (kind === "unregistered") return authBusy("a row naming a user commits only after its home registered this shard (§6.2): retry");
   return notRoutable("a row's user reference never changes on Auth shards (§6.2)");
-}
-
-function within<T>(p: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const t = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms)));
-  return Promise.race([p, t]).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -386,7 +382,7 @@ export function createRefs(h: RefsHost) {
         });
         let a: RefAddAnswer;
         try {
-          a = await within(h.stub(home).refAdd({ userId, o: self, v }), DEADLINE_MS);
+          a = await within(h.stub(home).refAdd({ userId, o: self, v }), h.deadline?.("refAdd") ?? DEADLINE_MS);
         } catch (e) {
           console.error(`ember: auth refAdd of a user homed on Auth shard ${home} failed on shard ${self}: ${e instanceof Error ? e.message : String(e)}`);
           await h.tx(() => clearInflight(userId, v));

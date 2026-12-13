@@ -3,7 +3,8 @@ import { sourceResolve } from "../../../vitest.shared.mjs";
 
 /**
  * `bun run bench:get-session`: Q12's local rates (bench/get-session.ts); `bun run bench:refresh-shards`: #217 c4b's
- * isolate memory and refresh cost (bench/refresh-shards.ts). Plain Node, never part of `bun run check`. The prune
+ * isolate memory and refresh cost (bench/refresh-shards.ts); `bun run bench:org-delete`: an organization's deletion at
+ * 1,000 members (bench/org-delete.ts, #217 c5b3). Plain Node, never part of `bun run check`. The prune
  * bench runs in workerd: bench/vitest.workerd.config.ts.
  */
 export default defineConfig({

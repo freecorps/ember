@@ -13,6 +13,7 @@ import { OWN_ALARM } from "./own-alarm.ts";
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
+import { getCookieCache } from "better-auth/cookies";
 import { getAuthTables } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
@@ -114,6 +115,7 @@ import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, n
 import { sessionDataDigest } from "./refresh/cookie.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
 import {
+  ACTIVE_ORG_HEADER,
   apiKeyShardOf,
   apiShard,
   AUTH_BAD_ROUTE_KEY,
@@ -122,6 +124,7 @@ import {
   importPlaceKey,
   noRouteRedirect,
   notRoutable,
+  ORG_SHARD_HEADER,
   parseRouteKey,
   place,
   queryShard,
@@ -138,7 +141,7 @@ import {
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { ownsVerification } from "./shards/probe.ts";
 import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type ConsumeRpcAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
-import { testShardsOf } from "./shards/flag.ts";
+import { testShardsOf, type RouteTrace } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { authReplicaSpec } from "./codegen.ts";
 import { createRefs, REF_TABLES, refsDDL, repSpecOf, type RefAddAnswer, type RefAddMsg, type Refs, type RepState } from "./shards/refs.ts";
@@ -735,6 +738,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               // D-77: an account create hook (the app's, or one a plugin's `init` returns) could change the row written
               // first after Better Auth checked it. Off until the options are watched below (fail-closed).
               writeFirst: () => writeFirst(),
+              ...(layout.observeRoutes ? { onRoute: (t: RouteTrace) => layout.observeRoutes!(self, t) } : {}),
               ...(layout.observeTransactions ? { onTransaction: (t: { flow: string | undefined; runs: number; committed: boolean }) => layout.observeTransactions!(self, t) } : {}),
               ...(sync
                 ? {
@@ -836,6 +840,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           stub: (k) => authStub<AuthRpc>(env, bindingName, instance, at(k)),
           specs: tableSpecs(this.options),
           rep: rep.columns,
+          ...(layout.deadline ? { deadline: () => layout.deadline!("refAdd") } : {}),
         });
         this.#appSync = createAppSync({ sql: ctx.storage.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n, replicaUser: (id) => this.#ref().replicaUser(id), askHome: (k) => this.#ref().askHome(k) });
       }
@@ -1544,16 +1549,19 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async handle(request: Request, plan?: PasswordPlan, opts?: AuthHandleOptions) {
+      let activeOrg = false;
       if (this.#shard !== undefined) {
         const h = request.headers.get(ROUTED_SHARD_HEADER);
         const routed = h === null ? null : /^\d{1,2}$/.test(h) ? Number(h) : -1;
         const refused = this.#misrouted(routed, `${request.method} ${new URL(request.url).pathname}`);
         if (refused) return Response.json({ code: AUTH_MISROUTED, message: refused.message }, { status: 500 });
         const dirKey = request.headers.get(ROUTE_KEY_HEADER);
-        if (h !== null || dirKey !== null) {
+        activeOrg = request.headers.has(ACTIVE_ORG_HEADER);
+        if (h !== null || dirKey !== null || activeOrg) {
           const headers = new Headers(request.headers);
           headers.delete(ROUTED_SHARD_HEADER);
           headers.delete(ROUTE_KEY_HEADER);
+          headers.delete(ACTIVE_ORG_HEADER);
           request = new Request(request, { headers });
         }
         // §3: the Worker routed a keyed request by its directory key to this shard, the key's directory shard; when
@@ -1579,7 +1587,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const route = path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") || "/" : null;
         const keys = await this.#bodyKeys(request, route);
         return this.#routed(
-          () => this.#directory!.inRequest(keys, () => this.#serve(request, plan, opts), true),
+          () => this.#directory!.inRequest(keys, () => this.#serveOrg(request, plan, opts, activeOrg), true),
           // A partial commit's answer keeps the reset the refresh path set (#217 c4b, review A m2: its writes committed).
           (f, r) => withReset(Response.json({ code: f.name, message: f.message }, { status: 500 }), r?.headers.get(RESET_HEADER)),
           // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
@@ -1587,6 +1595,44 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         );
       }
       return this.#serve(request, plan, opts);
+    }
+
+    /**
+     * #217 c5b3 (§3.1 step 4.3, §6.9 "active org"): a request the Worker routed by the session's active organization (the
+     * `auth_org` cookie, else the session) is checked here first: the session, read as Better Auth reads it (its own
+     * session lookup, whose remote reads `remember` keeps for Better Auth's read right after: no extra call), names its
+     * active organization; homed on another shard, the answer is the one redirect there, and nothing runs here. The
+     * cookie never decides: it only picks this shard. The redirect's re-send carries no check (the Worker drops the
+     * header), so a set-active that raced it is served here with remote reads, never redirected again. The answer names
+     * the active organization's shard (`ORG_SHARD_HEADER`): the one the request's own session update set, else the one
+     * checked here, for the Worker's cookie.
+     */
+    async #serveOrg(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined, check: boolean): Promise<Response> {
+      const router = this.#adapterRouter!;
+      let checked: number | null | undefined;
+      if (check && layout) {
+        const token = await this.#ownToken(request);
+        if (token !== null) {
+          const ctx = (await this.auth.$context) as unknown as { secret: string; authCookies: { sessionData: { name: string } }; options: BetterAuthOptions; internalAdapter: { findSession(t: string): Promise<unknown> } };
+          // Where Better Auth will read it: the cookie cache when it holds this session (no call), else the row on H.
+          const cc = ctx.options.session?.cookieCache;
+          const full = ctx.authCookies.sessionData.name;
+          const [prefix = "", ...name] = full.replace(/^__Secure-/, "").split(".");
+          const cached = cc?.enabled ? ((await getCookieCache(request, { secret: ctx.secret, strategy: cc.strategy ?? "compact", cookiePrefix: prefix, cookieName: name.join("."), isSecure: full.startsWith("__Secure-"), ...(cc.version ? { version: cc.version } : {}) }).catch(() => null)) as { session?: { token?: unknown } } | null) : null;
+          const s = cached?.session?.token === token ? cached : ((await router.remember(() => ctx.internalAdapter.findSession(token))) as { session: { activeOrganizationId?: unknown } } | null);
+          const a = (s?.session as { activeOrganizationId?: unknown } | undefined)?.activeOrganizationId;
+          checked = typeof a === "string" && a ? shardOf(a, layout.n) : null;
+          if (checked !== null && checked !== this.#shard) return new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(checked) } });
+        }
+      }
+      const res = await this.#serve(request, plan, opts);
+      // Whatever the status: Better Auth's 403 for a non-member clears the active organization first (nit-1 on #401).
+      const set = router.activeSet();
+      const shard = set !== undefined ? (set === null ? null : shardOf(set, layout!.n)) : checked;
+      if (shard === undefined) return res;
+      const headers = new Headers(res.headers);
+      headers.set(ORG_SHARD_HEADER, shard === null ? "" : String(shard));
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
     }
 
     /** Better Auth's handler; the routed limiter's `AUTH_BUSY` (thrown in its `onRequest`, N > 1 only) answered. */

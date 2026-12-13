@@ -17,7 +17,9 @@ import { importPlaceKey } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { Client, ORIGIN, rnd } from "./helpers.ts";
-import { SHARDS_PLACE_KEY, SHARDS_RPCS } from "./worker.ts";
+import type { RouteTrace } from "../src/shards/flag.ts";
+import { SHARDS_PLACE_KEY, SHARDS_ROUTES, SHARDS_RPCS } from "./worker.ts";
+import { TRACE } from "./shards-walk-trace.ts";
 
 const N = 4;
 const bindings = env as unknown as Record<string, unknown>;
@@ -31,9 +33,10 @@ const sql = (k: number, q: string, ...p: unknown[]) => runInDurableObject(raw(k)
 const LATER: Record<string, "c5b" | "c6"> = {
   // §9: the whole tier's user list; the Worker refuses it.
   "member /admin/list-users": "c6",
-  // §4.4: the invitations by the session's email, a scatter over the organizations' shards (review A-4 on #381).
-  "invitee /organization/list-user-invitations": "c5b",
 };
+
+/** The organization tier's models (§6): a served row reads them on the organization's shard, or its home's copies. */
+const ORG_MODELS = new Set(["organization", "member", "invitation", "team", "teamMember", "organizationRole"]);
 
 /** The organization tier's rows, whole: a status changed in place changes no count (D-82). */
 const ORG_ROWS = ["member", "invitation", "teamMember"];
@@ -62,14 +65,18 @@ let org: { id: string; slug: string; memberId: string; teamId: string; spareTeam
 let other: { email: string; token: string; id: string };
 let invitation: { status: number; text: string; id?: string };
 
-async function emailAt(d: number): Promise<string> {
+/** A fresh directory key of `kind` whose directory shard is `d` (so each row's trace names fixed shards). */
+async function keyAt(kind: string, d: number, make: () => string): Promise<string> {
   const key = await importPlaceKey(SHARDS_PLACE_KEY);
-  for (;;) {
-    const email = `${rnd()}@walk.test`;
-    const v = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`email:${email}`)));
-    if ((((v[0]! << 8) | v[1]!) % 4096) % N === d) return email;
+  // A quarter of the draws land on d: 512 of them all missing it is (3/4)^512, never a flake.
+  for (let i = 0; i < 512; i++) {
+    const v = make();
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${kind}:${v}`)));
+    if ((((mac[0]! << 8) | mac[1]!) % 4096) % N === d) return v;
   }
+  throw new Error(`shards-walk: no ${kind} among 512 on directory shard ${d}`);
 }
+const emailAt = (d: number) => keyAt("email", d, () => `${rnd()}@walk.test`);
 
 /** A zod v4 schema, as Better Auth 1.7.28's endpoints carry them (`options.body`, `options.query`). */
 type Zod = { _zod: { optin?: string; def: { type: string; [k: string]: unknown } } };
@@ -172,7 +179,7 @@ beforeAll(async () => {
   const up = await c.req("/api/auth/sign-up/email", { headers: { "x-auth": "shards" }, body: { email, password: "password-123456", name: "W" } });
   expect(up.status).toBe(200);
   user = { email, token: up.json.token, id: up.json.user.id };
-  const o = await c.req("/api/auth/organization/create", { headers: { "x-auth": "shards", authorization: `Bearer ${user.token}` }, body: { name: "Walk", slug: `walk-${rnd()}` } });
+  const o = await c.req("/api/auth/organization/create", { headers: { "x-auth": "shards", authorization: `Bearer ${user.token}` }, body: { name: "Walk", slug: await keyAt("slug", 3, () => `walk-${rnd()}`) } });
   expect(o.status).toBe(200);
   const [m] = (await sql(1, `SELECT "id" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, o.json.id, user.id)) as Array<{ id: string }>;
   const team = async (name: string) => {
@@ -187,7 +194,7 @@ beforeAll(async () => {
   other = { email: otherEmail, token: up2.json.token, id: up2.json.user.id };
   // Its email verified: Better Auth 1.7.28 lists a user's invitations only for a verified session email.
   await sql(2, `UPDATE "user" SET "emailVerified" = 1 WHERE "id" = ?`, other.id);
-  const inv = await c.req("/api/auth/organization/invite-member", { headers: { "x-auth": "shards", authorization: `Bearer ${user.token}` }, body: { email: other.email, role: "member", organizationId: org.id } });
+  const inv = await c.req("/api/auth/organization/invite-member", { headers: { "x-auth": "shards", authorization: `Bearer ${user.token}` }, body: { email: other.email, role: "admin", organizationId: org.id } });
   invitation = { status: inv.status, text: inv.text, id: inv.json?.id };
 });
 
@@ -205,9 +212,11 @@ describe("§3.2's walk at N = 4", () => {
     const api = await runInDurableObject(raw(1), (i) => (i as unknown as { auth: { api: Record<string, Endpoint> } }).auth.api);
     const endpoints = new Map(Object.values(api).flatMap((e) => (e?.path ? [[e.path, e] as const] : [])));
     const outcomes: Record<string, string> = {};
+    /** The organization rows walked, each with its pinned trace. */
+    const traced: string[] = [];
     const fetchWorker = (await import("./helpers.ts")).worker;
     /** One row as `who`, asserted against `LATER` and `STATUS`. */
-    async function walk(route: string, rule: AuthRoute, who: "member" | "invitee", token: string, fx: Record<string, unknown>) {
+    async function walk(route: string, rule: AuthRoute, who: "member" | "invitee" | "accepted", token: string, fx: Record<string, unknown>) {
       // A plugin this config does not have answers Better Auth's 404; a route the Worker refuses is walked anyway.
       const ep = endpoints.get(route) ?? (rule.pending ? { options: { method: "GET" } } : undefined);
       if (!ep) return;
@@ -215,12 +224,32 @@ describe("§3.2's walk at N = 4", () => {
       const row = `${who} ${route}`;
       const later = LATER[row];
       const req = () => rowRequest(ep, path, token, fx, EDIT[route]);
-      const expected = (await routeRequest(host, req(), route.includes(":") ? path : route, bindings)).shard;
+      const routed = await routeRequest(host, req(), route.includes(":") ? path : route, bindings);
+      const expected = routed.shard;
       const before = later ? await snapshot() : "";
       SHARDS_RPCS.length = 0;
-      const res = await fetchWorker.fetch(req());
+      const traces: Array<[number, RouteTrace]> = [];
+      SHARDS_ROUTES.on = (k, t) => void traces.push([k, t]);
+      // The hook stays until the body is read (Mira r4902676950): a clause run while the answer streams is traced.
+      let text: string;
+      let res: Response;
+      try {
+        res = await fetchWorker.fetch(req());
+        text = await res.text();
+      } finally {
+        delete SHARDS_ROUTES.on;
+      }
       const handled = SHARDS_RPCS.filter(([, m]) => m === "handle").map(([k]) => k);
-      const text = await res.text();
+      // Each clause as `<shard>:<model>.<op>><target>`: O is the organization's shard (1), H the invitee's home (2; the
+      // member is homed on O), a digit any other shard.
+      const at = (k: number) => (k === 1 ? "O" : k === 2 ? "H" : String(k));
+      const trace = traces.map(([k, t]) => `${at(k)}:${t.model}.${t.op}>${Array.isArray(t.to) ? t.to.map(at).join(",") : t.to}`);
+      // §6.9 as a test (review A m-3): an organization row's clauses exactly, each where the table says; before the
+      // `LATER` return, so a row refused there is pinned too (Mira r4902676961).
+      if (route.startsWith("/organization/")) {
+        traced.push(row);
+        expect.soft(trace, row).toEqual(TRACE[row]);
+      }
       let code: string | undefined;
       try {
         code = (JSON.parse(text) as { code?: string }).code;
@@ -245,11 +274,17 @@ describe("§3.2's walk at N = 4", () => {
       }
       expect.soft(code, `${row}: ${text}`).not.toBe("AuthNotRoutable");
       expect.soft(res.status, `${row}: ${text}`).toBe(STATUS[row]);
+      // Every served row: nothing refused, and the organization tier read only on O, the caller's home, its copies,
+      // the directory, or every shard (the invitations by email, §4.4).
+      expect.soft(trace.filter((l) => l.endsWith(">refused")), row).toEqual([]);
+      const astray = traces.filter(([, t]) => ORG_MODELS.has(t.model) && Array.isArray(t.to) && t.to.some((k) => !(who === "member" ? [1] : [1, 2]).includes(k)));
+      expect.soft(astray, `${row}: ${trace.join(" ")}`).toEqual([]);
       // The Worker answers `/jwks` itself, from every shard's keys (`getJwks`, §15 row 10): no shard serves it.
       if (route === "/jwks") expect.soft(handled, row).toEqual([]);
       // The shard the route keys name served it; a redirect rule's first shard is the key's directory shard, and the
       // one re-send at most goes to the key's home.
-      else if (!rule.redirect) expect.soft(handled, row).toEqual([expected]);
+      // A member homed off O with O active, without the cookie: its home checks the session and redirects once to O.
+      else if (!rule.redirect) expect.soft(handled, row).toEqual(who === "accepted" && routed.activeOrg && expected !== 1 ? [expected, 1] : [expected]);
       else {
         expect.soft(handled[0], row).toBe(expected);
         expect.soft(handled.length, row).toBeLessThanOrEqual(2);
@@ -266,7 +301,7 @@ describe("§3.2's walk at N = 4", () => {
     // The invitee: the organization's rows as a user homed on shard 2, invited to it (§6: what c5a and c5b complete),
     // walked before it accepts (accept-invitation last, below).
     expect(invitation.status, invitation.text).toBe(200);
-    const theirs = { organizationId: org.id, teamId: org.teamId, invitationId: invitation.id!, id: invitation.id!, email: other.email, userId: other.id, role: "member", name: "I", slug: `walk-${rnd()}` };
+    const theirs = { organizationId: org.id, teamId: org.teamId, invitationId: invitation.id!, id: invitation.id!, email: other.email, userId: other.id, role: "member", name: "I", slug: await keyAt("slug", 0, () => `walk-${rnd()}`) };
     for (const [route, rule] of Object.entries(AUTH_ROUTES)) {
       if (!route.startsWith("/organization/")) continue;
       if (/\/(delete|leave|reject-invitation|cancel-invitation|remove-member|remove-team|remove-team-member|delete-role|accept-invitation)$/.test(route)) continue;
@@ -280,8 +315,22 @@ describe("§3.2's walk at N = 4", () => {
     for (const k of [0, 1, 2, 3]) expect(await sql(k, `SELECT 1 AS m FROM "member" WHERE "userId" = ? AND "organizationId" = ?`, other.id, org.id), `member on ${k}`).toEqual(k === 1 ? [{ m: 1 }] : []);
     expect(await sql(1, `SELECT "home" FROM "_ember_auth_member_users" WHERE "id" = ?`, other.id)).toEqual([{ home: 2 }]);
     expect(await sql(2, `SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, other.id)).toContainEqual({ shard: 1, live: 1 });
-    // Every pinned row was walked, and no row went unpinned.
+    // Then a member homed off O: its user row read on O from the copy (§6.3, §6.9's "copy").
+    for (const route of ["/organization/get-full-organization", "/organization/list-members"]) await walk(route, AUTH_ROUTES[route]!, "accepted", other.token, theirs);
+    // Re-check B m-2 on #401: the rows "c5b3 as built" departs on, as that member (an admin, O active since the accept,
+    // a member of the walk's team): the caller's member row joined to its user on H, the target's too, and
+    // set-active-team on O with its session write on H. The demotion last.
+    // The owner signs in again: the member walk's session rows ended the first token.
+    const owner = await new Client().req("/api/auth/sign-in/email", { headers: { "x-auth": "shards" }, body: { email: user.email, password: "password-123456" } });
+    expect(owner.status, owner.text).toBe(200);
+    const add = await new Client().req("/api/auth/organization/add-team-member", { headers: { "x-auth": "shards", authorization: `Bearer ${owner.json.token}` }, body: { teamId: org.teamId, userId: other.id, organizationId: org.id } });
+    expect(add.status, add.text).toBe(200);
+    const [own] = (await sql(1, `SELECT "id" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, org.id, other.id)) as Array<{ id: string }>;
+    const accepted = { ...theirs, email: `walk-invited-${rnd()}@walk.test`, memberId: own!.id, name: "I-team" };
+    for (const route of ["has-permission", "get-active-member", "get-active-member-role", "invite-member", "create-team", "list-teams", "set-active-team", "update-member-role"]) await walk(`/organization/${route}`, AUTH_ROUTES[`/organization/${route}`]!, "accepted", other.token, accepted);
+    // Every pinned row was walked, and no row went unpinned; every organization row's trace was pinned and walked.
     expect(Object.keys(outcomes).filter((r) => !LATER[r]).sort()).toEqual(Object.keys(STATUS).sort());
+    expect(traced.sort()).toEqual(Object.keys(TRACE).sort());
   });
 });
 
@@ -387,6 +436,18 @@ const STATUS: Record<string, number> = {
   "invitee /organization/get-invitation": 200,
   "invitee /organization/accept-invitation": 200,
   "invitee /organization/list": 200,
+  // #217 c5b3 (§4.4): every shard's invitations to the session's email, gathered on its home.
+  "invitee /organization/list-user-invitations": 200,
+  "accepted /organization/get-full-organization": 200,
+  "accepted /organization/list-members": 200,
+  "accepted /organization/has-permission": 200,
+  "accepted /organization/get-active-member": 200,
+  "accepted /organization/get-active-member-role": 200,
+  "accepted /organization/invite-member": 200,
+  "accepted /organization/create-team": 200,
+  "accepted /organization/list-teams": 200,
+  "accepted /organization/set-active-team": 200,
+  "accepted /organization/update-member-role": 200,
   "invitee /organization/create-team": 403,
   "invitee /organization/update-team": 403,
   "invitee /organization/list-teams": 403,

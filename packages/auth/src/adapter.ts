@@ -261,7 +261,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               : (cb) => exec.transaction!((tx): Promise<any> => cb(txAdapter(tx)))
             : false,
       },
-      adapter: ({ getFieldName, getDefaultFieldName }) => {
+      adapter: ({ getFieldName, getDefaultFieldName, getModelName }) => {
         const run = async (sql: string, params: SqlValue[], o?: { changes?: boolean }) => (o ? exec.exec(sql, params, o) : exec.exec(sql, params));
         const dir = config.directory;
         /** The write `w` after the directory's binding step `bind`, atomically: inside Better Auth's transaction, or in one of its own. */
@@ -553,6 +553,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         const names = {
           logical: (model: string, field: string) => getDefaultFieldName({ model, field }),
           physical: (model: string, field: string) => getFieldName({ model, field }),
+          table: (model: string) => getModelName(model),
           has: (model: string, field: string) => {
             try {
               return getDefaultFieldName({ model, field }) === field;
