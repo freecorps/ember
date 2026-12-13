@@ -4,7 +4,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import type { ReplicaApplyArgs, ReplicaApplyResult } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
-import { authReplicaReader, drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type SnapshotWait } from "../src/index.ts";
+import { authOutbox, authReplicaReader, drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type SnapshotWait } from "../src/index.ts";
 import { probes, replicaSpec } from "./worker.ts";
 
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`replication-${crypto.randomUUID()}`));
@@ -380,6 +380,33 @@ describe("auth replication at N > 1: a member's user fields not current yet (#21
       current.add("u2");
       const rows = reader.snapshot(sql, "org:o1") as Array<{ table: string; id: unknown; doc: unknown }>;
       expect(rows.filter((r) => r.table === "auth:user").map((r) => [r.id, r.doc])).toEqual([["u1", { name: "U1" }], ["u2", { name: "U2" }]]);
+    });
+  });
+
+  it("the Auth DO's alarm runs its own turn while the asks are out, and awaits them last (Mira r4902101642, re-check C m-1)", async () => {
+    // Margin: no clock. The home's answer is held until the alarm's own turn has run, or for at most 200 yields to the
+    // event loop (`setTimeout` 0: the turn's storage calls); an alarm that waits for the asks first fails the order.
+    await runInDurableObject(box(), async (_i, state) => {
+      world(state.storage.sql); // org o1, members u1 (current) and u2 (stale, homed on Auth shard 1), the journal
+      const order: string[] = [];
+      let release: () => void = () => {};
+      const held = new Promise<string>((r) => (release = () => r("Auth shard 1: backfill running")));
+      const shard = { self: 0, n: 2, homeOf: (id: string) => (id.startsWith("u") ? 1 : 0), replicaUser: (id: string) => (id === "u1" ? { name: "U1" } : ("stale" as const)), askHome: () => (order.push("ask"), held), read: () => ({}) };
+      const outbox = authOutbox({ fn: "test:noProfileSync", replicate: spec, replication: { deliver: async () => ({ seq: 0, applied: 0, skipped: 0 }) } });
+      class Base {
+        constructor(readonly ctx: DurableObjectState, readonly env: unknown) {}
+        [Symbol.for("ember.auth.appSync")]() { return shard; }
+        [Symbol.for("ember.auth.ownAlarm")]() { return true; }
+        async alarm() { order.push("own"); }
+      }
+      const Wrapped = outbox.wrap(Base) as unknown as new (ctx: DurableObjectState, env: unknown) => { alarm(): Promise<void> };
+      const done = new Wrapped(state, env).alarm().then(() => void order.push("done"));
+      for (let i = 0; i < 200 && !order.includes("own"); i++) await new Promise((r) => setTimeout(r, 0));
+      order.push("released");
+      release();
+      await done;
+      expect(order).toEqual(["ask", "own", "released", "done"]);
+      expect(replicationWaits(state.storage.sql).oldest).toBe("org:o1: 1 member(s) wait for their current fields from their Auth shard (D-94); Auth shard 1: backfill running");
     });
   });
 
