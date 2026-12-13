@@ -1696,7 +1696,13 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
       const tier = Array.isArray(s.shards) ? await authTierStatus({ shards: s.shards, missingShards: s.missingShards }, deps, url.searchParams.get("inbox") === "1") : {};
       // N Auth shards (#217 c6c, B-1 on #419): the serving isolate's static set's fingerprint, what `ember keys rotate`
       // waits for after writing EMBER_AUTH_JWKS and checks a partial emergency's static lines against.
-      const fingerprint = Array.isArray(s.shards) && (typeof s.staticJwks === "string" || s.staticJwks === null) ? { staticJwks: s.staticJwks } : {};
+      // Its source (C-2): `settings` when the app sets `jwks` in code, which EMBER_AUTH_JWKS does not change.
+      const fingerprint = Array.isArray(s.shards)
+        ? {
+            ...(typeof s.staticJwks === "string" || s.staticJwks === null ? { staticJwks: s.staticJwks } : {}),
+            ...(s.staticSource === "settings" || s.staticSource === "env" || s.staticSource === null ? { staticSource: s.staticSource } : {}),
+          }
+        : {};
       return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder, ...refresh, ...tier, ...fingerprint });
     } catch (e) {
       return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);

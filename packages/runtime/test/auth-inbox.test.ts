@@ -565,8 +565,13 @@ describe("GET /api/_ember/auth/status at N Auth shards (level 36, `auth/status-s
     });
   });
 
-  it("passes the serving isolate's static set's fingerprint at N Auth shards only, when well-typed (B-1 on #419)", async () => {
+  it("passes the serving isolate's static set's fingerprint and its source at N Auth shards only, when well-typed (B-1, C-2 on #419)", async () => {
     const fp = "ab".repeat(32);
+    for (const staticSource of ["settings", "env", null]) {
+      expect((await get({ grantKey: "ok", wrappedUnder: 0, shards: [], staticJwks: fp, staticSource }, undefined, "")).body).toEqual({ ok: true, grantKey: "ok", wrappedUnder: 0, shards: [], staticJwks: fp, staticSource });
+    }
+    expect((await get({ grantKey: "ok", wrappedUnder: 0, shards: [], staticJwks: fp, staticSource: "code" }, undefined, "")).body).toEqual({ ok: true, grantKey: "ok", wrappedUnder: 0, shards: [], staticJwks: fp });
+    expect((await get({ grantKey: "ok", wrappedUnder: 0, staticJwks: fp, staticSource: "settings" }, undefined, "")).body).toEqual({ ok: true, grantKey: "ok", wrappedUnder: 0 });
     for (const staticJwks of [fp, null]) {
       expect((await get({ grantKey: "ok", wrappedUnder: 0, shards: [], staticJwks }, undefined, "")).body).toEqual({ ok: true, grantKey: "ok", wrappedUnder: 0, shards: [], staticJwks });
     }

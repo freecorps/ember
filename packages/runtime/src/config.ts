@@ -123,6 +123,7 @@ export interface EmberAuthHook {
     shards?: Array<Record<string, unknown>>;
     /** N Auth shards (#217 c6c): the serving isolate's static JWKS fingerprint (SHA-256 of its sorted kids), null without one. */
     staticJwks?: string | null;
+    staticSource?: "settings" | "env" | null;
     missingShards?: Array<{ shard: number; error: string }>;
   }>;
   /**
