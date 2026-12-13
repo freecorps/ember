@@ -1386,12 +1386,7 @@ const miniflareAccount: Account = {
   },
 };
 
-/**
- * The end of every run (D-66's "teardown on every end", the plan's abort rules): the analytics in their own try, then
- * the teardown and its verification in theirs. Never throws. Exit code: 0 clean; 1 a failure (the run's or the
- * analytics'); 2 the hard stop; 3 anything left after the teardown, whatever else happened (loud: the names).
- */
-/** The run's own outcome: the one source for `finish` and the forced exit (a second signal). */
+// The run's own outcome: the one source for `finish` and the forced exit (a second signal).
 function outcomeOf(r: Run): { kind: string; code: number; message: string | null } {
   const message = (x: unknown) => redact(String((x as Error)?.message ?? x)).slice(0, 300);
   const sig = r.ev.signal?.signal as (typeof SIGNALS)[number] | undefined;
@@ -1403,6 +1398,11 @@ function outcomeOf(r: Run): { kind: string; code: number; message: string | null
   return { kind: "ok", code: 0, message: null };
 }
 
+/**
+ * The end of every run (D-66's "teardown on every end", the plan's abort rules): the analytics in their own try, then
+ * the teardown and its verification in theirs. Never throws. Exit code: 0 clean; 1 a failure (the run's or the
+ * analytics'); 2 the hard stop; 3 anything left after the teardown, whatever else happened (loud: the names).
+ */
 async function finish(r: Run, account: Account, failure: unknown, o: { analytics: boolean } = { analytics: true }): Promise<number> {
   r.endFailure = failure; // what `outcomeOf` reads, here and on a forced exit
   r.teardownRuns++; // the teardown test checks it is 1 whatever signals arrived
