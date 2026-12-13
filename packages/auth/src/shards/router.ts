@@ -20,7 +20,7 @@ import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { APIError } from "better-auth/api";
 import { ORG_USER_REFS, type SqlLike } from "../ddl.ts";
 import { AUTH_NOT_ROUTABLE, bucketOfTag, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
-import { keyOf, type KeySpec } from "./directory.ts";
+import { boundTo, keyOf, ownerOf, type KeySpec } from "./directory.ts";
 import type { RouteTrace } from "./flag.ts";
 import { COPY_FIELDS, refusalOf } from "./refs.ts";
 import type { Mirrored } from "./mirror.ts";
@@ -1351,13 +1351,16 @@ export function createRouter(h: RouterHost) {
     throw refuse(`${op} ${args.modelKey ?? args.model} with ${t.field} IN (…) over ${shards.length} Auth shards: a one-row operation names one row`);
   }
 
-  /** The keys a write sets (§5.1), owned by the row's id: reserved by the shard that commits it (§4.2, RB3-3). */
+  /**
+   * The keys a write sets (§5.1), owned by the row's id (a wallet's by its user, #406): reserved by the shard that
+   * commits it (§4.2, RB3-3). Not a shared key its owner already holds here (a wallet's next chain).
+   */
   function keysOf(model: string, row: Record<string, unknown>, prev?: Record<string, unknown>): Array<{ kind: string; key: string; owner: string }> {
     const out: Array<{ kind: string; key: string; owner: string }> = [];
     for (const spec of h.keys()) {
       if (spec.table !== model) continue;
-      const key = keyOf(spec, row);
-      if (key !== null && (!prev || keyOf(spec, prev) !== key) && row.id !== undefined && row.id !== null) out.push({ kind: spec.kind, key, owner: String(row.id) });
+      const [key, owner] = [keyOf(spec, row), ownerOf(spec, row)];
+      if (key !== null && (!prev || keyOf(spec, prev) !== key) && owner !== null && !(spec.owner && boundTo(sql, spec.kind, key, owner))) out.push({ kind: spec.kind, key, owner });
     }
     return out;
   }

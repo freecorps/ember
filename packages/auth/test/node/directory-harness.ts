@@ -28,7 +28,7 @@ import { migrate, tableSpecs, userJournalDDL, type SqlLike } from "../../src/ddl
 import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
 import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
-import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
+import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, ownerOf, type KeySpec } from "../../src/shards/directory.ts";
 import type { AuthDeadline, RouteTrace } from "../../src/shards/flag.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
 import { busyAnswer } from "../../src/shards/rate-limit.ts";
@@ -645,10 +645,13 @@ export function invariants(c: Cluster): void {
       for (const row of s.store.peek(`SELECT * FROM "${spec.table}"`)) {
         const key = keyOf(spec, row);
         if (key === null) continue;
+        const owner = ownerOf(spec, row);
         const b = s.store.peek(`SELECT "owner", "bid" FROM "_ember_auth_bindings" WHERE "kind" = ? AND "key" = ?`, spec.kind, key)[0];
-        if (!b || b.owner !== row.id) throw new Error(`shard ${s.self}: ${spec.kind} ${JSON.stringify(key)} of row ${String(row.id)} has no binding of its own`);
+        if (!b || b.owner !== owner) throw new Error(`shard ${s.self}: ${spec.kind} ${JSON.stringify(key)} of row ${String(row.id)} has no binding of its own`);
         const k = `${spec.kind}\u0000${key}`;
-        holders.set(k, [...(holders.get(k) ?? []), { home: s.self, owner: String(row.id), bid: String(b.bid) }]);
+        // A shared key (#406: a wallet's chains) is one holder per owner and shard, whatever its rows.
+        const hs = holders.get(k) ?? [];
+        if (!hs.some((x) => x.home === s.self && x.owner === owner)) holders.set(k, [...hs, { home: s.self, owner: String(owner), bid: String(b.bid) }]);
       }
     }
   }

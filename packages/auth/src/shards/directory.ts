@@ -37,15 +37,16 @@ export const DIRECTORY_TABLES_DDL = [
 /**
  * The directory kinds of §5.1, by owner model: the key is its columns' stored values, joined by U+001F. Better Auth
  * stores them normalized (a lowercased email, the username plugin's form), so the key is what SQL `UNIQUE` compares at
- * N = 1. Password accounts are excluded (their key is the user id).
+ * N = 1. Password accounts are excluded (their key is the user id). A key is owned by its row (`id`), or by `owner`:
+ * a wallet's address is the user's, held through one row per chain (#406, D-100: siwe reads it on any chain).
  */
-const KINDS: ReadonlyArray<{ kind: string; model: string; fields: readonly string[]; when?: (row: (f: string) => string) => string }> = [
+const KINDS: ReadonlyArray<{ kind: string; model: string; fields: readonly string[]; owner?: string; when?: (row: (f: string) => string) => string }> = [
   { kind: "email", model: "user", fields: ["email"] },
   { kind: "username", model: "user", fields: ["username"] },
   { kind: "phone", model: "user", fields: ["phoneNumber"] },
   { kind: "account", model: "account", fields: ["providerId", "accountId"], when: (c) => `${c("providerId")} <> 'credential'` },
   { kind: "passkey", model: "passkey", fields: ["credentialID"] },
-  { kind: "wallet", model: "walletAddress", fields: ["address", "chainId"] },
+  { kind: "wallet", model: "walletAddress", fields: ["address"], owner: "userId" },
   { kind: "slug", model: "organization", fields: ["slug"] },
   { kind: "ssoProvider", model: "ssoProvider", fields: ["providerId"] },
   { kind: "stripeCustomer", model: "user", fields: ["stripeCustomerId"] },
@@ -60,6 +61,8 @@ export interface KeySpec {
   columns: readonly string[];
   /** The kind's SQL condition over a row (`NEW`/`OLD`), when it has one. */
   when?: (alias: string) => string;
+  /** The owner's column when it is not the row's `id` (one owner, several rows: `wallet`, #406). */
+  owner?: string;
 }
 
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
@@ -73,9 +76,10 @@ export function keySpecsOf(specs: readonly TableSpec[]): KeySpec[] {
   for (const k of KINDS) {
     const t = specs.find((s) => s.key === k.model);
     const cols = k.fields.map((f) => t?.columns.find((c) => c.field === f)?.name);
-    if (!t || cols.some((c) => c === undefined)) continue;
+    const owner = k.owner ? t?.columns.find((c) => c.field === k.owner)?.name : null;
+    if (!t || cols.some((c) => c === undefined) || owner === undefined) continue;
     const byField = (alias: string) => (f: string) => `${alias}.${q(t.columns.find((c) => c.field === f)!.name)}`;
-    out.push({ kind: k.kind, table: t.name, columns: cols as string[], ...(k.when ? { when: (a: string) => k.when!(byField(a)) } : {}) });
+    out.push({ kind: k.kind, table: t.name, columns: cols as string[], ...(k.when ? { when: (a: string) => k.when!(byField(a)) } : {}), ...(owner ? { owner } : {}) });
   }
   return out;
 }
@@ -92,6 +96,15 @@ export function keyOf(spec: KeySpec, row: Record<string, unknown>): string | nul
 }
 
 const keyExpr = (spec: KeySpec, alias: string) => spec.columns.map((c) => `${alias}.${q(c)}`).join(" || char(31) || ");
+const ownerExpr = (spec: KeySpec, alias: string) => `${alias}.${q(spec.owner ?? "id")}`;
+/** The owner a row binds `spec`'s key to: its id, or its `owner` column's value (null when unset). */
+export function ownerOf(spec: KeySpec, row: Record<string, unknown>): string | null {
+  const v = row[spec.owner ?? "id"];
+  return v === undefined || v === null ? null : String(v);
+}
+/** Whether this shard binds `key` to `owner` already: a shared key's later rows (another chain) bind nothing (#406). */
+export const boundTo = (sql: SqlLike, kind: string, key: string, owner: string): boolean =>
+  sql.exec(`SELECT 1 FROM "${BINDINGS}" WHERE "kind" = ? AND "key" = ? AND "owner" = ?`, kind, key, owner).toArray().length > 0;
 
 /**
  * The commit triggers (§5.1) of shard `self`, per key: an insert or a key change refuses (`RAISE(ABORT)`) unless a
@@ -108,14 +121,18 @@ export function directoryTriggersDDL(specs: readonly TableSpec[], self: number):
     const kind = lit(spec.kind);
     // No exemption (D-75): an anonymous user's generated email is a key like any other email.
     const sets = (a: string) => [`${keyExpr(spec, a)} IS NOT NULL`, spec.when?.(a)].filter(Boolean).join(" AND ");
-    const binding = `"kind" = ${kind} AND "key" = ${keyExpr(spec, "NEW")} AND "owner" = NEW."id"`;
+    const [own, gone] = [ownerExpr(spec, "NEW"), ownerExpr(spec, "OLD")];
+    const binding = `"kind" = ${kind} AND "key" = ${keyExpr(spec, "NEW")} AND "owner" = ${own}`;
+    // A shared key (#406): another row of the same owner here holds it already, under the same binding.
+    const held = spec.owner ? ` OR EXISTS (SELECT 1 FROM ${t} x WHERE ${keyExpr(spec, "x")} = ${keyExpr(spec, "NEW")} AND ${ownerExpr(spec, "x")} = ${own})` : "";
     const check = [
-      `SELECT RAISE(ABORT, 'AuthDirectory: ${spec.kind} set without a grant of its own request') WHERE NOT EXISTS (SELECT 1 FROM "${BINDINGS}" b WHERE b."kind" = ${kind} AND b."key" = ${keyExpr(spec, "NEW")} AND b."owner" = NEW."id" AND (`,
+      `SELECT RAISE(ABORT, 'AuthDirectory: ${spec.kind} set without a grant of its own request') WHERE NOT EXISTS (SELECT 1 FROM "${BINDINGS}" b WHERE b."kind" = ${kind} AND b."key" = ${keyExpr(spec, "NEW")} AND b."owner" = ${own} AND (`,
       `EXISTS (SELECT 1 FROM "${GRANTS}" g WHERE g."req" = b."bid" AND g."kind" = b."kind" AND g."key" = b."key" AND g."state" = 'g')`,
-      ` OR EXISTS (SELECT 1 FROM "${DIR}" d WHERE d."kind" = b."kind" AND d."key" = b."key" AND d."home" = ${self} AND d."owner" = NEW."id" AND d."req" = b."bid")));`,
+      ` OR EXISTS (SELECT 1 FROM "${DIR}" d WHERE d."kind" = b."kind" AND d."key" = b."key" AND d."home" = ${self} AND d."owner" = ${own} AND d."req" = b."bid")${held}));`,
       `UPDATE "${GRANTS}" SET "state" = 'u' WHERE "state" = 'g' AND "req" = (SELECT "bid" FROM "${BINDINGS}" WHERE ${binding});`,
     ].join("");
-    const old = `"kind" = ${kind} AND "key" = ${keyExpr(spec, "OLD")} AND "owner" = OLD."id"`;
+    // A shared key is released with the last row of its owner here.
+    const old = `"kind" = ${kind} AND "key" = ${keyExpr(spec, "OLD")} AND "owner" = ${gone}${spec.owner ? ` AND NOT EXISTS (SELECT 1 FROM ${t} x WHERE ${keyExpr(spec, "x")} = ${keyExpr(spec, "OLD")} AND ${ownerExpr(spec, "x")} = ${gone})` : ""}`;
     const release = [
       `DELETE FROM "${DIR}" WHERE ("kind", "key", "req") IN (SELECT "kind", "key", "bid" FROM "${BINDINGS}" WHERE ${old} AND "dir" = ${self});`,
       `INSERT INTO "${QUEUE_TABLE}" ("target", "msg", "at") SELECT "dir", json_object('t', 'release', 'kind', "kind", 'key', "key", 'home', ${self}, 'bid', "bid"), ${SQL_NOW_MS} FROM "${BINDINGS}" WHERE ${old} AND "dir" <> ${self};`,
@@ -255,8 +272,8 @@ export function answerQuery(sql: SqlLike, keys: readonly KeySpec[], m: { kind: s
   if (b) {
     for (const spec of keys) {
       if (spec.kind !== m.kind) continue;
-      const row = sql.exec(`SELECT * FROM ${q(spec.table)} WHERE "id" = ?`, b.owner).toArray()[0];
-      if (row && keyOf(spec, row) === m.key) return { held: true, owner: String(b.owner) };
+      const rows = sql.exec(`SELECT * FROM ${q(spec.table)} WHERE ${q(spec.owner ?? "id")} = ?`, b.owner).toArray();
+      if (rows.some((row) => keyOf(spec, row) === m.key)) return { held: true, owner: String(b.owner) };
     }
   }
   fence(sql, m.r, m.kind, m.key, now);

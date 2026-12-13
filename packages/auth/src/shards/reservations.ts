@@ -12,8 +12,8 @@ import { APIError } from "better-auth/api";
 import type { SqlLike, TableSpec } from "../ddl.ts";
 import { notRoutable, place, type PlaceKey } from "../routing.ts";
 import {
-  activeElsewhere, answerQuery, bind, colocate, dirAnswer, dirApply, dirDue, dirNextCheck, dirReserve, dirSample, dispute, fence,
-  keyOf, keySpecsOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
+  activeElsewhere, answerQuery, bind, boundTo, colocate, dirAnswer, dirApply, dirDue, dirNextCheck, dirReserve, dirSample, dispute, fence,
+  keyOf, keySpecsOf, ownerOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
 } from "./directory.ts";
 import { drainQueues, enqueue, nextQueueDue, QUEUE_TABLE, queuedTargets, receive, stuckQueues, type QueuedMsg, type QueueMsg } from "./queues.ts";
 import { applySsoSet, createSsoIndex, SSO_SET, type SsoIndexSeed } from "./sso-domains.ts";
@@ -397,8 +397,10 @@ export function createDirectory(h: DirectoryHost) {
         if (spec.table !== table) continue;
         const key = keyOf(spec, row);
         if (key === null || (prev && keyOf(spec, prev) === key)) continue;
-        if (row.id === undefined || row.id === null) throw notRoutable(`a ${spec.kind} written without its row id`);
-        const owner = String(row.id);
+        const owner = ownerOf(spec, row);
+        if (owner === null) throw notRoutable(`a ${spec.kind} written without its ${spec.owner ?? "row id"}`);
+        // A key its owner holds here already, through another row (#406: a wallet's next chain): nothing to bind.
+        if (spec.owner && boundTo(sql, spec.kind, key, owner)) continue;
         const dir = await dirOf(spec.kind, key);
         const s = scope.getStore();
         if (dir === self) {

@@ -17,6 +17,7 @@
  */
 import { APIError } from "better-auth/api";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ownerOf } from "../../src/shards/directory.ts";
 import { cluster, Crashed, homeOtherThan, sleep, type Cluster, type Shard } from "./directory-harness.ts";
 
 const PASSWORD = "password-1234";
@@ -83,9 +84,10 @@ const CREATORS: Creator[] = [
   },
   {
     kind: "wallet",
-    key: (t) => `0x${t.padStart(40, "0").slice(-40)}\u001f1`,
+    // The address alone, owned by the user (#406, D-100).
+    key: (t) => `0x${t.padStart(40, "0").slice(-40)}`,
     setup: (c, i, t) => userOn(c, i, `w-${t}-${i}`),
-    create: adapterCreate("walletAddress", "wallet", (key, owner) => ({ userId: owner, address: key.split("\u001f")[0], chainId: 1, isPrimary: true, createdAt: now() })),
+    create: adapterCreate("walletAddress", "wallet", (key, owner) => ({ userId: owner, address: key, chainId: 1, isPrimary: true, createdAt: now() })),
   },
   {
     kind: "ssoProvider",
@@ -126,11 +128,12 @@ function leftovers(c: Cluster, kind: string, key: string) {
 }
 
 /** The row that holds `key` for `kind`, on whichever shard holds it. */
+/** The shard and owner (its row's id, a wallet's user, #406) of the row holding `key`. */
 function holder(c: Cluster, kind: string, key: string) {
   const spec = c.keys.filter((k) => k.kind === kind);
   for (const s of c.shards)
     for (const k of spec)
-      for (const row of s.store.peek(`SELECT * FROM "${k.table}"`)) if (k.columns.map((col) => String(row[col])).join("\u001f") === key) return { shard: s.self, id: String(row.id) };
+      for (const row of s.store.peek(`SELECT * FROM "${k.table}"`)) if (k.columns.map((col) => String(row[col])).join("\u001f") === key) return { shard: s.self, id: ownerOf(k, row) };
   return null;
 }
 
