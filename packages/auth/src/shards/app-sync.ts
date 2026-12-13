@@ -13,6 +13,7 @@
  */
 import { AUTH_MISROUTED, shardOf } from "../routing.ts";
 import type { ColumnSpec, SqlLike, TableSpec } from "../ddl.ts";
+import { eachShard } from "./admin.ts";
 
 /** The registered symbol of the Auth class's method answering its `AppSyncShard` (none at N = 1). */
 export const APP_SYNC = Symbol.for("ember.auth.appSync");
@@ -62,34 +63,15 @@ export interface ReplicaFamily<E> {
   resyncAll(env: E): Promise<Record<string, ReplicaResult>>;
   statusAll(env: E): Promise<Record<string, unknown>>;
 }
-/** One fan-out call's bound (D-95): a shard that does not answer is reported, never waited on. */
-const MEMBER_DEADLINE_MS = 2_000;
-
 /**
  * The admin endpoints' `auth` replication source at N > 1 (D-95): a target `org:X` is reached at X's home only (its
  * tag: an org's replicas come from there alone); without a target every shard is asked, keyed by actual source, each
- * call bounded (`deadline`: a test's gate, else 2 s) and failing alone.
+ * call bounded (`deadline`: a test's gate, else 2 s) and failing alone (`eachShard`).
  */
 export function replicaFamilyHook<E>(n: number, stub: (env: E, k: number) => unknown, home: (id: string) => number, deadline?: () => Promise<unknown> | undefined): ReplicaFamily<E> {
   const rpc = (env: E, k: number) => stub(env, k) as ReplicaSourceRpc;
-  const each = async <T>(env: E, f: (r: ReplicaSourceRpc) => Promise<T>): Promise<Record<string, T | { ok: false; error: string }>> => {
-    const all = await Promise.all(
-      Array.from({ length: n }, async (_, k) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const gate = deadline?.() ?? new Promise((r) => (timer = setTimeout(r, MEMBER_DEADLINE_MS)));
-        const late = gate.then(() => { throw new Error(`Auth shard ${k} did not answer in time`); });
-        try {
-          return [replicaSourceOf(k), await Promise.race([f(rpc(env, k)), late])] as const;
-        } catch (e) {
-          return [replicaSourceOf(k), { ok: false as const, error: e instanceof Error ? e.message : String(e) }] as const;
-        } finally {
-          clearTimeout(timer);
-          late.catch(() => undefined);
-        }
-      }),
-    );
-    return Object.fromEntries(all);
-  };
+  const each = async <T>(env: E, f: (r: ReplicaSourceRpc) => Promise<T>): Promise<Record<string, T | { ok: false; error: string }>> =>
+    Object.fromEntries((await eachShard(n, (k) => f(rpc(env, k)), deadline)).map((a) => [replicaSourceOf(a.shard), a.ok ? a.value : { ok: false as const, error: a.error }]));
   return {
     /** The source a target's replicas come from: its home (the id after the kind, by tag). */
     at: (env: E, shard: string) => rpc(env, home(shard.slice(shard.indexOf(":") + 1))),

@@ -20,6 +20,9 @@ export const RESERVE_MAX_AGE_MS = 60_000;
 export const TOMBSTONE_MS = 600_000;
 /** §5.2 step 7: D asks the holder of a pending entry this old. */
 export const PENDING_TIMEOUT_MS = 30_000;
+/** §9's status: every entry (a scan: the caller keeps it a while), and the entries pending past the timeout (indexed). */
+export const directoryEntries = (sql: SqlLike): number => Number(sql.exec(`SELECT COUNT(*) AS "n" FROM "${DIR}"`).toArray()[0]?.n ?? 0);
+export const directoryPending = (sql: SqlLike, now: number): number => Number(sql.exec(`SELECT COUNT(*) AS "n" FROM "${DIR}" WHERE "state" = 1 AND "at" <= ?`, now - PENDING_TIMEOUT_MS).toArray()[0]?.n ?? 0);
 
 export const DIRECTORY_TABLES_DDL = [
   `CREATE TABLE IF NOT EXISTS "${DIR}" ("kind" TEXT NOT NULL, "key" TEXT NOT NULL, "home" INTEGER NOT NULL, "owner" TEXT, "state" INTEGER NOT NULL, "req" TEXT NOT NULL, "disputed" INTEGER NOT NULL DEFAULT 0, "at" INTEGER NOT NULL, PRIMARY KEY ("kind", "key")) WITHOUT ROWID`,

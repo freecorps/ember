@@ -18,13 +18,14 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { importPlaceKey, place, shardOf, type PlaceKey } from "../src/routing.ts";
+import type { ShardedAuthStatus } from "../src/shards/admin.ts";
 import { busyAnswer, routedRateLimit } from "../src/shards/rate-limit.ts";
 import { authStub, uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { takeMail } from "./auth.config.ts";
 import { GOOGLE_APIS, google, interceptFetch } from "./plugins/fakes.ts";
 import { Client, ORIGIN, rnd } from "./helpers.ts";
-import { SHARDS_DOWN, SHARDS_GOOGLE_CLIENT_ID, SHARDS_PLACE_KEY, SHARDS_RPCS, shardsAuth, shardsLazy, shardsN1Auth } from "./worker.ts";
+import { SHARDS_DOWN, SHARDS_GOOGLE_CLIENT_ID, SHARDS_PLACE_KEY, SHARDS_RPCS, shardsAuth, shardsLazy, shardsN1Auth, shardsRlAuth } from "./worker.ts";
 
 // Google's token endpoint: a code stands for the identity the test gave it (as test/router.test.ts).
 const codes = new Map<string, { sub: string; email: string; name: string }>();
@@ -452,10 +453,15 @@ describe("the limiter on Auth shards (D-c9, D-c14)", () => {
     // The key's shard, from a first request (the counter's row).
     await signIn(ip, emails[0]!);
     const own = (await Promise.all([0, 1, 2, 3].map((k) => rlSql(k, `SELECT 1 FROM "rateLimit" WHERE "key" LIKE ?`, `${ip}%`)))).findIndex((r) => r.length > 0);
+    // §9's status (#217 c6a, #407): each shard's AUTH_BUSY answers, by shard.
+    const busy = async () => Object.fromEntries(((await shardsRlAuth.status(env as never)) as ShardedAuthStatus).shards.map((l) => [l.shard, l.authBusy]));
+    const before = await busy();
     SHARDS_DOWN.consume.add(own);
     const res = await signIn(ip, emails[(own + 1) % N]!);
     expect(res.status).toBe(503);
     expect(res.json).toMatchObject({ code: "AUTH_BUSY" });
     expect(res.headers.get("retry-after")).toBe("1");
+    // Counted once, on the shard that answered it: the email's directory shard (`spread`).
+    expect(await busy()).toEqual({ ...before, [(own + 1) % N]: before[(own + 1) % N]! + 1 });
   });
 });

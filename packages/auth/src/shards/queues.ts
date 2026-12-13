@@ -141,6 +141,9 @@ export async function receive(sql: SqlLike, tx: (fn: () => void) => void | Promi
 }
 
 /** Pairs whose head has failed for 10 minutes or more (§5.2 `stuckQueues`). */
+/** Messages waiting to leave, every pair (§9's status). */
+export const queueDepth = (sql: SqlLike): number => Number(sql.exec(`SELECT COUNT(*) AS "n" FROM "${QUEUE_TABLE}"`).toArray()[0]?.n ?? 0);
+
 export function stuckQueues(sql: SqlLike, now: number): Array<{ target: number; since: number; attempts: number; error: string | null }> {
   return sql
     .exec(`SELECT "target", "failing_since", "attempts", "error" FROM "${QUEUE_TABLE}" WHERE "failing_since" IS NOT NULL AND "failing_since" <= ? ORDER BY "target"`, now - STUCK_AFTER_MS)

@@ -45,6 +45,7 @@ import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./s
 import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { testShardsOf } from "./shards/flag.ts";
+import { tierStatus } from "./shards/admin.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
@@ -88,7 +89,7 @@ export interface EmberAuthLazy {
   /** See `EmberAuth.rotateKeys` (`emergency`: confirmed by the Auth DO's answer, `embeddedJwksStale`). */
   rotateKeys(env?: AuthEnv, o?: { rotationId?: string; emergency?: boolean }): Promise<RotatedKeys>;
   rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<RotatedKeys>;
-  /** `GET /api/_ember/auth/status` (see `EmberAuth.status`). */
+  /** `GET /api/_ember/auth/status` (see `EmberAuth.status`); at N > 1 with `shards` and `missingShards` (§9). */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
   /** See `EmberAuth.jwks`. */
   jwks(env?: AuthEnv): Promise<OrderedJwks>;
@@ -493,10 +494,7 @@ export function emberAuthLazy(
       verifier = null;
       return jwks as unknown as RotatedKeys;
     },
-    async status(env = getEnv()) {
-      wholeTier("the Auth status", "c6");
-      return stubOf(env).authStatus();
-    },
+    status: (env = getEnv()) => (layout ? tierStatus(layout, (k) => stubOf(env, k).authStatus()) : stubOf(env).authStatus()),
     async jwks(env = getEnv()) {
       wholeTier("the JWKS union", "c6");
       return stubOf(env).getJwks();
