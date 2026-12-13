@@ -593,14 +593,18 @@ SIGTERM, before an async teardown could start (the teardown test's SIGTERM case 
    listing counts as not verified.
 6. Only when verified: delete the local project directory and the place-key file (kept otherwise, for `destroy`).
 
-**Loud on failure.** Anything left is printed as `TEARDOWN INCOMPLETE: <names>` on stderr, written in the evidence
-(`teardown.left`), and the exit code is 3, whatever else happened. Otherwise: 2 after the hard stop, 1 after a failure
-(the run's or the analytics'), 130/143/129 after a signal, 0.
+**Loud on failure, and nothing lost.** The run's own outcome is recorded first, whatever the teardown does: the
+evidence's `outcome` (`ok`, `failure`, `budgetStop`, `analyticsFailure` or `signal`, with its message and its own exit
+code). Anything left is then printed as `TEARDOWN INCOMPLETE: <names>` on stderr, next to that outcome ("the run's own
+outcome: failure (…), exit 1 without the leftover"), and written in the evidence (`teardown.left`). The exit code
+follows the precedence under "Reproduce": a leftover takes it (3), because resources left on the account are what an
+operator must act on first, but the outcome stays in the log and the evidence.
 
 **Tested locally** (`teardown-test`, in the dry run's write-up): the same `finish`, with this machine's Miniflares as
 the account (a Miniflare is a live resource while its URL answers), run in a child process per injected fault: a
-failure mid-seed, the hard stop, an analytics failure and a SIGTERM mid-seed. Each must exit with its code, report the
-teardown verified, and leave no Miniflare answering once it exited.
+failure mid-seed, the hard stop, an analytics failure, a SIGTERM mid-seed, and a failure whose teardown leaves one
+Miniflare. Each must exit with its code, record its own outcome, report exactly what was left (nothing, or the
+leftover), and leave no Miniflare answering once it exited.
 
 The manager also lists the account once more, independently, a few minutes later, as B1 did.
 
@@ -640,6 +644,20 @@ bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.
 bun docs/spikes/remote/scripts/auth-r8-analyze.ts
 # after a crash: resume --n <N>; analytics --n <N>; destroy --n <N>
 ```
+
+**Exit codes**, one per run, by precedence (the highest that applies). The evidence keeps the run's own outcome
+(`outcome`) and the teardown (`teardown`) separately, so a 3 never hides why the run ended:
+
+| Precedence | Code | Meaning |
+|---|---|---|
+| 1 | 3 | The teardown left something (or could not list the account): act on it first. The run's own outcome is printed next to it |
+| 2 | 130 / 143 / 129 | SIGINT / SIGTERM / SIGHUP, after the teardown |
+| 3 | 2 | The hard stop (`BudgetStop`) |
+| 4 | 1 | A failure: the run's (an abort rule, an exception) or the analytics read's |
+| 5 | 0 | A clean run, teardown verified |
+
+`run` refusing to start (existing `ember-bench-*` resources) exits 1 before creating anything; nothing is torn down.
+A usage error exits 64.
 
 The remote runs hold the heavy lock only while building (the deploy's bundle). The load runs on Cloudflare.
 The script's own `withHeavyLock` (used when `R8_HEAVY_HELD` is unset) applies `heavy.sh`'s rule exactly: a lock is

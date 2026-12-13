@@ -20,8 +20,8 @@ under the heavy lock, one run per acquisition.
   the sample check reached all 8 shards.
 - **The verdict path ran end to end.** It answered "incomplete", as it must: a dry N = 1 ramp at 22 ops/s never
   saturates.
-- **The teardown test passed** for all four faults: a failure mid-seed, the hard stop, a failed analytics read and a
-  SIGTERM. Its first try found a sixth bug, in the SIGTERM path (below).
+- **The teardown test passed** for all five faults: a failure mid-seed, the hard stop, a failed analytics read, a
+  SIGTERM, and a failure whose teardown leaves a resource (exit 3, the failure still recorded). Its first try found a sixth bug, in the SIGTERM path (below).
 - **The dry run found five bugs, all fixed** (last section). One was in #413's probe Worker: as committed, it would
   have failed on Cloudflare too.
 
@@ -171,17 +171,27 @@ runs one child `dry --n 1 --inject <fault>` per fault, each its own process, wit
 account (a Miniflare is a live resource while its URL answers). Each child must:
 
 - exit with its fault's code;
-- report its teardown verified: every Miniflare live before, none after;
+- record its own outcome (`outcome`), whatever the teardown did;
+- report exactly what its teardown left: nothing (every Miniflare live before, none after), or the leftover case's one;
 - leave none of them answering once it has exited, as the parent checks from outside.
 
-| Fault | Where | Exit (expected) | Live before | Live after | Answering after exit |
-|---|---|---|---|---|---|
-| `seed` | an exception after the first seed batch | 1 (1) | 3 | 0 | 0 of 3 |
-| `budget` | `BudgetStop` at the "before seeding" check | 2 (2) | 3 | 0 | 0 of 3 |
-| `analytics` | the analytics read throws, after a run that succeeded | 1 (1) | 3 | 0 | 0 of 3 |
-| `sigterm` | a real SIGTERM to the process after the first seed batch | 143 (143) | 3 | 0 | 0 of 3 |
+| Fault | Where | Exit (expected) | Outcome recorded | Live before | Live after | Answering after exit |
+|---|---|---|---|---|---|---|
+| `seed` | an exception after the first seed batch | 1 (1) | `failure` | 3 | 0 | 0 of 3 |
+| `budget` | `BudgetStop` at the "before seeding" check | 2 (2) | `budgetStop` | 3 | 0 | 0 of 3 |
+| `analytics` | the analytics read throws, after a run that succeeded | 1 (1) | `analyticsFailure` | 3 | 0 | 0 of 3 |
+| `sigterm` | a real SIGTERM to the process after the first seed batch | 143 (143) | `signal` | 3 | 0 | 0 of 3 |
+| `leftover` | the `seed` failure, and a teardown that leaves the load generator running | **3** (3) | `failure` | 3 | **1** (the load generator) | 0 of 3 |
 
-All four passed (`evidence/auth-r8-dry-teardown.json`).
+All five passed (`evidence/auth-r8-dry-teardown.json`). The leftover case shows the exit-code precedence (the plan's
+"Reproduce"): the leftover takes the exit (3), and the run's own failure is still printed next to it and recorded:
+
+```
+TEARDOWN INCOMPLETE: ember-bench-auth-r8n1-loadgen
+the run's own outcome: failure (injected fault: a failure mid-seed), exit 1 without the leftover
+```
+
+The load generator it left stopped when the child exited (Miniflare's exit hook), so nothing answered afterwards.
 
 The SIGTERM case failed on its first try, and that failure was a real bug. The child exited 143 with no teardown:
 Miniflare's own exit hook calls `process.exit(143)` synchronously on SIGTERM, before an async teardown can start. So

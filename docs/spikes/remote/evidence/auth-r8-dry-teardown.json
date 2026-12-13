@@ -1,10 +1,14 @@
 {
-  "at": "2026-12-13T16:21:32.755Z",
+  "at": "2026-12-13T16:40:36.180Z",
   "cases": [
     {
       "fault": "seed",
       "exit": 1,
       "expectedExit": 1,
+      "outcome": "failure",
+      "expectedOutcome": "failure",
+      "outcomeMessage": "injected fault: a failure mid-seed",
+      "left": [],
       "failure": "injected fault: a failure mid-seed",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -35,6 +39,10 @@
       "fault": "budget",
       "exit": 2,
       "expectedExit": 2,
+      "outcome": "budgetStop",
+      "expectedOutcome": "budgetStop",
+      "outcomeMessage": "injected fault: the hard stop at before seeding",
+      "left": [],
       "failure": "injected fault: the hard stop at before seeding",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -65,6 +73,10 @@
       "fault": "analytics",
       "exit": 1,
       "expectedExit": 1,
+      "outcome": "analyticsFailure",
+      "expectedOutcome": "analyticsFailure",
+      "outcomeMessage": "injected fault: the analytics read failed",
+      "left": [],
       "failure": null,
       "analyticsFailed": true,
       "teardownRan": true,
@@ -95,6 +107,10 @@
       "fault": "sigterm",
       "exit": 143,
       "expectedExit": 143,
+      "outcome": "signal",
+      "expectedOutcome": "signal",
+      "outcomeMessage": "SIGTERM",
+      "left": [],
       "failure": "signal SIGTERM",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -105,6 +121,44 @@
         "ember-bench-auth-r8n1-alarm"
       ],
       "liveAfter": [],
+      "resourcesAfterExit": [
+        {
+          "name": "ember-bench-auth-r8n1",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-loadgen",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-alarm",
+          "answers": false
+        }
+      ],
+      "ok": true
+    },
+    {
+      "fault": "leftover",
+      "exit": 3,
+      "expectedExit": 3,
+      "outcome": "failure",
+      "expectedOutcome": "failure",
+      "outcomeMessage": "injected fault: a failure mid-seed",
+      "left": [
+        "ember-bench-auth-r8n1-loadgen"
+      ],
+      "failure": "injected fault: a failure mid-seed",
+      "analyticsFailed": false,
+      "teardownRan": true,
+      "teardownVerified": false,
+      "liveBefore": [
+        "ember-bench-auth-r8n1",
+        "ember-bench-auth-r8n1-loadgen",
+        "ember-bench-auth-r8n1-alarm"
+      ],
+      "liveAfter": [
+        "ember-bench-auth-r8n1-loadgen"
+      ],
       "resourcesAfterExit": [
         {
           "name": "ember-bench-auth-r8n1",
