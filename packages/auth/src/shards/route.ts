@@ -308,8 +308,10 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
       case "sso": {
         const id = value(rule.field ?? "providerId");
         if (id !== undefined) return byKey("ssoProvider", id);
+        // A start by domain alone: a shard per domain, by its hash (`sso-start:` + domain, no directory kind, no route
+        // key). Every shard's SSO domain index finds its providers (D-99): it reads the one it picks from its home.
         const domain = value("domain");
-        if (domain !== undefined) return byKey("ssoDomain", domain);
+        if (domain !== undefined) return done(await dirShard(host, "sso-start", domain.trim().toLowerCase()));
         break;
       }
       case "verifyEmailJwt": {

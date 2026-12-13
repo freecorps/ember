@@ -15,11 +15,19 @@ import {
   activeElsewhere, answerQuery, bind, colocate, dirAnswer, dirApply, dirDue, dirNextCheck, dirReserve, dirSample, dispute, fence,
   keyOf, keySpecsOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
 } from "./directory.ts";
-import { drainQueues, enqueue, nextQueueDue, QUEUE_TABLE, receive, stuckQueues, type QueuedMsg, type QueueMsg } from "./queues.ts";
+import { drainQueues, enqueue, nextQueueDue, QUEUE_TABLE, queuedTargets, receive, stuckQueues, type QueuedMsg, type QueueMsg } from "./queues.ts";
+import { applySsoSet, createSsoIndex, SSO_SET, type SsoIndexSeed } from "./sso-domains.ts";
 
 /** D-c14, §15 row 7: HTTP 503 with `Retry-After: 1`. */
 export const AUTH_BUSY = "AUTH_BUSY";
-export const authBusy = (message: string): APIError => new APIError("SERVICE_UNAVAILABLE", { code: AUTH_BUSY, message }, { "Retry-After": "1" });
+/** Where an AUTH_BUSY is recorded as it is built (#407): the router's, around each request it runs; none elsewhere. */
+export const busySink = new AsyncLocalStorage<(e: APIError) => void>();
+/** AUTH_BUSY, recorded in the request it is built in (`busySink`), so a library that swallows it still fails the request. */
+export const authBusy = (message: string): APIError => {
+  const e = new APIError("SERVICE_UNAVAILABLE", { code: AUTH_BUSY, message }, { "Retry-After": "1" });
+  busySink.getStore()?.(e);
+  return e;
+};
 
 /** The RPCs one Auth shard serves to the others (§12: counted per operation like every Auth RPC). */
 export interface DirectoryRpc {
@@ -30,6 +38,8 @@ export interface DirectoryRpc {
 
 /** What the Auth DO (or a test harness) gives the directory. */
 export interface DirectoryHost {
+  /** Test seam: a seeded bug of the SSO domain index (`sso-domains.ts`). */
+  ssoSeeded?: SsoIndexSeed | undefined;
   n: number;
   self: number;
   placeKey(): Promise<PlaceKey>;
@@ -159,6 +169,11 @@ export type Directory = ReturnType<typeof createDirectory>;
 export function createDirectory(h: DirectoryHost) {
   const { sql, self } = h;
   const keys = keySpecsOf(h.specs);
+  /** #217 c5b4 (D-99): the SSO domain index, written with its provider rows here (`prepareWrite`). */
+  const sso = createSsoIndex({ sql, n: h.n, self, specs: h.specs, now: h.now, seeded: h.ssoSeeded });
+  /** The columns of `table` that hold a directory key or the provider's domain (an update that sets none needs no check). */
+  const keyColumns = (table: string): ReadonlySet<string> =>
+    new Set([...keys.filter((k) => k.table === table).flatMap((k) => k.columns), ...(sso && table === sso.table ? [sso.domain] : [])]);
   const scope = new AsyncLocalStorage<Scope>();
   const user = h.specs.find((t) => t.key === "user");
   const col = (field: string) => user?.columns.find((c) => c.field === field)?.name;
@@ -234,6 +249,8 @@ export function createDirectory(h: DirectoryHost) {
     // backs off and stays armed (the alarm sends it), and the request still answers.
     if (s.flush === false || !s.own.length) return;
     const t = h.flushTargets?.(s.own) ?? new Map<number, number>();
+    // D-99: a provider's index rows reach every shard before the write that changed them answers, as the mirror's do.
+    for (const [k, last] of queuedTargets(sql, s.own, [SSO_SET])) t.set(k, Math.max(t.get(k) ?? 0, last));
     await (s.flush === true ? flush(t, DEADLINE_MS) : flush(new Map([...t].filter(([k]) => k === s.flush)), DEADLINE_MS / 2));
   }
 
@@ -268,8 +285,28 @@ export function createDirectory(h: DirectoryHost) {
     return within(h.stub(home).queryKey(m), DEADLINE_MS);
   };
 
+  /**
+   * Runs one write statement of the adapter's: the queue rows its triggers append are the running request's own, for
+   * its flush (#217 c5b1). Synchronous, so no other request's row falls in the range. A transaction (a promise) that
+   * rolls back (a re-run's) drops the ranges recorded since it began: another request may reuse their numbers.
+   */
+  function own<R>(fn: () => R): R {
+    const s = scope.getStore();
+    if (!s || s.flush === false) return fn();
+    const [n, before] = [s.own.length, queueSeq()];
+    let r: R;
+    try {
+      r = fn();
+    } finally {
+      const after = queueSeq();
+      if (after > before) s.own.push([before, after]);
+    }
+    return r instanceof Promise ? (r.catch((e: unknown) => ((s.own.length = n), Promise.reject(e))) as R) : r;
+  }
+
   return {
     keys,
+    sso,
     /**
      * Runs `fn` (one request) in a reservation scope: the remote keys of `wanted` are reserved first, outside any
      * transaction; when `fn` ends, by an answer or a throw, every grant no commit used is fenced and cancelled, and
@@ -329,34 +366,14 @@ export function createDirectory(h: DirectoryHost) {
      * Runs `fn` in the running request's reservation scope, or in one of its own (#217 c3b): the grants a transaction's
      * needs reserve must outlive each need, up to the run that commits (a rollback for a re-run is not an abort, RB4).
      */
-    /**
-     * Runs one write statement of the adapter's: the queue rows its triggers append are the running request's own, for
-     * its flush (#217 c5b1). Synchronous, so no other request's row falls in the range. A transaction (a promise) that
-     * rolls back (a re-run's) drops the ranges recorded since it began: another request may reuse their numbers.
-     */
-    own<R>(fn: () => R): R {
-      const s = scope.getStore();
-      if (!s || s.flush === false) return fn();
-      const [n, before] = [s.own.length, queueSeq()];
-      let r: R;
-      try {
-        r = fn();
-      } finally {
-        const after = queueSeq();
-        if (after > before) s.own.push([before, after]);
-      }
-      return r instanceof Promise ? (r.catch((e: unknown) => ((s.own.length = n), Promise.reject(e))) as R) : r;
-    },
+    own,
     scoped<R>(fn: () => Promise<R>): Promise<R> {
       return scope.getStore() ? fn() : this.inRequest([], fn);
     },
     reserved(kind: string, key: string): boolean {
       return scope.getStore()?.got.has(kk(kind, key)) ?? false;
     },
-    /** The columns of `table` that hold a directory key (an update that sets none needs no check). */
-    keyColumns(table: string): ReadonlySet<string> {
-      return new Set(keys.filter((k) => k.table === table).flatMap((k) => k.columns));
-    },
+    keyColumns,
     /**
      * The adapter's check before it writes `row` (physical columns, its id included) to `table`; `prev` is the row an
      * update changes, as read before the transaction. Null when the write sets no key. Otherwise the answer runs,
@@ -413,14 +430,18 @@ export function createDirectory(h: DirectoryHost) {
           if (!bind(sql, { self, kind: spec.kind, key, owner, bid: g.r!, dir, now: h.now() })) throw conflict(spec.kind);
         });
       }
+      // D-99: a provider's domain, posted to the SSO domain index in the same transaction (no reservation: not unique).
+      const post = await sso?.step(table, row, prev);
+      if (post) steps.push(post);
       if (!steps.length) return null;
-      const used = [...new Set(keys.filter((k) => k.table === table).flatMap((k) => k.columns))];
+      const used = [...keyColumns(table)];
       return (current) => {
         if (prev) {
           if (!current) return; // the row is gone: the update writes nothing, and nothing is bound
           if (used.some((c) => String(current[c] ?? null) !== String(prev[c] ?? null))) throw authBusy(`the ${table} row changed while its keys were checked`);
         }
-        steps.forEach((f) => f());
+        // Under `own`: the queue rows a step appends (the SSO domain index's sets) are the request's, for its flush.
+        own(() => steps.forEach((f) => f()));
       };
     },
     /** D's answer to a reserve (§5.2 step 2.2), one atomic step. */
@@ -443,7 +464,7 @@ export function createDirectory(h: DirectoryHost) {
       const queued = queueSeq();
       let applied = false;
       const mark = await receive(sql, (fn) => h.tx(fn), m.source, m.batch, (msg) => {
-        if (!dirApply(sql, msg, h.now()) && !h.apply?.(msg)) throw new Error(`auth: unknown queue message ${JSON.stringify(msg.t)}`);
+        if (!dirApply(sql, msg, h.now()) && !applySsoSet(sql, msg) && !h.apply?.(msg)) throw new Error(`auth: unknown queue message ${JSON.stringify(msg.t)}`);
         applied = true;
       });
       // A due time is created only by an insert (`enqueue`: the sequence moves) and moved only by the drain (which

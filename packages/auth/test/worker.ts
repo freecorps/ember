@@ -9,6 +9,7 @@ import { defineAuth, resolveAuthConfig, type EmberAuthConfig } from "../src/defi
 import { authStaticSettings, secretOf, staticIssuer, staticSettingsOfResolved } from "../src/settings.ts";
 import { shardedRefresh } from "../src/refresh/worker-path.ts";
 import type { RemoteAnswer, RemoteOp } from "../src/shards/router.ts";
+import { authBusy } from "../src/shards/reservations.ts";
 import { apiKey } from "@better-auth/api-key";
 import { apiKey as emberApiKey } from "../src/plugins.ts";
 import { createAuthEndpoint, createAuthMiddleware, dispatchAuthEndpoint, getSession, sessionMiddleware } from "better-auth/api";
@@ -573,12 +574,15 @@ export const SHARDS_REFRESH_RPCS: Array<[shard: number, method: string]> = [];
 export const SHARDS_REFRESH_REMOTES: Array<{ to: number; op: string; reset: string | null }> = [];
 /** Shards whose answer to a write that carries a token is lost after the write commits (review A m2). */
 export const SHARDS_REFRESH_LOSE = new Set<number>();
+/** #407 round 2: the flag's seeded bug while `of` is set (`busy-no-reset`). */
+export const SHARDS_REFRESH_SEED: { of?: "busy-no-reset" } = {};
 const shardsRefreshFlag = {
   shards: 4,
   placeKey: SHARDS_REFRESH_PLACE_KEY,
   locationHint: "weur",
   observeRpc: (shard: number, method: string) => void SHARDS_REFRESH_RPCS.push([shard, method]),
   refreshWaits: SETTLED_REFRESH_WAITS,
+  seeded: () => SHARDS_REFRESH_SEED.of,
 };
 const touch = {
   id: "test-touch",
@@ -587,6 +591,13 @@ const touch = {
       const { userId } = c.body as { userId: string };
       await c.context.internalAdapter.updateUser(userId, { name: `T ${Date.now()}` });
       await c.context.internalAdapter.updateSession(c.context.session.session.token, { activeTeamId: `touch-${Date.now()}` });
+      return c.json({ ok: true });
+    }),
+    // #407 round 2: the session's own row written (a refresh reset), then an AUTH_BUSY a library swallows, or throws.
+    touchBusy: createAuthEndpoint("/test/touch-busy", { method: "POST", use: [sessionMiddleware] }, async (c) => {
+      await c.context.internalAdapter.updateSession(c.context.session.session.token, { activeTeamId: `busy-${Date.now()}` });
+      const e = authBusy("test: a library's AUTH_BUSY after a committed write");
+      if ((c.body as { thrown?: boolean }).thrown) throw e;
       return c.json({ ok: true });
     }),
   },

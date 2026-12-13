@@ -13,6 +13,7 @@ import { OWN_ALARM } from "./own-alarm.ts";
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
+import { isAPIError } from "better-auth/api";
 import { getCookieCache } from "better-auth/cookies";
 import { getAuthTables } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
@@ -737,6 +738,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               },
               // §6.4 (#217 c5b1): the membership mirror answers `member` and `teamMember where userId`.
               mirror: { rows: (kind, userId) => this.#mir().rows(kind, userId), shown: (v) => this.#mir().shown(v) },
+              // #217 c5b4 (D-99): sso's reads by domain, from this shard's SSO domain index.
+              sso: () => this.#dir().sso,
               ...(layout.deadline ? { deadline: layout.deadline } : {}),
               reserved: (kind, key) => this.#dir().reserved(kind, key),
               scoped: (fn) => this.#dir().scoped(fn),
@@ -983,7 +986,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /**
      * Runs one request in the router's scope (#217 c3a): a refusal, a partial commit or an unavailable shard recorded in
-     * it answers 500 with its code, whatever Better Auth made of it (a `catch` that swallowed it, a fallback join that
+     * it answers 500 with its code (a recorded AUTH_BUSY, 503), whatever Better Auth made of it (a `catch` that swallowed it, a fallback join that
      * logged it), given what `fn` answered when it answered. At N = 1, `fn` as is.
      */
     async #routed<R>(fn: () => Promise<R>, answer: (failure: Error, answered?: R) => R, routed: { apiKeyShard?: number; flow?: string } = {}): Promise<R> {
@@ -1123,7 +1126,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const replica = replicate ? replicaJournalDDL(this.options, this.#directory ? REF_TABLES.copy : null) : replicaJournalDropDDL();
       // The directory (§5.1, #217 c2): its tables and commit triggers, on Auth shards only.
       if (this.#directory && typeof this.#shard === "number") {
-        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard, rep.columns), ...mirrorDDL(this.options, this.#shard)];
+        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard, rep.columns), ...mirrorDDL(this.options, this.#shard), ...(this.#directory.sso?.ddl() ?? [])];
         if (!triggersCurrent(storage.sql, dir)) storage.transactionSync(() => { for (const stmt of dir) storage.sql.exec(stmt); });
         // D-94's backfill, when the replica spec changed: recorded here, run by the alarm (armed below).
         storage.transactionSync(() => this.#ref().repVersion(rep.version));
@@ -1594,7 +1597,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return this.#routed(
           () => this.#directory!.inRequest(keys, () => this.#serveOrg(request, plan, opts, activeOrg), true),
           // A partial commit's answer keeps the reset the refresh path set (#217 c4b, review A m2: its writes committed).
-          (f, r) => withReset(Response.json({ code: f.name, message: f.message }, { status: 500 }), r?.headers.get(RESET_HEADER)),
+          // A recorded AUTH_BUSY (#407): Better Auth's own 503 when it answered one (the throw reached it), else its answer,
+          // with the reset too (re-check B m-1). The active organization's shard is dropped, as the 500's: the cookie only picks.
+          (f, r) => withReset(!isAPIError(f) ? Response.json({ code: f.name, message: f.message }, { status: 500 }) : r?.status === 503 ? r : busyAnswer(f), layout?.seeded?.() === "busy-no-reset" ? null : r?.headers.get(RESET_HEADER)),
           // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
           { ...keyShardOf(request.headers), flow: `${request.method} ${path}` },
         );
@@ -2275,7 +2280,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return bounded(() =>
         this.#routed(
           () => this.#api(endpoint, input),
-          (f) => ({ ok: false, error: { status: 500, code: f.name, message: f.message } }),
+          (f, v) => (isAPIError(f) ? (v && !v.ok && v.error.status === 503 ? v : { ok: false, error: { status: f.statusCode, code: String((f.body as { code?: unknown } | undefined)?.code), message: f.message } }) : { ok: false, error: { status: 500, code: f.name, message: f.message } }),
           // Built only on an Auth shard: `#routed` reads it only there (review A8 on #376).
           this.#adapterRouter ? { ...keyShardOf(new Headers(input.headers ?? []), input.body), flow: `api ${endpoint}` } : {},
         ),

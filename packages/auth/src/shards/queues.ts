@@ -49,6 +49,19 @@ export function enqueue(sql: SqlLike, target: number, msg: QueueMsg, now: number
   sql.exec(`INSERT INTO "${QUEUE_TABLE}" ("target", "msg", "at") VALUES (?, ?, ?)`, target, JSON.stringify(msg), now);
 }
 
+/**
+ * The pairs a request's own writes (`own`: the queue's sequence ranges its statements appended) queued a message of
+ * `kinds` to, each with the last such row: what its end flushes (#217 c5b1).
+ */
+export function queuedTargets(sql: SqlLike, own: ReadonlyArray<readonly [number, number]>, kinds: readonly string[]): Map<number, number> {
+  const out = new Map<number, number>();
+  for (const [after, upTo] of own) {
+    const rows = sql.exec(`SELECT "target", MAX("seq") AS "s" FROM "${QUEUE_TABLE}" WHERE "seq" > ? AND "seq" <= ? AND json_extract("msg", '$.t') IN (${kinds.map(() => "?").join(", ")}) GROUP BY "target"`, after, upTo, ...kinds);
+    for (const r of rows.toArray()) out.set(Number(r.target), Math.max(out.get(Number(r.target)) ?? 0, Number(r.s)));
+  }
+  return out;
+}
+
 /** When the next delivery is due (the earliest head's `next_at`), or null when every queue is empty. */
 export function nextQueueDue(sql: SqlLike): number | null {
   const r = sql.exec(`SELECT MIN(q."next_at") AS due FROM "${QUEUE_TABLE}" q WHERE q."seq" = (SELECT MIN("seq") FROM "${QUEUE_TABLE}" WHERE "target" = q."target")`).toArray()[0];

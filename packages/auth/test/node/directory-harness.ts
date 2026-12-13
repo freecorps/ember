@@ -19,8 +19,10 @@ import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
 import { stripe } from "@better-auth/stripe";
 import { betterAuth } from "better-auth";
+import { isAPIError } from "better-auth/api";
 import { admin, anonymous, organization, phoneNumber, siwe, username } from "better-auth/plugins";
 import Stripe from "stripe";
+import { getHostname } from "tldts";
 import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adapter.ts";
 import { migrate, tableSpecs, userJournalDDL, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
@@ -29,9 +31,11 @@ import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
 import type { AuthDeadline, RouteTrace } from "../../src/shards/flag.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
+import { busyAnswer } from "../../src/shards/rate-limit.ts";
 import { createRefs, refsDDL, type Refs, type RefsRpc } from "../../src/shards/refs.ts";
 import { createMirror, mirrorDDL, type Mirror } from "../../src/shards/mirror.ts";
-import { QUEUE_DDL } from "../../src/shards/queues.ts";
+import { QUEUE_DDL, QUEUE_TABLE } from "../../src/shards/queues.ts";
+import { SSO_INDEX, SSO_SET } from "../../src/shards/sso-domains.ts";
 import { bodyKeys, createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
 import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router, type RouterHost } from "../../src/shards/router.ts";
 import { deferSends } from "../../src/shards/sends.ts";
@@ -292,6 +296,8 @@ export async function cluster(
     plain?: boolean;
     /** A seeded bug (#217 c5b1): a request's membership changes are not sent before it answers (the alarm sends them). */
     noFlush?: boolean;
+    /** Shard `i`'s own config in place of `config` (#407 m-1: a shard without sso). */
+    configOf?: (i: number) => EmberAuthConfig | undefined;
     /** A seeded bug (#217 c5b1, m-B2): a membership write served for another shard does not flush the pair to it. */
     noServedFlush?: boolean;
     /**
@@ -346,7 +352,7 @@ export async function cluster(
         return await routed(
           s,
           () => s.dir.inRequest(bodyKeys(path, body), () => s.auth.handler(request), true),
-          (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
+          (f, r) => (isAPIError(f) ? (r?.status === 503 ? r : busyAnswer(f)) : Response.json({ code: f.name, message: f.message }, { status: 500 })),
           apiKeyShardOf({ headers: request.headers, n, apiKeyHeader: "x-api-key" }),
           `${request.method} ${new URL(request.url).pathname}`,
         );
@@ -387,11 +393,11 @@ export async function cluster(
     if (o.checkEveryStep !== false && !o.plain) c.invariants();
   };
   /** The DO's `#routed`: a failure the router recorded answers `answer(failure)`, whatever Better Auth made of it. */
-  const routed = async <R>(s: Shard, fn: () => Promise<R>, answer: (f: Error) => R, apiKeyShard: number | undefined, flow: string): Promise<R> => {
+  const routed = async <R>(s: Shard, fn: () => Promise<R>, answer: (f: Error, answered?: R) => R, apiKeyShard: number | undefined, flow: string): Promise<R> => {
     if (!s.router) return fn();
     // The flow as `worker.ts` names it (`POST /api/auth/...`, `api <endpoint>`): the router decides on some (§6.4).
     const out = await s.router.inRequest(fn, { apiKeyShard, flow });
-    if (out.failure) return answer(out.failure);
+    if (out.failure) return answer(out.failure, "value" in out ? out.value : undefined);
     if ("error" in out) throw out.error;
     return out.value;
   };
@@ -519,6 +525,7 @@ export async function cluster(
           deadline: (of) => c.deadline?.(of),
           ...(ro.trace ? { onRoute: (t: RouteTrace) => ro.trace!(self, t) } : {}),
           reserved: (kind, key) => dir!.reserved(kind, key),
+          sso: () => dir!.sso,
           ...(ro.unscopedTx ? {} : { scoped: <R>(fn: () => Promise<R>) => dir!.scoped(fn) }),
           ...(ro.classify ? { classify: ro.classify } : {}),
           refAdd: async (userId: string) => {
@@ -543,7 +550,7 @@ export async function cluster(
     if (router) pin = (model, v, draw) => router.pin(model, v, draw);
     if (router) registerOf = (userId) => router.refAdd(userId);
     const sync = ro?.onUserChange;
-    const options = resolveAuthOptions(cfg, {
+    const options = resolveAuthOptions(o.configOf?.(self) ?? cfg, {
       project: "acme",
       secret: SECRET,
       baseURL: ORIGIN,
@@ -570,6 +577,7 @@ export async function cluster(
     const specs = tableSpecs(options);
     const shard = { self, store, alarmAt: null, router, flushes: 0 } as Shard;
     dir = createDirectory({
+      ...(o.router?.seeded === "sso-no-seq" || o.router?.seeded === "sso-clock" ? { ssoSeeded: o.router.seeded } : {}),
       n,
       self,
       placeKey: () => placeKey,
@@ -591,12 +599,12 @@ export async function cluster(
     });
     // `plain`: no directory around a request (the Auth DO with no layout has none), its queue's tables unmade.
     if (o.plain) dir = Object.assign(dir, { inRequest: <R>(_wanted: unknown, fn: () => Promise<R>) => fn() });
-    refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs, rep: o.rep?.columns ?? null });
+    refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs, rep: o.rep?.columns ?? null, deadline: (of) => c.deadline?.(of) });
     mirror = createMirror({ sql: store.sql, options });
     if (!prior) {
       migrate(store.sql, options, o.plain ? {} : o.withReferences === false ? { withReferences: false } : { shards: true });
       store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
-      if (!o.plain) for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self, o.rep?.columns ?? null), ...(o.noMirror ? [] : mirrorDDL(options, self))].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
+      if (!o.plain) for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self, o.rep?.columns ?? null), ...(o.noMirror ? [] : mirrorDDL(options, self)), ...(dir!.sso?.ddl() ?? [])].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
       // With a profile-sync hook: the user journal's triggers, as the Auth DO's boot installs them.
       if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
     }
@@ -632,6 +640,8 @@ export function invariants(c: Cluster): void {
   const holders = new Map<string, Array<{ home: number; owner: string; bid: string }>>();
   for (const s of c.shards) {
     for (const spec of c.keys) {
+      // A shard whose config lacks the plugin has none of its tables (`configOf`).
+      if (!s.store.peek(`SELECT 1 FROM sqlite_master WHERE "type" = 'table' AND "name" = ?`, spec.table).length) continue;
       for (const row of s.store.peek(`SELECT * FROM "${spec.table}"`)) {
         const key = keyOf(spec, row);
         if (key === null) continue;
@@ -650,6 +660,62 @@ export function invariants(c: Cluster): void {
     const e = d?.store.peek(`SELECT * FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key)[0];
     if (!e || e.home !== h.home || e.req !== h.bid) throw new Error(`U2: shard ${h.home} holds ${kind} ${JSON.stringify(key)} with binding ${h.bid}, the entry names ${e ? `shard ${String(e.home)}, ${String(e.req)}` : "nothing"}`);
     if (e.state === 2 && e.owner !== h.owner) throw new Error(`U2: the active entry of ${kind} ${JSON.stringify(key)} names owner ${String(e.owner)}, the holder's row is ${h.owner}`);
+  }
+  ssoInvariant(c);
+}
+
+/**
+ * #217 c5b4 (D-99): the SSO domain index. On a provider's home, its rows are what its live `domain` derives (sso's own
+ * parser, tldts' `getHostname`, run here apart from the index's); on every other shard, its rows with the messages
+ * queued to it and not applied yet (past its watermark for the home), applied in order, are exactly the home's.
+ */
+export function ssoInvariant(c: Cluster): void {
+  type State = Map<string, string>;
+  const fmt = (raw: unknown, walk: unknown, at: unknown, seq: unknown, keys: unknown[]) => JSON.stringify([String(raw), Number(walk), Number(at), Number(seq), keys.map(String).sort()]);
+  const rowsOf = (s: Shard, home: number): State => {
+    const by = new Map<string, Record<string, unknown>[]>();
+    for (const r of s.store.peek(`SELECT * FROM "${SSO_INDEX}" WHERE "home" = ?`, home)) by.set(String(r.pid), [...(by.get(String(r.pid)) ?? []), r]);
+    const out: State = new Map();
+    for (const [pid, rs] of by) {
+      const r = rs[0]!;
+      if (rs.some((x) => x.raw !== r.raw || x.walk !== r.walk || x.at !== r.at || x.seq !== r.seq)) throw new Error(`SSO index: shard ${s.self}'s rows of provider ${pid} disagree`);
+      out.set(pid, fmt(r.raw, r.walk, r.at, r.seq, rs.map((x) => x.key)));
+    }
+    return out;
+  };
+  const parse = (raw: string) => {
+    const es = raw.split(",").map((e) => e.trim()).filter(Boolean);
+    const ds = es.map((e) => getHostname(e)?.toLowerCase() || null);
+    return es.length && ds.every(Boolean) ? { keys: [...new Set(ds as string[])], walk: 1 } : { keys: [raw.trim().toLowerCase()], walk: 0 };
+  };
+  for (const h of c.shards) {
+    const sso = h.dir.sso;
+    if (!sso) continue;
+    const own = rowsOf(h, h.self);
+    const live = h.store.peek(`SELECT "id", "${sso.domain}" AS "d" FROM "${sso.table}"`);
+    for (const p of live) {
+      const got = own.get(String(p.id));
+      const { keys, walk } = parse(String(p.d));
+      const at = got && (JSON.parse(got) as unknown[]);
+      if (!got || got !== fmt(p.d, walk, at![2], at![3], keys)) throw new Error(`SSO index: provider ${String(p.id)} on shard ${h.self} (domain ${JSON.stringify(p.d)}) is indexed there as ${got ?? "nothing"}`);
+    }
+    if (own.size !== live.length) throw new Error(`SSO index: shard ${h.self} indexes ${own.size} providers of its own, it holds ${live.length}`);
+    // `at` never goes back on a home (#407 m-3): by `seq`, its providers' instants do not decrease.
+    const ats = [...own.values()].map((v) => JSON.parse(v) as number[]).sort((a, b) => a[3]! - b[3]!).map((v) => v[2]!);
+    if (ats.some((a, i) => i > 0 && a < ats[i - 1]!)) throw new Error(`SSO index: shard ${h.self}'s instants go back by seq: ${JSON.stringify(ats)}`);
+    for (const t of c.shards) {
+      if (t === h) continue;
+      const state = rowsOf(t, h.self);
+      const mark = Number(t.store.peek(`SELECT "seq" FROM "${QUEUE_TABLE}_in" WHERE "source" = ?`, h.self)[0]?.seq ?? 0);
+      for (const q of h.store.peek(`SELECT "msg" FROM "${QUEUE_TABLE}" WHERE "target" = ? AND "seq" > ? ORDER BY "seq"`, t.self, mark)) {
+        const m = JSON.parse(String(q.msg)) as { t: string; p: string; r: string; w: number; a: number; s: number; k: string[] };
+        if (m.t !== SSO_SET) continue;
+        if (m.k.length) state.set(m.p, fmt(m.r, m.w, m.a, m.s, m.k));
+        else state.delete(m.p);
+      }
+      const a = JSON.stringify([...state].sort()), b = JSON.stringify([...own].sort());
+      if (a !== b) throw new Error(`SSO index: shard ${t.self}'s copy of shard ${h.self}'s providers, with its queue applied, is ${a}, the home's is ${b}`);
+    }
   }
 }
 

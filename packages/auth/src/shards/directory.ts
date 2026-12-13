@@ -7,6 +7,7 @@
  */
 import type { TableSpec, SqlLike } from "../ddl.ts";
 import { enqueue, QUEUE_TABLE, SQL_NOW_MS, type QueueMsg } from "./queues.ts";
+import { SSO_INDEX_DDL } from "./sso-domains.ts";
 
 const DIR = "_ember_auth_dir";
 const SEEN = "_ember_auth_dir_seen";
@@ -30,6 +31,7 @@ export const DIRECTORY_TABLES_DDL = [
   `CREATE INDEX IF NOT EXISTS "${GRANTS}_at" ON "${GRANTS}" ("at")`,
   // `dir`: the key's directory shard, so the row change that clears the key knows where its release goes (c2-3).
   `CREATE TABLE IF NOT EXISTS "${BINDINGS}" ("kind" TEXT NOT NULL, "key" TEXT NOT NULL, "owner" TEXT NOT NULL, "bid" TEXT NOT NULL, "dir" INTEGER NOT NULL, PRIMARY KEY ("kind", "key")) WITHOUT ROWID`,
+  ...SSO_INDEX_DDL,
 ];
 
 /**
@@ -46,7 +48,6 @@ const KINDS: ReadonlyArray<{ kind: string; model: string; fields: readonly strin
   { kind: "wallet", model: "walletAddress", fields: ["address", "chainId"] },
   { kind: "slug", model: "organization", fields: ["slug"] },
   { kind: "ssoProvider", model: "ssoProvider", fields: ["providerId"] },
-  { kind: "ssoDomain", model: "ssoProvider", fields: ["domain"] },
   { kind: "stripeCustomer", model: "user", fields: ["stripeCustomerId"] },
   { kind: "stripeCustomer", model: "organization", fields: ["stripeCustomerId"] },
   { kind: "stripeSubscription", model: "subscription", fields: ["stripeSubscriptionId"] },

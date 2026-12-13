@@ -2,7 +2,7 @@
  * #217 c5b3 (docs/design/auth-sharding.md §6.6, §18 c5b row): SSO tenants homed by email, on four in-process Auth
  * shards (`directory-harness.ts`: real Better Auth and `@better-auth/sso` on Ember's adapter and router). A provider
  * registered by an organization's owner lives on O (the organization's shard), found anywhere through the directory by
- * its id or domain. Each request goes where the Worker sends it: `routeRequest` names the shard (the start by the
+ * its id, or by its domain through the SSO domain index (#402). Each request goes where the Worker sends it: `routeRequest` names the shard (the start by the
  * email, D(email); IdP-initiated SAML by the provider, O), and the shard's own redirect to an existing user's home is
  * the directory's owner (asserted, then followed, as `sendRouted` does).
  *
@@ -14,8 +14,11 @@
  * - what stays served answers as at N = 1, a true N = 1 (`plain`: no layout, no router): a start for an organization
  *   with no provider, another organization's provider for a mismatched email, `/sso/providers` and the register's
  *   `providersLimit` count (D-97's two scatters);
- * - D-97: the start's scan of every provider (an email whose domain has no exact provider: sso's subdomain match) and
- *   the verified-domain paging are refused at N > 1 (`AuthNotRoutable`), until #402's walk of the domain's suffixes.
+ * - #402 (D-99): a start by domain alone runs on its domain's shard (`sso-start:` + domain), not O; its new user claims its email in the
+ *   directory there, and a second sign-up with that email on another shard is refused as at N = 1;
+ * - #402 (D-99): the start's scan of every provider (an email whose domain has no exact provider: sso's subdomain
+ *   match) is answered from the SSO domain index as at N = 1; the verified-domain paging outside a social callback is
+ *   still refused (`AuthNotRoutable`). `shard-sso-domains.test.ts` holds the index's own matrix.
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -161,8 +164,8 @@ describe("SSO tenants homed by email at N = 4 (§6.6, #217 c5b3)", () => {
     const s = await b.send(D, start);
     expect(s.status, s.text).toBe(200);
     expect(String(s.json.url)).toContain(SAML_ENTRY);
-    // The provider found by its domain through the directory, then read on O.
-    expect(traces.filter(([, t]) => t.model === "ssoProvider").map(([k, t]) => `${k}:${t.op}>${Array.isArray(t.to) ? t.to.join(",") : t.to}`)).toEqual([`${D}:findOne>directory`]);
+    // The provider found by its domain through the SSO domain index (#402), then read on O.
+    expect(traces.filter(([, t]) => t.model === "ssoProvider").map(([k, t]) => `${k}:${t.op}>${Array.isArray(t.to) ? t.to.join(",") : t.to}`)).toEqual([`${D}:findOne>index`]);
     // The callback comes back to the start's shard (the flow cookie's, §3.1).
     const done = await b.send(D, b.request(`/sso/saml2/sp/acs/${PROVIDER}`, { form: await (await saml()).response(email) }));
     expect(done.status, done.text).toBe(302);
@@ -172,6 +175,43 @@ describe("SSO tenants homed by email at N = 4 (§6.6, #217 c5b3)", () => {
     expect(memberOn(c, O, u!.id)).toEqual([{ organizationId: org, role: "member" }]);
     expect(c.shards[D]!.store.peek(`SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, u!.id)).toEqual([{ shard: O, live: 1 }]);
     expect(c.inTx).toEqual([]);
+  });
+
+  it("#402: a start by domain alone runs on its domain's shard, not O; its new user claims its email there, and a sign-up with that email on another shard is refused as at N = 1", async () => {
+    const answers: unknown[] = [];
+    for (const n of [1, N]) {
+      const { c } = await world(n);
+      const b = new Browser(c);
+      const start = b.request("/sign-in/sso", { body: { domain: DOMAIN, callbackURL: "/home" } });
+      // The Worker's route: the domain's own shard, S (no directory entry redirects it to O); O away from it.
+      const S = n === 1 ? 0 : await routed(start, "/sign-in/sso");
+      const O = n === 1 ? 0 : (S + 1) % N;
+      await tenant(c, O);
+      // An email whose directory shard is neither S nor O, and a third shard for the second sign-up.
+      const D = n === 1 ? 0 : [0, 1, 2, 3].find((k) => k !== S && k !== O)!;
+      const email = n === 1 ? `domain-only@${DOMAIN}` : await emailAt(c, D, "domain-only");
+      const X = n === 1 ? 0 : [0, 1, 2, 3].find((k) => k !== S && k !== D)!;
+      const s = await b.send(S, start);
+      expect(s.status, s.text).toBe(200);
+      const done = await b.send(S, b.request(`/sso/saml2/sp/acs/${PROVIDER}`, { form: await (await saml()).response(email) }));
+      expect(done.status, done.text).toBe(302);
+      const [u] = userOn(c, S, email);
+      expect(u, "the user on the start's shard").toBeDefined();
+      if (n === N) {
+        expect(shardOf(u!.id, N)).toBe(S);
+        // The email's entry on D(email): homed on S, owned by the user (pending until its confirm arrives).
+        expect(c.shards[D]!.store.peek(`SELECT "home", "owner" FROM "_ember_auth_dir" WHERE "kind" = 'email' AND "key" = ?`, email)).toEqual([{ home: S, owner: u!.id }]);
+      }
+      const again = new Browser(c);
+      const r = await again.send(X, again.request("/sign-up/email", { body: { email, password: PASSWORD, name: "Again" } }));
+      if (n === N) {
+        await c.alarms({ rounds: 2, all: true });
+        expect(c.shards[D]!.store.peek(`SELECT "home", "state", "owner" FROM "_ember_auth_dir" WHERE "kind" = 'email' AND "key" = ?`, email)).toEqual([{ home: S, state: 2, owner: u!.id }]);
+      }
+      answers.push([s.status, done.status, r.status, r.json?.code, c.shards.flatMap((sh) => userOn(c, sh.self, email)).length]);
+    }
+    expect(answers[1]).toEqual(answers[0]);
+    expect(answers[0]).toEqual([200, 302, 422, "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL", 1]);
   });
 
   it("SP-initiated, an existing user homed on H ≠ D(email): the start goes to D(email), whose owner is H; served on H, the account linked there", async () => {
@@ -262,29 +302,36 @@ describe("SSO tenants homed by email at N = 4 (§6.6, #217 c5b3)", () => {
     expect(answers[0]).toEqual([[404, "No provider found for the issuer"], [200, "url"], [302, "/home", 1]]);
   });
 
-  it("D-97: the start's scan of every provider and the verified-domain paging are refused at N > 1 (#402), not scattered", async () => {
-    const { c, traces } = await world(N);
-    await tenant(c, 2);
-    // An email whose domain has no exact provider: sso scans every provider for a suffix match (at N = 1, eu.corp.test
-    // finds corp.test's). At N > 1 that read names no owner: refused, on the start's shard alone.
-    for (const email of ["someone@elsewhere.test", `someone@eu.${DOMAIN}`]) {
-      const b = new Browser(c);
-      const start = b.request("/sign-in/sso", { body: { email, callbackURL: "/home" } });
-      const k = await routed(start, "/sign-in/sso");
+  it("#402: the start's scan of every provider is answered from the SSO domain index as at N = 1; the verified-domain paging outside a callback stays refused", async () => {
+    const answers: unknown[] = [];
+    for (const n of [1, N]) {
+      const { c, traces } = await world(n);
+      await tenant(c, n === 1 ? 0 : 2);
+      // An email whose domain has no exact provider: sso scans every provider for a suffix match (eu.corp.test finds
+      // corp.test's); at N = 4 the index's suffixes, on the start's shard, then the one provider read on its home.
+      const out: unknown[] = [];
+      for (const email of ["someone@elsewhere.test", `someone@eu.${DOMAIN}`]) {
+        const b = new Browser(c);
+        const start = b.request("/sign-in/sso", { body: { email, callbackURL: "/home" } });
+        const k = n === 1 ? 0 : await routed(start, "/sign-in/sso");
+        traces.length = 0;
+        const r = await b.send(k, start);
+        out.push([r.status, r.json?.url ? new URL(String(r.json.url)).origin + new URL(String(r.json.url)).pathname : (r.json?.message ?? r.text)]);
+        if (n === N) expect(traces.filter(([, t]) => t.model === "ssoProvider").map(([at, t]) => `${at}:${t.op}>${Array.isArray(t.to) ? t.to.join(",") : t.to}`)).toEqual([`${k}:findOne>index`, `${k}:findMany>index`]);
+      }
+      answers.push(out);
+      if (n === 1) continue;
+      // sso's `findVerifiedDomainProviders` outside a social callback (no canonical user read first): refused, unread.
       traces.length = 0;
-      const r = await b.send(k, start);
-      // c3b's answer (re-check B nit-5 on #401): the router's refusal, never AUTH_BUSY or a plain 500.
-      expect([r.status, r.json?.code], r.text).toEqual([500, "AuthNotRoutable"]);
-      expect(traces.filter(([, t]) => t.model === "ssoProvider").map(([at, t]) => `${at}:${t.op}>${Array.isArray(t.to) ? t.to.join(",") : t.to}`)).toEqual([`${k}:findOne>directory`, `${k}:findMany>refused`]);
+      const read = c.inRequest(1, [], async (s) => {
+        const ctx = (await s.auth.$context) as unknown as { adapter: { findMany(a: unknown): Promise<unknown[]> } };
+        return ctx.adapter.findMany({ model: "ssoProvider", where: [{ field: "domainVerified", value: true }], limit: 100, offset: 0, sortBy: { field: "providerId", direction: "asc" } });
+      });
+      await expect(read).rejects.toMatchObject({ name: "AuthNotRoutable" });
+      expect(traces.map(([at, t]) => `${at}:${t.model}:${t.op}>${String(t.to)}`)).toEqual(["1:ssoProvider:findMany>refused"]);
     }
-    // sso's `findVerifiedDomainProviders` (the social callback's organization assignment): refused, its page unread.
-    traces.length = 0;
-    const read = c.inRequest(1, [], async (s) => {
-      const ctx = (await s.auth.$context) as unknown as { adapter: { findMany(a: unknown): Promise<unknown[]> } };
-      return ctx.adapter.findMany({ model: "ssoProvider", where: [{ field: "domainVerified", value: true }], limit: 100, offset: 0, sortBy: { field: "providerId", direction: "asc" } });
-    });
-    await expect(read).rejects.toMatchObject({ name: "AuthNotRoutable" });
-    expect(traces.map(([at, t]) => `${at}:${t.model}:${t.op}>${String(t.to)}`)).toEqual(["1:ssoProvider:findMany>refused"]);
+    expect(answers[1]).toEqual(answers[0]);
+    expect(answers[0]).toEqual([[404, "No provider found for the issuer"], [200, SAML_ENTRY]]);
   });
 
   it.each([
