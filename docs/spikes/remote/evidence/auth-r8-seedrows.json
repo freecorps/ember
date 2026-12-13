@@ -1,0 +1,41 @@
+[
+  {
+    "at": "2026-12-13T15:16:48.508Z",
+    "users": 4000,
+    "mechanism": "testShards",
+    "profileSync": false,
+    "refreshMode": "worker",
+    "rows": {
+      "n1": {
+        "perUser": 12,
+        "total": 48000,
+        "perShard": [
+          12
+        ],
+        "requests": {
+          "importAuthTables": 16
+        },
+        "wallMs": 3070
+      },
+      "n8": {
+        "perUser": 16,
+        "total": 64000,
+        "perShard": [
+          2.008,
+          1.9,
+          1.944,
+          1.9,
+          2.056,
+          2.132,
+          1.996,
+          2.064
+        ],
+        "requests": {
+          "importAuthTables": 128
+        },
+        "wallMs": 3295,
+        "elsewherePerUser": 27.4
+      }
+    }
+  }
+]
