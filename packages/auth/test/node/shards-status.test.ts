@@ -14,6 +14,7 @@ const line = (shard: number, o: Partial<AuthShardStatus> = {}): AuthShardStatus 
   wrappedUnder: 2,
   users: 0,
   directoryEntries: 0,
+  countedAt: 0,
   directoryPending: 0,
   outboxDepth: 0,
   stuckQueues: [],
@@ -57,10 +58,29 @@ describe("mergeStatus (§7.2, §7.3)", () => {
     expect(s.missingShards).toBeUndefined();
   });
 
-  it("a missing shard: listed, and wrappedUnder null (the CLI deletes no generation on a partial answer)", () => {
-    const s = mergeStatus([ok(line(0, { wrappedUnder: 5 })), { shard: 1, ok: false, error: "late" }]);
-    expect(s).toMatchObject({ grantKey: "ok", wrappedUnder: null, missingShards: [{ shard: 1, error: "late" }] });
-    expect(s.shards.map((l) => l.shard)).toEqual([0]);
+  it("a missing shard: listed, wrappedUnder null (the CLI deletes no generation on a partial answer), and no partial sum presented as the tier's (Gitar 4904306740)", () => {
+    const refresh = { sessions: 5, reconfirmRate: 1, beyondSupportedScale: true, getSession: { on: true }, claimsVersion: cv({ open: false, previousOpen: true }) };
+    const s = mergeStatus([ok(line(0, { wrappedUnder: 5, ...refresh })), { shard: 1, ok: false, error: "late" }]);
+    expect(s).toEqual({ grantKey: "ok", wrappedUnder: null, claimsVersion: refresh.claimsVersion, shards: [line(0, { wrappedUnder: 5, ...refresh })], missingShards: [{ shard: 1, error: "late" }] });
+  });
+
+  it("an answer is read for the shard it was asked of: another shard's, or one without lines (an older build), is missing; an unknown grant key is unreadable, a non-number generation null (review A m-2)", () => {
+    const older = { grantKey: "ok", wrappedUnder: 3 } as unknown as AuthShardStatus;
+    const s = mergeStatus([
+      ok(line(0, { wrappedUnder: 2 })),
+      { shard: 1, ok: true, value: line(2) },
+      { shard: 2, ok: true, value: older },
+      ok(line(3, { grantKey: "toString" as never, wrappedUnder: undefined as never })),
+    ]);
+    expect(s.missingShards).toEqual([
+      { shard: 1, error: "AuthMisrouted: Auth shard 1 answered as shard 2" },
+      { shard: 2, error: "Auth shard 2 answered without its shard lines (an older @freecorps/ember-auth)" },
+    ]);
+    expect(s.shards.map((l) => [l.shard, l.grantKey, l.wrappedUnder])).toEqual([
+      [0, "ok", 2],
+      [3, "unreadable", null],
+    ]);
+    expect(s).toMatchObject({ grantKey: "unreadable", wrappedUnder: null });
   });
 
   it("a shard with no key material makes wrappedUnder null; without the refresh fields none is invented", () => {
@@ -86,5 +106,18 @@ describe("WindowRate", () => {
     expect(r.rate(90_000)).toBeCloseTo(61 / 60);
     // Two windows later nothing is left.
     expect(r.rate(200_000)).toBe(0);
+  });
+
+  it("an idle gap drops only what is older than a minute (Mira 4904320333): the windows are aligned, so two or more rolled at once end a minute before now", () => {
+    const r = new WindowRate(60_000);
+    r.note(59_000);
+    // One window later the event is 59 s old: weighted by the previous window's overlap with the last minute.
+    expect(r.rate(118_000)).toBeCloseTo((1 * (1 - 58_000 / 60_000)) / 60);
+    const idle = new WindowRate(60_000);
+    idle.note(59_000);
+    // 62 s later (two windows rolled at once): nothing of the last minute is lost.
+    expect(idle.rate(121_000)).toBe(0);
+    idle.note(121_000);
+    expect(idle.rate(121_000)).toBe(1 / 60);
   });
 });

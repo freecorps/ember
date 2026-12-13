@@ -6,13 +6,13 @@
  *
  * Isolated (vitest.config.ts `ISOLATED_AUTH`): the counts read fresh tables, and a shard's counts are kept 5 minutes.
  */
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ShardedAuthStatus } from "../src/shards/admin.ts";
 import { authStub, uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { ORIGIN, rnd } from "./helpers.ts";
-import { DIRECTORY_DELIVER_HOOK, shardsAuth, shardsLazy, shardsN1Auth, SHARDS_DEADLINE, SHARDS_DOWN } from "./worker.ts";
+import { DIRECTORY_DELIVER_HOOK, shardsAuth, shardsLazy, shardsN1Auth, shardsRefreshAuth, shardsRefreshLazy, SHARDS_DEADLINE, SHARDS_DOWN } from "./worker.ts";
 
 const bindings = env as unknown as Record<string, unknown>;
 const e = env as never;
@@ -31,6 +31,34 @@ async function signUpOn(k: number) {
   return (await res.json()) as { token: string; user: { id: string } };
 }
 
+/**
+ * What a shard writes while `run` runs: every `sql.exec` of the object counted by workerd's own `rowsWritten` (index
+ * entries and triggers included), plus its schema and its alarm before and after, each read inside the object.
+ */
+async function writesDuring(binding: string, k: number, run: () => Promise<unknown>) {
+  const stub = uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, binding, "auth", { shard: k });
+  const cursors: Array<{ rowsWritten: number }> = [];
+  const look = () =>
+    runInDurableObject(stub, async (_i, state) => ({ schema: state.storage.sql.exec(`SELECT type, name, sql FROM sqlite_master ORDER BY name`).toArray(), alarm: await state.storage.getAlarm() }));
+  const restore = await runInDurableObject(stub, (_i, state) => {
+    const sql = state.storage.sql;
+    const exec = sql.exec;
+    sql.exec = function (this: SqlStorage, ...a: Parameters<SqlStorage["exec"]>) {
+      const c = exec.apply(this, a);
+      cursors.push(c);
+      return c;
+    } as SqlStorage["exec"];
+    return () => runInDurableObject(stub, () => void (sql.exec = exec));
+  });
+  const before = await look();
+  try {
+    await run();
+  } finally {
+    await restore();
+  }
+  return { rowsWritten: cursors.reduce((t, c) => t + c.rowsWritten, 0), statements: cursors.length, before, after: await look() };
+}
+
 const hooks = globalThis as unknown as Record<symbol, unknown>;
 afterEach(() => {
   delete hooks[DIRECTORY_DELIVER_HOOK];
@@ -39,6 +67,23 @@ afterEach(() => {
 });
 
 describe("EmberAuth.status at N = 4 (§9)", () => {
+  it("answering the status writes nothing on any shard: no row, no table, the alarm unchanged (review A m-6)", async () => {
+    // `AUTH_SHARDS_REFRESH` (Worker refresh: the live count, the feed's pages and the key status's reads too), first in
+    // the file: no delivery of an earlier test in flight. One call boots the shards: a boot's first key read records the
+    // claims version once, as at N = 1, and its alarm (the directory's check) is run now, so none falls in the window.
+    // Each shard is then watched in turn around two calls through each entry point.
+    await shardsRefreshAuth.status(e);
+    for (let k = 0; k < 4; k++) await runDurableObjectAlarm(uncountedAuthStub<DurableObjectStub>(bindings, "AUTH_SHARDS_REFRESH", "auth", { shard: k }));
+    for (let k = 0; k < 4; k++) {
+      const w = await writesDuring("AUTH_SHARDS_REFRESH", k, async () => {
+        for (const auth of [shardsRefreshAuth, shardsRefreshLazy]) for (let i = 0; i < 2; i++) await auth.status(e);
+      });
+      expect(w.statements, `shard ${k} read its tables`).toBeGreaterThan(0);
+      expect(w.rowsWritten, `shard ${k}`).toBe(0);
+      expect(w.after).toEqual(w.before);
+    }
+  });
+
   it("lists every shard with its own counts, queues, sensitive rate and AUTH_BUSY count, from both entry points", async () => {
     // Every delivery between shards refused: a queued message stays until its delivery succeeds, so the queues hold
     // still while the status and the tables are read one after the other.

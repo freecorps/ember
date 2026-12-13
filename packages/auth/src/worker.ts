@@ -617,7 +617,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** The status endpoint's last bounded live count (m3): at most one per `LIVE_COUNT_TTL_MS`. */
     #liveCount: { at: number; n: number } | null = null;
     /** §9's status on an Auth shard (#217 c6): its user and directory counts (each a scan, at most one per `LIVE_COUNT_TTL_MS`), `sensitive` checks, 503s. */
-    #counts: { at: number; users: number; entries: number } | null = null;
+    #counts: { at: number; users: number | undefined; entries: number } | null = null;
     readonly #sensitive = new WindowRate();
     #busy = 0;
     #scaleLogged = false;
@@ -1461,17 +1461,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (typeof this.#shard !== "number") return status;
       const sql = this.ctx.storage.sql;
       const now = Date.now();
-      // The two counts are scans of their tables: kept for 5 minutes, as the live count below.
+      // The two counts read every row of their tables' smallest index: kept for 5 minutes, as the live count below.
       if (!this.#counts || now - this.#counts.at >= LIVE_COUNT_TTL_MS) {
-        const user = tableSpecs(this.options).find((t) => t.key === "user")!.name;
-        this.#counts = { at: now, users: Number(sql.exec(`SELECT COUNT(*) AS n FROM "${user.replaceAll('"', '""')}"`).one().n), entries: directoryEntries(sql) };
+        const user = tableSpecs(this.options).find((t) => t.key === "user")?.name;
+        this.#counts = { at: now, users: user === undefined ? undefined : Number(sql.exec(`SELECT COUNT(*) AS n FROM "${user.replaceAll('"', '""')}"`).one().n), entries: directoryEntries(sql) };
       }
       const shard: AuthShardStatus = {
         ...status,
         shard: this.#shard,
         objectId: this.ctx.id.toString(),
-        users: this.#counts.users,
+        ...(this.#counts.users === undefined ? {} : { users: this.#counts.users }),
         directoryEntries: this.#counts.entries,
+        countedAt: this.#counts.at,
         directoryPending: directoryPending(sql, now),
         outboxDepth: queueDepth(sql),
         stuckQueues: stuckQueues(sql, now),
@@ -1597,7 +1598,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async handle(request: Request, plan?: PasswordPlan, opts?: AuthHandleOptions): Promise<Response> {
       const res = await this.#handle(request, plan, opts);
       // §9's status (#407): every 503 an Auth shard answers (AUTH_BUSY, AuthRemoteUnavailable) is counted.
-      if (res.status === 503 && this.#shard !== undefined) this.#busy++;
+      if (res.status === 503 && typeof this.#shard === "number") this.#busy++;
       return res;
     }
 
@@ -2245,7 +2246,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (refused) throw refused;
       if ("sessionId" in q) {
         // §9's status: a lookup by session id is a `sensitive` check (an Auth shard's rate, in memory).
-        if (this.#shard !== undefined) this.#sensitive.note(Date.now());
+        if (typeof this.#shard === "number") this.#sensitive.note(Date.now());
         const n = this.names();
         if (n) {
           // The session row and its user in one statement (`adapter.findOne` + `findUserById`).
