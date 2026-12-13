@@ -192,11 +192,11 @@ async function deployed(build: { auth: AuthMode; authRefresh?: RefreshDeployOpti
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "app", account: "acc", compatibilityDate: "2026-10-01", environments: { prod: {} } }, null, 2));
   const project = loadProject(dir);
-  const asked: Array<{ url: string; auth: string | null }> = [];
+  const asked: Array<{ url: string; auth: string | null; env: string | null }> = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     if (url.pathname === "/api/_ember/auth/status") {
-      asked.push({ url: url.href, auth: new Headers(init?.headers).get("authorization") });
+      asked.push({ url: url.href, auth: new Headers(init?.headers).get("authorization"), env: new Headers(init?.headers).get("x-ember-env") });
       return new Response(JSON.stringify({ ok: true, grantKey: "ok", wrappedUnder: 0, claimsVersion: record(), sessions: 15_000, reconfirmRate: 0, beyondSupportedScale: false }), { headers: { "content-type": "application/json" } });
     }
     // A local-auth deploy reads the new Worker's JWKS (a no-op `sleep` would turn its retry loop into a spin).
@@ -222,7 +222,7 @@ describe("ember deploy: the claims version check", () => {
   it("a --prebuilt deploy is checked too: the build carries ember/auth.config.ts's refresh options", async () => {
     const t = await deployed({ auth: null, authRefresh: { claimsVersion: "2", claimsRollout: 1_000 } });
     await t.go({ adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" });
-    expect(t.asked).toEqual([{ url: "https://app.example.com/api/_ember/auth/status", auth: "Bearer t0ken" }]);
+    expect(t.asked).toEqual([{ url: "https://app.example.com/api/_ember/auth/status", auth: "Bearer t0ken", env: "prod" }]);
     expect(t.lines).toContainEqual(expect.stringMatching(/^ {2}warning: auth claimsVersion 1 → 2 with claimsRollout 1000 ms: 15000 live sessions/));
   });
 

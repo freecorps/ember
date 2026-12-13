@@ -10,6 +10,7 @@
  */
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { anonymous, organization } from "better-auth/plugins";
+import { LOCATION_HINTS } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { defineAuth } from "../../src/define.ts";
 import { placeKeyFingerprint } from "../../src/routing.ts";
@@ -28,6 +29,11 @@ describe("defineAuth with ember.shards (§2.1, §8, D-c10)", () => {
     expect(() => defineAuth({ ember: { shards: 4, locationHint: "weur" } })).not.toThrow();
     expect(() => defineAuth({ ember: { shards: 4, locationHint: "mars" } })).toThrow("defineAuth: ember.locationHint must be one of wnam, enam, sam, weur");
     expect(() => defineAuth({ ember: { locationHint: "weur" } })).toThrow("defineAuth: ember.locationHint applies only with ember.shards > 1");
+  });
+
+  it("the hints are @freecorps/ember-server's LOCATION_HINTS, the list ember deploy reads a record's hint against (M-C1 on #420)", () => {
+    for (const h of LOCATION_HINTS) expect(() => defineAuth({ ember: { shards: 2, locationHint: h } })).not.toThrow();
+    expect(() => defineAuth({ ember: { shards: 2, locationHint: "mars" } })).toThrow(`defineAuth: ember.locationHint must be one of ${LOCATION_HINTS.join(", ")}`);
   });
 
   const refused: Array<[string, Record<string, unknown>, string, string]> = [

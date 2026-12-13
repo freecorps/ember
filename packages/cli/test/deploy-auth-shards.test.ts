@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { placeKeyFingerprint } from "@freecorps/ember-auth";
+import { LOCATION_HINTS } from "@freecorps/ember-server";
 import { afterAll, describe, expect, it } from "vitest";
 import { authShardsExitCode, formatAuthShards, restorePlaceKey, type AuthShardsStatus } from "../src/auth-shards.ts";
 import { runtimeAuthShards, type WorkerBuild } from "../src/build.ts";
@@ -33,10 +34,10 @@ function setup(o: { vars?: Record<string, string>; syncShard?: string; status?: 
   const asked: string[] = [];
   /** `x-ember-env` of each status read; `noSubdomain`: the account has no workers.dev subdomain (a refusal after the decision). */
   const envs: Array<string | null> = [];
-  const flags = { noSubdomain: false };
+  const flags: { noSubdomain: boolean; onRefusal?: () => void } = { noSubdomain: false };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
-    if (flags.noSubdomain && path.endsWith("/workers/subdomain")) return new Response(JSON.stringify({ success: false, errors: [{ code: 10007, message: "no subdomain" }], result: null }), { status: 404 });
+    if (flags.noSubdomain && path.endsWith("/workers/subdomain")) return flags.onRefusal?.(), new Response(JSON.stringify({ success: false, errors: [{ code: 10007, message: "no subdomain" }], result: null }), { status: 404 });
     // A local-auth deploy reads the new Worker's JWKS.
     if (path === "/api/auth/jwks") return new Response(JSON.stringify({ keys: [{ kid: "k1", kty: "OKP", crv: "Ed25519", x: "AAAA" }] }), { status: 200 });
     // The Auth shards' status (the boot records), with an admin token.
@@ -133,7 +134,7 @@ describe("ember deploy with ember.shards (#217 c6d)", () => {
     const t = setup();
     const out = join(t.dir, "taken.key");
     writeFileSync(out, "mine\n");
-    expect((await refusedWith(t.go({ n: 2 }, { placeKeyOut: out })))?.message).toMatch(/^auth: --place-key-out .*taken\.key exists \(a deploy never writes over a file, and one that fails before its upload removes the empty file it created: keep the key a file holds, and delete an empty one no deploy used\); nothing was uploaded$/);
+    expect((await refusedWith(t.go({ n: 2 }, { placeKeyOut: out })))?.message).toMatch(/^auth: --place-key-out .*taken\.key exists \(a deploy never writes over a file, and one that fails before writing the key removes the empty file it created: keep a file holding a key if that deploy's upload completed \(`ember auth shards status` shows its fingerprint\), and delete an empty one no deploy used\); nothing was uploaded$/);
     expect(readFileSync(out, "utf8")).toBe("mine\n");
     expect((await refusedWith(t.go({ n: 2 }, { placeKeyOut: join(t.dir, "new.key"), gradual: 10 })))?.message).toBe("auth: a --gradual deploy cannot turn ember.shards 2 on: deploy it at 100% (a first deploy is never split); nothing was uploaded");
     expect(existsSync(join(t.dir, "new.key"))).toBe(false);
@@ -248,9 +249,39 @@ describe("ember deploy with ember.shards (#217 c6d)", () => {
     writeFileSync(theirs, "");
     expect((await refusedWith(t.go({ n: 2 }, { placeKeyOut: theirs })))?.message).toMatch(/^auth: --place-key-out .*theirs\.key exists/);
     expect(existsSync(theirs)).toBe(true);
+    // m-C1: the file this run created, written into by someone else before the deploy ended, is kept; so is one put at
+    // the path in its place (another inode), empty as it may be.
+    const written = join(t.dir, "written.key");
+    t.flags.onRefusal = () => writeFileSync(written, "someone's key\n");
+    await refusedWith(t.go({ n: 2 }, { placeKeyOut: written }));
+    expect(readFileSync(written, "utf8")).toBe("someone's key\n");
+    const replaced = join(t.dir, "replaced.key");
+    t.flags.onRefusal = () => {
+      rmSync(replaced);
+      writeFileSync(replaced, "");
+    };
+    await refusedWith(t.go({ n: 2 }, { placeKeyOut: replaced }));
+    expect(existsSync(replaced)).toBe(true);
+    delete t.flags.onRefusal;
     t.flags.noSubdomain = false;
     await t.go({ n: 2 }, { placeKeyOut: out });
     expect(readFileSync(out, "utf8").trim()).toBe(t.key());
+  });
+
+  it("M-C1 on #420: a redeploy at every ember.locationHint reads its own EMBER_AUTH_SHARDS as the record (no recovery, no token); a hint outside the list is no record", async () => {
+    for (const hint of LOCATION_HINTS) {
+      const t = setup();
+      await t.go({ n: 2, locationHint: hint }, { placeKeyOut: join(t.dir, "k") });
+      expect(t.uploaded()).toContainEqual({ type: "plain_text", name: "EMBER_AUTH_SHARDS", text: `2@${hint}` });
+      await t.go({ n: 2, locationHint: hint });
+      expect(t.asked).toEqual([]);
+    }
+    const t = setup();
+    await t.go({ n: 2, locationHint: "weur" }, { placeKeyOut: join(t.dir, "k") });
+    for (const text of ["2@mars", "2@weur-x", "2@", "02@weur"]) {
+      t.dropRecord(text);
+      expect((await refusedWith(t.go({ n: 2, locationHint: "weur" })))?.message).toBe("auth: prod's active version has EMBER_AUTH_PLACE_KEY but no EMBER_AUTH_SHARDS (deployed without `ember deploy`): with an admin token (EMBER_ADMIN_TOKEN or --admin-token) the deploy reads ember.shards from the Auth shards' boot records and writes it back; nothing was uploaded");
+    }
   });
 
   it("m-3 on #420: a --place-key-out that cannot be created is refused before anything is created or uploaded", async () => {
