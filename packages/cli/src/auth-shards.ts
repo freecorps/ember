@@ -26,6 +26,9 @@ export interface AuthShardLine {
   sensitiveRate: number;
   authBusy: number;
   syncOutboxDepth?: number;
+  /** #217 c6d: the fingerprint of the place key this shard first booted with, and why it serves nothing, if it does not. */
+  placeKeyFp?: string;
+  shardsChanged?: string;
 }
 
 export interface AuthShardsStatus {
@@ -67,6 +70,7 @@ export function formatAuthShards(s: AuthShardsStatus): string {
     if (l.beyondSupportedScale) out.push(`shard ${l.shard}: reconfirmation rate beyond the supported scale (D-b22)`);
     for (const q of l.stuckQueues) out.push(`shard ${l.shard}: queue to shard ${q.target} failing since ${new Date(q.since).toISOString()} (${q.attempts} attempts): ${q.error ?? "no error recorded"}`);
   }
+  for (const l of s.shards) if (l.shardsChanged) out.push(`SERVES NOTHING shard ${l.shard} (AuthShardsChanged): ${l.shardsChanged}`);
   for (const m of s.missingShards ?? []) out.push(`MISSING shard ${m.shard}: ${m.error}`);
   const inbox = s.authInbox;
   if (inbox) {
@@ -87,4 +91,19 @@ export function formatAuthShards(s: AuthShardsStatus): string {
 }
 
 /** Exit status: 1 when the answer is partial (an Auth or app shard missing or without an inbox, a truncated sum), else 0. */
-export const authShardsExitCode = (s: AuthShardsStatus): number => (s.missingShards?.length || s.authInbox?.missingTargets?.length || s.authInbox?.notSyncing?.length || s.authInbox?.truncated ? 1 : 0);
+export const authShardsExitCode = (s: AuthShardsStatus): number => (s.missingShards?.length || s.shards.some((l) => l.shardsChanged) || s.authInbox?.missingTargets?.length || s.authInbox?.notSyncing?.length || s.authInbox?.truncated ? 1 : 0);
+
+/**
+ * `ember auth shards restore-place-key` (#217 c6d, docs/design/auth-sharding.md §11.1): sets `EMBER_AUTH_PLACE_KEY`
+ * again only when `key` has the fingerprint Auth shard 0 recorded at its first boot; otherwise it writes nothing. No
+ * message names the key.
+ */
+export async function restorePlaceKey(o: { status: () => Promise<AuthShardsStatus>; key: string; fingerprint: (key: string) => Promise<string>; put: (key: string) => Promise<void> }): Promise<void> {
+  const zero = (await o.status()).shards.find((l) => l.shard === 0);
+  if (!zero?.placeKeyFp) throw new Error("restore-place-key: Auth shard 0 reports no boot record (it did not answer, or its runtime predates #217 c6d); nothing was written");
+  const key = o.key.trim();
+  const fp = await o.fingerprint(key).catch(() => null);
+  if (fp === null) throw new Error("restore-place-key: the key read is not 32 bytes (64 hex characters, or base64url); nothing was written");
+  if (fp !== zero.placeKeyFp) throw new Error("restore-place-key: this is not the key Auth shard 0 first booted with (its fingerprint differs); nothing was written");
+  await o.put(key);
+}

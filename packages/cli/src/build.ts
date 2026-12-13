@@ -50,7 +50,12 @@ export function runtimeReplicasLayout(projectDir: string, cliRoot: string = CLI_
   return Number.isSafeInteger(p) && (p as number) > 0 ? (p as number) : null;
 }
 
-type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown } };
+/** Whether the bundled `@freecorps/ember-runtime` runs N Auth shards (#217 c6d): its package.json `"ember": { "authShards": 1 }`. */
+export function runtimeAuthShards(projectDir: string, cliRoot: string = CLI_ROOT): boolean {
+  return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.authShards === 1;
+}
+
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown } };
 
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
 function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {
@@ -581,6 +586,8 @@ export interface WorkerBuild {
   replicasLayout?: number | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
+  /** `ember.shards` > 1 (#217 c6d) as the Worker's static settings embed it; absent at N = 1. */
+  authShards?: { n: number; locationHint?: string };
 }
 
 /** Names esbuild gives the chunks of a split Worker build (`chunkNames`), next to `index.js`. */
@@ -683,6 +690,11 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
   const loaded = auth?.kind === "local" ? (opts.loaded ?? (lazy ? await loadProjectCode(project, files) : undefined)) : opts.loaded;
   if (auth?.kind === "local" && loaded) auth = { ...auth, profileSync: hasProfileSync(loaded.modules) };
   const local = auth?.kind === "local" && lazy ? await localAuthStatic(project, files, auth, loaded) : null;
+  // #217 c6d: N > 1 needs the object form (the build embeds N), an auth package that embeds it and a runtime that runs it.
+  const asked = auth?.kind === "local" && loaded ? shardsAsked(loaded.authConfig) : 1;
+  if (asked > 1 && (local?.settings?.shards !== asked || !runtimeAuthShards(project.dir))) {
+    throw new Error(`auth: ember.shards ${asked} needs ${local?.settings?.shards === asked ? "an @freecorps/ember-runtime that runs Auth shards (#217 c6d): update it" : "defineAuth({ ... })'s object form and an @freecorps/ember-auth with ember.shards (#217 c6d)"}; nothing was built`);
+  }
   const authRefresh = auth?.kind === "local" && loaded ? await refreshDeployOptions(loaded.authConfig) : undefined;
   const authRefreshMissing = auth?.kind !== "local" || authRefresh !== undefined ? undefined : loaded ? "auth-package" : "not-evaluated";
   const authRefreshNotes = auth?.kind === "local" && loaded ? await refreshNotes(loaded.authConfig) : [];
@@ -750,7 +762,19 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     directoryProtocol: runtimeDirectoryProtocol(project.dir),
     replicasLayout: runtimeReplicasLayout(project.dir),
     metafile: result.metafile,
+    ...(local?.settings?.shards ? { authShards: { n: local.settings.shards, ...(local.settings.locationHint ? { locationHint: local.settings.locationHint } : {}) } } : {}),
   };
+}
+
+/** The `ember.shards` an evaluated auth.config.ts asks for (the function form called with no env, as codegen does). */
+function shardsAsked(cfg: unknown): number {
+  try {
+    const c = typeof cfg === "object" && cfg !== null && "factory" in cfg ? (cfg as { factory: (env: object) => unknown }).factory({}) : cfg;
+    const n = (c as { ember?: { shards?: unknown } } | null)?.ember?.shards;
+    return typeof n === "number" ? n : 1;
+  } catch {
+    return 1;
+  }
 }
 
 /** `authRefreshNotes` of an evaluated ember/auth.config.ts; none from an auth package without it. */

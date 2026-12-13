@@ -38,7 +38,8 @@ import { importConvexDeltas } from "./import-convex-delta.ts";
 import { exportEmber, importEmber } from "./export.ts";
 import { keysStatus, keysStatusExitCode, rotateKeys, type RotateKind } from "./keys.ts";
 import { formatSkip, skipAuthEvents, skipExitCode } from "./auth-events.ts";
-import { authShardsExitCode, authShardsStatus, formatAuthShards } from "./auth-shards.ts";
+import { authShardsExitCode, authShardsStatus, formatAuthShards, restorePlaceKey } from "./auth-shards.ts";
+import { PLACE_KEY_SECRET } from "./deploy/auth-shards.ts";
 import { filesOrphans, parseDuration } from "./files.ts";
 import { destroy } from "./destroy.ts";
 import { catalogShards, formatShardReport, inspectShard } from "./shards.ts";
@@ -91,7 +92,7 @@ Commands:
   deploy [--env prod] [--gradual N] [--dry-run] [--message text]
          [--wait [--shard kind:key ...] [--wait-timeout s] [--url URL]] [--admin-token T]
          [--dashboard | --no-dashboard] [--allow-schema-rollback] [--allow-missing-env]
-         [--allow-e2ee-migration] [--allow-e2ee-downgrade]
+         [--allow-e2ee-migration] [--allow-e2ee-downgrade] [--place-key-out file]
                                           Deploy ember-<project>-<env> through the Cloudflare API. --wait polls
                                           global:main (+ --shard) until migrated; fails on a refused migration.
                                           Stops before uploading when the app schema is one this env already left
@@ -183,6 +184,9 @@ Commands:
                                           queues, rates, AUTH_BUSY count; --inbox: profile sync's stuck users over the
                                           app shards (wakes each one). Exits 1 on a partial answer (a shard or app
                                           shard missing or without an inbox, a sum that did not ask every app shard)
+  auth shards restore-place-key --env name  Set EMBER_AUTH_PLACE_KEY again (read from stdin, or a hidden prompt), only
+                                          when its fingerprint matches Auth shard 0's boot record; else nothing is
+                                          written. The first deploy at ember.shards > 1 generated it (--place-key-out)
   replicas migrate --env name [--yes] [--resume | --abort | --unlock | --dry-run]
                                           Move the environment's .replicated() tables from push to the pull layout
                                           (R2 bucket ember-<project>-<env>-replicas): a PITR bookmark of global:main,
@@ -722,6 +726,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           "allow-e2ee-downgrade": { type: "boolean" },
           preview: { type: "string" },
           destroy: { type: "boolean" },
+          "place-key-out": { type: "string" },
         },
       });
       const allowSchemaRollback = !!values["allow-schema-rollback"];
@@ -806,6 +811,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           ...(dashboardAdminToken ? { dashboardAdminToken } : {}),
           ...(values.env ? { env: values.env } : {}),
           ...(gradual !== undefined ? { gradual } : {}),
+          ...(values["place-key-out"] !== undefined ? { placeKeyOut: values["place-key-out"] } : {}),
           ...(values.message ? { message: values.message } : {}),
           ...(values["admin-token"] ? { adminToken: values["admin-token"] } : {}),
           ...(values.registry ? { registryName: values.registry } : {}),
@@ -958,7 +964,26 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     }
     case "auth": {
       const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { kind: { type: "string" }, "app-shard": { type: "string" }, force: { type: "boolean" }, inbox: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" } } });
-      const usage = "usage: ember auth events skip <userId> --kind profile [--app-shard S] [--force] [--env name | --url URL] [--json] | ember auth shards status [--inbox] [--env name | --url URL] [--json]";
+      const usage = "usage: ember auth events skip <userId> --kind profile [--app-shard S] [--force] [--env name | --url URL] [--json] | ember auth shards status [--inbox] [--env name | --url URL] [--json] | ember auth shards restore-place-key --env name";
+      if (positionals[0] === "shards" && positionals[1] === "restore-place-key") {
+        if (positionals.length !== 2 || !values.env || values.kind || values["app-shard"] || values.force || values.inbox || values.json) throw new Error(usage);
+        const project = loadProject();
+        const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+        if (!adminToken) throw new Error("ember auth shards restore-place-key reads Auth shard 0's boot record through the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+        const env = resolveEnv(project, values.env).name;
+        const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env });
+        const worker = workerName(project.config.project, env);
+        const client = accountClient(project, undefined, env);
+        const { placeKeyFingerprint } = await import("@freecorps/ember-auth");
+        await restorePlaceKey({
+          status: () => authShardsStatus({ url, adminToken, headers: { "x-ember-env": env } }),
+          key: await readSecretValue(PLACE_KEY_SECRET),
+          fingerprint: placeKeyFingerprint,
+          put: (key) => client.call("PUT", `/workers/scripts/${worker}/secrets`, { name: PLACE_KEY_SECRET, text: key, type: "secret_text" }).then(() => undefined),
+        });
+        console.log(`${PLACE_KEY_SECRET} set again on ${worker}: its fingerprint matches Auth shard 0's boot record (the Auth shards restart with it)`);
+        return 0;
+      }
       if (positionals[0] === "shards") {
         if (positionals.length !== 2 || positionals[1] !== "status" || values.kind || values["app-shard"] || values.force) throw new Error(usage);
         const project = loadProject();
