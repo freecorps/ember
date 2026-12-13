@@ -477,17 +477,18 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       await storage.setAlarm(now);
     },
     wrap<C extends abstract new (...args: any[]) => object>(Auth: C): C {
+      const stoppedWhy = (o: object): string | null => (o as { [AUTH_STOPPED]?: () => string | null })[AUTH_STOPPED]?.() ?? null;
       type Base = { ctx: DurableObjectState; env: Record<string, unknown> };
       abstract class WithOutbox extends (Auth as unknown as abstract new (...args: any[]) => Base) {
-        // #217 c6d: on an Auth shard that serves nothing (`AuthShardsChanged`), this wrap's own calls are refused too and
-        // its alarm does nothing; the status answers the Auth class's line.
+        // #217 c6d: on an Auth shard that serves nothing (`AuthShardsChanged`), this wrap's own calls are refused too, its
+        // alarm does nothing, and its constructor writes nothing (no DDL, no alarm); the status answers the Auth class's line.
         static {
           const proto = WithOutbox.prototype as unknown as Record<string, (...a: unknown[]) => unknown>;
           for (const m of Object.getOwnPropertyNames(WithOutbox.prototype)) {
             const f = Object.getOwnPropertyDescriptor(WithOutbox.prototype, m)?.value as unknown;
             if (typeof f !== "function" || m === "constructor" || m === "authStatus") continue;
             proto[m] = function (this: WithOutbox, ...a: unknown[]) {
-              const why = (this as { [AUTH_STOPPED]?: () => string | null })[AUTH_STOPPED]?.() ?? null;
+              const why = stoppedWhy(this);
               if (why === null) return (f as (...a: unknown[]) => unknown).apply(this, a);
               return m === "alarm" ? Promise.resolve() : Promise.reject(Object.assign(new Error(`AuthShardsChanged: ${why}`), { name: "AuthShardsChanged" }));
             };
@@ -499,6 +500,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           // After a crash the journal may hold changes whose hook never ran: make sure an alarm will look at them.
           const storage = this.ctx.storage;
           void this.ctx.blockConcurrencyWhile(async () => {
+            // The Auth class's boot ran first (its constructor's, queued before this one): a refused shard writes nothing.
+            if (stoppedWhy(this) !== null) return;
             try {
               // Profile sync on: the outbox table exists before the first hook (which then runs no DDL). A wrong `fn`
               // (not a mutation) is reported by the hook as before.
