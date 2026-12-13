@@ -1675,13 +1675,14 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
       const q = url.searchParams;
       // At N Auth shards (#217 c6b, §9, level 37) the cursor is the answer's opaque `next` and `shard` picks one shard
       // (the auth package checks it against N); `partial` (D-105): the answer names the shards missing, never fails whole.
-      const [c, shard, lim] = [q.get("cursor") ?? "", q.get("shard"), Math.floor(Number(q.get("limit") ?? 50))];
+      const [c, shard] = [q.get("cursor") ?? "", q.get("shard")];
       if (shard !== null && !/^\d{1,2}$/.test(shard)) return deps.error(400, "bad_request", "shard is an Auth shard's number (0 to N - 1)");
       try {
         const r = await admin.users(deps.env, {
           ...(q.get("q") ? { q: q.get("q")! } : {}),
           cursor: /^\d*$/.test(c) ? Number(c) || 0 : c,
-          limit: Number.isFinite(lim) && lim >= 1 ? Math.min(lim, 200) : 50,
+          // As before (N = 1's page, re-check B BL-1): the auth package keeps it within 1 to 200.
+          limit: Number(q.get("limit") ?? 50) || 50,
           ...(shard === null ? {} : { shard: Number(shard) }),
           partial: true,
         });

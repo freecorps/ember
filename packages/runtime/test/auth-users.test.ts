@@ -2,7 +2,8 @@
 // opaque cursor and `shard` to the hook as given, answers its page with `shards` and `missingShards`, and maps the
 // hook's refusals: a cursor or shard it did not answer is 400, no answer (an empty page with a shard missing) 503. At
 // N = 1 the numeric cursor reaches the hook as a number and the answer is the one Auth DO's, as before. The endpoint
-// asks with `partial` (D-105), keeps `limit` within 1 to 200 and refuses a `shard` that is no shard number (level 37).
+// asks with `partial` (D-105), passes `limit` as before (the auth package bounds it) and refuses a `shard` that is no
+// shard number (level 37).
 import { describe, expect, it } from "vitest";
 import { handleAdminApi, type AdminDeps } from "../src/admin-api.ts";
 import { config } from "./worker.ts";
@@ -51,10 +52,10 @@ describe("GET /api/_ember/auth/users at N Auth shards (#217 c6b)", () => {
     expect(await get("", async () => Promise.reject(new Error("boom")))).toMatchObject({ status: 500, body: { ok: false, error: { code: "AuthError", message: "boom" } } });
   });
 
-  it("`limit` is kept within 1 to 200 (50 when absent or not a number), whatever the hook does (Mira 4905015909)", async () => {
+  it("`limit` reaches the hook as before this PR (N = 1's page: `listUsers` bounds it, re-check B BL-1)", async () => {
     const limits: unknown[] = [];
-    for (const l of ["100000", "201", "200", "7", "7.9", "1", "0", "-5", "abc", "Infinity"]) limits.push((await get(`?limit=${l}`, async () => ({ users: [], total: 0, next: null }))).asked[0]!.limit);
-    expect(limits).toEqual([200, 200, 200, 7, 7, 1, 50, 50, 50, 50]);
+    for (const l of ["100000", "201", "200", "7", "7.9", "1", "0", "-5", "abc", "Infinity", "-Infinity", "0.5"]) limits.push((await get(`?limit=${l}`, async () => ({ users: [], total: 0, next: null }))).asked[0]!.limit);
+    expect(limits).toEqual([100000, 201, 200, 7, 7.9, 1, 50, -5, 50, Infinity, -Infinity, 0.5]);
   });
 
   it("a `shard` that is no shard number is 400 before the hook is asked (Mira 4905015942, review A n2); one past N is the hook's 400", async () => {
