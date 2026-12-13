@@ -230,6 +230,8 @@ describe("key rotation by secret generation", () => {
     olderCalls?: (n: number) => boolean;
     /** auth/status after the rotation: refused for good (`forbidden`) or never answering (`network`). */
     statusFails?: "forbidden" | "network";
+    /** N Auth shards (#217 c6a): the status answers with each shard's lines. */
+    sharded?: boolean;
   }) {
     let names = [...o.names, "EMBER_AUTH_JWKS"];
     const log: string[] = [];
@@ -324,7 +326,7 @@ describe("key rotation by secret generation", () => {
         }
         const wrappedUnder = stale > 0 && rotated ? (stale--, newest() - 1) : newest();
         log.push(`status → ${wrappedUnder}${grantKey() === "unreadable" ? " unreadable" : ""}`);
-        return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder });
+        return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder, ...(o.sharded ? { shards: [{ shard: 0 }, { shard: 1 }] } : {}) });
       }
       return new Response("{}", { status: 404 });
     }) as typeof fetch;
@@ -391,6 +393,13 @@ describe("key rotation by secret generation", () => {
       expect(d.log).toEqual([]);
       expect(d.names()).not.toContain("EMBER_AUTH_SECRET_R3");
     }
+  });
+
+  it("N Auth shards: refused at the preflight until #217 c6c, no secret written and nobody signed out (review A M-1 on #415)", async () => {
+    const d = deployment({ names: R123, sharded: true });
+    await expect(d.rotate()).rejects.toThrow("keys rotate --auth-secret: key rotation across Auth shards lands with #217 c6c; nothing was changed (`ember auth shards status` reports each shard's key material)");
+    expect(d.log).toEqual(["status → 2"]);
+    expect(d.names()).not.toContain("EMBER_AUTH_SECRET_R3");
   });
 
   it("an unreadable grant key: refused before any change; and if it turns unreadable, nothing is confirmed or deleted", async () => {

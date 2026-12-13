@@ -1,6 +1,6 @@
-// `ember auth shards status [--json]` (#217 c6a, docs/design/auth-sharding.md §9): the capability it needs (level 36)
-// asked first, an N = 1 environment refused, a URL that would send the admin token in clear refused before any request
-// (gotcha 3), the table, and exit status 1 when a shard or app shard did not answer.
+// `ember auth shards status [--inbox] [--json]` (#217 c6a, docs/design/auth-sharding.md §9): the capability it needs
+// (level 36) asked first, an N = 1 environment refused, a URL that would send the admin token in clear refused before
+// any request (gotcha 3), the inbox sum only with --inbox, the table, and exit status 1 on a partial answer.
 import { describe, expect, it } from "vitest";
 import { authShardsExitCode, authShardsStatus, formatAuthShards, type AuthShardLine, type AuthShardsStatus } from "../src/auth-shards.ts";
 
@@ -8,8 +8,9 @@ function worker(answers: Record<string, unknown>, url = "https://app.example.tes
   const seen: string[] = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     expect((init?.headers as Record<string, string>).authorization).toBe("Bearer adm");
-    const path = new URL(String(input)).pathname;
-    seen.push(path);
+    const u = new URL(String(input));
+    const path = u.pathname;
+    seen.push(path + u.search);
     return Response.json(answers[path] ?? { ok: false, error: { code: "not_found", message: path } }, { status: path in answers ? 200 : 404 });
   }) as typeof fetch;
   return { seen, target: { url, adminToken: "adm", fetch: fetchImpl } };
@@ -40,6 +41,9 @@ describe("ember auth shards status", () => {
     expect(await authShardsStatus(w.target)).toEqual({ ok: true, ...status });
     expect(w.seen).toEqual(["/api/_ember/capabilities", "/api/_ember/auth/status"]);
     expect(authShardsExitCode(status)).toBe(0);
+    // The inbox sum wakes app shards: asked for only with --inbox.
+    await authShardsStatus(w.target, { inbox: true });
+    expect(w.seen.slice(2)).toEqual(["/api/_ember/capabilities", "/api/_ember/auth/status?inbox=1"]);
   });
 
   it("refuses an older runtime and an environment at N = 1, and sends no token to a URL in clear", async () => {
@@ -75,5 +79,15 @@ describe("ember auth shards status", () => {
     ]);
     expect(authShardsExitCode(status)).toBe(1);
     expect(authShardsExitCode({ ...status, missingShards: [], authInbox: { ...status.authInbox!, missingTargets: [] } })).toBe(0);
+  });
+
+  it("a sum that did not ask every app shard, or met one without an inbox, is partial: said so, and exit 1 (review A m-1)", () => {
+    const base: AuthShardsStatus = { grantKey: "ok", wrappedUnder: 1, shards: [line(0)], authInbox: { stuck: 0, stuckProfileSync: [], targets: 1000 } };
+    const budget: AuthShardsStatus = { ...base, authInbox: { ...base.authInbox!, truncated: true, notAsked: 13 } };
+    expect(formatAuthShards(budget).split("\n").at(-1)).toBe("profile sync: 0 stuck user(s) over 1000 app shard(s) (PARTIAL: not every app shard was asked: 13 not asked within the invocation's Durable Object call budget)");
+    expect(formatAuthShards({ ...base, authInbox: { ...base.authInbox!, truncated: true } }).split("\n").at(-1)).toContain("(PARTIAL: not every app shard was asked: an Auth shard listed only its first 100, or did not answer)");
+    const idle: AuthShardsStatus = { ...base, authInbox: { ...base.authInbox!, notSyncing: ["org:z"] } };
+    expect(formatAuthShards(idle).split("\n").at(-1)).toBe("NOT SYNCING app shard org:z: it answered without profile sync's inbox (its stuck users are not counted)");
+    expect([base, budget, idle].map(authShardsExitCode)).toEqual([0, 1, 1]);
   });
 });

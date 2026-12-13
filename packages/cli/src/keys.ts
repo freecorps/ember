@@ -119,6 +119,8 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   if (kinds.has("auth-secret")) {
     const st = await readAuthStatus(f, o.url, o.adminToken);
     if (!st.ok) throw new Error(`keys rotate --auth-secret: ${st.message}; nothing was changed`);
+    // N Auth shards (#217 c6a, review A M-1 on #415): the status answers, but the rotation would sign everyone out, then be refused.
+    if (st.sharded) throw new Error("keys rotate --auth-secret: key rotation across Auth shards lands with #217 c6c; nothing was changed (`ember auth shards status` reports each shard's key material)");
     if (st.status.grantKey === "unreadable") {
       throw new Error(
         "keys rotate --auth-secret: the Auth DO's grant key is unreadable (a secret generation was deleted or overwritten by hand), so no rotation can be confirmed; " +
@@ -558,14 +560,14 @@ async function readAuthStatus(
   f: typeof fetch,
   url: string,
   adminToken: string,
-): Promise<{ ok: true; status: AuthKeyStatus } | { ok: false; message: string; permanent: boolean; network?: true }> {
+): Promise<{ ok: true; status: AuthKeyStatus; sharded: boolean } | { ok: false; message: string; permanent: boolean; network?: true }> {
   let r: Response;
   try {
     r = await f(apiUrl(url, "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${adminToken}` } });
   } catch (e) {
     return { ok: false, message: `GET /api/_ember/auth/status failed: ${(e as Error).message}`, permanent: false, network: true };
   }
-  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; error?: { code: string; message: string } };
+  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; shards?: unknown; error?: { code: string; message: string } };
   if (!r.ok || !body.ok) {
     if (r.status === 404 && body.error?.code === "not_found") return { ok: false, message: "this runtime has no auth/status endpoint (an older @freecorps/ember-runtime): update it and redeploy", permanent: true };
     if (r.status === 501) return { ok: false, message: "this @freecorps/ember-auth does not report its key status: update it and redeploy", permanent: true };
@@ -576,7 +578,7 @@ async function readAuthStatus(
   const grantKey = body.grantKey === "ok" || body.grantKey === "unreadable" || body.grantKey === "absent" ? body.grantKey : null;
   const wrappedUnder = typeof body.wrappedUnder === "number" ? body.wrappedUnder : body.wrappedUnder === null ? null : undefined;
   if (!grantKey || wrappedUnder === undefined) return { ok: false, message: "unexpected answer from GET /api/_ember/auth/status", permanent: true };
-  return { ok: true, status: { grantKey, wrappedUnder } };
+  return { ok: true, status: { grantKey, wrappedUnder }, sharded: Array.isArray(body.shards) };
 }
 
 /** The Auth DO's key material (`AuthKeyStatus` of `@freecorps/ember-auth`). */

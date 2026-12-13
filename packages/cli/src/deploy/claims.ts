@@ -55,6 +55,9 @@ type Status = {
   beyondSupportedScale?: unknown;
   /** #217 Q12: the Auth DO's effective `/get-session` state (an older one reports none). */
   getSession?: { on?: unknown; why?: unknown };
+  /** N Auth shards (#217 c6a): each shard's line, and the ones that did not answer (then no tier-wide sums). */
+  shards?: Array<{ shard?: unknown; claimsVersion?: { cv?: unknown } }>;
+  missingShards?: Array<{ shard?: unknown }>;
 };
 
 /** The lines `ember deploy` prints: a claimsRollout too short for the live sessions, a third bump, D-b22's scale. */
@@ -69,6 +72,15 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
     return [`warning: auth claimsVersion not checked (GET /api/_ember/auth/status failed: ${(e as Error).message})`];
   }
   const out: string[] = [];
+  // N Auth shards (review A m-3 on #415): the record is the lowest answering shard's; say what these lines did not see.
+  const missing = Array.isArray(body.missingShards) ? body.missingShards.map((m) => String(m.shard)) : [];
+  if (missing.length) {
+    out.push(`warning: auth claimsVersion checked on ${body.shards?.length ?? 0} of ${(body.shards?.length ?? 0) + missing.length} Auth shards (${missing.map((k) => `shard ${k}`).join(", ")} did not answer): their claims version, rollout, live sessions and scale are not in these lines`);
+  }
+  const cvs = (Array.isArray(body.shards) ? body.shards : []).flatMap((l) => (typeof l.claimsVersion?.cv === "string" ? [{ shard: String(l.shard), cv: l.claimsVersion.cv }] : []));
+  if (new Set(cvs.map((c) => c.cv)).size > 1) {
+    out.push(`warning: Auth shards report different claims versions (${cvs.map((c) => `shard ${c.shard}: ${c.cv}`).join("; ")}): a boot in progress or a shard on another build; compared against the lowest answering shard's`);
+  }
   const cv = body.claimsVersion?.cv;
   // Q12 asked for, but the deployed Auth DO's boot turns it off (Better Auth's resolved options, a plugin's `init`,
   // which the build cannot see): the DO records its claims version without the `~b` suffix on every boot, so that is
