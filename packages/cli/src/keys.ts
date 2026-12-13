@@ -586,15 +586,19 @@ const IN_CODE = "the Worker trusts the JWKS set in the app's code (emberAuth's `
  * Whether the Worker serves `fp` (B-1 on #419): `auth/status`'s `staticJwks` (the serving isolate's static set) equal to
  * it on `SETTLE_RUN` reads in a row, within `SETTLE_READS` reads 1.5 s apart. An isolate of the version before the write
  * still answers with the old set, which a later emergency's static lines would be built from. `settings`: the set the
- * Worker serves is the app's own `jwks`, which no write of the secret changes (C-2).
+ * Worker serves is the app's own `jwks`, which no write of the secret changes (C-2), on `SETTLE_RUN` reads in a row too
+ * (D-1 on #419: one such read may come from an isolate of a version that set it); any other mix keeps waiting.
  */
 async function servedAt(o: RotateOptions, f: typeof fetch, sleep: (ms: number) => Promise<void>, fp: string): Promise<"served" | "timeout" | "settings"> {
   let run = 0;
+  let inCode = 0;
   for (let i = 0; i < SETTLE_READS; i++) {
     if (i > 0) await sleep(1500);
     const st = await readAuthStatus(f, o.url, o.adminToken);
-    if (st.ok && st.staticSource === "settings") return "settings";
-    run = st.ok && st.staticJwks === fp ? run + 1 : 0;
+    const settings = st.ok && st.staticSource === "settings";
+    inCode = settings ? inCode + 1 : 0;
+    if (inCode === SETTLE_RUN) return "settings";
+    run = !settings && st.ok && st.staticJwks === fp ? run + 1 : 0;
     if (run === SETTLE_RUN) return "served";
   }
   return "timeout";
@@ -739,7 +743,9 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, sleep
   const sharded = Array.isArray(set.shards);
   if (sharded) {
     const st = await readAuthStatus(f, o.url, o.adminToken);
-    if (st.ok && st.staticSource === "settings") throw new Error(`keys rotate --emergency --resume: ${IN_CODE}; nothing was changed`);
+    // A failed read is no evidence of the source (D-2 on #419): nothing is written.
+    if (!st.ok) throw new Error(`keys rotate --emergency --resume: auth/status could not be read (${st.message}), so what the Worker trusts is unknown; nothing was changed: run it again once \`ember auth shards status\` answers`);
+    if (st.staticSource === "settings") throw new Error(`keys rotate --emergency --resume: ${IN_CODE}; nothing was changed`);
   }
   // The last write's wait (C-1 on #419): at N Auth shards the run is done only once the Worker serves what it wrote.
   let seen = "unsharded" as Awaited<ReturnType<typeof writeJwks>>;
