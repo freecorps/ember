@@ -24,7 +24,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 36;
+export const ADMIN_API_LEVEL = 37;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -198,6 +198,10 @@ export const ADMIN_FEATURES = [
   // answer: `wrappedUnder` is then null), and `authInbox` summed over the app shards profile sync sends to, each asked
   // once, bounded and failing alone (`missingTargets`) (auth-sharding.md §9, §15 row 13). Answered as before at N = 1
   "auth/status-shards",
+  // level 37 (#217 c6b): `GET auth/users` at N Auth shards takes the answer's opaque `cursor` and `shard` (one Auth
+  // shard), and answers `shards`, `missingShards` (a shard that did not answer: its users come on a later page) and no
+  // `total` while one is missing (auth-sharding.md §9, §15 row 14). Answered as before at N = 1
+  "auth/users-cursor",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -1669,10 +1673,18 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
     if (p === "/api/_ember/auth/users") {
       if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
       const q = url.searchParams;
-      // At N Auth shards (#217 c6b, §9) the cursor is the answer's opaque `next` and `shard` picks one shard.
-      const [c, shard] = [q.get("cursor") ?? "", q.get("shard")];
+      // At N Auth shards (#217 c6b, §9, level 37) the cursor is the answer's opaque `next` and `shard` picks one shard
+      // (the auth package checks it against N); `partial` (D-105): the answer names the shards missing, never fails whole.
+      const [c, shard, lim] = [q.get("cursor") ?? "", q.get("shard"), Math.floor(Number(q.get("limit") ?? 50))];
+      if (shard !== null && !/^\d{1,2}$/.test(shard)) return deps.error(400, "bad_request", "shard is an Auth shard's number (0 to N - 1)");
       try {
-        const r = await admin.users(deps.env, { ...(q.get("q") ? { q: q.get("q")! } : {}), cursor: /^\d*$/.test(c) ? Number(c) || 0 : c, limit: Number(q.get("limit") ?? 50) || 50, ...(shard === null ? {} : { shard: Number(shard) }) });
+        const r = await admin.users(deps.env, {
+          ...(q.get("q") ? { q: q.get("q")! } : {}),
+          cursor: /^\d*$/.test(c) ? Number(c) || 0 : c,
+          limit: Number.isFinite(lim) && lim >= 1 ? Math.min(lim, 200) : 50,
+          ...(shard === null ? {} : { shard: Number(shard) }),
+          partial: true,
+        });
         return deps.json({ ok: true, ...r });
       } catch (e) {
         const code = (e as { code?: string }).code;

@@ -153,10 +153,13 @@ export interface EmberAuthHook {
    * nor session tokens.
    */
   admin?: {
-    /** At N Auth shards (#217 c6b, §9): `cursor` the opaque `next`, `shard` one shard; `total` only when every shard answered. */
+    /**
+     * At N Auth shards (#217 c6b, §9) with `partial` (D-105, what the runtime sends): `cursor` the opaque `next`, `shard`
+     * one shard; `total` only when every shard answered. An `@freecorps/ember-auth` before it ignores `partial`.
+     */
     users(
       env: EmberEnv,
-      q?: { q?: string; cursor?: number | string; limit?: number; shard?: number },
+      q?: { q?: string; cursor?: number | string; limit?: number; shard?: number; partial?: boolean },
     ): Promise<{ users: unknown[]; total?: number; next: number | string | null; shards?: number; missingShards?: Array<{ shard: number; error: string }> }>;
     sessions(env: EmberEnv, userId: string): Promise<unknown[]>;
     /**
