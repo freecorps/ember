@@ -723,6 +723,15 @@ export const optionAuth = emberAuth(optionConfig, { project: "acme", binding: "A
 export const optionLazy = emberAuthLazy(async () => ({ default: optionConfig }), { project: "acme", binding: "AUTH_OPTION", static: authStaticSettings(optionConfig)! });
 export const OptionAuth = optionAuth.Auth;
 
+/**
+ * B-1 on #420: a build at `ember.shards: 4` deployed without `ember deploy` (an older CLI, wrangler) over an environment
+ * at 2: the Worker's `EMBER_AUTH_SHARDS` is `skewRecord.value` (the old record, or none), on `AUTH_SKEW`.
+ */
+export const skewRecord: { value: string | undefined } = { value: "2@weur" };
+const skewEnv = new Proxy(env as unknown as Record<string, unknown>, { get: (t, p) => (p === "EMBER_AUTH_SHARDS" ? skewRecord.value : Reflect.get(t, p)) });
+export const skewAuth = emberAuth(defineAuth({ emailAndPassword: { enabled: true }, ember: { shards: 4, locationHint: "weur" } }), { project: "acme", binding: "AUTH_SKEW", env: skewEnv as never });
+export const SkewAuth = skewAuth.Auth;
+
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */
 export const pwUserEvents: { event: string; user: Record<string, unknown> }[] = [];
 

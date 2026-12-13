@@ -4,7 +4,7 @@
  * delivers a batch and asks for the alarm now; the directory has nothing due before its next audit (24 h). Before
  * the fix it read any alarm at or before now as the running one and moved it to its own next time.
  */
-import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { expect, it, vi } from "vitest";
 import { importPlaceKey, place, shardOf, taggedRandom } from "../../src/routing.ts";
 import { uncountedAuthStub } from "../../src/stub.ts";
@@ -141,5 +141,46 @@ it("a user change while the directory's alarm awaits keeps its re-arm, when the 
   } finally {
     release();
     delete (globalThis as unknown as Record<symbol, unknown>)[HOOK_ALARM_GATE];
+  }
+});
+
+/**
+ * #217 c6d, m-4 on #420: on an Auth shard that serves nothing (`AuthShardsChanged`: here, a boot record from another N),
+ * the runtime's `authOutbox` wrap refuses its own calls and its alarm runs nothing; the status answers why. Nothing in
+ * the shard's storage changes.
+ */
+it("a shard that serves nothing: the outbox wrap's calls are refused, its alarm runs nothing, its status says why", async () => {
+  const ns = env.AUTH_SHARDS_OUTBOX;
+  const stub = ns.get(ns.idFromName("auth:1"));
+  await (stub as unknown as AuthRpc).authStatus();
+  const meta = (r: string) => runInDurableObject(stub, (_i, state) => void state.storage.sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('shards', ?)`, r));
+  const own = await runInDurableObject(stub, (_i, state) => String(state.storage.sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'shards'`).one().value));
+  const contents = () =>
+    runInDurableObject(stub, (_i, state) => {
+      const sql = state.storage.sql;
+      const tables = sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'sqlite_%' ORDER BY name`).toArray().map((r) => String(r.name));
+      return Object.fromEntries(tables.map((t) => [t, sql.exec(`SELECT * FROM "${t.replaceAll('"', '""')}"`).toArray()]));
+    });
+  await meta(JSON.stringify({ ...JSON.parse(own), n: 4 }));
+  await evictDurableObject(stub);
+  try {
+    const before = await contents();
+    const why = "this Auth DO first booted as shard 1 of 4, and is now shard 1 of 2 (ember.shards cannot change on an environment; see #332)";
+    const wrapped = stub as unknown as { outbox(): Promise<unknown>; replicaStatus(): Promise<unknown>; appSyncRow(id: string): Promise<unknown>; appSyncTargets(id: string): Promise<unknown>; authStatus(): Promise<{ shardsChanged?: string }> };
+    for (const call of [() => wrapped.outbox(), () => wrapped.replicaStatus(), () => wrapped.appSyncRow("u"), () => wrapped.appSyncTargets("u")]) {
+      let error: Error | null = null;
+      try {
+        await call();
+      } catch (e) {
+        error = e as Error;
+      }
+      expect(error?.message).toBe(`AuthShardsChanged: ${why}`);
+    }
+    await runInDurableObject(stub, (instance) => (instance as unknown as { alarm(): Promise<void> }).alarm());
+    expect((await wrapped.authStatus()).shardsChanged).toBe(why);
+    expect(await contents()).toEqual(before);
+  } finally {
+    await meta(own);
+    await evictDurableObject(stub);
   }
 });

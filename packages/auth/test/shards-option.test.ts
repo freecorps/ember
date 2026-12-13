@@ -4,9 +4,11 @@
  *
  * - both entry points route and tag ids; each shard records `{ n, k, fp }` at its first boot, and the status reports
  *   the fingerprint, never the key;
- * - a shard that boots with another N serves nothing (`AuthShardsChanged`), its status included; one that boots with
- *   another key serves nothing but its status, which says why;
- * - the lazy entry refuses to load a config that resolves to another N than the build embedded;
+ * - a shard that boots with another N or another key serves nothing (`AuthShardsChanged`) but its status, which says
+ *   why (the tier lists it missing, with its record's N and fingerprint), and writes nothing;
+ * - a build at another N in a Worker whose `EMBER_AUTH_SHARDS` is not the build's (deployed without `ember deploy`)
+ *   serves nothing on any shard (B-1 on #420);
+ * - the lazy entry refuses to load a config that resolves to another N or hint than the build embedded;
  * - N = 1 writes no record.
  *
  * Isolated (vitest.config.ts `ISOLATED_AUTH`): two Auth shards, and each test evicts one.
@@ -22,7 +24,7 @@ import type { ShardsBootRecord } from "../src/shards/boot.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { ORIGIN, rnd } from "./helpers.ts";
-import { auth, optionAuth, optionConfig, optionLazy } from "./worker.ts";
+import { auth, optionAuth, optionConfig, optionLazy, skewAuth, skewRecord } from "./worker.ts";
 
 const bindings = env as unknown as Record<string, unknown>;
 const e = env as never;
@@ -37,6 +39,14 @@ async function rewrite(k: number, r: ShardsBootRecord) {
 }
 const signUp = (a: typeof optionAuth | typeof optionLazy) =>
   a.fetch(new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN }, body: JSON.stringify({ email: `${rnd()}@option.test`, password: "password-123456", name: "O" }) }), e);
+
+/** Every table's rows (the `_cf_` ones aside): what a refused shard must leave as it was. */
+const contents = (s: Stub) =>
+  runInDurableObject(s, (_i, state) => {
+    const sql = state.storage.sql;
+    const tables = sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'sqlite_%' ORDER BY name`).toArray().map((r) => String(r.name));
+    return Object.fromEntries(tables.map((t) => [t, sql.exec(`SELECT * FROM "${t.replaceAll('"', '""')}"`).toArray()]));
+  });
 
 /** The error an RPC rejects with (null: it answered), read in one `try` (an RPC promise is not handed to `expect`). */
 async function refusal(call: () => Promise<unknown>): Promise<Error | null> {
@@ -69,16 +79,21 @@ describe("ember.shards: 2, the public option (§2.1, §11.1)", () => {
     expect(JSON.stringify(s)).not.toContain(KEY);
   });
 
-  it("a shard that boots with another N serves nothing (AuthShardsChanged), its status included", async () => {
+  it("a shard that boots with another N serves nothing (AuthShardsChanged) but its status, which names why; it writes nothing, its alarm included", async () => {
     await optionAuth.status(e);
     const fp = await placeKeyFingerprint(KEY);
     await rewrite(1, { n: 4, k: 1, fp });
     restore.push(() => rewrite(1, { n: 2, k: 1, fp }));
-    expect((await refusal(() => stub(1).lookupSession({ token: "x".repeat(33) })))?.message).toBe("AuthShardsChanged: this Auth DO first booted as shard 1 of 4, and is now shard 1 of 2 (ember.shards cannot change on an environment; see #332)");
-    expect((await refusal(() => stub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "1" } }))))?.message).toMatch(/^AuthShardsChanged: /);
+    const before = await contents(stub(1));
+    const why = "this Auth DO first booted as shard 1 of 4, and is now shard 1 of 2 (ember.shards cannot change on an environment; see #332)";
+    expect((await refusal(() => stub(1).lookupSession({ token: "x".repeat(33) })))?.message).toBe(`AuthShardsChanged: ${why}`);
+    expect((await refusal(() => stub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "1" } }))))?.message).toBe(`AuthShardsChanged: ${why}`);
+    // m-4 on #420: the alarm resolves without running anything.
+    await runInDurableObject(stub(1), (instance) => (instance as unknown as { alarm(): Promise<void> }).alarm());
     const s = (await optionAuth.status(e)) as ShardedAuthStatus;
-    expect(s.missingShards).toEqual([{ shard: 1, error: expect.stringContaining("AuthShardsChanged") }]);
+    expect(s.missingShards).toEqual([{ shard: 1, error: `AuthShardsChanged: ${why}`, bootShards: 4, placeKeyFp: fp }]);
     expect(s.shards.map((l) => l.shard)).toEqual([0]);
+    expect(await contents(stub(1))).toEqual(before);
   });
 
   it("a shard that boots with another place key serves nothing but its status, which says why; no answer names a key", async () => {
@@ -90,7 +105,8 @@ describe("ember.shards: 2, the public option (§2.1, §11.1)", () => {
     const refused = await refusal(() => stub(0).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "0" } })));
     expect(refused?.message).toBe("AuthShardsChanged: EMBER_AUTH_PLACE_KEY is not the key this Auth shard first booted with (`ember auth shards restore-place-key` sets that one again)");
     const s = (await optionAuth.status(e)) as ShardedAuthStatus;
-    expect(s.shards.find((l) => l.shard === 0)).toMatchObject({ placeKeyFp: fp, shardsChanged: "EMBER_AUTH_PLACE_KEY is not the key this Auth shard first booted with (`ember auth shards restore-place-key` sets that one again)" });
+    expect(s.missingShards).toEqual([{ shard: 0, error: "AuthShardsChanged: EMBER_AUTH_PLACE_KEY is not the key this Auth shard first booted with (`ember auth shards restore-place-key` sets that one again)", bootShards: 2, placeKeyFp: fp }]);
+    expect(s.shards.map((l) => l.shard)).toEqual([1]);
     for (const text of [refused?.message, refused?.stack, JSON.stringify(s)]) expect(text).not.toContain(KEY);
   });
 
@@ -98,10 +114,44 @@ describe("ember.shards: 2, the public option (§2.1, §11.1)", () => {
     const built = authStaticSettings(optionConfig)!;
     const other = emberAuthLazy(async () => ({ default: optionConfig }), { project: "acme", binding: "AUTH_OPTION", static: { ...built, shards: 4 } });
     await expect(other.load()).rejects.toThrow("auth: ember.shards resolved to 2 (weur) at runtime, but the build embedded 4 (weur): set ember.shards in defineAuth({ ... })'s object form, not from the env, and redeploy");
+    // The hint alone (review A n-1, Mira on #420): another hint, or none.
+    const hinted = emberAuthLazy(async () => ({ default: optionConfig }), { project: "acme", binding: "AUTH_OPTION", static: { ...built, locationHint: "apac" } });
+    await expect(hinted.load()).rejects.toThrow("auth: ember.shards resolved to 2 (weur) at runtime, but the build embedded 2 (apac):");
+    const { locationHint: _, ...unhinted } = built;
+    await expect(emberAuthLazy(async () => ({ default: optionConfig }), { project: "acme", binding: "AUTH_OPTION", static: unhinted }).load()).rejects.toThrow("auth: ember.shards resolved to 2 (weur) at runtime, but the build embedded 2:");
     // The function form: the build embeds no static settings (null), so N = 1 there.
     const factory = defineAuth(() => ({ emailAndPassword: { enabled: true }, ember: { shards: 2 } }));
     const fromEnv = emberAuthLazy(async () => ({ default: factory }), { project: "acme", binding: "AUTH_OPTION", static: null as never });
     await expect(fromEnv.load()).rejects.toThrow("auth: ember.shards resolved to 2 at runtime, but the build embedded 1");
+  });
+
+  it("B-1 on #420: a build at ember.shards 4 in a Worker whose EMBER_AUTH_SHARDS is 2 (or none) serves nothing on any shard; the new shards 2 and 3 record nothing", async () => {
+    const skewStub = (k: number) => uncountedAuthStub<Stub>(bindings, "AUTH_SKEW", "auth", { shard: k, locationHint: "weur" });
+    // Shards 0 and 1 as an environment at 2 left them.
+    const fp = await placeKeyFingerprint(KEY);
+    for (const k of [0, 1]) {
+      await runInDurableObject(skewStub(k), (_i, state) => {
+        state.storage.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
+        state.storage.sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('shards', ?)`, JSON.stringify({ n: 2, k, fp }));
+      });
+    }
+    restore.push(async () => void (skewRecord.value = "2@weur"));
+    for (const record of ["2@weur", undefined]) {
+      skewRecord.value = record;
+      // Restarted with the record under test (shards 2 and 3 have not run before the first pass).
+      for (const k of record === "2@weur" ? [0, 1] : [0, 1, 2, 3]) await evictDurableObject(skewStub(k));
+      const why = `this Worker runs ember.shards 4@weur, but its EMBER_AUTH_SHARDS ${record ? `is ${record}` : "is not set"}: deploy it with \`ember deploy\`, which records ember.shards and refuses to change it (see #332)`;
+      // The Worker's routing refuses too: a sign-up is placed by the key, which this Worker may not use.
+      const signUpSkew = () => skewAuth.fetch(new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN }, body: JSON.stringify({ email: `${rnd()}@skew.test`, password: "password-123456", name: "S" }) }), e);
+      expect((await refusal(signUpSkew))?.message).toBe(`AuthShardsChanged: ${why}`);
+      for (const k of [0, 1, 2, 3]) expect((await refusal(() => skewStub(k).lookupSession({ token: "x".repeat(33) })))?.message).toBe(`AuthShardsChanged: ${why}`);
+      // Every shard answers why; none serves (the tier's status has no line, and its grant key is unreadable).
+      const st = (await skewAuth.status(e)) as ShardedAuthStatus;
+      expect(st.shards).toEqual([]);
+      expect(st.grantKey).toBe("unreadable");
+      expect(st.missingShards).toEqual([0, 1, 2, 3].map((k) => ({ shard: k, error: `AuthShardsChanged: ${why}`, ...(k < 2 ? { bootShards: 2, placeKeyFp: fp } : {}) })));
+      for (const k of [2, 3]) expect(await runInDurableObject(skewStub(k), (_i, state) => state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE name = '_ember_auth_meta'`).toArray())).toEqual([]);
+    }
   });
 
   it("N = 1 writes no boot record", async () => {
