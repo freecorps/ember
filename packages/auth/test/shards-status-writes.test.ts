@@ -1,8 +1,9 @@
 /**
  * The status writes nothing (#217 c6a, review A m-6 on #415; contracts.md "Auth shards: the status"): at N = 4, two
  * calls through each entry point leave every shard's SQLite as it was (workerd's own `rowsWritten` over every
- * `sql.exec` of the object, index entries and triggers included, is 0; `sqlite_master` unchanged) and its alarm where it
- * was. Two namespaces: `AUTH_SHARDS`, its alarm read with #414's guard (`alarmGuard`: inside the shard, once no alarm
+ * `sql.exec` of the object, index entries and triggers included, is 0; `sqlite_master` unchanged), call none of the
+ * storage's KV or alarm writes (`put`, `delete`, `deleteAll`, `setAlarm`, `deleteAlarm`; re-check B m-B1) and leave
+ * its alarm where it was. Two namespaces: `AUTH_SHARDS`, its alarm read with #414's guard (`alarmGuard`: inside the shard, once no alarm
  * run of it is in flight); `AUTH_SHARDS_REFRESH`, Worker refresh on (the live count, the feed's pages, the key status's
  * reads), which the guard's hook does not cover, its alarm read inside the object.
  *
@@ -27,10 +28,18 @@ const guard = alarmGuard(SHARDS_ALARM_RUN_HOOK, stub);
 beforeAll(() => guard.install());
 afterAll(() => guard.uninstall());
 
-/** Shard `k`'s statements while `run` runs: every `sql.exec` of the object, wrapped inside it and restored after. */
+/** The storage calls that write outside SQL (KV and the alarm; re-check B m-B1): any one of them in the window is a write. */
+const WRITES = ["put", "delete", "deleteAll", "setAlarm", "deleteAlarm"] as const;
+
+/**
+ * Shard `k`'s storage while `run` runs: every `sql.exec` of the object (its cursors) and every call of {@link WRITES}
+ * (named), wrapped inside it and restored after.
+ */
 async function statementsDuring(binding: string, k: number, run: () => Promise<unknown>) {
   const cursors: Array<{ rowsWritten: number }> = [];
+  const calls: string[] = [];
   const restore = await runInDurableObject(stubIn(binding, k), (_i, state) => {
+    const storage = state.storage as unknown as Record<string, unknown>;
     const sql = state.storage.sql;
     const exec = sql.exec;
     sql.exec = function (this: SqlStorage, ...a: Parameters<SqlStorage["exec"]>) {
@@ -38,14 +47,25 @@ async function statementsDuring(binding: string, k: number, run: () => Promise<u
       cursors.push(c);
       return c;
     } as SqlStorage["exec"];
-    return () => runInDurableObject(stubIn(binding, k), () => void (sql.exec = exec));
+    const kept = WRITES.map((m) => [m, storage[m]] as const);
+    for (const [m, f] of kept) {
+      storage[m] = function (this: unknown, ...a: unknown[]) {
+        calls.push(m);
+        return (f as (...x: unknown[]) => unknown).apply(this, a);
+      };
+    }
+    return () =>
+      runInDurableObject(stubIn(binding, k), () => {
+        sql.exec = exec;
+        for (const [m, f] of kept) storage[m] = f;
+      });
   });
   try {
     await run();
   } finally {
     await restore();
   }
-  return { statements: cursors.length, rowsWritten: cursors.reduce((t, c) => t + c.rowsWritten, 0) };
+  return { statements: cursors.length, rowsWritten: cursors.reduce((t, c) => t + c.rowsWritten, 0), calls };
 }
 
 const reading = async (state: DurableObjectState) => ({ schema: state.storage.sql.exec(`SELECT type, name, sql FROM sqlite_master ORDER BY name`).toArray(), alarm: await state.storage.getAlarm() });
@@ -63,6 +83,7 @@ describe("EmberAuth.status at N = 4 writes nothing (§9)", () => {
       });
       expect(w.statements, `shard ${k} read its tables`).toBeGreaterThan(0);
       expect(w.rowsWritten, `shard ${k}`).toBe(0);
+      expect(w.calls, `shard ${k}`).toEqual([]);
       expect(await look(k)).toEqual(before);
       expect(await guard.settled(k)).toBeNull();
     }
@@ -79,6 +100,7 @@ describe("EmberAuth.status at N = 4 writes nothing (§9)", () => {
       });
       expect(w.statements, `shard ${k} read its tables`).toBeGreaterThan(0);
       expect(w.rowsWritten, `shard ${k}`).toBe(0);
+      expect(w.calls, `shard ${k}`).toEqual([]);
       expect(await runInDurableObject(stubIn("AUTH_SHARDS_REFRESH", k), (_i, state) => reading(state))).toEqual(before);
     }
   });
