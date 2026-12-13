@@ -14,6 +14,7 @@ import {
   credentialShard,
   place,
   requestCredential,
+  ORG_SHARD_HEADER,
   ROUTE_KEY_HEADER,
   ROUTE_REDIRECT_HEADER,
   shardOf,
@@ -98,6 +99,10 @@ export interface Routed {
   tooLarge?: true;
   /** The buffered body: each send (the redirect's too) is a fresh request with it, never a tee of a body already sent. */
   body?: string;
+  /** #217 c5b3: routed by the session's active organization (`auth_org`, else the session): the shard reached checks it. */
+  activeOrg?: true;
+  /** #217 c5b3: the shard the request's `auth_org` cookie named (valid MAC), so the answer re-sets it only when it moves. */
+  orgCookie?: number;
 }
 
 const utf8 = new TextEncoder();
@@ -124,13 +129,13 @@ function cookieKey(secret: string): Promise<CryptoKey> {
  * A route cookie's value: `k.mac`, the MAC over its kind, N and the shard index (§3.1 step 4). N is bound in, so a
  * cookie issued under another layout fails and the next key decides (review A-12).
  */
-async function cookieValue(key: CryptoKey, kind: "route" | "home", shard: number, n: number): Promise<string> {
+async function cookieValue(key: CryptoKey, kind: "route" | "home" | "org", shard: number, n: number): Promise<string> {
   const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(`${kind}:${n}:${shard}`)), 0, 16);
   return `${shard}.${b64url(mac)}`;
 }
 
 /** The shard a route cookie names, when its MAC holds (compared in constant time) and the index is one of the N. */
-async function cookieShard(key: CryptoKey, kind: "route" | "home", v: string | null, n: number): Promise<number | undefined> {
+async function cookieShard(key: CryptoKey, kind: "route" | "home" | "org", v: string | null, n: number): Promise<number | undefined> {
   const m = v === null ? null : /^(\d{1,2})\.[A-Za-z0-9_-]{22}$/.exec(v);
   if (!m) return undefined;
   const k = Number(m[1]);
@@ -258,7 +263,7 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
   const value = (f: string): string | undefined => str(m?.params[f]) ?? (get ? query(f) : field(f));
   const key = () => cookieKey(host.secret(env));
   const done = (shard: number, extra: Partial<Routed> = {}, dirKey?: string): Routed => ({
-    request: withRoutedShard(request, shard, rule.redirect ? dirKey : undefined),
+    request: withRoutedShard(request, shard, rule.redirect ? dirKey : undefined, extra.activeOrg),
     shard,
     route: rule as AuthRoute,
     ...(body ? { body: body.text } : {}),
@@ -271,7 +276,14 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
     switch (by) {
       case "session": {
         const c = requestCredential(request.headers, host.project, host.apiKeyHeader);
-        if (c.session !== undefined || c.apiKey !== undefined) return done(credentialShard(c, host.n));
+        // §6.9 "active org" with no `auth_org`: the session's home, which redirects to the organization's (#217 c5b3).
+        if (c.session !== undefined || c.apiKey !== undefined) return done(credentialShard(c, host.n), rule.by.includes("activeOrg") && c.session !== undefined ? { activeOrg: true } : {});
+        break;
+      }
+      case "activeOrg": {
+        // #217 c5b3 (§3.1 step 4.3): the cookie only picks the shard; the shard reached checks the session's active org.
+        const k = await cookieShard(await key(), "org", named(request.headers, host.project, "auth_org"), host.n);
+        if (k !== undefined && requestCredential(request.headers, host.project, host.apiKeyHeader).session !== undefined) return done(k, { activeOrg: true, orgCookie: k });
         break;
       }
       case "id": {
@@ -371,8 +383,11 @@ export async function sendRouted(host: RouteHost, r: Routed, env: Record<string,
     shard = k;
     void res.body?.cancel().catch(() => {});
     const again = fresh();
+    // The re-send carries no active-org check (#217 c5b3): the shard it reaches serves, never redirects again.
     res = await send(withRoutedShard(again, k, again.headers.get(ROUTE_KEY_HEADER) ?? undefined), k);
     if (res.headers.has(ROUTE_REDIRECT_HEADER)) return loop(shard, res.headers.get(ROUTE_REDIRECT_HEADER)!);
+    // The redirect named the active organization's shard: the cookie names it from now on, unless the answer says.
+    if (r.activeOrg && !res.headers.has(ORG_SHARD_HEADER)) res = withHeader(res, ORG_SHARD_HEADER, String(k));
   }
   return withRouteCookies(host, r, res, shard, env);
 }
@@ -395,14 +410,27 @@ function sessionSet(setCookie: string, project: string): string | null {
   return v.split(".")[0] ?? null;
 }
 
+const withHeader = (res: Response, name: string, value: string): Response => {
+  const headers = new Headers(res.headers);
+  headers.set(name, value);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+};
+
 async function withRouteCookies(host: RouteHost, r: Routed, res: Response, shard: number, env: Record<string, unknown>): Promise<Response> {
   const set = res.headers.getSetCookie();
   const ok = res.status < 400;
   const flow = ok && (r.route?.flow || set.some((c) => new RegExp(`^(?:__Secure-)?${host.project}\\.two_factor=[^;]`).test(c)));
   const tokenCookie = set.find((c) => sessionSet(c, host.project) !== null);
   const token = tokenCookie === undefined ? null : sessionSet(tokenCookie, host.project);
-  if (!flow && !token) return res;
+  // #217 c5b3: the active organization's shard the DO answered (empty: none), never forwarded.
+  const org = res.headers.get(ORG_SHARD_HEADER);
+  const orgShard = org !== null && /^\d{1,2}$/.test(org) && Number(org) < host.n ? Number(org) : null;
+  // Set when it names another shard than the request's cookie; cleared only when the request carried one.
+  const orgMoves = org !== null && (orgShard === null ? named(r.request.headers, host.project, "auth_org") !== null : orgShard !== r.orgCookie);
+  if (!flow && !token && org === null) return res;
   const headers = new Headers(res.headers);
+  headers.delete(ORG_SHARD_HEADER);
+  if (!flow && !token && !orgMoves) return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
   const secure = new URL(r.request.url).protocol === "https:";
   const name = (n: string) => `${secure ? "__Secure-" : ""}${host.project}.${n}`;
   const attrs = `Path=/; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
@@ -419,6 +447,8 @@ async function withRouteCookies(host: RouteHost, r: Routed, res: Response, shard
     const persists = !forget && /;\s*(?:max-age|expires)=/i.test(tokenCookie!);
     headers.append("set-cookie", `${name("auth_home")}=${await cookieValue(key, "home", shardOfBucket(home, host.n), host.n)}; ${attrs}${persists ? `; Max-Age=${HOME_MAX_AGE}` : ""}`);
   } else if (flow && r.drawn) headers.append("set-cookie", `${name("auth_home")}=${await cookieValue(key, "home", shard, host.n)}; ${attrs}`);
+  // §3.1 step 4.3: a browser-session hint naming only a shard index; cleared when the session has no active org.
+  if (orgMoves) headers.append("set-cookie", orgShard === null ? `${name("auth_org")}=; ${attrs}; Max-Age=0` : `${name("auth_org")}=${await cookieValue(key, "org", orgShard, host.n)}; ${attrs}`);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 

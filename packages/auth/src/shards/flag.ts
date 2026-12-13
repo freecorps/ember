@@ -37,11 +37,24 @@ export interface TestShards {
    */
   refreshNow?: () => number;
   /**
-   * Test knob (N > 1): a promise that ends a membership flush (§6.4), a wait for D-96's lock, or one Auth shard's call in
-   * the admin replicas fan-out (D-95); absent: their 2 s.
+   * Test knob (N > 1): a promise that ends a membership flush (§6.4), a wait for D-96's lock, one Auth shard's call in
+   * the admin replicas fan-out (D-95) or in the invitations scatter (§4.4), or a `refAdd` (§6.2); absent: their 2 s.
    */
-  deadline?: (of: "flush" | "lock" | "replicas") => Promise<unknown> | undefined;
+  deadline?: (of: AuthDeadline) => Promise<unknown> | undefined;
+  /** Test observer (#217 c5b3, §6.9's walk): every adapter operation a shard's router routed, and where it went. */
+  observeRoutes?: RouteObserver;
 }
+
+/** The bounded waits a test's `deadline` can end. */
+export type AuthDeadline = "flush" | "lock" | "replicas" | "scatter" | "refAdd";
+
+/** Where the router sent one operation: shards, the scatter, a key's directory, a refusal, or an answer it held. */
+export interface RouteTrace {
+  op: string;
+  model: string;
+  to: number[] | "scatter" | "directory" | "refused" | "copy" | "joined";
+}
+export type RouteObserver = (shard: number, t: RouteTrace) => void;
 
 export type RpcObserver = (shard: number, method: string) => void;
 
@@ -60,7 +73,8 @@ export interface ShardLayout {
   locationHint?: string;
   observeTransactions?: TransactionObserver;
   observeRpc?: RpcObserver;
-  deadline?: (of: "flush" | "lock" | "replicas") => Promise<unknown> | undefined;
+  deadline?: (of: AuthDeadline) => Promise<unknown> | undefined;
+  observeRoutes?: RouteObserver;
 }
 
 /** The Worker refresh paths' test knobs (`RefreshPathOptions`' `waits` and `now`). */
@@ -78,11 +92,12 @@ export type RefreshKnobs = { waits?: { tierMs: number; coldMs: number; stuckMs?:
 export function testShardsOf(settings: object): { layout: ShardLayout | null; refreshKnobs: RefreshKnobs } {
   const f = (settings as { [TEST_SHARDS]?: unknown })[TEST_SHARDS];
   if (f === undefined) return { layout: null, refreshKnobs: {} };
-  const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits, refreshNow, deadline } = (f ?? {}) as Partial<TestShards>;
+  const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits, refreshNow, deadline, observeRoutes } = (f ?? {}) as Partial<TestShards>;
   if (!isAuthShardCount(shards)) throw new Error(`auth: testShards.shards must be a power of two from 1 to 64 (got ${String(shards)})`);
   if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs) && (refreshWaits?.stuckMs === undefined || (Number.isSafeInteger(refreshWaits.stuckMs) && refreshWaits.stuckMs > 0)))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs, stuckMs? > 0 } in ms");
   if (refreshNow !== undefined && typeof refreshNow !== "function") throw new Error("auth: testShards.refreshNow must be a clock (() => ms)");
   if (deadline !== undefined && typeof deadline !== "function") throw new Error("auth: testShards.deadline must be a function (() => Promise | undefined)");
+  if (observeRoutes !== undefined && typeof observeRoutes !== "function") throw new Error("auth: testShards.observeRoutes must be a function ((shard, trace) => void)");
   const refreshKnobs: RefreshKnobs = {
     ...(refreshWaits ? { waits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs, ...(refreshWaits.stuckMs !== undefined ? { stuckMs: refreshWaits.stuckMs } : {}) } } : {}),
     ...(refreshNow ? { now: refreshNow } : {}),
@@ -97,6 +112,7 @@ export function testShardsOf(settings: object): { layout: ShardLayout | null; re
     ...(typeof observeTransactions === "function" ? { observeTransactions } : {}),
     ...(typeof observeRpc === "function" ? { observeRpc } : {}),
     ...(deadline ? { deadline } : {}),
+    ...(observeRoutes ? { observeRoutes } : {}),
   };
   return { layout, refreshKnobs };
 }

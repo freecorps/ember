@@ -171,6 +171,7 @@ export type AuthRouteKey =
   | "verifyEmailJwt"
   | "flowCookie"
   | "homeHint"
+  | "activeOrg"
   | "probe"
   | "stripe"
   | "shard0";
@@ -211,14 +212,16 @@ const PHONE: AuthRoute = { by: ["phone"], redirect: true };
 /**
  * An organization route (§3.2) by the ids its endpoint reads in Better Auth 1.7.28, in the endpoint's own precedence
  * (each names O by its tag), then the session; `slug` only where the endpoint reads `organizationSlug`. Never by an id
- * the endpoint does not read (gotcha 23: a client's extra `organizationId` steered accept-invitation, review A-2).
+ * the endpoint does not read (gotcha 23: a client's extra `organizationId` steered accept-invitation, review A-2). An
+ * endpoint that falls back to the session's active organization (§6.9 "active org") names none: then the `auth_org`
+ * cookie, else the session (#217 c5b3), and the shard reached checks the session's active organization (`activeOrg`).
  */
 const org = (ids: readonly string[], slug?: "slug"): AuthRoute =>
-  slug ? { by: ["id", "slug", "session"], ids, field: "organizationSlug", redirect: true } : { by: ["id", "session"], ids };
+  slug ? { by: ["id", "slug", "activeOrg", "session"], ids, field: "organizationSlug", redirect: true } : { by: ["id", "activeOrg", "session"], ids };
 const ORG = org(["organizationId"]);
 const ORG_OR_SLUG = org(["organizationId"], "slug");
-const INVITATION = org(["invitationId"]);
-const TEAM = org(["teamId"]);
+const INVITATION: AuthRoute = { by: ["id", "session"], ids: ["invitationId"] };
+const TEAM: AuthRoute = { by: ["id", "session"], ids: ["teamId"] };
 const ORG_TEAM = org(["organizationId", "teamId"]);
 const BY_USER: AuthRoute = { by: ["id", "session"], ids: ["userId"] };
 const OAUTH_START: AuthRoute = { by: ["session", "homeHint"], flow: true, reserves: ["email", "account"] };
@@ -312,7 +315,7 @@ export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
   "/open-api/generate-schema": { by: ["shard0"] },
   "/reference": { by: ["shard0"] },
   // organization (§6.9): the org, team or invitation an endpoint names, else the slug through the directory, else the
-  // session; until c5b the active org is the session's home's to resolve.
+  // session's active org (`auth_org`, then the session: #217 c5b3).
   "/organization/create": { by: ["session"], reserves: ["slug"] },
   "/organization/check-slug": { by: ["slug"] },
   "/organization/get-full-organization": ORG_OR_SLUG,
@@ -321,7 +324,7 @@ export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
   "/organization/delete": ORG,
   // §3.2: by the session (H); the member row is read at O by the organization's tag.
   "/organization/set-active": SESSION,
-  "/organization/get-active-member": SESSION,
+  "/organization/get-active-member": { by: ["activeOrg", "session"] },
   "/organization/get-active-member-role": ORG_OR_SLUG,
   "/organization/has-permission": ORG,
   "/organization/leave": ORG,
@@ -542,6 +545,18 @@ export function notRoutable(message: string): Error {
   return e;
 }
 
+/**
+ * #217 c5b3 (§3.1 step 4.3): the Worker routed an organization request by the session's active organization (the
+ * `auth_org` cookie, else the session), so the shard reached checks it and may answer the one redirect to its shard.
+ * Set or removed by the Worker on every routed request, never a client's; absent on the redirect's re-send.
+ */
+export const ACTIVE_ORG_HEADER = "x-ember-auth-active-org";
+/**
+ * #217 c5b3: the shard of the session's active organization, as the DO knows it after a request (empty: none), which
+ * the Worker turns into the `auth_org` cookie and never forwards. Internal.
+ */
+export const ORG_SHARD_HEADER = "x-ember-auth-org";
+
 /** The DO's answer naming the shard a keyed request belongs to (§3): the Worker re-sends there, once. Internal. */
 export const ROUTE_REDIRECT_HEADER = "x-ember-auth-route";
 /**
@@ -555,10 +570,11 @@ export const ROUTE_KEY_HEADER = "x-ember-auth-route-key";
  * branch, so no path forwards a client's (review A-1). The request itself when it carries neither.
  */
 export function withoutRoutingHeaders(request: Request): Request {
-  if (!request.headers.has(ROUTED_SHARD_HEADER) && !request.headers.has(ROUTE_KEY_HEADER)) return request;
+  if (!request.headers.has(ROUTED_SHARD_HEADER) && !request.headers.has(ROUTE_KEY_HEADER) && !request.headers.has(ACTIVE_ORG_HEADER)) return request;
   const headers = new Headers(request.headers);
   headers.delete(ROUTED_SHARD_HEADER);
   headers.delete(ROUTE_KEY_HEADER);
+  headers.delete(ACTIVE_ORG_HEADER);
   return new Request(request, { headers });
 }
 
@@ -568,7 +584,12 @@ export function withoutRoutingHeaders(request: Request): Request {
  */
 export function noRouteRedirect(res: Response): Response {
   const to = res.headers.get(ROUTE_REDIRECT_HEADER);
-  if (to === null) return res;
+  if (to === null) {
+    if (!res.headers.has(ORG_SHARD_HEADER)) return res;
+    const headers = new Headers(res.headers);
+    headers.delete(ORG_SHARD_HEADER);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  }
   void res.body?.cancel().catch(() => {});
   console.error(`ember: auth ${AUTH_ROUTE_LOOP}: an Auth shard answered a redirect to ${to} on a path the Worker does not route by a key`);
   return Response.json({ code: AUTH_ROUTE_LOOP, message: `${AUTH_ROUTE_LOOP}: an internal redirect is never forwarded` }, { status: 500 });
@@ -593,11 +614,13 @@ export function parseRouteKey(header: string): { kind: string; key: string } | n
  * `request` naming the Auth shard it is routed to (§2.1) and the directory key it was routed by, or none: the routing
  * headers a client sent are replaced or removed, never kept (gotcha 23). Every send to a shard at N > 1 goes through it.
  */
-export function withRoutedShard(request: Request, shard: number, dirKey?: string): Request {
+export function withRoutedShard(request: Request, shard: number, dirKey?: string, activeOrg?: true): Request {
   const headers = new Headers(request.headers);
   headers.set(ROUTED_SHARD_HEADER, String(shard));
   if (dirKey === undefined) headers.delete(ROUTE_KEY_HEADER);
   else headers.set(ROUTE_KEY_HEADER, dirKey);
+  if (activeOrg) headers.set(ACTIVE_ORG_HEADER, "1");
+  else headers.delete(ACTIVE_ORG_HEADER);
   return new Request(request, { headers });
 }
 

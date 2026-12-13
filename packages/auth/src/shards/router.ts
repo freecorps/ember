@@ -21,6 +21,7 @@ import { APIError } from "better-auth/api";
 import { ORG_USER_REFS, type SqlLike } from "../ddl.ts";
 import { AUTH_NOT_ROUTABLE, bucketOfTag, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
 import { keyOf, type KeySpec } from "./directory.ts";
+import type { RouteTrace } from "./flag.ts";
 import { COPY_FIELDS, refusalOf } from "./refs.ts";
 import type { Mirrored } from "./mirror.ts";
 import { AUTH_BUSY, authBusy, within } from "./reservations.ts";
@@ -116,15 +117,16 @@ export type Target =
   | { t: "shard"; shard: number; field: string }
   | { t: "split"; field: string; at: number; parts: Map<number, unknown[]> }
   | { t: "directory"; kind: string; key: string }
+  | { t: "scatter"; why: string }
   | { t: "refused"; kind: RefusalKind; why: string };
 
 /**
  * Why the classifier refuses a clause (§4.1, all `AuthNotRoutable`): a filter no owner, tagged id or directory key
  * answers (`scan`, a scan of every shard: §9's merges are c6's); an `OR` of clauses (`or`); a case-insensitive match
  * (`insensitive`: no directory key is case-folded, so it is a scan too); a model with none of the owner fields
- * (`model`); `invitation where email` (`invitation-email`, the listed scatter of §4.4, #217 c5b).
+ * (`model`). `invitation where email` is no refusal since #217 c5b3: the listed scatter of §4.4 (`scatter`).
  */
-export type RefusalKind = "scan" | "or" | "insensitive" | "model" | "invitation-email";
+export type RefusalKind = "scan" | "or" | "insensitive" | "model";
 
 /**
  * §4.1's owner rule, by schema key: the fields whose tagged value names the row's shard, the placement field first,
@@ -175,6 +177,8 @@ export interface FieldNames {
   physical(modelKey: string, field: string): string;
   /** Whether `modelKey` has the logical field `field` (`id` always). */
   has(modelKey: string, field: string): boolean;
+  /** The physical table of a schema key (the factory's `getModelName`); absent in tests that build names by hand. */
+  table?(modelKey: string): string;
 }
 
 const isAnd = (c: Clause) => c.connector !== "OR";
@@ -262,9 +266,18 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
     const u = byField.get("userId");
     if (u && isEq(u) && nonEmpty(u.value)) return { t: "shard", shard: shardOf(u.value, n), field: "mirror:userId" };
   }
+  // §4.4's listed scatter (#217 c5b3): `listUserInvitations`' read by the email, each shard's own rows, merged.
+  const email = byField.get("email");
+  if (modelKey === "invitation" && email && isEq(email) && op === "findMany" && where.length === all.length) return { t: "scatter", why: "invitation where email: every shard's own rows (§4.4)" };
+  // sso's `providersLimit` (/sso/register): a user's providers live on each organization's shard and on the user's home.
+  const by = byField.get("userId");
+  if (modelKey === "ssoProvider" && by && isEq(by) && op === "count" && all.length === 1) return { t: "scatter", why: "count ssoProvider where userId: every shard's own rows, summed" };
+  // sso's provider scans: the start's match by domain suffix and `/sso/providers` (no where), the verified-domain
+  // assignment (`domainVerified`, paged): every shard's providers, merged (an org's live on O, a user's on its home).
+  const verified = byField.get("domainVerified");
+  if (modelKey === "ssoProvider" && op === "findMany" && (all.length === 0 || (all.length === 1 && verified && isEq(verified)))) return { t: "scatter", why: "findMany ssoProvider: every shard's providers, merged" };
   const shown = `${op} ${modelKey} (${all.map((c) => `${c.connector === "OR" ? "or " : ""}${c.field} ${c.operator ?? "eq"}${c.mode === "insensitive" ? " insensitive" : ""}`).join(", ") || "no where"})`;
   const refused = (kind: RefusalKind, why: string): Target => ({ t: "refused", kind, why: `${shown}: ${why}` });
-  if (modelKey === "invitation" && byField.get("email")) return refused("invitation-email", "invitation where email is the listed scatter of §4.4, routed by #217 c5b");
   if (!Object.hasOwn(ROUTE_FIELDS, modelKey) && !fields.some((f) => f !== "id" && names.has(modelKey, f))) return refused("model", `${modelKey} has none of the owner fields: only its own id routes it (§4.1)`);
   if (all.some((c) => c.mode === "insensitive")) return refused("insensitive", "a case-insensitive match is answered by no owner or directory key: a scan of every shard (§4.1)");
   if (all.some((c) => c.connector === "OR")) return refused("or", "an OR of clauses names no single owner (§4.1)");
@@ -332,8 +345,10 @@ export interface RouterHost {
    * answered from it on the user's home, and routed there from any other shard. Absent: the home's own rows answer.
    */
   mirror?: { rows(kind: "m" | "t", userId: string): Mirrored[]; shown(v: unknown): unknown };
-  /** Tests only (the `testShards` flag's `deadline`): a promise that ends a wait for a create-organization's lock. */
-  deadline?(of: "lock"): Promise<unknown> | undefined;
+  /** Tests only (the `testShards` flag's `deadline`): a promise that ends a wait for a create-organization's lock or a scatter's call. */
+  deadline?(of: "lock" | "scatter"): Promise<unknown> | undefined;
+  /** Test observer (the `testShards` flag's `observeRoutes`, §6.9's walk): where each operation went. */
+  onRoute?(t: RouteTrace): void;
   /**
    * Whether the write-first need may run (D-77). False when the app's own `account` create hook could change the row
    * after Better Auth checked the identity it links (`databaseHooks.account.create.before`): the row written first
@@ -448,6 +463,10 @@ interface RequestState extends RouterOutcome {
   refs: Set<string>;
   /** D-96: the users whose create-organization lock it holds, each with its release (when the request ends). */
   held: Map<string, () => void>;
+  /** #217 c5b3: the `activeOrganizationId` the request's session update set (null: cleared), for the `auth_org` cookie. */
+  active?: string | null;
+  /** #217 c5b3: remote reads `remember` made, each answered once more until the request's first write. */
+  memo?: Map<string, unknown>;
 }
 
 const RERUN = Symbol.for("ember.auth.rerun");
@@ -516,6 +535,8 @@ export function createRouter(h: RouterHost) {
    * read (`joining`): its `findOne <parent> where id` is answered from them, once, instead of from O (§6.4).
    */
   const joins = new AsyncLocalStorage<Map<string, Record<string, unknown>>>();
+  /** Set while `remember` runs: its remote reads are kept in the request's `memo`. */
+  const recording = new AsyncLocalStorage<true>();
   /** Set once a transaction runs inside the host's reservation scope (`scoped`). */
   const scopedOnce = new AsyncLocalStorage<true>();
   /** The base inner adapter (no transaction) and its field names: what `serve` runs a remote operation with. */
@@ -631,6 +652,26 @@ export function createRouter(h: RouterHost) {
   }
 
   /**
+   * A remote read outside a transaction; inside `remember`, kept in the request's memo, which answers the same read once
+   * more (Better Auth's own session read after the active-org check's, #217 c5b3: no second call), until the request's
+   * first write (`route` clears it), so nothing answered from it can be older than a write of the request.
+   */
+  async function memoized(shard: number, op: RemoteOp): Promise<unknown> {
+    const memo = request.getStore()?.memo;
+    if (!memo) return value(shard, op);
+    const k = `${shard}\0${keyOfOp(op)}`;
+    if (recording.getStore()) {
+      const v = await value(shard, op);
+      memo.set(k, structuredClone(v));
+      return v;
+    }
+    if (!memo.has(k)) return value(shard, op);
+    const v = memo.get(k);
+    memo.delete(k);
+    return v;
+  }
+
+  /**
    * A write here: outside a transaction, the keys it sets are reserved first by this shard, the committing one (§4.2,
    * RB3-3); inside one, the binding step finds the request's reservation, or records it as a need (#217 c3b).
    * Every write outside a transaction runs in a reservation scope, the running request's or one of its own, even one
@@ -715,7 +756,7 @@ export function createRouter(h: RouterHost) {
   /** `op` on shard `shard`: here, remote (outside a transaction), or inside one: kept, a need, deferred or refused. */
   async function on(shard: number, op: RemoteOp, local: InnerAdapter, inTx: boolean): Promise<unknown> {
     if (shard === self) return here(op.op, op.args, local, inTx);
-    if (!inTx) return value(shard, op);
+    if (!inTx) return READS.has(op.op) ? memoized(shard, op) : value(shard, op);
     const t = tx.getStore();
     const model = op.args.modelKey ?? op.args.model;
     const what = `${op.op} ${model} on Auth shard ${shard} inside a transaction`;
@@ -816,21 +857,30 @@ export function createRouter(h: RouterHost) {
     if (!READS.has(op) && request.getStore()?.failure?.name === AUTH_PARTIAL_COMMIT) {
       throw refuse(`${op} ${args.modelKey ?? args.model} after a partial commit: the request writes nothing more (§4.2)`);
     }
-    if (op === "findMany" && (args.modelKey ?? args.model) === "user") {
+    const model = args.modelKey ?? args.model;
+    const trace = (to: RouteTrace["to"]) => h.onRoute?.({ op, model, to });
+    if (!READS.has(op)) {
+      const r = request.getStore();
+      r?.memo?.clear();
+      // #217 c5b3: a session update setting the active organization (set-active, create, accept, delete) names it for
+      // the answer's `auth_org` cookie; Better Auth's organization endpoints update only the caller's session.
+      const col = model === "session" ? physicalOf(names, "session", "activeOrganizationId") : null;
+      const set = args.update as Record<string, unknown> | undefined;
+      if (r && op === "update" && col && set && col in set && set[col] !== undefined) r.active = set[col] === null ? null : String(set[col]);
+    }
+    if (op === "findMany" && model === "user") {
       const copied = await fromCopy(args, local, names, inTx);
-      if (copied !== undefined) return copied;
+      if (copied !== undefined) return trace("copy"), copied;
     }
     const memo = op === "findOne" ? joins.getStore() : undefined;
     if (memo) {
-      const model = args.modelKey ?? args.model;
       const c = args.where?.[0];
       const r = args.where?.length === 1 && c && isEq(c) && !args.select && logicalOf(names, model, c.field) === "id" ? memo.get(`${model}\0${String(c.value)}`) : undefined;
-      if (r) {
-        memo.delete(`${model}\0${String(c!.value)}`);
-        return r;
-      }
+      // Every lookup of the read's join (two invitations of one organization: §4.4's scatter), from the same answer.
+      if (r) return trace("joined"), structuredClone(r);
     }
     const target = classifyOp(n, op, args, names, h.keys());
+    if (h.onRoute) trace(target.t === "shard" ? [target.shard] : target.t === "split" ? [...target.parts.keys()] : target.t === "local" ? [self] : target.t);
     switch (target.t) {
       case "local":
         if (target.byApiKey && request.getStore()?.apiKeyShard !== self) {
@@ -849,6 +899,8 @@ export function createRouter(h: RouterHost) {
         return on(target.shard, { op, args }, local, inTx);
       case "split":
         return split(op, args, target, local, names, inTx);
+      case "scatter":
+        return scatter(op, args, local, names, inTx);
       case "directory": {
         // A key the request reserved (sign-up's email, an organization's slug, a key a need reserved): a grant means no
         // other home holds it, a refusal is enforced by the write's binding step (c2's duplicate answers), so this
@@ -955,9 +1007,8 @@ export function createRouter(h: RouterHost) {
     if (prev) await within(prev, h.deadline?.("lock") ?? DEADLINE_MS).catch(busy);
   }
   /** A mirror read's answer without its parent rows, which go to the request's join memo when one is open (`joining`). */
-  function unjoin(args: OpArgs, names: FieldNames, v: unknown): unknown {
+  function unjoin(args: OpArgs, names: FieldNames, v: unknown, parent = (args.modelKey ?? args.model) === "member" ? "organization" : "team"): unknown {
     const memo = joins.getStore();
-    const parent = (args.modelKey ?? args.model) === "member" ? "organization" : "team";
     const strip = (r: unknown) => {
       if (typeof r !== "object" || r === null || !(JOINED in r)) return r;
       const { [JOINED]: joined, ...row } = r as Record<string, unknown>;
@@ -966,6 +1017,57 @@ export function createRouter(h: RouterHost) {
       return row;
     };
     return Array.isArray(v) ? v.map(strip) : strip(v);
+  }
+
+  /**
+   * §4.4's listed scatter (#217 c5b3): `invitation where email` on every shard at once, outside any transaction, each
+   * shard's own rows with their organization (on the same shard: an invitation lives on its organization's) for the
+   * read's join (`unjoin`), so the list costs N calls and no more. Merged by `(createdAt, id)` (D-92); one shard that
+   * fails or does not answer within its deadline fails the whole list (AUTH_BUSY), never a partial one. A count (sso's
+   * providers by user) is each shard's, summed, under the same rule.
+   */
+  async function scatter(op: AdapterOp, args: OpArgs, local: InnerAdapter, names: FieldNames, inTx: boolean): Promise<unknown> {
+    const what = `${op} ${args.modelKey ?? args.model}`;
+    if (inTx) throw refuse(`${what} inside a transaction on Auth shard ${self}: a scatter runs outside one (§4.4)`);
+    assertNoTx(`the scatter of ${what}`);
+    const invitations = (args.modelKey ?? args.model) === "invitation";
+    // A page of the merge: each shard's first `offset + limit` rows (sso's verified providers, by `providerId`).
+    const limit = typeof args.limit === "number" ? args.limit : undefined;
+    const offset = typeof args.offset === "number" ? args.offset : 0;
+    const each: OpArgs = invitations ? args : { ...args, ...(limit !== undefined ? { limit: limit + offset } : {}), offset: undefined };
+    const one = (k: number): Promise<unknown> =>
+      k === self
+        ? scatterPart(op, each, local, names)
+        : within(h.remote(k, { op, args: each, from: self }), h.deadline?.("scatter") ?? DEADLINE_MS).then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))));
+    const parts = await Promise.allSettled(Array.from({ length: n }, (_, k) => one(k)));
+    const lost = parts.findIndex((p) => p.status === "rejected");
+    if (lost !== -1) throw authBusy(`the scatter of ${what} needs every Auth shard, and shard ${lost} failed: ${String((parts[lost] as PromiseRejectedResult).reason)}`);
+    if (op === "count") return parts.reduce((sum, p) => sum + Number((p as PromiseFulfilledResult<unknown>).value), 0);
+    const rows = parts.flatMap((p) => (p as PromiseFulfilledResult<unknown>).value as Record<string, unknown>[]);
+    const model = args.modelKey ?? args.model;
+    const id = physicalOf(names, model, "id");
+    if (!invitations) {
+      const sortBy = args.sortBy as { field: string; direction?: string } | undefined;
+      const f = sortBy ? physicalOf(names, model, sortBy.field) : id;
+      const sign = sortBy?.direction === "desc" ? -1 : 1;
+      rows.sort((a, b) => sign * compare(a[f], b[f]) || compare(a[id], b[id]));
+      return rows.slice(offset, limit === undefined ? undefined : offset + limit);
+    }
+    const c = physicalOf(names, "invitation", "createdAt");
+    rows.sort((a, b) => compare(a[c], b[c]) || compare(a[id], b[id]));
+    return unjoin(args, names, rows, "organization");
+  }
+  /** One shard's part of a scatter: a count, a model's rows, or the invitations with their organizations. */
+  function scatterPart(op: AdapterOp, args: OpArgs, local: InnerAdapter, names: FieldNames): Promise<unknown> {
+    if (op === "count") return local.count(args);
+    return (args.modelKey ?? args.model) === "invitation" ? withOrgs(args, local, names) : local.findMany(args);
+  }
+  /** This shard's part of the scatter: its rows, each with its organization row under `JOINED` (null when none). */
+  async function withOrgs(args: OpArgs, local: InnerAdapter, names: FieldNames): Promise<unknown[]> {
+    const rows = (await local.findMany(args)) as Record<string, unknown>[];
+    const [of, id] = [physicalOf(names, "invitation", "organizationId"), physicalOf(names, "organization", "id")];
+    const model = names.table?.("organization") ?? "organization";
+    return Promise.all(rows.map(async (r) => ({ ...r, [JOINED]: await local.findOne({ model, modelKey: "organization", where: [{ field: id, value: r[of], operator: "eq", connector: "AND" }] }) })));
   }
 
   /** §4.1: the placement field `IN (…)`, each shard's part to that shard, merged in input order. */
@@ -1048,10 +1150,11 @@ export function createRouter(h: RouterHost) {
       }
     } else if (target.t === "split") {
       if ([...target.parts.keys()].some((s) => s !== self)) throw misrouted(`its ${target.field} names other shards`);
-    } else if (target.t !== "shard" || target.shard !== self) {
+    } else if (target.t !== "scatter" && (target.t !== "shard" || target.shard !== self)) {
       throw misrouted(target.t === "shard" ? `its ${target.field} names shard ${target.shard}` : target.t === "local" ? target.why : target.why);
     }
     if (target.t === "shard" && target.field === "mirror:userId" && h.mirror && READS.has(op)) return { value: mirrored(op, args, names) };
+    if (target.t === "scatter") return { value: await scatterPart(op, args, inner, names) };
     if (READS.has(op)) return { value: await inner[op](args) };
     // A write runs in a reservation scope of its own: the keys it sets are reserved by this shard, the one that commits
     // the row (§4.2, RB3-3), and a release its commit queues is armed when the scope ends.
@@ -1263,10 +1366,18 @@ export function createRouter(h: RouterHost) {
     transaction,
     /**
      * Runs one read of the factory that asked for a join (`adapter.ts`): the parent rows a mirror read brings answer its
-     * fallback join's `findOne <parent> where id`, each once, within this call only (§6.4).
+     * fallback join's `findOne <parent> where id`, within this call only (§6.4, §4.4).
      */
     joining: <R>(fn: () => Promise<R>): Promise<R> => joins.run(new Map(), fn),
     inRequest,
+    /** Runs `fn` in the request with its remote reads kept, each answered once more (`memoized`, #217 c5b3). */
+    remember<R>(fn: () => Promise<R>): Promise<R> {
+      const r = request.getStore();
+      if (r) r.memo ??= new Map();
+      return recording.run(true, fn);
+    },
+    /** The active organization the running request's session update set (null: cleared; undefined: none, #217 c5b3). */
+    activeSet: (): string | null | undefined => request.getStore()?.active,
     /** Whether a transaction of this shard is open in this context (the no-RPC-in-transaction assertion, §4.2). */
     inTransaction: (): boolean => tx.getStore() !== undefined,
     /** Asserts that no transaction is open before an Auth RPC starts (D-c4): a call made inside one is refused. */
