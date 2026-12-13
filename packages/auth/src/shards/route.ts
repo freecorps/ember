@@ -7,7 +7,6 @@
  */
 import {
   AUTH_BODY_TOO_LARGE,
-  AUTH_NOT_ROUTABLE,
   AUTH_ROUTE_LOOP,
   authRouteMatch,
   bucketOfTag,
@@ -88,8 +87,6 @@ export interface Routed {
   route?: AuthRoute;
   /** The probe found no owner because a shard did not answer: the request is not sent (`AuthRemoteUnavailable`). */
   unavailable?: true;
-  /** A route that needs every shard, refused until the slice it names (never one shard's part as the whole). */
-  refused?: string;
   /**
    * The shard was drawn at random for a start without a home hint: the answer sets the hint to it, so a second flow
    * started in this browser (another tab) goes to the same shard and both callbacks find their state (review A-9).
@@ -269,7 +266,6 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
   });
   /** A directory key's shard, named on the request for the redirect check when the rule asks for it. */
   const byKey = async (kind: string, key: string) => done(await dirShard(host, kind, key), {}, `${kind}:${encodeURIComponent(key)}`);
-  if (m?.rule.pending) return { request, shard: 0, route: m.rule, refused: m.rule.pending };
   for (const by of rule.by) {
     switch (by) {
       case "session": {
@@ -371,7 +367,6 @@ export const routeError = (code: string, message: string, status = 500): Respons
  * continues in this browser, and the home hint with every session cookie.
  */
 export async function sendRouted(host: RouteHost, r: Routed, env: Record<string, unknown>, send: (request: Request, shard: number) => Promise<Response>): Promise<Response> {
-  if (r.refused) return routeError(AUTH_NOT_ROUTABLE, `${AUTH_NOT_ROUTABLE}: ${new URL(r.request.url).pathname} across Auth shards lands with #217 ${r.refused}`);
   if (r.tooLarge) return routeError(AUTH_BODY_TOO_LARGE, `${AUTH_BODY_TOO_LARGE}: a request body over ${MAX_BODY} bytes`, 413);
   if (r.unavailable) return routeError("AuthRemoteUnavailable", "an Auth shard did not answer the probe for this link; try again", 503);
   let shard = r.shard;

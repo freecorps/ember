@@ -202,8 +202,6 @@ export interface AuthRoute {
   /** The answer sets the flow cookie `auth_route` (§3.1 step 4.1). */
   flow?: true;
   probe?: AuthProbeKind;
-  /** A route that needs every shard (§9): the Worker refuses it at N > 1, `AuthNotRoutable` naming the slice that builds it. */
-  pending?: string;
 }
 
 const SESSION: AuthRoute = { by: ["session"] };
@@ -269,9 +267,10 @@ export const AUTH_ROUTES: Readonly<Record<string, AuthRoute>> = {
   "/jwks": { by: ["shard0"] },
   "/ok": { by: ["shard0"] },
   "/error": { by: ["shard0"] },
-  // admin: the user an action names, else the admin's own session; the user list is §9's scatter (c6).
+  // admin: the user an action names, else the admin's own session; the user list is §9's scatter (#217 c6b), run on
+  // the admin's home after the plugin's own check (the router's `listing`).
   "/admin/create-user": { by: ["email"], reserves: ["email"] },
-  "/admin/list-users": { by: ["shard0"], pending: "c6" },
+  "/admin/list-users": SESSION,
   "/admin/get-user": { by: ["id", "session"], ids: ["id"] },
   "/admin/set-role": BY_USER,
   "/admin/ban-user": BY_USER,
