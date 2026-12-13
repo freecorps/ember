@@ -64,6 +64,12 @@ export interface EmberAuthVerifyOptions {
 }
 
 /** `emberAuth(...)` / `remoteAuth(...)` from `@freecorps/ember-auth/worker` satisfy this. */
+/**
+ * N Auth shards (#217 c6c, auth-sharding.md §7.3, §15 row 12): each shard's line of a rotation or JWKS answer, in shard
+ * order: its published `kids` (newest first with `order`), its generation, an emergency's deleted kids and grant key.
+ */
+export type AuthKeyShards = Array<{ shard: number; kids: string[]; order?: "newest-first"; wrappedUnder?: number | null; replayed?: true; deletedKids?: string[]; grantKid?: string }>;
+
 export interface EmberAuthHook {
   /**
    * Verify a bearer token. Return the identity, or null for an invalid token.
@@ -90,13 +96,13 @@ export interface EmberAuthHook {
   rotateKeys?(
     env: EmberEnv,
     o?: { rotationId?: string; emergency?: boolean },
-  ): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first"; emergency?: true; deletedKids?: string[]; grantKid?: string; embeddedJwksStale?: true }>;
+  ): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first"; emergency?: true; deletedKids?: string[]; grantKid?: string; embeddedJwksStale?: true; shards?: AuthKeyShards }>;
   /**
    * `POST /api/_ember/keys/rotate-once` (`ember keys rotate`): `rotateKeys` with its rotation id required and applied
    * once, through an Auth DO method an older auth package lacks (so nothing is minted by a handler that would ignore the
    * id). Absent: that route answers 501.
    */
-  rotateKeysOnce?(env: EmberEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
+  rotateKeysOnce?(env: EmberEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first"; shards?: AuthKeyShards }>;
   /**
    * `GET /api/_ember/auth/status` (`ember keys status`): the grant key's state and the generation the key material is
    * wrapped under (docs/design/auth-refresh.md §4.3).
@@ -119,7 +125,7 @@ export interface EmberAuthHook {
    * `GET /api/_ember/keys/rotate-emergency` (`ember keys rotate --jwt --emergency --resume`): the Auth DO's current
    * public JWKS, read from it, never from a cached copy (an isolate's, or a cache in front of `/api/auth/jwks`).
    */
-  jwks?(env: EmberEnv): Promise<{ keys: Array<Record<string, unknown>>; order?: "newest-first" }>;
+  jwks?(env: EmberEnv): Promise<{ keys: Array<Record<string, unknown>>; order?: "newest-first"; shards?: AuthKeyShards }>;
   /**
    * Remote auth (`remoteAuth`: SSO, or the backend an app is moving from, PLAN §22 L14): where users, sessions and
    * signing keys live. The admin endpoints answer `no_local_auth` naming it, and the dashboard shows that.
