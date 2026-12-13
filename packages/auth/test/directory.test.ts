@@ -10,22 +10,28 @@
  * - at N = 1 (the flag at one shard) there is no directory: its RPCs are refused, no alarm is armed, no table exists.
  */
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { importPlaceKey, place } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
+import { alarmGuard } from "./alarm-invariant.ts";
 import { ORIGIN, rnd } from "./helpers.ts";
-import { DIRECTORY_DELIVER_HOOK, DIRECTORY_USER_HOOK, SHARDS_PLACE_KEY } from "./worker.ts";
+import { DIRECTORY_DELIVER_HOOK, DIRECTORY_USER_HOOK, SHARDS_ALARM_RUN_HOOK, SHARDS_PLACE_KEY } from "./worker.ts";
 
 const N = 4;
 const bindings = env as unknown as Record<string, unknown>;
 const stub = (k: number) => uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, "AUTH_SHARDS", "auth", { shard: k });
 const hooks = globalThis as unknown as Record<symbol, unknown>;
 const COUNT_HOOK = Symbol.for("ember.singletonStub");
+/** #372: every alarm run of these shards leaves its alarm covering their earliest due work (test/alarm-invariant.ts). */
+const guard = alarmGuard(SHARDS_ALARM_RUN_HOOK, stub);
+beforeAll(() => guard.install());
+afterAll(() => guard.uninstall());
 afterEach(() => {
   delete hooks[DIRECTORY_USER_HOOK];
   delete hooks[DIRECTORY_DELIVER_HOOK];
   delete hooks[COUNT_HOOK];
+  expect(guard.violations()).toEqual([]);
 });
 
 const dirOf = async (email: string) => (await place(await importPlaceKey(SHARDS_PLACE_KEY), `email:${email}`)) % N;
@@ -114,7 +120,8 @@ describe("the uniqueness directory at N = 4 (§5.2)", () => {
     expect(pending).toMatchObject({ home: h, state: 1 });
     // The grant armed D's check for the entry's timeout: D's alarm is exactly its next due work (the oldest pending
     // entry's timeout, this one's included, or a queue head; no dispute), not earlier.
-    const armed = await runInDurableObject(stub(d), (_i, state) => state.storage.getAlarm());
+    // Read once no alarm run of D's is in flight (#372: a read inside one finds no alarm until it re-arms).
+    const armed = await guard.quiet(d, (state) => state.storage.getAlarm());
     const [pendingDue] = await sql(d, `SELECT MIN("at") + 30000 AS at FROM "_ember_auth_dir" WHERE "state" = 1`);
     const [queueDue] = await sql(d, `SELECT MIN("next_at") AS at FROM "_ember_auth_queue"`);
     expect(await sql(d, `SELECT 1 FROM "_ember_auth_dir" WHERE "disputed" = 1`)).toEqual([]);
@@ -147,7 +154,9 @@ describe("the uniqueness directory at N = 4 (§5.2)", () => {
     await eventually(async () => expect((await head())[0]?.attempts).toBe(1));
     expect(JSON.parse((await head())[0]!.msg)).toMatchObject({ t: "confirm", kind: "email", key: email, home: h, owner: user.id });
     expect((await entry(email))?.state).toBe(1);
-    expect(await runInDurableObject(stub(h), (_i, state) => state.storage.getAlarm())).not.toBeNull();
+    // Once the run that met the refusal ended, its alarm covers the backed-off head (#372: a read while that run is
+    // still in flight finds no alarm, which is what c2's debug read saw).
+    expect(await guard.settled(h)).toBeNull();
     // After its backoff (1 s) the alarm re-sends it, and D activates the entry with the owner.
     await eventually(async () => expect(await entry(email)).toMatchObject({ home: h, state: 2, owner: user.id }));
     expect(refusals).toBe(2);

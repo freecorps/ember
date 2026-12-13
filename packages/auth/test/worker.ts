@@ -433,6 +433,15 @@ export const DIRECTORY_DELIVER_HOOK = Symbol.for("ember.test.directoryDeliverHoo
  * answers true the alarm does nothing (workerd fires due alarms on its own: a test that must hold a pair still holds it).
  */
 export const DIRECTORY_ALARM_HOOK = Symbol.for("ember.test.directoryAlarmHook");
+/**
+ * #372's alarm invariant (test/alarm-invariant.ts): `globalThis[SHARDS_ALARM_RUN_HOOK]`, told inside the handler as each
+ * alarm run of an `AUTH_SHARDS` shard starts and as it ends (after the Auth class's own alarm returned or threw, so
+ * after its re-arm), for an alarm workerd fires (`fired`: workerd passes its `AlarmInvocationInfo`) and for one a test
+ * runs (`runDurableObjectAlarm` passes none). Awaited: a test may hold a run at its start.
+ */
+export const SHARDS_ALARM_RUN_HOOK = Symbol.for("ember.test.shardsAlarmRunHook");
+export type AlarmRun = { shard: number | undefined; fired: boolean; retry?: boolean; storage: DurableObjectStorage; error?: unknown };
+export type AlarmRunHook = { start?(run: AlarmRun): unknown; end?(run: AlarmRun): unknown };
 /** D-96's test: `globalThis[SHARDS_REMOTE_HOOK]`, awaited with each `remote` and its shard before it is served. */
 export const SHARDS_REMOTE_HOOK = Symbol.for("ember.test.shardsRemoteHook");
 /** #217 c5b3's accept races: `globalThis[SHARDS_REFADD_HOOK]`, awaited with each `refAdd` a home receives, and its shard. */
@@ -499,8 +508,18 @@ export class ShardsAuth extends shardsAuth.Auth {
   }
   override async alarm(info?: AlarmInvocationInfo, running?: number | null): Promise<void> {
     if (testHooks[DIRECTORY_ALARM_HOOK]?.(undefined, this.#k) === true) return;
-    // The Auth class's own alarm (typed optional on `DurableObject`).
-    return (shardsAuth.Auth.prototype as unknown as { alarm(i?: AlarmInvocationInfo, r?: number | null): Promise<void> }).alarm.call(this, info, running);
+    const hook = (globalThis as unknown as Record<symbol, AlarmRunHook | undefined>)[SHARDS_ALARM_RUN_HOOK];
+    const run: AlarmRun = { shard: this.#k, fired: info !== undefined, retry: info?.isRetry === true, storage: this.ctx.storage };
+    await hook?.start?.(run);
+    try {
+      // The Auth class's own alarm (typed optional on `DurableObject`).
+      await (shardsAuth.Auth.prototype as unknown as { alarm(i?: AlarmInvocationInfo, r?: number | null): Promise<void> }).alarm.call(this, info, running);
+    } catch (e) {
+      run.error = e;
+      throw e;
+    } finally {
+      await hook?.end?.(run);
+    }
   }
   override async remote(m: Parameters<InstanceType<typeof shardsAuth.Auth>["remote"]>[0]) {
     await testHooks[SHARDS_REMOTE_HOOK]?.(m, this.#k);
