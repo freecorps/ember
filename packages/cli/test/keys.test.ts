@@ -230,8 +230,15 @@ describe("key rotation by secret generation", () => {
     olderCalls?: (n: number) => boolean;
     /** auth/status after the rotation: refused for good (`forbidden`) or never answering (`network`). */
     statusFails?: "forbidden" | "network";
-    /** N Auth shards (#217 c6a): the status answers with each shard's lines. */
+    /** N Auth shards (#217 c6a): the status answers with each shard's lines (shards 0 and 1). */
     sharded?: boolean;
+    /**
+     * #217 c6c, at N Auth shards: `missing`, shards that never answer auth/status (from the start, or only `after` the
+     * rotation); `lagging`, a shard whose key material stays a generation behind; `inconsistent`, a status that names
+     * a missing shard yet answers the newest generation at the top (never trusted); `noFeature`, a runtime without
+     * `keys/rotate-shards`.
+     */
+    shards?: { missing?: number[]; after?: boolean; lagging?: number; inconsistent?: boolean; noFeature?: boolean };
   }) {
     let names = [...o.names, "EMBER_AUTH_JWKS"];
     const log: string[] = [];
@@ -326,7 +333,17 @@ describe("key rotation by secret generation", () => {
         }
         const wrappedUnder = stale > 0 && rotated ? (stale--, newest() - 1) : newest();
         log.push(`status → ${wrappedUnder}${grantKey() === "unreadable" ? " unreadable" : ""}`);
+        if (o.shards) {
+          const missing = o.shards.after && !rotated ? [] : (o.shards.missing ?? []);
+          const lines = [0, 1].filter((k) => !missing.includes(k)).map((shard) => ({ shard, wrappedUnder: shard === o.shards!.lagging && rotated ? newest() - 1 : wrappedUnder }));
+          const top = missing.length && !o.shards.inconsistent ? null : Math.min(...lines.map((l) => l.wrappedUnder));
+          return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder: top, shards: lines, ...(missing.length ? { missingShards: missing.map((shard) => ({ shard, error: "did not answer in time" })) } : {}) });
+        }
         return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder, ...(o.sharded ? { shards: [{ shard: 0 }, { shard: 1 }] } : {}) });
+      }
+      if (p === "/api/_ember/capabilities") {
+        log.push("capabilities");
+        return Response.json({ ok: true, level: 38, features: ["auth/status", "keys/rotate-once", "keys/rotate-emergency", ...(o.shards?.noFeature ? [] : ["keys/rotate-shards"])] });
       }
       return new Response("{}", { status: 404 });
     }) as typeof fetch;
@@ -395,11 +412,37 @@ describe("key rotation by secret generation", () => {
     }
   });
 
-  it("N Auth shards: refused at the preflight until #217 c6c, no secret written and nobody signed out (review A M-1 on #415)", async () => {
-    const d = deployment({ names: R123, sharded: true });
-    await expect(d.rotate()).rejects.toThrow("keys rotate --auth-secret: key rotation across Auth shards lands with #217 c6c; nothing was changed (`ember auth shards status` reports each shard's key material)");
+  it("N Auth shards (#217 c6c): c6a's refusal is gone; the old generations go only once every shard confirms the new one", async () => {
+    const d = deployment({ names: R123, shards: {} });
+    const r = await d.rotate();
+    expect(r.authSecret).toEqual({ added: "EMBER_AUTH_SECRET_R3", removed: ["EMBER_AUTH_SECRET_R1"] });
+    expect(d.log).toEqual(["status → 2", "capabilities", "PUT EMBER_AUTH_SECRET_R3", "rotate", "PUT EMBER_AUTH_JWKS", "status → 3", "DELETE EMBER_AUTH_SECRET_R1"]);
+  });
+
+  it("N Auth shards: a shard that does not answer the preflight refuses before any secret is written (nobody signed out)", async () => {
+    const d = deployment({ names: R123, shards: { missing: [1] } });
+    await expect(d.rotate()).rejects.toThrow(/Auth shard 1 did not answer auth\/status.*nothing was changed/);
     expect(d.log).toEqual(["status → 2"]);
     expect(d.names()).not.toContain("EMBER_AUTH_SECRET_R3");
+    // A runtime that cannot rotate every shard: refused before any change too.
+    const older = deployment({ names: R123, shards: { noFeature: true } });
+    await expect(older.rotate()).rejects.toThrow(/does not serve keys\/rotate-shards.*nothing was changed/);
+    expect(older.log).toEqual(["status → 2", "capabilities"]);
+    await expect(deployment({ names: R123, shards: { noFeature: true } }).rotate(["jwt"])).rejects.toThrow(/keys rotate --jwt: this runtime does not serve keys\/rotate-shards/);
+  });
+
+  it("N Auth shards: a shard behind or missing after the rotation keeps every old generation, and the error names it", async () => {
+    const lagging = deployment({ names: R123, shards: { lagging: 1 } });
+    await expect(lagging.rotate()).rejects.toThrow(/has not confirmed generation 3 \(its key material is wrapped under generation 2: Auth shard 1 at 2\)/);
+    const gone = deployment({ names: R123, shards: { missing: [1], after: true } });
+    await expect(gone.rotate()).rejects.toThrow(/has not confirmed generation 3 \(its key material is wrapped under generation null: Auth shard 1 not answering\)/);
+    // A status that names a missing shard is never a confirmation, whatever its top-level generation says.
+    const inconsistent = deployment({ names: R123, shards: { missing: [1], after: true, inconsistent: true } });
+    await expect(inconsistent.rotate()).rejects.toThrow(/has not confirmed generation 3 .*Auth shard 1 not answering/);
+    for (const d of [lagging, gone, inconsistent]) {
+      expect(d.log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
+      expect(d.names()).toEqual(expect.arrayContaining(R123));
+    }
   });
 
   it("an unreadable grant key: refused before any change; and if it turns unreadable, nothing is confirmed or deleted", async () => {
@@ -595,7 +638,7 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
   type Answer = Record<string, unknown>;
   const NEW = { kid: "new", kty: "OKP", crv: "Ed25519", x: "x".repeat(43) };
   /** A runtime with the feature (unless `features` says otherwise) whose /jwks keeps listing the deleted keys `stale` reads. */
-  function runtime(o: { features?: string[]; answer?: Answer | ((n: number) => Response); stale?: number; secret?: boolean; putFails?: boolean; listFails?: boolean; jwks404?: boolean; jwks404After?: number; cached?: boolean; doLater?: Array<Record<string, unknown>>; noRead?: boolean; secondReadFails?: "network" | 503; rotating?: boolean } = {}) {
+  function runtime(o: { features?: string[]; answer?: Answer | ((n: number) => Response); stale?: number; secret?: boolean; putFails?: boolean; listFails?: boolean; jwks404?: boolean; jwks404After?: number; cached?: boolean; doLater?: Array<Record<string, unknown>>; noRead?: boolean; secondReadFails?: "network" | 503; rotating?: boolean; sharded?: boolean } = {}) {
     const calls: string[] = [];
     const puts: Record<string, string> = {};
     let jwksReads = 0;
@@ -628,7 +671,9 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
         if (o.rotating && doReads > 1) doKeys = [{ kid: `r${doReads}` }];
         return Response.json({ ok: true, keys: doKeys, order: "newest-first" });
       }
-      if (p === "/api/_ember/capabilities") return Response.json({ ok: true, level: 24, features: o.features ?? ["auth/status", "keys/rotate-once", "keys/rotate-emergency"] });
+      if (p === "/api/_ember/capabilities") return Response.json({ ok: true, level: 38, features: o.features ?? ["auth/status", "keys/rotate-once", "keys/rotate-emergency", "keys/rotate-shards"] });
+      // N Auth shards (#217 c6c): the status names its shards.
+      if (p === "/api/_ember/auth/status") return Response.json({ ok: true, grantKey: "ok", wrappedUnder: 0, ...(o.sharded ? { shards: [{ shard: 0, wrappedUnder: 0 }, { shard: 1, wrappedUnder: 0 }] } : {}) });
       if (p === "/api/_ember/keys/rotate-emergency") {
         expect(JSON.parse(String(init?.body))).toEqual({ emergency: true });
         const a = o.answer ?? { ok: true, emergency: true, deletedKids: ["old1", "old2"], grantKid: "g2", kids: ["new"], keys: [NEW] };
@@ -661,6 +706,36 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
     // The feature checked first, one rotation (never retried), the secret rewritten, then /jwks read until it is clean.
     expect(rt.calls).toEqual(["GET /api/_ember/capabilities", "POST /api/_ember/keys/rotate-emergency", "GET secret", "PUT secret EMBER_AUTH_JWKS", "GET /api/auth/jwks", "GET /api/auth/jwks", "GET /api/auth/jwks"]);
     expect(rt.sleeps).toEqual([1500, 1500]);
+  });
+
+  it("N Auth shards (#217 c6c): a shard that did not confirm is a re-run of the emergency, never --resume; nothing written, never retried", async () => {
+    const lines = [{ shard: 0, wrappedUnder: 0, kids: ["n0"], order: "newest-first", deletedKids: ["a0", "b0"] }];
+    const rt = runtime({ answer: () => Response.json({ ok: false, error: { code: "auth_shards_missing", message: "AuthRemoteUnavailable: ..." }, missingShards: [{ shard: 1, error: "Auth shard 1 did not confirm the emergency" }], shards: lines }, { status: 503 }) });
+    await expect(rt.run()).rejects.toThrow(
+      "keys rotate --emergency: Auth shard 1 (Auth shard 1 did not confirm the emergency) did not confirm the emergency rotation; it ran on shard 0 (deleted a0, b0), and EMBER_AUTH_JWKS was not rewritten. Run `ember keys rotate --jwt --emergency --yes` again once every shard answers",
+    );
+    expect(rt.puts).toEqual({});
+    expect(rt.calls.filter((c) => c.startsWith("POST"))).toHaveLength(1);
+    // A runtime that does not rotate every shard is refused before any change, at N shards only (its status says so).
+    for (const resume of [false, true]) {
+      const older = runtime({ features: ["auth/status", "keys/rotate-once", "keys/rotate-emergency"], sharded: true });
+      await expect(older.run({ resume })).rejects.toThrow(/does not serve keys\/rotate-shards.*nothing was changed/);
+      expect(older.calls).toEqual(["GET /api/_ember/capabilities", "GET /api/_ember/auth/status"]);
+    }
+    expect((await runtime({ features: ["auth/status", "keys/rotate-once", "keys/rotate-emergency"] }).run()).jwt?.emergency).toBeDefined();
+  });
+
+  it("N Auth shards: EMBER_AUTH_JWKS from the shards' lines, every shard's live key in it", async () => {
+    const key = (kid: string) => ({ kid, kty: "OKP", crv: "Ed25519", x: "x".repeat(43) });
+    // 33-character kids, as tagged ids are.
+    const kids = (s: number) => [`s${s}-live`, ...Array.from({ length: 11 }, (_, r) => `s${s}-old${r}`)].map((k) => k.padEnd(33, "_"));
+    const shards = [0, 1, 2, 3].map((shard) => ({ shard, wrappedUnder: 0, kids: kids(shard), order: "newest-first", deletedKids: [] }));
+    // 48 keys, shard by shard: the union's own order would fill the secret with shards 0-2's keys.
+    const rt = runtime({ answer: { ok: true, emergency: true, deletedKids: ["old1", "old2"], kids: shards.flatMap((s) => s.kids), keys: shards.flatMap((s) => s.kids.map(key)), shards } });
+    await rt.run();
+    const held = (JSON.parse(rt.puts.EMBER_AUTH_JWKS!) as { keys: Array<{ kid: string }> }).keys.map((k) => k.kid);
+    expect(held.slice(0, 4)).toEqual([0, 1, 2, 3].map((s) => `s${s}-live`.padEnd(33, "_")));
+    expect(held.length).toBeLessThan(48);
   });
 
   it("refused without --yes, against a runtime without keys/rotate-emergency, and before any change", async () => {

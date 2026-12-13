@@ -17,6 +17,8 @@ export type EmbeddedJwks = {
   total: number;
   /** The set said its order (newest first); otherwise its order is unknown. */
   ordered: boolean;
+  /** N Auth shards: the shards merged one key each in turn (`embeddedJwksOf`). */
+  shards?: number;
 };
 
 /**
@@ -31,6 +33,31 @@ export function embeddedJwks(set: JwksAnswer, budget = EMBER_AUTH_JWKS_BUDGET): 
   const ordered = set.order === "newest-first";
   const n = keys.length;
   const priority = ordered ? keys.map((_, i) => i) : n <= 1 ? keys.map((_, i) => i) : [n - 1, 0, ...Array.from({ length: n - 2 }, (_, j) => n - 2 - j)];
+  return fit(keys, priority, ordered, budget);
+}
+
+/**
+ * The value to write from a rotation or JWKS answer. At N Auth shards (`shards`, #217 c6c, auth-sharding.md §7.1) whose
+ * every line says its order: each shard's live key first, then each shard's next key in turn (the retired ones by
+ * rank, so by age), written in that order, stopping at the budget; a key left out is fetched by `kid` from its shard.
+ * A line without its order (an older Auth DO) leaves the union's order unknown: `embeddedJwks` of it unordered, never a
+ * cut on a guessed order. Without `shards` (N = 1): `embeddedJwks`, as before.
+ */
+export function embeddedJwksOf(set: JwksAnswer & { shards?: unknown }, budget = EMBER_AUTH_JWKS_BUDGET): EmbeddedJwks {
+  if (!Array.isArray(set.shards)) return embeddedJwks(set, budget);
+  const lines = set.shards as Array<{ kids?: unknown; order?: unknown }>;
+  if (!lines.every((l) => l.order === "newest-first" && Array.isArray(l.kids))) return embeddedJwks({ keys: set.keys }, budget);
+  const at = new Map(set.keys.map((k, i) => [String(k.kid), i]));
+  const ranks = lines.map((l) => (l.kids as unknown[]).flatMap((kid) => at.get(String(kid)) ?? []));
+  const priority: number[] = [];
+  for (let r = 0; ranks.some((x) => r < x.length); r++) for (const x of ranks) if (r < x.length) priority.push(x[r]!);
+  const rest = set.keys.flatMap((_, i) => (priority.includes(i) ? [] : [i]));
+  return { ...fit(set.keys, [...priority, ...rest], true, budget), shards: lines.length };
+}
+
+/** As many keys as fit, taken in `priority` order: written in that order when `ordered`, else in the set's order. */
+function fit(keys: Array<Record<string, unknown>>, priority: number[], ordered: boolean, budget: number): EmbeddedJwks {
+  const n = keys.length;
   let text: string | null = null;
   let kept = 0;
   for (let i = 1; i <= priority.length; i++) {
@@ -48,6 +75,10 @@ export function embeddedJwks(set: JwksAnswer, budget = EMBER_AUTH_JWKS_BUDGET): 
 export function embeddedJwksNote(r: EmbeddedJwks): string | null {
   if (r.kept === r.total) return null;
   if (r.kept === 0) return `no key fits in EMBER_AUTH_JWKS (Cloudflare caps a secret at 5 KB): it was not written; the Worker verifies through the Auth DO`;
-  const which = r.ordered ? `the ${r.kept} newest of ${r.total} keys` : `${r.kept} of ${r.total} keys (the set came without its order: its first and last, then from the end)`;
+  const which = r.shards
+    ? `${r.kept} of the ${r.total} keys of ${r.shards} Auth shards (each shard's live key first, then their retired ones by age)`
+    : r.ordered
+      ? `the ${r.kept} newest of ${r.total} keys`
+      : `${r.kept} of ${r.total} keys (the set came without its order: its first and last, then from the end)`;
   return `EMBER_AUTH_JWKS holds ${which} (Cloudflare caps a secret at 5 KB); the Worker verifies a token signed with another key through the Auth DO`;
 }
