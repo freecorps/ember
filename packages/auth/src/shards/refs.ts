@@ -38,7 +38,7 @@
  * enumerated in `test/node/shard-refs-orders.test.ts`.
  */
 import { APIError } from "better-auth/api";
-import { ORG_USER_REFS, type SqlLike, type TableSpec } from "../ddl.ts";
+import { ORG_USER_REFS, USER_JOURNAL_TABLE, type SqlLike, type TableSpec } from "../ddl.ts";
 import { notRoutable, shardOf } from "../routing.ts";
 import { enqueue, QUEUE_TABLE, SQL_NOW_MS, type QueueMsg } from "./queues.ts";
 import { authBusy } from "./reservations.ts";
@@ -303,10 +303,10 @@ export function createRefs(h: RefsHost) {
   const repCols = h.rep ?? null;
   const repRow = (id: string): string | null => (user && repCols ? String(sql.exec(`SELECT ${repSql(repCols, "u")} AS "rep" FROM ${q(user.name)} u WHERE u.${q(uid)} = ?`, id).toArray()[0]?.rep ?? "") || null : null);
   const tombstone = (userId: string, at: number) => sql.exec(`INSERT OR REPLACE INTO "${TOMBS}" ("userId", "at") VALUES (?, ?)`, userId, at);
-  // A registration renews the window; its row replaces the one there only when newer (two registrations' answers race).
+  // A registration renews the window; its row and `rep` replace the ones there only when newer (two answers race).
   const pending = (userId: string, home: number, row: string, uver: number, at: number, rep: string | null) =>
     sql.exec(
-      `INSERT INTO "${PENDING}" ("userId", "home", "row", "uver", "at", "rep") VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT ("userId") DO UPDATE SET "home" = excluded."home", "at" = excluded."at", "row" = CASE WHEN excluded."uver" > "${PENDING}"."uver" THEN excluded."row" ELSE "${PENDING}"."row" END, "rep" = CASE WHEN excluded."uver" >= "${PENDING}"."uver" THEN excluded."rep" ELSE "${PENDING}"."rep" END, "uver" = MAX(excluded."uver", "${PENDING}"."uver")`,
+      `INSERT INTO "${PENDING}" ("userId", "home", "row", "uver", "at", "rep") VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT ("userId") DO UPDATE SET "home" = excluded."home", "at" = excluded."at", "row" = CASE WHEN excluded."uver" > "${PENDING}"."uver" THEN excluded."row" ELSE "${PENDING}"."row" END, "rep" = CASE WHEN excluded."uver" > "${PENDING}"."uver" THEN excluded."rep" ELSE "${PENDING}"."rep" END, "uver" = MAX(excluded."uver", "${PENDING}"."uver")`,
       userId, home, row, uver, at, rep,
     );
   const repText = (r: unknown): string | null => (typeof r === "object" && r !== null ? JSON.stringify(r) : null);
@@ -549,9 +549,10 @@ export function createRefs(h: RefsHost) {
     /**
      * One batch of the backfill, in the alarm's transaction with its cursor (re-check B M-1): each user homed here with
      * a live reference is written again (`SET id = id`), so its triggers do what a profile update does: `uver` bumped,
-     * a `userRow` with the new `rep` to every shard listed live, this shard's own copy and registration updated, and the
-     * profile sync's journal row (the app shards get the user once more, c5c). A spec change is a change of the
-     * replicated row: every receiver orders it by `uver` alone, whatever its own spec.
+     * a `userRow` with the new `rep` to every shard listed live, this shard's own copy and registration updated. A spec
+     * change is a change of the replicated row: every receiver orders it by `uver` alone, whatever its own spec. The
+     * profile sync's journal rows the rewrite left go in the same transaction, as an import's do (re-check C M-1): the
+     * profile did not change, so `users.sync` never hears of it; an app shard sees a `uver` gap, which c5c allows.
      */
     backfill(now: number): void {
       const c = cursor();
@@ -559,7 +560,10 @@ export function createRefs(h: RefsHost) {
       if (!user) return void sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = ?`, REP_CURSOR);
       const batch = `SELECT DISTINCT "userId" FROM "${REFS}" WHERE "live" = 1 AND "userId" > ? ORDER BY "userId" LIMIT ${REP_BATCH}`;
       const r = sql.exec(`SELECT COUNT(*) AS "n", MAX("userId") AS "last" FROM (${batch})`, c.u).toArray()[0];
+      const journal = sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, USER_JOURNAL_TABLE).toArray().length > 0;
+      const before = journal ? Number(sql.exec(`SELECT COALESCE(MAX(seq), 0) AS s FROM "${USER_JOURNAL_TABLE}"`).toArray()[0]?.s ?? 0) : 0;
       sql.exec(`UPDATE ${q(user.name)} SET ${q(uid)} = ${q(uid)} WHERE ${q(uid)} IN (${batch})`, c.u);
+      if (journal) sql.exec(`DELETE FROM "${USER_JOURNAL_TABLE}" WHERE seq > ? AND event = 'update'`, before);
       if (Number(r?.n ?? 0) < REP_BATCH) sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = ?`, REP_CURSOR);
       else setMeta(REP_CURSOR, JSON.stringify({ u: String(r!.last), at: now }));
     },

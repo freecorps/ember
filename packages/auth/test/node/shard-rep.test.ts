@@ -18,7 +18,7 @@ import { authReplicaSpec } from "../../src/codegen.ts";
 import { replicaJournalDDL, userJournalDDL } from "../../src/ddl.ts";
 import { shardOf } from "../../src/routing.ts";
 import { REF_TABLES, repSpecOf } from "../../src/shards/refs.ts";
-import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
+import { cluster, ORIGIN, pluginsConfig, type Cluster, type RouterOptions } from "./directory-harness.ts";
 
 const O = 0;
 const H = 1;
@@ -46,8 +46,8 @@ const post = (path: string, body: unknown, headers?: Headers) =>
 const CURRENT = repSpecOf(spec);
 type Rep = { columns: readonly string[] | null; version: string };
 
-async function world(rep: Rep = { ...CURRENT }) {
-  const c = await cluster(2, { router: {}, config, rep });
+async function world(rep: Rep = { ...CURRENT }, router: RouterOptions = {}) {
+  const c = await cluster(2, { router, config, rep });
   const sign = async (i: number, email: string, extra: Record<string, unknown> = {}) => {
     const r = await c.call(i, "signUpEmail", { body: { email, password: PASSWORD, name: email.split("@")[0], ...extra }, returnHeaders: true });
     return { id: (r.response.user as { id: string }).id, headers: new Headers({ cookie: cookieOf(r.headers) }) };
@@ -155,20 +155,33 @@ describe("D-94: the member-user copy's rep (#217 c5b2)", () => {
     expect(Object.keys(repOf(c, invitee.id)).sort()).toEqual(rep.columns);
   });
 
-  it("the backfill is a change of the user (re-check B M-1): uver bumped once, one profile-sync journal row (c5c)", async () => {
-    const { c, rep, invitee } = await world();
+  it("the backfill changes the replicated row only (re-check C M-1): uver bumped once, no users.sync, no journal row; a real update meanwhile syncs once", async () => {
+    const syncs: string[] = [];
+    const { c, rep, invitee } = await world(undefined, { onUserChange: (_s, event, u) => void syncs.push(`${event}:${String(u.id)}`) });
     await c.alarms({ all: true, rounds: 2 });
-    // The user journal (the profile sync's: its recovery sends the user's current state to its app shard once).
+    // The user journal (the boot installs it with profile sync on): what its recovery would send as `users.sync`. This
+    // harness's hook leaves its rows (the runtime's deletes them): only the rows written from here on are looked at.
     for (const stmt of userJournalDDL(c.shards[H]!.auth.options)) c.shards[H]!.store.sql.exec(stmt);
+    const mark = Number(c.shards[H]!.store.peek(`SELECT COALESCE(MAX("seq"), 0) AS "s" FROM "_ember_user_journal"`)[0]!.s);
+    const userJournal = () => c.shards[H]!.store.peek(`SELECT "event" FROM "_ember_user_journal" WHERE "user_id" = ? AND "seq" > ?`, invitee.id, mark);
     const uver = (s: number) => Number(c.shards[s]!.store.peek(`SELECT "uver" FROM "${s === H ? "_ember_auth_user_meta" : REF_TABLES.copy}" WHERE "${s === H ? "userId" : "id"}" = ?`, invitee.id)[0]!.uver);
     const before = uver(H);
     expect(uver(O)).toBe(before);
     Object.assign(rep, { columns: REP.filter((x) => x !== "nickname"), version: `${spec.version}-without-nickname` });
     await c.restart(H);
     await c.restart(O);
+    // The backfill is recorded, not run: a real update now journals and syncs once, as any update does.
+    syncs.length = 0;
+    await c.call(H, "updateUser", { body: { name: "renamed" }, headers: invitee.headers });
+    expect(syncs).toEqual([`update:${invitee.id}`]);
+    expect(userJournal()).toEqual([{ event: "update" }]);
     await c.alarms({ rounds: 3 });
-    expect([uver(H), uver(O)]).toEqual([before + 1, before + 1]);
-    expect(c.shards[H]!.store.peek(`SELECT "event" FROM "_ember_user_journal" WHERE "user_id" = ?`, invitee.id)).toEqual([{ event: "update" }]);
+    // The backfill bumped `uver` once more and reached O's copy (the userRow feed), and left the profile sync alone.
+    expect([uver(H), uver(O)]).toEqual([before + 2, before + 2]);
+    expect(Object.keys(repOf(c, invitee.id)).sort()).toEqual(rep.columns);
+    expect(repOf(c, invitee.id)).toMatchObject({ name: "renamed" });
+    expect(syncs).toEqual([`update:${invitee.id}`]);
+    expect(userJournal()).toEqual([{ event: "update" }]);
   });
 });
 
