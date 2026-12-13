@@ -22,7 +22,8 @@
 import { emberAuthLazy as realEmberAuthLazy } from "../../../../packages/auth/src/lazy.ts";
 import { authShardName, authStub } from "../../../../packages/auth/src/stub.ts";
 import { benchLayout, shardSettings } from "./adapter.ts";
-import { credsOf, layoutOf, shardOfValue, type UserClass } from "./derive.ts";
+import { shardOf } from "../../../../packages/auth/src/routing.ts";
+import { credsOf, layoutOf, type UserClass } from "./derive.ts";
 
 export * from "../../../../packages/auth/src/lazy.ts";
 
@@ -148,7 +149,7 @@ export const emberAuthLazy: typeof realEmberAuthLazy = (config, settings) => {
     // session's own shard.
     if (route === "/_bench/lookup") {
       const sid = request.headers.get("x-bench-sid") ?? "";
-      const stub = stubOf<{ lookupSession(q: { sessionId: string }): Promise<unknown> }>(env, shardOfValue(layout, sid));
+      const stub = stubOf<{ lookupSession(q: { sessionId: string }): Promise<unknown> }>(env, shardOf(sid, layout.n));
       return json({ found: (await stub.lookupSession({ sessionId: sid })) !== null });
     }
     if (route === "/_bench/seed" && request.method === "POST") {
@@ -170,14 +171,22 @@ export const emberAuthLazy: typeof realEmberAuthLazy = (config, settings) => {
       const parts = await Promise.all(
         [...byShard].map(async ([k, tables]) => {
           const t1 = Date.now();
-          const r = await stubOf<{ importAuthTables(x: unknown): Promise<Imported> }>(env, k).importAuthTables({ tables });
+          // Each shard alone: a shard that throws (not only one that answers ok: false) is named, and the others'
+          // results still come back. The batch stops the seed (the orchestrator throws on ok: false); a re-send is
+          // safe, since every shard's import skips the rows it already committed.
+          let r: Imported;
+          try {
+            r = await stubOf<{ importAuthTables(x: unknown): Promise<Imported> }>(env, k).importAuthTables({ tables });
+          } catch (e) {
+            r = { ok: false, error: `threw: ${String(e).slice(0, 200)}` };
+          }
           return { shard: k, users: tables.user.length, ms: Date.now() - t1, ...r };
         }),
       );
-      const bad = parts.find((p) => !p.ok);
+      const bad = parts.filter((p) => !p.ok);
       return json({
-        ok: !bad,
-        ...(bad ? { error: `shard ${bad.shard}: ${bad.error}` } : {}),
+        ok: !bad.length,
+        ...(bad.length ? { error: `${bad.length} of ${parts.length} shards failed: ${bad.map((p) => `shard ${p.shard} (${p.error})`).join("; ")}`, failedShards: bad.map((p) => p.shard), shards: parts.map((p) => ({ shard: p.shard, ok: p.ok, imported: p.imported?.user ?? 0, skipped: p.skipped ?? 0 })) } : {}),
         imported: { user: parts.reduce((a, p) => a + (p.imported?.user ?? 0), 0) },
         skipped: parts.reduce((a, p) => a + (p.skipped ?? 0), 0),
         perShard: Object.fromEntries(parts.map((p) => [p.shard, p.users])),

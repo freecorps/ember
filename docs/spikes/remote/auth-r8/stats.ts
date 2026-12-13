@@ -26,6 +26,8 @@ export function mannWhitney(a: number[], b: number[]): { u: number; z: number; p
 
 /** The standard normal CDF (Abramowitz and Stegun 26.2.17). */
 export function phi(x: number): number {
+  // The approximation (Abramowitz–Stegun 26.2.17) holds for x ≥ 0: the lower half by symmetry.
+  if (x < 0) return 1 - phi(-x);
   const t = 1 / (1 + 0.2316419 * x);
   const d = Math.exp((-x * x) / 2) / Math.sqrt(2 * Math.PI);
   return 1 - d * t * (0.31938153 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));

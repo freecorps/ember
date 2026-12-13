@@ -100,7 +100,8 @@ const ipOf = (base: number, k: number) => {
 };
 
 /** One request of the task: resolves to undefined, records into `rec`. `signal` aborts it at the drain deadline. */
-async function makeOp(target: string, task: Task, layout: Layout, seed: number, signal: AbortSignal, storage: DurableObjectStorage): Promise<(rec: Rec) => Promise<void>> {
+/** `atEnd`: what the op leaves for the end of its step (the Worker-path grants, written once, not per request). */
+async function makeOp(target: string, task: Task, layout: Layout, seed: number, signal: AbortSignal, storage: DurableObjectStorage, atEnd: Array<() => Promise<void>>): Promise<(rec: Rec) => Promise<void>> {
   const rand = rng(seed);
   let k = 0;
   const user = () => Math.floor(rand() * task.users);
@@ -131,6 +132,9 @@ async function makeOp(target: string, task: Task, layout: Layout, seed: number, 
       const grants = ((await storage.get<Record<number, string>>("grants")) ?? {}) as Record<number, string>;
       const span = task.hi - task.lo;
       let next = Math.floor(rand() * span);
+      // The grants renewed during the step are written back once, at its end (in the drain, before the result): the
+      // next Worker-path step of this agent starts from the newest ones, never from `prime`'s, even after an eviction.
+      atEnd.push(() => storage.put("grants", grants));
       return async (rec) => {
         const i = task.lo + (next++ % span);
         const { value: token, home } = await valueOf(task.key, layout, task.run, i, "t");
@@ -158,6 +162,8 @@ async function makeOp(target: string, task: Task, layout: Layout, seed: number, 
         const { value: sid, home } = await valueOf(task.key, layout, task.run, user(), "s");
         const t = performance.now();
         const at = Date.now();
+        // No `origin` header, on purpose: the shim answers `/_bench/*` before Better Auth's handler (its own
+        // `x-bench-token` check only), so no origin/CSRF check applies to this GET. The dry run's lk was all ok.
         const r = await fetch(`${target}/api/auth/_bench/lookup`, { headers: { "x-bench-token": task.admin, "x-bench-sid": sid }, signal });
         if (r.status !== 200) return rec.fail(await errKey(r));
         const b = (await r.json().catch(() => null)) as any;
@@ -228,7 +234,8 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
   const start = task.startAt;
   const end = start + task.durationMs;
   const drain = new AbortController();
-  const op = await makeOp(target, task, layout, task.seed, drain.signal, storage);
+  const atEnd: Array<() => Promise<void>> = [];
+  const op = await makeOp(target, task, layout, task.seed, drain.signal, storage, atEnd);
   let inflight = 0;
   let k = 0;
   const pending = new Set<Promise<void>>();
@@ -254,9 +261,15 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
     pending.add(p);
   }
   const timer = setTimeout(() => drain.abort(), Math.max(0, end + DRAIN_MS - Date.now()));
-  await Promise.allSettled([...pending]);
+  // Bounded: the abort reaches the fetches only, so an op stuck elsewhere (its HMAC derivation, a body read) cannot
+  // hold the alarm past the drain deadline and a second; what is still pending then counts as late.
+  const bound = new Promise<"timeout">((ok) => setTimeout(() => ok("timeout"), Math.max(0, end + DRAIN_MS + 1_000 - Date.now())));
+  const settled = await Promise.race([Promise.allSettled([...pending]).then(() => "settled" as const), bound]);
   clearTimeout(timer);
-  return { ...rec.out(), offered: k, seed: task.seed, startedAt: start, endedAt: Date.now() };
+  const out = { ...rec.out(), offered: k, seed: task.seed, startedAt: start, endedAt: Date.now() };
+  if (settled === "timeout") out.late += pending.size;
+  for (const f of atEnd) await f();
+  return out;
 }
 
 /**
@@ -351,6 +364,8 @@ export class Agent extends DurableObject<Env> {
     if (task.kind === "prime") return { ...(await runPrime(target, task, layout, this.ctx.storage)), colo: await colo(task) };
     if (task.kind === "mint") return { ...(await runMint(target, task, layout)), colo: await colo(task) };
     if (!Number.isInteger(task.seed) || task.seed <= 0) throw new Error(`task ${task.agent}/${task.step}: a positive integer seed is required`);
+    // A malformed task fails its arm, not every request of its step.
+    if (task.kind === "sensitive" && !(Array.isArray(task.creds) && task.creds.length && task.creds.every((c: any) => typeof c?.jwt === "string" && typeof c?.appShard === "string"))) throw new Error(`task ${task.agent}/${task.step}: sensitive needs creds ({ jwt, appShard, home })`);
     await this.ctx.storage.put("task", { target, task });
     await this.ctx.storage.delete(`result:${task.step}`);
     await this.ctx.storage.setAlarm(Math.max(Date.now() + 50, (task.startAt ?? Date.now()) - 3000));
@@ -368,9 +383,12 @@ export class Agent extends DurableObject<Env> {
     } catch (e) {
       result = { kind: task.kind, failedAgent: String(e && (e as Error).stack ? (e as Error).stack : e).slice(0, 400) };
     }
-    // Disarmed whatever happens to the write: a retried alarm must never run the step's load again.
+    // Disarmed whatever happens to the write: a retried alarm must never run the step's load again. A failed write
+    // leaves a marker (a small one, which a full write's failure does not imply), so `/collect` answers "lost", not null.
     try {
       await this.ctx.storage.put(`result:${task.step}`, result);
+    } catch (e) {
+      await this.ctx.storage.put(`result:${task.step}`, { kind: task.kind, failedAgent: `result write failed: ${String(e).slice(0, 200)}` }).catch(() => {});
     } finally {
       await this.ctx.storage.delete("task");
     }
@@ -388,11 +406,12 @@ export default {
     const body = (await request.json()) as any;
     const stubOf = (name: string) => env.AGENT.get(env.AGENT.idFromName(name), body.hint ? { locationHint: body.hint } : undefined) as unknown as Agent;
     if (url.pathname === "/start") {
-      const results = await Promise.all((body.tasks as Task[]).map((t) => stubOf(t.agent).start(body.target, t).catch((e: unknown) => ({ failedAgent: String(e) }))));
+      // Each task alone, the stub made inside its own promise: a bad hint or task fails that agent, not the batch.
+      const results = await Promise.all((body.tasks as Task[]).map((t) => Promise.resolve().then(() => stubOf(t.agent).start(body.target, t)).catch((e: unknown) => ({ failedAgent: String(e) }))));
       return Response.json({ results, coordinator: (request as any).cf?.colo ?? null });
     }
     if (url.pathname === "/collect") {
-      const results = await Promise.all((body.agents as string[]).map((a) => stubOf(a).result(body.step).catch((e: unknown) => ({ failedAgent: String(e) }))));
+      const results = await Promise.all((body.agents as string[]).map((a) => Promise.resolve().then(() => stubOf(a).result(body.step)).catch((e: unknown) => ({ failedAgent: String(e) }))));
       return Response.json({ results });
     }
     return new Response("not found", { status: 404 });

@@ -117,7 +117,7 @@ function analyze(n: number, ev: Ev) {
       perShard[shard] = loadS ? r3(mine.reduce((a, x) => a + x.e.cpuMs, 0) / 1000 / loadS) : null;
     }
     const loads = Object.values(perShard).filter((x): x is number => x !== null);
-    const mean = loads.length ? loads.reduce((a, b) => a + b, 0) / Math.max(1, n) : null;
+    const mean = loads.length ? loads.reduce((a, b) => a + b, 0) / loads.length : null; // the shards with a load figure, not N (one without would pull the mean down)
     return {
       u: row.u,
       offeredPerSec: row.offeredPerSec,

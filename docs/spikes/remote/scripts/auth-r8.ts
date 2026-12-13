@@ -19,6 +19,14 @@
 //   resume     REMOTE: continue --n's run from its state file (steps already measured are kept).
 //   analytics  REMOTE: read Cloudflare's per-object counters for --n's windows (also after teardown).
 //   destroy    REMOTE: teardown of --n's resources, verified by listing the account.
+//   teardown-test  LOCAL. The teardown's own test: one child `dry --n 1 --inject <fault>` per fault (a failure
+//              mid-seed, the hard stop, a failed analytics read, SIGTERM mid-seed); each must tear down, verify its
+//              (Miniflare) account empty, and exit non-zero; this process then checks every resource the child listed
+//              no longer answers. Writes evidence/auth-r8-dry-teardown.json.
+// Every run, local or remote, ends through one path (`runWithTeardown`): whatever stops it (the end, a failure, the
+// hard stop, a failed analytics read, SIGINT/SIGTERM), the analytics are read in their own try, then the teardown and
+// its verification run; a teardown that leaves anything is loud (the names, the evidence's `teardown.left`) and the
+// process exits 3. SIGINT, SIGTERM and SIGHUP exit 130, 143 and 129 after the teardown.
 // N = 8's ramp is sized from N = 1's evidence (`T1`), so N = 1 runs first. Synthetic users only; secrets stay in this
 // process, the agents and R8_SECRETS (a file outside the repo); output is redacted; evidence holds counts and SHA-256
 // digests only.
@@ -40,7 +48,9 @@ import { WORKER_BUILD_OPTIONS } from "../../../../packages/cli/src/worker-bundle
 import { miniflareOptions } from "../../../../packages/cli/src/local.ts";
 import { defaultHasher } from "../../../../packages/auth/src/password.ts";
 import { authConfigEmber, configureBuild, deployExtras, MECHANISM, placeKeyAfterDeploy } from "../auth-r8/adapter.ts";
-import { credsOf, layoutOf, sha256, type Layout, type UserClass } from "../auth-r8/derive.ts";
+import { credsOf, dirOf, layoutOf, sha256, type Layout, type UserClass } from "../auth-r8/derive.ts";
+import { shardOf } from "../../../../packages/auth/src/routing.ts";
+import { spawn } from "node:child_process";
 import { mergeHist, pair, pctOf } from "../auth-r8/stats.ts";
 
 const REPO = resolve(import.meta.dir, "../../../..");
@@ -58,9 +68,17 @@ const flag = (name: string) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 ? argv[i + 1] : undefined;
 };
-const LOCAL = phase === "dry" || phase === "seedrows";
-if (!["dry", "seedrows", "build", "run", "resume", "analytics", "destroy"].includes(phase)) {
-  console.error("usage: auth-r8.ts dry | seedrows | build | run | resume | analytics | destroy  [--n 1|8]");
+const LOCAL = phase === "dry" || phase === "seedrows" || phase === "teardown-test";
+if (!["dry", "seedrows", "teardown-test", "build", "run", "resume", "analytics", "destroy"].includes(phase)) {
+  console.error("usage: auth-r8.ts dry [--n 1|8] | seedrows | teardown-test | build | run | resume | analytics | destroy  [--n 1|8]");
+  process.exit(64);
+}
+/** The teardown test's faults (`teardown-test` passes one to each child `dry`). Never accepted remotely. */
+const FAULTS = ["seed", "budget", "analytics", "sigterm"] as const;
+type Fault = (typeof FAULTS)[number];
+const INJECT = flag("inject") as Fault | undefined;
+if (INJECT !== undefined && (phase !== "dry" || !FAULTS.includes(INJECT))) {
+  console.error(`--inject is the dry run's only, one of ${FAULTS.join(", ")}`);
   process.exit(64);
 }
 
@@ -159,12 +177,15 @@ const nameOf = (n: number) => ({
   root: join(TMP, `ember-bench-auth-r8n${n}`),
   state: join(TMP, `ember-bench-auth-r8n${n}-state.json`),
   placeKeyOut: join(TMP, `ember-bench-auth-r8n${n}-place-key`),
-  ev: join(EVIDENCE, `auth-r8${LOCAL ? "-dry" : ""}-n${n}.json`),
+  // An injected run writes outside the evidence (the teardown test aggregates it): never the dry run's files.
+  ev: INJECT ? join(TMP, `auth-r8-inject-${INJECT}-n${n}.json`) : join(EVIDENCE, `auth-r8${LOCAL ? "-dry" : ""}-n${n}.json`),
 });
 const assertBench = (name: string) => {
   if (!/^ember-bench-[a-z0-9-]+$/.test(name)) throw new Error(`refusing a resource not named ember-bench-*: ${name}`);
 };
-const LOG_FILE = join(EVIDENCE, phase === "seedrows" ? "auth-r8-seedrows-log.txt" : LOCAL ? "auth-r8-dry-log.txt" : `auth-r8-n${N}-log.txt`);
+const LOG_FILE = INJECT
+  ? join(TMP, `auth-r8-inject-${INJECT}-log.txt`)
+  : join(EVIDENCE, phase === "seedrows" ? "auth-r8-seedrows-log.txt" : phase === "teardown-test" ? "auth-r8-dry-teardown-log.txt" : LOCAL ? "auth-r8-dry-log.txt" : `auth-r8-n${N}-log.txt`);
 
 const secretsFile = process.env.R8_SECRETS;
 const secrets: Record<string, string> = !LOCAL && secretsFile && existsSync(secretsFile) ? JSON.parse(readFileSync(secretsFile, "utf8")) : {};
@@ -199,6 +220,7 @@ const say = (...xs: unknown[]) => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const flushLog = () => {
   mkdirSync(EVIDENCE, { recursive: true });
+  mkdirSync(TMP, { recursive: true });
   writeFileSync(LOG_FILE, logLines.join("\n") + "\n");
 };
 
@@ -219,6 +241,8 @@ class Run {
   placeKey: string | undefined;
   /** Local: the Miniflares; remote: null. */
   mf: { app: Miniflare; lg: Miniflare; alarm?: Miniflare } | null = null;
+  /** Miniflares created but not yet in `mf` (a start that fails half-way still stops them). */
+  starting: Miniflare[] = [];
   st: State = {};
   agentSeq = 0;
   armedUntil = 0;
@@ -239,6 +263,7 @@ class Run {
   }
   flush() {
     mkdirSync(EVIDENCE, { recursive: true });
+    mkdirSync(TMP, { recursive: true });
     // `seedrows` writes its own file (and the log): never the dry run's evidence.
     if (phase === "seedrows") return flushLog();
     writeFileSync(this.names.ev, redact(JSON.stringify(this.ev, null, 2)) + "\n");
@@ -280,22 +305,38 @@ class Run {
     this.ev.build = { sha256: build.sha256, bytes: build.bytes, modules: 1 + (build.modules?.length ?? 0), mechanism: MECHANISM };
     const port = await freePort();
     const app = new Miniflare(miniflareOptions(project, build, { persist: false, port, vars: { EMBER_ADMIN_TOKEN: adminToken, EMBER_LOCAL_DEV: "0" } }));
+    this.starting.push(app);
     this.url = (await app.ready).href.replace(/\/$/, "");
+    this.localResources.push({ name: this.names.worker, url: this.url });
     const lg = new Miniflare(convertV4MiniflareOptions({
       workers: [{ name: "r8-loadgen", modules: [{ type: "ESModule", path: "loadgen.mjs", contents: await bundleLoadgen() }], compatibilityDate: "2026-10-01", durableObjects: { AGENT: { className: "Agent", useSQLite: true } }, bindings: { LOADGEN_TOKEN: loadgenToken } }],
       host: "127.0.0.1",
       port: 0,
     } as never));
+    this.starting.push(lg);
     this.lgUrl = (await lg.ready).href.replace(/\/$/, "");
+    this.localResources.push({ name: this.names.loadgen, url: this.lgUrl });
     this.mf = { app, lg };
+    this.starting = [];
     this.placeKey = this.n > 1 ? secrets.placeKey : undefined;
     this.layout = await layoutOf(this.n, this.placeKey);
     say(`local N = ${this.n}: app and load generator on Miniflare (build ${build.sha256.slice(0, 12)}, ${build.bytes} bytes)`);
   }
+  /** Local: what the run created (the fake account's resources): each Miniflare, by its remote run's name. */
+  resources(): Array<{ name: string; url: string }> {
+    return this.localResources;
+  }
+  localResources: Array<{ name: string; url: string }> = [];
   async stopLocal() {
-    await this.mf?.app.dispose();
-    await this.mf?.lg.dispose();
-    await this.mf?.alarm?.dispose();
+    // Each disposed alone: one failing never keeps the others up (nor masks the run's own failure).
+    for (const m of [this.mf?.app, this.mf?.lg, this.mf?.alarm, ...this.starting]) {
+      try {
+        await m?.dispose();
+      } catch (e) {
+        say(`a Miniflare failed to stop: ${(e as Error).message}`);
+      }
+    }
+    this.starting = [];
     this.mf = null;
   }
 
@@ -433,13 +474,20 @@ class Run {
     for (let i = from; i < target; i += PLAN.seedBatch) {
       const count = Math.min(PLAN.seedBatch, target - i);
       const r = await this.bench("seed", { run: this.run, key: seedKey, from: i, count, hash: this.hash, now: Date.now(), cls });
-      if (!r.ok) throw new Error(`seed ${cls} ${i}: ${r.error}`);
+      // One shard's failed import stops the seed (an abort rule), naming the shard(s) and what the others imported.
+      if (!r.ok) throw new Error(`seed ${cls} at ${i}: ${r.error}`);
       imported += r.imported?.user ?? 0;
       skippedRows += r.skipped ?? 0;
       for (const [k, c] of Object.entries(r.perShard as Record<string, number>)) perShard[k] = (perShard[k] ?? 0) + c;
       batchMs.push(r.maxShardMs);
       this.save({ [key]: i + count } as Partial<State>);
       if (((i - from) / PLAN.seedBatch) % 5 === 0) say(`seed ${cls}: ${i + count} / ${target} (slowest shard ${r.maxShardMs} ms)`);
+      if (i === from && INJECT === "seed") throw new Error("injected fault: a failure mid-seed");
+      if (i === from && INJECT === "sigterm") {
+        say("injected fault: SIGTERM to this process mid-seed");
+        process.kill(process.pid, "SIGTERM");
+        await sleep(120_000); // the handler tears down and exits
+      }
       // Every 10k users remotely: the counters must not run ahead of what the rows per user predicts.
       if (!LOCAL && cls === "here" && ((i + count) % 10_000 === 0 || i + count === target)) await this.budget(`seeding at ${i + count}`, (target - i - count) * this.rowsPerUser() + this.trafficAhead());
     }
@@ -505,7 +553,7 @@ class Run {
       const row = {
         home: c.home,
         signIn: si.status,
-        newSessionOnHome: !!newSession && (this.n === 1 || newSession.startsWith("e") && parseInt(newSession.slice(1, 4), 36) % this.n === c.home),
+        newSessionOnHome: !!newSession && shardOf(newSession.split(".")[0], this.n) === c.home,
         getSession: gs.status,
         sameUser: gsBody?.user?.email === c.email && gsBody?.session?.id === c.sid,
         grant: !!gs.headers.get("set-auth-grant"),
@@ -577,7 +625,10 @@ class Run {
     if (!out.rateLimited) throw new Error("smoke: the 4th sign-in from one address was not 429: the rate limiter is not on");
     if (out.shardsAnswering !== this.n || status.n !== this.n) throw new Error(`smoke: ${out.shardsAnswering} of ${this.n} Auth shards answered their status (N = ${status.n})`);
     // First contact of the sensitive step's app shards (not timed): their schema and registration rows.
-    const creds = Array.from({ length: SE_SHARDS }, (_, i) => ({ jwt, appShard: `u:${i}`, home: 0 }));
+    // Every check is the smoke user's session, so the Auth shard each one reaches is that user's home (its email's
+    // directory shard), whatever app shard runs the mutation.
+    const smokeHome = await dirOf(this.layout, u.email);
+    const creds = Array.from({ length: SE_SHARDS }, (_, i) => ({ jwt, appShard: `u:${i}`, home: smokeHome }));
     this.ev.warmShards = (await this.runStep("warm-shards", { se: { kind: "sensitive", rate: LOCAL ? 4 : 4, creds, fn: "bench:check" } }, this.nextStart(0, 5_000), LOCAL ? 4_000 : 8_000)).se;
   }
 
@@ -587,8 +638,9 @@ class Run {
     let url: string;
     if (LOCAL) {
       const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{ name: "alarm-probe", modules: [{ type: "ESModule", path: "alarm-probe.js", contents: code }], compatibilityDate: "2026-10-01", durableObjects: { PROBE: { className: "AlarmProbe", useSQLite: true } } }], host: "127.0.0.1", port: 0 } as never));
-      url = (await mf.ready).href.replace(/\/$/, "");
       this.mf!.alarm = mf;
+      url = (await mf.ready).href.replace(/\/$/, "");
+      this.localResources.push({ name: this.names.alarm, url });
     } else {
       assertBench(this.names.alarm);
       const meta = { main_module: "index.js", compatibility_date: "2026-10-01", compatibility_flags: [], bindings: [{ type: "durable_object_namespace", name: "PROBE", class_name: "AlarmProbe" }], exports: { AlarmProbe: { type: "durable-object", storage: "sqlite", state: "created" } }, observability: { enabled: false } };
@@ -610,6 +662,8 @@ class Run {
     } catch {
       body = { notJson: text.slice(0, 500) };
     }
+    // Locally `request.cf.colo` is Miniflare's copy of Cloudflare's real `cf` for this machine: its location, dropped.
+    if (LOCAL && body && typeof body === "object" && "colo" in body) (body as Record<string, unknown>).colo = null;
     this.ev.alarmProbe = { platform: LOCAL ? "miniflare (workerd)" : "cloudflare", status: r.status, ms: Date.now() - t0, answer: body };
     say(`#413 probe (${this.ev.alarmProbe.platform}): ${r.status} in ${Date.now() - t0} ms`);
     if (!LOCAL) {
@@ -820,6 +874,12 @@ class Run {
     const uEff = +round((8 * t1) / (MIX_SUM * SERVED_MIN)).toFixed(3);
     return { us: [uWarm, uVerdict, uEff], mandatory: [uWarm, uVerdict], t1, t1LowerBound: !stopped, uVerdict };
   }
+  /** The hard-stop check: the counters remotely, the probe's rows locally (and the teardown test's injected stop). */
+  async check(at: string, ahead: number) {
+    if (INJECT === "budget") throw new BudgetStop(`injected fault: the hard stop at ${at}`);
+    if (LOCAL) this.localBudget(at);
+    else await this.budget(at, ahead);
+  }
   localBudget(at: string) {
     // The dry run checks its probe's rows against its own (scaled) hard stop, so the rule's code path runs.
     const rows = Math.round(this.knownRows);
@@ -854,19 +914,21 @@ class Run {
       await this.smoke();
       if (this.n === 1) await this.alarmProbe();
     }
-    if (!LOCAL) await this.budget("before seeding", PLAN.users * this.rowsPerUser() + this.trafficAhead());
+    await this.check("before seeding", PLAN.users * this.rowsPerUser() + this.trafficAhead());
     const seeded = await this.seed(PLAN.users);
     if (seeded && !LOCAL) {
       const r = await settledRows(this, seeded.started, seeded.ended);
       const perUser = +(r.rows / (PLAN.users - seeded.from)).toFixed(2);
       (this.ev.rowsPerSeededUser ??= []).push({ from: seeded.from, to: PLAN.users, rows: r.rows, perUser });
       say(`rows per seeded user (Cloudflare's counters): ${perUser}`);
-    } else if (seeded) (this.ev.rowsPerSeededUser ??= []).push({ from: seeded.from, to: PLAN.users, perUser: this.ev.seeding.at(-1).rowsPerUser, source: "probe" });
+    } else if (seeded) (this.ev.rowsPerSeededUser ??= []).push({ from: seeded.from, to: PLAN.users, perUser: this.ev.seeding?.at(-1)?.rowsPerUser ?? null, source: "probe" });
     if (this.n > 1) await this.seed(PLAN.elsewhere, "elsewhere");
     this.ev.seedDigest = await this.seedDigest();
     say("seed digest:", this.ev.seedDigest);
     await this.verifySample();
     this.flush();
+    // The teardown test's analytics fault needs a run that succeeded, not a whole one: it stops here.
+    if (INJECT === "analytics") return;
     if (!this.ev.idle) {
       const startAt = this.nextStart(0);
       const windows = [...(this.st.windows ?? [])].filter((w) => w.label !== "idle");
@@ -1038,7 +1100,12 @@ async function bundleLoadgen(): Promise<string> {
   return out.outputFiles[0]!.text;
 }
 
-/** The heavy lock (`/tmp/ember-heavy.lock`, this pid in `pid`; stale only when that pid is dead): builds and uploads. */
+/**
+ * The heavy lock for builds and uploads, with `/tmp/claude-501/heavy.sh`'s exact semantics (the shared helper, which
+ * runs `dry`, `seedrows` and `teardown-test` whole: `R8_HEAVY_HELD=1` then skips this): the lock is the directory
+ * `/tmp/ember-heavy.lock` with the holder's pid in `pid`; it is stale only when that pid is dead. A directory without a
+ * pid is held, not stale (its holder is between `mkdir` and writing the pid), as heavy.sh treats it; retry every 30 s.
+ */
 async function withHeavyLock<T>(fn: () => Promise<T>): Promise<T> {
   if (process.env.R8_HEAVY_HELD === "1") return fn(); // the caller runs this process under /tmp/claude-501/heavy.sh
   const dir = "/tmp/ember-heavy.lock";
@@ -1049,6 +1116,7 @@ async function withHeavyLock<T>(fn: () => Promise<T>): Promise<T> {
       break;
     } catch {
       const pid = Number(existsSync(`${dir}/pid`) ? readFileSync(`${dir}/pid`, "utf8").trim() : "");
+      // No pid yet: held (heavy.sh: `[ -n "$p" ] && ! kill -0 "$p"` is the only stale case).
       let alive = !pid;
       if (pid) {
         try {
@@ -1153,7 +1221,7 @@ async function spend(r: Run) {
     rowsWritten += ev.reduce((a, e) => a + e.rowsWritten, 0);
     rowsRead += ev.reduce((a, e) => a + e.rowsRead, 0);
     activeS += ev.reduce((a, e) => a + e.activeMs, 0) / 1000;
-    doRequests += (await invocations(t, Math.min(to, t + 3 * 3600_000), ns)).reduce((a, x) => a + x.requests, 0);
+    doRequests += (await invocations(t, Math.min(to, t + 3 * 3600_000 - 1), ns)).reduce((a, x) => a + x.requests, 0);
   }
   const workerReqs = (await workerRequests(r, from, to)).reduce((a: number, x: any) => a + x.requests, 0);
   const usd = rowsWritten / 1e6 + doRequests * 0.15e-6 + activeS * 0.125 * 12.5e-6 + workerReqs * 0.3e-6 + rowsRead * 0.001e-6;
@@ -1221,32 +1289,182 @@ async function inventory() {
   };
 }
 
-async function destroyPhase(r: Run) {
-  const before = await inventory();
-  say("inventory before destroy (ember-bench-*):", before.emberBench);
+/** Deletes the run's Cloudflare resources: `ember destroy`, then each Worker by name (only `ember-bench-*` names). */
+async function cloudflareDestroy(r: Run): Promise<string[]> {
   const lines: string[] = [];
-  let destroyed = !existsSync(join(r.names.root, "ember.json"));
-  if (!destroyed) {
+  if (existsSync(join(r.names.root, "ember.json"))) {
     try {
       await destroy(loadProject(r.names.root), { env: r.names.env, yes: true, token: (cf(), token), registryName: r.names.registry, log: (l) => (lines.push(redact(l)), say(`  destroy ${l}`)) });
-      destroyed = true;
     } catch (e) {
+      lines.push(`ember destroy failed: ${redact((e as Error).message)}`);
       say(`ember destroy failed (${(e as Error).message}); deleting by name`);
     }
   }
   for (const w of [r.names.worker, r.names.loadgen, r.names.alarm]) {
     assertBench(w);
-    const d = await cf().request("DELETE", `/workers/scripts/${w}?force=true`);
-    say(`DELETE ${w}: ${d.success ? "deleted" : `${(d.errors as any)?.[0]?.code ?? d.status} (already gone)`}`);
+    try {
+      const d = await cf().request("DELETE", `/workers/scripts/${w}?force=true`);
+      lines.push(`DELETE ${w}: ${d.success ? "deleted" : `${(d.errors as any)?.[0]?.code ?? d.status} (already gone)`}`);
+    } catch (e) {
+      lines.push(`DELETE ${w} FAILED: ${redact((e as Error).message)}`);
+    }
+    say(lines.at(-1)!);
   }
-  const after = await inventory();
-  const left = Object.values(after.emberBench).flat();
-  r.ev.teardown = { log: lines, inventoryBefore: before, inventoryAfter: after, at: new Date().toISOString(), verified: left.length === 0 };
-  say(left.length ? `TEARDOWN INCOMPLETE: ${left.join(", ")}` : "teardown verified: no ember-bench-* Worker, queue, R2 bucket, D1 database, KV namespace or DO namespace remains");
-  r.flush();
-  if (!left.length && destroyed) rmSync(r.names.root, { recursive: true, force: true });
-  rmSync(r.names.placeKeyOut, { force: true });
-  return left;
+  return lines;
+}
+
+// ------------------------------------------------------------------ the one end of every run
+
+type Inventory = { totals: Record<string, number>; emberBench: Record<string, string[]> };
+/** Where a run's resources live: Cloudflare (remote) or this machine's Miniflares (the dry run's fake account). */
+interface Account {
+  kind: "cloudflare" | "miniflare";
+  /** The account's `ember-bench-*` resources (remote: every kind the deploy could create; local: the live Miniflares). */
+  inventory(r: Run): Promise<Inventory>;
+  /** Deletes the run's resources; answers its log. */
+  destroy(r: Run): Promise<string[]>;
+  /** Reads the counters after the run (remote: Cloudflare's, 3 min after the last step; local: the probe's totals). */
+  analytics(r: Run): Promise<void>;
+}
+const cloudflareAccount: Account = {
+  kind: "cloudflare",
+  inventory: () => inventory(),
+  destroy: (r) => cloudflareDestroy(r),
+  async analytics(r) {
+    await sleep(180_000);
+    await analyticsPhase(r);
+  },
+};
+/** A Miniflare is a live resource while its URL answers anything (the loadgen answers 401 without its token). */
+async function answers(url: string): Promise<boolean> {
+  try {
+    await (await fetch(url, { signal: AbortSignal.timeout(2_000) })).arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+const miniflareAccount: Account = {
+  kind: "miniflare",
+  async inventory(r) {
+    const live: string[] = [];
+    for (const x of r.resources()) if (await answers(x.url)) live.push(x.name);
+    return { totals: { workers: live.length }, emberBench: { workers: live } };
+  },
+  async destroy(r) {
+    await r.stopLocal();
+    return [`stopped ${r.resources().map((x) => x.name).join(", ") || "nothing (none had started)"}`];
+  },
+  async analytics(r) {
+    if (INJECT === "analytics") throw new Error("injected fault: the analytics read failed");
+    const p = r.mf ? await r.probe() : null;
+    r.ev.analytics = { readAt: new Date().toISOString(), probeTotals: p ? { stubCalls: p.stubCalls, shards: p.shards.map((s) => ({ shard: s.shard, rowsWritten: s.rowsWritten, statements: s.statements })) } : null };
+  },
+};
+
+/**
+ * The end of every run (D-66's "teardown on every end", the plan's abort rules): the analytics in their own try, then
+ * the teardown and its verification in theirs. Never throws. Exit code: 0 clean; 1 a failure (the run's or the
+ * analytics'); 2 the hard stop; 3 anything left after the teardown, whatever else happened (loud: the names).
+ */
+async function finish(r: Run, account: Account, failure: unknown, o: { analytics: boolean } = { analytics: true }): Promise<number> {
+  if (r.armedUntil > Date.now()) {
+    say(`waiting ${Math.ceil((r.armedUntil - Date.now()) / 1000)} s for the armed step's agents to finish`);
+    await sleep(r.armedUntil - Date.now());
+  }
+  let analyticsFailed = false;
+  if (o.analytics) {
+    try {
+      await account.analytics(r);
+    } catch (e) {
+      analyticsFailed = true;
+      r.ev.analyticsFailure = { reason: redact(String((e as Error).message ?? e)).slice(0, 500), at: new Date().toISOString() };
+      say(`ANALYTICS FAILED (the teardown runs anyway): ${(e as Error).message}`);
+    }
+  }
+  let before: Inventory | null = null;
+  let after: Inventory | null = null;
+  let log: string[] = [];
+  let error: string | null = null;
+  try {
+    before = await account.inventory(r);
+    say("inventory before teardown (ember-bench-*):", before.emberBench);
+  } catch (e) {
+    error = `inventory before: ${(e as Error).message}`;
+  }
+  try {
+    log = await account.destroy(r);
+  } catch (e) {
+    error = `${error ? error + "; " : ""}destroy: ${(e as Error).message}`;
+    say(`TEARDOWN STEP FAILED: ${(e as Error).stack ?? e}`);
+  }
+  let left: string[];
+  try {
+    after = await account.inventory(r);
+    left = Object.values(after.emberBench).flat();
+  } catch (e) {
+    left = [`unknown: the inventory after the teardown failed (${(e as Error).message})`];
+  }
+  r.ev.teardown = { account: account.kind, at: new Date().toISOString(), log, inventoryBefore: before, inventoryAfter: after, left, verified: left.length === 0, ...(error ? { error: redact(error) } : {}) };
+  if (left.length) {
+    say(`!!! TEARDOWN INCOMPLETE: ${left.join(", ")} REMAIN. Delete them by hand (\`destroy --n ${r.n}\` retries) and list the account again.`);
+    console.error(`TEARDOWN INCOMPLETE: ${left.join(", ")}`);
+  } else say(`teardown verified: no ember-bench-* resource remains (${account.kind})`);
+  if (!left.length) {
+    rmSync(r.names.root, { recursive: true, force: true });
+    rmSync(r.names.placeKeyOut, { force: true });
+  }
+  const code = left.length ? 3 : failure instanceof BudgetStop ? 2 : failure || analyticsFailed ? 1 : 0;
+  r.ev.exit = { code, failure: failure ? redact(String((failure as Error).message ?? failure)).slice(0, 300) : null, analyticsFailed };
+  try {
+    r.flush();
+  } catch (e) {
+    console.error(`could not write the evidence: ${(e as Error).message}`);
+  }
+  // The teardown test's child reports to its parent: the exit, the teardown, and every resource it created.
+  if (process.env.R8_RESULT) writeFileSync(process.env.R8_RESULT, JSON.stringify({ inject: INJECT ?? null, code, failure: r.ev.exit.failure, analyticsFailed, teardown: r.ev.teardown, resources: r.resources() }));
+  return code;
+}
+
+/**
+ * Runs `body` with the one end: `finish` runs after it whatever it did (returned, threw, the hard stop), and on SIGINT
+ * or SIGTERM (then the process exits 130 / 143, or 3 when something was left). `finish` runs once.
+ */
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const SIGNAL_EXIT: Record<(typeof SIGNALS)[number], number> = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+
+async function runWithTeardown(r: Run, account: Account, body: () => Promise<void>): Promise<number> {
+  let ending: Promise<number> | null = null;
+  const end = (failure: unknown) => (ending ??= finish(r, account, failure));
+  const onSignal = (sig: NodeJS.Signals) => {
+    say(`${sig}: tearing down before exiting`);
+    r.ev.signal = { signal: sig, at: new Date().toISOString() };
+    void end(new Error(`signal ${sig}`)).then((code) => process.exit(code === 3 ? 3 : SIGNAL_EXIT[sig as (typeof SIGNALS)[number]]));
+  };
+  // While the run is open the teardown owns the signals. Another module's signal listener is held back (removed as
+  // soon as it is added): Miniflare's exit hook, for one, calls `process.exit(143)` synchronously on SIGTERM, which
+  // would end the process before the teardown's first await (the teardown test's SIGTERM case caught exactly that).
+  // Nothing is lost: `finish` stops every Miniflare itself, which is all that hook does.
+  const holdBack = (ev: string | symbol, l: unknown) => {
+    if ((SIGNALS as readonly (string | symbol)[]).includes(ev) && l !== onSignal) queueMicrotask(() => process.removeListener(ev as NodeJS.Signals, l as () => void));
+  };
+  for (const sig of SIGNALS) for (const l of process.listeners(sig)) process.removeListener(sig, l);
+  process.on("newListener", holdBack);
+  for (const sig of SIGNALS) process.on(sig, onSignal);
+  let failure: unknown = null;
+  try {
+    await body();
+  } catch (e) {
+    failure = e;
+    r.ev[e instanceof BudgetStop ? "budgetStop" : "failure"] = { reason: redact(String((e as Error).message ?? e)).slice(0, 500), at: new Date().toISOString(), seeded: r.st.seeded ?? 0, steps: Object.keys(r.ev.steps ?? {}) };
+    say(`${e instanceof BudgetStop ? "HARD STOP" : "FAILED"}: ${(e as Error).stack ?? e}`);
+  }
+  try {
+    return await end(failure);
+  } finally {
+    process.off("newListener", holdBack);
+    for (const sig of SIGNALS) process.off(sig, onSignal);
+  }
 }
 
 async function remoteDeploy(r: Run, dryRun = false) {
@@ -1291,35 +1509,31 @@ async function deployLoadgen(r: Run) {
 // ------------------------------------------------------------------ main
 
 async function dryRun() {
-  // One N at a time, N = 1 first (N = 8's ramp is sized from it), each on a fresh Miniflare.
-  let failed: unknown = null;
-  for (const n of [1, 8]) {
+  // One N at a time, N = 1 first (N = 8's ramp is sized from it), each on fresh Miniflares, each ending through the
+  // same teardown as a remote run (the Miniflares are its account).
+  const ns = flag("n") ? [Number(flag("n"))] : [1, 8];
+  let code = 0;
+  for (const n of ns) {
     const r = new Run(n);
-    try {
+    code = await runWithTeardown(r, miniflareAccount, async () => {
       await r.startLocal();
       await r.measure(false);
-    } catch (e) {
-      failed = e;
-      r.ev.failure = { reason: String((e as Error).stack ?? e).slice(0, 800), at: new Date().toISOString() };
-      say(`FAILED at N = ${n}: ${(e as Error).stack ?? e}`);
-    } finally {
-      if (r.armedUntil > Date.now()) await sleep(r.armedUntil - Date.now());
-      r.flush();
-      await r.stopLocal();
-    }
-    if (failed) break;
+    });
+    if (code) break;
   }
   flushLog();
-  if (failed) process.exit(1);
+  process.exit(code);
 }
 
 async function seedRows() {
   // D-103's prerequisite: rows per seeded user through the seed route, N = 1 and 8, the probe (PR #415's) counting.
+  // Each N alone: a failure at one is recorded and the other still runs; the file is written either way.
   const users = Number(process.env.SEEDROWS_USERS ?? 4_000);
   const out: Ev = { at: new Date().toISOString(), users, mechanism: MECHANISM, profileSync: false, refreshMode: "worker", rows: {} };
+  let failed = false;
   for (const n of [1, 8]) {
     const r = new Run(n);
-    try {
+    const code = await runWithTeardown(r, { ...miniflareAccount, analytics: async () => {} }, async () => {
       await r.startLocal();
       r.run = randomBytes(3).toString("hex");
       r.hash = await defaultHasher.hash(password);
@@ -1340,68 +1554,105 @@ async function seedRows() {
         out.rows[`n${n}`].elsewherePerUser = +(d2.rowsWritten / PLAN.elsewhere).toFixed(3);
       }
       say(`seed rows at N = ${n}:`, out.rows[`n${n}`]);
-    } finally {
-      await r.stopLocal();
+    });
+    if (code) {
+      failed = true;
+      out.rows[`n${n}`] = { ...(out.rows[`n${n}`] ?? {}), failed: r.ev.failure?.reason ?? r.ev.teardown?.left ?? `exit ${code}` };
     }
   }
   const file = join(EVIDENCE, "auth-r8-seedrows.json");
   const prev = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Ev[]) : [];
   writeFileSync(file, JSON.stringify([...prev, out], null, 2) + "\n");
   flushLog();
+  process.exit(failed ? 1 : 0);
+}
+
+/**
+ * The teardown's test: one child `dry --n 1 --inject <fault>` per fault, each its own process (the SIGTERM case is a
+ * real signal). Each must exit with its fault's code, report its teardown verified (its Miniflares gone), and every
+ * resource it listed must no longer answer once it exited.
+ */
+async function teardownTest() {
+  const expected: Record<Fault, number> = { seed: 1, budget: 2, analytics: 1, sigterm: 143 };
+  const cases: Ev[] = [];
+  for (const fault of FAULTS) {
+    const result = join(TMP, `auth-r8-teardown-${fault}.json`);
+    rmSync(result, { force: true });
+    say(`fault ${fault}: starting a child dry run at N = 1`);
+    const code = await new Promise<number>((ok) => {
+      const child = spawn(process.execPath, ["--conditions=@freecorps/ember-source", "run", import.meta.path, "dry", "--n", "1", "--inject", fault], { env: { ...process.env, R8_HEAVY_HELD: "1", R8_RESULT: result }, stdio: ["ignore", "ignore", "inherit"] });
+      child.on("exit", (c, sig) => ok(c ?? (sig === "SIGTERM" ? 143 : 1)));
+    });
+    const rep = existsSync(result) ? (JSON.parse(readFileSync(result, "utf8")) as Ev) : null;
+    const after: Array<{ name: string; answers: boolean }> = [];
+    for (const x of (rep?.resources ?? []) as Array<{ name: string; url: string }>) after.push({ name: x.name, answers: await answers(x.url) });
+    const c = {
+      fault,
+      exit: code,
+      expectedExit: expected[fault],
+      failure: rep?.failure ?? null,
+      analyticsFailed: rep?.analyticsFailed ?? null,
+      teardownRan: !!rep?.teardown,
+      teardownVerified: rep?.teardown?.verified === true,
+      liveBefore: rep?.teardown?.inventoryBefore?.emberBench?.workers ?? null,
+      liveAfter: rep?.teardown?.inventoryAfter?.emberBench?.workers ?? null,
+      resourcesAfterExit: after,
+    };
+    const ok = c.exit === c.expectedExit && c.teardownRan && c.teardownVerified && (c.liveAfter ?? ["?"]).length === 0 && after.length > 0 && after.every((x) => !x.answers);
+    cases.push({ ...c, ok });
+    say(`fault ${fault}: exit ${code} (expected ${expected[fault]}), teardown ${c.teardownVerified ? "verified" : "NOT verified"}, live before ${JSON.stringify(c.liveBefore)}, after ${JSON.stringify(c.liveAfter)}, after exit ${JSON.stringify(after)}: ${ok ? "ok" : "FAILED"}`);
+  }
+  const out = { at: new Date().toISOString(), cases, ok: cases.every((c) => c.ok) };
+  writeFileSync(join(EVIDENCE, "auth-r8-dry-teardown.json"), redact(JSON.stringify(out, null, 2)) + "\n");
+  flushLog();
+  process.exit(out.ok ? 0 : 1);
 }
 
 async function remote() {
   await connect();
   const r = new Run(phase === "build" ? Number(flag("n") ?? 8) : N);
   if (phase === "build") {
-    await remoteDeploy(r, true);
-    say("dry build ok", { sha256: (r.ev.deploy?.log ?? []).length });
+    // The deploy's dry run writes the project only: it is removed whatever happened.
+    try {
+      await remoteDeploy(r, true);
+      say("dry build ok");
+    } finally {
+      rmSync(r.names.root, { recursive: true, force: true });
+      rmSync(r.names.placeKeyOut, { force: true });
+    }
     return;
   }
-  if (phase === "destroy") return void (await destroyPhase(r));
+  if (phase === "destroy") process.exit(await finish(r, cloudflareAccount, null, { analytics: false }));
   if (phase === "analytics") return void (await analyticsPhase(r));
-  let failure: unknown = null;
-  try {
-    if (phase === "run") {
-      const inv = await inventory();
-      const existing = Object.values(inv.emberBench).flat();
-      if (existing.length) throw new Error(`refusing to start: ember-bench-* resources exist (${existing.join(", ")})`);
-      r.ev.inventoryAtStart = inv;
-      await deployLoadgen(r);
-      await remoteDeploy(r);
-      await namespaces(r);
-    } else {
-      r.url = `https://${r.names.worker}.${subdomain}.workers.dev`;
-      r.lgUrl = `https://${r.names.loadgen}.${subdomain}.workers.dev`;
-      r.placeKey = placeKeyAfterDeploy({ n: r.n, drawn: secrets.placeKey!, placeKeyOut: r.names.placeKeyOut, readFile: (p) => readFileSync(p, "utf8") });
-      r.layout = await layoutOf(r.n, r.placeKey);
+  if (phase === "run") {
+    // Before anything is created: refuse while any ember-bench-* resource exists. Nothing of this run exists yet, so
+    // this refusal tears nothing down (those resources are not this run's to delete: `destroy --n` is explicit).
+    const inv = await inventory();
+    const existing = Object.values(inv.emberBench).flat();
+    if (existing.length) {
+      say(`refusing to start: ember-bench-* resources exist (${existing.join(", ")}); nothing was created`);
+      process.exit(1);
     }
-    await r.measure(phase === "resume");
-  } catch (e) {
-    failure = e;
-    r.ev[e instanceof BudgetStop ? "budgetStop" : "failure"] = { reason: String((e as Error).message ?? e).slice(0, 500), at: new Date().toISOString(), seeded: r.st.seeded ?? 0, steps: Object.keys(r.ev.steps ?? {}) };
-    say(`${e instanceof BudgetStop ? "HARD STOP" : "FAILED"}: ${(e as Error).stack ?? e}`);
-    if (r.armedUntil > Date.now()) {
-      say(`waiting ${Math.ceil((r.armedUntil - Date.now()) / 1000)} s for the armed step's agents to finish`);
-      await sleep(r.armedUntil - Date.now());
-    }
-    r.flush();
+    r.ev.inventoryAtStart = inv;
   }
-  // Every end tears down (abort rules: a failure, the hard stop and the end of the run alike), after the counters.
-  try {
-    await sleep(180_000);
-    await analyticsPhase(r);
-  } catch (e) {
-    say(`analytics FAILED: ${(e as Error).message}`);
-  }
-  const left = await destroyPhase(r).catch((e) => {
-    say(`TEARDOWN FAILED: ${(e as Error).stack ?? e}`);
-    return ["unknown"];
-  });
-  r.flush();
-  if (failure || left.length) process.exit(failure instanceof BudgetStop ? 2 : 1);
+  process.exit(
+    await runWithTeardown(r, cloudflareAccount, async () => {
+      if (phase === "run") {
+        await deployLoadgen(r);
+        await remoteDeploy(r);
+        await namespaces(r);
+      } else {
+        r.url = `https://${r.names.worker}.${subdomain}.workers.dev`;
+        r.lgUrl = `https://${r.names.loadgen}.${subdomain}.workers.dev`;
+        r.placeKey = placeKeyAfterDeploy({ n: r.n, drawn: secrets.placeKey!, placeKeyOut: r.names.placeKeyOut, readFile: (p) => readFileSync(p, "utf8") });
+        r.layout = await layoutOf(r.n, r.placeKey);
+      }
+      await r.measure(phase === "resume");
+    }),
+  );
 }
 
 if (phase === "dry") await dryRun();
 else if (phase === "seedrows") await seedRows();
+else if (phase === "teardown-test") await teardownTest();
 else await remote();

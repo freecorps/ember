@@ -101,13 +101,6 @@ export async function dirOf(layout: Layout, email: string): Promise<number> {
   return layout.n === 1 ? 0 : (await place(layout.placeKey!, "email:" + email.toLowerCase())) % layout.n;
 }
 
-/** The shard a tagged value names at N (legacy or untagged: 0), as `shardOf` in routing.ts. */
-export const shardOfValue = (layout: Layout, value: string): number => {
-  if (layout.n === 1 || value.length !== 33 || value[0] !== "e") return 0;
-  const v = parseInt(value.slice(1, 4), 36);
-  return Number.isInteger(v) ? v % layout.n : 0;
-};
-
 /** SHA-256 hex of a string (evidence digests: counts and digests only, never user data). */
 export async function sha256(s: string): Promise<string> {
   const d = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(s)));
