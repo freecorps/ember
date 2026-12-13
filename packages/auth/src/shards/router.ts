@@ -512,12 +512,13 @@ const OWN = "__emberOwn";
  * decides, so it reads every shard's own rows, as N = 1 does (`counted`; the function form ignores the count). Better
  * Auth's endpoint context, so an HTTP request, an `api()` call and a hook's nested call alike.
  */
-/** Whether the running endpoint is `/sso/providers`, whose read of every provider is a scatter (D-97). */
-const listing = () => /^\/sso\/providers\/?$/.test((tryGetCurrentAuthEndpointContext() as { path?: string } | undefined)?.path ?? "");
 const limited = () => {
   const e = tryGetCurrentAuthEndpointContext() as { path?: string; context?: { orgOptions?: { organizationLimit?: unknown } } } | undefined;
   return /^\/organization\/create\/?$/.test(e?.path ?? "") && typeof e?.context?.orgOptions?.organizationLimit === "number";
 };
+
+/** Whether the running endpoint is `/sso/providers`, whose read of every provider is a scatter (D-97). */
+const listing = () => /^\/sso\/providers\/?$/.test((tryGetCurrentAuthEndpointContext() as { path?: string } | undefined)?.path ?? "");
 
 /** A row matching an `IN` part's order, for the merge in input order (§4.1). */
 const orderOf = (values: unknown[]) => {
