@@ -149,7 +149,7 @@ it("a user change while the directory's alarm awaits keeps its re-arm, when the 
  * the runtime's `authOutbox` wrap refuses its own calls and its alarm runs nothing; the status answers why. Nothing in
  * the shard's storage changes.
  */
-it("a shard that serves nothing: the outbox wrap's calls are refused, its alarm runs nothing, its status says why", async () => {
+it("a shard that serves nothing: the outbox wrap's calls are refused, its alarm runs nothing, its status says why; its boot writes no table and arms no alarm (review B m-B1)", async () => {
   const ns = env.AUTH_SHARDS_OUTBOX;
   const stub = ns.get(ns.idFromName("auth:1"));
   await (stub as unknown as AuthRpc).authStatus();
@@ -162,8 +162,18 @@ it("a shard that serves nothing: the outbox wrap's calls are refused, its alarm 
       return Object.fromEntries(tables.map((t) => [t, sql.exec(`SELECT * FROM "${t.replaceAll('"', '""')}"`).toArray()]));
     });
   await meta(JSON.stringify({ ...JSON.parse(own), n: 4 }));
+  // The wrap's own tables and the alarm gone before the restart: the refused boot must not bring them back.
+  await runInDurableObject(stub, async (_i, state) => {
+    for (const r of state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '_ember_outbox%'`).toArray()) state.storage.sql.exec(`DROP TABLE "${String(r.name)}"`);
+    await state.storage.deleteAlarm();
+  });
   await evictDurableObject(stub);
   try {
+    const booted = await runInDurableObject(stub, async (_i, state) => ({
+      outbox: state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '_ember_outbox%'`).toArray(),
+      alarm: await state.storage.getAlarm(),
+    }));
+    expect(booted).toEqual({ outbox: [], alarm: null });
     const before = await contents();
     const why = "this Auth DO first booted as shard 1 of 4, and is now shard 1 of 2 (ember.shards cannot change on an environment; see #332)";
     const wrapped = stub as unknown as { outbox(): Promise<unknown>; replicaStatus(): Promise<unknown>; appSyncRow(id: string): Promise<unknown>; appSyncTargets(id: string): Promise<unknown>; authStatus(): Promise<{ shardsChanged?: string }> };

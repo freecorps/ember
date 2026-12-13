@@ -729,7 +729,10 @@ export const OptionAuth = optionAuth.Auth;
  */
 export const skewRecord: { value: string | undefined } = { value: "2@weur" };
 const skewEnv = new Proxy(env as unknown as Record<string, unknown>, { get: (t, p) => (p === "EMBER_AUTH_SHARDS" ? skewRecord.value : Reflect.get(t, p)) });
-export const skewAuth = emberAuth(defineAuth({ emailAndPassword: { enabled: true }, ember: { shards: 4, locationHint: "weur" } }), { project: "acme", binding: "AUTH_SKEW", env: skewEnv as never });
+const skewConfig = defineAuth({ emailAndPassword: { enabled: true }, ember: { shards: 4, locationHint: "weur" } });
+export const skewAuth = emberAuth(skewConfig, { project: "acme", binding: "AUTH_SKEW", env: skewEnv as never });
+/** The same build's lazy entry (the generated Worker's), whose routing checks the var too (review B m-B2 on #420). */
+export const skewLazy = emberAuthLazy(async () => ({ default: skewConfig }), { project: "acme", binding: "AUTH_SKEW", env: skewEnv as never, static: authStaticSettings(skewConfig)! });
 export const SkewAuth = skewAuth.Auth;
 
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */

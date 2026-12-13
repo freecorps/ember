@@ -5,8 +5,8 @@
  *   test per refusal; at N = 1 every one of them is accepted as before;
  * - the static settings carry N and the hint only at N > 1: at N = 1 they are byte-identical;
  * - `placeKeyFingerprint`: one per key, whatever its encoding, and nothing of the key in it;
- * - the boot record (`checkBootRecord`) over `node:sqlite`: written at a shard's first boot, then any other N, index or
- *   key refused; at N = 1 only read.
+ * - the boot record (`checkBootRecord`) over `node:sqlite`: written at a shard's first boot (after shard 0's, from a shard
+ *   k > 0 at `ember.shards`), then any other N, index, hint or key refused; at N = 1 only read.
  */
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { anonymous, organization } from "better-auth/plugins";
@@ -14,7 +14,7 @@ import { describe, expect, it } from "vitest";
 import { defineAuth } from "../../src/define.ts";
 import { placeKeyFingerprint } from "../../src/routing.ts";
 import { authStaticSettings } from "../../src/settings.ts";
-import { checkBootRecord, type ShardsBootRecord } from "../../src/shards/boot.ts";
+import { checkBootRecord, type ShardsBootRecord, type ShardZero } from "../../src/shards/boot.ts";
 import { deployedMismatch, placeKeyIn, testShardsOf, withShardsOption, withTestShards } from "../../src/shards/flag.ts";
 
 const plugin = (id: string) => ({ id }) as never;
@@ -96,6 +96,9 @@ describe("the static settings (§2.1)", () => {
     expect(deployedMismatch(layout, { ...key, EMBER_AUTH_SHARDS: "2@weur" })).toBe(`${want} is 2@weur${tail}`);
     expect(deployedMismatch(layout, { ...key, EMBER_AUTH_SHARDS: "4" })).toBe(`${want} is 4${tail}`);
     expect(deployedMismatch(layout, key)).toBe(`${want} is not set${tail}`);
+    // The operator's value, quoted at most 32 characters long (review B n-B6); a non-string one is named so.
+    expect(deployedMismatch(layout, { ...key, EMBER_AUTH_SHARDS: "4@weur".padEnd(40, "x") })).toBe(`${want} is ${"4@weur".padEnd(32, "x")}…${tail}`);
+    expect(deployedMismatch(layout, { ...key, EMBER_AUTH_SHARDS: 4 })).toBe(`${want} is not a string${tail}`);
     expect(() => placeKeyIn(layout, { ...key, EMBER_AUTH_SHARDS: "2@weur" })).toThrow(`AuthShardsChanged: ${want} is 2@weur${tail}`);
     // N = 1, and the test flag's layout: no record to match.
     expect(deployedMismatch(null, {})).toBeNull();
@@ -137,7 +140,7 @@ describe("the boot record (§11.1, AuthShardsChanged)", () => {
   it("a shard's first boot writes { n, k, fp } (never the key); the same N, index and key boot again", async () => {
     const { db, sql } = sqlite();
     const first = await checkBootRecord(sql, { n: 4, k: 2, placeKey: () => K });
-    const want: ShardsBootRecord = { n: 4, k: 2, fp: await placeKeyFingerprint(K) };
+    const want: ShardsBootRecord = { n: 4, k: 2, fp: await placeKeyFingerprint(K), h: null };
     expect(first).toEqual({ record: want, refused: null });
     expect(JSON.parse(rec(db)!)).toEqual(want);
     expect(rec(db)).not.toContain(K);
@@ -160,7 +163,7 @@ describe("the boot record (§11.1, AuthShardsChanged)", () => {
     const fp = await placeKeyFingerprint(K);
     await checkBootRecord(sql, { n: 2, k: 0, placeKey: () => K });
     const other = await checkBootRecord(sql, { n: 2, k: 0, placeKey: () => K2 });
-    expect(other).toEqual({ record: { n: 2, k: 0, fp }, refused: "EMBER_AUTH_PLACE_KEY is not the key this Auth shard first booted with (`ember auth shards restore-place-key` sets that one again)" });
+    expect(other).toEqual({ record: { n: 2, k: 0, fp, h: null }, refused: "EMBER_AUTH_PLACE_KEY is not the key this Auth shard first booted with (`ember auth shards restore-place-key` sets that one again)" });
     const none = await checkBootRecord(sql, {
       n: 2,
       k: 0,
@@ -168,14 +171,14 @@ describe("the boot record (§11.1, AuthShardsChanged)", () => {
         throw new Error(`no key (${K2})`);
       },
     });
-    expect(none).toEqual({ record: { n: 2, k: 0, fp }, refused: "EMBER_AUTH_PLACE_KEY is not set, or is not 32 bytes" });
+    expect(none).toEqual({ record: { n: 2, k: 0, fp, h: null }, refused: "EMBER_AUTH_PLACE_KEY is not set, or is not 32 bytes" });
     for (const r of [other, none]) expect(JSON.stringify(r)).not.toMatch(new RegExp(`${K}|${K2}`));
     // A first boot without a key records nothing and stops; with the key, the next boot records and serves (nothing of
     // the refused boot's is read as data from before ember.shards: Mira on #420, boot.ts:34).
     const fresh = sqlite();
     expect(await checkBootRecord(fresh.sql, { n: 2, k: 1, placeKey: () => "short" })).toEqual({ record: null, refused: "EMBER_AUTH_PLACE_KEY is not set, or is not 32 bytes" });
     expect(fresh.db.prepare(`SELECT name FROM sqlite_master`).all()).toEqual([]);
-    expect(await checkBootRecord(fresh.sql, { n: 2, k: 1, placeKey: () => K })).toEqual({ record: { n: 2, k: 1, fp }, refused: null });
+    expect(await checkBootRecord(fresh.sql, { n: 2, k: 1, placeKey: () => K })).toEqual({ record: { n: 2, k: 1, fp, h: null }, refused: null });
   });
 
   it("an Auth DO holding data from N = 1 is not taken over by N > 1 (#332); at N = 1 nothing is written", async () => {
@@ -203,7 +206,59 @@ describe("the boot record (§11.1, AuthShardsChanged)", () => {
     expect(fresh.db.prepare(`SELECT name FROM sqlite_master`).all()).toEqual([]);
     const old = sqlite();
     await checkBootRecord(old.sql, { n: 2, k: 1, placeKey: () => K });
-    expect(await checkBootRecord(old.sql, { n: 4, k: 1, placeKey: () => K, deployed: skew })).toEqual({ record: { n: 2, k: 1, fp: await placeKeyFingerprint(K) }, refused: skew });
+    expect(await checkBootRecord(old.sql, { n: 4, k: 1, placeKey: () => K, deployed: skew })).toEqual({ record: { n: 2, k: 1, fp: await placeKeyFingerprint(K), h: null }, refused: skew });
+  });
+
+  it("B-B1 on #420: the hint is part of the record (h), and another hint, or none, is refused; a record without h reads as no hint", async () => {
+    const { db, sql } = sqlite();
+    const fp = await placeKeyFingerprint(K);
+    expect(await checkBootRecord(sql, { n: 2, k: 1, h: "weur", placeKey: () => K })).toEqual({ record: { n: 2, k: 1, fp, h: "weur" }, refused: null });
+    expect(JSON.parse(rec(db)!)).toEqual({ n: 2, k: 1, fp, h: "weur" });
+    expect(await checkBootRecord(sql, { n: 2, k: 1, h: "weur", placeKey: () => K })).toMatchObject({ refused: null });
+    expect(await checkBootRecord(sql, { n: 2, k: 1, h: "apac", placeKey: () => K })).toMatchObject({ refused: "this Auth DO first booted as shard 1 of 2 with ember.locationHint weur, and runs with ember.locationHint apac now (it cannot change on an environment)" });
+    expect(await checkBootRecord(sql, { n: 2, k: 1, placeKey: () => K })).toMatchObject({ refused: "this Auth DO first booted as shard 1 of 2 with ember.locationHint weur, and runs with no ember.locationHint now (it cannot change on an environment)" });
+    const plain = sqlite();
+    await checkBootRecord(plain.sql, { n: 2, k: 1, placeKey: () => K });
+    expect(await checkBootRecord(plain.sql, { n: 2, k: 1, h: "weur", placeKey: () => K })).toMatchObject({ refused: "this Auth DO first booted as shard 1 of 2 with no ember.locationHint, and runs with ember.locationHint weur now (it cannot change on an environment)" });
+    // Only this PR's earlier heads wrote a record without h: no hint.
+    const early = sqlite();
+    early.db.exec(`CREATE TABLE "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
+    early.db.prepare(`INSERT INTO "_ember_auth_meta" VALUES ('shards', ?)`).run(JSON.stringify({ n: 2, k: 1, fp }));
+    expect(await checkBootRecord(early.sql, { n: 2, k: 1, placeKey: () => K })).toMatchObject({ refused: null });
+  });
+
+  it("m-B3 on #420: a shard k > 0's first boot follows shard 0's record (N, hint, key), asked once; it refuses and records nothing otherwise; shard 0 never asks", async () => {
+    const fp = await placeKeyFingerprint(K);
+    const zero = (z: ShardZero | Error) => {
+      const asked = { n: 0 };
+      return { asked, shardZero: async () => (asked.n++, z instanceof Error ? Promise.reject(z) : z) };
+    };
+    const ok = zero({ bootShards: 4, bootHint: "weur", placeKeyFp: fp });
+    const { db, sql } = sqlite();
+    expect(await checkBootRecord(sql, { n: 4, k: 2, h: "weur", placeKey: () => K, shardZero: ok.shardZero })).toEqual({ record: { n: 4, k: 2, fp, h: "weur" }, refused: null });
+    expect(await checkBootRecord(sql, { n: 4, k: 2, h: "weur", placeKey: () => K, shardZero: ok.shardZero })).toMatchObject({ refused: null });
+    expect(ok.asked.n).toBe(1);
+    expect(JSON.parse(rec(db)!)).toEqual({ n: 4, k: 2, fp, h: "weur" });
+    const mine = "this shard's first boot runs ember.shards 4 with ember.locationHint weur: it records nothing (ember.shards cannot change on an environment; see #332)";
+    for (const [z, why] of [
+      [{ bootShards: 2, bootHint: "weur", placeKeyFp: fp }, `Auth shard 0 first booted with ember.shards 2 and ember.locationHint weur, and ${mine}`],
+      [{ bootShards: 4, placeKeyFp: fp }, `Auth shard 0 first booted with ember.shards 4 and no ember.locationHint, and ${mine}`],
+      [{ bootShards: 4, bootHint: "weur", placeKeyFp: "f".repeat(32) }, `Auth shard 0 first booted with ember.shards 4 and ember.locationHint weur (another place key), and ${mine}`],
+      [{}, `Auth shard 0 has no boot record, and ${mine}`],
+      [{ shardsChanged: "this Auth DO first booted as shard 0 of 2, and is now shard 0 of 4 (…)", bootShards: 2, placeKeyFp: fp }, "Auth shard 0 serves nothing (this Auth DO first booted as shard 0 of 2, and is now shard 0 of 4 (…)), and a shard's first boot follows shard 0's record"],
+    ] as const) {
+      const fresh = sqlite();
+      expect(await checkBootRecord(fresh.sql, { n: 4, k: 3, h: "weur", placeKey: () => K, shardZero: zero(z).shardZero })).toEqual({ record: null, refused: why });
+      expect(fresh.db.prepare(`SELECT name FROM sqlite_master`).all()).toEqual([]);
+    }
+    // Shard 0 unreachable: the boot throws (the object restarts; the next call asks again), nothing written.
+    const fresh = sqlite();
+    await expect(checkBootRecord(fresh.sql, { n: 4, k: 3, h: "weur", placeKey: () => K, shardZero: zero(new Error("AuthRemoteUnavailable: shard 0")).shardZero })).rejects.toThrow("AuthRemoteUnavailable: shard 0");
+    expect(fresh.db.prepare(`SELECT name FROM sqlite_master`).all()).toEqual([]);
+    // Shard 0 records its own without asking.
+    const z0 = zero(new Error("never asked"));
+    expect(await checkBootRecord(sqlite().sql, { n: 4, k: 0, h: "weur", placeKey: () => K, shardZero: z0.shardZero })).toMatchObject({ refused: null });
+    expect(z0.asked.n).toBe(0);
   });
 
   it("Mira on #420 (worker.ts:1106): at N = 1 the key is never read, so a boot without one (layout null) never throws", async () => {
