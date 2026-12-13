@@ -35,7 +35,7 @@ import type { BetterAuthOptions } from "better-auth";
 import { getAuthTables } from "better-auth/db";
 import { tableSpecs, type SqlLike, type TableSpec } from "../ddl.ts";
 import { hiddenFieldsOf } from "../hidden.ts";
-import { QUEUE_TABLE, SQL_NOW_MS, type QueueMsg } from "./queues.ts";
+import { QUEUE_TABLE, queuedTargets, SQL_NOW_MS, type QueueMsg } from "./queues.ts";
 import { REF_TABLES } from "./refs.ts";
 
 const ORGS = "_ember_auth_memberships";
@@ -190,13 +190,6 @@ export function createMirror(h: { sql: SqlLike; options: BetterAuthOptions }) {
      * The pairs a request's own writes (`own`: the queue's sequence ranges its statements appended) queued a user's
      * mirror change to, each with the last such row: what its end flushes.
      */
-    flushTargets(own: ReadonlyArray<readonly [number, number]>): Map<number, number> {
-      const out = new Map<number, number>();
-      for (const [after, upTo] of own) {
-        const rows = sql.exec(`SELECT "target", MAX("seq") AS "s" FROM "${QUEUE_TABLE}" WHERE "seq" > ? AND "seq" <= ? AND json_extract("msg", '$.t') IN (${FLUSHED.map(lit).join(", ")}) GROUP BY "target"`, after, upTo);
-        for (const r of rows.toArray()) out.set(Number(r.target), Math.max(out.get(Number(r.target)) ?? 0, Number(r.s)));
-      }
-      return out;
-    },
+    flushTargets: (own: ReadonlyArray<readonly [number, number]>): Map<number, number> => queuedTargets(sql, own, FLUSHED),
   };
 }

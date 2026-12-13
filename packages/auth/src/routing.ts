@@ -177,7 +177,7 @@ export type AuthRouteKey =
   | "shard0";
 
 /** The directory kinds a route pre-reserves (§4.2), named as `_ember_auth_dir.kind` (§5.1). */
-export type AuthDirectoryKind = "email" | "username" | "phone" | "account" | "passkey" | "wallet" | "slug" | "ssoProvider" | "ssoDomain";
+export type AuthDirectoryKind = "email" | "username" | "phone" | "account" | "passkey" | "wallet" | "slug" | "ssoProvider";
 
 /**
  * What the fan-out probe asks every shard about (§3.1 step 5): the verification row a token-only link names, by the

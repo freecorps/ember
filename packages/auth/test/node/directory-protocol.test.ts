@@ -93,23 +93,10 @@ const CREATORS: Creator[] = [
     setup: (c, i, t) => userOn(c, i, `sso-${t}-${i}`),
     create: (c, i, key, owner) => {
       const domain = `${key}-${i}-${Math.random().toString(36).slice(2)}.example`;
-      return c.inRequest(i, [{ kind: "ssoProvider", key }, { kind: "ssoDomain", key: domain }], async (s) => {
+      return c.inRequest(i, [{ kind: "ssoProvider", key }], async (s) => {
         // An SSO provider names its user (§6.2, #217 c5a1): registered with the user's home first, as the router would.
         await s.refs.register(owner);
         return (await ctxOf(s)).adapter.create({ model: "ssoProvider", data: { issuer: "https://idp.example", userId: owner, providerId: key, domain } });
-      });
-    },
-  },
-  {
-    kind: "ssoDomain",
-    key: (t) => `${t}.example`,
-    setup: (c, i, t) => userOn(c, i, `ssod-${t}-${i}`),
-    create: (c, i, key, owner) => {
-      const providerId = `p-${i}-${Math.random().toString(36).slice(2)}`;
-      return c.inRequest(i, [{ kind: "ssoProvider", key: providerId }, { kind: "ssoDomain", key }], async (s) => {
-        // An SSO provider names its user (§6.2, #217 c5a1): registered with the user's home first, as the router would.
-        await s.refs.register(owner);
-        return (await ctxOf(s)).adapter.create({ model: "ssoProvider", data: { issuer: "https://idp.example", userId: owner, providerId, domain: key } });
       });
     },
   },

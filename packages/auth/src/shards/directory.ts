@@ -46,7 +46,6 @@ const KINDS: ReadonlyArray<{ kind: string; model: string; fields: readonly strin
   { kind: "wallet", model: "walletAddress", fields: ["address", "chainId"] },
   { kind: "slug", model: "organization", fields: ["slug"] },
   { kind: "ssoProvider", model: "ssoProvider", fields: ["providerId"] },
-  { kind: "ssoDomain", model: "ssoProvider", fields: ["domain"] },
   { kind: "stripeCustomer", model: "user", fields: ["stripeCustomerId"] },
   { kind: "stripeCustomer", model: "organization", fields: ["stripeCustomerId"] },
   { kind: "stripeSubscription", model: "subscription", fields: ["stripeSubscriptionId"] },

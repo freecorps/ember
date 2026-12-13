@@ -737,6 +737,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               },
               // §6.4 (#217 c5b1): the membership mirror answers `member` and `teamMember where userId`.
               mirror: { rows: (kind, userId) => this.#mir().rows(kind, userId), shown: (v) => this.#mir().shown(v) },
+              // #217 c5b4 (D-99): sso's reads by domain, from this shard's SSO domain index.
+              sso: () => this.#dir().sso,
               ...(layout.deadline ? { deadline: layout.deadline } : {}),
               reserved: (kind, key) => this.#dir().reserved(kind, key),
               scoped: (fn) => this.#dir().scoped(fn),
@@ -1123,7 +1125,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const replica = replicate ? replicaJournalDDL(this.options, this.#directory ? REF_TABLES.copy : null) : replicaJournalDropDDL();
       // The directory (§5.1, #217 c2): its tables and commit triggers, on Auth shards only.
       if (this.#directory && typeof this.#shard === "number") {
-        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard, rep.columns), ...mirrorDDL(this.options, this.#shard)];
+        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard, rep.columns), ...mirrorDDL(this.options, this.#shard), ...(this.#directory.sso?.ddl() ?? [])];
         if (!triggersCurrent(storage.sql, dir)) storage.transactionSync(() => { for (const stmt of dir) storage.sql.exec(stmt); });
         // D-94's backfill, when the replica spec changed: recorded here, run by the alarm (armed below).
         storage.transactionSync(() => this.#ref().repVersion(rep.version));
