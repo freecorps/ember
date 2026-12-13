@@ -220,7 +220,8 @@ describe("replication outbox", () => {
   });
 
   it("50 orgs waiting on one hung home: one ask, after the turn's deliveries, which never wait for it (re-check C m-1, nit-1)", async () => {
-    // Margin: no clock. The ask is a promise the test settles; "hung" is the turn ending with it still out.
+    // Margin: no clock. The ask is a promise the test settles; "hung" is the turn ending with it still out. The fake
+    // delivery settles in microtasks, so the drain returns within the bounded loop below (or the test fails there).
     const t = fakeTargets();
     await runInDurableObject(box(), async (_i, state) => {
       const sql = state.storage.sql;
@@ -232,7 +233,13 @@ describe("replication outbox", () => {
       let settle: (v: string) => void = () => {};
       const hung = new Promise<string>((r) => (settle = r));
       const snapshot = (_s: SqlStorage, target: string) => (target === "org:z" ? [] : { wait: "w", ask: { of: ["1"], run: (k: string) => (asked.push(k), hung) } });
-      const r = await drainReplication(state.storage, env as never, { ...opts(t, snapshot), targetsPerTurn: 60 });
+      let r: Awaited<ReturnType<typeof drainReplication>> | undefined;
+      void drainReplication(state.storage, env as never, { ...opts(t, snapshot), targetsPerTurn: 60 }).then((x) => (r = x));
+      for (let i = 0; i < 10_000 && !r; i++) await Promise.resolve();
+      if (!r) {
+        settle("released by the failing test");
+        expect.fail("the drain waited for the ask");
+      }
       // The turn returned with the ask still out: org:z was delivered, and home 1 was asked once for the 50 orgs.
       expect(r).toMatchObject({ delivered: 1 });
       expect(t.state.get("org:z")?.rows.size).toBe(1);
