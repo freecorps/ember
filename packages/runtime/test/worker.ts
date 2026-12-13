@@ -289,6 +289,10 @@ class SyncAuthBase extends DurableObject {
       },
     };
   }
+  /** The Auth class's own status (#217 c6a): the wrap adds profile sync's lines to it. */
+  async authStatus() {
+    return { grantKey: "absent", wrappedUnder: null, shard: this.self };
+  }
   /** A user write and its after-hook (`hook: false`: the DO died between them, the journal is not modeled here). */
   async writeUser(event: "create" | "update" | "delete", user: { id: string; email?: string; org?: string }) {
     const sql = this.ctx.storage.sql;
@@ -305,5 +309,6 @@ export type SyncAuthBoxInstance = SyncAuthBase & {
   outbox(): Promise<import("../src/index.ts").OutboxRow[]>;
   appSyncRow(userId: string): Promise<unknown>;
   appSyncTargets(userId: string): Promise<string[]>;
+  authStatus(): Promise<{ grantKey: string; wrappedUnder: number | null; shard: number; syncOutboxDepth?: number; syncTargets?: { shards: string[]; truncated: boolean } }>;
   appSyncAudit(target: string, mark: number, cursor?: import("../src/auth-sync-out.ts").AuditCursor): Promise<import("../src/auth-sync-out.ts").AuditPage>;
 };

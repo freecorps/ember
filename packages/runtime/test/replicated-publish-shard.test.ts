@@ -331,7 +331,7 @@ describe("global:main publishes under the test flag", () => {
     });
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(caps.level).toBe(35); // level 35: #217 c5c
+    expect(caps.level).toBe(36); // level 36: #217 c6a
     expect(caps.features).toContain("replicas/publish");
   });
 });

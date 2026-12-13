@@ -12,7 +12,7 @@ import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
 import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
-import type { SkipAnswer } from "./auth-inbox.ts";
+import { STUCK_LISTED, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirGenOf, dirLayoutOf, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogPage, type CatalogRange } from "./directory-reader.ts";
@@ -24,7 +24,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 35;
+export const ADMIN_API_LEVEL = 36;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -193,6 +193,11 @@ export const ADMIN_FEATURES = [
   // shards; without `appShard`, on every app shard the user's home sent its rows to (auth-sharding.md §5.2, §15 row 30).
   // Each answer names the skipped row's event; a stuck delete answers `needsForce` unless `force` is set
   "auth/events/skip",
+  // level 36 (#217 c6a): `GET auth/status` at N Auth shards also answers `shards` (each shard's lines: users, directory,
+  // queues, feed pages, `sensitive` rate, AUTH_BUSY count, profile sync's outbox), `missingShards` (a shard that did not
+  // answer: `wrappedUnder` is then null), and `authInbox` summed over the app shards profile sync sends to, each asked
+  // once, bounded and failing alone (`missingTargets`) (auth-sharding.md §9, §15 row 13). Answered as before at N = 1
+  "auth/status-shards",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -278,6 +283,7 @@ export interface AdminCapabilities {
 
 /** The Shard RPCs these endpoints use (internal calls of the `_ember` functions). */
 export interface AdminShardRpc {
+  status(shard: string): Promise<{ authInbox?: { stuckProfileSync: StuckUser[]; stuck: number } }>;
   query(shard: string, fn: string, args: unknown, identity: Identity | null, internal: boolean): Promise<AdminOutcome>;
   mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal: boolean): Promise<AdminOutcome>;
   reactivity(shard: string): Promise<ReactivityReport>;
@@ -335,6 +341,8 @@ export interface AdminDeps {
   /** The shard's stub (only for valid shard names). */
   stub: (shard: string) => AdminShardRpc;
   validShard: (shard: string) => boolean;
+  /** Test knob: ends one app shard's call in `auth/status`'s inbox fan-out (absent: `TARGET_CALL_MS`). */
+  targetDeadline?: () => Promise<unknown>;
   /** Runs an action in this Worker (ActionRunner.run). */
   runAction: (fn: string, args: unknown, shard: string, identity: Identity | null) => Promise<AdminOutcome>;
   /** The shard's file storage (null without an EMBER_FILES bucket). */
@@ -1647,7 +1655,8 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
           ? { getSession: { on: s.getSession.on, ...(typeof s.getSession.why === "string" ? { why: s.getSession.why } : {}) } }
           : {}),
       };
-      return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder, ...refresh });
+      const tier = Array.isArray(s.shards) ? await authTierStatus({ shards: s.shards, missingShards: s.missingShards }, deps) : {};
+      return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder, ...refresh, ...tier });
     } catch (e) {
       return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
     }
@@ -1813,4 +1822,59 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
   } catch (e) {
     return deps.json({ ok: false, error: { code: "ReplicationError", message: (e as Error).message } }, 500);
   }
+}
+
+type TierStatus = { shards: Array<Record<string, unknown>>; missingShards?: unknown };
+/** One app shard's `status()` call in `auth/status`'s inbox fan-out: a shard that does not answer is reported, never waited on. */
+const TARGET_CALL_MS = 2_000;
+
+/**
+ * `GET auth/status` at N Auth shards (level 36, auth-sharding.md §9): each shard's lines as it answered (its profile
+ * sync targets kept here), the shards that did not answer, and `authInbox` over the app shards the shards send profile
+ * rows to: `stuck` summed, the first `STUCK_LISTED` users with their app shard, `missingTargets` for the ones that did
+ * not answer (never counted as 0 stuck), `truncated` when not every app shard was named (a shard listed only part of
+ * its targets, or an Auth shard did not answer).
+ */
+async function authTierStatus(s: TierStatus, deps: AdminDeps) {
+  const targets = new Set<string>();
+  let truncated = false;
+  let synced = false;
+  const shards = s.shards.map(({ syncTargets, ...line }) => {
+    const t = syncTargets as { shards?: unknown; truncated?: unknown } | undefined;
+    if (t && Array.isArray(t.shards)) {
+      synced = true;
+      for (const x of t.shards) if (typeof x === "string" && deps.validShard(x)) targets.add(x);
+      if (t.truncated === true) truncated = true;
+    }
+    return line;
+  });
+  const missing = Array.isArray(s.missingShards) ? { missingShards: s.missingShards } : {};
+  if (!synced) return { shards, ...missing };
+  // An Auth shard that did not answer named none of its app shards: the sum cannot claim them (gotcha 40).
+  if (Array.isArray(s.missingShards) && s.missingShards.length) truncated = true;
+  let stuck = 0;
+  const users: Array<StuckUser & { shard: string }> = [];
+  const missingTargets: Array<{ shard: string; error: string }> = [];
+  const sorted = [...targets].sort(compareCodePoints);
+  await eachLimited(sorted, REVOKE_IN_FLIGHT, async (shard) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const gate = deps.targetDeadline?.() ?? new Promise((r) => (timer = setTimeout(r, TARGET_CALL_MS)));
+    const late = gate.then(() => Promise.reject(new Error(`app shard ${shard} did not answer in time`)));
+    try {
+      const inbox = (await Promise.race([deps.stub(shard).status(shard), late])).authInbox;
+      if (inbox) {
+        stuck += inbox.stuck;
+        users.push(...inbox.stuckProfileSync.map((u) => ({ shard, ...u })));
+      }
+    } catch (e) {
+      missingTargets.push({ shard, error: e instanceof Error ? e.message : String(e) });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      late.catch(() => undefined);
+    }
+  });
+  users.sort((a, b) => compareCodePoints(a.shard, b.shard) || compareCodePoints(a.userId, b.userId));
+  missingTargets.sort((a, b) => compareCodePoints(a.shard, b.shard));
+  const inbox = { stuck, stuckProfileSync: users.slice(0, STUCK_LISTED), targets: sorted.length, ...(truncated ? { truncated } : {}), ...(missingTargets.length ? { missingTargets } : {}) };
+  return { shards, ...missing, authInbox: inbox };
 }
