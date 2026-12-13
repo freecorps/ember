@@ -100,14 +100,22 @@ type Run = { shard: number | undefined; fired: boolean; retry?: boolean; storage
  * never on the clock, and always from inside the shard (`runInDurableObject`): a promise a Durable Object resolves
  * would carry the test on in that object's I/O context. Each shard keeps a timeline of its runs, reads and the
  * test's writes, quoted with a violation.
+ *
+ * No step assumes workerd runs one runnable before another: every wait is on an event the guard's hooks record (a run's
+ * start or end), and a read that finds a run in flight is not taken as a check.
  */
 export function alarmGuard(hookSymbol: symbol, stubOf: (k: number) => DurableObjectStub) {
   const verdicts: RunVerdict[] = [];
   const outside: Array<{ shard: number; reading: AlarmReading; violation: string | null }> = [];
   const midRun: Array<{ shard: number; reading: AlarmReading }> = [];
-  const preStart: Array<{ shard: number; reading: AlarmReading; cleared?: boolean; firedBetween?: number }> = [];
-  /** Per shard: the runs workerd fired that started so far. */
+  const preStart: Array<{ shard: number; reading: AlarmReading; cleared?: boolean }> = [];
+  /** Per shard: the runs workerd fired that started so far, and the latest of them (by start) that ended. */
   const firedStarts = new Map<number, number>();
+  const firedEnded = new Map<number, number>();
+  const firedIndex = new WeakMap<object, number>();
+  const firedWaiters = new Map<number, Array<{ after: number; wake: () => void }>>();
+  /** What `settled` is waiting for, if anything: a test that times out there names it (`waiting()`). */
+  let waiting: string | null = null;
   const inFlight = new Map<number, number>();
   const waiters = new Map<number, Array<() => void>>();
   const ended: Array<(v: RunVerdict) => boolean> = [];
@@ -127,7 +135,11 @@ export function alarmGuard(hookSymbol: symbol, stubOf: (k: number) => DurableObj
     async start(run: Run) {
       if (run.shard === undefined) return;
       inFlight.set(run.shard, (inFlight.get(run.shard) ?? 0) + 1);
-      if (run.fired) firedStarts.set(run.shard, (firedStarts.get(run.shard) ?? 0) + 1);
+      if (run.fired) {
+        const i = (firedStarts.get(run.shard) ?? 0) + 1;
+        firedStarts.set(run.shard, i);
+        firedIndex.set(run, i);
+      }
       const r = await readAlarm(run.storage);
       note(run.shard, `start ${run.fired ? `fired${run.retry ? " (retry)" : ""}` : "driven"} earliest=${r.earliest === null ? "none" : r.earliest - r.now}`, r.alarm);
       starts.set(run, { alarm: r.alarm, checkBackoff: checkDue(r) });
@@ -146,6 +158,13 @@ export function alarmGuard(hookSymbol: symbol, stubOf: (k: number) => DurableObj
       } finally {
         const n = (inFlight.get(run.shard) ?? 1) - 1;
         inFlight.set(run.shard, n);
+        const i = firedIndex.get(run);
+        if (i !== undefined) {
+          const last = Math.max(firedEnded.get(run.shard) ?? 0, i);
+          firedEnded.set(run.shard, last);
+          const ws = firedWaiters.get(run.shard) ?? [];
+          firedWaiters.set(run.shard, ws.filter((w) => (w.after < last ? (w.wake(), false) : true)));
+        }
         if (n === 0) for (const f of waiters.get(run.shard)?.splice(0) ?? []) f();
       }
     },
@@ -153,6 +172,9 @@ export function alarmGuard(hookSymbol: symbol, stubOf: (k: number) => DurableObj
   /** Resolves inside shard `k` (the caller awaits it there) once no run of it is in flight. */
   const idleHere = (k: number) => ((inFlight.get(k) ?? 0) === 0 ? Promise.resolve() : new Promise<void>((r) => waiters.set(k, [...(waiters.get(k) ?? []), r])));
   const idle = (k: number) => runInDurableObject(stubOf(k), () => idleHere(k));
+  /** Resolves inside shard `k` once a run workerd fired that started after its `after`-th one has ended. */
+  const firedAfterHere = (k: number, after: number) =>
+    (firedEnded.get(k) ?? 0) > after ? Promise.resolve() : new Promise<void>((wake) => firedWaiters.set(k, [...(firedWaiters.get(k) ?? []), { after, wake }]));
   const g = {
     verdicts,
     outside,
@@ -160,6 +182,8 @@ export function alarmGuard(hookSymbol: symbol, stubOf: (k: number) => DurableObj
     preStart,
     timeline,
     note,
+    /** What `settled` waits for (null: nothing): an `afterEach` reports it when a test timed out there. */
+    waiting: () => waiting,
     /** Every violation so far (a run's, as it ended or threw, or an outside read's): none expected. */
     violations: () => [
       ...verdicts.filter((v) => v.violation || v.error).map((v) => ({ shard: v.shard, fired: v.fired, violation: v.violation, error: v.error })),
@@ -201,26 +225,36 @@ export function alarmGuard(hookSymbol: symbol, stubOf: (k: number) => DurableObj
       }
     },
     /**
-     * The invariant read from outside shard `k` after its runs ended (recorded in `outside`, with its timeline). A read
-     * that fails it is read once more: workerd takes a due alarm (`getAlarm()` null from then) before its handler
-     * starts, and that handler, queued before the second read, runs first (`preStart`: those reads, whether the second
-     * read cleared it, and how many runs workerd fired started in between).
+     * The invariant read from outside shard `k` after its runs ended (recorded in `outside`, with its timeline).
+     *
+     * A read can fail it with no run in flight and no alarm lost: workerd takes a due alarm (`getAlarm()` answers null,
+     * or another event's `#armAt`, reading that null, sets its own time) before the run it fires has started. Such a
+     * read is not taken as a check, nor read again at once (which would assume workerd runs that handler before the
+     * next request): `settled` waits for the event itself, a run workerd fires on `k` that starts after the read, to
+     * end, then reads the invariant again; that second read is the check. A lost alarm fires no run: the test then
+     * times out there, and `waiting()` names the shard and the read (`preStart` counts these reads).
      */
     async settled(k: number): Promise<string | null> {
       const read = async (what: string) => {
-        const reading = await g.quiet(k, (state) => readAlarm(state.storage));
+        const { reading, fired } = await g.quiet(k, async (state) => {
+          // Counted before the read: a run that starts during it is one the wait below may take.
+          const fired = firedStarts.get(k) ?? 0;
+          return { reading: await readAlarm(state.storage), fired };
+        });
         const v = alarmViolation(reading, { checkBackoff: backoff.get(k) ?? false });
         note(k, `${what} earliest=${reading.earliest === null ? "none" : reading.earliest - reading.now}${v ? " VIOLATION" : ""}`, reading.alarm);
-        return { reading, v };
+        return { reading, v, fired };
       };
       let r = await read("outside");
       if (r.v) {
-        const before = firedStarts.get(k) ?? 0;
         const p: (typeof preStart)[number] = { shard: k, reading: r.reading };
         preStart.push(p);
-        r = await read("outside again");
+        waiting = `shard ${k}: an outside read failed the invariant with no run in flight (${r.v}), and no run workerd fired has ended since; shard ${k}'s timeline (ms, alarm relative to then):\n  ${(timeline.get(k) ?? []).join("\n  ")}`;
+        note(k, "waiting for a run workerd fires");
+        await runInDurableObject(stubOf(k), () => firedAfterHere(k, r.fired));
+        waiting = null;
+        r = await read("outside after that run");
         p.cleared = !r.v;
-        p.firedBetween = (firedStarts.get(k) ?? 0) - before;
       }
       const violation = r.v && `${r.v}; shard ${k}'s timeline (ms, alarm relative to then):\n  ${(timeline.get(k) ?? []).join("\n  ")}`;
       outside.push({ shard: k, reading: r.reading, violation });

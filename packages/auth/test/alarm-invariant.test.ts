@@ -15,14 +15,14 @@
  *   passing per component (backoffs, D's timeout, the retention, the daily audit), and alarm runs, workerd's or the
  *   test's. Each seed draws its own steps; workerd's own runs come in between, and are checked the same way.
  *
- * A read made after workerd took a due alarm and before its handler started finds no alarm either: the guard reads
- * again (that handler, queued first, runs in between) and counts those reads; the record test at the end requires a
- * run workerd fired between the two reads of every one it cleared.
+ * A read made after workerd took a due alarm and before its handler started finds no alarm either: the guard then waits
+ * for a run workerd fires on that shard after the read to end, and reads again (`settled`); a lost alarm fires none,
+ * and the test times out naming the shard and the read (`afterEach`).
  *
  * No wall clock: time passing is the rows' times moved back, and every wait is on a run's or a delivery's own event.
  */
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { importPlaceKey, place } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
@@ -65,6 +65,10 @@ const deliverHook = async (m: Delivery, shard?: number) => {
 beforeAll(() => {
   guard.install();
   hooks[DIRECTORY_DELIVER_HOOK] = deliverHook;
+});
+afterEach(() => {
+  // A test that timed out in `settled` waited for a run no alarm fired.
+  expect(guard.waiting()).toBeNull();
 });
 afterAll(() => {
   guard.uninstall();
@@ -311,12 +315,9 @@ describe("#372: the record", () => {
       `getAlarm() as a run started: ${v.filter((x) => x.startAlarm === null).length} null, ${v.filter((x) => x.startAlarm !== null).length} set; ` +
       `${empty.length} runs left nothing pending (${empty.filter((x) => x.reading.alarm !== null).length} of them with an alarm); ` +
       `${guard.outside.length} outside reads after the runs; ${guard.midRun.length} outside reads met a run in flight (${guard.midRun.filter((x) => x.reading.alarm === null && x.reading.earliest !== null).length} of them: no alarm with work pending) and were read again after it; ` +
-      `${guard.preStart.length} outside reads failed the invariant with no run in flight, ${guard.preStart.filter((x) => x.cleared).length} of them cleared by a second read, ${guard.preStart.filter((x) => x.cleared && x.firedBetween! > 0).length} after a run workerd fired started in between`;
+      `${guard.preStart.length} outside reads failed the invariant with no run in flight, each followed by a run workerd fired, ${guard.preStart.filter((x) => x.cleared).length} of them cleared once that run ended`;
     console.log(`#372 alarm invariant: ${record}`);
     expect(v.length).toBeGreaterThan(MIX_SEEDS.length);
     expect(violations(), record).toEqual([]);
-    // A read cleared by the second one met an alarm workerd had taken and whose run had not started: that run started
-    // in between. One cleared with no run in between would be an alarm that came back by itself.
-    expect(guard.preStart.filter((x) => x.cleared && !x.firedBetween), record).toEqual([]);
   });
 });
