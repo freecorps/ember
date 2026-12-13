@@ -596,7 +596,7 @@ export function noRouteRedirect(res: Response): Response {
 }
 
 /** The directory kinds the Worker names in `x-ember-auth-route-key` (`shards/route.ts` `routeRequest`). */
-const ROUTE_KEY_KINDS = new Set(["email", "username", "phone", "slug", "ssoProvider", "ssoDomain", "stripeCustomer"]);
+const ROUTE_KEY_KINDS = new Set(["email", "username", "phone", "slug", "ssoProvider", "stripeCustomer"]);
 
 /** `x-ember-auth-route-key`'s `kind:key`, or null when it is malformed (no kind the Worker names, an empty key, a bad escape). */
 export function parseRouteKey(header: string): { kind: string; key: string } | null {

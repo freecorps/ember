@@ -12,7 +12,7 @@
  *   which an update keeps. `at` is the commit time on the home, never below the home's latest; `seq` counts there.
  * - **Writes**, on the provider's home, in the row's transaction: the adapter's `prepareWrite` step (`step`) replaces
  *   the provider's rows here and queues one `ssoSet` with them to every other shard; a delete trigger queues the empty
- *   set. Each receiver replaces the provider's rows (`apply`), never refusing them: one writer per provider, one FIFO
+ *   set. Each receiver, sso configured there or not, replaces the provider's rows (`applySsoSet`), never refusing them: one writer per provider, one FIFO
  *   per pair. The rows are hints: the router reads the truth at the home by id (`router.ts`).
  * - **The parser** is `tldts-core`'s `parseImpl` at its hostname step, what tldts' `getHostname` runs (sso's), loaded
  *   only when a provider is written or read by domain (`hostnames`).
@@ -28,9 +28,18 @@ export const SSO_SECRETS: ReadonlySet<string> = new Set(["oidcConfig", "samlConf
 
 export type Hostname = (s: string) => string | null;
 let loaded: Promise<Hostname> | null = null;
-/** tldts' `getHostname` (its `parseImpl` at step 0, `FLAG.HOSTNAME`, which never looks a suffix up), loaded once. */
-export const hostnames = (): Promise<Hostname> =>
-  (loaded ??= import("tldts-core").then(({ parseImpl, getEmptyResult }) => (s: string) => parseImpl(s, 0, () => undefined, {}, getEmptyResult()).hostname));
+/**
+ * tldts' `getHostname` (its `parseImpl` at step 0, `FLAG.HOSTNAME`, which never looks a suffix up), loaded once; a
+ * failed load is not kept (the next call loads again). `load`: a test seam.
+ */
+export const hostnames = (load = () => import("tldts-core")): Promise<Hostname> =>
+  (loaded ??= load().then(
+    ({ parseImpl, getEmptyResult }) => (s: string) => parseImpl(s, 0, () => undefined, {}, getEmptyResult()).hostname,
+    (e: unknown) => {
+      loaded = null;
+      throw e;
+    },
+  ));
 
 /** sso 1.7.28's `parseProviderDomains`: every entry's hostname, lowercased, deduplicated; null when one does not parse. */
 export function providerDomains(hn: Hostname, domain: string): string[] | null {
@@ -84,9 +93,29 @@ export interface SsoCandidate {
 }
 
 export type SsoIndex = ReturnType<typeof createSsoIndex>;
+/**
+ * Test seams, seeded bugs of the index (#407 m-3): `sso-no-seq` orders one home's providers of one instant by id, not
+ * `seq`; `sso-clock` takes `at` from the home's clock alone, which may go back.
+ */
+export type SsoIndexSeed = "sso-no-seq" | "sso-clock";
+
+/** The index's table, on every Auth shard with a layout, sso or not (a shard without sso still applies its sets). */
+export const SSO_INDEX_DDL = [
+  `CREATE TABLE IF NOT EXISTS "${SSO_INDEX}" ("key" TEXT NOT NULL, "pid" TEXT NOT NULL, "home" INTEGER NOT NULL, "raw" TEXT NOT NULL, "walk" INTEGER NOT NULL, "at" INTEGER NOT NULL, "seq" INTEGER NOT NULL, PRIMARY KEY ("key", "pid")) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS "${SSO_INDEX}_pid" ON "${SSO_INDEX}" ("pid")`,
+];
+/** A queue message of the index (false for another kind): it replaces one provider's rows, never refused (one writer, one FIFO per pair). */
+export function applySsoSet(sql: SqlLike, msg: QueueMsg): boolean {
+  if (msg.t !== SSO_SET) return false;
+  sql.exec(`DELETE FROM "${SSO_INDEX}" WHERE "pid" = ?`, String(msg.p));
+  for (const k of msg.k as string[]) {
+    sql.exec(`INSERT INTO "${SSO_INDEX}" ("key", "pid", "home", "raw", "walk", "at", "seq") VALUES (?, ?, ?, ?, ?, ?, ?)`, k, String(msg.p), Number(msg.h), String(msg.r), Number(msg.w), Number(msg.a), Number(msg.s));
+  }
+  return true;
+}
 
 /** The index of one Auth shard; null without sso's `ssoProvider` table. */
-export function createSsoIndex(h: { sql: SqlLike; n: number; self: number; specs: readonly TableSpec[]; now(): number }) {
+export function createSsoIndex(h: { sql: SqlLike; n: number; self: number; specs: readonly TableSpec[]; now(): number; seeded?: SsoIndexSeed | undefined }) {
   const { sql, n, self } = h;
   const spec = h.specs.find((t) => t.key === "ssoProvider");
   const col = (f: string) => spec?.columns.find((c) => c.field === f)?.name;
@@ -94,25 +123,14 @@ export function createSsoIndex(h: { sql: SqlLike; n: number; self: number; specs
   if (!spec || !domain) return null;
   const q = (s: string) => `"${s.replaceAll('"', '""')}"`;
   const others = [...Array(n).keys()].filter((k) => k !== self);
-  /** Replaces one provider's rows here: never refused (its home is the one writer, its pair a FIFO). */
-  const apply = (msg: QueueMsg): boolean => {
-    if (msg.t !== SSO_SET) return false;
-    sql.exec(`DELETE FROM "${SSO_INDEX}" WHERE "pid" = ?`, String(msg.p));
-    for (const k of msg.k as string[]) {
-      sql.exec(`INSERT INTO "${SSO_INDEX}" ("key", "pid", "home", "raw", "walk", "at", "seq") VALUES (?, ?, ?, ?, ?, ?, ?)`, k, String(msg.p), Number(msg.h), String(msg.r), Number(msg.w), Number(msg.a), Number(msg.s));
-    }
-    return true;
-  };
   const posted = `SELECT RAISE(ABORT, 'AuthSsoIndex: an ssoProvider domain written without its index rows') WHERE NOT EXISTS (SELECT 1 FROM "${SSO_INDEX}" WHERE "pid" = NEW.${q(id)} AND "home" = ${self} AND "raw" IS NEW.${q(domain)});`;
   return {
     table: spec.name,
     domain,
     /** sso's provider fields without its secrets: what a provider sso does not pick is read with. */
     secretless: spec.columns.map((c) => c.field).filter((f) => !SSO_SECRETS.has(f)),
-    /** The index and its triggers (idempotent): the delete's empty set to every other shard, and the backstops. */
+    /** The index's triggers (idempotent): the delete's empty set to every other shard, and the backstops. */
     ddl: (): string[] => [
-      `CREATE TABLE IF NOT EXISTS "${SSO_INDEX}" ("key" TEXT NOT NULL, "pid" TEXT NOT NULL, "home" INTEGER NOT NULL, "raw" TEXT NOT NULL, "walk" INTEGER NOT NULL, "at" INTEGER NOT NULL, "seq" INTEGER NOT NULL, PRIMARY KEY ("key", "pid")) WITHOUT ROWID`,
-      `CREATE INDEX IF NOT EXISTS "${SSO_INDEX}_pid" ON "${SSO_INDEX}" ("pid")`,
       ...(
         [
           ["d", `AFTER DELETE ON ${q(spec.name)} BEGIN DELETE FROM "${SSO_INDEX}" WHERE "pid" = OLD.${q(id)}; INSERT INTO "${QUEUE_TABLE}" ("target", "msg", "at") SELECT "value", json_object('t', '${SSO_SET}', 'p', OLD.${q(id)}, 'h', ${self}, 'k', json('[]')), ${SQL_NOW_MS} FROM json_each('${JSON.stringify(others)}'); END`],
@@ -136,22 +154,20 @@ export function createSsoIndex(h: { sql: SqlLike; n: number; self: number; specs
         const now = h.now();
         const kept = sql.exec(`SELECT "at", "seq" FROM "${SSO_INDEX}" WHERE "pid" = ? AND "home" = ? LIMIT 1`, pid, self).toArray()[0];
         const top = sql.exec(`SELECT MAX("at") AS "a", MAX("seq") AS "s" FROM "${SSO_INDEX}" WHERE "home" = ?`, self).toArray()[0];
-        const at = kept ? Number(kept.at) : Math.max(now, Number(top?.a ?? 0));
+        const at = kept ? Number(kept.at) : h.seeded === "sso-clock" ? now : Math.max(now, Number(top?.a ?? 0));
         const seq = kept ? Number(kept.seq) : Number(top?.s ?? 0) + 1;
         const { keys, walk } = entriesOf(hn, raw);
         const msg = { t: SSO_SET, p: pid, h: self, r: raw, w: walk, a: at, s: seq, k: keys };
-        apply(msg);
+        applySsoSet(sql, msg);
         for (const k of others) enqueue(sql, k, msg, now);
       };
     },
-    /** A queue message of the index, in the delivery's transaction; false for a kind it does not know. */
-    apply,
     /** The providers under `keys` (only those `domainMatches` can match, with `walk`), once each, in N = 1's order. */
     candidates(keys: readonly string[], walk: boolean): SsoCandidate[] {
       if (!keys.length) return [];
       return sql
         .exec(
-          `SELECT "pid", MIN("home") AS "home", MIN("raw") AS "raw" FROM "${SSO_INDEX}" WHERE "key" IN (${keys.map(() => "?").join(", ")})${walk ? ` AND "walk" = 1` : ""} GROUP BY "pid" ORDER BY MIN("at"), MIN("home"), MIN("seq"), "pid"`,
+          `SELECT "pid", MIN("home") AS "home", MIN("raw") AS "raw" FROM "${SSO_INDEX}" WHERE "key" IN (${keys.map(() => "?").join(", ")})${walk ? ` AND "walk" = 1` : ""} GROUP BY "pid" ORDER BY MIN("at"), MIN("home"), ${h.seeded === "sso-no-seq" ? "" : `MIN("seq"), `}"pid"`,
           ...keys,
         )
         .toArray()

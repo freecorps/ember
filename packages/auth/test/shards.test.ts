@@ -293,6 +293,9 @@ describe("DDL (§2.1, §18 c1 row)", () => {
     // c5b1 (§6.4): the membership mirror's two tables and their indexes, and its triggers (insert, update, delete per
     // row table, one per parent table, and the user's delete).
     const mirror = (r: Row) => /^_ember_auth_(memberships|team_memberships|mirror_)/.test(r.name);
+    // #402 (#407 m-1): the SSO domain index's table and its index, with the directory's on every shard, sso or not (this
+    // config has none: no trigger of its own).
+    const ssoIndex = (r: Row) => r.name.startsWith("_ember_auth_sso_");
     const orgUser = ["member", "teamMember", "invitation", "ssoProvider"];
     const byName = (a: Row, b: Row) => `${a.type}\0${a.name}`.localeCompare(`${b.type}\0${b.name}`);
     const expected = off
@@ -307,7 +310,8 @@ describe("DDL (§2.1, §18 c1 row)", () => {
     expect(expected.filter((r) => orgUser.includes(r.tbl_name) && r.type === "table").length).toBeGreaterThan(0);
     for (const k of [0, 3]) {
       const shard = await schemaOf("AUTH_SHARDS", "auth", k);
-      expect(shard.filter((r) => !directory(r) && !refs(r) && !mirror(r)).sort(byName)).toEqual(expected);
+      expect(shard.filter((r) => !directory(r) && !refs(r) && !mirror(r) && !ssoIndex(r)).sort(byName)).toEqual(expected);
+      expect(shard.filter(ssoIndex).map((r) => `${r.type} ${r.name}`).sort()).toEqual(["index _ember_auth_sso_domains_pid", "table _ember_auth_sso_domains"]);
       expect(shard.filter(mirror).map((r) => `${r.type} ${r.name}`).sort()).toEqual(
         [
           "index _ember_auth_memberships_org",

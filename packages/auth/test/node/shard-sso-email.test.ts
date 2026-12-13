@@ -14,7 +14,7 @@
  * - what stays served answers as at N = 1, a true N = 1 (`plain`: no layout, no router): a start for an organization
  *   with no provider, another organization's provider for a mismatched email, `/sso/providers` and the register's
  *   `providersLimit` count (D-97's two scatters);
- * - #402 (D-99): a start by domain alone runs on D(`ssoDomain:` + domain), not O; its new user claims its email in the
+ * - #402 (D-99): a start by domain alone runs on its domain's shard (`sso-start:` + domain), not O; its new user claims its email in the
  *   directory there, and a second sign-up with that email on another shard is refused as at N = 1;
  * - #402 (D-99): the start's scan of every provider (an email whose domain has no exact provider: sso's subdomain
  *   match) is answered from the SSO domain index as at N = 1; the verified-domain paging outside a social callback is
@@ -177,7 +177,7 @@ describe("SSO tenants homed by email at N = 4 (§6.6, #217 c5b3)", () => {
     expect(c.inTx).toEqual([]);
   });
 
-  it("#402: a start by domain alone runs on D(ssoDomain:domain), not O; its new user claims its email there, and a sign-up with that email on another shard is refused as at N = 1", async () => {
+  it("#402: a start by domain alone runs on its domain's shard, not O; its new user claims its email there, and a sign-up with that email on another shard is refused as at N = 1", async () => {
     const answers: unknown[] = [];
     for (const n of [1, N]) {
       const { c } = await world(n);

@@ -16,7 +16,7 @@ import {
   keyOf, keySpecsOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
 } from "./directory.ts";
 import { drainQueues, enqueue, nextQueueDue, QUEUE_TABLE, queuedTargets, receive, stuckQueues, type QueuedMsg, type QueueMsg } from "./queues.ts";
-import { createSsoIndex, SSO_SET } from "./sso-domains.ts";
+import { applySsoSet, createSsoIndex, SSO_SET, type SsoIndexSeed } from "./sso-domains.ts";
 
 /** D-c14, §15 row 7: HTTP 503 with `Retry-After: 1`. */
 export const AUTH_BUSY = "AUTH_BUSY";
@@ -31,6 +31,8 @@ export interface DirectoryRpc {
 
 /** What the Auth DO (or a test harness) gives the directory. */
 export interface DirectoryHost {
+  /** Test seam: a seeded bug of the SSO domain index (`sso-domains.ts`). */
+  ssoSeeded?: SsoIndexSeed | undefined;
   n: number;
   self: number;
   placeKey(): Promise<PlaceKey>;
@@ -161,7 +163,7 @@ export function createDirectory(h: DirectoryHost) {
   const { sql, self } = h;
   const keys = keySpecsOf(h.specs);
   /** #217 c5b4 (D-99): the SSO domain index, written with its provider rows here (`prepareWrite`). */
-  const sso = createSsoIndex({ sql, n: h.n, self, specs: h.specs, now: h.now });
+  const sso = createSsoIndex({ sql, n: h.n, self, specs: h.specs, now: h.now, seeded: h.ssoSeeded });
   /** The columns of `table` that hold a directory key or the provider's domain (an update that sets none needs no check). */
   const keyColumns = (table: string): ReadonlySet<string> =>
     new Set([...keys.filter((k) => k.table === table).flatMap((k) => k.columns), ...(sso && table === sso.table ? [sso.domain] : [])]);
@@ -455,7 +457,7 @@ export function createDirectory(h: DirectoryHost) {
       const queued = queueSeq();
       let applied = false;
       const mark = await receive(sql, (fn) => h.tx(fn), m.source, m.batch, (msg) => {
-        if (!dirApply(sql, msg, h.now()) && !sso?.apply(msg) && !h.apply?.(msg)) throw new Error(`auth: unknown queue message ${JSON.stringify(msg.t)}`);
+        if (!dirApply(sql, msg, h.now()) && !applySsoSet(sql, msg) && !h.apply?.(msg)) throw new Error(`auth: unknown queue message ${JSON.stringify(msg.t)}`);
         applied = true;
       });
       // A due time is created only by an insert (`enqueue`: the sequence moves) and moved only by the drain (which

@@ -19,6 +19,7 @@ import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
 import { stripe } from "@better-auth/stripe";
 import { betterAuth } from "better-auth";
+import { isAPIError } from "better-auth/api";
 import { admin, anonymous, organization, phoneNumber, siwe, username } from "better-auth/plugins";
 import Stripe from "stripe";
 import { getHostname } from "tldts";
@@ -30,6 +31,7 @@ import { apiKeyShardOf, importPlaceKey, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, type KeySpec } from "../../src/shards/directory.ts";
 import type { AuthDeadline, RouteTrace } from "../../src/shards/flag.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
+import { busyAnswer } from "../../src/shards/rate-limit.ts";
 import { createRefs, refsDDL, type Refs, type RefsRpc } from "../../src/shards/refs.ts";
 import { createMirror, mirrorDDL, type Mirror } from "../../src/shards/mirror.ts";
 import { QUEUE_DDL, QUEUE_TABLE } from "../../src/shards/queues.ts";
@@ -294,6 +296,8 @@ export async function cluster(
     plain?: boolean;
     /** A seeded bug (#217 c5b1): a request's membership changes are not sent before it answers (the alarm sends them). */
     noFlush?: boolean;
+    /** Shard `i`'s own config in place of `config` (#407 m-1: a shard without sso). */
+    configOf?: (i: number) => EmberAuthConfig | undefined;
     /** A seeded bug (#217 c5b1, m-B2): a membership write served for another shard does not flush the pair to it. */
     noServedFlush?: boolean;
     /**
@@ -348,7 +352,7 @@ export async function cluster(
         return await routed(
           s,
           () => s.dir.inRequest(bodyKeys(path, body), () => s.auth.handler(request), true),
-          (f) => Response.json({ code: f.name, message: f.message }, { status: 500 }),
+          (f) => (isAPIError(f) ? busyAnswer(f) : Response.json({ code: f.name, message: f.message }, { status: 500 })),
           apiKeyShardOf({ headers: request.headers, n, apiKeyHeader: "x-api-key" }),
           `${request.method} ${new URL(request.url).pathname}`,
         );
@@ -546,7 +550,7 @@ export async function cluster(
     if (router) pin = (model, v, draw) => router.pin(model, v, draw);
     if (router) registerOf = (userId) => router.refAdd(userId);
     const sync = ro?.onUserChange;
-    const options = resolveAuthOptions(cfg, {
+    const options = resolveAuthOptions(o.configOf?.(self) ?? cfg, {
       project: "acme",
       secret: SECRET,
       baseURL: ORIGIN,
@@ -573,6 +577,7 @@ export async function cluster(
     const specs = tableSpecs(options);
     const shard = { self, store, alarmAt: null, router, flushes: 0 } as Shard;
     dir = createDirectory({
+      ...(o.router?.seeded === "sso-no-seq" || o.router?.seeded === "sso-clock" ? { ssoSeeded: o.router.seeded } : {}),
       n,
       self,
       placeKey: () => placeKey,
@@ -635,6 +640,8 @@ export function invariants(c: Cluster): void {
   const holders = new Map<string, Array<{ home: number; owner: string; bid: string }>>();
   for (const s of c.shards) {
     for (const spec of c.keys) {
+      // A shard whose config lacks the plugin has none of its tables (`configOf`).
+      if (!s.store.peek(`SELECT 1 FROM sqlite_master WHERE "type" = 'table' AND "name" = ?`, spec.table).length) continue;
       for (const row of s.store.peek(`SELECT * FROM "${spec.table}"`)) {
         const key = keyOf(spec, row);
         if (key === null) continue;
@@ -693,6 +700,9 @@ export function ssoInvariant(c: Cluster): void {
       if (!got || got !== fmt(p.d, walk, at![2], at![3], keys)) throw new Error(`SSO index: provider ${String(p.id)} on shard ${h.self} (domain ${JSON.stringify(p.d)}) is indexed there as ${got ?? "nothing"}`);
     }
     if (own.size !== live.length) throw new Error(`SSO index: shard ${h.self} indexes ${own.size} providers of its own, it holds ${live.length}`);
+    // `at` never goes back on a home (#407 m-3): by `seq`, its providers' instants do not decrease.
+    const ats = [...own.values()].map((v) => JSON.parse(v) as number[]).sort((a, b) => a[3]! - b[3]!).map((v) => v[2]!);
+    if (ats.some((a, i) => i > 0 && a < ats[i - 1]!)) throw new Error(`SSO index: shard ${h.self}'s instants go back by seq: ${JSON.stringify(ats)}`);
     for (const t of c.shards) {
       if (t === h) continue;
       const state = rowsOf(t, h.self);

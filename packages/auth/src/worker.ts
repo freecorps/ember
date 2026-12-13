@@ -13,6 +13,7 @@ import { OWN_ALARM } from "./own-alarm.ts";
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
+import { isAPIError } from "better-auth/api";
 import { getCookieCache } from "better-auth/cookies";
 import { getAuthTables } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
@@ -985,7 +986,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /**
      * Runs one request in the router's scope (#217 c3a): a refusal, a partial commit or an unavailable shard recorded in
-     * it answers 500 with its code, whatever Better Auth made of it (a `catch` that swallowed it, a fallback join that
+     * it answers 500 with its code (a recorded AUTH_BUSY, 503), whatever Better Auth made of it (a `catch` that swallowed it, a fallback join that
      * logged it), given what `fn` answered when it answered. At N = 1, `fn` as is.
      */
     async #routed<R>(fn: () => Promise<R>, answer: (failure: Error, answered?: R) => R, routed: { apiKeyShard?: number; flow?: string } = {}): Promise<R> {
@@ -1596,7 +1597,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return this.#routed(
           () => this.#directory!.inRequest(keys, () => this.#serveOrg(request, plan, opts, activeOrg), true),
           // A partial commit's answer keeps the reset the refresh path set (#217 c4b, review A m2: its writes committed).
-          (f, r) => withReset(Response.json({ code: f.name, message: f.message }, { status: 500 }), r?.headers.get(RESET_HEADER)),
+          // AUTH_BUSY (sso's assignment, #407) as Better Auth answers it.
+          (f, r) => (isAPIError(f) ? busyAnswer(f) : withReset(Response.json({ code: f.name, message: f.message }, { status: 500 }), r?.headers.get(RESET_HEADER))),
           // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
           { ...keyShardOf(request.headers), flow: `${request.method} ${path}` },
         );
@@ -2277,7 +2279,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return bounded(() =>
         this.#routed(
           () => this.#api(endpoint, input),
-          (f) => ({ ok: false, error: { status: 500, code: f.name, message: f.message } }),
+          (f) => ({ ok: false, error: isAPIError(f) ? { status: f.statusCode, code: String((f.body as { code?: unknown } | undefined)?.code), message: f.message } : { status: 500, code: f.name, message: f.message } }),
           // Built only on an Auth shard: `#routed` reads it only there (review A8 on #376).
           this.#adapterRouter ? { ...keyShardOf(new Headers(input.headers ?? []), input.body), flow: `api ${endpoint}` } : {},
         ),

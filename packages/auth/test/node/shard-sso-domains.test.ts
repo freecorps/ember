@@ -19,17 +19,19 @@
  *
  * The clock is per request (`tick`): each register commits at its own instant, as requests seconds apart do.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sso } from "@better-auth/sso";
+import type { BetterAuthPlugin } from "better-auth";
+import { createAuthMiddleware } from "better-auth/api";
 import { organization } from "better-auth/plugins";
-import { getHostname } from "tldts";
 import { describe, expect, it } from "vitest";
 import { importPlaceKey } from "../../src/routing.ts";
 import type { RouteTrace } from "../../src/shards/flag.ts";
 import { routeRequest, type RouteHost } from "../../src/shards/route.ts";
-import type { SsoSeed } from "../../src/shards/router.ts";
+import { classify, type FieldNames, type SsoSeed } from "../../src/shards/router.ts";
 import { hostnames, SSO_INDEX } from "../../src/shards/sso-domains.ts";
 import { GOOGLE_APIS, google, IDP, interceptFetch } from "../plugins/fakes.ts";
 import { cluster, KEY, ORIGIN, pluginsConfig, type Call, type Cluster } from "./directory-harness.ts";
@@ -97,19 +99,27 @@ interface World {
   tick(): void;
 }
 
-async function world(n: number, o: { verify?: boolean; seeded?: SsoSeed; mutateTrigger?: (s: string) => string } = {}): Promise<World> {
+/**
+ * `before`: plugins ahead of sso (their after-hooks run first); `noSsoOn`: a shard whose config has no sso (#407 m-1).
+ */
+async function world(n: number, o: { verify?: boolean; seeded?: SsoSeed; mutateTrigger?: (s: string) => string; before?: BetterAuthPlugin[]; noSsoOn?: number } = {}): Promise<World> {
   const traces: World["traces"] = [];
   const picks: World["picks"] = [];
-  const config = pluginsConfig({
-    socialProviders: { google: { clientId: GOOGLE_CLIENT_ID, clientSecret: "google-secret" } },
-    plugins: [
-      organization({ async sendInvitationEmail() {} }),
-      sso({ providersLimit: 1000, domainVerification: { enabled: !!o.verify }, organizationProvisioning: { getRole: async ({ provider }) => (picks.push([provider.providerId, !!provider.samlConfig]), "member") } }),
-    ],
-  });
+  const configOf = (withSso: boolean) =>
+    pluginsConfig({
+      socialProviders: { google: { clientId: GOOGLE_CLIENT_ID, clientSecret: "google-secret" } },
+      plugins: [
+        organization({ async sendInvitationEmail() {} }),
+        ...(o.before ?? []),
+        ...(withSso ? [sso({ providersLimit: 1000, domainVerification: { enabled: !!o.verify }, organizationProvisioning: { getRole: async ({ provider }) => (picks.push([provider.providerId, !!provider.samlConfig]), "member") } })] : []),
+      ],
+    });
+  const config = configOf(true);
   const c = await cluster(
     n,
-    n === 1 ? { config, plain: true } : { config, withReferences: true, router: { trace: (k, t) => void traces.push([k, t]), ...(o.seeded ? { seeded: o.seeded } : {}) }, ...(o.mutateTrigger ? { mutateTrigger: o.mutateTrigger } : {}) },
+    n === 1
+      ? { config, plain: true }
+      : { config, withReferences: true, router: { trace: (k, t) => void traces.push([k, t]), ...(o.seeded ? { seeded: o.seeded } : {}) }, ...(o.mutateTrigger ? { mutateTrigger: o.mutateTrigger } : {}), ...(o.noSsoOn !== undefined ? { configOf: (i: number) => (i === o.noSsoOn ? configOf(false) : undefined) } : {}) },
   );
   let t = Date.now();
   return { c, traces, picks, at: (k) => (n === 1 ? 0 : k), tick: () => void c.clock.at.fill((t += 1000)) };
@@ -125,8 +135,8 @@ async function owner(w: World, k: number, slug: string, withOrg = true) {
 type Owner = Awaited<ReturnType<typeof owner>>;
 
 /** sso's own register, on the owner's shard (the organization's, or the user's home): each provider its IdP entry. */
-async function register(w: World, o: Owner, providerId: string, domain: string) {
-  w.tick();
+async function register(w: World, o: Owner, providerId: string, domain: string, tick = true) {
+  if (tick) w.tick();
   const body = { providerId, issuer: `${IDP}/saml/${providerId}`, domain, ...(o.id ? { organizationId: o.id } : {}), samlConfig: { entryPoint: `${IDP}/saml/${providerId}/sso`, cert: SAML_CERT, callbackUrl: "/home", idpMetadata: { entityID: `${IDP}/saml/${providerId}` }, spMetadata: { entityID: `sp-${providerId}` } } };
   const r = await o.b.send(o.k, o.b.request("/sso/register", body));
   expect(r.status, r.text).toBe(200);
@@ -172,15 +182,19 @@ async function start(w: World, body: Record<string, string>): Promise<{ k: numbe
   return { k, answer: [r.status, picked ?? String(r.json?.code ?? r.json?.message ?? r.text)] };
 }
 
-/** The transport's reads of `ssoProvider` from `from` since `mark` (`c.log`): `to:op`, `+secrets` when unrestricted. */
-const reads = (c: Cluster, mark: number, from?: number) =>
+/**
+ * The transport's reads of `ssoProvider` from `from` since `mark` (`c.log`): `to:op`, `+secrets` when unrestricted, and
+ * with `domains`, `@d` for a read conditioned on the stored domain `d`.
+ */
+const reads = (c: Cluster, mark: number, from?: number, domains = false) =>
   c.log
     .slice(mark)
     .filter((l) => l.op === "remote" && (from === undefined || l.from === from) && (l.arg as { args: { model: string } }).args.model === "ssoProvider")
     .map((l) => {
-      const a = (l.arg as { op: string; args: { select?: string[] } });
+      const a = l.arg as { op: string; args: { select?: string[]; where?: Array<{ field: string; value: unknown }> } };
       const secret = !a.args.select || a.args.select.includes("oidcConfig") || a.args.select.includes("samlConfig");
-      return `${l.to}:${a.op}${secret ? "+secrets" : ""}`;
+      const d = domains ? a.args.where?.find((x) => x.field === "domain") : undefined;
+      return `${l.to}:${a.op}${secret ? "+secrets" : ""}${d ? `@${String(d.value)}` : ""}`;
     });
 
 /** The providers of the matrix: four owners (three organizations on 1, 2, 3; a user on 0 with none). */
@@ -479,8 +493,326 @@ describe("seeded bugs are caught (#402)", () => {
   });
 });
 
+/** A Google sign-in started on 3 (0 at N = 1); its callback still running, and the browser. */
+async function callback(w: World, email: string, code: string) {
+  const b = new Browser(w.c);
+  const begun = await b.send(w.at(3), b.request("/sign-in/social", { provider: "google", callbackURL: "/done" }));
+  codes.set(code, { sub: `g-${email}-${w.c.n}`, email, name: "G" });
+  const state = new URL(begun.json.url).searchParams.get("state")!;
+  return { b, done: b.send(w.at(3), b.request(`/callback/google?code=${code}&state=${encodeURIComponent(state)}`)) };
+}
+/** A callback's answer: its status, its code (else its redirect), whether it set a session cookie; then the sessions. */
+async function answered(w: World, email: string, cb: Awaited<ReturnType<typeof callback>>) {
+  const r = await cb.done;
+  const sessions = w.c.shards.flatMap((s) => s.store.peek(`SELECT s."id" FROM "session" s JOIN "user" u ON u."id" = s."userId" WHERE u."email" = ?`, email)).length;
+  return [r.status, r.json?.code ?? (r.location ? "redirect" : r.text), [...cb.b.jar.keys()].some((k) => k.endsWith("session_token")), sessions];
+}
+/** A read of a provider at shard `to` (`op`, if given), from any shard. */
+const providerRead = (to: number, op?: string) => (call: Call) => call.op === "remote" && call.to === to && (call.arg as { op: string; args: { model: string } }).args.model === "ssoProvider" && (op === undefined || (call.arg as { op: string }).op === op);
+const gate = () => {
+  let open!: () => void;
+  let reached!: () => void;
+  const at = new Promise<void>((r) => (reached = r));
+  return { held: new Promise<void>((r) => (open = r)), open: () => open(), reached: () => reached(), at };
+};
+
+/**
+ * #407 M-1: the assignment's one candidate home held past its deadline: the callback answers 503 AUTH_BUSY with no
+ * session cookie (its session row committed, c4a-12's shape); released, a new sign-in assigns as at N = 1.
+ */
+async function busyCallback(n: number, seeded?: SsoSeed) {
+  const w = await world(n, { verify: true, ...(seeded ? { seeded } : {}) });
+  const A = await owner(w, 1, "orga");
+  await register(w, A, "dl-a", "dl.test");
+  verify(w, A, "dl-a");
+  const g = gate();
+  if (n > 1) {
+    w.c.hold = (call) => (providerRead(A.k)(call) ? g.held : undefined);
+    w.c.deadline = (of) => (of === "sso" ? Promise.resolve() : undefined);
+  }
+  const first = await answered(w, "g@dl.test", await callback(w, "g@dl.test", `code-dl1-${n}-${seeded}`));
+  const members = memberships(w, "g@dl.test");
+  g.open();
+  w.c.hold = () => undefined;
+  w.c.deadline = () => undefined;
+  const retry = await answered(w, "g@dl.test", await callback(w, "g@dl.test", `code-dl2-${n}-${seeded}`));
+  if (n > 1) await w.c.alarms({ all: true, rounds: 2 });
+  return { first, members, retry, after: memberships(w, "g@dl.test") };
+}
+
+/**
+ * #407 M-1, m-3: the pick of several candidates deleted between its secret-free read and its whole read (`ph-a` on A,
+ * the organization's one; `ph-solo` on 0, none): 503 AUTH_BUSY, no session cookie; a new sign-in answers N = 1's after
+ * the delete (no organization left to assign).
+ */
+async function pickGone(seeded?: SsoSeed) {
+  const w = await world(N, { verify: true, ...(seeded ? { seeded } : {}) });
+  const A = await owner(w, 1, "orga");
+  const solo = await owner(w, 0, "solo", false);
+  await register(w, A, "ph-a", "ph.test");
+  await register(w, solo, "ph-solo", "ph.test");
+  verify(w, A, "ph-a");
+  verify(w, solo, "ph-solo");
+  const g = gate();
+  w.c.hold = (call) => (providerRead(A.k, "findOne")(call) ? (g.reached(), g.held) : undefined);
+  const mark = w.c.log.length;
+  const cb = await callback(w, "g@ph.test", `code-ph1-${seeded}`);
+  await Promise.race([g.at, cb.done.then(() => Promise.reject(new Error("the callback answered before its pick's whole read")))]);
+  await remove(w, A, "ph-a");
+  g.open();
+  const first = await answered(w, "g@ph.test", cb);
+  w.c.hold = () => undefined;
+  const pinned = reads(w.c, mark).sort();
+  const members = memberships(w, "g@ph.test");
+  const retry = await answered(w, "g@ph.test", await callback(w, "g@ph.test", `code-ph2-${seeded}`));
+  await w.c.alarms({ all: true, rounds: 2 });
+  w.c.invariants();
+  return { first, pinned, members, retry, after: memberships(w, "g@ph.test"), picks: w.picks };
+}
+
+/** #407 m-3 (review A's P4): one home, one instant (a frozen clock), the later provider's id sorting first. */
+async function oneInstant(n: number, seeded?: SsoSeed) {
+  const w = await world(n, seeded ? { seeded } : {});
+  const A = await owner(w, 1, "orga");
+  w.tick();
+  await register(w, A, "first", "frz.test", false);
+  let second = "";
+  for (let i = 0; i < 64 && !second; i++) {
+    await register(w, A, `second-${i}`, `drawf-${i}.example`, false);
+    if (pidOf(w, A, `second-${i}`) < pidOf(w, A, "first")) second = `second-${i}`;
+  }
+  expect(second).not.toBe("");
+  const r = await A.b.send(A.k, A.b.request("/sso/update-provider", { providerId: second, domain: "frz.test" }));
+  expect(r.status, r.text).toBe(200);
+  return [(await start(w, { email: "u@sub.frz.test" })).answer, (await start(w, { email: "u@frz.test" })).answer];
+}
+
+/** #407 m-3: the home's clock goes back 5 s between two registers of one domain: the order stays the registration's. */
+async function clockBack(n: number, seeded?: SsoSeed) {
+  const w = await world(n, seeded ? { seeded } : {});
+  const A = await owner(w, 1, "orga");
+  await register(w, A, "before", "clk.test");
+  w.c.clock.at[A.k] = w.c.clock.at[A.k]! - 5000;
+  await register(w, A, "after", "clk.test", false);
+  return [(await start(w, { email: "u@clk.test" })).answer, (await start(w, { email: "u@eu.clk.test" })).answer];
+}
+
+describe("#407 round 1", () => {
+  it("M-1: a candidate home past its deadline in a callback's assignment answers 503 AUTH_BUSY, no session cookie; a new sign-in assigns as at N = 1", async () => {
+    const one = await busyCallback(1);
+    expect(one).toEqual({ first: [302, "redirect", true, 1], members: [{ slug: "orga", role: "member" }], retry: [302, "redirect", true, 2], after: [{ slug: "orga", role: "member" }] });
+    expect(await busyCallback(N)).toEqual({ first: [503, "AUTH_BUSY", false, 1], members: [], retry: [302, "redirect", true, 2], after: one.after });
+  });
+
+  it("M-1, m-3: the assignment's pick deleted between its two reads answers 503 AUTH_BUSY, no session cookie; a new sign-in answers N = 1's after the delete", async () => {
+    const w1 = await world(1, { verify: true });
+    const [A1, solo1] = [await owner(w1, 1, "orga"), await owner(w1, 0, "solo", false)];
+    await register(w1, A1, "ph-a", "ph.test");
+    await register(w1, solo1, "ph-solo", "ph.test");
+    verify(w1, A1, "ph-a");
+    verify(w1, solo1, "ph-solo");
+    await remove(w1, A1, "ph-a");
+    await googleSignIn(w1, 3, "g@ph.test");
+    const after = memberships(w1, "g@ph.test");
+    expect(after).toEqual([]);
+    const got = await pickGone();
+    // Both homes read without secrets, then the pick's whole read (held, then empty): no secret crossed.
+    expect(got).toEqual({ first: [503, "AUTH_BUSY", false, 1], pinned: ["0:findMany", "1:findMany", "1:findOne+secrets"], members: [], retry: [302, "redirect", true, 2], after, picks: [] });
+  });
+
+  it("m-1: a shard whose config has no sso applies every ssoSet (register, update, delete): its pairs drain, its copy is the home's", async () => {
+    const w = await world(N, { noSsoOn: 2 });
+    const A = await owner(w, 1, "orga");
+    const adapter = async (fn: (a: { create(x: unknown): Promise<unknown>; update(x: unknown): Promise<unknown> }) => Promise<unknown>) =>
+      w.c.inRequest(A.k, [], async (s) => fn(((await s.auth.$context) as unknown as { adapter: { create(x: unknown): Promise<unknown>; update(x: unknown): Promise<unknown> } }).adapter));
+    // Through the adapter: sso's register counts its user's providers on every shard, and shard 2 has no provider table.
+    await adapter((a) => a.create({ model: "ssoProvider", data: { providerId: "nosso", issuer: `${IDP}/saml/nosso`, domain: "nosso.test", organizationId: A.id, userId: w.c.shards.flatMap((x) => x.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, "orga@owners.example"))[0]!.id, domainVerified: false } }));
+    const pid = pidOf(w, A, "nosso");
+    // Queued, not flushed (an adapter call outside a request's end): the alarm delivers each, which once threw on 2.
+    const rows = async () => (await w.c.alarms({ all: true, rounds: 2 }), w.c.shards[2]!.store.peek(`SELECT "key", "raw" FROM "${SSO_INDEX}" WHERE "pid" = ?`, pid));
+    expect(await rows()).toEqual([{ key: "nosso.test", raw: "nosso.test" }]);
+    await adapter((a) => a.update({ model: "ssoProvider", where: [{ field: "providerId", value: "nosso" }], update: { domain: "moved.test" } }));
+    expect(await rows()).toEqual([{ key: "moved.test", raw: "moved.test" }]);
+    await remove(w, A, "nosso");
+    expect(await rows()).toEqual([]);
+    const pending = w.c.shards[A.k]!.store.peek(`SELECT COUNT(*) AS n FROM "_ember_auth_queue" WHERE "target" = 2 AND "seq" > COALESCE((SELECT "seq" FROM "_ember_auth_queue_in" WHERE "source" = ${A.k}), 0)`);
+    expect(pending).toEqual([{ n: 0 }]);
+    expect(w.c.shards[2]!.store.peek(`SELECT "seq" FROM "_ember_auth_queue_in" WHERE "source" = ?`, A.k)[0]?.seq).toBeGreaterThan(0);
+    w.c.invariants();
+  });
+
+  it("m-2: a start's candidate whose domain changed on a lagging shard is read without its secrets, never whole; the next provider is read whole", async () => {
+    const w = await world(N);
+    const [A, B] = [await owner(w, 1, "orga"), await owner(w, 2, "orgb")];
+    await register(w, A, "p-old", "c3.test");
+    await register(w, B, "p-new", "c3.test");
+    const { email, k } = await startAway(w, "x.c3.test", [A.k, B.k]);
+    const g = gate();
+    w.c.hold = (call) => (call.op === "deliver" && call.from === A.k && call.to === k ? g.held : undefined);
+    w.c.deadline = (of) => (of === "flush" ? Promise.resolve() : undefined);
+    w.tick();
+    const u = await A.b.send(A.k, A.b.request("/sso/update-provider", { providerId: "p-old", domain: "elsewhere.test" }));
+    expect(u.status, u.text).toBe(200);
+    const mark = w.c.log.length;
+    expect((await start(w, { email })).answer).toEqual([200, "p-new"]);
+    // p-old's whole read is conditioned on the domain the index names (c3.test, no longer stored: no row, no secret);
+    // its live row comes without secrets and no longer matches; p-new's whole read is the pick's.
+    expect(reads(w.c, mark, k, true)).toEqual([`${A.k}:findOne+secrets@c3.test`, `${A.k}:findOne`, `${B.k}:findOne+secrets@c3.test`]);
+    g.open();
+    w.c.hold = () => undefined;
+    w.c.deadline = () => undefined;
+    await w.c.alarms({ all: true, rounds: 2 });
+    w.c.invariants();
+  });
+
+  it("m-2: a candidate changed to another domain that still matches: its live row, then its whole row under that domain, as at N = 1", async () => {
+    const answers: unknown[] = [];
+    for (const n of [1, N]) {
+      const w = await world(n);
+      const [A, B] = [await owner(w, 1, "orga"), await owner(w, 2, "orgb")];
+      await register(w, A, "p-old", "c4.test");
+      await register(w, B, "p-new", "c4.test");
+      const { email, k } = n === 1 ? { email: "u@x.c4.test", k: 0 } : await startAway(w, "x.c4.test", [A.k, B.k]);
+      const g = gate();
+      if (n > 1) {
+        w.c.hold = (call) => (call.op === "deliver" && call.from === A.k && call.to === k ? g.held : undefined);
+        w.c.deadline = (of) => (of === "flush" ? Promise.resolve() : undefined);
+      }
+      w.tick();
+      expect((await A.b.send(A.k, A.b.request("/sso/update-provider", { providerId: "p-old", domain: "x.c4.test" }))).status).toBe(200);
+      const mark = w.c.log.length;
+      answers.push((await start(w, { email })).answer);
+      if (n > 1) expect(reads(w.c, mark, k, true)).toEqual([`${A.k}:findOne+secrets@c4.test`, `${A.k}:findOne`, `${A.k}:findOne+secrets@x.c4.test`]);
+      g.open();
+      w.c.hold = () => undefined;
+      w.c.deadline = () => undefined;
+    }
+    expect(answers).toEqual([
+      [200, "p-old"],
+      [200, "p-old"],
+    ]);
+  });
+
+  it("m-3: one home, one instant: the order is seq's, as N = 1's rowid", async () => {
+    const one = await oneInstant(1);
+    expect(one).toEqual([
+      [200, "first"],
+      [200, "first"],
+    ]);
+    expect(await oneInstant(N)).toEqual(one);
+  });
+
+  it("m-3: a home whose clock goes back keeps `at` at its latest: the order stays the registration's", async () => {
+    const one = await clockBack(1);
+    expect(one).toEqual([
+      [200, "before"],
+      [200, "before"],
+    ]);
+    expect(await clockBack(N)).toEqual(one);
+  });
+
+  it("m-6: only sso's own shapes read the index; a read by domain with sortBy, select, join, or as a findMany is refused", () => {
+    const names: FieldNames = { logical: (_m, f) => f, physical: (_m, f) => f, has: () => true };
+    const where = [{ field: "domain", value: "acme.test", operator: "eq" as const, connector: "AND" as const }];
+    const shape = (op: "findOne" | "findMany", extra: Record<string, unknown> = {}) => classify(N, op, { model: "ssoProvider", modelKey: "ssoProvider", where, ...extra }, names, [], false, "start").t;
+    expect(shape("findOne")).toBe("ssoDomain");
+    expect([shape("findOne", { sortBy: { field: "providerId", direction: "asc" } }), shape("findOne", { select: ["id", "domain"] }), shape("findOne", { join: { user: true } }), shape("findMany"), shape("findMany", { sortBy: { field: "providerId", direction: "asc" } })]).toEqual(["refused", "refused", "refused", "refused", "refused"]);
+    const all = (extra: Record<string, unknown> = {}) => classify(N, "findMany", { model: "ssoProvider", modelKey: "ssoProvider", ...extra }, names, [], false, "start").t;
+    expect([all(), all({ select: ["id"] }), all({ join: { user: true } })]).toEqual(["ssoWalk", "refused", "refused"]);
+  });
+
+  it("Mira: mixed-case and padded starts by domain alone answer as at N = 1, and land on one shard per domain", async () => {
+    const bodies = [{ domain: "  ACME.test " }, { domain: "Exact.Test" }, { domain: "x.ACME.test\t" }, { domain: "acme.test" }, { domain: " DUP.test" }];
+    const answers: unknown[] = [];
+    for (const n of [1, N]) {
+      const w = await world(n);
+      await providers(w);
+      const out: unknown[] = [];
+      for (const body of bodies) out.push((await start(w, body)).answer);
+      answers.push(out);
+    }
+    expect(answers[1]).toEqual(answers[0]);
+    expect(answers[0]).toEqual([
+      [200, "parent"],
+      [200, "exact"],
+      [200, "parent"],
+      [200, "parent"],
+      [200, "dup1"],
+    ]);
+    const shardOf = async (domain: string) => (await routeRequest(host, new Browser((await world(N)).c).request("/sign-in/sso", { domain, callbackURL: "/home" }), "/sign-in/sso", {})).shard;
+    expect(await shardOf("  ACME.test ")).toBe(await shardOf("acme.test"));
+  });
+
+  it("nit-2: an earlier read of another user in the callback (a plugin's after-hook ahead of sso's) changes nothing: N = 1's memberships", async () => {
+    const out: unknown[] = [];
+    for (const n of [1, N]) {
+      let other = "";
+      const before: BetterAuthPlugin = {
+        id: "reads-another-user",
+        hooks: { after: [{ matcher: (ctx) => ctx.path?.startsWith("/callback/") ?? false, handler: createAuthMiddleware(async (ctx) => void (await ctx.context.internalAdapter.findUserById(other))) }] },
+      };
+      const w = await world(n, { verify: true, before: [before] });
+      const [A, B] = [await owner(w, 1, "orga"), await owner(w, 2, "orgb")];
+      other = w.c.shards.flatMap((s) => s.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, "orgb@owners.example"))[0]!.id as string;
+      await register(w, A, "mine", "mine.test");
+      await register(w, B, "owners", "owners.example");
+      verify(w, A, "mine");
+      verify(w, B, "owners");
+      await googleSignIn(w, 3, "g@mine.test");
+      out.push([memberships(w, "g@mine.test"), w.picks]);
+    }
+    expect(out[1]).toEqual(out[0]);
+    expect(out[0]).toEqual([[{ slug: "orga", role: "member" }], [["mine", true]]]);
+  });
+});
+
+describe("seeded bugs are caught (#407)", () => {
+  it("sso-unrecorded: AUTH_BUSY thrown, not recorded: Better Auth's after-hook swallows it (the deadline, the pick gone)", async () => {
+    const busy = await busyCallback(N, "sso-unrecorded");
+    expect(busy.first).not.toEqual([503, "AUTH_BUSY", false, 1]);
+    expect(busy.first[2]).toBe(true);
+    const gone = await pickGone("sso-unrecorded");
+    expect(gone.first).not.toEqual([503, "AUTH_BUSY", false, 1]);
+    expect(gone.first[2]).toBe(true);
+  });
+  it("sso-pick-stale: the pick gone kept from its secret-free read: assigned to a deleted provider", async () => {
+    const gone = await pickGone("sso-pick-stale");
+    expect(gone.members).toEqual([{ slug: "orga", role: "member" }]);
+    expect(gone.picks).toEqual([["ph-a", false]]);
+  });
+  it("sso-no-recheck: the start's candidate taken without its live domain: read whole, then dropped by sso's own match, no provider", async () => {
+    const w = await world(N, { seeded: "sso-no-recheck" });
+    const [A, B] = [await owner(w, 1, "orga"), await owner(w, 2, "orgb")];
+    await register(w, A, "p-old", "c3.test");
+    await register(w, B, "p-new", "c3.test");
+    const { email, k } = await startAway(w, "x.c3.test", [A.k, B.k]);
+    const g = gate();
+    w.c.hold = (call) => (call.op === "deliver" && call.from === A.k && call.to === k ? g.held : undefined);
+    w.c.deadline = (of) => (of === "flush" ? Promise.resolve() : undefined);
+    w.tick();
+    expect((await A.b.send(A.k, A.b.request("/sso/update-provider", { providerId: "p-old", domain: "elsewhere.test" }))).status).toBe(200);
+    const mark = w.c.log.length;
+    expect((await start(w, { email })).answer).toEqual([404, NONE]);
+    expect(reads(w.c, mark, k, true)).toEqual([`${A.k}:findOne+secrets@c3.test`, `${A.k}:findOne`, `${A.k}:findOne+secrets@elsewhere.test`]);
+    g.open();
+    w.c.hold = () => undefined;
+  });
+  it("sso-no-seq: one home's providers of one instant by id: the later provider first", async () => {
+    expect(await oneInstant(N, "sso-no-seq")).not.toEqual(await oneInstant(1));
+  });
+  it("sso-clock: `at` from the home's clock alone: its instants go back (the index invariant)", async () => {
+    await expect(clockBack(N, "sso-clock")).rejects.toThrow(/instants go back by seq/);
+  });
+});
+
+/**
+ * sso's own tldts (the copy its package resolves, not this package's): drift between it and `tldts-core` fails here
+ * (#407 nit-4).
+ */
+const { getHostname } = createRequire(join(realpathSync(join(HERE, "../../node_modules/@better-auth/sso")), "package.json"))("tldts") as typeof import("tldts");
+
 describe("the parser: tldts-core's hostname step is sso's getHostname", () => {
-  it("on a corpus and 4000 seeded random strings", async () => {
+  it("on a corpus and 4000 seeded random strings, against sso's installed tldts", async () => {
     const hn = await hostnames();
     const corpus = ["Acme.COM", "https://acme.com/x", "acme.com:8080", "foo bar", ".acme.com", "*.acme.com", "-a.com", "a..b.com", "@acme.com", "", " ", "acme.com.", "ACME.com,", "http://[::1]/", "127.0.0.1", "xn--bcher-kva.example", "bücher.example", "a_b.example", "user@host.example", "mailto:a@b.example", "//acme.com", "acme.com/path?q=1#f", "a.b.c.d.e.f.example", "a".repeat(64) + ".example", "localhost", "exa mple.com", "\tacme.com\n"];
     let seed = 402;
