@@ -329,7 +329,19 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 | `"do"` | 15.00 rows per sign-up | 19.00 (2.21–2.55 per shard) |
 | `"worker"` | 16.00 | 20.00 (2.36–2.61 per shard) |
 
-- N = 8 adds exactly 4 rows per user, the same at every run (not broken down by table here).
+- N = 8 adds exactly 4 rows per user, the same at every run. Per statement (`rowsWritten` per sign-up, mode `"do"`, 300 sign-ups; review A's probe on #415):
+
+| Statement | N = 1 | N = 8 | Why |
+|---|---|---|---|
+| `INSERT INTO "user"` | 4 | 5 | +1: at N > 1 a trigger bumps the user's meta row (`uver`, c5a2) |
+| `INSERT INTO "session"` | 4 | 4 | |
+| `INSERT INTO "rateLimit"` (the limiter) | 4 | 4 | |
+| `INSERT INTO "account"` | 3 | 3 | |
+| `INSERT INTO "_ember_auth_dir"` (the email's entry) | – | 2 | the row and its `(state, at)` index entry, written final (co-located: no queue message) |
+| `INSERT INTO "_ember_auth_bindings"` | – | 1 | |
+| **Total** | **15** | **19** | |
+
+  auth-sharding.md §13 predicted +2 (the entry and the binding) and is corrected to +4. An import seed (`importAuthTables`) at N = 8 was not measured.
 - B1's remote sign-up cost (22 rows, auth-sharding.md "B1 as run") counted the session's first grant with it; this counts the sign-up alone.
 
 ## Reproducing
