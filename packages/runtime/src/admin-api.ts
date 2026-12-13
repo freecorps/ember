@@ -5,7 +5,7 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, fileKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
+import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, fileKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
@@ -1765,12 +1765,19 @@ async function replicasMigrationEndpoint(request: Request, url: URL, deps: Admin
 
 /**
  * Replication (contracts.md "Cross-shard replication"). `GET /api/_ember/replicas[?source=auth][&shard=org:x]`: each
- * source's backlog and targets. `POST /api/_ember/replicas/resync { shard } | { all: true }` (and `source?`, default
+ * source's backlog and targets (N Auth shards: without `shard`, each Auth shard under its own source name). `POST /api/_ember/replicas/resync { shard } | { all: true }` (and `source?`, default
  * every source): the source re-reads the rows the shard should hold and replaces them there.
  */
 async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
   const sources = deps.config.replicas?.sources ?? {};
+  // N Auth shards (#217 c5b2, D-95): `auth` is a family, a target reached at its home, `all` at each (`auth`, `auth:<k>`).
+  const family = (name: string) => (name === "auth" ? deps.config.auth?.appSync?.replicas : undefined);
   const pick = (name: string | null): string[] | null => (name === null ? Object.keys(sources) : Object.hasOwn(sources, name) ? [name] : null);
+  // One answer per source name: a configured source named like an Auth shard's (`auth:1`) is refused before any call
+  // (re-check B nit-1), never overwritten by the family's answer nor overwriting it.
+  const clash = family("auth") && Object.hasOwn(sources, "auth") ? Object.keys(sources).find((k) => k !== "auth" && sourceMatches("auth", k)) : undefined;
+  if (clash !== undefined) return deps.json({ ok: false, error: { code: "ReplicationError", message: `replication source ${clash} is named like an Auth shard's (auth:<k>): refused before any call` } }, 500);
+  const put = (into: Record<string, unknown>, k: string, v: unknown) => void (into[k] = v);
   try {
     if (url.pathname === "/api/_ember/replicas") {
       if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
@@ -1779,7 +1786,12 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
       const shard = url.searchParams.get("shard") ?? undefined;
       if (shard !== undefined && !deps.validShard(shard)) return deps.error(400, "bad_request", "invalid shard name");
       const out: Record<string, unknown> = {};
-      for (const n of names) out[n] = await sources[n]!(deps.env).replicaStatus(shard);
+      for (const n of names) {
+        const f = family(n);
+        if (f && shard === undefined) for (const [k, v] of Object.entries(await f.statusAll(deps.env))) put(out, k, v);
+        else if (f && shard !== undefined) put(out, n, await f.at(deps.env, shard).replicaStatus(shard));
+        else put(out, n, await sources[n]!(deps.env).replicaStatus(shard));
+      }
       const replicated = replicatedTablesOf(deps.config.schema.manifest).map((name) => ({ name, source: REPLICATED_SOURCE }));
       return deps.json({ ok: true, tables: [...(deps.config.replicas?.tables ?? []).map((t) => ({ name: t.name, source: t.source })), ...replicated], sources: out });
     }
@@ -1791,7 +1803,12 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
     const names = pick(typeof b?.source === "string" ? b.source : null);
     if (!names || !names.length) return deps.error(404, "unknown_source", "no such replication source (no replica tables in this deployment?)");
     const results: Record<string, unknown> = {};
-    for (const n of names) results[n] = await sources[n]!(deps.env).replicaResync(shard);
+    for (const n of names) {
+      const f = family(n);
+      if (f && shard === null) for (const [k, v] of Object.entries(await f.resyncAll(deps.env))) put(results, k, v);
+      else if (f && shard !== null) put(results, n, await f.at(deps.env, shard).replicaResync(shard));
+      else put(results, n, await sources[n]!(deps.env).replicaResync(shard));
+    }
     return deps.json({ ok: true, value: results });
   } catch (e) {
     return deps.json({ ok: false, error: { code: "ReplicationError", message: (e as Error).message } }, 500);

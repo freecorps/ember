@@ -17,7 +17,8 @@
 
 import type { ReplicaFieldSpec, ReplicaSnapshotRow, ReplicaTableSpec } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
-import { enqueueReplica, requestSnapshot, type ReplicaChange } from "./replication.ts";
+import { enqueueReplica, requestSnapshot, snapshotWaits, type ReplicaChange, type SnapshotWait } from "./replication.ts";
+import type { AppSyncShard } from "./auth-sync-out.ts";
 
 const META = "_ember_replication_meta";
 
@@ -72,8 +73,12 @@ function decode(kind: string, x: unknown): unknown {
   }
 }
 
-/** The L3 reader over the Auth DO's SQLite: rows by id, by organization, memberships. */
-export function authReplicaReader(spec: AuthReplicaSpec) {
+/**
+ * The L3 reader over the Auth DO's SQLite: rows by id, by organization, memberships. `sharded`: the Auth shard owning
+ * `sql` at N > 1 (#217 c5b2, §6.5): its user rows are its member-user copy's (D-94), and it snapshots only the orgs
+ * homed on it (D-95). Undefined at N = 1.
+ */
+export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStorage) => AppSyncShard | undefined = () => undefined) {
   const J = q(spec.journal);
   // The journal is created by the Auth DO's boot and never dropped: once seen, no sqlite_master probe per request.
   const seen = new WeakSet<SqlStorage>();
@@ -97,9 +102,15 @@ export function authReplicaReader(spec: AuthReplicaSpec) {
     }
     return { id: row.id as string | number, doc };
   };
+  /** A row as its org shard gets it; at N > 1 a user is `stale` while O's copy waits for the current spec's fields. */
   const one = (sql: SqlStorage, model: string, id: unknown) => {
     const t = byModel.get(model);
     if (!t) return null;
+    const s = model === "user" ? sharded(sql) : undefined;
+    if (s) {
+      const r = s.replicaUser(String(id));
+      return r === "stale" ? r : r ? docOf(t, { ...r, id }) : null;
+    }
     const row = sql.exec(`SELECT * FROM ${q(t.table)} WHERE "id" = ?`, id).toArray()[0];
     return row ? docOf(t, row) : null;
   };
@@ -123,26 +134,51 @@ export function authReplicaReader(spec: AuthReplicaSpec) {
     !!member &&
     sql.exec(`SELECT 1 FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ? AND ${col(member, "userId")} = ? LIMIT 1`, org, userId).toArray().length > 0;
 
-  /** Every row of organization `org` (a resync of `<kind>:<org>`). */
-  const snapshot = (sql: SqlStorage, shard: string): ReplicaSnapshotRow[] => {
+  /** Whether a member of `org` waits for its current fields (D-94); only at N > 1. */
+  const staleIn = (sql: SqlStorage, org: string): boolean => {
+    const s = sharded(sql);
+    return !!s && !!member && sql.exec(`SELECT DISTINCT ${col(member, "userId")} AS u FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?`, org).toArray().some((r) => s.replicaUser(String(r.u)) === "stale");
+  };
+
+  /**
+   * Every row of organization `org` (a resync of `<kind>:<org>`); at N > 1 `{ wait }` while a member's copy lacks the
+   * current spec's fields (D-94): never a user row worse than N = 1's, nor one dropped meanwhile. The users are read
+   * first, so a wait reads nothing else (re-check B m-1); its `ask` names their homes, each asked once a turn
+   * however many orgs wait on it (`askHome`, re-check C m-1).
+   */
+  const snapshot = (sql: SqlStorage, shard: string): ReplicaSnapshotRow[] | SnapshotWait => {
     const prefix = `${spec.shardKind}:`;
     if (!shard.startsWith(prefix)) return [];
     const org = shard.slice(prefix.length);
+    // D-95: an org homed elsewhere has no rows here, and an empty snapshot would delete its shard's replicas.
+    const s = sharded(sql);
+    const home = s?.homeOf(org);
+    if (s && home !== s.self) throw new Error(`${shard} is homed on Auth shard ${home}, not ${s.self}: only its home snapshots it (D-95)`);
     const rows: ReplicaSnapshotRow[] = [];
     const push = (model: string, list: Array<{ id: string | number; doc: Record<string, unknown> }>) => {
       const t = byModel.get(model);
       if (t) for (const r of list) rows.push({ table: t.name, id: r.id, doc: r.doc });
     };
+    const user = byModel.get("user");
+    if (user && member && s) {
+      const ids = sql.exec(`SELECT DISTINCT ${col(member, "userId")} AS u FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?`, org).toArray();
+      // Each by its primary key (a local read, no round trip): the member-user copy, or the user's row if homed here.
+      const users = ids.map((r) => [String(r.u), s.replicaUser(String(r.u))] as const);
+      const stale = users.flatMap(([id, u]) => (u === "stale" ? [id] : []));
+      if (stale.length) {
+        const of = [...new Set(stale.map((u) => s.homeOf(u)))].filter((k) => k !== s.self).sort((a, b) => a - b);
+        return { wait: `${shard}: ${stale.length} member(s) wait for their current fields from their Auth shard (D-94)`, ask: { of: of.map(String), run: (k) => s.askHome(Number(k)) } };
+      }
+      push("user", users.flatMap(([id, u]) => (u && u !== "stale" ? [docOf(user, { ...u, id })] : [])));
+    } else if (user && member) push("user", where(sql, "user", `"id" IN (SELECT ${col(member, "userId")} FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?)`, org));
     const o = one(sql, "organization", org);
-    if (o) push("organization", [o]);
+    if (o && o !== "stale") push("organization", [o]);
     for (const model of ["member", "invitation", "team"]) {
       const t = byModel.get(model);
       if (t) push(model, where(sql, model, `${col(t, "organizationId")} = ?`, org));
     }
     const tm = byModel.get("teamMember");
     if (tm && team) push("teamMember", where(sql, "teamMember", `${col(tm, "teamId")} IN (SELECT "id" FROM ${q(team.table)} WHERE ${col(team, "organizationId")} = ?)`, org));
-    const user = byModel.get("user");
-    if (user && member) push("user", where(sql, "user", `"id" IN (SELECT ${col(member, "userId")} FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?)`, org));
     return rows;
   };
 
@@ -173,7 +209,12 @@ export function authReplicaReader(spec: AuthReplicaSpec) {
         // Fan-out to the user's organizations as they are now (a membership added later sends the user itself).
         const cur = del ? null : one(sql, "user", id);
         if (!del && !cur) continue; // deleted since: its own delete row follows
-        for (const org of orgsOf(sql, id)) out.push(cur ? { target: target(org), table: t.name, id, op: "upsert", doc: cur.doc } : { target: target(org), table: t.name, id, op: "delete" });
+        if (cur === "stale") continue; // its current fields journal it again when they arrive (D-94)
+        for (const org of orgsOf(sql, id)) {
+          out.push(cur ? { target: target(org), table: t.name, id, op: "upsert", doc: cur.doc } : { target: target(org), table: t.name, id, op: "delete" });
+          // The last of a waiting org's members current: its snapshot is taken now, not on its backoff (re-check C nit-2).
+          if (cur && sharded(sql) && snapshotWaits(sql, target(org)) && !staleIn(sql, org)) requestSnapshot(sql, target(org), now);
+        }
         continue;
       }
       // A row whose organization cannot be known (a team member removed with its team: the team's delete journaled it).
@@ -186,12 +227,14 @@ export function authReplicaReader(spec: AuthReplicaSpec) {
         continue;
       }
       const cur = one(sql, model, id);
-      if (!cur) continue; // deleted since: its delete row follows
+      if (!cur || cur === "stale") continue; // deleted since: its delete row follows
       out.push({ target: to, table: t.name, id, op: "upsert", doc: cur.doc });
       if (model === "member" && j.user_id !== null) {
         const u = one(sql, "user", j.user_id);
         const un = name("user");
-        if (u && un) out.push({ target: to, table: un, id: u.id, op: "upsert", doc: u.doc });
+        // Its user not current yet (D-94): the org is resynced once it is, so its user never trails its member row.
+        if (u === "stale") requestSnapshot(sql, to, now);
+        else if (u && un) out.push({ target: to, table: un, id: u.id, op: "upsert", doc: u.doc });
       }
     }
     enqueueReplica(sql, out, now);

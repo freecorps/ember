@@ -4,8 +4,8 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import type { ReplicaApplyArgs, ReplicaApplyResult } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
-import { drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, requestSnapshot, type ReplicationOptions } from "../src/index.ts";
-import { probes } from "./worker.ts";
+import { authOutbox, authReplicaReader, drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type SnapshotWait } from "../src/index.ts";
+import { probes, replicaSpec } from "./worker.ts";
 
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`replication-${crypto.randomUUID()}`));
 
@@ -157,6 +157,104 @@ describe("replication outbox", () => {
       expect(replicationTargets(sql, { target: "org:a" })[0]).toMatchObject({ dead: 0, snapshot: 1 });
     });
   });
+
+  it("a snapshot that answers `{ wait }` delivers nothing, deletes nothing and never parks; it is served once ready (#217 c5b2, review A M1)", async () => {
+    const t = fakeTargets();
+    await runInDurableObject(box(), async (_i, state) => {
+      const sql = state.storage.sql;
+      ensureReplicationTables(sql);
+      enqueueReplica(sql, [{ target: "org:a", table: "auth:member", id: "m1", op: "upsert", doc: { v: 1 } }]);
+      await drainReplication(state.storage, env as never, opts(t));
+      requestSnapshot(sql, "org:a");
+      enqueueReplica(sql, [{ target: "org:a", table: "auth:member", id: "m2", op: "upsert", doc: { v: 2 } }]);
+      const calls = t.calls.length;
+      // Asked again at once (`snapshotWaitMs: 0`, no clock), more times than maxAttempts (2): still waiting, never parked.
+      let ready = false;
+      const snapshot = () => (ready ? [{ table: "auth:member", id: "m1", doc: { v: 1 } }, { table: "auth:member", id: "m2", doc: { v: 2 } }] : { wait: "members not current yet" });
+      for (let i = 0; i < 5; i++) expect(await drainReplication(state.storage, env as never, { ...opts(t, snapshot), snapshotWaitMs: 0 })).toMatchObject({ snapshots: 0, delivered: 0, failed: 0 });
+      expect(t.calls.length).toBe(calls);
+      expect([...t.state.get("org:a")!.rows.keys()]).toEqual(["auth:member/m1"]);
+      expect(replicationTargets(sql, { target: "org:a" })[0]).toMatchObject({ snapshot: 1, attempts: 0, dead: 0, pending: 1, last_error: "members not current yet" });
+      ready = true;
+      expect(await drainReplication(state.storage, env as never, { ...opts(t, snapshot), snapshotWaitMs: 0 })).toMatchObject({ snapshots: 1 });
+      expect([...t.state.get("org:a")!.rows.keys()].sort()).toEqual(["auth:member/m1", "auth:member/m2"]);
+      expect(replicationTargets(sql, { target: "org:a" })[0]).toMatchObject({ snapshot: 0, attempts: 0, pending: 0, last_error: null });
+    });
+  });
+
+  it("a waiting snapshot backs off (doubling, capped), asks once per wait, and is reported until served (#217 c5b2, re-check B)", async () => {
+    // Margin: no wait on a clock; each `next_at` is checked against the instants read around its drain.
+    const t = fakeTargets();
+    await runInDurableObject(box(), async (_i, state) => {
+      const sql = state.storage.sql;
+      ensureReplicationTables(sql);
+      requestSnapshot(sql, "org:a");
+      expect(replicationWaits(sql)).toEqual({ count: 0, oldestSince: null, oldest: null });
+      let ready = false;
+      let asks = 0;
+      let answer: () => Promise<string> = async () => "Auth shard 1: backfill running";
+      const snapshot = () => (ready ? [] : { wait: "w", ask: { of: ["1"], run: () => (asks++, answer()) } });
+      const o = { ...opts(t, snapshot), snapshotWaitMs: 1_000, snapshotWaitMaxMs: 8_000 };
+      for (const want of [1_000, 2_000, 4_000, 8_000, 8_000]) {
+        sql.exec(`UPDATE _ember_replication_targets SET next_at = 0`); // due, as the alarm finds it
+        const before = Date.now();
+        const r = await drainReplication(state.storage, env as never, o);
+        const after = Date.now();
+        await r.asked;
+        const at = Number(replicationTargets(sql, { target: "org:a" })[0]!.next_at);
+        expect(at - after <= want && want <= at - before, `${want} within [${at - after}, ${at - before}]`).toBe(true);
+      }
+      expect(asks).toBe(5);
+      expect(replicationTargets(sql, { target: "org:a" })[0]).toMatchObject({ snapshot: 1, attempts: 0, dead: 0, last_error: "w; Auth shard 1: backfill running" });
+      expect(replicationWaits(sql)).toMatchObject({ count: 1, oldest: "w; Auth shard 1: backfill running" });
+      // An ask that fails is reported, and the snapshot still waits.
+      answer = () => Promise.reject(new Error("no answer within 2000 ms"));
+      sql.exec(`UPDATE _ember_replication_targets SET next_at = 0`);
+      await (await drainReplication(state.storage, env as never, o)).asked;
+      expect(replicationWaits(sql).oldest).toBe("w; 1: asking failed (no answer within 2000 ms)");
+      ready = true;
+      sql.exec(`UPDATE _ember_replication_targets SET next_at = 0`);
+      expect(await drainReplication(state.storage, env as never, o)).toMatchObject({ snapshots: 1 });
+      expect(replicationWaits(sql)).toEqual({ count: 0, oldestSince: null, oldest: null });
+    });
+  });
+
+  it("50 orgs waiting on one hung home: one ask, after the turn's deliveries, which never wait for it (re-check C m-1, nit-1)", async () => {
+    // Margin: no clock. The ask is a promise the test settles; "hung" is the turn ending with it still out. The fake
+    // delivery settles in microtasks, so the drain returns within the bounded loop below (or the test fails there).
+    const t = fakeTargets();
+    await runInDurableObject(box(), async (_i, state) => {
+      const sql = state.storage.sql;
+      ensureReplicationTables(sql);
+      const orgs = Array.from({ length: 50 }, (_, i) => `org:w${i}`);
+      for (const o of orgs) requestSnapshot(sql, o);
+      enqueueReplica(sql, [{ target: "org:z", table: "auth:member", id: "m1", op: "upsert", doc: { role: "r" } }]);
+      const asked: string[] = [];
+      let settle: (v: string) => void = () => {};
+      const hung = new Promise<string>((r) => (settle = r));
+      const snapshot = (_s: SqlStorage, target: string) => (target === "org:z" ? [] : { wait: "w", ask: { of: ["1"], run: (k: string) => (asked.push(k), hung) } });
+      let r: Awaited<ReturnType<typeof drainReplication>> | undefined;
+      void drainReplication(state.storage, env as never, { ...opts(t, snapshot), targetsPerTurn: 60 }).then((x) => (r = x));
+      for (let i = 0; i < 10_000 && !r; i++) await Promise.resolve();
+      if (!r) {
+        settle("released by the failing test");
+        expect.fail("the drain waited for the ask");
+      }
+      // The turn returned with the ask still out: org:z was delivered, and home 1 was asked once for the 50 orgs.
+      expect(r).toMatchObject({ delivered: 1 });
+      expect(t.state.get("org:z")?.rows.size).toBe(1);
+      expect(asked).toEqual(["1"]);
+      expect(r.asked).not.toBeNull();
+      // An admin resync of one org while the ask is out: that org's state is its own (no report written back).
+      requestSnapshot(sql, "org:w0");
+      settle("Auth shard 1: backfill running");
+      await r.asked;
+      const errors = replicationTargets(sql).filter((x) => x.target !== "org:z").map((x) => [x.target, x.last_error]).sort();
+      expect(errors).toEqual(orgs.map((o) => [o, o === "org:w0" ? null : "w; Auth shard 1: backfill running"]).sort());
+      expect(sql.exec(`SELECT reason FROM _ember_replication_waits WHERE target = 'org:w0'`).one().reason).toBe("w");
+      expect(replicationWaits(sql).count).toBe(50);
+    });
+  });
 });
 
 /** A plain DO wrapped like the Auth DO, replicating `organization`/`member` (test/worker.ts `ReplicaBox`). */
@@ -235,3 +333,107 @@ describe("auth replication: journal conversion", () => {
     });
   });
 });
+
+describe("auth replication at N > 1: a member's user fields not current yet (#217 c5b2, review A M1)", () => {
+  // The spec with `user` (its rows from the Auth shard's `replicaUser`), `member` naming its user.
+  const spec = {
+    ...replicaSpec,
+    tables: [
+      ...replicaSpec.tables.filter((t) => t.model !== "member"),
+      { name: "auth:member", source: "auth", idType: "string", fields: [{ name: "organizationId", type: "string", optional: false }, { name: "userId", type: "string", optional: false }], model: "member", table: "member", columns: { organizationId: { column: "organizationId", kind: "string" }, userId: { column: "userId", kind: "string" } } },
+      { name: "auth:user", source: "auth", idType: "string", fields: [{ name: "name", type: "string", optional: false }], model: "user", table: "user", columns: { name: { column: "name", kind: "string" } } },
+    ],
+  } as typeof replicaSpec;
+  /** O = Auth shard 0, homing `o1`; `u2`'s copy is `stale` until `current` says otherwise. */
+  const world = (sql: SqlStorage) => {
+    sql.exec(JOURNAL);
+    sql.exec(`CREATE TABLE organization (id TEXT PRIMARY KEY, name TEXT)`);
+    sql.exec(`CREATE TABLE member (id TEXT PRIMARY KEY, organizationId TEXT, userId TEXT)`);
+    sql.exec(`INSERT INTO organization VALUES ('o1', 'Acme')`);
+    sql.exec(`INSERT INTO member VALUES ('m1', 'o1', 'u1'), ('m2', 'o1', 'u2')`);
+    ensureReplicationTables(sql);
+    const current = new Set(["u1"]);
+    const asked: number[] = [];
+    // Users homed on Auth shard 1, orgs here.
+    const shard = { self: 0, n: 2, homeOf: (id: string) => (id.startsWith("u") ? 1 : 0), replicaUser: (id: string) => (current.has(id) ? { name: id.toUpperCase() } : "stale" as const), askHome: async (k: number) => (asked.push(k), "asked"), read: () => ({}) };
+    return { current, asked, reader: authReplicaReader(spec, () => shard as never) };
+  };
+
+  it("the snapshot waits (no rows, no user missing); a member event asks for the org's snapshot; a user event waits for its current fields", async () => {
+    await runInDurableObject(box(), async (_i, state) => {
+      const sql = state.storage.sql;
+      const { current, asked, reader } = world(sql);
+      // The users are read first: a wait reads no other table of the org (re-check B m-1), and asks the stale ones' homes.
+      const seen: string[] = [];
+      const spy = { exec: (q: string, ...p: unknown[]) => (seen.push(q), sql.exec(q, ...p)) } as unknown as SqlStorage;
+      const w = reader.snapshot(spy, "org:o1") as SnapshotWait;
+      expect(w.wait).toBe("org:o1: 1 member(s) wait for their current fields from their Auth shard (D-94)");
+      expect(seen.filter((q) => /organization"? |invitation|team/.test(q.replace(/"organizationId"/g, "")))).toEqual([]);
+      expect(w.ask?.of).toEqual(["1"]);
+      expect([await w.ask!.run("1"), asked]).toEqual(["asked", [1]]);
+      // A member's change while its user waits: the member row is queued and the org asks for its snapshot.
+      sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, org, user_id, at) VALUES ('member', 'm2', 'upsert', 'o1', 'u2', 0), ('user', 'u2', 'upsert', NULL, NULL, 0)`);
+      expect(reader.convert(sql)).toBe(2);
+      expect(replicationTargets(sql, { target: "org:o1" })[0]).toMatchObject({ snapshot: 1, pending: 1 });
+      // The user event sent nothing (only the member row is queued).
+      expect(sql.exec(`SELECT tbl FROM _ember_replication`).toArray().map((r) => r.tbl)).toEqual(["auth:member"]);
+      current.add("u2");
+      const rows = reader.snapshot(sql, "org:o1") as Array<{ table: string; id: unknown; doc: unknown }>;
+      expect(rows.filter((r) => r.table === "auth:user").map((r) => [r.id, r.doc])).toEqual([["u1", { name: "U1" }], ["u2", { name: "U2" }]]);
+    });
+  });
+
+  it("the Auth DO's alarm runs its own turn while the asks are out, and awaits them last (Mira r4902101642, re-check C m-1)", async () => {
+    // Margin: no clock. The home's answer is held until the alarm's own turn has run, or for at most 200 yields to the
+    // event loop (`setTimeout` 0: the turn's storage calls); an alarm that waits for the asks first fails the order.
+    await runInDurableObject(box(), async (_i, state) => {
+      world(state.storage.sql); // org o1, members u1 (current) and u2 (stale, homed on Auth shard 1), the journal
+      const order: string[] = [];
+      let release: () => void = () => {};
+      const held = new Promise<string>((r) => (release = () => r("Auth shard 1: backfill running")));
+      const shard = { self: 0, n: 2, homeOf: (id: string) => (id.startsWith("u") ? 1 : 0), replicaUser: (id: string) => (id === "u1" ? { name: "U1" } : ("stale" as const)), askHome: () => (order.push("ask"), held), read: () => ({}) };
+      const outbox = authOutbox({ fn: "test:noProfileSync", replicate: spec, replication: { deliver: async () => ({ seq: 0, applied: 0, skipped: 0 }) } });
+      class Base {
+        constructor(readonly ctx: DurableObjectState, readonly env: unknown) {}
+        [Symbol.for("ember.auth.appSync")]() { return shard; }
+        [Symbol.for("ember.auth.ownAlarm")]() { return true; }
+        async alarm() { order.push("own"); }
+      }
+      const Wrapped = outbox.wrap(Base) as unknown as new (ctx: DurableObjectState, env: unknown) => { alarm(): Promise<void> };
+      const done = new Wrapped(state, env).alarm().then(() => void order.push("done"));
+      for (let i = 0; i < 200 && !order.includes("own"); i++) await new Promise((r) => setTimeout(r, 0));
+      order.push("released");
+      release();
+      await done;
+      expect(order).toEqual(["ask", "own", "released", "done"]);
+      expect(replicationWaits(state.storage.sql).oldest).toBe("org:o1: 1 member(s) wait for their current fields from their Auth shard (D-94); Auth shard 1: backfill running");
+    });
+  });
+
+  it("the last waiting member's fields arriving end the org's wait now, not on its backoff (re-check C nit-2)", async () => {
+    // Margin: no clock; `next_at` is compared with instants read around the conversion (30 s against 60 s).
+    const t = fakeTargets();
+    await runInDurableObject(box(), async (_i, state) => {
+      const sql = state.storage.sql;
+      const { current, reader } = world(sql);
+      sql.exec(`INSERT INTO member VALUES ('m3', 'o1', 'u3')`);
+      requestSnapshot(sql, "org:o1");
+      await (await drainReplication(state.storage, env as never, { ...opts(t, (s, target) => reader.snapshot(s, target)), snapshotWaitMs: 60_000 })).asked;
+      const nextAt = () => Number(replicationTargets(sql, { target: "org:o1" })[0]!.next_at);
+      const later = Date.now() + 30_000;
+      expect(nextAt()).toBeGreaterThan(later);
+      // u2 current, u3 still not: the org still waits.
+      current.add("u2");
+      sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, at) VALUES ('user', 'u2', 'upsert', 0)`);
+      reader.convert(sql);
+      expect(nextAt()).toBeGreaterThan(later);
+      // u3 too: its snapshot is due now.
+      current.add("u3");
+      sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, at) VALUES ('user', 'u3', 'upsert', 0)`);
+      reader.convert(sql);
+      expect(nextAt()).toBeLessThanOrEqual(Date.now());
+      expect(replicationTargets(sql, { target: "org:o1" })[0]).toMatchObject({ snapshot: 1 });
+    });
+  });
+});
+

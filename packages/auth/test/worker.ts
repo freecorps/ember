@@ -403,13 +403,13 @@ export const SHARDS_RPCS: Array<[shard: number, method: string]> = [];
  * #217 c5b1's tests (test/org-refs.test.ts): while `of` is set, its answer ends a membership flush or a wait for D-96's
  * lock instead of their 2 s (the flag's `deadline`), so the test decides when a hanging home's send or a wait fails.
  */
-export const SHARDS_DEADLINE: { of?: (of: "flush" | "lock") => Promise<unknown> | undefined } = {};
+export const SHARDS_DEADLINE: { of?: (of: "flush" | "lock" | "replicas") => Promise<unknown> | undefined } = {};
 const shardsFlag = {
   shards: 4,
   placeKey: SHARDS_PLACE_KEY,
   locationHint: "weur",
   observeRpc: (shard: number, method: string) => void SHARDS_RPCS.push([shard, method]),
-  deadline: (of: "flush" | "lock") => SHARDS_DEADLINE.of?.(of),
+  deadline: (of: "flush" | "lock" | "replicas") => SHARDS_DEADLINE.of?.(of),
 };
 /**
  * Shards whose RPC `getJwks` (or `consume`, or `credentialHash`) throws, as an unreachable shard would (#217 c4a's

@@ -282,10 +282,10 @@ const seedPendingReplace: Seed = (q) =>
     .replace(`MAX(excluded."uver", "_ember_auth_ref_pending"."uver")`, `excluded."uver"`);
 /** Found by the walk: the commit keeps the copy there and drops a newer registration (c5a1's `INSERT OR IGNORE`). */
 const seedCommitIgnores: Seed = (q) =>
-  q.replace(`DO UPDATE SET "row" = excluded."row", "uver" = excluded."uver" WHERE excluded."uver" > "_ember_auth_member_users"."uver"`, `DO NOTHING`);
+  q.replace(`DO UPDATE SET "row" = excluded."row", "uver" = excluded."uver", "rep" = excluded."rep" WHERE excluded."uver" > "_ember_auth_member_users"."uver"`, `DO NOTHING`);
 /** A `userRow` that reaches O while a registration is in flight is dropped (no keep, §6.3 step 2). */
 const seedNoKeep: Seed = (q) =>
-  q.replace(`UPDATE "_ember_auth_ref_inflight" SET "row" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ?`, `UPDATE "_ember_auth_ref_inflight" SET "row" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ? AND 0`);
+  q.replace(`UPDATE "_ember_auth_ref_inflight" SET "row" = ?, "rep" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ?`, `UPDATE "_ember_auth_ref_inflight" SET "row" = ?, "rep" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ? AND 0`);
 /** U's delete leaves its queued `userRow`s with the user's fields (no strip). */
 const seedNoStrip: Seed = (q) => q.replace(/UPDATE "_ember_auth_queue" SET "msg" = json_object\('t', 'userRow'[^;]*; /, "");
 /** The user's update leaves `uver` as it was (no bump). */

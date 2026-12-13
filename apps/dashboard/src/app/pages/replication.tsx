@@ -40,8 +40,14 @@ interface SourceStatus {
 
 interface ReplicasBody {
   tables: Array<{ name: string; source: string }>;
-  sources: Record<string, SourceStatus>;
+  /** N Auth shards (#217 c5b2): `auth` and `auth:<k>`, one per Auth shard; a shard that did not answer is `{ ok: false, error }`. */
+  sources: Record<string, SourceStatus | { ok: false; error: string }>;
 }
+
+/** Auth shard k > 0's source name, `auth:<k>` (k in 1..63, the server's family rule); its tables say `auth`. */
+const AUTH_SHARD = /^auth:(?:[1-9]|[1-5][0-9]|6[0-3])$/;
+/** The declared source of an actual one: `auth` for an Auth shard's, any other name as is (`fx:3` stays `fx:3`). */
+const declared = (name: string) => (AUTH_SHARD.test(name) ? "auth" : name);
 
 /** Targets the runtime lists per source (parked and retrying first). */
 const TARGETS_LISTED = 100;
@@ -69,7 +75,7 @@ export function Replication({ project, env }: { project: string; env: string }) 
   const [error, setError] = useState<ApiError | null>(null);
   const sources = useMemo(() => Object.entries(data.data?.sources ?? {}), [data.data]);
   const tablesOf = (source: string) => (data.data?.tables ?? []).filter((t) => t.source === source).map((t) => t.name);
-  const lagFields = sources.some(([, v]) => v.outbox !== undefined);
+  const lagFields = sources.some(([, v]) => "outbox" in v && v.outbox !== undefined);
 
   return (
     <>
@@ -101,7 +107,7 @@ export function Replication({ project, env }: { project: string; env: string }) 
               key={name}
               name={name}
               src={src}
-              tables={tablesOf(name)}
+              tables={tablesOf(declared(name))}
               filter={q.trim()}
               canResync={s.isAdmin}
               onResync={(target) => (setError(null), setResync({ source: name, target }))}
@@ -120,8 +126,10 @@ export function Replication({ project, env }: { project: string; env: string }) 
           if (!resync) return;
           setBusy(true);
           try {
-            const r = await api.post<{ value: Record<string, { ok: boolean; targets?: number; error?: string }> }>("/api/replicas/resync", { project, env, shard: resync.target, source: resync.source });
-            const out = r.value?.[resync.source];
+            // A target's resync goes to its source by declared name: the runtime routes it to the target's home.
+            const source = declared(resync.source);
+            const r = await api.post<{ value: Record<string, { ok: boolean; targets?: number; error?: string }> }>("/api/replicas/resync", { project, env, shard: resync.target, source });
+            const out = r.value?.[source];
             if (out && out.ok === false) throw new ApiError(409, "resync_refused", out.error ?? "the source refused the resync");
             s.toast({ text: `Resync of ${resync.target} queued`, detail: `from ${resync.source}` });
             setResync(null);
@@ -141,7 +149,18 @@ export function Replication({ project, env }: { project: string; env: string }) 
   );
 }
 
-function SourcePanel({ name, src, tables, filter, canResync, onResync }: { name: string; src: SourceStatus; tables: string[]; filter: string; canResync: boolean; onResync: (target: string) => void }) {
+function SourcePanel({ name, src: given, tables, filter, canResync, onResync }: { name: string; src: SourceStatus | { ok: false; error: string }; tables: string[]; filter: string; canResync: boolean; onResync: (target: string) => void }) {
+  if (!("targets" in given)) {
+    return (
+      <Section id={`source-${name}`} title={<>Source <Mono>{name}</Mono></>}>
+        <div className="notice bad" role="alert">
+          <strong>No answer from this source</strong>
+          <p className="err-text">{given.error}</p>
+        </div>
+      </Section>
+    );
+  }
+  const src = given;
   const seq = src.outbox?.seq ?? src.seq;
   const targets = src.targets.filter((t) => !filter || t.target.includes(filter));
   const parked = src.targets.filter((t) => t.dead).length;
@@ -151,7 +170,7 @@ function SourcePanel({ name, src, tables, filter, canResync, onResync }: { name:
       id={`source-${name}`}
       title={
         <>
-          Source <Mono>{name}</Mono> <span className="muted small">{SOURCE_LABEL[name] ?? ""}</span>
+          Source <Mono>{name}</Mono> <span className="muted small">{SOURCE_LABEL[name] ?? (AUTH_SHARD.test(name) ? `Auth shard ${name.slice(5)} (organizations)` : "")}</span>
         </>
       }
       actions={tables.length ? <span className="muted small">tables: {tables.join(", ")}</span> : undefined}

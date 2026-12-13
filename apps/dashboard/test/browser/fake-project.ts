@@ -132,7 +132,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
   ];
   const json = (b: unknown, status = 200) => Response.json(b, { status });
   /** Remote auth (`remoteAuth`): users, sessions and keys live at this origin; the runtime answers no_local_auth. */
-  const state: { authFrom: string | null; directory: "global" | "buckets" | null } = { authFrom: null, directory: null };
+  const state: { authFrom: string | null; directory: "global" | "buckets" | null; authShards: boolean } = { authFrom: null, directory: null, authShards: false };
   const noLocalAuth = () =>
     json({ ok: false, error: { code: "no_local_auth", message: `auth is handled by ${state.authFrom}: users, sessions, revocation and key rotation live there (remote auth, no local Auth DO)` } }, 404);
   /** Every admin call the project got (`<METHOD> <path>[?shard=...]`): the dashboard's cost to the project. */
@@ -241,7 +241,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
         const target = (t: Record<string, unknown>) => ({ last_seq: 0, snapshot: 0, attempts: 0, next_at: 0, dead: 0, last_error: null, delivered_at: now - 30_000, pending: 0, oldest_at: null, ...t });
         return json({
           ok: true,
-          tables: [{ name: "auth:member", source: "auth" }, { name: "fxRates", source: "global:main" }],
+          tables: [{ name: "auth:member", source: "auth" }, { name: "fxRates", source: "global:main" }, ...(state.authShards ? [{ name: "fx:rates", source: "fx:3" }] : [])],
           sources: {
             auth: {
               enabled: true,
@@ -252,6 +252,15 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
               outbox: { seq: 152, depth: 3, parked: 2, oldestAt: now - 25 * 60_000 },
               maxAttempts: 10,
             },
+            // N Auth shards (#217 c5b2): one source per Auth shard, the one that did not answer included.
+            ...(state.authShards
+              ? {
+                  "auth:1": { ok: false, error: "Auth shard 1 did not answer in time" },
+                  "auth:3": { enabled: true, journal: 0, convert: null, targets: [target({ target: "org:t3", last_seq: 9 })], next: null, outbox: { seq: 9, depth: 0, parked: 0, oldestAt: null }, maxAttempts: 10 },
+                  // A source that only looks like a family member: its name is its own.
+                  "fx:3": { enabled: true, journal: 0, convert: null, targets: [target({ target: "org:fx", last_seq: 4 })], next: null, outbox: { seq: 4, depth: 0, parked: 0, oldestAt: null }, maxAttempts: 10 },
+                }
+              : {}),
             "global:main": { enabled: true, journal: 0, seq: 77, targets: [target({ target: "org:beta", kind: "org", last_seq: 70, scan_seq: 70, attempts: 2, pending: 7, oldest_at: now - 90_000, last_error: "timeout" })], next: now + 5000, outbox: { seq: 77, depth: 7, parked: 0, oldestAt: now - 90_000 }, maxAttempts: 10 },
           },
         });
@@ -439,5 +448,5 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
     },
   };
-  return { svc, posts, lists, dashQueries, calls, remoteAuth: (from: string | null) => void (state.authFrom = from), directory: (layout: "global" | "buckets" | null) => void (state.directory = layout), held, release: () => held.splice(0).forEach((r) => r()) };
+  return { svc, posts, lists, dashQueries, calls, remoteAuth: (from: string | null) => void (state.authFrom = from), directory: (layout: "global" | "buckets" | null) => void (state.directory = layout), authShards: (on: boolean) => void (state.authShards = on), held, release: () => held.splice(0).forEach((r) => r()) };
 }

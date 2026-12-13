@@ -10,10 +10,10 @@
 // `journalGraceMs` therefore belongs to a change whose hook never ran (crash, or a plugin writing around the hooks),
 // and the alarm turns it into an outbox row carrying the user's *current* state (delete: just the id).
 
-import { flattenFunctions, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { authReplicaSource, flattenFunctions, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { authReplicaReader, replicaTablesOfSpec, type AuthReplicaSpec } from "./auth-replicas.ts";
 import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
-import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
+import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
 import type { Shard } from "./shard.ts";
 import { shardStub, singletonStub } from "./stubs.ts";
 import { APP_SYNC, AUDIT_PAGE, auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, recordSync, SYNC_OUT_DDL, type AppSyncShard, type AuditCursor, type AuditPage } from "./auth-sync-out.ts";
@@ -98,6 +98,8 @@ export interface AuthReplicationStatus {
   outbox: ReplicationOutbox;
   /** Attempts before a batch (or a resync) is parked. */
   maxAttempts: number;
+  /** Re-check B: snapshots waiting for their members' current fields (D-94), the oldest's start and report. */
+  waiting: { count: number; oldestSince: number | null; oldest: string | null };
 }
 
 export interface AuthOutbox {
@@ -262,7 +264,9 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     if (hasJournal(sql)) sql.exec(`DELETE FROM ${USER_JOURNAL_TABLE}`);
   };
 
-  const reader = opts.replicate ? authReplicaReader(opts.replicate) : null;
+  const reader = opts.replicate ? authReplicaReader(opts.replicate, (sql) => owners.get(sql)?.[APP_SYNC]?.()) : null;
+  /** §6.5 (#217 c5b2): shard 0 keeps the source name `auth`; Auth shard k > 0 sends as `auth:<k>`; k outside 0..63 throws. */
+  const sourceOf = (sql: SqlStorage): string => authReplicaSource(owners.get(sql)?.[APP_SYNC]?.()?.self ?? 0);
   const META = "_ember_replication_meta";
   const ensureMeta = (sql: SqlStorage) => {
     if (metaReady.has(sql)) return;
@@ -312,8 +316,12 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   const armForJournal = async (storage: DurableObjectStorage) => {
     if (reader!.journalPending(storage.sql) || !bootstrapped(storage.sql)) await armAt(storage, convertAt(storage.sql));
   };
-  /** One replication turn (alarm): bootstrap, journal → outbox, deliveries; re-arms for what is left. */
-  async function replicate(storage: DurableObjectStorage, env: Record<string, unknown>) {
+  /**
+   * One replication turn (alarm): bootstrap, journal → outbox, deliveries; re-arms for what is left. Answers the turn's
+   * asks (`ReplicationDrain.asked`), which the alarm awaits after its other work (re-check C m-1): wrapped, since an
+   * async function returning a promise is awaited through it (Mira r4902101642).
+   */
+  async function replicate(storage: DurableObjectStorage, env: Record<string, unknown>): Promise<{ asked: Promise<void> | null }> {
     const sql = storage.sql;
     ensureReplication(sql);
     const now = Date.now();
@@ -336,10 +344,11 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         console.error(`ember: auth replication could not read its journal (${failures} failure${failures === 1 ? "" : "s"} in a row, next try in ${state.retryAt - now} ms): ${error}`);
       }
     }
-    const r = await drainReplication(storage, env as EmberEnv, { source: "auth", snapshot: (s, target) => reader!.snapshot(s, target), ...opts.replication });
+    const r = await drainReplication(storage, env as EmberEnv, { source: sourceOf(sql), snapshot: (s, target) => reader!.snapshot(s, target), ...opts.replication });
     let next = r.next;
     if (reader!.journalPending(sql) || !bootstrapped(sql)) next = Math.min(next ?? Infinity, convertAt(sql));
     if (next !== null) await armAt(storage, next);
+    return { asked: r.asked };
   }
 
   async function drain(storage: DurableObjectStorage, env: Record<string, unknown>, loadUser?: UserLoader, shard?: AppSyncShard) {
@@ -505,10 +514,12 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           const storage = hasWork ? noticingSetAlarm(this.ctx.storage, () => (rearmed = true)) : this.ctx.storage;
           const self = this as unknown as { userForSync?: UserLoader } & AppSyncOwner;
           await drain(storage, this.env, typeof self.userForSync === "function" ? (id) => self.userForSync!(id) : undefined, self[APP_SYNC]?.());
-          if (reader) await replicate(storage, this.env);
+          const turn = reader ? await replicate(storage, this.env) : null;
           // The Auth class's own alarm (the uniqueness directory's on Auth shards, #217 c2; none at N = 1), last: the
           // turns above may move the alarm later, and it moves it back to what it still needs.
           if (typeof own === "function") await own.call(this, info, hasWork ? (rearmed ? null : running) : undefined);
+          // A waiting snapshot's asks (one per home, each bounded) never hold the turns above (re-check C m-1).
+          await turn?.asked;
         }
         /** #217 c5c: this Auth shard's profile sync (`AppSyncShard`), or a refusal at N = 1. */
         #appSync(): AppSyncShard {
@@ -556,6 +567,10 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           if (shard !== null && (!isValidShardName(shard) || !shard.startsWith(`${opts.replicate!.shardKind}:`))) {
             return { ok: false, error: `${shard} is not a ${opts.replicate!.shardKind} shard` };
           }
+          // D-95: only an org's home snapshots it (the admin endpoint routes there; a call that reached another is refused).
+          const s = owners.get(sql)?.[APP_SYNC]?.();
+          const home = shard !== null && s ? s.homeOf(shard.slice(opts.replicate!.shardKind.length + 1)) : undefined;
+          if (s && home !== undefined && home !== s.self) return { ok: false, error: `${shard} is homed on Auth shard ${home}, not ${s.self}: only its home snapshots it (D-95)` };
           const now = Date.now();
           this.ctx.storage.transactionSync(() => {
             for (const t of targets) requestSnapshot(sql, t, now);
@@ -567,10 +582,10 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         async replicaStatus(shard?: string): Promise<AuthReplicationStatus> {
           const sql = this.ctx.storage.sql;
           const maxAttempts = opts.replication?.maxAttempts ?? 10;
-          if (!reader) return { enabled: false, journal: 0, convert: null, targets: [], next: null, outbox: { seq: 0, depth: 0, parked: 0, oldestAt: null }, maxAttempts };
+          if (!reader) return { enabled: false, journal: 0, convert: null, targets: [], next: null, outbox: { seq: 0, depth: 0, parked: 0, oldestAt: null }, maxAttempts, waiting: { count: 0, oldestSince: null, oldest: null } };
           ensureReplication(sql);
           const journal = reader.journalCount(sql);
-          return { enabled: true, journal, convert: convertFailure(sql, true), targets: replicationTargets(sql, shard ? { target: shard } : {}), next: nextReplicationAt(sql), outbox: replicationOutbox(sql), maxAttempts };
+          return { enabled: true, journal, convert: convertFailure(sql, true), targets: replicationTargets(sql, shard ? { target: shard } : {}), next: nextReplicationAt(sql), outbox: replicationOutbox(sql), maxAttempts, waiting: replicationWaits(sql) };
         }
         /** Pending and parked rows (inspection, tests). */
         async outbox(): Promise<OutboxRow[]> {

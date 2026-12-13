@@ -334,7 +334,7 @@ describe("c5a2: the registration in flight (§6.3 step 2)", () => {
   });
 
   it("seeded (O drops a row while its registration is in flight: model R's pending-add-drops-row): the copy stays stale, caught", async () => {
-    const w = await world({ mutateSql: (q) => q.replace(`UPDATE "_ember_auth_ref_inflight" SET "row" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ?`, `UPDATE "_ember_auth_ref_inflight" SET "row" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ? AND 0`) });
+    const w = await world({ mutateSql: (q) => q.replace(`UPDATE "_ember_auth_ref_inflight" SET "row" = ?, "rep" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ?`, `UPDATE "_ember_auth_ref_inflight" SET "row" = ?, "rep" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ? AND 0`) });
     betweenAnswerAndCommit(w, async () => {
       expect((await w.c.handle(H, post("/update-user", { name: "later" }, w.invitee.headers))).status).toBe(200);
       await alarmOf(w.c, H);

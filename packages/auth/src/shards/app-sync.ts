@@ -48,9 +48,65 @@ export function appSyncHook<E>(n: number, stub: (env: E, k: number) => unknown, 
   };
 }
 
+/** Auth shard k's replication source name (§6.5): `auth` for shard 0, `auth:<k>` otherwise (k < `MAX_AUTH_SHARDS`). */
+export const replicaSourceOf = (k: number): string => (k === 0 ? "auth" : `auth:${k}`);
+
+type ReplicaResult = { ok: true; targets: number | null } | { ok: false; error: string };
+interface ReplicaSourceRpc {
+  replicaResync(shard: string | null): Promise<ReplicaResult>;
+  replicaStatus(shard?: string): Promise<unknown>;
+}
+/** `EmberAuth.appSync.replicas`: what `replicaFamilyHook` returns. */
+export interface ReplicaFamily<E> {
+  at(env: E, shard: string): ReplicaSourceRpc;
+  resyncAll(env: E): Promise<Record<string, ReplicaResult>>;
+  statusAll(env: E): Promise<Record<string, unknown>>;
+}
+/** One fan-out call's bound (D-95): a shard that does not answer is reported, never waited on. */
+const MEMBER_DEADLINE_MS = 2_000;
+
+/**
+ * The admin endpoints' `auth` replication source at N > 1 (D-95): a target `org:X` is reached at X's home only (its
+ * tag: an org's replicas come from there alone); without a target every shard is asked, keyed by actual source, each
+ * call bounded (`deadline`: a test's gate, else 2 s) and failing alone.
+ */
+export function replicaFamilyHook<E>(n: number, stub: (env: E, k: number) => unknown, home: (id: string) => number, deadline?: () => Promise<unknown> | undefined): ReplicaFamily<E> {
+  const rpc = (env: E, k: number) => stub(env, k) as ReplicaSourceRpc;
+  const each = async <T>(env: E, f: (r: ReplicaSourceRpc) => Promise<T>): Promise<Record<string, T | { ok: false; error: string }>> => {
+    const all = await Promise.all(
+      Array.from({ length: n }, async (_, k) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const gate = deadline?.() ?? new Promise((r) => (timer = setTimeout(r, MEMBER_DEADLINE_MS)));
+        const late = gate.then(() => { throw new Error(`Auth shard ${k} did not answer in time`); });
+        try {
+          return [replicaSourceOf(k), await Promise.race([f(rpc(env, k)), late])] as const;
+        } catch (e) {
+          return [replicaSourceOf(k), { ok: false as const, error: e instanceof Error ? e.message : String(e) }] as const;
+        } finally {
+          clearTimeout(timer);
+          late.catch(() => undefined);
+        }
+      }),
+    );
+    return Object.fromEntries(all);
+  };
+  return {
+    /** The source a target's replicas come from: its home (the id after the kind, by tag). */
+    at: (env: E, shard: string) => rpc(env, home(shard.slice(shard.indexOf(":") + 1))),
+    resyncAll: (env: E) => each(env, (r) => r.replicaResync(null)),
+    statusAll: (env: E) => each(env, (r) => r.replicaStatus()),
+  };
+}
+
 export interface AppSyncShard {
   self: number;
   n: number;
+  /** The Auth shard an id is homed on (its tag): an org's replicas come from there alone (#217 c5b2, D-95). */
+  homeOf(id: string): number;
+  /** D-94: a user's replica fields from this shard's member-user copy (physical columns), null, or `stale`. */
+  replicaUser(userId: string): Record<string, unknown> | null | "stale";
+  /** Re-check B/C: asks Auth shard `k`, the home of `stale` users (bounded, never throwing); answers what it said. */
+  askHome(k: number): Promise<string>;
   /** The consistent read of a user homed here (`AuthMisrouted` otherwise: a user homed elsewhere is never answered `deleted`). */
   read(userId: string): SyncRead;
 }
@@ -76,7 +132,7 @@ export function userJsonSql(user: TableSpec, hidden: ReadonlySet<string>, alias:
   return chunks.reduce((a, b) => `json_patch(${a}, ${b})`);
 }
 
-export function createAppSync(o: { sql: SqlLike; specs: readonly TableSpec[]; hidden: () => ReadonlySet<string>; self: number; n: number }): AppSyncShard {
+export function createAppSync(o: { sql: SqlLike; specs: readonly TableSpec[]; hidden: () => ReadonlySet<string>; self: number; n: number; replicaUser?: (userId: string) => Record<string, unknown> | null | "stale"; askHome?: (k: number) => Promise<string> }): AppSyncShard {
   const user = o.specs.find((t) => t.key === "user");
   const id = user?.columns.find((c) => c.field === "id")?.name;
   if (!user || !id) throw new Error("auth: no user table for profile sync");
@@ -85,6 +141,9 @@ export function createAppSync(o: { sql: SqlLike; specs: readonly TableSpec[]; hi
   return {
     self: o.self,
     n: o.n,
+    homeOf: (id) => shardOf(id, o.n),
+    replicaUser: o.replicaUser ?? (() => null),
+    askHome: o.askHome ?? (async () => ""),
     read(userId) {
       if (shardOf(userId, o.n) !== o.self) throw Object.assign(new Error(`${AUTH_MISROUTED}: user ${userId} is not homed on Auth shard ${o.self}`), { name: AUTH_MISROUTED });
       const hidden = o.hidden();

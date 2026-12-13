@@ -5,6 +5,7 @@ import { fromInternet } from "@freecorps/ember-example-testing/edge";
 import { authReplicaSpec, defineAuth } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
 import { emberAuthLazy } from "@freecorps/ember-auth/lazy";
+import { withTestShards } from "../../../packages/auth/src/shards/flag.ts";
 import app from "../ember/ember.config.ts";
 import authConfig from "../ember/auth.config.ts";
 import crons from "../ember/crons.ts";
@@ -40,9 +41,27 @@ export const Auth = outbox.wrap(auth.Auth);
 export const LazyAuth = outbox.wrap(
   emberAuthLazy(async () => ({ default: lazyRefreshConfig }), { project: "files-auth-jobs", onUserChange: outbox.onUserChange, binding: "AUTH_LAZY" }).Auth,
 );
+/**
+ * #217 c5b2 (replica-family.test.ts): the same app's Auth at N = 4 Auth shards (the internal `testShards` flag, from
+ * the auth package's source: tests only), wrapped by the same outbox, so its shards deliver into this app's org shards
+ * as `auth` (shard 0) and `auth:<k>`. Every RPC of the package's stubs is recorded with the shard it reached; a test
+ * may end the admin fan-out's calls itself (`deadline`).
+ */
+export const SHARDS_PLACE_KEY = "5a".repeat(32);
+export const SHARDS_RPCS: Array<[shard: number, method: string]> = [];
+export const REPLICAS_DEADLINE: { of?: () => Promise<unknown> | undefined } = {};
+export const shardsAuth = emberAuth(
+  authConfig,
+  withTestShards(
+    { project: "files-auth-jobs", binding: "AUTH_SHARDS" },
+    { shards: 4, placeKey: SHARDS_PLACE_KEY, observeRpc: (k, m) => void SHARDS_RPCS.push([k, m]), deadline: (of) => (of === "replicas" ? REPLICAS_DEADLINE.of?.() : undefined) },
+  ),
+);
+export const ShardsAuth = outbox.wrap(shardsAuth.Auth);
+
 /** Alarm runs of each Auth object (by `id.toString()`), counted around the outbox's handler (profile-sync-off.test.ts). */
 export const authAlarms = new Map<string, number>();
-for (const C of [Auth, LazyAuth]) {
+for (const C of [Auth, LazyAuth, ShardsAuth]) {
   const proto = C.prototype as unknown as { alarm(): Promise<void> };
   const alarm = proto.alarm;
   proto.alarm = async function (this: { ctx: DurableObjectState }) {

@@ -2,15 +2,23 @@ import { describe, expect, test } from "vitest";
 import {
   createEngine,
   defineSchema,
+  defineShard,
   defineTable,
   EmberError,
   internalMutationGeneric,
+  makeId,
+  MAX_AUTH_SHARDS,
+  authReplicaSource,
   queryGeneric,
   replicaApplyFunction,
+  REPLICATED_SOURCE,
+  sourceFamilySql,
+  sourceMatches,
   withReplicas,
   v,
   type ReplicaApplyArgs,
   type ReplicaTableSpec,
+  type SchemaDefinition,
 } from "../src/index.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 
@@ -41,6 +49,7 @@ const fns = {
     },
   }),
   "t:all": queryGeneric({ args: {}, handler: (ctx) => (ctx.db as any).query("auth:member").collect() }),
+  "t:status": queryGeneric({ args: {}, handler: (ctx) => (ctx.db as any).replicaStatus("auth:member") }),
   "t:write": internalMutationGeneric({
     args: { op: v.string() },
     handler: (ctx, a: { op: string }) => {
@@ -160,5 +169,97 @@ describe("replica tables", () => {
     const next = setup(required, driver);
     expect(next.engine.runQuery("t:all").value).toEqual([]);
     expect(next.apply({ source: "auth", prev: 1, rows: [up(2, "m1", { userId: "u1", role: "member", createdAt: 5, note: "n" })] }).value).toMatchObject({ resync: true });
+  });
+});
+
+// #217 c5b2 (docs/design/auth-sharding.md §6.5, D-95): Auth shard k > 0 delivers as `auth:<k>`, k in 1..63 only.
+describe("the source family (auth, auth:<k>)", () => {
+  const accepted = ["auth", "auth:1", "auth:9", "auth:10", "auth:59", "auth:60", "auth:63"];
+  const refused = ["authx", "auth:", "auth:0", "auth:03", "auth:3x", "auth:-1", "auth:+3", "auth: 3", "auth:1.0", "auth:3:4", "Auth:3", "auth:1e2", "auth:64", "auth:100", "auth:99", "auth:٣"];
+
+  test("only a canonical suffix in 1..63 (MAX_AUTH_SHARDS - 1) joins the family", () => {
+    expect(MAX_AUTH_SHARDS).toBe(64);
+    for (const a of accepted) expect(sourceMatches("auth", a), a).toBe(true);
+    for (const r of refused) expect(sourceMatches("auth", r), r).toBe(false);
+    for (let k = 1; k < MAX_AUTH_SHARDS; k++) expect(sourceMatches("auth", `auth:${k}`)).toBe(true);
+    expect(sourceMatches("auth", `auth:${MAX_AUTH_SHARDS}`)).toBe(false);
+  });
+
+  test("the SQL form accepts exactly the same names (the migration's reset uses it)", () => {
+    const { driver } = setup();
+    const all = [...accepted, ...refused, ...Array.from({ length: 130 }, (_, k) => `auth:${k}`)];
+    const ok = driver.db.prepare(`SELECT "source" FROM (SELECT value AS "source" FROM json_each(?)) WHERE ${sourceFamilySql("auth")}`).all(JSON.stringify(all)).map((r) => (r as { source: string }).source);
+    expect(ok).toEqual(all.filter((a) => sourceMatches("auth", a)));
+  });
+
+  test("a member delivers into the declared source's tables and keeps its own high-water mark; a name outside the family is refused", () => {
+    const { engine, apply } = setup();
+    expect(apply({ source: "auth:3", prev: 0, rows: [up(1, "m1", { userId: "u1", role: "member", createdAt: 5 })] }).value).toEqual({ seq: 1, applied: 1, skipped: 0 });
+    expect(engine.runQuery("t:roleOf", { userId: "u1" }).value).toBe("member");
+    // `auth:3`'s seq, not `auth`'s: a delivery from `auth` starts at its own 0.
+    expect(apply({ source: "auth:3", prev: 1, rows: [up(2, "m1", { userId: "u1", role: "admin", createdAt: 5 })] }).value).toEqual({ seq: 2, applied: 1, skipped: 0 });
+    for (const source of ["auth:64", "auth:03", "authx", "auth:0"]) expect(() => apply({ source, prev: 0, rows: [up(1, "m2", { userId: "u2", role: "member", createdAt: 5 })] }), source).toThrow(/is not a replica table of/);
+  });
+
+  test("replicaStatus reads the member's row (the latest when several, a name outside the family never)", () => {
+    const { engine, apply, driver } = setup();
+    expect(engine.runQuery("t:status").value).toMatchObject({ state: "pending" });
+    apply({ source: "auth:3", prev: 0, rows: [up(1, "m1", { userId: "u1", role: "member", createdAt: 5 }), up(2, "m2", { userId: "u2", role: "member", createdAt: 5 })] });
+    expect(engine.runQuery("t:status").value).toEqual({ state: "ready", seq: 2, updatedAt: 1000 });
+    driver.db.prepare(`INSERT INTO "_ember_replicas" VALUES ('auth:64', 99, 5000, NULL), ('auth', 7, 500, NULL)`).run();
+    expect(engine.runQuery("t:status").value).toEqual({ state: "ready", seq: 2, updatedAt: 1000 });
+    driver.db.prepare(`UPDATE "_ember_replicas" SET "at" = 2000 WHERE "source" = 'auth'`).run();
+    expect(engine.runQuery("t:status").value).toEqual({ state: "ready", seq: 7, updatedAt: 2000 });
+  });
+
+  test("a member's resync replaces every row of the table, whichever member wrote them (why D-95's snapshot guard exists)", () => {
+    const { engine, apply } = setup();
+    apply({ source: "auth", prev: 0, rows: [up(1, "m1", { userId: "u1", role: "member", createdAt: 5 })] });
+    apply({ source: "auth:3", snapshot: { id: "s1", first: true, rows: [{ table: "auth:member", id: "m2", doc: { userId: "u2", role: "member", createdAt: 5 } }], end: { cut: 4 } } });
+    expect((engine.runQuery("t:all").value as Array<{ id: string }>).map((m) => m.id)).toEqual(["m2"]);
+  });
+
+  test("a rebuilt replica table forgets every member's high-water mark (the family's state rows), no other source's", () => {
+    const driver = createNodeSqliteDriver();
+    const { apply } = setup(schema, driver);
+    apply({ source: "auth:3", prev: 0, rows: [up(1, "m1", { userId: "u1", role: "member", createdAt: 5 })] });
+    driver.db.prepare(`INSERT INTO "_ember_replicas" VALUES ('auth:64', 9, 1, NULL), ('authx', 9, 1, NULL), ('${REPLICATED_SOURCE}', 9, 1, NULL)`).run();
+    const changed = withReplicas(base, [{ ...member, fields: [...member.fields, { name: "required", type: "string", optional: false }] }, user]);
+    const next = setup(changed, driver);
+    expect(next.apply({ source: "auth:3", prev: 1, rows: [up(2, "m1", { userId: "u1", role: "member", createdAt: 5, required: "x" })] }).value).toMatchObject({ resync: true });
+    expect(driver.db.prepare(`SELECT "source" FROM "_ember_replicas" ORDER BY 1`).all().map((r) => (r as { source: string }).source)).toEqual(["auth:64", "authx", REPLICATED_SOURCE]);
+  });
+
+  test("the SQL form takes a plain name only: a quote or a GLOB metacharacter throws, never reaches the statement", () => {
+    for (const source of ["auth'", "x') OR 1=1 --", "a*", "a?", "a[1]", "auth:3", "Auth", ""]) expect(() => sourceFamilySql(source), source).toThrow(`sourceFamilySql: invalid source ${JSON.stringify(source)}`);
+    expect(sourceFamilySql("auth")).toContain(`"source" = 'auth'`);
+  });
+
+  test("an Auth shard's source name: auth, auth:<k> for k in 1..63, a throw outside (never a name the applier refuses)", () => {
+    expect([0, 1, 9, 63].map(authReplicaSource)).toEqual(["auth", "auth:1", "auth:9", "auth:63"]);
+    for (let k = 0; k < MAX_AUTH_SHARDS; k++) expect(sourceMatches("auth", authReplicaSource(k))).toBe(true);
+    for (const k of [MAX_AUTH_SHARDS, 100, -1, 1.5, Number.NaN]) expect(() => authReplicaSource(k), String(k)).toThrow(`Auth shard ${k} is outside 0..63`);
+  });
+
+  test("only auth has a family: another declared source matches itself alone, in JS and in SQL", () => {
+    const { driver } = setup();
+    expect(["fx", "fx:1", "fx:3", "fx:63"].filter((a) => sourceMatches("fx", a))).toEqual(["fx"]);
+    const ok = driver.db.prepare(`SELECT "source" FROM (SELECT value AS "source" FROM json_each(?)) WHERE ${sourceFamilySql("fx")}`).all(JSON.stringify(["fx", "fx:1", "fx:63", "auth:1"])).map((r) => (r as { source: string }).source);
+    expect(ok).toEqual(["fx"]);
+  });
+
+  test("a replica table's declared source is a plain name: the family suffix is the runtime's, never declared", () => {
+    for (const source of ["auth:3", "Auth", "auth x", "", "global:main"]) expect(() => withReplicas(base, [{ ...member, source }]), source).toThrow(`invalid source ${JSON.stringify(source)}`);
+  });
+
+  test(".replicated() tables have no family: global:main:1 is refused", () => {
+    const s = defineSchema({ tables: { fx: defineTable({ rate: v.number() }).replicated() }, shards: { org: defineShard({ key: v.string() }) } }) as unknown as SchemaDefinition;
+    const engine = createEngine({ schema: s, functions: { "_ember:replicaApply": replicaApplyFunction(() => s.manifest) }, driver: createNodeSqliteDriver(), now: () => 1000 });
+    engine.migrate();
+    const id = makeId("fx", 900, () => 0.5);
+    const row = { seq: 1, table: "fx", id, op: "upsert" as const, doc: { _id: id, _creationTime: 900, rate: 1 } };
+    expect(() => engine.runMutation("_ember:replicaApply", { source: `${REPLICATED_SOURCE}:1`, prev: 0, rows: [row] })).toThrow(/is not a replica table of/);
+    // The control: the same row from `global:main` itself applies.
+    expect(engine.runMutation("_ember:replicaApply", { source: REPLICATED_SOURCE, prev: 0, rows: [row] }).value).toMatchObject({ applied: 1 });
   });
 });
