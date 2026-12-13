@@ -651,10 +651,22 @@ bun docs/spikes/remote/scripts/auth-r8-analyze.ts
 | Precedence | Code | Meaning |
 |---|---|---|
 | 1 | 3 | The teardown left something (or could not list the account): act on it first. The run's own outcome is printed next to it |
-| 2 | 130 / 143 / 129 | SIGINT / SIGTERM / SIGHUP, after the teardown |
+| 2 | 130 / 143 / 129 | SIGINT / SIGTERM / SIGHUP, after the teardown, whether it ended the run or arrived during the teardown |
 | 3 | 2 | The hard stop (`BudgetStop`) |
 | 4 | 1 | A failure: the run's (an abort rule, an exception) or the analytics read's |
 | 5 | 0 | A clean run, teardown verified |
+
+**Signals.** The first signal never starts a second teardown or interrupts the one running:
+
+- during the run, it starts the teardown, and the run's outcome is that signal;
+- during the teardown, it is recorded (`signal.during: "teardown"`), the teardown runs to its end and is verified,
+  and the exit takes the signal's code (or 3); the run's own outcome stays recorded.
+
+A **second signal of the same kind** forces the exit at once and logs `teardown interrupted: verify the account by
+hand` (`teardownInterrupted` in the evidence). It exits **3**, not the signal's code: the teardown did not reach its
+verification, so the account's state is unknown, and 3 is the code that says "act on the account first". A signal's
+own code would tell a wrapper the teardown had completed. After a forced exit run `destroy --n <N>`, which inventories
+the account before and after.
 
 `run` refusing to start (existing `ember-bench-*` resources) exits 1 before creating anything; nothing is torn down.
 A usage error exits 64.

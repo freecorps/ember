@@ -1,5 +1,5 @@
 {
-  "at": "2026-12-13T16:40:36.180Z",
+  "at": "2026-12-13T16:48:32.445Z",
   "cases": [
     {
       "fault": "seed",
@@ -9,6 +9,9 @@
       "expectedOutcome": "failure",
       "outcomeMessage": "injected fault: a failure mid-seed",
       "left": [],
+      "signal": null,
+      "teardownRuns": 1,
+      "interrupted": false,
       "failure": "injected fault: a failure mid-seed",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -43,6 +46,9 @@
       "expectedOutcome": "budgetStop",
       "outcomeMessage": "injected fault: the hard stop at before seeding",
       "left": [],
+      "signal": null,
+      "teardownRuns": 1,
+      "interrupted": false,
       "failure": "injected fault: the hard stop at before seeding",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -77,6 +83,9 @@
       "expectedOutcome": "analyticsFailure",
       "outcomeMessage": "injected fault: the analytics read failed",
       "left": [],
+      "signal": null,
+      "teardownRuns": 1,
+      "interrupted": false,
       "failure": null,
       "analyticsFailed": true,
       "teardownRan": true,
@@ -111,6 +120,12 @@
       "expectedOutcome": "signal",
       "outcomeMessage": "SIGTERM",
       "left": [],
+      "signal": {
+        "signal": "SIGTERM",
+        "during": "run"
+      },
+      "teardownRuns": 1,
+      "interrupted": false,
       "failure": "signal SIGTERM",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -147,6 +162,9 @@
       "left": [
         "ember-bench-auth-r8n1-loadgen"
       ],
+      "signal": null,
+      "teardownRuns": 1,
+      "interrupted": false,
       "failure": "injected fault: a failure mid-seed",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -159,6 +177,82 @@
       "liveAfter": [
         "ember-bench-auth-r8n1-loadgen"
       ],
+      "resourcesAfterExit": [
+        {
+          "name": "ember-bench-auth-r8n1",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-loadgen",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-alarm",
+          "answers": false
+        }
+      ],
+      "ok": true
+    },
+    {
+      "fault": "sigterm-teardown",
+      "exit": 143,
+      "expectedExit": 143,
+      "outcome": "failure",
+      "expectedOutcome": "failure",
+      "outcomeMessage": "injected fault: a failure mid-seed",
+      "left": [],
+      "signal": {
+        "signal": "SIGTERM",
+        "during": "teardown"
+      },
+      "teardownRuns": 1,
+      "interrupted": false,
+      "failure": "injected fault: a failure mid-seed",
+      "analyticsFailed": false,
+      "teardownRan": true,
+      "teardownVerified": true,
+      "liveBefore": [
+        "ember-bench-auth-r8n1",
+        "ember-bench-auth-r8n1-loadgen",
+        "ember-bench-auth-r8n1-alarm"
+      ],
+      "liveAfter": [],
+      "resourcesAfterExit": [
+        {
+          "name": "ember-bench-auth-r8n1",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-loadgen",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-alarm",
+          "answers": false
+        }
+      ],
+      "ok": true
+    },
+    {
+      "fault": "sigterm-twice",
+      "exit": 3,
+      "expectedExit": 3,
+      "outcome": null,
+      "expectedOutcome": null,
+      "outcomeMessage": null,
+      "left": null,
+      "signal": {
+        "signal": "SIGTERM",
+        "during": "teardown"
+      },
+      "teardownRuns": 1,
+      "interrupted": true,
+      "failure": null,
+      "analyticsFailed": null,
+      "teardownRan": false,
+      "teardownVerified": false,
+      "liveBefore": null,
+      "liveAfter": null,
       "resourcesAfterExit": [
         {
           "name": "ember-bench-auth-r8n1",
