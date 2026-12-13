@@ -1,0 +1,126 @@
+{
+  "at": "2026-12-13T16:21:32.755Z",
+  "cases": [
+    {
+      "fault": "seed",
+      "exit": 1,
+      "expectedExit": 1,
+      "failure": "injected fault: a failure mid-seed",
+      "analyticsFailed": false,
+      "teardownRan": true,
+      "teardownVerified": true,
+      "liveBefore": [
+        "ember-bench-auth-r8n1",
+        "ember-bench-auth-r8n1-loadgen",
+        "ember-bench-auth-r8n1-alarm"
+      ],
+      "liveAfter": [],
+      "resourcesAfterExit": [
+        {
+          "name": "ember-bench-auth-r8n1",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-loadgen",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-alarm",
+          "answers": false
+        }
+      ],
+      "ok": true
+    },
+    {
+      "fault": "budget",
+      "exit": 2,
+      "expectedExit": 2,
+      "failure": "injected fault: the hard stop at before seeding",
+      "analyticsFailed": false,
+      "teardownRan": true,
+      "teardownVerified": true,
+      "liveBefore": [
+        "ember-bench-auth-r8n1",
+        "ember-bench-auth-r8n1-loadgen",
+        "ember-bench-auth-r8n1-alarm"
+      ],
+      "liveAfter": [],
+      "resourcesAfterExit": [
+        {
+          "name": "ember-bench-auth-r8n1",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-loadgen",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-alarm",
+          "answers": false
+        }
+      ],
+      "ok": true
+    },
+    {
+      "fault": "analytics",
+      "exit": 1,
+      "expectedExit": 1,
+      "failure": null,
+      "analyticsFailed": true,
+      "teardownRan": true,
+      "teardownVerified": true,
+      "liveBefore": [
+        "ember-bench-auth-r8n1",
+        "ember-bench-auth-r8n1-loadgen",
+        "ember-bench-auth-r8n1-alarm"
+      ],
+      "liveAfter": [],
+      "resourcesAfterExit": [
+        {
+          "name": "ember-bench-auth-r8n1",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-loadgen",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-alarm",
+          "answers": false
+        }
+      ],
+      "ok": true
+    },
+    {
+      "fault": "sigterm",
+      "exit": 143,
+      "expectedExit": 143,
+      "failure": "signal SIGTERM",
+      "analyticsFailed": false,
+      "teardownRan": true,
+      "teardownVerified": true,
+      "liveBefore": [
+        "ember-bench-auth-r8n1",
+        "ember-bench-auth-r8n1-loadgen",
+        "ember-bench-auth-r8n1-alarm"
+      ],
+      "liveAfter": [],
+      "resourcesAfterExit": [
+        {
+          "name": "ember-bench-auth-r8n1",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-loadgen",
+          "answers": false
+        },
+        {
+          "name": "ember-bench-auth-r8n1-alarm",
+          "answers": false
+        }
+      ],
+      "ok": true
+    }
+  ],
+  "ok": true
+}

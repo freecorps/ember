@@ -208,6 +208,10 @@ a time, the classes interleaved in a seeded random order, each from its own clie
 | 1 | here − unknown (N = 1's own gap, the yardstick) |
 
 - 1,000 samples per class.
+- **Users are reused within a class:** 1,000 samples over 40 `elsewhere` users is ≈ 25 wrong-password sign-ins per
+  user (`here` draws from the same 40 indexes). That times the same path every time: Better Auth has no per-account
+  lockout (only the two-factor plugin counts failures, and the app does not enable it), and its limiter keys by
+  client address, which is new per sample. The local c4a-11 measurement reused its 40 users per class the same way.
 - **The test:** two-sided Mann-Whitney U, normal approximation with tie correction (`auth-r8/stats.ts`).
   "Distinguishable" = p < 0.01. Reported with both medians, their difference and z.
 
@@ -503,7 +507,12 @@ Per run, `run --n 1`, then `run --n 8` once N = 1's evidence is in:
 ## Abort rules
 
 Any of these stops the run. The script then reads the analytics, tears down and verifies the teardown, whatever
-stopped it.
+stopped it: the body of a run is wrapped in one `runWithTeardown`, so a return, an exception, the hard stop, and
+SIGINT, SIGTERM or SIGHUP all reach the same `finish` (see [Teardown and its verification](#teardown-and-its-verification)).
+
+The one exception is the start check: when `ember-bench-*` resources already exist, `run` refuses before it creates
+anything and exits 1 **without** tearing down, since those resources are not this run's (an earlier run's leftovers
+are removed with an explicit `destroy --n <N>`).
 
 | Rule | Where |
 |---|---|
@@ -514,7 +523,8 @@ stopped it.
 | An agent not armed, never reporting, or failed | every step |
 | > 1 % of a step's ticks lagged by the agents themselves | every step |
 | A timing sample answered anything but 401 | timing |
-| Any `ember-bench-*` resource exists before a run | start |
+| Any `ember-bench-*` resource exists before a run (refused, nothing torn down) | start |
+| SIGINT, SIGTERM or SIGHUP to the orchestrator | everywhere (exit 130, 143 or 129 after the teardown) |
 | An exception anywhere (the harness stops rather than measure around a fault) | everywhere |
 
 **Not abort rules.**
@@ -567,17 +577,30 @@ inventory before and after proves it.
 
 ## Teardown and its verification
 
-At the end of every run, and on every abort:
+At the end of every run, and on every abort, one function (`finish` in `scripts/auth-r8.ts`) runs, once, whatever
+ended the run: the body returning, an exception, the hard stop (`BudgetStop`), or SIGINT/SIGTERM/SIGHUP. It never throws. While a run is open the teardown owns
+these signals: any other module's listener is held back, since Miniflare's exit hook, for one, exits synchronously on
+SIGTERM, before an async teardown could start (the teardown test's SIGTERM case found it):
 
 1. Wait for the armed agents to finish.
-2. Read the analytics (3 min after the last step, so the last periods are in).
-3. `ember destroy` (the CLI's `destroy()`, `yes: true`) for the environment. Then `DELETE` each of the three Worker
-   names by name (`?force=true`), which reports "already gone" for the ones destroy removed.
-4. List the account: Workers, DO namespaces, queues, R2 buckets, D1 databases, KV namespaces. Record the totals and
-   every `ember-bench-*` name, before and after.
-5. "Teardown verified" only if no `ember-bench-*` name remains in any of them. Otherwise the run exits non-zero
-   with the names left.
-6. Delete the local project directory and the place-key file.
+2. Read the analytics (3 min after the last step, so the last periods are in), **in its own try**: a failure there
+   is recorded (`analyticsFailure`) and the teardown runs anyway.
+3. List the account: Workers, DO namespaces, queues, R2 buckets, D1 databases, KV namespaces. Record the totals and
+   every `ember-bench-*` name.
+4. `ember destroy` (the CLI's `destroy()`, `yes: true`) for the environment. Then `DELETE` each of the three Worker
+   names by name (`?force=true`), which reports "already gone" for the ones destroy removed. Each in its own try.
+5. List the account again. "Teardown verified" only if no `ember-bench-*` name remains in any of them; a failed
+   listing counts as not verified.
+6. Only when verified: delete the local project directory and the place-key file (kept otherwise, for `destroy`).
+
+**Loud on failure.** Anything left is printed as `TEARDOWN INCOMPLETE: <names>` on stderr, written in the evidence
+(`teardown.left`), and the exit code is 3, whatever else happened. Otherwise: 2 after the hard stop, 1 after a failure
+(the run's or the analytics'), 130/143/129 after a signal, 0.
+
+**Tested locally** (`teardown-test`, in the dry run's write-up): the same `finish`, with this machine's Miniflares as
+the account (a Miniflare is a live resource while its URL answers), run in a child process per injected fault: a
+failure mid-seed, the hard stop, an analytics failure and a SIGTERM mid-seed. Each must exit with its code, report the
+teardown verified, and leave no Miniflare answering once it exited.
 
 The manager also lists the account once more, independently, a few minutes later, as B1 did.
 
@@ -598,13 +621,15 @@ repo (`R8_SECRETS`, mode 0600).
 | `evidence/auth-r8-analysis.json` | The analysis: per-op CPU at both N, ramps, the verdict, Q12, the timing pairs |
 | `evidence/auth-r8-dry-*.json`, `-dry-log.txt`, `-dry-analysis.json` | The dry run (this PR) |
 | `evidence/auth-r8-seedrows.json`, `-seedrows-log.txt` | D-103's prerequisite (this PR) |
+| `evidence/auth-r8-dry-teardown.json`, `-dry-teardown-log.txt` | The teardown test: per fault, the exit, the teardown, what answered after (this PR) |
 
 ## Reproduce
 
 ```sh
 # Local, no Cloudflare: under the heavy lock (one run per acquisition).
 /tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts seedrows
-/tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts dry
+/tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts dry   # or dry --n 1
+/tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts teardown-test
 bun docs/spikes/remote/scripts/auth-r8-analyze.ts --dry
 
 # Remote (the manager): a Cloudflare token for the FreeCorps account; R8_SECRETS a file outside the repo.
@@ -617,6 +642,9 @@ bun docs/spikes/remote/scripts/auth-r8-analyze.ts
 ```
 
 The remote runs hold the heavy lock only while building (the deploy's bundle). The load runs on Cloudflare.
+The script's own `withHeavyLock` (used when `R8_HEAVY_HELD` is unset) applies `heavy.sh`'s rule exactly: a lock is
+stale only when its `pid` file names a dead process. A lock directory without a pid is held (its owner may be between
+the `mkdir` and the pid write), never removed: a lock is removed only by the process that created it.
 
 ## Files
 

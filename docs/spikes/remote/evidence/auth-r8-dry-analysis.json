@@ -1,6 +1,6 @@
 {
   "dry": true,
-  "at": "2026-12-13T15:55:27.769Z",
+  "at": "2026-12-13T16:28:28.920Z",
   "n": {
     "1": {
       "n": 1,
@@ -32,8 +32,8 @@
             }
           },
           "perShard": {},
-          "p50": 8.5,
-          "p99": 12.5,
+          "p50": 3.5,
+          "p99": 4.5,
           "ok": 24,
           "failed": 0,
           "skipped": 0,
@@ -53,15 +53,14 @@
           "rowsWrittenPerOp": null,
           "probe": {
             "rowsPerOk": 0,
-            "authRequestsPerOk": 0.958,
+            "authRequestsPerOk": 1,
             "requests": {
-              "handle": 22,
-              "invalidations": 1
+              "handle": 24
             }
           },
           "perShard": {},
-          "p50": 11.5,
-          "p99": 16.5,
+          "p50": 4.5,
+          "p99": 4.5,
           "ok": 24,
           "failed": 0,
           "skipped": 0,
@@ -88,8 +87,8 @@
             }
           },
           "perShard": {},
-          "p50": 52.5,
-          "p99": 66.5,
+          "p50": 38.5,
+          "p99": 39.5,
           "ok": 12,
           "failed": 0,
           "skipped": 0,
@@ -115,8 +114,8 @@
             }
           },
           "perShard": {},
-          "p50": 59.5,
-          "p99": 66.5,
+          "p50": 37.5,
+          "p99": 39.5,
           "ok": 6,
           "failed": 0,
           "skipped": 0,
@@ -143,7 +142,7 @@
           },
           "perShard": {},
           "p50": 3.5,
-          "p99": 4.5,
+          "p99": 5.5,
           "ok": 36,
           "failed": 0,
           "skipped": 0,
@@ -169,8 +168,8 @@
             }
           },
           "perShard": {},
-          "p50": 6.5,
-          "p99": 25.5,
+          "p50": 7.5,
+          "p99": 21.5,
           "ok": 36,
           "failed": 0,
           "skipped": 0,
@@ -197,7 +196,7 @@
           },
           "perShard": {},
           "p50": 4.5,
-          "p99": 13.5,
+          "p99": 11.5,
           "ok": 24,
           "failed": 0,
           "skipped": 0,
@@ -217,15 +216,15 @@
           "rowsWrittenPerOp": null,
           "probe": {
             "rowsPerOk": 0,
-            "authRequestsPerOk": 0.125,
+            "authRequestsPerOk": 0.083,
             "requests": {
               "handle": 1,
-              "invalidations": 2
+              "invalidations": 1
             }
           },
           "perShard": {},
-          "p50": 3.5,
-          "p99": 14.5,
+          "p50": 4.5,
+          "p99": 17.5,
           "ok": 24,
           "failed": 0,
           "skipped": 0,
@@ -292,7 +291,7 @@
           "okMaxOverMean": 1,
           "probe": {
             "rowsWritten": 70,
-            "authRequests": 139
+            "authRequests": 136
           }
         }
       ],
@@ -309,8 +308,8 @@
       "q12": {
         "gs": {
           "authRequestsPerOp": 1,
-          "p50": 8.5,
-          "p99": 12.5,
+          "p50": 3.5,
+          "p99": 4.5,
           "grants": 24,
           "renewals": 0,
           "ok": 24
@@ -318,23 +317,23 @@
         "gsW": {
           "authRequestsPerOp": 0.083,
           "p50": 4.5,
-          "p99": 13.5,
+          "p99": 11.5,
           "grants": 24,
           "renewals": 0,
           "ok": 24
         },
         "r": {
-          "authRequestsPerOp": 0.958,
-          "p50": 11.5,
-          "p99": 16.5,
+          "authRequestsPerOp": 1,
+          "p50": 4.5,
+          "p99": 4.5,
           "grants": 24,
           "renewals": 0,
           "ok": 24
         },
         "rW": {
-          "authRequestsPerOp": 0.125,
-          "p50": 3.5,
-          "p99": 14.5,
+          "authRequestsPerOp": 0.083,
+          "p50": 4.5,
+          "p99": 17.5,
           "grants": 24,
           "renewals": 0,
           "ok": 24
@@ -352,11 +351,11 @@
               33
             ],
             "diffMs": 0,
-            "z": -0.3,
-            "p": 0.762,
+            "z": -1.15,
+            "p": 0.251,
             "distinguishable": false
           },
-          "samplesSha256": "8a264eed8b95b337c9648a5c12bb6571f309053ae5c323f5102d198983796033"
+          "samplesSha256": "37b03a9b694a25cd2e052c8ea673fd9dde099b537db885401e41a68a0f148718"
         },
         "orchestrator": {
           "hereVsUnknown": {
@@ -365,15 +364,15 @@
               40
             ],
             "medians": [
-              32.23,
-              32.375
+              33.68,
+              33.418
             ],
-            "diffMs": -0.145,
-            "z": -2.64,
-            "p": 0.00837,
-            "distinguishable": true
+            "diffMs": 0.262,
+            "z": 1.35,
+            "p": 0.178,
+            "distinguishable": false
           },
-          "samplesSha256": "d1b5abf40d7244b388490e8083761921230945e70b9ffe46d5124c0f86c3be38"
+          "samplesSha256": "ae9d72b75edcdc109e8ee48ae5495d1be0a61e472cdcb87c64288158af324a54"
         },
         "statuses": {
           "agent": {
@@ -389,10 +388,10 @@
       "alarmProbe": {
         "platform": "miniflare (workerd)",
         "status": 200,
-        "ms": 20658,
+        "ms": 20599,
         "answer": {
-          "at": "2026-12-13T15:49:39.978Z",
-          "colo": "GRU",
+          "at": "2026-12-13T16:22:17.008Z",
+          "colo": null,
           "cases": [
             {
               "mode": "plain",
@@ -402,7 +401,7 @@
                   "isRetry": false,
                   "retryCount": 0
                 },
-                "startedAt": 1797176959331
+                "startedAt": 1797178916415
               },
               "peek": {
                 "held": true,
@@ -417,7 +416,7 @@
                       "isRetry": false,
                       "retryCount": 0
                     },
-                    "startedAt": 1797176959331,
+                    "startedAt": 1797178916415,
                     "end": null
                   }
                 ],
@@ -432,37 +431,7 @@
                   "isRetry": false,
                   "retryCount": 0
                 },
-                "startedAt": 1797176960471
-              },
-              "peek": {
-                "held": true,
-                "midRun": null,
-                "afterSet": 59999
-              },
-              "after": {
-                "runs": [
-                  {
-                    "start": null,
-                    "info": {
-                      "isRetry": false,
-                      "retryCount": 0
-                    },
-                    "startedAt": 1797176960471,
-                    "end": 59997
-                  }
-                ],
-                "alarm": 58964
-              }
-            },
-            {
-              "mode": "setDuringRunThenThrow",
-              "started": {
-                "start": null,
-                "info": {
-                  "isRetry": false,
-                  "retryCount": 0
-                },
-                "startedAt": 1797176961618
+                "startedAt": 1797178917538
               },
               "peek": {
                 "held": true,
@@ -477,11 +446,41 @@
                       "isRetry": false,
                       "retryCount": 0
                     },
-                    "startedAt": 1797176961618,
-                    "end": 59998
+                    "startedAt": 1797178917538,
+                    "end": 60000
                   }
                 ],
-                "alarm": 44940
+                "alarm": 58985
+              }
+            },
+            {
+              "mode": "setDuringRunThenThrow",
+              "started": {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797178918656
+              },
+              "peek": {
+                "held": true,
+                "midRun": null,
+                "afterSet": 60000
+              },
+              "after": {
+                "runs": [
+                  {
+                    "start": null,
+                    "info": {
+                      "isRetry": false,
+                      "retryCount": 0
+                    },
+                    "startedAt": 1797178918656,
+                    "end": 60000
+                  }
+                ],
+                "alarm": 44937
               }
             },
             {
@@ -493,7 +492,7 @@
                     "isRetry": false,
                     "retryCount": 0
                   },
-                  "startedAt": 1797176976789,
+                  "startedAt": 1797178933823,
                   "afterSet": 0
                 },
                 {
@@ -502,7 +501,7 @@
                     "isRetry": false,
                     "retryCount": 0
                   },
-                  "startedAt": 1797176976793
+                  "startedAt": 1797178933826
                 }
               ],
               "alarm": null
@@ -518,14 +517,14 @@
       "n": 8,
       "users": 500,
       "seedPerHome": {
-        "0": 61,
-        "1": 59,
-        "2": 69,
+        "0": 77,
+        "1": 60,
+        "2": 51,
         "3": 61,
-        "4": 65,
+        "4": 66,
         "5": 63,
-        "6": 54,
-        "7": 68
+        "6": 63,
+        "7": 59
       },
       "rowsPerSeededUser": [
         {
@@ -551,19 +550,20 @@
             }
           },
           "perShard": {},
-          "p50": 7.5,
-          "p99": 15.5,
+          "p50": 9.5,
+          "p99": 13.5,
           "ok": 24,
           "failed": 0,
           "skipped": 0,
           "okByShard": {
-            "0": 5,
-            "1": 5,
-            "3": 3,
-            "4": 4,
-            "5": 2,
+            "0": 2,
+            "1": 2,
+            "2": 5,
+            "3": 4,
+            "4": 3,
+            "5": 1,
             "6": 3,
-            "7": 2
+            "7": 4
           },
           "rate": 4,
           "grants": 24,
@@ -580,23 +580,25 @@
             "rowsPerOk": 0,
             "authRequestsPerOk": 1,
             "requests": {
-              "handle": 24
+              "handle": 22,
+              "invalidations": 2
             }
           },
           "perShard": {},
-          "p50": 13.5,
-          "p99": 16.5,
+          "p50": 12.5,
+          "p99": 20.5,
           "ok": 24,
           "failed": 0,
           "skipped": 0,
           "okByShard": {
-            "0": 5,
+            "0": 3,
             "1": 3,
-            "2": 4,
-            "3": 1,
-            "4": 2,
-            "5": 3,
-            "7": 6
+            "2": 2,
+            "3": 4,
+            "4": 4,
+            "5": 5,
+            "6": 2,
+            "7": 1
           },
           "rate": 4,
           "grants": 24,
@@ -611,26 +613,26 @@
           "rowsWrittenPerOp": null,
           "probe": {
             "rowsPerOk": 9,
-            "authRequestsPerOk": 3.833,
+            "authRequestsPerOk": 3.917,
             "requests": {
               "handle": 12,
-              "consume": 10,
-              "credentialHash": 24
+              "credentialHash": 24,
+              "consume": 11
             }
           },
           "perShard": {},
-          "p50": 58.5,
-          "p99": 67.5,
+          "p50": 59.5,
+          "p99": 73.5,
           "ok": 12,
           "failed": 0,
           "skipped": 0,
           "okByShard": {
-            "0": 2,
+            "0": 1,
             "1": 1,
-            "2": 1,
-            "3": 3,
-            "5": 2,
-            "6": 3
+            "3": 4,
+            "4": 2,
+            "5": 3,
+            "7": 1
           },
           "rate": 2,
           "grants": 0,
@@ -652,16 +654,16 @@
             }
           },
           "perShard": {},
-          "p50": 55.5,
-          "p99": 65.5,
+          "p50": 60.5,
+          "p99": 66.5,
           "ok": 6,
           "failed": 0,
           "skipped": 0,
           "okByShard": {
-            "0": 1,
-            "2": 1,
-            "3": 3,
-            "5": 1
+            "2": 2,
+            "3": 1,
+            "6": 1,
+            "7": 2
           },
           "rate": 1,
           "grants": 0,
@@ -688,14 +690,14 @@
           "failed": 0,
           "skipped": 0,
           "okByShard": {
-            "0": 3,
+            "0": 8,
             "1": 5,
             "2": 5,
-            "3": 6,
-            "4": 8,
-            "5": 3,
+            "3": 3,
+            "4": 6,
+            "5": 2,
             "6": 3,
-            "7": 3
+            "7": 4
           },
           "rate": 6,
           "grants": 0,
@@ -710,27 +712,26 @@
           "rowsWrittenPerOp": null,
           "probe": {
             "rowsPerOk": 0,
-            "authRequestsPerOk": 1.194,
+            "authRequestsPerOk": 1.167,
             "requests": {
-              "getJwks": 7,
+              "getJwks": 6,
               "lookupSession": 36
             }
           },
           "perShard": {},
-          "p50": 7.5,
-          "p99": 21.5,
+          "p50": 6.5,
+          "p99": 20.5,
           "ok": 36,
           "failed": 0,
           "skipped": 0,
           "okByShard": {
-            "0": 2,
-            "1": 6,
-            "2": 5,
-            "3": 3,
-            "4": 7,
-            "5": 8,
-            "6": 2,
-            "7": 3
+            "0": 5,
+            "1": 1,
+            "2": 6,
+            "3": 6,
+            "4": 9,
+            "5": 4,
+            "7": 5
           },
           "rate": 6,
           "grants": 0,
@@ -751,20 +752,20 @@
             }
           },
           "perShard": {},
-          "p50": 5.5,
-          "p99": 14.5,
+          "p50": 4.5,
+          "p99": 11.5,
           "ok": 24,
           "failed": 0,
           "skipped": 0,
           "okByShard": {
-            "0": 3,
-            "1": 3,
-            "2": 3,
-            "3": 5,
-            "4": 3,
+            "0": 4,
+            "1": 6,
+            "2": 2,
+            "3": 4,
+            "4": 4,
             "5": 2,
-            "6": 3,
-            "7": 2
+            "6": 1,
+            "7": 1
           },
           "rate": 4,
           "grants": 24,
@@ -779,25 +780,26 @@
           "rowsWrittenPerOp": null,
           "probe": {
             "rowsPerOk": 0,
-            "authRequestsPerOk": 0.292,
+            "authRequestsPerOk": 0.333,
             "requests": {
-              "invalidations": 7
+              "invalidations": 8
             }
           },
           "perShard": {},
-          "p50": 4.5,
-          "p99": 13.5,
+          "p50": 5.5,
+          "p99": 12.5,
           "ok": 24,
           "failed": 0,
           "skipped": 0,
           "okByShard": {
-            "0": 5,
-            "1": 2,
-            "2": 4,
+            "0": 4,
+            "1": 4,
+            "2": 1,
             "3": 3,
-            "5": 6,
-            "6": 1,
-            "7": 3
+            "4": 3,
+            "5": 2,
+            "6": 5,
+            "7": 2
           },
           "rate": 4,
           "grants": 24,
@@ -811,24 +813,24 @@
           "okPerSec": 47.3,
           "served": 1,
           "errorRate": 0,
-          "gsP50": 11.5,
+          "gsP50": 12.5,
           "okByShard": {
-            "0": 31,
-            "1": 22,
-            "2": 37,
-            "3": 41,
-            "4": 42,
-            "5": 35,
-            "6": 36,
-            "7": 40
+            "0": 47,
+            "1": 31,
+            "2": 28,
+            "3": 39,
+            "4": 34,
+            "5": 38,
+            "6": 37,
+            "7": 30
           },
           "cpuSPerSByShard": {},
           "cpuSPerSTotal": null,
           "maxOverMean": null,
-          "okMaxOverMean": 1.183,
+          "okMaxOverMean": 1.324,
           "probe": {
             "rowsWritten": 148,
-            "authRequests": 317
+            "authRequests": 319
           }
         },
         {
@@ -837,24 +839,24 @@
           "okPerSec": 141.7,
           "served": 1,
           "errorRate": 0,
-          "gsP50": 13.5,
+          "gsP50": 14.5,
           "okByShard": {
-            "0": 102,
-            "1": 90,
-            "2": 103,
-            "3": 115,
-            "4": 107,
-            "5": 111,
-            "6": 95,
-            "7": 127
+            "0": 128,
+            "1": 95,
+            "2": 71,
+            "3": 104,
+            "4": 104,
+            "5": 139,
+            "6": 104,
+            "7": 105
           },
           "cpuSPerSByShard": {},
           "cpuSPerSTotal": null,
           "maxOverMean": null,
-          "okMaxOverMean": 1.195,
+          "okMaxOverMean": 1.308,
           "probe": {
             "rowsWritten": 404,
-            "authRequests": 935
+            "authRequests": 941
           }
         },
         {
@@ -863,24 +865,24 @@
           "okPerSec": 189.3,
           "served": 1,
           "errorRate": 0,
-          "gsP50": 11.5,
+          "gsP50": 12.5,
           "okByShard": {
-            "0": 119,
-            "1": 160,
-            "2": 157,
-            "3": 136,
-            "4": 161,
-            "5": 140,
-            "6": 125,
-            "7": 138
+            "0": 183,
+            "1": 128,
+            "2": 103,
+            "3": 128,
+            "4": 152,
+            "5": 139,
+            "6": 160,
+            "7": 143
           },
           "cpuSPerSByShard": {},
           "cpuSPerSTotal": null,
           "maxOverMean": null,
-          "okMaxOverMean": 1.134,
+          "okMaxOverMean": 1.289,
           "probe": {
             "rowsWritten": 532,
-            "authRequests": 1230
+            "authRequests": 1234
           }
         }
       ],
@@ -903,32 +905,32 @@
       "q12": {
         "gs": {
           "authRequestsPerOp": 1,
-          "p50": 7.5,
-          "p99": 15.5,
+          "p50": 9.5,
+          "p99": 13.5,
           "grants": 24,
           "renewals": 0,
           "ok": 24
         },
         "gsW": {
           "authRequestsPerOp": 0.333,
-          "p50": 5.5,
-          "p99": 14.5,
+          "p50": 4.5,
+          "p99": 11.5,
           "grants": 24,
           "renewals": 0,
           "ok": 24
         },
         "r": {
           "authRequestsPerOp": 1,
-          "p50": 13.5,
-          "p99": 16.5,
+          "p50": 12.5,
+          "p99": 20.5,
           "grants": 24,
           "renewals": 0,
           "ok": 24
         },
         "rW": {
-          "authRequestsPerOp": 0.292,
-          "p50": 4.5,
-          "p99": 13.5,
+          "authRequestsPerOp": 0.333,
+          "p50": 5.5,
+          "p99": 12.5,
           "grants": 24,
           "renewals": 0,
           "ok": 24
@@ -946,8 +948,8 @@
               33
             ],
             "diffMs": 0,
-            "z": -0.2,
-            "p": 0.845,
+            "z": 0.01,
+            "p": 0.995,
             "distinguishable": false
           },
           "elsewhereVsHere": {
@@ -960,8 +962,8 @@
               33
             ],
             "diffMs": 0,
-            "z": 1.06,
-            "p": 0.29,
+            "z": -0.52,
+            "p": 0.601,
             "distinguishable": false
           },
           "hereVsUnknown": {
@@ -974,11 +976,11 @@
               33
             ],
             "diffMs": 0,
-            "z": -1.3,
-            "p": 0.194,
+            "z": 0.53,
+            "p": 0.593,
             "distinguishable": false
           },
-          "samplesSha256": "ba1a38e26c28577c31f874b34f95d85f4f19d74e09405e8cecf25619adad2962"
+          "samplesSha256": "21bd6b27c92b892f06abacfa2e0c17e94d1af243218a4df536e531a127125e5d"
         },
         "orchestrator": {
           "elsewhereVsUnknown": {
@@ -987,13 +989,13 @@
               40
             ],
             "medians": [
-              32.604,
-              32.777
+              32.646,
+              32.71
             ],
-            "diffMs": -0.173,
-            "z": -3.64,
-            "p": 0.00027,
-            "distinguishable": true
+            "diffMs": -0.064,
+            "z": -1.6,
+            "p": 0.109,
+            "distinguishable": false
           },
           "elsewhereVsHere": {
             "n": [
@@ -1001,12 +1003,12 @@
               40
             ],
             "medians": [
-              32.604,
-              32.586
+              32.646,
+              32.61
             ],
-            "diffMs": 0.018,
-            "z": -0.11,
-            "p": 0.916,
+            "diffMs": 0.036,
+            "z": 0.91,
+            "p": 0.363,
             "distinguishable": false
           },
           "hereVsUnknown": {
@@ -1015,26 +1017,26 @@
               40
             ],
             "medians": [
-              32.586,
-              32.777
+              32.61,
+              32.71
             ],
-            "diffMs": -0.191,
-            "z": -2.86,
-            "p": 0.00426,
+            "diffMs": -0.1,
+            "z": -2.6,
+            "p": 0.00924,
             "distinguishable": true
           },
-          "samplesSha256": "6a549f2fa18da65c26eee5a1b67656a18ddd5b4cd395544609f50b13effcbabd"
+          "samplesSha256": "7ff2df77605bb5f9128027f176540bf9b34ba0310d1b1da26746a0669d5696ba"
         },
         "statuses": {
           "agent": {
             "here 401": 40,
-            "unknown 401": 40,
-            "elsewhere 401": 40
+            "elsewhere 401": 40,
+            "unknown 401": 40
           },
           "orchestrator": {
+            "elsewhere 401": 40,
             "here 401": 40,
-            "unknown 401": 40,
-            "elsewhere 401": 40
+            "unknown 401": 40
           }
         }
       },

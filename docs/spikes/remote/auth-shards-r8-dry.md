@@ -6,7 +6,7 @@ and no Cloudflare API was called.
 `scripts/auth-r8.ts dry` ran the whole harness at a tiny scale: N = 1, then N = 8, 500 seeded users each. It ran every
 step of the remote run except:
 
-- the deploy and the teardown;
+- the deploy, and the teardown's Cloudflare side (the same `finish` runs, with the Miniflares as the account: below);
 - Cloudflare's counters, which the dry run replaces with a probe in the app (below);
 - DNS, which the plan does not use.
 
@@ -16,10 +16,12 @@ under the heavy lock, one run per acquisition.
 **Result.**
 
 - **Every step passed at both N:** 0 errors, 0 skipped, 0 lagged, 0 late requests.
-- **The seeded users landed on their real home shards.** At N = 8 they spread 54–69 per shard over 500 users, and
+- **The seeded users landed on their real home shards.** At N = 8 they spread 51–77 per shard over 500 users, and
   the sample check reached all 8 shards.
 - **The verdict path ran end to end.** It answered "incomplete", as it must: a dry N = 1 ramp at 22 ops/s never
   saturates.
+- **The teardown test passed** for all four faults: a failure mid-seed, the hard stop, a failed analytics read and a
+  SIGTERM. Its first try found a sixth bug, in the SIGTERM path (below).
 - **The dry run found five bugs, all fixed** (last section). One was in #413's probe Worker: as committed, it would
   have failed on Cloudflare too.
 
@@ -30,8 +32,8 @@ under the heavy lock, one run per acquisition.
   `miniflareOptions`.
   - Two of its vars are overridden: `EMBER_LOCAL_DEV` = `0`, so Better Auth's rate limiter is on, as deployed; and
     the admin token.
-  - Build digests (SHA-256 of the bundle, `evidence/auth-r8-dry-n*.json` `build`): N = 1 `903feb49…68a0`, N = 8
-    `707c82ce…83a5`, 52 modules each. Mechanism: `testShards` (the adapter's today).
+  - Build digests (SHA-256 of the bundle, `evidence/auth-r8-dry-n*.json` `build`): N = 1 `5299a767…d971`, N = 8
+    `7f24924b…2f45`, 52 modules each. Mechanism: `testShards` (the adapter's today).
 - **The load generator** is `auth-r8/loadgen.ts`, bundled by esbuild and served by a second Miniflare. Its agents
   are Durable Objects, as deployed, driving the app over HTTP.
 - **#413's probe** is `workers/alarm-probe.js` on a third Miniflare.
@@ -54,7 +56,7 @@ the count, profile sync off, `refresh.mode` `worker`. Evidence in `evidence/auth
 |---|---|---|---|
 | N = 1 | **12** | 16 `importAuthTables` (one per 250-user half-batch) | B1's 12, exactly |
 | N = 8 | **16** | 128 (16 batches × 8 shards) | +4: the directory entry and its index, the binding, the user-meta row. Per shard: 1.90–2.13 rows per seeded user |
-| N = 8, `elsewhere` | 27.4 | + 20 `reserve`, 8 `deliver` | the directory reservation on another shard; the timing pairs' 40 users only |
+| N = 8, `elsewhere` | 27.4 | + 8 `importAuthTables`, 20 `reserve`, 8 `deliver` | the directory reservation on another shard; the timing pairs' 40 users only |
 
 **D-103's 40k users is confirmed** (the plan's "Rows per seeded user" and "Budget and cost").
 
@@ -65,56 +67,57 @@ the probe's rows and Auth requests per completed operation.
 
 | Step | N = 1: p50 / p99 | rows/op | Auth req/op | N = 8: p50 / p99 | rows/op | Auth req/op |
 |---|---|---|---|---|---|---|
-| `gs` (DO path) | 8.5 / 12.5 | 0 | 1 | 7.5 / 15.5 | 0 | 1 |
-| `r` (DO-path refresh) | 11.5 / 16.5 | 0 | 0.96 | 13.5 / 16.5 | 0 | 1 |
-| `si` | 52.5 / 66.5 | **9** | 2 | 58.5 / 67.5 | **9** | **3.83** |
-| `su` | 59.5 / 66.5 | **16** | 1 | 55.5 / 65.5 | **20** | 2 |
-| `lk` | 3.5 / 4.5 | 0 | 1 | 3.5 / 5.5 | 0 | 1 |
-| `se` | 6.5 / 25.5 | 0 | 1 | 7.5 / 21.5 | 0 | 1.19 |
-| `gsW` (Q12's Worker path) | 4.5 / 13.5 | 0 | **0.083** | 5.5 / 14.5 | 0 | **0.33** |
-| `rW` (Worker refresh) | 3.5 / 14.5 | 0 | **0.125** | 4.5 / 13.5 | 0 | **0.29** |
-| wrong-password sign-in (timing) | | **4** | 2 | | **4** | 3.9 |
+| `gs` (DO path) | 3.5 / 4.5 | 0 | 1 | 9.5 / 13.5 | 0 | 1 |
+| `r` (DO-path refresh) | 4.5 / 4.5 | 0 | 1 | 12.5 / 20.5 | 0 | 1 |
+| `si` | 38.5 / 39.5 | **9** | 2 | 59.5 / 73.5 | **9** | **3.92** |
+| `su` | 37.5 / 39.5 | **16** | 1 | 60.5 / 66.5 | **20** | 2 |
+| `lk` | 3.5 / 5.5 | 0 | 1 | 3.5 / 5.5 | 0 | 1 |
+| `se` | 7.5 / 21.5 | 0 | 1 | 6.5 / 20.5 | 0 | 1.17 |
+| `gsW` (Q12's Worker path) | 4.5 / 11.5 | 0 | **0.083** | 4.5 / 11.5 | 0 | **0.33** |
+| `rW` (Worker refresh) | 4.5 / 17.5 | 0 | **0.083** | 5.5 / 12.5 | 0 | **0.33** |
+| wrong-password sign-in (timing) | | **4** | 2 | | **4** | 3.88 |
 
 **What the probe says about the paths:**
 
 - **Sign-in at N = 8 is ≈ 4 Auth requests against 2.** The extra two are the pad's second `credentialHash` (24 for
-  12 sign-ins) and the limiter's `consume` on the address's shard (10 of 12 remote).
+  12 sign-ins) and the limiter's `consume` on the address's shard (11 of 12 remote).
   - This is the operation the plan expects to scale worst.
   - Its rows are the same: 9, B1's 9. B1's ≈ 3 deferred bucket rows fall outside a 6-s step.
 - **Sign-up: 16 rows at N = 1 and 20 at N = 8**, PR #415's numbers for `refresh.mode` `worker`. At N = 8 a remote
   `consume` makes it 2 requests.
-- **`se` at N = 8:** 7 `getJwks` for 36 checks. The Worker reads the shards' JWKS union once per isolate.
+- **`se` at N = 8:** 6 `getJwks` for 36 checks. The Worker reads the shards' JWKS union once per isolate.
 - **Q12 (D-74).** The Worker paths make no Auth request per operation, and every answer carried a grant:
   - 24 of 24 per step, 0 renewals;
-  - their only Auth calls are the refresh tier's `invalidations` feed reads: 2 at N = 1, 7–8 at N = 8 (one per
-    shard), per tier refresh, not per request;
+  - their only Auth calls are the refresh tier's `invalidations` feed reads (plus one `handle` in N = 1's `rW`):
+    2 at N = 1, 8 at N = 8 (one per shard), per tier refresh, not per request;
   - 0 rows (D-67: no `consume` on the Worker `/get-session`);
-  - p50 4.5–5.5 ms against the DO path's 7.5–13.5.
+  - p50 4.5–5.5 ms. The DO path's was 3.5–4.5 at N = 1 and 9.5–12.5 at N = 8; on one laptop that is noise
+    as much as path, and the remote run is what measures it.
 - **Locally the tier is per isolate**, as on `workers.dev`. Remotely, the feed reads per operation fall as the rate
   rises.
 
 ## The timing pairs
 
-40 per class, interleaved in a seeded order, each from its own address. Every one of the 200 samples per vantage
+40 per class, interleaved in a seeded order, each from its own address. Every one of the samples per vantage (120 at N = 8, three classes of 40; 80 at N = 1)
 answered 401 (statuses in the evidence). Medians in ms, Mann-Whitney U (two-sided, tie-corrected):
 
 | Pair | Agent (workerd clock): medians, z, p | Orchestrator (µs clock): diff, z, p |
 |---|---|---|
-| N = 1 here − unknown | 33 / 33, z −0.30, p 0.76 | −0.145 ms, z −2.64, p 0.008 |
-| N = 8 elsewhere − unknown | 33 / 33, z −0.20, p 0.85 | −0.173 ms, z −3.64, p 0.0003 |
-| N = 8 elsewhere − here | 33 / 33, z 1.06, p 0.29 | +0.018 ms, z −0.11, p 0.92 |
-| N = 8 here − unknown | 33 / 33, z −1.30, p 0.19 | −0.191 ms, z −2.86, p 0.004 |
+| N = 1 here − unknown | 33 / 33, z −1.15, p 0.25 | +0.262 ms, z 1.35, p 0.18 |
+| N = 8 elsewhere − unknown | 33 / 33, z 0.01, p 0.995 | −0.064 ms, z −1.60, p 0.11 |
+| N = 8 elsewhere − here | 33 / 33, z −0.52, p 0.60 | +0.036 ms, z 0.91, p 0.36 |
+| N = 8 here − unknown | 33 / 33, z 0.53, p 0.59 | −0.100 ms, z −2.60, p 0.009 |
 
 **This is plumbing, not a result.** 40 samples per class, the whole stack on one laptop, and a 1-ms agent clock.
 
 - **The agent's samples are all 33 ms.** That is the 1-ms granularity of workerd's clock, which only advances on
   I/O. Its samples cannot separate sub-ms classes locally; remotely its value is the coarse view an attacker inside
   Cloudflare would have.
-- **On the orchestrator's clock, unknown emails answered ≈ 0.15–0.19 ms slower than registered ones**, at both N.
-  - Here − unknown is N = 1's own gap, the yardstick of D-83, and it appears at N = 1 too. So it is not the sharded
-    path.
+- **On the orchestrator's clock the gaps move between runs.** This run: N = 8's here − unknown at −0.10 ms
+  (p 0.009), nothing elsewhere. The PR's first dry run: unknown ≈ 0.15–0.19 ms slower than registered at both N,
+  N = 1 included. At 40 samples on a shared laptop that is noise, not a property of a path.
   - D-83's local measurement found 0.04 ms at N = 1 over 1,200 samples per class.
-- **The registered-elsewhere − here pair**, the sharded path's own, shows nothing (p 0.92).
+- **The registered-elsewhere pairs**, the sharded path's own, show nothing in either run.
 - **Remotely the run takes 1,000 per class.** It compares the elsewhere pairs against N = 1's here − unknown, as
   D-83 does.
 
@@ -136,8 +139,8 @@ the probe's header comment:
 | Case | `getAlarm()` as the handler starts | mid-run, from a request | at the handler's end | left after it returns |
 |---|---|---|---|---|
 | `plain` | null | null | null | null |
-| `setDuringRun` (a request sets +60 s mid-run) | null | null, then 59,999 after the set | 59,997 | kept (58,964) |
-| `setDuringRunThenThrow` | null | null, then 60,000 | 59,998 | kept (44,940 at the read 15 s later), **no retry** |
+| `setDuringRun` (a request sets +60 s mid-run) | null | null, then 60,000 after the set | 60,000 | kept (58,985) |
+| `setDuringRunThenThrow` | null | null, then 60,000 | 60,000 | kept (44,937 at the read 15 s later), **no retry** |
 | `rearmSameTime` (the handler sets its own start time) | null | | 0 after the set | the alarm **ran again** (2 runs), then null |
 
 Every `info` was `{ isRetry: false, retryCount: 0 }`. The remote run records Cloudflare's answers in the same shape,
@@ -147,8 +150,8 @@ for `docs/design/auth-sharding.md` c2-15.
 
 | N | u | offered / ok per s | Auth requests per op | ok per shard, max / mean |
 |---|---|---|---|---|
-| 1 | 0.005, 0.01, 0.02 | 5.8, 11.2, 22.2, all served | 1.06, 1.04, 1.05 | 1 |
-| 8 | 0.043 (warm), **0.129 (verdict)**, 0.171 (efficiency) | 47.3, 141.7, 189.3, all served | 1.12, 1.10, 1.08 | 1.18, 1.20, 1.13 |
+| 1 | 0.005, 0.01, 0.02 | 5.8, 11.2, 22.2, all served | 1.06, 1.04, 1.02 | 1 |
+| 8 | 0.043 (warm), **0.129 (verdict)**, 0.171 (efficiency) | 47.3, 141.7, 189.3, all served | 1.12, 1.11, 1.09 | 1.32, 1.31, 1.29 |
 
 - **The verdict.** `scripts/auth-r8-analyze.ts --dry` (`evidence/auth-r8-dry-analysis.json`):
   - T1 = 22.2, flagged unsaturated;
@@ -156,8 +159,34 @@ for `docs/design/auth-sharding.md` c2-15.
   - required 133.2 ok/s, served 141.7 (100 %);
   - result **"incomplete"**, because T1 is a lower bound. That is the rule's own guard, and it fired.
 - **The dry run cannot measure CPU** (no counter). `perOpScaling` is null, and the ramp's CPU columns are empty.
-- **Ok per shard: max / mean 1.13–1.20** over a few hundred operations. The keyed hash spreads them; at 40k users and
+- **Ok per shard: max / mean 1.29–1.32** over a few hundred operations (this run's seed key put 77 of 500 users on
+  shard 0, the most loaded). The keyed hash spreads them; at 40k users and
   thousands of operations per step, it narrows.
+
+## The teardown test
+
+PR #417's first review found that a failed analytics read skipped the teardown. Every run now ends through one
+`finish` (the plan's "Teardown and its verification"), and `scripts/auth-r8.ts teardown-test` checks it locally. It
+runs one child `dry --n 1 --inject <fault>` per fault, each its own process, with that run's three Miniflares as its
+account (a Miniflare is a live resource while its URL answers). Each child must:
+
+- exit with its fault's code;
+- report its teardown verified: every Miniflare live before, none after;
+- leave none of them answering once it has exited, as the parent checks from outside.
+
+| Fault | Where | Exit (expected) | Live before | Live after | Answering after exit |
+|---|---|---|---|---|---|
+| `seed` | an exception after the first seed batch | 1 (1) | 3 | 0 | 0 of 3 |
+| `budget` | `BudgetStop` at the "before seeding" check | 2 (2) | 3 | 0 | 0 of 3 |
+| `analytics` | the analytics read throws, after a run that succeeded | 1 (1) | 3 | 0 | 0 of 3 |
+| `sigterm` | a real SIGTERM to the process after the first seed batch | 143 (143) | 3 | 0 | 0 of 3 |
+
+All four passed (`evidence/auth-r8-dry-teardown.json`).
+
+The SIGTERM case failed on its first try, and that failure was a real bug. The child exited 143 with no teardown:
+Miniflare's own exit hook calls `process.exit(143)` synchronously on SIGTERM, before an async teardown can start. So
+while a run is open, the teardown now owns SIGINT, SIGTERM and SIGHUP, and any other module's listener for them is
+held back. Remote runs create no Miniflare, but the rule covers any module that does the same.
 
 ## What the dry run does not check
 
@@ -166,7 +195,9 @@ These need Cloudflare and run only remotely:
 - Cloudflare's counters, and the analytics reading them: GraphQL periodic events per object, invocations per
   minute, totals. The probe stands in for them, and the budget's local check runs on the probe's rows.
 - **The deploy.** The build is the same code path. `deploy()` is the CLI's own, as B1's harness used it.
-- **The teardown and its inventory.** `destroyPhase` is B1's, with the probe Worker's name added.
+- **The teardown's Cloudflare side:** `ember destroy`, the deletes by name and the account's inventory
+  (`cloudflareDestroy`, `inventory`: B1's, with the probe Worker's name added). The path around them, `finish`, is the
+  one the teardown test exercises.
 - **Placement:** the agents' and shards' colos, which are null locally.
 - **The `build` phase** (`deploy({ dryRun: true })`). The harness connects to the account first, so it needs a
   token. It is the manager's first remote step.
@@ -196,6 +227,7 @@ where the load comes from. The dry run exercised it (200).
 | `evidence/auth-r8-dry-analysis.json` | `auth-r8-analyze.ts --dry` |
 | `evidence/auth-r8-dry-log.txt` | the log |
 | `evidence/auth-r8-seedrows.json`, `evidence/auth-r8-seedrows-log.txt` | rows per seeded user |
+| `evidence/auth-r8-dry-teardown.json`, `evidence/auth-r8-dry-teardown-log.txt` | the teardown test: per fault, the exit, the teardown's inventories (names), what answered after the exit |
 
 - Counts and digests only.
 - The synthetic users' emails, ids and tokens are derived from a seed key drawn per process and never written.
