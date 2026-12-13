@@ -4,6 +4,7 @@ declare namespace Cloudflare {
     SYSTEM: DurableObjectNamespace<import("@freecorps/ember-runtime").System>;
     AUTH: DurableObjectNamespace;
     AUTH_LAZY: DurableObjectNamespace;
+    AUTH_SHARDS: DurableObjectNamespace;
     EMBER_FILES: R2Bucket;
     REGISTRY: D1Database;
   }
