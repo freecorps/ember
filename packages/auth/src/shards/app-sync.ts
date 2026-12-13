@@ -104,7 +104,7 @@ export interface AppSyncShard {
   /** The Auth shard an id is homed on (its tag): an org's replicas come from there alone (#217 c5b2, D-95). */
   homeOf(id: string): number;
   /** D-94: a user's replica fields from this shard's member-user copy (physical columns), or null. */
-  replicaUser(userId: string): Record<string, unknown> | null;
+  replicaUser(userId: string): Record<string, unknown> | null | "stale";
   /** The consistent read of a user homed here (`AuthMisrouted` otherwise: a user homed elsewhere is never answered `deleted`). */
   read(userId: string): SyncRead;
 }
@@ -130,7 +130,7 @@ export function userJsonSql(user: TableSpec, hidden: ReadonlySet<string>, alias:
   return chunks.reduce((a, b) => `json_patch(${a}, ${b})`);
 }
 
-export function createAppSync(o: { sql: SqlLike; specs: readonly TableSpec[]; hidden: () => ReadonlySet<string>; self: number; n: number; replicaUser?: (userId: string) => Record<string, unknown> | null }): AppSyncShard {
+export function createAppSync(o: { sql: SqlLike; specs: readonly TableSpec[]; hidden: () => ReadonlySet<string>; self: number; n: number; replicaUser?: (userId: string) => Record<string, unknown> | null | "stale" }): AppSyncShard {
   const user = o.specs.find((t) => t.key === "user");
   const id = user?.columns.find((c) => c.field === "id")?.name;
   if (!user || !id) throw new Error("auth: no user table for profile sync");

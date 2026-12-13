@@ -4,8 +4,8 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import type { ReplicaApplyArgs, ReplicaApplyResult } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
-import { drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, requestSnapshot, type ReplicationOptions } from "../src/index.ts";
-import { probes } from "./worker.ts";
+import { authReplicaReader, drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, requestSnapshot, type ReplicationOptions } from "../src/index.ts";
+import { probes, replicaSpec } from "./worker.ts";
 
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`replication-${crypto.randomUUID()}`));
 
@@ -157,6 +157,30 @@ describe("replication outbox", () => {
       expect(replicationTargets(sql, { target: "org:a" })[0]).toMatchObject({ dead: 0, snapshot: 1 });
     });
   });
+
+  it("a snapshot that answers `{ wait }` delivers nothing, deletes nothing and never parks; it is served once ready (#217 c5b2, review A M1)", async () => {
+    const t = fakeTargets();
+    await runInDurableObject(box(), async (_i, state) => {
+      const sql = state.storage.sql;
+      ensureReplicationTables(sql);
+      enqueueReplica(sql, [{ target: "org:a", table: "auth:member", id: "m1", op: "upsert", doc: { v: 1 } }]);
+      await drainReplication(state.storage, env as never, opts(t));
+      requestSnapshot(sql, "org:a");
+      enqueueReplica(sql, [{ target: "org:a", table: "auth:member", id: "m2", op: "upsert", doc: { v: 2 } }]);
+      const calls = t.calls.length;
+      // Asked again at once (`snapshotWaitMs: 0`, no clock), more times than maxAttempts (2): still waiting, never parked.
+      let ready = false;
+      const snapshot = () => (ready ? [{ table: "auth:member", id: "m1", doc: { v: 1 } }, { table: "auth:member", id: "m2", doc: { v: 2 } }] : { wait: "members not current yet" });
+      for (let i = 0; i < 5; i++) expect(await drainReplication(state.storage, env as never, { ...opts(t, snapshot), snapshotWaitMs: 0 })).toMatchObject({ snapshots: 0, delivered: 0, failed: 0 });
+      expect(t.calls.length).toBe(calls);
+      expect([...t.state.get("org:a")!.rows.keys()]).toEqual(["auth:member/m1"]);
+      expect(replicationTargets(sql, { target: "org:a" })[0]).toMatchObject({ snapshot: 1, attempts: 0, dead: 0, pending: 1, last_error: "members not current yet" });
+      ready = true;
+      expect(await drainReplication(state.storage, env as never, { ...opts(t, snapshot), snapshotWaitMs: 0 })).toMatchObject({ snapshots: 1 });
+      expect([...t.state.get("org:a")!.rows.keys()].sort()).toEqual(["auth:member/m1", "auth:member/m2"]);
+      expect(replicationTargets(sql, { target: "org:a" })[0]).toMatchObject({ snapshot: 0, attempts: 0, pending: 0, last_error: null });
+    });
+  });
 });
 
 /** A plain DO wrapped like the Auth DO, replicating `organization`/`member` (test/worker.ts `ReplicaBox`). */
@@ -235,3 +259,45 @@ describe("auth replication: journal conversion", () => {
     });
   });
 });
+
+describe("auth replication at N > 1: a member's user fields not current yet (#217 c5b2, review A M1)", () => {
+  // The spec with `user` (its rows from the Auth shard's `replicaUser`), `member` naming its user.
+  const spec = {
+    ...replicaSpec,
+    tables: [
+      ...replicaSpec.tables.filter((t) => t.model !== "member"),
+      { name: "auth:member", source: "auth", idType: "string", fields: [{ name: "organizationId", type: "string", optional: false }, { name: "userId", type: "string", optional: false }], model: "member", table: "member", columns: { organizationId: { column: "organizationId", kind: "string" }, userId: { column: "userId", kind: "string" } } },
+      { name: "auth:user", source: "auth", idType: "string", fields: [{ name: "name", type: "string", optional: false }], model: "user", table: "user", columns: { name: { column: "name", kind: "string" } } },
+    ],
+  } as typeof replicaSpec;
+  /** O = Auth shard 0, homing `o1`; `u2`'s copy is `stale` until `current` says otherwise. */
+  const world = (sql: SqlStorage) => {
+    sql.exec(JOURNAL);
+    sql.exec(`CREATE TABLE organization (id TEXT PRIMARY KEY, name TEXT)`);
+    sql.exec(`CREATE TABLE member (id TEXT PRIMARY KEY, organizationId TEXT, userId TEXT)`);
+    sql.exec(`INSERT INTO organization VALUES ('o1', 'Acme')`);
+    sql.exec(`INSERT INTO member VALUES ('m1', 'o1', 'u1'), ('m2', 'o1', 'u2')`);
+    ensureReplicationTables(sql);
+    const current = new Set(["u1"]);
+    const shard = { self: 0, n: 2, homeOf: () => 0, replicaUser: (id: string) => (current.has(id) ? { name: id.toUpperCase() } : "stale" as const), read: () => ({}) };
+    return { current, reader: authReplicaReader(spec, () => shard as never) };
+  };
+
+  it("the snapshot waits (no rows, no user missing); a member event asks for the org's snapshot; a user event waits for its current fields", async () => {
+    await runInDurableObject(box(), async (_i, state) => {
+      const sql = state.storage.sql;
+      const { current, reader } = world(sql);
+      expect(reader.snapshot(sql, "org:o1")).toEqual({ wait: "org:o1: 1 member(s) wait for their current fields from their Auth shard (D-94's backfill)" });
+      // A member's change while its user waits: the member row is queued and the org asks for its snapshot.
+      sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, org, user_id, at) VALUES ('member', 'm2', 'upsert', 'o1', 'u2', 0), ('user', 'u2', 'upsert', NULL, NULL, 0)`);
+      expect(reader.convert(sql)).toBe(2);
+      expect(replicationTargets(sql, { target: "org:o1" })[0]).toMatchObject({ snapshot: 1, pending: 1 });
+      // The user event sent nothing (only the member row is queued).
+      expect(sql.exec(`SELECT tbl FROM _ember_replication`).toArray().map((r) => r.tbl)).toEqual(["auth:member"]);
+      current.add("u2");
+      const rows = reader.snapshot(sql, "org:o1") as Array<{ table: string; id: unknown; doc: unknown }>;
+      expect(rows.filter((r) => r.table === "auth:user").map((r) => [r.id, r.doc])).toEqual([["u1", { name: "U1" }], ["u2", { name: "U2" }]]);
+    });
+  });
+});
+

@@ -17,18 +17,19 @@ import { describe, expect, it } from "vitest";
 import { authReplicaSpec } from "../../src/codegen.ts";
 import { replicaJournalDDL } from "../../src/ddl.ts";
 import { shardOf } from "../../src/routing.ts";
-import { REF_TABLES } from "../../src/shards/refs.ts";
+import { REF_TABLES, repSpecOf } from "../../src/shards/refs.ts";
 import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
 
 const O = 0;
 const H = 1;
 const PASSWORD = "password-1234";
 const VAULT = "vault-secret-value";
+const SECRET = "returned-false-value";
 
 const config = (() => {
   const base = pluginsConfig();
   return pluginsConfig({
-    user: { deleteUser: { enabled: true }, additionalFields: { nickname: { type: "string", required: false }, vaultSecret: { type: "string", required: false } } },
+    user: { deleteUser: { enabled: true }, additionalFields: { nickname: { type: "string", required: false }, vaultSecret: { type: "string", required: false }, secretNote: { type: "string", required: false, returned: false } } },
     plugins: [...(base.plugins ?? []).filter((p) => p.id !== "organization"), organization({ async sendInvitationEmail() {} })],
     ember: { hiddenUserFields: ["vaultSecret"], replicate: { organization: true } },
   } as never);
@@ -42,15 +43,17 @@ const cookieOf = (h: Headers) => h.getSetCookie().map((s) => s.split(";")[0]).jo
 const post = (path: string, body: unknown, headers?: Headers) =>
   new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, ...(headers ? { cookie: headers.get("cookie")! } : {}) }, body: JSON.stringify(body) });
 
-async function world() {
-  const rep = { columns: REP, version: spec.version };
+const CURRENT = repSpecOf(spec);
+type Rep = { columns: readonly string[] | null; version: string };
+
+async function world(rep: Rep = { ...CURRENT }) {
   const c = await cluster(2, { router: {}, config, rep });
   const sign = async (i: number, email: string, extra: Record<string, unknown> = {}) => {
     const r = await c.call(i, "signUpEmail", { body: { email, password: PASSWORD, name: email.split("@")[0], ...extra }, returnHeaders: true });
     return { id: (r.response.user as { id: string }).id, headers: new Headers({ cookie: cookieOf(r.headers) }) };
   };
   const owner = await sign(O, "owner@example.com");
-  const invitee = await sign(H, "invitee@example.com", { nickname: "nick", vaultSecret: VAULT });
+  const invitee = await sign(H, "invitee@example.com", { nickname: "nick", vaultSecret: VAULT, secretNote: SECRET });
   expect([shardOf(owner.id, 2), shardOf(invitee.id, 2)]).toEqual([O, H]);
   const org = (await c.call(O, "createOrganization", { body: { name: "o", slug: "org-o" }, headers: owner.headers })) as { id: string };
   await c.call(O, "setActiveOrganization", { body: { organizationId: org.id }, headers: owner.headers });
@@ -74,13 +77,15 @@ describe("D-94: the member-user copy's rep (#217 c5b2)", () => {
     const { c, invitee } = await world();
     expect(REP).toContain("nickname");
     expect(REP).not.toContain("vaultSecret");
+    expect(REP).not.toContain("secretNote");
+    expect(c.shards[H]!.store.peek(`SELECT "secretNote" FROM "user" WHERE "id" = ?`, invitee.id)).toEqual([{ secretNote: SECRET }]);
     expect(Object.keys(repOf(c, invitee.id)).sort()).toEqual(REP);
     expect(repOf(c, invitee.id)).toMatchObject({ nickname: "nick", email: "invitee@example.com" });
-    expect(JSON.stringify(copyOf(c, invitee.id))).not.toContain(VAULT);
+    for (const hidden of [VAULT, SECRET]) expect(JSON.stringify(copyOf(c, invitee.id))).not.toContain(hidden);
     // H's answer to a registration (what O's copy was made from).
     const a = await c.shards[H]!.refs.refAdd({ userId: invitee.id, o: O, v: 1e9 }) as { rep?: Record<string, unknown> };
     expect(Object.keys(a.rep ?? {}).sort()).toEqual(REP);
-    expect(JSON.stringify(a)).not.toContain(VAULT);
+    for (const hidden of [VAULT, SECRET]) expect(JSON.stringify(a)).not.toContain(hidden);
     // A profile change: one userRow to O, carrying the spec's fields; O's copy takes them and journals the user.
     // (The first boot's backfill: queued by one alarm, delivered by the next.)
     await c.alarms({ all: true, rounds: 3 });
@@ -90,7 +95,7 @@ describe("D-94: the member-user copy's rep (#217 c5b2)", () => {
     const sent = userRows(c, invitee.id);
     expect(sent.length).toBe(1);
     expect(Object.keys(sent[0]!.rep).sort()).toEqual(REP);
-    expect(JSON.stringify(sent)).not.toContain(VAULT);
+    for (const hidden of [VAULT, SECRET]) expect(JSON.stringify(sent)).not.toContain(hidden);
     await c.alarms({ all: true, rounds: 2 });
     expect(repOf(c, invitee.id)).toMatchObject({ nickname: "nick2" });
     expect(journal(c, O).slice(before)).toEqual([{ model: "user", row_id: invitee.id, event: "upsert" }]);
@@ -98,15 +103,31 @@ describe("D-94: the member-user copy's rep (#217 c5b2)", () => {
     expect(journal(c, H)).toEqual([]);
   });
 
-  it("a change outside the spec changes no rep and journals nothing at O", async () => {
+  it("a change outside the spec: the field never travels, and rep moves by the spec's own fields alone", async () => {
     const { c, invitee } = await world();
     await c.alarms({ all: true, rounds: 2 });
-    const [rep, before] = [copyOf(c, invitee.id)!.rep, journal(c, O).length];
-    c.shards[H]!.store.db.exec(`UPDATE "user" SET "vaultSecret" = 'vault-2' WHERE "id" = '${invitee.id}'`);
+    const [before, j] = [repOf(c, invitee.id), journal(c, O).length];
+    // Better Auth's write path (the user table's triggers: the `uver` bump, the userRow). Its update also sets
+    // `updatedAt`, a spec field: O's copy takes that change alone and journals the user once.
+    await c.call(H, "updateUser", { body: { vaultSecret: "vault-2" }, headers: invitee.headers });
+    expect(c.shards[H]!.store.peek(`SELECT "vaultSecret" FROM "user" WHERE "id" = ?`, invitee.id)).toEqual([{ vaultSecret: "vault-2" }]);
+    expect(userRows(c, invitee.id).length).toBe(1);
     expect(JSON.stringify(userRows(c, invitee.id))).not.toContain("vault-2");
     await c.alarms({ all: true, rounds: 2 });
+    const after = repOf(c, invitee.id);
+    expect(Object.keys(after).filter((k) => after[k] !== before[k])).toEqual(["updatedAt"]);
+    expect(journal(c, O).length).toBe(j + 1);
+    // A write of the field alone (a statement: Better Auth's update always sets `updatedAt`) runs the same triggers: a
+    // userRow at a newer `uver` whose `rep` is unchanged, so O's copy journals nothing.
+    const [rep, j2] = [copyOf(c, invitee.id)!.rep, journal(c, O).length];
+    c.shards[H]!.store.db.exec(`UPDATE "user" SET "vaultSecret" = 'vault-3' WHERE "id" = '${invitee.id}'`);
+    const raw = userRows(c, invitee.id);
+    expect(raw.length).toBe(1);
+    expect(raw[0]!.rep).toEqual(JSON.parse(String(rep)));
+    expect(JSON.stringify(raw)).not.toContain("vault-3");
+    await c.alarms({ all: true, rounds: 2 });
     expect(copyOf(c, invitee.id)!.rep).toBe(rep);
-    expect(journal(c, O).length).toBe(before);
+    expect(journal(c, O).length).toBe(j2);
   });
 
   it("a delete strips rep from the userRows still queued, with the row", async () => {
@@ -128,7 +149,68 @@ describe("D-94: the member-user copy's rep (#217 c5b2)", () => {
     await c.restart(O);
     // The boots recorded the change only: O's copy is as it was until the alarms run.
     expect(Object.keys(repOf(c, invitee.id)).sort()).toEqual(REP);
-    await c.alarms({ all: true, rounds: 3 });
+    // Only the alarms the change armed (no `all`): H's backfill batch, then its queue's delivery to O.
+    expect(c.shards[H]!.alarmAt).not.toBeNull();
+    await c.alarms({ rounds: 3 });
     expect(Object.keys(repOf(c, invitee.id)).sort()).toEqual(rep.columns);
+  });
+});
+
+/**
+ * What O's replica reader builds an org's user rows from (`replicaUser`): `stale` makes its snapshot wait and its
+ * member events ask for one (runtime `test/replication.test.ts`). On b67bc3b6 these were null (no user row in the
+ * snapshot, so the end-of-resync delete dropped the org shard's) or a doc short of the new field.
+ */
+const atO = (c: Cluster, ...ids: string[]) => ids.map((id) => c.shards[O]!.refs.replicaUser(id));
+async function restart(c: Cluster, rep: Rep, to: Rep) {
+  Object.assign(rep, to);
+  await c.restart(H);
+  await c.restart(O);
+}
+
+describe("right after a spec change, O's reader waits for D-94's backfill (review A M1)", () => {
+  // Margin: as above, ~1 s each; only the alarms the boots armed run (no `all`), no clock.
+  const OFF: Rep = { columns: null, version: "off" };
+  const nickless = REP.filter((x) => x !== "nickname");
+  const NICKLESS: Rep = { columns: nickless, version: `user:${nickless.join(",")}` };
+  const keysOf = (r: unknown) => Object.keys(r as object).sort();
+
+  it("user replication turned on: the member homed on H is stale until its copy is current; the one homed on O never", async () => {
+    const { c, rep, owner, invitee } = await world({ ...OFF });
+    await restart(c, rep, CURRENT);
+    const [own, inv] = atO(c, owner.id, invitee.id);
+    expect(keysOf(own)).toEqual(REP);
+    expect(inv).toBe("stale");
+    await c.alarms({ rounds: 4 });
+    expect(atO(c, invitee.id)[0]).toMatchObject({ nickname: "nick", email: "invitee@example.com" });
+  });
+
+  it("turned off and on again: the off backfill cleared O's copies, so the member is stale (not missing) until the on one", async () => {
+    const { c, rep, invitee } = await world();
+    await c.alarms({ all: true, rounds: 3 });
+    await restart(c, rep, OFF);
+    await c.alarms({ rounds: 4 });
+    expect(copyOf(c, invitee.id)!.rep).toBeNull();
+    await restart(c, rep, CURRENT);
+    expect(atO(c, invitee.id)).toEqual(["stale"]);
+    await c.alarms({ rounds: 4 });
+    expect(keysOf(atO(c, invitee.id)[0])).toEqual(REP);
+  });
+
+  it("a user field added: the member is stale until its copy has the field (never a doc without it)", async () => {
+    const { c, rep, invitee } = await world({ ...NICKLESS });
+    await c.alarms({ all: true, rounds: 3 });
+    expect(keysOf(atO(c, invitee.id)[0])).toEqual(nickless);
+    await restart(c, rep, CURRENT);
+    expect(atO(c, invitee.id)).toEqual(["stale"]);
+    await c.alarms({ rounds: 4 });
+    expect(atO(c, invitee.id)[0]).toMatchObject({ nickname: "nick" });
+  });
+
+  it("D-95's fallback: a member homed on O is read from O's own user row, with or without its copy", async () => {
+    const { c, owner } = await world();
+    await c.alarms({ all: true, rounds: 3 });
+    c.shards[O]!.store.db.exec(`DELETE FROM "${REF_TABLES.copy}" WHERE "id" = '${owner.id}'`);
+    expect(atO(c, owner.id)[0]).toMatchObject({ email: "owner@example.com" });
   });
 });

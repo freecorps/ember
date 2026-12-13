@@ -16,16 +16,22 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { MAX_AUTH_SHARDS as SERVER_MAX, sourceMatches } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import type { SqlLike, TableSpec } from "../../src/ddl.ts";
-import { MAX_AUTH_SHARDS } from "../../src/routing.ts";
+import { MAX_AUTH_SHARDS, tag } from "../../src/routing.ts";
 import { replicaSourceOf } from "../../src/shards/app-sync.ts";
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
-import { COPY_FIELDS, createRefs, refsDDL } from "../../src/shards/refs.ts";
+import { COPY_FIELDS, createRefs, refsDDL, repSpecOf } from "../../src/shards/refs.ts";
+import { authReplicaSpec } from "../../src/codegen.ts";
+import { organization } from "better-auth/plugins";
+import { pluginsConfig } from "./directory-harness.ts";
 
 const H = 1;
 const USERS = 450;
 const COLUMNS = ["id", "name", "email", "image", "emailVerified", "createdAt", "updatedAt", "nickname", "vaultSecret"];
 /** The replica spec's user columns: `vaultSecret` is hidden, so it is not one of them. */
 const REP = ["name", "email", "image", "emailVerified", "createdAt", "updatedAt", "nickname"];
+/** A user homed on H (its id's tag), and a `rep` of the current spec. */
+const U = tag(H) + "x".repeat(29);
+const current = (nickname: string) => Object.fromEntries(REP.map((c) => [c, c === "nickname" ? nickname : null]));
 const specs: TableSpec[] = [{ key: "user", name: "user", columns: COLUMNS.map((name) => ({ name, field: name, sqlType: "TEXT" as const, notNull: false, unique: false })), indexes: [] }];
 
 /** `db` as the refs see it: `fail(q)` throws before a statement runs (a crash in the middle of a transaction). */
@@ -185,18 +191,73 @@ describe("D-94's backfill (#217 c5b2)", () => {
     for (const { msg } of queued(on)) expect(msg).not.toHaveProperty("rep");
   });
 
-  it("O's apply: a re-send at an equal uver changes rep alone; an older one nothing; a newer both", async () => {
+  it("O's apply: a re-send at an equal uver changes rep alone, and only to a current one; an older one nothing; a newer both", async () => {
     const o = shard(0, REP);
-    o.db.exec(`INSERT INTO "_ember_auth_member_users" ("id", "home", "row", "uver", "rep") VALUES ('u1', ${H}, '{"name":"a"}', 5, '{"nickname":"a"}')`);
+    o.db.exec(`INSERT INTO "_ember_auth_member_users" ("id", "home", "row", "uver", "rep") VALUES ('${U}', ${H}, '{"name":"a"}', 5, '${JSON.stringify(current("a"))}')`);
     const copy = () => o.all(`SELECT "row", "uver", "rep" FROM "_ember_auth_member_users"`)[0];
-    o.refs.apply({ t: "userRow", u: "u1", uver: 5, row: { name: "b" }, rep: { nickname: "b" } } as never);
-    expect(copy()).toEqual({ row: '{"name":"a"}', uver: 5, rep: '{"nickname":"b"}' });
-    o.refs.apply({ t: "userRow", u: "u1", uver: 4, row: { name: "c" }, rep: { nickname: "c" } } as never);
-    expect(copy()).toEqual({ row: '{"name":"a"}', uver: 5, rep: '{"nickname":"b"}' });
-    o.refs.apply({ t: "userRow", u: "u1", uver: 5, row: { name: "b" }, rep: null } as never);
-    expect(copy()).toMatchObject({ rep: null });
-    o.refs.apply({ t: "userRow", u: "u1", uver: 6, row: { name: "d" }, rep: { nickname: "d" } } as never);
+    o.refs.apply({ t: "userRow", u: U, uver: 5, row: { name: "b" }, rep: current("b") } as never);
+    expect(copy()).toEqual({ row: '{"name":"a"}', uver: 5, rep: JSON.stringify(current("b")) });
+    o.refs.apply({ t: "userRow", u: U, uver: 4, row: { name: "c" }, rep: current("c") } as never);
+    expect(copy()).toEqual({ row: '{"name":"a"}', uver: 5, rep: JSON.stringify(current("b")) });
+    // An older spec's rep (a field short) or none, at an equal uver, never replaces the current one (review A m3).
+    for (const rep of [{ nickname: "x" }, null]) o.refs.apply({ t: "userRow", u: U, uver: 5, row: { name: "b" }, rep } as never);
+    expect(copy()).toMatchObject({ rep: JSON.stringify(current("b")) });
+    expect(o.refs.replicaUser(U)).toEqual(current("b"));
+    // A newer uver wins whatever its rep; an older spec's is `stale` to the readers until the current one comes.
+    o.refs.apply({ t: "userRow", u: U, uver: 6, row: { name: "d" }, rep: { nickname: "d" } } as never);
     expect(copy()).toEqual({ row: '{"name":"d"}', uver: 6, rep: '{"nickname":"d"}' });
+    expect(o.refs.replicaUser(U)).toBe("stale");
+    o.refs.apply({ t: "userRow", u: U, uver: 6, row: { name: "d" }, rep: current("e") } as never);
+    expect(o.refs.replicaUser(U)).toEqual(current("e"));
+    // Replication off at O: the off backfill's null re-send at an equal uver is the current one.
+    const off = shard(0, null);
+    off.db.exec(`INSERT INTO "_ember_auth_member_users" ("id", "home", "row", "uver", "rep") VALUES ('${U}', ${H}, '{"name":"a"}', 5, '${JSON.stringify(current("a"))}')`);
+    off.refs.apply({ t: "userRow", u: U, uver: 5, row: { name: "a" }, rep: null } as never);
+    expect(off.all(`SELECT "rep" FROM "_ember_auth_member_users"`)).toEqual([{ rep: null }]);
+  });
+
+  it("a registration in flight: at an equal uver the current rep wins, the answer's or the re-send's (review A m3)", async () => {
+    // [rep of a userRow arriving during the flight, rep of the answer] → the registration's rep.
+    for (const [during, answer, want] of [
+      [current("new"), { name: "old" }, current("new")], // H answered before its restart, its backfill re-sent after
+      [{ name: "old" }, current("new"), current("new")], // an old userRow still queued, the answer after the restart
+    ] as const) {
+      const o = shard(0, REP);
+      o.refs = createRefs({ n: 4, self: 0, sql: sqlOf(o.db), tx: o.tx, now: () => 0, specs, rep: REP, stub: () => ({
+        refAdd: async () => {
+          await o.tx(() => o.refs.apply({ t: "userRow", u: U, uver: 3, row: { name: "n" }, rep: during } as never));
+          return { user: { name: "n" }, uver: 3, rep: answer };
+        },
+      }) });
+      await o.refs.register(U);
+      expect(o.all(`SELECT "rep" FROM "_ember_auth_ref_pending"`)).toEqual([{ rep: JSON.stringify(want) }]);
+    }
+  });
+});
+
+describe("the backfill's fingerprint (review A m5)", () => {
+  /** An app with organization replication, `user` and `member` app fields. */
+  const config = (user: Record<string, unknown>, member: Record<string, unknown>) =>
+    pluginsConfig({
+      user: { additionalFields: user },
+      plugins: [...(pluginsConfig().plugins ?? []).filter((p) => p.id !== "organization"), organization({ schema: { member: { additionalFields: member } }, async sendInvitationEmail() {} } as never)],
+      ember: { replicate: { organization: true } },
+    } as never);
+  const nick = { nickname: { type: "string", required: false } };
+  const note = { note: { type: "string", required: false } };
+  const spec = (user: Record<string, unknown>, member: Record<string, unknown>) => authReplicaSpec(config(user, member), { project: "acme" })!;
+
+  it("is the user's replica columns alone: a member field re-sends nothing, a user field does; a returned: false field is never one", () => {
+    const [base, withMember, withUser] = [spec(nick, {}), spec(nick, note), spec({ ...nick, extra: { type: "string", required: false } }, {})];
+    // The replica spec changed in both cases; `rep`'s fingerprint only when a user column did.
+    expect(withMember.version).not.toBe(base.version);
+    expect(repSpecOf(withMember)).toEqual(repSpecOf(base));
+    expect(repSpecOf(withUser).version).not.toBe(repSpecOf(base).version);
+    expect(repSpecOf(null)).toEqual({ columns: null, version: "off" });
+    const hidden = repSpecOf(spec({ ...nick, secretNote: { type: "string", required: false, returned: false } }, {}));
+    expect(hidden.columns).toContain("nickname");
+    expect(hidden.columns).not.toContain("secretNote");
+    expect(hidden.version).toBe(repSpecOf(base).version);
   });
 });
 

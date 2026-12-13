@@ -26,6 +26,8 @@ const SPECS: TableSpec[] = [
   { key: "member", name: "member", columns: [col("id"), col("userId"), col("organizationId")], indexes: [] },
   { key: "teamMember", name: "teamMember", columns: [col("id"), col("userId"), col("teamId")], indexes: [] },
 ];
+/** D-94's `rep` (#217 c5b2, review A m3): the replica spec's user columns, an app field (`role`) among them. */
+const REP = ["name", "email", "role"];
 const TABLES = [
   `CREATE TABLE "user" ("id" TEXT PRIMARY KEY, "name" TEXT NOT NULL, "email" TEXT NOT NULL, "image" TEXT, "emailVerified" INTEGER NOT NULL, "createdAt" INTEGER NOT NULL, "updatedAt" INTEGER NOT NULL, "role" TEXT)`,
   `CREATE TABLE "member" ("id" TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "organizationId" TEXT NOT NULL)`,
@@ -46,7 +48,7 @@ function shard(self: number, seed: Seed) {
       return { toArray: () => rows };
     },
   };
-  for (const s of [...TABLES, ...QUEUE_DDL, ...refsDDL(SPECS, self)]) db.exec(seed(s));
+  for (const s of [...TABLES, ...QUEUE_DDL, ...refsDDL(SPECS, self, REP)]) db.exec(seed(s));
   const tx = <R>(fn: () => R): R => {
     db.exec("BEGIN");
     try {
@@ -113,7 +115,7 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
     for (const s of [o, h]) s.sql.exec(`INSERT INTO "_ember_auth_refs" ("userId", "shard", "v", "live", "at") VALUES (?, ?, 5, 0, ?)`, u, O, born);
   }
   const host = (s: typeof o, self: number, stub: (k: number) => { refAdd(m: RefAddMsg): Promise<RefAddAnswer> }) =>
-    createRefs({ n: N, self, sql: s.sql, tx: s.tx, now: () => born, stub, specs: SPECS });
+    createRefs({ n: N, self, sql: s.sql, tx: s.tx, now: () => born, stub, specs: SPECS, rep: REP });
   const hRefs = host(h, H, () => {
     throw new Error("H calls no refAdd here");
   });
@@ -237,11 +239,15 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
       // #217 c5a2: every request cleared its registration in flight (at its answer, or by userDeleted).
       if (inflight.length) out.push(`registrations in flight left on O: ${inflight.length}`);
       // #217 c5a2: the copy converged on H's row and uver.
-      const c = o.peek(`SELECT "row", "uver" FROM "_ember_auth_member_users" WHERE "id" = ?`, u)[0];
+      const c = o.peek(`SELECT "row", "uver", "rep" FROM "_ember_auth_member_users" WHERE "id" = ?`, u)[0];
       if (!deleted && c) {
         const m = home.peek(`SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = ?`, u)[0];
         const row = home.peek(`SELECT "id", "name", "email", "image", "emailVerified", "createdAt", "updatedAt" FROM "user" WHERE "id" = ?`, u)[0];
         if (Number(c.uver) !== Number(m?.uver) || String(c.row) !== JSON.stringify(row)) out.push(`O's copy at uver ${String(c.uver)} (${String(c.row)}), H at ${String(m?.uver)} (${JSON.stringify(row)})`);
+        // D-94: and its `rep` on H's spec fields at that uver.
+        const want = home.peek(`SELECT "name", "email", "role" FROM "user" WHERE "id" = ?`, u)[0];
+        const got = typeof c.rep === "string" ? (JSON.parse(c.rep) as Record<string, unknown>) : null;
+        if (JSON.stringify(REP.map((k) => got?.[k])) !== JSON.stringify(REP.map((k) => want?.[k])) || Object.keys(got ?? {}).length !== REP.length) out.push(`O's copy's rep ${String(c.rep)}, H's fields ${JSON.stringify(want)}`);
       }
       if (deleted && rows.length) out.push(`rows of a deleted user on O: ${rows.join(", ")}`);
       if (deleted && copy) out.push("the copy of a deleted user on O");

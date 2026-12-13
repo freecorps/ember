@@ -141,7 +141,7 @@ import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type Cons
 import { testShardsOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { authReplicaSpec } from "./codegen.ts";
-import { createRefs, REF_TABLES, refsDDL, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
+import { createRefs, REF_TABLES, refsDDL, repSpecOf, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
 import { createMirror, mirrorDDL, type Mirror } from "./shards/mirror.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncShard, type ReplicaFamily, type SyncRead } from "./shards/app-sync.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
@@ -539,8 +539,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const ownerShard = (id: unknown): number => (layout ? shardOf(id, layout.n) : 0);
   // D-94 (#217 c5b2), at N > 1 only: the replica spec's user columns (`rep`) and its fingerprint (the backfill's trigger).
   const repSpec = layout && (config as { ember?: { replicate?: { organization?: unknown } } }).ember?.replicate?.organization ? authReplicaSpec(config, { project: settings.project }) : null;
-  const repUser = repSpec?.tables.find((t) => t.model === "user");
-  const rep = { columns: repUser ? Object.values(repUser.columns).map((c) => c.column) : null, version: repSpec?.version ?? "off" };
+  const rep = repSpecOf(repSpec);
   /** The shard of a server-side `api()` call (`apiShard`): 0 without shards. */
   const apiShardOf = (input: AuthApiInput): number => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
   /** The shard a request's API keys name (`apiKeyShardOf`, review A-1 on #374): the router answers a key's hash only there. */

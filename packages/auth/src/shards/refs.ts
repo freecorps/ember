@@ -274,6 +274,16 @@ function within<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([p, t]).finally(() => clearTimeout(timer));
 }
 
+/**
+ * D-94: what `rep` depends on in the replica spec: the user's columns (null without `user` replication) and their
+ * fingerprint, the backfill's trigger (a change to another model's fields re-sends nothing).
+ */
+export function repSpecOf(spec: { tables: ReadonlyArray<{ model: string; columns: Record<string, { column: string }> }> } | null): { columns: string[] | null; version: string } {
+  const user = spec?.tables.find((t) => t.model === "user");
+  const columns = user ? Object.values(user.columns).map((c) => c.column) : null;
+  return { columns, version: columns ? `user:${[...columns].sort().join(",")}` : "off" };
+}
+
 export type Refs = ReturnType<typeof createRefs>;
 
 export function createRefs(h: RefsHost) {
@@ -295,6 +305,11 @@ export function createRefs(h: RefsHost) {
       userId, home, row, uver, at, rep,
     );
   const repText = (r: unknown): string | null => (typeof r === "object" && r !== null ? JSON.stringify(r) : null);
+  // D-94: a `rep` is current when it holds exactly this spec's user columns (its fingerprint, `repSpecOf`), or is
+  // null with replication off: a stale one (an older spec, or none yet) is told apart, never guessed.
+  const repKeys = repCols ? [...repCols].sort().join("\u0000") : null;
+  const fresh = (r: unknown): boolean =>
+    typeof r === "string" ? repKeys !== null && Object.keys(JSON.parse(r) as object).sort().join("\u0000") === repKeys : repKeys === null;
   const meta = (k: string): string | undefined => sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, k).toArray()[0]?.value as string | undefined;
   const setMeta = (k: string, v: string) => sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, k, v);
   /** The backfill's cursor: the last (user, shard) done and when its batch ran; none once done. */
@@ -390,8 +405,12 @@ export function createRefs(h: RefsHost) {
           clearInflight(userId, v);
           if (tombstoned(userId)) return "gone";
           if (sql.exec(`SELECT 1 FROM "${REFS}" WHERE "userId" = ? AND "shard" = ? AND "live" = 0 AND "v" > ?`, userId, self, v).toArray().length) return "dropped";
-          const newer = kept?.row !== null && kept?.row !== undefined && Number(kept.uver) > a.uver;
-          pending(userId, home, newer ? String(kept.row) : JSON.stringify(a.user), newer ? Number(kept.uver) : a.uver, now, newer ? ((kept.rep as string | null) ?? null) : repText(a.rep));
+          const held = kept?.row !== null && kept?.row !== undefined;
+          const newer = held && Number(kept.uver) > a.uver;
+          // At an equal `uver` the current `rep` wins (a backfill's re-send against an answer from before a restart).
+          const keptRep = held ? ((kept.rep as string | null) ?? null) : null;
+          const takeKept = newer || (held && Number(kept.uver) === a.uver && (fresh(keptRep) || !fresh(repText(a.rep))));
+          pending(userId, home, newer ? String(kept.row) : JSON.stringify(a.user), newer ? Number(kept.uver) : a.uver, now, takeKept ? keptRep : repText(a.rep));
           return "kept";
         });
         if (outcome === "gone") throw userGone();
@@ -416,10 +435,20 @@ export function createRefs(h: RefsHost) {
       }
       return out;
     },
-    /** D-94: the replica fields of a user this shard references (`rep`, physical columns), or null (none, or off). */
-    replicaUser(userId: string): Record<string, unknown> | null {
-      const r = sql.exec(`SELECT "rep" FROM "${COPY}" WHERE "id" = ?`, userId).toArray()[0]?.rep;
-      return typeof r === "string" ? (JSON.parse(r) as Record<string, unknown>) : null;
+    /**
+     * D-94: the replica fields of a user this shard references (physical columns), null (none, or off), or `stale`: the
+     * copy's `rep` is not this spec's yet (its home's backfill brings it). A user homed here is read from its own row
+     * (D-95's fallback, whatever the copy holds).
+     */
+    replicaUser(userId: string): Record<string, unknown> | null | "stale" {
+      if (!repCols) return null;
+      if (shardOf(userId, n) === self) {
+        const r = repRow(userId);
+        return r === null ? null : (JSON.parse(r) as Record<string, unknown>);
+      }
+      const c = sql.exec(`SELECT "rep" FROM "${COPY}" WHERE "id" = ?`, userId).toArray()[0];
+      if (!c) return null;
+      return fresh(c.rep) ? (JSON.parse(String(c.rep)) as Record<string, unknown>) : "stale";
     },
     /** The shards that may hold rows naming `userId`, homed here: its live entries (registered before any commit). */
     referencing(userId: string): number[] {
@@ -433,19 +462,22 @@ export function createRefs(h: RefsHost) {
         // A row its home's delete stripped (`_d`): its `userDeleted` follows on this pair.
         if (typeof msg.row !== "object" || msg.row === null || tombstoned(u)) return true;
         const row = JSON.stringify(msg.row);
-        // D-94: `rep` with the row (none: replication off); a re-send at the same `uver` (the backfill) changes `rep` only.
+        // D-94: `rep` with the row (none: replication off); a re-send at the same `uver` (the backfill) changes `rep` only,
+        // and only to a current one (`fresh`).
         const rep = repText(msg.rep);
+        const tie = fresh(rep) ? 1 : 0;
         const now = h.now();
         // §6.3 step 4: only while this shard references U (a copy, a registration under 60 s, one in flight), newer by `uver`.
         if (sql.exec(`SELECT 1 FROM "${COPY}" WHERE "id" = ?`, u).toArray().length) {
-          sql.exec(`UPDATE "${COPY}" SET "rep" = ? WHERE "id" = ? AND "uver" <= ? AND "rep" IS NOT ?`, rep, u, uver, rep);
+          sql.exec(`UPDATE "${COPY}" SET "rep" = ? WHERE "id" = ? AND ("uver" < ? OR ("uver" = ? AND ? = 1)) AND "rep" IS NOT ?`, rep, u, uver, uver, tie, rep);
           sql.exec(`UPDATE "${COPY}" SET "row" = ?, "uver" = ? WHERE "id" = ? AND "uver" < ?`, row, uver, u, uver);
           return true;
         }
         const registered = sql.exec(`SELECT 1 FROM "${PENDING}" WHERE "userId" = ? AND "at" >= ?`, u, now - REGISTRATION_MS).toArray().length > 0;
         const inflight = sql.exec(`SELECT 1 FROM "${INFLIGHT}" WHERE "userId" = ?`, u).toArray().length > 0;
         if (registered || inflight) {
-          sql.exec(`UPDATE "${PENDING}" SET "rep" = ? WHERE "userId" = ? AND "uver" <= ?`, rep, u, uver);
+          sql.exec(`UPDATE "${PENDING}" SET "rep" = ? WHERE "userId" = ? AND ("uver" < ? OR ("uver" = ? AND ? = 1))`, rep, u, uver, uver, tie);
+          sql.exec(`UPDATE "${INFLIGHT}" SET "rep" = ? WHERE "userId" = ? AND "uver" = ? AND ? = 1`, rep, u, uver, tie);
           sql.exec(`UPDATE "${PENDING}" SET "row" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ?`, row, uver, u, uver);
           sql.exec(`UPDATE "${INFLIGHT}" SET "row" = ?, "rep" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ?`, row, rep, uver, u, uver);
           return true;
@@ -519,7 +551,8 @@ export function createRefs(h: RefsHost) {
      */
     backfill(now: number): void {
       const c = cursor();
-      if (!c || now < c.at + REP_PACE_MS || !user) return;
+      if (!c || now < c.at + REP_PACE_MS) return;
+      if (!user) return void sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = ?`, REP_CURSOR);
       const refs = sql
         .exec(`SELECT "userId", "shard" FROM "${REFS}" WHERE "live" = 1 AND ("userId" > ? OR ("userId" = ? AND "shard" > ?)) ORDER BY "userId", "shard" LIMIT ?`, c.u, c.u, c.s, REP_BATCH)
         .toArray();

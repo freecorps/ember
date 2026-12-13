@@ -43,8 +43,13 @@ export type ReplicaChange = { target: string; table: string; id: string | number
 export interface ReplicationOptions {
   /** Name of the source (the targets' high-water mark key): `"auth"`. */
   source: string;
-  /** Every row `target` should hold now, read synchronously from the source's own SQLite (a resync). */
-  snapshot(sql: SqlStorage, target: string): ReplicaSnapshotRow[];
+  /**
+   * Every row `target` should hold now, read synchronously from the source's own SQLite (a resync); or `{ wait }`:
+   * not yet (the target keeps its rows and its pending changes, and is asked again `snapshotWaitMs` later, never parked).
+   */
+  snapshot(sql: SqlStorage, target: string): ReplicaSnapshotRow[] | { wait: string };
+  /** How long a snapshot that answered `{ wait }` waits before it is asked again. Default 1 s. */
+  snapshotWaitMs?: number;
   /** Attempts before a batch (or a resync) is parked. Default 10. */
   maxAttempts?: number;
   backoffBaseMs?: number;
@@ -216,6 +221,10 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
     // Read and cut in one synchronous step: no source write can land between the rows and `cut`.
     const cut = currentSeq(sql);
     const rows = opts.snapshot(sql, t.target);
+    if (!Array.isArray(rows)) {
+      sql.exec(`UPDATE ${REPLICATION_TARGETS} SET next_at = ?, last_error = ? WHERE target = ?`, Date.now() + (opts.snapshotWaitMs ?? 1_000), rows.wait, t.target);
+      return false;
+    }
     const id = crypto.randomUUID();
     for (let i = 0; i === 0 || i < rows.length; i += pageSize) {
       const page = rows.slice(i, i + pageSize);
@@ -230,12 +239,13 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
       );
     });
     out.snapshots++;
+    return true;
   };
 
   const serve = async (t: { target: string; last_seq: number; snapshot: number; attempts: number }) => {
     if (t.snapshot) {
       try {
-        await snapshot(t);
+        if (!(await snapshot(t))) return;
       } catch (e) {
         fail(t, e instanceof Error ? e.message : String(e), []);
         return;

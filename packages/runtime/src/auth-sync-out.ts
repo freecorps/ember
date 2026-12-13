@@ -20,8 +20,8 @@ export interface AppSyncShard {
   n: number;
   /** The Auth shard an id is homed on: an org's replicas come from there alone (#217 c5b2, D-95). */
   homeOf(id: string): number;
-  /** D-94: a user's replica fields from the shard's member-user copy (physical columns), or null. */
-  replicaUser(userId: string): Record<string, unknown> | null;
+  /** D-94: a user's replica fields (physical columns), null, or `stale` while its copy waits for the current spec's. */
+  replicaUser(userId: string): Record<string, unknown> | null | "stale";
   read(userId: string): AppSyncRead;
 }
 
