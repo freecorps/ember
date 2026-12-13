@@ -219,7 +219,7 @@ export interface Cluster {
   /** Holds a call before its delivery until the promise it returns settles (an interleaving, no timing). */
   hold: (c: Call) => Promise<void> | undefined;
   /** A test's deadline for the shards' bounded waits (a flush, D-96's lock): a promise; none, their 2 s. */
-  deadline?: (of: "flush" | "lock") => Promise<unknown> | undefined;
+  deadline?: (of: "flush" | "lock" | "replicas") => Promise<unknown> | undefined;
   /** Holds a call's answer after it ran at its target, before its sender gets it, until the promise settles (#217 c5a2). */
   after: (c: Call) => Promise<void> | undefined;
   /** Every call the transport saw, with its outcome. */
@@ -286,6 +286,11 @@ export async function cluster(
     noFlush?: boolean;
     /** A seeded bug (#217 c5b1, m-B2): a membership write served for another shard does not flush the pair to it. */
     noServedFlush?: boolean;
+    /**
+     * D-94 (#217 c5b2): the replica spec's user columns and fingerprint, as `worker.ts` derives them; read at every
+     * build, so a test changes them before a `restart` (which then re-runs the refs' DDL and records the version).
+     */
+    rep?: { columns: readonly string[] | null; version: string };
   } = {},
 ): Promise<Cluster> {
   const cfg = o.config ?? pluginsConfig();
@@ -573,14 +578,20 @@ export async function cluster(
       ...(o.noFlush ? {} : { flushTargets: (own: ReadonlyArray<readonly [number, number]>) => (shard.flushes++, mirror!.flushTargets(own)) }),
       flushDeadline: () => c.deadline?.("flush"),
     });
-    refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs });
+    refs = createRefs({ n, self, sql: store.sql, tx: store.tx, now: () => c.now(self), stub: (to) => stub(self, to), specs, rep: o.rep?.columns ?? null });
     mirror = createMirror({ sql: store.sql, options });
     if (!prior) {
       migrate(store.sql, options, o.withReferences === false ? { withReferences: false } : { shards: true });
       store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
-      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self), ...(o.noMirror ? [] : mirrorDDL(options, self))].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
+      for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self, o.rep?.columns ?? null), ...(o.noMirror ? [] : mirrorDDL(options, self))].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
       // With a profile-sync hook: the user journal's triggers, as the Auth DO's boot installs them.
       if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
+    }
+    if (o.rep) {
+      // As the Auth DO's boot: the refs' triggers for the current columns, then the version (D-94's backfill), armed.
+      if (prior) await store.tx(() => { for (const stmt of refsDDL(specs, self, o.rep!.columns)) store.sql.exec(stmt); });
+      await store.tx(() => refs!.repVersion(o.rep!.version));
+      shard.alarmAt = c.now(self);
     }
     if (!c.keys.length) c.keys = keySpecsOf(specs);
     // RC17: the send callbacks wrapped before `betterAuth()` reads the options, as the Auth DO does (`worker.ts`).

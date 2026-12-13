@@ -36,8 +36,11 @@ export interface TestShards {
    * moves a snapshot's age past A itself instead of sleeping. Production's is `Date.now`.
    */
   refreshNow?: () => number;
-  /** Test knob (N > 1): a promise that ends a membership flush (§6.4) or a wait for D-96's lock; absent: their 2 s. */
-  deadline?: (of: "flush" | "lock") => Promise<unknown> | undefined;
+  /**
+   * Test knob (N > 1): a promise that ends a membership flush (§6.4), a wait for D-96's lock, or one Auth shard's call in
+   * the admin replicas fan-out (D-95); absent: their 2 s.
+   */
+  deadline?: (of: "flush" | "lock" | "replicas") => Promise<unknown> | undefined;
 }
 
 export type RpcObserver = (shard: number, method: string) => void;
@@ -57,7 +60,7 @@ export interface ShardLayout {
   locationHint?: string;
   observeTransactions?: TransactionObserver;
   observeRpc?: RpcObserver;
-  deadline?: (of: "flush" | "lock") => Promise<unknown> | undefined;
+  deadline?: (of: "flush" | "lock" | "replicas") => Promise<unknown> | undefined;
 }
 
 /** The Worker refresh paths' test knobs (`RefreshPathOptions`' `waits` and `now`). */

@@ -393,9 +393,12 @@ export function replicaJournalDropDDL(): string[] {
  *
  * - a row moved to another organization (an update of `organizationId`) journals a delete for the old one;
  * - a team member's organization is its team's; a team deleted with its members (cascade) journals their deletes
- *   *before* the delete (`team_bdel`), since the cascaded rows can no longer find their team.
+ *   *before* the delete (`team_bdel`), since the cascaded rows can no longer find their team;
+ * - `copy` (N Auth shards, #217 c5b2, §6.5): the member-user copy table. A user's replica row then comes from the copy
+ *   on the org's home, never from the user table: the copy's `rep` (D-94: exactly the spec's user fields) changing
+ *   journals the user, and the user table journals nothing (its home is not where its orgs' replicas come from).
  */
-export function replicaJournalDDL(options: BetterAuthOptions): string[] {
+export function replicaJournalDDL(options: BetterAuthOptions, copy: string | null = null): string[] {
   const specs = new Map(tableSpecs(options).map((t) => [t.key, t]));
   const org = specs.get("organization");
   const member = specs.get("member");
@@ -453,7 +456,11 @@ export function replicaJournalDDL(options: BetterAuthOptions): string[] {
     ]);
   }
   const user = specs.get("user");
-  if (user) {
+  if (user && copy) {
+    // At N > 1 (#217 c5b2, §6.5, RB17) an org's replicas have one source, O: the user rows come from O's member-user copy
+    // (its `rep`, D-94), never from the user's home. A delete needs no row: the member rows' deletes remove it there.
+    out.push(`CREATE TRIGGER ${replicaTrigger("user", "upd")} AFTER UPDATE OF "rep" ON "${copy}" WHEN NEW."rep" IS NOT OLD."rep" BEGIN ${values("user", "NEW", "upsert", "NULL", `NEW.${q("id")}`)}; END`);
+  } else if (user) {
     // A new user has no membership yet (its first one sends it); updates and deletes fan out to its organizations.
     trigger("user", "upd", user, [values("user", "NEW", "upsert", "NULL", `NEW.${q("id")}`)]);
     trigger("user", "del", user, [values("user", "OLD", "delete", "NULL", `OLD.${q("id")}`)]);

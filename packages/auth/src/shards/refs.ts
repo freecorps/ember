@@ -64,6 +64,11 @@ export const REF_TOMBSTONE_MS = 600_000;
 export const META_TOMBSTONE_MS = 30 * 86_400_000;
 /** §4.2: a remote call's deadline. */
 const DEADLINE_MS = 2000;
+/** D-94's backfill (#217 c5b2): references per alarm batch, and the pause between batches. */
+const REP_BATCH = 200;
+const REP_PACE_MS = 100;
+const REP_VERSION = "rep_version";
+const REP_CURSOR = "rep_backfill";
 /** The prefix of the commit triggers' refusals (`refusalOf`). */
 const REFUSAL = "AuthRefs";
 /**
@@ -83,12 +88,13 @@ export const REFS_TABLES_DDL = [
   // H: a user's queued `userRow`s, for the delete's strip (`_d`): O(rows of U), not a scan of the queue (review A on #392).
   `CREATE INDEX IF NOT EXISTS "${REFS}_queued_rows" ON "${QUEUE_TABLE}" (json_extract("msg", '$.u')) WHERE json_extract("msg", '$.t') = 'userRow'`,
   // O: the member-user copy (§6.3): the user row as its home stored it (JSON), the home, and the row's `uver`.
-  `CREATE TABLE IF NOT EXISTS "${COPY}" ("id" TEXT PRIMARY KEY, "home" INTEGER NOT NULL, "row" TEXT NOT NULL, "uver" INTEGER NOT NULL) WITHOUT ROWID`,
+  // `rep` (D-94, #217 c5b2): with `user` replication on, the replica spec's user fields (physical columns), else NULL.
+  `CREATE TABLE IF NOT EXISTS "${COPY}" ("id" TEXT PRIMARY KEY, "home" INTEGER NOT NULL, "row" TEXT NOT NULL, "uver" INTEGER NOT NULL, "rep" TEXT) WITHOUT ROWID`,
   // O: the registrations of the requests in progress, with the home's answer (or a newer row), until 60 s after them.
-  `CREATE TABLE IF NOT EXISTS "${PENDING}" ("userId" TEXT PRIMARY KEY, "home" INTEGER NOT NULL, "row" TEXT NOT NULL, "uver" INTEGER NOT NULL, "at" INTEGER NOT NULL) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS "${PENDING}" ("userId" TEXT PRIMARY KEY, "home" INTEGER NOT NULL, "row" TEXT NOT NULL, "uver" INTEGER NOT NULL, "at" INTEGER NOT NULL, "rep" TEXT) WITHOUT ROWID`,
   // O: the registrations sent and not answered yet (by their `v`), with the newest row the feed brought meanwhile
   // (none yet: NULL). Cleared at the answer, by `userDeleted`, or after 60 s (a request that never got one).
-  `CREATE TABLE IF NOT EXISTS "${INFLIGHT}" ("userId" TEXT NOT NULL, "v" INTEGER NOT NULL, "row" TEXT, "uver" INTEGER NOT NULL, "at" INTEGER NOT NULL, PRIMARY KEY ("userId", "v")) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS "${INFLIGHT}" ("userId" TEXT NOT NULL, "v" INTEGER NOT NULL, "row" TEXT, "uver" INTEGER NOT NULL, "at" INTEGER NOT NULL, "rep" TEXT, PRIMARY KEY ("userId", "v")) WITHOUT ROWID`,
   // H: per user, its version and the delete tombstone (D-c18). `deletedAt` is stamped from the Auth DO's clock by the
   // delete's own path (`stampDeleted`), or by the next prune when a delete took another path (NULL until then).
   `CREATE TABLE IF NOT EXISTS "${META}" ("userId" TEXT PRIMARY KEY, "uver" INTEGER NOT NULL, "deleted" INTEGER NOT NULL, "deletedAt" INTEGER) WITHOUT ROWID`,
@@ -103,6 +109,13 @@ export const REFS_TABLES_DDL = [
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 const ident = (s: string) => s.replace(/[^A-Za-z0-9]/g, "_");
 const columnOf = (t: TableSpec, field: string) => t.columns.find((c) => c.field === field)?.name;
+/** D-94: `rep`'s JSON, the user row's `cols` (the replica spec's user fields) as stored, in chunks of 63 pairs. */
+function repSql(cols: readonly string[], alias: string): string {
+  const pairs = cols.map((c) => `'${c.replaceAll("'", "''")}', ${alias}.${q(c)}`);
+  const chunks: string[] = [];
+  for (let i = 0; i < pairs.length; i += 63) chunks.push(`json_object(${pairs.slice(i, i + 63).join(", ")})`);
+  return chunks.length ? chunks.reduce((a, b) => `json_patch(${a}, ${b})`) : "json_object()";
+}
 
 /** The tables of §6.2 present in this schema, with their user column (physical names). */
 export function refTablesOf(specs: readonly TableSpec[]): Array<{ key: string; table: string; col: string }> {
@@ -122,7 +135,7 @@ export function refTablesOf(specs: readonly TableSpec[]): Array<{ key: string; t
  *   local copy (`_u`); the `userDeleted` fan-out with the local tombstone and the meta tombstone (`_d`), which also
  *   strips the user's fields from every `userRow` still queued (the delete reaches those shards right behind them).
  */
-export function refsDDL(specs: readonly TableSpec[], self: number): string[] {
+export function refsDDL(specs: readonly TableSpec[], self: number, rep: readonly string[] | null = null): string[] {
   const out = [...REFS_TABLES_DDL, ...USER_SEV_DDL];
   const user = specs.find((t) => t.key === "user");
   const uid = user && columnOf(user, "id");
@@ -147,7 +160,7 @@ export function refsDDL(specs: readonly TableSpec[], self: number): string[] {
     // (another request's row) takes the registration's row only when it is newer by `uver` (#217 c5a2).
     trigger(
       `${name}_c`,
-      `AFTER INSERT ON ${t} WHEN NEW.${c} IS NOT NULL BEGIN INSERT INTO "${COPY}" ("id", "home", "row", "uver") SELECT "userId", "home", "row", "uver" FROM "${PENDING}" WHERE "userId" = NEW.${c} ON CONFLICT ("id") DO UPDATE SET "row" = excluded."row", "uver" = excluded."uver" WHERE excluded."uver" > "${COPY}"."uver"; DELETE FROM "${PENDING}" WHERE "userId" = NEW.${c}; END`,
+      `AFTER INSERT ON ${t} WHEN NEW.${c} IS NOT NULL BEGIN INSERT INTO "${COPY}" ("id", "home", "row", "uver", "rep") SELECT "userId", "home", "row", "uver", "rep" FROM "${PENDING}" WHERE "userId" = NEW.${c} ON CONFLICT ("id") DO UPDATE SET "row" = excluded."row", "uver" = excluded."uver", "rep" = excluded."rep" WHERE excluded."uver" > "${COPY}"."uver"; DELETE FROM "${PENDING}" WHERE "userId" = NEW.${c}; END`,
     );
     trigger(`${name}_u`, `BEFORE UPDATE OF ${c} ON ${t} WHEN NEW.${c} IS NOT OLD.${c} BEGIN SELECT RAISE(ABORT, '${REFUSAL}: changed'); END`);
     trigger(
@@ -169,6 +182,10 @@ export function refsDDL(specs: readonly TableSpec[], self: number): string[] {
   // §6.3: the copy's columns only (c5a1-6), as the `refAdd` answer reads them.
   const fields = COPY_FIELDS.map((f) => columnOf(user, f)).filter((x): x is string => x !== undefined);
   const row = `json_object(${fields.map((f) => `'${f.replaceAll("'", "''")}', NEW.${q(f)}`).join(", ")})`;
+  // D-94: the replica spec's user fields travel with the row only while `user` replication is on.
+  const repOf = rep ? repSql(rep, "NEW") : null;
+  const sent = repOf ? `, 'rep', json(${repOf})` : "";
+  const kept = repOf ? `, "rep" = ${repOf}` : "";
   const uver = `(SELECT "uver" FROM "${META}" WHERE "userId" = NEW.${q(uid)})`;
   const bump = (r: string, deleted: 0 | 1) =>
     `INSERT INTO "${META}" ("userId", "uver", "deleted", "deletedAt") VALUES (${id(r)}, 1, ${deleted}, NULL) ON CONFLICT ("userId") DO UPDATE SET "uver" = "uver" + 1, "deleted" = ${deleted}, "deletedAt" = NULL; `;
@@ -178,11 +195,11 @@ export function refsDDL(specs: readonly TableSpec[], self: number): string[] {
   trigger(
     "_ember_auth_refs_user_u",
     `AFTER UPDATE ON ${q(user.name)} BEGIN ${bump("NEW", 0)}` +
-      `INSERT INTO "${QUEUE_TABLE}" ("target", "msg", "at") SELECT "shard", json_object('t', 'userRow', 'u', NEW.${q(uid)}, 'uver', ${uver}, 'row', ${row}), ${SQL_NOW_MS} FROM "${REFS}" WHERE "userId" = NEW.${q(uid)} AND "live" = 1 AND "shard" <> ${self}; ` +
+      `INSERT INTO "${QUEUE_TABLE}" ("target", "msg", "at") SELECT "shard", json_object('t', 'userRow', 'u', NEW.${q(uid)}, 'uver', ${uver}, 'row', ${row}${sent}), ${SQL_NOW_MS} FROM "${REFS}" WHERE "userId" = NEW.${q(uid)} AND "live" = 1 AND "shard" <> ${self}; ` +
       // A user homed here and referenced here: its copy (or registration) follows in the same transaction, newer only,
       // the rule `apply(userRow)` and the registration follow (Mira r4898984234; the bump above makes it newer today).
-      `UPDATE "${COPY}" SET "row" = ${row}, "uver" = ${uver} WHERE "id" = NEW.${q(uid)} AND "uver" < ${uver}; ` +
-      `UPDATE "${PENDING}" SET "row" = ${row}, "uver" = ${uver} WHERE "userId" = NEW.${q(uid)} AND "uver" < ${uver}; END`,
+      `UPDATE "${COPY}" SET "row" = ${row}${kept}, "uver" = ${uver} WHERE "id" = NEW.${q(uid)} AND "uver" < ${uver}; ` +
+      `UPDATE "${PENDING}" SET "row" = ${row}${kept}, "uver" = ${uver} WHERE "userId" = NEW.${q(uid)} AND "uver" < ${uver}; END`,
   );
   trigger(
     "_ember_auth_refs_user_d",
@@ -212,7 +229,7 @@ export interface RefAddMsg {
  * O than this `v` (O's own removal overtook a registration still in flight), so nothing was recorded and O registers
  * again with a fresh `v`, which is newer than any `refDel` it has sent.
  */
-export type RefAddAnswer = { user: Record<string, unknown>; uver: number } | { deleted: true } | { stale: true };
+export type RefAddAnswer = { user: Record<string, unknown>; uver: number; rep?: Record<string, unknown> } | { deleted: true } | { stale: true };
 
 /** The RPC one Auth shard serves to the others for this module (§12: counted per operation, like every Auth RPC). */
 export interface RefsRpc {
@@ -229,6 +246,8 @@ export interface RefsHost {
   now(): number;
   stub(shard: number): RefsRpc;
   specs: readonly TableSpec[];
+  /** D-94 (#217 c5b2): the replica spec's user columns while `user` replication is on; null (or absent) when off. */
+  rep?: readonly string[] | null;
 }
 
 /** The answer to a row naming a user who is gone: Better Auth's own code for a missing user. */
@@ -264,13 +283,24 @@ export function createRefs(h: RefsHost) {
   // §6.3: the columns Better Auth's reads of the copy use, nothing else (no role, ban, or app field leaves H, F5).
   const copyColumns = user ? COPY_FIELDS.map((f) => columnOf(user, f)).filter((c): c is string => c !== undefined) : [];
   const userRow = (id: string) => (user ? sql.exec(`SELECT ${copyColumns.map(q).join(", ")} FROM ${q(user.name)} WHERE ${q(uid)} = ?`, id).toArray()[0] : undefined);
+  const repCols = h.rep ?? null;
+  const repRow = (id: string): string | null => (user && repCols ? String(sql.exec(`SELECT ${repSql(repCols, "u")} AS "rep" FROM ${q(user.name)} u WHERE u.${q(uid)} = ?`, id).toArray()[0]?.rep ?? "") || null : null);
   const tombstone = (userId: string, at: number) => sql.exec(`INSERT OR REPLACE INTO "${TOMBS}" ("userId", "at") VALUES (?, ?)`, userId, at);
   // A registration renews the window; its row replaces the one there only when newer (two registrations' answers race).
-  const pending = (userId: string, home: number, row: string, uver: number, at: number) =>
+  const pending = (userId: string, home: number, row: string, uver: number, at: number, rep: string | null) =>
     sql.exec(
-      `INSERT INTO "${PENDING}" ("userId", "home", "row", "uver", "at") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("userId") DO UPDATE SET "home" = excluded."home", "at" = excluded."at", "row" = CASE WHEN excluded."uver" > "${PENDING}"."uver" THEN excluded."row" ELSE "${PENDING}"."row" END, "uver" = MAX(excluded."uver", "${PENDING}"."uver")`,
-      userId, home, row, uver, at,
+      `INSERT INTO "${PENDING}" ("userId", "home", "row", "uver", "at", "rep") VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT ("userId") DO UPDATE SET "home" = excluded."home", "at" = excluded."at", "row" = CASE WHEN excluded."uver" > "${PENDING}"."uver" THEN excluded."row" ELSE "${PENDING}"."row" END, "rep" = CASE WHEN excluded."uver" >= "${PENDING}"."uver" THEN excluded."rep" ELSE "${PENDING}"."rep" END, "uver" = MAX(excluded."uver", "${PENDING}"."uver")`,
+      userId, home, row, uver, at, rep,
     );
+  const repText = (r: unknown): string | null => (typeof r === "object" && r !== null ? JSON.stringify(r) : null);
+  const meta = (k: string): string | undefined => sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, k).toArray()[0]?.value as string | undefined;
+  const setMeta = (k: string, v: string) => sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, k, v);
+  /** The backfill's cursor: the last (user, shard) done and when its batch ran; none once done. */
+  const cursor = (): { u: string; s: number; at: number } | null => {
+    const c = meta(REP_CURSOR);
+    return c === undefined ? null : (JSON.parse(c) as { u: string; s: number; at: number });
+  };
+  const userJson = (cols: readonly string[]) => `json_object(${cols.map((c) => `'${c.replaceAll("'", "''")}', u.${q(c)}`).join(", ")})`;
   const clearInflight = (userId: string, v: number) => sql.exec(`DELETE FROM "${INFLIGHT}" WHERE "userId" = ? AND "v" = ?`, userId, v);
   const tombstoned = (userId: string) => sql.exec(`SELECT 1 AS "gone" FROM "${TOMBS}" WHERE "userId" = ?`, userId).toArray().length > 0;
   /** O's own row in its refs, dead with this `v` (the mark `register()` checks answers against, F1). */
@@ -289,7 +319,8 @@ export function createRefs(h: RefsHost) {
     );
     // A late `refAdd` never undoes a newer `refDel` (§6.2), and is never answered as if it registered (c5a1-2).
     const live = sql.exec(`SELECT "live" FROM "${REFS}" WHERE "userId" = ? AND "shard" = ?`, m.userId, m.o).toArray()[0]?.live;
-    return Number(live) === 1 ? { user: row, uver: Number(meta?.uver ?? 0) } : { stale: true };
+    const rep = repRow(m.userId);
+    return Number(live) === 1 ? { user: row, uver: Number(meta?.uver ?? 0), ...(rep ? { rep: JSON.parse(rep) as Record<string, unknown> } : {}) } : { stale: true };
   }
 
   /**
@@ -302,7 +333,7 @@ export function createRefs(h: RefsHost) {
     if ("deleted" in a) throw userGone();
     // A fresh `v` is newer than every `refDel` this shard wrote: never stale here.
     if (!("user" in a)) throw new Error("auth: a local refAdd was answered stale");
-    pending(userId, self, JSON.stringify(a.user), a.uver, now);
+    pending(userId, self, JSON.stringify(a.user), a.uver, now, repText(a.rep));
   }
 
   return {
@@ -353,12 +384,12 @@ export function createRefs(h: RefsHost) {
         // `userDeleted` applied since the answer leaves no registration holding the user's fields (review B n1), and it
         // cleared this one's row in flight. The registration takes the newer of the answer and the row kept in flight.
         const outcome = await h.tx(() => {
-          const kept = sql.exec(`SELECT "row", "uver" FROM "${INFLIGHT}" WHERE "userId" = ? AND "v" = ?`, userId, v).toArray()[0];
+          const kept = sql.exec(`SELECT "row", "uver", "rep" FROM "${INFLIGHT}" WHERE "userId" = ? AND "v" = ?`, userId, v).toArray()[0];
           clearInflight(userId, v);
           if (tombstoned(userId)) return "gone";
           if (sql.exec(`SELECT 1 FROM "${REFS}" WHERE "userId" = ? AND "shard" = ? AND "live" = 0 AND "v" > ?`, userId, self, v).toArray().length) return "dropped";
           const newer = kept?.row !== null && kept?.row !== undefined && Number(kept.uver) > a.uver;
-          pending(userId, home, newer ? String(kept.row) : JSON.stringify(a.user), newer ? Number(kept.uver) : a.uver, now);
+          pending(userId, home, newer ? String(kept.row) : JSON.stringify(a.user), newer ? Number(kept.uver) : a.uver, now, newer ? ((kept.rep as string | null) ?? null) : repText(a.rep));
           return "kept";
         });
         if (outcome === "gone") throw userGone();
@@ -383,6 +414,11 @@ export function createRefs(h: RefsHost) {
       }
       return out;
     },
+    /** D-94: the replica fields of a user this shard references (`rep`, physical columns), or null (none, or off). */
+    replicaUser(userId: string): Record<string, unknown> | null {
+      const r = sql.exec(`SELECT "rep" FROM "${COPY}" WHERE "id" = ?`, userId).toArray()[0]?.rep;
+      return typeof r === "string" ? (JSON.parse(r) as Record<string, unknown>) : null;
+    },
     /** The shards that may hold rows naming `userId`, homed here: its live entries (registered before any commit). */
     referencing(userId: string): number[] {
       return sql.exec(`SELECT "shard" FROM "${REFS}" WHERE "userId" = ? AND "live" = 1`, userId).toArray().map((r) => Number(r.shard));
@@ -395,17 +431,21 @@ export function createRefs(h: RefsHost) {
         // A row its home's delete stripped (`_d`): its `userDeleted` follows on this pair.
         if (typeof msg.row !== "object" || msg.row === null || tombstoned(u)) return true;
         const row = JSON.stringify(msg.row);
+        // D-94: `rep` with the row (none: replication off); a re-send at the same `uver` (the backfill) changes `rep` only.
+        const rep = repText(msg.rep);
         const now = h.now();
         // §6.3 step 4: only while this shard references U (a copy, a registration under 60 s, one in flight), newer by `uver`.
         if (sql.exec(`SELECT 1 FROM "${COPY}" WHERE "id" = ?`, u).toArray().length) {
+          sql.exec(`UPDATE "${COPY}" SET "rep" = ? WHERE "id" = ? AND "uver" <= ? AND "rep" IS NOT ?`, rep, u, uver, rep);
           sql.exec(`UPDATE "${COPY}" SET "row" = ?, "uver" = ? WHERE "id" = ? AND "uver" < ?`, row, uver, u, uver);
           return true;
         }
         const registered = sql.exec(`SELECT 1 FROM "${PENDING}" WHERE "userId" = ? AND "at" >= ?`, u, now - REGISTRATION_MS).toArray().length > 0;
         const inflight = sql.exec(`SELECT 1 FROM "${INFLIGHT}" WHERE "userId" = ?`, u).toArray().length > 0;
         if (registered || inflight) {
+          sql.exec(`UPDATE "${PENDING}" SET "rep" = ? WHERE "userId" = ? AND "uver" <= ?`, rep, u, uver);
           sql.exec(`UPDATE "${PENDING}" SET "row" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ?`, row, uver, u, uver);
-          sql.exec(`UPDATE "${INFLIGHT}" SET "row" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ?`, row, uver, u, uver);
+          sql.exec(`UPDATE "${INFLIGHT}" SET "row" = ?, "rep" = ?, "uver" = ? WHERE "userId" = ? AND "uver" < ?`, row, rep, uver, u, uver);
           return true;
         }
         // Not referenced here (a registration that never committed, c5a1-4): `refDel` with a fresh `v`, newer than any
@@ -445,7 +485,8 @@ export function createRefs(h: RefsHost) {
     },
     /**
      * The retention (the alarm's): tombstones after 10 minutes, registrations after their 60 s (sent or answered), the
-     * meta tombstones after 30 days (one a delete left unstamped is stamped now: kept 30 days from here).
+     * meta tombstones after 30 days (one a delete left unstamped is stamped now: kept 30 days from here); and a batch of
+     * D-94's backfill when one is due.
      */
     prune(now: number): void {
       sql.exec(`DELETE FROM "${TOMBS}" WHERE "at" < ?`, now - USER_TOMBSTONE_MS);
@@ -456,6 +497,46 @@ export function createRefs(h: RefsHost) {
       // #217 c5c: a deleted user's profile-sync marks go with its meta tombstone (an audit then finds nothing to re-send).
       sql.exec(`DELETE FROM "${USER_SEV_TABLE}" WHERE "userId" IN (SELECT "userId" FROM "${META}" WHERE "deleted" = 1 AND "deletedAt" < ?)`, now - META_TOMBSTONE_MS);
       sql.exec(`DELETE FROM "${META}" WHERE "deleted" = 1 AND "deletedAt" < ?`, now - META_TOMBSTONE_MS);
+      this.backfill(now);
+    },
+    /**
+     * D-94 (#217 c5b2), at boot in a transaction: the replica spec's fingerprint (`off` without `user` replication). A
+     * change records the backfill (`backfill`, the alarm's): it never runs here.
+     */
+    repVersion(version: string): void {
+      const have = meta(REP_VERSION);
+      if (have === version) return;
+      setMeta(REP_VERSION, version);
+      // Never recorded and off: no copy ever got a `rep`.
+      if (have !== undefined || version !== "off") setMeta(REP_CURSOR, JSON.stringify({ u: "", s: -1, at: 0 }));
+    },
+    /**
+     * One batch of the backfill, in the alarm's transaction with its cursor: each live reference of a user homed here
+     * gets the user's row and `rep` again at its `uver` (a copy takes `rep` alone at an equal `uver`); this shard's own
+     * copy and registration are updated in place.
+     */
+    backfill(now: number): void {
+      const c = cursor();
+      if (!c || now < c.at + REP_PACE_MS || !user) return;
+      const refs = sql
+        .exec(`SELECT "userId", "shard" FROM "${REFS}" WHERE "live" = 1 AND ("userId" > ? OR ("userId" = ? AND "shard" > ?)) ORDER BY "userId", "shard" LIMIT ?`, c.u, c.u, c.s, REP_BATCH)
+        .toArray();
+      const rep = repCols ? `json(${repSql(repCols, "u")})` : "NULL";
+      for (const r of refs) {
+        if (Number(r.shard) === self) {
+          for (const [t, k] of [[COPY, "id"], [PENDING, "userId"]] as const) {
+            sql.exec(`UPDATE "${t}" SET "rep" = (SELECT ${rep} FROM ${q(user.name)} u WHERE u.${q(uid)} = "${t}"."${k}") WHERE "${k}" = ?`, r.userId);
+          }
+          continue;
+        }
+        sql.exec(
+          `INSERT INTO "${QUEUE_TABLE}" ("target", "msg", "at") SELECT ?, json_object('t', 'userRow', 'u', u.${q(uid)}, 'uver', m."uver", 'row', ${userJson(copyColumns)}, 'rep', ${rep}), ? FROM ${q(user.name)} u JOIN "${META}" m ON m."userId" = u.${q(uid)} WHERE u.${q(uid)} = ?`,
+          Number(r.shard), now, r.userId,
+        );
+      }
+      const last = refs.at(-1);
+      if (refs.length < REP_BATCH || !last) sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = ?`, REP_CURSOR);
+      else setMeta(REP_CURSOR, JSON.stringify({ u: String(last.userId), s: Number(last.shard), at: now }));
     },
     /** When the next `prune` has something to remove, or null. */
     nextPrune(): number | null {
@@ -464,7 +545,9 @@ export function createRefs(h: RefsHost) {
           `SELECT MIN("t") AS t FROM (SELECT MIN("at") + ${USER_TOMBSTONE_MS} AS t FROM "${TOMBS}" UNION ALL SELECT MIN("at") + ${REGISTRATION_MS} FROM "${PENDING}" UNION ALL SELECT MIN("at") + ${REGISTRATION_MS} FROM "${INFLIGHT}" UNION ALL SELECT MIN("at") + ${REF_TOMBSTONE_MS} FROM "${REFS}" WHERE "live" = 0 UNION ALL SELECT MIN("deletedAt") + ${META_TOMBSTONE_MS} FROM "${META}" WHERE "deleted" = 1)`,
         )
         .toArray()[0];
-      return r?.t === null || r?.t === undefined ? null : Number(r.t);
+      const c = cursor();
+      const t = r?.t === null || r?.t === undefined ? null : Number(r.t);
+      return c ? Math.min(t ?? Infinity, c.at + REP_PACE_MS) : t;
     },
   };
 }
