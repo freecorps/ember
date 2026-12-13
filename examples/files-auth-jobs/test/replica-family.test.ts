@@ -196,4 +196,29 @@ describe("the replica family at N = 4 (#217 c5b2)", () => {
     await settle();
     expect((await sql(w.org, `SELECT "userId" FROM "auth:member"`)).length).toBe(members);
   });
+
+  // #217 c5b3 (D-92): the deletion's member and organization deletes reach org:X from its home, as at N = 1's.
+  it("an organization's deletion empties its replicas at org:X, delivered from its home alone, as at N = 1", async () => {
+    /** Every `auth:` replica table of the org shard, with its row count. */
+    const counts = async (org: string) => {
+      const tables = await sql<{ name: string }>(org, `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" LIKE 'auth:%' ORDER BY "name"`);
+      return Object.fromEntries(await Promise.all(tables.map(async (t) => [t.name, Number((await sql<{ n: number }>(org, `SELECT COUNT(*) AS "n" FROM "${t.name}"`))[0]!.n)] as const)));
+    };
+    const after: Array<Record<string, number>> = [];
+    for (const sharded of [true, false]) {
+      const w = await world(sharded);
+      await settle(sharded ? undefined : [authN1()]);
+      expect(await counts(w.org)).toMatchObject({ "auth:member": 2, "auth:organization": 1 });
+      SHARDS_RPCS.length = 0;
+      await call(sharded, "/organization/delete", w.owner.token, { organizationId: w.org });
+      await settle(sharded ? undefined : [authN1()]);
+      after.push(await counts(w.org));
+      if (sharded) {
+        expect(SHARDS_RPCS.filter(([, m]) => m === "handle").map(([k]) => k)).toEqual([O]);
+        for (let k = 0; k < N; k++) if (k !== O) expect((await authAt(k).replicaStatus()).targets.map((t) => t.target)).not.toContain(`org:${w.org}`);
+      }
+    }
+    expect(after[0]).toEqual(after[1]);
+    expect(after[0]).toMatchObject({ "auth:member": 0, "auth:organization": 0 });
+  });
 });
