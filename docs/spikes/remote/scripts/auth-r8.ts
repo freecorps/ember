@@ -250,6 +250,8 @@ class Run {
   /** `finish`'s runs (always 1: `runWithTeardown` memoizes it) and whether it has started (a signal's phase). */
   teardownRuns = 0;
   tearingDown = false;
+  /** What ended the run (null: it returned), as `finish` received it. */
+  endFailure: unknown = null;
   readonly nonce = randomBytes(3).toString("hex");
   /** Rows the run knows it wrote (seeding and finished steps), a floor for the lagging counters. */
   knownRows = 0;
@@ -1389,7 +1391,20 @@ const miniflareAccount: Account = {
  * the teardown and its verification in theirs. Never throws. Exit code: 0 clean; 1 a failure (the run's or the
  * analytics'); 2 the hard stop; 3 anything left after the teardown, whatever else happened (loud: the names).
  */
+/** The run's own outcome: the one source for `finish` and the forced exit (a second signal). */
+function outcomeOf(r: Run): { kind: string; code: number; message: string | null } {
+  const message = (x: unknown) => redact(String((x as Error)?.message ?? x)).slice(0, 300);
+  const sig = r.ev.signal?.signal as (typeof SIGNALS)[number] | undefined;
+  const failure = r.endFailure;
+  if (sig && r.ev.signal?.during === "run") return { kind: "signal", code: SIGNAL_EXIT[sig], message: `${sig}` };
+  if (failure instanceof BudgetStop) return { kind: "budgetStop", code: 2, message: message(failure) };
+  if (failure) return { kind: "failure", code: 1, message: message(failure) };
+  if (r.ev.analyticsFailure) return { kind: "analyticsFailure", code: 1, message: r.ev.analyticsFailure.reason ?? null };
+  return { kind: "ok", code: 0, message: null };
+}
+
 async function finish(r: Run, account: Account, failure: unknown, o: { analytics: boolean } = { analytics: true }): Promise<number> {
+  r.endFailure = failure; // what `outcomeOf` reads, here and on a forced exit
   r.teardownRuns++; // the teardown test checks it is 1 whatever signals arrived
   r.tearingDown = true;
   if (r.armedUntil > Date.now()) {
@@ -1431,17 +1446,11 @@ async function finish(r: Run, account: Account, failure: unknown, o: { analytics
   }
   r.ev.teardown = { account: account.kind, at: new Date().toISOString(), log, inventoryBefore: before, inventoryAfter: after, left, verified: left.length === 0, ...(error ? { error: redact(error) } : {}) };
   // The run's own outcome, whatever the teardown did: a leftover takes the exit code (3), never the outcome's record.
-  const message = (x: unknown) => redact(String((x as Error)?.message ?? x)).slice(0, 300);
   // A signal is read here, after the teardown: one that arrived during it still sets the exit (3 > the signal > the
-  // rest). It is the run's outcome only when it ended the run; during the teardown it is recorded beside the outcome.
+  // rest); `outcomeOf` makes it the outcome only when it ended the run.
   const sig = r.ev.signal?.signal as (typeof SIGNALS)[number] | undefined;
   const sigEndedRun = !!sig && r.ev.signal?.during === "run";
-  const outcome =
-    sigEndedRun ? { kind: "signal", code: SIGNAL_EXIT[sig!], message: `${sig}` }
-    : failure instanceof BudgetStop ? { kind: "budgetStop", code: 2, message: message(failure) }
-    : failure ? { kind: "failure", code: 1, message: message(failure) }
-    : analyticsFailed ? { kind: "analyticsFailure", code: 1, message: r.ev.analyticsFailure?.reason ?? null }
-    : { kind: "ok", code: 0, message: null };
+  const outcome = outcomeOf(r);
   r.ev.outcome = outcome;
   if (left.length) {
     const own = `the run's own outcome: ${outcome.kind}${outcome.message ? ` (${outcome.message})` : ""}, exit ${outcome.code} without the leftover`;
@@ -1455,7 +1464,7 @@ async function finish(r: Run, account: Account, failure: unknown, o: { analytics
   // Precedence (the plan's "Reproduce"): 3 (a leftover) > the signal's 130/143/129 > 2 (the hard stop) > 1 > 0.
   const code = left.length ? 3 : sig ? SIGNAL_EXIT[sig] : outcome.code;
   if (sig && !sigEndedRun) say(`${sig} arrived during the teardown, which ran to its end: exit ${code} (the run's own outcome: ${outcome.kind})`);
-  r.ev.exit = { code, failure: failure ? message(failure) : null, analyticsFailed };
+  r.ev.exit = { code, failure: failure ? redact(String((failure as Error)?.message ?? failure)).slice(0, 300) : null, analyticsFailed };
   try {
     r.flush();
   } catch (e) {
@@ -1473,7 +1482,7 @@ async function finish(r: Run, account: Account, failure: unknown, o: { analytics
  * - a signal during the teardown starts nothing: it is recorded, and the teardown runs to its end;
  * either way the exit follows the precedence, 3 (a leftover) > the signal's 130/143/129 > the rest.
  * A second signal of the same kind forces the exit at once, logged "teardown interrupted: verify the account by hand",
- * with exit 3: the account was not verified, which is what 3 means (the signal's own code would say it was).
+ * recorded as `forcedExit` beside the run's own `outcome` (`outcomeOf`, as `finish` records it), with exit 3: the account was not verified, which is what 3 means (the signal's own code would say it was).
  */
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const SIGNAL_EXIT: Record<(typeof SIGNALS)[number], number> = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
@@ -1488,10 +1497,13 @@ async function runWithTeardown(r: Run, account: Account, body: () => Promise<voi
       // The forced exit: the teardown did not finish, so nothing about the account is known.
       say(`${sig} again: teardown interrupted: verify the account by hand (\`destroy --n ${r.n}\`, then list it)`);
       console.error(`TEARDOWN INTERRUPTED by a second ${sig}: verify the account by hand`);
-      r.ev.teardownInterrupted = { signal: sig, at: new Date().toISOString(), teardown: r.ev.teardown ?? null };
+      // The run's own outcome from the same source as `finish` (a failure stays a failure), beside the forced exit.
+      r.ev.outcome = outcomeOf(r);
+      r.ev.forcedExit = { signal: sig, at: new Date().toISOString(), code: 3, teardown: r.ev.teardown ?? null };
+      r.ev.exit = { code: 3, forced: true };
       try {
         r.flush();
-        if (process.env.R8_RESULT) writeFileSync(process.env.R8_RESULT, JSON.stringify({ inject: INJECT ?? null, code: 3, outcome: r.ev.outcome ?? null, signal: r.ev.signal ?? null, teardownInterrupted: r.ev.teardownInterrupted, teardown: r.ev.teardown ?? null, teardownRuns: r.teardownRuns, resources: r.resources() }));
+        if (process.env.R8_RESULT) writeFileSync(process.env.R8_RESULT, JSON.stringify({ inject: INJECT ?? null, code: 3, outcome: r.ev.outcome, signal: r.ev.signal ?? null, forcedExit: r.ev.forcedExit, teardown: r.ev.teardown ?? null, teardownRuns: r.teardownRuns, resources: r.resources() }));
       } finally {
         process.exit(3);
       }
@@ -1650,8 +1662,9 @@ async function teardownTest() {
     // A SIGTERM during a failed run's teardown: no second teardown, the first runs to its end and is verified; the
     // signal's code wins over the failure's, which stays the recorded outcome.
     "sigterm-teardown": { exit: 143, outcome: "failure", left: 0, signalDuring: "teardown" },
-    // A second SIGTERM forces the exit before the teardown's verdict: 3 (unverified), the interruption recorded.
-    "sigterm-twice": { exit: 3, outcome: null, left: null, signalDuring: "teardown", interrupted: true },
+    // A failed run, then two SIGTERMs during its teardown: the second forces the exit before the teardown's verdict,
+    // 3 (unverified); both the run's failure (`outcome`) and the forced exit (`forcedExit`) are recorded.
+    "sigterm-twice": { exit: 3, outcome: "failure", left: null, signalDuring: "teardown", interrupted: true },
   };
   const cases: Ev[] = [];
   for (const fault of FAULTS) {
@@ -1675,7 +1688,8 @@ async function teardownTest() {
       left: rep?.teardown?.left ?? null,
       signal: rep?.signal ? { signal: rep.signal.signal, during: rep.signal.during } : null,
       teardownRuns: rep?.teardownRuns ?? null,
-      interrupted: !!rep?.teardownInterrupted,
+      interrupted: !!rep?.forcedExit,
+      forcedExit: rep?.forcedExit ? { signal: rep.forcedExit.signal, code: rep.forcedExit.code } : null,
       failure: rep?.failure ?? null,
       analyticsFailed: rep?.analyticsFailed ?? null,
       teardownRan: !!rep?.teardown,
@@ -1694,7 +1708,7 @@ async function teardownTest() {
       c.teardownRuns === 1 &&
       (want.signalDuring ? c.signal?.signal === "SIGTERM" && c.signal.during === want.signalDuring : c.signal === null) &&
       (want.interrupted
-        ? c.interrupted && !c.teardownRan
+        ? c.interrupted && c.forcedExit?.code === 3 && c.forcedExit.signal === "SIGTERM" && !c.teardownRan
         : !c.interrupted && c.teardownRan && c.teardownVerified === (want.left === 0) && (c.liveAfter ?? ["?"]).length === want.left && (c.left ?? ["?"]).length === want.left) &&
       after.length > 0 &&
       after.every((x) => !x.answers);

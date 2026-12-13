@@ -187,7 +187,7 @@ account (a Miniflare is a live resource while its URL answers). Each child must:
 | `sigterm` | a real SIGTERM to the process after the first seed batch | 143 (143) | `signal` | 3 | 0 | 0 of 3 |
 | `leftover` | the `seed` failure, and a teardown that leaves the load generator running | **3** (3) | `failure` | 3 | **1** (the load generator) | 0 of 3 |
 | `sigterm-teardown` | the `seed` failure, and a SIGTERM during its teardown | **143** (143) | `failure`, signal during the teardown | 3 | 0 | 0 of 3 |
-| `sigterm-twice` | the same, and a second SIGTERM 0.5 s later | **3** (3) | interrupted (`teardownInterrupted`) | 3 | not verified | 0 of 3 |
+| `sigterm-twice` | the same, and a second SIGTERM 0.5 s later | **3** (3) | `failure`, plus `forcedExit` (SIGTERM, 3) | 3 | not verified | 0 of 3 |
 
 All seven passed, each with one teardown run (`evidence/auth-r8-dry-teardown.json`). The leftover case shows the exit-code precedence (the plan's
 "Reproduce"): the leftover takes the exit (3), and the run's own failure is still printed next to it and recorded:
@@ -203,7 +203,8 @@ The load generator it left stopped when the child exited (Miniflare's exit hook)
 `sigterm-teardown` child's log, in order: the teardown's inventory; the SIGTERM ("it runs to its end first"); "teardown
 verified"; then "SIGTERM arrived during the teardown, which ran to its end: exit 143 (the run's own outcome:
 failure)". In `sigterm-twice` the second SIGTERM forced the exit with 3 and "teardown interrupted: verify the account
-by hand": the plan's "Reproduce" says why 3 and not 143.
+by hand", and the evidence keeps both the run's own `outcome` (`failure`, from the same source as a normal end) and
+`forcedExit`: the plan's "Reproduce" says why 3 and not 143.
 
 The SIGTERM case failed on its first try, and that failure was a real bug. The child exited 143 with no teardown:
 Miniflare's own exit hook calls `process.exit(143)` synchronously on SIGTERM, before an async teardown can start. So

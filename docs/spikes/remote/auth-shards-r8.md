@@ -663,7 +663,7 @@ bun docs/spikes/remote/scripts/auth-r8-analyze.ts
   and the exit takes the signal's code (or 3); the run's own outcome stays recorded.
 
 A **second signal of the same kind** forces the exit at once and logs `teardown interrupted: verify the account by
-hand` (`teardownInterrupted` in the evidence). It exits **3**, not the signal's code: the teardown did not reach its
+hand` (`forcedExit` in the evidence, beside the run's own `outcome`: a failed run's forced exit records both). It exits **3**, not the signal's code: the teardown did not reach its
 verification, so the account's state is unknown, and 3 is the code that says "act on the account first". A signal's
 own code would tell a wrapper the teardown had completed. After a forced exit run `destroy --n <N>`, which inventories
 the account before and after.

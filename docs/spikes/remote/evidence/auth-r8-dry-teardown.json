@@ -1,5 +1,5 @@
 {
-  "at": "2026-12-13T16:48:32.445Z",
+  "at": "2026-12-13T17:04:11.822Z",
   "cases": [
     {
       "fault": "seed",
@@ -12,6 +12,7 @@
       "signal": null,
       "teardownRuns": 1,
       "interrupted": false,
+      "forcedExit": null,
       "failure": "injected fault: a failure mid-seed",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -49,6 +50,7 @@
       "signal": null,
       "teardownRuns": 1,
       "interrupted": false,
+      "forcedExit": null,
       "failure": "injected fault: the hard stop at before seeding",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -86,6 +88,7 @@
       "signal": null,
       "teardownRuns": 1,
       "interrupted": false,
+      "forcedExit": null,
       "failure": null,
       "analyticsFailed": true,
       "teardownRan": true,
@@ -126,6 +129,7 @@
       },
       "teardownRuns": 1,
       "interrupted": false,
+      "forcedExit": null,
       "failure": "signal SIGTERM",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -165,6 +169,7 @@
       "signal": null,
       "teardownRuns": 1,
       "interrupted": false,
+      "forcedExit": null,
       "failure": "injected fault: a failure mid-seed",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -207,6 +212,7 @@
       },
       "teardownRuns": 1,
       "interrupted": false,
+      "forcedExit": null,
       "failure": "injected fault: a failure mid-seed",
       "analyticsFailed": false,
       "teardownRan": true,
@@ -237,9 +243,9 @@
       "fault": "sigterm-twice",
       "exit": 3,
       "expectedExit": 3,
-      "outcome": null,
-      "expectedOutcome": null,
-      "outcomeMessage": null,
+      "outcome": "failure",
+      "expectedOutcome": "failure",
+      "outcomeMessage": "injected fault: a failure mid-seed",
       "left": null,
       "signal": {
         "signal": "SIGTERM",
@@ -247,6 +253,10 @@
       },
       "teardownRuns": 1,
       "interrupted": true,
+      "forcedExit": {
+        "signal": "SIGTERM",
+        "code": 3
+      },
       "failure": null,
       "analyticsFailed": null,
       "teardownRan": false,
