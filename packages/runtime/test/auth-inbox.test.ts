@@ -555,6 +555,7 @@ describe("GET /api/_ember/auth/status at N Auth shards (level 36, `auth/status-s
         stuckProfileSync: [{ shard: "org:a", ...user("u1") }, { shard: "org:a", ...user("u2") }],
         targets: 4,
         truncated: true,
+        truncatedBy: ["auth-shard-missing", "invalid-target", "targets-listed"],
         missingTargets: [
           { shard: "org:b", error: "down" },
           { shard: "org:c", error: "app shard org:c did not answer in time" },
@@ -580,12 +581,17 @@ describe("GET /api/_ember/auth/status at N Auth shards (level 36, `auth/status-s
     const r = await get({ grantKey: "ok", wrappedUnder: 1, shards: lines }, () => ({ authInbox: { stuck: 1, stuckProfileSync: [] } }));
     // 10 Auth shards asked already, 2 kept in reserve: 1,000 − 10 − 2 calls, the first in order.
     expect(r.asked).toEqual(Array.from({ length: 988 }, (_, i) => `org:${String(i).padStart(4, "0")}`));
-    expect(r.body.authInbox).toEqual({ stuck: 988, stuckProfileSync: [], targets: 1000, truncated: true, notAsked: 12 });
+    expect(r.body.authInbox).toEqual({ stuck: 988, stuckProfileSync: [], targets: 1000, truncated: true, truncatedBy: ["budget"], notAsked: 12 });
   });
 
   it("an Auth shard that did not answer named no app shard: the sum says it is not complete (gotcha 40)", async () => {
     const r = await get({ grantKey: "ok", wrappedUnder: null, shards: [{ shard: 0, syncTargets: { shards: ["org:a"], truncated: false } }], missingShards: [{ shard: 1, error: "late" }] }, () => ({ authInbox: { stuck: 0, stuckProfileSync: [] } }));
-    expect(r.body.authInbox).toEqual({ stuck: 0, stuckProfileSync: [], targets: 1, truncated: true });
+    expect(r.body.authInbox).toEqual({ stuck: 0, stuckProfileSync: [], targets: 1, truncated: true, truncatedBy: ["auth-shard-missing"] });
+  });
+
+  it("an answering shard that names no app shard while another does (a partial rollout) leaves the sum truncated (re-check B n-2)", async () => {
+    const r = await get({ grantKey: "ok", wrappedUnder: 1, shards: [{ shard: 0, syncTargets: { shards: ["org:a"], truncated: false } }, { shard: 1 }] }, () => ({ authInbox: { stuck: 0, stuckProfileSync: [] } }));
+    expect(r.body.authInbox).toEqual({ stuck: 0, stuckProfileSync: [], targets: 1, truncated: true, truncatedBy: ["no-targets"] });
   });
 
   it("without profile sync on any shard, no inbox is asked or reported", async () => {

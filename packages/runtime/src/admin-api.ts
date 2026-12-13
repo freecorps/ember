@@ -1835,26 +1835,36 @@ const TARGET_CALL_MS = 2_000;
  * sync targets kept here), the shards that did not answer, and with `inbox`, `authInbox` over the app shards the shards
  * send profile rows to: `stuck` summed, the first `STUCK_LISTED` users with their app shard, `missingTargets` for the
  * ones that did not answer and `notSyncing` for the ones that answered without an inbox (neither counted as 0 stuck),
- * `truncated` when not every app shard was asked: a shard listed only part of its targets, an Auth shard did not
- * answer, or the invocation's Durable Object RPC budget ran out (`notAsked`).
+ * `truncated` when not every app shard was asked, with each cause in `truncatedBy`: a shard listed only part of its
+ * targets (`targets-listed`), named an invalid one (`invalid-target`) or none while others did (`no-targets`), an Auth
+ * shard did not answer (`auth-shard-missing`), or the invocation's Durable Object RPC budget ran out (`budget`,
+ * `notAsked` of them).
  */
 async function authTierStatus(s: TierStatus, deps: AdminDeps, inbox: boolean) {
   const targets = new Set<string>();
-  let truncated = false;
+  // Why not every app shard was asked (each cause named once): the sum then never reads as complete.
+  const why = new Set<string>();
   let synced = false;
+  let unsynced = false;
   const shards = s.shards.map(({ syncTargets, ...line }) => {
     const t = syncTargets as { shards?: unknown; truncated?: unknown } | undefined;
-    if (t && Array.isArray(t.shards)) {
+    if (!t || !Array.isArray(t.shards)) unsynced = true;
+    else {
       synced = true;
-      for (const x of t.shards) if (typeof x === "string" && deps.validShard(x)) targets.add(x);
-      if (t.truncated === true) truncated = true;
+      for (const x of t.shards) {
+        if (typeof x === "string" && deps.validShard(x)) targets.add(x);
+        else why.add("invalid-target");
+      }
+      if (t.truncated === true) why.add("targets-listed");
     }
     return line;
   });
   const missing = Array.isArray(s.missingShards) ? { missingShards: s.missingShards } : {};
   if (!synced || !inbox) return { shards, ...missing };
-  // An Auth shard that did not answer named none of its app shards: the sum cannot claim them (gotcha 40).
-  if (Array.isArray(s.missingShards) && s.missingShards.length) truncated = true;
+  // An answering shard naming no target while others do (a partial rollout), or an Auth shard that did not answer
+  // (gotcha 40): their app shards are unknown, so the sum cannot claim them.
+  if (unsynced) why.add("no-targets");
+  if (Array.isArray(s.missingShards) && s.missingShards.length) why.add("auth-shard-missing");
   let stuck = 0;
   const users: Array<StuckUser & { shard: string }> = [];
   const missingTargets: Array<{ shard: string; error: string }> = [];
@@ -1886,12 +1896,12 @@ async function authTierStatus(s: TierStatus, deps: AdminDeps, inbox: boolean) {
   users.sort((a, b) => compareCodePoints(a.shard, b.shard) || compareCodePoints(a.userId, b.userId));
   missingTargets.sort((a, b) => compareCodePoints(a.shard, b.shard));
   notSyncing.sort(compareCodePoints);
-  if (notAsked) truncated = true;
+  if (notAsked) why.add("budget");
   const sum = {
     stuck,
     stuckProfileSync: users.slice(0, STUCK_LISTED),
     targets: sorted.length,
-    ...(truncated ? { truncated } : {}),
+    ...(why.size ? { truncated: true, truncatedBy: [...why].sort() } : {}),
     ...(notAsked ? { notAsked } : {}),
     ...(missingTargets.length ? { missingTargets } : {}),
     ...(notSyncing.length ? { notSyncing } : {}),
