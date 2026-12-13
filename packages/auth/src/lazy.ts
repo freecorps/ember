@@ -41,7 +41,7 @@ import type { RefreshPath, ShardedRefresh, WaitUntil } from "./refresh/worker-pa
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { OWN_ALARM } from "./own-alarm.ts";
-import { APP_SYNC, appSyncHook, type AppSyncShard } from "./shards/app-sync.ts";
+import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./shards/app-sync.ts";
 import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { testShardsOf } from "./shards/flag.ts";
@@ -498,7 +498,7 @@ export function emberAuthLazy(
       wholeTier("the JWKS union", "c6");
       return stubOf(env).getJwks();
     },
-    ...(layout ? { appSync: appSyncHook(layout.n, stubOf, ownerShard) } : {}),
+    ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     admin: {
       async users(env, q) {
         wholeTier("the user list", "c6 (§9's merge)");

@@ -140,9 +140,10 @@ import { ownsVerification } from "./shards/probe.ts";
 import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type ConsumeRpcAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
 import { testShardsOf } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
-import { createRefs, refsDDL, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
+import { authReplicaSpec } from "./codegen.ts";
+import { createRefs, REF_TABLES, refsDDL, type RefAddAnswer, type RefAddMsg, type Refs } from "./shards/refs.ts";
 import { createMirror, mirrorDDL, type Mirror } from "./shards/mirror.ts";
-import { APP_SYNC, appSyncHook, createAppSync, type AppSyncShard, type SyncRead } from "./shards/app-sync.ts";
+import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncShard, type ReplicaFamily, type SyncRead } from "./shards/app-sync.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, type QueuedMsg } from "./shards/queues.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
@@ -382,6 +383,8 @@ export interface EmberAuth {
     row(env: AuthEnv, userId: string): Promise<SyncRead>;
     targets(env: AuthEnv, userId: string): Promise<string[]>;
     audit(env: AuthEnv, shard: number, target: string, mark: number, cursor?: { after: number; until: number }): Promise<{ sent: number; next: { after: number; until: number } | null }>;
+    /** The admin endpoints' `auth` replication source (#217 c5b2, D-95): a target at its home, `*All` at each shard. */
+    replicas?: ReplicaFamily<AuthEnv>;
   };
   /** The `Auth` Durable Object class: export it from the Worker entry under the binding's class name. */
   Auth: AuthClass;
@@ -534,6 +537,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const lookupShard = (q: SessionQuery | undefined): number => (layout && q ? queryShard(q, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
   /** The shard of a row owned by `id` (§9: per-user admin actions route by the user id's tag): 0 without shards. */
   const ownerShard = (id: unknown): number => (layout ? shardOf(id, layout.n) : 0);
+  // D-94 (#217 c5b2), at N > 1 only: the replica spec's user columns (`rep`) and its fingerprint (the backfill's trigger).
+  const repSpec = layout && (config as { ember?: { replicate?: { organization?: unknown } } }).ember?.replicate?.organization ? authReplicaSpec(config, { project: settings.project }) : null;
+  const repUser = repSpec?.tables.find((t) => t.model === "user");
+  const rep = { columns: repUser ? Object.values(repUser.columns).map((c) => c.column) : null, version: repSpec?.version ?? "off" };
   /** The shard of a server-side `api()` call (`apiShard`): 0 without shards. */
   const apiShardOf = (input: AuthApiInput): number => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
   /** The shard a request's API keys name (`apiKeyShardOf`, review A-1 on #374): the router answers a key's hash only there. */
@@ -827,8 +834,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           now: () => Date.now(),
           stub: (k) => authStub<AuthRpc>(env, bindingName, instance, at(k)),
           specs: tableSpecs(this.options),
+          rep: rep.columns,
         });
-        this.#appSync = createAppSync({ sql: ctx.storage.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n });
+        this.#appSync = createAppSync({ sql: ctx.storage.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n, replicaUser: (id) => this.#ref().replicaUser(id) });
       }
       // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
       // options themselves, before `betterAuth()` reads them, so its context holds the wrappers from the start (a throw
@@ -1097,11 +1105,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const replicate = (config as { ember?: { replicate?: { organization?: unknown } } }).ember?.replicate?.organization;
       // Profile sync off: the user journal triggers of an earlier boot go (idempotent: nothing to do once they are gone).
       const user = settings.onUserChange ? userJournalDDL(this.options, this.hiddenUser) : userJournalDropDDL();
-      const replica = replicate ? replicaJournalDDL(this.options) : replicaJournalDropDDL();
+      const replica = replicate ? replicaJournalDDL(this.options, this.#directory ? REF_TABLES.copy : null) : replicaJournalDropDDL();
       // The directory (§5.1, #217 c2): its tables and commit triggers, on Auth shards only.
       if (this.#directory && typeof this.#shard === "number") {
-        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard), ...mirrorDDL(this.options, this.#shard)];
+        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard, rep.columns), ...mirrorDDL(this.options, this.#shard)];
         if (!triggersCurrent(storage.sql, dir)) storage.transactionSync(() => { for (const stmt of dir) storage.sql.exec(stmt); });
+        // D-94's backfill, when the replica spec changed: recorded here, run by the alarm (armed below).
+        storage.transactionSync(() => this.#ref().repVersion(rep.version));
         await this.#armAt(Date.now());
       }
       if (triggersCurrent(storage.sql, [...user, ...replica])) return;
@@ -2505,7 +2515,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * `EmberAuthHook.appSync` (#217 c5c, §5.2): an app shard's calls to the Auth shards about profile sync, at N > 1 only.
      * A user's row and targets come from its home (its id's tag); the audit after a restore asks each of the N shards.
      */
-    ...(layout ? { appSync: appSyncHook(layout.n, stubOf, ownerShard) } : {}),
+    ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {
       users: async (env: AuthEnv, q?: UserQuery) => {

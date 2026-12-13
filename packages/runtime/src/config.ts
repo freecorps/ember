@@ -134,6 +134,16 @@ export interface EmberAuthHook {
     targets(env: EmberEnv, userId: string): Promise<string[]>;
     /** One page of the restore audit (M2): `cursor` from the previous page's `next`; `next` null once done. */
     audit(env: EmberEnv, shard: number, target: string, mark: number, cursor?: AuditCursor): Promise<AuditPage>;
+    /**
+     * The admin endpoints' `auth` replication source (#217 c5b2, D-95; with `authOutbox({ replicate })`): `at` reaches
+     * a target's home Auth shard, the only one its replicas come from; `*All` ask every Auth shard, keyed by its source
+     * name (`auth`, `auth:<k>`), each call bounded and failing alone.
+     */
+    replicas?: {
+      at(env: EmberEnv, shard: string): ReplicationSourceRpc;
+      resyncAll(env: EmberEnv): Promise<Record<string, ReplicaResyncResult>>;
+      statusAll(env: EmberEnv): Promise<Record<string, unknown>>;
+    };
   };
   /**
    * Users and sessions for the dashboard's admin endpoints (`@freecorps/ember-auth` provides it): never credentials
@@ -156,10 +166,12 @@ export interface EmberAuthHook {
 /** A user's state on its Auth shard (`EmberAuthHook.appSync.row`): its row and `uver`, or its delete. */
 export type { AppSyncRead, AuditCursor, AuditPage } from "./auth-sync-out.ts";
 
+export type ReplicaResyncResult = { ok: true; targets: number | null } | { ok: false; error: string };
+
 /** A replication source as the admin endpoints reach it (the `Auth` class wrapped by `authOutbox().wrap`). */
 export interface ReplicationSourceRpc {
   /** Resync one target shard from the source's current rows, or every target (`null`). */
-  replicaResync(shard: string | null): Promise<{ ok: true; targets: number | null } | { ok: false; error: string }>;
+  replicaResync(shard: string | null): Promise<ReplicaResyncResult>;
   /** Backlog and per-target state (`shard`: just that one). */
   replicaStatus(shard?: string): Promise<unknown>;
   /** `global:main` only (#220 slice 3): `ember replicas migrate`'s steps (`Shard.replicaMigration`). */

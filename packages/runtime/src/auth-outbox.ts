@@ -262,7 +262,12 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     if (hasJournal(sql)) sql.exec(`DELETE FROM ${USER_JOURNAL_TABLE}`);
   };
 
-  const reader = opts.replicate ? authReplicaReader(opts.replicate) : null;
+  const reader = opts.replicate ? authReplicaReader(opts.replicate, (sql) => owners.get(sql)?.[APP_SYNC]?.()) : null;
+  /** §6.5 (#217 c5b2): shard 0 keeps the source name `auth`; Auth shard k > 0 sends as `auth:<k>`. */
+  const sourceOf = (sql: SqlStorage): string => {
+    const k = owners.get(sql)?.[APP_SYNC]?.()?.self ?? 0;
+    return k > 0 ? `auth:${k}` : "auth";
+  };
   const META = "_ember_replication_meta";
   const ensureMeta = (sql: SqlStorage) => {
     if (metaReady.has(sql)) return;
@@ -336,7 +341,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         console.error(`ember: auth replication could not read its journal (${failures} failure${failures === 1 ? "" : "s"} in a row, next try in ${state.retryAt - now} ms): ${error}`);
       }
     }
-    const r = await drainReplication(storage, env as EmberEnv, { source: "auth", snapshot: (s, target) => reader!.snapshot(s, target), ...opts.replication });
+    const r = await drainReplication(storage, env as EmberEnv, { source: sourceOf(sql), snapshot: (s, target) => reader!.snapshot(s, target), ...opts.replication });
     let next = r.next;
     if (reader!.journalPending(sql) || !bootstrapped(sql)) next = Math.min(next ?? Infinity, convertAt(sql));
     if (next !== null) await armAt(storage, next);
@@ -556,6 +561,10 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           if (shard !== null && (!isValidShardName(shard) || !shard.startsWith(`${opts.replicate!.shardKind}:`))) {
             return { ok: false, error: `${shard} is not a ${opts.replicate!.shardKind} shard` };
           }
+          // D-95: only an org's home snapshots it (the admin endpoint routes there; a call that reached another is refused).
+          const s = owners.get(sql)?.[APP_SYNC]?.();
+          const home = shard !== null && s ? s.homeOf(shard.slice(opts.replicate!.shardKind.length + 1)) : undefined;
+          if (s && home !== undefined && home !== s.self) return { ok: false, error: `${shard} is homed on Auth shard ${home}, not ${s.self}: only its home snapshots it (D-95)` };
           const now = Date.now();
           this.ctx.storage.transactionSync(() => {
             for (const t of targets) requestSnapshot(sql, t, now);

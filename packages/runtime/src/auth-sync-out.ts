@@ -18,6 +18,10 @@ export type StorageSql = { exec(q: string, ...p: unknown[]): { toArray(): Record
 export interface AppSyncShard {
   self: number;
   n: number;
+  /** The Auth shard an id is homed on: an org's replicas come from there alone (#217 c5b2, D-95). */
+  homeOf(id: string): number;
+  /** D-94: a user's replica fields from the shard's member-user copy (physical columns), or null. */
+  replicaUser(userId: string): Record<string, unknown> | null;
   read(userId: string): AppSyncRead;
 }
 

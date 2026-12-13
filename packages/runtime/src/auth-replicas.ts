@@ -18,6 +18,7 @@
 import type { ReplicaFieldSpec, ReplicaSnapshotRow, ReplicaTableSpec } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
 import { enqueueReplica, requestSnapshot, type ReplicaChange } from "./replication.ts";
+import type { AppSyncShard } from "./auth-sync-out.ts";
 
 const META = "_ember_replication_meta";
 
@@ -72,8 +73,12 @@ function decode(kind: string, x: unknown): unknown {
   }
 }
 
-/** The L3 reader over the Auth DO's SQLite: rows by id, by organization, memberships. */
-export function authReplicaReader(spec: AuthReplicaSpec) {
+/**
+ * The L3 reader over the Auth DO's SQLite: rows by id, by organization, memberships. `sharded`: the Auth shard owning
+ * `sql` at N > 1 (#217 c5b2, §6.5): its user rows are its member-user copy's (D-94), and it snapshots only the orgs
+ * homed on it (D-95). Undefined at N = 1.
+ */
+export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStorage) => AppSyncShard | undefined = () => undefined) {
   const J = q(spec.journal);
   // The journal is created by the Auth DO's boot and never dropped: once seen, no sqlite_master probe per request.
   const seen = new WeakSet<SqlStorage>();
@@ -100,6 +105,11 @@ export function authReplicaReader(spec: AuthReplicaSpec) {
   const one = (sql: SqlStorage, model: string, id: unknown) => {
     const t = byModel.get(model);
     if (!t) return null;
+    const s = model === "user" ? sharded(sql) : undefined;
+    if (s) {
+      const r = s.replicaUser(String(id));
+      return r ? docOf(t, { ...r, id }) : null;
+    }
     const row = sql.exec(`SELECT * FROM ${q(t.table)} WHERE "id" = ?`, id).toArray()[0];
     return row ? docOf(t, row) : null;
   };
@@ -128,6 +138,9 @@ export function authReplicaReader(spec: AuthReplicaSpec) {
     const prefix = `${spec.shardKind}:`;
     if (!shard.startsWith(prefix)) return [];
     const org = shard.slice(prefix.length);
+    // D-95: an org homed elsewhere has no rows here, and an empty snapshot would delete its shard's replicas.
+    const s = sharded(sql);
+    if (s && s.homeOf(org) !== s.self) throw new Error(`${shard} is homed on Auth shard ${s.homeOf(org)}, not ${s.self}: only its home snapshots it (D-95)`);
     const rows: ReplicaSnapshotRow[] = [];
     const push = (model: string, list: Array<{ id: string | number; doc: Record<string, unknown> }>) => {
       const t = byModel.get(model);
@@ -142,7 +155,10 @@ export function authReplicaReader(spec: AuthReplicaSpec) {
     const tm = byModel.get("teamMember");
     if (tm && team) push("teamMember", where(sql, "teamMember", `${col(tm, "teamId")} IN (SELECT "id" FROM ${q(team.table)} WHERE ${col(team, "organizationId")} = ?)`, org));
     const user = byModel.get("user");
-    if (user && member) push("user", where(sql, "user", `"id" IN (SELECT ${col(member, "userId")} FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?)`, org));
+    if (user && member && s) {
+      const ids = sql.exec(`SELECT DISTINCT ${col(member, "userId")} AS u FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?`, org).toArray();
+      push("user", ids.map((r) => one(sql, "user", r.u)).filter((r) => r !== null));
+    } else if (user && member) push("user", where(sql, "user", `"id" IN (SELECT ${col(member, "userId")} FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?)`, org));
     return rows;
   };
 
