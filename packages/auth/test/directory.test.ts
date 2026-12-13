@@ -33,7 +33,7 @@ afterEach(() => {
   delete hooks[COUNT_HOOK];
   expect(guard.violations()).toEqual([]);
   // A test that timed out in `settled` waited for a run no alarm fired.
-  expect(guard.waiting()).toBeNull();
+  expect(guard.waiting()).toEqual([]);
 });
 
 const dirOf = async (email: string) => (await place(await importPlaceKey(SHARDS_PLACE_KEY), `email:${email}`)) % N;

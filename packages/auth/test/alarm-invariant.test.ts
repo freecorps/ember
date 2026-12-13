@@ -68,7 +68,7 @@ beforeAll(() => {
 });
 afterEach(() => {
   // A test that timed out in `settled` waited for a run no alarm fired.
-  expect(guard.waiting()).toBeNull();
+  expect(guard.waiting()).toEqual([]);
 });
 afterAll(() => {
   guard.uninstall();
@@ -315,9 +315,12 @@ describe("#372: the record", () => {
       `getAlarm() as a run started: ${v.filter((x) => x.startAlarm === null).length} null, ${v.filter((x) => x.startAlarm !== null).length} set; ` +
       `${empty.length} runs left nothing pending (${empty.filter((x) => x.reading.alarm !== null).length} of them with an alarm); ` +
       `${guard.outside.length} outside reads after the runs; ${guard.midRun.length} outside reads met a run in flight (${guard.midRun.filter((x) => x.reading.alarm === null && x.reading.earliest !== null).length} of them: no alarm with work pending) and were read again after it; ` +
-      `${guard.preStart.length} outside reads failed the invariant with no run in flight, each followed by a run workerd fired, ${guard.preStart.filter((x) => x.cleared).length} of them cleared once that run ended`;
+      `${guard.preStart.length} outside reads failed the invariant with no run in flight, ${guard.preStart.filter((x) => x.cleared).length} of them cleared once a run workerd fired ended, ${guard.preStart.filter((x) => x.cleared && x.firedBetween! > 0).length} after a run workerd fired started in between`;
     console.log(`#372 alarm invariant: ${record}`);
     expect(v.length).toBeGreaterThan(MIX_SEEDS.length);
     expect(violations(), record).toEqual([]);
+    // A read that failed and then cleared met an alarm workerd had taken and whose run had not started yet: that run
+    // started in between (`settled` waits for it and asserts it too). Cleared with none would be an alarm come back by itself.
+    expect(guard.preStart.filter((x) => x.cleared && !x.firedBetween), record).toEqual([]);
   });
 });
