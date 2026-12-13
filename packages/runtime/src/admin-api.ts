@@ -204,8 +204,10 @@ export const ADMIN_FEATURES = [
   "auth/users-cursor",
   // level 38 (#217 c6c): at N Auth shards `POST keys/rotate`, `keys/rotate-once`, `keys/rotate-emergency` and `GET
   // keys/rotate-emergency` run on every shard and answer `shards` (each one's line; `keys` every shard's, without one
-  // order), or 503 `auth_shards_missing` naming the shards that failed, with the lines of the ones that answered: never
-  // a partial answer read as done (auth-sharding.md §7.3, §15 row 12). Answered as before at N = 1
+  // order), or 503 `auth_shards_missing` naming the shards that failed, with the lines of the ones that answered (a failed
+  // emergency's with their public keys, a missing shard's from the static set): never a partial answer read as done
+  // (auth-sharding.md §7.3, §15 row 12). `POST keys/rotate-emergency` takes `{ emergency: true, shards: true }`, and at
+  // N shards refuses one without `shards` (400 `cli_outdated`, nothing changed). Answered as before at N = 1
   "keys/rotate-shards",
 ] as const;
 
@@ -1257,18 +1259,25 @@ async function rotateEmergencyEndpoint(request: Request, deps: AdminDeps): Promi
   } catch {
     body = null;
   }
-  if (typeof body !== "object" || body === null || Array.isArray(body) || (body as { emergency?: unknown }).emergency !== true || Object.keys(body).length !== 1) {
-    return deps.error(400, "bad_request", "the body must be { emergency: true }");
+  // `shards: true` (level 38, #217 c6c, M-2 on #419): the caller handles a failure naming the Auth shards that did not
+  // rotate. At N Auth shards the auth package refuses an emergency without it (`cli_outdated`, below), before any change.
+  const shards = (body as { shards?: unknown } | null)?.shards === true;
+  if (typeof body !== "object" || body === null || Array.isArray(body) || (body as { emergency?: unknown }).emergency !== true || Object.keys(body).length !== (shards ? 2 : 1)) {
+    return deps.error(400, "bad_request", "the body must be { emergency: true } or { emergency: true, shards: true }");
   }
   const unconfirmed = (why: string) =>
     deps.error(502, "emergency_unconfirmed", `the emergency rotation was not confirmed (${why}): at most a plain rotation ran and the old keys may still be published; update @freecorps/ember-auth and redeploy`);
   let r: Awaited<ReturnType<NonNullable<EmberConfig["auth"]>["rotateKeys"] & {}>>;
   try {
     // Called on the hook (never detached): an implementation may read `this`.
-    r = await auth.rotateKeys(deps.env, { emergency: true });
+    r = await auth.rotateKeys(deps.env, shards ? { emergency: true, shards: true } : { emergency: true });
   } catch (e) {
     // `@freecorps/ember-auth`'s `EmergencyUnconfirmed` (its `code`, never its message).
     if ((e as { code?: unknown }).code === "emergency_unconfirmed") return unconfirmed("the Auth DO answered without emergency: true");
+    // A 400, which a CLI before level 38 reads as "nothing changed" (it was refused before any shard was asked).
+    if ((e as { code?: unknown }).code === "cli_outdated") {
+      return deps.error(400, "cli_outdated", "at N Auth shards an emergency rotation needs an ember CLI that handles a shard that did not rotate: update @freecorps/ember-cli; nothing was changed");
+    }
     const missing = authShardsMissing(e, deps.json);
     if (missing) return missing;
     return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);

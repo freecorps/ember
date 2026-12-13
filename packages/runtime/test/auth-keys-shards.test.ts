@@ -39,6 +39,7 @@ const ROUTES: Array<[string, string, unknown]> = [
   ["keys/rotate", "POST", { rotationId: ID }],
   ["keys/rotate-once", "POST", { rotationId: ID }],
   ["keys/rotate-emergency", "POST", { emergency: true }],
+  ["keys/rotate-emergency", "POST", { emergency: true, shards: true }],
   ["keys/rotate-emergency", "GET", undefined],
 ];
 
@@ -94,5 +95,39 @@ describe("key operations at N Auth shards (level 38)", () => {
       expect(b).toEqual({ ...a, body: Object.fromEntries(Object.entries(a.body).filter(([k]) => k !== "shards")) });
       expect("shards" in b.body).toBe(false);
     }
+  });
+
+  it("the emergency's opt-in (M-2 on #419): `shards: true` reaches the hook, a body without it reaches it as before, and the hook's refusal is a 400 cli_outdated", async () => {
+    const seen: unknown[] = [];
+    const hook: Hook = {
+      rotateKeys: async (_e, o) => (seen.push(o), { keys, emergency: true, deletedKids: [] }),
+      rotateKeysOnce: async () => ({ keys }),
+      jwks: async () => ({ keys }),
+    };
+    expect((await call(hook, "keys/rotate-emergency", "POST", { emergency: true, shards: true })).status).toBe(200);
+    expect((await call(hook, "keys/rotate-emergency", "POST", { emergency: true })).status).toBe(200);
+    expect(seen).toEqual([{ emergency: true, shards: true }, { emergency: true }]);
+    for (const bad of [{ emergency: true, shards: false }, { emergency: true, shards: "true" }, { shards: true }, { emergency: true, shards: true, x: 1 }]) {
+      expect(await call(hook, "keys/rotate-emergency", "POST", bad), JSON.stringify(bad)).toMatchObject({ status: 400, body: { error: { code: "bad_request" } } });
+    }
+    expect(seen).toHaveLength(2);
+    // At N Auth shards the auth package refuses an emergency without the opt-in before any shard is asked: a 400, which a
+    // CLI before level 38 reads as "nothing changed".
+    const refusing: Hook = { ...hook, rotateKeys: async () => Promise.reject(Object.assign(new Error("AuthCliOutdated: ..."), { code: "cli_outdated" })) };
+    expect(await call(refusing, "keys/rotate-emergency", "POST", { emergency: true })).toEqual({
+      status: 400,
+      retryAfter: null,
+      body: { ok: false, error: { code: "cli_outdated", message: "at N Auth shards an emergency rotation needs an ember CLI that handles a shard that did not rotate: update @freecorps/ember-cli; nothing was changed" } },
+    });
+  });
+
+  it("a failed emergency's lines go through as the auth package threw them: each shard's public keys, the missing shard's static line (M-1 on #419)", async () => {
+    const lines = [
+      { shard: 0, wrappedUnder: 2, kids: ["k0"], keys: [keys[0]], deletedKids: ["old0"] },
+      { shard: 1, wrappedUnder: null, kids: ["k1"], keys: [keys[1]], static: true },
+    ];
+    const err = Object.assign(new Error("AuthRemoteUnavailable: the emergency key rotation needs every Auth shard, and shard 1 (down) failed"), { code: "AuthRemoteUnavailable", missingShards: [{ shard: 1, error: "down" }], shards: lines });
+    const failing: Hook = { rotateKeys: async () => Promise.reject(err), rotateKeysOnce: async () => Promise.reject(err), jwks: async () => Promise.reject(err) };
+    expect(await call(failing, "keys/rotate-emergency", "POST", { emergency: true, shards: true })).toMatchObject({ status: 503, body: { error: { code: "auth_shards_missing" }, missingShards: [{ shard: 1, error: "down" }], shards: lines } });
   });
 });

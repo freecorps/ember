@@ -68,7 +68,7 @@ export interface EmberAuthVerifyOptions {
  * N Auth shards (#217 c6c, auth-sharding.md §7.3, §15 row 12): each shard's line of a rotation or JWKS answer, in shard
  * order: its published `kids` (newest first with `order`), its generation, an emergency's deleted kids and grant key.
  */
-export type AuthKeyShards = Array<{ shard: number; kids: string[]; order?: "newest-first"; wrappedUnder?: number | null; replayed?: true; deletedKids?: string[]; grantKid?: string }>;
+export type AuthKeyShards = Array<{ shard: number; kids: string[]; order?: "newest-first"; wrappedUnder?: number | null; replayed?: true; deletedKids?: string[]; grantKid?: string; keys?: Array<Record<string, unknown>>; static?: true }>;
 
 export interface EmberAuthHook {
   /**
@@ -91,11 +91,13 @@ export interface EmberAuthHook {
    * `emergency` (`POST /api/_ember/keys/rotate-emergency`, docs/design/auth-refresh.md §4.3): also deletes the retired
    * keys, replaces the grant key and empties the refresh spill; the answer confirms it (`emergency: true`, `deletedKids`,
    * `grantKid`; `embeddedJwksStale`: the Worker's `EMBER_AUTH_JWKS` still lists them). An older auth package ignores
-   * the option (a plain rotation) and answers without `emergency`: the endpoint and the CLI fail on that.
+   * the option (a plain rotation) and answers without `emergency`: the endpoint and the CLI fail on that. `shards`
+   * (#217 c6c): at N Auth shards an emergency needs it (the caller handles a shard that did not rotate); without it the
+   * auth package throws `code: "cli_outdated"` before any change (the endpoint's 400). Ignored at N = 1.
    */
   rotateKeys?(
     env: EmberEnv,
-    o?: { rotationId?: string; emergency?: boolean },
+    o?: { rotationId?: string; emergency?: boolean; shards?: boolean },
   ): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first"; emergency?: true; deletedKids?: string[]; grantKid?: string; embeddedJwksStale?: true; shards?: AuthKeyShards }>;
   /**
    * `POST /api/_ember/keys/rotate-once` (`ember keys rotate`): `rotateKeys` with its rotation id required and applied
