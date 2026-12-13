@@ -266,10 +266,11 @@ Example: `accept-invitation` names `invitationId`, so it runs on O, and O reads 
    - email (`/sign-in/email`, `/sign-up/email`, `/request-password-reset`, `/send-verification-email`, `/email-otp/*`, `/sign-in/magic-link`, `/sign-in/sso` with an email);
    - username (`/sign-in/username`);
    - phone number (`/phone-number/*`);
-   - wallet address and chain (`/siwe/*`);
    - org slug (`/organization/check-slug`);
    - SSO providerId or domain (`/sign-in/sso` without an email, `/sso/saml2/sp/acs/:providerId` for IdP-initiated SAML);
    - the Stripe customer or subscription id, read from an unverified webhook body (`/stripe/webhook`; the DO verifies the signature).
+
+   SIWE is not routed by a directory key (c4a-3, §3.2): the nonce endpoints route by the session, else the home hint, and `/siwe/verify` by the flow cookie, else the probe of the message's nonce. The `wallet` key (the address alone, §5.1) is read by verify's lookups, not used as a route key.
 
    The Worker sends the request to `D(key)`. That shard looks the key up and either runs the request (no entry, or the entry's home is itself) or answers the redirect to the home.
 
