@@ -77,12 +77,30 @@ export interface UserQuery {
   /** Offset of the page (the previous answer's `next`); at N Auth shards the opaque cursor it answered (§9). */
   cursor?: number | string;
   limit?: number;
-  /** At N Auth shards: list this shard's users only (the dashboard's picker). */
+  /** At N Auth shards: list this shard's users only (the dashboard's picker); `partial`'s. */
   shard?: number;
+  /**
+   * D-105: the answer at every N, partial-capable (`UserList`): at N Auth shards the opaque cursor, `shard`, and while a
+   * shard is missing its users later, `missingShards` and no `total` (§9). Without it the answer is N = 1's, whole
+   * (`total` a number, `next` an offset), and at N Auth shards a missing shard throws `AuthRemoteUnavailable`.
+   */
+  partial?: boolean;
+}
+
+/** `admin.users` with `partial: true` (D-105): N = 1's answer, or at N Auth shards §9's page (`TierUsers`). */
+export interface UserList {
+  users: AdminUser[];
+  /** Absent while a shard is missing: a partial sum is never a total. */
+  total?: number;
+  /** N = 1's offset, or at N Auth shards the opaque cursor; null at the end. */
+  next: number | string | null;
+  /** At N Auth shards: N. */
+  shards?: number;
+  missingShards?: Array<{ shard: number; error: string }>;
 }
 
 /** A user's place in the order of the list at N Auth shards (§9): its stored `createdAt` and its id. */
-export type UserPosition = [at: string | number | null, id: string];
+export type UserPosition = [at: string | number, id: string];
 
 /** One Auth shard's page at N > 1 (§9): its users after the position asked, each with its position, and its count. */
 export interface ShardUsersPage {

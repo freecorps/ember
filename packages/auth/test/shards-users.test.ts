@@ -2,8 +2,9 @@
  * The dashboard's user list at N = 4 (#217 c6b, docs/design/auth-sharding.md §9): `EmberAuth.admin.users` through both
  * entry points asks each Auth shard's `adminUsersPage` (its own SQLite, newest first, ties by id) and merges the pages
  * with the opaque cursor. Users signed up on every shard, their `createdAt` then set to three instants so most of them
- * tie; the expected order is SQLite's own over every shard's rows. A shard down keeps its position and is named; a
- * search that finds nothing with a shard down is refused; `shard` lists one shard.
+ * tie; the expected order is SQLite's own over every shard's rows. With `partial: true` (D-105, the dashboard's): a shard
+ * down keeps its position and is named, before or after it gave rows; a search that finds nothing with a shard down is
+ * refused; `shard` lists one shard. Without it: N = 1's whole answer, offsets, a shard down thrown.
  *
  * Isolated (vitest.config.ts `ISOLATED_AUTH`): its own users in `AUTH_SHARDS`.
  */
@@ -11,7 +12,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { TierUsers } from "../src/shards/admin.ts";
 import { authStub, uncountedAuthStub } from "../src/stub.ts";
-import type { UserQuery } from "../src/admin.ts";
+import type { AdminUser, UserQuery } from "../src/admin.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { ORIGIN, rnd } from "./helpers.ts";
 import { shardsAuth, shardsLazy, SHARDS_DOWN } from "./worker.ts";
@@ -56,7 +57,7 @@ async function walk(auth: Auth, q: UserQuery, before?: (page: number) => void): 
   let cursor: string | undefined;
   for (let i = 0; i < 100; i++) {
     before?.(i);
-    const p = (await auth.admin.users(e, { ...q, ...(cursor ? { cursor } : {}) })) as TierUsers;
+    const p = (await auth.admin.users(e, { ...q, ...(cursor ? { cursor } : {}), partial: true })) as TierUsers;
     pages.push(p);
     if (p.next === null) return pages;
     cursor = p.next;
@@ -89,13 +90,41 @@ describe("EmberAuth.admin.users at N = 4 (§9)", () => {
     const found = expected.filter((id) => [...homes.keys()].indexOf(id) % 3 === 0);
     expect(ids(await walk(shardsLazy, { q: "FOUND-", limit: 2 }))).toEqual(found);
     SHARDS_DOWN.adminUsersPage.add(1);
-    await expect(shardsAuth.admin.users(e, { q: "nobody-here" })).rejects.toMatchObject({ code: "AuthRemoteUnavailable" });
+    await expect(shardsAuth.admin.users(e, { q: "nobody-here", partial: true })).rejects.toMatchObject({ code: "AuthRemoteUnavailable" });
   });
 
   it("`shard` lists that shard only; a tampered cursor and a numeric offset are refused", async () => {
     expect(ids(await walk(shardsAuth, { shard: 1, limit: 2 }))).toEqual(expected.filter((id) => homes.get(id) === 1));
-    const first = (await shardsAuth.admin.users(e, { limit: 2 })) as TierUsers;
-    await expect(shardsAuth.admin.users(e, { cursor: first.next!.slice(0, -3) })).rejects.toMatchObject({ code: "AuthBadCursor" });
-    await expect(shardsAuth.admin.users(e, { cursor: 2 })).rejects.toMatchObject({ code: "AuthBadCursor" });
+    const first = (await shardsAuth.admin.users(e, { limit: 2, partial: true })) as TierUsers;
+    await expect(shardsAuth.admin.users(e, { cursor: first.next!.slice(0, -3), partial: true })).rejects.toMatchObject({ code: "AuthBadCursor" });
+    await expect(shardsAuth.admin.users(e, { cursor: 2, partial: true })).rejects.toMatchObject({ code: "AuthBadCursor" });
+  });
+
+  it("a shard down mid-walk, after it gave rows, keeps its place: no duplicate, no skip (review A M2)", async () => {
+    const pages = await walk(shardsLazy, { limit: 3 }, (i) => (i === 2 ? SHARDS_DOWN.adminUsersPage.add(2) : SHARDS_DOWN.adminUsersPage.clear()));
+    // Not vacuous: shard 2 gave users on pages 0 and 1, and was named on page 2.
+    expect(ids(pages.slice(0, 2)).some((id) => homes.get(id) === 2)).toBe(true);
+    expect(pages[2]!.missingShards?.map((m) => m.shard)).toEqual([2]);
+    const got = ids(pages);
+    expect([got.length, new Set(got).size, [...got].sort()]).toEqual([14, 14, [...expected].sort()]);
+  });
+});
+
+describe("EmberAuth.admin.users without `partial` at N = 4: N = 1's whole answer (D-105)", () => {
+  it("pages by offset in SQLite's order with the total, through both entry points; a shard down throws, never a partial page", async () => {
+    for (const auth of [shardsAuth, shardsLazy]) {
+      const got: string[] = [];
+      for (let cursor: number | null = 0; cursor !== null; ) {
+        // The type of N = 1 (review A m4): existing code reading `total` as a number and `next` as an offset compiles.
+        const p: { users: AdminUser[]; total: number; next: number | null } = await auth.admin.users(e, { limit: 4, cursor });
+        const [total, next]: [number, number | null] = [p.total, p.next];
+        expect(total).toBe(14);
+        got.push(...p.users.map((u) => u.id));
+        cursor = next;
+      }
+      expect(got).toEqual(expected);
+    }
+    SHARDS_DOWN.adminUsersPage.add(3);
+    await expect(shardsAuth.admin.users(e, { limit: 4 })).rejects.toMatchObject({ code: "AuthRemoteUnavailable" });
   });
 });

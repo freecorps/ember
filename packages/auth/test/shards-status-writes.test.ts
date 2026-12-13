@@ -7,7 +7,8 @@
  * run of it is in flight); `AUTH_SHARDS_REFRESH`, Worker refresh on (the live count, the feed's pages, the key status's
  * reads), which the guard's hook does not cover, its alarm read inside the object.
  *
- * The user list (#217 c6b) is held to the same: every page through each entry point, and a search per shard.
+ * The user list (#217 c6b) is held to the same: every page through each entry point, with `partial` and without (D-105),
+ * and a search per shard.
  *
  * Its own file (vitest.config.ts `ISOLATED_AUTH`): new shards in both namespaces, no delivery or alarm of another test
  * in flight, and no count kept (5 minutes) by another test's status. Before each window, one call boots the shards (with
@@ -123,8 +124,10 @@ describe("EmberAuth.status at N = 4 writes nothing (§9)", () => {
       const before = await look(k);
       const w = await statementsDuring("AUTH_SHARDS", k, async () => {
         for (const auth of [shardsAuth, shardsLazy]) {
-          for (let cursor: string | null = "", i = 0; cursor !== null && i < 10; i++) cursor = ((await auth.admin.users(e, { limit: 1, ...(cursor ? { cursor } : {}) })) as TierUsers).next;
-          await auth.admin.users(e, { q: "list.test", shard: k });
+          for (let cursor: string | null = "", i = 0; cursor !== null && i < 10; i++) cursor = ((await auth.admin.users(e, { limit: 1, ...(cursor ? { cursor } : {}), partial: true })) as TierUsers).next;
+          await auth.admin.users(e, { q: "list.test", shard: k, partial: true });
+          // Without `partial` (D-105): N = 1's offsets over every shard's first rows.
+          for (let cursor: number | null = 0, i = 0; cursor !== null && i < 10; i++) cursor = (await auth.admin.users(e, { limit: 1, cursor })).next;
         }
       });
       expect(w.statements, `shard ${k} read its users`).toBeGreaterThan(0);

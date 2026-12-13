@@ -544,6 +544,19 @@ export function notRoutable(message: string): Error {
   return e;
 }
 
+/** The error code of a list page the router refuses (§9): unbounded, or deeper than 10,000 rows of each shard. A 400. */
+export const AUTH_LIST_TOO_DEEP = "AuthListTooDeep";
+
+/** An `AuthListTooDeep` error: a client's page, refused before any shard is asked. */
+export function listTooDeep(message: string): Error {
+  const e = new Error(`${AUTH_LIST_TOO_DEEP}: ${message}`);
+  e.name = AUTH_LIST_TOO_DEEP;
+  return e;
+}
+
+/** The HTTP status of a failure the router recorded that is no Better Auth `APIError`: a client's page 400, else 500. */
+export const failureStatus = (f: Error): number => (f.name === AUTH_LIST_TOO_DEEP ? 400 : 500);
+
 /**
  * #217 c5b3 (§3.1 step 4.3): the Worker routed an organization request by the session's active organization (the
  * `auth_org` cookie, else the session), so the shard reached checks it and may answer the one redirect to its shard.

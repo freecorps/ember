@@ -122,6 +122,7 @@ import {
   AUTH_BAD_ROUTE_KEY,
   AUTH_MISROUTED,
   AUTH_NOT_ROUTABLE,
+  failureStatus,
   importPlaceKey,
   noRouteRedirect,
   notRoutable,
@@ -150,7 +151,7 @@ import { createMirror, mirrorDDL, type Mirror } from "./shards/mirror.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncShard, type ReplicaFamily, type SyncRead } from "./shards/app-sync.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryEntries, directoryPending, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, queueDepth, stuckQueues, type QueuedMsg } from "./shards/queues.ts";
-import { tierStatus, tierUsers, WindowRate, type AuthShardStatus, type TierUsers } from "./shards/admin.ts";
+import { LIST_DEPTH, tierStatus, tierUsers, WindowRate, type AuthShardStatus } from "./shards/admin.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
 import { watchAccountCreateHooks } from "./shards/write-first.ts";
@@ -158,7 +159,7 @@ import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, typ
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
-import { listSessions, listShardUsers, listUsers, revokeClaims, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type ShardUsersPage, type UserPosition, type UserQuery } from "./admin.ts";
+import { listSessions, listShardUsers, listUsers, revokeClaims, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type ShardUsersPage, type UserList, type UserPosition, type UserQuery } from "./admin.ts";
 
 export type { AuthEnv };
 
@@ -434,8 +435,14 @@ export interface EmberAuth {
   jwks(env?: AuthEnv): Promise<OrderedJwks>;
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
   admin: {
-    /** At N Auth shards a `TierUsers` (§9): `next` the opaque cursor, `missingShards`, `total` only when whole. */
-    users(env: AuthEnv, q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null } | TierUsers>;
+    /**
+     * Newest first. D-105: with `partial: true` the answer of every N (`UserList`: at N Auth shards §9's opaque cursor,
+     * `shard`, `missingShards`, `total` only when every shard answered); without it N = 1's whole answer at every N
+     * (an offset `next`, at N Auth shards within 10,000 rows of each shard), a missing shard thrown (`AuthRemoteUnavailable`).
+     */
+    users(env: AuthEnv, q: UserQuery & { partial: true }): Promise<UserList>;
+    users(env: AuthEnv, q?: UserQuery & { partial?: false }): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
+    users(env: AuthEnv, q?: UserQuery): Promise<UserList>;
     sessions(env: AuthEnv, userId: string): Promise<AdminSession[]>;
     revoke(env: AuthEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]>; partial?: string[] }>;
   };
@@ -1648,7 +1655,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // A partial commit's answer keeps the reset the refresh path set (#217 c4b, review A m2: its writes committed).
           // A recorded AUTH_BUSY (#407): Better Auth's own 503 when it answered one (the throw reached it), else its answer,
           // with the reset too (re-check B m-1). The active organization's shard is dropped, as the 500's: the cookie only picks.
-          (f, r) => withReset(!isAPIError(f) ? Response.json({ code: f.name, message: f.message }, { status: 500 }) : r?.status === 503 ? r : busyAnswer(f), layout?.seeded?.() === "busy-no-reset" ? null : r?.headers.get(RESET_HEADER)),
+          (f, r) => withReset(!isAPIError(f) ? Response.json({ code: f.name, message: f.message }, { status: failureStatus(f) }) : r?.status === 503 ? r : busyAnswer(f), layout?.seeded?.() === "busy-no-reset" ? null : r?.headers.get(RESET_HEADER)),
           // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
           { ...keyShardOf(request.headers), flow: `${request.method} ${path}` },
         );
@@ -2331,7 +2338,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return bounded(() =>
         this.#routed(
           () => this.#api(endpoint, input),
-          (f, v) => (isAPIError(f) ? (v && !v.ok && v.error.status === 503 ? v : { ok: false, error: { status: f.statusCode, code: String((f.body as { code?: unknown } | undefined)?.code), message: f.message } }) : { ok: false, error: { status: 500, code: f.name, message: f.message } }),
+          (f, v) => (isAPIError(f) ? (v && !v.ok && v.error.status === 503 ? v : { ok: false, error: { status: f.statusCode, code: String((f.body as { code?: unknown } | undefined)?.code), message: f.message } }) : { ok: false, error: { status: failureStatus(f), code: f.name, message: f.message } }),
           // Built only on an Auth shard: `#routed` reads it only there (review A8 on #376).
           this.#adapterRouter ? { ...keyShardOf(new Headers(input.headers ?? []), input.body), flow: `api ${endpoint}` } : {},
         ),
@@ -2466,7 +2473,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const spec = tableSpecs(this.options).find((t) => t.key === "user");
       if (typeof this.#shard !== "number" || !spec) throw notRoutable(`adminUsersPage on ${typeof this.#shard === "number" ? "an Auth shard without a user table" : "no Auth shard"}`);
       const col = (f: string) => spec.columns.find((c) => c.field === f)?.name ?? f;
-      return { shard: this.#shard, ...listShardUsers(this.ctx.storage.sql, { table: spec.name, col }, { q: o.q, limit: Math.max(1, Math.min(200, Math.floor(o.limit) || 50)), after: o.after }) };
+      return { shard: this.#shard, ...listShardUsers(this.ctx.storage.sql, { table: spec.name, col }, { q: o.q, limit: Math.max(1, Math.min(LIST_DEPTH, Math.floor(o.limit) || 50)), after: o.after }) };
     }
 
     async adminSessions(userId: string) {
@@ -2636,7 +2643,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {
-      users: (env: AuthEnv, q?: UserQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q)),
+      users: ((env: AuthEnv, q?: UserQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q))) as EmberAuth["admin"]["users"],
       // §9: per-user admin actions route by the user id's tag; the shard checks it again (`#misrouted`).
       sessions: (env: AuthEnv, userId: string) => stubOf(env, ownerShard(userId)).adminSessions(userId),
       revoke: async (env: AuthEnv, o: { userId: string; sessionId?: string }) => {
