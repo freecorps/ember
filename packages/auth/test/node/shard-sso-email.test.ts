@@ -273,7 +273,8 @@ describe("SSO tenants homed by email at N = 4 (§6.6, #217 c5b3)", () => {
       const k = await routed(start, "/sign-in/sso");
       traces.length = 0;
       const r = await b.send(k, start);
-      expect(r.status, r.text).toBe(500);
+      // c3b's answer (re-check B nit-5 on #401): the router's refusal, never AUTH_BUSY or a plain 500.
+      expect([r.status, r.json?.code], r.text).toEqual([500, "AuthNotRoutable"]);
       expect(traces.filter(([, t]) => t.model === "ssoProvider").map(([at, t]) => `${at}:${t.op}>${Array.isArray(t.to) ? t.to.join(",") : t.to}`)).toEqual([`${k}:findOne>directory`, `${k}:findMany>refused`]);
     }
     // sso's `findVerifiedDomainProviders` (the social callback's organization assignment): refused, its page unread.

@@ -158,6 +158,46 @@ describe("the auth_org cookie and the active-org check (§3.1 step 4.3, §6.9 'a
     expect(orgCookie(B)).toMatch(/^1\./);
   });
 
+  it("get-organization answers N = 1's body by id and, through the Worker with the auth_org cookie, by the active organization (re-check B m-1 on #401)", async () => {
+    /** The owner (homed on `homes[0]`) and a member (on `homes[1]`, a browser), at N = 1 without `homes`. */
+    const run = async (headers: Record<string, string>, homes?: readonly [number, number]) => {
+      const signUp = async (home?: number) => {
+        const c = new Client();
+        const email = home === undefined ? `n1-${rnd()}@org.test` : await emailAt(home);
+        const up = await c.req("/api/auth/sign-up/email", { headers, body: { email, password: "password-123456", name: "U" } });
+        expect(up.status, up.text).toBe(200);
+        return { c, auth: { ...headers, authorization: `Bearer ${up.json.token}` }, id: up.json.user.id as string, email };
+      };
+      const owner = await signUp(homes?.[0]);
+      const slug = `g-${rnd()}`;
+      const o = await owner.c.req("/api/auth/organization/create", { headers: owner.auth, body: { name: "G", slug, metadata: { tier: "gold" } } });
+      expect(o.status, o.text).toBe(200);
+      const member = await signUp(homes?.[1]);
+      const inv = await owner.c.req("/api/auth/organization/invite-member", { headers: owner.auth, body: { email: member.email, role: "member", organizationId: o.json.id } });
+      expect(inv.status, inv.text).toBe(200);
+      // The member's browser: the accept sets auth_org, set-active refreshes its cookie cache.
+      for (const [path, body] of [["/organization/accept-invitation", { invitationId: inv.json.id }], ["/organization/set-active", { organizationId: o.json.id }]] as const) {
+        const r = await member.c.req(`/api/auth${path}`, { headers, body });
+        expect(r.status, `${path}: ${r.text}`).toBe(200);
+      }
+      const byId = await owner.c.req(`/api/auth/organization/get-organization?organizationId=${o.json.id}`, { headers: owner.auth });
+      const active = await handled(() => member.c.req("/api/auth/organization/get-organization", { headers }));
+      expect([byId.status, active.r.status], active.r.text).toEqual([200, 200]);
+      const labels = new Map([[o.json.id as string, "O"], [slug, "slug"], [owner.id, "W"], [member.id, "M"]]);
+      const norm = (v: unknown) => JSON.parse(JSON.stringify(v, (k, x: unknown) => (typeof x !== "string" ? x : labels.get(x) ?? (k === "createdAt" || k === "updatedAt" ? "<t>" : x))));
+      return { bodies: norm({ byId: byId.json, active: active.r.json }), shards: active.shards, cookie: member.c.jar.get("acme.auth_org") };
+    };
+    const one = await run({ "x-auth": "shards-n1" });
+    // Owner and organization on 1, the member homed on 2: its cookie names 1, which serves with no redirect.
+    const four = await run(H, [1, 2]);
+    expect([four.shards, four.cookie]).toEqual([[1], expect.stringMatching(/^1\./)]);
+    expect(one.cookie).toBeUndefined();
+    // Better Auth 1.7.28 answers the stored metadata, a string, here (get-full-organization parses it).
+    expect(one.bodies).toEqual({ byId: { id: "O", name: "G", slug: "slug", logo: null, createdAt: "<t>", metadata: JSON.stringify({ tier: "gold" }) }, active: expect.anything() });
+    expect(one.bodies.active).toEqual(one.bodies.byId);
+    expect(four.bodies).toEqual(one.bodies);
+  });
+
   it("a stale cookie is checked and redirected once, then names the right shard; a forged one is ignored; a non-member's copy of it decides nothing", async () => {
     const [A, C] = [await user(1), await user(3)];
     const [X, Y] = [await orgOf(A), await orgOf(C)];

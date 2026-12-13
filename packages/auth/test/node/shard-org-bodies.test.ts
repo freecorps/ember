@@ -10,6 +10,7 @@ import { createAccessControl } from "better-auth/plugins/access";
 import { defaultStatements } from "better-auth/plugins/organization/access";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { shardOf } from "../../src/routing.ts";
+import { REGISTRATION_MS } from "../../src/shards/refs.ts";
 import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
 
 const PASSWORD = "password-1234";
@@ -38,7 +39,8 @@ const config = () => {
 let clock = 0;
 /** Where each scenario's clock starts. */
 let start = 0;
-const tick = (ms = 1000) => vi.setSystemTime((clock += ms));
+/** 100 ms a request: every row's time distinct, and the clock never far ahead of SQLite's (`drift` below). */
+const tick = (ms = 100) => vi.setSystemTime((clock += ms));
 beforeEach(() => {
   // Near the real time: SQLite's own clock (`SQL_NOW_MS`) checks the 60 s registrations (§6.2).
   clock = start = Math.floor(Date.now() / 1000) * 1000;
@@ -142,10 +144,13 @@ async function scenario(c: Cluster, at: (k: number) => number) {
   // The reads, each where it runs (§6.9).
   await step("get-full-organization", W, "GET", `/organization/get-full-organization?organizationId=${A}`, "O", A);
   await step("get-full-organization by slug", U, "GET", `/organization/get-full-organization?organizationSlug=a`, "O", A);
+  await step("get-organization", W, "GET", `/organization/get-organization?organizationId=${A}`, "O", A);
   await step("list", U, "GET", "/organization/list", "H", null);
   // The active organization's reads after set-active (Better Auth refreshes the cookie cache there, not on create).
   await step("set-active", U, "POST", "/organization/set-active", "H", null, { organizationId: A });
   await step("get-full-organization active", U, "GET", `/organization/get-full-organization`, "O", A);
+  // The active form's routing (the auth_org cookie, the shard's check): `org-endpoints.test.ts`, through the Worker.
+  await step("get-organization active", U, "GET", "/organization/get-organization", "O", A);
   await step("get-active-member", U, "GET", "/organization/get-active-member", "O", A);
   await step("get-active-member-role", U, "GET", "/organization/get-active-member-role", "O", A);
   await step("has-permission", U, "POST", "/organization/has-permission", "O", A, { permissions: { member: ["update"] } });
@@ -186,6 +191,10 @@ async function scenario(c: Cluster, at: (k: number) => number) {
   await step("list after delete", X, "GET", "/organization/list", "H", null);
   await step("list-user-invitations after", I, "GET", "/organization/list-user-invitations", "H", null);
 
+  // Re-check B nit-6 on #401: the fake clock runs ahead of SQLite's (the real one, `SQL_NOW_MS`) by the ticks less the
+  // time the scenario took; pinned well inside §6.2's 60 s registration window, which compares the two.
+  const drift = clock - vi.getRealSystemTime();
+  expect(Math.abs(drift), `the fake clock is ${drift} ms from SQLite's`).toBeLessThan(REGISTRATION_MS / 6);
   const labels = new Map<string, string>();
   // Every id a body holds is one the scenario made and named (Mira r4902676946): an id left unnamed fails, so two runs
   // answering different rows never compare equal by their order of appearance.
@@ -221,6 +230,8 @@ describe("§6.9's endpoints answer the same bodies at N = 1 and N = 4 (#217 c5b3
     expect(b["list after delete"]).toEqual([]);
     expect(b["list-user-invitations after"]).toEqual([]);
     expect(b["get-full-organization active"]).toEqual(b["get-full-organization by slug"]);
+    expect(`${b["get-organization"].name}:${b["get-organization"].plan}:${"secret" in b["get-organization"]}`).toBe("A2:max:false");
+    expect(b["get-organization active"]).toEqual(b["get-organization"]);
     expect(b["get-full-organization invitee"].members.map((m: { user: { name: string } }) => m.user.name)).toEqual(["w", "u", "i"]);
     // A hidden field is never answered from H's mirror (§6.4). Better Auth's own answers on O echo some (`hint`, `note`)
     // at N = 1, and the same at N = 4: compared above, not checked here.

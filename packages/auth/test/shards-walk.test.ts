@@ -194,7 +194,7 @@ beforeAll(async () => {
   other = { email: otherEmail, token: up2.json.token, id: up2.json.user.id };
   // Its email verified: Better Auth 1.7.28 lists a user's invitations only for a verified session email.
   await sql(2, `UPDATE "user" SET "emailVerified" = 1 WHERE "id" = ?`, other.id);
-  const inv = await c.req("/api/auth/organization/invite-member", { headers: { "x-auth": "shards", authorization: `Bearer ${user.token}` }, body: { email: other.email, role: "member", organizationId: org.id } });
+  const inv = await c.req("/api/auth/organization/invite-member", { headers: { "x-auth": "shards", authorization: `Bearer ${user.token}` }, body: { email: other.email, role: "admin", organizationId: org.id } });
   invitation = { status: inv.status, text: inv.text, id: inv.json?.id };
 });
 
@@ -224,7 +224,8 @@ describe("§3.2's walk at N = 4", () => {
       const row = `${who} ${route}`;
       const later = LATER[row];
       const req = () => rowRequest(ep, path, token, fx, EDIT[route]);
-      const expected = (await routeRequest(host, req(), route.includes(":") ? path : route, bindings)).shard;
+      const routed = await routeRequest(host, req(), route.includes(":") ? path : route, bindings);
+      const expected = routed.shard;
       const before = later ? await snapshot() : "";
       SHARDS_RPCS.length = 0;
       const traces: Array<[number, RouteTrace]> = [];
@@ -282,7 +283,8 @@ describe("§3.2's walk at N = 4", () => {
       if (route === "/jwks") expect.soft(handled, row).toEqual([]);
       // The shard the route keys name served it; a redirect rule's first shard is the key's directory shard, and the
       // one re-send at most goes to the key's home.
-      else if (!rule.redirect) expect.soft(handled, row).toEqual([expected]);
+      // A member homed off O with O active, without the cookie: its home checks the session and redirects once to O.
+      else if (!rule.redirect) expect.soft(handled, row).toEqual(who === "accepted" && routed.activeOrg && expected !== 1 ? [expected, 1] : [expected]);
       else {
         expect.soft(handled[0], row).toBe(expected);
         expect.soft(handled.length, row).toBeLessThanOrEqual(2);
@@ -315,6 +317,17 @@ describe("§3.2's walk at N = 4", () => {
     expect(await sql(2, `SELECT "shard", "live" FROM "_ember_auth_refs" WHERE "userId" = ?`, other.id)).toContainEqual({ shard: 1, live: 1 });
     // Then a member homed off O: its user row read on O from the copy (§6.3, §6.9's "copy").
     for (const route of ["/organization/get-full-organization", "/organization/list-members"]) await walk(route, AUTH_ROUTES[route]!, "accepted", other.token, theirs);
+    // Re-check B m-2 on #401: the rows "c5b3 as built" departs on, as that member (an admin, O active since the accept,
+    // a member of the walk's team): the caller's member row joined to its user on H, the target's too, and
+    // set-active-team on O with its session write on H. The demotion last.
+    // The owner signs in again: the member walk's session rows ended the first token.
+    const owner = await new Client().req("/api/auth/sign-in/email", { headers: { "x-auth": "shards" }, body: { email: user.email, password: "password-123456" } });
+    expect(owner.status, owner.text).toBe(200);
+    const add = await new Client().req("/api/auth/organization/add-team-member", { headers: { "x-auth": "shards", authorization: `Bearer ${owner.json.token}` }, body: { teamId: org.teamId, userId: other.id, organizationId: org.id } });
+    expect(add.status, add.text).toBe(200);
+    const [own] = (await sql(1, `SELECT "id" FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, org.id, other.id)) as Array<{ id: string }>;
+    const accepted = { ...theirs, email: `walk-invited-${rnd()}@walk.test`, memberId: own!.id, name: "I-team" };
+    for (const route of ["has-permission", "get-active-member", "get-active-member-role", "invite-member", "create-team", "list-teams", "set-active-team", "update-member-role"]) await walk(`/organization/${route}`, AUTH_ROUTES[`/organization/${route}`]!, "accepted", other.token, accepted);
     // Every pinned row was walked, and no row went unpinned; every organization row's trace was pinned and walked.
     expect(Object.keys(outcomes).filter((r) => !LATER[r]).sort()).toEqual(Object.keys(STATUS).sort());
     expect(traced.sort()).toEqual(Object.keys(TRACE).sort());
@@ -427,6 +440,14 @@ const STATUS: Record<string, number> = {
   "invitee /organization/list-user-invitations": 200,
   "accepted /organization/get-full-organization": 200,
   "accepted /organization/list-members": 200,
+  "accepted /organization/has-permission": 200,
+  "accepted /organization/get-active-member": 200,
+  "accepted /organization/get-active-member-role": 200,
+  "accepted /organization/invite-member": 200,
+  "accepted /organization/create-team": 200,
+  "accepted /organization/list-teams": 200,
+  "accepted /organization/set-active-team": 200,
+  "accepted /organization/update-member-role": 200,
   "invitee /organization/create-team": 403,
   "invitee /organization/update-team": 403,
   "invitee /organization/list-teams": 403,
