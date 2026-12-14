@@ -565,7 +565,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     } catch (e) {
       // A shard instance of the runtime before this endpoint (mid-deploy) has no `queryBatch`: one RPC per query.
       if (!/queryBatch/.test(String((e as Error | null)?.message ?? ""))) throw new PlatformFailure(stubFailure(e), call, e);
-      // Every call settles before the first failure is thrown: none is left rejecting unobserved.
+      // Every query is sent, and settles, before the request answers: with `Promise.all` it answered at the first
+      // failure, while the other queries had not all been sent, or still ran on the shard.
       outs = await rpc(call, async () => {
         const all = await Promise.allSettled(items.map(({ fn, args, ...o }) => s.query(shard, fn, args, identity ?? null, false, { caller: true, ...o })));
         const lost = all.find((r) => r.status === "rejected");
@@ -1259,8 +1260,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     serve(request, env, ctx).catch((e: unknown) => {
       try {
         return failed(request, env, ctx, e);
-      } catch {
-        // The answer to a failure failed too (defence in depth): still JSON, never Cloudflare's bare 1101.
+      } catch (again) {
+        // The answer to a failure failed too (defence in depth): still JSON, never Cloudflare's bare 1101; logged
+        // without the request (escaped and bounded, as every line `failed` writes).
+        console.error(`ember: answering a failed request failed: ${labelOf(messageOf(again), 300)}`);
         return error(500, "internal", "internal error");
       }
     });

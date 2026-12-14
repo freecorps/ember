@@ -12,12 +12,28 @@ import { appEnv } from "./config.ts";
 export const messageOf = (e: unknown): string => String((e as Error | null)?.message ?? e).slice(0, 300);
 
 /**
- * A name a request chose (a function, a shard, a method and path) as a log line or a report carries it (#424): control
- * characters escaped (no forged log line), at most `max` characters (no megabyte of it per failing request).
+ * What `labelOf` escapes: C0 and C1 controls and DEL (a line break, a terminal's CSI), the Unicode line and paragraph
+ * separators (a line break in some log viewers), and the bidi embeddings, overrides and isolates (text that reads other
+ * than it is).
+ */
+const UNSAFE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+
+/**
+ * A name a request chose (a function, a shard, a method and path) as a log line or a report carries it (#424): unsafe
+ * characters (`UNSAFE`) and lone surrogates escaped (`\xNN`, `\uNNNN`: no forged or spoofed log line, nothing a sink's
+ * `encodeURIComponent` refuses), at most `max` UTF-16 units, cut between code points and never inside an escape (no
+ * megabyte of it per failing request).
  */
 export function labelOf(s: string, max = 200): string {
-  const clean = s.replace(/[\x00-\x1f\x7f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
-  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+  let out = "";
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    const lone = c >= 0xd800 && c <= 0xdfff;
+    const piece = UNSAFE.test(ch) || lone ? (c <= 0xff ? `\\x${c.toString(16).padStart(2, "0")}` : `\\u${c.toString(16).padStart(4, "0")}`) : ch;
+    if (out.length + piece.length > max) return `${out}…`;
+    out += piece;
+  }
+  return out;
 }
 
 /** What a report carries of a message and a stack: bounded, whatever the thrower put in them. */

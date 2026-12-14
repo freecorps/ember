@@ -242,6 +242,21 @@ describe("a Shard RPC that throws (#424, 1): 503 unavailable, never an exception
   it("what onError and the log get of a request's names, a message and a stack is escaped and bounded", async () => {
     expect(labelOf("a\nb\u0000c\u007f")).toBe("a\\x0ab\\x00c\\x7f");
     expect(labelOf("z".repeat(500))).toBe(`${"z".repeat(200)}…`);
+    // C1 controls (NEL, a terminal's CSI), the line and paragraph separators, bidi overrides and isolates, lone surrogates.
+    expect(labelOf("a\u0085b\u009bc\u2028d\u2029e\u202ef\u2066g\u2069h\u202ai")).toBe("a\\x85b\\x9bc\\u2028d\\u2029e\\u202ef\\u2066g\\u2069h\\u202ai");
+    expect(labelOf("x\ud800y\udfffz")).toBe("x\\ud800y\\udfffz");
+    // What is not unsafe passes as is: accents, CJK, an emoji (a surrogate pair), U+00A0.
+    expect(labelOf("é中😀\u00a0")).toBe("é中😀\u00a0");
+    // The cut never splits an escape nor a surrogate pair.
+    expect(labelOf(`${"a".repeat(198)}\n`)).toBe(`${"a".repeat(198)}…`);
+    expect(labelOf(`${"a".repeat(199)}😀`)).toBe(`${"a".repeat(199)}…`);
+    expect(labelOf(`${"a".repeat(198)}😀`)).toBe(`${"a".repeat(198)}😀`);
+    expect(labelOf(`${"a".repeat(196)}\n`)).toBe(`${"a".repeat(196)}\\x0a`);
+    for (const s of [`${"a".repeat(199)}😀b`, `${"\u2028".repeat(80)}`, `${"\n".repeat(60)}`]) {
+      const l = labelOf(s);
+      expect(l.length).toBeLessThanOrEqual(201);
+      expect(() => encodeURIComponent(l)).not.toThrow();
+    }
     const seen: FunctionErrorReport[] = [];
     const thrown = new Error("m".repeat(50_000));
     await reportFunctionError((r) => void seen.push(r), {}, { fn: "f\nforged", kind: "query", shard: "org:x", error: { code: "Error", message: "m".repeat(50_000) }, thrown });
@@ -250,6 +265,29 @@ describe("a Shard RPC that throws (#424, 1): 503 unavailable, never an exception
     expect(seen[0]!.message.length).toBeLessThanOrEqual(1_001);
     expect(seen[0]!.stack!.length).toBeLessThanOrEqual(4_096);
     expect(seen[0]!.stack!.split("\n")[0]!.length).toBeLessThanOrEqual(1_001);
+  });
+
+  it("when answering a failure fails too: still the JSON 500, and one bounded log line without the request", async () => {
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
+    restores.push(() => spy.mockRestore());
+    // An `onError` whose read throws: `failed` throws while it answers.
+    const prev = config.app!;
+    config.app = Object.freeze(
+      Object.defineProperty({ ...prev }, "onError", {
+        get() {
+          throw new Error("injected: the onError getter failed\nforged");
+        },
+        enumerable: true,
+      }),
+    );
+    restores.push(() => {
+      config.app = prev;
+    });
+    const r = await call("/api/query?token=down:frank-secret-token", { fn: "auth:whoami", args: {}, shard: "org:answer-fails" });
+    expect(r).toMatchObject({ status: 500, retryAfter: null, body: { ok: false, error: { code: "internal", message: "internal error" } } });
+    expect(lines.filter((l) => l.startsWith("ember: answering a failed request failed: "))).toEqual(["ember: answering a failed request failed: injected: the onError getter failed\\x0aforged"]);
+    expect(lines.join("\n")).not.toContain("frank-secret-token");
   });
 
   it("an application error is still the function's outcome: its status and code unchanged, not reported as a platform failure", async () => {
