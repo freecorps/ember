@@ -290,46 +290,39 @@ and the agents only count where it went. New in R8:
 
 ## The N > 1 adapter and the switch to `ember.shards`
 
-D-101 ships `ember.shards` last (c6d). Until then nothing public enables N Auth shards: only the internal
-`testShards` flag (`packages/auth/src/shards/flag.ts`) does. R8 targets c6d's public mechanism, so the one place
-that enables N > 1 is isolated in [`auth-r8/adapter.ts`](auth-r8/adapter.ts), behind `MECHANISM`.
+D-101 shipped `ember.shards` last (c6d, #420). Before it, only the internal `testShards` flag
+(`packages/auth/src/shards/flag.ts`) enabled N Auth shards, so the one place that enables N > 1 was isolated in
+[`auth-r8/adapter.ts`](auth-r8/adapter.ts), behind `MECHANISM`. It is now switched: `MECHANISM = "ember.shards"`.
 
-**Today (`MECHANISM = "testShards"`):**
+**As switched:**
 
-- `configureBuild` puts `{ shards, placeKey, locationHint }` in the build's define.
-- The shim's `emberAuthLazy` passes `withTestShards(settings, …)` to the real one.
-- The orchestrator draws K_place (32 random bytes) and keeps it in this process and the agents.
-- `auth.config.ts` carries no shard option.
-- This is how `docs/spikes/local-bench/auth-shards-worker.ts` turns N > 1 on.
+- `authConfigEmber` writes `shards: 8, locationHint: "enam"` into the sample config's `ember: { … }`. At N = 1 it
+  writes nothing.
+- `deployExtras` passes `placeKeyOut` to `deploy()`. The CLI then:
+  - draws K_place;
+  - uploads it as `EMBER_AUTH_PLACE_KEY`;
+  - writes the `EMBER_AUTH_SHARDS` record (`8@enam`);
+  - writes the key to the file, which must not exist yet.
+- `placeKeyAfterDeploy` reads the key back for the agents, and the run adds it to its redaction list. A dry-run
+  `build` reads nothing.
+- The shim passes the settings through untouched. `benchLayout` reads K_place from `env.EMBER_AUTH_PLACE_KEY` for the
+  bench routes.
+- **Locally (the dry run):** the CLI's `miniflareOptions` binds `EMBER_AUTH_SHARDS` and the key kept in the project's
+  state directory, as `ember dev` does. The harness writes the run's own key there first, so the load generator knows
+  it.
+- R8 no longer imports the `testShards` flag.
 
-**After c6d (`MECHANISM = "ember.shards"`):**
+**The switch, as done** (the follow-up PR after c6d):
 
-- `authConfigEmber` writes `shards: 8, locationHint: "enam"` into the sample config's `ember: { … }`.
-- `deployExtras` passes `placeKeyOut` to `deploy()`: the CLI draws K_place, uploads it as `EMBER_AUTH_PLACE_KEY`
-  and writes it to the file.
-- `placeKeyAfterDeploy` reads it back for the agents.
-- The shim passes the settings through untouched. `benchLayout` reads K_place from `env.EMBER_AUTH_PLACE_KEY` for
-  the bench routes.
+1. `MECHANISM = "ember.shards"`.
+2. c6d's `deploy()` option is `placeKeyOut` and its CLI flag is `--place-key-out`, as the adapter assumed.
+3. c6d's `auth.config.ts` options are `ember.shards` and `ember.locationHint`, as assumed.
+4. The `withTestShards` import and the testShards branches are deleted.
+5. The dry run is re-run, and `auth-shards-r8-dry.md` gets the new build's digest.
+6. The remote run deploys exactly what an operator deploys. N = 1 does not change, since no option is written.
 
-**The switch, exactly.** A follow-up PR after c6d merges:
-
-1. In `adapter.ts`, set `MECHANISM = "ember.shards"`.
-2. Check that c6d's `deploy()` option is named `placeKeyOut`, and the CLI flag `--place-key-out`. If not, rename
-   them in `deployExtras` (one line).
-3. Check that c6d's option names in `auth.config.ts` are `ember.shards` and `ember.locationHint`, as
-   `docs/design/auth-sharding.md` §2 and Q7 say. If not, rename them in `authConfigEmber`.
-4. Delete the `withTestShards` import and the testShards branches in `adapter.ts`. Then `flag.ts` is no longer
-   imported by any bench.
-5. Re-run the dry run: `bun … auth-r8.ts dry`. It must pass unchanged, and `auth-shards-r8-dry.md` gets the new
-   build's digest.
-6. The remote run then deploys exactly what an operator deploys. N = 1 does not change (no option is written).
-
-Nothing outside `adapter.ts` reads `MECHANISM`. The shim's bench routes, the probe and the seed route do not change
-at the switch.
-
-**If c6d is not merged when the manager runs R8,** the run as built measures the same code paths. `withTestShards`
-sets the same `ShardLayout` that `ember.shards` will. Only the delivery of K_place differs: a define instead of a
-secret. The evidence records `mechanism`.
+Nothing outside `adapter.ts` reads `MECHANISM`, and the evidence records it. The shim's bench routes, the probe and
+the seed route did not change at the switch.
 
 ## Seeding
 

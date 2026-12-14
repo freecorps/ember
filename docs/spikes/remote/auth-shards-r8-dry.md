@@ -10,6 +10,20 @@ step of the remote run except:
 - Cloudflare's counters, which the dry run replaces with a probe in the app (below);
 - DNS, which the plan does not use.
 
+**Re-run on `ember.shards` (2026-12-14, after c6d, #420).** The adapter was switched to the public option
+(`auth-shards-r8.md`, "The N > 1 adapter"), and the dry run was run again, one run under the heavy lock. It gave the
+same outcome:
+
+- every step at both N served everything offered: 0 failed, skipped, lagged or late;
+- 12 rows per seeded user at N = 1 and 16 at N = 8, as D-104 measured;
+- at N = 8, 56–67 users per shard, and the smoke reached all 8 shards;
+- the verdict was "incomplete" with T1 = 22.2 unsaturated, as it must be locally;
+- the teardown was verified at both N.
+
+The evidence files (`evidence/auth-r8-dry-*.json`, `-log.txt`, `-analysis.json`) are the re-run's. The tables
+below are the first run's, on the `testShards` flag, kept for comparison: same code paths, with the key delivered by a
+define instead of the secret.
+
 `scripts/auth-r8.ts seedrows` measured D-103's prerequisite, rows per seeded user, at 4,000 users per N. Both ran
 under the heavy lock, one run per acquisition.
 
@@ -33,8 +47,10 @@ under the heavy lock, one run per acquisition.
   `miniflareOptions`.
   - Two of its vars are overridden: `EMBER_LOCAL_DEV` = `0`, so Better Auth's rate limiter is on, as deployed; and
     the admin token.
-  - Build digests (SHA-256 of the bundle, `evidence/auth-r8-dry-n*.json` `build`): N = 1 `5299a767…d971`, N = 8
-    `7f24924b…2f45`, 52 modules each. Mechanism: `testShards` (the adapter's today).
+  - Build digests (SHA-256 of the bundle, `evidence/auth-r8-dry-n*.json` `build`): N = 1 `2ca3aee9…2e40`, N = 8
+    `ae54845c…9dd8`. Mechanism: `ember.shards` (c6d, #420): N = 8's `auth.config.ts` carries `shards: 8` and
+    `locationHint: "enam"`, and the CLI's `miniflareOptions` binds `EMBER_AUTH_SHARDS` and the place key, as `ember
+    dev` does. The earlier `testShards` dry run's digests were `5299a767…d971` and `7f24924b…2f45`.
 - **The load generator** is `auth-r8/loadgen.ts`, bundled by esbuild and served by a second Miniflare. Its agents
   are Durable Objects, as deployed, driving the app over HTTP.
 - **#413's probe** is `workers/alarm-probe.js` on a third Miniflare.
