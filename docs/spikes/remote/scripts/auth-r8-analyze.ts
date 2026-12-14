@@ -8,6 +8,8 @@
 //   bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4 --n1-label cal2  → N = 1 from
 //        evidence/auth-r8-n1-cal2.json instead (a labelled N = 1 run, `auth-r8.ts run --n 1 --label cal2`); writes
 //        auth-r8-analysis-run2-attempt4-n1-cal2.json (or auth-r8-analysis-n1-cal2.json without `--label`)
+//   … --n1-label unlabelled,cal2,draw3  → D-110: T1 is the median of the three N = 1 runs' T (`unlabelled` is
+//        auth-r8-n1.json); `t1Draws` records each; `n.1` is the median draw's analysis; → …-n1-unlabelled-cal2-draw3.json
 //
 // B1's method (auth-b1-analyze.ts), per Auth shard: every Auth object reports one `durableObjectsPeriodicGroups` event
 // per ~60 s period while active, stamped at the period's start; an event's period ends at most 60 s later or where
@@ -28,7 +30,7 @@
 //   `verdict.shards` (each shard at the verdict step against the knee, with its calibration factor).
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { overMedian } from "../auth-r8/stats.ts";
 
 const DRY = process.argv.includes("--dry");
@@ -41,14 +43,15 @@ if (LABEL !== undefined && (DRY || !/^[a-z0-9][a-z0-9-]{0,30}$/.test(LABEL))) th
 const n1At = process.argv.indexOf("--n1-label");
 const N1_LABEL = n1At >= 0 ? process.argv[n1At + 1] : undefined;
 if (n1At >= 0 && (N1_LABEL === undefined || N1_LABEL.startsWith("--"))) throw new Error("--n1-label needs a value ([a-z0-9-])");
-if (N1_LABEL !== undefined && (DRY || !/^[a-z0-9][a-z0-9-]{0,30}$/.test(N1_LABEL))) throw new Error("--n1-label: a remote N = 1 run's label ([a-z0-9-])");
-/** N = 1's evidence is the first run's unless `--n1-label` names another; `--label` names N = 8's re-run (auth-r8.ts `--label`). */
-const file = (n: number) => {
-  const label = n === 8 ? LABEL : n === 1 ? N1_LABEL : undefined;
-  return join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-n${n}${label ? `-${label}` : ""}.json`);
-};
+/** D-110: several comma-separated labels (an odd number, distinct; `unlabelled` names run 1's auth-r8-n1.json), T1 their median. */
+const N1_LIST = N1_LABEL?.split(",") ?? [];
+if (N1_LABEL !== undefined && (DRY || N1_LIST.some((x) => !/^[a-z0-9][a-z0-9-]{0,30}$/.test(x)) || N1_LIST.length % 2 === 0 || new Set(N1_LIST).size !== N1_LIST.length))
+  throw new Error("--n1-label: one remote N = 1 run's label, or an odd number of distinct ones, comma-separated ([a-z0-9-]; `unlabelled` is auth-r8-n1.json)");
+/** N = 1's evidence is the first run's unless `--n1-label` names others; `--label` names N = 8's re-run (auth-r8.ts `--label`). */
+const file = (n: number, label = n === 8 ? LABEL : undefined) => join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-n${n}${label && label !== "unlabelled" ? `-${label}` : ""}.json`);
+const n1Files = N1_LIST.length ? N1_LIST.map((l) => file(1, l)) : [file(1)];
 // A named file that is missing is an error, never a silent analysis of the other N alone.
-for (const [n, label] of [[8, LABEL], [1, N1_LABEL]] as const) if (label !== undefined && !existsSync(file(n))) throw new Error(`no evidence at ${file(n)}`);
+for (const f of [...(LABEL !== undefined ? [file(8)] : []), ...(N1_LIST.length ? n1Files : [])]) if (!existsSync(f)) throw new Error(`no evidence at ${f}`);
 const r3 = (x: number | null | undefined) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 1000) / 1000);
 const median = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
@@ -285,7 +288,15 @@ function analyze(n: number, ev: Ev) {
 }
 
 const out: Ev = { dry: DRY, at: new Date().toISOString(), n: {} };
-for (const n of [1, 8]) if (existsSync(file(n))) out.n[n] = analyze(n, JSON.parse(readFileSync(file(n), "utf8")));
+// N = 1: one draw (D-104), or several (D-110): each analysed, T1 their median, and `n.1` the draw whose T is it (its
+// ramp is the one `matchedRate` interpolates). A draw whose ramp did not saturate makes the verdict "incomplete".
+const draws = n1Files.filter((f) => existsSync(f)).map((f) => ({ file: basename(f), a: analyze(1, JSON.parse(readFileSync(f, "utf8"))) }));
+if (draws.length) {
+  const byT = [...draws].sort((x, y) => (x.a.T ?? -1) - (y.a.T ?? -1));
+  out.n[1] = byT[(byT.length - 1) / 2]!.a;
+  if (draws.length > 1) out.t1Draws = { rule: "median (D-110)", draws: draws.map((d) => ({ file: d.file, T: d.a.T, saturated: !!d.a.saturatedAt })), T1: out.n[1].T, T1File: byT[(byT.length - 1) / 2]!.file, allSaturated: draws.every((d) => !!d.a.saturatedAt) };
+}
+if (existsSync(file(8))) out.n[8] = analyze(8, JSON.parse(readFileSync(file(8), "utf8")));
 const a1 = out.n[1];
 const a8 = out.n[8];
 if (a1 && a8) {
@@ -299,7 +310,7 @@ if (a1 && a8) {
   const passed = row ? row.served >= SERVED_MIN && row.errorRate <= ERRORS_MAX : null;
   out.verdict = {
     T1,
-    T1Saturated: !!a1.saturatedAt,
+    T1Saturated: out.t1Draws ? out.t1Draws.allSaturated : !!a1.saturatedAt,
     uVerdict: uV,
     offeredAtVerdict: row?.offeredPerSec ?? null,
     requiredOkPerSec: T1 === null ? null : r3(SCALE_TARGET * T1),
@@ -310,7 +321,7 @@ if (a1 && a8) {
     ratio: T1 && T8 ? r3(T8 / T1) : null,
     ratioIsLowerBound: !a8.saturatedAt,
     efficiency: T1 && T8 ? r3(T8 / (8 * T1)) : null,
-    result: !a1.saturatedAt || passed === null ? "incomplete" : passed ? "scales" : "does not scale",
+    result: !(out.t1Draws ? out.t1Draws.allSaturated : a1.saturatedAt) || passed === null ? "incomplete" : passed ? "scales" : "does not scale",
     // Per-operation scaling of the Auth CPU: 8 × t(N=1) / t(N=8) for each op (≥ 6 expected; below flags the op).
     perOpScaling: Object.fromEntries(Object.keys(a1.ops).map((op) => [op, a1.ops[op]?.doCpuMs && a8.ops[op]?.doCpuMs ? r3((8 * a1.ops[op].doCpuMs) / a8.ops[op].doCpuMs) : null])),
     // The fixed steps run each op at one rate at both N, so each N = 8 shard served 1/8 of N = 1's per-shard rate (gs:
@@ -376,7 +387,7 @@ if (a1 && a8) {
     return { u: r.u, shards, medianRatio: r3(med(ratios(shards))), medianRatioOrdinary: r3(med(ratios(shards.filter((x) => !slow.has(x.shard))))) };
   });
 }
-writeFileSync(join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-analysis${LABEL ? `-${LABEL}` : ""}${N1_LABEL ? `-n1-${N1_LABEL}` : ""}.json`), JSON.stringify(out, null, 2) + "\n");
+writeFileSync(join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-analysis${LABEL ? `-${LABEL}` : ""}${N1_LIST.length ? `-n1-${N1_LIST.join("-")}` : ""}.json`), JSON.stringify(out, null, 2) + "\n");
 
 for (const [n, a] of Object.entries(out.n as Record<string, Ev>)) {
   console.log(`\nN = ${n} (${a.users} users): T ${a.T} ok/s, ${a.saturatedAt ?? "ramp never saturated"}`);
@@ -388,5 +399,6 @@ for (const [n, a] of Object.entries(out.n as Record<string, Ev>)) {
   if (a.invocationStatus) console.log("  invocations by status|type:", JSON.stringify(a.invocationStatus.all));
   if (a.timing) console.log(`  timing${a.timing.invalid ? ` (INVALID: ${a.timing.invalid})` : ""}:`, JSON.stringify(a.timing.agent), JSON.stringify(a.timing.orchestrator));
 }
+if (out.t1Draws) console.log("\nT1 draws (D-110):", JSON.stringify(out.t1Draws));
 if (out.verdict) console.log("\nverdict:", JSON.stringify(out.verdict));
 for (const m of (out.matchedRate ?? []) as Ev[]) console.log(`matched rate u=${m.u}: N = 8 / N = 1 CPU per mix op, median ${m.medianRatio} (without the slow shards ${m.medianRatioOrdinary})`);

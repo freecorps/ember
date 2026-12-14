@@ -829,6 +829,9 @@ bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4   # N = 
 bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4 --n1-label cal2   # N = 1 from auth-r8-n1-cal2.json → …-run2-attempt4-n1-cal2.json
 # An N > 1 run's ramp is sized from N = 1's evidence: auth-r8-n1.json (run 1's), whatever its --label;
 # --n1-label <x> takes auth-r8-n1-<x>.json instead. `run` checks it before anything is created and records it (n1Reference).
+# D-110: --n1-label unlabelled,cal2,draw3 (an odd number of distinct labels; `unlabelled` is auth-r8-n1.json): T1 is the
+# median of their T1s, every one must have saturated, and n1Reference records each file, its SHA-256 and T1. The
+# analyzer takes the same list: bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label <x> --n1-label unlabelled,cal2,draw3
 # after a crash: resume --n <N>; analytics --n <N>; placements --n <N> (no Cloudflare call); destroy --n <N>
 # (with the run's --label). A run whose evidence or log exists refuses to start: a new attempt needs a new label.
 ```

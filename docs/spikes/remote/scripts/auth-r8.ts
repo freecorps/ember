@@ -110,10 +110,18 @@ const LABELLED = LABEL ? `-${LABEL}` : "";
  * `--n1-label` names another. Not `--label`: attempt 2 of the re-run (`--label run2`) looked for `auth-r8-n1-run2.json`,
  * found none, and failed at its ramp after the whole run. `run` now checks it before anything is created.
  */
-const N1_LABEL = flag("n1-label");
-if (N1_LABEL !== undefined && !/^[a-z0-9][a-z0-9-]{0,30}$/.test(N1_LABEL)) {
-  console.error("--n1-label: [a-z0-9-], at most 31 characters");
-  process.exit(64);
+const N1_FLAG = flag("n1-label");
+/**
+ * D-110: `--n1-label a,b,c` names several N = 1 runs (an odd number, distinct) and T1 is the median of their T1s;
+ * `unlabelled` names run 1's `auth-r8-n1.json`. One label (or none) is D-104's single-run T1, as before.
+ */
+const N1_LABELS: Array<string | undefined> = N1_FLAG === undefined ? [undefined] : N1_FLAG.split(",").map((x) => (x === "unlabelled" ? undefined : x));
+if (N1_FLAG !== undefined) {
+  const xs = N1_FLAG.split(",");
+  if (xs.some((x) => !/^[a-z0-9][a-z0-9-]{0,30}$/.test(x)) || xs.length % 2 === 0 || new Set(xs).size !== xs.length) {
+    console.error("--n1-label: one label or an odd number of distinct labels, comma-separated, each [a-z0-9-] of at most 31 characters (`unlabelled` names auth-r8-n1.json)");
+    process.exit(64);
+  }
 }
 if (INJECT !== undefined && (phase !== "dry" || !FAULTS.includes(INJECT))) {
   console.error(`--inject is the dry run's only, one of ${FAULTS.join(", ")}`);
@@ -238,7 +246,7 @@ const nameOf = (n: number) => ({
   ev: INJECT ? join(TMP, `auth-r8-inject-${INJECT}-n${n}.json`) : phase === "decouple" ? join(EVIDENCE, "auth-r8-dry-decouple.json") : join(EVIDENCE, `auth-r8${LOCAL ? "-dry" : ""}-n${n}${LABELLED}.json`),
 });
 /** The N = 1 evidence an N > 1 run's ramp is sized from (`--n1-label`, see above; the dry run's own locally). */
-const n1Evidence = () => (LOCAL ? nameOf(1).ev : join(EVIDENCE, `auth-r8-n1${N1_LABEL ? `-${N1_LABEL}` : ""}.json`));
+const n1Files = () => (LOCAL ? [nameOf(1).ev] : N1_LABELS.map((l) => join(EVIDENCE, `auth-r8-n1${l ? `-${l}` : ""}.json`)));
 const assertBench = (name: string) => {
   if (!/^ember-bench-[a-z0-9-]+$/.test(name)) throw new Error(`refusing a resource not named ember-bench-*: ${name}`);
 };
@@ -1120,21 +1128,28 @@ class Run {
     return Math.round(fixed + timing + this.rampAhead(this.rampPlan().mandatory.length ? this.rampPlan().mandatory : this.rampPlan().us, -1) + 20_000);
   }
   /** The ramp's steps: N = 1, `rampU`; N > 1, sized from N = 1's evidence (see the plan, "The ramp at N = 8"). */
-  rampPlan(): { us: number[]; mandatory: number[]; t1?: number; t1LowerBound?: boolean; uVerdict?: number } {
+  rampPlan(): { us: number[]; mandatory: number[]; t1?: number; t1LowerBound?: boolean; uVerdict?: number; draws?: Array<{ file: string; t1: number }> } {
     if (this.n === 1) return { us: PLAN.rampU, mandatory: [] };
-    const n1 = n1Evidence();
-    if (!existsSync(n1)) return { us: [], mandatory: [] };
-    const rows = (JSON.parse(readFileSync(n1, "utf8")).ramp?.rows ?? []) as Ev[];
-    const stopped = JSON.parse(readFileSync(n1, "utf8")).ramp?.stopped;
-    // Remote: N = 1's ramp must have saturated (else T1 is only a lower bound and the verdict cannot be decided). The
-    // dry run's tiny ramp never saturates: it sizes N = 8's steps from the lower bound, flagged, so the path runs.
-    if (!rows.length || (!stopped && !LOCAL)) return { us: [], mandatory: [] };
-    const t1 = Math.max(...rows.map((r) => r.okPerSec));
+    const draws: Array<{ file: string; t1: number; stopped: boolean }> = [];
+    for (const n1 of n1Files()) {
+      if (!existsSync(n1)) return { us: [], mandatory: [] };
+      const ev = JSON.parse(readFileSync(n1, "utf8"));
+      const rows = (ev.ramp?.rows ?? []) as Ev[];
+      const stopped = !!ev.ramp?.stopped;
+      // Remote: every N = 1 ramp must have saturated (else its T1 is only a lower bound and the verdict cannot be
+      // decided). The dry run's tiny ramp never saturates: it sizes N = 8's steps from the lower bound, flagged.
+      if (!rows.length || (!stopped && !LOCAL)) return { us: [], mandatory: [] };
+      draws.push({ file: basename(n1), t1: Math.max(...rows.map((r) => r.okPerSec)), stopped });
+    }
+    // One draw: its T1 (D-104). Several (D-110): the median (an odd number of them, checked at the flag).
+    const sorted = draws.map((d) => d.t1).sort((a, b) => a - b);
+    const t1 = sorted[(sorted.length - 1) / 2]!;
+    const stopped = draws.every((d) => d.stopped);
     const round = (u: number) => Math.ceil(u / (LOCAL ? 0.001 : 0.05)) * (LOCAL ? 0.001 : 0.05);
     const uVerdict = +round((SCALE_TARGET * t1) / (MIX_SUM * SERVED_MIN)).toFixed(3);
     const uWarm = +round(uVerdict / 3).toFixed(3);
     const uEff = +round((8 * t1) / (MIX_SUM * SERVED_MIN)).toFixed(3);
-    return { us: [uWarm, uVerdict, uEff], mandatory: [uWarm, uVerdict], t1, t1LowerBound: !stopped, uVerdict };
+    return { us: [uWarm, uVerdict, uEff], mandatory: [uWarm, uVerdict], t1, t1LowerBound: !stopped, uVerdict, draws: draws.map(({ file, t1 }) => ({ file, t1 })) };
   }
   /** The hard-stop check: the counters remotely, the probe's rows locally (and the teardown test's injected stop). */
   async check(at: string, ahead: number) {
@@ -2324,11 +2339,13 @@ async function remote() {
     // no cost, not at the ramp after the whole run (attempt 2 of the re-run).
     const plan = r.rampPlan();
     if (!plan.us.length) {
-      console.error(`refusing to start: no saturated N = 1 ramp in ${n1Evidence()} (run N = 1 first, or pass --n1-label)`);
+      console.error(`refusing to start: no saturated N = 1 ramp in ${n1Files().join(", ")} (each must exist and have saturated; run N = 1 first, or pass --n1-label)`);
       process.exit(1);
     }
-    r.ev.n1Reference = { file: basename(n1Evidence()), sha256: createHash("sha256").update(readFileSync(n1Evidence())).digest("hex"), t1: plan.t1 ?? null, uVerdict: plan.uVerdict ?? null };
-    say(`N = 1 reference: ${r.ev.n1Reference.file}, T1 ${plan.t1} ok/s, verdict step u = ${plan.uVerdict}`);
+    const files = n1Files().map((f, i) => ({ file: basename(f), sha256: createHash("sha256").update(readFileSync(f)).digest("hex"), t1: plan.draws?.[i]?.t1 ?? null }));
+    // One file: the same record as before D-110 (`file`, `sha256`); several: `files` and the rule.
+    r.ev.n1Reference = files.length === 1 ? { file: files[0]!.file, sha256: files[0]!.sha256, t1: plan.t1 ?? null, uVerdict: plan.uVerdict ?? null } : { files, rule: "median (D-110)", t1: plan.t1 ?? null, uVerdict: plan.uVerdict ?? null };
+    say(`N = 1 reference: ${files.map((f) => `${f.file} (T1 ${f.t1})`).join(", ")}${files.length > 1 ? ", median" : ""} → T1 ${plan.t1} ok/s, verdict step u = ${plan.uVerdict}`);
   }
   if (phase === "run") {
     // Before anything is created: refuse while any ember-bench-* resource exists. Nothing of this run exists yet, so

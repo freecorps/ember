@@ -501,3 +501,10 @@ run starts. Then one N = 8 run, after #434 (the N > 1 CPU cuts) merges, judged a
 unchanged: its verdict step sized from that T1 (u_v = ⌈6 · T1 / (1095.6 · 0.95)⌉), ≥ 95 % of the offered load served,
 ≤ 1 % errors. A draw outside [277.7, 405.1] makes T1 the nearer of the two. This amends D-104's single-run T1 and
 D-109's "the bar is kept"; the 6× target, the mix and the pass rule are D-104's.
+
+The harness and the analyzer take it as `--n1-label unlabelled,cal2,draw3` (`unlabelled` is run 1's
+`auth-r8-n1.json`): the N = 8 run's verdict step is sized from the median, refused before anything is created unless
+every named N = 1 ramp saturated, and `n1Reference` records each file's SHA-256 and T1; the analysis records them as
+`t1Draws`. Checked before `draw3` finished: one label or none prints the reference as before (run 1: T1 405.1,
+u_v = 2.35, attempt 4's); three saturated files give their median; an unsaturated, missing, repeated or even-numbered
+list is refused (exit 1 or 64), nothing created.
