@@ -1,6 +1,6 @@
 {
   "dry": false,
-  "at": "2026-12-14T21:12:30.245Z",
+  "at": "2026-12-14T21:24:58.440Z",
   "n": {
     "1": {
       "n": 1,
@@ -3048,6 +3048,18 @@
   },
   "verdict": {
     "T1": 277.7,
+    "n1Reference": {
+      "rule": "single run",
+      "files": [
+        {
+          "file": "auth-r8-n1-cal2.json",
+          "sha256": "ebc70d3892a55b6e21d8547115bfa24cb238d22b0b9e6aeed372dbe014a8d225",
+          "T": 277.7
+        }
+      ]
+    },
+    "verdictStepSizedFromT1": 405.1,
+    "t1Consistent": false,
     "T1Saturated": true,
     "uVerdict": 2.35,
     "offeredAtVerdict": 2576.2,
@@ -3059,7 +3071,7 @@
     "ratio": 6.529,
     "ratioIsLowerBound": false,
     "efficiency": 0.816,
-    "result": "does not scale",
+    "result": "not a verdict: T1 differs from the T1 the verdict step was sized from",
     "perOpScaling": {
       "gs": 4.29,
       "r": 4.176,

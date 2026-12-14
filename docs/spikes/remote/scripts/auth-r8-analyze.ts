@@ -25,10 +25,13 @@
 //   max over the median, and the shards over 1.4 × the median (`slowShards`); the dry run's basis is wall time;
 // - `invocationStatus`: Cloudflare's invocations per `status|type`, per fixed step and in all (run 1: "unknown");
 // - per shard in every step and ramp row: offered, served, skipped and failed (the partitioned load generator's);
+// - `verdict.n1Reference` (the N = 1 files, their SHA-256 and T), `verdict.verdictStepSizedFromT1` and `t1Consistent`:
+//   against an N = 1 reference other than the one the verdict step was sized from, `result` says it is not a verdict;
 // - across N: `matchedRate` (N = 8's per-shard CPU per mix op against N = 1's ramp interpolated at the same per-shard
 //   rate), `verdict.perOpScalingBasis` (the fixed steps ran each N = 8 shard at 1/N of the rate), and
 //   `verdict.shards` (each shard at the verdict step against the knee, with its calibration factor).
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { overMedian } from "../auth-r8/stats.ts";
@@ -290,7 +293,7 @@ function analyze(n: number, ev: Ev) {
 const out: Ev = { dry: DRY, at: new Date().toISOString(), n: {} };
 // N = 1: one draw (D-104), or several (D-110): each analysed, T1 their median, and `n.1` the draw whose T is it (its
 // ramp is the one `matchedRate` interpolates). A draw whose ramp did not saturate makes the verdict "incomplete".
-const draws = n1Files.filter((f) => existsSync(f)).map((f) => ({ file: basename(f), a: analyze(1, JSON.parse(readFileSync(f, "utf8"))) }));
+const draws = n1Files.filter((f) => existsSync(f)).map((f) => ({ file: basename(f), sha256: createHash("sha256").update(readFileSync(f)).digest("hex"), a: analyze(1, JSON.parse(readFileSync(f, "utf8"))) }));
 if (draws.length) {
   const byT = [...draws].sort((x, y) => (x.a.T ?? -1) - (y.a.T ?? -1));
   out.n[1] = byT[(byT.length - 1) / 2]!.a;
@@ -308,9 +311,17 @@ if (a1 && a8) {
   const T1 = a1.T;
   const T8 = a8.T;
   const passed = row ? row.served >= SERVED_MIN && row.errorRate <= ERRORS_MAX : null;
+  // The verdict step was sized before the N = 8 run from some T1 (`rampPlan.t1`); judged against another T1 (a
+  // diagnostic `--n1-label`), the block is not a verdict, and says so (review of #435).
+  const stepT1 = (a8.rampPlan?.t1 ?? null) as number | null;
+  const t1Consistent = stepT1 !== null && T1 !== null && Math.abs(stepT1 - T1) < 1e-9;
+  const t1Saturated = out.t1Draws ? out.t1Draws.allSaturated : !!a1.saturatedAt;
   out.verdict = {
     T1,
-    T1Saturated: out.t1Draws ? out.t1Draws.allSaturated : !!a1.saturatedAt,
+    n1Reference: { rule: draws.length > 1 ? "median (D-110)" : "single run", files: draws.map((d) => ({ file: d.file, sha256: d.sha256, T: d.a.T })) },
+    verdictStepSizedFromT1: stepT1,
+    t1Consistent,
+    T1Saturated: t1Saturated,
     uVerdict: uV,
     offeredAtVerdict: row?.offeredPerSec ?? null,
     requiredOkPerSec: T1 === null ? null : r3(SCALE_TARGET * T1),
@@ -321,7 +332,7 @@ if (a1 && a8) {
     ratio: T1 && T8 ? r3(T8 / T1) : null,
     ratioIsLowerBound: !a8.saturatedAt,
     efficiency: T1 && T8 ? r3(T8 / (8 * T1)) : null,
-    result: !(out.t1Draws ? out.t1Draws.allSaturated : a1.saturatedAt) || passed === null ? "incomplete" : passed ? "scales" : "does not scale",
+    result: !t1Consistent ? "not a verdict: T1 differs from the T1 the verdict step was sized from" : !t1Saturated || passed === null ? "incomplete" : passed ? "scales" : "does not scale",
     // Per-operation scaling of the Auth CPU: 8 × t(N=1) / t(N=8) for each op (≥ 6 expected; below flags the op).
     perOpScaling: Object.fromEntries(Object.keys(a1.ops).map((op) => [op, a1.ops[op]?.doCpuMs && a8.ops[op]?.doCpuMs ? r3((8 * a1.ops[op].doCpuMs) / a8.ops[op].doCpuMs) : null])),
     // The fixed steps run each op at one rate at both N, so each N = 8 shard served 1/8 of N = 1's per-shard rate (gs:

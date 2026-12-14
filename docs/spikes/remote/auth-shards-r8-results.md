@@ -480,11 +480,12 @@ host-noise allowance; changing either is the owner's):
 | `cal2` | 277.7 | 6.53× | 1,666.2 |
 | The two draws' mean | 341.4 | 5.31× | 2,048.4 |
 
-The analysis file computes its `verdict` block against `cal2`'s T1 mechanically, and it mixes two bases: its
-`requiredOkPerSec` (1,666.2) is 6 × `cal2`'s T1, but its verdict step (u = 2.35) is attempt 4's, sized before the run
-from run 1's T1. It reads "does not scale" with a ratio of 6.53 because the pass rule is the verdict step's served
-share, 70.4 % < 95 %, not the ratio. That block is not R8's verdict, which stays "does not scale (4.48×)" against run
-1's T1; nor would `cal2`'s T1 alone make attempt 4 pass. What the two N = 1 draws show is that T1 from one
+The analysis file's `verdict` block is computed against `cal2`'s T1, but attempt 4's verdict step (u = 2.35) was
+sized before the run from run 1's: the block records both (`n1Reference` with the file and its SHA-256,
+`verdictStepSizedFromT1` 405.1, `t1Consistent: false`) and its `result` reads "not a verdict: T1 differs from the T1
+the verdict step was sized from" (the analyzer now says so whenever the two differ). R8's verdict stays "does not
+scale (4.48×)" against run 1's T1. Nor would `cal2`'s T1 alone make attempt 4 pass: the pass rule is the verdict
+step's served share, 70.4 % < 95 %, not the ratio. What the two N = 1 draws show is that T1 from one
 host moves by about a third with the code and its cost unchanged, while T8 is the sum of eight draws.
 
 Timing (`here` vs `unknown`, N = 1, so Better Auth's own wrong-password path and no A18 pad): the agent's vantage reads
