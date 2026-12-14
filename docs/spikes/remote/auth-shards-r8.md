@@ -15,6 +15,9 @@ It reuses B1's method ([`auth-b1.md`](auth-b1.md), D-64) and B1's harness, exten
 
 ## At a glance
 
+**First remote run (2026-12-14): "does not scale", 3.6×.** Two of the eight shards ran about 2× slower and the load
+generator let them cap all eight. Results, diagnosis and what follows (D-107): [`auth-shards-r8-results.md`](auth-shards-r8-results.md).
+
 | | N = 1 | N = 8 |
 |---|---|---|
 | Seeded users (D-103) | 40,000 | 40,000 |
@@ -615,6 +618,7 @@ repo (`R8_SECRETS`, mode 0600).
 |---|---|
 | `evidence/auth-r8-n1.json`, `evidence/auth-r8-n8.json` | One run each: plan and mechanism, build digest, deploy log, smoke, #413's answer (N = 1), seeding (per batch: users per shard, wall time), rows per seeded user (counters), seed digest (SHA-256 of `i:home:dir`, count per home), sample checks (statuses and booleans), every step (rates, ok/failed/skipped/lagged/late, p50/p95/p99, ok per minute and per shard, grants, renewals, agents' colos), timing (medians, U, z, p, raw samples in ms and their digest), ramp rows, ramp plan (T1, u_v), budget checks, analytics (per Auth shard per period: CPU, active time, rows; invocations per minute and colo; totals), teardown inventories |
 | `evidence/auth-r8-n1-log.txt`, `evidence/auth-r8-n8-log.txt` | The logs, redacted |
+| `evidence/auth-r8-n1-attempt1.json`, `-attempt1-log.txt` | The first N = 1 attempt, ended on an expired OAuth token, torn down |
 | `evidence/auth-r8-analysis.json` | The analysis: per-op CPU at both N, ramps, the verdict, Q12, the timing pairs |
 | `evidence/auth-r8-dry-*.json`, `-dry-log.txt`, `-dry-analysis.json` | The dry run (this PR) |
 | `evidence/auth-r8-seedrows.json`, `-seedrows-log.txt` | D-103's prerequisite (this PR) |
