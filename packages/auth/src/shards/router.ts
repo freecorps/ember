@@ -27,7 +27,7 @@ import type { RouteTrace } from "./flag.ts";
 export { LIST_DEPTH };
 import { COPY_FIELDS, refusalOf } from "./refs.ts";
 import type { Mirrored } from "./mirror.ts";
-import { AUTH_BUSY, authBusy, busySink, within } from "./reservations.ts";
+import { AUTH_BUSY, authBusy, requestFrame, within } from "./reservations.ts";
 import { sendScope } from "./sends.ts";
 import { domainMatches, emailDomain, exactKey, hostnames, suffixes, type SsoCandidate, type SsoIndex, type SsoIndexSeed } from "./sso-domains.ts";
 
@@ -259,6 +259,14 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
   const sweep = SWEEPS[modelKey];
   if (op === "deleteMany" && sweep && all.length > 0 && all.every((c) => isAnd(c) && logicalOf(names, modelKey, c.field) === sweep)) {
     return { t: "local", why: `the expired ${modelKey} sweep cleans each shard's own part` };
+  }
+  if (all.length === 1) {
+    const c = all[0]!;
+    if (isAnd(c) && isEq(c) && nonEmpty(c.value)) {
+      const f = logicalOf(names, modelKey, c.field);
+      if (fields.includes(f)) return { t: "shard", shard: shardOf(c.value, n), field: f };
+      if (ROUTED_LOOKUPS[modelKey] === f) return { t: "local", why: `${modelKey} by its ${f}: the request was routed to its shard`, byApiKey: true };
+    }
   }
   const where = all.filter(isAnd);
   const byField = new Map<string, Clause>();
@@ -520,16 +528,16 @@ interface RequestState extends RouterOutcome {
   flow: string | undefined;
   /** Transactions the request opened: a transaction's index pins its ids. */
   txs: number;
-  /** Pinned ids, `index\0model\0ordinal` → id (§4.2, RB3-11). */
-  pins: Map<string, string>;
+  /** Pinned ids, `index\0model\0ordinal` → id (§4.2, RB3-11). Allocated lazily on first pin. */
+  pins: Map<string, string> | null;
   /** Directory keys whose lookups missed outside any transaction: reserved before the next transaction opens (§4.2). */
-  misses: Map<string, { kind: string; key: string }>;
+  misses: Map<string, { kind: string; key: string }> | null;
   /** Users the request registered with their homes (`refAdd`, §6.2). */
-  refs: Set<string>;
+  refs: Set<string> | null;
   /** #403 (D-98): the users one of whose session rows the request read on their home, so they existed then. */
-  verified: Set<string>;
+  verified: Set<string> | null;
   /** D-96: the users whose create-organization lock it holds, each with its release (when the request ends). */
-  held: Map<string, () => void>;
+  held: Map<string, () => void> | null;
   /** #217 c5b3: the `activeOrganizationId` the request's session update set (null: cleared), for the `auth_org` cookie. */
   active?: string | null;
   /** #217 c5b3: remote reads `remember` made, each answered once more until the request's first write. */
@@ -590,13 +598,16 @@ const limited = () => {
 /** The running Better Auth endpoint's path (an HTTP request, an `api()` call and a hook's nested call alike). */
 const endpoint = () => (tryGetCurrentAuthEndpointContext() as { path?: string } | undefined)?.path ?? "";
 /** The running endpoint's listed scatter: `/sso/providers`' (D-97), or `/admin/list-users`' (`"users"`, §9). */
-const listing = (): boolean | "users" => (/^\/admin\/list-users\/?$/.test(endpoint()) ? "users" : /^\/sso\/providers\/?$/.test(endpoint()));
+const listing = (): boolean | "users" => {
+  const p = endpoint();
+  return p === "/admin/list-users" || p === "/admin/list-users/" ? "users" : p === "/sso/providers" || p === "/sso/providers/";
+};
 /** The user of the session the running endpoint created (a callback's `newSession`), whose canonical read sso's assignment makes. */
 const newSessionUser = () => (tryGetCurrentAuthEndpointContext() as { context?: { newSession?: { user?: { id?: unknown } } | null } } | undefined)?.context?.newSession?.user?.id;
 /** #217 c5b4: sso's SP start, or a social callback (`/callback/:id`, sso's after-hook matcher), else none. */
 const ssoFlow = (): SsoFlow | undefined => {
   const p = endpoint();
-  return /^\/sign-in\/sso\/?$/.test(p) ? "start" : p.startsWith("/callback/") ? "callback" : undefined;
+  return p === "/sign-in/sso" || p === "/sign-in/sso/" ? "start" : p.startsWith("/callback/") ? "callback" : undefined;
 };
 
 /** A row matching an `IN` part's order, for the merge in input order (§4.1). */
@@ -611,7 +622,11 @@ export type Router = ReturnType<typeof createRouter>;
 export function createRouter(h: RouterHost) {
   const { n, self, sql } = h;
   const classifyOp = h.classify ?? classify;
-  const request = new AsyncLocalStorage<RequestState>();
+  const routerId = Symbol("auth-router");
+  const getRequest = (): RequestState | undefined => {
+    for (let f = requestFrame.getStore(); f; f = f.prev) if (f.owner === routerId) return f.state as RequestState;
+    return undefined;
+  };
   const tx = new AsyncLocalStorage<Tx>();
   /**
    * The organization and team rows a mirror read brought, by `model\0id`, for the factory's fallback join of the same
@@ -638,23 +653,23 @@ export function createRouter(h: RouterHost) {
     apiKeyShard: o.apiKeyShard,
     flow: o.flow,
     txs: 0,
-    pins: new Map(),
-    misses: new Map(),
-    refs: new Set(),
-    verified: new Set(),
-    held: new Map(),
+    pins: null,
+    misses: null,
+    refs: null,
+    verified: null,
+    held: null,
   });
 
   /** Records `e` in the request and the open transaction (a swallowed error still fails both), then answers it. */
   const fail = (e: Error): Error => {
-    const r = request.getStore();
+    const r = getRequest();
     if (r && !r.failure) r.failure = e;
     const t = tx.getStore();
     if (t && !t.failure) t.failure = e;
     return e;
   };
   const refuse = (why: string) => fail(notRoutable(why));
-  /** #407: an AUTH_BUSY as built (`busySink`): the request's failure, or in a transaction its run's (a re-run drops it). */
+  /** #407: an AUTH_BUSY as built (`requestFrame.onBusy`): the request's failure, or in a transaction its run's (a re-run drops it). */
   const busyBuilt = (e: APIError) => void (tx.getStore() ? (tx.getStore()!.busy ??= e) : fail(e));
   /** §4.2: no Auth RPC starts while a transaction of this shard is open (D-c4); one that does is a bug, refused. */
   const assertNoTx = (what: string) => {
@@ -756,7 +771,7 @@ export function createRouter(h: RouterHost) {
    * first write (`route` clears it), so nothing answered from it can be older than a write of the request.
    */
   async function memoized(shard: number, op: RemoteOp): Promise<unknown> {
-    const memo = request.getStore()?.memo;
+    const memo = getRequest()?.memo;
     if (!memo) return value(shard, op);
     const k = `${shard}\0${keyOfOp(op)}`;
     if (recording.getStore()) {
@@ -779,8 +794,9 @@ export function createRouter(h: RouterHost) {
    * m1). A transaction is scoped by `transaction`, a remote write by `serveOp`.
    */
   async function here(op: AdapterOp, args: OpArgs, local: InnerAdapter, inTx: boolean): Promise<unknown> {
+    if (READS.has(op)) return local[op](args);
     if (op === "create") await ensureRef(args);
-    if (inTx || READS.has(op)) return guarded(() => local[op](args));
+    if (inTx) return guarded(() => local[op](args));
     const wanted = op === "create" || op === "update" ? await keysFor(op, args, local) : [];
     if (!wanted.length && h.seeded === "unscoped-write") return guarded(() => local[op](args));
     return guarded(() => h.reserve(wanted, () => local[op](args)));
@@ -801,14 +817,14 @@ export function createRouter(h: RouterHost) {
 
   /** `refAdd` (§6.2): registers this shard with `userId`'s home unless it is registered already. */
   async function registerUser(userId: string): Promise<void> {
-    const r = request.getStore();
-    if (h.refs ? h.refs.registered(userId) : r?.refs.has(userId)) return;
+    const r = getRequest();
+    if (h.refs ? h.refs.registered(userId) : r?.refs?.has(userId)) return;
     const t = tx.getStore();
     if (t && h.refs && shardOf(userId, n) === self) return h.refs.registerHere(userId);
     if (t) throw need(t, { kind: "refAdd", id: `refAdd\0${userId}`, userId });
     if (!h.refAdd) throw refuse(`a row referencing user ${userId} needs its home's refAdd (§6.2), which this shard does not make`);
     await h.refAdd(userId);
-    r?.refs.add(userId);
+    if (r) (r.refs ??= new Set()).add(userId);
   }
 
   /** A write's commit-trigger refusal (`refs.ts` `refusalOf`) as its answer, failing the transaction it ran in. */
@@ -876,7 +892,7 @@ export function createRouter(h: RouterHost) {
    */
   function copyable(u: string): boolean {
     const e = tryGetCurrentAuthEndpointContext() as { context?: { session?: { user?: { id?: unknown } } | null } } | undefined;
-    return h.seeded === "copy-unverified" || e?.context?.session?.user?.id !== u || request.getStore()?.verified.has(u) === true;
+    return h.seeded === "copy-unverified" || e?.context?.session?.user?.id !== u || getRequest()?.verified?.has(u) === true;
   }
   /**
    * A copy row with every column the join projects (#403: never a partial row). Else the user's home reads it, counted:
@@ -900,13 +916,21 @@ export function createRouter(h: RouterHost) {
     const row = copyable(u) ? h.refs.copied([u]).get(u) : undefined;
     return whole(row, names) ? row : undefined;
   }
+  let sessionUserCol: { names: FieldNames; col: string } | null = null;
   /** D-98: the users whose session rows a read answered on their home, so they existed then (a miss proves nothing). */
   function verify(v: unknown, shard: number, names: FieldNames): unknown {
-    const r = request.getStore();
-    const col = physicalOf(names, "session", "userId");
-    for (const row of Array.isArray(v) ? v : [v]) {
+    const r = getRequest();
+    if (!r || v == null) return v;
+    if (sessionUserCol?.names !== names) sessionUserCol = { names, col: physicalOf(names, "session", "userId") };
+    const col = sessionUserCol.col;
+    const note = (row: unknown) => {
       const u = row && typeof row === "object" ? (row as Record<string, unknown>)[col] : undefined;
-      if (r && nonEmpty(u) && (shardOf(u, n) === shard || h.seeded === "verify-any-shard")) r.verified.add(String(u));
+      if (nonEmpty(u) && (shardOf(u, n) === shard || h.seeded === "verify-any-shard")) (r.verified ??= new Set()).add(String(u));
+    };
+    if (Array.isArray(v)) {
+      for (const row of v) note(row);
+    } else {
+      note(v);
     }
     return v;
   }
@@ -1000,8 +1024,8 @@ export function createRouter(h: RouterHost) {
     if (!("home" in a)) {
       // No home holds the key: a miss, which the request reserves before its next transaction opens (§4.2). A miss read
       // for a need is not one: its row may be committed by another shard (the decision on the c3b questions, D-77).
-      const rs = request.getStore();
-      if (note && rs && isMiss(op, a.value)) rs.misses.set(`${kind}\0${key}`, { kind, key });
+      const rs = getRequest();
+      if (note && rs && isMiss(op, a.value)) (rs.misses ??= new Map()).set(`${kind}\0${key}`, { kind, key });
       return a.value;
     }
     // D named this shard (its entry pending for this shard's own reservation): its rows answer, no call to itself.
@@ -1010,15 +1034,16 @@ export function createRouter(h: RouterHost) {
 
   /** The routed operation (§4.1): what the router puts in place of the inner adapter's `op`. */
   async function route(op: AdapterOp, args: OpArgs, local: InnerAdapter, names: FieldNames, inTx: boolean): Promise<unknown> {
+    const isRead = READS.has(op);
     // After a partial commit the request writes nothing more (§4.2, review A-2 on #374): Better Auth's compensating
     // `catch` (accept-invitation's revert to pending) would undo state the commit kept. Reads still run.
-    if (!READS.has(op) && request.getStore()?.failure?.name === AUTH_PARTIAL_COMMIT) {
+    if (!isRead && getRequest()?.failure?.name === AUTH_PARTIAL_COMMIT) {
       throw refuse(`${op} ${args.modelKey ?? args.model} after a partial commit: the request writes nothing more (§4.2)`);
     }
     const model = args.modelKey ?? args.model;
     const trace = (to: RouteTrace["to"]) => h.onRoute?.({ op, model, to });
-    if (!READS.has(op)) {
-      const r = request.getStore();
+    if (!isRead) {
+      const r = getRequest();
       r?.memo?.clear();
       // #217 c5b3: a session update setting the active organization (set-active, create, accept, delete) names it for
       // the answer's `auth_org` cookie; Better Auth's organization endpoints update only the caller's session.
@@ -1039,25 +1064,31 @@ export function createRouter(h: RouterHost) {
       // Every lookup of the read's join (two invitations of one organization: §4.4's scatter), from the same answer.
       if (r) return trace("joined"), structuredClone(r);
     }
-    const target = classifyOp(n, op, args, names, h.keys(), listing(), ssoFlow());
+    const needListing = (model === "user" && (op === "findMany" || op === "count")) || (model === "ssoProvider" && op === "findMany");
+    const needSso = model === "ssoProvider" && (op === "findOne" || op === "findMany");
+    const target = classifyOp(n, op, args, names, h.keys(), needListing ? listing() : false, needSso ? ssoFlow() : undefined);
     const indexed = target.t === "ssoDomain" || target.t === "ssoWalk" || target.t === "ssoVerified";
     if (h.onRoute) trace(target.t === "shard" ? [target.shard] : target.t === "split" ? [...target.parts.keys()] : target.t === "local" ? [self] : indexed ? (h.seeded === "sso-scatter" && target.t === "ssoWalk" ? "scatter" : "index") : target.t);
     switch (target.t) {
       case "local":
-        if (target.byApiKey && request.getStore()?.apiKeyShard !== self) {
+        if (target.byApiKey && getRequest()?.apiKeyShard !== self) {
           throw refuse(`${op} ${args.modelKey ?? args.model} by its key on Auth shard ${self}: the request was not routed here by that API key's suffix (§8), and a hash names no shard`);
         }
-        return here(op, args, local, inTx);
+        return isRead ? local[op](args) : here(op, args, local, inTx);
       case "refused":
         throw refuse(target.why);
       case "shard":
         if (target.field === "mirror:userId") {
           // §6.4: on the user's home from its mirror; elsewhere a read there (outside a transaction, or as a need).
-          if (h.mirror && READS.has(op) && h.refs?.referencing && limited()) return counted(op, args, target.shard, local, inTx);
-          if (h.mirror && READS.has(op)) return unjoin(args, names, target.shard === self ? mirrored(op, args, names) : await on(target.shard, { op, args }, local, inTx));
+          if (h.mirror && isRead && h.refs?.referencing && limited()) return counted(op, args, target.shard, local, inTx);
+          if (h.mirror && isRead) return unjoin(args, names, target.shard === self ? mirrored(op, args, names) : await on(target.shard, { op, args }, local, inTx));
           if (target.shard !== self) throw refuse(`${op} ${args.modelKey} where userId: ${h.mirror ? "the membership mirror answers reads only" : "no membership mirror here: only the user's home answers it"} (§6.4)`);
         }
-        return model === "session" && READS.has(op) ? verify(await on(target.shard, { op, args }, local, inTx), target.shard, names) : on(target.shard, { op, args }, local, inTx);
+        if (target.shard === self) {
+          if (isRead) return model === "session" ? verify(await local[op](args), self, names) : local[op](args);
+          return here(op, args, local, inTx);
+        }
+        return model === "session" && isRead ? verify(await on(target.shard, { op, args }, local, inTx), target.shard, names) : on(target.shard, { op, args }, local, inTx);
       case "split":
         return split(op, args, target, local, names, inTx);
       case "scatter":
@@ -1157,9 +1188,9 @@ export function createRouter(h: RouterHost) {
    */
   const locks = new Map<string, Promise<void>>();
   async function lock(u: string): Promise<void> {
-    const r = request.getStore();
+    const r = getRequest();
     if (!r) throw refuse(`create-organization's count of user ${u} outside a request`);
-    if (r.held.has(u)) return;
+    if (r.held?.has(u)) return;
     // `prev` never rejects (every turn is a `mine`, which only resolves); the catch keeps that local.
     const prev = locks.get(u)?.catch(() => undefined);
     let free!: () => void;
@@ -1168,7 +1199,7 @@ export function createRouter(h: RouterHost) {
     locks.set(u, done);
     // Gone once every request queued so far is done: a waiter that gave up frees its turn, never the holder's.
     void done.then(() => locks.get(u) === done && locks.delete(u));
-    r.held.set(u, free);
+    (r.held ??= new Map()).set(u, free);
     // A waiter that gives up frees its own turn at once (its request's end would too).
     const busy = () => (free(), Promise.reject(authBusy(`another create-organization of user ${u} holds its count (D-96)`)));
     if (prev) await within(prev, h.deadline?.("lock") ?? DEADLINE_MS).catch(busy);
@@ -1197,7 +1228,7 @@ export function createRouter(h: RouterHost) {
   async function bySsoDomain(target: SsoTarget, op: AdapterOp, args: OpArgs, local: InnerAdapter, names: FieldNames): Promise<unknown> {
     const index = h.sso?.();
     if (!index) throw refuse(`${op} ssoProvider by its domain on Auth shard ${self}: no SSO domain index here (D-99)`);
-    const r = request.getStore();
+    const r = getRequest();
     const hn = await hostnames();
     const col = (f: string) => physicalOf(names, "ssoProvider", f);
     const id = (pid: string, more: Clause[] = []): Clause[] => [{ field: col("id"), value: pid, operator: "eq", connector: "AND" }, ...more];
@@ -1498,12 +1529,18 @@ export function createRouter(h: RouterHost) {
    */
   async function inRequest<R>(fn: () => Promise<R>, routed: { apiKeyShard?: number | undefined; flow?: string | undefined } = {}): Promise<{ value: R; failure: Error | null } | { error: unknown; failure: Error | null }> {
     const r = newState(routed);
+    const frame = {
+      owner: routerId,
+      state: r,
+      ...(h.seeded === "busy-unrecorded" ? {} : { onBusy: busyBuilt }),
+      prev: requestFrame.getStore(),
+    };
     try {
-      return { value: await request.run(r, () => (h.seeded === "busy-unrecorded" ? fn() : busySink.run(busyBuilt, fn))), failure: r.failure };
+      return { value: await requestFrame.run(frame, fn), failure: r.failure };
     } catch (error) {
       return { error, failure: r.failure };
     } finally {
-      for (const free of r.held.values()) free();
+      if (r.held) for (const free of r.held.values()) free();
     }
   }
 
@@ -1544,7 +1581,7 @@ export function createRouter(h: RouterHost) {
       case "refAdd":
         if (!h.refAdd) throw refuse(`a row referencing user ${nd.userId} needs its home's refAdd (§6.2), which this shard does not make`);
         await h.refAdd(nd.userId);
-        r.refs.add(nd.userId);
+        (r.refs ??= new Set()).add(nd.userId);
         return;
       case "probe":
         return;
@@ -1576,14 +1613,16 @@ export function createRouter(h: RouterHost) {
 
   /** One transaction of the adapter, with its re-runs (§4.2). */
   async function transaction<R>(go: (check: () => void) => Promise<R>): Promise<R> {
-    const r = request.getStore();
-    if (!r) return request.run(newState(), () => transaction(go));
+    const r = getRequest();
+    if (!r) return requestFrame.run({ owner: routerId, state: newState(), prev: requestFrame.getStore() }, () => transaction(go));
     if (h.scoped && !scopedOnce.getStore()) return scopedOnce.run(true, () => h.scoped!(() => transaction(go)));
     const span: Span = { index: r.txs++, reads: new Map(), dirs: new Map(), writes: new Map(), seen: new Set() };
     // §4.2's pre-reservation: the keys whose lookups missed earlier in the request, before the transaction opens.
-    const missed = [...r.misses.values()].filter((m) => !h.reserved?.(m.kind, m.key));
-    r.misses.clear();
-    if (missed.length) await h.reserve(missed.map((m) => ({ ...m, owner: null })), async () => undefined);
+    if (r.misses?.size) {
+      const missed = [...r.misses.values()].filter((m) => !h.reserved?.(m.kind, m.key));
+      r.misses.clear();
+      if (missed.length) await h.reserve(missed.map((m) => ({ ...m, owner: null })), async () => undefined);
+    }
     if (!h.onTransaction) return rerunning(r, span, go);
     const seen = { runs: 0, committed: false };
     try {
@@ -1659,23 +1698,72 @@ export function createRouter(h: RouterHost) {
     }
   }
 
+  /** Models whose joined reads use `joining` (`MIRROR` + `invitation`, by schema key or physical table name). */
+  let joinModels: Set<string> | null = null;
+  const joinModelSet = (): Set<string> => {
+    if (joinModels) return joinModels;
+    const s = new Set<string>([...MIRROR, "invitation"]);
+    if (base?.names.table) {
+      for (const k of [...s]) {
+        try {
+          const t = base.names.table(k);
+          if (t) s.add(t);
+        } catch {
+          /* model not in schema */
+        }
+      }
+      joinModels = s;
+    }
+    return s;
+  };
+
   return {
     /**
      * Wraps the inner adapter of one factory build (`adapter.ts`): every operation goes through `route`. `inTx`: the
      * build a transaction runs with. The base build is also what `serve` runs a remote operation with.
      */
     wrap(inner: InnerAdapter, names: FieldNames, inTx: boolean): InnerAdapter {
-      if (!inTx) base = { inner, names };
+      if (!inTx) {
+        base = { inner, names };
+        joinModels = null;
+      }
+      const logicalCache = new Map<string, string>();
+      const cachedLogical = (model: string, field: string): string => {
+        const k = `${model}\0${field}`;
+        let hit = logicalCache.get(k);
+        if (hit === undefined) {
+          hit = logicalOf(names, model, field);
+          logicalCache.set(k, hit);
+        }
+        return hit;
+      };
       const out = {} as InnerAdapter;
       for (const op of Object.keys(inner) as AdapterOp[]) {
+        const isRead = READS.has(op);
         out[op] = (args) => {
+          const model = args.modelKey ?? args.model;
+          if (isRead && !h.classify && !h.onRoute) {
+            if (LOCAL_MODELS.has(model)) return inner[op](args);
+            // Local single-clause read decided by the exact same `ROUTE_FIELDS` owner rule as `classify()`: skips
+            // `async route()`, `classifyOp` allocation, and `joins` lookups on `session`/`user`/`account` reads here.
+            const w = args.where;
+            if (w?.length === 1 && (op === "findOne" || (op === "findMany" && model !== "user"))) {
+              const c = w[0]!;
+              const fields = ROUTE_FIELDS[model];
+              if (fields && isAnd(c) && isEq(c) && nonEmpty(c.value) && shardOf(c.value, n) === self && fields.includes(cachedLogical(model, c.field)) && !joins.getStore()?.rows) {
+                if (model === "session") return inner[op](args).then((v) => verify(v, self, names));
+                if (model !== "user" || ssoFlow() !== "callback") return inner[op](args);
+              }
+            }
+          }
           const v = route(op, args, inner, names, inTx);
           // #217 c5b4: in a social callback, sso's canonical user (`findUserById` of the new session's, just before its
           // assignment by domain).
-          const w = args.where ?? [];
-          if (op !== "findOne" || (args.modelKey ?? args.model) !== "user" || w.length !== 1 || logicalOf(names, "user", w[0]!.field) !== "id" || ssoFlow() !== "callback" || w[0]!.value !== newSessionUser()) return v;
+          if (op !== "findOne" || model !== "user") return v;
+          const w = args.where;
+          if (!w || w.length !== 1 || cachedLogical("user", w[0]!.field) !== "id" || ssoFlow() !== "callback" || w[0]!.value !== newSessionUser()) return v;
           return v.then((row) => {
-            const r = request.getStore();
+            const r = getRequest();
             if (r && row && typeof row === "object") r.ssoUser = row as Record<string, unknown>;
             return row;
           });
@@ -1683,6 +1771,8 @@ export function createRouter(h: RouterHost) {
       }
       return out;
     },
+    /** Whether a joined read of `model` uses the `joining` scope (`MIRROR`, `invitation`, or seeded `copy-any-join`). */
+    needsJoin: (model: string): boolean => h.seeded === "copy-any-join" || joinModelSet().has(model),
     /**
      * Runs one transaction of the adapter (`go` opens it and calls `check` before it lets it commit), re-run as long as
      * a run records needs (§4.2): a run with needs rolls back, the needs are satisfied outside it, and `go` runs again,
@@ -1711,12 +1801,12 @@ export function createRouter(h: RouterHost) {
     deleteUser,
     /** Runs `fn` in the request with its remote reads kept, each answered once more (`memoized`, #217 c5b3). */
     remember<R>(fn: () => Promise<R>): Promise<R> {
-      const r = request.getStore();
+      const r = getRequest();
       if (r) r.memo ??= new Map();
       return recording.run(true, fn);
     },
     /** The active organization the running request's session update set (null: cleared; undefined: none, #217 c5b3). */
-    activeSet: (): string | null | undefined => request.getStore()?.active,
+    activeSet: (): string | null | undefined => getRequest()?.active,
     /** Whether a transaction of this shard is open in this context (the no-RPC-in-transaction assertion, §4.2). */
     inTransaction: (): boolean => tx.getStore() !== undefined,
     /** Asserts that no transaction is open before an Auth RPC starts (D-c4): a call made inside one is refused. */
@@ -1728,15 +1818,15 @@ export function createRouter(h: RouterHost) {
      */
     pin(model: string, v: number, draw: () => string): string {
       const t = tx.getStore();
-      const r = request.getStore();
+      const r = getRequest();
       if (!t || !r || h.seeded === "unpinned") return draw();
       const o = t.ordinals.get(model) ?? 0;
       t.ordinals.set(model, o + 1);
       const k = `${t.span.index}\0${model}\0${o}`;
-      const id = r.pins.get(k);
+      const id = r.pins?.get(k);
       if (id !== undefined && bucketOfTag(id) === v) return id;
       const fresh = draw();
-      r.pins.set(k, fresh);
+      (r.pins ??= new Map()).set(k, fresh);
       return fresh;
     },
     /**

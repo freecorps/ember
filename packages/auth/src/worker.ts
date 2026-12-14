@@ -122,6 +122,7 @@ import {
   AUTH_BAD_ROUTE_KEY,
   AUTH_MISROUTED,
   AUTH_NOT_ROUTABLE,
+  BODY_KEY_ROUTES,
   failureStatus,
   importPlaceKey,
   noRouteRedirect,
@@ -139,6 +140,8 @@ import {
   withoutRoutingHeaders,
   withRoutedShard,
   type AuthProbeKind,
+  type AuthRouteBodyFields,
+  type AuthRouteOptions,
   type PlaceKey,
 } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
@@ -228,8 +231,17 @@ export interface EmberAuthSettings {
  * its session through `/get-session` gets one too. `prev`: the grant the request carried (§2.5's claims drift check).
  */
 export interface AuthHandleOptions {
-  refresh: boolean;
+  /** Worker refresh mode: advisory flag for `/token` (`false` elsewhere). Omit when not in `worker` refresh mode. */
+  refresh?: boolean;
   prev?: string;
+  /** Auth shards (§2.1): the shard index the Worker routed this request to (replaces `x-ember-auth-shard`). */
+  shard?: number;
+  /** Auth shards (§3): the directory key (`kind:key`, URI-encoded) the Worker routed by (replaces `x-ember-auth-route-key`). */
+  routeKey?: string;
+  /** Auth shards (§3.1 step 4.3): whether the Worker routed by active organization (replaces `x-ember-auth-active-org`). */
+  activeOrg?: true;
+  /** Auth shards (#250): raw pre-reservation fields parsed from the Worker's buffered JSON body. */
+  bodyFields?: AuthRouteBodyFields;
 }
 
 export interface AuthRpc {
@@ -837,7 +849,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // delete can never skip its stamp: the adapter asks before it deletes, and the delete fails closed (Mira r4898984246).
           ...(placement ? { afterDelete: (t: string) => this.#ref().afterDelete(t) } : {}),
           // §6.4 (#217 c5b1): the queue rows a request's own writes append, which its flush sends.
-          ...(placement ? { ownWrites: <R>(fn: () => R) => (this.#directory ? this.#directory.own(fn) : fn()) } : {}),
+          ...(placement ? { ownWrites: <R>(fn: () => R, stmt?: string) => (this.#directory ? this.#directory.own(fn, stmt) : fn()) } : {}),
         }),
         password,
         ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env }) } : {}),
@@ -956,8 +968,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #runningAlarm: number | null | undefined = undefined;
 
     /** The keys a request's body names (§4.2's pre-reservation, c2-1), on an Auth shard only. */
-    async #bodyKeys(request: Request, route: string | null): Promise<Array<{ kind: string; key: string }>> {
-      if (!route || request.method !== "POST" || !bodyKeys(route, { email: "x", username: "x", slug: "x" }).length) return [];
+    async #bodyKeys(request: Request, route: string): Promise<Array<{ kind: string; key: string }>> {
       return bodyKeys(route, await request.clone().json().catch(() => null), this.#usernameNormalization);
     }
 
@@ -1037,7 +1048,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * it answers 500 with its code (a recorded AUTH_BUSY, 503), whatever Better Auth made of it (a `catch` that swallowed it, a fallback join that
      * logged it), given what `fn` answered when it answered. At N = 1, `fn` as is.
      */
-    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error, answered?: R) => R, routed: { apiKeyShard?: number; flow?: string } = {}): Promise<R> {
+    async #routed<R>(fn: () => Promise<R>, answer: (failure: Error, answered?: R) => R, routed: { apiKeyShard?: number | undefined; flow?: string | undefined } = {}): Promise<R> {
       if (!this.#adapterRouter) return fn();
       const out = await this.#adapterRouter.inRequest(fn, routed);
       if (out.failure) {
@@ -1597,10 +1608,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * `x-ember-auth-shard`), or any request to an object that is none of the N, is refused with `AuthMisrouted`, a 500
      * logged with both indexes. Null: this shard serves it.
      */
-    #misrouted(routed: number | null, what: string): Error | null {
+    #misrouted(routed: number | null, what: string | (() => string)): Error | null {
       if (this.#shard === undefined) return null;
       if (this.#shard !== null && (routed === null || routed === this.#shard)) return null;
-      console.error(`ember: auth ${AUTH_MISROUTED}: ${what} routed to shard ${routed ?? "?"} reached shard ${this.#shard ?? "none (not one of the Auth shards)"}`);
+      const label = typeof what === "function" ? what() : what;
+      console.error(`ember: auth ${AUTH_MISROUTED}: ${label} routed to shard ${routed ?? "?"} reached shard ${this.#shard ?? "none (not one of the Auth shards)"}`);
       const e = new Error(`${AUTH_MISROUTED}: routed to Auth shard ${routed ?? "?"}, reached ${this.#shard ?? "an object that is no Auth shard"}`);
       e.name = AUTH_MISROUTED;
       return e;
@@ -1663,14 +1675,24 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     async #handle(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined): Promise<Response> {
       let activeOrg = false;
+      let parsedPath: string | undefined;
+      const pathname = () => (parsedPath ??= new URL(request.url).pathname);
       if (this.#shard !== undefined) {
+        // #250: read routing facts from `opts` (new Worker) and still accept and strip the headers when present (older
+        // Worker during a gradual deploy, kept for one release). Disagreement between `opts.shard` and the header is
+        // refused as misrouted.
         const h = request.headers.get(ROUTED_SHARD_HEADER);
-        const routed = h === null ? null : /^\d{1,2}$/.test(h) ? Number(h) : -1;
-        const refused = this.#misrouted(routed, `${request.method} ${new URL(request.url).pathname}`);
+        const hKey = request.headers.get(ROUTE_KEY_HEADER);
+        const hOrg = request.headers.has(ACTIVE_ORG_HEADER);
+        const optRouted = opts?.shard !== undefined ? (typeof opts.shard === "number" && Number.isInteger(opts.shard) && opts.shard >= 0 ? opts.shard : -1) : null;
+        const hdrRouted = h === null ? null : /^\d{1,2}$/.test(h) ? Number(h) : -1;
+        const routed = optRouted !== null && hdrRouted !== null ? (optRouted === hdrRouted ? optRouted : -1) : (optRouted ?? hdrRouted);
+        const refused = this.#misrouted(routed, () => `${request.method} ${pathname()}`);
         if (refused) return Response.json({ code: AUTH_MISROUTED, message: refused.message }, { status: 500 });
-        const dirKey = request.headers.get(ROUTE_KEY_HEADER);
-        activeOrg = request.headers.has(ACTIVE_ORG_HEADER);
-        if (h !== null || dirKey !== null || activeOrg) {
+        const legacy = opts?.shard === undefined;
+        const dirKey = opts?.routeKey !== undefined ? (typeof opts.routeKey === "string" ? opts.routeKey : "") : legacy ? hKey : null;
+        activeOrg = opts?.activeOrg === true || (legacy && hOrg);
+        if (h !== null || hKey !== null || hOrg) {
           const headers = new Headers(request.headers);
           headers.delete(ROUTED_SHARD_HEADER);
           headers.delete(ROUTE_KEY_HEADER);
@@ -1679,8 +1701,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         }
         // §3: the Worker routed a keyed request by its directory key to this shard, the key's directory shard; when
         // the key's active entry names another home, the answer is the redirect the Worker follows once.
-        // The Worker sets or removes the header on every request it sends here (`withRoutedShard`); a malformed one is refused
-        // before anything runs (nothing drained, reserved or served).
+        // A malformed key is refused before anything runs (nothing drained, reserved or served).
         const parsed = dirKey === null ? null : parseRouteKey(dirKey);
         if (dirKey !== null && parsed === null) return Response.json({ code: AUTH_BAD_ROUTE_KEY, message: `${AUTH_BAD_ROUTE_KEY}: a malformed ${ROUTE_KEY_HEADER}` }, { status: 400 });
         // A lookup that fails is never "not found": the request is not served here by default (gotcha 23).
@@ -1696,20 +1717,25 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       this.#drainSome();
       // Auth shards (§5.2): the request's reservations first, and fence-and-cancel of the unused ones at its end.
       if (this.#directory) {
-        const path = new URL(request.url).pathname;
+        const path = pathname();
         const route = path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") || "/" : null;
-        const keys = await this.#bodyKeys(request, route);
+        const keys =
+          request.method === "POST" && route !== null && BODY_KEY_ROUTES.has(route)
+            ? opts?.bodyFields !== undefined
+              ? bodyKeys(route, opts.bodyFields, this.#usernameNormalization)
+              : await this.#bodyKeys(request, route)
+            : [];
         return this.#routed(
-          () => this.#directory!.inRequest(keys, () => this.#serveOrg(request, plan, opts, activeOrg), true),
+          () => this.#directory!.inRequest(keys, () => this.#serveOrg(request, plan, opts, activeOrg, path), true),
           // A partial commit's answer keeps the reset the refresh path set (#217 c4b, review A m2: its writes committed).
           // A recorded AUTH_BUSY (#407): Better Auth's own 503 when it answered one (the throw reached it), else its answer,
           // with the reset too (re-check B m-1). The active organization's shard is dropped, as the 500's: the cookie only picks.
           (f, r) => withReset(!isAPIError(f) ? Response.json({ code: f.name, message: f.message }, { status: failureStatus(f) }) : r?.status === 503 ? r : busyAnswer(f), layout?.seeded?.() === "busy-no-reset" ? null : r?.headers.get(RESET_HEADER)),
           // The flow names the request in the re-run's logs (`AUTH_BUSY`, `AuthWriteFirstKept`, #217 c3b).
-          { ...keyShardOf(request.headers), flow: `${request.method} ${path}` },
+          { apiKeyShard: apiKeyShardOf({ headers: request.headers, n: layout!.n, apiKeyHeader }), flow: `${request.method} ${path}` },
         );
       }
-      return this.#serve(request, plan, opts);
+      return this.#serve(request, plan, opts, parsedPath);
     }
 
     /**
@@ -1722,7 +1748,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * the active organization's shard (`ORG_SHARD_HEADER`): the one the request's own session update set, else the one
      * checked here, for the Worker's cookie.
      */
-    async #serveOrg(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined, check: boolean): Promise<Response> {
+    async #serveOrg(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined, check: boolean, path?: string): Promise<Response> {
       const router = this.#adapterRouter!;
       let checked: number | null | undefined;
       if (check && layout) {
@@ -1740,7 +1766,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           if (checked !== null && checked !== this.#shard) return new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(checked) } });
         }
       }
-      const res = await this.#serve(request, plan, opts);
+      const res = await this.#serve(request, plan, opts, path);
       // Whatever the status: Better Auth's 403 for a non-member clears the active organization first (nit-1 on #401).
       const set = router.activeSet();
       const shard = set !== undefined ? (set === null ? null : shardOf(set, layout!.n)) : checked;
@@ -1756,18 +1782,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return layout ? this.auth.handler(request).catch(busyAnswer) : this.auth.handler(request);
     }
 
-    async #serve(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined): Promise<Response> {
-      // §2.2: only with the option (an older Worker never passes it) and only while this DO serves the mode.
-      if (typeof opts === "object" && opts !== null && this.#refresh && this.#serving) {
+    async #serve(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined, knownPath?: string): Promise<Response> {
+      // §2.2: only with the refresh option (an older Worker or a non-refresh caller passes no boolean `refresh`) and only while this DO serves the mode.
+      if (typeof opts?.refresh === "boolean" && this.#refresh && this.#serving) {
         // A failed read leaves the mode as it is: the handler below fails the same way (Better Auth's init). With Q12 on,
         // no grant before the read has decided Q12 and recorded the claims version: Better Auth's own handler answers.
         const read = await this.#tokenServed().then(() => true, () => false);
-        if (this.#refresh && this.#serving && (read || !this.#refresh.getSession)) return this.#handleRefresh(request, plan, opts);
+        if (this.#refresh && this.#serving && (read || !this.#refresh.getSession)) return this.#handleRefresh(request, plan, opts, knownPath);
       }
       const response = await bounded(() => planStore.run(plan, () => this.#authHandler(strictSessionRequest(request, basePath))));
       // Better Auth's own `<basePath>/jwks` (the Worker's cache could not answer): Better Auth answers it (its hooks and
       // headers), and its set comes in this DO's order, marked (#298).
-      if (request.method === "GET" && new URL(request.url).pathname === `${basePath}/jwks`) return this.#ordered(response);
+      if (request.method === "GET" && (knownPath ?? new URL(request.url).pathname) === `${basePath}/jwks`) return this.#ordered(response);
       return response;
     }
 
@@ -1776,8 +1802,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * unchanged; on a JWT-minting 200 the grant built from the session the endpoint used; then, synchronously as the
      * answer leaves, the final check on that row, `x-ember-grant-reset` and the own-write count.
      */
-    async #handleRefresh(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions): Promise<Response> {
-      const path = new URL(request.url).pathname;
+    async #handleRefresh(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions, knownPath?: string): Promise<Response> {
+      const path = knownPath ?? new URL(request.url).pathname;
       const route = path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") : null;
       const mints = route === "/token" || route === "/get-session";
       // §5.1: the request's own session, resolved before the endpoint runs (a sign-out deletes its row).
@@ -2286,30 +2312,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async lookupSession(q: SessionQuery): Promise<SessionInfo | null> {
-      // In the router's scope (#217 c3a): an API key's lookup by its hash is answered here only for a key naming this
-      // shard (review A-1 on #374), and a router failure throws, never a silent null.
-      let keys: Headers | null;
-      try {
-        keys = "token" in q ? (apiKeyHeader && !isSessionTokenShape(q.token) ? new Headers({ [apiKeyHeader]: q.token }) : null) : "headers" in q ? asHeaders(q.headers) : null;
-      } catch {
-        // A value no header can carry (a newline, a NUL) is no credential: invalid, never "could not check" (#424).
-        return null;
-      }
-      return bounded(() =>
-        this.#routed(
-          () => this.#lookupSession(q),
-          (f) => {
-            throw f;
-          },
-          keys ? keyShardOf(keys) : {},
-        ),
-      );
-    }
-
-    async #lookupSession(q: SessionQuery): Promise<SessionInfo | null> {
-      const refused = this.#misrouted(lookupShard(q), "lookupSession");
-      if (refused) throw refused;
+      // Direct SQL fast path for `{ sessionId }` (#250): avoids the router's per-request ALS scope and fetch-timeout
+      // wrapper when no adapter call is needed (the common `sensitive` check).
       if ("sessionId" in q) {
+        const refused = this.#misrouted(lookupShard(q), "lookupSession");
+        if (refused) throw refused;
         // §9's status: a lookup by session id is a `sensitive` check (an Auth shard's rate, in memory).
         if (typeof this.#shard === "number") this.#sensitive.note(Date.now());
         const n = this.names();
@@ -2325,7 +2332,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               q.sessionId,
             )
             .toArray()[0];
-          if (!row) return apiKeyHeader ? this.apiKeyById(q.sessionId) : null;
+          if (!row) {
+            if (!apiKeyHeader) return null;
+            return bounded(() =>
+              this.#routed(
+                () => this.apiKeyById(q.sessionId),
+                (f) => {
+                  throw f;
+                },
+                {},
+              ),
+            );
+          }
           if (new Date(row.expiresAt as string).getTime() <= Date.now()) return null;
           if (row.uid === null || row.uid === undefined) return null;
           return toSessionInfo({
@@ -2333,13 +2351,46 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             user: { id: String(row.uid), email: row.email, name: row.name, emailVerified: row.emailVerified === 1 },
           });
         }
-        const ctx = await this.auth.$context;
-        const session = await ctx.adapter.findOne({ model: "session", where: [{ field: "id", value: q.sessionId }] });
-        if (!session) return apiKeyHeader ? this.apiKeyById(q.sessionId) : null;
-        if (new Date(session.expiresAt).getTime() <= Date.now()) return null;
-        const user = await ctx.internalAdapter.findUserById(session.userId);
-        return user ? toSessionInfo({ session, user }) : null;
+        return bounded(() =>
+          this.#routed(
+            async () => {
+              const ctx = await this.auth.$context;
+              const session = await ctx.adapter.findOne({ model: "session", where: [{ field: "id", value: q.sessionId }] });
+              if (!session) return apiKeyHeader ? this.apiKeyById(q.sessionId) : null;
+              if (new Date(session.expiresAt).getTime() <= Date.now()) return null;
+              const user = await ctx.internalAdapter.findUserById(session.userId);
+              return user ? toSessionInfo({ session, user }) : null;
+            },
+            (f) => {
+              throw f;
+            },
+            {},
+          ),
+        );
       }
+      // In the router's scope (#217 c3a): an API key's lookup by its hash is answered here only for a key naming this
+      // shard (review A-1 on #374), and a router failure throws, never a silent null.
+      let keys: Headers | null;
+      try {
+        keys = "token" in q ? (apiKeyHeader && !isSessionTokenShape(q.token) ? new Headers({ [apiKeyHeader]: q.token }) : null) : asHeaders(q.headers);
+      } catch {
+        // A value no header can carry (a newline, a NUL) is no credential: invalid, never "could not check" (#424).
+        return null;
+      }
+      return bounded(() =>
+        this.#routed(
+          () => this.#lookupSession(q),
+          (f) => {
+            throw f;
+          },
+          keys ? keyShardOf(keys) : {},
+        ),
+      );
+    }
+
+    async #lookupSession(q: Exclude<SessionQuery, { sessionId: string }>): Promise<SessionInfo | null> {
+      const refused = this.#misrouted(lookupShard(q), "lookupSession");
+      if (refused) throw refused;
       // One lookup per bearer, chosen by shape: a token that cannot be a session token goes to the API-key plugin
       // (which answers a session for its header and checks expiry, rate limits and remaining uses as for any
       // request), everything else to the bearer plugin. A miss is never retried the other way.
@@ -2626,7 +2677,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     const route = url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) || "/" : url.pathname;
     if (isDisabledAuthPath(url.pathname, staticSettings)) {
       const shard = layout ? routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader }) : 0;
-      return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(layout ? withRoutedShard(request, shard) : request)));
+      // Transitional (#250): keep `withRoutedShard` headers beside `opts` for one release so a new Worker works
+      // against an older Auth DO during `ember deploy --gradual`; remove once every DO reads `AuthHandleOptions`.
+      return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(layout ? withRoutedShard(request, shard) : request, undefined, layout ? { shard } : undefined)));
     }
     // The JWKS from the verifier's cache (rotation drops it), without a round trip to the DO. Public keys are never
     // behind the captcha (an endpoint list like "/**" would otherwise break every verifier), also when the cache
@@ -2636,9 +2689,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     // Captcha next: a rejected request costs no password hash and never reaches the DO.
     const rejected = gate && !gated && !isJwksRequest(request, route) ? await gate(request, env) : null;
     if (rejected) return rejected;
-    // Auth shards (§3): the shard the route names, which the request also names so that shard can check it (§2.1).
+    // Auth shards (§3): the shard the route names, passed via `AuthHandleOptions` so that shard can check it (§2.1).
     if (routeHost) {
-      const deliver = shardedPaths ? (req: Request, k: number, plan: PasswordPlan | undefined) => shardedPaths.send(req, k, env, ctx, plan) : undefined;
+      const deliver = shardedPaths ? (req: Request, k: number, plan: PasswordPlan | undefined, routing: AuthRouteOptions) => shardedPaths.send(req, k, env, ctx, plan, routing) : undefined;
       return routedFetch(routeHost, request, route, env, (req, lookup) => preparePasswordPlan(req, route, countingHasher, lookup, rules), deliver);
     }
     const stub = stubOf(env);

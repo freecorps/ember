@@ -140,6 +140,31 @@ describe("the auth_org cookie and the active-org check (§3.1 step 4.3, §6.9 'a
     expect(viaHome.shards).toEqual([2, 1]);
     expect(viaHome.r.json).toEqual(full.r.json);
     expect(viaHome.r.headers.getSetCookie().find((c) => c.startsWith("acme.auth_org="))).toMatch(/^acme\.auth_org=1\./);
+    // Old-Worker-new-DO compatibility: `x-ember-auth-active-org` header still triggers the active-org redirect (#250).
+    const oldWorkerOrg = await raw(2).handle(
+      new Request("https://app.example/api/auth/organization/get-full-organization", {
+        headers: { authorization: `Bearer ${B.token}`, "x-ember-auth-shard": "2", "x-ember-auth-active-org": "1" },
+      }),
+    );
+    expect([oldWorkerOrg.status, oldWorkerOrg.headers.get("x-ember-auth-route")]).toEqual([307, "1"]);
+    // New-Worker options form: `opts.activeOrg` triggers the same redirect without any header.
+    const newWorkerOrg = await raw(2).handle(
+      new Request("https://app.example/api/auth/organization/get-full-organization", {
+        headers: { authorization: `Bearer ${B.token}` },
+      }),
+      undefined,
+      { shard: 2, activeOrg: true },
+    );
+    expect([newWorkerOrg.status, newWorkerOrg.headers.get("x-ember-auth-route")]).toEqual([307, "1"]);
+    // Review finding 2: when a new Worker passes `opts.shard` without `activeOrg`, a stray `x-ember-auth-active-org` header is ignored.
+    const strayOrgHeader = await raw(2).handle(
+      new Request("https://app.example/api/auth/organization/get-full-organization", {
+        headers: { authorization: `Bearer ${B.token}`, "x-ember-auth-active-org": "1" },
+      }),
+      undefined,
+      { shard: 2 },
+    );
+    expect([strayOrgHeader.status, strayOrgHeader.headers.get("x-ember-auth-route")]).toEqual([200, null]);
     // Every active-org row of §6.9 lands on 1 with the cookie.
     for (const path of ["/organization/get-organization", "/organization/get-active-member", "/organization/get-active-member-role", "/organization/list-members", "/organization/list-invitations", "/organization/list-teams"]) {
       const r = await handled(() => browser(B, path));

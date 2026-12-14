@@ -86,8 +86,8 @@ export function createPlacement(o: {
    */
   const drawn = (model: string, v: number): string => (o.pin ? o.pin(model, v, () => taggedRandom(v)) : taggedRandom(v));
 
-  /** §2.3: the row's bucket. */
-  async function bucketOf(model: string, data: Record<string, unknown>): Promise<number> {
+  /** §2.3: the row's bucket (synchronous when no HMAC `place()` is needed, avoiding an async tick on session/account/member creates). */
+  function bucketOf(model: string, data: Record<string, unknown>): number | Promise<number> {
     if (model === "user") {
       // An anonymous user: a random bucket of the shard the request was sent to.
       if (data.isAnonymous === true) return randomBucketOf(self(), n);
@@ -137,9 +137,22 @@ export function createPlacement(o: {
     generateId({ model }) {
       return drawn(model, scope.getStore() ?? randomBucketOf(self(), n));
     },
-    async aroundCreate(model, data, run) {
-      const v = await bucketOf(model, data);
-      return scope.run(v, () => run(withId(model, data, v)));
+    aroundCreate(model, data, run) {
+      let v: number | Promise<number>;
+      try {
+        v = bucketOf(model, data);
+      } catch (e) {
+        return Promise.reject(e);
+      }
+      if (typeof v === "number") {
+        try {
+          const next = withId(model, data, v);
+          return scope.run(v, () => run(next));
+        } catch (e) {
+          return Promise.reject(e);
+        }
+      }
+      return v.then((b) => scope.run(b, () => run(withId(model, data, b))));
     },
     sessionIds(userId) {
       const v = ofOwner(userId);

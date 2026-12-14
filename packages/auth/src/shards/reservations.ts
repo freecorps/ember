@@ -21,12 +21,22 @@ import { applySsoSet, createSsoIndex, SSO_SET, type SsoIndexSeed } from "./sso-d
 
 /** D-c14, §15 row 7: HTTP 503 with `Retry-After: 1`. */
 export const AUTH_BUSY = "AUTH_BUSY";
-/** Where an AUTH_BUSY is recorded as it is built (#407): the router's, around each request it runs; none elsewhere. */
-export const busySink = new AsyncLocalStorage<(e: APIError) => void>();
-/** AUTH_BUSY, recorded in the request it is built in (`busySink`), so a library that swallows it still fails the request. */
+/**
+ * Combined per-request AsyncLocalStorage frame for the router (#250): holds the active router's `RequestState`
+ * alongside its `onBusy` sink so `inRequest` enters one ALS scope instead of two, while preserving nested cross-shard
+ * calls in Node tests via `prev`.
+ */
+export interface RequestFrame<S = unknown> {
+  owner: symbol;
+  state: S;
+  onBusy?: ((e: APIError) => void) | undefined;
+  prev?: RequestFrame | undefined;
+}
+export const requestFrame = new AsyncLocalStorage<RequestFrame>();
+/** AUTH_BUSY, recorded in the request it is built in (`requestFrame`), so a library that swallows it still fails the request. */
 export const authBusy = (message: string): APIError => {
   const e = new APIError("SERVICE_UNAVAILABLE", { code: AUTH_BUSY, message }, { "Retry-After": "1" });
-  busySink.getStore()?.(e);
+  requestFrame.getStore()?.onBusy?.(e);
   return e;
 };
 
@@ -151,22 +161,22 @@ export function bodyKeys(route: string, body: unknown, usernameNormalization?: f
 
 interface Scope {
   /** Every request id sent to D, granted or not: the end of the request fences and cancels the unused ones. */
-  sent: Map<string, { kind: string; key: string; dir: number }>;
+  sent: Map<string, { kind: string; key: string; dir: number }> | null;
   /** The outcome per key: a grant (with its id), a conflict, a stale answer, or no answer. */
-  got: Map<string, { answer: ReserveAnswer | "unavailable"; r?: string }>;
+  got: Map<string, { answer: ReserveAnswer | "unavailable"; r?: string }> | null;
   /** Co-located conflicts with another home's active entry: disputed once the request's transaction is over. */
-  disputes: Array<[string, string]>;
+  disputes: Array<[string, string]> | null;
   /** The keys a reserve was started for (a key listed twice is reserved once). */
-  pending: Set<string>;
-  /** The queue's sequence when the request began: a commit trigger's `release` moves it. */
-  queued: number;
+  pending: Set<string> | null;
+  /** The queue's sequence before the request's first write that could enqueue; null while no such write ran. */
+  queued: number | null;
   /**
    * Whether its end flushes the mirror's pairs (#217 c5b1): a request's own scope all of them; one a write served for
    * shard k opens, the pair to k only, within half the deadline (k is up, and a third home's 2 s would spend k's).
    */
   flush: boolean | number;
   /** The queue's sequence ranges `(after, upTo]` its own statements appended (`own`): what its flush sends. */
-  own: Array<[number, number]>;
+  own: Array<[number, number]> | null;
 }
 
 export type Directory = ReturnType<typeof createDirectory>;
@@ -176,9 +186,106 @@ export function createDirectory(h: DirectoryHost) {
   const keys = keySpecsOf(h.specs);
   /** #217 c5b4 (D-99): the SSO domain index, written with its provider rows here (`prepareWrite`). */
   const sso = createSsoIndex({ sql, n: h.n, self, specs: h.specs, now: h.now, seeded: h.ssoSeeded });
-  /** The columns of `table` that hold a directory key, its owner or the provider's domain (an update that sets none needs no check). */
-  const keyColumns = (table: string): ReadonlySet<string> =>
-    new Set([...keys.filter((k) => k.table === table).flatMap((k) => [...k.columns, ...(k.owner ? [k.owner] : [])]), ...(sso && table === sso.table ? [sso.domain] : [])]);
+  /** The columns of `table` that hold a directory key, its owner or the provider's domain (cached per table). */
+  const keyColCache = new Map<string, ReadonlySet<string>>();
+  const keyColumns = (table: string): ReadonlySet<string> => {
+    let cols = keyColCache.get(table);
+    if (!cols) {
+      cols = new Set([...keys.filter((k) => k.table === table).flatMap((k) => [...k.columns, ...(k.owner ? [k.owner] : [])]), ...(sso && table === sso.table ? [sso.domain] : [])]);
+      keyColCache.set(table, cols);
+    }
+    return cols;
+  };
+  /**
+   * Physical tables whose SQLite triggers directly or transitively write `QUEUE_TABLE`, computed once from
+   * `sqlite_master` after boot (#250). Plain `INSERT`/`UPDATE` statements (no `ON CONFLICT` or `OR <conflict>`) on
+   * tables with no matching trigger cannot fire a commit trigger that inserts into `QUEUE_TABLE`; `DELETE` statements
+   * are always tracked in case of `ON DELETE CASCADE`.
+   */
+  let triggerTables: { insert: Set<string>; update: Set<string> } | null = null;
+  function queueTriggers(): { insert: Set<string>; update: Set<string> } {
+    if (triggerTables) return triggerTables;
+    const insert = new Set<string>();
+    const update = new Set<string>();
+    const queueLower = QUEUE_TABLE.toLowerCase();
+    const reaches = new Set<string>([queueLower]);
+    // Strip SQL comments and single-quoted string literals before scanning write keywords so `INSERT/**/INTO` parses
+    // cleanly and string literals do not produce false write keywords.
+    const stripSql = (s: string) => s.replace(/\/\*[\s\S]*?\*\/|--[^\n]*|'(?:''|[^'])*'/g, " ");
+    // Extract a target table name with optional schema qualifier (`main."t"`, `[t]`, `` `t` ``, `"t"`, `t`).
+    const identPart = `(?:"((?:[^"]|"")+)"|\\[([^\\]]+)\\]|\`((?:[^\`]|\`\`)+)\`|([A-Za-z_]\\w*))`;
+    const schemaPrefix = `(?:(?:${identPart})\\s*\\.\\s*)?`;
+    const targetAfterRe = new RegExp(`^\\s*${schemaPrefix}${identPart}`);
+    const extractTarget = (rest: string): string | null => {
+      const m = targetAfterRe.exec(rest);
+      if (!m) return null;
+      // Groups 1..4 are optional schema; groups 5..8 are the table identifier.
+      const raw = m[5] !== undefined ? m[5].replaceAll('""', '"') : m[6] !== undefined ? m[6] : m[7] !== undefined ? m[7].replaceAll("``", "`") : m[8];
+      return raw ? raw.toLowerCase() : null;
+    };
+    const writeHeadRe = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\b/gi;
+    const anyWriteKwRe = /\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/gi;
+    const parsed: Array<{ tbl: string; ins: boolean; upd: boolean; targets: Set<string> }> = [];
+    const rows = sql.exec(`SELECT "tbl_name", "sql" FROM sqlite_master WHERE "type" = 'trigger'`).toArray();
+    for (const r of rows) {
+      const tbl = String(r.tbl_name).toLowerCase();
+      const raw = String(r.sql ?? "");
+      const clean = stripSql(raw);
+      const begin = clean.search(/\bBEGIN\b/i);
+      const head = begin >= 0 ? clean.slice(0, begin) : clean;
+      const body = begin >= 0 ? clean.slice(begin) : clean;
+      const isIns = /\bINSERT\b/i.test(head);
+      const isUpd = /\bUPDATE\b/i.test(head);
+      const isDel = /\bDELETE\b/i.test(head);
+      const targets = new Set<string>();
+      if (raw.toLowerCase().includes(queueLower)) targets.add(queueLower);
+      // Remove `OR REPLACE` and `ON CONFLICT ... DO UPDATE` clauses (modifiers of an INSERT, not standalone targets),
+      // then fail safe if any remaining write keyword cannot have its target table extracted.
+      const bodyScan = body.replace(/\bOR\s+REPLACE\b|\bDO\s+UPDATE\b/gi, " ");
+      let kw: RegExpExecArray | null;
+      anyWriteKwRe.lastIndex = 0;
+      while ((kw = anyWriteKwRe.exec(bodyScan)) !== null) {
+        writeHeadRe.lastIndex = kw.index;
+        const headMatch = writeHeadRe.exec(bodyScan);
+        const target = headMatch && headMatch.index === kw.index ? extractTarget(bodyScan.slice(writeHeadRe.lastIndex)) : null;
+        if (target === null) {
+          targets.add(queueLower);
+          break;
+        }
+        targets.add(target);
+        anyWriteKwRe.lastIndex = writeHeadRe.lastIndex;
+      }
+      parsed.push({ tbl, ins: isIns || (!isUpd && !isDel), upd: isUpd || (!isIns && !isDel), targets });
+    }
+    // Transitive closure: if a trigger on X writes table Y and any trigger on Y can reach `QUEUE_TABLE`, X can too.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const t of parsed) {
+        let hits = false;
+        for (const target of t.targets) {
+          if (reaches.has(target)) {
+            hits = true;
+            break;
+          }
+        }
+        if (!hits) continue;
+        if (!reaches.has(t.tbl)) {
+          reaches.add(t.tbl);
+          changed = true;
+        }
+        if (t.ins && !insert.has(t.tbl)) {
+          insert.add(t.tbl);
+          changed = true;
+        }
+        if (t.upd && !update.has(t.tbl)) {
+          update.add(t.tbl);
+          changed = true;
+        }
+      }
+    }
+    return (triggerTables = { insert, update });
+  }
   const scope = new AsyncLocalStorage<Scope>();
   const user = h.specs.find((t) => t.key === "user");
   const col = (field: string) => user?.columns.find((c) => c.field === field)?.name;
@@ -221,21 +328,21 @@ export function createDirectory(h: DirectoryHost) {
       for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
         if (attempt) await (h.sleep ?? sleep)(RETRY_MS[attempt - 1]!);
         const r = newRequestId();
-        s.sent.set(r, { kind, key, dir });
+        (s.sent ??= new Map()).set(r, { kind, key, dir });
         last = await send(dir, { kind, key, home: self, r, owner, sentAt: h.now() });
         if (last === "grant") {
-          if (await h.tx(() => recordGrant(sql, r, kind, key, h.now()))) return void s.got.set(k, { answer: "grant", r });
+          if (await h.tx(() => recordGrant(sql, r, kind, key, h.now()))) return void (s.got ??= new Map()).set(k, { answer: "grant", r });
           last = "stale"; // fenced meanwhile (D's check asked about it): a new id
         } else if (last === "unavailable") break;
       }
-      s.got.set(k, { answer: last });
+      (s.got ??= new Map()).set(k, { answer: last });
     } catch (e) {
       // A throw (the grant's transaction failed) decides nothing: a write of the key is refused AUTH_BUSY, and an id
       // D may have granted is in `s.sent`, so the request's end fences and cancels it.
-      s.got.set(k, { answer: "unavailable" });
+      (s.got ??= new Map()).set(k, { answer: "unavailable" });
       throw e;
     } finally {
-      s.pending.delete(k);
+      s.pending?.delete(k);
     }
   }
 
@@ -246,21 +353,23 @@ export function createDirectory(h: DirectoryHost) {
   async function end(s: Scope): Promise<void> {
     // A request that reserved nothing, disputed nothing and queued nothing (most of them: `/get-session`, `/token`)
     // ends here: no transaction, no alarm read. A delete or a key change queues its release in the commit trigger.
-    if (!s.sent.size && !s.disputes.length && queueSeq() === s.queued) return;
+    if (!s.sent?.size && !s.disputes?.length && (s.queued === null || queueSeq() === s.queued)) return;
     const now = h.now();
-    await h.tx(() => {
-      for (const [r, { kind, key, dir }] of s.sent) if (fence(sql, r, kind, key, now)) enqueue(sql, dir, { t: "cancel", kind, key, home: self, r }, now);
-      for (const [kind, key] of s.disputes) dispute(sql, kind, key);
-    });
+    if (s.sent?.size || s.disputes?.length) {
+      await h.tx(() => {
+        if (s.sent) for (const [r, { kind, key, dir }] of s.sent) if (fence(sql, r, kind, key, now)) enqueue(sql, dir, { t: "cancel", kind, key, home: self, r }, now);
+        if (s.disputes) for (const [kind, key] of s.disputes) dispute(sql, kind, key);
+      });
+    }
     const due = [nextQueueDue(sql), dirNextCheck(sql, now), h.nextPrune?.() ?? null].filter((x): x is number => x !== null);
     if (due.length) await h.arm(Math.min(...due));
     // §6.4's send before the answer: outside any transaction, each pair bounded by the deadline; a pair that fails
     // backs off and stays armed (the alarm sends it), and the request still answers.
-    if (s.flush === false || !s.own.length) return;
+    if (s.flush === false || !s.own?.length) return;
     const t = h.flushTargets?.(s.own) ?? new Map<number, number>();
     // D-99: a provider's index rows reach every shard before the write that changed them answers, as the mirror's do.
     const add = (m: Map<number, number>, kinds: string[]) => {
-      for (const [k, last] of queuedTargets(sql, s.own, kinds)) m.set(k, Math.max(m.get(k) ?? 0, last));
+      for (const [k, last] of queuedTargets(sql, s.own!, kinds)) m.set(k, Math.max(m.get(k) ?? 0, last));
       return m;
     };
     add(t, [SSO_SET]);
@@ -304,21 +413,45 @@ export function createDirectory(h: DirectoryHost) {
 
   /**
    * Runs one write statement of the adapter's: the queue rows its triggers append are the running request's own, for
-   * its flush (#217 c5b1). Synchronous, so no other request's row falls in the range. A transaction (a promise) that
-   * rolls back (a re-run's) drops the ranges recorded since it began: another request may reuse their numbers.
+   * its flush (#217 c5b1). Synchronous, so no other request's row falls in the range. A transaction (`stmt === "TX"`)
+   * that rolls back (a re-run's) drops the ranges recorded since it began: another request may reuse their numbers.
+   * Statements on tables whose SQLite triggers do not reference `QUEUE_TABLE` skip `queueSeq()` (#250).
    */
-  function own<R>(fn: () => R): R {
+  function own<R>(fn: () => R, stmt?: string): R {
     const s = scope.getStore();
-    if (!s || s.flush === false) return fn();
-    const [n, before] = [s.own.length, queueSeq()];
+    if (!s) return fn();
+    if (stmt === "TX") {
+      if (s.flush === false) return fn();
+      const n = s.own?.length ?? 0;
+      try {
+        const r = fn();
+        return r instanceof Promise ? (r.catch((e: unknown) => (s.own && (s.own.length = n), Promise.reject(e))) as R) : r;
+      } catch (e) {
+        if (s.own) s.own.length = n;
+        throw e;
+      }
+    }
+    if (stmt !== undefined && !/\b(?:ON\s+CONFLICT|OR\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK))\b/i.test(stmt)) {
+      const ins = /^\s*INSERT\s+INTO\s+"((?:[^"]|"")+)"/i.exec(stmt);
+      if (ins) {
+        if (!queueTriggers().insert.has(ins[1]!.replaceAll('""', '"').toLowerCase())) return fn();
+      } else {
+        const upd = /^\s*UPDATE\s+"((?:[^"]|"")+)"/i.exec(stmt);
+        if (upd && !queueTriggers().update.has(upd[1]!.replaceAll('""', '"').toLowerCase())) return fn();
+      }
+    }
+    const before = queueSeq();
+    if (s.queued === null) s.queued = before;
+    if (s.flush === false) return fn();
+    const n = s.own?.length ?? 0;
     let r: R;
     try {
       r = fn();
     } finally {
       const after = queueSeq();
-      if (after > before) s.own.push([before, after]);
+      if (after > before) (s.own ??= []).push([before, after]);
     }
-    return r instanceof Promise ? (r.catch((e: unknown) => ((s.own.length = n), Promise.reject(e))) as R) : r;
+    return r instanceof Promise ? (r.catch((e: unknown) => (s.own && (s.own.length = n), Promise.reject(e))) as R) : r;
   }
 
   return {
@@ -331,28 +464,30 @@ export function createDirectory(h: DirectoryHost) {
      * k, that pair only) the membership mirror's pairs it queued to are sent. Any other scope (an import) never flushes.
      */
     async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>, flush: boolean | number = false): Promise<R> {
-      const s: Scope = { sent: new Map(), got: new Map(), disputes: [], pending: new Set(), queued: queueSeq(), flush, own: [] };
+      const s: Scope = { sent: null, got: null, disputes: null, pending: null, queued: null, flush, own: null };
       try {
         // A few workers over the list: each reserve's deadline starts when it is sent, not when the request began. Every
         // worker is done before the request runs or ends: a failed one does not leave the others recording grants
         // after `end` fenced the request's ids.
-        let i = 0;
-        const settled = await Promise.allSettled(
-          Array.from({ length: Math.min(RESERVE_CONCURRENCY, wanted.length) }, async () => {
-            for (let w = wanted[i++]; w; w = wanted[i++]) {
-              const dir = await dirOf(w.kind, w.key);
-              const k = kk(w.kind, w.key);
-              if (dir === self || s.got.has(k) || s.pending.has(k)) continue;
-              s.pending.add(k);
-              await reserveKey(s, w.kind, w.key, w.owner ?? null, dir);
-            }
-          }),
-        );
-        const failed = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
-        if (failed) throw failed.reason;
+        if (wanted.length > 0) {
+          let i = 0;
+          const settled = await Promise.allSettled(
+            Array.from({ length: Math.min(RESERVE_CONCURRENCY, wanted.length) }, async () => {
+              for (let w = wanted[i++]; w; w = wanted[i++]) {
+                const dir = await dirOf(w.kind, w.key);
+                const k = kk(w.kind, w.key);
+                if (dir === self || s.got?.has(k) || s.pending?.has(k)) continue;
+                (s.pending ??= new Set()).add(k);
+                await reserveKey(s, w.kind, w.key, w.owner ?? null, dir);
+              }
+            }),
+          );
+          const failed = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+          if (failed) throw failed.reason;
+        }
         return await scope.run(s, fn);
       } finally {
-        await end(s);
+        if (s.sent?.size || s.disputes?.length || s.queued !== null) await end(s);
       }
     },
     /**
@@ -366,10 +501,10 @@ export function createDirectory(h: DirectoryHost) {
       if (!s) return this.inRequest(wanted, fn, flushTo ?? false);
       for (const w of wanted) {
         const k = kk(w.kind, w.key);
-        if (s.got.has(k) || s.pending.has(k)) continue;
+        if (s.got?.has(k) || s.pending?.has(k)) continue;
         const dir = await dirOf(w.kind, w.key);
         if (dir === self) continue;
-        s.pending.add(k);
+        (s.pending ??= new Set()).add(k);
         await reserveKey(s, w.kind, w.key, w.owner ?? null, dir);
       }
       return fn();
@@ -388,7 +523,7 @@ export function createDirectory(h: DirectoryHost) {
       return scope.getStore() ? fn() : this.inRequest([], fn);
     },
     reserved(kind: string, key: string): boolean {
-      return scope.getStore()?.got.has(kk(kind, key)) ?? false;
+      return scope.getStore()?.got?.has(kk(kind, key)) ?? false;
     },
     keyColumns,
     /**
@@ -410,6 +545,7 @@ export function createDirectory(h: DirectoryHost) {
       o?: { inTransaction?: boolean },
     ): Promise<((current?: Record<string, unknown> | null) => void) | null> {
       const steps: Array<() => void> = [];
+      let enqueues = false;
       for (const spec of keys) {
         if (spec.table !== table) continue;
         const key = keyOf(spec, row);
@@ -425,7 +561,7 @@ export function createDirectory(h: DirectoryHost) {
           steps.push(() => {
             const r = newRequestId();
             if (!colocate(sql, self, spec.kind, key, owner, r, h.now())) {
-              if (activeElsewhere(sql, self, spec.kind, key)) s?.disputes.push([spec.kind, key]);
+              if (activeElsewhere(sql, self, spec.kind, key) && s) (s.disputes ??= []).push([spec.kind, key]);
               throw conflict(spec.kind, key);
             }
             if (!bind(sql, { self, kind: spec.kind, key, owner, bid: r, dir, now: h.now() })) throw conflict(spec.kind, key);
@@ -434,11 +570,11 @@ export function createDirectory(h: DirectoryHost) {
         }
         const k = kk(spec.kind, key);
         const anonymousCreate = !prev && !o?.inTransaction && table === user?.name && !!anonCol && (row[anonCol] === true || row[anonCol] === 1);
-        if (s && anonymousCreate && spec.kind === "email" && !s.got.has(k) && !s.pending.has(k)) {
-          s.pending.add(k);
+        if (s && anonymousCreate && spec.kind === "email" && !s.got?.has(k) && !s.pending?.has(k)) {
+          (s.pending ??= new Set()).add(k);
           await reserveKey(s, spec.kind, key, owner, dir);
         }
-        const g = s?.got.get(k);
+        const g = s?.got?.get(k);
         if (!g) {
           // Inside a transaction: the reservation is a need, satisfied outside it before the re-run (§4.2, #217 c3b).
           const rerun = s && o?.inTransaction ? h.need?.(spec.kind, key, owner) : null;
@@ -446,22 +582,27 @@ export function createDirectory(h: DirectoryHost) {
         }
         if (g.answer === "conflict") throw conflict(spec.kind, key);
         if (g.answer !== "grant") throw authBusy(`the ${spec.kind} could not be reserved (${g.answer})`);
+        enqueues = true;
         steps.push(() => {
           if (!bind(sql, { self, kind: spec.kind, key, owner, bid: g.r!, dir, now: h.now() })) throw conflict(spec.kind, key);
         });
       }
       // D-99: a provider's domain, posted to the SSO domain index in the same transaction (no reservation: not unique).
-      const post = await sso?.step(table, row, prev);
-      if (post) steps.push(post);
+      const post = sso && table === sso.table ? await sso.step(table, row, prev) : null;
+      if (post) {
+        steps.push(post);
+        enqueues = true;
+      }
       if (!steps.length) return null;
-      const used = [...keyColumns(table)];
+      const used = prev ? [...keyColumns(table)] : null;
       return (current) => {
         if (prev) {
           if (!current) return; // the row is gone: the update writes nothing, and nothing is bound
-          if (used.some((c) => String(current[c] ?? null) !== String(prev[c] ?? null))) throw authBusy(`the ${table} row changed while its keys were checked`);
+          if (used!.some((c) => String(current[c] ?? null) !== String(prev[c] ?? null))) throw authBusy(`the ${table} row changed while its keys were checked`);
         }
-        // Under `own`: the queue rows a step appends (the SSO domain index's sets) are the request's, for its flush.
-        own(() => steps.forEach((f) => f()));
+        // Under `own`: the queue rows a step appends (remote `confirm` or SSO domain index sets) are the request's, for its flush.
+        if (enqueues) own(() => steps.forEach((f) => f()));
+        else steps.forEach((f) => f());
       };
     },
     /** D's answer to a reserve (§5.2 step 2.2), one atomic step. */

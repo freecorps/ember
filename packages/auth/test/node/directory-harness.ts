@@ -335,7 +335,7 @@ export async function cluster(
       const body = (input as { body?: unknown } | undefined)?.body;
       try {
         const headers = new Headers((input as { headers?: HeadersInit } | undefined)?.headers);
-        return await routed(
+        const out = await routed(
           s,
           () => s.dir.inRequest(typeof fn.path === "string" ? bodyKeys(fn.path, body) : [], () => fn(input), true),
           (f) => {
@@ -344,6 +344,8 @@ export async function cluster(
           apiKeyShardOf({ headers, body, n, apiKeyHeader: "x-api-key" }),
           `api ${name}`,
         );
+        live(i);
+        return out;
       } finally {
         step();
       }
@@ -353,13 +355,15 @@ export async function cluster(
       const path = new URL(request.url).pathname.replace(/^\/api\/auth/, "");
       const body = request.method === "POST" ? await request.clone().json().catch(() => null) : null;
       try {
-        return await routed(
+        const res = await routed(
           s,
           () => s.dir.inRequest(bodyKeys(path, body), () => s.auth.handler(request), true),
           (f, r) => (isAPIError(f) ? (r?.status === 503 ? r : busyAnswer(f)) : Response.json({ code: f.name, message: f.message }, { status: failureStatus(f) })),
           apiKeyShardOf({ headers: request.headers, n, apiKeyHeader: "x-api-key" }),
           `${request.method} ${new URL(request.url).pathname}`,
         );
+        live(i);
+        return res;
       } finally {
         step();
       }
@@ -367,7 +371,9 @@ export async function cluster(
     inRequest: async (i, wanted, fn) => {
       const s = live(i);
       try {
-        return await s.dir.inRequest(wanted, () => fn(s));
+        const out = await s.dir.inRequest(wanted, () => fn(s));
+        live(i);
+        return out;
       } finally {
         step();
       }
@@ -483,9 +489,10 @@ export async function cluster(
 
   let probes = 0;
   /** The router the adapter runs its transactions through, each one re-run once (`forceRerun`). */
-  const forcing = (self: number, router: Router, force: boolean): Pick<Router, "wrap" | "transaction" | "joining"> => ({
+  const forcing = (self: number, router: Router, force: boolean): Pick<Router, "wrap" | "transaction" | "joining" | "needsJoin"> => ({
     wrap: router.wrap,
     joining: router.joining,
+    needsJoin: router.needsJoin,
     transaction: (go) => {
       const rec: TxRecord = { shard: self, runs: 0 };
       c.transactions.push(rec);
@@ -571,7 +578,7 @@ export async function cluster(
       database: doSqliteAdapter(store.executor, {
         ...(o.plain ? {} : { placement }),
         ...(o.plain ? {} : { directory: { keyColumns: (t) => dir!.keyColumns(t), prepareWrite: (t, row, prev, o) => dir!.prepareWrite(t, row, prev, o) } }),
-        ...(o.plain ? {} : { ownWrites: <R>(fn: () => R): R => (dir ? dir.own(fn) : fn()) }),
+        ...(o.plain ? {} : { ownWrites: <R>(fn: () => R, stmt?: string): R => (dir ? dir.own(fn, stmt) : fn()) }),
         ...(router ? { router: ro?.forceRerun || ro?.countRuns ? forcing(self, router, !!ro.forceRerun) : router } : {}),
         // As `worker.ts`: the refs are asked for, never optional (a missing one fails the delete closed).
         ...(o.noStamp || o.plain

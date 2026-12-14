@@ -490,6 +490,139 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
       [{ model: "member", where: [] }, { transaction: 1 }, "third"],
     ]);
   });
+
+  it("joinedReads skips joining when needsJoin says the model never uses it (#250)", async () => {
+    const entered: string[] = [];
+    const inner = { findMany: async () => [], findOne: async () => null };
+    const wrapped = joinedReads(
+      inner as never,
+      (fn, of) => (entered.push(of?.model ?? ""), fn()),
+      (m) => m === "member" || m === "teamMember" || m === "invitation",
+    );
+    await wrapped.findOne({ model: "session", where: [], join: { user: true } } as never);
+    await wrapped.findMany({ model: "user", where: [], join: { account: true } } as never);
+    await wrapped.findOne({ model: "member", where: [], join: { user: true } } as never);
+    await wrapped.findMany({ model: "teamMember", where: [], join: { team: true } } as never);
+    await wrapped.findMany({ model: "invitation", where: [], join: { organization: true } } as never);
+    expect(entered).toEqual(["member", "teamMember", "invitation"]);
+  });
+
+  it("lazy queueSeq (#250): read-only requests never read sqlite_sequence; queueing writes still arm and flush", async () => {
+    const seqReads: string[] = [];
+    const c = await cluster(4, {
+      router: {},
+      config: config(),
+      mutateSql: (q) => {
+        if (q.includes("sqlite_sequence")) seqReads.push(q);
+        return q;
+      },
+    });
+    const [O, H] = [0, 1];
+    const owner = await signUp(c, O, "lazy-owner");
+    const u = await signUp(c, H, "lazy-u");
+    const A = (await ok(post(c, O, "/organization/create", { name: "lazy-org", slug: "lazy-org" }, owner))) as { id: string };
+    // Read-only request on H: zero sqlite_sequence reads.
+    seqReads.length = 0;
+    const gs = await get(c, H, "/get-session", u);
+    expect(gs.status).toBe(200);
+    expect(seqReads).toEqual([]);
+    // Membership write on O for user on H: reads sqlite_sequence, arms, and flushes mirror to H before answering.
+    seqReads.length = 0;
+    await c.call(O, "addMember", { body: { userId: u.id, organizationId: A.id, role: "member" } });
+    expect(seqReads.length).toBeGreaterThan(0);
+    const list = (await ok(get(c, H, "/organization/list", u))) as Array<{ id: string }>;
+    expect(list.map((x) => x.id)).toEqual([A.id]);
+  });
+
+  it("queueTriggers safety (#250 review finding 6): ON CONFLICT upsert and transitive trigger chains still read sqlite_sequence and arm", async () => {
+    const seqReads: string[] = [];
+    const c = await cluster(2, {
+      router: {},
+      config: config(),
+      mutateSql: (q) => {
+        if (q.includes("sqlite_sequence")) seqReads.push(q);
+        return q;
+      },
+    });
+    const [O, H] = [0, 1];
+    const owner = await signUp(c, O, "qt-owner");
+    const u = await signUp(c, H, "qt-u");
+    const A = (await ok(post(c, O, "/organization/create", { name: "qt-org", slug: "qt-org" }, owner))) as { id: string };
+    await c.call(O, "addMember", { body: { userId: u.id, organizationId: A.id, role: "member" } });
+    await c.alarms({ all: true });
+
+    // (a) `user` has an UPDATE trigger that enqueues `userRow`, but its INSERT trigger does not. An `INSERT ... ON CONFLICT DO UPDATE`
+    // fires the UPDATE trigger, so `own()` must not take the plain-INSERT shortcut: it reads `sqlite_sequence` and arms H's alarm.
+    c.shards[H]!.alarmAt = null;
+    seqReads.length = 0;
+    const upsertSql = `INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (?, 'upserted', ?, 0, 0, 0) ON CONFLICT ("id") DO UPDATE SET "name" = excluded."name"`;
+    await c.shards[H]!.dir.inRequest([], async () => {
+      c.shards[H]!.dir.own(() => c.shards[H]!.store.sql.exec(upsertSql, u.id, "qt-u@example.com"), upsertSql);
+    });
+    expect(seqReads.length).toBeGreaterThan(0);
+    expect(c.shards[H]!.alarmAt).not.toBeNull();
+
+    // (b) Transitive trigger chains with varied quoting, comments, and case-insensitive table matching (round 2 item 3):
+    // X1 -> [Y] via `INSERT/**/INTO`, X2 -> `Y` via backticks + mixed case, Y -> `_ember_auth_queue`.
+    const c2 = await cluster(2, {
+      router: {},
+      config: config(),
+      mutateSql: (q) => {
+        if (q.includes("sqlite_sequence")) seqReads.push(q);
+        return q;
+      },
+    });
+    const sql0 = c2.shards[0]!.store.sql;
+    sql0.exec(`CREATE TABLE "_Test_Chain_Y" ("id" TEXT PRIMARY KEY)`);
+    sql0.exec(`CREATE TABLE "_test_chain_x1" ("id" TEXT PRIMARY KEY)`);
+    sql0.exec(`CREATE TABLE "_test_chain_x2" ("id" TEXT PRIMARY KEY)`);
+    sql0.exec(`CREATE TRIGGER "_test_chain_y_i" AFTER INSERT ON "_Test_Chain_Y" BEGIN INSERT INTO "_ember_auth_queue" ("target", "msg", "at") VALUES (1, '{"t":"userRow","u":"x","uver":1}', 0); END`);
+    sql0.exec(`CREATE TRIGGER "_test_chain_x1_i" AFTER INSERT ON "_test_chain_x1" BEGIN INSERT/**/INTO [_test_chain_y] ("id") VALUES (NEW."id"); END`);
+    sql0.exec("CREATE TRIGGER \"_test_chain_x2_i\" AFTER INSERT ON \"_test_chain_x2\" BEGIN INSERT INTO `_test_chain_y` (\"id\") VALUES (NEW.\"id\"); END");
+    // X3 -> "Y" plainly double-quoted, the form Ember's own triggers use (round 1's chain case, kept).
+    sql0.exec(`CREATE TABLE "_test_chain_x3" ("id" TEXT PRIMARY KEY)`);
+    sql0.exec(`CREATE TRIGGER "_test_chain_x3_i" AFTER INSERT ON "_test_chain_x3" BEGIN INSERT INTO "_Test_Chain_Y" ("id") VALUES (NEW."id"); END`);
+    for (const [tbl, id] of [
+      ["_test_chain_x1", "r1"],
+      ["_test_chain_x2", "r2"],
+      ["_test_chain_x3", "r3"],
+    ] as const) {
+      c2.shards[0]!.alarmAt = null;
+      seqReads.length = 0;
+      const stmt = `INSERT INTO "${tbl}" ("id") VALUES (?)`;
+      await c2.shards[0]!.dir.inRequest([], async () => {
+        c2.shards[0]!.dir.own(() => sql0.exec(stmt, id), stmt);
+      });
+      expect(seqReads.length, tbl).toBeGreaterThan(0);
+      expect(c2.shards[0]!.alarmAt, tbl).not.toBeNull();
+    }
+
+    // (c) Fail-safe on unparseable write keyword in trigger body (e.g. unexpected syntax): marks table as reaching queue.
+    const c3 = await cluster(2, {
+      router: {},
+      config: config(),
+      mutateSql: (q) => {
+        if (q.includes("sqlite_sequence")) seqReads.push(q);
+        return q;
+      },
+    });
+    const sql3 = c3.shards[0]!.store.sql;
+    sql3.exec(`CREATE TABLE "_test_failsafe" ("id" TEXT PRIMARY KEY)`);
+    // A trigger whose body contains an unextractable `INSERT` syntax (mocked via `sqlite_master` query rewrite).
+    const origExec = sql3.exec.bind(sql3);
+    sql3.exec = (q, ...p) => {
+      if (q.includes("sqlite_master") && q.includes("trigger")) {
+        return { toArray: () => [{ tbl_name: "_Test_Failsafe", sql: `CREATE TRIGGER t AFTER INSERT ON "_Test_Failsafe" BEGIN INSERT INTO (weird); END` }] };
+      }
+      return origExec(q, ...p);
+    };
+    seqReads.length = 0;
+    const stmtFs = `INSERT INTO "_test_failsafe" ("id") VALUES (?)`;
+    await c3.shards[0]!.dir.inRequest([], async () => {
+      c3.shards[0]!.dir.own(() => origExec(stmtFs, "fs1"), stmtFs);
+    });
+    expect(seqReads.length).toBeGreaterThan(0);
+  });
 });
 
 describe("the flush is a request's own, drains its rows, and a write naming no home is refused (Mira r4900593836, r4900593850, r4900593857; Review A m1, m2)", () => {

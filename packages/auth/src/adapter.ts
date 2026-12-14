@@ -95,7 +95,7 @@ export type DOSqliteAdapterConfig = {
    * adapter the factory makes (so the factory's fallback joins go through it too), the joins `applyJoins` reads, and
    * each transaction Better Auth opens (its deferred writes are sent after the commit).
    */
-  router?: Pick<Router, "wrap" | "transaction"> & Partial<Pick<Router, "joining">>;
+  router?: Pick<Router, "wrap" | "transaction"> & Partial<Pick<Router, "joining" | "needsJoin">>;
   /**
    * A statement to run right after a delete from this physical table, in the delete's transaction (one is opened for a
    * delete outside Better Auth's): the Auth DO's stamp of a deleted user's meta tombstone at N > 1 (#217 c5a2, D-c18).
@@ -103,8 +103,10 @@ export type DOSqliteAdapterConfig = {
   afterDelete?: (table: string) => { sql: string; params: SqlValue[] } | null;
   /**
    * Runs each write statement (the request's own queue rows, which its flush sends: the directory's `own`, #217 c5b1).
+   * `stmt` is the SQL statement (or `"TX"` for a transaction wrapper), letting `own` skip `sqlite_sequence` reads on
+   * tables whose triggers cannot enqueue (#250).
    */
-  ownWrites?: <R>(fn: () => R) => R;
+  ownWrites?: <R>(fn: () => R, stmt?: string) => R;
 };
 
 /**
@@ -142,16 +144,29 @@ function wholeTableReads(adapter: DBAdapter<BetterAuthOptions>, options: BetterA
  * At N > 1 (#217 c5b1): a read that asks for a join runs in the router's `joining` scope, so the factory's fallback join
  * of a membership mirror read takes the organization or team rows the mirror holds, not one read of O per row (§6.4).
  */
-export function joinedReads(adapter: DBAdapter<BetterAuthOptions>, joining: Router["joining"] | undefined): DBAdapter<BetterAuthOptions> {
+export function joinedReads(
+  adapter: DBAdapter<BetterAuthOptions>,
+  joining: Router["joining"] | undefined,
+  needsJoin?: (model: string) => boolean,
+): DBAdapter<BetterAuthOptions> {
   if (!joining) return adapter;
   // Every argument passed on as given (a later Better Auth's options among them). The scope names the read and the
   // models it joins (#403: a member's join to its user may be answered from the member-user copy).
   type Read = (args: { model?: unknown; join?: unknown }, ...rest: unknown[]) => Promise<unknown>;
   // A join that is not an object of models (a later Better Auth's) names none: no member → user join, never a throw.
   const of = (args: { model?: unknown; join?: unknown }) => ({ model: String(args.model), joins: typeof args.join === "object" && args.join !== null ? Object.entries(args.join).flatMap(([k, v]) => (v ? [k] : [])) : [] });
-  const wrap = (f: Read): Read => (args, ...rest) => (args.join ? joining(() => f(args, ...rest), of(args)) : f(args, ...rest));
-  adapter.findMany = wrap(adapter.findMany.bind(adapter) as Read) as typeof adapter.findMany;
-  adapter.findOne = wrap(adapter.findOne.bind(adapter) as Read) as typeof adapter.findOne;
+  const wrap = (f: Read): Read =>
+    function (this: DBAdapter<BetterAuthOptions>, args) {
+      const a = args as { model?: unknown; join?: unknown };
+      if (a.join && (!needsJoin || needsJoin(String(a.model)))) {
+        if (arguments.length <= 1) return joining(() => f.call(this, args), of(a));
+        const all = Array.prototype.slice.call(arguments) as [typeof args, ...unknown[]];
+        return joining(() => f.apply(this, all), of(a));
+      }
+      return arguments.length <= 1 ? f.call(this, args) : f.apply(this, arguments as unknown as [typeof args, ...unknown[]]);
+    };
+  adapter.findMany = wrap(adapter.findMany as Read) as typeof adapter.findMany;
+  adapter.findOne = wrap(adapter.findOne as Read) as typeof adapter.findOne;
   return adapter;
 }
 
@@ -233,8 +248,8 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
   const mine = (x: SqlExecutor): SqlExecutor => {
     const hit = own ? owned.get(x) : x;
     if (hit || !own) return hit ?? x;
-    const w: SqlExecutor = { ...x, exec: (q, p, o) => (/^\s*select/i.test(q) ? x.exec(q, p, o) : own(() => x.exec(q, p, o))) };
-    if (x.transaction) w.transaction = (fn) => own(() => x.transaction!((tx) => fn(mine(tx))));
+    const w: SqlExecutor = { ...x, exec: (q, p, o) => (q.startsWith("SELECT ") || /^\s*select/i.test(q) ? x.exec(q, p, o) : own(() => x.exec(q, p, o), q)) };
+    if (x.transaction) w.transaction = (fn) => own(() => x.transaction!((tx) => fn(mine(tx))), "TX");
     owned.set(x, w).set(w, w);
     return w;
   };
@@ -266,6 +281,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
       },
       adapter: ({ getFieldName, getDefaultFieldName, getModelName }) => {
         const run = async (sql: string, params: SqlValue[], o?: { changes?: boolean }) => (o ? exec.exec(sql, params, o) : exec.exec(sql, params));
+        const runRead = (sql: string, params: SqlValue[]) => raw.exec(sql, params);
         const dir = config.directory;
         /** The write `w` after the directory's binding step `bind`, atomically: inside Better Auth's transaction, or in one of its own. */
         const keyed = async <R>(bind: ((x: SqlExecutor) => Promise<void>) | null, w: (x: SqlExecutor) => Promise<R>): Promise<R> => {
@@ -279,7 +295,12 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             return w(tx);
           });
         };
-        const setsKey = (model: string, update: Record<string, unknown>) => !!dir && Object.keys(update).some((k) => dir.keyColumns(model).has(k));
+        const setsKey = (model: string, update: Record<string, unknown>) => {
+          const cols = dir?.keyColumns(model);
+          if (!cols || !cols.size) return false;
+          for (const k in update) if (cols.has(k)) return true;
+          return false;
+        };
         /** A delete `d` and the table's `afterDelete` statement, atomically (as `keyed` does a write and its binding). */
         const stamped = async <R>(model: string, d: (x: SqlExecutor) => Promise<R>): Promise<R> => {
           const after = config.afterDelete?.(model);
@@ -390,7 +411,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               const values = [...keys.values()];
               for (let i = 0; i < values.length; i += MAX_IN) {
                 const part = values.slice(i, i + MAX_IN);
-                const { rows: joined } = await run(`SELECT * FROM ${q(joinModel)} WHERE ${q(j.on.to)} IN (${part.map(() => "?").join(", ")}) ORDER BY rowid`, part);
+                const { rows: joined } = await runRead(`SELECT * FROM ${q(joinModel)} WHERE ${q(j.on.to)} IN (${part.map(() => "?").join(", ")}) ORDER BY rowid`, part);
                 for (const r of joined) {
                   const k = keyOf(r[j.on.to]);
                   if (!found.has(k)) found.set(k, r);
@@ -404,7 +425,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             }
             const limit = j.limit ?? 100;
             for (const row of rows) {
-              const { rows: joined } = await run(`SELECT * FROM ${q(joinModel)} WHERE ${q(j.on.to)} = ? LIMIT ?`, [toSqlValue(row[j.on.from]), limit]);
+              const { rows: joined } = await runRead(`SELECT * FROM ${q(joinModel)} WHERE ${q(j.on.to)} = ? LIMIT ?`, [toSqlValue(row[j.on.from]), limit]);
               row[joinModel] = joined;
             }
           }
@@ -438,14 +459,15 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               : entries.length
                 ? `INSERT INTO ${q(model)} (${entries.map(([k]) => q(k)).join(", ")}) VALUES (${entries.map(() => "?").join(", ")}) RETURNING *`
                 : `INSERT INTO ${q(model)} DEFAULT VALUES RETURNING *`;
-            const step = dir ? await dir.prepareWrite(model, Object.fromEntries(entries), undefined, { inTransaction }) : null;
-            const { rows } = await keyed(step && (async () => step()), async (x) => x.exec(sql, [...(floor !== null ? [floor] : []), ...entries.map(([, v]) => toSqlValue(v))]));
+            const step = dir && dir.keyColumns(model).size > 0 ? await dir.prepareWrite(model, Object.fromEntries(entries), undefined, { inTransaction }) : null;
+            const params = floor !== null ? [floor, ...entries.map(([, v]) => toSqlValue(v))] : entries.map(([, v]) => toSqlValue(v));
+            const { rows } = step ? await keyed(async () => step(), async (x) => x.exec(sql, params)) : await exec.exec(sql, params);
             if (rows[0]) config.onCreate?.(model, rows[0]);
             return rows[0] as any;
           },
           async findOne({ model, modelKey = model, where, select, join }) {
             const w = whereSql(modelKey, where);
-            const { rows } = await run(`SELECT ${selectList(modelKey, select)} FROM ${q(model)}${w.sql} LIMIT 1`, w.params);
+            const { rows } = await runRead(`SELECT ${selectList(modelKey, select)} FROM ${q(model)}${w.sql} LIMIT 1`, w.params);
             if (!rows[0]) return null;
             return (await applyJoins(rows, join))[0] as any;
           },
@@ -465,12 +487,12 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               sql += " LIMIT ? OFFSET ?";
               params.push(limit ?? -1, offset ?? 0);
             }
-            const { rows } = await run(sql, params);
+            const { rows } = await runRead(sql, params);
             return (await applyJoins(rows, join)) as any[];
           },
           async count({ model, modelKey = model, where }) {
             const w = whereSql(modelKey, where);
-            const { rows } = await run(`SELECT COUNT(*) AS c FROM ${q(model)}${w.sql}`, w.params);
+            const { rows } = await runRead(`SELECT COUNT(*) AS c FROM ${q(model)}${w.sql}`, w.params);
             return Number(rows[0]?.c ?? 0);
           },
           async update({ model, modelKey = model, where, update }) {
@@ -478,7 +500,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             const entries = Object.entries(update as Record<string, unknown>).filter(([, v]) => v !== undefined);
             const w = whereSql(modelKey, where);
             if (!entries.length) {
-              const { rows } = await run(`SELECT * FROM ${q(model)}${w.sql} LIMIT 1`, w.params);
+              const { rows } = await runRead(`SELECT * FROM ${q(model)}${w.sql} LIMIT 1`, w.params);
               return (rows[0] ?? null) as any;
             }
             let bind: ((x: SqlExecutor) => Promise<void>) | null = null;
@@ -576,12 +598,14 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
       },
     });
     return (o) => {
-      const adapter = joinedReads(wholeTableReads(factory(o), o), config.router?.joining);
+      const adapter = joinedReads(wholeTableReads(factory(o), o), config.router?.joining, config.router?.needsJoin);
       const around = config.placement?.aroundCreate;
       if (!around) return adapter;
-      const create = adapter.create.bind(adapter);
+      const create = adapter.create;
       type Create = DBAdapter<BetterAuthOptions>["create"];
-      adapter.create = ((args: Parameters<Create>[0]) => around(args.model, args.data as Record<string, unknown>, (data) => create({ ...args, data }))) as Create;
+      adapter.create = function (this: DBAdapter<BetterAuthOptions>, args: Parameters<Create>[0]) {
+        return around(args.model, args.data as Record<string, unknown>, (data) => create.call(this, data === args.data ? args : { ...args, data }));
+      } as Create;
       return adapter;
     };
   };

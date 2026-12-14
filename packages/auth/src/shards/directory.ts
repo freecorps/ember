@@ -303,8 +303,8 @@ export const activeElsewhere = (sql: SqlLike, self: number, kind: string, key: s
 
 /** The home K's active entry here names, when it is another shard's (§3: the Worker's redirect); else undefined. */
 export const dirHome = (sql: SqlLike, self: number, kind: string, key: string): number | undefined => {
-  const e = entryOf(sql, kind, key);
-  return e && e.state === 2 && e.home !== self ? e.home : undefined;
+  const row = sql.exec(`SELECT "home" FROM "${DIR}" WHERE "kind" = ? AND "key" = ? AND "state" = 2`, kind, key).toArray()[0];
+  return row !== undefined && Number(row.home) !== self ? Number(row.home) : undefined;
 };
 
 /** Marks K's active entry disputed, so D asks its holder (§5.2 step 2.2, for a co-located create's conflict). */
