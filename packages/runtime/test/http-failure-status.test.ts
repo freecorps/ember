@@ -290,6 +290,27 @@ describe("a Shard RPC that throws (#424, 1): 503 unavailable, never an exception
     expect(lines.join("\n")).not.toContain("frank-secret-token");
   });
 
+  it("when answering a failure throws a value with no message and no string form: still the JSON 500", async () => {
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
+    restores.push(() => spy.mockRestore());
+    const prev = config.app!;
+    config.app = Object.freeze(
+      Object.defineProperty({ ...prev }, "onError", {
+        get() {
+          throw Object.create(null);
+        },
+        enumerable: true,
+      }),
+    );
+    restores.push(() => {
+      config.app = prev;
+    });
+    const r = await call("/api/query?token=down:frank", { fn: "auth:whoami", args: {}, shard: "org:answer-fails-bare" });
+    expect(r).toMatchObject({ status: 500, retryAfter: null, body: { ok: false, error: { code: "internal", message: "internal error" } } });
+    expect(lines.filter((l) => l.startsWith("ember: answering a failed request failed: "))).toEqual(["ember: answering a failed request failed: ?"]);
+  });
+
   it("an application error is still the function's outcome: its status and code unchanged, not reported as a platform failure", async () => {
     const reports = onErrorReports();
     const r = await call("/api/query", { fn: "typed:me", args: {}, shard: "errors:rpc-ok" });

@@ -9,7 +9,14 @@ import { isReportableError, type FunctionErrorHandler, type FunctionErrorKind } 
 import { appEnv } from "./config.ts";
 
 /** An error's message for a log line or a report: its first 300 characters. */
-export const messageOf = (e: unknown): string => String((e as Error | null)?.message ?? e).slice(0, 300);
+/** Never throws: a thrown value with no usable `message` and no string conversion (`Object.create(null)`) is "?". */
+export const messageOf = (e: unknown): string => {
+  try {
+    return String((e as Error | null)?.message ?? e).slice(0, 300);
+  } catch {
+    return "?";
+  }
+};
 
 /**
  * What `labelOf` escapes: C0 and C1 controls and DEL (a line break, a terminal's CSI), the Unicode line and paragraph
