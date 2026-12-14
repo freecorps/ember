@@ -95,6 +95,33 @@ describe("HTTP calls and the JWT", () => {
       expect(w2.calls).toHaveLength(1);
       c2.close();
     });
+
+    it(`${name}: a 503 the platform caused (#424) fails the call with its code, and is never taken as a sign-out`, async () => {
+      for (const code of ["auth_unavailable", "unavailable"]) {
+        const ana = jwt("ana", 3600);
+        const w = worker();
+        let down = true;
+        const flaky = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (!down) return w.fetch(input, init);
+          w.calls.push({ path: new URL(String(input)).pathname, authorization: new Headers(init?.headers).get("authorization") });
+          return new Response(JSON.stringify({ ok: false, error: { code, message: "retry" } }), { status: 503, headers: { "retry-after": "1" } });
+        }) as typeof fetch;
+        const { c, fetched } = client(flaky, [ana, jwt("ana", 7200)]);
+        let changes = 0;
+        c.onIdentityChange(() => changes++);
+        const e = await call(c).catch((x: unknown) => x);
+        expect(e).toBeInstanceOf(EmberError);
+        expect([(e as EmberError).code, (e as EmberError).kind]).toEqual([code, "system"]);
+        // Not a 401: no renewal, no second send, no identity change; the next call goes with the same token.
+        expect(fetched).toEqual([ana]);
+        expect(w.calls).toHaveLength(1);
+        down = false;
+        expect(await call(c)).toBe(`Bearer ${ana}`);
+        expect(fetched).toEqual([ana]);
+        expect(changes).toBe(0);
+        c.close();
+      }
+    });
   }
 
   it("a sign-in/out while the call was refused: not retried as the new identity", async () => {
