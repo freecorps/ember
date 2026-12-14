@@ -579,9 +579,13 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
     sql0.exec(`CREATE TRIGGER "_test_chain_y_i" AFTER INSERT ON "_Test_Chain_Y" BEGIN INSERT INTO "_ember_auth_queue" ("target", "msg", "at") VALUES (1, '{"t":"userRow","u":"x","uver":1}', 0); END`);
     sql0.exec(`CREATE TRIGGER "_test_chain_x1_i" AFTER INSERT ON "_test_chain_x1" BEGIN INSERT/**/INTO [_test_chain_y] ("id") VALUES (NEW."id"); END`);
     sql0.exec("CREATE TRIGGER \"_test_chain_x2_i\" AFTER INSERT ON \"_test_chain_x2\" BEGIN INSERT INTO `_test_chain_y` (\"id\") VALUES (NEW.\"id\"); END");
+    // X3 -> "Y" plainly double-quoted, the form Ember's own triggers use (round 1's chain case, kept).
+    sql0.exec(`CREATE TABLE "_test_chain_x3" ("id" TEXT PRIMARY KEY)`);
+    sql0.exec(`CREATE TRIGGER "_test_chain_x3_i" AFTER INSERT ON "_test_chain_x3" BEGIN INSERT INTO "_Test_Chain_Y" ("id") VALUES (NEW."id"); END`);
     for (const [tbl, id] of [
       ["_test_chain_x1", "r1"],
       ["_test_chain_x2", "r2"],
+      ["_test_chain_x3", "r3"],
     ] as const) {
       c2.shards[0]!.alarmAt = null;
       seqReads.length = 0;
