@@ -1171,6 +1171,10 @@ const authedFetch = async (url: string | URL | Request, init?: RequestInit): Pro
   const go = () => fetch(url, { ...init, headers: { ...((init?.headers as Record<string, string>) ?? {}), authorization: `Bearer ${token}` } });
   const r = await go();
   if (r.status !== 401) return r;
+  // Only a body that can be sent twice is retried (none, or a string): a stream, a FormData or a Request body
+  // may already be consumed, so its 401 goes back to the caller as is.
+  const body = init?.body;
+  if (url instanceof Request || (body !== undefined && body !== null && typeof body !== "string")) return r;
   say("cloudflare answered 401: refreshing the OAuth token and retrying once");
   refreshToken();
   return go();
@@ -1593,7 +1597,8 @@ async function remoteDeploy(r: Run, dryRun = false) {
     } as never),
   );
   r.ev.deploy = { ms: Date.now() - started, at: new Date(started).toISOString(), versionId: (res as any)?.versionId ?? null, dryRun, log: lines };
-  // A dry-run deploy (the `build` phase) draws no place key: nothing to read back, and no layout to build.
+  // A dry-run deploy (the `build` phase) draws no place key: nothing to read back, and no layout to build. `r.url`,
+  // `r.layout` and `r.placeKey` stay unset too; `build`, the only dry-run caller, reads none of them.
   if (dryRun) return;
   r.placeKey = placeKeyAfterDeploy({ n: r.n, placeKeyOut: r.names.placeKeyOut, readFile: (p) => readFileSync(p, "utf8") });
   if (r.placeKey) learnt.push(r.placeKey);

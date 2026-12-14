@@ -30,6 +30,21 @@ reported. The same lag means the budget checks during seeding read 0 rows from t
 on the harness's estimate of the rows ahead, not on counters. The first reading after the seed (642,896 rows at N = 8)
 was on counters and within the plan.
 
+**Errors in Cloudflare's invocation counts.** `analytics.authInvocations` (Cloudflare's per-minute Durable Object
+invocations, `durableObjectsInvocationsAdaptiveGroups`) shows `errors` in many minutes: 48,942 of 158,057 at N = 1 and
+48,560 of 263,079 at N = 8. They are not failed requests:
+
+- The load generator recorded 0 failed requests in every fixed step at both N, and every Auth op's response was
+  checked (status and body) before it counted as ok.
+- The errors follow the op, not the load: every invocation in the `gs`, `r` and `su` minutes, about a third in the
+  `si` minutes, none in the `lk` and `se` minutes, the same at both N.
+- Queried again after the run with the `status` and `type` dimensions, Cloudflare's sample (it returned the N = 8
+  namespace only, 27,760 invocations; none for N = 1's) has one non-success status: `clientDisconnected` on `jsrpc`
+  invocations, 4,984 of them, and no exception, CPU or memory limit.
+- So they are RPC invocations that Cloudflare ends as `clientDisconnected`: the calling Worker finished before the
+  Durable Object's side of the call was closed. The requests themselves were served. Why those ops' RPCs end that way
+  is not established here. The next run records the `status` dimension (D-107), and the result is reported there.
+
 The first N = 1 attempt ended 41 minutes in on an expired OAuth token (a 401 from the Durable Objects namespace
 list). Its teardown was verified. Its evidence is kept as `evidence/auth-r8-n1-attempt1*`. The harness now refreshes
 the token every 10 minutes and on any 401; the N = 8 run needed one refresh, handled.
