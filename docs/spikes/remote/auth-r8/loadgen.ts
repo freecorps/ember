@@ -391,7 +391,8 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
       try {
         prep = await op.next();
       } catch (e) {
-        // No shard to charge: counted in `failed` and `unattributed` (and in `offered`), never as a shard in `byShard`.
+        // No shard to charge: counted in `failed` and `unattributed`, and in the agent's total `offered` (k, already
+        // incremented), never in a shard's `byShard` counts. So Σ byShard.offered + unattributed = offered.
         rec.fail(String(e).slice(0, 120), null);
         continue;
       }
