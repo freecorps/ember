@@ -2613,7 +2613,10 @@ export class EmberClient {
     const { status, body } = kind === "query" ? await this.postQuery(fn, args, shard) : await this.post(kind, stringify({ fn, args, shard }));
     const b = body as { ok?: boolean; value?: unknown; error?: WireErrorLike };
     if (b && b.ok === true) return b.value;
-    throw errorFromWire(b?.error ? { message: `HTTP ${status}`, ...b.error } : { message: `HTTP ${status}` }, `http_${status}`, kind === "mutation" ? "rejected" : undefined);
+    // A mutation the server failed on its side after it may have run (#424: `unavailable` or `internal`; an HTTP mutation
+    // carries no id the shard deduplicates) has an unknown outcome; any other refusal means nothing was written.
+    const ran = status >= 500 && (b?.error?.code === "unavailable" || b?.error?.code === "internal");
+    throw errorFromWire(b?.error ? { message: `HTTP ${status}`, ...b.error } : { message: `HTTP ${status}` }, `http_${status}`, kind === "mutation" ? (ran ? "unknown" : "rejected") : undefined);
   }
 
   /**

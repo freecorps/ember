@@ -124,6 +124,25 @@ describe("HTTP calls and the JWT", () => {
     });
   }
 
+  it("an HTTP mutation's failure outcome follows the server (#424): unknown when it may have run, rejected when nothing ran", async () => {
+    const answers: Array<[number, string, "unknown" | "rejected"]> = [
+      [503, "unavailable", "unknown"],
+      [500, "internal", "unknown"],
+      [503, "auth_unavailable", "rejected"],
+      [400, "ValidationError", "rejected"],
+      [401, "unauthenticated", "rejected"],
+    ];
+    for (const [status, code, outcome] of answers) {
+      const fetch = (async () => new Response(JSON.stringify({ ok: false, error: { code, message: "x" } }), { status })) as unknown as typeof globalThis.fetch;
+      const { c } = client(fetch, [jwt("ana", 3600)]);
+      // No public path sends a mutation over HTTP today (they go over the socket): the helper every HTTP call uses.
+      const http = (c as unknown as { http(kind: "mutation", fn: string, args: Record<string, unknown>, shard: string): Promise<unknown> }).http.bind(c);
+      const e = (await http("mutation", "notes:add", {}, "global:main").catch((x: unknown) => x)) as EmberError;
+      expect([e.code, e.outcome], `${status} ${code}`).toEqual([code, outcome]);
+      c.close();
+    }
+  });
+
   it("a sign-in/out while the call was refused: not retried as the new identity", async () => {
     const a = jwt("ana", 3600);
     const w = worker(new Set([a]));
