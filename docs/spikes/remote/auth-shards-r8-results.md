@@ -363,8 +363,9 @@ Durable Object namespaces). Cost: 781,187 rows written, ≈ $1.02. Evidence: `ev
 (`bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4`).
 
 **Verdict (D-104): does not scale.** At the verdict step (u = 2.35) the 8 shards were offered 2,576.2 ops/s and
-served 1,813 ok/s (70.4 %), with 0 errors: **T8 / T1 = 4.48×**, efficiency 0.56. The bar was ≥ 95 % of ≥ 6 × T1
-(2,430.6 ok/s). Run 1's was 3.6×.
+served 1,813 ok/s (70.4 %), with 0 errors: **T8 / T1 = 4.48×**, efficiency 0.56. The bar: the verdict step offers
+≥ 6 × T1 / 0.95 and must serve ≥ 95 % of it with ≤ 1 % errors, i.e. sustain **≥ 6 × T1 = 2,430.6 ok/s** (the
+analysis' `requiredOkPerSec`). Run 1's was 3.6×.
 
 | Step | ok | failed | skipped | p50 / p99 (ms) |
 |---|---|---|---|---|
@@ -404,14 +405,18 @@ Auth DO CPU per mix op at matched per-shard rates, N = 8 ÷ N = 1 (the analysis'
    1.2–1.4× slower than the median, so D-107's 1.4× rule flags none of them: the calibration does not stand for the
    Auth workload's sensitivity to the host.
 2. **N > 1's own cost per operation.** On the shards near N = 1's cost, an operation costs 1.1–1.3× N = 1's at
-   u = 0.8 and 1.3–1.5× at u = 2.35. At ≈ 1.4×, eight shards that all behaved like the best ones would serve
-   ≈ 8 × 405 / 1.4 ≈ 2,300 ops/s, under the 2,430 bar; at run 1's 1.17× they would serve ≈ 2,770 and pass. So a
+   u = 0.8 and 1.3–1.5× at u = 2.35. Part of it is rows: at N > 1 a seeded user writes 16 rows (12 at N = 1), a
+   sign-in 13 (9) and a sign-up 26 (16): the directory entry, the bindings and the reservations, which are what
+   sharding adds (auth-sharding.md §13, PERFORMANCE.md "rows per user"). But `gs`, `r`, `lk` and `se` write 0 rows
+   at both N and still cost 1.25–1.4× N = 1's on these shards, and they are ≈ 86 % of the mix's CPU. The product
+   code is the same at both N but for #427 (error paths only): N = 1 is run 1's (db16f170), N = 8 is 0a2e67f5. At ≈ 1.4×, eight shards that all behaved like the best ones would serve
+   ≈ 8 × 405.1 / 1.4 ≈ 2,315 ok/s, under the 2,430.6 bar; at run 1's 1.17× they would serve ≈ 2,770 and pass. So a
    host-noise allowance alone would not make the target true.
 
 ### D-109 (owner, 2026-12-14)
 
 - The verdict stands and is published: **does not scale (4.5×)**, beside run 1's 3.6×.
-- D-104's bar is kept (≥ 95 % of ≥ 6 × T1 at N = 8). #250 stays open; v0.11.0 waits.
+- D-104's bar is kept (N = 8 sustains ≥ 6 × T1 at the verdict step: ≥ 95 % served of ≥ 6 × T1 / 0.95 offered). #250 stays open; v0.11.0 waits.
 - Next: profile and cut N > 1's CPU per Auth operation (a bounded local investigation), then one more remote run.
 - No host-noise allowance: no shard crossed the calibration's line, and the rule would be set after seeing the data.
 
