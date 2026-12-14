@@ -42,7 +42,7 @@ import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRu
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./shards/app-sync.ts";
-import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type PlaceKey } from "./routing.ts";
+import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, type AuthRouteOptions, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { placeKeyIn, testShardsOf, withShardsOption } from "./shards/flag.ts";
 import { tierStatus, tierUsers } from "./shards/admin.ts";
@@ -163,11 +163,11 @@ export function emberAuthLazy(
         stats: { padFailures: 0 },
       }
     : null;
-  /** The shard of a `<basePath>/*` request (§3), named on the request for the shard's self-check; 0 without shards. */
-  const routed = (request: Request, route: string): { request: Request; shard: number } => {
+  /** The shard of a `<basePath>/*` request (§3), passed via `AuthHandleOptions` for the shard's self-check; 0 without shards. */
+  const routed = (request: Request, route: string): { request: Request; shard: number; opts?: AuthRouteOptions } => {
     if (!layout) return { request, shard: 0 };
     const shard = routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader });
-    return { request: withRoutedShard(request, shard), shard };
+    return { request, shard, opts: { shard } };
   };
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */
@@ -270,7 +270,7 @@ export function emberAuthLazy(
   const deliverOf = (env: AuthEnv, ctx: WaitUntil | undefined) => {
     const s = active;
     if (!layout || !s?.refresh) return undefined;
-    return async (req: Request, k: number, plan: Parameters<AuthRpc["handle"]>[1]) => (await shardedOf(s, layout.n)).send(req, k, env, ctx, plan);
+    return async (req: Request, k: number, plan: Parameters<AuthRpc["handle"]>[1], routing: AuthRouteOptions) => (await shardedOf(s, layout.n)).send(req, k, env, ctx, plan, routing);
   };
   /** The DO path for a request past the gate and the password plan: the refresh path in `worker` mode. */
   const send = async (request: Request, env: AuthEnv, ctx: WaitUntil | undefined, plan?: Parameters<AuthRpc["handle"]>[1], shard = 0): Promise<Response> => {
@@ -433,7 +433,7 @@ export function emberAuthLazy(
       const route = path.startsWith(active.basePath) ? path.slice(active.basePath.length) || "/" : path;
       if (isDisabledAuthPath(path, active)) {
         const r = routed(request, route);
-        return noRouteRedirect(withoutInternalHeaders(await stubOf(env, r.shard).handle(r.request)));
+        return noRouteRedirect(withoutInternalHeaders(await stubOf(env, r.shard).handle(r.request, undefined, r.opts)));
       }
       // What the full `fetch` does, in the same order, without evaluating Better Auth in this isolate: the JWKS from
       // the verifier's cache, the Turnstile gate, the password plan, then the DO.

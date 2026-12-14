@@ -12,7 +12,7 @@
  */
 import { exportJWK, generateKeyPair, SignJWT, type JSONWebKeySet } from "jose";
 import { describe, expect, it, vi } from "vitest";
-import { ACTIVE_ORG_HEADER, AUTH_ROUTES, importPlaceKey, noRouteRedirect, ORG_SHARD_HEADER, place, ROUTE_KEY_HEADER, ROUTE_REDIRECT_HEADER, ROUTED_SHARD_HEADER, taggedRandom, withoutRoutingHeaders, type AuthRoute, type AuthRouteKey } from "../../src/routing.ts";
+import { ACTIVE_ORG_HEADER, AUTH_ROUTES, importPlaceKey, noRouteRedirect, ORG_SHARD_HEADER, place, ROUTE_KEY_HEADER, ROUTE_REDIRECT_HEADER, ROUTED_SHARD_HEADER, taggedRandom, withoutRoutingHeaders, type AuthRoute, type AuthRouteKey, type AuthRouteOptions } from "../../src/routing.ts";
 import type { CredentialLookup } from "../../src/password.ts";
 import { routedFetch, routeRequest, sendRouted, type RouteHost, type RouteStub } from "../../src/shards/route.ts";
 import { busyAnswer, lazyConsume, localConsume, routedRateLimit, type RateLimitContext } from "../../src/shards/rate-limit.ts";
@@ -27,14 +27,14 @@ const dirShard = async (kind: string, key: string) => (await place(await placeKe
 /** A tagged id (or token) of a bucket of shard `k`. */
 const onShard = (k: number) => taggedRandom(k + N * 7);
 
-type Call = { shard: number; method: string; request?: Request; arg?: unknown };
+type Call = { shard: number; method: string; request?: Request; opts?: Partial<AuthRouteOptions> | undefined; arg?: unknown };
 /** N fake shards: `handle` answers what `answer` says (200 by default), every call recorded with its shard. */
-function world(o: { answer?: (shard: number, r: Request) => Response | Promise<Response>; owns?: (shard: number) => boolean | Promise<boolean>; hash?: (shard: number, by: CredentialLookup) => string | null | { home: number } } = {}) {
+function world(o: { answer?: (shard: number, r: Request, opts?: Partial<AuthRouteOptions>) => Response | Promise<Response>; owns?: (shard: number) => boolean | Promise<boolean>; hash?: (shard: number, by: CredentialLookup) => string | null | { home: number } } = {}) {
   const calls: Call[] = [];
   const stub = (k: number): RouteStub => ({
-    async handle(request: Request) {
-      calls.push({ shard: k, method: "handle", request });
-      return o.answer ? o.answer(k, request) : new Response("{}", { status: 200 });
+    async handle(request: Request, _plan?: unknown, opts?: Partial<AuthRouteOptions>) {
+      calls.push({ shard: k, method: "handle", request, opts });
+      return o.answer ? o.answer(k, request, opts) : new Response("{}", { status: 200 });
     },
     async credentialHash(by: CredentialLookup) {
       calls.push({ shard: k, method: "credentialHash", arg: by });
@@ -157,8 +157,10 @@ describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", (
         const earlier = rule.by.slice(0, rule.by.indexOf(by));
         if (earlier.some((e) => (e === "sso" && params(route).includes("providerId")) || (e === "probe" && params(route).includes("token")))) continue;
         expect(w.handled(), `${route} by ${by}`).toEqual([k.shard]);
-        // The shard is named on the request for its self-check (§2.1).
-        expect(w.calls.at(-1)!.request!.headers.get(ROUTED_SHARD_HEADER)).toBe(String(k.shard));
+        // The shard is passed via `AuthHandleOptions` for its self-check (§2.1, #250), never as a request header.
+        const last = w.calls.at(-1)!;
+        expect(last.opts?.shard).toBe(k.shard);
+        expect(last.request!.headers.get(ROUTED_SHARD_HEADER)).toBeNull();
       }
     }
     expect(rows).toBeGreaterThan(140);
@@ -178,9 +180,11 @@ describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", (
     });
     await routedFetch(w.host, r, "/organization/get-full-organization", {}, null);
     expect(w.handled()).toEqual([0]);
-    const sent = w.calls[0]!.request!;
-    expect(sent.headers.get(ROUTED_SHARD_HEADER)).toBe("0");
-    expect(sent.headers.get(ROUTE_KEY_HEADER)).toBeNull();
+    const sent = w.calls[0]!;
+    expect(sent.opts?.shard).toBe(0);
+    expect(sent.opts?.routeKey).toBeUndefined();
+    expect(sent.request!.headers.get(ROUTED_SHARD_HEADER)).toBeNull();
+    expect(sent.request!.headers.get(ROUTE_KEY_HEADER)).toBeNull();
   });
 
 });
@@ -265,10 +269,12 @@ describe("one redirect (§3)", () => {
     const res = await routedFetch(w.host, signIn(), "/sign-in/email", {}, null);
     expect(await res.text()).toBe("ok");
     expect(w.handled()).toEqual([d, home]);
-    const again = w.calls[1]!.request!;
-    expect(await again.json()).toEqual({ email: "a@b.test", password: "pw" });
-    expect(again.headers.get(ROUTED_SHARD_HEADER)).toBe(String(home));
-    expect(again.headers.get(ROUTE_KEY_HEADER)).toBe("email:a%40b.test");
+    const again = w.calls[1]!;
+    expect(await again.request!.json()).toEqual({ email: "a@b.test", password: "pw" });
+    expect(again.opts?.shard).toBe(home);
+    expect(again.opts?.routeKey).toBe("email:a%40b.test");
+    expect(again.request!.headers.get(ROUTED_SHARD_HEADER)).toBeNull();
+    expect(again.request!.headers.get(ROUTE_KEY_HEADER)).toBeNull();
   });
 
   it("a second redirect is never followed: 500 AuthRouteLoop", async () => {
@@ -691,7 +697,9 @@ describe("review A and Mira's third round on #381", () => {
     const via = async (request: Request, route: string) => {
       const w = world();
       await routedFetch(w.host, request, route, {}, null);
-      return { handled: w.handled(), key: w.calls.find((c) => c.method === "handle")!.request!.headers.get(ROUTE_KEY_HEADER) };
+      const call = w.calls.find((c) => c.method === "handle")!;
+      expect(call.request!.headers.get(ROUTE_KEY_HEADER)).toBeNull();
+      return { handled: w.handled(), key: call.opts?.routeKey ?? null };
     };
     const [a, b] = ["a@query.test", "b@body.test"];
     // A client's `?email=` on a POST names neither the shard nor the route key: the body's email does.
@@ -784,11 +792,11 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
   const ACTIVE = "/organization/get-full-organization";
   const req = (cookie?: string) =>
     new Request(`${ORIGIN}/api/auth${ACTIVE}`, { headers: { authorization: `Bearer ${onShard(2)}`, ...(cookie ? { cookie } : {}) } });
-  /** Shards answering as the DO does: `from` redirects to `to` when the request carries the check; `to` serves. */
+  /** Shards answering as the DO does: `from` redirects to `to` when the call carries the check; `to` serves. */
   const redirecting = (from: number, to: number) =>
     world({
-      answer: (k, r) =>
-        k === from && r.headers.has(ACTIVE_ORG_HEADER) ? new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(to) } }) : new Response("{}", r.headers.has(ACTIVE_ORG_HEADER) ? { headers: { [ORG_SHARD_HEADER]: String(k) } } : {}),
+      answer: (k, _r, opts) =>
+        k === from && opts?.activeOrg ? new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(to) } }) : new Response("{}", opts?.activeOrg ? { headers: { [ORG_SHARD_HEADER]: String(k) } } : {}),
     });
   const orgCookie = (res: Response) => res.headers.getSetCookie().find((c) => c.startsWith("acme.auth_org="))?.split(";")[0];
 
@@ -797,8 +805,9 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     const res = await routedFetch(w.host, req(), ACTIVE, {}, null);
     expect(res.status).toBe(200);
     expect(w.handled()).toEqual([2, 1]);
-    // Seeded (the re-send keeps the check, so it may redirect again): the second request carries it, caught here.
-    expect(w.calls.map((c) => c.request?.headers.has(ACTIVE_ORG_HEADER))).toEqual([true, false]);
+    // Seeded (the re-send keeps the check, so it may redirect again): the second call carries it, caught here.
+    expect(w.calls.map((c) => c.opts?.activeOrg === true)).toEqual([true, false]);
+    expect(w.calls.map((c) => c.request?.headers.has(ACTIVE_ORG_HEADER))).toEqual([false, false]);
     expect(res.headers.has(ORG_SHARD_HEADER)).toBe(false);
     const cookie = orgCookie(res)!;
     expect(cookie).toMatch(/^acme\.auth_org=1\./);
@@ -806,7 +815,8 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     const again = redirecting(2, 1);
     const res2 = await routedFetch(again.host, req(cookie), ACTIVE, {}, null);
     expect(again.handled()).toEqual([1]);
-    expect(again.calls[0]!.request!.headers.get(ACTIVE_ORG_HEADER)).toBe("1");
+    expect(again.calls[0]!.opts?.activeOrg).toBe(true);
+    expect(again.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
     expect(orgCookie(res2)).toBeUndefined();
   });
 
@@ -826,6 +836,7 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     const w2 = world();
     await routedFetch(w2.host, new Request(`${ORIGIN}/api/auth${ACTIVE}`, { headers: { cookie: valid } }), ACTIVE, {}, null);
     expect(w2.handled()).toEqual([0]);
+    expect(w2.calls[0]!.opts?.activeOrg).toBeUndefined();
     expect(w2.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
   });
 
@@ -835,6 +846,7 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     const id = onShard(0);
     await routedFetch(w.host, new Request(`${ORIGIN}/api/auth${ACTIVE}?organizationId=${id}`, { headers: { authorization: `Bearer ${onShard(2)}`, cookie: valid, [ACTIVE_ORG_HEADER]: "1" } }), ACTIVE, {}, null);
     expect(w.handled()).toEqual([0]);
+    expect(w.calls[0]!.opts?.activeOrg).toBeUndefined();
     expect(w.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
   });
 
@@ -855,7 +867,17 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     await routedFetch(w.host, new Request(`${ORIGIN}/api/auth${ACTIVE}`, { headers: { authorization: `Bearer ${legacy}`, cookie: valid } }), ACTIVE, {}, null);
     // Seeded (the cookie taken beside any session): shard 3 would be asked, caught here.
     expect(w.handled()).toEqual([0]);
-    expect(w.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(true);
+    expect(w.calls[0]!.opts?.activeOrg).toBe(true);
+    expect(w.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
+  });
+
+  it("sign-up passes pre-parsed bodyFields via AuthHandleOptions; non-pre-reserve routes omit it (#250)", async () => {
+    const w = world();
+    await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "New@Example.test", username: "newuser", password: "pw", name: "N" }) }), "/sign-up/email", {}, null);
+    expect(w.calls[0]!.opts?.bodyFields).toEqual({ email: "New@Example.test", username: "newuser" });
+    const w2 = world();
+    await routedFetch(w2.host, new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "New@Example.test", password: "pw" }) }), "/sign-in/email", {}, null);
+    expect(w2.calls[0]!.opts?.bodyFields).toBeUndefined();
   });
 
   it("the cookie is set only when the answer moves it from the one the request carried, whichever key routed it (Mira r4902676953)", async () => {

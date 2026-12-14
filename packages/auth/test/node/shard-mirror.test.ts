@@ -490,6 +490,49 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
       [{ model: "member", where: [] }, { transaction: 1 }, "third"],
     ]);
   });
+
+  it("joinedReads skips joining when needsJoin says the model never uses it (#250)", async () => {
+    const entered: string[] = [];
+    const inner = { findMany: async () => [], findOne: async () => null };
+    const wrapped = joinedReads(
+      inner as never,
+      (fn, of) => (entered.push(of?.model ?? ""), fn()),
+      (m) => m === "member" || m === "teamMember" || m === "invitation",
+    );
+    await wrapped.findOne({ model: "session", where: [], join: { user: true } } as never);
+    await wrapped.findMany({ model: "user", where: [], join: { account: true } } as never);
+    await wrapped.findOne({ model: "member", where: [], join: { user: true } } as never);
+    await wrapped.findMany({ model: "teamMember", where: [], join: { team: true } } as never);
+    await wrapped.findMany({ model: "invitation", where: [], join: { organization: true } } as never);
+    expect(entered).toEqual(["member", "teamMember", "invitation"]);
+  });
+
+  it("lazy queueSeq (#250): read-only requests never read sqlite_sequence; queueing writes still arm and flush", async () => {
+    const seqReads: string[] = [];
+    const c = await cluster(4, {
+      router: {},
+      config: config(),
+      mutateSql: (q) => {
+        if (q.includes("sqlite_sequence")) seqReads.push(q);
+        return q;
+      },
+    });
+    const [O, H] = [0, 1];
+    const owner = await signUp(c, O, "lazy-owner");
+    const u = await signUp(c, H, "lazy-u");
+    const A = (await ok(post(c, O, "/organization/create", { name: "lazy-org", slug: "lazy-org" }, owner))) as { id: string };
+    // Read-only request on H: zero sqlite_sequence reads.
+    seqReads.length = 0;
+    const gs = await get(c, H, "/get-session", u);
+    expect(gs.status).toBe(200);
+    expect(seqReads).toEqual([]);
+    // Membership write on O for user on H: reads sqlite_sequence, arms, and flushes mirror to H before answering.
+    seqReads.length = 0;
+    await c.call(O, "addMember", { body: { userId: u.id, organizationId: A.id, role: "member" } });
+    expect(seqReads.length).toBeGreaterThan(0);
+    const list = (await ok(get(c, H, "/organization/list", u))) as Array<{ id: string }>;
+    expect(list.map((x) => x.id)).toEqual([A.id]);
+  });
 });
 
 describe("the flush is a request's own, drains its rows, and a write naming no home is refused (Mira r4900593836, r4900593850, r4900593857; Review A m1, m2)", () => {

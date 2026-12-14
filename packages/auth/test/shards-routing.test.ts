@@ -224,9 +224,10 @@ describe("a client's routing headers (gotcha 23, §3)", () => {
     }
   });
 
-  it("a malformed route key on a shard is a 400 before anything runs: nothing created", async () => {
+  it("a malformed route key on a shard is a 400 before anything runs: nothing created (both options and old-Worker headers)", async () => {
     const email = await emailAt(1);
     for (const key of ["email:%E0%A4%A", "email", "email:", "secret:x", ":x"]) {
+      // Old-Worker header form
       const res = await raw(1).handle(
         new Request(`${ORIGIN}/api/auth/sign-up/email`, {
           method: "POST",
@@ -236,9 +237,43 @@ describe("a client's routing headers (gotcha 23, §3)", () => {
       );
       expect([key, res.status]).toEqual([key, 400]);
       expect(await res.json()).toMatchObject({ code: "AuthBadRouteKey" });
+      // New-Worker options form
+      const viaOpts = await raw(1).handle(
+        new Request(`${ORIGIN}/api/auth/sign-up/email`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: ORIGIN },
+          body: JSON.stringify({ email, password: PASSWORD, name: "R" }),
+        }),
+        undefined,
+        { shard: 1, routeKey: key },
+      );
+      expect([key, viaOpts.status]).toEqual([key, 400]);
+      expect(await viaOpts.json()).toMatchObject({ code: "AuthBadRouteKey" });
     }
     expect(await sql(1, `SELECT COUNT(*) AS n FROM "user" WHERE "email" = ?`, email)).toEqual([{ n: 0 }]);
     expect(await sql(1, `SELECT COUNT(*) AS n FROM "_ember_auth_dir" WHERE "key" = ?`, email)).toEqual([{ n: 0 }]);
+  });
+
+  it("old-Worker-new-DO compatibility: x-ember-auth-route-key header still triggers the directory redirect (#250)", async () => {
+    const u = await homedOn(3, 0);
+    const viaHeader = await raw(0).handle(
+      new Request(`${ORIGIN}/api/auth/request-password-reset`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": "0", "x-ember-auth-route-key": `email:${encodeURIComponent(u.email)}` },
+        body: JSON.stringify({ email: u.email, redirectTo: "/reset" }),
+      }),
+    );
+    expect([viaHeader.status, viaHeader.headers.get("x-ember-auth-route")]).toEqual([307, "3"]);
+    const viaOpts = await raw(0).handle(
+      new Request(`${ORIGIN}/api/auth/request-password-reset`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: ORIGIN },
+        body: JSON.stringify({ email: u.email, redirectTo: "/reset" }),
+      }),
+      undefined,
+      { shard: 0, routeKey: `email:${encodeURIComponent(u.email)}` },
+    );
+    expect([viaOpts.status, viaOpts.headers.get("x-ember-auth-route")]).toEqual([307, "3"]);
   });
 
   it("on a redirect rule, the Worker's own key decides, and the one re-send never shows the client a redirect (review A-1 on #381)", async () => {

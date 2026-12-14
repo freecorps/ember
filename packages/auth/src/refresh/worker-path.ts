@@ -15,7 +15,7 @@ import { hash16, openGrant, signGrant, type GrantPayload } from "./grant.ts";
 import type { AuthSigningKey } from "./keys.ts";
 import { mintJwt, SigningKeyImports, type ImportedSigningKey } from "./mint.ts";
 import type { AuthRefreshStaticSettings } from "../settings.ts";
-import { shardOf } from "../routing.ts";
+import { shardOf, type AuthRouteOptions } from "../routing.ts";
 import {
   b64url,
   bearerToken,
@@ -48,7 +48,7 @@ export { emptyRefreshStats, FALLBACK_REASONS, GET_SESSION_FALLBACK_REASONS, type
 
 /** What the path calls on the Auth DO (`AuthRpc`'s refresh part). */
 export interface RefreshStub {
-  handle(request: Request, plan?: unknown, opts?: { refresh: boolean; prev?: string }): Promise<Response>;
+  handle(request: Request, plan?: unknown, opts?: { refresh?: boolean; prev?: string } & Partial<AuthRouteOptions>): Promise<Response>;
   signingKey(): Promise<AuthSigningKey>;
   invalidations(q: { from: number } | { spill: number }): Promise<AuthFeedPage[] | AuthFeedSpill | null>;
 }
@@ -280,7 +280,7 @@ export class RefreshPath {
    * static issuer, an API key request (one of the api-key plugin's headers, or any request when it has a
    * `customAPIKeyGetter`: its session has no grant, R8).
    */
-  async send(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined, plan: unknown, via?: Via): Promise<Response> {
+  async send(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined, plan: unknown, via?: Via, routing?: AuthRouteOptions): Promise<Response> {
     const url = new URL(request.url);
     const route = url.pathname.startsWith(this.#o.basePath) ? url.pathname.slice(this.#o.basePath.length) : url.pathname;
     const gs = route === "/get-session";
@@ -309,7 +309,7 @@ export class RefreshPath {
     // DO reads, never the routing credential), whose grant key names its colo grant: a remote write's reset comes from
     // that shard (§7.2), and a request a bad bearer routed elsewhere still resets its session's own entry (review A m1).
     if (never || request.method !== "GET" || (route !== "/token" && !gs)) {
-      const r = await this.#o.stub(env).handle(request, plan, { refresh: false });
+      const r = await this.#o.stub(env).handle(request, plan, routing ? { refresh: false, ...routing } : { refresh: false });
       return (via ? await via(request, env) : this).answer(r, request, env);
     }
     let fb: Fallback;
@@ -329,7 +329,7 @@ export class RefreshPath {
     if (gs) this.stats.getSessionFallbacks[fb.reason]++;
     else this.stats.refreshFallbacks[fb.reason as RefreshFallbackReason]++;
     const prev = request.headers.get(GRANT_HEADER);
-    const opts = { refresh: true, ...(prev && prev !== "none" && prev.length <= 8192 ? { prev } : {}) };
+    const opts = { refresh: true, ...(prev && prev !== "none" && prev.length <= 8192 ? { prev } : {}), ...(routing ?? {}) };
     return this.#admit(fb.sid, async () => {
       const r = await this.#o.stub(env).handle(request, plan, opts);
       return (via ? await via(request, env, carried.kind ? carried.token : undefined) : this).answer(r, request, env, carried);
@@ -1155,7 +1155,7 @@ export interface ShardedRefresh {
    * routing credential's shard); every DO answer read by the caller's session's shard's path (the tag of the token the
    * DO reads; a legacy token or none: shard 0), which is `k`'s unless a bad bearer routed the request (review A m1).
    */
-  send(request: Request, k: number, env: Record<string, unknown>, ctx: WaitUntil | undefined, plan: unknown): Promise<Response>;
+  send(request: Request, k: number, env: Record<string, unknown>, ctx: WaitUntil | undefined, plan: unknown, routing?: AuthRouteOptions): Promise<Response>;
   /** The counters of every path built, summed. */
   stats(): RefreshWorkerStats;
 }
@@ -1195,7 +1195,7 @@ function buildSharded(key: { binding: string; instance: string }, n: number, o: 
     };
   return {
     pathOf,
-    send: (request, k, env, ctx, plan) => pathOf(k).send(request, env, ctx, plan, viaFrom(k)),
+    send: (request, k, env, ctx, plan, routing) => pathOf(k).send(request, env, ctx, plan, viaFrom(k), routing),
     stats: () => {
       const out = emptyRefreshStats();
       const add = (to: Record<string, unknown>, from: Record<string, unknown>) => {

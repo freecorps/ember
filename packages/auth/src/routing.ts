@@ -498,18 +498,25 @@ export function credentialShard(c: { session?: string; apiKey?: string }, n: num
  * this shard's rows only when it is the one named here (a hash names no shard).
  */
 export function apiKeyShardOf(o: { headers: Headers; body?: unknown; n: number; apiKeyHeader?: string | null }): number | undefined {
-  const keys: string[] = [];
+  let shard: number | undefined;
+  const check = (k: string): boolean => {
+    const s = (bucketOfApiKey(k) ?? 0) % o.n;
+    if (shard === undefined) shard = s;
+    else if (shard !== s) return false;
+    return true;
+  };
   const header = o.apiKeyHeader ? o.headers.get(o.apiKeyHeader) : null;
-  if (header) keys.push(header.trim());
+  if (header && !check(header.trim())) return undefined;
   const auth = o.headers.get("authorization");
   if (auth && /^bearer /i.test(auth)) {
     const t = tokenPart(auth.slice(7));
-    if (bucketOfTag(t) === undefined) keys.push(t);
+    if (bucketOfTag(t) === undefined && !check(t)) return undefined;
   }
   const body = o.body;
-  if (typeof body === "object" && body !== null && typeof (body as { key?: unknown }).key === "string" && (body as { key: string }).key) keys.push((body as { key: string }).key);
-  const shards = new Set(keys.map((k) => (bucketOfApiKey(k) ?? 0) % o.n));
-  return shards.size === 1 ? [...shards][0] : undefined;
+  if (typeof body === "object" && body !== null && typeof (body as { key?: unknown }).key === "string" && (body as { key: string }).key) {
+    if (!check((body as { key: string }).key)) return undefined;
+  }
+  return shard;
 }
 
 /** The fields of a server-side `api()` input that name an owner by its tagged id (§4.1's owner rule). */
@@ -662,6 +669,31 @@ export function withRoutedShard(request: Request, shard: number, dirKey?: string
   if (activeOrg) headers.set(ACTIVE_ORG_HEADER, "1");
   else headers.delete(ACTIVE_ORG_HEADER);
   return new Request(request, { headers });
+}
+
+/** The routes whose JSON bodies carry pre-reservation keys (`shards/reservations.ts` `bodyKeys`). */
+export const BODY_KEY_ROUTES: ReadonlySet<string> = new Set(["/sign-up/email", "/admin/create-user", "/update-user", "/organization/create"]);
+
+/** Raw string fields extracted from a buffered JSON body for pre-reservation (`bodyKeys`), avoiding a second parse in the DO. */
+export interface AuthRouteBodyFields {
+  email?: string;
+  username?: string;
+  slug?: string;
+}
+
+/**
+ * Routing facts passed to `AuthRpc.handle` via `AuthHandleOptions` instead of request headers (§2.1, §3, #250), so the
+ * Auth DO never has to rebuild the `Headers` and `Request` to strip them.
+ */
+export interface AuthRouteOptions {
+  /** The shard index the Worker routed this request to (replaces `x-ember-auth-shard`). */
+  shard: number;
+  /** The directory key (`kind:key`, URI-encoded) the Worker routed by (replaces `x-ember-auth-route-key`). */
+  routeKey?: string;
+  /** Whether the Worker routed by active organization (replaces `x-ember-auth-active-org`). */
+  activeOrg?: true;
+  /** Raw pre-reservation fields already parsed from the buffered JSON body (replaces `request.clone().json()` on the DO). */
+  bodyFields?: AuthRouteBodyFields;
 }
 
 /** The error code of a malformed `x-ember-auth-route-key` (400): refused before anything runs. */

@@ -9,18 +9,20 @@ import {
   AUTH_BODY_TOO_LARGE,
   AUTH_ROUTE_LOOP,
   authRouteMatch,
+  BODY_KEY_ROUTES,
   bucketOfTag,
   credentialShard,
   place,
   requestCredential,
   ORG_SHARD_HEADER,
-  ROUTE_KEY_HEADER,
   ROUTE_REDIRECT_HEADER,
   shardOf,
   shardOfBucket,
-  withRoutedShard,
+  withoutRoutingHeaders,
   type AuthProbeKind,
   type AuthRoute,
+  type AuthRouteBodyFields,
+  type AuthRouteOptions,
   type PlaceKey,
 } from "../routing.ts";
 import type { CredentialLookup, PasswordPlan } from "../password.ts";
@@ -96,6 +98,10 @@ export interface Routed {
   tooLarge?: true;
   /** The buffered body: each send (the redirect's too) is a fresh request with it, never a tee of a body already sent. */
   body?: string;
+  /** The directory key (`kind:key`, URI-encoded) for the redirect check (§3), carried in `AuthHandleOptions`. */
+  routeKey?: string;
+  /** Pre-reservation body fields already parsed from a buffered JSON body (`BODY_KEY_ROUTES`). */
+  bodyFields?: AuthRouteBodyFields;
   /** #217 c5b3: routed by the session's active organization (`auth_org`, else the session): the shard reached checks it. */
   activeOrg?: true;
 }
@@ -157,7 +163,7 @@ const TOO_LARGE = Symbol("tooLarge");
  * cap, whatever `Content-Length` says (missing, lying, chunked): past `MAX_BODY` the read stops, the rest is cancelled
  * unread, and the answer is `TOO_LARGE` (413). A declared length past the cap is refused before any byte is read.
  */
-async function bufferBody(request: Request): Promise<{ text: string; fields: Record<string, unknown> } | typeof TOO_LARGE | null> {
+async function bufferBody(request: Request): Promise<{ text: string; fields: Record<string, unknown>; json: boolean } | typeof TOO_LARGE | null> {
   if (request.method === "GET" || request.method === "HEAD" || !request.body) return null;
   if (Number(request.headers.get("content-length") ?? "0") > MAX_BODY) return TOO_LARGE;
   const reader = request.body.getReader();
@@ -182,11 +188,11 @@ async function bufferBody(request: Request): Promise<{ text: string; fields: Rec
   const text = new TextDecoder().decode(bytes);
   const type = request.headers.get("content-type") ?? "";
   try {
-    if (type.includes("application/x-www-form-urlencoded")) return { text, fields: Object.fromEntries(new URLSearchParams(text)) };
+    if (type.includes("application/x-www-form-urlencoded")) return { text, fields: Object.fromEntries(new URLSearchParams(text)), json: false };
     const v: unknown = text ? JSON.parse(text) : null;
-    return { text, fields: typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {} };
+    return typeof v === "object" && v !== null && !Array.isArray(v) ? { text, fields: v as Record<string, unknown>, json: true } : { text, fields: {}, json: false };
   } catch {
-    return { text, fields: {} };
+    return { text, fields: {}, json: false };
   }
 }
 
@@ -241,6 +247,7 @@ const dirShard = async (host: RouteHost, kind: string, key: string) => (await pl
  * buffered whenever it is read, and the request returned carries it and names the shard (`x-ember-auth-shard`, §2.1).
  */
 export async function routeRequest(host: RouteHost, request: Request, route: string, env: Record<string, unknown>): Promise<Routed> {
+  request = withoutRoutingHeaders(request);
   const m = authRouteMatch(route);
   const rule = m?.rule ?? { by: ["session"] as const };
   const url = new URL(request.url);
@@ -257,11 +264,25 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
   const field = (f: string) => str(body?.fields[f]);
   const value = (f: string): string | undefined => str(m?.params[f]) ?? (get ? query(f) : field(f));
   const key = () => cookieKey(host.secret(env));
+  const normRoute = route.replace(/\/+$/, "") || "/";
+  let bodyFields: AuthRouteBodyFields | undefined;
+  if (body && request.method === "POST" && BODY_KEY_ROUTES.has(normRoute)) {
+    if (body.json) {
+      const email = str(body.fields.email);
+      const username = str(body.fields.username);
+      const slug = str(body.fields.slug);
+      bodyFields = { ...(email ? { email } : {}), ...(username ? { username } : {}), ...(slug ? { slug } : {}) };
+    } else {
+      bodyFields = {};
+    }
+  }
   const done = (shard: number, extra: Partial<Routed> = {}, dirKey?: string): Routed => ({
-    request: withRoutedShard(request, shard, rule.redirect ? dirKey : undefined, extra.activeOrg),
+    request,
     shard,
     route: rule as AuthRoute,
     ...(body ? { body: body.text } : {}),
+    ...(rule.redirect && dirKey !== undefined ? { routeKey: dirKey } : {}),
+    ...(bodyFields !== undefined ? { bodyFields } : {}),
     ...extra,
   });
   /** A directory key's shard, named on the request for the redirect check when the rule asks for it. */
@@ -366,14 +387,25 @@ export const routeError = (code: string, message: string, status = 500): Respons
  * (§3): a second is `AuthRouteLoop`. Then the route cookies go on the answer: the flow cookie for a flow that
  * continues in this browser, and the home hint with every session cookie.
  */
-export async function sendRouted(host: RouteHost, r: Routed, env: Record<string, unknown>, send: (request: Request, shard: number) => Promise<Response>): Promise<Response> {
+export async function sendRouted(
+  host: RouteHost,
+  r: Routed,
+  env: Record<string, unknown>,
+  send: (request: Request, shard: number, routing: AuthRouteOptions) => Promise<Response>,
+): Promise<Response> {
   if (r.tooLarge) return routeError(AUTH_BODY_TOO_LARGE, `${AUTH_BODY_TOO_LARGE}: a request body over ${MAX_BODY} bytes`, 413);
   if (r.unavailable) return routeError("AuthRemoteUnavailable", "an Auth shard did not answer the probe for this link; try again", 503);
   let shard = r.shard;
+  const routingOf = (k: number, activeOrg?: true): AuthRouteOptions => ({
+    shard: k,
+    ...(r.routeKey !== undefined ? { routeKey: r.routeKey } : {}),
+    ...(activeOrg ? { activeOrg: true } : {}),
+    ...(r.bodyFields !== undefined ? { bodyFields: r.bodyFields } : {}),
+  });
   // A new request each time, from the buffered body when there is one: the password plan reads the body, and a
   // redirect re-sends it (a tee of a body sent to a DO that answered without reading it never completes).
   const fresh = () => (r.body !== undefined ? new Request(r.request, { body: r.body }) : r.request.clone());
-  let res = await send(fresh(), shard);
+  let res = await send(fresh(), shard, routingOf(shard, r.activeOrg));
   const to = res.headers.get(ROUTE_REDIRECT_HEADER);
   if (to !== null) {
     const k = /^\d{1,2}$/.test(to) ? Number(to) : -1;
@@ -382,7 +414,7 @@ export async function sendRouted(host: RouteHost, r: Routed, env: Record<string,
     void res.body?.cancel().catch(() => {});
     const again = fresh();
     // The re-send carries no active-org check (#217 c5b3): the shard it reaches serves, never redirects again.
-    res = await send(withRoutedShard(again, k, again.headers.get(ROUTE_KEY_HEADER) ?? undefined), k);
+    res = await send(again, k, routingOf(k));
     if (res.headers.has(ROUTE_REDIRECT_HEADER)) return loop(shard, res.headers.get(ROUTE_REDIRECT_HEADER)!);
     // The redirect named the active organization's shard: the cookie names it from now on, unless the answer says.
     if (r.activeOrg && !res.headers.has(ORG_SHARD_HEADER)) res = withHeader(res, ORG_SHARD_HEADER, String(k));
@@ -476,10 +508,10 @@ export async function routedFetch(
   env: Record<string, unknown>,
   planOf: PlanOf | null,
   /** `ember.refresh` mode `"worker"` (#217 c4b): the shard's refresh path sends the request and reads its answer. */
-  deliver?: (request: Request, shard: number, plan: PasswordPlan | undefined) => Promise<Response>,
+  deliver?: (request: Request, shard: number, plan: PasswordPlan | undefined, routing: AuthRouteOptions) => Promise<Response>,
 ): Promise<Response> {
   const r = await routeRequest(host, request, route, env);
-  return sendRouted(host, r, env, async (req, k) => {
+  return sendRouted(host, r, env, async (req, k, routing) => {
     const stub = host.stub(env, k);
     try {
       const { request: forward, plan } = planOf
@@ -492,7 +524,7 @@ export async function routedFetch(
           })
         : { request: req, plan: undefined };
       // The refresh path's `answer` strips them itself; stripped again here, so no delivery can leak them (Mira 4862857192).
-      return withoutInternalHeaders(deliver ? await deliver(forward, k, plan) : await stub.handle(forward, plan));
+      return withoutInternalHeaders(deliver ? await deliver(forward, k, plan, routing) : await stub.handle(forward, plan, routing));
     } catch (e) {
       if (e instanceof HomeRedirect) return redirectTo(e.home);
       throw e;

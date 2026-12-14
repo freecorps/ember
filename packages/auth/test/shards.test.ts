@@ -111,11 +111,26 @@ describe("33-character session tokens (§2.2, §15 row 1)", () => {
 });
 
 describe("the shard self-check (§2.1)", () => {
-  it("refuses a request the Worker routed to another index, with AuthMisrouted", async () => {
+  it("refuses a request the Worker routed to another index, with AuthMisrouted (both options and old-Worker headers)", async () => {
+    // New Worker path: routing shard passed via `AuthHandleOptions`.
+    const viaOpts = await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`), undefined, { shard: 2 });
+    expect(viaOpts.status).toBe(500);
+    expect(await viaOpts.json()).toMatchObject({ code: "AuthMisrouted" });
+    expect((await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`), undefined, { shard: 1 })).status).toBe(200);
+    for (const bad of [-1, 1.5, Number.NaN]) {
+      const r = await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`), undefined, { shard: bad });
+      expect(r.status).toBe(500);
+      expect(await r.json()).toMatchObject({ code: "AuthMisrouted" });
+    }
+    // Disagreement between `opts.shard` and an old-Worker header is refused as misrouted.
+    const disagree = await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "2" } }), undefined, { shard: 1 });
+    expect(disagree.status).toBe(500);
+    expect(await disagree.json()).toMatchObject({ code: "AuthMisrouted" });
+    // Old-Worker-new-DO compatibility: headers alone are still honored and checked.
     const res = await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "2" } }));
     expect(res.status).toBe(500);
     expect(await res.json()).toMatchObject({ code: "AuthMisrouted" });
-    // Its own index, or no header (an internal call), is served.
+    // Its own index, or no header/option (an internal call), is served.
     expect((await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "1" } }))).status).toBe(200);
     expect((await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`))).status).toBe(200);
     // A malformed index is another index.
