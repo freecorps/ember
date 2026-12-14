@@ -817,6 +817,10 @@ describe("forward-or-refuse (catalog §4.2)", () => {
       const s = inner(i);
       await Promise.all([s.announcing, s.registering, s.regGate.inFlight ? s.regGate.run() : null]);
     });
+    // And none is left to start: the gate is idle after every run settles, and no re-registration is due (the alarm's
+    // idle retry has nothing to send), so no later trigger can add a call the assertion below would miss (Gitar).
+    await settled(name);
+    expect(await runInDurableObject(byName(name), (i: Shard) => ({ inFlight: inner(i).regGate.inFlight, due: inner(i).registrationDue() }))).toEqual({ inFlight: false, due: false });
     expect(dirTest.registerShardCalls).toEqual([{ shard: name, opts: { resync: true } }]);
     expect(await meta(name, "bcast_pending")).toBeNull();
     expect(await meta(name, "bcast_announced")).toBe("1");
