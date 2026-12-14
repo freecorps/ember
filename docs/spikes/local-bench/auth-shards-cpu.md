@@ -349,3 +349,28 @@ more code is changed for the residual.
 - `se` was not driven separately: its DO side is lk's lookup. lk itself is too small (~14 µs) to give a local ratio
   above the drift between passes.
 - Absolute values: local Auth DO CPU is ~1/3.4 of billed CPU; only ratios and deltas transfer.
+
+## After the fixes
+
+Implemented fixes **A**, **B**, **C**, and **E**, plus the N > 1-only plumbing reductions the profiles exposed:
+
+- **A (routing options instead of header stripping)**: Worker routing passes `shard`, `routeKey`, and `activeOrg` through `AuthHandleOptions` (`packages/auth/src/routing.ts`, `shards/route.ts`, `refresh/worker-path.ts`, `lazy.ts`, `worker.ts`). `#handle` no longer clones `Headers` or rebuilds the `Request` on the new-Worker path, and parses `new URL(request.url).pathname` lazily once instead of three times. The misroute self-check is unchanged; legacy `x-ember-auth-*` headers are still honored and stripped for one release (disagreement between `opts.shard` and a header still fails closed with 500).
+- **B (lazy `sqlite_sequence` reads)**: `createDirectory`'s reservation scope (`shards/reservations.ts`) initializes its collections and `queued` lazily (`null`). `own()` reads `sqlite_master` once to discover tables whose `INSERT`/`UPDATE` triggers reference `_ember_auth_queue` (all `DELETE` statements and remote key writes remain tracked) and skips `queueSeq()` for non-trigger writes and `"TX"` wrappers. Read-only requests (`gs`, `r`, `lk`) execute 0 `sqlite_sequence` reads and skip `end()`. `doSqliteAdapter` runs read-only `SELECT` statements (`findOne`, `findMany`, `count`) directly on `raw.exec` without traversing `ownWrites`.
+- **C (router & adapter fast paths)**: Merged the router's `AsyncLocalStorage` scope and `busySink` into a single `requestFrame` ALS and made `RequestState` collections lazy; `joinedReads` gates `joining()` on `needsJoin(model)` (derived from `MIRROR` + `invitation`) without `...rest`/`.bind` allocations; `router.wrap` fast-paths `LOCAL_MODELS` and single-clause local reads decided by `ROUTE_FIELDS` (the exact same owner rule as `classify()`, still running `verify()` on `session` and `ssoFlow === "callback"` capture on `user`); `bucketOf`/`aroundCreate` run synchronously when no `place()` HMAC is required; `lookupSession({ sessionId })` answers directly via SQL before entering `bounded`/`#routed`; `dirHome` selects only `"home"`.
+- **E (single sign-up body parse)**: Worker routing forwards `bodyFields` (`email`, `username`, `phoneNumber`, `slug`) from its buffered JSON body so `#handle` pre-reserves without `request.clone().json()` (falling back to `#bodyKeys` when absent).
+- **Rejected (D and cross-shard call merging)**: Did not cache `place()` across requests (would leak recency timing against A18), and did not remove or merge `place()`, A18's timing pad, routed rate-limit `consume`, or uniqueness directory lookups.
+
+Measured with the same bench (`LABEL=after2 ORDER=aba K=400 WARMUP=400`, evidence in `evidence/auth-shards-cpu-after2.json` and `evidence/auth-shards-cpu-after2-analysis.txt`):
+
+| op | Before: N = 1 (µs) | Before: N = 8 (µs) | Before ratio | After: N = 1, median (range) | After: N = 8, median (range) | After ratio | N = 8 − N = 1 delta |
+|---|---|---|---|---|---|---|---|
+| gs | 822 (766–903) | 890 (854–972) | 1.08× | 797 (777–928) | 817 (806–931) | 1.03× | +68 → +20 µs (−71%) |
+| r | 789 (767–894) | 892 (864–1008) | 1.13× | 787 (777–977) | 837 (807–942) | 1.06× | +103 → +50 µs (−51%) |
+| si | 1022 (983–1265) | 1281 (1243–1434) | 1.25× | 1010 (979–1250) | 1176 (1149–1257) | 1.16× | +259 → +166 µs (−36%) |
+| su | 1195 (1147–1376) | 1508 (1494–1743) | 1.26× | 1184 (1136–1383) | 1421 (1401–1636) | 1.20× | +313 → +237 µs (−24%) |
+| lk | 14 (8–18) | 16 (14–23) | 1.19× | 13 (12–20) | 10 (8–12) | 0.75× | below pass drift |
+
+- **R8 mix (464 gs, 116 r, 46.4 si, 4.8 su, 464 lk)**: Auth DO CPU goes from **486.2 → 539.5 µs/op (1.110×, +53.3 µs)** before to **474.6 → 495.2 µs/op (1.044×, +20.6 µs)** after — removing **32.7 µs (−61%)** of the local N > 1 delta.
+- **N = 1 drift (`ORDER=aba`, pass 1 vs pass 2)**: gs 786 vs 807 (1.03×), r 783 vs 790 (1.01×), si 1001 vs 1023 (1.02×), su 1171 vs 1237 (1.06×), lk 13 vs 13 (1.02×).
+- **Attribution shifts (`owned`)**: `#handle` (`worker.ts:1676`) dropped from 16.8 / 27.4 / 36.5 / 33.0 µs to 0.7 / 1.4 / 6.9 / 6.3 µs (gs / r / si / su); `reservations.ts` dropped to 0.9 µs on gs and 1.6 µs on r (0 `sqlite_sequence` reads); `router.ts` dropped to 3.9 µs on gs and 4.0 µs on r. The remaining N > 1 cost on si and su is the sharding protocol and security work (`place()` HMAC, directory lookups + A18 pad, routed rate-limit `consume`, cross-shard RPCs, and placement/directory writes).
+- **Q12 N = 1 check (`bun run bench:get-session` in `packages/auth`)**: unchanged within noise across all six modes (e.g. off/bearer Worker `/get-session` 247 → 259 µs, Worker `/token` 155 → 156 µs, Better Auth `/get-session` 398 → 420 µs; compact/bearer 235 → 238 / 154 → 154 / 461 → 465 µs; JWE/cookie 319 → 317 / 335 → 341 / 473 → 463 µs).
