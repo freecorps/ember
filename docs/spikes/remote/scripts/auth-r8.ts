@@ -993,7 +993,11 @@ class Run {
    */
   async timing() {
     if (this.ev.timing?.done) return;
-    const classes: Array<{ cls: UserClass; count: number }> = [{ cls: "here", count: Math.min(this.st.seeded ?? 0, 2_000) }, ...(this.n > 1 ? [{ cls: "elsewhere" as const, count: this.st.elsewhere ?? 0 }] : []), { cls: "unknown", count: 100_000 }];
+    // Every class cycles the same users (`PLAN.elsewhere`, 40 remotely), as the local c4a-11 measurement does and as the
+    // plan says (D-83). Before attempt 4, `here` and `unknown` drew 1,000 distinct emails each while `elsewhere` reused
+    // its 40 about 25 times: the only class with warm rows, and the one attempt 3 found ≈ 10 ms faster.
+    const users = PLAN.elsewhere;
+    const classes: Array<{ cls: UserClass; count: number }> = [{ cls: "here", count: Math.min(this.st.seeded ?? 0, users) }, ...(this.n > 1 ? [{ cls: "elsewhere" as const, count: Math.min(this.st.elsewhere ?? 0, users) }] : []), { cls: "unknown", count: users }];
     const per = PLAN.timingPerClass;
     const label = "t-agent";
     const startAt = this.nextStart(0, 5_000);
@@ -1036,12 +1040,13 @@ class Run {
     const windows = [...(this.st.windows ?? [])].filter((w) => w.label !== "timing");
     windows.push({ label: "timing", op: "timing", start: startAt - 3_000, end: Date.now() });
     this.save({ windows });
-    this.ev.timing = { done: true, perClass: per, classes: classes.map((c) => c.cls), agentColo: agent.colo, agentStatuses: agent.statuses, orchestratorStatuses: statuses, ...tables, ...(before && after ? { probe: probeDelta(before, after) } : {}), samples: { agent: agent.samples, orchestrator: local } };
     const bad = Object.keys({ ...agent.statuses, ...statuses }).filter((k) => !k.endsWith(" 401"));
+    this.ev.timing = { done: true, perClass: per, classes: classes.map((c) => c.cls), agentColo: agent.colo, agentStatuses: agent.statuses, orchestratorStatuses: statuses, ...tables, ...(before && after ? { probe: probeDelta(before, after) } : {}), samples: { agent: agent.samples, orchestrator: local }, ...(bad.length ? { invalid: timingInvalid(bad) } : {}) };
     say(`timing pairs (${per} per class):`, { agent: tables.agent, orchestrator: tables.orchestrator }, bad.length ? `non-401 answers: ${bad.join(", ")}` : "");
     this.knownRows += classes.length * per * 2 * (ROWS_PER_OP[this.n]?.timing ?? 0);
     this.flush();
-    if (bad.length) throw new Error(`timing: answers other than 401 (${bad.join(", ")}): the samples are not the wrong-password path`);
+    // Not thrown here: the run fails on it after the ramp (`run`), so the timing guard no longer costs the verdict.
+    if (bad.length) say(`timing pairs invalid: ${this.ev.timing.invalid}; the run goes on to the ramp and fails after it`);
   }
 
   /** The ramp: Q2's full mix in its proportions, one step per u, until the shards stop keeping up. */
@@ -1209,8 +1214,14 @@ class Run {
     this.save({ session: { ...this.st.session!, end: Date.now() } });
     this.ev.finishedAt = new Date().toISOString();
     this.flush();
+    // The timing abort rule, unchanged in what it rejects, applied once the ramp is recorded (attempt 3 lost its
+    // ramp to one 503 out of 6,000 samples: a platform failure answered as #427 answers it).
+    if (this.ev.timing?.invalid) throw new Error(this.ev.timing.invalid);
   }
 }
+
+/** The timing abort rule's reason: a sample that is not a 401 did not time the wrong-password path. */
+const timingInvalid = (bad: string[]) => `timing: answers other than 401 (${bad.join(", ")}): the samples are not the wrong-password path`;
 
 /** A one-operation step's evidence: the op's summary with the probe's delta (dry run) beside it. */
 const one = (out: Record<string, any>) => ({ ...Object.values(out).find((v) => v && v.op), ...(out._probe ? { probe: out._probe } : {}) });

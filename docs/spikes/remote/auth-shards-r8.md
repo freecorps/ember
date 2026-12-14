@@ -250,10 +250,14 @@ a time, the classes interleaved in a seeded random order, each from its own clie
 | 1 | here − unknown (N = 1's own gap, the yardstick) |
 
 - 1,000 samples per class.
-- **Users are reused within a class:** 1,000 samples over 40 `elsewhere` users is ≈ 25 wrong-password sign-ins per
-  user (`here` draws from the same 40 indexes). That times the same path every time: Better Auth has no per-account
-  lockout (only the two-factor plugin counts failures, and the app does not enable it), and its limiter keys by
-  client address, which is new per sample. The local c4a-11 measurement reused its 40 users per class the same way.
+- **Users are reused within a class:** every class cycles the same number of users, 40 (`PLAN.elsewhere`; 20 in the
+  dry run): 1,000 samples is ≈ 25 wrong-password sign-ins per user, `here` and `unknown` included. That times the
+  same path every time: Better Auth has no per-account lockout (only the two-factor plugin counts failures, and the
+  app does not enable it), and its limiter keys by client address, which is new per sample. The local c4a-11
+  measurement reused its 40 users per class the same way. **Until the re-run's attempt 3** the harness did not do
+  what this said: `here` and `unknown` drew 1,000 distinct emails each, and only `elsewhere` reused its 40, so only
+  `elsewhere` met warm rows (run 1's pairs and attempts 2 and 3 were measured that way; see the results' "Re-run,
+  attempt 3").
 - **The test:** two-sided Mann-Whitney U, normal approximation with tie correction (`auth-r8/stats.ts`).
   "Distinguishable" = p < 0.01. Reported with both medians, their difference and z.
 
@@ -673,7 +677,7 @@ are removed with an explicit `destroy --n <N>`).
 | A sampled seeded user fails any check (its new session not on its home, a missing grant, `lookupSession` not found on its shard) | sample |
 | An agent not armed, never reporting, or failed (a `restarted` agent is a failed one) | every step |
 | > 1 % of a step's ticks lagged by the agents themselves | every step |
-| A timing sample answered anything but 401 | timing |
+| A timing sample answered anything but 401: the pairs are invalid (`timing.invalid`), and the run fails on it **after the ramp and `cal-ramp` are recorded** (since attempt 3, which lost its ramp to one 503 in 6,000) | timing, applied at the run's end |
 | Any `ember-bench-*` resource exists before a run (refused, nothing torn down) | start |
 | SIGINT, SIGTERM or SIGHUP to the orchestrator | everywhere (exit 130, 143 or 129 after the teardown) |
 | An exception anywhere (the harness stops rather than measure around a fault) | everywhere |
@@ -795,6 +799,7 @@ repo (`R8_SECRETS`, mode 0600).
 | `evidence/auth-r8-n1-log.txt`, `evidence/auth-r8-n8-log.txt` | The logs, redacted |
 | `evidence/auth-r8-n8-run2-attempt1.json`, `-attempt1-log.txt` | The re-run's attempt 1 (aborted at `rW`, torn down). It was written by the harness before `--label`, as `auth-r8-n8.json` over run 1's, and renamed by hand, with run 1's restored. Its log appended to run 1's: the 76 duplicated lines of run 1 were removed. It has no `steps.rW` ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "Re-run, attempt 1") |
 | `evidence/auth-r8-n8-run2-attempt2.json`, `-attempt2-log.txt` | The re-run's attempt 2 (`--label run2`, failed at the ramp, torn down), renamed by hand from `auth-r8-n8-run2*` so the re-run's attempts share a prefix; nothing inside names the file. Every fixed step, the calibration, the timing and the exceptions are complete; there is no ramp (`rampPlan` empty) and no verdict ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "Re-run, attempt 2"). Runs after it also record `n1Reference` (the N = 1 file, its SHA-256, T1 and the verdict step) |
+| `evidence/auth-r8-n8-run2-attempt3.json`, `-attempt3-log.txt` | The re-run's attempt 3 (`--label run2-attempt3`, as written by the harness; failed at the timing pairs, torn down). Every fixed step, the calibration (`cal-smoke`), the timing (with its one 503) and the exceptions; `n1Reference` names `auth-r8-n1.json`; no ramp and no verdict ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "Re-run, attempt 3") |
 | `evidence/auth-r8-n1-attempt1.json`, `-attempt1-log.txt` | The first N = 1 attempt, ended on an expired OAuth token, torn down |
 | `evidence/auth-r8-analysis.json` | The analysis: per-op CPU at both N, ramps, the verdict, Q12, the timing pairs. New, additive (D-107): `calibration` (CPU per unit per shard, max / median, `slowShards`), `colos`, `invocationStatus` (per fixed step and in all; `errors` there are Cloudflare's non-`success` invocations, see "Per shard": `failure`, `failureErrors` and the load generator's `failed` say which are failures), `matchedRate`, `verdict.perOpScalingBasis`, `verdict.shards`, `verdict.saturatedShards`, `verdict.kneeCpuSPerS`. Run 1's evidence lacks their inputs: they read null (or `unknown` statuses) there |
 | `evidence/auth-r8-dry-decouple.json`, `-dry-decouple-log.txt` | The local decoupling test (D-107): per shard, both steps, its rules, and the calibration before and with the knob |
@@ -816,8 +821,8 @@ bun docs/spikes/remote/scripts/auth-r8-analyze.ts --dry
 export R8_SECRETS=~/.config/ember-bench/r8-secrets.json
 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts build --n 8   # dry-run deploy, no write
 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 1
-bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 8 --label run2-attempt3   # the re-run: N = 8 only
-bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt3   # N = 8 from auth-r8-n8-run2-attempt3.json → auth-r8-analysis-run2-attempt3.json
+bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 8 --label run2-attempt4   # the re-run: N = 8 only
+bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4   # N = 8 from auth-r8-n8-run2-attempt4.json → auth-r8-analysis-run2-attempt4.json
 # An N > 1 run's ramp is sized from N = 1's evidence: auth-r8-n1.json (run 1's), whatever its --label;
 # --n1-label <x> takes auth-r8-n1-<x>.json instead. `run` checks it before anything is created and records it (n1Reference).
 # after a crash: resume --n <N>; analytics --n <N>; placements --n <N> (no Cloudflare call); destroy --n <N>

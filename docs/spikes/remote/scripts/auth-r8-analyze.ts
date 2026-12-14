@@ -269,7 +269,7 @@ function analyze(n: number, ev: Ev) {
         ),
       };
 
-  return { n, users: ev.seedDigest?.users ?? null, seedPerHome: ev.seedDigest?.perHome ?? null, rowsPerSeededUser: ev.rowsPerSeededUser ?? ev.seeding?.map((s: Ev) => s.rowsPerUser) ?? null, seedRowsSettled, ops, ramp, T, saturatedAt, rampPlan: ev.rampPlan ?? null, q12, timing: ev.timing ? { agent: ev.timing.agent, orchestrator: ev.timing.orchestrator, statuses: { agent: ev.timing.agentStatuses, orchestrator: ev.timing.orchestratorStatuses } } : null, alarmProbe: ev.alarmProbe ?? null, totals: ev.analytics?.totals ?? null, budgetStop: ev.budgetStop ?? null, failure: ev.failure ?? null, calibration, calFactor, colos, invocationStatus, placements: ev.placements ?? null, rampMs: ev.run?.plan?.rampMs ?? 55_000 };
+  return { n, users: ev.seedDigest?.users ?? null, seedPerHome: ev.seedDigest?.perHome ?? null, rowsPerSeededUser: ev.rowsPerSeededUser ?? ev.seeding?.map((s: Ev) => s.rowsPerUser) ?? null, seedRowsSettled, ops, ramp, T, saturatedAt, rampPlan: ev.rampPlan ?? null, q12, timing: ev.timing ? { agent: ev.timing.agent, orchestrator: ev.timing.orchestrator, statuses: { agent: ev.timing.agentStatuses, orchestrator: ev.timing.orchestratorStatuses }, invalid: ev.timing.invalid ?? null } : null, alarmProbe: ev.alarmProbe ?? null, totals: ev.analytics?.totals ?? null, budgetStop: ev.budgetStop ?? null, failure: ev.failure ?? null, calibration, calFactor, colos, invocationStatus, placements: ev.placements ?? null, rampMs: ev.run?.plan?.rampMs ?? 55_000 };
 }
 
 const out: Ev = { dry: DRY, at: new Date().toISOString(), n: {} };
@@ -374,7 +374,7 @@ for (const [n, a] of Object.entries(out.n as Record<string, Ev>)) {
   console.log("  Q12:", JSON.stringify(a.q12));
   for (const [label, c] of Object.entries((a.calibration ?? {}) as Record<string, Ev>)) console.log(`  calibration ${label} (${c.basis}): median ${c.median}, max/median ${c.maxOverMedian}, slow shards ${JSON.stringify(c.slowShards)}${c.clean ? "" : " (a period shared with another window)"}, by shard ${JSON.stringify(Object.fromEntries((c.shards as Ev[]).map((x) => [x.shard, x.cpuMsPerUnit ?? x.wallMsPerUnit])))}, colos ${JSON.stringify(Object.fromEntries((c.shards as Ev[]).map((x) => [x.shard, x.colo])))}`);
   if (a.invocationStatus) console.log("  invocations by status|type:", JSON.stringify(a.invocationStatus.all));
-  if (a.timing) console.log("  timing:", JSON.stringify(a.timing.agent), JSON.stringify(a.timing.orchestrator));
+  if (a.timing) console.log(`  timing${a.timing.invalid ? ` (INVALID: ${a.timing.invalid})` : ""}:`, JSON.stringify(a.timing.agent), JSON.stringify(a.timing.orchestrator));
 }
 if (out.verdict) console.log("\nverdict:", JSON.stringify(out.verdict));
 for (const m of (out.matchedRate ?? []) as Ev[]) console.log(`matched rate u=${m.u}: N = 8 / N = 1 CPU per mix op, median ${m.medianRatio} (without the slow shards ${m.medianRatioOrdinary})`);

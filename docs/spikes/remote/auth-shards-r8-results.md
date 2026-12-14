@@ -294,3 +294,61 @@ reads. Nothing checked it until the ramp. The fix: an N > 1 run reads `auth-r8-n
 another, refuses to start before anything is created when that file has no saturated ramp, and records which file it
 used (`n1Reference`: name, SHA-256, T1, the verdict step). Attempt 3 runs as `--label run2-attempt3` on a main that has #427, with the same
 acceptance targets. R8's spend so far: run 1 ≈ $2.1, attempt 1 ≈ $0.74, attempt 2 ≈ $0.82.
+
+## Re-run, attempt 3 (failed at the timing pairs)
+
+Attempt 3 (`run --n 8 --label run2-attempt3`, from 84519061: #427 and #429 in) ran on 2026-12-14 from 10:46 to
+12:22 UTC. It found its N = 1 reference before creating anything (`n1Reference`: `auth-r8-n1.json`, T1 405.1 ok/s,
+verdict step u = 2.35), seeded 40,000 users (16 rows each), ran the calibration and every fixed step, then stopped at
+the timing pairs' abort rule: one of the 6,000 samples answered 503, not 401. The analytics were read, the
+exceptions captured, and the teardown verified, by the harness and by a separate listing of the account (0
+`ember-bench-*` scripts, 0 Durable Object namespaces). Cost: 697,334 rows written, ≈ $0.82. **No ramp, no verdict.**
+Evidence: `evidence/auth-r8-n8-run2-attempt3.json` and `-attempt3-log.txt`.
+
+| Step | ok | failed | skipped | lagged | late | p50 / p99 (ms) |
+|---|---|---|---|---|---|---|
+| `gs` | 10,210 | 0 | 0 | 0 | 0 | 34.5 / 58.5 |
+| `r` | 10,210 | 0 | 0 | 0 | 0 | 34.5 / 65.5 |
+| `si` | 1,706 | 0 | 0 | 0 | 0 | 257.5 / 396.5 |
+| `su` | 688 | 0 | 0 | 0 | 0 | 211.5 / 475.5 |
+| `lk` | 25,510 | 0 | 0 | 0 | 0 | 39.5 / 49.5 |
+| `se` | 25,504 | 0 | 0 | 0 | 0 | 48.5 / 92.5 |
+| `gsW` | 10,205 | 0 | 0 | 0 | 0 | 4.5 / 11.5 |
+| `rW` | 10,207 | 0 | 0 | 0 | 0 | 4.5 / 11.5 |
+
+- **Every fixed step fully served** again, on a new placement.
+- **Calibration** (`cal-smoke`): 2.20–2.58 ms per unit, the slowest shard (2) at 1.08× the median; no slow host.
+  Colos: 0 MIA, 1 MIA, 2 MIA, 3 ATL, 4 EWR, 5 IAD, 6 MIA, 7 EWR.
+
+### The 503 (one sample, a platform failure)
+
+The orchestrator's `unknown` class had 999 × 401 and 1 × 503; the agent's 3,000 samples were all 401. The tail holds
+the cause, the only two `console.error` lines of the run: `auth rate limit: Auth shard 7 could not count
+"<ip>|/sign-in/email": Network connection lost`, then `the rate limit's Auth shard 7 did not answer`. The sign-in's
+limiter could not reach the shard that counts its bucket, and the request answered the retryable 503 #427 gives a
+platform failure, rather than guessing. That is the product doing what it should. The harness's rule ("a timing
+sample answered anything but 401") is right that such a sample did not time the wrong-password path, but it threw at
+once, and the ramp comes after the timing pairs, so one transient connection loss cost the run its verdict.
+
+**Fix:** the rule is unchanged in what it rejects. A non-401 sample marks the pairs invalid (`timing.invalid`), the
+run goes on to the ramp and `cal-ramp`, and then fails with the same message and exit code. Checked locally: the dry
+run at N = 1 and 8 (all timing samples 401, ramp and teardown as before), and a dry run at N = 8 with a non-401
+forced into the pairs by a temporary, uncommitted patch: the ramp and `cal-ramp` were recorded, then the run failed
+with the timing message, exit 1, teardown verified.
+
+### `elsewhere − here` read "distinguishable" (a harness confound)
+
+| Vantage | elsewhere − unknown | elsewhere − here | here − unknown |
+|---|---|---|---|
+| agent (MIA) | −10 ms, p = 0.042 | −11 ms, **p = 0.0098** | +1 ms, p = 0.47 |
+| orchestrator | −3.4 ms, p = 0.068 | −4.7 ms, **p = 0.00998** | +1.2 ms, p = 0.40 |
+
+`elsewhere` users answered faster than both other classes, just under the 0.01 line on `elsewhere − here`; the
+enumeration pair (`elsewhere − unknown`, A18's) stays above it. The cause found in the harness: the plan says every
+class cycles 40 users, as the local c4a-11 measurement does, but `here` and `unknown` drew 1,000 distinct emails each
+while `elsewhere` reused its 40 about 25 times. `elsewhere` was the only class that met warm rows, and the only one
+that was faster. Attempt 2 (same harness) read nothing distinguishable, so the effect is small against the noise.
+**Fix:** every class now cycles `PLAN.elsewhere` users (40; 20 in the dry run), as the plan and D-83 say. Run 1's
+pairs (N = 1 and 8) and attempts 2 and 3 were measured the old way, and are reported as such.
+
+Attempt 4 runs as `--label run2-attempt4`. R8's spend so far: run 1 ≈ $2.1, attempts 1–3 ≈ $0.74 + $0.82 + $0.82.
