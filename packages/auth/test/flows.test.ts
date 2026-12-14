@@ -6,6 +6,7 @@
 import { createOTP } from "@better-auth/utils/otp";
 import { base32 } from "@better-auth/utils/base32";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { APIError } from "better-auth/api";
 import { describe, expect, it } from "vitest";
 import { createVerifier, defaultHasher, remoteAuth, type AuthRpc } from "../src/worker.ts";
 import { toSessionInfo } from "../src/verify-core.ts";
@@ -496,6 +497,34 @@ describe("the function form, server-side calls, import", () => {
       // Expired: no session.
       state.storage.sql.exec(`UPDATE "session" SET "expiresAt" = ? WHERE "id" = ?`, new Date(Date.now() - 1000).toISOString(), session.id);
       expect(await o.lookupSession({ sessionId: session.id })).toBeNull();
+    });
+  });
+
+  it("lookupSession by token: Better Auth's refusal is no session (null); any other failure could not check it and is thrown (#424)", async () => {
+    await runInDurableObject(env.AUTH.get(env.AUTH.idFromName("auth")), async (instance) => {
+      const o = instance as unknown as AuthRpc & { session?: unknown };
+      const token = "a".repeat(32);
+      try {
+        // The session store fails (storage, a 5xx): thrown, so the Worker answers 503, not 401.
+        o.session = async () => {
+          throw new Error("injected: storage operation failed");
+        };
+        await expect(o.lookupSession({ token })).rejects.toThrow("injected: storage operation failed");
+        o.session = async () => {
+          throw new APIError("INTERNAL_SERVER_ERROR", { message: "injected" });
+        };
+        await expect(o.lookupSession({ token })).rejects.toThrow("injected");
+        // Better Auth refuses the credential (an invalid or rate-limited key): no session, as before.
+        for (const status of ["UNAUTHORIZED", "FORBIDDEN", "TOO_MANY_REQUESTS"] as const) {
+          o.session = async () => {
+            throw new APIError(status, { message: "refused" });
+          };
+          expect(await o.lookupSession({ token })).toBeNull();
+        }
+      } finally {
+        delete o.session;
+      }
+      expect(await o.lookupSession({ token })).toBeNull();
     });
   });
 

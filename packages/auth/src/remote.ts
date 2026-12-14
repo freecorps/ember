@@ -9,7 +9,7 @@ import type { JSONWebKeySet } from "jose";
 import type { AuthEnv } from "./define.ts";
 import { createSessionCheck, type SessionLookupSettings } from "./remote-session.ts";
 import { DEFAULT_BASE_PATH } from "./types.ts";
-import { createVerifier, toSessionInfo, type VerifyOptions } from "./verify-core.ts";
+import { authUnavailable, createVerifier, toSessionInfo, type VerifyOptions } from "./verify-core.ts";
 
 export interface SsoSettings {
   /** URL of the identity project (its Worker serves `<from>/api/auth/jwks`). */
@@ -59,6 +59,8 @@ export function remoteAuth(sso: SsoSettings) {
     lookup: async (q) => {
       if (!("token" in q)) return null;
       const r = await doFetch(`${base}/get-session?disableCookieCache=true`, { headers: { authorization: `Bearer ${q.token}` } });
+      // The origin out of reach (5xx, 429): could not check (#424), never "no session". Any other refusal: no session.
+      if (r.status >= 500 || r.status === 429) throw authUnavailable(`get-session at ${base} answered HTTP ${r.status}`);
       if (!r.ok) return null;
       return toSessionInfo(await r.json());
     },

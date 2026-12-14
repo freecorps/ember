@@ -93,7 +93,8 @@ export interface VerifierConfig {
   /**
    * Sensitive check of a JWT's session where there is no local session store (`remoteAuth({ sessionLookup })`, L14):
    * asks the origin whether the session `sid` of user `sub` is alive. True lets the JWT's own identity through (its
-   * claims, `iat` included); false, a throw or a JWT without `sid` → null. Takes precedence over `lookup({ sessionId })`.
+   * claims, `iat` included); false or a JWT without `sid` → null; a throw (the origin could not answer) propagates:
+   * could not check, never invalid (#424). Takes precedence over `lookup({ sessionId })`.
    */
   sessionCheck?: (claims: JWTPayload & { sub: string; sid: string }) => Promise<boolean>;
   now?: () => number;
@@ -151,6 +152,13 @@ const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined): Ide
   if (issuer) id.issuer = issuer;
   return id;
 };
+
+/**
+ * A token's check could not be made (#424): the session store, the origin's session lookup or the signing keys could
+ * not be reached. Thrown, never answered as null (null means invalid): the Ember Worker answers 503
+ * `auth_unavailable`, not 401, and the call fails closed. `code` says so to any other caller.
+ */
+export const authUnavailable = (why: string): Error => Object.assign(new Error(`AuthUnavailable: ${why}`), { name: "AuthUnavailable", code: "AuthUnavailable" });
 
 /** A JWKS fetch older than this is taken as lost (its request ended and cut it short): a new one may start. */
 const STUCK_REFRESH_MS = 10_000;
@@ -277,7 +285,8 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
     // Stale keys keep verifying while the refresh runs (stale-while-revalidate): a rotated-out key is still published
     // for its grace period, so the old set is never wrong, only possibly missing a new kid (handled below).
     else refreshInBackground(waitUntil);
-    if (!set) return null;
+    // No key at all (a cold isolate without embedded keys, whose fetch failed): no signature can be checked.
+    if (!set) throw authUnavailable("no signing keys: the JWKS could not be fetched");
     const used = set;
     try {
       return (await jwtVerify(token, used, opts)).payload;
@@ -417,7 +426,8 @@ export function createVerifier(cfg: VerifierConfig) {
       if (sensitive) {
         if (typeof payload.sid !== "string" || !payload.sid) return null;
         if (cfg.sessionCheck) {
-          const alive = await cfg.sessionCheck(payload as JWTPayload & { sub: string; sid: string }).catch(() => false);
+          // A throw (the origin could not answer) propagates: could not check (#424).
+          const alive = await cfg.sessionCheck(payload as JWTPayload & { sub: string; sid: string });
           if (!alive) return null;
         } else {
           if (cfg.lookupBySessionId === false) return null;

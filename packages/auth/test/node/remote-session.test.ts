@@ -1,6 +1,7 @@
 /**
  * `createSessionCheck` (remote-session.ts): one deadline per lookup for the request and its answer together, and a
- * bounded answer cache that evicts in O(1).
+ * bounded answer cache that evicts in O(1). A lookup that gets no answer fails closed by throwing `AuthUnavailable`
+ * (could not check, #424), never by answering false (an ended session).
  */
 import { describe, expect, it, vi } from "vitest";
 import { createSessionCheck, MAX_CACHED_SESSIONS } from "../../src/remote-session.ts";
@@ -26,7 +27,7 @@ describe("session lookup: deadline and cache", () => {
     }) as unknown as typeof globalThis.fetch;
     const s = createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 100 }, { fetch, env: () => ({}), log: (l) => void lines.push(l) });
     const t0 = Date.now();
-    expect(await s.check(claims("s1"))).toBe(false);
+    await expect(s.check(claims("s1"))).rejects.toMatchObject({ code: "AuthUnavailable" });
     expect(Date.now() - t0).toBeLessThan(115 + 50);
     expect(signal?.aborted).toBe(true);
     expect(lines.at(-1)).toMatch(/session lookup \(https:\/\/origin\.test\/s\) failed: .*; sensitive call denied/);
@@ -56,8 +57,8 @@ describe("session lookup: deadline and cache", () => {
   it("a fetch that ignores the signal still fails at the deadline; a custom check too", async () => {
     const hang = (() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch;
     const t0 = Date.now();
-    expect(await createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 40 }, { fetch: hang, env: () => ({}), log: () => {} }).check(claims("s1"))).toBe(false);
-    expect(await createSessionCheck({ check: () => new Promise<never>(() => undefined), timeoutMs: 40 }, { fetch: hang, env: () => ({}), log: () => {} }).check(claims("s2"))).toBe(false);
+    await expect(createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 40 }, { fetch: hang, env: () => ({}), log: () => {} }).check(claims("s1"))).rejects.toMatchObject({ code: "AuthUnavailable" });
+    await expect(createSessionCheck({ check: () => new Promise<never>(() => undefined), timeoutMs: 40 }, { fetch: hang, env: () => ({}), log: () => {} }).check(claims("s2"))).rejects.toMatchObject({ code: "AuthUnavailable" });
     expect(Date.now() - t0).toBeLessThan(400);
   });
 
@@ -67,7 +68,7 @@ describe("session lookup: deadline and cache", () => {
       return { status: 503, body, json: async () => null } as unknown as Response;
     }) as unknown as typeof fetch;
     const started = Date.now();
-    expect(await createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 40 }, { fetch: stuck, env: () => ({}), log: () => {} }).check(claims("s9"))).toBe(false);
+    await expect(createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 40 }, { fetch: stuck, env: () => ({}), log: () => {} }).check(claims("s9"))).rejects.toMatchObject({ code: "AuthUnavailable" });
     expect(Date.now() - started).toBeLessThan(1000);
   });
 

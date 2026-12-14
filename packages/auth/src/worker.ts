@@ -2339,7 +2339,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         "token" in q
           ? new Headers(apiKeyHeader && !isSessionTokenShape(q.token) ? { [apiKeyHeader]: q.token } : { authorization: `Bearer ${q.token}` })
           : asHeaders(q.headers);
-      const s = await this.session(headers).catch(() => null);
+      // Better Auth's refusal of the credential (an `APIError` below 500: an invalid or rate-limited API key) is no
+      // session; anything else (storage, a 5xx) could not check it (#424): thrown, so the caller fails closed with a
+      // 503, never a 401.
+      const s = await this.session(headers).catch((e: unknown) => {
+        if (isAPIError(e) && e.statusCode < 500) return null;
+        throw e;
+      });
       return toSessionInfo(s);
     }
 
