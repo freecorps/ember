@@ -69,6 +69,16 @@ DO rows read and written, jobs, and requests, measured in each PR's counter test
   - Rows written: 12 per seeded user (15 with profile sync's journal triggers); a sign-in 9 and a sign-up 22, each plus ≈ 3 for its limiter bucket, deleted later; a limiter `consume` ≈ 5; `/get-session`, refresh and a `sensitive` check 0.
   - Cost: 12.7M rows written, ≈ $13.34.
   - Details in `spikes/remote/auth-b1.md`.
+- **Auth throughput across Auth shards (R8, #250, remote, N = 1 and 8, 40,000 users, D-104): does not scale.**
+  - N = 1 saturates at T1 = 405.1 ok/s under Q2's mix. At N = 8 the verdict step (offered 2,576 ops/s) served 1,813
+    ok/s, 0 errors: **4.48× T1** (efficiency 0.56) in the re-run (attempt 4), **3.6×** in run 1. D-104's bar is ≥ 95 %
+    of ≥ 6 × T1 (2,431 ok/s).
+  - Two causes, in both runs. Some shards land on hosts where an Auth operation costs 2–4× N = 1's CPU (two of eight
+    in run 1, four in the re-run), and they serve least (33–66 % at the verdict step); a fixed CPU calibration rates
+    them only 1.2–1.4× slower. The other shards still pay N > 1's own cost, 1.1–1.3× N = 1's CPU per operation at
+    u = 0.8 and 1.3–1.5× at the verdict rate, enough on its own to miss 6×.
+  - D-109 (owner): the bar is kept; N > 1's per-operation cost is profiled and cut next, then one more remote run.
+  - Cost: ≈ $5.5 over all of R8's runs. Details in `spikes/remote/auth-shards-r8-results.md`.
 - **Replicated tables, pull layout at 10,000 targets (R-r2, #220, remote, D-78's shape: 5 writes, the second writer on its own group):**
   - `global:main` rows written per replicated write: 9 at 0 targets and 9 at 10,100 (5 plain turns each); 0 push targets, so 0 RPCs from `global:main` to targets; 525 R2 PUTs for ≈ 277 writes.
   - Targets: ≈ 73 rows at a target's first boot (schema, catalog and snapshot), ≈ 4 per replicated write it receives, 0 for writes to another group; R2: 10,370 GETs for 10,100 targets (the Cache API served the rest).
