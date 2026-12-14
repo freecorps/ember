@@ -128,3 +128,126 @@ hottest shard would need about 0.67 CPU-s/s against a knee of 0.69–0.75.
   placement it gets and only reports it. If a slow shard fails the bar again, the owner decides whether D-104 needs a
   host-noise allowance, with the calibration's data.
 - Both runs are published, in `docs/PERFORMANCE.md` and PLAN §9, with the re-run.
+
+## Re-run, attempt 1 (aborted)
+
+The N = 8 re-run under D-107's harness ([#423](https://github.com/freecorps/ember/pull/423)) started on 2026-12-14 at
+06:09 UTC. Seeding (40,000 users) and the first seven fixed steps completed. At 07:03:59 the abort rule "> 1 % of a
+step's ticks lagged by the agents themselves" stopped it in `rW`. The analytics were read, the placements recorded,
+and the teardown verified (no `ember-bench-*` resource left). Cost: ≈ 0.67M rows written, ≈ $0.74. The product code
+was the same as run 1's: `git log db16f170..567b7111 -- packages/` shows only harness changes. Evidence:
+`evidence/auth-r8-n8-run2-attempt1.json` and `-attempt1-log.txt` (see the plan's "Evidence" for how they were
+recovered). There is no verdict and no N = 8 number from this attempt.
+
+| Step | ok | failed | skipped | lagged | p50 / p99 (ms) |
+|---|---|---|---|---|---|
+| `gs` | 10,205 | 0 | 0 | 0 | 42.5 / 84.5 |
+| `r` | 10,205 | 0 | 0 | 0 | 36.5 / 79.5 |
+| `si` | 1,705 | 0 | 0 | 0 | 251.5 / 342.5 |
+| `su` | 680 | 0 | 0 | 0 | 199.5 / 427.5 |
+| `lk` | 25,510 | 0 | 0 | 0 | 34.5 / 77.5 |
+| `se` | 25,387 | **15** (12 × `500 error code: 1101`, 3 × `401 invalid token`) | 103 (shards 0: 47, 4: 7, 5: 49) | 0 | 49.5 / 142.5 |
+| `gsW` | 10,204 | 0 | 0 | 0 | 4.5 / 8.5 |
+| `rW` (aborted) | 9,091 | 0 | 1,111 (all shard 3) | **1,116** of 10,202 | 5.5 / 10.5 |
+
+`rW`'s numbers come from the log. The harness threw before saving the step, so the JSON has no `steps.rW`. It now
+saves an aborted step first (`abortedSteps`).
+
+### The `se` failures (15, not an abort rule)
+
+A fixed step's errors are recorded, not stopped on. Under D-104, a verdict needs 0 errors only at the verdict step.
+13 of the 15 failures fell on the sessions homed on Auth shards 0, 4 and 5 (4, 6 and 3; shards 2 and 6 had one each).
+The same three shards had every skip, and a p99 of 354–394 ms against 100–128 ms on the others.
+
+**The 401s × 3: most likely, the Auth Durable Object's `lookupSession` RPC threw, and the Worker's `verify` turned the
+throw into "invalid token" (inferred, the mechanism reproduced).**
+
+- A sensitive check (`fn: "bench:check"`) asks the session store: `fromSession` → `lookupSession` on the session's
+  home. `lookupSession` throws on a router failure or a reset object; it never returns null for those. The
+  runtime's `verify` (`packages/runtime/src/worker.ts`) catches every exception and returns null, which answers
+  401 `unauthenticated`, "invalid token".
+- During `se`, Auth shards 0 and 5 spent 24–31 s of active time per minute (4: higher than the rest), against 9–16 s
+  for the others, with no more CPU: their calls waited.
+- Cloudflare logged 5 `clientDisconnected` `jsrpc` invocations on Auth at 06:53, in MIA × 4 and EWR × 1. Shards 0
+  and 4 ran in MIA, shard 5 in EWR. Run 1 had none in its `se` minutes (above, "Errors in Cloudflare's invocation
+  counts").
+- **Ruled out:**
+  - the JWT's expiry: the TTL is 5 min, the mint ran 06:50:00–06:50:08 and the last tick left by 06:54:01, so the
+    margin was ≥ 61 s;
+  - an unknown key id: the eight keys were embedded, with no rotation, and a bad JWT fails on every use (each was
+    used about 4 times);
+  - the session's expiry (7 days) and the clock (a skew fails every request, not 3 of 25k).
+- Reproduced in workerd: `packages/runtime/test/http-failure-status.test.ts` ("a sensitive verify that cannot reach the
+  session store answers 503, not 401", `it.fails` today) injects a throwing `lookupSession` and gets 401 "invalid
+  token".
+
+**The 1101s × 12: an exception from the Shard RPC escapes the Worker's `fetch` (the mechanism is certain, the trigger
+unknown).**
+
+- Cloudflare answers `error code: 1101` when a Worker's `fetch` throws. On the `/api/mutation` path, the only await
+  outside a `try` is the Shard RPC `s.mutation(...)`. The Worker has no catch-all. A Shard RPC that throws (an
+  overloaded or reset object, a broken connection) therefore becomes a 1101, not a structured 5xx.
+- Reproduced in workerd: the same test file's "a Shard RPC that throws answers a structured 5xx, not an exception
+  out of fetch (Cloudflare's 1101)" (`it.fails` today) patches the Shard's `mutation` to throw. The exception leaves
+  `fetch`.
+- **The trigger is not established.** The harness had no exception capture, and counted failures neither per app
+  shard nor per minute. A contributing condition: 2 of the 16 app shards first booted inside `se`, at 06:51:05
+  (51 rows written each, plus the directory's 6), because the warm step's 32 random draws missed them (≈ 2.03
+  expected). Run 1 had the same two cold boots in its `se` with 0 failures, so this is not enough on its own. The
+  concentration on Auth shards 0, 4 and 5 suggests a time or colo correlation that this evidence cannot separate.
+
+**Proposed product fixes (not in this slice; the tests above turn green with them):**
+
+1. Wrap the Shard RPC in the Worker's `/api/mutation` (and the query, action and batch paths) in a `try` that
+   answers a JSON 503 with a code and `Retry-After`, and reports the error to `onError`.
+2. Make `verify` tell "invalid" (null) from "could not check" (a throw): answer a sensitive check that cannot reach
+   the session store with 503 `auth_unavailable`, and log the cause.
+
+### The `rW` lag: one load-generator agent was reset and its alarm replayed the step (measured)
+
+- `loadgen:Agent`'s periodic counters show exactly one agent with a split period. It ran from 07:03:02 for 29.5 s
+  with 0 rows written, and a new period of the same object began at 07:03:31 (3 rows written, 4 read). The other 7
+  agents of the step ran ≈ 56 s each.
+- That is a reset of the agent's object about 29 s into the step. Cloudflare retries an alarm whose object was
+  reset, first after ≈ 2 s. The retried alarm ran the step again from its `startAt`, about 31 s in the past.
+- The catch-up loop never yielded. With its 6 in-flight slots taken, it skipped every tick that was already due:
+  1,111 skipped and 1,116 lagged. 1,116 ticks ÷ 7.5 ticks/s = 148.8 s, consistent with a replay that started at
+  ≈ 07:03:32–34. It served the last ≈ 22 s: 176 ok, all on shard 3. The first invocation's ≈ 1,100 ok were lost
+  with its in-memory counts.
+- **Not the agent's CPU.** The other agents used 165–334 ms of CPU per 60-s period at 450 ticks each, ≈ 0.4–0.7 ms
+  per tick. A tick does one or two HMACs, a memoized placement, a fetch, a JSON parse and a map write, with
+  nothing that grows over the step.
+- Why Cloudflare reset the object is not established (the platform). The new capture tails the load generator too,
+  and its invocation statuses are now read (`otherInvocations`).
+
+### Other harness defects found
+
+- `run` wrote over run 1's `auth-r8-n8.json` and appended to its log. Both were recovered from git and the attempt's
+  copies renamed. Now `--label` names a run's files, and `run` refuses to start where they exist.
+- An aborted step's numbers were not saved (above).
+- `maxLagMs` read 0 for every agent remotely. That is expected: workerd's clock advances only on I/O. The lagged
+  count is the signal.
+- The totals' `workerRequests` read 0 (cause not established; Cloudflare's `workersInvocationsAdaptive` is now read
+  per minute and status, `workerInvocations`).
+- The redaction's client-address pattern could not match a `198.18.0.0/15` address. A search found none leaked.
+  Fixed.
+
+### What changed for attempt 2
+
+The plan's "The harness", "Abort rules" and "Evidence" sections list the changes:
+
+- the exceptions' capture;
+- the restart detection;
+- the yielding catch-up;
+- per-agent timing (`agentsDetail`) and errors per minute and per app shard;
+- at least 2 agents per shard in a fixed step;
+- the 16 app shards' first contact in the smoke;
+- `abortedSteps`;
+- `--label`;
+- the redaction fix.
+
+The abort rules and the acceptance targets are unchanged: a restarted agent falls under "an agent … failed". A
+restart like this one would abort attempt 2 too, so attempt 2 would end in an abort that names its cause rather
+than in a lag rule. Whether to re-run a fixed step once after a load-generator restart is an open question for the
+owner. The local checks of the changes are in [`auth-shards-r8-dry.md`](auth-shards-r8-dry.md), "After the re-run's
+attempt 1".

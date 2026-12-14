@@ -8,7 +8,7 @@
   "run": {
     "n": 8,
     "mode": "decouple (Miniflare)",
-    "startedAt": "2026-12-14T05:54:37.131Z",
+    "startedAt": "2026-12-14T07:39:42.916Z",
     "mechanism": "ember.shards",
     "decouple": {
       "users": 400,
@@ -39,28 +39,28 @@
       "imported": 400,
       "skippedRows": 0,
       "perShard": {
-        "0": 47,
-        "1": 59,
-        "2": 41,
+        "0": 46,
+        "1": 46,
+        "2": 45,
         "3": 58,
-        "4": 40,
+        "4": 65,
         "5": 46,
-        "6": 64,
-        "7": 45
+        "6": 45,
+        "7": 49
       },
-      "wallMs": 146,
-      "slowestBatchMs": 49,
+      "wallMs": 145,
+      "slowestBatchMs": 48,
       "rowsWritten": 6435,
       "rowsPerUser": 16.087,
       "rowsPerShard": [
-        752,
-        949,
-        661,
-        933,
-        645,
+        736,
         741,
-        1029,
-        725
+        725,
+        933,
+        1045,
+        741,
+        725,
+        789
       ],
       "requests": {
         "importAuthTables": 16
@@ -70,21 +70,21 @@
   "seedDigest": {
     "users": 400,
     "perHome": {
-      "0": 47,
-      "1": 59,
-      "2": 41,
+      "0": 46,
+      "1": 46,
+      "2": 45,
       "3": 58,
-      "4": 40,
+      "4": 65,
       "5": 46,
-      "6": 64,
-      "7": 45
+      "6": 45,
+      "7": 49
     },
-    "sha256": "80e28a12674048da59cd627b6184ccfb4ce8b64954f9373f801e4ea573e95793"
+    "sha256": "2aa60d675f94e3672ca0f0b9eca7bf63b6cd52886a349bb71585b45345f1d8c3"
   },
   "calibration": {
     "cal-even": {
-      "startedAt": "2026-12-14T05:54:43.473Z",
-      "endedAt": "2026-12-14T05:54:44.169Z",
+      "startedAt": "2026-12-14T07:39:49.266Z",
+      "endedAt": "2026-12-14T07:39:49.960Z",
       "unitsPerCall": 20,
       "calls": 5,
       "unit": {
@@ -97,31 +97,17 @@
           "units": 100,
           "callMs": [
             26,
-            20,
-            19,
-            17,
-            16
-          ],
-          "failedCalls": 0,
-          "wallMsPerUnit": 0.9,
-          "colo": null
-        },
-        {
-          "shard": 1,
-          "units": 100,
-          "callMs": [
-            17,
-            17,
-            17,
+            21,
+            18,
             17,
             17
           ],
           "failedCalls": 0,
-          "wallMsPerUnit": 0.85,
+          "wallMsPerUnit": 0.9125,
           "colo": null
         },
         {
-          "shard": 2,
+          "shard": 1,
           "units": 100,
           "callMs": [
             17,
@@ -135,24 +121,38 @@
           "colo": null
         },
         {
-          "shard": 3,
+          "shard": 2,
           "units": 100,
           "callMs": [
             17,
             17,
             17,
+            16,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 3,
+          "units": 100,
+          "callMs": [
+            17,
+            16,
+            17,
             17,
             17
           ],
           "failedCalls": 0,
-          "wallMsPerUnit": 0.85,
+          "wallMsPerUnit": 0.8375,
           "colo": null
         },
         {
           "shard": 4,
           "units": 100,
           "callMs": [
-            17,
+            16,
             17,
             17,
             17,
@@ -166,10 +166,10 @@
           "shard": 5,
           "units": 100,
           "callMs": [
-            18,
+            17,
+            17,
             17,
             16,
-            17,
             17
           ],
           "failedCalls": 0,
@@ -180,21 +180,21 @@
           "shard": 6,
           "units": 100,
           "callMs": [
-            17,
-            17,
             16,
+            17,
+            17,
             17,
             17
           ],
           "failedCalls": 0,
-          "wallMsPerUnit": 0.8375,
+          "wallMsPerUnit": 0.85,
           "colo": null
         },
         {
           "shard": 7,
           "units": 100,
           "callMs": [
-            17,
+            16,
             17,
             17,
             17,
@@ -207,8 +207,8 @@
       ]
     },
     "cal-slow": {
-      "startedAt": "2026-12-14T05:54:44.171Z",
-      "endedAt": "2026-12-14T05:54:45.020Z",
+      "startedAt": "2026-12-14T07:39:49.962Z",
+      "endedAt": "2026-12-14T07:39:50.806Z",
       "unitsPerCall": 20,
       "calls": 5,
       "unit": {
@@ -223,8 +223,8 @@
             17,
             17,
             17,
-            17,
-            16
+            16,
+            17
           ],
           "failedCalls": 0,
           "wallMsPerUnit": 0.8375,
@@ -234,14 +234,14 @@
           "shard": 1,
           "units": 100,
           "callMs": [
-            17,
-            17,
             16,
+            17,
+            17,
             17,
             17
           ],
           "failedCalls": 0,
-          "wallMsPerUnit": 0.8375,
+          "wallMsPerUnit": 0.85,
           "colo": null
         },
         {
@@ -251,8 +251,8 @@
             17,
             17,
             17,
-            17,
-            16
+            16,
+            17
           ],
           "failedCalls": 0,
           "wallMsPerUnit": 0.8375,
@@ -262,14 +262,14 @@
           "shard": 3,
           "units": 100,
           "callMs": [
-            17,
             16,
+            17,
             17,
             17,
             17
           ],
           "failedCalls": 0,
-          "wallMsPerUnit": 0.8375,
+          "wallMsPerUnit": 0.85,
           "colo": null
         },
         {
@@ -290,7 +290,7 @@
           "shard": 5,
           "units": 100,
           "callMs": [
-            50,
+            51,
             50,
             51,
             50,
@@ -307,11 +307,11 @@
             17,
             17,
             17,
-            17,
+            16,
             17
           ],
           "failedCalls": 0,
-          "wallMsPerUnit": 0.85,
+          "wallMsPerUnit": 0.8375,
           "colo": null
         },
         {
@@ -319,13 +319,13 @@
           "units": 100,
           "callMs": [
             16,
-            18,
-            18,
-            18,
-            18
+            17,
+            17,
+            17,
+            17
           ],
           "failedCalls": 0,
-          "wallMsPerUnit": 0.9,
+          "wallMsPerUnit": 0.85,
           "colo": null
         }
       ]
@@ -343,15 +343,15 @@
           "late": 0
         },
         "1": {
-          "offered": 170,
-          "ok": 170,
+          "offered": 136,
+          "ok": 136,
           "skipped": 0,
           "failed": 0,
           "late": 0
         },
         "2": {
-          "offered": 120,
-          "ok": 120,
+          "offered": 132,
+          "ok": 132,
           "skipped": 0,
           "failed": 0,
           "late": 0
@@ -364,29 +364,29 @@
           "late": 0
         },
         "4": {
-          "offered": 116,
-          "ok": 116,
+          "offered": 188,
+          "ok": 188,
           "skipped": 0,
           "failed": 0,
           "late": 0
         },
         "5": {
-          "offered": 134,
+          "offered": 136,
           "ok": 55,
-          "skipped": 75,
+          "skipped": 66,
           "failed": 0,
-          "late": 4
+          "late": 15
         },
         "6": {
-          "offered": 186,
-          "ok": 186,
+          "offered": 132,
+          "ok": 132,
           "skipped": 0,
           "failed": 0,
           "late": 0
         },
         "7": {
-          "offered": 130,
-          "ok": 130,
+          "offered": 144,
+          "ok": 144,
           "skipped": 0,
           "failed": 0,
           "late": 0
@@ -398,7 +398,7 @@
         "2": 1,
         "3": 1,
         "4": 1,
-        "5": 0.4104,
+        "5": 0.4044,
         "6": 1,
         "7": 1
       }
@@ -406,86 +406,86 @@
     "coupled": {
       "perShard": {
         "0": {
-          "offered": 128,
-          "ok": 89,
-          "skipped": 39,
+          "offered": 136,
+          "ok": 96,
+          "skipped": 40,
           "failed": 0,
           "late": 0
         },
         "1": {
-          "offered": 166,
-          "ok": 119,
-          "skipped": 47,
+          "offered": 114,
+          "ok": 82,
+          "skipped": 32,
           "failed": 0,
           "late": 0
         },
         "2": {
-          "offered": 110,
-          "ok": 73,
-          "skipped": 37,
+          "offered": 142,
+          "ok": 100,
+          "skipped": 42,
           "failed": 0,
           "late": 0
         },
         "3": {
-          "offered": 177,
-          "ok": 133,
-          "skipped": 44,
+          "offered": 154,
+          "ok": 112,
+          "skipped": 42,
           "failed": 0,
           "late": 0
         },
         "4": {
-          "offered": 125,
-          "ok": 98,
-          "skipped": 27,
+          "offered": 179,
+          "ok": 138,
+          "skipped": 41,
           "failed": 0,
           "late": 0
         },
         "5": {
-          "offered": 127,
-          "ok": 54,
-          "skipped": 37,
+          "offered": 134,
+          "ok": 55,
+          "skipped": 43,
           "failed": 0,
           "late": 36
         },
         "6": {
-          "offered": 174,
-          "ok": 127,
-          "skipped": 47,
+          "offered": 146,
+          "ok": 109,
+          "skipped": 37,
           "failed": 0,
           "late": 0
         },
         "7": {
-          "offered": 145,
-          "ok": 111,
+          "offered": 147,
+          "ok": 113,
           "skipped": 34,
           "failed": 0,
           "late": 0
         }
       },
       "servedByShard": {
-        "0": 0.6953,
-        "1": 0.7169,
-        "2": 0.6636,
-        "3": 0.7514,
-        "4": 0.784,
-        "5": 0.4252,
-        "6": 0.7299,
-        "7": 0.7655
+        "0": 0.7059,
+        "1": 0.7193,
+        "2": 0.7042,
+        "3": 0.7273,
+        "4": 0.7709,
+        "5": 0.4104,
+        "6": 0.7466,
+        "7": 0.7687
       }
     },
     "calibration": {
       "basis": "wall ms per unit (local)",
       "even": {
-        "median": 0.85,
-        "max": 0.9,
-        "maxOverMedian": 1.059,
+        "median": 0.84375,
+        "max": 0.9125,
+        "maxOverMedian": 1.081,
         "ratio": 1.4,
         "over": []
       },
       "slow": {
-        "median": 0.8375,
+        "median": 0.84375,
         "max": 2.525,
-        "maxOverMedian": 3.015,
+        "maxOverMedian": 2.993,
         "ratio": 1.4,
         "over": [
           5
@@ -499,49 +499,81 @@
     },
     "ok": true
   },
+  "exceptions": {
+    "source": "miniflare structured logs",
+    "scripts": [
+      "ember-bench-auth-r8n8",
+      "ember-bench-auth-r8n8-loadgen"
+    ],
+    "filter": null,
+    "startedAt": null,
+    "stoppedAt": "2026-12-14T07:40:28.879Z",
+    "sessions": 0,
+    "events": 1,
+    "outcomes": {
+      "ember-bench-auth-r8n8|unknown|warn": 1
+    },
+    "messages": {
+      "ember-bench-auth-r8n8 unknown warn: console.warn: WARN [Better Auth]: Rate limiting could not determine a client IP and is falling back to a single shared per-path bucket. Ensure your runtime forwards a trusted client IP header, then set `advanced.ipAddress.ipAddressHeaders` or `advanced.ipAddress.trustedProxies` so the address can be resolved.": {
+        "script": "ember-bench-auth-r8n8",
+        "kind": "unknown",
+        "outcome": "warn",
+        "count": 1,
+        "first": "2026-12-14T07:39:42.968Z",
+        "last": "2026-12-14T07:39:42.968Z",
+        "minutes": {
+          "2026-12-14T07:39": 1
+        }
+      }
+    },
+    "problems": [],
+    "byWindow": {
+      "outside any step": 1
+    }
+  },
   "placements": {
     "n": 8,
     "users": 400,
     "home": {
-      "0": 47,
-      "1": 59,
-      "2": 41,
+      "0": 46,
+      "1": 46,
+      "2": 45,
       "3": 58,
-      "4": 40,
+      "4": 65,
       "5": 46,
-      "6": 64,
-      "7": 45
+      "6": 45,
+      "7": 49
     },
     "pad": {
-      "0": 52,
-      "1": 37,
-      "2": 54,
-      "3": 53,
-      "4": 63,
-      "5": 53,
-      "6": 46,
-      "7": 42
+      "0": 57,
+      "1": 53,
+      "2": 48,
+      "3": 44,
+      "4": 49,
+      "5": 51,
+      "6": 44,
+      "7": 54
     },
     "limiter": {},
     "fixed": {
       "smokeUser": {
-        "dir": 7,
-        "pad": 1
+        "dir": 6,
+        "pad": 4
       },
       "smokeAddress": {
-        "signUp": 4,
-        "signIn": 3
+        "signUp": 3,
+        "signIn": 6
       },
       "sampleAddresses": {},
       "timingAgentAddresses": {},
       "timingOrchestratorAddresses": {}
     },
-    "sha256": "969f60f545191c1c46c72cb94f57c5eb6d7d6f08a9425e68829d25fff2c52a6f",
-    "at": "2026-12-14T05:55:23.109Z"
+    "sha256": "53a2b955563d8039697dbf0ebaacf03dd70a90708e3191915d9b2305b97234c8",
+    "at": "2026-12-14T07:40:28.896Z"
   },
   "teardown": {
     "account": "miniflare",
-    "at": "2026-12-14T05:55:23.131Z",
+    "at": "2026-12-14T07:40:28.917Z",
     "log": [
       "stopped ember-bench-auth-r8n8, ember-bench-auth-r8n8-loadgen"
     ],

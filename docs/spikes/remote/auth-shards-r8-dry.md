@@ -40,8 +40,54 @@ review round (per-call isolation of the calibration's burn calls, draw failures 
 - **The teardown test** passed again for all seven faults (exit codes 1, 2, 1, 143, 3, 143, 3 forced), on this
   harness before the review round, which did not change `finish` or the fault paths.
 
-The evidence files (`evidence/auth-r8-dry-*.json`, `-log.txt`, `-analysis.json`) are this re-run's. The tables
-below are the first run's, on the `testShards` flag, kept for comparison: same code paths, with the key delivered by a
+## After the re-run's attempt 1 (2026-12-14)
+
+The harness changed after the N = 8 re-run's first attempt aborted
+([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "Re-run, attempt 1"). The changes:
+
+- at least 2 agents per shard in a fixed step;
+- the restart detection;
+- the yielding catch-up;
+- per-agent timing;
+- the 16 app shards' first contact;
+- the exceptions' capture, folded locally from Miniflare's structured logs, behind its self-test;
+- `abortedSteps`;
+- `--label`.
+
+Each local check below ran once, under its own acquisition of the heavy lock, and exited 0.
+
+- **`dry`** (N = 1, then N = 8, one process; the same builds `cde7a77e44cd` and `bff298e535bb`):
+  - **Fixed steps.** They served everything offered: 186 of 186 ok at N = 1 and 242 of 242 at N = 8. None
+    failed, skipped, lagged or ran late.
+  - **Agents.** There were now 2 per shard in every fixed step: 16 agents at N = 1, 128 at N = 8 (each step 16).
+    Every agent reported its timing. The alarm fired at most 5 ms after it was armed for, and the first tick left
+    at most 11 ms after `startAt`.
+  - **App shards' first contact.** All 16 answered `200 ok` at both N.
+  - **The ramp.**
+    - At N = 1 it served 5.8, 11.2 and 22.2 ops/s, all offered.
+    - At N = 8 it served 51, 144.7 and 189.2 of 190.2 ops/s. The last row is 99.47 %: 6 skips on shards 0, 2, 6
+      and 7, laptop noise as before.
+    - The verdict is "incomplete" with T1 = 22.2 unsaturated, as it must be locally (verdict step u = 0.129,
+      served 100 %).
+  - **The exceptions' capture.** Its self-test passed. It folded 161 events (N = 1) and 241 (N = 8) into 3 messages
+    each, and every event fell in a window but one. Better Auth's `WARN` lines from the timing pairs' wrong-password
+    sign-ins, `Invalid password` and `User not found`, all fell in the `timing` window. The remaining event is the
+    startup's "Rate limiting could not determine a client IP" warning, outside any step. There were no capture
+    problems.
+- **`decouple`**: its three rules held with 2 agents per shard.
+  - The slow shard (5) saturated at 0.40 of what it was offered, and every other shard served all of it in the
+    partitioned step.
+  - In the coupled step the others served 0.70–0.77.
+  - The calibration named shard 5 alone, at 2.99× the median, and none in the even case (max/median 1.08).
+- **`teardown-test`**: all seven faults behaved as expected: exit codes 1, 2, 1, 143, 3, 143 and 3 forced.
+- **The analysis** (`auth-r8-analyze.ts --dry`) ran on the new evidence (`auth-r8-dry-analysis.json`). It also gives
+  `--label` (the re-run's N = 8 file) a path.
+- **Two product tests** that reproduce the attempt's failure modes, `it.fails` today, are in
+  `packages/runtime/test/http-failure-status.test.ts` (run on workerd: 1 passed, 2 expected fails).
+
+The evidence files (`evidence/auth-r8-dry-*.json`, `-log.txt`, `-analysis.json`, `-dry-decouple*`,
+`-dry-teardown*`) are this run's; the teardown test's log appends to its earlier runs'. The tables below are the
+first run's, on the `testShards` flag, kept for comparison: same code paths, with the key delivered by a
 define instead of the secret.
 
 `scripts/auth-r8.ts seedrows` measured D-103's prerequisite, rows per seeded user, at 4,000 users per N. Both ran
