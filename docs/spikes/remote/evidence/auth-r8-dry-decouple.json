@@ -1,0 +1,580 @@
+{
+  "build": {
+    "sha256": "bff298e535bbd24bb1c939d10e62a02930f236736fc0f8cbf9663ec3b6907daa",
+    "bytes": 2073658,
+    "modules": 52,
+    "mechanism": "ember.shards"
+  },
+  "run": {
+    "n": 8,
+    "mode": "decouple (Miniflare)",
+    "startedAt": "2026-12-14T05:54:37.131Z",
+    "mechanism": "ember.shards",
+    "decouple": {
+      "users": 400,
+      "slowShard": 5,
+      "serviceMs": 250,
+      "burnFactor": 3,
+      "rate": 48,
+      "stepMs": 12000
+    }
+  },
+  "firstContactColo": null,
+  "firstAuthContact": {
+    "status": 200,
+    "colo": null
+  },
+  "budget": [
+    {
+      "at": "seeding at 400",
+      "knownRows": 6400,
+      "hardRows": 60000
+    }
+  ],
+  "seeding": [
+    {
+      "cls": "here",
+      "from": 0,
+      "to": 400,
+      "imported": 400,
+      "skippedRows": 0,
+      "perShard": {
+        "0": 47,
+        "1": 59,
+        "2": 41,
+        "3": 58,
+        "4": 40,
+        "5": 46,
+        "6": 64,
+        "7": 45
+      },
+      "wallMs": 146,
+      "slowestBatchMs": 49,
+      "rowsWritten": 6435,
+      "rowsPerUser": 16.087,
+      "rowsPerShard": [
+        752,
+        949,
+        661,
+        933,
+        645,
+        741,
+        1029,
+        725
+      ],
+      "requests": {
+        "importAuthTables": 16
+      }
+    }
+  ],
+  "seedDigest": {
+    "users": 400,
+    "perHome": {
+      "0": 47,
+      "1": 59,
+      "2": 41,
+      "3": 58,
+      "4": 40,
+      "5": 46,
+      "6": 64,
+      "7": 45
+    },
+    "sha256": "80e28a12674048da59cd627b6184ccfb4ce8b64954f9373f801e4ea573e95793"
+  },
+  "calibration": {
+    "cal-even": {
+      "startedAt": "2026-12-14T05:54:43.473Z",
+      "endedAt": "2026-12-14T05:54:44.169Z",
+      "unitsPerCall": 20,
+      "calls": 5,
+      "unit": {
+        "jsSteps": 500000,
+        "sqlRows": 1000
+      },
+      "shards": [
+        {
+          "shard": 0,
+          "units": 100,
+          "callMs": [
+            26,
+            20,
+            19,
+            17,
+            16
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.9,
+          "colo": null
+        },
+        {
+          "shard": 1,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.85,
+          "colo": null
+        },
+        {
+          "shard": 2,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            16
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 3,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.85,
+          "colo": null
+        },
+        {
+          "shard": 4,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.85,
+          "colo": null
+        },
+        {
+          "shard": 5,
+          "units": 100,
+          "callMs": [
+            18,
+            17,
+            16,
+            17,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 6,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            16,
+            17,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 7,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.85,
+          "colo": null
+        }
+      ]
+    },
+    "cal-slow": {
+      "startedAt": "2026-12-14T05:54:44.171Z",
+      "endedAt": "2026-12-14T05:54:45.020Z",
+      "unitsPerCall": 20,
+      "calls": 5,
+      "unit": {
+        "jsSteps": 500000,
+        "sqlRows": 1000
+      },
+      "shards": [
+        {
+          "shard": 0,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            16
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 1,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            16,
+            17,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 2,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            16
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 3,
+          "units": 100,
+          "callMs": [
+            17,
+            16,
+            17,
+            17,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 4,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            16,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 5,
+          "units": 100,
+          "callMs": [
+            50,
+            50,
+            51,
+            50,
+            51
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 2.525,
+          "colo": null
+        },
+        {
+          "shard": 6,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            17
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.85,
+          "colo": null
+        },
+        {
+          "shard": 7,
+          "units": 100,
+          "callMs": [
+            16,
+            18,
+            18,
+            18,
+            18
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 0.9,
+          "colo": null
+        }
+      ]
+    }
+  },
+  "decouple": {
+    "slowShard": 5,
+    "partitioned": {
+      "perShard": {
+        "0": {
+          "offered": 136,
+          "ok": 136,
+          "skipped": 0,
+          "failed": 0,
+          "late": 0
+        },
+        "1": {
+          "offered": 170,
+          "ok": 170,
+          "skipped": 0,
+          "failed": 0,
+          "late": 0
+        },
+        "2": {
+          "offered": 120,
+          "ok": 120,
+          "skipped": 0,
+          "failed": 0,
+          "late": 0
+        },
+        "3": {
+          "offered": 168,
+          "ok": 168,
+          "skipped": 0,
+          "failed": 0,
+          "late": 0
+        },
+        "4": {
+          "offered": 116,
+          "ok": 116,
+          "skipped": 0,
+          "failed": 0,
+          "late": 0
+        },
+        "5": {
+          "offered": 134,
+          "ok": 55,
+          "skipped": 75,
+          "failed": 0,
+          "late": 4
+        },
+        "6": {
+          "offered": 186,
+          "ok": 186,
+          "skipped": 0,
+          "failed": 0,
+          "late": 0
+        },
+        "7": {
+          "offered": 130,
+          "ok": 130,
+          "skipped": 0,
+          "failed": 0,
+          "late": 0
+        }
+      },
+      "servedByShard": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 1,
+        "5": 0.4104,
+        "6": 1,
+        "7": 1
+      }
+    },
+    "coupled": {
+      "perShard": {
+        "0": {
+          "offered": 128,
+          "ok": 89,
+          "skipped": 39,
+          "failed": 0,
+          "late": 0
+        },
+        "1": {
+          "offered": 166,
+          "ok": 119,
+          "skipped": 47,
+          "failed": 0,
+          "late": 0
+        },
+        "2": {
+          "offered": 110,
+          "ok": 73,
+          "skipped": 37,
+          "failed": 0,
+          "late": 0
+        },
+        "3": {
+          "offered": 177,
+          "ok": 133,
+          "skipped": 44,
+          "failed": 0,
+          "late": 0
+        },
+        "4": {
+          "offered": 125,
+          "ok": 98,
+          "skipped": 27,
+          "failed": 0,
+          "late": 0
+        },
+        "5": {
+          "offered": 127,
+          "ok": 54,
+          "skipped": 37,
+          "failed": 0,
+          "late": 36
+        },
+        "6": {
+          "offered": 174,
+          "ok": 127,
+          "skipped": 47,
+          "failed": 0,
+          "late": 0
+        },
+        "7": {
+          "offered": 145,
+          "ok": 111,
+          "skipped": 34,
+          "failed": 0,
+          "late": 0
+        }
+      },
+      "servedByShard": {
+        "0": 0.6953,
+        "1": 0.7169,
+        "2": 0.6636,
+        "3": 0.7514,
+        "4": 0.784,
+        "5": 0.4252,
+        "6": 0.7299,
+        "7": 0.7655
+      }
+    },
+    "calibration": {
+      "basis": "wall ms per unit (local)",
+      "even": {
+        "median": 0.85,
+        "max": 0.9,
+        "maxOverMedian": 1.059,
+        "ratio": 1.4,
+        "over": []
+      },
+      "slow": {
+        "median": 0.8375,
+        "max": 2.525,
+        "maxOverMedian": 3.015,
+        "ratio": 1.4,
+        "over": [
+          5
+        ]
+      }
+    },
+    "rules": {
+      "slowShardSaturated": true,
+      "othersServedAllOffered": true,
+      "coupledOthersSkipped": true
+    },
+    "ok": true
+  },
+  "placements": {
+    "n": 8,
+    "users": 400,
+    "home": {
+      "0": 47,
+      "1": 59,
+      "2": 41,
+      "3": 58,
+      "4": 40,
+      "5": 46,
+      "6": 64,
+      "7": 45
+    },
+    "pad": {
+      "0": 52,
+      "1": 37,
+      "2": 54,
+      "3": 53,
+      "4": 63,
+      "5": 53,
+      "6": 46,
+      "7": 42
+    },
+    "limiter": {},
+    "fixed": {
+      "smokeUser": {
+        "dir": 7,
+        "pad": 1
+      },
+      "smokeAddress": {
+        "signUp": 4,
+        "signIn": 3
+      },
+      "sampleAddresses": {},
+      "timingAgentAddresses": {},
+      "timingOrchestratorAddresses": {}
+    },
+    "sha256": "969f60f545191c1c46c72cb94f57c5eb6d7d6f08a9425e68829d25fff2c52a6f",
+    "at": "2026-12-14T05:55:23.109Z"
+  },
+  "teardown": {
+    "account": "miniflare",
+    "at": "2026-12-14T05:55:23.131Z",
+    "log": [
+      "stopped ember-bench-auth-r8n8, ember-bench-auth-r8n8-loadgen"
+    ],
+    "inventoryBefore": {
+      "totals": {
+        "workers": 2
+      },
+      "emberBench": {
+        "workers": [
+          "ember-bench-auth-r8n8",
+          "ember-bench-auth-r8n8-loadgen"
+        ]
+      }
+    },
+    "inventoryAfter": {
+      "totals": {
+        "workers": 0
+      },
+      "emberBench": {
+        "workers": []
+      }
+    },
+    "left": [],
+    "verified": true
+  },
+  "outcome": {
+    "kind": "ok",
+    "code": 0,
+    "message": null
+  },
+  "exit": {
+    "code": 0,
+    "failure": null,
+    "analyticsFailed": false
+  }
+}

@@ -59,8 +59,11 @@ export async function alnum(seedKey: string, label: string, len = 32): Promise<s
 const PREFIX: Record<UserClass, string> = { here: "", elsewhere: "x", unknown: "z" };
 export const emailOf = (run: string, i: number, cls: UserClass = "here"): string => `bench-${run}-${PREFIX[cls]}${i}@example.com`;
 
+/** Where user `i` lives: its bucket (null at N = 1), its home shard and its email's directory shard. */
+export type Placement = { bucket: number | null; home: number; dir: number };
+
 /** The bucket and home shard of user `i` of `cls` (N = 1: no bucket, shard 0). `unknown` users: their email's D. */
-export async function homeOf(layout: Layout, run: string, i: number, cls: UserClass = "here"): Promise<{ bucket: number | null; home: number; dir: number }> {
+export async function homeOf(layout: Layout, run: string, i: number, cls: UserClass = "here"): Promise<Placement> {
   if (layout.n === 1) return { bucket: null, home: 0, dir: 0 };
   const v = await place(layout.placeKey!, "email:" + emailOf(run, i, cls));
   const dir = v % layout.n;
@@ -90,16 +93,26 @@ export async function credsOf(seedKey: string, layout: Layout, run: string, i: n
 
 /** One derived value of user `i` (label `u`, `a`, `s` or `t`), with its home: what an agent needs per request. */
 export async function valueOf(seedKey: string, layout: Layout, run: string, i: number, label: "u" | "a" | "s" | "t", cls: UserClass = "here"): Promise<{ value: string; home: number }> {
-  const { bucket, home } = await homeOf(layout, run, i, cls);
+  const at = await homeOf(layout, run, i, cls);
+  return { value: await valueFor(seedKey, at, i, label, cls), home: at.home };
+}
+
+/** `valueOf` for a user whose placement is already known (the load generator's agents keep them). */
+export async function valueFor(seedKey: string, at: Placement, i: number, label: "u" | "a" | "s" | "t", cls: UserClass = "here"): Promise<string> {
   const p = cls === "here" ? "" : PREFIX[cls];
-  const value = bucket === null ? await alnum(seedKey, `${label}:${p}${i}`) : tag(bucket) + (await alnum(seedKey, `${label}:${p}${i}`, 29));
-  return { value, home };
+  return at.bucket === null ? alnum(seedKey, `${label}:${p}${i}`) : tag(at.bucket) + (await alnum(seedKey, `${label}:${p}${i}`, 29));
 }
 
 /** The directory shard of any email at N (a sign-up's home: D-c3). */
 export async function dirOf(layout: Layout, email: string): Promise<number> {
   return layout.n === 1 ? 0 : (await place(layout.placeKey!, "email:" + email.toLowerCase())) % layout.n;
 }
+
+/** Client addresses from 198.18.0.0/15 (RFC 2544): `base` + a counter (the load generator's, one per request sent). */
+export const ipOf = (base: number, k: number): string => {
+  const v = base + (k % 131072);
+  return `198.${18 + ((v >> 16) & 1)}.${(v >> 8) & 255}.${v & 255}`;
+};
 
 /** SHA-256 hex of a string (evidence digests: counts and digests only, never user data). */
 export async function sha256(s: string): Promise<string> {

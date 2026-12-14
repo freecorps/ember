@@ -20,7 +20,27 @@ same outcome:
 - the verdict was "incomplete" with T1 = 22.2 unsaturated, as it must be locally;
 - the teardown was verified at both N.
 
-The evidence files (`evidence/auth-r8-dry-*.json`, `-log.txt`, `-analysis.json`) are the re-run's. The tables
+**Re-run with D-107's harness (2026-12-14).** The harness changed before the N = 8 re-run: agents partitioned by
+home shard, per-shard calibration, placements in the evidence, the known-rows budget check (`auth-shards-r8.md`,
+"The harness" and "Budget and cost"). The dry run was run again, one run under the heavy lock, after the PR's first
+review round (per-call isolation of the calibration's burn calls, draw failures with no shard), and exited 0:
+
+- N = 1 (build `cde7a77e…7bdf`) and N = 8 (build `bff298e5…7daa`) both ran to the end. Every fixed step served all
+  it was offered: 186 ok of 186 at N = 1, 215 of 215 at N = 8. None failed, skipped, lagged or ran late.
+- **The ramp.** At N = 1 it served 5.8, 11.2 and 22.2 ops/s, all offered. At N = 8 it served 51.5 and 145.2 ops/s
+  fully. The last row (u = 0.171) served 99.65 %: 4 skips (shards 0, 3, 4), when the laptop's p99 reached
+  ≈ 590 ms. That is laptop noise, not part of the verdict: the verdict step is u = 0.129, served 100 % on every
+  shard. As before, the verdict is "incomplete", with T1 = 22.2 unsaturated.
+- **The calibration** (`cal-smoke`, `cal-ramp`) ran at both N. At N = 8 it read 0.84–0.95 ms per unit locally, with
+  max/median at most 1.11. No shard was named, and no burn call failed.
+- **The budget's seed check** counted the known rows. It was 6,008 rows after seeding at N = 1 (12 per user) and
+  8,008 at N = 8 (16 per user), against counters that read 0 locally.
+- **Placements were recorded at N = 8.** Homes were 55–70 per shard. Pads and limiter keys were per step, under a
+  SHA-256 digest. The key file was deleted after the analysis, with the teardown verified.
+- **The teardown test** passed again for all seven faults (exit codes 1, 2, 1, 143, 3, 143, 3 forced), on this
+  harness before the review round, which did not change `finish` or the fault paths.
+
+The evidence files (`evidence/auth-r8-dry-*.json`, `-log.txt`, `-analysis.json`) are this re-run's. The tables
 below are the first run's, on the `testShards` flag, kept for comparison: same code paths, with the key delivered by a
 define instead of the secret.
 
@@ -39,6 +59,67 @@ under the heavy lock, one run per acquisition.
   teardown (143, one teardown, verified), and two (forced exit 3, recorded). Its first try found a sixth bug, in the SIGTERM path (below).
 - **The dry run found five bugs, all fixed** (last section). One was in #413's probe Worker: as committed, it would
   have failed on Cloudflare too.
+
+## The decoupling test (D-107)
+
+Run 1's load generator let two slow shards cap all eight (`auth-shards-r8-results.md`, diagnosis 4). The harness
+now partitions its agents by home shard (`auth-shards-r8.md`, "The harness"). `scripts/auth-r8.ts decouple` checks
+that locally, on 2026-12-14, under the heavy lock, one run (re-run after the PR's first review round: the numbers
+below are that run's). Evidence: `evidence/auth-r8-dry-decouple.json` and
+`-decouple-log.txt`.
+
+**Setup.**
+
+- N = 8 on Miniflare, the R8 app as built (probe build), 400 seeded users (40–64 per shard).
+- One shard made slow by the probe build's knob (`/_bench/slow`, shard 5): its `handle` and `lookupSession` calls
+  wait their turn, 250 ms each. So it serves at most 4 per second, and it is offered ≈ 11 (134 ticks in 12 s; in proportion to its users). A wait, not a CPU burn:
+  locally all eight Auth objects run in one isolate on one thread, so a burn on one would stall all eight.
+- The same step twice, 12 s each, `gs` 48/s + `lk` 48/s (≈ 12 ticks/s per shard, in proportion to its users):
+  - **partitioned:** the harness as it runs now;
+  - **coupled:** run 1's shard-agnostic agents (`coupled: true`), the contrast.
+- The knob is reset between the steps, so the queued calls drain and each step starts clean.
+
+**Result (measured).** Ticks per shard, `gs` + `lk`:
+
+| Shard | Partitioned: offered / ok / skipped | Served | Coupled (run 1's agents): offered / ok / skipped | Served |
+|---|---|---|---|---|
+| 0 | 136 / 136 / 0 | 100 % | 128 / 89 / 39 | 69.5 % |
+| 1 | 170 / 170 / 0 | 100 % | 166 / 119 / 47 | 71.7 % |
+| 2 | 120 / 120 / 0 | 100 % | 110 / 73 / 37 | 66.4 % |
+| 3 | 168 / 168 / 0 | 100 % | 177 / 133 / 44 | 75.1 % |
+| 4 | 116 / 116 / 0 | 100 % | 125 / 98 / 27 | 78.4 % |
+| **5 (slow)** | 134 / 55 / 75 (4 late) | 41.0 % | 127 / 54 / 37 (36 late) | 42.5 % |
+| 6 | 186 / 186 / 0 | 100 % | 174 / 127 / 47 | 73.0 % |
+| 7 | 130 / 130 / 0 | 100 % | 145 / 111 / 34 | 76.6 % |
+
+- **Partitioned:** the slow shard skipped 75 of its 134 ticks and served 55, about its 4 per second. The other
+  seven served every tick they were offered: 0 skipped, 0 failed, 0 late.
+- **Coupled:** the slow shard served about the same (54), and every other shard lost 22–34 % of its ticks to
+  skips. That is run 1's mechanism, reproduced.
+- On every shard in both steps, offered = ok + skipped + failed + late: each tick is charged to one shard, once.
+- 0 failed requests in either step, 0 lagged ticks.
+
+**The rules** (the phase fails otherwise; counts only, no time is asserted):
+
+- the slow shard skipped ticks (it saturated, so the step tested something): yes;
+- with the partitioned agents, each of the 7 other shards served every tick offered, with 0 skipped, failed or
+  late: yes;
+- with run 1's agents, the other shards skipped ticks (the coupling this test exists to catch): yes.
+
+The margins are wide by design: the slow shard is offered ≈ 3× what it can serve, and the others ≈ 12 ticks per
+second of a few ms each.
+
+**The calibration** ran before the knob and with it (the knob also makes the slow shard's units cost 3×, a slow
+host). Wall time per unit, the local stand-in for Cloudflare's CPU counter (inferred: a laptop's wall time, one
+shard at a time):
+
+| | Median | Max / median | Named (> 1.4× the median) |
+|---|---|---|---|
+| Before the knob | 0.85 ms | 1.06 | none |
+| With the knob | 0.84 ms | 3.02 (shard 5) | **shard 5** |
+
+The first dry run showed shard 0 at 1.1–1.25× in every calibration: it is measured first and paid the JIT's
+warm-up, which all shards share locally. Each shard's first call is now left out of the wall time.
 
 ## What ran
 
@@ -237,7 +318,11 @@ These need Cloudflare and run only remotely:
 - **The teardown's Cloudflare side:** `ember destroy`, the deletes by name and the account's inventory
   (`cloudflareDestroy`, `inventory`: B1's, with the probe Worker's name added). The path around them, `finish`, is the
   one the teardown test exercises.
-- **Placement:** the agents' and shards' colos, which are null locally.
+- **Placement:** the agents' and shards' colos, which are null locally (the shards' `cdn-cgi/trace` is not fetched
+  from Miniflare).
+- **The calibration's CPU per unit** (D-107): Cloudflare's per-object CPU in the calibration minutes. Locally its
+  wall time per unit stands in, and the analysis runs the same 1.4× rule on it.
+- **Invocations by `status` and `type`** (D-107): Cloudflare's dataset only.
 - **The `build` phase** (`deploy({ dryRun: true })`). The harness connects to the account first, so it needs a
   token. It is the manager's first remote step.
 - **The deploy's side of `ember.shards`:** drawing the place key, writing `--place-key-out` and the
@@ -269,6 +354,7 @@ where the load comes from. The dry run exercised it (200).
 | `evidence/auth-r8-dry-log.txt` | the log |
 | `evidence/auth-r8-seedrows.json`, `evidence/auth-r8-seedrows-log.txt` | rows per seeded user |
 | `evidence/auth-r8-dry-teardown.json`, `evidence/auth-r8-dry-teardown-log.txt` | the teardown test: per fault, the exit, the teardown's inventories (names), what answered after the exit |
+| `evidence/auth-r8-dry-decouple.json`, `evidence/auth-r8-dry-decouple-log.txt` | the decoupling test (D-107): per shard, both steps, the rules, the calibrations, the placements |
 
 - Counts and digests only.
 - The synthetic users' emails, ids and tokens are derived from a seed key drawn per process and never written.

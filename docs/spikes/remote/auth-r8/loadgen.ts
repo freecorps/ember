@@ -11,6 +11,11 @@
 // New in R8:
 //   - every completion is counted per Auth shard too (`okByShard`): the shard the request's user, session or email
 //     names (derive.ts), so each shard's counters divide by its own operations;
+//   - agents are partitioned by home shard (D-107, after run 1): a timed task names its `shard`, and its agent draws
+//     only that shard's users (sessions, emails, credentials), so its in-flight cap is that shard's alone and a
+//     saturated shard skips only its own ticks. Every tick is counted under its shard (`byShard`: offered, ok,
+//     failed, skipped, late, latency histogram). `coupled: true` instead is run 1's shard-agnostic agent (one cap
+//     for every shard), kept only for the local decoupling test's contrast;
 //   - the Worker paths of `ember.refresh.mode: "worker"` (Q12, D-74): `prime` takes one DO-path grant per session of
 //     the agent's slice and keeps them in the agent's storage; `getSessionW` and `refreshW` then send each session's
 //     newest grant (`x-ember-grant`), which the Worker answers without the Auth DO;
@@ -23,20 +28,21 @@
 // POST /collect { step, agents: [name] }                                 → { results: [result | null] }
 // (Authorization: Bearer <LOADGEN_TOKEN> on both.)
 //
-// Task kinds (timed ones: { rate (/s), durationMs, startAt, seed }; `seed` required, a positive integer):
+// Task kinds (timed ones: { rate (/s), durationMs, startAt, seed, shard | coupled }; `seed` required, a positive
+// integer; `shard` required at N > 1 unless `coupled`):
 //   getSession  { key, users, run, n, placeKey? }    GET /api/auth/get-session, `x-ember-grant: none`: the DO path
 //   refresh     { key, users, run, n, placeKey? }    GET /api/auth/token without a grant: the DO-path refresh
-//   getSessionW { key, run, n, placeKey?, lo, hi }   GET /api/auth/get-session with the session's newest grant
-//   refreshW    { key, run, n, placeKey?, lo, hi }   GET /api/auth/token with the session's newest grant
+//   getSessionW { key, run, n, placeKey?, ids }      GET /api/auth/get-session with the session's newest grant
+//   refreshW    { key, run, n, placeKey?, ids }      GET /api/auth/token with the session's newest grant
 //   signIn      { run, users, password, ipBase, n, placeKey? }  POST /api/auth/sign-in/email of a random seeded user
 //   signUp      { run, password, prefix, ipBase, n, placeKey? }  POST /api/auth/sign-up/email of a new user
 //   lookup      { key, users, run, n, placeKey?, admin }  `Auth.lookupSession` of a random seeded session id
 //   sensitive   { creds: [{ jwt, appShard, home }], fn }  POST /api/mutation of a `sensitive: true` mutation
 //   timing      { run, n, placeKey?, classes: [{ cls, count }], perClass, ipBase }  (untimed loop; see above)
-// Inline kinds (answered by /start): prime { key, run, n, placeKey?, lo, hi } → { primed, errors }; mint { key, run,
+// Inline kinds (answered by /start): prime { key, run, n, placeKey?, ids } → { primed, errors }; mint { key, run,
 // n, placeKey?, ids } → { jwts, errors }; relay { path, method?, headers?, body? } → { status, body }.
 import { DurableObject } from "cloudflare:workers";
-import { dirOf, emailOf, layoutOf, valueOf, type Layout, type UserClass } from "./derive.ts";
+import { dirOf, emailOf, homeOf, ipOf, layoutOf, valueFor, valueOf, type Layout, type Placement, type UserClass } from "./derive.ts";
 
 const MAX_INFLIGHT = 6;
 const LAG_MS = 50;
@@ -49,13 +55,20 @@ type Env = { AGENT: DurableObjectNamespace; LOADGEN_TOKEN?: string };
 // Latency histogram: 1 ms buckets to 1 s, 10 ms to 10 s, one overflow. Mergeable across agents.
 const bucketOf = (ms: number) => (ms < 1000 ? Math.floor(ms) : ms < 10000 ? 1000 + Math.floor((ms - 1000) / 10) : 1900);
 
+/** One Auth shard's share of an agent's ticks (D-107): what it was offered, served, failed, skipped, left late. */
+type ShardCounts = { offered: number; ok: number; failed: number; skipped: number; late: number; hist: Record<number, number> };
+
 function recorder() {
   const hist: Record<number, number> = {};
   const okByMinute: Record<string, number> = {};
   const okByShard: Record<number, number> = {};
+  const byShard: Record<number, ShardCounts> = {};
   const errors: Record<string, number> = {};
-  const n = { ok: 0, failed: 0, skipped: 0, lagged: 0, late: 0, maxLagMs: 0, grants: 0, renewals: 0 };
+  const n = { ok: 0, failed: 0, unattributed: 0, skipped: 0, lagged: 0, late: 0, maxLagMs: 0, grants: 0, renewals: 0 };
+  const sh = (k: number) => (byShard[k] ??= { offered: 0, ok: 0, failed: 0, skipped: 0, late: 0, hist: {} });
   return {
+    /** A tick, counted under the shard it targets (resolved before the in-flight check: a skip names its shard). */
+    offer: (shard: number) => void sh(shard).offered++,
     ok(ms: number, t: number, shard: number) {
       n.ok++;
       const b = bucketOf(ms);
@@ -63,20 +76,32 @@ function recorder() {
       const m = new Date(t).toISOString().slice(0, 16);
       okByMinute[m] = (okByMinute[m] ?? 0) + 1;
       okByShard[shard] = (okByShard[shard] ?? 0) + 1;
+      const s = sh(shard);
+      s.ok++;
+      s.hist[b] = (s.hist[b] ?? 0) + 1;
     },
-    fail(k: string) {
+    /** A failed op; `shard` null when the tick never resolved a shard (a coupled agent's draw that threw). */
+    fail(k: string, shard: number | null) {
       n.failed++;
       errors[k] = (errors[k] ?? 0) + 1;
+      if (shard === null) n.unattributed++;
+      else sh(shard).failed++;
     },
-    skip: () => void n.skipped++,
+    skip(shard: number) {
+      n.skipped++;
+      sh(shard).skipped++;
+    },
     lag(ms: number) {
       if (ms > n.maxLagMs) n.maxLagMs = ms;
       if (ms > LAG_MS) n.lagged++;
     },
-    late: () => void n.late++,
+    late(shard: number, count = 1) {
+      n.late += count;
+      sh(shard).late += count;
+    },
     grant: () => void n.grants++,
     renewal: () => void n.renewals++,
-    out: () => ({ ...n, errors, hist, okByMinute, okByShard }),
+    out: () => ({ ...n, errors, hist, okByMinute, okByShard, byShard }),
   };
 }
 type Rec = ReturnType<typeof recorder>;
@@ -93,141 +118,253 @@ function rng(seed: number) {
     return (x >>> 0) / 4294967296;
   };
 }
-/** Client addresses from 198.18.0.0/15 (RFC 2544): `base` + a counter. */
-const ipOf = (base: number, k: number) => {
-  const v = base + (k % 131072);
-  return `198.${18 + ((v >> 16) & 1)}.${(v >> 8) & 255}.${v & 255}`;
-};
 
-/** One request of the task: resolves to undefined, records into `rec`. `signal` aborts it at the drain deadline. */
-/** `atEnd`: what the op leaves for the end of its step (the Worker-path grants, written once, not per request). */
-async function makeOp(target: string, task: Task, layout: Layout, seed: number, signal: AbortSignal, storage: DurableObjectStorage, atEnd: Array<() => Promise<void>>): Promise<(rec: Rec) => Promise<void>> {
+/** Draws before a partitioned agent gives up on its shard (a shard with no user of the step is the orchestrator's bug). */
+const MAX_DRAWS = 10_000;
+/** Seeded users' placements, per isolate and layout: an agent redraws until its shard's user, so each is derived once. */
+const placements = new Map<string, Map<number, Placement>>();
+
+/**
+ * One tick of an op: its target shard (`home`), resolved before the request, and the request itself (`go`), which
+ * records into `rec` under that shard.
+ */
+type Prepared = { home: number; go: (rec: Rec) => Promise<void> };
+type Op = { next: () => Promise<Prepared>; ipUsed: () => number };
+
+/**
+ * The task's op. `want`: the agent's shard (D-107: agents are partitioned by home shard, so every tick of an agent
+ * targets its shard), or undefined for a shard-agnostic agent (`coupled`, the decoupling test's contrast only).
+ * `signal` aborts a request at the drain deadline; `atEnd`: what the op leaves for the end of its step (the
+ * Worker-path grants, written once, not per request).
+ */
+async function makeOp(target: string, task: Task, layout: Layout, want: number | undefined, seed: number, signal: AbortSignal, storage: DurableObjectStorage, atEnd: Array<() => Promise<void>>): Promise<Op> {
   const rand = rng(seed);
   let k = 0;
+  let ipK = 0;
+  const ipUsed = () => ipK;
   const user = () => Math.floor(rand() * task.users);
+  const memoKey = `${task.run}:${layout.n}:${task.placeKey ?? ""}`;
+  const memo = placements.get(memoKey) ?? new Map<number, Placement>();
+  placements.set(memoKey, memo);
+  const placementOf = async (i: number): Promise<Placement> => {
+    let p = memo.get(i);
+    if (!p) memo.set(i, (p = await homeOf(layout, task.run, i)));
+    return p;
+  };
+  /** A seeded user, uniform over the agent's shard's users (rejection: the same users' distribution as a uniform draw). */
+  const draw = async (): Promise<{ i: number; at: Placement }> => {
+    for (let d = 0; d < MAX_DRAWS; d++) {
+      const i = user();
+      const at = await placementOf(i);
+      if (want === undefined || at.home === want) return { i, at };
+    }
+    throw new Error(`no seeded user on shard ${want} in ${MAX_DRAWS} draws`);
+  };
   switch (task.kind) {
     case "getSession":
     case "refresh": {
       const path = task.kind === "refresh" ? "token" : "get-session";
-      return async (rec) => {
-        const { value: token, home } = await valueOf(task.key, layout, task.run, user(), "t");
-        const headers: Record<string, string> = { authorization: `Bearer ${token}` };
-        // The client's `fresh`: Q12's DO path (a renewal). `/token` without a grant is the DO-path refresh.
-        if (task.kind === "getSession") headers["x-ember-grant"] = "none";
-        const t = performance.now();
-        const at = Date.now();
-        const r = await fetch(`${target}/api/auth/${path}`, { headers, signal });
-        if (r.status !== 200) return rec.fail(await errKey(r));
-        const b = (await r.json().catch(() => null)) as any;
-        const good = task.kind === "refresh" ? typeof b?.token === "string" && b.token.split(".").length === 3 : typeof b?.session?.id === "string";
-        if (!good) return rec.fail(`200 without ${task.kind === "refresh" ? "a JWT" : "a session"}`);
-        if (r.headers.get("set-auth-grant")) rec.grant();
-        rec.ok(performance.now() - t, at, home);
+      return {
+        ipUsed,
+        async next() {
+          const { i, at } = await draw();
+          return {
+            home: at.home,
+            async go(rec) {
+              const token = await valueFor(task.key, at, i, "t");
+              const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+              // The client's `fresh`: Q12's DO path (a renewal). `/token` without a grant is the DO-path refresh.
+              if (task.kind === "getSession") headers["x-ember-grant"] = "none";
+              const t = performance.now();
+              const t0 = Date.now();
+              const r = await fetch(`${target}/api/auth/${path}`, { headers, signal });
+              if (r.status !== 200) return rec.fail(await errKey(r), at.home);
+              const b = (await r.json().catch(() => null)) as any;
+              const good = task.kind === "refresh" ? typeof b?.token === "string" && b.token.split(".").length === 3 : typeof b?.session?.id === "string";
+              if (!good) return rec.fail(`200 without ${task.kind === "refresh" ? "a JWT" : "a session"}`, at.home);
+              if (r.headers.get("set-auth-grant")) rec.grant();
+              rec.ok(performance.now() - t, t0, at.home);
+            },
+          };
+        },
       };
     }
     case "getSessionW":
     case "refreshW": {
-      // The agent's slice [lo, hi), in turn; each session's newest grant (from `prime`, then from every answer).
+      // The agent's sessions (`ids`, all on its shard: the orchestrator split them by home), in turn; each session's
+      // newest grant (from `prime`, then from every answer).
       const path = task.kind === "refreshW" ? "token" : "get-session";
+      const ids = task.ids as number[];
       const grants = ((await storage.get<Record<number, string>>("grants")) ?? {}) as Record<number, string>;
-      const span = task.hi - task.lo;
-      let next = Math.floor(rand() * span);
+      let next = Math.floor(rand() * ids.length);
       // The grants renewed during the step are written back once, at its end (in the drain, before the result): the
       // next Worker-path step of this agent starts from the newest ones, never from `prime`'s, even after an eviction.
       atEnd.push(() => storage.put("grants", grants));
-      return async (rec) => {
-        const i = task.lo + (next++ % span);
-        const { value: token, home } = await valueOf(task.key, layout, task.run, i, "t");
-        const headers: Record<string, string> = { authorization: `Bearer ${token}` };
-        const g = grants[i];
-        if (g) headers["x-ember-grant"] = g;
-        else rec.renewal();
-        const t = performance.now();
-        const at = Date.now();
-        const r = await fetch(`${target}/api/auth/${path}`, { headers, signal });
-        if (r.status !== 200) return rec.fail(await errKey(r));
-        const b = (await r.json().catch(() => null)) as any;
-        const good = task.kind === "refreshW" ? typeof b?.token === "string" && b.token.split(".").length === 3 : typeof b?.session?.id === "string";
-        if (!good) return rec.fail(`200 without ${task.kind === "refreshW" ? "a JWT" : "a session"}`);
-        const ng = r.headers.get("set-auth-grant");
-        if (ng) {
-          grants[i] = ng;
-          rec.grant();
-        } else if (ng === "") delete grants[i];
-        rec.ok(performance.now() - t, at, home);
+      return {
+        ipUsed,
+        async next() {
+          const i = ids[next++ % ids.length]!;
+          const at = await placementOf(i);
+          return {
+            home: at.home,
+            async go(rec) {
+              const token = await valueFor(task.key, at, i, "t");
+              const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+              const g = grants[i];
+              if (g) headers["x-ember-grant"] = g;
+              else rec.renewal();
+              const t = performance.now();
+              const t0 = Date.now();
+              const r = await fetch(`${target}/api/auth/${path}`, { headers, signal });
+              if (r.status !== 200) return rec.fail(await errKey(r), at.home);
+              const b = (await r.json().catch(() => null)) as any;
+              const good = task.kind === "refreshW" ? typeof b?.token === "string" && b.token.split(".").length === 3 : typeof b?.session?.id === "string";
+              if (!good) return rec.fail(`200 without ${task.kind === "refreshW" ? "a JWT" : "a session"}`, at.home);
+              const ng = r.headers.get("set-auth-grant");
+              if (ng) {
+                grants[i] = ng;
+                rec.grant();
+              } else if (ng === "") delete grants[i];
+              rec.ok(performance.now() - t, t0, at.home);
+            },
+          };
+        },
       };
     }
     case "lookup":
-      return async (rec) => {
-        const { value: sid, home } = await valueOf(task.key, layout, task.run, user(), "s");
-        const t = performance.now();
-        const at = Date.now();
-        // No `origin` header, on purpose: the shim answers `/_bench/*` before Better Auth's handler (its own
-        // `x-bench-token` check only), so no origin/CSRF check applies to this GET. The dry run's lk was all ok.
-        const r = await fetch(`${target}/api/auth/_bench/lookup`, { headers: { "x-bench-token": task.admin, "x-bench-sid": sid }, signal });
-        if (r.status !== 200) return rec.fail(await errKey(r));
-        const b = (await r.json().catch(() => null)) as any;
-        if (!b?.found) return rec.fail("session not found");
-        rec.ok(performance.now() - t, at, home);
+      return {
+        ipUsed,
+        async next() {
+          const { i, at } = await draw();
+          return {
+            home: at.home,
+            async go(rec) {
+              const sid = await valueFor(task.key, at, i, "s");
+              const t = performance.now();
+              const t0 = Date.now();
+              // No `origin` header, on purpose: the shim answers `/_bench/*` before Better Auth's handler (its own
+              // `x-bench-token` check only), so no origin/CSRF check applies to this GET. The dry run's lk was all ok.
+              const r = await fetch(`${target}/api/auth/_bench/lookup`, { headers: { "x-bench-token": task.admin, "x-bench-sid": sid }, signal });
+              if (r.status !== 200) return rec.fail(await errKey(r), at.home);
+              const b = (await r.json().catch(() => null)) as any;
+              if (!b?.found) return rec.fail("session not found", at.home);
+              rec.ok(performance.now() - t, t0, at.home);
+            },
+          };
+        },
       };
     case "signIn":
-      return async (rec) => {
-        const i = user();
-        const email = emailOf(task.run, i);
-        const home = await dirOf(layout, email);
-        const t = performance.now();
-        const at = Date.now();
-        const r = await fetch(`${target}/api/auth/sign-in/email`, {
-          method: "POST",
-          headers: { "content-type": "application/json", origin: target, "x-bench-ip": ipOf(task.ipBase, k++) },
-          body: JSON.stringify({ email, password: task.password }),
-          signal,
-        });
-        if (r.status !== 200) return rec.fail(await errKey(r));
-        await r.arrayBuffer();
-        if (!r.headers.get("set-auth-token")) return rec.fail("200 without set-auth-token");
-        rec.ok(performance.now() - t, at, home);
+      // Charged to the user's home (its email's directory shard: `here` users are homed there), where the session is
+      // written; the pad's lookup and the limiter's `consume` on other shards are the op's secondary calls.
+      return {
+        ipUsed,
+        async next() {
+          const { i, at } = await draw();
+          return {
+            home: at.home,
+            async go(rec) {
+              const email = emailOf(task.run, i);
+              const ip = ipOf(task.ipBase, ipK++);
+              const t = performance.now();
+              const t0 = Date.now();
+              const r = await fetch(`${target}/api/auth/sign-in/email`, {
+                method: "POST",
+                headers: { "content-type": "application/json", origin: target, "x-bench-ip": ip },
+                body: JSON.stringify({ email, password: task.password }),
+                signal,
+              });
+              if (r.status !== 200) return rec.fail(await errKey(r), at.home);
+              await r.arrayBuffer();
+              if (!r.headers.get("set-auth-token")) return rec.fail("200 without set-auth-token", at.home);
+              rec.ok(performance.now() - t, t0, at.home);
+            },
+          };
+        },
       };
     case "signUp":
-      // `task.prefix` is unique per agent, step and orchestrator process, so `k` restarting at 0 never repeats an email.
-      return async (rec) => {
-        const n = k++;
-        const email = `bench-${task.run}-${task.prefix}-${n}@example.com`;
-        const home = await dirOf(layout, email);
-        const t = performance.now();
-        const at = Date.now();
-        const r = await fetch(`${target}/api/auth/sign-up/email`, {
-          method: "POST",
-          headers: { "content-type": "application/json", origin: target, "x-bench-ip": ipOf(task.ipBase, n) },
-          body: JSON.stringify({ email, password: task.password, name: `bench ${task.prefix} ${n}` }),
-          signal,
-        });
-        if (r.status !== 200) return rec.fail(await errKey(r));
-        await r.arrayBuffer();
-        if (!r.headers.get("set-auth-token")) return rec.fail("200 without set-auth-token");
-        rec.ok(performance.now() - t, at, home);
+      // A new user's shard is known before the request: its email's directory shard D (`dirOf`), where the user, its
+      // directory entry and its session are created (D-c3). The slot is charged to D; the limiter's `consume` on the
+      // address's shard is a secondary call, as for sign-in. A partitioned agent draws candidate emails (its own
+      // `prefix`, a counter) until one's D is its shard: D is uniform under the keyed hash, so each shard gets 1/N of
+      // the rate, as the shard-agnostic agents gave it. Emails are unique: `task.prefix` is unique per agent, step and
+      // orchestrator process (the orchestrator appends its nonce and the agent's index), and `k` counts this agent's
+      // candidates, sent or rejected, so no (prefix, k) repeats. They differ from the seeded users' `bench-<run>-<i>`
+      // on purpose: a sign-up creates a new user. Its shard is `dirOf` of the very email it sends, the hash the server
+      // places it by. Addresses take their own counter, one per request sent.
+      return {
+        ipUsed,
+        async next() {
+          for (let d = 0; d < MAX_DRAWS; d++) {
+            const c = k++;
+            const email = `bench-${task.run}-${task.prefix}-${c}@example.com`;
+            const home = await dirOf(layout, email);
+            if (want !== undefined && home !== want) continue;
+            return {
+              home,
+              async go(rec) {
+                const ip = ipOf(task.ipBase, ipK++);
+                const t = performance.now();
+                const t0 = Date.now();
+                const r = await fetch(`${target}/api/auth/sign-up/email`, {
+                  method: "POST",
+                  headers: { "content-type": "application/json", origin: target, "x-bench-ip": ip },
+                  body: JSON.stringify({ email, password: task.password, name: `bench ${task.prefix} ${c}` }),
+                  signal,
+                });
+                if (r.status !== 200) return rec.fail(await errKey(r), home);
+                await r.arrayBuffer();
+                if (!r.headers.get("set-auth-token")) return rec.fail("200 without set-auth-token", home);
+                rec.ok(performance.now() - t, t0, home);
+              },
+            };
+          }
+          throw new Error(`no sign-up email on shard ${want} in ${MAX_DRAWS} draws`);
+        },
       };
     case "sensitive":
-      return async (rec) => {
-        const c = task.creds[Math.floor(rand() * task.creds.length)];
-        const t = performance.now();
-        const at = Date.now();
-        const r = await fetch(`${target}/api/mutation`, {
-          method: "POST",
-          headers: { "content-type": "application/json", authorization: `Bearer ${c.jwt}` },
-          body: JSON.stringify({ fn: task.fn, args: {}, shard: c.appShard }),
-          signal,
-        });
-        if (r.status !== 200) return rec.fail(await errKey(r));
-        const b = (await r.json().catch(() => null)) as any;
-        if (!b?.ok) return rec.fail(`200 ${JSON.stringify(b?.error ?? null).slice(0, 120)}`);
-        rec.ok(performance.now() - t, at, c.home);
+      // `creds`: the orchestrator's, split by the session's home shard (the Auth shard the check's `lookupSession` asks).
+      return {
+        ipUsed,
+        async next() {
+          const c = task.creds[Math.floor(rand() * task.creds.length)];
+          return {
+            home: c.home,
+            async go(rec) {
+              const t = performance.now();
+              const t0 = Date.now();
+              const r = await fetch(`${target}/api/mutation`, {
+                method: "POST",
+                headers: { "content-type": "application/json", authorization: `Bearer ${c.jwt}` },
+                body: JSON.stringify({ fn: task.fn, args: {}, shard: c.appShard }),
+                signal,
+              });
+              if (r.status !== 200) return rec.fail(await errKey(r), c.home);
+              const b = (await r.json().catch(() => null)) as any;
+              if (!b?.ok) return rec.fail(`200 ${JSON.stringify(b?.error ?? null).slice(0, 120)}`, c.home);
+              rec.ok(performance.now() - t, t0, c.home);
+            },
+          };
+        },
       };
     default:
       throw new Error(`unknown task kind ${JSON.stringify(task.kind)}`);
   }
 }
 
+/** The agent's shard: `shard` (a partitioned agent, D-107), or undefined for a `coupled` one (shard-agnostic). */
+function wantOf(task: Task, layout: Layout): number | undefined {
+  if (task.coupled === true) return undefined;
+  if (layout.n === 1) return 0;
+  if (!(Number.isInteger(task.shard) && task.shard >= 0 && task.shard < layout.n)) throw new Error(`task ${task.agent}/${task.step}: a shard in [0, ${layout.n}) is required (or coupled: true)`);
+  return task.shard;
+}
+
+/**
+ * The open loop. A partitioned agent (D-107) targets one shard: its in-flight cap is that shard's, so a saturated shard
+ * skips only its own agents' ticks. A `coupled` agent (the shard-agnostic agent of run 1, kept for the decoupling
+ * test's contrast) resolves each tick's target before its cap check, so its skips are still counted per shard; its
+ * cap is shared by every shard it draws from.
+ */
 async function runFixedRate(target: string, task: Task, layout: Layout, storage: DurableObjectStorage) {
   const rec = recorder();
   const interval = 1000 / task.rate;
@@ -235,10 +372,11 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
   const end = start + task.durationMs;
   const drain = new AbortController();
   const atEnd: Array<() => Promise<void>> = [];
-  const op = await makeOp(target, task, layout, task.seed, drain.signal, storage, atEnd);
+  const want = wantOf(task, layout);
+  const op = await makeOp(target, task, layout, want, task.seed, drain.signal, storage, atEnd);
   let inflight = 0;
   let k = 0;
-  const pending = new Set<Promise<void>>();
+  const pending = new Map<Promise<void>, number>();
   await sleep(Math.max(0, start - Date.now()));
   for (;;) {
     const due = start + k * interval;
@@ -247,27 +385,44 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
     if (due > now) await sleep(due - now);
     rec.lag(Date.now() - due);
     k++;
+    // A coupled agent draws the tick's target first (so a skip names its shard); a partitioned agent's is its own.
+    let prep: Prepared | null = null;
+    if (want === undefined) {
+      try {
+        prep = await op.next();
+      } catch (e) {
+        // No shard to charge: counted in `failed` and `unattributed`, and in the agent's total `offered` (k, already
+        // incremented), never in a shard's `byShard` counts. So Σ byShard.offered + unattributed = offered.
+        rec.fail(String(e).slice(0, 120), null);
+        continue;
+      }
+    }
+    const home = prep ? prep.home : want!;
+    rec.offer(home);
     if (inflight >= MAX_INFLIGHT) {
-      rec.skip();
+      rec.skip(home);
       continue;
     }
     inflight++;
-    const p: Promise<void> = op(rec)
-      .catch((e) => (drain.signal.aborted ? rec.late() : rec.fail(String(e).slice(0, 120))))
+    const p: Promise<void> = (prep ? prep.go(rec) : op.next().then((x) => x.go(rec)))
+      .catch((e) => (drain.signal.aborted ? rec.late(home) : rec.fail(String(e).slice(0, 120), home)))
       .finally(() => {
         inflight--;
         pending.delete(p);
       });
-    pending.add(p);
+    pending.set(p, home);
   }
   const timer = setTimeout(() => drain.abort(), Math.max(0, end + DRAIN_MS - Date.now()));
   // Bounded: the abort reaches the fetches only, so an op stuck elsewhere (its HMAC derivation, a body read) cannot
   // hold the alarm past the drain deadline and a second; what is still pending then counts as late.
   const bound = new Promise<"timeout">((ok) => setTimeout(() => ok("timeout"), Math.max(0, end + DRAIN_MS + 1_000 - Date.now())));
-  const settled = await Promise.race([Promise.allSettled([...pending]).then(() => "settled" as const), bound]);
+  const settled = await Promise.race([Promise.allSettled([...pending.keys()]).then(() => "settled" as const), bound]);
   clearTimeout(timer);
-  const out = { ...rec.out(), offered: k, seed: task.seed, startedAt: start, endedAt: Date.now() };
-  if (settled === "timeout") out.late += pending.size;
+  if (settled === "timeout") {
+    for (const shard of pending.values()) rec.late(shard);
+    pending.clear();
+  }
+  const out = { ...rec.out(), offered: k, seed: task.seed, startedAt: start, endedAt: Date.now(), ...(want !== undefined ? { shard: want } : { coupled: true }), ...(task.ipBase !== undefined ? { ipBase: task.ipBase, ipUsed: op.ipUsed() } : {}) };
   for (const f of atEnd) await f();
   return out;
 }
@@ -306,7 +461,7 @@ async function runTiming(target: string, task: Task, layout: Layout) {
 async function runPrime(target: string, task: Task, layout: Layout, storage: DurableObjectStorage) {
   const grants: Record<number, string> = {};
   const errors: Record<string, number> = {};
-  for (let i = task.lo; i < task.hi; i++) {
+  for (const i of task.ids as number[]) {
     const { value: token } = await valueOf(task.key, layout, task.run, i, "t");
     const r = await fetch(`${target}/api/auth/get-session`, { headers: { authorization: `Bearer ${token}`, "x-ember-grant": "none" } }).catch((e) => e as Error);
     if (r instanceof Error) {
@@ -365,6 +520,8 @@ export class Agent extends DurableObject<Env> {
     if (task.kind === "mint") return { ...(await runMint(target, task, layout)), colo: await colo(task) };
     if (!Number.isInteger(task.seed) || task.seed <= 0) throw new Error(`task ${task.agent}/${task.step}: a positive integer seed is required`);
     // A malformed task fails its arm, not every request of its step.
+    if ((task.kind === "getSessionW" || task.kind === "refreshW") && !(Array.isArray(task.ids) && task.ids.length)) throw new Error(`task ${task.agent}/${task.step}: ${task.kind} needs ids`);
+    if (task.kind !== "timing") wantOf(task, layout);
     if (task.kind === "sensitive" && !(Array.isArray(task.creds) && task.creds.length && task.creds.every((c: any) => typeof c?.jwt === "string" && typeof c?.appShard === "string"))) throw new Error(`task ${task.agent}/${task.step}: sensitive needs creds ({ jwt, appShard, home })`);
     await this.ctx.storage.put("task", { target, task });
     await this.ctx.storage.delete(`result:${task.step}`);

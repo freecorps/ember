@@ -1,83 +1,88 @@
-[2026-12-14T00:08:26.331Z] local N = 1: app and load generator on Miniflare (build 2ca3aee9a1d8, 2071264 bytes)
-[2026-12-14T00:08:26.367Z] run e4d7e4 at N = 1 (dry (Miniflare)), 500 users, hard stop 60000 rows
-[2026-12-14T00:08:31.724Z] smoke: {"signUp":200,"signIns":[200,200,200,429],"rateLimited":true,"token":200,"grant":true,"workerToken":200,"jwtParts":3,"sensitive":{"status":200,"ok":true,"error":null},"shards":1,"shardsAnswering":1}
-[2026-12-14T00:08:41.235Z] warm-shards se: 16 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 16 at 4/s, p50 13.5 p99 20.5 ms, by shard {"0":16} 
-[2026-12-14T00:09:03.399Z] #413 probe (miniflare (workerd)): 200 in 20611 ms
-[2026-12-14T00:09:03.463Z] seed here: 250 / 500 (slowest shard 42 ms)
-[2026-12-14T00:09:04.504Z] seeded here 0 → 500: {"cls":"here","from":0,"to":500,"imported":500,"skippedRows":0,"perShard":{"0":500},"wallMs":95,"slowestBatchMs":42,"rowsWritten":6000,"rowsPerUser":12,"rowsPerShard":[6000],"requests":{"importAuthTables":2}}
-[2026-12-14T00:09:04.530Z] seed digest: {"users":500,"perHome":{"0":500},"sha256":"37797ece3b82bac59ac712851171d460b642c6b41394bc19cc0fd711385773ee"}
-[2026-12-14T00:09:04.775Z] seeded sample ok: 6 users over 1 shard(s)
-[2026-12-14T00:09:19.789Z] s-gs gs: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 8.5 p99 13.5 ms, by shard {"0":24}, 24 grants 
-[2026-12-14T00:09:32.807Z] s-r r: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 12.5 p99 17.5 ms, by shard {"0":24}, 24 grants 
-[2026-12-14T00:09:45.825Z] s-si si: 12 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 12 at 2/s, p50 63.5 p99 73.5 ms, by shard {"0":12} 
-[2026-12-14T00:09:58.841Z] s-su su: 6 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 6 at 1/s, p50 60.5 p99 68.5 ms, by shard {"0":6} 
-[2026-12-14T00:10:11.858Z] s-lk lk: 36 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 36 at 6/s, p50 3.5 p99 5.5 ms, by shard {"0":36} 
-[2026-12-14T00:10:15.111Z] s-mint: minted 60 / 60 JWTs
-[2026-12-14T00:10:26.617Z] s-se se: 36 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 36 at 6/s, p50 6.5 p99 15.5 ms, by shard {"0":36} 
-[2026-12-14T00:10:29.771Z] gsW: primed 80 of 80 sessions with a DO-path grant []
-[2026-12-14T00:10:41.275Z] s-gsW gsW: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 4.5 p99 15.5 ms, by shard {"0":24}, 24 grants 
-[2026-12-14T00:10:44.417Z] rW: primed 80 of 80 sessions with a DO-path grant []
-[2026-12-14T00:10:55.924Z] s-rW rW: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 3.5 p99 11.5 ms, by shard {"0":24}, 24 grants 
-[2026-12-14T00:11:03.082Z] timing pairs (40 per class): {"agent":{"hereVsUnknown":{"n":[40,40],"medians":[33,33],"diffMs":0,"z":-1.35,"p":0.177,"distinguishable":false},"samplesSha256":"2c74693a5515f78ec9a509e180cc5bf22a9ab3a97be4d0132853a4d83954ad0e"},"orchestrator":{"hereVsUnknown":{"n":[40,40],"medians":[32.227,32.347],"diffMs":-0.12,"z":-2.04,"p":0.0413,"distinguishable":false},"samplesSha256":"b174a1528db9c4f5d5585dc34a0e71efca3b35268f51ead354b8230c4aaafbe5"}} 
-[2026-12-14T00:11:14.592Z] ramp-0.005 gs: 14 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 14 at 2.32/s, p50 8.5 p99 13.5 ms, by shard {"0":14}, 14 grants 
-[2026-12-14T00:11:14.594Z] ramp-0.005 si: 2 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 2 at 0.23/s, p50 59.5 p99 108.5 ms, by shard {"0":2} 
-[2026-12-14T00:11:14.596Z] ramp-0.005 su: 1 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 1 at 0.02/s, p50 108.5 p99 108.5 ms, by shard {"0":1} 
-[2026-12-14T00:11:14.597Z] ramp-0.005 lk: 14 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 14 at 2.32/s, p50 8.5 p99 109.5 ms, by shard {"0":14} 
-[2026-12-14T00:11:14.599Z] ramp-0.005 r: 4 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 4 at 0.58/s, p50 18.5 p99 111.5 ms, by shard {"0":4}, 4 grants 
-[2026-12-14T00:11:16.104Z] ramp u=0.005: offered 5.8/s, ok 5.8/s (100.0 %), gs p50 8.5 ms, by shard {"0":35}
-[2026-12-14T00:11:27.615Z] ramp-0.01 gs: 28 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 28 at 4.64/s, p50 8.5 p99 91.5 ms, by shard {"0":28}, 28 grants 
-[2026-12-14T00:11:27.617Z] ramp-0.01 si: 3 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 3 at 0.46/s, p50 61.5 p99 88.5 ms, by shard {"0":3} 
-[2026-12-14T00:11:27.619Z] ramp-0.01 su: 1 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 1 at 0.05/s, p50 87.5 p99 87.5 ms, by shard {"0":1} 
-[2026-12-14T00:11:27.620Z] ramp-0.01 lk: 28 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 28 at 4.64/s, p50 8.5 p99 91.5 ms, by shard {"0":28} 
-[2026-12-14T00:11:27.622Z] ramp-0.01 r: 7 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 7 at 1.16/s, p50 11.5 p99 91.5 ms, by shard {"0":7}, 7 grants 
-[2026-12-14T00:11:29.127Z] ramp u=0.01: offered 11.2/s, ok 11.2/s (100.0 %), gs p50 8.5 ms, by shard {"0":67}
-[2026-12-14T00:11:40.638Z] ramp-0.02 gs: 56 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 56 at 9.28/s, p50 9.5 p99 108.5 ms, by shard {"0":56}, 56 grants 
-[2026-12-14T00:11:40.640Z] ramp-0.02 si: 6 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 6 at 0.93/s, p50 64.5 p99 108.5 ms, by shard {"0":6} 
-[2026-12-14T00:11:40.642Z] ramp-0.02 su: 1 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 1 at 0.1/s, p50 108.5 p99 108.5 ms, by shard {"0":1} 
-[2026-12-14T00:11:40.644Z] ramp-0.02 lk: 56 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 56 at 9.28/s, p50 8.5 p99 62.5 ms, by shard {"0":56} 
-[2026-12-14T00:11:40.646Z] ramp-0.02 r: 14 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 14 at 2.32/s, p50 13.5 p99 108.5 ms, by shard {"0":14}, 14 grants 
-[2026-12-14T00:11:42.152Z] ramp u=0.02: offered 22.2/s, ok 22.2/s (100.0 %), gs p50 9.5 ms, by shard {"0":133}
-[2026-12-14T00:11:42.166Z] inventory before teardown (ember-bench-*): {"workers":["ember-bench-auth-r8n1","ember-bench-auth-r8n1-loadgen","ember-bench-auth-r8n1-alarm"]}
-[2026-12-14T00:11:42.206Z] teardown verified: no ember-bench-* resource remains (miniflare); outcome ok
-[2026-12-14T00:11:43.113Z] local N = 8: app and load generator on Miniflare (build ae54845c435e, 2071337 bytes)
-[2026-12-14T00:11:43.148Z] run 7a414b at N = 8 (dry (Miniflare)), 500 users, hard stop 60000 rows
-[2026-12-14T00:11:48.569Z] smoke: {"signUp":200,"signIns":[200,200,200,429],"rateLimited":true,"token":200,"grant":true,"workerToken":200,"jwtParts":3,"sensitive":{"status":200,"ok":true,"error":null},"shards":8,"shardsAnswering":8}
-[2026-12-14T00:11:58.076Z] warm-shards se: 16 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 16 at 4/s, p50 13.5 p99 20.5 ms, by shard {"3":16} 
-[2026-12-14T00:11:59.671Z] seed here: 250 / 500 (slowest shard 48 ms)
-[2026-12-14T00:12:00.723Z] seeded here 0 → 500: {"cls":"here","from":0,"to":500,"imported":500,"skippedRows":0,"perShard":{"0":59,"1":67,"2":66,"3":56,"4":63,"5":65,"6":57,"7":67},"wallMs":101,"slowestBatchMs":48,"rowsWritten":8000,"rowsPerUser":16,"rowsPerShard":[944,1072,1056,896,1008,1040,912,1072],"requests":{"importAuthTables":16}}
-[2026-12-14T00:12:00.747Z] seed elsewhere: 20 / 20 (slowest shard 19 ms)
-[2026-12-14T00:12:01.755Z] seeded elsewhere 0 → 20: {"cls":"elsewhere","from":0,"to":20,"imported":20,"skippedRows":0,"perShard":{"0":2,"1":5,"2":2,"3":3,"5":4,"6":2,"7":2},"wallMs":23,"slowestBatchMs":19,"rowsWritten":547,"rowsPerUser":27.35,"rowsPerShard":[73,118,61,63,25,97,55,55],"requests":{"importAuthTables":7,"reserve":20,"deliver":7}}
-[2026-12-14T00:12:01.778Z] seed digest: {"users":500,"perHome":{"0":59,"1":67,"2":66,"3":56,"4":63,"5":65,"6":57,"7":67},"sha256":"8ac963ac53b382d685a57dd5b64ed9611d61c4328f182e3f38fd434747e1f3b8"}
-[2026-12-14T00:12:02.186Z] seeded sample ok: 10 users over 8 shard(s)
-[2026-12-14T00:12:17.196Z] s-gs gs: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 8.5 p99 15.5 ms, by shard {"0":5,"1":4,"2":3,"3":3,"4":3,"5":2,"6":1,"7":3}, 24 grants 
-[2026-12-14T00:12:30.224Z] s-r r: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 12.5 p99 16.5 ms, by shard {"0":5,"1":2,"2":3,"3":3,"4":3,"5":3,"6":3,"7":2}, 24 grants 
-[2026-12-14T00:12:43.240Z] s-si si: 12 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 12 at 2/s, p50 61.5 p99 66.5 ms, by shard {"0":1,"1":1,"2":1,"3":2,"4":4,"5":2,"7":1} 
-[2026-12-14T00:12:56.256Z] s-su su: 6 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 6 at 1/s, p50 63.5 p99 68.5 ms, by shard {"0":1,"1":2,"4":1,"6":1,"7":1} 
-[2026-12-14T00:13:09.293Z] s-lk lk: 36 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 36 at 6/s, p50 3.5 p99 6.5 ms, by shard {"0":2,"1":8,"2":4,"3":2,"4":6,"5":3,"6":4,"7":7} 
-[2026-12-14T00:13:12.470Z] s-mint: minted 60 / 60 JWTs
-[2026-12-14T00:13:23.976Z] s-se se: 36 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 36 at 6/s, p50 7.5 p99 17.5 ms, by shard {"0":8,"1":4,"2":5,"3":6,"4":4,"5":3,"6":1,"7":5} 
-[2026-12-14T00:13:27.132Z] gsW: primed 80 of 80 sessions with a DO-path grant []
-[2026-12-14T00:13:38.639Z] s-gsW gsW: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 5.5 p99 15.5 ms, by shard {"0":2,"1":2,"2":1,"3":3,"4":4,"5":7,"6":3,"7":2}, 24 grants 
-[2026-12-14T00:13:41.823Z] rW: primed 80 of 80 sessions with a DO-path grant []
-[2026-12-14T00:13:53.329Z] s-rW rW: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 4.5 p99 15.5 ms, by shard {"0":2,"1":3,"2":4,"3":3,"4":4,"5":2,"6":4,"7":2}, 24 grants 
-[2026-12-14T00:14:03.872Z] timing pairs (40 per class): {"agent":{"elsewhereVsUnknown":{"n":[40,40],"medians":[33,33],"diffMs":0,"z":-2.82,"p":0.00481,"distinguishable":true},"elsewhereVsHere":{"n":[40,40],"medians":[33,33],"diffMs":0,"z":-1.3,"p":0.194,"distinguishable":false},"hereVsUnknown":{"n":[40,40],"medians":[33,33],"diffMs":0,"z":-1.59,"p":0.113,"distinguishable":false},"samplesSha256":"c6a3187882ed23a7df69dbcee77c6c114eb92f086255bc77da2574f761065501"},"orchestrator":{"elsewhereVsUnknown":{"n":[40,40],"medians":[32.572,32.646],"diffMs":-0.074,"z":-2.04,"p":0.0414,"distinguishable":false},"elsewhereVsHere":{"n":[40,40],"medians":[32.572,32.46],"diffMs":0.112,"z":1.55,"p":0.121,"distinguishable":false},"hereVsUnknown":{"n":[40,40],"medians":[32.46,32.646],"diffMs":-0.186,"z":-3.4,"p":0.00067,"distinguishable":true},"samplesSha256":"8aeb15dd701b1a2519aa807ddae68a1d68a40efbb5aeee132c8ed5c49708ab98"}} 
-[2026-12-14T00:14:15.380Z] ramp-0.043 gs: 120 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 120 at 19.95/s, p50 12.5 p99 68.5 ms, by shard {"0":15,"1":23,"2":12,"3":12,"4":14,"5":14,"6":15,"7":15}, 120 grants 
-[2026-12-14T00:14:15.382Z] ramp-0.043 si: 12 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 12 at 2/s, p50 64.5 p99 100.5 ms, by shard {"0":1,"1":2,"3":2,"5":4,"6":2,"7":1} 
-[2026-12-14T00:14:15.384Z] ramp-0.043 su: 2 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 2 at 0.21/s, p50 56.5 p99 100.5 ms, by shard {"6":1,"7":1} 
-[2026-12-14T00:14:15.385Z] ramp-0.043 lk: 120 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 120 at 19.95/s, p50 11.5 p99 100.5 ms, by shard {"0":10,"1":17,"2":16,"3":12,"4":24,"5":13,"6":12,"7":16} 
-[2026-12-14T00:14:15.386Z] ramp-0.043 r: 30 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 30 at 4.99/s, p50 12.5 p99 101.5 ms, by shard {"0":5,"1":5,"2":2,"3":5,"4":6,"5":2,"6":1,"7":4}, 30 grants 
-[2026-12-14T00:14:16.894Z] ramp u=0.043: offered 47.3/s, ok 47.3/s (100.0 %), gs p50 12.5 ms, by shard {"0":31,"1":47,"2":30,"3":31,"4":44,"5":33,"6":31,"7":37}
-[2026-12-14T00:14:28.403Z] ramp-0.129 gs: 360 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 360 at 59.86/s, p50 13.5 p99 111.5 ms, by shard {"0":48,"1":55,"2":55,"3":40,"4":43,"5":46,"6":33,"7":40}, 360 grants 
-[2026-12-14T00:14:28.405Z] ramp-0.129 si: 36 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 36 at 5.99/s, p50 93.5 p99 139.5 ms, by shard {"0":6,"2":5,"3":6,"4":2,"5":6,"6":3,"7":8} 
-[2026-12-14T00:14:28.407Z] ramp-0.129 su: 4 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 4 at 0.62/s, p50 43.5 p99 103.5 ms, by shard {"0":1,"2":1,"3":1,"4":1} 
-[2026-12-14T00:14:28.409Z] ramp-0.129 lk: 360 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 360 at 59.86/s, p50 5.5 p99 113.5 ms, by shard {"0":42,"1":38,"2":50,"3":41,"4":51,"5":46,"6":37,"7":55} 
-[2026-12-14T00:14:28.411Z] ramp-0.129 r: 90 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 90 at 14.96/s, p50 6.5 p99 140.5 ms, by shard {"0":10,"1":10,"2":10,"3":8,"4":10,"5":18,"6":13,"7":11}, 90 grants 
-[2026-12-14T00:14:29.934Z] ramp u=0.129: offered 141.7/s, ok 141.7/s (100.0 %), gs p50 13.5 ms, by shard {"0":107,"1":103,"2":121,"3":96,"4":107,"5":116,"6":86,"7":114}
-[2026-12-14T00:14:41.443Z] ramp-0.171 gs: 483 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 483 at 79.34/s, p50 12.5 p99 103.5 ms, by shard {"0":63,"1":67,"2":71,"3":62,"4":55,"5":53,"6":53,"7":59}, 483 grants 
-[2026-12-14T00:14:41.445Z] ramp-0.171 si: 48 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 48 at 7.93/s, p50 82.5 p99 142.5 ms, by shard {"0":5,"1":7,"2":5,"3":7,"4":8,"5":1,"6":6,"7":9} 
-[2026-12-14T00:14:41.446Z] ramp-0.171 su: 5 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 5 at 0.82/s, p50 39.5 p99 142.5 ms, by shard {"3":1,"5":1,"6":1,"7":2} 
-[2026-12-14T00:14:41.448Z] ramp-0.171 lk: 480 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 480 at 79.34/s, p50 7.5 p99 90.5 ms, by shard {"0":61,"1":84,"2":64,"3":45,"4":69,"5":48,"6":54,"7":55} 
-[2026-12-14T00:14:41.449Z] ramp-0.171 r: 120 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 120 at 19.84/s, p50 6.5 p99 142.5 ms, by shard {"0":12,"1":15,"2":16,"3":12,"4":16,"5":18,"6":19,"7":12}, 120 grants 
-[2026-12-14T00:14:42.961Z] ramp u=0.171: offered 189.3/s, ok 189.3/s (100.0 %), gs p50 12.5 ms, by shard {"0":141,"1":173,"2":156,"3":127,"4":148,"5":121,"6":133,"7":137}
-[2026-12-14T00:14:42.966Z] inventory before teardown (ember-bench-*): {"workers":["ember-bench-auth-r8n8","ember-bench-auth-r8n8-loadgen"]}
-[2026-12-14T00:14:43.005Z] teardown verified: no ember-bench-* resource remains (miniflare); outcome ok
+[2026-12-14T05:48:06.389Z] local N = 1: app and load generator on Miniflare (build cde7a77e44cd, 2073585 bytes)
+[2026-12-14T05:48:06.425Z] run f6f8e5 at N = 1 (dry (Miniflare)), 500 users, hard stop 60000 rows
+[2026-12-14T05:48:11.804Z] smoke: {"signUp":200,"signIns":[200,200,200,429],"rateLimited":true,"token":200,"grant":true,"workerToken":200,"jwtParts":3,"sensitive":{"status":200,"ok":true,"error":null},"shards":1,"shardsAnswering":1}
+[2026-12-14T05:48:21.310Z] warm-shards se: 16 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 16 at 4/s, p50 16.5 p99 23.5 ms, by shard {"0":16} 
+[2026-12-14T05:48:43.507Z] #413 probe (miniflare (workerd)): 200 in 20618 ms
+[2026-12-14T05:48:43.630Z] calibration cal-smoke: wall ms per unit by shard {"0":0.9}, colo by shard {"0":null}
+[2026-12-14T05:48:43.669Z] seed here: 250 / 500 (slowest shard 32 ms)
+[2026-12-14T05:48:44.709Z] seeded here 0 → 500: {"cls":"here","from":0,"to":500,"imported":500,"skippedRows":0,"perShard":{"0":500},"wallMs":72,"slowestBatchMs":32,"rowsWritten":6000,"rowsPerUser":12,"rowsPerShard":[6000],"requests":{"importAuthTables":2}}
+[2026-12-14T05:48:44.732Z] seed digest: {"users":500,"perHome":{"0":500},"sha256":"37797ece3b82bac59ac712851171d460b642c6b41394bc19cc0fd711385773ee"}
+[2026-12-14T05:48:44.973Z] seeded sample ok: 6 users over 1 shard(s)
+[2026-12-14T05:48:59.979Z] s-gs gs: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 10.5 p99 15.5 ms, by shard {"0":24}, 24 grants 
+[2026-12-14T05:49:12.997Z] s-r r: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 15.5 p99 20.5 ms, by shard {"0":24}, 24 grants 
+[2026-12-14T05:49:26.009Z] s-si si: 12 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 12 at 2/s, p50 66.5 p99 68.5 ms, by shard {"0":12} 
+[2026-12-14T05:49:39.024Z] s-su su: 6 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 6 at 1/s, p50 66.5 p99 67.5 ms, by shard {"0":6} 
+[2026-12-14T05:49:52.040Z] s-lk lk: 36 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 36 at 6/s, p50 4.5 p99 7.5 ms, by shard {"0":36} 
+[2026-12-14T05:49:55.261Z] s-mint: minted 60 / 60 JWTs
+[2026-12-14T05:50:06.768Z] s-se se: 36 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 36 at 6/s, p50 8.5 p99 25.5 ms, by shard {"0":36} 
+[2026-12-14T05:50:09.923Z] gsW: primed 80 of 80 sessions with a DO-path grant (1 agents) []
+[2026-12-14T05:50:21.433Z] s-gsW gsW: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 5.5 p99 9.5 ms, by shard {"0":24}, 24 grants 
+[2026-12-14T05:50:24.598Z] rW: primed 80 of 80 sessions with a DO-path grant (1 agents) []
+[2026-12-14T05:50:36.105Z] s-rW rW: 24 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 24 at 4/s, p50 4.5 p99 15.5 ms, by shard {"0":24}, 24 grants 
+[2026-12-14T05:50:43.316Z] timing pairs (40 per class): {"agent":{"hereVsUnknown":{"n":[40,40],"medians":[33,33],"diffMs":0,"z":0.16,"p":0.871,"distinguishable":false},"samplesSha256":"e724874c2cb5b59c962ef92bf0719d2f291f7eced0f3e4a820e7177d6b2cacb3"},"orchestrator":{"hereVsUnknown":{"n":[40,40],"medians":[32.604,32.648],"diffMs":-0.044,"z":-0.42,"p":0.672,"distinguishable":false},"samplesSha256":"99b20ffea881ddf8210e48ba61dc13082015f5b49d09d9b4d5481b0618a41aed"}} 
+[2026-12-14T05:50:54.823Z] ramp-0.005 gs: 14 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 14 at 2.32/s, p50 11.5 p99 112.5 ms, by shard {"0":14}, 14 grants 
+[2026-12-14T05:50:54.826Z] ramp-0.005 si: 2 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 2 at 0.23/s, p50 63.5 p99 73.5 ms, by shard {"0":2} 
+[2026-12-14T05:50:54.828Z] ramp-0.005 su: 1 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 1 at 0.02/s, p50 111.5 p99 111.5 ms, by shard {"0":1} 
+[2026-12-14T05:50:54.829Z] ramp-0.005 lk: 14 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 14 at 2.32/s, p50 11.5 p99 111.5 ms, by shard {"0":14} 
+[2026-12-14T05:50:54.830Z] ramp-0.005 r: 4 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 4 at 0.58/s, p50 9.5 p99 72.5 ms, by shard {"0":4}, 4 grants 
+[2026-12-14T05:50:56.338Z] ramp u=0.005: offered 5.8/s, ok 5.8/s (100.0 %), gs p50 11.5 ms, by shard {"0":35}, served by shard {"0":1}
+[2026-12-14T05:51:07.844Z] ramp-0.01 gs: 28 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 28 at 4.64/s, p50 11.5 p99 110.5 ms, by shard {"0":28}, 28 grants 
+[2026-12-14T05:51:07.846Z] ramp-0.01 si: 3 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 3 at 0.46/s, p50 59.5 p99 110.5 ms, by shard {"0":3} 
+[2026-12-14T05:51:07.848Z] ramp-0.01 su: 1 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 1 at 0.05/s, p50 68.5 p99 68.5 ms, by shard {"0":1} 
+[2026-12-14T05:51:07.850Z] ramp-0.01 lk: 28 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 28 at 4.64/s, p50 11.5 p99 68.5 ms, by shard {"0":28} 
+[2026-12-14T05:51:07.851Z] ramp-0.01 r: 7 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 7 at 1.16/s, p50 21.5 p99 110.5 ms, by shard {"0":7}, 7 grants 
+[2026-12-14T05:51:09.361Z] ramp u=0.01: offered 11.2/s, ok 11.2/s (100.0 %), gs p50 11.5 ms, by shard {"0":67}, served by shard {"0":1}
+[2026-12-14T05:51:20.871Z] ramp-0.02 gs: 56 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 56 at 9.28/s, p50 12.5 p99 69.5 ms, by shard {"0":56}, 56 grants 
+[2026-12-14T05:51:20.873Z] ramp-0.02 si: 6 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 6 at 0.93/s, p50 65.5 p99 112.5 ms, by shard {"0":6} 
+[2026-12-14T05:51:20.876Z] ramp-0.02 su: 1 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 1 at 0.1/s, p50 113.5 p99 113.5 ms, by shard {"0":1} 
+[2026-12-14T05:51:20.878Z] ramp-0.02 lk: 56 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 56 at 9.28/s, p50 11.5 p99 112.5 ms, by shard {"0":56} 
+[2026-12-14T05:51:20.880Z] ramp-0.02 r: 14 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 14 at 2.32/s, p50 18.5 p99 112.5 ms, by shard {"0":14}, 14 grants 
+[2026-12-14T05:51:22.390Z] ramp u=0.02: offered 22.2/s, ok 22.2/s (100.0 %), gs p50 12.5 ms, by shard {"0":133}, served by shard {"0":1}
+[2026-12-14T05:51:22.540Z] calibration cal-ramp: wall ms per unit by shard {"0":0.875}, colo by shard {"0":null}
+[2026-12-14T05:51:22.543Z] inventory before teardown (ember-bench-*): {"workers":["ember-bench-auth-r8n1","ember-bench-auth-r8n1-loadgen","ember-bench-auth-r8n1-alarm"]}
+[2026-12-14T05:51:22.564Z] teardown verified: no ember-bench-* resource remains (miniflare); outcome ok
+[2026-12-14T05:51:23.514Z] local N = 8: app and load generator on Miniflare (build bff298e535bb, 2073658 bytes)
+[2026-12-14T05:51:23.549Z] run 9829c3 at N = 8 (dry (Miniflare)), 500 users, hard stop 60000 rows
+[2026-12-14T05:51:28.950Z] smoke: {"signUp":200,"signIns":[200,200,200,429],"rateLimited":true,"token":200,"grant":true,"workerToken":200,"jwtParts":3,"sensitive":{"status":200,"ok":true,"error":null},"shards":8,"shardsAnswering":8}
+[2026-12-14T05:51:38.463Z] warm-shards se: 16 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 16 at 4/s, p50 20.5 p99 23.5 ms, by shard {"0":16} 
+[2026-12-14T05:51:40.708Z] calibration cal-smoke: wall ms per unit by shard {"0":0.8875,"1":0.8375,"2":0.8375,"3":0.85,"4":0.8375,"5":0.85,"6":0.8375,"7":0.8375}, colo by shard {"0":null,"1":null,"2":null,"3":null,"4":null,"5":null,"6":null,"7":null}
+[2026-12-14T05:51:40.761Z] seed here: 250 / 500 (slowest shard 46 ms)
+[2026-12-14T05:51:41.815Z] seeded here 0 → 500: {"cls":"here","from":0,"to":500,"imported":500,"skippedRows":0,"perShard":{"0":67,"1":64,"2":56,"3":70,"4":69,"5":63,"6":55,"7":56},"wallMs":98,"slowestBatchMs":46,"rowsWritten":8000,"rowsPerUser":16,"rowsPerShard":[1072,1024,896,1120,1104,1008,880,896],"requests":{"importAuthTables":16}}
+[2026-12-14T05:51:41.847Z] seed elsewhere: 20 / 20 (slowest shard 26 ms)
+[2026-12-14T05:51:42.854Z] seeded elsewhere 0 → 20: {"cls":"elsewhere","from":0,"to":20,"imported":20,"skippedRows":0,"perShard":{"0":4,"1":2,"3":2,"4":3,"5":2,"6":2,"7":5},"wallMs":30,"slowestBatchMs":26,"rowsWritten":547,"rowsPerUser":27.35,"rowsPerShard":[97,42,13,61,76,55,73,130],"requests":{"importAuthTables":7,"reserve":20,"deliver":7}}
+[2026-12-14T05:51:42.884Z] seed digest: {"users":500,"perHome":{"0":67,"1":64,"2":56,"3":70,"4":69,"5":63,"6":55,"7":56},"sha256":"a135b34b06ddbd54755ef63321470b296ba9866d8b1fbe1674844dc929c854f7"}
+[2026-12-14T05:51:43.298Z] seeded sample ok: 10 users over 8 shard(s)
+[2026-12-14T05:51:58.309Z] s-gs gs: 29 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 29 at 4/s, p50 10.5 p99 36.5 ms, by shard {"0":4,"1":4,"2":3,"3":4,"4":4,"5":4,"6":3,"7":3}, 29 grants 
+[2026-12-14T05:52:11.329Z] s-r r: 29 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 29 at 4/s, p50 17.5 p99 48.5 ms, by shard {"0":4,"1":4,"2":3,"3":4,"4":4,"5":4,"6":3,"7":3}, 29 grants 
+[2026-12-14T05:52:24.352Z] s-si si: 16 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 16 at 2/s, p50 87.5 p99 290.5 ms, by shard {"0":2,"1":2,"2":2,"3":2,"4":2,"5":2,"6":2,"7":2} 
+[2026-12-14T05:52:37.366Z] s-su su: 8 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 8 at 1/s, p50 305.5 p99 305.5 ms, by shard {"0":1,"1":1,"2":1,"3":1,"4":1,"5":1,"6":1,"7":1} 
+[2026-12-14T05:52:50.426Z] s-lk lk: 40 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 40 at 6/s, p50 4.5 p99 16.5 ms, by shard {"0":5,"1":5,"2":5,"3":6,"4":5,"5":5,"6":4,"7":5} 
+[2026-12-14T05:52:53.616Z] s-mint: minted 60 / 60 JWTs
+[2026-12-14T05:53:05.124Z] s-se se: 38 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 38 at 6/s, p50 8.5 p99 46.5 ms, by shard {"0":4,"1":8,"2":5,"3":3,"4":6,"5":6,"6":3,"7":3} 
+[2026-12-14T05:53:08.279Z] gsW: primed 80 of 80 sessions with a DO-path grant (8 agents) []
+[2026-12-14T05:53:19.788Z] s-gsW gsW: 28 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 28 at 4/s, p50 7.5 p99 37.5 ms, by shard {"0":6,"1":3,"2":3,"3":3,"4":3,"5":3,"6":3,"7":4}, 28 grants 
+[2026-12-14T05:53:22.988Z] rW: primed 80 of 80 sessions with a DO-path grant (8 agents) []
+[2026-12-14T05:53:34.498Z] s-rW rW: 27 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 27 at 4/s, p50 7.5 p99 35.5 ms, by shard {"0":4,"1":4,"2":4,"3":3,"4":3,"5":3,"6":3,"7":3}, 27 grants 
+[2026-12-14T05:53:45.097Z] timing pairs (40 per class): {"agent":{"elsewhereVsUnknown":{"n":[40,40],"medians":[33,33],"diffMs":0,"z":-0.09,"p":0.928,"distinguishable":false},"elsewhereVsHere":{"n":[40,40],"medians":[33,33],"diffMs":0,"z":-0.21,"p":0.834,"distinguishable":false},"hereVsUnknown":{"n":[40,40],"medians":[33,33],"diffMs":0,"z":0.08,"p":0.932,"distinguishable":false},"samplesSha256":"5cd88b9599a8f17b91ef732aa7092545d6f6fe9ee94f5dd864ba446e7f98983d"},"orchestrator":{"elsewhereVsUnknown":{"n":[40,40],"medians":[32.885,32.955],"diffMs":-0.07,"z":-1.32,"p":0.186,"distinguishable":false},"elsewhereVsHere":{"n":[40,40],"medians":[32.885,32.741],"diffMs":0.144,"z":1.59,"p":0.112,"distinguishable":false},"hereVsUnknown":{"n":[40,40],"medians":[32.741,32.955],"diffMs":-0.214,"z":-2.67,"p":0.00769,"distinguishable":true},"samplesSha256":"135495b049ee4f08545bfe7f21b625880603c0d57a19e81f6d71676f4d706f82"}} 
+[2026-12-14T05:53:56.609Z] ramp-0.043 gs: 125 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 125 at 19.95/s, p50 13.5 p99 597.5 ms, by shard {"0":17,"1":16,"2":14,"3":17,"4":17,"5":16,"6":14,"7":14}, 125 grants 
+[2026-12-14T05:53:56.612Z] ramp-0.043 si: 16 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 16 at 2/s, p50 99.5 p99 596.5 ms, by shard {"0":2,"1":2,"2":2,"3":2,"4":2,"5":2,"6":2,"7":2} 
+[2026-12-14T05:53:56.614Z] ramp-0.043 su: 8 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 8 at 0.21/s, p50 194.5 p99 596.5 ms, by shard {"0":1,"1":1,"2":1,"3":1,"4":1,"5":1,"6":1,"7":1} 
+[2026-12-14T05:53:56.617Z] ramp-0.043 lk: 125 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 125 at 19.95/s, p50 13.5 p99 597.5 ms, by shard {"0":17,"1":16,"2":14,"3":17,"4":17,"5":16,"6":14,"7":14} 
+[2026-12-14T05:53:56.618Z] ramp-0.043 r: 35 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 35 at 4.99/s, p50 20.5 p99 196.5 ms, by shard {"0":5,"1":4,"2":4,"3":5,"4":5,"5":4,"6":4,"7":4}, 35 grants 
+[2026-12-14T05:53:58.130Z] ramp u=0.043: offered 51.5/s, ok 51.5/s (100.0 %), gs p50 13.5 ms, by shard {"0":42,"1":39,"2":35,"3":42,"4":42,"5":39,"6":35,"7":35}, served by shard {"0":1,"1":1,"2":1,"3":1,"4":1,"5":1,"6":1,"7":1}
+[2026-12-14T05:54:09.642Z] ramp-0.129 gs: 364 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 364 at 59.86/s, p50 8.5 p99 610.5 ms, by shard {"0":49,"1":46,"2":41,"3":51,"4":50,"5":46,"6":40,"7":41}, 364 grants 
+[2026-12-14T05:54:09.645Z] ramp-0.129 si: 40 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 40 at 5.99/s, p50 89.5 p99 608.5 ms, by shard {"0":5,"1":5,"2":5,"3":6,"4":5,"5":5,"6":4,"7":5} 
+[2026-12-14T05:54:09.647Z] ramp-0.129 su: 8 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 8 at 0.62/s, p50 609.5 p99 609.5 ms, by shard {"0":1,"1":1,"2":1,"3":1,"4":1,"5":1,"6":1,"7":1} 
+[2026-12-14T05:54:09.650Z] ramp-0.129 lk: 364 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 364 at 59.86/s, p50 8.5 p99 608.5 ms, by shard {"0":49,"1":46,"2":41,"3":51,"4":50,"5":46,"6":40,"7":41} 
+[2026-12-14T05:54:09.652Z] ramp-0.129 r: 95 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 95 at 14.96/s, p50 37.5 p99 612.5 ms, by shard {"0":13,"1":12,"2":11,"3":13,"4":13,"5":12,"6":10,"7":11}, 95 grants 
+[2026-12-14T05:54:11.167Z] ramp u=0.129: offered 145.2/s, ok 145.2/s (100.0 %), gs p50 8.5 ms, by shard {"0":117,"1":110,"2":99,"3":122,"4":119,"5":110,"6":95,"7":99}, served by shard {"0":1,"1":1,"2":1,"3":1,"4":1,"5":1,"6":1,"7":1}
+[2026-12-14T05:54:22.683Z] ramp-0.171 gs: 478 ok / 0 failed / 1 skipped / 0 late / 0 lagged of 479 at 79.34/s, p50 8.5 p99 541.5 ms, by shard {"0":64,"1":61,"2":54,"3":66,"4":66,"5":60,"6":53,"7":54}, skipped by shard {"3":1}, 478 grants 
+[2026-12-14T05:54:22.688Z] ramp-0.171 si: 52 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 52 at 7.93/s, p50 85.5 p99 587.5 ms, by shard {"0":7,"1":7,"2":6,"3":7,"4":7,"5":6,"6":6,"7":6} 
+[2026-12-14T05:54:22.693Z] ramp-0.171 su: 8 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 8 at 0.82/s, p50 586.5 p99 587.5 ms, by shard {"0":1,"1":1,"2":1,"3":1,"4":1,"5":1,"6":1,"7":1} 
+[2026-12-14T05:54:22.697Z] ramp-0.171 lk: 476 ok / 0 failed / 3 skipped / 0 late / 0 lagged of 479 at 79.34/s, p50 7.5 p99 587.5 ms, by shard {"0":63,"1":61,"2":54,"3":66,"4":65,"5":60,"6":53,"7":54}, skipped by shard {"0":1,"3":1,"4":1} 
+[2026-12-14T05:54:22.699Z] ramp-0.171 r: 123 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 123 at 19.84/s, p50 14.5 p99 585.5 ms, by shard {"0":16,"1":16,"2":14,"3":17,"4":17,"5":15,"6":14,"7":14}, 123 grants 
+[2026-12-14T05:54:24.216Z] ramp u=0.171: offered 190.2/s, ok 189.5/s (99.7 %), gs p50 8.5 ms, by shard {"0":151,"1":146,"2":129,"3":157,"4":156,"5":142,"6":127,"7":129}, served by shard {"0":0.9934,"1":1,"2":1,"3":0.9874,"4":0.9936,"5":1,"6":1,"7":1}
+[2026-12-14T05:54:24.943Z] calibration cal-ramp: wall ms per unit by shard {"0":0.95,"1":0.85,"2":0.875,"3":0.8875,"4":0.8625,"5":0.85,"6":0.85,"7":0.8375}, colo by shard {"0":null,"1":null,"2":null,"3":null,"4":null,"5":null,"6":null,"7":null}
+[2026-12-14T05:54:24.957Z] placements recorded: {"home":{"0":67,"1":64,"2":56,"3":70,"4":69,"5":63,"6":55,"7":56},"pad":{"0":53,"1":67,"2":50,"3":65,"4":73,"5":56,"6":69,"7":67},"limiterSteps":8}
+[2026-12-14T05:54:24.957Z] inventory before teardown (ember-bench-*): {"workers":["ember-bench-auth-r8n8","ember-bench-auth-r8n8-loadgen"]}
+[2026-12-14T05:54:24.996Z] teardown verified: no ember-bench-* resource remains (miniflare); outcome ok
