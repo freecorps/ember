@@ -129,6 +129,9 @@ describe("HTTP calls and the JWT", () => {
       [503, "unavailable", "unknown"],
       [500, "internal", "unknown"],
       [503, "auth_unavailable", "rejected"],
+      // The registration gate's 503 (`buckets` layout): nothing was written. Its code is `Unavailable`, capital U: a
+      // case-insensitive match would take it for the platform's `unavailable`.
+      [503, "Unavailable", "rejected"],
       [400, "ValidationError", "rejected"],
       [401, "unauthenticated", "rejected"],
     ];
