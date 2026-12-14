@@ -459,15 +459,17 @@ What it shows:
 
 - **The CPU per operation is the same** (within 2–4 % in the ramp mix and in gs, r, si; su +17 %, lk and se −20 %,
   small operations). The code did not change between the runs, and neither did what it costs.
-- **The ceiling is not**: 277.7 against 405.1 ok/s (−31 %). One Auth DO saturated at 0.449 CPU-s/s on `cal2`'s host
-  and at 0.693 on run 1's. A Durable Object runs on one thread, so its ceiling is the CPU per operation times the
-  share of a core its host gives it; that share is what moved.
+- **The ceiling is not**: 277.7 against 405.1 ok/s (−31 %). One Auth DO stopped keeping up at 0.449 CPU-s/s of
+  billed CPU on `cal2`'s host and at 0.693 on run 1's, both well below the 1.0 a CPU-bound single-threaded object
+  would reach. This data does not establish why: a smaller share of a core on `cal2`'s host is one hypothesis;
+  waits outside billed CPU (storage, the input and output gates, the runtime's queueing, throttling) are others. What
+  it does establish is that the ceiling moved with the code and its CPU per operation unchanged.
 - **The calibration did not see it.** `cal2`'s host was among the cheapest per unit (1.271 CPU ms per unit at
   `cal-ramp`; attempt 4's eight shards: 1.265–2.147, median 1.571). The calibration measures what a unit costs, not
   the share of a core the object gets under sustained load, so it cannot flag a host like this one.
-- **At N = 8 every shard got run 1's share, not `cal2`'s**: at the verdict step each shard burned 0.681–0.733 CPU-s/s
-  (run 1's knee 0.693). Attempt 4's shortfall against run 1 is the CPU per operation on some of its hosts (matched
-  rate, per shard, against run 1: 1.20–3.96×), not their share.
+- **At N = 8 every shard reached run 1's level, not `cal2`'s**: at the verdict step each shard burned 0.681–0.733
+  CPU-s/s (run 1's N = 1 knee: 0.693). Attempt 4's shortfall against run 1 is the CPU per operation on some of its
+  hosts (matched rate, per shard, against run 1: 1.20–3.96×), not a lower CPU-s/s ceiling.
 
 What it means for the verdict, stated, not applied (D-104 fixes T1 = 405.1; D-109 keeps the bar and grants no
 host-noise allowance; changing either is the owner's):
@@ -478,8 +480,11 @@ host-noise allowance; changing either is the owner's):
 | `cal2` | 277.7 | 6.53× | 1,666.2 |
 | The two draws' mean | 341.4 | 5.31× | 2,048.4 |
 
-The analysis file computes its `verdict` block against `cal2`'s T1 (6.53×) mechanically; that block is not R8's
-verdict, which stays "does not scale (4.48×)" against run 1's T1. What the two N = 1 draws show is that T1 from one
+The analysis file computes its `verdict` block against `cal2`'s T1 mechanically, and it mixes two bases: its
+`requiredOkPerSec` (1,666.2) is 6 × `cal2`'s T1, but its verdict step (u = 2.35) is attempt 4's, sized before the run
+from run 1's T1. It reads "does not scale" with a ratio of 6.53 because the pass rule is the verdict step's served
+share, 70.4 % < 95 %, not the ratio. That block is not R8's verdict, which stays "does not scale (4.48×)" against run
+1's T1; nor would `cal2`'s T1 alone make attempt 4 pass. What the two N = 1 draws show is that T1 from one
 host moves by about a third with the code and its cost unchanged, while T8 is the sum of eight draws.
 
 Timing (`here` vs `unknown`, N = 1, so Better Auth's own wrong-password path and no A18 pad): the agent's vantage reads
