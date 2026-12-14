@@ -4,8 +4,8 @@
 // `/get-session` take the real Worker and DO paths of `ember.refresh.mode: "worker"` (b5, Q12). It changes three
 // things, and only these:
 //
-//   1. N > 1, through the one adapter (`adapter.ts` `shardSettings`): today the internal `testShards` flag, after
-//      c6d nothing (auth.config.ts carries `ember.shards`).
+//   1. N > 1, through the one adapter (`adapter.ts` `shardSettings`): nothing since c6d (#420), since auth.config.ts
+//      carries `ember.shards`; the adapter only tells the bench routes N.
 //   2. Bench routes under `/api/auth/_bench/`, behind the admin token: `seed` imports synthetic users through the
 //      Auth DO's own `importAuthTables` RPC on each user's home shard (Better Auth's adapter, the directory's
 //      reservations, the triggers: what `ember import` writes); `lookup` runs `lookupSession` by session id on the

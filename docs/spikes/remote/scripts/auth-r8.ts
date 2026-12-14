@@ -202,9 +202,11 @@ process.env.EMBER_ADMIN_TOKEN = adminToken;
 
 let account = "";
 let subdomain = "";
+/** Secrets learnt during the run (the place key `ember deploy` drew and wrote to `--place-key-out`). */
+const learnt: string[] = [];
 const redact = (s: string) => {
   let out = s;
-  for (const secret of [account, adminToken, loadgenToken, seedKey, password, secrets.placeKey!, TMP].filter(Boolean)) out = out.split(secret).join("<redacted>");
+  for (const secret of [account, adminToken, loadgenToken, seedKey, password, secrets.placeKey!, ...learnt, TMP].filter(Boolean)) out = out.split(secret).join("<redacted>");
   if (subdomain) out = out.split(subdomain).join("<subdomain>");
   return out
     .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "<jwt>")
@@ -298,7 +300,7 @@ class Run {
     if (users === SAMPLE_USERS) throw new Error("could not patch the sample users module");
     writeFileSync(join(root, "ember/users.ts"), users);
     writeFileSync(join(root, "ember/auth.config.ts"), authConfig(this.n));
-    configureBuild(WORKER_BUILD_OPTIONS as Record<string, unknown>, { shim: SHIM, n: this.n, placeKey: secrets.placeKey!, locationHint: HINT, probe: LOCAL });
+    configureBuild(WORKER_BUILD_OPTIONS as Record<string, unknown>, { shim: SHIM, n: this.n, locationHint: HINT, probe: LOCAL });
   }
 
   // ---------------------------------------------------------------- local target (the dry run)
@@ -310,6 +312,12 @@ class Run {
     const build = await buildWorker(project, { outDir: join(project.stateDir, "build", this.names.env), env: this.names.env, loaded: gen.loaded, minify: true });
     this.ev.build = { sha256: build.sha256, bytes: build.bytes, modules: 1 + (build.modules?.length ?? 0), mechanism: MECHANISM };
     const port = await freePort();
+    // `ember.shards` locally: the CLI's `miniflareOptions` binds `EMBER_AUTH_SHARDS` and the key it keeps in the project's
+    // state directory (as `ember dev` does); the run's own key is put there first, so the load generator knows it.
+    if (this.n > 1) {
+      mkdirSync(project.stateDir, { recursive: true });
+      writeFileSync(join(project.stateDir, "auth-place-key"), `${secrets.placeKey!}\n`, { mode: 0o600 });
+    }
     const app = new Miniflare(miniflareOptions(project, build, { persist: false, port, vars: { EMBER_ADMIN_TOKEN: adminToken, EMBER_LOCAL_DEV: "0" } }));
     this.starting.push(app);
     this.url = (await app.ready).href.replace(/\/$/, "");
@@ -1564,7 +1572,8 @@ async function remoteDeploy(r: Run, dryRun = false) {
     } as never),
   );
   r.ev.deploy = { ms: Date.now() - started, at: new Date(started).toISOString(), versionId: (res as any)?.versionId ?? null, dryRun, log: lines };
-  r.placeKey = placeKeyAfterDeploy({ n: r.n, drawn: secrets.placeKey!, placeKeyOut: r.names.placeKeyOut, readFile: (p) => readFileSync(p, "utf8") });
+  r.placeKey = dryRun ? undefined : placeKeyAfterDeploy({ n: r.n, placeKeyOut: r.names.placeKeyOut, readFile: (p) => readFileSync(p, "utf8") });
+  if (r.placeKey) learnt.push(r.placeKey);
   r.layout = await layoutOf(r.n, r.placeKey);
   r.url = `https://${r.names.worker}.${subdomain}.workers.dev`;
 }
@@ -1757,7 +1766,8 @@ async function remote() {
       } else {
         r.url = `https://${r.names.worker}.${subdomain}.workers.dev`;
         r.lgUrl = `https://${r.names.loadgen}.${subdomain}.workers.dev`;
-        r.placeKey = placeKeyAfterDeploy({ n: r.n, drawn: secrets.placeKey!, placeKeyOut: r.names.placeKeyOut, readFile: (p) => readFileSync(p, "utf8") });
+        r.placeKey = placeKeyAfterDeploy({ n: r.n, placeKeyOut: r.names.placeKeyOut, readFile: (p) => readFileSync(p, "utf8") });
+        if (r.placeKey) learnt.push(r.placeKey);
         r.layout = await layoutOf(r.n, r.placeKey);
       }
       await r.measure(phase === "resume");
