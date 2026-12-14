@@ -206,10 +206,11 @@ describe("RefreshPath.send opts spread order (#250 review finding 4)", () => {
     });
     // Loosely-typed routing carrying colliding `refresh` and `prev` keys.
     const dirty = { shard: 1, refresh: true, prev: "forged-prev" } as unknown as AuthRouteOptions;
-    // Non-refresh path (POST /sign-out): `refresh` must stay `false`.
+    // Non-refresh path (POST /sign-out): `refresh` must stay `false` and stray `prev` must be stripped.
     await path.send(new Request(`${ORIGIN}/api/auth/sign-out`, { method: "POST" }), {}, undefined, undefined, undefined, dirty);
-    expect(seen[0]).toMatchObject({ shard: 1, refresh: false });
-    // Refresh fallback path (GET /token with x-ember-grant): `refresh` must stay `true` and `prev` from header must win.
+    expect(seen[0]).toEqual({ shard: 1, refresh: false });
+    expect("prev" in (seen[0] ?? {})).toBe(false);
+    // Refresh fallback path WITH x-ember-grant header: `refresh` must stay `true` and `prev` from header must win.
     const dirtyFalse = { shard: 1, refresh: false, prev: "forged-prev" } as unknown as AuthRouteOptions;
     await path.send(
       new Request(`${ORIGIN}/api/auth/token`, { headers: { authorization: `Bearer ${taggedRandom(1)}`, "x-ember-grant": "real-prev" } }),
@@ -219,6 +220,17 @@ describe("RefreshPath.send opts spread order (#250 review finding 4)", () => {
       undefined,
       dirtyFalse,
     );
-    expect(seen[1]).toMatchObject({ shard: 1, refresh: true, prev: "real-prev" });
+    expect(seen[1]).toEqual({ shard: 1, refresh: true, prev: "real-prev" });
+    // Refresh fallback path WITH NO x-ember-grant header: stray `prev` on `routing` must NOT survive (Mira round 2).
+    await path.send(
+      new Request(`${ORIGIN}/api/auth/token`, { headers: { authorization: `Bearer ${taggedRandom(1)}` } }),
+      {},
+      undefined,
+      undefined,
+      undefined,
+      dirtyFalse,
+    );
+    expect(seen[2]).toEqual({ shard: 1, refresh: true });
+    expect("prev" in (seen[2] ?? {})).toBe(false);
   });
 });

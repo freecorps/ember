@@ -562,8 +562,8 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
     expect(seqReads.length).toBeGreaterThan(0);
     expect(c.shards[H]!.alarmAt).not.toBeNull();
 
-    // (b) Transitive trigger chain: table X's INSERT trigger writes table Y, whose INSERT trigger writes `_ember_auth_queue`.
-    // Fresh cluster so `queueTriggers()` reads `sqlite_master` after the chained tables/triggers exist.
+    // (b) Transitive trigger chains with varied quoting, comments, and case-insensitive table matching (round 2 item 3):
+    // X1 -> [Y] via `INSERT/**/INTO`, X2 -> `Y` via backticks + mixed case, Y -> `_ember_auth_queue`.
     const c2 = await cluster(2, {
       router: {},
       config: config(),
@@ -573,18 +573,51 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
       },
     });
     const sql0 = c2.shards[0]!.store.sql;
-    sql0.exec(`CREATE TABLE "_test_chain_y" ("id" TEXT PRIMARY KEY)`);
-    sql0.exec(`CREATE TABLE "_test_chain_x" ("id" TEXT PRIMARY KEY)`);
-    sql0.exec(`CREATE TRIGGER "_test_chain_y_i" AFTER INSERT ON "_test_chain_y" BEGIN INSERT INTO "_ember_auth_queue" ("target", "msg", "at") VALUES (1, '{"t":"userRow","u":"x","uver":1}', 0); END`);
-    sql0.exec(`CREATE TRIGGER "_test_chain_x_i" AFTER INSERT ON "_test_chain_x" BEGIN INSERT INTO "_test_chain_y" ("id") VALUES (NEW."id"); END`);
-    c2.shards[0]!.alarmAt = null;
+    sql0.exec(`CREATE TABLE "_Test_Chain_Y" ("id" TEXT PRIMARY KEY)`);
+    sql0.exec(`CREATE TABLE "_test_chain_x1" ("id" TEXT PRIMARY KEY)`);
+    sql0.exec(`CREATE TABLE "_test_chain_x2" ("id" TEXT PRIMARY KEY)`);
+    sql0.exec(`CREATE TRIGGER "_test_chain_y_i" AFTER INSERT ON "_Test_Chain_Y" BEGIN INSERT INTO "_ember_auth_queue" ("target", "msg", "at") VALUES (1, '{"t":"userRow","u":"x","uver":1}', 0); END`);
+    sql0.exec(`CREATE TRIGGER "_test_chain_x1_i" AFTER INSERT ON "_test_chain_x1" BEGIN INSERT/**/INTO [_test_chain_y] ("id") VALUES (NEW."id"); END`);
+    sql0.exec("CREATE TRIGGER \"_test_chain_x2_i\" AFTER INSERT ON \"_test_chain_x2\" BEGIN INSERT INTO `_test_chain_y` (\"id\") VALUES (NEW.\"id\"); END");
+    for (const [tbl, id] of [
+      ["_test_chain_x1", "r1"],
+      ["_test_chain_x2", "r2"],
+    ] as const) {
+      c2.shards[0]!.alarmAt = null;
+      seqReads.length = 0;
+      const stmt = `INSERT INTO "${tbl}" ("id") VALUES (?)`;
+      await c2.shards[0]!.dir.inRequest([], async () => {
+        c2.shards[0]!.dir.own(() => sql0.exec(stmt, id), stmt);
+      });
+      expect(seqReads.length, tbl).toBeGreaterThan(0);
+      expect(c2.shards[0]!.alarmAt, tbl).not.toBeNull();
+    }
+
+    // (c) Fail-safe on unparseable write keyword in trigger body (e.g. unexpected syntax): marks table as reaching queue.
+    const c3 = await cluster(2, {
+      router: {},
+      config: config(),
+      mutateSql: (q) => {
+        if (q.includes("sqlite_sequence")) seqReads.push(q);
+        return q;
+      },
+    });
+    const sql3 = c3.shards[0]!.store.sql;
+    sql3.exec(`CREATE TABLE "_test_failsafe" ("id" TEXT PRIMARY KEY)`);
+    // A trigger whose body contains an unextractable `INSERT` syntax (mocked via `sqlite_master` query rewrite).
+    const origExec = sql3.exec.bind(sql3);
+    sql3.exec = (q, ...p) => {
+      if (q.includes("sqlite_master") && q.includes("trigger")) {
+        return { toArray: () => [{ tbl_name: "_Test_Failsafe", sql: `CREATE TRIGGER t AFTER INSERT ON "_Test_Failsafe" BEGIN INSERT INTO (weird); END` }] };
+      }
+      return origExec(q, ...p);
+    };
     seqReads.length = 0;
-    const insertX = `INSERT INTO "_test_chain_x" ("id") VALUES (?)`;
-    await c2.shards[0]!.dir.inRequest([], async () => {
-      c2.shards[0]!.dir.own(() => sql0.exec(insertX, "row1"), insertX);
+    const stmtFs = `INSERT INTO "_test_failsafe" ("id") VALUES (?)`;
+    await c3.shards[0]!.dir.inRequest([], async () => {
+      c3.shards[0]!.dir.own(() => origExec(stmtFs, "fs1"), stmtFs);
     });
     expect(seqReads.length).toBeGreaterThan(0);
-    expect(c2.shards[0]!.alarmAt).not.toBeNull();
   });
 });
 

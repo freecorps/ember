@@ -308,8 +308,17 @@ export class RefreshPath {
     // Auth shards (#217 c4b, D-84): every DO answer is read by `via`'s path, the caller's session's shard (the token the
     // DO reads, never the routing credential), whose grant key names its colo grant: a remote write's reset comes from
     // that shard (§7.2), and a request a bad bearer routed elsewhere still resets its session's own entry (review A m1).
+    const pickRouting = (): Partial<AuthRouteOptions> =>
+      routing
+        ? {
+            shard: routing.shard,
+            ...(routing.routeKey !== undefined ? { routeKey: routing.routeKey } : {}),
+            ...(routing.activeOrg !== undefined ? { activeOrg: routing.activeOrg } : {}),
+            ...(routing.bodyFields !== undefined ? { bodyFields: routing.bodyFields } : {}),
+          }
+        : {};
     if (never || request.method !== "GET" || (route !== "/token" && !gs)) {
-      const r = await this.#o.stub(env).handle(request, plan, routing ? { ...routing, refresh: false } : { refresh: false });
+      const r = await this.#o.stub(env).handle(request, plan, routing ? { ...pickRouting(), refresh: false } : { refresh: false });
       return (via ? await via(request, env) : this).answer(r, request, env);
     }
     let fb: Fallback;
@@ -329,7 +338,7 @@ export class RefreshPath {
     if (gs) this.stats.getSessionFallbacks[fb.reason]++;
     else this.stats.refreshFallbacks[fb.reason as RefreshFallbackReason]++;
     const prev = request.headers.get(GRANT_HEADER);
-    const opts = { ...(routing ?? {}), refresh: true, ...(prev && prev !== "none" && prev.length <= 8192 ? { prev } : {}) };
+    const opts = { ...pickRouting(), refresh: true, ...(prev && prev !== "none" && prev.length <= 8192 ? { prev } : {}) };
     return this.#admit(fb.sid, async () => {
       const r = await this.#o.stub(env).handle(request, plan, opts);
       return (via ? await via(request, env, carried.kind ? carried.token : undefined) : this).answer(r, request, env, carried);

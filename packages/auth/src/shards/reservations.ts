@@ -207,25 +207,53 @@ export function createDirectory(h: DirectoryHost) {
     if (triggerTables) return triggerTables;
     const insert = new Set<string>();
     const update = new Set<string>();
-    const reaches = new Set<string>([QUEUE_TABLE]);
-    const unquote = (quoted: string | undefined, bare: string | undefined) => (quoted !== undefined ? quoted.replaceAll('""', '"') : (bare ?? ""));
-    const writeRe = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(?:"((?:[^"]|"")+)"|([A-Za-z_]\w*))/gi;
+    const queueLower = QUEUE_TABLE.toLowerCase();
+    const reaches = new Set<string>([queueLower]);
+    // Strip SQL comments and single-quoted string literals before scanning write keywords so `INSERT/**/INTO` parses
+    // cleanly and string literals do not produce false write keywords.
+    const stripSql = (s: string) => s.replace(/\/\*[\s\S]*?\*\/|--[^\n]*|'(?:''|[^'])*'/g, " ");
+    // Extract a target table name with optional schema qualifier (`main."t"`, `[t]`, `` `t` ``, `"t"`, `t`).
+    const identPart = `(?:"((?:[^"]|"")+)"|\\[([^\\]]+)\\]|\`((?:[^\`]|\`\`)+)\`|([A-Za-z_]\\w*))`;
+    const schemaPrefix = `(?:(?:${identPart})\\s*\\.\\s*)?`;
+    const targetAfterRe = new RegExp(`^\\s*${schemaPrefix}${identPart}`);
+    const extractTarget = (rest: string): string | null => {
+      const m = targetAfterRe.exec(rest);
+      if (!m) return null;
+      // Groups 1..4 are optional schema; groups 5..8 are the table identifier.
+      const raw = m[5] !== undefined ? m[5].replaceAll('""', '"') : m[6] !== undefined ? m[6] : m[7] !== undefined ? m[7].replaceAll("``", "`") : m[8];
+      return raw ? raw.toLowerCase() : null;
+    };
+    const writeHeadRe = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\b/gi;
+    const anyWriteKwRe = /\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/gi;
     const parsed: Array<{ tbl: string; ins: boolean; upd: boolean; targets: Set<string> }> = [];
     const rows = sql.exec(`SELECT "tbl_name", "sql" FROM sqlite_master WHERE "type" = 'trigger'`).toArray();
     for (const r of rows) {
-      const tbl = String(r.tbl_name);
+      const tbl = String(r.tbl_name).toLowerCase();
       const raw = String(r.sql ?? "");
-      const begin = raw.search(/\bBEGIN\b/i);
-      const head = begin >= 0 ? raw.slice(0, begin) : raw;
-      const body = begin >= 0 ? raw.slice(begin) : raw;
+      const clean = stripSql(raw);
+      const begin = clean.search(/\bBEGIN\b/i);
+      const head = begin >= 0 ? clean.slice(0, begin) : clean;
+      const body = begin >= 0 ? clean.slice(begin) : clean;
       const isIns = /\bINSERT\b/i.test(head);
       const isUpd = /\bUPDATE\b/i.test(head);
       const isDel = /\bDELETE\b/i.test(head);
       const targets = new Set<string>();
-      if (body.includes(QUEUE_TABLE)) targets.add(QUEUE_TABLE);
-      for (const m of body.matchAll(writeRe)) {
-        const target = unquote(m[1], m[2]);
-        if (target) targets.add(target);
+      if (raw.toLowerCase().includes(queueLower)) targets.add(queueLower);
+      // Remove `OR REPLACE` and `ON CONFLICT ... DO UPDATE` clauses (modifiers of an INSERT, not standalone targets),
+      // then fail safe if any remaining write keyword cannot have its target table extracted.
+      const bodyScan = body.replace(/\bOR\s+REPLACE\b|\bDO\s+UPDATE\b/gi, " ");
+      let kw: RegExpExecArray | null;
+      anyWriteKwRe.lastIndex = 0;
+      while ((kw = anyWriteKwRe.exec(bodyScan)) !== null) {
+        writeHeadRe.lastIndex = kw.index;
+        const headMatch = writeHeadRe.exec(bodyScan);
+        const target = headMatch && headMatch.index === kw.index ? extractTarget(bodyScan.slice(writeHeadRe.lastIndex)) : null;
+        if (target === null) {
+          targets.add(queueLower);
+          break;
+        }
+        targets.add(target);
+        anyWriteKwRe.lastIndex = writeHeadRe.lastIndex;
       }
       parsed.push({ tbl, ins: isIns || (!isUpd && !isDel), upd: isUpd || (!isIns && !isDel), targets });
     }
@@ -406,10 +434,10 @@ export function createDirectory(h: DirectoryHost) {
     if (stmt !== undefined && !/\b(?:ON\s+CONFLICT|OR\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK))\b/i.test(stmt)) {
       const ins = /^\s*INSERT\s+INTO\s+"((?:[^"]|"")+)"/i.exec(stmt);
       if (ins) {
-        if (!queueTriggers().insert.has(ins[1]!.replaceAll('""', '"'))) return fn();
+        if (!queueTriggers().insert.has(ins[1]!.replaceAll('""', '"').toLowerCase())) return fn();
       } else {
         const upd = /^\s*UPDATE\s+"((?:[^"]|"")+)"/i.exec(stmt);
-        if (upd && !queueTriggers().update.has(upd[1]!.replaceAll('""', '"'))) return fn();
+        if (upd && !queueTriggers().update.has(upd[1]!.replaceAll('""', '"').toLowerCase())) return fn();
       }
     }
     const before = queueSeq();

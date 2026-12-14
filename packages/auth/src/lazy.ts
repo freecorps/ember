@@ -285,6 +285,7 @@ export function emberAuthLazy(
   ): Promise<Response> => {
     const s = active;
     if (s?.refresh) {
+      // Unreachable today (`routeHost` intercepts N > 1 before `send` runs); kept as defense in depth so `opts` is never dropped.
       if (layout) return (await shardedOf(s, layout.n)).send(request, shard, env, ctx, plan, opts);
       return (await pathOf(s)).send(request, env, ctx, plan, undefined, opts);
     }
