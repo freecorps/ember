@@ -371,7 +371,9 @@ export async function cluster(
     inRequest: async (i, wanted, fn) => {
       const s = live(i);
       try {
-        return await s.dir.inRequest(wanted, () => fn(s));
+        const out = await s.dir.inRequest(wanted, () => fn(s));
+        live(i);
+        return out;
       } finally {
         step();
       }

@@ -21,8 +21,6 @@ import { applySsoSet, createSsoIndex, SSO_SET, type SsoIndexSeed } from "./sso-d
 
 /** D-c14, §15 row 7: HTTP 503 with `Retry-After: 1`. */
 export const AUTH_BUSY = "AUTH_BUSY";
-/** Where an AUTH_BUSY is recorded as it is built (#407): the router's, around each request it runs; none elsewhere. */
-export const busySink = new AsyncLocalStorage<(e: APIError) => void>();
 /**
  * Combined per-request AsyncLocalStorage frame for the router (#250): holds the active router's `RequestState`
  * alongside its `onBusy` sink so `inRequest` enters one ALS scope instead of two, while preserving nested cross-shard
@@ -35,10 +33,10 @@ export interface RequestFrame<S = unknown> {
   prev?: RequestFrame | undefined;
 }
 export const requestFrame = new AsyncLocalStorage<RequestFrame>();
-/** AUTH_BUSY, recorded in the request it is built in (`busySink` / `requestFrame`), so a library that swallows it still fails the request. */
+/** AUTH_BUSY, recorded in the request it is built in (`requestFrame`), so a library that swallows it still fails the request. */
 export const authBusy = (message: string): APIError => {
   const e = new APIError("SERVICE_UNAVAILABLE", { code: AUTH_BUSY, message }, { "Retry-After": "1" });
-  (busySink.getStore() ?? requestFrame.getStore()?.onBusy)?.(e);
+  requestFrame.getStore()?.onBusy?.(e);
   return e;
 };
 
@@ -199,26 +197,64 @@ export function createDirectory(h: DirectoryHost) {
     return cols;
   };
   /**
-   * Physical tables whose SQLite triggers reference `QUEUE_TABLE`, read once from `sqlite_master` after boot (#250).
-   * Writes to tables with no matching trigger cannot fire a commit trigger that inserts into `QUEUE_TABLE`; `DELETE`
-   * statements are always tracked in case of `ON DELETE CASCADE`.
+   * Physical tables whose SQLite triggers directly or transitively write `QUEUE_TABLE`, computed once from
+   * `sqlite_master` after boot (#250). Plain `INSERT`/`UPDATE` statements (no `ON CONFLICT` or `OR <conflict>`) on
+   * tables with no matching trigger cannot fire a commit trigger that inserts into `QUEUE_TABLE`; `DELETE` statements
+   * are always tracked in case of `ON DELETE CASCADE`.
    */
   let triggerTables: { insert: Set<string>; update: Set<string> } | null = null;
   function queueTriggers(): { insert: Set<string>; update: Set<string> } {
     if (triggerTables) return triggerTables;
     const insert = new Set<string>();
     const update = new Set<string>();
-    const rows = sql.exec(`SELECT "tbl_name", "sql" FROM sqlite_master WHERE "type" = 'trigger' AND instr("sql", ?) > 0`, QUEUE_TABLE).toArray();
+    const reaches = new Set<string>([QUEUE_TABLE]);
+    const unquote = (quoted: string | undefined, bare: string | undefined) => (quoted !== undefined ? quoted.replaceAll('""', '"') : (bare ?? ""));
+    const writeRe = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(?:"((?:[^"]|"")+)"|([A-Za-z_]\w*))/gi;
+    const parsed: Array<{ tbl: string; ins: boolean; upd: boolean; targets: Set<string> }> = [];
+    const rows = sql.exec(`SELECT "tbl_name", "sql" FROM sqlite_master WHERE "type" = 'trigger'`).toArray();
     for (const r of rows) {
       const tbl = String(r.tbl_name);
-      const body = String(r.sql ?? "");
-      const begin = body.search(/\bBEGIN\b/i);
-      const head = begin >= 0 ? body.slice(0, begin) : body;
+      const raw = String(r.sql ?? "");
+      const begin = raw.search(/\bBEGIN\b/i);
+      const head = begin >= 0 ? raw.slice(0, begin) : raw;
+      const body = begin >= 0 ? raw.slice(begin) : raw;
       const isIns = /\bINSERT\b/i.test(head);
       const isUpd = /\bUPDATE\b/i.test(head);
       const isDel = /\bDELETE\b/i.test(head);
-      if (isIns || (!isUpd && !isDel)) insert.add(tbl);
-      if (isUpd || (!isIns && !isDel)) update.add(tbl);
+      const targets = new Set<string>();
+      if (body.includes(QUEUE_TABLE)) targets.add(QUEUE_TABLE);
+      for (const m of body.matchAll(writeRe)) {
+        const target = unquote(m[1], m[2]);
+        if (target) targets.add(target);
+      }
+      parsed.push({ tbl, ins: isIns || (!isUpd && !isDel), upd: isUpd || (!isIns && !isDel), targets });
+    }
+    // Transitive closure: if a trigger on X writes table Y and any trigger on Y can reach `QUEUE_TABLE`, X can too.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const t of parsed) {
+        let hits = false;
+        for (const target of t.targets) {
+          if (reaches.has(target)) {
+            hits = true;
+            break;
+          }
+        }
+        if (!hits) continue;
+        if (!reaches.has(t.tbl)) {
+          reaches.add(t.tbl);
+          changed = true;
+        }
+        if (t.ins && !insert.has(t.tbl)) {
+          insert.add(t.tbl);
+          changed = true;
+        }
+        if (t.upd && !update.has(t.tbl)) {
+          update.add(t.tbl);
+          changed = true;
+        }
+      }
     }
     return (triggerTables = { insert, update });
   }
@@ -367,7 +403,7 @@ export function createDirectory(h: DirectoryHost) {
         throw e;
       }
     }
-    if (stmt !== undefined) {
+    if (stmt !== undefined && !/\b(?:ON\s+CONFLICT|OR\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK))\b/i.test(stmt)) {
       const ins = /^\s*INSERT\s+INTO\s+"((?:[^"]|"")+)"/i.exec(stmt);
       if (ins) {
         if (!queueTriggers().insert.has(ins[1]!.replaceAll('""', '"'))) return fn();

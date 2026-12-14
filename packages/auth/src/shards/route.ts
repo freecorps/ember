@@ -19,6 +19,7 @@ import {
   shardOf,
   shardOfBucket,
   withoutRoutingHeaders,
+  withRoutedShard,
   type AuthProbeKind,
   type AuthRoute,
   type AuthRouteBodyFields,
@@ -277,7 +278,9 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
     }
   }
   const done = (shard: number, extra: Partial<Routed> = {}, dirKey?: string): Routed => ({
-    request,
+    // Transitional (#250): still set `x-ember-auth-*` headers beside `opts` for one release so a new Worker works
+    // against an older Auth DO during `ember deploy --gradual`; remove once every DO reads `AuthHandleOptions`.
+    request: withRoutedShard(request, shard, rule.redirect ? dirKey : undefined, extra.activeOrg),
     shard,
     route: rule as AuthRoute,
     ...(body ? { body: body.text } : {}),
@@ -414,7 +417,8 @@ export async function sendRouted(
     void res.body?.cancel().catch(() => {});
     const again = fresh();
     // The re-send carries no active-org check (#217 c5b3): the shard it reaches serves, never redirects again.
-    res = await send(again, k, routingOf(k));
+    // Transitional (#250): mirror `opts` on headers for older Auth DOs during `ember deploy --gradual`; remove next release.
+    res = await send(withRoutedShard(again, k, r.routeKey), k, routingOf(k));
     if (res.headers.has(ROUTE_REDIRECT_HEADER)) return loop(shard, res.headers.get(ROUTE_REDIRECT_HEADER)!);
     // The redirect named the active organization's shard: the cookie names it from now on, unless the answer says.
     if (r.activeOrg && !res.headers.has(ORG_SHARD_HEADER)) res = withHeader(res, ORG_SHARD_HEADER, String(k));

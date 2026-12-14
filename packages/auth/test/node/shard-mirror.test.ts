@@ -533,6 +533,59 @@ describe("what the mirror holds and answers (Review A M1, m4; Mira r4900593870, 
     const list = (await ok(get(c, H, "/organization/list", u))) as Array<{ id: string }>;
     expect(list.map((x) => x.id)).toEqual([A.id]);
   });
+
+  it("queueTriggers safety (#250 review finding 6): ON CONFLICT upsert and transitive trigger chains still read sqlite_sequence and arm", async () => {
+    const seqReads: string[] = [];
+    const c = await cluster(2, {
+      router: {},
+      config: config(),
+      mutateSql: (q) => {
+        if (q.includes("sqlite_sequence")) seqReads.push(q);
+        return q;
+      },
+    });
+    const [O, H] = [0, 1];
+    const owner = await signUp(c, O, "qt-owner");
+    const u = await signUp(c, H, "qt-u");
+    const A = (await ok(post(c, O, "/organization/create", { name: "qt-org", slug: "qt-org" }, owner))) as { id: string };
+    await c.call(O, "addMember", { body: { userId: u.id, organizationId: A.id, role: "member" } });
+    await c.alarms({ all: true });
+
+    // (a) `user` has an UPDATE trigger that enqueues `userRow`, but its INSERT trigger does not. An `INSERT ... ON CONFLICT DO UPDATE`
+    // fires the UPDATE trigger, so `own()` must not take the plain-INSERT shortcut: it reads `sqlite_sequence` and arms H's alarm.
+    c.shards[H]!.alarmAt = null;
+    seqReads.length = 0;
+    const upsertSql = `INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (?, 'upserted', ?, 0, 0, 0) ON CONFLICT ("id") DO UPDATE SET "name" = excluded."name"`;
+    await c.shards[H]!.dir.inRequest([], async () => {
+      c.shards[H]!.dir.own(() => c.shards[H]!.store.sql.exec(upsertSql, u.id, "qt-u@example.com"), upsertSql);
+    });
+    expect(seqReads.length).toBeGreaterThan(0);
+    expect(c.shards[H]!.alarmAt).not.toBeNull();
+
+    // (b) Transitive trigger chain: table X's INSERT trigger writes table Y, whose INSERT trigger writes `_ember_auth_queue`.
+    // Fresh cluster so `queueTriggers()` reads `sqlite_master` after the chained tables/triggers exist.
+    const c2 = await cluster(2, {
+      router: {},
+      config: config(),
+      mutateSql: (q) => {
+        if (q.includes("sqlite_sequence")) seqReads.push(q);
+        return q;
+      },
+    });
+    const sql0 = c2.shards[0]!.store.sql;
+    sql0.exec(`CREATE TABLE "_test_chain_y" ("id" TEXT PRIMARY KEY)`);
+    sql0.exec(`CREATE TABLE "_test_chain_x" ("id" TEXT PRIMARY KEY)`);
+    sql0.exec(`CREATE TRIGGER "_test_chain_y_i" AFTER INSERT ON "_test_chain_y" BEGIN INSERT INTO "_ember_auth_queue" ("target", "msg", "at") VALUES (1, '{"t":"userRow","u":"x","uver":1}', 0); END`);
+    sql0.exec(`CREATE TRIGGER "_test_chain_x_i" AFTER INSERT ON "_test_chain_x" BEGIN INSERT INTO "_test_chain_y" ("id") VALUES (NEW."id"); END`);
+    c2.shards[0]!.alarmAt = null;
+    seqReads.length = 0;
+    const insertX = `INSERT INTO "_test_chain_x" ("id") VALUES (?)`;
+    await c2.shards[0]!.dir.inRequest([], async () => {
+      c2.shards[0]!.dir.own(() => sql0.exec(insertX, "row1"), insertX);
+    });
+    expect(seqReads.length).toBeGreaterThan(0);
+    expect(c2.shards[0]!.alarmAt).not.toBeNull();
+  });
 });
 
 describe("the flush is a request's own, drains its rows, and a write naming no home is refused (Mira r4900593836, r4900593850, r4900593857; Review A m1, m2)", () => {

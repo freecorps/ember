@@ -157,10 +157,12 @@ describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", (
         const earlier = rule.by.slice(0, rule.by.indexOf(by));
         if (earlier.some((e) => (e === "sso" && params(route).includes("providerId")) || (e === "probe" && params(route).includes("token")))) continue;
         expect(w.handled(), `${route} by ${by}`).toEqual([k.shard]);
-        // The shard is passed via `AuthHandleOptions` for its self-check (§2.1, #250), never as a request header.
+        // The shard is passed via `AuthHandleOptions` AND mirrored on transitional headers for older DOs (§2.1, #250).
         const last = w.calls.at(-1)!;
         expect(last.opts?.shard).toBe(k.shard);
-        expect(last.request!.headers.get(ROUTED_SHARD_HEADER)).toBeNull();
+        expect(last.request!.headers.get(ROUTED_SHARD_HEADER)).toBe(String(k.shard));
+        expect(last.request!.headers.get(ROUTE_KEY_HEADER)).toBe(last.opts?.routeKey ?? null);
+        expect(last.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(last.opts?.activeOrg === true);
       }
     }
     expect(rows).toBeGreaterThan(140);
@@ -183,7 +185,7 @@ describe("the walk: every route of AUTH_ROUTES, each route key alone (§3.1)", (
     const sent = w.calls[0]!;
     expect(sent.opts?.shard).toBe(0);
     expect(sent.opts?.routeKey).toBeUndefined();
-    expect(sent.request!.headers.get(ROUTED_SHARD_HEADER)).toBeNull();
+    expect(sent.request!.headers.get(ROUTED_SHARD_HEADER)).toBe("0");
     expect(sent.request!.headers.get(ROUTE_KEY_HEADER)).toBeNull();
   });
 
@@ -273,8 +275,8 @@ describe("one redirect (§3)", () => {
     expect(await again.request!.json()).toEqual({ email: "a@b.test", password: "pw" });
     expect(again.opts?.shard).toBe(home);
     expect(again.opts?.routeKey).toBe("email:a%40b.test");
-    expect(again.request!.headers.get(ROUTED_SHARD_HEADER)).toBeNull();
-    expect(again.request!.headers.get(ROUTE_KEY_HEADER)).toBeNull();
+    expect(again.request!.headers.get(ROUTED_SHARD_HEADER)).toBe(String(home));
+    expect(again.request!.headers.get(ROUTE_KEY_HEADER)).toBe("email:a%40b.test");
   });
 
   it("a second redirect is never followed: 500 AuthRouteLoop", async () => {
@@ -698,7 +700,7 @@ describe("review A and Mira's third round on #381", () => {
       const w = world();
       await routedFetch(w.host, request, route, {}, null);
       const call = w.calls.find((c) => c.method === "handle")!;
-      expect(call.request!.headers.get(ROUTE_KEY_HEADER)).toBeNull();
+      expect(call.request!.headers.get(ROUTE_KEY_HEADER)).toBe(call.opts?.routeKey ?? null);
       return { handled: w.handled(), key: call.opts?.routeKey ?? null };
     };
     const [a, b] = ["a@query.test", "b@body.test"];
@@ -807,7 +809,8 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     expect(w.handled()).toEqual([2, 1]);
     // Seeded (the re-send keeps the check, so it may redirect again): the second call carries it, caught here.
     expect(w.calls.map((c) => c.opts?.activeOrg === true)).toEqual([true, false]);
-    expect(w.calls.map((c) => c.request?.headers.has(ACTIVE_ORG_HEADER))).toEqual([false, false]);
+    expect(w.calls.map((c) => c.request?.headers.has(ACTIVE_ORG_HEADER))).toEqual([true, false]);
+    expect(w.calls.map((c) => c.request?.headers.get(ROUTED_SHARD_HEADER))).toEqual(["2", "1"]);
     expect(res.headers.has(ORG_SHARD_HEADER)).toBe(false);
     const cookie = orgCookie(res)!;
     expect(cookie).toMatch(/^acme\.auth_org=1\./);
@@ -816,8 +819,20 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     const res2 = await routedFetch(again.host, req(cookie), ACTIVE, {}, null);
     expect(again.handled()).toEqual([1]);
     expect(again.calls[0]!.opts?.activeOrg).toBe(true);
-    expect(again.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
+    expect(again.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(true);
+    expect(again.calls[0]!.request!.headers.get(ROUTED_SHARD_HEADER)).toBe("1");
     expect(orgCookie(res2)).toBeUndefined();
+    // Header-only (older DO) reading of the same new-Worker requests produces identical redirect and cookie behavior.
+    const oldDo = world({
+      answer: (k, r) =>
+        k === 2 && r.headers.has(ACTIVE_ORG_HEADER)
+          ? new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: "1" } })
+          : new Response("{}", r.headers.has(ACTIVE_ORG_HEADER) ? { headers: { [ORG_SHARD_HEADER]: String(k) } } : {}),
+    });
+    const resOld = await routedFetch(oldDo.host, req(), ACTIVE, {}, null);
+    expect(resOld.status).toBe(200);
+    expect(oldDo.handled()).toEqual([2, 1]);
+    expect(orgCookie(resOld)).toMatch(/^acme\.auth_org=1\./);
   });
 
   it("a forged MAC (its first character changed, #391), or no session beside it: the cookie is ignored, the session decides", async () => {
@@ -838,6 +853,7 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     expect(w2.handled()).toEqual([0]);
     expect(w2.calls[0]!.opts?.activeOrg).toBeUndefined();
     expect(w2.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
+    expect(w2.calls[0]!.request!.headers.get(ROUTED_SHARD_HEADER)).toBe("0");
   });
 
   it("an id or slug the request names wins over the cookie and carries no check; a client's own check header is dropped", async () => {
@@ -868,13 +884,26 @@ describe("the auth_org cookie (#217 c5b3, §3.1 step 4.3): it only picks the sha
     // Seeded (the cookie taken beside any session): shard 3 would be asked, caught here.
     expect(w.handled()).toEqual([0]);
     expect(w.calls[0]!.opts?.activeOrg).toBe(true);
-    expect(w.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
+    expect(w.calls[0]!.request!.headers.has(ACTIVE_ORG_HEADER)).toBe(true);
+    expect(w.calls[0]!.request!.headers.get(ROUTED_SHARD_HEADER)).toBe("0");
   });
 
-  it("sign-up passes pre-parsed bodyFields via AuthHandleOptions; non-pre-reserve routes omit it (#250)", async () => {
+  it("sign-up passes pre-parsed bodyFields via AuthHandleOptions; non-JSON or non-object bodies yield {} and non-pre-reserve routes omit it (#250)", async () => {
     const w = world();
     await routedFetch(w.host, new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "New@Example.test", username: "newuser", password: "pw", name: "N" }) }), "/sign-up/email", {}, null);
     expect(w.calls[0]!.opts?.bodyFields).toEqual({ email: "New@Example.test", username: "newuser" });
+    // Non-JSON content type (form-urlencoded) and non-object JSON bodies produce `{}` (no pre-reserved keys, matching DO `#bodyKeys`).
+    for (const [headers, body] of [
+      [{ "content-type": "application/x-www-form-urlencoded" }, "email=form%40example.test&password=pw"],
+      [{ "content-type": "application/json" }, JSON.stringify(["not", "an", "object"])],
+      [{ "content-type": "application/json" }, JSON.stringify("just-a-string")],
+      [{ "content-type": "application/json" }, "null"],
+      [{ "content-type": "application/json" }, "{broken json"],
+    ] as const) {
+      const wn = world();
+      await routedFetch(wn.host, new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers, body }), "/sign-up/email", {}, null);
+      expect(wn.calls[0]!.opts?.bodyFields, body).toEqual({});
+    }
     const w2 = world();
     await routedFetch(w2.host, new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "New@Example.test", password: "pw" }) }), "/sign-in/email", {}, null);
     expect(w2.calls[0]!.opts?.bodyFields).toBeUndefined();

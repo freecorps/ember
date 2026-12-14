@@ -274,6 +274,23 @@ describe("a client's routing headers (gotcha 23, §3)", () => {
       { shard: 0, routeKey: `email:${encodeURIComponent(u.email)}` },
     );
     expect([viaOpts.status, viaOpts.headers.get("x-ember-auth-route")]).toEqual([307, "3"]);
+    // Review finding 2: when a new Worker passes `opts.shard`, stray `x-ember-auth-route-key` headers are ignored (and stripped).
+    const strayValid = await raw(0).handle(
+      new Request(`${ORIGIN}/api/auth/ok`, {
+        headers: { "x-ember-auth-route-key": `email:${encodeURIComponent(u.email)}` },
+      }),
+      undefined,
+      { shard: 0 },
+    );
+    expect([strayValid.status, strayValid.headers.get("x-ember-auth-route")]).toEqual([200, null]);
+    const strayBad = await raw(0).handle(
+      new Request(`${ORIGIN}/api/auth/ok`, {
+        headers: { "x-ember-auth-route-key": "secret:forged" },
+      }),
+      undefined,
+      { shard: 0 },
+    );
+    expect(strayBad.status).toBe(200);
   });
 
   it("on a redirect rule, the Worker's own key decides, and the one re-send never shows the client a redirect (review A-1 on #381)", async () => {

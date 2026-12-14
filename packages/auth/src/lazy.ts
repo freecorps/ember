@@ -42,7 +42,7 @@ import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRu
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./shards/app-sync.ts";
-import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, type AuthRouteOptions, type PlaceKey } from "./routing.ts";
+import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type AuthRouteOptions, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { placeKeyIn, testShardsOf, withShardsOption } from "./shards/flag.ts";
 import { tierStatus, tierUsers } from "./shards/admin.ts";
@@ -163,11 +163,13 @@ export function emberAuthLazy(
         stats: { padFailures: 0 },
       }
     : null;
-  /** The shard of a `<basePath>/*` request (§3), passed via `AuthHandleOptions` for the shard's self-check; 0 without shards. */
+  /** The shard of a `<basePath>/*` request (§3), passed via `AuthHandleOptions` (and transitional headers for one release) for the shard's self-check; 0 without shards. */
   const routed = (request: Request, route: string): { request: Request; shard: number; opts?: AuthRouteOptions } => {
     if (!layout) return { request, shard: 0 };
     const shard = routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader });
-    return { request, shard, opts: { shard } };
+    // Transitional (#250): keep `withRoutedShard` headers beside `opts` for one release so a new Worker works against
+    // an older Auth DO during `ember deploy --gradual`; remove once every DO reads `AuthHandleOptions`.
+    return { request: withRoutedShard(request, shard), shard, opts: { shard } };
   };
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */
@@ -273,10 +275,20 @@ export function emberAuthLazy(
     return async (req: Request, k: number, plan: Parameters<AuthRpc["handle"]>[1], routing: AuthRouteOptions) => (await shardedOf(s, layout.n)).send(req, k, env, ctx, plan, routing);
   };
   /** The DO path for a request past the gate and the password plan: the refresh path in `worker` mode. */
-  const send = async (request: Request, env: AuthEnv, ctx: WaitUntil | undefined, plan?: Parameters<AuthRpc["handle"]>[1], shard = 0): Promise<Response> => {
+  const send = async (
+    request: Request,
+    env: AuthEnv,
+    ctx: WaitUntil | undefined,
+    plan?: Parameters<AuthRpc["handle"]>[1],
+    shard = 0,
+    opts?: AuthRouteOptions,
+  ): Promise<Response> => {
     const s = active;
-    if (s?.refresh) return (await pathOf(s)).send(request, env, ctx, plan);
-    return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(request, plan)));
+    if (s?.refresh) {
+      if (layout) return (await shardedOf(s, layout.n)).send(request, shard, env, ctx, plan, opts);
+      return (await pathOf(s)).send(request, env, ctx, plan, undefined, opts);
+    }
+    return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(request, plan, opts)));
   };
 
   const getVerifier = async (): Promise<Verifier> => {
@@ -447,7 +459,7 @@ export function emberAuthLazy(
       if (routeHost && !settings.turnstile && !passwordWork) return routedFetch(routeHost, request, route, env, null, deliverOf(env, ctx));
       if (!settings.turnstile && !passwordWork) {
         const r = routed(request, route);
-        return send(r.request, env, ctx, undefined, r.shard);
+        return send(r.request, env, ctx, undefined, r.shard, r.opts);
       }
       // Settings from an older CLI: the Worker's own work needs the config.
       const light = active.worker;
@@ -460,7 +472,7 @@ export function emberAuthLazy(
       if (routeHost && !passwordWork) return routedFetch(routeHost, request, route, env, null, deliverOf(env, ctx));
       if (!passwordWork) {
         const r = routed(request, route);
-        return send(r.request, env, ctx, undefined, r.shard);
+        return send(r.request, env, ctx, undefined, r.shard, r.opts);
       }
       // The config's own password hooks: hashed with them (the token, if any, is spent: no second gate).
       if (light.hasher !== "default") return (await loadOnce()).fetchGated(request, env, ctx);
@@ -475,7 +487,7 @@ export function emberAuthLazy(
       // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
       // hooks. `forward` still carries the body; past the gate already.
       if (!active) return (await loadOnce()).fetchGated(forward, env, ctx);
-      return send(forward, env, ctx, plan, r.shard);
+      return send(forward, env, ctx, plan, r.shard, r.opts);
     },
     verify: async (token, o) => (await getVerifier()).verify(token, o),
     verifySensitive: async (token) => (await getVerifier()).verify(token, { sensitive: true }),

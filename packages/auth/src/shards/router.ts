@@ -669,7 +669,7 @@ export function createRouter(h: RouterHost) {
     return e;
   };
   const refuse = (why: string) => fail(notRoutable(why));
-  /** #407: an AUTH_BUSY as built (`busySink`): the request's failure, or in a transaction its run's (a re-run drops it). */
+  /** #407: an AUTH_BUSY as built (`requestFrame.onBusy`): the request's failure, or in a transaction its run's (a re-run drops it). */
   const busyBuilt = (e: APIError) => void (tx.getStore() ? (tx.getStore()!.busy ??= e) : fail(e));
   /** §4.2: no Auth RPC starts while a transaction of this shard is open (D-c4); one that does is a bug, refused. */
   const assertNoTx = (what: string) => {

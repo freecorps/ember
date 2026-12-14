@@ -1689,8 +1689,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const routed = optRouted !== null && hdrRouted !== null ? (optRouted === hdrRouted ? optRouted : -1) : (optRouted ?? hdrRouted);
         const refused = this.#misrouted(routed, () => `${request.method} ${pathname()}`);
         if (refused) return Response.json({ code: AUTH_MISROUTED, message: refused.message }, { status: 500 });
-        const dirKey = opts?.routeKey !== undefined ? (typeof opts.routeKey === "string" ? opts.routeKey : "") : hKey;
-        activeOrg = opts?.activeOrg === true || hOrg;
+        const legacy = opts?.shard === undefined;
+        const dirKey = opts?.routeKey !== undefined ? (typeof opts.routeKey === "string" ? opts.routeKey : "") : legacy ? hKey : null;
+        activeOrg = opts?.activeOrg === true || (legacy && hOrg);
         if (h !== null || hKey !== null || hOrg) {
           const headers = new Headers(request.headers);
           headers.delete(ROUTED_SHARD_HEADER);
@@ -2676,7 +2677,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     const route = url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) || "/" : url.pathname;
     if (isDisabledAuthPath(url.pathname, staticSettings)) {
       const shard = layout ? routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader }) : 0;
-      return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(request, undefined, layout ? { shard } : undefined)));
+      // Transitional (#250): keep `withRoutedShard` headers beside `opts` for one release so a new Worker works
+      // against an older Auth DO during `ember deploy --gradual`; remove once every DO reads `AuthHandleOptions`.
+      return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(layout ? withRoutedShard(request, shard) : request, undefined, layout ? { shard } : undefined)));
     }
     // The JWKS from the verifier's cache (rotation drops it), without a round trip to the DO. Public keys are never
     // behind the captcha (an endpoint list like "/**" would otherwise break every verifier), also when the cache
