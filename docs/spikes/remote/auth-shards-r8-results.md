@@ -22,6 +22,14 @@ next to this one, whatever it is.
 | Rows written (incl. seed) | 551k | 775k |
 | Cost (list prices) | $0.61 (plus $0.54 for the first attempt) | ≈ $0.95 |
 
+**Rows per seeded user: 12 at N = 1 and 16 at N = 8**, as measured locally before the run (D-103): 480,000 and
+640,000 rows for 40,000 users, from Cloudflare's per-object counters read after the run (`seedRowsSettled` in the
+analysis). The harness's own reading during the N = 8 run says 2.02 (`rowsPerSeededUser`, and the N = 8 log): it was
+taken while only one shard's seed minute had reached the counters. The harness now waits until every shard has
+reported. The same lag means the budget checks during seeding read 0 rows from the counters: the hard stop held there
+on the harness's estimate of the rows ahead, not on counters. The first reading after the seed (642,896 rows at N = 8)
+was on counters and within the plan.
+
 The first N = 1 attempt ended 41 minutes in on an expired OAuth token (a 401 from the Durable Objects namespace
 list). Its teardown was verified. Its evidence is kept as `evidence/auth-r8-n1-attempt1*`. The harness now refreshes
 the token every 10 minutes and on any 401; the N = 8 run needed one refresh, handled.
@@ -35,7 +43,8 @@ An independent investigation read the evidence and ran one local experiment (Min
 **1. Two shards ran about 2× slower, from the first boot (measured).**
 
 - Shards 0 and 7 spent 2.0× and 2.14× the CPU of shards 1–6 per unit of work, in every kind of work: the first boot
-  (the same 164 rows written and 794 read: 212 ms against 91–109 ms), the seed import (the same ≈ 80k rows),
+  (the same 164 rows written and 794 read: 212 ms against 91–109 ms), the seed import (the same ≈ 80k rows per
+  shard, 640k in all),
   all six ops, and the feed reads behind `gsW`/`rW`.
 - The excess is multiplicative: over the 74 minutes where all eight shards were active, shard 0 ≈ 2.00 × the mean of
   shards 1–6 and shard 7 ≈ 2.14 ×, with no positive constant term. A background loop on those shards would show one.

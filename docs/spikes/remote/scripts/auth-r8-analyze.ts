@@ -156,7 +156,22 @@ function analyze(n: number, ev: Ev) {
   };
   const q12 = Object.fromEntries(["gs", "gsW", "r", "rW"].map((op) => [op, { authRequestsPerOp: requestsPerOp(op), p50: ev.steps?.[op]?.p50 ?? null, p99: ev.steps?.[op]?.p99 ?? null, grants: ev.steps?.[op]?.grants ?? null, renewals: ev.steps?.[op]?.renewals ?? null, ok: ev.steps?.[op]?.ok ?? null }]));
 
-  return { n, users: ev.seedDigest?.users ?? null, seedPerHome: ev.seedDigest?.perHome ?? null, rowsPerSeededUser: ev.rowsPerSeededUser ?? ev.seeding?.map((s: Ev) => s.rowsPerUser) ?? null, ops, ramp, T, saturatedAt, rampPlan: ev.rampPlan ?? null, q12, timing: ev.timing ? { agent: ev.timing.agent, orchestrator: ev.timing.orchestrator, statuses: { agent: ev.timing.agentStatuses, orchestrator: ev.timing.orchestratorStatuses } } : null, alarmProbe: ev.alarmProbe ?? null, totals: ev.analytics?.totals ?? null, budgetStop: ev.budgetStop ?? null, failure: ev.failure ?? null };
+  // Rows the seed wrote, from the per-object periodic events read after the run (settled), summed over every Auth shard
+  // for the minutes from "before seeding" to "seeding at <users>". `rowsPerSeededUser` is the harness's reading during
+  // the run: at N = 8 in run 1 it was taken while only one shard's seed minute had reached the counters (2.02, not 16).
+  const seedRowsSettled = (() => {
+    const b = (ev.budget ?? []) as { at: string; when: string }[];
+    const from = b.find((x) => x.at === "before seeding")?.when;
+    const to = b.filter((x) => x.at.startsWith("seeding at ")).at(-1)?.when;
+    const users = ev.seedDigest?.users;
+    if (DRY || !from || !to || !users || !ev.analytics?.authEvents) return null;
+    const [lo, hi] = [from.slice(0, 16), to.slice(0, 16)];
+    const evs = (ev.analytics.authEvents as AuthEvent[]).filter((e) => e.t.slice(0, 16) >= lo && e.t.slice(0, 16) <= hi);
+    const rows = evs.reduce((a, e) => a + e.rowsWritten, 0);
+    return { rows, perUser: r3(rows / users), shards: new Set(evs.map((e) => e.shard)).size, minutes: [lo, hi] };
+  })();
+
+  return { n, users: ev.seedDigest?.users ?? null, seedPerHome: ev.seedDigest?.perHome ?? null, rowsPerSeededUser: ev.rowsPerSeededUser ?? ev.seeding?.map((s: Ev) => s.rowsPerUser) ?? null, seedRowsSettled, ops, ramp, T, saturatedAt, rampPlan: ev.rampPlan ?? null, q12, timing: ev.timing ? { agent: ev.timing.agent, orchestrator: ev.timing.orchestrator, statuses: { agent: ev.timing.agentStatuses, orchestrator: ev.timing.orchestratorStatuses } } : null, alarmProbe: ev.alarmProbe ?? null, totals: ev.analytics?.totals ?? null, budgetStop: ev.budgetStop ?? null, failure: ev.failure ?? null };
 }
 
 const out: Ev = { dry: DRY, at: new Date().toISOString(), n: {} };

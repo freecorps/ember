@@ -1267,7 +1267,10 @@ async function settledRows(r: Run, fromMs: number, toMs: number) {
   for (let i = 0; i < 20; i++) {
     const evs = await periodicEvents(fromMs - 65_000, toMs + 5_000, [auth]);
     const sum = evs.reduce((a, e) => a + e.rowsWritten, 0);
-    if (evs.some((e) => Date.parse(e.t) >= toMs - 65_000) && sum === last) return { rows: sum };
+    // Settled: every Auth shard has reported a minute at the seed's end, and the sum held over two reads. Run 1 at N = 8
+    // returned while one shard's seed minute alone had arrived (2.02 rows per user instead of 16).
+    const late = new Set(evs.filter((e) => Date.parse(e.t) >= toMs - 65_000).map((e) => e.objectId));
+    if (late.size >= r.n && sum === last) return { rows: sum };
     last = sum;
     await sleep(60_000);
   }
