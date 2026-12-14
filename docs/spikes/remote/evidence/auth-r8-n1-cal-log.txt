@@ -1,0 +1,46 @@
+[2026-12-14T19:03:14.784Z] account "FreeCorps"
+[2026-12-14T19:03:24.302Z] load generator up
+[2026-12-14T19:03:26.512Z]   deploy   auth /get-session: served in the Worker
+[2026-12-14T19:03:27.502Z]   deploy deploy ember-bench-auth-r8n1: create (new DO classes: Shard, System, Auth)
+[2026-12-14T19:03:27.503Z]   deploy   bundle 2028.8 KiB (main module 73.8 KiB + 51 chunks) sha256 f958ee974cb7
+[2026-12-14T19:03:27.503Z]   deploy   auth: https://ember-bench-auth-r8n1.<subdomain>.workers.dev (EMBER_AUTH_SECRET generated now)
+[2026-12-14T19:03:31.686Z]   deploy   uploaded ember-bench-auth-r8n1 (created Shard, System, Auth)
+[2026-12-14T19:03:32.678Z]   deploy   cron triggers: none
+[2026-12-14T19:03:39.340Z]   deploy   auth: embedded the JWKS (1 key) as EMBER_AUTH_JWKS
+[2026-12-14T19:03:39.341Z]   deploy 
+ember-bench-auth-r8n1 → https://ember-bench-auth-r8n1.<subdomain>.workers.dev
+[2026-12-14T19:03:39.342Z]   deploy waiting for shards to migrate (schema 1917bce94278)...
+[2026-12-14T19:03:39.942Z]   deploy   status endpoint answered HTTP 500; retrying
+[2026-12-14T19:04:18.851Z]   deploy   shards ready: global:main
+[2026-12-14T19:04:21.943Z] run 5b30aa at N = 1 (remote), 40000 users, hard stop 1000000 rows
+[2026-12-14T19:04:48.436Z] smoke: {"signUp":200,"signIns":[200,200,200,429],"rateLimited":true,"token":200,"grant":true,"workerToken":200,"jwtParts":3,"sensitive":{"status":200,"ok":true,"error":null},"shards":1,"shardsAnswering":1}
+[2026-12-14T19:04:59.128Z] app shards' first contact: {"u:0":"200 ok","u:1":"200 ok","u:2":"200 ok","u:3":"200 ok","u:4":"200 ok","u:5":"200 ok","u:6":"200 ok","u:7":"200 ok","u:8":"200 ok","u:9":"200 ok","u:10":"200 ok","u:11":"200 ok","u:12":"200 ok","u:13":"200 ok","u:14":"200 ok","u:15":"200 ok"}
+[2026-12-14T19:06:12.156Z] warm-shards se: 32 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 32 at 4/s, p50 67.5 p99 299.5 ms, by shard {"0":32}  
+[2026-12-14T19:08:40.231Z] #413 probe (cloudflare): 200 in 23706 ms
+[2026-12-14T19:08:41.644Z] #413 probe Worker deleted: true
+[2026-12-14T19:10:10.447Z] calibration cal-smoke: wall ms per unit by shard {"0":2.4121}, colo by shard {"0":"MIA"}
+[2026-12-14T19:11:18.972Z] budget at before seeding: 0 rows written (counters), 20 known, 20 counted (known), ≈ $0.00; ahead ≈ 693402 rows
+[2026-12-14T19:11:20.315Z] seed here: 2000 / 40000 (slowest shard 1206 ms)
+[2026-12-14T19:11:28.372Z] budget at seeding at 10000: 0 rows written (counters), 120020 known, 120020 counted (known), ≈ $0.12; ahead ≈ 573402 rows
+[2026-12-14T19:11:29.505Z] seed here: 12000 / 40000 (slowest shard 1058 ms)
+[2026-12-14T19:11:37.980Z] budget at seeding at 20000: 0 rows written (counters), 240020 known, 240020 counted (known), ≈ $0.24; ahead ≈ 453402 rows
+[2026-12-14T19:11:39.238Z] seed here: 22000 / 40000 (slowest shard 1174 ms)
+[2026-12-14T19:11:47.199Z] budget at seeding at 30000: 0 rows written (counters), 360020 known, 360020 counted (known), ≈ $0.36; ahead ≈ 333402 rows
+[2026-12-14T19:11:48.770Z] seed here: 32000 / 40000 (slowest shard 1518 ms)
+[2026-12-14T19:11:56.832Z] budget at seeding at 40000: 0 rows written (counters), 480020 known, 480020 counted (known), ≈ $0.48; ahead ≈ 213402 rows
+[2026-12-14T19:11:56.835Z] seeded here 0 → 40000: {"cls":"here","from":0,"to":40000,"imported":40000,"skippedRows":0,"perShard":{"0":40000},"wallMs":37860,"slowestBatchMs":1685}
+[2026-12-14T19:32:14.064Z] FAILED: Error: the Auth shards' counters did not settle within 20 minutes
+    at settledRows (<path>
+    at async measure (<path>
+    at unknown
+    at async runWithTeardown (unknown)
+    at async remote (unknown)
+    at processTicksAndRejections (native:7:39)
+[2026-12-14T19:35:21.911Z] analytics read: {"events":65,"totals":{"rowsWritten":481117,"rowsRead":2133189,"doRequests":236,"workerRequests":0,"activeS":138,"usd":0.484}}
+[2026-12-14T19:35:24.078Z] exceptions captured: {"source":"cloudflare tail","events":7,"messages":1,"problems":0,"byWindow":{"outside any step":7}}
+[2026-12-14T19:35:28.662Z] inventory before teardown (ember-bench-*): {"workers":["ember-bench-auth-r8n1","ember-bench-auth-r8n1-loadgen"],"queues":[],"r2Buckets":[],"d1":[],"kv":[],"doNamespaces":["ember-bench-auth-r8n1-loadgen:ember-bench-auth-r8n1-loadgen_Agent","ember-bench-auth-r8n1:ember-bench-auth-r8n1_Auth","ember-bench-auth-r8n1:ember-bench-auth-r8n1_System","ember-bench-auth-r8n1:ember-bench-auth-r8n1_Shard"]}
+[2026-12-14T19:35:39.923Z]   destroy   deleted worker ember-bench-auth-r8n1
+[2026-12-14T19:35:40.902Z] DELETE ember-bench-auth-r8n1: 10007 (already gone)
+[2026-12-14T19:35:42.022Z] DELETE ember-bench-auth-r8n1-loadgen: deleted
+[2026-12-14T19:35:42.947Z] DELETE ember-bench-auth-r8n1-alarm: 10007 (already gone)
+[2026-12-14T19:35:47.658Z] teardown verified: no ember-bench-* resource remains (cloudflare); outcome failure

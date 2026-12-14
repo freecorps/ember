@@ -1,0 +1,1401 @@
+{
+  "inventoryAtStart": {
+    "totals": {
+      "workers": 28,
+      "queues": 6,
+      "r2Buckets": 9,
+      "d1": 7,
+      "kv": 2,
+      "doNamespaces": 17
+    },
+    "emberBench": {
+      "workers": [],
+      "queues": [],
+      "r2Buckets": [],
+      "d1": [],
+      "kv": [],
+      "doNamespaces": []
+    }
+  },
+  "deploy": {
+    "ms": 54546,
+    "at": "2026-12-14T19:03:24.307Z",
+    "versionId": null,
+    "dryRun": false,
+    "log": [
+      "  auth /get-session: served in the Worker",
+      "deploy ember-bench-auth-r8n1: create (new DO classes: Shard, System, Auth)",
+      "  bundle 2028.8 KiB (main module 73.8 KiB + 51 chunks) sha256 f958ee974cb7",
+      "  auth: https://ember-bench-auth-r8n1.<subdomain>.workers.dev (EMBER_AUTH_SECRET generated now)",
+      "  uploaded ember-bench-auth-r8n1 (created Shard, System, Auth)",
+      "  cron triggers: none",
+      "  auth: embedded the JWKS (1 key) as EMBER_AUTH_JWKS",
+      "\nember-bench-auth-r8n1 → https://ember-bench-auth-r8n1.<subdomain>.workers.dev",
+      "waiting for shards to migrate (schema 1917bce94278)...",
+      "  status endpoint answered HTTP 500; retrying",
+      "  shards ready: global:main"
+    ]
+  },
+  "run": {
+    "n": 1,
+    "mode": "remote",
+    "startedAt": "2026-12-14T19:04:21.943Z",
+    "mechanism": "ember.shards",
+    "plan": {
+      "users": 40000,
+      "elsewhere": 40,
+      "seedBatch": 2000,
+      "rates": {
+        "gs": 60,
+        "r": 60,
+        "si": 10,
+        "su": 4,
+        "lk": 150,
+        "se": 150,
+        "gsW": 60,
+        "rW": 60
+      },
+      "stepMs": 170000,
+      "align": true,
+      "rampU": [
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.7,
+        0.8
+      ],
+      "rampMs": 55000,
+      "mint": 6000,
+      "prime": 3600,
+      "timingPerClass": 1000,
+      "hardRows": 1000000,
+      "marginRows": 30000,
+      "hardUsd": 3,
+      "idleMs": 60000,
+      "calUnits": 100,
+      "calCalls": 20
+    },
+    "mix": {
+      "gs": 464,
+      "si": 46.4,
+      "su": 4.8,
+      "lk": 464,
+      "r": 116
+    },
+    "rowsPerOp": {
+      "gs": 0,
+      "r": 0,
+      "si": 13,
+      "su": 22,
+      "lk": 0,
+      "se": 0,
+      "gsW": 0,
+      "rW": 0,
+      "timing": 4
+    }
+  },
+  "firstContactColo": "EWR",
+  "firstAuthContact": {
+    "status": 200,
+    "colo": "EWR"
+  },
+  "smoke": {
+    "signUp": 200,
+    "signIns": [
+      200,
+      200,
+      200,
+      429
+    ],
+    "rateLimited": true,
+    "token": 200,
+    "grant": true,
+    "workerToken": 200,
+    "jwtParts": 3,
+    "sensitive": {
+      "status": 200,
+      "ok": true,
+      "error": null
+    },
+    "shards": 1,
+    "shardsAnswering": 1
+  },
+  "appShardsFirstContact": {
+    "u:0": "200 ok",
+    "u:1": "200 ok",
+    "u:2": "200 ok",
+    "u:3": "200 ok",
+    "u:4": "200 ok",
+    "u:5": "200 ok",
+    "u:6": "200 ok",
+    "u:7": "200 ok",
+    "u:8": "200 ok",
+    "u:9": "200 ok",
+    "u:10": "200 ok",
+    "u:11": "200 ok",
+    "u:12": "200 ok",
+    "u:13": "200 ok",
+    "u:14": "200 ok",
+    "u:15": "200 ok"
+  },
+  "warmShards": {
+    "label": "warm-shards:se",
+    "op": "se",
+    "rate": 4,
+    "agents": 2,
+    "offered": 32,
+    "ok": 32,
+    "failed": 0,
+    "unattributed": 0,
+    "skipped": 0,
+    "lagged": 0,
+    "late": 0,
+    "maxLagMs": 0,
+    "grants": 0,
+    "renewals": 0,
+    "errorRate": 0,
+    "skipRate": 0,
+    "lagRate": 0,
+    "opsPerSec": 4.2,
+    "seeds": [
+      2533050099,
+      2249194778
+    ],
+    "p50": 67.5,
+    "p95": 218.5,
+    "p99": 299.5,
+    "errors": {},
+    "errorsByMinute": {},
+    "failedByTarget": {},
+    "okByMinute": {
+      "2026-12-14T19:06": 32
+    },
+    "okByShard": {
+      "0": 32
+    },
+    "offeredByShard": {
+      "0": 32
+    },
+    "skippedByShard": {
+      "0": 0
+    },
+    "failedByShard": {
+      "0": 0
+    },
+    "lateByShard": {
+      "0": 0
+    },
+    "lagByShard": {},
+    "byShard": {
+      "0": {
+        "offered": 32,
+        "ok": 32,
+        "failed": 0,
+        "skipped": 0,
+        "late": 0,
+        "served": 1,
+        "p50": 67.5,
+        "p95": 218.5,
+        "p99": 299.5
+      }
+    },
+    "agentsDetail": [
+      {
+        "agent": "warm-shards-se-k0-0-c9e49a",
+        "shard": 0,
+        "colo": "MIA",
+        "offered": 16,
+        "ok": 16,
+        "skipped": 0,
+        "failed": 0,
+        "late": 0,
+        "lagged": 0,
+        "maxLagMs": 0,
+        "firstLagAt": null,
+        "lastLagAt": null,
+        "alarmLateMs": 0,
+        "loopLateMs": 0
+      },
+      {
+        "agent": "warm-shards-se-k0-1-c9e49a",
+        "shard": 0,
+        "colo": "MIA",
+        "offered": 16,
+        "ok": 16,
+        "skipped": 0,
+        "failed": 0,
+        "late": 0,
+        "lagged": 0,
+        "maxLagMs": 0,
+        "firstLagAt": null,
+        "lastLagAt": null,
+        "alarmLateMs": 1,
+        "loopLateMs": 0
+      }
+    ],
+    "partitioned": true,
+    "agentColos": [
+      "MIA"
+    ],
+    "startedAt": "2026-12-14T19:06:00.000Z",
+    "endedAt": "2026-12-14T19:06:07.559Z"
+  },
+  "alarmProbe": {
+    "platform": "cloudflare",
+    "status": 200,
+    "ms": 23706,
+    "answer": {
+      "at": "2026-12-14T19:08:40.224Z",
+      "colo": null,
+      "cases": [
+        {
+          "mode": "plain",
+          "started": {
+            "start": null,
+            "info": {
+              "isRetry": false,
+              "retryCount": 0
+            },
+            "startedAt": 1797275296811
+          },
+          "peek": {
+            "held": true,
+            "midRun": null,
+            "afterSet": null
+          },
+          "after": {
+            "runs": [
+              {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797275296811,
+                "end": null
+              }
+            ],
+            "alarm": null
+          }
+        },
+        {
+          "mode": "setDuringRun",
+          "started": {
+            "start": null,
+            "info": {
+              "isRetry": false,
+              "retryCount": 0
+            },
+            "startedAt": 1797275298721
+          },
+          "peek": {
+            "held": true,
+            "midRun": null,
+            "afterSet": 60000
+          },
+          "after": {
+            "runs": [
+              {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797275298721,
+                "end": 59858
+              }
+            ],
+            "alarm": 58568
+          }
+        },
+        {
+          "mode": "setDuringRunThenThrow",
+          "started": {
+            "start": null,
+            "info": {
+              "isRetry": false,
+              "retryCount": 0
+            },
+            "startedAt": 1797275300767
+          },
+          "peek": {
+            "held": true,
+            "midRun": null,
+            "afterSet": 60000
+          },
+          "after": {
+            "runs": [
+              {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797275300767,
+                "end": 59852
+              }
+            ],
+            "alarm": 44598
+          }
+        },
+        {
+          "mode": "rearmSameTime",
+          "runs": [
+            {
+              "start": null,
+              "info": {
+                "isRetry": false,
+                "retryCount": 0
+              },
+              "startedAt": 1797275316784,
+              "afterSet": 0
+            },
+            {
+              "start": null,
+              "info": {
+                "isRetry": false,
+                "retryCount": 0
+              },
+              "startedAt": 1797275316871
+            }
+          ],
+          "alarm": null
+        }
+      ]
+    }
+  },
+  "calibration": {
+    "cal-smoke": {
+      "startedAt": "2026-12-14T19:10:05.000Z",
+      "endedAt": "2026-12-14T19:10:10.446Z",
+      "unitsPerCall": 100,
+      "calls": 20,
+      "unit": {
+        "jsSteps": 500000,
+        "sqlRows": 1000
+      },
+      "shards": [
+        {
+          "shard": 0,
+          "units": 2000,
+          "callMs": [
+            527,
+            362,
+            219,
+            221,
+            219,
+            220,
+            223,
+            220,
+            277,
+            221,
+            223,
+            222,
+            222,
+            272,
+            221,
+            220,
+            220,
+            271,
+            278,
+            252
+          ],
+          "failedCalls": 0,
+          "wallMsPerUnit": 2.4121,
+          "colo": "MIA"
+        }
+      ]
+    }
+  },
+  "budget": [
+    {
+      "at": "before seeding",
+      "when": "2026-12-14T19:11:18.972Z",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "doRequests": 0,
+      "workerRequests": 0,
+      "activeS": 0,
+      "usd": 0,
+      "knownRows": 20,
+      "rows": 20,
+      "basis": "known",
+      "aheadRows": 693402
+    },
+    {
+      "at": "seeding at 10000",
+      "when": "2026-12-14T19:11:28.372Z",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "doRequests": 0,
+      "workerRequests": 0,
+      "activeS": 0,
+      "usd": 0,
+      "knownRows": 120020,
+      "rows": 120020,
+      "basis": "known",
+      "aheadRows": 573402
+    },
+    {
+      "at": "seeding at 20000",
+      "when": "2026-12-14T19:11:37.980Z",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "doRequests": 0,
+      "workerRequests": 0,
+      "activeS": 0,
+      "usd": 0,
+      "knownRows": 240020,
+      "rows": 240020,
+      "basis": "known",
+      "aheadRows": 453402
+    },
+    {
+      "at": "seeding at 30000",
+      "when": "2026-12-14T19:11:47.199Z",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "doRequests": 0,
+      "workerRequests": 0,
+      "activeS": 0,
+      "usd": 0,
+      "knownRows": 360020,
+      "rows": 360020,
+      "basis": "known",
+      "aheadRows": 333402
+    },
+    {
+      "at": "seeding at 40000",
+      "when": "2026-12-14T19:11:56.832Z",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "doRequests": 0,
+      "workerRequests": 0,
+      "activeS": 0,
+      "usd": 0,
+      "knownRows": 480020,
+      "rows": 480020,
+      "basis": "known",
+      "aheadRows": 213402
+    }
+  ],
+  "seeding": [
+    {
+      "cls": "here",
+      "from": 0,
+      "to": 40000,
+      "imported": 40000,
+      "skippedRows": 0,
+      "perShard": {
+        "0": 40000
+      },
+      "wallMs": 37860,
+      "slowestBatchMs": 1685
+    }
+  ],
+  "failure": {
+    "reason": "the Auth shards' counters did not settle within 20 minutes",
+    "at": "2026-12-14T19:32:14.064Z",
+    "seeded": 40000,
+    "steps": []
+  },
+  "analytics": {
+    "readAt": "2026-12-14T19:35:18.475Z",
+    "authEvents": [
+      {
+        "shard": 0,
+        "t": "2026-12-14T19:04:22Z",
+        "cpuMs": 167.077,
+        "activeMs": 387.601,
+        "rowsWritten": 4,
+        "rowsRead": 794
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T19:04:45Z",
+        "cpuMs": 68.333,
+        "activeMs": 2326.915,
+        "rowsWritten": 39,
+        "rowsRead": 893
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T19:06:00Z",
+        "cpuMs": 17.383,
+        "activeMs": 144.325,
+        "rowsWritten": 0,
+        "rowsRead": 828
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T19:10:05Z",
+        "cpuMs": 2788.63,
+        "activeMs": 5141.085,
+        "rowsWritten": 0,
+        "rowsRead": 2002764
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T19:11:19Z",
+        "cpuMs": 14262.457,
+        "activeMs": 23598.846,
+        "rowsWritten": 480000,
+        "rowsRead": 121684
+      }
+    ],
+    "otherNamespaces": [
+      {
+        "t": "2026-12-14T19:04:18Z",
+        "ns": "Shard",
+        "cpuMs": 11.936,
+        "activeMs": 172.449,
+        "rowsWritten": 49,
+        "rowsRead": 318
+      },
+      {
+        "t": "2026-12-14T19:04:18Z",
+        "ns": "System",
+        "cpuMs": 0.565,
+        "activeMs": 130.821,
+        "rowsWritten": 8,
+        "rowsRead": 5
+      },
+      {
+        "t": "2026-12-14T19:04:22Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.367,
+        "activeMs": 3505.792,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:24Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.295,
+        "activeMs": 3180.467,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:25Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.292,
+        "activeMs": 3158.552,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:27Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.918,
+        "activeMs": 3164.76,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:28Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.191,
+        "activeMs": 3134.984,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:30Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.249,
+        "activeMs": 3207.027,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:48Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 2.574,
+        "activeMs": 3399.26,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:48Z",
+        "ns": "Shard",
+        "cpuMs": 13.79,
+        "activeMs": 736.415,
+        "rowsWritten": 67,
+        "rowsRead": 94
+      },
+      {
+        "t": "2026-12-14T19:04:48Z",
+        "ns": "Shard",
+        "cpuMs": 15.53,
+        "activeMs": 142.762,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:48Z",
+        "ns": "Shard",
+        "cpuMs": 14.751,
+        "activeMs": 242.35,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:49Z",
+        "ns": "Shard",
+        "cpuMs": 14.66,
+        "activeMs": 188.437,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:49Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.45,
+        "activeMs": 3409.878,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:50Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.477,
+        "activeMs": 3397.908,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:50Z",
+        "ns": "Shard",
+        "cpuMs": 14.685,
+        "activeMs": 104.673,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:50Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.15,
+        "activeMs": 3419.374,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:51Z",
+        "ns": "Shard",
+        "cpuMs": 30.009,
+        "activeMs": 186.699,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:51Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.329,
+        "activeMs": 3788.816,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:51Z",
+        "ns": "Shard",
+        "cpuMs": 15.088,
+        "activeMs": 473.239,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:52Z",
+        "ns": "Shard",
+        "cpuMs": 14.932,
+        "activeMs": 124.472,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:52Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.354,
+        "activeMs": 3269.911,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:53Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.217,
+        "activeMs": 3355.948,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:53Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 2.557,
+        "activeMs": 3350.285,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:53Z",
+        "ns": "Shard",
+        "cpuMs": 17.374,
+        "activeMs": 67.343,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:54Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.519,
+        "activeMs": 3187.513,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:54Z",
+        "ns": "Shard",
+        "cpuMs": 15.899,
+        "activeMs": 75.76,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:54Z",
+        "ns": "Shard",
+        "cpuMs": 13.726,
+        "activeMs": 129.872,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:55Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.455,
+        "activeMs": 3333.465,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:55Z",
+        "ns": "Shard",
+        "cpuMs": 27.737,
+        "activeMs": 137.914,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:55Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 2.815,
+        "activeMs": 3416,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:56Z",
+        "ns": "Shard",
+        "cpuMs": 23.998,
+        "activeMs": 114.869,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:56Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.542,
+        "activeMs": 3156.04,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:56Z",
+        "ns": "Shard",
+        "cpuMs": 16.175,
+        "activeMs": 60.675,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:57Z",
+        "ns": "Shard",
+        "cpuMs": 22.937,
+        "activeMs": 132.323,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:57Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.19,
+        "activeMs": 3359.546,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:57Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.278,
+        "activeMs": 3394.266,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:58Z",
+        "ns": "Shard",
+        "cpuMs": 16.575,
+        "activeMs": 106.994,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:58Z",
+        "ns": "Shard",
+        "cpuMs": 14.389,
+        "activeMs": 126.094,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:58Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.23,
+        "activeMs": 3254.444,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:58Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.413,
+        "activeMs": 3315.507,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:59Z",
+        "ns": "Shard",
+        "cpuMs": 14.833,
+        "activeMs": 46.527,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T19:04:59Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.951,
+        "activeMs": 169.949,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:04:59Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.245,
+        "activeMs": 176.009,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T19:05:57Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 11.446,
+        "activeMs": 14112.368,
+        "rowsWritten": 3,
+        "rowsRead": 3
+      },
+      {
+        "t": "2026-12-14T19:05:57Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 11.227,
+        "activeMs": 14112.669,
+        "rowsWritten": 3,
+        "rowsRead": 3
+      },
+      {
+        "t": "2026-12-14T19:06:00Z",
+        "ns": "Shard",
+        "cpuMs": 14.911,
+        "activeMs": 90.516,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T19:06:00Z",
+        "ns": "Shard",
+        "cpuMs": 9.054,
+        "activeMs": 76.304,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T19:06:00Z",
+        "ns": "Shard",
+        "cpuMs": 4.607,
+        "activeMs": 175.937,
+        "rowsWritten": 0,
+        "rowsRead": 84
+      },
+      {
+        "t": "2026-12-14T19:06:01Z",
+        "ns": "Shard",
+        "cpuMs": 3.551,
+        "activeMs": 13.079,
+        "rowsWritten": 0,
+        "rowsRead": 84
+      },
+      {
+        "t": "2026-12-14T19:06:01Z",
+        "ns": "Shard",
+        "cpuMs": 3.257,
+        "activeMs": 17.579,
+        "rowsWritten": 0,
+        "rowsRead": 84
+      },
+      {
+        "t": "2026-12-14T19:06:02Z",
+        "ns": "Shard",
+        "cpuMs": 5.661,
+        "activeMs": 168.179,
+        "rowsWritten": 0,
+        "rowsRead": 84
+      },
+      {
+        "t": "2026-12-14T19:06:02Z",
+        "ns": "Shard",
+        "cpuMs": 12.004,
+        "activeMs": 177.843,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T19:06:03Z",
+        "ns": "Shard",
+        "cpuMs": 9.891,
+        "activeMs": 56.024,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T19:06:03Z",
+        "ns": "Shard",
+        "cpuMs": 3.906,
+        "activeMs": 16.761,
+        "rowsWritten": 0,
+        "rowsRead": 84
+      },
+      {
+        "t": "2026-12-14T19:06:04Z",
+        "ns": "Shard",
+        "cpuMs": 10.513,
+        "activeMs": 22.304,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T19:06:04Z",
+        "ns": "Shard",
+        "cpuMs": 3.656,
+        "activeMs": 138.967,
+        "rowsWritten": 0,
+        "rowsRead": 84
+      },
+      {
+        "t": "2026-12-14T19:06:05Z",
+        "ns": "Shard",
+        "cpuMs": 12.197,
+        "activeMs": 164.873,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T19:06:07Z",
+        "ns": "Shard",
+        "cpuMs": 10.059,
+        "activeMs": 58.366,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T19:06:07Z",
+        "ns": "Shard",
+        "cpuMs": 4.854,
+        "activeMs": 15.102,
+        "rowsWritten": 0,
+        "rowsRead": 84
+      }
+    ],
+    "authInvocations": [
+      {
+        "minute": "2026-12-14T19:06:00Z",
+        "colo": "MIA",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 32,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T19:11:00Z",
+        "colo": "MIA",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 20,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "MIA",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 28,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T19:10:00Z",
+        "colo": "MIA",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 21,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "MIA",
+        "status": "clientDisconnected",
+        "type": "jsrpc",
+        "requests": 7,
+        "errors": 7
+      }
+    ],
+    "otherInvocations": [
+      {
+        "ns": "loadgen:Agent",
+        "minute": "2026-12-14T19:05:00Z",
+        "colo": "MIA",
+        "status": "success",
+        "type": "alarm",
+        "requests": 2,
+        "errors": 0
+      },
+      {
+        "ns": "Shard",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "MIA",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 10,
+        "errors": 0
+      },
+      {
+        "ns": "Shard",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "EWR",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 26,
+        "errors": 0
+      },
+      {
+        "ns": "loadgen:Agent",
+        "minute": "2026-12-14T19:06:00Z",
+        "colo": "MIA",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 2,
+        "errors": 0
+      },
+      {
+        "ns": "Shard",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "IAD",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 4,
+        "errors": 0
+      },
+      {
+        "ns": "loadgen:Agent",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "MIA",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 8,
+        "errors": 0
+      },
+      {
+        "ns": "loadgen:Agent",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "ORD",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 3,
+        "errors": 0
+      },
+      {
+        "ns": "Shard",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "ATL",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 4,
+        "errors": 0
+      },
+      {
+        "ns": "Shard",
+        "minute": "2026-12-14T19:06:00Z",
+        "colo": "MIA",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 12,
+        "errors": 0
+      },
+      {
+        "ns": "loadgen:Agent",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "IAD",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 1,
+        "errors": 0
+      },
+      {
+        "ns": "Shard",
+        "minute": "2026-12-14T19:06:00Z",
+        "colo": "IAD",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 6,
+        "errors": 0
+      },
+      {
+        "ns": "Shard",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "ORD",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 8,
+        "errors": 0
+      },
+      {
+        "ns": "Shard",
+        "minute": "2026-12-14T19:06:00Z",
+        "colo": "ATL",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 6,
+        "errors": 0
+      },
+      {
+        "ns": "Shard",
+        "minute": "2026-12-14T19:06:00Z",
+        "colo": "ORD",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 10,
+        "errors": 0
+      },
+      {
+        "ns": "Shard",
+        "minute": "2026-12-14T19:06:00Z",
+        "colo": "EWR",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 12,
+        "errors": 0
+      },
+      {
+        "ns": "System",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "MIA",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 1,
+        "errors": 0
+      },
+      {
+        "ns": "loadgen:Agent",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "ATL",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 2,
+        "errors": 0
+      },
+      {
+        "ns": "loadgen:Agent",
+        "minute": "2026-12-14T19:04:00Z",
+        "colo": "EWR",
+        "status": "success",
+        "type": "jsrpc",
+        "requests": 10,
+        "errors": 0
+      }
+    ],
+    "workerInvocations": [
+      {
+        "minute": "2026-12-14T19:06:00Z",
+        "script": "loadgen",
+        "status": "success",
+        "requests": 33,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T19:10:00Z",
+        "script": "loadgen",
+        "status": "success",
+        "requests": 1,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T19:11:00Z",
+        "script": "loadgen",
+        "status": "success",
+        "requests": 20,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T19:04:00Z",
+        "script": "loadgen",
+        "status": "success",
+        "requests": 61,
+        "errors": 0
+      }
+    ],
+    "windows": [
+      {
+        "label": "warm-shards",
+        "op": "se",
+        "start": "2026-12-14T19:06:00.000Z",
+        "end": "2026-12-14T19:06:08.000Z"
+      },
+      {
+        "label": "cal-smoke",
+        "op": "calibrate",
+        "start": "2026-12-14T19:10:05.000Z",
+        "end": "2026-12-14T19:10:10.446Z"
+      }
+    ],
+    "totals": {
+      "rowsWritten": 481117,
+      "rowsRead": 2133189,
+      "doRequests": 236,
+      "workerRequests": 0,
+      "activeS": 138,
+      "usd": 0.484
+    }
+  },
+  "exceptions": {
+    "source": "cloudflare tail",
+    "scripts": [
+      "ember-bench-auth-r8n1",
+      "ember-bench-auth-r8n1-loadgen"
+    ],
+    "filter": {
+      "outcome": [
+        "exception",
+        "exceededCpu",
+        "exceededMemory",
+        "unknown",
+        "canceled"
+      ]
+    },
+    "startedAt": "2026-12-14T19:04:19.756Z",
+    "stoppedAt": "2026-12-14T19:35:24.077Z",
+    "sessions": 2,
+    "events": 7,
+    "outcomes": {
+      "ember-bench-auth-r8n1|rpc|canceled": 7
+    },
+    "messages": {
+      "ember-bench-auth-r8n1 rpc(Auth) canceled: (no exception)": {
+        "script": "ember-bench-auth-r8n1",
+        "kind": "rpc",
+        "outcome": "canceled",
+        "entrypoint": "Auth",
+        "count": 7,
+        "first": "2026-12-14T19:04:24.250Z",
+        "last": "2026-12-14T19:04:47.707Z",
+        "minutes": {
+          "2026-12-14T19:04": 7
+        }
+      }
+    },
+    "problems": [],
+    "byWindow": {
+      "outside any step": 7
+    }
+  },
+  "placements": {
+    "n": 1,
+    "keyed": false
+  },
+  "teardown": {
+    "account": "cloudflare",
+    "at": "2026-12-14T19:35:47.657Z",
+    "log": [
+      "  deleted worker ember-bench-auth-r8n1",
+      "DELETE ember-bench-auth-r8n1: 10007 (already gone)",
+      "DELETE ember-bench-auth-r8n1-loadgen: deleted",
+      "DELETE ember-bench-auth-r8n1-alarm: 10007 (already gone)"
+    ],
+    "inventoryBefore": {
+      "totals": {
+        "workers": 30,
+        "queues": 6,
+        "r2Buckets": 9,
+        "d1": 7,
+        "kv": 2,
+        "doNamespaces": 21
+      },
+      "emberBench": {
+        "workers": [
+          "ember-bench-auth-r8n1",
+          "ember-bench-auth-r8n1-loadgen"
+        ],
+        "queues": [],
+        "r2Buckets": [],
+        "d1": [],
+        "kv": [],
+        "doNamespaces": [
+          "ember-bench-auth-r8n1-loadgen:ember-bench-auth-r8n1-loadgen_Agent",
+          "ember-bench-auth-r8n1:ember-bench-auth-r8n1_Auth",
+          "ember-bench-auth-r8n1:ember-bench-auth-r8n1_System",
+          "ember-bench-auth-r8n1:ember-bench-auth-r8n1_Shard"
+        ]
+      }
+    },
+    "inventoryAfter": {
+      "totals": {
+        "workers": 28,
+        "queues": 6,
+        "r2Buckets": 9,
+        "d1": 7,
+        "kv": 2,
+        "doNamespaces": 17
+      },
+      "emberBench": {
+        "workers": [],
+        "queues": [],
+        "r2Buckets": [],
+        "d1": [],
+        "kv": [],
+        "doNamespaces": []
+      }
+    },
+    "left": [],
+    "verified": true
+  },
+  "outcome": {
+    "kind": "failure",
+    "code": 1,
+    "message": "the Auth shards' counters did not settle within 20 minutes"
+  },
+  "exit": {
+    "code": 1,
+    "failure": "the Auth shards' counters did not settle within 20 minutes",
+    "analyticsFailed": false
+  }
+}
