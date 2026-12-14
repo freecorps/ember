@@ -1188,9 +1188,14 @@ class Run {
     const seeded = await this.seed(PLAN.users);
     if (seeded && !LOCAL) {
       const r = await settledRows(this, seeded.started, seeded.ended);
-      const perUser = +(r.rows / (PLAN.users - seeded.from)).toFixed(2);
-      (this.ev.rowsPerSeededUser ??= []).push({ from: seeded.from, to: PLAN.users, rows: r.rows, perUser });
-      say(`rows per seeded user (Cloudflare's counters): ${perUser}`);
+      if (r.settled) {
+        const perUser = +(r.rows / (PLAN.users - seeded.from)).toFixed(2);
+        (this.ev.rowsPerSeededUser ??= []).push({ from: seeded.from, to: PLAN.users, rows: r.rows, perUser });
+        say(`rows per seeded user (Cloudflare's counters): ${perUser}`);
+      } else {
+        (this.ev.rowsPerSeededUser ??= []).push({ from: seeded.from, to: PLAN.users, rows: r.rows, perUser: null, settled: false });
+        say(`rows per seeded user: Cloudflare's counters did not settle within 20 minutes (last read ${r.rows}); the analysis reads them after the run`);
+      }
     } else if (seeded) (this.ev.rowsPerSeededUser ??= []).push({ from: seeded.from, to: PLAN.users, perUser: this.ev.seeding?.at(-1)?.rowsPerUser ?? null, source: "probe" });
     if (this.n > 1) await this.seed(PLAN.elsewhere, "elsewhere");
     this.ev.seedDigest = await this.seedDigest();
@@ -1604,11 +1609,14 @@ async function settledRows(r: Run, fromMs: number, toMs: number) {
     // Settled: every Auth shard has reported a minute at the seed's end, and the sum held over two reads. Run 1 at N = 8
     // returned while one shard's seed minute alone had arrived (2.02 rows per user instead of 16).
     const late = new Set(evs.filter((e) => Date.parse(e.t) >= toMs - 65_000).map((e) => e.objectId));
-    if (late.size >= r.n && sum === last) return { rows: sum };
+    if (late.size >= r.n && sum === last) return { rows: sum, settled: true as const };
     last = sum;
     await sleep(60_000);
   }
-  throw new Error("the Auth shards' counters did not settle within 20 minutes");
+  // Not a failure: this number is a statistic (the budget counts the rows the run knows it wrote), and the analysis
+  // recomputes it from the post-run analytics (`seedRowsSettled`). The calibrated N = 1 run (2026-12-14) seeded in one
+  // 38-s period whose periodic event Cloudflare had not served 20 minutes later; the final read had all 480,000 rows.
+  return { rows: last, settled: false as const };
 }
 
 /** Per step and per Auth shard: CPU and rows from the periodic events (the analysis divides by each shard's ops). */

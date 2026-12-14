@@ -421,3 +421,18 @@ Auth DO CPU per mix op at matched per-shard rates, N = 8 ÷ N = 1 (the analysis'
 - No host-noise allowance: no shard crossed the calibration's line, and the rule would be set after seeing the data.
 
 R8's spend: run 1 ≈ $2.1, the re-run's attempts ≈ $0.74, $0.82, $0.82 and $1.02; ≈ $5.5 in total.
+
+## Calibrated N = 1 diagnostic (D-109), attempt 1 (failed before the steps: harness)
+
+The profiling slice ([`docs/spikes/local-bench/auth-shards-cpu.md`](../local-bench/auth-shards-cpu.md), #432) found
+that N > 1's code explains ≈ 1.11× of the mix's CPU per operation, and that the rest of the matched-rate ratio
+(≈ 1.08–1.19×) points to the hosts: N = 1's was never calibrated. An N = 1 run with the calibration
+(`run --n 1 --label cal`, 2026-12-14 19:03–19:36 UTC) answers it. It does not replace run 1's N = 1 as T1's reference.
+
+It stopped after seeding: the check that reads rows per seeded user from Cloudflare's counters did not settle in
+20 minutes. The seed ran as one 38-s period of the single Auth DO, whose periodic event Cloudflare had not served by
+then; the run's final analytics read had it (480,000 rows, 12 per user, as run 1). That number is a statistic (the
+budget counts the rows the run knows it wrote, and the analysis recomputes it after the run), so a settle timeout
+now records `settled: false` and the run goes on. Teardown verified (also by a separate listing). Cost: 481,117 rows,
+≈ $0.48. Its only measurement: `cal-smoke` on a MIA host, 2.41 wall ms per unit (attempt 4's ordinary N = 8 shards:
+2.25–2.45). Evidence: `evidence/auth-r8-n1-cal.json`, `-cal-log.txt`. Attempt 2 runs as `--label cal2`.
