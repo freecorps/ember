@@ -1,0 +1,630 @@
+# LABEL=min: `analyze` then `owned` on the saved summary and profiles (after the tick and median fixes)
+
+| op | N = 1: Auth DO µs/op, median (range) | N = 8: Auth DO µs/op, median (range) | ratio | N = 1: workerd µs/op | N = 8: workerd µs/op |
+|---|---|---|---|---|---|
+| gs | 822 (766–903) | 890 (854–972) | 1.08 | 1348 | 1510 |
+| r | 789 (767–894) | 892 (864–1008) | 1.13 | 1418 | 1620 |
+| si | 1022 (983–1265) | 1281 (1243–1434) | 1.25 | 38075 | 38810 |
+| su | 1195 (1147–1376) | 1508 (1494–1743) | 1.26 | 38460 | 39040 |
+| lk | 14 (8–18) | 16 (14–23) | 1.19 | 215 | 238 |
+
+N = 1, each pass: Auth DO µs/op, median (range)
+| op | pass 1 | pass 2 | larger / smaller median |
+|---|---|---|---|
+| gs | 830 (766–875) | 814 (783–903) | 1.02 |
+| r | 778 (767–885) | 793 (788–894) | 1.02 |
+| si | 1019 (983–1265) | 1045 (986–1262) | 1.02 |
+| su | 1212 (1182–1376) | 1177 (1147–1362) | 1.03 |
+| lk | 9 (8–15) | 18 (13–18) | 2.07 |
+
+R8's mix (464 gs, 116 r, 46.4 si, 4.8 su, 464 lk): Auth DO 486.2 → 539.5 µs per mix op (1.110×); share of the delta: gs 54.3%, r 20.5%, si 20.6%, su 2.6%, lk 2.1%
+
+### gs: N = 8 − N = 1, µs per op
+inclusive (top 45 by delta):
+      73.9     834.9 →    908.8  (root)
+      33.9       0.0 →     33.9  (anonymous) auth/src/adapter.ts:152
+      32.7       0.0 →     32.7  (fn) auth/src/shards/router.ts:1012
+      32.7       0.0 →     32.7  E.<computed> auth/src/shards/router.ts:1671
+      30.4      11.9 →     42.3  run
+      28.9       0.3 →     29.2  #Ae auth/src/worker.ts:1664
+      27.7       0.0 →     27.7  (fn) auth/src/shards/router.ts:815
+      27.7       0.0 →     27.7  (fn) auth/src/shards/router.ts:781
+      27.2       0.0 →     27.2  (anonymous) auth/src/shards/router.ts:783
+      18.6       0.0 →     18.6  joining auth/src/shards/router.ts:1698
+      18.3       0.0 →     18.3  (fn) auth/src/shards/router.ts:915
+      17.2       0.7 →     17.9  RE.p.includes.o.<computed> auth/src/worker.ts:682
+      17.1       0.8 →     17.8  handle auth/src/lazy.ts:322
+      17.0       0.7 →     17.6  handle auth/src/worker.ts:1657
+      11.9       0.0 →     11.9  inRequest auth/src/shards/reservations.ts:333
+      10.6       0.0 →     10.6  (fn) auth/src/worker.ts:1040
+      10.3       0.0 →     10.3  (fn) auth/src/shards/router.ts:1499
+       9.4      21.0 →     30.3  findSession better-auth/dist/db/internal-adapter.mjs:392
+       8.6       0.0 →      8.6  (fn) auth/src/shards/reservations.ts:243
+       8.3      87.2 →     95.5  (garbage collector)
+       8.3       0.0 →      8.3  (anonymous) auth/src/shards/router.ts:1502
+       8.2      26.6 →     34.8  (fn) @better-auth/core/dist/instrumentation/noop.mjs:41
+       7.2       0.0 →      7.2  (anonymous) auth/src/worker.ts:1703
+       6.5      11.7 →     18.2  (fn) auth/src/refresh/feed.ts:262
+       4.9      13.7 →     18.6  (fn) auth/src/refresh/issue.ts:51
+       4.4      20.8 →     25.3  findOne @better-auth/core/dist/db/adapter/factory.mjs:557
+       4.4      22.9 →     27.4  (fn) auth/src/worker.ts:1282
+       4.4      22.4 →     26.8  (fn) auth/src/refresh/feed.ts:618
+       4.4       2.5 →      6.9  (fn) better-auth/dist/api/dispatch.mjs:207
+       4.3       3.1 →      7.4  (fn) better-auth/dist/api/to-auth-endpoints.mjs:39
+       4.1       2.3 →      6.4  Request
+       4.0      11.8 →     15.8  getLatestKeyByAlg better-auth/dist/plugins/jwt/adapter.mjs:59
+       3.9      11.8 →     15.7  (fn) auth/src/refresh/issue.ts:35
+       3.5      11.1 →     14.6  (anonymous) auth/src/adapter.ts:137
+       3.4       5.9 →      9.3  (fn) better-call/src/router.ts:170
+       3.3      14.9 →     18.2  (fn) @better-auth/core/dist/utils/db.mjs:6
+       3.3       4.1 →      7.4  (fn) auth/src/refresh/feed.ts:427
+       3.2      29.9 →     33.1  (fn) auth/src/refresh/body.ts:70
+       3.2      11.0 →     14.2  handler better-call/src/router.ts:296
+       3.2      19.7 →     22.9  (fn) @better-auth/core/dist/db/adapter/factory.mjs:146
+       3.1      86.2 →     89.2  (fn) better-call/src/context.ts:204
+       3.0       0.0 →      3.0  (fn) auth/src/shards/reservations.ts:246
+       2.9      32.6 →     35.5  (fn) better-auth/dist/api/index.mjs:86
+       2.9       7.5 →     10.4  (anonymous) @better-auth/core/dist/db/adapter/factory.mjs:637
+       2.8      94.8 →     97.6  #Le auth/src/worker.ts:2029
+self (top 30 by delta):
+       9.8       0.2 →     10.0  #Ae auth/src/worker.ts:1664
+       8.6       0.0 →      8.6  (fn) auth/src/shards/reservations.ts:243
+       8.3      87.2 →     95.5  (garbage collector)
+       6.5      11.7 →     18.2  (fn) auth/src/refresh/feed.ts:262
+       6.5       6.6 →     13.2  run
+       4.3       0.6 →      4.8  (fn) better-auth/dist/api/dispatch.mjs:207
+       4.1       2.3 →      6.4  Request
+       3.6       2.0 →      5.5  (fn) better-call/src/router.ts:170
+       3.5      60.7 →     64.3  (fn) better-call/src/context.ts:204
+       2.2       0.0 →      2.2  (fn) auth/src/shards/router.ts:1012
+       1.7       7.4 →      9.1  (fn) @better-auth/core/dist/utils/db.mjs:6
+       1.5      12.9 →     14.4  sign
+       1.5       4.7 →      6.1  URL
+       1.5       0.0 →      1.5  inRequest auth/src/shards/reservations.ts:333
+       1.4       3.1 →      4.5  (fn) better-auth/dist/api/to-auth-endpoints.mjs:34
+       1.3       3.8 →      5.1  (fn) auth/src/refresh/body.ts:70
+       1.3      11.1 →     12.3  exec auth/src/adapter.ts:48
+       1.1       4.2 →      5.3  get
+       0.9      18.7 →     19.6  exec
+       0.9       2.6 →      3.5  (fn) auth/src/refresh/wire.ts:44
+       0.8       1.9 →      2.8  (fn) better-auth/dist/api/index.mjs:86
+       0.8       5.8 →      6.6  set
+       0.8       1.7 →      2.5  (fn) better-auth/dist/api/dispatch.mjs:129
+       0.7       0.6 →      1.3  (fn) auth/src/refresh/feed.ts:427
+       0.7      33.6 →     34.3  (fn) auth/src/refresh/issue.ts:30
+       0.7       0.0 →      0.7  (anonymous) auth/src/adapter.ts:152
+       0.7       0.2 →      0.9  (fn) auth/src/adapter.ts:268
+       0.7       1.6 →      2.3  encrypt
+       0.7       8.4 →      9.1  (fn) auth/src/refresh/grant.ts:48
+       0.6       5.5 →      6.2  (anonymous) @better-auth/core/dist/utils/db.mjs:9
+
+### r: N = 8 − N = 1, µs per op
+inclusive (top 45 by delta):
+     120.5     804.3 →    924.8  (root)
+      36.2       0.0 →     36.2  (anonymous) auth/src/adapter.ts:152
+      34.1       0.2 →     34.3  #Ae auth/src/worker.ts:1664
+      30.9       0.0 →     30.9  (fn) auth/src/shards/router.ts:1012
+      30.6      14.7 →     45.3  run
+      30.2       0.0 →     30.2  E.<computed> auth/src/shards/router.ts:1671
+      28.2      81.3 →    109.5  (garbage collector)
+      28.0       0.3 →     28.4  handle auth/src/lazy.ts:322
+      27.9       0.3 →     28.2  RE.p.includes.o.<computed> auth/src/worker.ts:682
+      27.7       0.4 →     28.1  handle auth/src/worker.ts:1657
+      26.6       0.0 →     26.6  (fn) auth/src/shards/router.ts:781
+      26.4       0.0 →     26.4  (fn) auth/src/shards/router.ts:815
+      26.0       0.0 →     26.0  (anonymous) auth/src/shards/router.ts:783
+      24.3       0.0 →     24.3  joining auth/src/shards/router.ts:1698
+      18.6       0.0 →     18.6  (fn) auth/src/shards/router.ts:915
+      12.4      67.6 →     80.0  (program)
+       7.4       0.0 →      7.4  inRequest auth/src/shards/reservations.ts:333
+       6.6       3.2 →      9.9  Request
+       6.2       0.0 →      6.2  (fn) auth/src/shards/router.ts:1499
+       6.1       5.9 →     12.0  (fn) better-call/src/router.ts:170
+       6.0       0.0 →      6.0  (fn) auth/src/worker.ts:1040
+       5.5       0.0 →      5.5  (fn) auth/src/shards/reservations.ts:243
+       4.9      84.5 →     89.4  (fn) better-call/src/context.ts:204
+       4.8      29.0 →     33.8  findSession better-auth/dist/db/internal-adapter.mjs:392
+       4.6      70.4 →     75.0  (fn) better-auth/dist/auth/base.mjs:24
+       4.5      14.6 →     19.2  findMany @better-auth/core/dist/db/adapter/factory.mjs:605
+       4.3       0.0 →      4.3  (anonymous) auth/src/shards/router.ts:1502
+       3.9      28.2 →     32.1  (anonymous) better-auth/dist/api/routes/session.mjs:33
+       3.9      27.2 →     31.0  (fn) @better-auth/core/dist/instrumentation/noop.mjs:41
+       3.6       0.0 →      3.6  (anonymous) auth/src/worker.ts:1703
+       3.3       9.1 →     12.4  getLatestKeyByAlg better-auth/dist/plugins/jwt/adapter.mjs:59
+       3.0       5.7 →      8.7  (anonymous) @better-auth/core/dist/db/adapter/factory.mjs:637
+       2.9      90.0 →     92.9  #Le auth/src/worker.ts:2029
+       2.9       8.4 →     11.3  (anonymous) auth/src/adapter.ts:137
+       2.8       0.0 →      2.8  (fn) auth/src/shards/reservations.ts:246
+       2.8      16.4 →     19.2  exec
+       2.5      32.1 →     34.6  (fn) better-auth/dist/cookies/index.mjs:76
+       2.5      16.0 →     18.5  Headers
+       2.4      28.8 →     31.2  (fn) better-call/src/middleware.ts:136
+       2.4      13.2 →     15.6  (fn) better-auth/dist/crypto/index.mjs:36
+       2.3       5.7 →      8.0  findMany auth/src/adapter.ts:452
+       2.2       8.7 →     10.9  verify @better-auth/utils/dist/hmac.mjs:22
+       2.1      15.6 →     17.7  (fn) @better-auth/core/dist/db/adapter/factory.mjs:146
+       2.0      15.4 →     17.4  (fn) @better-auth/core/dist/context/endpoint-context.mjs:44
+       1.8       2.3 →      4.1  (fn) better-auth/dist/api/to-auth-endpoints.mjs:39
+self (top 30 by delta):
+      28.2      81.3 →    109.5  (garbage collector)
+      16.1       0.1 →     16.2  #Ae auth/src/worker.ts:1664
+      12.4      67.6 →     80.0  (program)
+       6.6       3.2 →      9.9  Request
+       5.3       8.0 →     13.2  run
+       4.9       2.3 →      7.2  (fn) better-call/src/router.ts:170
+       4.3      12.5 →     16.7  (fn) better-auth/dist/auth/base.mjs:24
+       4.0       0.0 →      4.0  (fn) auth/src/shards/reservations.ts:243
+       3.8      20.3 →     24.2  (fn) rou3/dist/index.mjs:175
+       3.6      59.1 →     62.7  (fn) better-call/src/context.ts:204
+       2.8      16.4 →     19.2  exec
+       2.5      16.0 →     18.5  Headers
+       2.4       0.5 →      2.9  (fn) better-auth/dist/api/dispatch.mjs:207
+       1.8       2.9 →      4.7  get
+       1.6      11.4 →     13.0  (fn) better-auth/dist/cookies/index.mjs:76
+       1.4      33.4 →     34.8  (fn) auth/src/refresh/issue.ts:30
+       1.3       0.0 →      1.3  (fn) auth/src/shards/router.ts:1012
+       1.2       4.6 →      5.8  (fn) auth/src/refresh/grant.ts:67
+       1.2       2.3 →      3.5  (anonymous) better-auth/dist/api/routes/session.mjs:33
+       1.2       0.6 →      1.7  getStore
+       1.2       3.1 →      4.3  delete
+       1.1       0.0 →      1.1  inRequest auth/src/shards/reservations.ts:333
+       1.0       5.3 →      6.4  (anonymous) @better-auth/core/dist/utils/db.mjs:9
+       1.0       2.3 →      3.3  (fn) @better-auth/utils/dist/bytes.mjs:2
+       1.0       2.1 →      3.0  (fn) @better-auth/utils/dist/base64.mjs:25
+       0.8       5.6 →      6.5  URL
+       0.8       7.0 →      7.8  (fn) better-call/src/crypto.ts:5
+       0.8       4.4 →      5.2  (anonymous) better-auth/dist/plugins/bearer/index.mjs:27
+       0.8       1.6 →      2.4  verify
+       0.8       6.0 →      6.7  (fn) @better-auth/core/dist/context/endpoint-context.mjs:44
+
+### si: N = 8 − N = 1, µs per op
+inclusive (top 45 by delta):
+     234.7    1068.8 →   1303.5  (root)
+     110.5       0.0 →    110.5  (fn) auth/src/shards/router.ts:1012
+     100.2       0.0 →    100.2  E.<computed> auth/src/shards/router.ts:1671
+      96.9       0.0 →     96.9  (fn) auth/src/shards/router.ts:781
+      94.2       0.0 →     94.2  (fn) auth/src/shards/router.ts:815
+      85.4       0.0 →     85.4  (anonymous) auth/src/adapter.ts:152
+      82.9       0.0 →     82.9  (anonymous) auth/src/shards/router.ts:783
+      59.4       1.0 →     60.4  #Ae auth/src/worker.ts:1664
+      58.9       0.2 →     59.1  (fn) auth/src/worker.ts:2194
+      56.2       0.0 →     56.2  (fn) auth/src/shards/rate-limit.ts:73
+      56.1       0.0 →     56.1  (fn) auth/src/shards/reservations.ts:310
+      56.1       0.0 →     56.1  ownWrites auth/src/worker.ts:840
+      56.0      59.9 →    116.0  run
+      55.9       0.0 →     55.9  (anonymous) auth/src/shards/rate-limit.ts:114
+      54.6       0.0 →     54.6  (fn) auth/src/shards/rate-limit.ts:61
+      44.4       0.0 →     44.4  (fn) auth/src/shards/directory.ts:305
+      36.6       4.5 →     41.1  RE.p.includes.o.<computed> auth/src/worker.ts:682
+      36.3       0.0 →     36.3  aroundCreate auth/src/shards/placement.ts:140
+      36.1       0.0 →     36.1  (fn) auth/src/shards/router.ts:915
+      35.8       2.3 →     38.0  handle auth/src/lazy.ts:322
+      35.7       1.6 →     37.3  handle auth/src/worker.ts:1657
+      30.4       0.0 →     30.4  (anonymous) auth/src/shards/placement.ts:142
+      30.3       0.0 →     30.3  joining auth/src/shards/router.ts:1698
+      29.4       0.0 →     29.4  consume auth/src/shards/rate-limit.ts:137
+      28.6       0.0 →     28.6  inRequest auth/src/shards/reservations.ts:333
+      25.3       0.0 →     25.3  (fn) auth/src/routing.ts:134
+      23.7       0.0 →     23.7  remote auth/src/worker.ts:857
+      22.0       0.0 →     22.0  (fn) auth/src/shards/reservations.ts:243
+      20.3       0.0 →     20.3  exec auth/src/adapter.ts:236
+      19.9       0.0 →     19.9  (anonymous) auth/src/adapter.ts:236
+      18.2       0.0 →     18.2  (fn) auth/src/worker.ts:1040
+      18.1       0.0 →     18.1  (fn) auth/src/shards/router.ts:1499
+      16.5       0.0 →     16.5  apply auth/src/stub.ts:86
+      14.8       0.0 →     14.8  (anonymous) auth/src/shards/router.ts:786
+      13.8     114.7 →    128.5  (program)
+      13.2       0.0 →     13.2  (anonymous) auth/src/shards/router.ts:1502
+      13.2       0.0 →     13.2  (anonymous) auth/src/adapter.ts:584
+      11.3       0.0 →     11.3  (anonymous) auth/src/worker.ts:1703
+      11.3      92.2 →    103.5  (fn) @better-auth/core/dist/instrumentation/noop.mjs:41
+       9.9       0.0 →      9.9  withKeys auth/src/shards/reservations.ts:364
+       9.3      76.8 →     86.1  (garbage collector)
+       9.1       0.0 →      9.1  (fn) auth/src/shards/router.ts:709
+       9.0       0.0 →      9.0  (fn) auth/src/shards/router.ts:704
+       8.8       0.0 →      8.8  Request
+       8.7      31.6 →     40.3  (anonymous) @better-auth/core/dist/db/adapter/factory.mjs:637
+self (top 30 by delta):
+      44.0       0.0 →     44.0  (fn) auth/src/shards/directory.ts:305
+      20.3       0.0 →     20.3  (fn) auth/src/routing.ts:134
+      18.9       0.5 →     19.4  #Ae auth/src/worker.ts:1664
+      18.0       0.0 →     18.0  (fn) auth/src/shards/reservations.ts:243
+      13.8     114.7 →    128.5  (program)
+      13.7       0.0 →     13.7  apply auth/src/stub.ts:86
+      12.6      13.5 →     26.1  run
+      12.1      17.6 →     29.6  (fn) rou3/dist/index.mjs:175
+       9.3      76.8 →     86.1  (garbage collector)
+       8.8       0.0 →      8.8  Request
+       7.6      12.2 →     19.8  (anonymous)
+       6.9      17.1 →     23.9  (fn) better-call/src/router.ts:170
+       6.9       0.0 →      6.9  inRequest auth/src/shards/reservations.ts:333
+       4.9       0.0 →      4.9  aroundCreate auth/src/shards/placement.ts:140
+       3.8       0.0 →      3.8  (fn) auth/src/shards/router.ts:1012
+       3.6       0.0 →      3.6  (fn) auth/src/shards/router.ts:243
+       3.3       1.4 →      4.7  (fn) better-auth/dist/api/dispatch.mjs:207
+       3.2       7.4 →     10.5  (fn) @better-auth/core/dist/db/adapter/factory.mjs:102
+       3.1       0.0 →      3.1  (fn) auth/src/routing.ts:59
+       3.0       6.7 →      9.6  create @better-auth/core/dist/db/adapter/factory.mjs:434
+       2.9      17.9 →     20.8  (fn) @better-auth/core/dist/env/color-depth.mjs:48
+       2.8      38.7 →     41.6  (fn) better-call/src/context.ts:204
+       2.6       5.4 →      7.9  toArray
+       2.5       4.0 →      6.5  delete
+       2.5      11.0 →     13.6  Headers
+       2.3       0.6 →      2.9  getStore
+       2.1       0.0 →      2.1  (fn) auth/src/routing.ts:44
+       2.0       0.6 →      2.6  handle auth/src/worker.ts:1657
+       2.0       0.0 →      2.0  (fn) runtime/src/singletons.ts:130
+       2.0      16.1 →     18.0  (fn) better-auth/dist/cookies/index.mjs:76
+
+### su: N = 8 − N = 1, µs per op
+inclusive (top 45 by delta):
+     334.7    1222.9 →   1557.6  (root)
+     148.9       0.0 →    148.9  (fn) auth/src/shards/reservations.ts:310
+     117.8       0.0 →    117.8  ownWrites auth/src/worker.ts:840
+     103.6       0.0 →    103.6  exec auth/src/adapter.ts:236
+      98.6      71.9 →    170.5  run
+      90.6       1.0 →     91.6  #Ae auth/src/worker.ts:1664
+      88.8       0.0 →     88.8  (anonymous) auth/src/adapter.ts:236
+      79.1       0.0 →     79.1  (anonymous) auth/src/adapter.ts:152
+      68.3       0.0 →     68.3  E.<computed> auth/src/shards/router.ts:1671
+      67.1       0.0 →     67.1  (fn) auth/src/shards/router.ts:1012
+      59.1       0.0 →     59.1  (fn) auth/src/shards/rate-limit.ts:73
+      58.4       1.7 →     60.1  RE.p.includes.o.<computed> auth/src/worker.ts:682
+      58.3       0.0 →     58.3  (anonymous) auth/src/shards/rate-limit.ts:114
+      58.0       0.0 →     58.0  (fn) auth/src/shards/router.ts:781
+      57.4       2.0 →     59.4  handle auth/src/worker.ts:1657
+      57.2       2.6 →     59.8  handle auth/src/lazy.ts:322
+      56.9       0.0 →     56.9  (fn) auth/src/shards/rate-limit.ts:61
+      56.1       0.0 →     56.1  (fn) auth/src/shards/router.ts:815
+      53.1       0.0 →     53.1  (fn) auth/src/shards/reservations.ts:243
+      50.4       0.0 →     50.4  aroundCreate auth/src/shards/placement.ts:140
+      48.8       0.0 →     48.8  (anonymous) auth/src/shards/router.ts:783
+      45.7       0.0 →     45.7  inRequest auth/src/shards/reservations.ts:333
+      41.5      96.9 →    138.4  (fn) auth/src/adapter.ts:271
+      41.0       0.0 →     41.0  (anonymous) auth/src/adapter.ts:584
+      40.3      96.3 →    136.6  (anonymous) auth/src/adapter.ts:442
+      39.8       0.0 →     39.8  (anonymous) auth/src/shards/placement.ts:142
+      34.2       0.0 →     34.2  consume auth/src/shards/rate-limit.ts:137
+      32.4     190.8 →    223.2  (anonymous)
+      32.0       0.0 →     32.0  (fn) auth/src/worker.ts:1040
+      31.3       0.0 →     31.3  (fn) auth/src/shards/router.ts:1499
+      28.0       0.0 →     28.0  remote auth/src/worker.ts:857
+      27.4       0.0 →     27.4  (anonymous) auth/src/adapter.ts:259
+      26.9     113.3 →    140.2  (program)
+      26.6       0.0 →     26.6  (anonymous) auth/src/shards/router.ts:1502
+      26.5       0.0 →     26.5  (fn) auth/src/routing.ts:134
+      26.2       0.0 →     26.2  (anonymous) auth/src/shards/reservations.ts:464
+      26.2       0.0 →     26.2  (anonymous) auth/src/worker.ts:1703
+      26.0       0.0 →     26.0  (fn) auth/src/shards/router.ts:1578
+      25.9       0.0 →     25.9  (anonymous) auth/src/shards/reservations.ts:425
+      25.7       0.0 →     25.7  #he auth/src/worker.ts:959
+      24.0       0.0 →     24.0  (anonymous) auth/src/adapter.ts:237
+      23.3       0.0 →     23.3  joining auth/src/shards/router.ts:1698
+      22.9       0.0 →     22.9  (anonymous) auth/src/shards/router.ts:1581
+      22.6       0.0 →     22.6  scoped auth/src/worker.ts:793
+      22.6       0.0 →     22.6  scoped auth/src/shards/reservations.ts:387
+self (top 30 by delta):
+      37.3       0.0 →     37.3  (fn) auth/src/shards/reservations.ts:243
+      30.1     170.3 →    200.4  (anonymous)
+      26.9     113.3 →    140.2  (program)
+      20.7      75.0 →     95.7  (garbage collector)
+      18.5       0.0 →     18.5  apply auth/src/stub.ts:86
+      18.2       0.3 →     18.6  #Ae auth/src/worker.ts:1664
+      16.0     122.2 →    138.1  exec
+      15.6      16.6 →     32.2  run
+      13.5       0.0 →     13.5  (fn) auth/src/shards/directory.ts:292
+      12.6       0.0 →     12.6  (fn) auth/src/routing.ts:134
+      10.5       0.0 →     10.5  #he auth/src/worker.ts:959
+       9.6       0.0 →      9.6  Request
+       9.0       0.0 →      9.0  (fn) auth/src/shards/directory.ts:319
+       8.5       0.0 →      8.5  inRequest auth/src/shards/reservations.ts:333
+       6.8      17.5 →     24.3  exec auth/src/adapter.ts:48
+       6.7       4.9 →     11.6  sign
+       6.6       0.0 →      6.6  aroundCreate auth/src/shards/placement.ts:140
+       5.7       0.0 →      5.7  (fn) auth/src/routing.ts:59
+       4.7       1.1 →      5.8  (fn) better-auth/dist/api/dispatch.mjs:207
+       4.6      16.4 →     21.0  (fn) better-call/src/router.ts:170
+       4.3       0.0 →      4.3  (fn) auth/src/shards/router.ts:1012
+       3.9       0.0 →      3.9  (fn) auth/src/shards/router.ts:243
+       3.3       0.0 →      3.3  pin auth/src/shards/router.ts:1729
+       3.2      15.7 →     18.9  (fn) zod/v4/core/core.js:50
+       3.0      10.9 →     13.9  Headers
+       2.9       7.0 →      9.9  json
+       2.8       0.0 →      2.8  (fn) auth/src/routing.ts:44
+       2.7       1.5 →      4.2  getStore
+       2.6       8.5 →     11.2  clone
+       2.4       7.7 →     10.1  (fn) @better-auth/core/dist/db/adapter/factory.mjs:147
+
+### lk: N = 8 − N = 1, µs per op
+inclusive (top 45 by delta):
+      11.1       0.0 →     11.1  (fn) auth/src/shards/router.ts:1499
+      10.3       0.0 →     10.3  (anonymous) auth/src/shards/router.ts:1502
+       5.0      13.2 →     18.2  (root)
+       3.6       7.5 →     11.1  (fn) auth/src/worker.ts:1040
+       3.5       7.6 →     11.1  (anonymous) auth/src/worker.ts:2298
+       3.1       8.4 →     11.5  run
+       3.0       8.6 →     11.6  (fn) auth/src/worker.ts:620
+       2.8       8.8 →     11.7  lookupSession auth/src/worker.ts:2288
+       2.8       8.8 →     11.7  RE.p.includes.o.<computed> auth/src/worker.ts:682
+       2.8       9.0 →     11.8  lookupSession auth/src/lazy.ts:334
+       2.0       7.3 →      9.3  #Ce auth/src/worker.ts:2309
+       1.9       7.5 →      9.4  (anonymous) auth/src/worker.ts:2300
+       1.4       0.7 →      2.1  (garbage collector)
+       0.8       0.8 →      1.6  (anonymous)
+       0.5       0.7 →      1.2  toArray
+       0.3       0.0 →      0.3  (fn) auth/src/worker.ts:575
+       0.2       0.0 →      0.2  (fn) auth/src/routing.ts:550
+       0.2       0.0 →      0.2  (fn) auth/src/routing.ts:53
+       0.1       0.2 →      0.3  (fn) auth/src/verify-core.ts:36
+       0.1       0.0 →      0.1  (fn) auth/src/routing.ts:44
+       0.1       0.0 →      0.1  note auth/src/shards/admin.ts:49
+       0.1       0.0 →      0.1  (fn) auth/src/shards/router.ts:636
+       0.1       3.8 →      3.9  exec
+       0.1       0.0 →      0.1  (fn) auth/src/shards/admin.ts:42
+       0.0       0.1 →      0.1  col auth/src/worker.ts:2175
+       0.0       0.0 →      0.0  get inner auth/src/lazy.ts:308
+      -0.0       0.0 →      0.0  names auth/src/worker.ts:2168
+      -0.0       0.0 →      0.0  (fn) auth/src/worker.ts:1600
+      -0.1       2.6 →      2.6  (program)
+      -0.1       0.3 →      0.1  (fn) auth/src/worker.ts:369
+      -8.6       8.6 →      0.0  (fn) auth/src/fetch-timeout.ts:97
+self (top 30 by delta):
+       1.4       0.7 →      2.1  (garbage collector)
+       1.0       2.2 →      3.2  #Ce auth/src/worker.ts:2309
+       0.9       0.8 →      1.7  run
+       0.8       0.8 →      1.6  (anonymous)
+       0.5       0.7 →      1.2  toArray
+       0.2       0.0 →      0.2  (fn) auth/src/shards/router.ts:1499
+       0.1       0.2 →      0.3  (fn) auth/src/verify-core.ts:36
+       0.1       0.0 →      0.1  (fn) auth/src/routing.ts:44
+       0.1       0.0 →      0.1  (fn) auth/src/routing.ts:550
+       0.1       0.0 →      0.1  (anonymous) auth/src/shards/router.ts:1502
+       0.1       0.0 →      0.1  (fn) auth/src/shards/router.ts:636
+       0.1       0.0 →      0.1  (fn) auth/src/worker.ts:620
+       0.1       3.8 →      3.9  exec
+       0.1       0.0 →      0.1  (fn) auth/src/worker.ts:575
+       0.1       0.0 →      0.1  (fn) auth/src/routing.ts:53
+       0.1       0.0 →      0.1  note auth/src/shards/admin.ts:49
+       0.1       0.0 →      0.1  (fn) auth/src/shards/admin.ts:42
+       0.0       0.0 →      0.1  (anonymous) auth/src/worker.ts:2298
+       0.0       0.1 →      0.1  (fn) auth/src/worker.ts:1040
+       0.0       0.1 →      0.1  col auth/src/worker.ts:2175
+       0.0       0.0 →      0.0  get inner auth/src/lazy.ts:308
+      -0.0       0.0 →      0.0  names auth/src/worker.ts:2168
+      -0.0       0.0 →      0.0  (fn) auth/src/worker.ts:1600
+      -0.0       0.1 →      0.0  RE.p.includes.o.<computed> auth/src/worker.ts:682
+      -0.0       0.2 →      0.1  (anonymous) auth/src/worker.ts:2300
+      -0.1       2.6 →      2.6  (program)
+      -0.1       0.2 →      0.1  lookupSession auth/src/lazy.ts:334
+      -0.1       0.3 →      0.1  (fn) auth/src/worker.ts:369
+      -0.1       0.3 →      0.1  lookupSession auth/src/worker.ts:2288
+      -0.2       0.2 →      0.0  (fn) auth/src/fetch-timeout.ts:97
+
+### gs: µs per op by innermost Ember auth frame, N = 1 → N = 8 (total 835 → 909)
+by file:
+      15.7      53.0 →     68.7  auth/src/worker.ts
+      12.2       0.0 →     12.2  auth/src/shards/router.ts
+      11.4       0.0 →     11.4  auth/src/shards/reservations.ts
+      10.4     583.9 →    594.2  frame)
+      10.3      29.3 →     39.5  auth/src/adapter.ts
+       5.3      29.1 →     34.3  auth/src/refresh/feed.ts
+       2.6      35.9 →     38.5  auth/src/refresh/body.ts
+       2.5      45.3 →     47.7  auth/src/refresh/issue.ts
+       1.8       0.0 →      1.8  auth/src/routing.ts
+       1.3      25.8 →     27.1  auth/src/refresh/grant.ts
+      -0.9      19.1 →     18.2  auth/src/options.ts
+       0.9       6.1 →      7.0  auth/src/refresh/keys.ts
+       0.4       3.7 →      4.2  auth/src/refresh/wire.ts
+       0.4       1.0 →      1.4  auth/src/refresh/claims.ts
+by function:
+      16.8       0.2 →     17.0  #Ae auth/src/worker.ts:1664
+      10.4     583.9 →    594.2  (no Ember auth frame)
+       8.6       0.0 →      8.6  (fn) auth/src/shards/reservations.ts:243
+       6.6       0.0 →      6.6  (anonymous) auth/src/adapter.ts:152
+       6.5      11.7 →     18.2  (fn) auth/src/refresh/feed.ts:262
+       2.6       0.0 →      2.6  inRequest auth/src/shards/reservations.ts:333
+      -2.5      13.8 →     11.3  (fn) auth/src/refresh/feed.ts:369
+       2.5       9.7 →     12.2  (fn) auth/src/refresh/body.ts:70
+       2.2       0.0 →      2.2  (fn) auth/src/shards/router.ts:1012
+      -2.1      18.5 →     16.4  #Te auth/src/worker.ts:1779
+       2.0       0.0 →      2.0  joining auth/src/shards/router.ts:1698
+       1.9      22.2 →     24.1  exec auth/src/adapter.ts:48
+       1.9       0.0 →      1.9  (fn) auth/src/shards/router.ts:1499
+       1.6       0.0 →      1.6  (anonymous) auth/src/shards/router.ts:1502
+      -1.0       4.6 →      3.7  #ue auth/src/worker.ts:1930
+       0.9       2.6 →      3.5  (fn) auth/src/refresh/wire.ts:44
+       0.9       6.1 →      7.0  (fn) auth/src/refresh/keys.ts:164
+       0.8       0.0 →      0.8  (fn) auth/src/shards/router.ts:593
+       0.7       0.6 →      1.3  (fn) auth/src/refresh/feed.ts:427
+       0.7       0.2 →      0.9  (fn) auth/src/adapter.ts:268
+       0.7      12.7 →     13.4  (fn) auth/src/refresh/grant.ts:72
+       0.7       8.4 →      9.1  (fn) auth/src/refresh/grant.ts:48
+      -0.6       6.1 →      5.5  (fn) auth/src/options.ts:238
+       0.6       1.6 →      2.2  (anonymous) auth/src/refresh/issue.ts:31
+       0.6       0.0 →      0.6  (fn) auth/src/routing.ts:500
+       0.6       0.0 →      0.6  (fn) auth/src/routing.ts:150
+      -0.6      16.5 →     15.9  (fn) auth/src/refresh/body.ts:47
+       0.6       0.0 →      0.6  (fn) auth/src/shards/router.ts:243
+       0.6       0.0 →      0.6  E.<computed> auth/src/shards/router.ts:1671
+      -0.6      14.0 →     13.4  (fn) auth/src/worker.ts:1892
+
+### r: µs per op by innermost Ember auth frame, N = 1 → N = 8 (total 804 → 925)
+by file:
+      62.5     562.9 →    625.4  frame)
+      29.0      45.4 →     74.3  auth/src/worker.ts
+      10.7       0.0 →     10.7  auth/src/shards/router.ts
+      10.2      28.9 →     39.1  auth/src/adapter.ts
+       7.4       0.0 →      7.4  auth/src/shards/reservations.ts
+      -2.5      20.4 →     17.8  auth/src/refresh/feed.ts
+       2.0      49.1 →     51.1  auth/src/refresh/issue.ts
+       1.0       0.0 →      1.0  auth/src/routing.ts
+      -0.8      34.7 →     33.9  auth/src/refresh/body.ts
+       0.8       4.6 →      5.4  auth/src/refresh/keys.ts
+       0.7      26.2 →     26.9  auth/src/refresh/grant.ts
+      -0.5       3.0 →      2.5  auth/src/refresh/wire.ts
+       0.5       1.0 →      1.5  auth/src/refresh/claims.ts
+      -0.2      25.1 →     24.9  auth/src/options.ts
+by function:
+      62.5     562.9 →    625.4  (no Ember auth frame)
+      27.4       0.1 →     27.5  #Ae auth/src/worker.ts:1664
+       8.4       0.0 →      8.4  (anonymous) auth/src/adapter.ts:152
+       5.5       0.0 →      5.5  (fn) auth/src/shards/reservations.ts:243
+       2.6       0.0 →      2.6  joining auth/src/shards/router.ts:1698
+       1.7       0.0 →      1.7  (fn) auth/src/shards/router.ts:1012
+       1.7       0.0 →      1.7  (fn) auth/src/shards/router.ts:1499
+       1.7       0.0 →      1.7  inRequest auth/src/shards/reservations.ts:333
+       1.5       4.8 →      6.3  (fn) auth/src/refresh/grant.ts:67
+       1.2      34.2 →     35.4  (fn) auth/src/refresh/issue.ts:30
+      -0.9       9.8 →      8.9  (fn) auth/src/refresh/feed.ts:262
+      -0.9       5.1 →      4.2  (fn) auth/src/refresh/body.ts:43
+      -0.8       6.4 →      5.6  (fn) auth/src/refresh/feed.ts:369
+       0.8       0.0 →      0.8  (anonymous) auth/src/shards/router.ts:1502
+       0.8       4.6 →      5.4  (fn) auth/src/refresh/keys.ts:164
+      -0.8      19.2 →     18.4  #Te auth/src/worker.ts:1779
+       0.7       0.0 →      0.7  (fn) auth/src/shards/router.ts:243
+       0.6       0.7 →      1.3  (fn) auth/src/refresh/issue.ts:85
+      -0.6      12.4 →     11.8  (fn) auth/src/refresh/grant.ts:72
+      -0.6       3.4 →      2.8  (fn) auth/src/refresh/feed.ts:75
+       0.6      23.4 →     24.0  (fn) auth/src/adapter.ts:268
+       0.6      14.3 →     14.9  (fn) auth/src/refresh/body.ts:47
+       0.6       0.0 →      0.6  (fn) auth/src/shards/router.ts:904
+      -0.5      17.6 →     17.1  (fn) auth/src/options.ts:189
+       0.5       6.4 →      6.9  (fn) auth/src/options.ts:238
+      -0.5       3.0 →      2.5  (fn) auth/src/refresh/wire.ts:44
+       0.5       0.0 →      0.5  (fn) auth/src/adapter.ts:151
+       0.5       0.0 →      0.5  (fn) auth/src/shards/router.ts:591
+       0.5       0.2 →      0.6  handle auth/src/worker.ts:1657
+       0.4       0.0 →      0.4  (fn) auth/src/routing.ts:44
+
+### si: µs per op by innermost Ember auth frame, N = 1 → N = 8 (total 1069 → 1303)
+by file:
+      46.4      47.3 →     93.6  auth/src/worker.ts
+      45.7       0.0 →     45.7  auth/src/shards/directory.ts
+      40.1       0.0 →     40.1  auth/src/shards/router.ts
+      36.7       0.0 →     36.7  auth/src/shards/reservations.ts
+      35.0       0.0 →     35.0  auth/src/routing.ts
+      23.0       0.0 →     23.0  auth/src/shards/placement.ts
+      21.8       0.0 →     21.8  auth/src/stub.ts
+     -15.6      44.8 →     29.3  auth/src/refresh/feed.ts
+       8.5     168.6 →    177.1  auth/src/adapter.ts
+      -7.0     790.6 →    783.6  frame)
+       3.2       0.0 →      3.2  auth/src/shards/rate-limit.ts
+      -1.4       1.6 →      0.2  auth/src/refresh/wire.ts
+      -0.9       2.0 →      1.1  auth/src/refresh/issue.ts
+      -0.8       4.9 →      4.2  auth/src/fetch-timeout.ts
+by function:
+      44.4       0.0 →     44.4  (fn) auth/src/shards/directory.ts:305
+      36.5       0.5 →     37.0  #Ae auth/src/worker.ts:1664
+      25.3       0.0 →     25.3  (fn) auth/src/routing.ts:134
+      22.0       0.0 →     22.0  (fn) auth/src/shards/reservations.ts:243
+      16.1       0.0 →     16.1  (anonymous) auth/src/shards/placement.ts:142
+      13.9       0.0 →     13.9  apply auth/src/stub.ts:86
+     -13.6      19.4 →      5.8  (fn) auth/src/refresh/feed.ts:369
+     -13.6      60.3 →     46.7  exec auth/src/adapter.ts:48
+      11.1       0.0 →     11.1  (anonymous) auth/src/adapter.ts:152
+      10.8       0.0 →     10.8  (anonymous) auth/src/adapter.ts:584
+       9.0       0.0 →      9.0  (fn) auth/src/shards/router.ts:704
+       8.9       0.0 →      8.9  inRequest auth/src/shards/reservations.ts:333
+      -7.0     790.6 →    783.6  (no Ember auth frame)
+       4.9       0.0 →      4.9  aroundCreate auth/src/shards/placement.ts:140
+       4.6       0.0 →      4.6  (fn) auth/src/shards/router.ts:1012
+       3.9       0.0 →      3.9  (fn) auth/src/shards/router.ts:243
+       3.8       0.0 →      3.8  (fn) auth/src/shards/router.ts:1499
+       3.5       0.0 →      3.5  (fn) auth/src/stub.ts:50
+       3.2       0.0 →      3.2  (fn) auth/src/routing.ts:59
+      -2.9      12.4 →      9.5  #Te auth/src/worker.ts:1779
+       2.8       0.0 →      2.8  joining auth/src/shards/router.ts:1698
+       2.6       0.0 →      2.6  (fn) auth/src/stub.ts:14
+       2.6       0.0 →      2.6  (anonymous) auth/src/shards/router.ts:1502
+       2.1       0.0 →      2.1  (fn) auth/src/routing.ts:44
+       2.0       0.6 →      2.6  handle auth/src/worker.ts:1657
+       1.8       0.0 →      1.8  (fn) auth/src/worker.ts:620
+       1.8       0.0 →      1.8  (fn) auth/src/shards/router.ts:781
+       1.8       3.4 →      5.2  create auth/src/adapter.ts:427
+       1.8       0.0 →      1.8  (fn) auth/src/routing.ts:642
+      -1.7      79.1 →     77.4  (fn) auth/src/adapter.ts:268
+
+### su: µs per op by innermost Ember auth frame, N = 1 → N = 8 (total 1223 → 1558)
+by file:
+      78.3       0.0 →     78.3  auth/src/shards/reservations.ts
+      62.7      35.4 →     98.1  auth/src/worker.ts
+      56.0       0.0 →     56.0  auth/src/shards/router.ts
+      36.9       0.0 →     36.9  auth/src/routing.ts
+      30.3     180.6 →    210.9  auth/src/adapter.ts
+      27.3       0.0 →     27.3  auth/src/stub.ts
+      23.8       0.0 →     23.8  auth/src/shards/directory.ts
+      23.1     938.0 →    961.1  frame)
+     -17.7      53.2 →     35.4  auth/src/refresh/feed.ts
+      12.2       0.0 →     12.2  auth/src/shards/placement.ts
+       3.8       0.0 →      3.8  auth/src/shards/rate-limit.ts
+      -1.1       3.5 →      2.4  auth/src/fetch-timeout.ts
+      -0.5       1.3 →      0.8  auth/src/refresh/wire.ts
+      -0.5       3.5 →      3.0  auth/src/routes.ts
+by function:
+      53.1       0.0 →     53.1  (fn) auth/src/shards/reservations.ts:243
+      33.0       0.3 →     33.3  #Ae auth/src/worker.ts:1664
+      30.3       0.0 →     30.3  (anonymous) auth/src/adapter.ts:584
+      26.5       0.0 →     26.5  (fn) auth/src/routing.ts:134
+      24.8       0.0 →     24.8  #he auth/src/worker.ts:959
+      23.1     938.0 →    961.1  (no Ember auth frame)
+      18.6       0.0 →     18.6  apply auth/src/stub.ts:86
+     -17.8      27.2 →      9.4  (fn) auth/src/refresh/feed.ts:369
+      16.0       0.0 →     16.0  (anonymous) auth/src/adapter.ts:259
+     -13.5      13.5 →      0.0  (anonymous) auth/src/adapter.ts:264
+      13.5       0.0 →     13.5  (fn) auth/src/shards/directory.ts:292
+      11.7       0.0 →     11.7  inRequest auth/src/shards/reservations.ts:333
+       9.0       0.0 →      9.0  (fn) auth/src/shards/directory.ts:319
+       8.9       0.0 →      8.9  aroundCreate auth/src/shards/placement.ts:140
+      -7.4      95.2 →     87.8  exec auth/src/adapter.ts:48
+       7.0       0.0 →      7.0  (anonymous) auth/src/adapter.ts:152
+       6.2       0.0 →      6.2  (fn) auth/src/shards/router.ts:709
+       5.7       0.0 →      5.7  (fn) auth/src/routing.ts:59
+       5.3       0.0 →      5.3  (fn) auth/src/shards/router.ts:704
+       4.9       0.0 →      4.9  (fn) auth/src/shards/router.ts:1012
+       4.5       0.0 →      4.5  (fn) auth/src/shards/router.ts:1578
+       4.2       0.0 →      4.2  (fn) auth/src/shards/router.ts:243
+      -4.1      13.7 →      9.6  (anonymous) auth/src/adapter.ts:137
+       3.9       0.0 →      3.9  (fn) auth/src/shards/router.ts:1499
+      -3.4      41.7 →     38.3  (fn) auth/src/adapter.ts:268
+       3.3       0.0 →      3.3  pin auth/src/shards/router.ts:1729
+       3.3       0.0 →      3.3  (fn) auth/src/shards/router.ts:1597
+       3.2       0.0 →      3.2  (fn) auth/src/stub.ts:14
+       3.2       0.0 →      3.2  (fn) auth/src/stub.ts:50
+       2.8       0.0 →      2.8  (fn) auth/src/routing.ts:44
+
+### lk: µs per op by innermost Ember auth frame, N = 1 → N = 8 (total 13 → 18)
+by file:
+       2.1       4.2 →      6.3  frame)
+       1.7       7.7 →      9.4  auth/src/worker.ts
+       1.7       0.0 →      1.7  auth/src/shards/router.ts
+      -1.0       1.0 →      0.0  auth/src/fetch-timeout.ts
+       0.3       0.0 →      0.3  auth/src/routing.ts
+       0.1       0.2 →      0.3  auth/src/verify-core.ts
+       0.1       0.0 →      0.1  auth/src/shards/admin.ts
+      -0.1       0.2 →      0.1  auth/src/lazy.ts
+by function:
+       2.1       4.2 →      6.3  (no Ember auth frame)
+       1.5       6.7 →      8.3  #Ce auth/src/worker.ts:2309
+      -1.0       1.0 →      0.0  (fn) auth/src/fetch-timeout.ts:97
+       0.9       0.0 →      0.9  (anonymous) auth/src/shards/router.ts:1502
+       0.7       0.0 →      0.7  (fn) auth/src/shards/router.ts:1499
+       0.4       0.0 →      0.4  (fn) auth/src/worker.ts:620
+      -0.1       0.3 →      0.1  lookupSession auth/src/worker.ts:2288
+       0.1       0.2 →      0.3  (fn) auth/src/verify-core.ts:36
+      -0.1       0.3 →      0.1  (fn) auth/src/worker.ts:369
+      -0.1       0.2 →      0.1  lookupSession auth/src/lazy.ts:334
+       0.1       0.0 →      0.1  (fn) auth/src/routing.ts:44
+       0.1       0.0 →      0.1  (fn) auth/src/routing.ts:550
+       0.1       0.0 →      0.1  (fn) auth/src/shards/router.ts:636
+       0.1       0.0 →      0.1  (fn) auth/src/worker.ts:575
+       0.1       0.0 →      0.1  (fn) auth/src/routing.ts:53
+       0.1       0.0 →      0.1  note auth/src/shards/admin.ts:49
+       0.1       0.0 →      0.1  (fn) auth/src/shards/admin.ts:42
+      -0.0       0.2 →      0.1  (anonymous) auth/src/worker.ts:2300
+       0.0       0.0 →      0.1  (anonymous) auth/src/worker.ts:2298
+       0.0       0.1 →      0.1  (fn) auth/src/worker.ts:1040
+       0.0       0.1 →      0.1  col auth/src/worker.ts:2175
+       0.0       0.0 →      0.0  get inner auth/src/lazy.ts:308
+      -0.0       0.1 →      0.0  RE.p.includes.o.<computed> auth/src/worker.ts:682
+      -0.0       0.0 →      0.0  (fn) auth/src/worker.ts:1600
+      -0.0       0.0 →      0.0  names auth/src/worker.ts:2168

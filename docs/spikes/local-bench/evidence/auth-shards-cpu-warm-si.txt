@@ -1,0 +1,21 @@
+N = 1 (p0): building and starting
+  seeded 4000 users in 674 ms, per shard {"0":4000}
+  si: Auth DO 1126 µs/op (1049–1574), tick 77 µs, workerd 38537 µs/op
+N = 8 (p1): building and starting
+  seeded 4000 users in 931 ms, per shard {"0":525,"1":497,"2":508,"3":522,"4":496,"5":469,"6":487,"7":496}
+  si: Auth DO 1389 µs/op (1339–2054), tick 77 µs, workerd 39225 µs/op
+
+| op | N = 1: Auth DO µs/op, median (range) | N = 8: Auth DO µs/op, median (range) | ratio | N = 1: workerd µs/op | N = 8: workerd µs/op |
+|---|---|---|---|---|---|
+| si | 1126 (1049–1574) | 1389 (1339–2054) | 1.23 | 38537 | 39225 |
+
+si: from a fresh isolate, Auth DO µs/op per window
+| ops served before | window | N = 1 | N = 8 |
+|---|---|---|---|
+| 0 | 25 | 1574 | 2054 |
+| 25 | 25 | 1066 | 1389 |
+| 50 | 50 | 1126 | 1378 |
+| 100 | 100 | 1131 | 1390 |
+| 200 | 200 | 1065 | 1339 |
+| 400 | 400 | 1049 | 1384 |
+exit 0
