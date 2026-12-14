@@ -801,6 +801,8 @@ repo (`R8_SECRETS`, mode 0600).
 | `evidence/auth-r8-n8-run2-attempt2.json`, `-attempt2-log.txt` | The re-run's attempt 2 (`--label run2`, failed at the ramp, torn down), renamed by hand from `auth-r8-n8-run2*` so the re-run's attempts share a prefix; nothing inside names the file. Every fixed step, the calibration, the timing and the exceptions are complete; there is no ramp (`rampPlan` empty) and no verdict ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "Re-run, attempt 2"). Runs after it also record `n1Reference` (the N = 1 file, its SHA-256, T1 and the verdict step) |
 | `evidence/auth-r8-n8-run2-attempt3.json`, `-attempt3-log.txt` | The re-run's attempt 3 (`--label run2-attempt3`, as written by the harness; failed at the timing pairs, torn down). Every fixed step, the calibration (`cal-smoke`), the timing (with its one 503) and the exceptions; `n1Reference` names `auth-r8-n1.json`; no ramp and no verdict ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "Re-run, attempt 3") |
 | `evidence/auth-r8-n8-run2-attempt4.json`, `-attempt4-log.txt`, `auth-r8-analysis-run2-attempt4.json` | The re-run's attempt 4: complete (outcome `ok`), the verdict "does not scale (4.48×)" ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "Re-run, attempt 4", and D-109) |
+| `evidence/auth-r8-n1-cal.json`, `-cal-log.txt` | The calibrated N = 1 diagnostic's attempt 1 (`--label cal`, D-109; failed before the steps, torn down) |
+| `evidence/auth-r8-n1-cal2.json`, `-cal2-log.txt`, `auth-r8-analysis-run2-attempt4-n1-cal2.json` | The calibrated N = 1 diagnostic's attempt 2 (`--label cal2`): complete; the same CPU per operation as run 1's N = 1, a 31 % lower ceiling (277.7 ok/s); the analysis against attempt 4's N = 8 with `--n1-label cal2` ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "Calibrated N = 1 diagnostic (D-109), attempt 2") |
 | `evidence/auth-r8-n1-attempt1.json`, `-attempt1-log.txt` | The first N = 1 attempt, ended on an expired OAuth token, torn down |
 | `evidence/auth-r8-analysis.json` | The analysis: per-op CPU at both N, ramps, the verdict, Q12, the timing pairs. New, additive (D-107): `calibration` (CPU per unit per shard, max / median, `slowShards`), `colos`, `invocationStatus` (per fixed step and in all; `errors` there are Cloudflare's non-`success` invocations, see "Per shard": `failure`, `failureErrors` and the load generator's `failed` say which are failures), `matchedRate`, `verdict.perOpScalingBasis`, `verdict.shards`, `verdict.saturatedShards`, `verdict.kneeCpuSPerS`. Run 1's evidence lacks their inputs: they read null (or `unknown` statuses) there |
 | `evidence/auth-r8-dry-decouple.json`, `-dry-decouple-log.txt` | The local decoupling test (D-107): per shard, both steps, its rules, and the calibration before and with the knob |
@@ -824,8 +826,12 @@ bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.
 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 1
 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 8 --label run2-attempt4   # the re-run: N = 8 only
 bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4   # N = 8 from auth-r8-n8-run2-attempt4.json → auth-r8-analysis-run2-attempt4.json
+bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4 --n1-label cal2   # N = 1 from auth-r8-n1-cal2.json → …-run2-attempt4-n1-cal2.json
 # An N > 1 run's ramp is sized from N = 1's evidence: auth-r8-n1.json (run 1's), whatever its --label;
 # --n1-label <x> takes auth-r8-n1-<x>.json instead. `run` checks it before anything is created and records it (n1Reference).
+# D-110: --n1-label unlabelled,cal2,draw3 (an odd number of distinct labels; `unlabelled` is auth-r8-n1.json): T1 is the
+# median of their T1s, every one must have saturated, and n1Reference records each file, its SHA-256 and T1. The
+# analyzer takes the same list: bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label <x> --n1-label unlabelled,cal2,draw3
 # after a crash: resume --n <N>; analytics --n <N>; placements --n <N> (no Cloudflare call); destroy --n <N>
 # (with the run's --label). A run whose evidence or log exists refuses to start: a new attempt needs a new label.
 ```
