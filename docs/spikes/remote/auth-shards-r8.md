@@ -143,7 +143,16 @@ per operation (invocation dataset), grants and renewals on the Worker paths.
 
 **Per shard (D-107, the re-run).** Every step and ramp row also records, per Auth shard: the ticks offered, served,
 skipped, failed and late, and the latency p50/p95/p99 (`byShard`, `offeredByShard`, `skippedByShard`,
-`failedByShard`, `servedByShard`). Run 1 counted completions per shard only, so a skip could not be placed.
+`failedByShard`, `servedByShard`). Run 1 counted completions per shard only, so a skip could not be placed. A
+failure with no shard to charge (a coupled agent's draw that threw) counts in `failed` and `unattributed`, never as a
+shard.
+
+**Cloudflare's invocation errors are not failures.** `durableObjectsInvocationsAdaptiveGroups`' `errors` counts every
+invocation whose status is not `success`, `clientDisconnected` included: on `jsrpc`, the caller's side of an RPC that
+had already returned. Run 1's 48,560 "errors" were that (≈ every `gs`, `r` and `su` invocation, with 0 failed
+operations). The analysis's `invocationStatus` therefore marks each `status|type` key with `failure` (null when the
+status was not queried, as in run 1), sums `failureErrors` over the keys that are failures, and puts the load
+generator's own `ok` and `failed` beside each step's figures; the failure count is the load generator's.
 
 ## The scaling statement
 
@@ -555,6 +564,9 @@ generator, the probe), by Cloudflare's own counters (GraphQL `durableObjectsPeri
   seed's end), plus each finished step's estimate and its agents. The rows per user for projections never go below
   the measured value: run 1's N = 8 reading during the run said 2.02, taken while one shard's seed minute alone had
   reached the counters. Each check records which side it used (`budget[].basis`: `known` or `counters`).
+- **The calibration is outside the projection:** it writes no row (its SQL burn is a recursive CTE over no table)
+  and is bounded (2 × 8 shards × 20 calls × 100 units ≈ 40 CPU-s, 320 calls, ≤ 32M rows read ≈ $0.03), so it adds
+  nothing to the rows side; its cost is in the re-run's ≈ $1.15 below.
 - A projection over the line stops the run: `BudgetStop`, then analytics and teardown. The N = 8 efficiency step
   is skipped instead, since it is optional.
 
@@ -696,9 +708,10 @@ SIGTERM, before an async teardown could start (the teardown test's SIGTERM case 
    names by name (`?force=true`), which reports "already gone" for the ones destroy removed. Each in its own try.
 6. List the account again. "Teardown verified" only if no `ember-bench-*` name remains in any of them; a failed
    listing counts as not verified.
-7. Only when verified: delete the local project directory. The place-key file (mode 0600, in the gitignored
-   `packages/cli/.tmp`, outside the evidence) is deleted only once the placements are in the evidence; otherwise it is
-   kept, and `placements --n <N>` records them later and then deletes it.
+7. Only when verified: delete the local project directory, and the place-key file (mode 0600, in the gitignored
+   `packages/cli/.tmp`, outside the evidence) if the placements are in the evidence. Both conditions are needed: an
+   unverified teardown keeps both (a later `destroy --n <N>` may need the project; the key stays with it), and a
+   verified one without placements keeps the key until `placements --n <N>` records them and deletes it.
 
 **Loud on failure, and nothing lost.** The run's own outcome is recorded first, whatever the teardown does: the
 evidence's `outcome` (`ok`, `failure`, `budgetStop`, `analyticsFailure` or `signal`, with its message and its own exit
@@ -730,7 +743,7 @@ repo (`R8_SECRETS`, mode 0600).
 | `evidence/auth-r8-n1.json`, `evidence/auth-r8-n8.json` | One run each: plan and mechanism, build digest, deploy log, smoke, #413's answer (N = 1), seeding (per batch: users per shard, wall time), rows per seeded user (counters), seed digest (SHA-256 of `i:home:dir`, count per home), sample checks (statuses and booleans), every step (rates, ok/failed/skipped/lagged/late, p50/p95/p99, ok per minute and per shard, grants, renewals, agents' colos), timing (medians, U, z, p, raw samples in ms and their digest), ramp rows, ramp plan (T1, u_v), budget checks, analytics (per Auth shard per period: CPU, active time, rows; invocations per minute and colo; totals), teardown inventories. **New for the re-run (D-107):** per step and ramp row, per shard: offered, ok, skipped, failed, late, p50/p95/p99 (`byShard`, `*ByShard`), and the sign-in and sign-up agents' address ranges (`ipRanges`); `calibration` (per label: per shard units, wall ms per call, colo); `placements` (counts per shard and a SHA-256); invocations by `status` and `type`; `budget[].basis` |
 | `evidence/auth-r8-n1-log.txt`, `evidence/auth-r8-n8-log.txt` | The logs, redacted |
 | `evidence/auth-r8-n1-attempt1.json`, `-attempt1-log.txt` | The first N = 1 attempt, ended on an expired OAuth token, torn down |
-| `evidence/auth-r8-analysis.json` | The analysis: per-op CPU at both N, ramps, the verdict, Q12, the timing pairs. New, additive (D-107): `calibration` (CPU per unit per shard, max / median, `slowShards`), `colos`, `invocationStatus` (per fixed step and in all), `matchedRate`, `verdict.perOpScalingBasis`, `verdict.shards`, `verdict.saturatedShards`, `verdict.kneeCpuSPerS`. Run 1's evidence lacks their inputs: they read null (or `unknown` statuses) there |
+| `evidence/auth-r8-analysis.json` | The analysis: per-op CPU at both N, ramps, the verdict, Q12, the timing pairs. New, additive (D-107): `calibration` (CPU per unit per shard, max / median, `slowShards`), `colos`, `invocationStatus` (per fixed step and in all; `errors` there are Cloudflare's non-`success` invocations, see "Per shard": `failure`, `failureErrors` and the load generator's `failed` say which are failures), `matchedRate`, `verdict.perOpScalingBasis`, `verdict.shards`, `verdict.saturatedShards`, `verdict.kneeCpuSPerS`. Run 1's evidence lacks their inputs: they read null (or `unknown` statuses) there |
 | `evidence/auth-r8-dry-decouple.json`, `-dry-decouple-log.txt` | The local decoupling test (D-107): per shard, both steps, its rules, and the calibration before and with the knob |
 | `evidence/auth-r8-dry-*.json`, `-dry-log.txt`, `-dry-analysis.json` | The dry run (this PR) |
 | `evidence/auth-r8-seedrows.json`, `-seedrows-log.txt` | D-103's prerequisite (this PR) |

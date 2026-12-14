@@ -1,6 +1,6 @@
 {
   "dry": false,
-  "at": "2026-12-14T04:55:04.964Z",
+  "at": "2026-12-14T05:47:04.698Z",
   "n": {
     "1": {
       "n": 1,
@@ -574,59 +574,127 @@
       "calFactor": {},
       "colos": {},
       "invocationStatus": {
+        "statusQueried": false,
+        "errorsMeaning": "status and type not queried in this run: Cloudflare's errors are invocations whose status is not success, clientDisconnected included (run 1's: clientDisconnected on jsrpc), not failed operations; the load generator's `failed` counts those",
         "all": {
           "unknown|unknown": {
             "requests": 158057,
-            "errors": 48942
+            "errors": 48942,
+            "failure": null
           }
         },
+        "failureErrors": null,
         "steps": {
           "gs": {
-            "unknown|unknown": {
-              "requests": 10200,
-              "errors": 10200
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 10200,
+                "errors": 10200,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
             }
           },
           "r": {
-            "unknown|unknown": {
-              "requests": 10200,
-              "errors": 10200
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 10200,
+                "errors": 10200,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
             }
           },
           "si": {
-            "unknown|unknown": {
-              "requests": 3402,
-              "errors": 1257
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 3402,
+                "errors": 1257,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 1701,
+              "failed": 0
             }
           },
           "su": {
-            "unknown|unknown": {
-              "requests": 680,
-              "errors": 680
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 680,
+                "errors": 680,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 680,
+              "failed": 0
             }
           },
           "lk": {
-            "unknown|unknown": {
-              "requests": 25500,
-              "errors": 0
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 25500,
+                "errors": 0,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 25500,
+              "failed": 0
             }
           },
           "se": {
-            "unknown|unknown": {
-              "requests": 25499,
-              "errors": 0
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 25499,
+                "errors": 0,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 25498,
+              "failed": 0
             }
           },
           "gsW": {
-            "unknown|unknown": {
-              "requests": 137,
-              "errors": 0
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 137,
+                "errors": 0,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
             }
           },
           "rW": {
-            "unknown|unknown": {
-              "requests": 137,
-              "errors": 0
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 137,
+                "errors": 0,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
             }
           }
         }
@@ -1469,59 +1537,127 @@
       "calFactor": {},
       "colos": {},
       "invocationStatus": {
+        "statusQueried": false,
+        "errorsMeaning": "status and type not queried in this run: Cloudflare's errors are invocations whose status is not success, clientDisconnected included (run 1's: clientDisconnected on jsrpc), not failed operations; the load generator's `failed` counts those",
         "all": {
           "unknown|unknown": {
             "requests": 263079,
-            "errors": 48560
+            "errors": 48560,
+            "failure": null
           }
         },
+        "failureErrors": null,
         "steps": {
           "gs": {
-            "unknown|unknown": {
-              "requests": 10208,
-              "errors": 10200
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 10208,
+                "errors": 10200,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
             }
           },
           "r": {
-            "unknown|unknown": {
-              "requests": 10227,
-              "errors": 10199
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 10227,
+                "errors": 10199,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10199,
+              "failed": 0
             }
           },
           "si": {
-            "unknown|unknown": {
-              "requests": 6610,
-              "errors": 7
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 6610,
+                "errors": 7,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 1701,
+              "failed": 0
             }
           },
           "su": {
-            "unknown|unknown": {
-              "requests": 1267,
-              "errors": 680
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 1267,
+                "errors": 680,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 680,
+              "failed": 0
             }
           },
           "lk": {
-            "unknown|unknown": {
-              "requests": 25508,
-              "errors": 0
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 25508,
+                "errors": 0,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 25500,
+              "failed": 0
             }
           },
           "se": {
-            "unknown|unknown": {
-              "requests": 25454,
-              "errors": 0
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 25454,
+                "errors": 0,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 25500,
+              "failed": 0
             }
           },
           "gsW": {
-            "unknown|unknown": {
-              "requests": 628,
-              "errors": 4
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 628,
+                "errors": 4,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
             }
           },
           "rW": {
-            "unknown|unknown": {
-              "requests": 821,
-              "errors": 3
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 821,
+                "errors": 3,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
             }
           }
         }

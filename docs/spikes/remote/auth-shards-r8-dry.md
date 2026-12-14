@@ -22,23 +22,25 @@ same outcome:
 
 **Re-run with D-107's harness (2026-12-14).** The harness changed before the N = 8 re-run: agents partitioned by
 home shard, per-shard calibration, placements in the evidence, the known-rows budget check (`auth-shards-r8.md`,
-"The harness" and "Budget and cost"). The dry run was run a third time, one run under the heavy lock, and exited 0:
+"The harness" and "Budget and cost"). The dry run was run again, one run under the heavy lock, after the PR's first
+review round (per-call isolation of the calibration's burn calls, draw failures with no shard), and exited 0:
 
-- N = 1 (build `d033875f…fd34`) and N = 8 (build `e35f78b1…7c3b`) both ran to the end. Every fixed step served all
-  it was offered: 186 ok of 186 at N = 1, 217 of 217 at N = 8. None failed, skipped, lagged or ran late.
-- **The ramp.** At N = 1 it served 5.8, 11.2 and 22.2 ops/s, all offered. At N = 8 it served 50.3 and 144.5 ops/s
-  fully. The last row (u = 0.171) served 99.3 %: 8 skips on shards 1–4 (2 each), when the laptop's p99 reached
-  ≈ 600 ms. That is laptop noise, not part of the verdict: the verdict step is u = 0.129, served 100 % on every
+- N = 1 (build `cde7a77e…7bdf`) and N = 8 (build `bff298e5…7daa`) both ran to the end. Every fixed step served all
+  it was offered: 186 ok of 186 at N = 1, 215 of 215 at N = 8. None failed, skipped, lagged or ran late.
+- **The ramp.** At N = 1 it served 5.8, 11.2 and 22.2 ops/s, all offered. At N = 8 it served 51.5 and 145.2 ops/s
+  fully. The last row (u = 0.171) served 99.65 %: 4 skips (shards 0, 3, 4), when the laptop's p99 reached
+  ≈ 590 ms. That is laptop noise, not part of the verdict: the verdict step is u = 0.129, served 100 % on every
   shard. As before, the verdict is "incomplete", with T1 = 22.2 unsaturated.
-- **The calibration** (`cal-smoke`, `cal-ramp`) ran at both N. At N = 8 it read 0.84–0.93 ms per unit locally, with
-  max/median at most 1.10. No shard was named.
+- **The calibration** (`cal-smoke`, `cal-ramp`) ran at both N. At N = 8 it read 0.84–0.95 ms per unit locally, with
+  max/median at most 1.11. No shard was named, and no burn call failed.
 - **The budget's seed check** counted the known rows. It was 6,008 rows after seeding at N = 1 (12 per user) and
   8,008 at N = 8 (16 per user), against counters that read 0 locally.
-- **Placements were recorded at N = 8.** Homes were 43–79 per shard. Pads and limiter keys were per step, under a
+- **Placements were recorded at N = 8.** Homes were 55–70 per shard. Pads and limiter keys were per step, under a
   SHA-256 digest. The key file was deleted after the analysis, with the teardown verified.
-- **The teardown test** passed again for all seven faults (exit codes 1, 2, 1, 143, 3, 143, 3 forced).
+- **The teardown test** passed again for all seven faults (exit codes 1, 2, 1, 143, 3, 143, 3 forced), on this
+  harness before the review round, which did not change `finish` or the fault paths.
 
-The evidence files (`evidence/auth-r8-dry-*.json`, `-log.txt`, `-analysis.json`) are this third run's. The tables
+The evidence files (`evidence/auth-r8-dry-*.json`, `-log.txt`, `-analysis.json`) are this re-run's. The tables
 below are the first run's, on the `testShards` flag, kept for comparison: same code paths, with the key delivered by a
 define instead of the secret.
 
@@ -62,14 +64,15 @@ under the heavy lock, one run per acquisition.
 
 Run 1's load generator let two slow shards cap all eight (`auth-shards-r8-results.md`, diagnosis 4). The harness
 now partitions its agents by home shard (`auth-shards-r8.md`, "The harness"). `scripts/auth-r8.ts decouple` checks
-that locally, on 2026-12-14, under the heavy lock, one run. Evidence: `evidence/auth-r8-dry-decouple.json` and
+that locally, on 2026-12-14, under the heavy lock, one run (re-run after the PR's first review round: the numbers
+below are that run's). Evidence: `evidence/auth-r8-dry-decouple.json` and
 `-decouple-log.txt`.
 
 **Setup.**
 
-- N = 8 on Miniflare, the R8 app as built (probe build), 400 seeded users (39–61 per shard).
+- N = 8 on Miniflare, the R8 app as built (probe build), 400 seeded users (40–64 per shard).
 - One shard made slow by the probe build's knob (`/_bench/slow`, shard 5): its `handle` and `lookupSession` calls
-  wait their turn, 250 ms each. So it serves at most 4 per second, and it is offered ≈ 14. A wait, not a CPU burn:
+  wait their turn, 250 ms each. So it serves at most 4 per second, and it is offered ≈ 11 (134 ticks in 12 s; in proportion to its users). A wait, not a CPU burn:
   locally all eight Auth objects run in one isolate on one thread, so a burn on one would stall all eight.
 - The same step twice, 12 s each, `gs` 48/s + `lk` 48/s (≈ 12 ticks/s per shard, in proportion to its users):
   - **partitioned:** the harness as it runs now;
@@ -80,19 +83,20 @@ that locally, on 2026-12-14, under the heavy lock, one run. Evidence: `evidence/
 
 | Shard | Partitioned: offered / ok / skipped | Served | Coupled (run 1's agents): offered / ok / skipped | Served |
 |---|---|---|---|---|
-| 0 | 124 / 124 / 0 | 100 % | 123 / 81 / 42 | 65.9 % |
-| 1 | 124 / 124 / 0 | 100 % | 136 / 79 / 57 | 58.1 % |
-| 2 | 162 / 162 / 0 | 100 % | 155 / 79 / 76 | 51.0 % |
-| 3 | 176 / 176 / 0 | 100 % | 150 / 86 / 64 | 57.3 % |
-| 4 | 114 / 114 / 0 | 100 % | 129 / 78 / 51 | 60.5 % |
-| **5 (slow)** | 168 / 55 / 109 (4 late) | 32.7 % | 151 / 55 / 60 (36 late) | 36.4 % |
-| 6 | 150 / 150 / 0 | 100 % | 155 / 100 / 55 | 64.5 % |
-| 7 | 140 / 140 / 0 | 100 % | 153 / 87 / 66 | 56.9 % |
+| 0 | 136 / 136 / 0 | 100 % | 128 / 89 / 39 | 69.5 % |
+| 1 | 170 / 170 / 0 | 100 % | 166 / 119 / 47 | 71.7 % |
+| 2 | 120 / 120 / 0 | 100 % | 110 / 73 / 37 | 66.4 % |
+| 3 | 168 / 168 / 0 | 100 % | 177 / 133 / 44 | 75.1 % |
+| 4 | 116 / 116 / 0 | 100 % | 125 / 98 / 27 | 78.4 % |
+| **5 (slow)** | 134 / 55 / 75 (4 late) | 41.0 % | 127 / 54 / 37 (36 late) | 42.5 % |
+| 6 | 186 / 186 / 0 | 100 % | 174 / 127 / 47 | 73.0 % |
+| 7 | 130 / 130 / 0 | 100 % | 145 / 111 / 34 | 76.6 % |
 
-- **Partitioned:** the slow shard skipped 109 of its 168 ticks and served 55, about its 4 per second. The other
+- **Partitioned:** the slow shard skipped 75 of its 134 ticks and served 55, about its 4 per second. The other
   seven served every tick they were offered: 0 skipped, 0 failed, 0 late.
-- **Coupled:** the slow shard served the same 55, and every other shard lost 34–49 % of its ticks to skips. That
-  is run 1's mechanism, reproduced.
+- **Coupled:** the slow shard served about the same (54), and every other shard lost 22–34 % of its ticks to
+  skips. That is run 1's mechanism, reproduced.
+- On every shard in both steps, offered = ok + skipped + failed + late: each tick is charged to one shard, once.
 - 0 failed requests in either step, 0 lagged ticks.
 
 **The rules** (the phase fails otherwise; counts only, no time is asserted):
@@ -102,7 +106,7 @@ that locally, on 2026-12-14, under the heavy lock, one run. Evidence: `evidence/
   late: yes;
 - with run 1's agents, the other shards skipped ticks (the coupling this test exists to catch): yes.
 
-The margins are wide by design: the slow shard is offered ≈ 3.5× what it can serve, and the others ≈ 12 ticks per
+The margins are wide by design: the slow shard is offered ≈ 3× what it can serve, and the others ≈ 12 ticks per
 second of a few ms each.
 
 **The calibration** ran before the knob and with it (the knob also makes the slow shard's units cost 3×, a slow
@@ -111,8 +115,8 @@ shard at a time):
 
 | | Median | Max / median | Named (> 1.4× the median) |
 |---|---|---|---|
-| Before the knob | 0.85 ms | 1.07 (shard 0) | none |
-| With the knob | 0.84 ms | 3.03 (shard 5) | **shard 5** |
+| Before the knob | 0.85 ms | 1.06 | none |
+| With the knob | 0.84 ms | 3.02 (shard 5) | **shard 5** |
 
 The first dry run showed shard 0 at 1.1–1.25× in every calibration: it is measured first and paid the JIT's
 warm-up, which all shards share locally. Each shard's first call is now left out of the wall time.
