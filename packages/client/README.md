@@ -51,6 +51,8 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   `files.upload` / `files.url`, `close`.
 - `watchPaginatedQuery` for paginated queries (what `usePaginatedQuery` is built on).
 - Errors: `EmberError` (`code`, `data`, `kind: "app" | "system"`), `isError(e, ref, code)`, `isAppError`, `errorRef`.
+  The codes `unavailable` and `auth_unavailable` (an HTTP 503 with `Retry-After`) are the platform's, not the caller's:
+  the call may be sent again, and the session is still valid (only a 401 `unauthenticated` renews the token).
 - Storage: `MemoryPendingStorage`, `KeyValuePendingStorage` (over any `KeyValueStore`; writes of one burst coalesced
   into one `setItem`), `memorySnapshotCache`,
   `keyValueSnapshotCache` (one key per query plus a small index, only what changed written; the old single-blob format
