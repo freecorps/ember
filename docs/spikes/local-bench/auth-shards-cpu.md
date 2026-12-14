@@ -31,9 +31,10 @@ checks how much of the remote ratio that explains. Research only: nothing under 
   shards at 1.27–1.40 Cloudflare CPU ms per unit: 1.20–1.32×; the other four at 1.74–2.15: 2.37–3.73×). So N = 8's ordinary
   hosts may be slower than N = 1's, or contended (attempt 4 put three shards in ATL and three in MIA). The remote check
   below is an N = 1 run with the same calibration.
-- **Fixes**: four code changes (A–D) remove ~23 µs of the 53 µs local mix delta, about −80 µs of billed CPU per mix
-  operation on Cloudflare (−3 to −4% at N = 8). None of them touches a security property. On their own they do not get
-  N = 8 to D-104's bar (see "Expected total").
+- **Fixes**: three code changes (A–C) remove at most ~21 µs of the 53 µs local mix delta, about −73 µs of billed CPU
+  per mix operation on Cloudflare (≈ −3% at N = 8), each bounded by the attribution rows it removes. A fourth idea (D)
+  has no measured gain. None of them touches a security property. On their own they do not get N = 8 to D-104's bar
+  (see "Expected total").
 
 ## Method
 
@@ -48,7 +49,12 @@ serves it on Miniflare 5 with two changes:
 2. **The Auth isolate is profiled through the V8 inspector** (`Profiler.setSamplingInterval` 50 µs; the effective tick
    on macOS is 77 µs). Operations are sent one at a time, never overlapping, so each operation's CPU is its own.
 
-The Auth DO's CPU per operation is the **number of busy samples × the tick** / operations. Summing the samples' time
+The Auth DO's CPU per operation is the **number of busy samples × the tick** / operations. The tick is the
+sampler's, one per run: the sample-weighted median of every round's own median short delta, pooled over all ops of
+that run. lk's rounds have too few consecutive samples for a tick of their own (null in 4 of 5 rounds at N = 1, 3 of
+5 at N = 8), so they use the run's. The per-round ticks are 77 or 78 µs: integer medians of an interval near 77.5 µs.
+With each op's own tick instead, gs's ratio is 1.076 instead of 1.083 and every other op's is unchanged to three
+decimals. Summing the samples' time
 deltas is wrong here: workerd runs every isolate on one thread under V8 lockers, V8 skips a sample while the profiled
 isolate is not locked, and the next sample's delta then spans the other isolate's work (the app Worker's 35 ms scrypt
 showed up as `place()` time before this was fixed). Busy samples count only the time the Auth isolate actually ran:
@@ -79,6 +85,13 @@ it, `stacks` prints the full stacks under a given frame.
 Environment: Apple M3, macOS 27.2.1, Bun 1.4.2, workerd 1.20261103.1, Miniflare 5.20261103.0-beta, Better Auth 1.7.28.
 
 ### Reproduce
+
+`/tmp/claude-501/heavy.sh <cmd…>` is the local helper this work ran under. It takes the heavy-suite lock for one command
+and waits while another holder's process is alive (AGENTS.md: the dev laptop is modest, avoid running more than one heavy
+test suite or build at a time). It is not in the repository. On a machine without it, run the same command without
+the prefix, with nothing else heavy running, e.g.
+`LABEL=min ORDER=aba K=400 WARMUP=400 bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-cpu.ts`.
+`analyze`, `owned` and `stacks` only re-read saved files and need no lock.
 
 ```sh
 # the main run (≈ 15 min; heavy: under the lock)
@@ -199,8 +212,10 @@ to 0.236 or 0.204 ms. With lk's N = 8 value set equal to N = 1's (no lk delta at
 model's, not a measurement.
 
 (si and su at N = 1 are over-predicted: remotely their scrypt runs in the Worker, and the Auth DO's sign-in under Better
-Auth's own `await`s is cheaper than here; the ratios are what matters.) Of the predicted 1.107, 19.5 µs per mix
-operation is the extra invocations (si 2 → 4, su 1 → 2) and the rest is row 1–10's code.
+Auth's own `await`s is cheaper than here; the ratios are what matters.) The predicted N = 8 − N = 1 difference is
+0.201 ms per mix operation (1.884 → 2.085). The extra invocations are 0.0195 ms of it (10%). A mix operation averages
+(46.4 × 2 + 4.8 × 1) / 1095.2 = 0.089 extra invocations (si 2 → 4 and su 1 → 2, weighted by their share of the
+mix), × 0.219 ms. The other 0.181 ms (90%) is rows 1–10's code: 3.405 × the 53.3 µs local delta.
 
 **The residual at matched rates points to the hosts.** The per-op ratios above come from R8's fixed steps, where each
 N = 8 shard serves 1/8 of N = 1's rate. R8's `matchedRate` (`scripts/auth-r8-analyze.ts:336–376`) removes that
@@ -260,8 +275,9 @@ Worker's `withRoutedShard`/`keyShardOf` callers in `shards/route.ts`). Today the
 the route key and the active-org header, and the DO copies the headers and rebuilds the `Request` to drop them before
 Better Auth sees it. The DO RPC already takes `opts`; the three values can travel there and the `Request` stays as it
 came. Keep the misroute self-check exactly as it is (it reads the value from `opts`); keep reading and stripping the
-headers when present for one release (a Worker of the previous version during a gradual deploy). *Saves* 15–30 µs on
-every Auth request (gs ~15, r ~25, si/su ~30), ~10 µs per mix op (≈ −35 µs billed), plus part of row 2's GC. *Risk*:
+headers when present for one release (a Worker of the previous version during a gradual deploy). *Saves* at most `#handle`'s
+whole N > 1 delta (`worker.ts:1664`: gs 16.8, r 27.4, si 36.5, su 33.0 µs), 11.7 µs per mix op (≈ −40 µs billed), plus
+part of row 2's GC (not counted). *Risk*:
 low; version skew is the one case to test. *Security*: none weakened — an RPC argument is no more forgeable by a client
 than the Worker-set header (the Worker already strips client-sent ones), and the check stays.
 
@@ -269,7 +285,8 @@ than the Worker-set header (the Worker already strips client-sent ones), and the
 `inRequest`/`end` and `#serveOrg`'s flush). A request that ran no write statement cannot have fired the commit trigger
 that queues, so the scope can take its `queued` baseline lazily at the request's first write (the adapter's `exec`
 knows when it runs one) and `end` can skip the comparison when none ran. gs/r/lk run no write in the common case.
-*Saves* gs ~8, r ~5, si ~15–20, su ~40 (the second read stays when a write ran), ~5 µs per mix op (≈ −18 µs billed).
+*Saves* at most `queueSeq`'s delta (`reservations.ts:243`) on the requests that write nothing: gs 8.6, r 5.5 µs. si and su
+write (a session, a user), so both reads stay there: 0 counted. 4.2 µs per mix op (≈ −14 µs billed).
 *Risk*: medium — a missed queue means a membership-mirror pair waits for the alarm instead of the answer (§6.4's send
 before the answer); covered by the reservations and mirror tests, which must stay as they are. *Security*: none.
 
@@ -277,14 +294,18 @@ before the answer); covered by the reservations and mirror tests, which must sta
 `joining`, `adapter.ts` `joinedReads`). `joinedReads` builds the join list (`Object.entries`/`flatMap`) and enters
 `joining` for every joined read; it only changes anything for a membership-mirror model, so it can check the model
 first. The router's per-call closures and AsyncLocalStorage scope can be skipped for a model whose rows are always
-local (the owner rule decides it from the model alone). *Saves* gs/r ~5–10, si/su ~15–30, ~5 µs per mix op (≈ −17 µs
-billed). *Risk*: low–medium (the owner rule's coverage tests must stay as they are). *Security*: none, provided the
+local (the owner rule decides it from the model alone). *Saves* at most the
+wrapper's and `joining`'s deltas (`adapter.ts:152` + `router.ts:1698`: gs 8.6, r 11.0, si 13.9, su 7.0 µs; su's
+`joining` row is outside the printed top 30, counted 0), 5.4 µs per mix op (≈ −18 µs billed). The router's other rows
+(row 3) are not counted. *Risk*: low–medium (the owner rule's coverage tests must stay as they are). *Security*: none, provided the
 fast path is decided by the same owner rule, not a second list.
 
 **D. Compute `place()` once per key per request** (`routing.ts` `place`, its callers in `worker.ts` `#homeOf`/
 `credentialHash`/the `consume` misroute check, `shards/placement.ts`). A request-scoped memo (a `Map` in the request's
-scope) removes the repeated HMACs of the same key within one request. *Saves* si/su ~10–15, ~0.7 µs per mix op.
-*Risk*: low. *Security*: keep it per request. A cache that survives across requests would make a hit faster than a miss
+scope) would remove repeated HMACs of the same key within one request. *Saves*: nothing measured. The `stacks` of
+`routing.ts:134` (si and su at N = 8) show the same `rl:` key placed twice, but in two DOs: the sender's routing
+(`shards/rate-limit.ts:137`) and the receiver's misroute check (`worker.ts:2274`, 1.2–2.5 µs per op). A memo in one
+request scope does not reach the other DO. Kept as an idea, not counted. *Risk*: low. *Security*: keep it per request. A cache that survives across requests would make a hit faster than a miss
 and tell a caller that a key (an email) was recently placed on this shard — a timing signal of the kind A18's pad
 exists to hide. Not trusting a bucket the Worker sends either: the misroute check exists to catch a Worker with a
 different key or layout.
@@ -302,15 +323,16 @@ the email lives: that is the timing difference A18 removes. Any change there nee
 slice does not recommend one. Rows 6 and 8 (the directory lookups, the RPC) are the same work for the real key and the
 pad, and must stay symmetric if made cheaper.
 
-**Expected total**: A–D ≈ 23 µs of the 53 µs local mix delta (A 10, B 5, C 5, D 1, part of GC), ≈ −80 µs billed per mix
-operation at N = 8, −3 to −4%.
+**Expected total**: A–C at most 11.7 + 4.2 + 5.4 = 21.4 µs of the 53.3 µs local mix delta (D: 0 measured; GC not
+counted). Each is (464 × gs + 116 × r + 46.4 × si + 4.8 × su) / 1095.2 over the per-op rows above, all from
+`evidence/auth-shards-cpu-min-analysis.txt`. Billed, ≈ 3.405 × 21.4 ≈ −73 µs per mix operation at N = 8, ≈ −3%.
 
 Measured against D-104's bar, which is N = 8 sustaining ≥ 6 × T1 = 2,430.6 ok/s (≥ 95 % served of a step offering
 ≥ 6 × T1 / 0.95): suppose eight shards that all behave alike, each CPU-bound at T1 / ρ, where ρ is N = 8's CPU per mix
 operation over N = 1's at the verdict rate. They sustain 8 × 405.1 / ρ ok/s, which meets the bar only if ρ ≤ 8 × 405.1 /
 2,430.6 ≈ 1.33. That assumes perfect balance and capacity inversely proportional to CPU per operation, the same
-estimate auth-shards-r8-results.md makes. At attempt 4's ordinary shards at the verdict step (ρ = 1.32–1.53), A–D move ρ
-by about −0.05 (e.g. 1.40 → ≈ 1.35). That alone does not get there. Run 1's ordinary shards (1.09–1.26) were already
+estimate auth-shards-r8-results.md makes. At attempt 4's ordinary shards at the verdict step (ρ = 1.32–1.53), A–C move ρ
+by about −0.04: at ρ = 1.40 over N = 1's ~1.68 ms there, 2.35 − 0.073 = 2.28 ms, ρ ≈ 1.36. That alone does not get there. Run 1's ordinary shards (1.09–1.26) were already
 under it. Which of the two is the real baseline is the host question above, so the remote check should come before
 more code is changed for the residual.
 

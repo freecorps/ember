@@ -228,8 +228,12 @@ function cpuMs(pids: number[]): number {
     .trim()
     .split("\n")
     .map((s) => {
-      const [m, sec] = s.trim().split(":");
-      return (Number(m) * 60 + Number(sec)) * 1000;
+      // macOS prints `MMM:SS.ss` (minutes keep growing); procps prints `[DD-]HH:MM:SS`. Every field before the
+      // seconds is worth 60× the next, and a day prefix 24 hours.
+      const [days, rest] = s.trim().includes("-") ? (s.trim().split("-") as [string, string]) : ["0", s.trim()];
+      const secs = rest.split(":").reduce((a, f) => a * 60 + Number(f), 0) + Number(days) * 86400;
+      if (!Number.isFinite(secs)) throw new Error(`ps time: cannot parse "${s.trim()}"`);
+      return secs * 1000;
     })
     .reduce((a, b) => a + b, 0);
 }
@@ -272,6 +276,7 @@ type Result = { n: number; buildBytes: number; buildDir: string; ops: Record<str
 async function runN(n: number, tag: string): Promise<Result> {
   say(`N = ${n} (${tag}): building and starting`);
   const { mf, url, inspectorPort, buildBytes, buildDir } = await start(n, tag);
+  let insp: Awaited<ReturnType<typeof inspector>> | undefined;
   try {
     const layout = await layoutOf(n, n > 1 ? PLACE_KEY : undefined);
     const hash = await defaultHasher.hash(PASSWORD);
@@ -286,7 +291,7 @@ async function runN(n: number, tag: string): Promise<Result> {
     const perShard = creds.reduce<Record<number, number>>((a, c) => ((a[c.home] = (a[c.home] ?? 0) + 1), a), {});
     say(`  seeded ${USERS} users in ${Date.now() - t0} ms, per shard ${JSON.stringify(perShard)}`);
     const ops = opsFor(url, creds);
-    const insp = await inspector(inspectorPort, "auth-iso");
+    insp = await inspector(inspectorPort, "auth-iso");
     const pids = workerdPids();
     const out: Result = { n, buildBytes, buildDir, ops: {} };
     for (const op of OPS) {
@@ -311,9 +316,9 @@ async function runN(n: number, tag: string): Promise<Result> {
       const per = rounds.map((r) => (r.samples * tick) / r.ops).sort((a, b) => a - b);
       say(`  ${op}: Auth DO ${per[Math.floor(per.length / 2)]!.toFixed(0)} µs/op (${per[0]!.toFixed(0)}–${per.at(-1)!.toFixed(0)}), tick ${tick} µs, workerd ${(rounds.reduce((a, r) => a + r.workerdMs, 0) * 1000 / rounds.reduce((a, r) => a + r.ops, 0)).toFixed(0)} µs/op`);
     }
-    insp.close();
     return out;
   } finally {
+    insp?.close();
     await mf.dispose();
   }
 }
@@ -340,6 +345,7 @@ function decodeMap(file: string): Decoded {
       let acc = 0;
       for (const ch of seg) {
         const d = B64.indexOf(ch);
+        if (d < 0) throw new Error(`source map ${file}: "${ch}" is not a base64 VLQ digit`);
         acc += (d & 31) << shift;
         if (d & 32) shift += 5;
         else {
@@ -382,7 +388,9 @@ function keyOf(f: Frame, dir: string): string {
   if (!d || !segs?.length) return `${fn} ${base}:${f.lineNumber + 1}`;
   let best = segs[0]!;
   for (const s of segs) if (s[0] <= f.columnNumber) best = s;
-  return `${fn} ${d.sources[best[1]]}:${best[2] + 1}`;
+  const source = d.sources[best[1]];
+  // A source index the map does not list: the generated position, as for a frame without a map.
+  return source === undefined ? `${fn} ${base}:${f.lineNumber + 1}` : `${fn} ${source}:${best[2] + 1}`;
 }
 
 /** Per function key: self and inclusive samples (each sample counted once per distinct key on its stack). */
@@ -605,7 +613,7 @@ if (process.argv[2] === "owned") {
 }
 
 /** `stacks <n> <op> <substring>`: the distinct stacks (leaf first) whose frames include `substring`, with µs per op. */
-export function stacks(results: Result[], n: number, op: string, needle: string): void {
+function stacks(results: Result[], n: number, op: string, needle: string): void {
   const runs = results.filter((r) => r.n === n);
   const rounds = runs.flatMap((r) => (r.ops[op] ?? []).map((x) => ({ ...x, dir: r.buildDir })));
   const tick = tickOf(runs.flatMap((r) => Object.values(r.ops).flat()));
