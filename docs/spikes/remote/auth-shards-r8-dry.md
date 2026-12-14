@@ -240,7 +240,9 @@ These need Cloudflare and run only remotely:
 - **Placement:** the agents' and shards' colos, which are null locally.
 - **The `build` phase** (`deploy({ dryRun: true })`). The harness connects to the account first, so it needs a
   token. It is the manager's first remote step.
-- **The adapter's `ember.shards` branch.** It is c6d's, not merged. The switch checklist re-runs this dry run.
+- **The deploy's side of `ember.shards`:** drawing the place key, writing `--place-key-out` and the
+  `EMBER_AUTH_SHARDS` record. Those are `deploy()`'s, so the remote run covers them. Locally, the CLI's `miniflareOptions`
+  binds the record and a key, as `ember dev` does, and the re-run above exercised the app's side of the option.
 
 ## Bugs the dry run found, all fixed in this PR
 
