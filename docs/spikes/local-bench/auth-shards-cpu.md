@@ -1,0 +1,245 @@
+# Where N > 1's Auth DO CPU per operation goes (#250, D-109)
+
+R8 (docs/spikes/remote/auth-shards-r8-results.md, attempt 4) measured on Cloudflare that an Auth Durable Object operation
+costs more billed CPU on an ordinary shard at `ember.shards` = 8 than at N = 1: 1.25–1.4× for `get-session` (gs),
+`/token` (r), the session lookup (lk, se), 1.9–2.4× for sign-in (si) and sign-up (su). This slice measures, locally and
+deterministically, the Auth DO's own CPU per operation at N = 1 and N = 8, attributes the N = 8 delta to code, and
+checks how much of the remote ratio that explains. Research only: nothing under `packages/*/src` changed.
+
+## Answer in short
+
+- **Per-request work that only N > 1 does is real, but small**: locally +7% (gs), +13% (r), +25% (si, su), ~+10% (lk,
+  within noise) of the Auth DO's CPU per operation; the R8 mix's Auth DO CPU goes from 486 to 540 µs per mix operation
+  (1.11×). Most of it is plumbing around the request (the `#handle` header strip, the reservation scope's
+  `sqlite_sequence` reads, the router's and adapter's wrappers, `place()`'s HMAC), not the sharding protocol itself.
+- **Per-shard background CPU (hypothesis 2) is not it**: R8's idle minute and the minutes between steps have no Auth DO
+  invocation at N = 1 or N = 8, and the ratio is the same for operations whose per-shard rates differ 2.5× (lk at 18.75/s,
+  gs at 7.5/s per shard). A fixed per-shard cost per second would hit the slower one harder.
+- **The extra DO invocations are the second source**: N = 8 calls the Auth DO 4 times per si (the request, the routed
+  limiter `consume`, the credential hash and A18's pad hash) instead of 2, and 2 times per su instead of 1. Each costs
+  ~0.22 ms of billed CPU on Cloudflare regardless of what it runs (fitted below).
+- **Together they predict remote ratios of 1.08 (gs), 1.12 (r), 1.34 (si), 1.30 (su), 1.03 (lk)**, a mix ratio of 1.11.
+  R8 observed 1.25–1.4 for gs, r, lk and ~1.9–2.4 for si, su. The rest, a ~1.2–1.25× factor that hits lk as hard as gs
+  although lk's DO code barely changes, does not come from the code path and does not reproduce locally. It is either
+  the hosts (the N = 1 shard's host was never calibrated; R8's calibration found ordinary N = 8 hosts at 0.80–0.89 and
+  slow ones at 1.11–1.37) or something that scales with each isolate serving 1/8 of the request rate (cold caches and
+  branch predictors between requests, slower JIT tier-up). The next remote step below separates the two.
+- **Fixes**: four code changes (A–D) remove ~23 µs of the 53 µs local mix delta, about −80 µs of billed CPU per mix
+  operation on Cloudflare (−3 to −4% at N = 8), taking a 1.40 ratio to about 1.36. None of them touches a security
+  property. They do not, alone, reach D-104's ~1.33.
+
+## Method
+
+`docs/spikes/local-bench/auth-shards-cpu.ts` builds R8's bench app exactly as `scripts/auth-r8.ts` does (the CLI's
+project with R8's schema, the bench shim `auth-r8/shim.ts` without its probe, `ember.shards` N, `refresh.mode` `worker`,
+`jwtTtl` 30m, location hint `enam`, the production Worker build: minified, `NODE_ENV` production, no `keepNames`) and
+serves it on Miniflare 5 with two changes:
+
+1. **The Auth DO class runs in a Worker of its own** (`auth-iso`), so it has its own V8 isolate, as on Cloudflare
+   where an Auth shard never shares the app Worker's isolate. The app Worker's `AUTH` binding points to it, and its own
+   DO bindings point back to the app (the Shard, System and Auth namespaces it calls).
+2. **The Auth isolate is profiled through the V8 inspector** (`Profiler.setSamplingInterval` 50 µs; the effective tick
+   on macOS is 77 µs). Operations are sent one at a time, never overlapping, so each operation's CPU is its own.
+
+The Auth DO's CPU per operation is the **number of busy samples × the tick** / operations. Summing the samples' time
+deltas is wrong here: workerd runs every isolate on one thread under V8 lockers, V8 skips a sample while the profiled
+isolate is not locked, and the next sample's delta then spans the other isolate's work (the app Worker's 35 ms scrypt
+showed up as `place()` time before this was fixed). Busy samples count only the time the Auth isolate actually ran:
+JavaScript, the SQLite and WebCrypto calls made from it, GC; not workerd's C++ outside V8 (the "workerd µs/op" column,
+the whole process's CPU from `ps`, includes the Worker, the scrypt and the RPC transport).
+
+Operations (R8's mix, synthetic users from `auth-r8/derive.ts`, 4000 seeded through the shim's `_bench/seed`):
+
+| op | request | DO invocations N = 1 → N = 8 |
+|---|---|---|
+| gs | `GET /api/auth/get-session`, bearer, `x-ember-grant: none` | 1 → 1 |
+| r | `GET /api/auth/token`, bearer | 1 → 1 |
+| si | `POST /api/auth/sign-in/email`, a fresh `x-bench-ip` each | 2 → 4 (request, `consume`, `credentialHash`, A18 pad) |
+| su | `POST /api/auth/sign-up/email`, a new email each | 1 → 2 (request, `consume`) |
+| lk | the DO's session lookup (`_bench/lookup`, what `se` reaches) | 1 → 1 |
+
+(The invocation counts come from the R8 shim's dry-run probe.) Each operation gets 400 warm-up operations, then 5
+rounds of 400 (si, su: 200; lk: 1200), each round its own profile. N = 1, then N = 8, then N = 1 again (`ORDER=aba`) to
+check drift: the two N = 1 passes agree within ~4% on every operation.
+
+Attribution maps each sample's stack through the bundle's source map to `packages/auth/src/<file>:<line>` and charges
+the sample to its **innermost Ember auth frame** (Better Auth's, the platform's and GC samples without one are "no
+Ember auth frame"); the per-function diff N = 8 − N = 1 is the delta's breakdown. The script's `owned` subcommand prints
+it, `stacks` prints the full stacks under a given frame.
+
+Environment: Apple M3, macOS 27.2.1, Bun 1.4.2, workerd 1.20261103.1, Miniflare 5.20261103.0-beta, Better Auth 1.7.28.
+
+### Reproduce
+
+```sh
+# the main run (≈ 15 min; heavy: under the lock)
+LABEL=min ORDER=aba K=400 WARMUP=400 /tmp/claude-501/heavy.sh \
+  bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-cpu.ts
+# re-read its profiles: the tables, then the attribution by innermost Ember frame
+LABEL=min bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-cpu.ts analyze
+LABEL=min bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-cpu.ts owned
+# the warm-up curves (fresh isolate, no warm-up)
+LABEL=warm OPS=gs WINDOWS=50,50,100,200,400,800,1600,3200 /tmp/claude-501/heavy.sh bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-cpu.ts
+LABEL=warm-si OPS=si WINDOWS=25,25,50,100,200,400 /tmp/claude-501/heavy.sh bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-cpu.ts
+# the unminified, keepNames build
+MINIFY=0 LABEL=main ORDER=aba K=400 WARMUP=400 /tmp/claude-501/heavy.sh bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-cpu.ts
+```
+
+Profiles go to `packages/cli/.tmp/auth-cpu/profiles/` (not committed); summaries to
+`docs/spikes/local-bench/evidence/auth-shards-cpu-<LABEL>.json`. Evidence of this write-up: `evidence/auth-shards-cpu-min.{json,txt}`
+(the main run with its attribution), `-unminified.json`, `-warm.{json,txt}`, `-warm-si.{json,txt}`, `-warm-su.{json,txt}`.
+
+## Local result: Auth DO CPU per operation
+
+Main run (`min`), median (range) over 5 rounds; N = 1 pools both passes (10 rounds).
+
+| op | N = 1 µs/op | N = 8 µs/op | N8 / N1 | Δ µs/op | workerd µs/op N = 1 → 8 | remote N8 / N1 (run 1 / attempt 4) |
+|---|---|---|---|---|---|---|
+| gs | 822 (766–914) | 890 (854–972) | **1.08** | +68 | 1348 → 1510 | 1.40 / 1.32 |
+| r | 789 (767–894) | 892 (864–1008) | **1.13** | +103 | 1418 → 1620 | 1.35 / 1.25 |
+| si | 1022 (983–1265) | 1281 (1243–1434) | **1.25** | +259 | 38075 → 38810 | 2.04 / 1.91 |
+| su | 1195 (1147–1376) | 1508 (1494–1743) | **1.26** | +313 | 38460 → 39040 | 2.36 / 2.29 |
+| lk | 14 (8–18) | 16 (14–23) | ~1.1 | +3 | 215 → 238 | 1.36 / 1.36 |
+
+The unminified `keepNames` build gives the same ratios (1.08, 1.13, 1.23, 1.29); its N = 8 profiles carry ~20 µs of
+esbuild's `__name` calls that the production build does not have, which is why the main run is minified.
+
+R8's mix per second (464 gs, 116 r, 46.4 si, 4.8 su, 464 lk + se on the lk path) weighs this into **486 → 540 µs of Auth
+DO CPU per mix operation, 1.11×**. Share of the mix's delta: gs 54%, r 21%, si 21%, su 3%, lk 2%.
+
+### Warm-up from a fresh isolate
+
+Same shape at both N, per operation served (µs/op per window, gs; evidence `-warm.txt`):
+
+| ops before | 0 | 50 | 100 | 200 | 400 | 800 | 1600 |
+|---|---|---|---|---|---|---|---|
+| N = 1 | 1304 | 987 | 921 | 882 | 900 | 809 | 831 |
+| N = 8 | 1474 | 1041 | 1023 | 964 | 966 | 875 | 890 |
+
+si and su settle after ~25 operations (si 1574/2054 µs for the first 25, then ~1050–1130 / ~1340–1390; su
+1796/2369, then ~1210–1270 / ~1580–1690). Warm-up is the same per operation at both N, so in time an N = 8 shard, at 1/8
+of the rate, takes 8× longer: at R8's gs rate of 7.5/s per shard, ~800 operations is the first ~2 minutes of a step.
+That explains why R8's per-minute ratios are higher in minute 1 (gs 1.39–1.45, si 2.26–2.37, su 2.69–2.98) than in
+minutes 2 and 3 (gs 1.29–1.38, si 1.74–1.84, su 1.88–1.96); it does not explain minutes 2 and 3.
+
+## The N = 8 delta, attributed
+
+µs per operation, N = 8 − N = 1, by innermost Ember auth frame (the main run; `owned` totals: gs 835 → 909, r 804 →
+925, si 1069 → 1303, su 1223 → 1558, lk 13 → 18). Ranked by their weight in the mix (µs per mix operation, the R8
+mix's per-op weights; shares are of the profile's mix delta, 57.7 µs).
+
+| # | cause (code) | gs | r | si | su | mix µs | share of the mix delta |
+|---|---|---|---|---|---|---|---|
+| 1 | `#handle`'s header strip: `new Headers` + `new Request` to drop the routed-shard, route-key and active-org headers (`worker.ts:1664`) | +17 | +27 | +37 | +33 | 11.8 | 20% |
+| 2 | Better Auth, GC and the platform (no Ember frame; GC ≈ half of r's) | +10 | +62 | −7 | +23 | 10.6 | 18% |
+| 3 | the router's per-request scope and read wrappers (`shards/router.ts`: `route` 1012, `inRequest`'s ALS 1499/1502, `joining` 1698, owner checks 704/709) | +12 | +11 | +40 | +56 | 8.2 | 14% |
+| 4 | the reservation scope's `queueSeq()` (`shards/reservations.ts:243`: `SELECT seq FROM sqlite_sequence`, read at the scope's start and end) + `inRequest` | +11 | +7 | +37 | +78 | 7.5 | 13% |
+| 5 | `joinedReads`' wrapper (`adapter.ts:152`: `of(args)` builds the join list, `joining` scope) and `aroundCreate`'s (`adapter.ts:584`) | +7 | +8 | +22 | +46 | 4.9 | 8% |
+| 6 | the directory lookups of the credential hash and A18's pad (`shards/directory.ts:305` `dirHome`/`entryOf`) and a create's `colocate`/`bind` (292, 319) | 0 | 0 | +46 | +24 | 2.0 | 3% |
+| 7 | `place()`'s HMAC-SHA-256 (`routing.ts:134`, WebCrypto) and its callers | +2 | +1 | +35 | +37 | 2.5 | 4% |
+| 8 | the outgoing DO RPC (`stub.ts:86` `apply`, the routed `consume`) | 0 | 0 | +22 | +27 | 1.1 | 2% |
+| 9 | placement's `aroundCreate` (`shards/placement.ts:140`) | 0 | 0 | +23 | +12 | 1.0 | 2% |
+| 10 | `#bodyKeys`' `request.clone().json()` (`worker.ts:959`) | 0 | 0 | 0 | +25 | 0.1 | 0% |
+| — | the refresh feed (`refresh/feed.ts`, mostly 369) | +5 | −3 | −16 | −18 | 1.2 | 2% (noise, shifts between lines) |
+| — | lk's whole delta (router scope 1499/1502, `#Ce` `worker.ts:2309`) | | | | | 2.1 | 4% |
+| — | other (the rest of `worker.ts` at si/su, `shards/rate-limit.ts`, …) | | | | | 4.8 | 8% |
+| | **total (profile)** | +74 | +121 | +234 | +335 | 57.7 | 100% |
+
+Rows 1, 3, 4, 5 — request plumbing — are ~55% of the local delta; rows 6–9 are the sharding protocol's own work (the
+key's directory entry, its placement, the routed limiter) and are small in the mix because only si and su do them.
+lk's delta (+3–5 µs: the router's scope at 1499/1502 and `#Ce` at `worker.ts:2309`) is within its noise.
+
+## Does local reproduce the remote ratios?
+
+Not alone. A two-parameter model, fitted on R8's N = 1 gs and lk (attempt 4: 3.018 and 0.266 ms billed per op),
+**remote ≈ 3.405 × local Auth DO CPU + 0.219 ms per DO invocation**, predicts:
+
+| | gs | r | si | su | lk | mix |
+|---|---|---|---|---|---|---|
+| predicted remote N = 1 (ms) | 3.02 | 2.91 | 3.92 | 4.29 | 0.27 | 1.88 |
+| observed remote N = 1 (ms, attempt 4) | 3.02 | 3.12 | 3.04 | 3.27 | 0.266 | ~1.67–1.82 |
+| predicted N8 / N1 | 1.08 | 1.12 | 1.34 | 1.30 | 1.03 | 1.107 |
+| observed N8 / N1 (run 1 / attempt 4) | 1.40 / 1.32 | 1.35 / 1.25 | 2.04 / 1.91 | 2.36 / 2.29 | 1.36 / 1.36 | ~1.3–1.4 |
+
+(si and su at N = 1 are over-predicted: remotely their scrypt runs in the Worker, and the Auth DO's sign-in under Better
+Auth's own `await`s is cheaper than here; the ratios are what matters.) Of the predicted 1.107, 19.5 µs per mix
+operation is the extra invocations (si 2 → 4, su 1 → 2) and the rest is row 1–10's code.
+
+What is left, ~1.2–1.25×, is **multiplicative and the same for lk**, whose billed CPU is ~95% per-invocation overhead and
+whose DO code is the same at both N (+3 µs). No code path explains a 1.36× on lk. It does not reproduce locally, where
+both N run on the same core at the same rate. Two explanations fit R8's data and are separable remotely:
+
+1. **Host speed.** R8 calibrated the N = 8 shards' hosts (ordinary 0.80–0.89, slow 1.11–1.37) but never the N = 1
+   shard's. If N = 1's host was fast, every N = 8 ratio carries the difference.
+2. **Rate per isolate.** Each N = 8 shard serves 1/8 of the requests; between two requests (133 ms at gs's rate) other
+   tenants' work leaves the core's caches and branch predictors cold, and V8's tier-up takes 8× longer in time (the warm-up
+   curves above). This would hit every operation by the same factor, lk included.
+
+**Recommended remote check** (one short run, no code change): N = 1 driven at 1/8 of R8's rate, with the N = 1
+shard's host calibrated like the N = 8 ones. If N = 1 at 1/8 rate shows the same ~1.25×, it is (2) and it is a property of
+spreading load over 8 isolates, not something Ember's code can remove; if the calibration shows a fast host, it is (1)
+and the bench's threshold should compare like hosts.
+
+## Proposed fixes, in recommended order
+
+Savings are local Auth DO µs per op; ×3.4 for billed CPU on Cloudflare (the model above).
+
+**A. Pass the routing facts as `AuthHandleOptions`, not headers** (`packages/auth/src/worker.ts` `#handle`, and the
+Worker's `withRoutedShard`/`keyShardOf` callers in `shards/route.ts`). Today the Worker sets `x-ember-routed-shard`,
+the route key and the active-org header, and the DO copies the headers and rebuilds the `Request` to drop them before
+Better Auth sees it. The DO RPC already takes `opts`; the three values can travel there and the `Request` stays as it
+came. Keep the misroute self-check exactly as it is (it reads the value from `opts`); keep reading and stripping the
+headers when present for one release (a Worker of the previous version during a gradual deploy). *Saves* 15–30 µs on
+every Auth request (gs ~15, r ~25, si/su ~30), ~10 µs per mix op (≈ −35 µs billed), plus part of row 2's GC. *Risk*:
+low; version skew is the one case to test. *Security*: none weakened — an RPC argument is no more forgeable by a client
+than the Worker-set header (the Worker already strips client-sent ones), and the check stays.
+
+**B. Read `sqlite_sequence` only when the request could have queued** (`shards/reservations.ts` `queueSeq`, used by
+`inRequest`/`end` and `#serveOrg`'s flush). A request that ran no write statement cannot have fired the commit trigger
+that queues, so the scope can take its `queued` baseline lazily at the request's first write (the adapter's `exec`
+knows when it runs one) and `end` can skip the comparison when none ran. gs/r/lk run no write in the common case.
+*Saves* gs ~8, r ~5, si ~15–20, su ~40 (the second read stays when a write ran), ~5 µs per mix op (≈ −18 µs billed).
+*Risk*: medium — a missed queue means a membership-mirror pair waits for the alarm instead of the answer (§6.4's send
+before the answer); covered by the reservations and mirror tests, which must stay as they are. *Security*: none.
+
+**C. Make the router's and the adapter's read wrappers pay only when they apply** (`shards/router.ts` `route`/`on`/
+`joining`, `adapter.ts` `joinedReads`). `joinedReads` builds the join list (`Object.entries`/`flatMap`) and enters
+`joining` for every joined read; it only changes anything for a membership-mirror model, so it can check the model
+first. The router's per-call closures and AsyncLocalStorage scope can be skipped for a model whose rows are always
+local (the owner rule decides it from the model alone). *Saves* gs/r ~5–10, si/su ~15–30, ~5 µs per mix op (≈ −17 µs
+billed). *Risk*: low–medium (the owner rule's coverage tests must stay as they are). *Security*: none, provided the
+fast path is decided by the same owner rule, not a second list.
+
+**D. Compute `place()` once per key per request** (`routing.ts` `place`, its callers in `worker.ts` `#homeOf`/
+`credentialHash`/the `consume` misroute check, `shards/placement.ts`). A request-scoped memo (a `Map` in the request's
+scope) removes the repeated HMACs of the same key within one request. *Saves* si/su ~10–15, ~0.7 µs per mix op.
+*Risk*: low. *Security*: keep it per request. A cache that survives across requests would make a hit faster than a miss
+and tell a caller that a key (an email) was recently placed on this shard — a timing signal of the kind A18's pad
+exists to hide. Not trusting a bucket the Worker sends either: the misroute check exists to catch a Worker with a
+different key or layout.
+
+**E. Parse a sign-up's body once** (`worker.ts` `#bodyKeys`). `request.clone().json()` tees the stream and parses the
+body that Better Auth parses again. Reading the text once and handing Better Auth a `Request` built from it (or the
+parsed keys from the route's own body parsing) saves ~20 µs per su, ~0.1 µs per mix op. Only worth it with A, which
+already touches the same lines.
+
+**Not proposed: removing the extra invocations or the pad.** si's 2 → 4 invocations are the routed limiter `consume`
+(D-c9) and A18's pad hash on another shard (`shards/route.ts` `pad()`); su's 1 → 2 is the `consume`. At ~0.22 ms billed
+each they are si's largest N > 1 cost (~0.44 ms of si's ~1.3–2.9 ms delta) but only ~20 µs per mix op. Merging the
+pad into another call, or skipping it when the real key's shard is local, would make a sign-in's cost depend on where
+the email lives: that is the timing difference A18 removes. Any change there needs its own security review; this
+slice does not recommend one. Rows 6 and 8 (the directory lookups, the RPC) are the same work for the real key and the
+pad, and must stay symmetric if made cheaper.
+
+**Expected total**: A–D ≈ 23 µs of the 53 µs local mix delta (A 10, B 5, C 5, D 1, part of GC), ≈ −80 µs billed per mix
+operation at N = 8, −3 to −4%. At an observed 1.40 that is ≈ 1.36; D-104's threshold needs ≈ 1.33. The remaining gap
+is the residual factor above, which the remote check should explain before more code is changed for it.
+
+## What could not be reproduced locally
+
+- The ~1.2–1.25× multiplicative residual common to every operation, lk included (host speed or rate per isolate; see
+  the recommended remote check).
+- Cloudflare's per-invocation billing (~0.22 ms here is fitted, not measured) and the slow-host shards (R8's shards with
+  calibration 1.11–1.37 are excluded from the ordinary ratios above and are a separate effect).
+- `se` was not driven separately: its DO side is lk's lookup.
+- Absolute values: local Auth DO CPU is ~1/3.4 of billed CPU; only ratios and deltas transfer.

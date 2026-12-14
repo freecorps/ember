@@ -1,0 +1,553 @@
+{
+  "at": "2026-12-14T18:53:51.001Z",
+  "node": {
+    "node": "26.3.0",
+    "bun": "1.4.2",
+    "boringssl": "41bf9b59c2ebf277a7aa427e1ecad5cc80dd4d4f",
+    "openssl": "1.1.0",
+    "llhttp": "9.3.0",
+    "libarchive": "ded82291ab41d5e355831b96b0e1ff49e24d8939",
+    "mimalloc": "6a64e1ba7f5b2130d4efccb67ec87fd0003f0f6a",
+    "picohttpparser": "066d2b1e9ab820703db0837a7255d92d30f0c9f5",
+    "uwebsockets": "744846f844374847c902b5e7fd59b4342a51ef99",
+    "webkit": "2e2aa2290fac856d6f451ceacb58f7f5b44dd057",
+    "zig": "04e7f6ac1e009525bc00934f20199c68f04e0a24",
+    "zlib": "12731092979c6d07f42da27da673a9f6c7b13586",
+    "tinycc": "05f0fafaa3be31e31d7b4b5c17dc60f62c991171",
+    "lolhtml": "725ce499aa9b71e38b7a2d0a9fbb6d7294a4079e",
+    "ares": "c7a3138dcfe3bb0eaaf10c0c24c36dc66dc790ab",
+    "libdeflate": "c8c56a20f8f621e6a966b716b31f1dedab6a41e3",
+    "usockets": "744846f844374847c902b5e7fd59b4342a51ef99",
+    "lshpack": "8905c024b6d052f083a3d11d0a169b3c2735c8a1",
+    "zstd": "f8745da6ff1ad1e7bab384bd1f9d742439278e99",
+    "v8": "14.6.202.34-node.20",
+    "uv": "1.48.0",
+    "napi": "10",
+    "icu": "78.1",
+    "unicode": "17.0",
+    "sqlite": "3.54.0",
+    "modules": "147"
+  },
+  "bun": "1.4.2",
+  "env": {
+    "SHARDS": [
+      1,
+      8
+    ],
+    "OPS": [
+      "gs",
+      "r",
+      "si",
+      "su",
+      "lk"
+    ],
+    "USERS": 4000,
+    "ROUNDS": 5,
+    "K": 400,
+    "WARMUP": 400,
+    "INTERVAL": 50,
+    "ORDER": "aba",
+    "WINDOWS": null,
+    "LABEL": "min"
+  },
+  "results": [
+    {
+      "n": 1,
+      "buildBytes": 2077459,
+      "ops": {
+        "gs": [
+          {
+            "ops": 400,
+            "samples": 4525,
+            "tick": 77,
+            "workerdMs": 590
+          },
+          {
+            "ops": 400,
+            "samples": 3978,
+            "tick": 77,
+            "workerdMs": 490
+          },
+          {
+            "ops": 400,
+            "samples": 4314,
+            "tick": 77,
+            "workerdMs": 550
+          },
+          {
+            "ops": 400,
+            "samples": 4200,
+            "tick": 77,
+            "workerdMs": 520
+          },
+          {
+            "ops": 400,
+            "samples": 4547,
+            "tick": 77,
+            "workerdMs": 550
+          }
+        ],
+        "r": [
+          {
+            "ops": 400,
+            "samples": 4015,
+            "tick": 77,
+            "workerdMs": 550
+          },
+          {
+            "ops": 400,
+            "samples": 4043,
+            "tick": 77,
+            "workerdMs": 550
+          },
+          {
+            "ops": 400,
+            "samples": 4597,
+            "tick": 77,
+            "workerdMs": 630
+          },
+          {
+            "ops": 400,
+            "samples": 4040,
+            "tick": 77,
+            "workerdMs": 560
+          },
+          {
+            "ops": 400,
+            "samples": 3987,
+            "tick": 77,
+            "workerdMs": 530
+          }
+        ],
+        "si": [
+          {
+            "ops": 200,
+            "samples": 3287,
+            "tick": 77,
+            "workerdMs": 7610
+          },
+          {
+            "ops": 200,
+            "samples": 2657,
+            "tick": 77,
+            "workerdMs": 7510
+          },
+          {
+            "ops": 200,
+            "samples": 2647,
+            "tick": 77,
+            "workerdMs": 7530
+          },
+          {
+            "ops": 200,
+            "samples": 2554,
+            "tick": 77,
+            "workerdMs": 7530
+          },
+          {
+            "ops": 200,
+            "samples": 2644,
+            "tick": 77,
+            "workerdMs": 7580
+          }
+        ],
+        "su": [
+          {
+            "ops": 200,
+            "samples": 3185,
+            "tick": 77,
+            "workerdMs": 7700
+          },
+          {
+            "ops": 200,
+            "samples": 3135,
+            "tick": 77,
+            "workerdMs": 7660
+          },
+          {
+            "ops": 200,
+            "samples": 3574,
+            "tick": 77,
+            "workerdMs": 7700
+          },
+          {
+            "ops": 200,
+            "samples": 3147,
+            "tick": 77,
+            "workerdMs": 7700.000000000015
+          },
+          {
+            "ops": 200,
+            "samples": 3071,
+            "tick": 77,
+            "workerdMs": 7669.999999999985
+          }
+        ],
+        "lk": [
+          {
+            "ops": 1200,
+            "samples": 132,
+            "tick": null,
+            "workerdMs": 250
+          },
+          {
+            "ops": 1200,
+            "samples": 136,
+            "tick": null,
+            "workerdMs": 250
+          },
+          {
+            "ops": 1200,
+            "samples": 238,
+            "tick": 78,
+            "workerdMs": 259.99999999998545
+          },
+          {
+            "ops": 1200,
+            "samples": 154,
+            "tick": null,
+            "workerdMs": 270.00000000001455
+          },
+          {
+            "ops": 1200,
+            "samples": 118,
+            "tick": null,
+            "workerdMs": 250
+          }
+        ]
+      }
+    },
+    {
+      "n": 8,
+      "buildBytes": 2077537,
+      "ops": {
+        "gs": [
+          {
+            "ops": 400,
+            "samples": 5043,
+            "tick": 77,
+            "workerdMs": 670
+          },
+          {
+            "ops": 400,
+            "samples": 4625,
+            "tick": 78,
+            "workerdMs": 590
+          },
+          {
+            "ops": 400,
+            "samples": 4437,
+            "tick": 77,
+            "workerdMs": 580
+          },
+          {
+            "ops": 400,
+            "samples": 5048,
+            "tick": 77,
+            "workerdMs": 620
+          },
+          {
+            "ops": 400,
+            "samples": 4451,
+            "tick": 78,
+            "workerdMs": 560
+          }
+        ],
+        "r": [
+          {
+            "ops": 400,
+            "samples": 4487,
+            "tick": 77,
+            "workerdMs": 610
+          },
+          {
+            "ops": 400,
+            "samples": 5235,
+            "tick": 77,
+            "workerdMs": 690
+          },
+          {
+            "ops": 400,
+            "samples": 4635,
+            "tick": 77,
+            "workerdMs": 650
+          },
+          {
+            "ops": 400,
+            "samples": 4559,
+            "tick": 77,
+            "workerdMs": 620
+          },
+          {
+            "ops": 400,
+            "samples": 5106,
+            "tick": 77,
+            "workerdMs": 670
+          }
+        ],
+        "si": [
+          {
+            "ops": 200,
+            "samples": 3326,
+            "tick": 77,
+            "workerdMs": 7730
+          },
+          {
+            "ops": 200,
+            "samples": 3228,
+            "tick": 77,
+            "workerdMs": 7730
+          },
+          {
+            "ops": 200,
+            "samples": 3408,
+            "tick": 77,
+            "workerdMs": 7760
+          },
+          {
+            "ops": 200,
+            "samples": 3724,
+            "tick": 77,
+            "workerdMs": 7850
+          },
+          {
+            "ops": 200,
+            "samples": 3242,
+            "tick": 77,
+            "workerdMs": 7740
+          }
+        ],
+        "su": [
+          {
+            "ops": 200,
+            "samples": 3916,
+            "tick": 77,
+            "workerdMs": 7770.000000000015
+          },
+          {
+            "ops": 200,
+            "samples": 4526,
+            "tick": 77,
+            "workerdMs": 7889.999999999985
+          },
+          {
+            "ops": 200,
+            "samples": 4013,
+            "tick": 77,
+            "workerdMs": 7810
+          },
+          {
+            "ops": 200,
+            "samples": 3893,
+            "tick": 77,
+            "workerdMs": 7800
+          },
+          {
+            "ops": 200,
+            "samples": 3881,
+            "tick": 77,
+            "workerdMs": 7770.000000000015
+          }
+        ],
+        "lk": [
+          {
+            "ops": 1200,
+            "samples": 343,
+            "tick": 78,
+            "workerdMs": 300.00000000001455
+          },
+          {
+            "ops": 1200,
+            "samples": 232,
+            "tick": null,
+            "workerdMs": 280
+          },
+          {
+            "ops": 1200,
+            "samples": 257,
+            "tick": null,
+            "workerdMs": 290
+          },
+          {
+            "ops": 1200,
+            "samples": 221,
+            "tick": null,
+            "workerdMs": 280.00000000001455
+          },
+          {
+            "ops": 1200,
+            "samples": 365,
+            "tick": 78,
+            "workerdMs": 279.99999999998545
+          }
+        ]
+      }
+    },
+    {
+      "n": 1,
+      "buildBytes": 2077459,
+      "ops": {
+        "gs": [
+          {
+            "ops": 400,
+            "samples": 4665,
+            "tick": 78,
+            "workerdMs": 600
+          },
+          {
+            "ops": 400,
+            "samples": 4069,
+            "tick": 78,
+            "workerdMs": 500
+          },
+          {
+            "ops": 400,
+            "samples": 4226,
+            "tick": 78,
+            "workerdMs": 530
+          },
+          {
+            "ops": 400,
+            "samples": 4157,
+            "tick": 78,
+            "workerdMs": 500
+          },
+          {
+            "ops": 400,
+            "samples": 4689,
+            "tick": 78,
+            "workerdMs": 560
+          }
+        ],
+        "r": [
+          {
+            "ops": 400,
+            "samples": 4096,
+            "tick": 77,
+            "workerdMs": 560
+          },
+          {
+            "ops": 400,
+            "samples": 4103,
+            "tick": 77,
+            "workerdMs": 550
+          },
+          {
+            "ops": 400,
+            "samples": 4645,
+            "tick": 77,
+            "workerdMs": 620
+          },
+          {
+            "ops": 400,
+            "samples": 4118,
+            "tick": 77,
+            "workerdMs": 570
+          },
+          {
+            "ops": 400,
+            "samples": 4139,
+            "tick": 78,
+            "workerdMs": 550
+          }
+        ],
+        "si": [
+          {
+            "ops": 200,
+            "samples": 3277,
+            "tick": 77,
+            "workerdMs": 7710
+          },
+          {
+            "ops": 200,
+            "samples": 2713,
+            "tick": 77,
+            "workerdMs": 7670
+          },
+          {
+            "ops": 200,
+            "samples": 2650,
+            "tick": 77,
+            "workerdMs": 7640
+          },
+          {
+            "ops": 200,
+            "samples": 2771,
+            "tick": 77,
+            "workerdMs": 7750
+          },
+          {
+            "ops": 200,
+            "samples": 2560,
+            "tick": 77,
+            "workerdMs": 7620
+          }
+        ],
+        "su": [
+          {
+            "ops": 200,
+            "samples": 3016,
+            "tick": 77,
+            "workerdMs": 7680.000000000015
+          },
+          {
+            "ops": 200,
+            "samples": 3062,
+            "tick": 77,
+            "workerdMs": 7710
+          },
+          {
+            "ops": 200,
+            "samples": 3538,
+            "tick": 77,
+            "workerdMs": 7750
+          },
+          {
+            "ops": 200,
+            "samples": 3058,
+            "tick": 77,
+            "workerdMs": 7680
+          },
+          {
+            "ops": 200,
+            "samples": 2978,
+            "tick": 77,
+            "workerdMs": 7670
+          }
+        ],
+        "lk": [
+          {
+            "ops": 1200,
+            "samples": 281,
+            "tick": null,
+            "workerdMs": 260
+          },
+          {
+            "ops": 1200,
+            "samples": 201,
+            "tick": null,
+            "workerdMs": 260
+          },
+          {
+            "ops": 1200,
+            "samples": 286,
+            "tick": 78,
+            "workerdMs": 270
+          },
+          {
+            "ops": 1200,
+            "samples": 284,
+            "tick": null,
+            "workerdMs": 259.99999999998545
+          },
+          {
+            "ops": 1200,
+            "samples": 231,
+            "tick": null,
+            "workerdMs": 250
+          }
+        ]
+      }
+    }
+  ]
+}
