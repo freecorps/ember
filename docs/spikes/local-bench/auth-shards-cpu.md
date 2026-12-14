@@ -230,10 +230,14 @@ matched-rate ratio follows the calibration (Cloudflare CPU ms per calibration un
 | ms per unit | 1.289 / 1.265 | 1.241 / 1.326 | 1.346 / 1.400 | 1.292 / 1.396 | 1.854 / 1.742 | 1.873 / 1.982 | 1.993 / 2.074 | 2.130 / 2.147 |
 | matched-rate ratio, u = 0.8 | 1.20 | 1.27 | 1.25 | 1.32 | 2.37 | 3.73 | 3.19 | 2.79 |
 
-Between the two groups (medians, `cal-ramp`), a calibration unit ~1.4× costlier goes with an Auth operation ~2.4×
-costlier, so the Auth workload is more sensitive
-to the host than the calibration loop (as auth-shards-r8-results.md notes). That makes a 10–20% host difference
-between N = 1's host and the ordinary N = 8 hosts enough for the residual. Two forms fit: N = 8's ordinary hosts are
+Between the two groups, a calibration unit **~1.49× costlier** goes with an Auth operation **~2.37× costlier**. That is
+the `cal-ramp` medians, 2.028 ms for shards 1, 3, 4, 7 against 1.361 ms for shards 0, 2, 5, 6 (`cal-smoke` gives the
+same 1.50×: 1.933 against 1.291 ms), and the matched-rate medians at u = 0.8, 2.987 against 1.260. So the Auth workload
+is more sensitive to the host than the calibration loop, as auth-shards-r8-results.md notes. Read as a power law, the
+Auth cost goes as the calibration unit to the power ln 2.37 / ln 1.49 ≈ 2.2. Two groups of four shards are a thin basis
+for that exponent, so take it as a rough guide. At that exponent, the residual's 1.08–1.19× needs N = 1's calibration
+unit only ~4–8% cheaper than the ordinary shards'. If the cost scaled one for one with the host, it would need 8–19%.
+Either is a plausible difference between hosts. Two forms fit: N = 8's ordinary hosts are
 slower than N = 1's, or they are contended (attempt 4 put shards 0, 4 and 7 in ATL and 2, 3 and 5 in MIA, though a
 shared colo does not mean a shared machine). The ratio rising from u = 0.8 to u = 2.35 on attempt 4's ordinary shards
 (1.20–1.32 → 1.32–1.53, while N = 1's cost per op falls with rate) fits contention better than a fixed host speed,
@@ -241,7 +245,7 @@ but one run cannot tell.
 
 **Recommended remote check** (no code change): an N = 1 run with the calibration the N = 8 runs have (`cal-smoke`
 and `cal-ramp`), then N = 1's Cloudflare CPU per calibration unit compared with attempt 4's ordinary shards
-(1.24–1.35 ms at `cal-smoke`, 1.27–1.40 at `cal-ramp`). If N = 1's unit is ~10–20% cheaper, the host explains the
+(1.24–1.35 ms at `cal-smoke`, 1.27–1.40 at `cal-ramp`). If N = 1's unit is ~4–19% cheaper (the range above), the host explains the
 residual: normalized per calibration unit, the ordinary shards' matched-rate ratio falls to the code's ~1.1×, and
 R8's comparison should be made between like hosts. If N = 1's unit is the same as theirs, the hosts are not slower,
 and the residual is contention or something not yet found. A run that places N = 8's shards in distinct colos would
