@@ -322,6 +322,10 @@ if (a1 && a8) {
     n1Reference: { rule: draws.length > 1 ? "median (D-110)" : "single run", files: draws.map((d) => ({ file: d.file, sha256: d.sha256, T: d.a.T })) },
     verdictStepSizedFromT1: stepT1,
     t1Consistent,
+    // Against another T1 (`t1Consistent` false), `uVerdict` and `offeredAtVerdict` below are the step the N = 8 run
+    // actually ran (sized from `verdictStepSizedFromT1`); `stepThisT1Sizes` is the one this T1 would size, as the
+    // harness does (⌈6·T1 / (MIX_SUM · 0.95)⌉ to 0.05), so the two are never read as one (review of #438).
+    ...(t1Consistent === false && T1 !== null ? { stepThisT1Sizes: { uVerdict: +(Math.ceil((SCALE_TARGET * T1) / (MIX_SUM * SERVED_MIN) / 0.05) * 0.05).toFixed(3), offeredPerSec: r3(+(Math.ceil((SCALE_TARGET * T1) / (MIX_SUM * SERVED_MIN) / 0.05) * 0.05).toFixed(3) * MIX_SUM) } } : {}),
     T1Saturated: t1Saturated,
     uVerdict: uV,
     offeredAtVerdict: row?.offeredPerSec ?? null,

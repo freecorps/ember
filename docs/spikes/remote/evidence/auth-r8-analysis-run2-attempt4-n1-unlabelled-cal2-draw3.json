@@ -1,6 +1,6 @@
 {
   "dry": false,
-  "at": "2026-12-14T22:53:10.201Z",
+  "at": "2026-12-14T23:01:19.623Z",
   "n": {
     "1": {
       "n": 1,
@@ -3128,6 +3128,10 @@
     },
     "verdictStepSizedFromT1": 405.1,
     "t1Consistent": false,
+    "stepThisT1Sizes": {
+      "uVerdict": 2.1,
+      "offeredPerSec": 2300.76
+    },
     "T1Saturated": true,
     "uVerdict": 2.35,
     "offeredAtVerdict": 2576.2,

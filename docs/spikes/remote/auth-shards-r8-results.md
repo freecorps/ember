@@ -530,7 +530,8 @@ rows, ≈ $0.61. Its ramp saturated at u = 0.4: **358.7 ok/s**. D-110's T1 is th
 So the N = 8 run D-110 allows must sustain **≥ 6 × 358.7 = 2,152.2 ok/s**: its verdict step u_v = ⌈2,152.2 /
 (1,095.6 · 0.95) / 0.05⌉ · 0.05 = 2.10 (≈ 2,300.8 ok/s offered), ≥ 95 % served, ≤ 1 % errors. Against this T1, attempt 4's
 1,813 ok/s would be 5.05× (`auth-r8-analysis-run2-attempt4-n1-unlabelled-cal2-draw3.json`, whose `result` reads "not a
-verdict": attempt 4's step was sized from run 1's T1).
+verdict": attempt 4's step was sized from run 1's T1; its `uVerdict` 2.35 and `offeredAtVerdict` 2,576.2 are the step attempt 4
+ran, and `stepThisT1Sizes` beside them, u = 2.10 and 2,300.8 ok/s, is the step this T1 sizes, the D-110 run's).
 
 What the third draw adds to `cal2`'s finding: the N = 1 ceiling is the product of two host properties, and they move
 independently. `draw3`'s host gave the Auth DO run 1's CPU-s/s at the knee (0.712 against 0.693) but cost ≈ 15 % more
