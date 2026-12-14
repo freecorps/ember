@@ -300,6 +300,7 @@ Extended from B1's harness, file by file:
 | [`auth-r8/loadgen.ts`](auth-r8/loadgen.ts) | The open-loop load generator (Durable Object agents) | `workers/authgen-b1.js` |
 | [`auth-r8/stats.ts`](auth-r8/stats.ts) | Mann-Whitney U, the latency histogram, the calibration's 1.4 × median rule | `local-bench/auth-shards-timing.ts` |
 | [`auth-r8/calibration.ts`](auth-r8/calibration.ts) | The calibration workload (D-107) | new |
+| [`auth-r8/tail.ts`](auth-r8/tail.ts) | The exceptions' capture: Cloudflare's tail of both Workers (Miniflare's structured logs locally), folded into scrubbed counts per message | new (re-run, attempt 1) |
 | [`scripts/auth-r8-analyze.ts`](scripts/auth-r8-analyze.ts) | Offline analysis and the verdict | `scripts/auth-b1-analyze.ts` |
 
 **How it builds and deploys.**
@@ -336,11 +337,26 @@ Extended from B1's harness, file by file:
     entry and its session are created there. Their secondary calls (A18's pad, the limiter's `consume` on the
     address's shard, a remote directory step) go to other shards, by design, so a slow shard still slows other
     shards' sign-ins a little: a property of the product, not of the harness;
-  - every tick is counted under its shard: offered, ok, failed, skipped, late, and a latency histogram.
+  - every tick is counted under its shard: offered, ok, failed, skipped, late, and a latency histogram;
+  - **at least 2 agents per shard in a fixed step** (`FIXED_MIN_AGENTS`, after the re-run's attempt 1), so an
+    agent's own fault shows on one agent of the pair and a shard's on both, and a lost agent leaves half of its
+    shard's load running. The ramp keeps ⌈rate_k / 12⌉: only `su` changes there, and the per-shard in-flight
+    capacity is part of the verdict step's sizing. About +48 agents per run, ≈ 400 rows.
 - **Run 1's shard-agnostic agent** is kept as `coupled: true`, for the local decoupling test's contrast only.
 - **A tick the agent itself sends over 50 ms late is `lagged`.** A step with > 1 % lagged ticks is invalid, because
   it measured the load generator.
 - **Requests in flight 2 s after the end are aborted** and counted `late`.
+- **A tick the agent is behind on yields to the event loop** (one `sleep(0)` per tick) instead of skipping the
+  whole backlog in one synchronous burst, so a late agent's in-flight requests can complete as it catches up.
+- **A restarted agent is reported, not measured** (after the re-run's attempt 1). Cloudflare retries a Durable
+  Object's alarm after the object is reset. The retried alarm would replay the step from `startAt`, with the
+  first invocation's counts lost. Each alarm now counts its invocations in storage (`attempt:<step>`) before any
+  load. A second invocation, or `alarmInfo.isRetry`, writes a `restarted` result
+  (`{ attempt, retryCount, at, intoStepMs }`) and sends nothing. The orchestrator reports it as a failed agent.
+- **Each agent's result carries its timing**: `alarmFor`/`alarmAt`/`alarmLateMs` (when the alarm fired, against
+  when it was armed for), `loopAt`/`loopLateMs` (the first tick against `startAt`), `firstLagAt`/`lastLagAt`; its
+  errors per minute (`errorsByMinute`) and, for `se`, per app shard (`failedByTarget`). The colo lookup runs beside
+  the step, with a 3 s timeout, instead of before it.
 
 The agents are Durable Objects with the location hint `enam`. They drive the target over its public URL, so every
 request goes through the Worker. At N = 8 each request's user lands on its real home shard: the Worker routes it,
@@ -350,7 +366,31 @@ and the agents only count where it went. New in R8:
 - the `gsW`/`rW`/`prime` kinds (grants kept in each agent's storage; each agent primes and then serves its own
   shard's sessions, `ids`);
 - the `timing` kind;
-- `relay` (the first contact from the agents' location).
+- `relay` (the first contact from the agents' location). Since the re-run's attempt 1, the smoke also relays one
+  `POST /api/mutation` to each of the 16 app shards (`u:0`–`u:15`). Each must answer `200 ok`
+  (`appShardsFirstContact`), so no app shard first boots inside a measured step. In attempt 1, 2 of the 16 did,
+  inside `se`, because the warm step's 32 random draws missed them.
+
+**The exceptions' capture** (`auth-r8/tail.ts`, after the re-run's attempt 1):
+
+- Before the measurement, `run` opens Cloudflare's tail on the app Worker and on the load generator, as
+  `wrangler tail --status error` does, plus `canceled` (`POST …/workers/scripts/<w>/tails` filtered on every
+  outcome but `ok`; a `trace-v1` WebSocket; reopened after an unexpected close). `ok` events never leave Cloudflare.
+- It keeps only counts, per script, entry point, outcome, status and scrubbed message. Each key also records its
+  first and last time, its minutes, and up to 5 frame function names. `console.error` and `console.warn` lines
+  count too.
+- Scrubbing applies the run's redaction, then replaces URLs (path kept), IPv4 addresses, long hex ids and long
+  tokens, and truncates to 300 characters. No request or stack path is kept.
+- In `finish`, after the analytics, the capture stops into `exceptions`, with `byWindow` (events per step window,
+  by each event's time) and `problems` (the capture's own failures). The tail is deleted by id. A failure there is
+  `exceptionsFailure` and does not stop the teardown.
+- Locally, the same fold runs over Miniflare's structured logs, behind a self-test (`exceptionsSelfTest`) that
+  must pass before the measurement.
+
+**The dry run's app runs with the Cache API off** (Miniflare's no-op cache; PR #425's review). That is what
+`workers.dev`, where the remote runs serve it, gives the auth refresh path: no colo tier, so `r`'s `/token` without a
+grant always takes the Auth DO (`auth-shards-r8-dry.md`, "After the re-run's attempt 1").
+- The capture is evidence, not an abort rule. Cloudflare may sample a tail under load (open question).
 
 ## Calibration and colo
 
@@ -491,7 +531,8 @@ Auth DO's `ctx.storage.sql.exec` and sums every cursor's `rowsWritten`.
 rows(N) = U · s_N                                   seeding (U users, s_N rows each, measured above)
         + Σ_step Σ_op rate_op · len_step · w_op,N   traffic (w: rows written per operation)
         + T_timing                                  timing pairs (wrong-password sign-ins: their limiter buckets)
-        + A                                         the load generator's agents (≈ 8 rows per agent per step)
+        + A                                         the load generator's agents (≈ 10 rows per agent per step since
+                                                    the restart mark; 8 before)
         + K                                         smoke, sample checks, the mint and the prime (≈ 20k, a margin)
 ```
 
@@ -630,12 +671,19 @@ are removed with an explicit `destroy --n <N>`).
 | Smoke fails: the 4th sign-in is not 429, a grant is missing, the `sensitive` call fails, a shard misses its status | smoke |
 | A seed batch fails or imports fewer users than asked | seeding |
 | A sampled seeded user fails any check (its new session not on its home, a missing grant, `lookupSession` not found on its shard) | sample |
-| An agent not armed, never reporting, or failed | every step |
+| An agent not armed, never reporting, or failed (a `restarted` agent is a failed one) | every step |
 | > 1 % of a step's ticks lagged by the agents themselves | every step |
 | A timing sample answered anything but 401 | timing |
 | Any `ember-bench-*` resource exists before a run (refused, nothing torn down) | start |
 | SIGINT, SIGTERM or SIGHUP to the orchestrator | everywhere (exit 130, 143 or 129 after the teardown) |
 | An exception anywhere (the harness stops rather than measure around a fault) | everywhere |
+
+**What an aborted step keeps** (after the re-run's attempt 1, whose `rW` numbers were lost):
+
+- runStep collects and summarizes every op before checking the rules, then stores `abortedSteps[<label>]`
+  (`reasons`, every op's summary with `agentsDetail`) and flushes before it throws;
+- the reasons name the agents: each failed one with its shard and colo, and for the lag rule the agents that
+  lagged (`laggards`). The rules and their thresholds are unchanged.
 
 **Not abort rules.**
 
@@ -733,7 +781,9 @@ The manager also lists the account once more, independently, a few minutes later
 Counts and SHA-256 digests only: no user data, no secret.
 
 **Redacted** from every file and log: the account id, the `workers.dev` subdomain, the tokens, the seed key, the
-password, K_place, JWTs, emails, client addresses, local paths.
+password, K_place, JWTs, emails, client addresses, local paths. (The client-address pattern matched no
+`198.18.0.0/15` address before the re-run's attempt 1: a five-octet typo that the tail's self-test found. A search
+of every committed R8 file found no such address. Fixed.)
 
 **Not recorded:** synthetic emails, ids and tokens. They are derived from a seed key that stays in a file outside the
 repo (`R8_SECRETS`, mode 0600).
@@ -741,7 +791,9 @@ repo (`R8_SECRETS`, mode 0600).
 | File | Content |
 |---|---|
 | `evidence/auth-r8-n1.json`, `evidence/auth-r8-n8.json` | One run each: plan and mechanism, build digest, deploy log, smoke, #413's answer (N = 1), seeding (per batch: users per shard, wall time), rows per seeded user (counters), seed digest (SHA-256 of `i:home:dir`, count per home), sample checks (statuses and booleans), every step (rates, ok/failed/skipped/lagged/late, p50/p95/p99, ok per minute and per shard, grants, renewals, agents' colos), timing (medians, U, z, p, raw samples in ms and their digest), ramp rows, ramp plan (T1, u_v), budget checks, analytics (per Auth shard per period: CPU, active time, rows; invocations per minute and colo; totals), teardown inventories. **New for the re-run (D-107):** per step and ramp row, per shard: offered, ok, skipped, failed, late, p50/p95/p99 (`byShard`, `*ByShard`), and the sign-in and sign-up agents' address ranges (`ipRanges`); `calibration` (per label: per shard units, wall ms per call, colo); `placements` (counts per shard and a SHA-256); invocations by `status` and `type`; `budget[].basis` |
+| `evidence/auth-r8-n8-<label>.json` (`run --label`) | **New after the re-run's attempt 1** (additive; run 1's and attempt 1's files lack them): `exceptions` (the tail's counts per scrubbed message, `byWindow`, `problems`), `exceptionsSelfTest` (local), `exceptionsFailure`; `abortedSteps` (an aborted step's reasons and summaries); `appShardsFirstContact`; per step and op `agentsDetail` (per agent: shard, colo, counts, lagged, `maxLagMs`, `firstLagAt`/`lastLagAt`, `alarmLateMs`, `loopLateMs`, or `failedAgent`/`restarted`, or `reported: false`), `lagByShard`, `errorsByMinute`, `failedByTarget` (`se`: per app shard); analytics `workerInvocations` (Worker invocations per minute and status) and `otherInvocations` (the non-Auth Durable Object namespaces, the load generator's agents included) |
 | `evidence/auth-r8-n1-log.txt`, `evidence/auth-r8-n8-log.txt` | The logs, redacted |
+| `evidence/auth-r8-n8-run2-attempt1.json`, `-attempt1-log.txt` | The re-run's attempt 1 (aborted at `rW`, torn down). It was written by the harness before `--label`, as `auth-r8-n8.json` over run 1's, and renamed by hand, with run 1's restored. Its log appended to run 1's: the 76 duplicated lines of run 1 were removed. It has no `steps.rW` ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "Re-run, attempt 1") |
 | `evidence/auth-r8-n1-attempt1.json`, `-attempt1-log.txt` | The first N = 1 attempt, ended on an expired OAuth token, torn down |
 | `evidence/auth-r8-analysis.json` | The analysis: per-op CPU at both N, ramps, the verdict, Q12, the timing pairs. New, additive (D-107): `calibration` (CPU per unit per shard, max / median, `slowShards`), `colos`, `invocationStatus` (per fixed step and in all; `errors` there are Cloudflare's non-`success` invocations, see "Per shard": `failure`, `failureErrors` and the load generator's `failed` say which are failures), `matchedRate`, `verdict.perOpScalingBasis`, `verdict.shards`, `verdict.saturatedShards`, `verdict.kneeCpuSPerS`. Run 1's evidence lacks their inputs: they read null (or `unknown` statuses) there |
 | `evidence/auth-r8-dry-decouple.json`, `-dry-decouple-log.txt` | The local decoupling test (D-107): per shard, both steps, its rules, and the calibration before and with the knob |
@@ -763,9 +815,10 @@ bun docs/spikes/remote/scripts/auth-r8-analyze.ts --dry
 export R8_SECRETS=~/.config/ember-bench/r8-secrets.json
 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts build --n 8   # dry-run deploy, no write
 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 1
-bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 8   # the re-run: N = 8 only
-bun docs/spikes/remote/scripts/auth-r8-analyze.ts
+bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 8 --label run2   # the re-run: N = 8 only
+bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2   # N = 8 from auth-r8-n8-run2.json → auth-r8-analysis-run2.json
 # after a crash: resume --n <N>; analytics --n <N>; placements --n <N> (no Cloudflare call); destroy --n <N>
+# (with the run's --label). A run whose evidence or log exists refuses to start: a new attempt needs a new label.
 ```
 
 **Exit codes**, one per run, by precedence (the highest that applies). The evidence keeps the run's own outcome
@@ -804,6 +857,7 @@ the `mkdir` and the pid write), never removed: a lock is removed only by the pro
 - [`scripts/auth-r8.ts`](scripts/auth-r8.ts): the orchestrator.
 - [`scripts/auth-r8-analyze.ts`](scripts/auth-r8-analyze.ts): the analysis.
 - [`auth-r8/`](auth-r8/): the adapter, the shim, the derivation, the load generator, the statistics, the
-  calibration workload (`calibration.ts`).
+  calibration workload (`calibration.ts`), the exceptions' capture (`tail.ts`).
+- [`auth-shards-r8-results.md`](auth-shards-r8-results.md): run 1's results and diagnosis, and the re-run's attempts.
 - [`auth-shards-r8-dry.md`](auth-shards-r8-dry.md): the local dry run.
 - `evidence/auth-r8-*`: as above.

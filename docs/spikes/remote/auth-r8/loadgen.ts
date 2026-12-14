@@ -23,6 +23,18 @@
 //     order, each from its own address, timed by this agent's clock (workerd's: it advances on I/O);
 //   - `relay`: one request from the agent's location (the first contact of a fresh deployment, so Durable Objects
 //     created by it are placed where the load comes from).
+// New after the re-run's attempt 1 (auth-shards-r8-results.md, "Re-run, attempt 1"): its rW step aborted on 1,116
+// lagged ticks of one agent, which were no lag at all: the agent's object was reset ≈ 150 s into the step and
+// Cloudflare retried its alarm, which replayed the step from its start (every past tick "late") and lost the first
+// invocation's counts with the object. Now:
+//   - a retried alarm never replays a step: the alarm marks its attempt (`attempt:<step>`) before the load, and a
+//     second attempt (or `isRetry`) reports `restarted` as a failed agent (the abort names it) and sends nothing;
+//   - a loop behind its schedule still yields once per tick (`sleep(0)`), so completions land and the in-flight cap
+//     is the target's, not the catch-up's (a burst that never yields skips every tick past the first 6);
+//   - each result carries its timing (`timing`: when the alarm fired against when it was armed for, when the first
+//     tick left against `startAt`, the first and last lagged tick), its errors per minute (`errorsByMinute`) and, for
+//     `sensitive`, its failures per app shard (`failedByTarget`), so a lagging agent or a failing shard is named;
+//   - the colo lookup runs beside the step, bounded (3 s), never before its first tick.
 //
 // POST /start   { target, hint, tasks: [{ agent, step, kind, ... }] }   → { results: [{ armed } | inline answer] }
 // POST /collect { step, agents: [name] }                                 → { results: [result | null] }
@@ -57,6 +69,7 @@ const bucketOf = (ms: number) => (ms < 1000 ? Math.floor(ms) : ms < 10000 ? 1000
 
 /** One Auth shard's share of an agent's ticks (D-107): what it was offered, served, failed, skipped, left late. */
 type ShardCounts = { offered: number; ok: number; failed: number; skipped: number; late: number; hist: Record<number, number> };
+const minuteOf = (t: number) => new Date(t).toISOString().slice(0, 16);
 
 function recorder() {
   const hist: Record<number, number> = {};
@@ -64,7 +77,10 @@ function recorder() {
   const okByShard: Record<number, number> = {};
   const byShard: Record<number, ShardCounts> = {};
   const errors: Record<string, number> = {};
-  const n = { ok: 0, failed: 0, unattributed: 0, skipped: 0, lagged: 0, late: 0, maxLagMs: 0, grants: 0, renewals: 0 };
+  /** Failures per minute (any kind), and per target where the op has a second one (`sensitive`: the app shard). */
+  const errorsByMinute: Record<string, number> = {};
+  const failedByTarget: Record<string, number> = {};
+  const n = { ok: 0, failed: 0, unattributed: 0, skipped: 0, lagged: 0, late: 0, maxLagMs: 0, firstLagAt: 0, lastLagAt: 0, grants: 0, renewals: 0 };
   const sh = (k: number) => (byShard[k] ??= { offered: 0, ok: 0, failed: 0, skipped: 0, late: 0, hist: {} });
   return {
     /** A tick, counted under the shard it targets (resolved before the in-flight check: a skip names its shard). */
@@ -81,9 +97,12 @@ function recorder() {
       s.hist[b] = (s.hist[b] ?? 0) + 1;
     },
     /** A failed op; `shard` null when the tick never resolved a shard (a coupled agent's draw that threw). */
-    fail(k: string, shard: number | null) {
+    fail(k: string, shard: number | null, target?: string) {
       n.failed++;
       errors[k] = (errors[k] ?? 0) + 1;
+      const m = minuteOf(Date.now());
+      errorsByMinute[m] = (errorsByMinute[m] ?? 0) + 1;
+      if (target !== undefined) failedByTarget[target] = (failedByTarget[target] ?? 0) + 1;
       if (shard === null) n.unattributed++;
       else sh(shard).failed++;
     },
@@ -91,9 +110,14 @@ function recorder() {
       n.skipped++;
       sh(shard).skipped++;
     },
-    lag(ms: number) {
+    /** A tick due at `due`, sent `ms` late by this agent. */
+    lag(ms: number, due: number) {
       if (ms > n.maxLagMs) n.maxLagMs = ms;
-      if (ms > LAG_MS) n.lagged++;
+      if (ms > LAG_MS) {
+        n.lagged++;
+        n.firstLagAt ||= due;
+        n.lastLagAt = due;
+      }
     },
     late(shard: number, count = 1) {
       n.late += count;
@@ -101,7 +125,7 @@ function recorder() {
     },
     grant: () => void n.grants++,
     renewal: () => void n.renewals++,
-    out: () => ({ ...n, errors, hist, okByMinute, okByShard, byShard }),
+    out: () => ({ ...n, errors, errorsByMinute, failedByTarget, hist, okByMinute, okByShard, byShard }),
   };
 }
 type Rec = ReturnType<typeof recorder>;
@@ -338,9 +362,9 @@ async function makeOp(target: string, task: Task, layout: Layout, want: number |
                 body: JSON.stringify({ fn: task.fn, args: {}, shard: c.appShard }),
                 signal,
               });
-              if (r.status !== 200) return rec.fail(await errKey(r), c.home);
+              if (r.status !== 200) return rec.fail(await errKey(r), c.home, c.appShard);
               const b = (await r.json().catch(() => null)) as any;
-              if (!b?.ok) return rec.fail(`200 ${JSON.stringify(b?.error ?? null).slice(0, 120)}`, c.home);
+              if (!b?.ok) return rec.fail(`200 ${JSON.stringify(b?.error ?? null).slice(0, 120)}`, c.home, c.appShard);
               rec.ok(performance.now() - t, t0, c.home);
             },
           };
@@ -365,7 +389,7 @@ function wantOf(task: Task, layout: Layout): number | undefined {
  * test's contrast) resolves each tick's target before its cap check, so its skips are still counted per shard; its
  * cap is shared by every shard it draws from.
  */
-async function runFixedRate(target: string, task: Task, layout: Layout, storage: DurableObjectStorage) {
+async function runFixedRate(target: string, task: Task, layout: Layout, storage: DurableObjectStorage, alarmAt: number) {
   const rec = recorder();
   const interval = 1000 / task.rate;
   const start = task.startAt;
@@ -378,12 +402,17 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
   let k = 0;
   const pending = new Map<Promise<void>, number>();
   await sleep(Math.max(0, start - Date.now()));
+  let loopAt = 0;
   for (;;) {
     const due = start + k * interval;
     if (due >= end) break;
     const now = Date.now();
     if (due > now) await sleep(due - now);
-    rec.lag(Date.now() - due);
+    // Behind its schedule: still one yield per tick, so the requests in flight complete as they would have and the
+    // in-flight cap below measures the target (without it a catch-up burst skips every tick past the first 6).
+    else await sleep(0);
+    loopAt ||= Date.now();
+    rec.lag(Date.now() - due, due);
     k++;
     // A coupled agent draws the tick's target first (so a skip names its shard); a partitioned agent's is its own.
     let prep: Prepared | null = null;
@@ -422,7 +451,10 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
     for (const shard of pending.values()) rec.late(shard);
     pending.clear();
   }
-  const out = { ...rec.out(), offered: k, seed: task.seed, startedAt: start, endedAt: Date.now(), ...(want !== undefined ? { shard: want } : { coupled: true }), ...(task.ipBase !== undefined ? { ipBase: task.ipBase, ipUsed: op.ipUsed() } : {}) };
+  const r = rec.out();
+  // When this agent ran against when it should have (D-107's re-run, attempt 1): the abort names a lagging agent.
+  const timing = { alarmFor: task.alarmFor ?? null, alarmAt, alarmLateMs: typeof task.alarmFor === "number" ? alarmAt - task.alarmFor : null, loopAt: loopAt || null, loopLateMs: loopAt ? loopAt - start : null, firstLagAt: r.firstLagAt || null, lastLagAt: r.lastLagAt || null };
+  const out = { ...r, timing, offered: k, seed: task.seed, startedAt: start, endedAt: Date.now(), ...(want !== undefined ? { shard: want } : { coupled: true }), ...(task.ipBase !== undefined ? { ipBase: task.ipBase, ipUsed: op.ipUsed() } : {}) };
   for (const f of atEnd) await f();
   return out;
 }
@@ -498,11 +530,14 @@ async function runMint(target: string, task: Task, layout: Layout) {
   return { kind: "mint", jwts, errors };
 }
 
-/** The agent's colo (Cloudflare's trace); none in the dry run (`local`: no Internet request from Miniflare). */
+/**
+ * The agent's colo (Cloudflare's trace); none in the dry run (`local`: no Internet request from Miniflare). Bounded: a
+ * slow trace answers null, never holds a step (the alarm starts it beside the step's loop).
+ */
 async function colo(task: Task): Promise<string | null> {
   if (task.local) return null;
   try {
-    return /colo=(\w+)/.exec(await (await fetch("https://cloudflare.com/cdn-cgi/trace")).text())?.[1] ?? null;
+    return /colo=(\w+)/.exec(await (await fetch("https://cloudflare.com/cdn-cgi/trace", { signal: AbortSignal.timeout(3_000) })).text())?.[1] ?? null;
   } catch {
     return null;
   }
@@ -523,29 +558,48 @@ export class Agent extends DurableObject<Env> {
     if ((task.kind === "getSessionW" || task.kind === "refreshW") && !(Array.isArray(task.ids) && task.ids.length)) throw new Error(`task ${task.agent}/${task.step}: ${task.kind} needs ids`);
     if (task.kind !== "timing") wantOf(task, layout);
     if (task.kind === "sensitive" && !(Array.isArray(task.creds) && task.creds.length && task.creds.every((c: any) => typeof c?.jwt === "string" && typeof c?.appShard === "string"))) throw new Error(`task ${task.agent}/${task.step}: sensitive needs creds ({ jwt, appShard, home })`);
-    await this.ctx.storage.put("task", { target, task });
-    await this.ctx.storage.delete(`result:${task.step}`);
-    await this.ctx.storage.setAlarm(Math.max(Date.now() + 50, (task.startAt ?? Date.now()) - 3000));
+    const alarmFor = Math.max(Date.now() + 50, (task.startAt ?? Date.now()) - 3000);
+    await this.ctx.storage.put("task", { target, task: { ...task, alarmFor } });
+    await this.ctx.storage.delete([`result:${task.step}`, `attempt:${task.step}`]);
+    await this.ctx.storage.setAlarm(alarmFor);
     return { armed: true };
   }
-  override async alarm() {
+  override async alarm(info?: { retryCount?: number; isRetry?: boolean }) {
+    const alarmAt = Date.now();
     const job = await this.ctx.storage.get<{ target: string; task: Task }>("task");
     if (!job) return;
     const { target, task } = job;
-    let result: Record<string, unknown>;
+    // Disarmed whatever happens below (one `finally` for every path, the restart's included): a retried alarm must never
+    // run the step's load again. Only a reset of the object skips the `finally`, and that is the restart case below.
     try {
-      const layout = await layoutOf(task.n ?? 1, task.placeKey);
-      const where = await colo(task);
-      result = task.kind === "timing" ? { kind: "timing", ...(await runTiming(target, task, layout)), colo: where } : { kind: task.kind, ...(await runFixedRate(target, task, layout, this.ctx.storage)), colo: where };
-    } catch (e) {
-      result = { kind: task.kind, failedAgent: String(e && (e as Error).stack ? (e as Error).stack : e).slice(0, 400) };
-    }
-    // Disarmed whatever happens to the write: a retried alarm must never run the step's load again. A failed write
-    // leaves a marker (a small one, which a full write's failure does not imply), so `/collect` answers "lost", not null.
-    try {
-      await this.ctx.storage.put(`result:${task.step}`, result);
-    } catch (e) {
-      await this.ctx.storage.put(`result:${task.step}`, { kind: task.kind, failedAgent: `result write failed: ${String(e).slice(0, 200)}` }).catch(() => {});
+      // The attempt, marked before any load: an alarm that runs again for the same task (its first invocation was cut
+      // short: the object reset, Cloudflare retried the alarm) must not replay the step. Its first invocation's counts
+      // went with the object, so the agent reports the restart as its failure, which the orchestrator's abort names.
+      const attempt = ((await this.ctx.storage.get<number>(`attempt:${task.step}`)) ?? 0) + 1;
+      await this.ctx.storage.put(`attempt:${task.step}`, attempt);
+      let result: Record<string, unknown>;
+      if (attempt > 1 || info?.isRetry === true) {
+        const into = typeof task.startAt === "number" ? alarmAt - task.startAt : null;
+        const restarted = { attempt, retryCount: info?.retryCount ?? null, at: new Date(alarmAt).toISOString(), intoStepMs: into };
+        result = { kind: task.kind, restarted, failedAgent: `restarted: its alarm ran again (attempt ${attempt}${info?.retryCount !== undefined ? `, retry ${info.retryCount}` : ""}) ${into === null ? "" : `${(into / 1000).toFixed(1)} s into the step `}after its object was reset; the first invocation's counts were lost with it`, shard: task.shard ?? null };
+        result.colo = await colo(task).catch(() => null);
+      } else {
+        try {
+          const layout = await layoutOf(task.n ?? 1, task.placeKey);
+          // Beside the step, never before its first tick (bounded anyway).
+          const where = colo(task);
+          result = task.kind === "timing" ? { kind: "timing", ...(await runTiming(target, task, layout)), colo: await where } : { kind: task.kind, ...(await runFixedRate(target, task, layout, this.ctx.storage, alarmAt)), colo: await where };
+        } catch (e) {
+          result = { kind: task.kind, failedAgent: String(e && (e as Error).stack ? (e as Error).stack : e).slice(0, 400) };
+        }
+      }
+      // A failed write leaves a marker (a small one, which a full write's failure does not imply), so `/collect`
+      // answers "lost", not null.
+      try {
+        await this.ctx.storage.put(`result:${task.step}`, result);
+      } catch (e) {
+        await this.ctx.storage.put(`result:${task.step}`, { kind: task.kind, failedAgent: `result write failed: ${String(e).slice(0, 200)}` }).catch(() => {});
+      }
     } finally {
       await this.ctx.storage.delete("task");
     }

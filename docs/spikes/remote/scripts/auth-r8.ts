@@ -60,6 +60,7 @@ import { BURN_JS_STEPS, BURN_SQL_ROWS } from "../auth-r8/calibration.ts";
 import { place, shardOf } from "../../../../packages/auth/src/routing.ts";
 import { spawn } from "node:child_process";
 import { mergeHist, overMedian, pair, pctOf } from "../auth-r8/stats.ts";
+import { fold, byWindow, newAgg, selfTest as tailSelfTest, TailCapture, type TailAgg } from "../auth-r8/tail.ts";
 
 const REPO = resolve(import.meta.dir, "../../../..");
 const SHIM = join(import.meta.dir, "../auth-r8/shim.ts");
@@ -72,9 +73,16 @@ const TMP = join(REPO, "packages/cli/.tmp");
 
 const argv = process.argv.slice(2);
 const phase = argv[0] ?? "";
+/** A value flag (`--n 8`, `--label run2`, `--inject seed`); one given without its value is a usage error (exit 64). */
 const flag = (name: string) => {
   const i = argv.indexOf(`--${name}`);
-  return i >= 0 ? argv[i + 1] : undefined;
+  if (i < 0) return undefined;
+  const v = argv[i + 1];
+  if (v === undefined || v.startsWith("--")) {
+    console.error(`--${name} needs a value`);
+    process.exit(64);
+  }
+  return v;
 };
 const LOCAL = phase === "dry" || phase === "seedrows" || phase === "teardown-test" || phase === "decouple";
 if (!["dry", "seedrows", "teardown-test", "decouple", "build", "run", "resume", "analytics", "placements", "destroy"].includes(phase)) {
@@ -85,6 +93,18 @@ if (!["dry", "seedrows", "teardown-test", "decouple", "build", "run", "resume", 
 const FAULTS = ["seed", "budget", "analytics", "sigterm", "leftover", "sigterm-teardown", "sigterm-twice"] as const;
 type Fault = (typeof FAULTS)[number];
 const INJECT = flag("inject") as Fault | undefined;
+/**
+ * A remote run's label (`--label run2`): its evidence and log are `auth-r8-n<N>-<label>.json` and `-<label>-log.txt`.
+ * After the re-run's attempt 1, whose `run --n 8` wrote over run 1's `auth-r8-n8.json` and appended to its log, `run`
+ * refuses to start where its files exist (a new run needs a new label); `resume`, `analytics`, `placements` and
+ * `destroy` take the same label to find them.
+ */
+const LABEL = flag("label");
+if (LABEL !== undefined && (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(LABEL) || phase === "dry" || phase === "seedrows" || phase === "teardown-test" || phase === "decouple")) {
+  console.error("--label: a remote run's, [a-z0-9-], at most 31 characters");
+  process.exit(64);
+}
+const LABELLED = LABEL ? `-${LABEL}` : "";
 if (INJECT !== undefined && (phase !== "dry" || !FAULTS.includes(INJECT))) {
   console.error(`--inject is the dry run's only, one of ${FAULTS.join(", ")}`);
   process.exit(64);
@@ -172,7 +192,15 @@ const ROWS_PER_OP: Record<number, Record<string, number>> = {
   1: { gs: 0, r: 0, si: 13, su: 22, lk: 0, se: 0, gsW: 0, rW: 0, timing: 4 },
   8: { gs: 0, r: 0, si: 13, su: 26, lk: 0, se: 0, gsW: 0, rW: 0, timing: 4 },
 };
-const AGENT_ROWS = 8; // per agent task: the task, its alarm, its result and the deletes
+const AGENT_ROWS = 10; // per agent task: the task, its alarm, its attempt mark, its result and the deletes
+/**
+ * Agents per shard per op in a fixed step, at least (after the re-run's attempt 1): a fixed step's ops ran one agent per
+ * shard at 7.5 ticks/s, so one agent's fault (attempt 1: an object reset mid-step) took a whole shard's ticks and
+ * nothing told it from the shard's own fault. Two agents per shard, at half the rate each: same offered rate, same
+ * per-shard share; an agent's fault shows on one of the pair, a shard's on both. Not in the ramp, where every op but
+ * sign-up already has ≥ 2 at the verdict step and the per-shard in-flight capacity is part of the verdict step's sizing.
+ */
+const FIXED_MIN_AGENTS = 2;
 /** Rows per seeded user, measured locally through the seed route (evidence/auth-r8-seedrows.json; D-103). */
 const SEED_ROWS: Record<number, number> = { 1: 12, 8: 16 };
 /** Rows per `elsewhere` user (27.4 measured, the remote directory reservation), rounded up. */
@@ -197,14 +225,14 @@ const nameOf = (n: number) => ({
   state: join(TMP, `ember-bench-auth-r8n${n}-state.json`),
   placeKeyOut: join(TMP, `ember-bench-auth-r8n${n}-place-key`),
   // An injected run writes outside the evidence (the teardown test aggregates it): never the dry run's files.
-  ev: INJECT ? join(TMP, `auth-r8-inject-${INJECT}-n${n}.json`) : phase === "decouple" ? join(EVIDENCE, "auth-r8-dry-decouple.json") : join(EVIDENCE, `auth-r8${LOCAL ? "-dry" : ""}-n${n}.json`),
+  ev: INJECT ? join(TMP, `auth-r8-inject-${INJECT}-n${n}.json`) : phase === "decouple" ? join(EVIDENCE, "auth-r8-dry-decouple.json") : join(EVIDENCE, `auth-r8${LOCAL ? "-dry" : ""}-n${n}${LABELLED}.json`),
 });
 const assertBench = (name: string) => {
   if (!/^ember-bench-[a-z0-9-]+$/.test(name)) throw new Error(`refusing a resource not named ember-bench-*: ${name}`);
 };
 const LOG_FILE = INJECT
   ? join(TMP, `auth-r8-inject-${INJECT}-log.txt`)
-  : join(EVIDENCE, phase === "seedrows" ? "auth-r8-seedrows-log.txt" : phase === "teardown-test" ? "auth-r8-dry-teardown-log.txt" : phase === "decouple" ? "auth-r8-dry-decouple-log.txt" : LOCAL ? "auth-r8-dry-log.txt" : `auth-r8-n${N}-log.txt`);
+  : join(EVIDENCE, phase === "seedrows" ? "auth-r8-seedrows-log.txt" : phase === "teardown-test" ? "auth-r8-dry-teardown-log.txt" : phase === "decouple" ? "auth-r8-dry-decouple-log.txt" : LOCAL ? "auth-r8-dry-log.txt" : `auth-r8-n${N}${LABELLED}-log.txt`);
 
 const secretsFile = process.env.R8_SECRETS;
 const secrets: Record<string, string> = !LOCAL && secretsFile && existsSync(secretsFile) ? JSON.parse(readFileSync(secretsFile, "utf8")) : {};
@@ -229,10 +257,13 @@ const redact = (s: string) => {
   return out
     .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "<jwt>")
     .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "<email>")
-    .replace(/\b(?:198\.1[89]|10)\.\d+\.\d+\.\d+\b/g, "<ip>")
+    // The synthetic client addresses (198.18.0.0/15, `ipOf`) and 10/8. Until the re-run's attempt 1 this read
+    // `(?:198\.1[89]|10)\.\d+\.\d+\.\d+`, five octets for 198.18/15: it never matched one (found by tail.ts's self-test;
+    // no evidence file held one).
+    .replace(/\b(?:198\.1[89]\.\d+\.\d+|10\.\d+\.\d+\.\d+)\b/g, "<ip>")
     .replace(/\/Users\/[^\s"']+/g, "<path>");
 };
-const logLines: string[] = existsSync(LOG_FILE) && phase !== "dry" && phase !== "seedrows" && phase !== "decouple" ? readFileSync(LOG_FILE, "utf8").split("\n").filter(Boolean) : [];
+const logLines: string[] = existsSync(LOG_FILE) && phase !== "dry" && phase !== "seedrows" && phase !== "decouple" && phase !== "run" ? readFileSync(LOG_FILE, "utf8").split("\n").filter(Boolean) : [];
 const say = (...xs: unknown[]) => {
   const line = redact(`[${new Date().toISOString()}] ` + xs.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "));
   logLines.push(line);
@@ -275,6 +306,9 @@ class Run {
   readonly nonce = randomBytes(3).toString("hex");
   /** Rows the run knows it wrote (seeding and finished steps), a floor for the lagging counters. */
   knownRows = 0;
+  /** The uncaught exceptions' capture (tail.ts): Cloudflare's tail remotely, workerd's structured logs locally. */
+  tail: TailCapture | null = null;
+  localTail: TailAgg | null = null;
 
   constructor(readonly n: number) {
     this.names = nameOf(n);
@@ -336,7 +370,22 @@ class Run {
       mkdirSync(project.stateDir, { recursive: true });
       writeFileSync(join(project.stateDir, "auth-place-key"), `${secrets.placeKey!}\n`, { mode: 0o600 });
     }
-    const app = new Miniflare(miniflareOptions(project, build, { persist: false, port, vars: { EMBER_ADMIN_TOKEN: adminToken, EMBER_LOCAL_DEV: "0" } }));
+    // Locally the exceptions' capture is workerd's structured logs at `error`/`warn`, folded as a tail's (tail.ts),
+    // still printed as Miniflare would print them.
+    const agg = (this.localTail ??= newAgg("miniflare structured logs", [this.names.worker, this.names.loadgen], null));
+    const logsTo = (script: string) => (log: { timestamp: number; level: string; message: string }) => {
+      (log.level === "error" || log.level === "warn" ? console.error : console.log)(log.message);
+      if (log.level !== "error" && log.level !== "warn") return;
+      const t = log.timestamp > 1e14 ? Math.floor(log.timestamp / 1000) : log.timestamp;
+      fold(agg, { outcome: log.level, scriptName: script, eventTimestamp: t, exceptions: [], logs: [{ level: log.level, message: [log.message], timestamp: t }], event: null }, redact);
+    };
+    const appOptions = miniflareOptions(project, build, { persist: false, port, vars: { EMBER_ADMIN_TOKEN: adminToken, EMBER_LOCAL_DEV: "0" } }) as unknown as { workers: Array<{ dev?: Record<string, unknown> }> };
+    // The Cache API off (Miniflare's no-op cache), as on `workers.dev`, where the remote runs serve the app: there the
+    // auth refresh path has no colo tier (`#tierFor`), so every `/token` without a grant (`r`) takes the Auth DO. With
+    // Miniflare's cache on, a session whose grant an earlier no-grant `/token` cached (the sample check, a repeat draw)
+    // was served by the Worker, and the probe counted fewer DO `handle`s than `r`'s ok (22 for 24: PR #425's review).
+    for (const w of appOptions.workers) w.dev = { ...w.dev, cacheAPI: false };
+    const app = new Miniflare({ ...appOptions, handleStructuredLogs: logsTo(this.names.worker) } as never);
     this.starting.push(app);
     this.url = (await app.ready).href.replace(/\/$/, "");
     this.localResources.push({ name: this.names.worker, url: this.url });
@@ -344,6 +393,7 @@ class Run {
       workers: [{ name: "r8-loadgen", modules: [{ type: "ESModule", path: "loadgen.mjs", contents: await bundleLoadgen() }], compatibilityDate: "2026-10-01", durableObjects: { AGENT: { className: "Agent", useSQLite: true } }, bindings: { LOADGEN_TOKEN: loadgenToken } }],
       host: "127.0.0.1",
       port: 0,
+      handleStructuredLogs: logsTo(this.names.loadgen),
     } as never));
     this.starting.push(lg);
     this.lgUrl = (await lg.ready).href.replace(/\/$/, "");
@@ -437,7 +487,7 @@ class Run {
    * shard-agnostic agents instead (⌈rate / PER_AGENT⌉ agents drawing every shard): the decoupling test's contrast.
    * `name(shard, j)`: the agent's name (the Worker-path steps reuse their prime's agents, and so their grants).
    */
-  async agentsOf(t: Record<string, unknown> & { kind: string; rate: number }, coupled: boolean, name: (shard: number | null, j: number) => string) {
+  async agentsOf(t: Record<string, unknown> & { kind: string; rate: number }, coupled: boolean, name: (shard: number | null, j: number) => string, minPerShard = 1) {
     const out: Array<{ agent: string; rate: number; extra: Record<string, unknown> }> = [];
     if (coupled) {
       const nAgents = Math.max(1, Math.ceil(t.rate / (PER_AGENT[t.kind] ?? 10)));
@@ -452,7 +502,8 @@ class Run {
     for (const part of await this.sharesOf(t)) {
       const rate = t.rate * part.share;
       if (!(rate > 0)) continue;
-      const nAgents = Math.max(1, Math.ceil(rate / (PER_AGENT[t.kind] ?? 10)));
+      // `minPerShard` (FIXED_MIN_AGENTS in a fixed step), never more agents than the shard has sessions to split.
+      const nAgents = Math.max(1, Math.min(Math.max(minPerShard, Math.ceil(rate / (PER_AGENT[t.kind] ?? 10))), part.ids?.length ?? part.creds?.length ?? Infinity));
       for (let j = 0; j < nAgents; j++) {
         const extra: Record<string, unknown> = { shard: part.shard };
         let r = rate / nAgents;
@@ -480,7 +531,7 @@ class Run {
     for (const [op, t] of Object.entries(ops)) {
       if (!(t.rate > 0)) continue;
       const primeLabel = typeof t.primeLabel === "string" ? t.primeLabel : null;
-      const agents = await this.agentsOf(t, !!o.coupled, (shard, j) => (primeLabel ? `${primeLabel}-k${shard}-${j}` : `${label}-${op}-${shard === null ? "c" : `k${shard}`}-${j}-${this.nonce}`));
+      const agents = await this.agentsOf(t, !!o.coupled, (shard, j) => (primeLabel ? `${primeLabel}-k${shard}-${j}` : `${label}-${op}-${shard === null ? "c" : `k${shard}`}-${j}-${this.nonce}`), ramp === undefined ? FIXED_MIN_AGENTS : 1);
       for (const [j, a] of agents.entries()) {
         (byOp[op] ??= []).push(a.agent);
         const extra: Record<string, unknown> = { ...a.extra };
@@ -499,6 +550,9 @@ class Run {
     this.save({ windows });
     await sleep(Math.max(0, startAt + durationMs + 4_000 - Date.now()));
     const out: Record<string, any> = {};
+    // Every op's agents are collected and summarized before any abort rule is applied, so an aborted step's numbers,
+    // and which agent broke a rule, are in the evidence (`abortedSteps`): attempt 1's rW numbers were in the log only.
+    const problems: string[] = [];
     for (const [op, agents] of Object.entries(byOp)) {
       let rs: any[] = [];
       for (let i = 0; i < 90; i++) {
@@ -506,15 +560,22 @@ class Run {
         if (rs.every((x) => x !== null)) break;
         await sleep(LOCAL ? 500 : 5_000);
       }
-      const missing = rs.filter((x) => x === null).length;
-      if (missing) throw new Error(`${label} ${op}: ${missing} of ${agents.length} agent(s) never reported`);
-      const failedAgents = rs.filter((x) => x.failedAgent);
-      if (failedAgents.length) throw new Error(`${label} ${op}: ${failedAgents.length} agent(s) failed: ${String(failedAgents[0].failedAgent).slice(0, 300)}`);
-      out[op] = summarize(`${label}:${op}`, op, ops[op]!.rate, startAt, rs);
+      const named = rs.map((x, i) => ({ agent: agents[i]!, x }));
+      const missing = named.filter((a) => a.x === null);
+      const failedAgents = named.filter((a) => a.x?.failedAgent);
+      const reported = named.filter((a) => a.x !== null && !a.x.failedAgent);
+      out[op] = summarize(`${label}:${op}`, op, ops[op]!.rate, startAt, reported.map((a) => a.x), named);
       const s = out[op];
       const skips = Object.entries(s.skippedByShard as Record<string, number>).filter(([, c]) => c > 0);
-      say(`${label} ${op}: ${s.ok} ok / ${s.failed} failed / ${s.skipped} skipped / ${s.late} late / ${s.lagged} lagged of ${s.offered} at ${s.rate}/s, p50 ${s.p50} p99 ${s.p99} ms, by shard ${JSON.stringify(s.okByShard)}${skips.length ? `, skipped by shard ${JSON.stringify(Object.fromEntries(skips))}` : ""}${s.grants ? `, ${s.grants} grants` : ""}`, Object.keys(s.errors).length ? s.errors : "");
-      if (s.lagRate > 0.01) throw new Error(`${label} ${op}: ${s.lagged} of ${s.offered} ticks sent over 50 ms late by the agents themselves: the step measured the load generator`);
+      say(`${label} ${op}: ${s.ok} ok / ${s.failed} failed / ${s.skipped} skipped / ${s.late} late / ${s.lagged} lagged of ${s.offered} at ${s.rate}/s, p50 ${s.p50} p99 ${s.p99} ms, by shard ${JSON.stringify(s.okByShard)}${skips.length ? `, skipped by shard ${JSON.stringify(Object.fromEntries(skips))}` : ""}${s.grants ? `, ${s.grants} grants` : ""}`, Object.keys(s.errors).length ? s.errors : "", Object.keys(s.failedByTarget ?? {}).length ? { failedByTarget: s.failedByTarget, errorsByMinute: s.errorsByMinute } : "");
+      if (missing.length) problems.push(`${label} ${op}: ${missing.length} of ${agents.length} agent(s) never reported (${missing.slice(0, 3).map((a) => a.agent).join(", ")})`);
+      if (failedAgents.length) problems.push(`${label} ${op}: ${failedAgents.length} agent(s) failed: ${failedAgents.slice(0, 3).map((a) => `${a.agent} (shard ${a.x.shard ?? "?"}, colo ${a.x.colo ?? "?"}): ${String(a.x.failedAgent).slice(0, 240)}`).join("; ")}`);
+      if (s.lagRate > 0.01) problems.push(`${label} ${op}: ${s.lagged} of ${s.offered} ticks sent over 50 ms late by the agents themselves: the step measured the load generator; lagging agent(s): ${laggards(s.agentsDetail)}`);
+    }
+    if (problems.length) {
+      (this.ev.abortedSteps ??= {})[label] = { reasons: problems, ops: out };
+      this.flush();
+      throw new Error(problems.join("; "));
     }
     // The probe (local): rows and RPCs of every Auth shard during the step, once the queues between shards drained.
     if (before) {
@@ -736,6 +797,22 @@ class Run {
     // Every check is the smoke user's session, so the Auth shard each one reaches is that user's home (its email's
     // directory shard), whatever app shard runs the mutation.
     const smokeHome = await dirOf(this.layout, u.email);
+    // Each app shard once, in order, from the agents' location (relayed: an app shard is placed by its first request).
+    // The warm step below draws its 32 calls at random over the 16 shards, which missed 2 in run 1 and in the re-run's
+    // attempt 1 (≈ 2 expected): those two booted inside the measured `se` step. Each must answer 200 `ok`, the smoke's
+    // own `sensitive` rule.
+    const appShards: Record<string, string> = {};
+    for (let i = 0; i < SE_SHARDS; i++) {
+      const a = await this.relay("/api/mutation", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${jwt}` }, body: { fn: "bench:check", args: {}, shard: `u:${i}` } });
+      let ok = false;
+      try {
+        ok = (JSON.parse(a.body) as { ok?: boolean }).ok === true;
+      } catch {}
+      appShards[`u:${i}`] = `${a.status}${ok ? " ok" : ""}`;
+    }
+    this.ev.appShardsFirstContact = appShards;
+    say("app shards' first contact:", appShards);
+    if (Object.values(appShards).some((x) => x !== "200 ok")) throw new Error(`smoke: an app shard's first sensitive call failed: ${JSON.stringify(appShards)}`);
     const creds = Array.from({ length: SE_SHARDS }, (_, i) => ({ jwt, appShard: `u:${i}`, home: smokeHome }));
     this.ev.warmShards = (await this.runStep("warm-shards", { se: { kind: "sensitive", rate: LOCAL ? 4 : 4, creds, fn: "bench:check" } }, this.nextStart(0, 5_000), LOCAL ? 4_000 : 8_000)).se;
   }
@@ -855,7 +932,7 @@ class Run {
         // The step's sessions, split by home shard and over the agents as the step will split them (`agentsOf`): the
         // prime's agents are the step's, by name, so each keeps the grants it primed.
         const task = this.opTask(op, { ids: Array.from({ length: span }, (_, i) => lo + i), primeLabel });
-        const agents = await this.agentsOf(task, false, (shard, j) => `${primeLabel}-k${shard}-${j}`);
+        const agents = await this.agentsOf(task, false, (shard, j) => `${primeLabel}-k${shard}-${j}`, FIXED_MIN_AGENTS);
         const primeAt = this.nextStart(0, 5_000);
         await sleep(Math.max(0, primeAt - Date.now()));
         const t0 = Date.now();
@@ -942,6 +1019,11 @@ class Run {
       };
     }
     const after = await this.probe();
+    // A window for the exceptions' attribution (its wrong-password sign-ins log `Invalid password`/`User not found`):
+    // from the agent's alarm, armed 3 s before `startAt` (loadgen.ts), its untimed loop starting at once.
+    const windows = [...(this.st.windows ?? [])].filter((w) => w.label !== "timing");
+    windows.push({ label: "timing", op: "timing", start: startAt - 3_000, end: Date.now() });
+    this.save({ windows });
     this.ev.timing = { done: true, perClass: per, classes: classes.map((c) => c.cls), agentColo: agent.colo, agentStatuses: agent.statuses, orchestratorStatuses: statuses, ...tables, ...(before && after ? { probe: probeDelta(before, after) } : {}), samples: { agent: agent.samples, orchestrator: local } };
     const bad = Object.keys({ ...agent.statuses, ...statuses }).filter((k) => !k.endsWith(" 401"));
     say(`timing pairs (${per} per class):`, { agent: tables.agent, orchestrator: tables.orchestrator }, bad.length ? `non-401 answers: ${bad.join(", ")}` : "");
@@ -1059,6 +1141,13 @@ class Run {
 
   async measure(resume: boolean) {
     this.hash = await defaultHasher.hash(password);
+    // The exceptions' fold and scrub on synthetic events (the tail itself needs Cloudflare): recorded, and a dry run
+    // whose capture would leak or miscount stops here.
+    if (LOCAL) {
+      const t = tailSelfTest(redact);
+      this.ev.exceptionsSelfTest = { ok: t.ok, checks: t.checks };
+      if (!t.ok) throw new Error(`the exceptions' capture failed its self-test: ${JSON.stringify(t.checks)}`);
+    }
     if (!resume) {
       this.run = randomBytes(3).toString("hex");
       this.save({ run: this.run, session: { start: Date.now() }, seeded: 0, elsewhere: 0, windows: [] });
@@ -1189,7 +1278,17 @@ function probeDelta(a: Probe, b: Probe) {
   return { rowsWritten: perShard.reduce((t, s) => t + s.rowsWritten, 0), requests, requestsTotal: requests ? Object.values(requests).reduce((x, y) => x + y, 0) : null, perShard, ...(reset ? { void: true } : {}) };
 }
 
-function summarize(label: string, op: string, rate: number, startAt: number, done: any[]) {
+/** The agents that lagged, worst first: name, shard, colo, lagged ticks, max lag, first lagged tick. */
+function laggards(detail: Ev[] = []): string {
+  const xs = detail.filter((a) => (a.lagged ?? 0) > 0).sort((a, b) => b.lagged - a.lagged);
+  return xs.slice(0, 3).map((a) => `${a.agent} (shard ${a.shard ?? "?"}, colo ${a.colo ?? "?"}: ${a.lagged} lagged, max ${a.maxLagMs} ms, first at ${a.firstLagAt ?? "?"}, alarm ${a.alarmLateMs ?? "?"} ms late)`).join("; ") || "none named";
+}
+
+/**
+ * One op's evidence: `done`, the results that carry numbers; `named` (when given), every agent by name, the failed and
+ * silent ones included, for `agentsDetail`: each agent's shard, colo, counts, lag and timing (D-107's re-run, attempt 1).
+ */
+function summarize(label: string, op: string, rate: number, startAt: number, done: any[], named?: Array<{ agent: string; x: any }>) {
   const sum = (k: string) => done.reduce((a, x) => a + (x[k] ?? 0), 0);
   const offered = sum("offered");
   const ok = sum("ok");
@@ -1214,6 +1313,22 @@ function summarize(label: string, op: string, rate: number, startAt: number, don
     byShard[k] = { offered: t("offered"), ok: t("ok"), failed: t("failed"), skipped: t("skipped"), late: t("late"), served: t("offered") ? +(t("ok") / t("offered")).toFixed(4) : null, p50: pctOf(h, 50), p95: pctOf(h, 95), p99: pctOf(h, 99) };
   }
   const flat = (f: "offered" | "skipped" | "failed" | "late") => Object.fromEntries(Object.entries(byShard).map(([k, c]) => [k, c[f]]));
+  const iso = (t: unknown) => (typeof t === "number" && t > 0 ? new Date(t).toISOString() : null);
+  const agentsDetail = (named ?? done.map((x, i) => ({ agent: `#${i}`, x }))).map(({ agent, x }) =>
+    x === null
+      ? { agent, reported: false }
+      : x.failedAgent
+        ? { agent, shard: x.shard ?? null, colo: x.colo ?? null, failedAgent: String(x.failedAgent).slice(0, 300), ...(x.restarted ? { restarted: x.restarted } : {}) }
+        : { agent, shard: x.shard ?? null, colo: x.colo ?? null, offered: x.offered, ok: x.ok, skipped: x.skipped, failed: x.failed, late: x.late, lagged: x.lagged, maxLagMs: x.maxLagMs, firstLagAt: iso(x.firstLagAt ?? x.timing?.firstLagAt), lastLagAt: iso(x.lastLagAt ?? x.timing?.lastLagAt), alarmLateMs: x.timing?.alarmLateMs ?? null, loopLateMs: x.timing?.loopLateMs ?? null },
+  );
+  const lagByShard: Record<string, number> = {};
+  for (const x of done) if (x.lagged) lagByShard[String(x.shard ?? "c")] = (lagByShard[String(x.shard ?? "c")] ?? 0) + x.lagged;
+  const errorsByMinute: Record<string, number> = {};
+  const failedByTarget: Record<string, number> = {};
+  for (const x of done) {
+    for (const [m, c] of Object.entries((x.errorsByMinute ?? {}) as Record<string, number>)) errorsByMinute[m] = (errorsByMinute[m] ?? 0) + c;
+    for (const [m, c] of Object.entries((x.failedByTarget ?? {}) as Record<string, number>)) failedByTarget[m] = (failedByTarget[m] ?? 0) + c;
+  }
   return {
     label,
     op,
@@ -1239,13 +1354,18 @@ function summarize(label: string, op: string, rate: number, startAt: number, don
     p95: pctOf(hist, 95),
     p99: pctOf(hist, 99),
     errors,
+    errorsByMinute,
+    // `sensitive`: failures per app shard (the app Worker's 1101s are the app shard's RPC, not the session's Auth shard).
+    failedByTarget,
     okByMinute,
     okByShard,
     offeredByShard: flat("offered"),
     skippedByShard: flat("skipped"),
     failedByShard: flat("failed"),
     lateByShard: flat("late"),
+    lagByShard,
     byShard,
+    agentsDetail,
     partitioned: done.every((x) => x.shard !== undefined),
     // Sign-in and sign-up agents' client addresses (`ipOf(base, 0 … used − 1)`): the limiter's placements (`placements`).
     ...(done.some((x) => x.ipUsed) ? { ipRanges: done.filter((x) => x.ipUsed).map((x) => [x.ipBase, x.ipUsed]) } : {}),
@@ -1401,6 +1521,17 @@ async function invocations(fromMs: number, toMs: number, ns: string[]) {
   );
   return (a.durableObjectsInvocationsAdaptiveGroups as any[]).map((x) => ({ minute: x.dimensions.datetimeMinute as string, ns: x.dimensions.namespaceId as string, colo: x.dimensions.coloCode as string, status: (x.dimensions.status ?? null) as string | null, type: (x.dimensions.type ?? null) as string | null, requests: x.sum.requests as number, errors: x.sum.errors as number }));
 }
+/**
+ * Worker invocations per minute and `status` (`scriptThrewException` is a 1101), per script: the app's and the load
+ * generator's (added after the re-run's attempt 1, whose 1101s the counters never placed).
+ */
+async function workerInvocations(r: Run, fromMs: number, toMs: number) {
+  const a = await gql(
+    `query($a:String!,$s:Time!,$e:Time!,$w:[String!]){viewer{accounts(filter:{accountTag:$a}){workersInvocationsAdaptive(limit:10000,filter:{scriptName_in:$w,datetime_geq:$s,datetime_leq:$e}){sum{requests errors subrequests} dimensions{datetimeMinute scriptName status}}}}}`,
+    { s: new Date(fromMs).toISOString(), e: new Date(toMs).toISOString(), w: [r.names.worker, r.names.loadgen] },
+  );
+  return (a.workersInvocationsAdaptive as any[]).map((x) => ({ minute: x.dimensions.datetimeMinute as string, script: x.dimensions.scriptName === r.names.worker ? "app" : "loadgen", status: x.dimensions.status as string, requests: x.sum.requests as number, errors: x.sum.errors as number }));
+}
 async function workerRequests(r: Run, fromMs: number, toMs: number) {
   const a = await gql(
     `query($a:String!,$s:Time!,$e:Time!,$w:[String!]){viewer{accounts(filter:{accountTag:$a}){workersInvocationsAdaptive(limit:1000,filter:{scriptName_in:$w,datetime_geq:$s,datetime_leq:$e}){sum{requests errors} dimensions{scriptName status}}}}}`,
@@ -1468,12 +1599,30 @@ async function analyticsPhase(r: Run) {
   }
   const objects = r.st.objects ?? {};
   const nsName = Object.fromEntries(Object.entries(r.st.namespaces!).map(([k, v]) => [v, k]));
+  // The other namespaces' invocations by status and type (the app's Shard, System, the load generator's Agents: an
+  // Agent alarm that did not end `success` is the restart attempt 1 could not name), and the Workers' per minute.
+  // Each in its own try: they are diagnostics, the analysis does not need them.
+  const otherNs = Object.values(r.st.namespaces!).filter((x) => x !== authNs);
+  const otherInv: Array<Record<string, unknown>> = [];
+  let workerInv: unknown;
+  try {
+    for (let t = from; t < to; t += 3 * 3600_000) otherInv.push(...(await invocations(t, Math.min(to, t + 3 * 3600_000), otherNs)).map(({ ns, ...x }) => ({ ns: nsName[ns] ?? ns, ...x })));
+  } catch (e) {
+    otherInv.push({ error: redact((e as Error).message).slice(0, 300) });
+  }
+  try {
+    workerInv = await workerInvocations(r, from, to);
+  } catch (e) {
+    workerInv = { error: redact((e as Error).message).slice(0, 300) };
+  }
   r.ev.analytics = {
     readAt: new Date().toISOString(),
     // Auth shards' events by shard index (the status route's object ids); other namespaces summed per minute.
     authEvents: events.filter((e) => e.ns === authNs).map(({ ns: _n, objectId, ...e }) => ({ shard: objects[objectId] ?? null, ...e })),
     otherNamespaces: events.filter((e) => e.ns !== authNs).map(({ objectId: _o, ...e }) => ({ ...e, ns: nsName[e.ns] ?? e.ns })),
     authInvocations: inv.map(({ ns: _n, ...x }) => x),
+    otherInvocations: otherInv,
+    workerInvocations: workerInv,
     windows: ws.map((w) => ({ label: w.label, op: w.op, start: new Date(w.start).toISOString(), end: new Date(w.end).toISOString(), ...(w.ramp !== undefined ? { ramp: w.ramp } : {}) })),
     totals: await spend(r).catch((e) => ({ error: (e as Error).message })),
   };
@@ -1703,6 +1852,16 @@ async function finish(r: Run, account: Account, failure: unknown, o: { analytics
       r.ev.analyticsFailure = { reason: redact(String((e as Error).message ?? e)).slice(0, 500), at: new Date().toISOString() };
       say(`ANALYTICS FAILED (the teardown runs anyway): ${(e as Error).message}`);
     }
+  }
+  // The exceptions' capture, stopped after the analytics' 3 minutes (the last step's late events are in) and before the
+  // teardown deletes the scripts: in its own try, the teardown runs anyway.
+  try {
+    const windows = (r.st.windows ?? []).map((w) => ({ label: w.label, start: w.start, end: w.end }));
+    if (r.tail) r.ev.exceptions = await r.tail.stop(windows);
+    else if (r.localTail) r.ev.exceptions = { ...r.localTail, stoppedAt: new Date().toISOString(), byWindow: byWindow(r.localTail, windows) };
+    if (r.ev.exceptions) say("exceptions captured:", { source: r.ev.exceptions.source, events: r.ev.exceptions.events, messages: Object.keys(r.ev.exceptions.messages).length, problems: r.ev.exceptions.problems.length, byWindow: r.ev.exceptions.byWindow });
+  } catch (e) {
+    r.ev.exceptionsFailure = { reason: redact(String((e as Error).message ?? e)).slice(0, 300) };
   }
   // The keyed placements, while the key is still here (D-107): in their own try, the teardown runs anyway.
   try {
@@ -2118,6 +2277,11 @@ async function remote() {
   }
   if (phase === "destroy") process.exit(await finish(r, cloudflareAccount, null, { analytics: false }));
   if (phase === "analytics") return void (await analyticsPhase(r));
+  if (phase === "run" && (existsSync(r.names.ev) || existsSync(LOG_FILE))) {
+    // A new run never writes over an earlier one's evidence or log (attempt 1 of the re-run wrote over run 1's).
+    console.error(`refusing to start: ${existsSync(r.names.ev) ? r.names.ev : LOG_FILE} exists (an earlier run's); pass a new --label <name>`);
+    process.exit(1);
+  }
   if (phase === "run") {
     // Before anything is created: refuse while any ember-bench-* resource exists. Nothing of this run exists yet, so
     // this refusal tears nothing down (those resources are not this run's to delete: `destroy --n` is explicit).
@@ -2142,6 +2306,22 @@ async function remote() {
         if (r.placeKey) learnt.push(r.placeKey);
         r.layout = await layoutOf(r.n, r.placeKey);
       }
+      // The exceptions' tail on both scripts (tail.ts), from before the first request to the teardown (`finish`).
+      r.tail = new TailCapture({
+        scripts: [r.names.worker, r.names.loadgen],
+        create: async (script, filters) => {
+          assertBench(script);
+          const t = await cf().call<{ id: string; url: string }>("POST", `/workers/scripts/${script}/tails`, { filters });
+          return { id: t.id, url: t.url };
+        },
+        remove: async (script, id) => {
+          assertBench(script);
+          await cf().request("DELETE", `/workers/scripts/${script}/tails/${id}`);
+        },
+        redact,
+        log: (l) => say(l),
+      });
+      await r.tail.start();
       await r.measure(phase === "resume");
     }),
   );

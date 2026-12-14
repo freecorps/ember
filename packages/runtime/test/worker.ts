@@ -69,7 +69,11 @@ export const input: EmberConfig = {
       if (opts?.sensitive) {
         probes.sensitiveVerifies.push(token);
         if (probes.revoked.has(subject)) return null;
+        // `unreachable:<subject>`: the session store cannot be asked (the Auth DO's `lookupSession` RPC throws, as an
+        // overloaded or reset object's does). test/http-failure-status.test.ts.
+        if (kind === "unreachable") throw new Error("injected: the Auth DO's lookupSession RPC failed");
       }
+      if (kind === "unreachable") return { subject };
       if (kind === "good") return { subject };
       // `org:<subject>:<org>`: a session with an active organization (the `org` claim of an Ember JWT).
       if (kind === "org") return { subject, claims: { org: ms } };
