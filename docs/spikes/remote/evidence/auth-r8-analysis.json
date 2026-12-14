@@ -1,6 +1,6 @@
 {
   "dry": false,
-  "at": "2026-12-14T04:43:20.679Z",
+  "at": "2026-12-14T04:55:04.964Z",
   "n": {
     "1": {
       "n": 1,
@@ -49,6 +49,7 @@
           "okByShard": {
             "0": 10200
           },
+          "byShard": null,
           "rate": 60,
           "grants": 10200,
           "renewals": 0
@@ -76,6 +77,7 @@
           "okByShard": {
             "0": 10200
           },
+          "byShard": null,
           "rate": 60,
           "grants": 10200,
           "renewals": 0
@@ -103,6 +105,7 @@
           "okByShard": {
             "0": 1701
           },
+          "byShard": null,
           "rate": 10,
           "grants": 0,
           "renewals": 0
@@ -130,6 +133,7 @@
           "okByShard": {
             "0": 680
           },
+          "byShard": null,
           "rate": 4,
           "grants": 0,
           "renewals": 0
@@ -157,6 +161,7 @@
           "okByShard": {
             "0": 25500
           },
+          "byShard": null,
           "rate": 150,
           "grants": 0,
           "renewals": 0
@@ -184,6 +189,7 @@
           "okByShard": {
             "0": 25498
           },
+          "byShard": null,
           "rate": 150,
           "grants": 0,
           "renewals": 0
@@ -211,6 +217,7 @@
           "okByShard": {
             "0": 10200
           },
+          "byShard": null,
           "rate": 60,
           "grants": 10200,
           "renewals": 0
@@ -238,6 +245,7 @@
           "okByShard": {
             "0": 10200
           },
+          "byShard": null,
           "rate": 60,
           "grants": 10200,
           "renewals": 0
@@ -254,6 +262,10 @@
           "okByShard": {
             "0": 6025
           },
+          "offeredByShard": null,
+          "skippedByShard": null,
+          "failedByShard": null,
+          "servedByShard": null,
           "cpuSPerSByShard": {
             "0": 0.199
           },
@@ -272,6 +284,10 @@
           "okByShard": {
             "0": 12056
           },
+          "offeredByShard": null,
+          "skippedByShard": null,
+          "failedByShard": null,
+          "servedByShard": null,
           "cpuSPerSByShard": {
             "0": 0.379
           },
@@ -290,6 +306,10 @@
           "okByShard": {
             "0": 18076
           },
+          "offeredByShard": null,
+          "skippedByShard": null,
+          "failedByShard": null,
+          "servedByShard": null,
           "cpuSPerSByShard": {
             "0": 0.542
           },
@@ -308,6 +328,10 @@
           "okByShard": {
             "0": 22281
           },
+          "offeredByShard": null,
+          "skippedByShard": null,
+          "failedByShard": null,
+          "servedByShard": null,
           "cpuSPerSByShard": {
             "0": 0.693
           },
@@ -545,7 +569,70 @@
         "usd": 0.609
       },
       "budgetStop": null,
-      "failure": null
+      "failure": null,
+      "calibration": {},
+      "calFactor": {},
+      "colos": {},
+      "invocationStatus": {
+        "all": {
+          "unknown|unknown": {
+            "requests": 158057,
+            "errors": 48942
+          }
+        },
+        "steps": {
+          "gs": {
+            "unknown|unknown": {
+              "requests": 10200,
+              "errors": 10200
+            }
+          },
+          "r": {
+            "unknown|unknown": {
+              "requests": 10200,
+              "errors": 10200
+            }
+          },
+          "si": {
+            "unknown|unknown": {
+              "requests": 3402,
+              "errors": 1257
+            }
+          },
+          "su": {
+            "unknown|unknown": {
+              "requests": 680,
+              "errors": 680
+            }
+          },
+          "lk": {
+            "unknown|unknown": {
+              "requests": 25500,
+              "errors": 0
+            }
+          },
+          "se": {
+            "unknown|unknown": {
+              "requests": 25499,
+              "errors": 0
+            }
+          },
+          "gsW": {
+            "unknown|unknown": {
+              "requests": 137,
+              "errors": 0
+            }
+          },
+          "rW": {
+            "unknown|unknown": {
+              "requests": 137,
+              "errors": 0
+            }
+          }
+        }
+      },
+      "placements": null,
+      "rampMs": 55000
     },
     "8": {
       "n": 8,
@@ -643,6 +730,7 @@
             "6": 1254,
             "7": 1313
           },
+          "byShard": null,
           "rate": 60,
           "grants": 10200,
           "renewals": 0
@@ -712,6 +800,7 @@
             "6": 1353,
             "7": 1201
           },
+          "byShard": null,
           "rate": 60,
           "grants": 10199,
           "renewals": 0
@@ -781,6 +870,7 @@
             "6": 209,
             "7": 214
           },
+          "byShard": null,
           "rate": 10,
           "grants": 0,
           "renewals": 0
@@ -850,6 +940,7 @@
             "6": 83,
             "7": 70
           },
+          "byShard": null,
           "rate": 4,
           "grants": 0,
           "renewals": 0
@@ -919,6 +1010,7 @@
             "6": 3230,
             "7": 3128
           },
+          "byShard": null,
           "rate": 150,
           "grants": 0,
           "renewals": 0
@@ -988,6 +1080,7 @@
             "6": 3225,
             "7": 3313
           },
+          "byShard": null,
           "rate": 150,
           "grants": 0,
           "renewals": 0
@@ -1057,6 +1150,7 @@
             "6": 1360,
             "7": 1295
           },
+          "byShard": null,
           "rate": 60,
           "grants": 10200,
           "renewals": 0
@@ -1126,6 +1220,7 @@
             "6": 1296,
             "7": 1244
           },
+          "byShard": null,
           "rate": 60,
           "grants": 10200,
           "renewals": 0
@@ -1149,6 +1244,10 @@
             "6": 6214,
             "7": 5937
           },
+          "offeredByShard": null,
+          "skippedByShard": null,
+          "failedByShard": null,
+          "servedByShard": null,
           "cpuSPerSByShard": {
             "0": 0.464,
             "1": 0.262,
@@ -1181,6 +1280,10 @@
             "6": 10147,
             "7": 10093
           },
+          "offeredByShard": null,
+          "skippedByShard": null,
+          "failedByShard": null,
+          "servedByShard": null,
           "cpuSPerSByShard": {
             "0": 0.75,
             "1": 0.404,
@@ -1361,7 +1464,70 @@
         "usd": 0.947
       },
       "budgetStop": null,
-      "failure": null
+      "failure": null,
+      "calibration": {},
+      "calFactor": {},
+      "colos": {},
+      "invocationStatus": {
+        "all": {
+          "unknown|unknown": {
+            "requests": 263079,
+            "errors": 48560
+          }
+        },
+        "steps": {
+          "gs": {
+            "unknown|unknown": {
+              "requests": 10208,
+              "errors": 10200
+            }
+          },
+          "r": {
+            "unknown|unknown": {
+              "requests": 10227,
+              "errors": 10199
+            }
+          },
+          "si": {
+            "unknown|unknown": {
+              "requests": 6610,
+              "errors": 7
+            }
+          },
+          "su": {
+            "unknown|unknown": {
+              "requests": 1267,
+              "errors": 680
+            }
+          },
+          "lk": {
+            "unknown|unknown": {
+              "requests": 25508,
+              "errors": 0
+            }
+          },
+          "se": {
+            "unknown|unknown": {
+              "requests": 25454,
+              "errors": 0
+            }
+          },
+          "gsW": {
+            "unknown|unknown": {
+              "requests": 628,
+              "errors": 4
+            }
+          },
+          "rW": {
+            "unknown|unknown": {
+              "requests": 821,
+              "errors": 3
+            }
+          }
+        }
+      },
+      "placements": null,
+      "rampMs": 55000
     }
   },
   "verdict": {
@@ -1388,6 +1554,263 @@
       "gsW": 1.5,
       "rW": 1.2
     },
-    "mixSum": 1095.6
-  }
+    "perOpScalingBasis": "at 1/N the per-shard rate",
+    "mixSum": 1095.6,
+    "kneeCpuSPerS": 0.693,
+    "shards": [
+      {
+        "shard": 0,
+        "offered": null,
+        "ok": 10187,
+        "served": null,
+        "skipped": null,
+        "failed": null,
+        "cpuSPerS": 0.75,
+        "kneeCpuSPerS": 0.693,
+        "cpuOverKnee": 1.082,
+        "calibrationFactor": null,
+        "colo": null
+      },
+      {
+        "shard": 1,
+        "offered": null,
+        "ok": 10065,
+        "served": null,
+        "skipped": null,
+        "failed": null,
+        "cpuSPerS": 0.404,
+        "kneeCpuSPerS": 0.693,
+        "cpuOverKnee": 0.583,
+        "calibrationFactor": null,
+        "colo": null
+      },
+      {
+        "shard": 2,
+        "offered": null,
+        "ok": 9921,
+        "served": null,
+        "skipped": null,
+        "failed": null,
+        "cpuSPerS": 0.358,
+        "kneeCpuSPerS": 0.693,
+        "cpuOverKnee": 0.517,
+        "calibrationFactor": null,
+        "colo": null
+      },
+      {
+        "shard": 3,
+        "offered": null,
+        "ok": 10089,
+        "served": null,
+        "skipped": null,
+        "failed": null,
+        "cpuSPerS": 0.352,
+        "kneeCpuSPerS": 0.693,
+        "cpuOverKnee": 0.508,
+        "calibrationFactor": null,
+        "colo": null
+      },
+      {
+        "shard": 4,
+        "offered": null,
+        "ok": 9790,
+        "served": null,
+        "skipped": null,
+        "failed": null,
+        "cpuSPerS": 0.357,
+        "kneeCpuSPerS": 0.693,
+        "cpuOverKnee": 0.515,
+        "calibrationFactor": null,
+        "colo": null
+      },
+      {
+        "shard": 5,
+        "offered": null,
+        "ok": 9832,
+        "served": null,
+        "skipped": null,
+        "failed": null,
+        "cpuSPerS": 0.346,
+        "kneeCpuSPerS": 0.693,
+        "cpuOverKnee": 0.499,
+        "calibrationFactor": null,
+        "colo": null
+      },
+      {
+        "shard": 6,
+        "offered": null,
+        "ok": 10147,
+        "served": null,
+        "skipped": null,
+        "failed": null,
+        "cpuSPerS": 0.388,
+        "kneeCpuSPerS": 0.693,
+        "cpuOverKnee": 0.56,
+        "calibrationFactor": null,
+        "colo": null
+      },
+      {
+        "shard": 7,
+        "offered": null,
+        "ok": 10093,
+        "served": null,
+        "skipped": null,
+        "failed": null,
+        "cpuSPerS": 0.759,
+        "kneeCpuSPerS": 0.693,
+        "cpuOverKnee": 1.095,
+        "calibrationFactor": null,
+        "colo": null
+      }
+    ],
+    "saturatedShards": [
+      0,
+      7
+    ],
+    "slowShards": null
+  },
+  "matchedRate": [
+    {
+      "u": 0.8,
+      "shards": [
+        {
+          "shard": 0,
+          "okPerSec": 110.164,
+          "cpuMsPerOp": 4.212,
+          "n1CpuMsPerOp": 1.817,
+          "ratio": 2.318,
+          "extrapolated": false
+        },
+        {
+          "shard": 1,
+          "okPerSec": 109.2,
+          "cpuMsPerOp": 2.399,
+          "n1CpuMsPerOp": 1.817,
+          "ratio": 1.32,
+          "extrapolated": true
+        },
+        {
+          "shard": 2,
+          "okPerSec": 108.945,
+          "cpuMsPerOp": 2.001,
+          "n1CpuMsPerOp": 1.817,
+          "ratio": 1.101,
+          "extrapolated": true
+        },
+        {
+          "shard": 3,
+          "okPerSec": 110.509,
+          "cpuMsPerOp": 2.09,
+          "n1CpuMsPerOp": 1.817,
+          "ratio": 1.151,
+          "extrapolated": false
+        },
+        {
+          "shard": 4,
+          "okPerSec": 108.291,
+          "cpuMsPerOp": 2.244,
+          "n1CpuMsPerOp": 1.817,
+          "ratio": 1.235,
+          "extrapolated": true
+        },
+        {
+          "shard": 5,
+          "okPerSec": 108.091,
+          "cpuMsPerOp": 2.165,
+          "n1CpuMsPerOp": 1.817,
+          "ratio": 1.191,
+          "extrapolated": true
+        },
+        {
+          "shard": 6,
+          "okPerSec": 112.982,
+          "cpuMsPerOp": 2.177,
+          "n1CpuMsPerOp": 1.815,
+          "ratio": 1.2,
+          "extrapolated": false
+        },
+        {
+          "shard": 7,
+          "okPerSec": 107.945,
+          "cpuMsPerOp": 5.123,
+          "n1CpuMsPerOp": 1.817,
+          "ratio": 2.819,
+          "extrapolated": true
+        }
+      ],
+      "medianRatio": 1.218,
+      "medianRatioOrdinary": 1.218
+    },
+    {
+      "u": 2.35,
+      "shards": [
+        {
+          "shard": 0,
+          "okPerSec": 185.218,
+          "cpuMsPerOp": 4.049,
+          "n1CpuMsPerOp": 1.756,
+          "ratio": 2.305,
+          "extrapolated": false
+        },
+        {
+          "shard": 1,
+          "okPerSec": 183,
+          "cpuMsPerOp": 2.208,
+          "n1CpuMsPerOp": 1.758,
+          "ratio": 1.256,
+          "extrapolated": false
+        },
+        {
+          "shard": 2,
+          "okPerSec": 180.382,
+          "cpuMsPerOp": 1.985,
+          "n1CpuMsPerOp": 1.76,
+          "ratio": 1.127,
+          "extrapolated": false
+        },
+        {
+          "shard": 3,
+          "okPerSec": 183.436,
+          "cpuMsPerOp": 1.919,
+          "n1CpuMsPerOp": 1.758,
+          "ratio": 1.092,
+          "extrapolated": false
+        },
+        {
+          "shard": 4,
+          "okPerSec": 178,
+          "cpuMsPerOp": 2.006,
+          "n1CpuMsPerOp": 1.762,
+          "ratio": 1.138,
+          "extrapolated": false
+        },
+        {
+          "shard": 5,
+          "okPerSec": 178.764,
+          "cpuMsPerOp": 1.936,
+          "n1CpuMsPerOp": 1.762,
+          "ratio": 1.099,
+          "extrapolated": false
+        },
+        {
+          "shard": 6,
+          "okPerSec": 184.491,
+          "cpuMsPerOp": 2.103,
+          "n1CpuMsPerOp": 1.757,
+          "ratio": 1.197,
+          "extrapolated": false
+        },
+        {
+          "shard": 7,
+          "okPerSec": 183.509,
+          "cpuMsPerOp": 4.136,
+          "n1CpuMsPerOp": 1.758,
+          "ratio": 2.353,
+          "extrapolated": false
+        }
+      ],
+      "medianRatio": 1.168,
+      "medianRatioOrdinary": 1.168
+    }
+  ]
 }

@@ -1,14 +1,14 @@
 {
   "build": {
-    "sha256": "ae54845c435eff5874dcc0c67a0137c5d9a90d7e4a4435f6d077a237cdd69dd8",
-    "bytes": 2071337,
+    "sha256": "e35f78b1e229b689119504b7b9c02b51f8b25e6d14b5e56f575747dcf2887c3b",
+    "bytes": 2073466,
     "modules": 52,
     "mechanism": "ember.shards"
   },
   "run": {
     "n": 8,
     "mode": "dry (Miniflare)",
-    "startedAt": "2026-12-14T00:11:43.148Z",
+    "startedAt": "2026-12-14T05:17:15.088Z",
     "mechanism": "ember.shards",
     "plan": {
       "users": 500,
@@ -38,7 +38,9 @@
       "hardRows": 60000,
       "marginRows": 2000,
       "hardUsd": 1,
-      "idleMs": 2000
+      "idleMs": 2000,
+      "calUnits": 20,
+      "calCalls": 5
     },
     "mix": {
       "gs": 464,
@@ -102,25 +104,285 @@
     "errorRate": 0,
     "skipRate": 0,
     "lagRate": 0,
-    "opsPerSec": 4.2,
+    "opsPerSec": 4.3,
     "seeds": [
-      1798807793
+      524351522
     ],
     "p50": 13.5,
-    "p95": 20.5,
-    "p99": 20.5,
+    "p95": 23.5,
+    "p99": 23.5,
     "errors": {},
     "okByMinute": {
-      "2026-12-14T00:11": 16
+      "2026-12-14T05:17": 16
     },
     "okByShard": {
-      "3": 16
+      "5": 16
     },
+    "offeredByShard": {
+      "5": 16
+    },
+    "skippedByShard": {
+      "5": 0
+    },
+    "failedByShard": {
+      "5": 0
+    },
+    "lateByShard": {
+      "5": 0
+    },
+    "byShard": {
+      "5": {
+        "offered": 16,
+        "ok": 16,
+        "failed": 0,
+        "skipped": 0,
+        "late": 0,
+        "served": 1,
+        "p50": 13.5,
+        "p95": 23.5,
+        "p99": 23.5
+      }
+    },
+    "partitioned": true,
     "agentColos": [
       null
     ],
-    "startedAt": "2026-12-14T00:11:50.069Z",
-    "endedAt": "2026-12-14T00:11:53.834Z"
+    "startedAt": "2026-12-14T05:17:22.032Z",
+    "endedAt": "2026-12-14T05:17:25.789Z"
+  },
+  "calibration": {
+    "cal-smoke": {
+      "startedAt": "2026-12-14T05:17:31.592Z",
+      "endedAt": "2026-12-14T05:17:32.285Z",
+      "unitsPerCall": 20,
+      "calls": 5,
+      "unit": {
+        "jsSteps": 500000,
+        "sqlRows": 1000
+      },
+      "shards": [
+        {
+          "shard": 0,
+          "units": 100,
+          "callMs": [
+            23,
+            19,
+            18,
+            17,
+            16
+          ],
+          "wallMsPerUnit": 0.875,
+          "colo": null
+        },
+        {
+          "shard": 1,
+          "units": 100,
+          "callMs": [
+            18,
+            17,
+            17,
+            17,
+            17
+          ],
+          "wallMsPerUnit": 0.85,
+          "colo": null
+        },
+        {
+          "shard": 2,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            16
+          ],
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 3,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            16,
+            17,
+            17
+          ],
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 4,
+          "units": 100,
+          "callMs": [
+            16,
+            17,
+            17,
+            17,
+            17
+          ],
+          "wallMsPerUnit": 0.85,
+          "colo": null
+        },
+        {
+          "shard": 5,
+          "units": 100,
+          "callMs": [
+            16,
+            17,
+            17,
+            17,
+            17
+          ],
+          "wallMsPerUnit": 0.85,
+          "colo": null
+        },
+        {
+          "shard": 6,
+          "units": 100,
+          "callMs": [
+            17,
+            16,
+            17,
+            17,
+            17
+          ],
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 7,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            17
+          ],
+          "wallMsPerUnit": 0.85,
+          "colo": null
+        }
+      ]
+    },
+    "cal-ramp": {
+      "startedAt": "2026-12-14T05:20:15.688Z",
+      "endedAt": "2026-12-14T05:20:16.389Z",
+      "unitsPerCall": 20,
+      "calls": 5,
+      "unit": {
+        "jsSteps": 500000,
+        "sqlRows": 1000
+      },
+      "shards": [
+        {
+          "shard": 0,
+          "units": 100,
+          "callMs": [
+            31,
+            21,
+            19,
+            18,
+            16
+          ],
+          "wallMsPerUnit": 0.925,
+          "colo": null
+        },
+        {
+          "shard": 1,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            16,
+            17,
+            17
+          ],
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 2,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            16
+          ],
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 3,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            17
+          ],
+          "wallMsPerUnit": 0.85,
+          "colo": null
+        },
+        {
+          "shard": 4,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            18,
+            17,
+            17
+          ],
+          "wallMsPerUnit": 0.8625,
+          "colo": null
+        },
+        {
+          "shard": 5,
+          "units": 100,
+          "callMs": [
+            17,
+            16,
+            17,
+            17,
+            17
+          ],
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 6,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            16,
+            17
+          ],
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        },
+        {
+          "shard": 7,
+          "units": 100,
+          "callMs": [
+            17,
+            17,
+            17,
+            17,
+            16
+          ],
+          "wallMsPerUnit": 0.8375,
+          "colo": null
+        }
+      ]
+    }
   },
   "budget": [
     {
@@ -129,48 +391,53 @@
       "hardRows": 60000
     },
     {
+      "at": "seeding at 500",
+      "knownRows": 8008,
+      "hardRows": 60000
+    },
+    {
       "at": "s-gs",
-      "knownRows": 8336,
+      "knownRows": 8619,
       "hardRows": 60000
     },
     {
       "at": "s-r",
-      "knownRows": 8344,
+      "knownRows": 8683,
       "hardRows": 60000
     },
     {
       "at": "s-si",
-      "knownRows": 8508,
+      "knownRows": 8903,
       "hardRows": 60000
     },
     {
       "at": "s-su",
-      "knownRows": 8672,
+      "knownRows": 9123,
       "hardRows": 60000
     },
     {
       "at": "s-lk",
-      "knownRows": 8680,
+      "knownRows": 9187,
       "hardRows": 60000
     },
     {
       "at": "s-se",
-      "knownRows": 8688,
+      "knownRows": 9251,
       "hardRows": 60000
     },
     {
       "at": "s-gsW",
-      "knownRows": 8696,
+      "knownRows": 9315,
       "hardRows": 60000
     },
     {
       "at": "s-rW",
-      "knownRows": 8704,
+      "knownRows": 9379,
       "hardRows": 60000
     },
     {
       "at": "timing",
-      "knownRows": 9664,
+      "knownRows": 10339,
       "hardRows": 60000
     }
   ],
@@ -182,28 +449,28 @@
       "imported": 500,
       "skippedRows": 0,
       "perShard": {
-        "0": 59,
-        "1": 67,
-        "2": 66,
-        "3": 56,
-        "4": 63,
-        "5": 65,
-        "6": 57,
-        "7": 67
+        "0": 48,
+        "1": 68,
+        "2": 71,
+        "3": 71,
+        "4": 79,
+        "5": 43,
+        "6": 54,
+        "7": 66
       },
       "wallMs": 101,
       "slowestBatchMs": 48,
       "rowsWritten": 8000,
       "rowsPerUser": 16,
       "rowsPerShard": [
-        944,
-        1072,
-        1056,
-        896,
-        1008,
-        1040,
-        912,
-        1072
+        768,
+        1088,
+        1136,
+        1136,
+        1264,
+        688,
+        864,
+        1056
       ],
       "requests": {
         "importAuthTables": 16
@@ -216,27 +483,27 @@
       "imported": 20,
       "skippedRows": 0,
       "perShard": {
-        "0": 2,
-        "1": 5,
-        "2": 2,
-        "3": 3,
-        "5": 4,
+        "0": 3,
+        "2": 3,
+        "3": 2,
+        "4": 3,
+        "5": 2,
         "6": 2,
-        "7": 2
+        "7": 5
       },
-      "wallMs": 23,
-      "slowestBatchMs": 19,
+      "wallMs": 24,
+      "slowestBatchMs": 20,
       "rowsWritten": 547,
       "rowsPerUser": 27.35,
       "rowsPerShard": [
-        73,
-        118,
-        61,
         63,
-        25,
-        97,
+        19,
+        76,
+        61,
+        76,
         55,
-        55
+        73,
+        124
       ],
       "requests": {
         "importAuthTables": 7,
@@ -256,47 +523,25 @@
   "seedDigest": {
     "users": 500,
     "perHome": {
-      "0": 59,
-      "1": 67,
-      "2": 66,
-      "3": 56,
-      "4": 63,
-      "5": 65,
-      "6": 57,
-      "7": 67
+      "0": 48,
+      "1": 68,
+      "2": 71,
+      "3": 71,
+      "4": 79,
+      "5": 43,
+      "6": 54,
+      "7": 66
     },
-    "sha256": "8ac963ac53b382d685a57dd5b64ed9611d61c4328f182e3f38fd434747e1f3b8"
+    "sha256": "83863b89e6ef6f8cffb11a40be6f5e5e597b74d604066f1a2d9a86f17ab99687"
   },
   "seedChecks": [
     {
-      "at": "2026-12-14T00:12:02.186Z",
+      "at": "2026-12-14T05:17:34.861Z",
       "users": 10,
       "shardsCovered": 8,
       "rows": [
         {
-          "home": 3,
-          "signIn": 200,
-          "newSessionOnHome": true,
-          "getSession": 200,
-          "sameUser": true,
-          "grant": true,
-          "token": 200,
-          "jwtParts": 3,
-          "lookupOnHome": true
-        },
-        {
-          "home": 7,
-          "signIn": 200,
-          "newSessionOnHome": true,
-          "getSession": 200,
-          "sameUser": true,
-          "grant": true,
-          "token": 200,
-          "jwtParts": 3,
-          "lookupOnHome": true
-        },
-        {
-          "home": 6,
+          "home": 1,
           "signIn": 200,
           "newSessionOnHome": true,
           "getSession": 200,
@@ -318,7 +563,7 @@
           "lookupOnHome": true
         },
         {
-          "home": 0,
+          "home": 6,
           "signIn": 200,
           "newSessionOnHome": true,
           "getSession": 200,
@@ -329,7 +574,7 @@
           "lookupOnHome": true
         },
         {
-          "home": 2,
+          "home": 3,
           "signIn": 200,
           "newSessionOnHome": true,
           "getSession": 200,
@@ -340,7 +585,18 @@
           "lookupOnHome": true
         },
         {
-          "home": 1,
+          "home": 4,
+          "signIn": 200,
+          "newSessionOnHome": true,
+          "getSession": 200,
+          "sameUser": true,
+          "grant": true,
+          "token": 200,
+          "jwtParts": 3,
+          "lookupOnHome": true
+        },
+        {
+          "home": 7,
           "signIn": 200,
           "newSessionOnHome": true,
           "getSession": 200,
@@ -362,7 +618,18 @@
           "lookupOnHome": true
         },
         {
-          "home": 7,
+          "home": 2,
+          "signIn": 200,
+          "newSessionOnHome": true,
+          "getSession": 200,
+          "sameUser": true,
+          "grant": true,
+          "token": 200,
+          "jwtParts": 3,
+          "lookupOnHome": true
+        },
+        {
+          "home": 0,
           "signIn": 200,
           "newSessionOnHome": true,
           "getSession": 200,
@@ -387,7 +654,7 @@
     }
   ],
   "idle": {
-    "start": "2026-12-14T00:12:03.686Z",
+    "start": "2026-12-14T05:17:36.361Z",
     "ms": 2000
   },
   "steps": {
@@ -395,57 +662,195 @@
       "label": "s-gs:gs",
       "op": "gs",
       "rate": 4,
-      "agents": 1,
-      "offered": 24,
-      "ok": 24,
+      "agents": 8,
+      "offered": 29,
+      "ok": 29,
       "failed": 0,
       "skipped": 0,
       "lagged": 0,
       "late": 0,
       "maxLagMs": 4,
-      "grants": 24,
+      "grants": 29,
       "renewals": 0,
       "errorRate": 0,
       "skipRate": 0,
       "lagRate": 0,
-      "opsPerSec": 4.2,
+      "opsPerSec": 5,
       "seeds": [
-        882814459
+        2643487128,
+        3024982199,
+        2681396786,
+        3426154073,
+        43750591,
+        2684860313,
+        2277644761,
+        2580275700
       ],
-      "p50": 8.5,
-      "p95": 12.5,
-      "p99": 15.5,
+      "p50": 5.5,
+      "p95": 15.5,
+      "p99": 17.5,
       "errors": {},
       "okByMinute": {
-        "2026-12-14T00:12": 24
+        "2026-12-14T05:17": 29
       },
       "okByShard": {
-        "0": 5,
+        "0": 3,
         "1": 4,
-        "2": 3,
-        "3": 3,
-        "4": 3,
-        "5": 2,
-        "6": 1,
-        "7": 3
+        "2": 4,
+        "3": 4,
+        "4": 4,
+        "5": 3,
+        "6": 3,
+        "7": 4
       },
+      "offeredByShard": {
+        "0": 3,
+        "1": 4,
+        "2": 4,
+        "3": 4,
+        "4": 4,
+        "5": 3,
+        "6": 3,
+        "7": 4
+      },
+      "skippedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "failedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "lateByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "byShard": {
+        "0": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 9.5,
+          "p95": 15.5,
+          "p99": 15.5
+        },
+        "1": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 3.5,
+          "p95": 5.5,
+          "p99": 5.5
+        },
+        "2": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 5.5,
+          "p95": 15.5,
+          "p99": 15.5
+        },
+        "3": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 3.5,
+          "p95": 15.5,
+          "p99": 15.5
+        },
+        "4": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 6.5,
+          "p95": 17.5,
+          "p99": 17.5
+        },
+        "5": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 5.5,
+          "p95": 15.5,
+          "p99": 15.5
+        },
+        "6": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 4.5,
+          "p95": 15.5,
+          "p99": 15.5
+        },
+        "7": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 3.5,
+          "p95": 15.5,
+          "p99": 15.5
+        }
+      },
+      "partitioned": true,
       "agentColos": [
         null
       ],
-      "startedAt": "2026-12-14T00:12:07.189Z",
-      "endedAt": "2026-12-14T00:12:12.950Z",
+      "startedAt": "2026-12-14T05:17:39.863Z",
+      "endedAt": "2026-12-14T05:17:45.683Z",
       "probe": {
         "rowsWritten": 0,
         "requests": {
-          "handle": 24
+          "handle": 29
         },
-        "requestsTotal": 24,
+        "requestsTotal": 29,
         "perShard": [
           {
             "shard": 0,
             "rowsWritten": 0,
             "calls": {
-              "handle": 5
+              "handle": 3
             }
           },
           {
@@ -459,42 +864,42 @@
             "shard": 2,
             "rowsWritten": 0,
             "calls": {
-              "handle": 3
+              "handle": 4
             }
           },
           {
             "shard": 3,
             "rowsWritten": 0,
             "calls": {
-              "handle": 3
+              "handle": 4
             }
           },
           {
             "shard": 4,
             "rowsWritten": 0,
             "calls": {
-              "handle": 3
+              "handle": 4
             }
           },
           {
             "shard": 5,
             "rowsWritten": 0,
             "calls": {
-              "handle": 2
+              "handle": 3
             }
           },
           {
             "shard": 6,
             "rowsWritten": 0,
             "calls": {
-              "handle": 1
+              "handle": 3
             }
           },
           {
             "shard": 7,
             "rowsWritten": 0,
             "calls": {
-              "handle": 3
+              "handle": 4
             }
           }
         ],
@@ -508,93 +913,233 @@
       "label": "s-r:r",
       "op": "r",
       "rate": 4,
-      "agents": 1,
-      "offered": 24,
-      "ok": 24,
+      "agents": 8,
+      "offered": 29,
+      "ok": 29,
       "failed": 0,
       "skipped": 0,
       "lagged": 0,
       "late": 0,
-      "maxLagMs": 4,
-      "grants": 24,
+      "maxLagMs": 4.181884765625,
+      "grants": 29,
       "renewals": 0,
       "errorRate": 0,
       "skipRate": 0,
       "lagRate": 0,
-      "opsPerSec": 4.2,
+      "opsPerSec": 5,
       "seeds": [
-        3406198325
+        2152103487,
+        1912360790,
+        3081486121,
+        3227201715,
+        2356313149,
+        1466480752,
+        2966205696,
+        70423863
       ],
-      "p50": 12.5,
-      "p95": 14.5,
-      "p99": 16.5,
+      "p50": 16.5,
+      "p95": 25.5,
+      "p99": 25.5,
       "errors": {},
       "okByMinute": {
-        "2026-12-14T00:12": 24
+        "2026-12-14T05:17": 29
       },
       "okByShard": {
-        "0": 5,
-        "1": 2,
-        "2": 3,
-        "3": 3,
-        "4": 3,
+        "0": 3,
+        "1": 4,
+        "2": 4,
+        "3": 4,
+        "4": 4,
         "5": 3,
         "6": 3,
-        "7": 2
+        "7": 4
       },
+      "offeredByShard": {
+        "0": 3,
+        "1": 4,
+        "2": 4,
+        "3": 4,
+        "4": 4,
+        "5": 3,
+        "6": 3,
+        "7": 4
+      },
+      "skippedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "failedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "lateByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "byShard": {
+        "0": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 15.5,
+          "p95": 19.5,
+          "p99": 19.5
+        },
+        "1": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 9.5,
+          "p95": 25.5,
+          "p99": 25.5
+        },
+        "2": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 17.5,
+          "p95": 25.5,
+          "p99": 25.5
+        },
+        "3": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 17.5,
+          "p95": 21.5,
+          "p99": 21.5
+        },
+        "4": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 8.5,
+          "p95": 21.5,
+          "p99": 21.5
+        },
+        "5": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 16.5,
+          "p95": 19.5,
+          "p99": 19.5
+        },
+        "6": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 17.5,
+          "p95": 19.5,
+          "p99": 19.5
+        },
+        "7": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 5.5,
+          "p95": 25.5,
+          "p99": 25.5
+        }
+      },
+      "partitioned": true,
       "agentColos": [
         null
       ],
-      "startedAt": "2026-12-14T00:12:20.218Z",
-      "endedAt": "2026-12-14T00:12:25.982Z",
+      "startedAt": "2026-12-14T05:17:52.881Z",
+      "endedAt": "2026-12-14T05:17:58.702Z",
       "probe": {
         "rowsWritten": 0,
         "requests": {
-          "handle": 24
+          "handle": 28,
+          "invalidations": 1
         },
-        "requestsTotal": 24,
+        "requestsTotal": 29,
         "perShard": [
           {
             "shard": 0,
             "rowsWritten": 0,
             "calls": {
-              "handle": 5
+              "handle": 3
             }
           },
           {
             "shard": 1,
             "rowsWritten": 0,
             "calls": {
-              "handle": 2
+              "alarm": 1,
+              "handle": 4
             }
           },
           {
             "shard": 2,
             "rowsWritten": 0,
             "calls": {
-              "handle": 3
+              "handle": 4
             }
           },
           {
             "shard": 3,
             "rowsWritten": 0,
             "calls": {
-              "handle": 3
+              "handle": 4
             }
           },
           {
             "shard": 4,
             "rowsWritten": 0,
             "calls": {
-              "alarm": 1,
-              "handle": 3
+              "handle": 4
             }
           },
           {
             "shard": 5,
             "rowsWritten": 0,
             "calls": {
-              "handle": 3
+              "handle": 2,
+              "invalidations": 1
             }
           },
           {
@@ -608,7 +1153,7 @@
             "shard": 7,
             "rowsWritten": 0,
             "calls": {
-              "handle": 2
+              "handle": 4
             }
           }
         ],
@@ -622,9 +1167,9 @@
       "label": "s-si:si",
       "op": "si",
       "rate": 2,
-      "agents": 1,
-      "offered": 12,
-      "ok": 12,
+      "agents": 8,
+      "offered": 16,
+      "ok": 16,
       "failed": 0,
       "skipped": 0,
       "lagged": 0,
@@ -635,114 +1180,287 @@
       "errorRate": 0,
       "skipRate": 0,
       "lagRate": 0,
-      "opsPerSec": 2.2,
+      "opsPerSec": 2.7,
       "seeds": [
-        3805516372
+        645184798,
+        2639893515,
+        2642600517,
+        3653982698,
+        3141771763,
+        2897059173,
+        853747168,
+        1762427748
       ],
-      "p50": 61.5,
-      "p95": 66.5,
-      "p99": 66.5,
+      "p50": 86.5,
+      "p95": 302.5,
+      "p99": 302.5,
       "errors": {},
       "okByMinute": {
-        "2026-12-14T00:12": 12
+        "2026-12-14T05:18": 16
       },
       "okByShard": {
-        "0": 1,
-        "1": 1,
-        "2": 1,
+        "0": 2,
+        "1": 2,
+        "2": 2,
         "3": 2,
-        "4": 4,
+        "4": 2,
         "5": 2,
-        "7": 1
+        "6": 2,
+        "7": 2
       },
+      "offeredByShard": {
+        "0": 2,
+        "1": 2,
+        "2": 2,
+        "3": 2,
+        "4": 2,
+        "5": 2,
+        "6": 2,
+        "7": 2
+      },
+      "skippedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "failedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "lateByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "byShard": {
+        "0": {
+          "offered": 2,
+          "ok": 2,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 40.5,
+          "p95": 301.5,
+          "p99": 301.5
+        },
+        "1": {
+          "offered": 2,
+          "ok": 2,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 37.5,
+          "p95": 301.5,
+          "p99": 301.5
+        },
+        "2": {
+          "offered": 2,
+          "ok": 2,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 50.5,
+          "p95": 301.5,
+          "p99": 301.5
+        },
+        "3": {
+          "offered": 2,
+          "ok": 2,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 86.5,
+          "p95": 301.5,
+          "p99": 301.5
+        },
+        "4": {
+          "offered": 2,
+          "ok": 2,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 63.5,
+          "p95": 300.5,
+          "p99": 300.5
+        },
+        "5": {
+          "offered": 2,
+          "ok": 2,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 37.5,
+          "p95": 107.5,
+          "p99": 107.5
+        },
+        "6": {
+          "offered": 2,
+          "ok": 2,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 39.5,
+          "p95": 107.5,
+          "p99": 107.5
+        },
+        "7": {
+          "offered": 2,
+          "ok": 2,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 37.5,
+          "p95": 302.5,
+          "p99": 302.5
+        }
+      },
+      "partitioned": true,
+      "ipRanges": [
+        [
+          94277,
+          2
+        ],
+        [
+          106295,
+          2
+        ],
+        [
+          118313,
+          2
+        ],
+        [
+          130331,
+          2
+        ],
+        [
+          11277,
+          2
+        ],
+        [
+          23295,
+          2
+        ],
+        [
+          35313,
+          2
+        ],
+        [
+          47331,
+          2
+        ]
+      ],
       "agentColos": [
         null
       ],
-      "startedAt": "2026-12-14T00:12:33.234Z",
-      "endedAt": "2026-12-14T00:12:38.803Z",
+      "startedAt": "2026-12-14T05:18:05.903Z",
+      "endedAt": "2026-12-14T05:18:11.756Z",
       "probe": {
-        "rowsWritten": 108,
+        "rowsWritten": 144,
         "requests": {
-          "handle": 12,
-          "consume": 11,
-          "credentialHash": 24
+          "handle": 16,
+          "consume": 14,
+          "credentialHash": 32
         },
-        "requestsTotal": 47,
+        "requestsTotal": 62,
         "perShard": [
           {
             "shard": 0,
-            "rowsWritten": 9,
+            "rowsWritten": 22,
             "calls": {
-              "handle": 1,
-              "credentialHash": 3,
-              "consume": 1
+              "handle": 2,
+              "consume": 3,
+              "credentialHash": 6
             }
           },
           {
             "shard": 1,
-            "rowsWritten": 13,
+            "rowsWritten": 14,
             "calls": {
-              "consume": 2,
               "credentialHash": 2,
-              "handle": 1
+              "handle": 2,
+              "consume": 1
             }
           },
           {
             "shard": 2,
-            "rowsWritten": 21,
+            "rowsWritten": 26,
             "calls": {
               "consume": 4,
-              "credentialHash": 1,
-              "handle": 1
+              "credentialHash": 3,
+              "handle": 2
             }
           },
           {
             "shard": 3,
             "rowsWritten": 14,
             "calls": {
-              "handle": 2,
+              "consume": 1,
               "credentialHash": 3,
-              "consume": 1
+              "handle": 2
             }
           },
           {
             "shard": 4,
-            "rowsWritten": 24,
+            "rowsWritten": 26,
             "calls": {
-              "credentialHash": 5,
-              "handle": 4
+              "credentialHash": 4,
+              "consume": 3,
+              "handle": 2
             }
           },
           {
             "shard": 5,
-            "rowsWritten": 14,
+            "rowsWritten": 18,
             "calls": {
-              "credentialHash": 6,
               "handle": 2,
-              "consume": 1
+              "credentialHash": 6,
+              "consume": 2
             }
           },
           {
             "shard": 6,
-            "rowsWritten": 4,
+            "rowsWritten": 14,
             "calls": {
-              "credentialHash": 1,
-              "consume": 1
+              "credentialHash": 3,
+              "handle": 2
             }
           },
           {
             "shard": 7,
-            "rowsWritten": 9,
+            "rowsWritten": 10,
             "calls": {
-              "credentialHash": 3,
-              "handle": 1,
-              "consume": 1
+              "credentialHash": 5,
+              "handle": 2
             }
           }
         ],
         "perOk": {
           "rows": 9,
-          "requests": 3.917
+          "requests": 3.875
         }
       }
     },
@@ -750,90 +1468,269 @@
       "label": "s-su:su",
       "op": "su",
       "rate": 1,
-      "agents": 1,
-      "offered": 6,
-      "ok": 6,
+      "agents": 8,
+      "offered": 8,
+      "ok": 8,
       "failed": 0,
       "skipped": 0,
       "lagged": 0,
       "late": 0,
-      "maxLagMs": 4,
+      "maxLagMs": 7,
       "grants": 0,
       "renewals": 0,
       "errorRate": 0,
       "skipRate": 0,
       "lagRate": 0,
-      "opsPerSec": 1.2,
+      "opsPerSec": 25.8,
       "seeds": [
-        2683634793
+        2881272963,
+        821145176,
+        286069701,
+        3427739106,
+        3705543828,
+        1180456546,
+        1533384030,
+        3139055167
       ],
-      "p50": 63.5,
-      "p95": 68.5,
-      "p99": 68.5,
+      "p50": 303.5,
+      "p95": 304.5,
+      "p99": 304.5,
       "errors": {},
       "okByMinute": {
-        "2026-12-14T00:12": 6
+        "2026-12-14T05:18": 8
       },
       "okByShard": {
         "0": 1,
-        "1": 2,
+        "1": 1,
+        "2": 1,
+        "3": 1,
         "4": 1,
+        "5": 1,
         "6": 1,
         "7": 1
       },
+      "offeredByShard": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 1,
+        "5": 1,
+        "6": 1,
+        "7": 1
+      },
+      "skippedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "failedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "lateByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "byShard": {
+        "0": {
+          "offered": 1,
+          "ok": 1,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 69.5,
+          "p95": 69.5,
+          "p99": 69.5
+        },
+        "1": {
+          "offered": 1,
+          "ok": 1,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 304.5,
+          "p95": 304.5,
+          "p99": 304.5
+        },
+        "2": {
+          "offered": 1,
+          "ok": 1,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 304.5,
+          "p95": 304.5,
+          "p99": 304.5
+        },
+        "3": {
+          "offered": 1,
+          "ok": 1,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 303.5,
+          "p95": 303.5,
+          "p99": 303.5
+        },
+        "4": {
+          "offered": 1,
+          "ok": 1,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 303.5,
+          "p95": 303.5,
+          "p99": 303.5
+        },
+        "5": {
+          "offered": 1,
+          "ok": 1,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 303.5,
+          "p95": 303.5,
+          "p99": 303.5
+        },
+        "6": {
+          "offered": 1,
+          "ok": 1,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 303.5,
+          "p95": 303.5,
+          "p99": 303.5
+        },
+        "7": {
+          "offered": 1,
+          "ok": 1,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 303.5,
+          "p95": 303.5,
+          "p99": 303.5
+        }
+      },
+      "partitioned": true,
+      "ipRanges": [
+        [
+          127069,
+          1
+        ],
+        [
+          8015,
+          1
+        ],
+        [
+          20033,
+          1
+        ],
+        [
+          32051,
+          1
+        ],
+        [
+          44069,
+          1
+        ],
+        [
+          56087,
+          1
+        ],
+        [
+          68105,
+          1
+        ],
+        [
+          80123,
+          1
+        ]
+      ],
       "agentColos": [
         null
       ],
-      "startedAt": "2026-12-14T00:12:46.250Z",
-      "endedAt": "2026-12-14T00:12:51.314Z",
+      "startedAt": "2026-12-14T05:18:18.915Z",
+      "endedAt": "2026-12-14T05:18:19.225Z",
       "probe": {
-        "rowsWritten": 120,
+        "rowsWritten": 160,
         "requests": {
-          "handle": 6,
-          "consume": 6
+          "handle": 8,
+          "consume": 8
         },
-        "requestsTotal": 12,
+        "requestsTotal": 16,
         "perShard": [
           {
             "shard": 0,
-            "rowsWritten": 24,
+            "rowsWritten": 20,
             "calls": {
               "handle": 1,
-              "consume": 2
-            }
-          },
-          {
-            "shard": 1,
-            "rowsWritten": 32,
-            "calls": {
-              "handle": 2
-            }
-          },
-          {
-            "shard": 2,
-            "rowsWritten": 8,
-            "calls": {
-              "consume": 2
-            }
-          },
-          {
-            "shard": 3,
-            "rowsWritten": 4,
-            "calls": {
               "consume": 1
             }
           },
           {
-            "shard": 4,
+            "shard": 1,
+            "rowsWritten": 20,
+            "calls": {
+              "handle": 1,
+              "consume": 1
+            }
+          },
+          {
+            "shard": 2,
+            "rowsWritten": 20,
+            "calls": {
+              "consume": 1,
+              "handle": 1
+            }
+          },
+          {
+            "shard": 3,
             "rowsWritten": 16,
             "calls": {
               "handle": 1
             }
           },
           {
-            "shard": 5,
-            "rowsWritten": 4,
+            "shard": 4,
+            "rowsWritten": 24,
             "calls": {
+              "consume": 2,
+              "handle": 1
+            }
+          },
+          {
+            "shard": 5,
+            "rowsWritten": 20,
+            "calls": {
+              "handle": 1,
               "consume": 1
             }
           },
@@ -846,8 +1743,9 @@
           },
           {
             "shard": 7,
-            "rowsWritten": 16,
+            "rowsWritten": 24,
             "calls": {
+              "consume": 2,
               "handle": 1
             }
           }
@@ -862,79 +1760,216 @@
       "label": "s-lk:lk",
       "op": "lk",
       "rate": 6,
-      "agents": 1,
-      "offered": 36,
-      "ok": 36,
+      "agents": 8,
+      "offered": 40,
+      "ok": 40,
       "failed": 0,
       "skipped": 0,
       "lagged": 0,
       "late": 0,
-      "maxLagMs": 4,
+      "maxLagMs": 5,
       "grants": 0,
       "renewals": 0,
       "errorRate": 0,
       "skipRate": 0,
       "lagRate": 0,
-      "opsPerSec": 6.2,
+      "opsPerSec": 6.8,
       "seeds": [
-        1166044028
+        360270843,
+        1442512819,
+        2028255992,
+        1059344191,
+        3063922280,
+        1731207835,
+        2316374491,
+        1772568570
       ],
-      "p50": 3.5,
-      "p95": 5.5,
-      "p99": 6.5,
+      "p50": 4.5,
+      "p95": 15.5,
+      "p99": 15.5,
       "errors": {},
       "okByMinute": {
-        "2026-12-14T00:12": 5,
-        "2026-12-14T00:13": 31
+        "2026-12-14T05:18": 40
       },
       "okByShard": {
-        "0": 2,
-        "1": 8,
-        "2": 4,
-        "3": 2,
+        "0": 4,
+        "1": 5,
+        "2": 6,
+        "3": 6,
         "4": 6,
-        "5": 3,
+        "5": 4,
         "6": 4,
-        "7": 7
+        "7": 5
       },
+      "offeredByShard": {
+        "0": 4,
+        "1": 5,
+        "2": 6,
+        "3": 6,
+        "4": 6,
+        "5": 4,
+        "6": 4,
+        "7": 5
+      },
+      "skippedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "failedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "lateByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "byShard": {
+        "0": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 5.5,
+          "p95": 15.5,
+          "p99": 15.5
+        },
+        "1": {
+          "offered": 5,
+          "ok": 5,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 4.5,
+          "p95": 15.5,
+          "p99": 15.5
+        },
+        "2": {
+          "offered": 6,
+          "ok": 6,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 5.5,
+          "p95": 15.5,
+          "p99": 15.5
+        },
+        "3": {
+          "offered": 6,
+          "ok": 6,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 5.5,
+          "p95": 15.5,
+          "p99": 15.5
+        },
+        "4": {
+          "offered": 6,
+          "ok": 6,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 4.5,
+          "p95": 9.5,
+          "p99": 9.5
+        },
+        "5": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 3.5,
+          "p95": 10.5,
+          "p99": 10.5
+        },
+        "6": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 4.5,
+          "p95": 15.5,
+          "p99": 15.5
+        },
+        "7": {
+          "offered": 5,
+          "ok": 5,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 4.5,
+          "p95": 15.5,
+          "p99": 15.5
+        }
+      },
+      "partitioned": true,
       "agentColos": [
         null
       ],
-      "startedAt": "2026-12-14T00:12:59.285Z",
-      "endedAt": "2026-12-14T00:13:05.123Z",
+      "startedAt": "2026-12-14T05:18:31.962Z",
+      "endedAt": "2026-12-14T05:18:37.836Z",
       "probe": {
         "rowsWritten": 0,
         "requests": {
-          "lookupSession": 36
+          "lookupSession": 40
         },
-        "requestsTotal": 36,
+        "requestsTotal": 40,
         "perShard": [
           {
             "shard": 0,
-            "rowsWritten": 0,
-            "calls": {
-              "lookupSession": 2
-            }
-          },
-          {
-            "shard": 1,
-            "rowsWritten": 0,
-            "calls": {
-              "lookupSession": 8
-            }
-          },
-          {
-            "shard": 2,
             "rowsWritten": 0,
             "calls": {
               "lookupSession": 4
             }
           },
           {
+            "shard": 1,
+            "rowsWritten": 0,
+            "calls": {
+              "lookupSession": 5
+            }
+          },
+          {
+            "shard": 2,
+            "rowsWritten": 0,
+            "calls": {
+              "lookupSession": 6
+            }
+          },
+          {
             "shard": 3,
             "rowsWritten": 0,
             "calls": {
-              "lookupSession": 2
+              "lookupSession": 6
             }
           },
           {
@@ -948,7 +1983,7 @@
             "shard": 5,
             "rowsWritten": 0,
             "calls": {
-              "lookupSession": 3
+              "lookupSession": 4
             }
           },
           {
@@ -962,7 +1997,7 @@
             "shard": 7,
             "rowsWritten": 0,
             "calls": {
-              "lookupSession": 7
+              "lookupSession": 5
             }
           }
         ],
@@ -976,9 +2011,9 @@
       "label": "s-se:se",
       "op": "se",
       "rate": 6,
-      "agents": 1,
-      "offered": 36,
-      "ok": 36,
+      "agents": 8,
+      "offered": 39,
+      "ok": 39,
       "failed": 0,
       "skipped": 0,
       "lagged": 0,
@@ -989,81 +2024,180 @@
       "errorRate": 0,
       "skipRate": 0,
       "lagRate": 0,
-      "opsPerSec": 6.2,
+      "opsPerSec": 6.8,
       "seeds": [
-        1642190838
+        364417730,
+        1758681519,
+        586110446,
+        4269073380,
+        1719721155,
+        3464269555,
+        31924143,
+        3579367092
       ],
-      "p50": 7.5,
-      "p95": 15.5,
-      "p99": 17.5,
+      "p50": 15.5,
+      "p95": 48.5,
+      "p99": 48.5,
       "errors": {},
       "okByMinute": {
-        "2026-12-14T00:13": 36
+        "2026-12-14T05:18": 39
       },
       "okByShard": {
-        "0": 8,
-        "1": 4,
-        "2": 5,
-        "3": 6,
-        "4": 4,
-        "5": 3,
-        "6": 1,
-        "7": 5
+        "0": 3,
+        "1": 5,
+        "2": 9,
+        "3": 3,
+        "4": 8,
+        "5": 2,
+        "6": 5,
+        "7": 4
       },
+      "offeredByShard": {
+        "0": 3,
+        "1": 5,
+        "2": 9,
+        "3": 3,
+        "4": 8,
+        "5": 2,
+        "6": 5,
+        "7": 4
+      },
+      "skippedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "failedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "lateByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "byShard": {
+        "0": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 17.5,
+          "p95": 47.5,
+          "p99": 47.5
+        },
+        "1": {
+          "offered": 5,
+          "ok": 5,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 16.5,
+          "p95": 48.5,
+          "p99": 48.5
+        },
+        "2": {
+          "offered": 9,
+          "ok": 9,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 8.5,
+          "p95": 48.5,
+          "p99": 48.5
+        },
+        "3": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 15.5,
+          "p95": 48.5,
+          "p99": 48.5
+        },
+        "4": {
+          "offered": 8,
+          "ok": 8,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 7.5,
+          "p95": 44.5,
+          "p99": 44.5
+        },
+        "5": {
+          "offered": 2,
+          "ok": 2,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 26.5,
+          "p95": 44.5,
+          "p99": 44.5
+        },
+        "6": {
+          "offered": 5,
+          "ok": 5,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 8.5,
+          "p95": 45.5,
+          "p99": 45.5
+        },
+        "7": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 12.5,
+          "p95": 48.5,
+          "p99": 48.5
+        }
+      },
+      "partitioned": true,
       "agentColos": [
         null
       ],
-      "startedAt": "2026-12-14T00:13:13.970Z",
-      "endedAt": "2026-12-14T00:13:19.811Z",
+      "startedAt": "2026-12-14T05:18:46.612Z",
+      "endedAt": "2026-12-14T05:18:52.335Z",
       "probe": {
         "rowsWritten": 0,
         "requests": {
           "getJwks": 7,
-          "lookupSession": 36
+          "lookupSession": 39
         },
-        "requestsTotal": 43,
+        "requestsTotal": 46,
         "perShard": [
           {
             "shard": 0,
-            "rowsWritten": 0,
-            "calls": {
-              "lookupSession": 8,
-              "getJwks": 1
-            }
-          },
-          {
-            "shard": 1,
-            "rowsWritten": 0,
-            "calls": {
-              "lookupSession": 4,
-              "getJwks": 1
-            }
-          },
-          {
-            "shard": 2,
-            "rowsWritten": 0,
-            "calls": {
-              "lookupSession": 5,
-              "getJwks": 1
-            }
-          },
-          {
-            "shard": 3,
-            "rowsWritten": 0,
-            "calls": {
-              "lookupSession": 6
-            }
-          },
-          {
-            "shard": 4,
-            "rowsWritten": 0,
-            "calls": {
-              "lookupSession": 4,
-              "getJwks": 1
-            }
-          },
-          {
-            "shard": 5,
             "rowsWritten": 0,
             "calls": {
               "lookupSession": 3,
@@ -1071,10 +2205,49 @@
             }
           },
           {
+            "shard": 1,
+            "rowsWritten": 0,
+            "calls": {
+              "lookupSession": 5,
+              "getJwks": 1
+            }
+          },
+          {
+            "shard": 2,
+            "rowsWritten": 0,
+            "calls": {
+              "lookupSession": 9,
+              "getJwks": 1
+            }
+          },
+          {
+            "shard": 3,
+            "rowsWritten": 0,
+            "calls": {
+              "lookupSession": 3,
+              "getJwks": 1
+            }
+          },
+          {
+            "shard": 4,
+            "rowsWritten": 0,
+            "calls": {
+              "lookupSession": 8,
+              "getJwks": 1
+            }
+          },
+          {
+            "shard": 5,
+            "rowsWritten": 0,
+            "calls": {
+              "lookupSession": 2
+            }
+          },
+          {
             "shard": 6,
             "rowsWritten": 0,
             "calls": {
-              "lookupSession": 1,
+              "lookupSession": 5,
               "getJwks": 1
             }
           },
@@ -1082,14 +2255,14 @@
             "shard": 7,
             "rowsWritten": 0,
             "calls": {
-              "lookupSession": 5,
+              "lookupSession": 4,
               "getJwks": 1
             }
           }
         ],
         "perOk": {
           "rows": 0,
-          "requests": 1.194
+          "requests": 1.179
         }
       }
     },
@@ -1097,45 +2270,183 @@
       "label": "s-gsW:gsW",
       "op": "gsW",
       "rate": 4,
-      "agents": 1,
-      "offered": 24,
-      "ok": 24,
+      "agents": 8,
+      "offered": 28,
+      "ok": 28,
       "failed": 0,
       "skipped": 0,
       "lagged": 0,
       "late": 0,
       "maxLagMs": 4,
-      "grants": 24,
+      "grants": 28,
       "renewals": 0,
       "errorRate": 0,
       "skipRate": 0,
       "lagRate": 0,
-      "opsPerSec": 4.2,
+      "opsPerSec": 4.9,
       "seeds": [
-        3971216151
+        2249708092,
+        4281156195,
+        2155431325,
+        3872871453,
+        2168038567,
+        3118363766,
+        723550346,
+        4212936141
       ],
-      "p50": 5.5,
-      "p95": 13.5,
-      "p99": 15.5,
+      "p50": 9.5,
+      "p95": 28.5,
+      "p99": 28.5,
       "errors": {},
       "okByMinute": {
-        "2026-12-14T00:13": 24
+        "2026-12-14T05:19": 28
       },
       "okByShard": {
         "0": 2,
-        "1": 2,
-        "2": 1,
-        "3": 3,
-        "4": 4,
-        "5": 7,
-        "6": 3,
-        "7": 2
+        "1": 3,
+        "2": 3,
+        "3": 5,
+        "4": 5,
+        "5": 3,
+        "6": 4,
+        "7": 3
       },
+      "offeredByShard": {
+        "0": 2,
+        "1": 3,
+        "2": 3,
+        "3": 5,
+        "4": 5,
+        "5": 3,
+        "6": 4,
+        "7": 3
+      },
+      "skippedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "failedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "lateByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "byShard": {
+        "0": {
+          "offered": 2,
+          "ok": 2,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 5.5,
+          "p95": 14.5,
+          "p99": 14.5
+        },
+        "1": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 8.5,
+          "p95": 28.5,
+          "p99": 28.5
+        },
+        "2": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 9.5,
+          "p95": 28.5,
+          "p99": 28.5
+        },
+        "3": {
+          "offered": 5,
+          "ok": 5,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 13.5,
+          "p95": 28.5,
+          "p99": 28.5
+        },
+        "4": {
+          "offered": 5,
+          "ok": 5,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 11.5,
+          "p95": 28.5,
+          "p99": 28.5
+        },
+        "5": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 11.5,
+          "p95": 28.5,
+          "p99": 28.5
+        },
+        "6": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 6.5,
+          "p95": 28.5,
+          "p99": 28.5
+        },
+        "7": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 7.5,
+          "p95": 14.5,
+          "p99": 14.5
+        }
+      },
+      "partitioned": true,
       "agentColos": [
         null
       ],
-      "startedAt": "2026-12-14T00:13:28.633Z",
-      "endedAt": "2026-12-14T00:13:34.390Z",
+      "startedAt": "2026-12-14T05:19:01.279Z",
+      "endedAt": "2026-12-14T05:19:07.010Z",
       "probe": {
         "rowsWritten": 0,
         "requests": {
@@ -1202,7 +2513,7 @@
         ],
         "perOk": {
           "rows": 0,
-          "requests": 0.333
+          "requests": 0.286
         }
       }
     },
@@ -1210,58 +2521,194 @@
       "label": "s-rW:rW",
       "op": "rW",
       "rate": 4,
-      "agents": 1,
-      "offered": 24,
-      "ok": 24,
+      "agents": 8,
+      "offered": 28,
+      "ok": 28,
       "failed": 0,
       "skipped": 0,
       "lagged": 0,
       "late": 0,
-      "maxLagMs": 4,
-      "grants": 24,
+      "maxLagMs": 5,
+      "grants": 28,
       "renewals": 0,
       "errorRate": 0,
       "skipRate": 0,
       "lagRate": 0,
-      "opsPerSec": 4.2,
+      "opsPerSec": 4.9,
       "seeds": [
-        417617111
+        702005640,
+        1580860967,
+        1161271919,
+        2494405922,
+        3521881131,
+        2860211501,
+        3539190624,
+        3622890685
       ],
-      "p50": 4.5,
-      "p95": 13.5,
-      "p99": 15.5,
+      "p50": 5.5,
+      "p95": 37.5,
+      "p99": 37.5,
       "errors": {},
       "okByMinute": {
-        "2026-12-14T00:13": 24
+        "2026-12-14T05:19": 28
       },
       "okByShard": {
-        "0": 2,
-        "1": 3,
-        "2": 4,
+        "0": 3,
+        "1": 4,
+        "2": 3,
         "3": 3,
-        "4": 4,
-        "5": 2,
-        "6": 4,
-        "7": 2
+        "4": 5,
+        "5": 3,
+        "6": 3,
+        "7": 4
       },
+      "offeredByShard": {
+        "0": 3,
+        "1": 4,
+        "2": 3,
+        "3": 3,
+        "4": 5,
+        "5": 3,
+        "6": 3,
+        "7": 4
+      },
+      "skippedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "failedByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "lateByShard": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0,
+        "5": 0,
+        "6": 0,
+        "7": 0
+      },
+      "byShard": {
+        "0": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 5.5,
+          "p95": 37.5,
+          "p99": 37.5
+        },
+        "1": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 4.5,
+          "p95": 37.5,
+          "p99": 37.5
+        },
+        "2": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 4.5,
+          "p95": 37.5,
+          "p99": 37.5
+        },
+        "3": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 7.5,
+          "p95": 37.5,
+          "p99": 37.5
+        },
+        "4": {
+          "offered": 5,
+          "ok": 5,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 5.5,
+          "p95": 26.5,
+          "p99": 26.5
+        },
+        "5": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 7.5,
+          "p95": 25.5,
+          "p99": 25.5
+        },
+        "6": {
+          "offered": 3,
+          "ok": 3,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 4.5,
+          "p95": 25.5,
+          "p99": 25.5
+        },
+        "7": {
+          "offered": 4,
+          "ok": 4,
+          "failed": 0,
+          "skipped": 0,
+          "late": 0,
+          "served": 1,
+          "p50": 3.5,
+          "p95": 37.5,
+          "p99": 37.5
+        }
+      },
+      "partitioned": true,
       "agentColos": [
         null
       ],
-      "startedAt": "2026-12-14T00:13:43.323Z",
-      "endedAt": "2026-12-14T00:13:49.080Z",
+      "startedAt": "2026-12-14T05:19:15.981Z",
+      "endedAt": "2026-12-14T05:19:21.702Z",
       "probe": {
         "rowsWritten": 0,
         "requests": {
-          "handle": 1,
           "invalidations": 8
         },
-        "requestsTotal": 9,
+        "requestsTotal": 8,
         "perShard": [
           {
             "shard": 0,
             "rowsWritten": 0,
             "calls": {
-              "handle": 1,
               "invalidations": 1
             }
           },
@@ -1317,7 +2764,7 @@
         ],
         "perOk": {
           "rows": 0,
-          "requests": 0.375
+          "requests": 0.286
         }
       }
     }
@@ -1333,8 +2780,8 @@
     "agentColo": null,
     "agentStatuses": {
       "unknown 401": 40,
-      "here 401": 40,
-      "elsewhere 401": 40
+      "elsewhere 401": 40,
+      "here 401": 40
     },
     "orchestratorStatuses": {
       "here 401": 40,
@@ -1348,13 +2795,13 @@
           40
         ],
         "medians": [
-          33,
+          34,
           33
         ],
-        "diffMs": 0,
-        "z": -2.82,
-        "p": 0.00481,
-        "distinguishable": true
+        "diffMs": 1,
+        "z": 0.24,
+        "p": 0.812,
+        "distinguishable": false
       },
       "elsewhereVsHere": {
         "n": [
@@ -1362,12 +2809,12 @@
           40
         ],
         "medians": [
-          33,
+          34,
           33
         ],
-        "diffMs": 0,
-        "z": -1.3,
-        "p": 0.194,
+        "diffMs": 1,
+        "z": 1.99,
+        "p": 0.047,
         "distinguishable": false
       },
       "hereVsUnknown": {
@@ -1380,11 +2827,11 @@
           33
         ],
         "diffMs": 0,
-        "z": -1.59,
-        "p": 0.113,
+        "z": -1.81,
+        "p": 0.0699,
         "distinguishable": false
       },
-      "samplesSha256": "c6a3187882ed23a7df69dbcee77c6c114eb92f086255bc77da2574f761065501"
+      "samplesSha256": "e5fec07c51274585ad2b74953f585ff9d8b44cb8f25b90a9578fd4f8ade9b702"
     },
     "orchestrator": {
       "elsewhereVsUnknown": {
@@ -1393,12 +2840,12 @@
           40
         ],
         "medians": [
-          32.572,
-          32.646
+          33.094,
+          33.04
         ],
-        "diffMs": -0.074,
-        "z": -2.04,
-        "p": 0.0414,
+        "diffMs": 0.054,
+        "z": -0.13,
+        "p": 0.9,
         "distinguishable": false
       },
       "elsewhereVsHere": {
@@ -1407,12 +2854,12 @@
           40
         ],
         "medians": [
-          32.572,
-          32.46
+          33.094,
+          33.046
         ],
-        "diffMs": 0.112,
-        "z": 1.55,
-        "p": 0.121,
+        "diffMs": 0.048,
+        "z": 0,
+        "p": 0.996,
         "distinguishable": false
       },
       "hereVsUnknown": {
@@ -1421,95 +2868,95 @@
           40
         ],
         "medians": [
-          32.46,
-          32.646
+          33.046,
+          33.04
         ],
-        "diffMs": -0.186,
-        "z": -3.4,
-        "p": 0.00067,
-        "distinguishable": true
+        "diffMs": 0.006,
+        "z": -0.14,
+        "p": 0.885,
+        "distinguishable": false
       },
-      "samplesSha256": "8aeb15dd701b1a2519aa807ddae68a1d68a40efbb5aeee132c8ed5c49708ab98"
+      "samplesSha256": "2285d68d30f79b9bcd79e1bd057a10709e1ab730c7d3ebb02a45d5f19bcae35c"
     },
     "probe": {
       "rowsWritten": 960,
       "requests": {
         "handle": 240,
-        "consume": 211,
+        "consume": 212,
         "credentialHash": 480
       },
-      "requestsTotal": 931,
+      "requestsTotal": 932,
       "perShard": [
         {
           "shard": 0,
-          "rowsWritten": 156,
+          "rowsWritten": 88,
           "calls": {
-            "handle": 34,
-            "credentialHash": 62,
-            "consume": 34
+            "handle": 30,
+            "consume": 20,
+            "credentialHash": 52
           }
         },
         {
           "shard": 1,
-          "rowsWritten": 124,
+          "rowsWritten": 140,
           "calls": {
-            "consume": 24,
-            "credentialHash": 64,
-            "handle": 36
+            "credentialHash": 50,
+            "handle": 16,
+            "consume": 34
           }
         },
         {
           "shard": 2,
-          "rowsWritten": 124,
+          "rowsWritten": 108,
           "calls": {
-            "consume": 29,
-            "credentialHash": 58,
-            "handle": 20
+            "consume": 25,
+            "credentialHash": 64,
+            "handle": 38
           }
         },
         {
           "shard": 3,
-          "rowsWritten": 124,
+          "rowsWritten": 172,
           "calls": {
-            "handle": 30,
-            "credentialHash": 58,
-            "consume": 28
+            "consume": 40,
+            "credentialHash": 50,
+            "handle": 26
           }
         },
         {
           "shard": 4,
-          "rowsWritten": 108,
+          "rowsWritten": 76,
           "calls": {
-            "consume": 24,
-            "credentialHash": 72,
-            "handle": 28
+            "credentialHash": 64,
+            "consume": 17,
+            "handle": 36
           }
         },
         {
           "shard": 5,
-          "rowsWritten": 140,
+          "rowsWritten": 116,
           "calls": {
-            "credentialHash": 66,
-            "handle": 32,
-            "consume": 30
+            "handle": 16,
+            "credentialHash": 48,
+            "consume": 27
           }
         },
         {
           "shard": 6,
-          "rowsWritten": 84,
+          "rowsWritten": 128,
           "calls": {
-            "credentialHash": 54,
-            "handle": 32,
-            "consume": 20
+            "credentialHash": 74,
+            "handle": 38,
+            "consume": 26
           }
         },
         {
           "shard": 7,
-          "rowsWritten": 100,
+          "rowsWritten": 132,
           "calls": {
-            "credentialHash": 46,
-            "handle": 28,
-            "consume": 22
+            "consume": 23,
+            "credentialHash": 78,
+            "handle": 40
           }
         }
       ]
@@ -1517,258 +2964,258 @@
     "samples": {
       "agent": {
         "unknown": [
-          51,
-          33,
-          33,
           52,
+          34,
           33,
+          33,
+          33,
+          34,
+          33,
+          35,
+          33,
+          33,
+          33,
+          33,
+          37,
+          33,
+          34,
+          35,
+          37,
+          38,
+          37,
+          37,
+          34,
+          33,
+          33,
+          34,
+          33,
+          33,
+          34,
+          32,
           33,
           33,
           33,
           33,
           34,
           33,
+          33,
+          34,
+          33,
+          33,
+          33,
+          34
+        ],
+        "elsewhere": [
+          38,
+          35,
+          33,
+          35,
+          33,
+          32,
+          33,
+          34,
+          34,
+          35,
+          33,
+          33,
+          33,
+          34,
           33,
           32,
           34,
-          33,
-          32,
           34,
           33,
           33,
-          32,
-          33,
-          33,
-          32,
+          37,
+          38,
+          37,
+          34,
+          34,
+          34,
           34,
           33,
-          33,
           34,
-          33,
-          33,
-          34,
-          32,
-          33,
-          32,
           33,
           34,
           33,
           33,
           33,
           33,
-          33
+          35,
+          36,
+          33,
+          33,
+          32
         ],
         "here": [
-          37,
+          35,
+          33,
+          33,
+          33,
+          33,
+          34,
+          33,
+          33,
+          33,
+          33,
+          33,
+          33,
+          33,
+          33,
+          33,
+          34,
+          33,
+          34,
+          33,
+          34,
+          33,
+          33,
+          33,
+          33,
           35,
           34,
           33,
           33,
-          33,
-          33,
-          33,
-          32,
-          33,
-          33,
-          32,
-          32,
-          34,
-          33,
-          33,
-          33,
-          32,
-          33,
-          33,
-          33,
-          33,
           34,
           33,
           32,
           33,
-          32,
           33,
           33,
-          33,
-          33,
-          32,
-          33,
-          32,
-          32,
-          32,
-          33,
-          33,
-          32,
-          33
-        ],
-        "elsewhere": [
-          33,
-          33,
-          33,
-          33,
-          34,
-          33,
-          33,
-          33,
-          34,
+          35,
           33,
           33,
           33,
           32,
-          33,
-          32,
-          33,
-          32,
-          34,
-          32,
-          33,
-          32,
-          32,
-          33,
-          32,
-          32,
-          32,
-          32,
-          33,
-          32,
-          33,
-          32,
-          33,
-          33,
-          32,
-          33,
-          33,
-          32,
-          33,
-          32,
-          32
+          37
         ]
       },
       "orchestrator": {
         "here": [
-          60.459,
-          38.777,
-          32.46,
-          32.695,
-          32.362,
-          32.573,
-          32.481,
-          32.409,
-          33.013,
-          32.756,
-          47.809,
-          33.073,
-          32.5,
-          32.774,
-          32.694,
-          32.448,
-          32.498,
-          32.517,
-          32.537,
-          32.325,
-          32.387,
-          32.594,
-          32.526,
-          32.381,
-          32.417,
-          32.347,
-          32.208,
-          32.185,
-          32.195,
-          32.183,
-          32.155,
-          32.068,
-          32.78,
-          32.443,
-          32.32,
-          32.314,
-          34.19,
-          32.294,
-          32.181,
-          32.383
+          63.155,
+          37.674,
+          33.046,
+          48.509,
+          33.931,
+          33.346,
+          33.251,
+          33.019,
+          33.536,
+          32.93,
+          33.158,
+          33.267,
+          33.011,
+          32.801,
+          32.792,
+          32.653,
+          33,
+          33.263,
+          33.164,
+          33.141,
+          33.561,
+          32.89,
+          32.798,
+          32.86,
+          33.514,
+          33.017,
+          32.882,
+          33.146,
+          33.029,
+          32.957,
+          33.058,
+          32.722,
+          33.137,
+          32.693,
+          32.686,
+          32.647,
+          32.686,
+          34.745,
+          34.356,
+          32.763
         ],
         "elsewhere": [
-          33.255,
-          32.547,
-          32.428,
-          32.421,
-          32.416,
-          32.344,
-          32.566,
-          32.62,
-          32.58,
-          34.461,
-          32.593,
-          32.468,
-          32.656,
-          32.753,
-          32.493,
-          32.478,
-          32.885,
-          32.865,
+          33.285,
           33.011,
-          32.755,
-          32.554,
-          32.621,
-          32.65,
-          32.382,
-          32.374,
-          33.785,
-          32.885,
-          32.564,
-          32.655,
-          32.321,
-          32.572,
-          32.396,
-          32.266,
-          32.171,
-          33.292,
-          32.143,
-          32.711,
-          32.609,
-          32.209,
-          32.502
+          32.965,
+          32.796,
+          33.094,
+          35.14,
+          33.182,
+          34.081,
+          33.041,
+          33.044,
+          32.766,
+          32.653,
+          33.93,
+          33.097,
+          33.43,
+          32.987,
+          33.516,
+          32.887,
+          32.886,
+          32.882,
+          33.002,
+          35.162,
+          33.146,
+          33.231,
+          33.277,
+          32.893,
+          33.131,
+          32.866,
+          32.763,
+          33.167,
+          32.847,
+          33.263,
+          33.024,
+          33.559,
+          33.15,
+          32.649,
+          32.673,
+          33.144,
+          33.162,
+          32.801
         ],
         "unknown": [
-          32.846,
-          32.818,
-          32.7,
-          32.505,
-          32.591,
-          32.623,
-          32.475,
-          32.785,
-          32.487,
-          32.746,
-          32.531,
-          32.646,
-          33.608,
-          32.902,
-          32.876,
-          33.032,
-          32.757,
-          32.623,
-          32.799,
-          33.15,
-          32.662,
-          32.75,
-          32.761,
-          32.775,
-          32.626,
-          32.878,
+          33.4,
+          33.053,
+          33.222,
+          32.997,
+          33.755,
+          32.872,
+          32.934,
+          33.089,
+          32.923,
+          34.224,
+          32.821,
+          32.776,
+          32.862,
+          33.163,
+          33.176,
+          33.005,
+          33.14,
+          33.079,
+          35.345,
+          33.04,
+          33.304,
+          32.915,
+          32.997,
+          32.935,
+          32.889,
+          32.921,
           32.774,
-          32.589,
-          32.451,
-          34.43,
-          32.426,
-          32.628,
-          32.413,
-          32.503,
-          32.631,
-          32.522,
-          32.516,
-          32.437,
-          32.605,
-          32.489
+          33.557,
+          33.683,
+          34.58,
+          33.106,
+          32.934,
+          33.103,
+          32.938,
+          32.941,
+          33.389,
+          34.589,
+          32.926,
+          32.804,
+          32.857
         ]
       }
     }
@@ -1791,331 +3238,1134 @@
     "rows": [
       {
         "u": 0.043,
-        "offeredPerSec": 47.3,
-        "okPerSec": 47.3,
+        "offeredPerSec": 50.3,
+        "okPerSec": 50.3,
         "served": 1,
         "errorRate": 0,
-        "gsP50": 12.5,
+        "gsP50": 11.5,
         "okByShard": {
-          "0": 31,
-          "1": 47,
-          "2": 30,
-          "3": 31,
-          "4": 44,
-          "5": 33,
-          "6": 31,
-          "7": 37
+          "0": 30,
+          "1": 42,
+          "2": 42,
+          "3": 42,
+          "4": 46,
+          "5": 28,
+          "6": 33,
+          "7": 39
+        },
+        "offeredByShard": {
+          "0": 30,
+          "1": 42,
+          "2": 42,
+          "3": 42,
+          "4": 46,
+          "5": 28,
+          "6": 33,
+          "7": 39
+        },
+        "skippedByShard": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "failedByShard": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "servedByShard": {
+          "0": 1,
+          "1": 1,
+          "2": 1,
+          "3": 1,
+          "4": 1,
+          "5": 1,
+          "6": 1,
+          "7": 1
         },
         "ops": {
           "gs": {
             "label": "ramp-0.043:gs",
             "op": "gs",
             "rate": 19.95,
-            "agents": 2,
-            "offered": 120,
-            "ok": 120,
+            "agents": 8,
+            "offered": 122,
+            "ok": 122,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 3.994873046875,
-            "grants": 120,
+            "maxLagMs": 6,
+            "grants": 122,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 20.2,
+            "opsPerSec": 20.7,
             "seeds": [
-              1320280628,
-              3024970107
+              1780453180,
+              3938439483,
+              546591383,
+              3360531774,
+              2668534896,
+              819047794,
+              117889426,
+              3504997341
             ],
-            "p50": 12.5,
-            "p95": 64.5,
-            "p99": 68.5,
+            "p50": 11.5,
+            "p95": 251.5,
+            "p99": 593.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 120
+              "2026-12-14T05:19": 122
             },
             "okByShard": {
-              "0": 15,
-              "1": 23,
-              "2": 12,
-              "3": 12,
-              "4": 14,
-              "5": 14,
-              "6": 15,
-              "7": 15
+              "0": 12,
+              "1": 17,
+              "2": 17,
+              "3": 17,
+              "4": 19,
+              "5": 11,
+              "6": 13,
+              "7": 16
             },
+            "offeredByShard": {
+              "0": 12,
+              "1": 17,
+              "2": 17,
+              "3": 17,
+              "4": 19,
+              "5": 11,
+              "6": 13,
+              "7": 16
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 12,
+                "ok": 12,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 10.5,
+                "p95": 85.5,
+                "p99": 85.5
+              },
+              "1": {
+                "offered": 17,
+                "ok": 17,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 8.5,
+                "p95": 235.5,
+                "p99": 235.5
+              },
+              "2": {
+                "offered": 17,
+                "ok": 17,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 12.5,
+                "p95": 251.5,
+                "p99": 251.5
+              },
+              "3": {
+                "offered": 17,
+                "ok": 17,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 16.5,
+                "p95": 251.5,
+                "p99": 251.5
+              },
+              "4": {
+                "offered": 19,
+                "ok": 19,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 7.5,
+                "p95": 593.5,
+                "p99": 593.5
+              },
+              "5": {
+                "offered": 11,
+                "ok": 11,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 15.5,
+                "p95": 593.5,
+                "p99": 593.5
+              },
+              "6": {
+                "offered": 13,
+                "ok": 13,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 12.5,
+                "p95": 593.5,
+                "p99": 593.5
+              },
+              "7": {
+                "offered": 16,
+                "ok": 16,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 8.5,
+                "p95": 592.5,
+                "p99": 592.5
+              }
+            },
+            "partitioned": true,
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:05.373Z",
-            "endedAt": "2026-12-14T00:14:11.305Z"
+            "startedAt": "2026-12-14T05:19:38.092Z",
+            "endedAt": "2026-12-14T05:19:43.995Z"
           },
           "si": {
             "label": "ramp-0.043:si",
             "op": "si",
             "rate": 2,
-            "agents": 1,
-            "offered": 12,
-            "ok": 12,
+            "agents": 8,
+            "offered": 16,
+            "ok": 16,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 4,
+            "maxLagMs": 6,
             "grants": 0,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 2.2,
+            "opsPerSec": 2.7,
             "seeds": [
-              2361723152
+              4181893285,
+              1889670170,
+              3934413473,
+              569225656,
+              2044842995,
+              4130995221,
+              2991153801,
+              597341441
             ],
-            "p50": 64.5,
-            "p95": 100.5,
-            "p99": 100.5,
+            "p50": 98.5,
+            "p95": 590.5,
+            "p99": 590.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 12
+              "2026-12-14T05:19": 16
             },
             "okByShard": {
-              "0": 1,
+              "0": 2,
               "1": 2,
+              "2": 2,
               "3": 2,
-              "5": 4,
+              "4": 2,
+              "5": 2,
               "6": 2,
-              "7": 1
+              "7": 2
             },
+            "offeredByShard": {
+              "0": 2,
+              "1": 2,
+              "2": 2,
+              "3": 2,
+              "4": 2,
+              "5": 2,
+              "6": 2,
+              "7": 2
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 2,
+                "ok": 2,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 66.5,
+                "p95": 589.5,
+                "p99": 589.5
+              },
+              "1": {
+                "offered": 2,
+                "ok": 2,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 40.5,
+                "p95": 590.5,
+                "p99": 590.5
+              },
+              "2": {
+                "offered": 2,
+                "ok": 2,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 97.5,
+                "p95": 590.5,
+                "p99": 590.5
+              },
+              "3": {
+                "offered": 2,
+                "ok": 2,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 98.5,
+                "p95": 590.5,
+                "p99": 590.5
+              },
+              "4": {
+                "offered": 2,
+                "ok": 2,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 65.5,
+                "p95": 590.5,
+                "p99": 590.5
+              },
+              "5": {
+                "offered": 2,
+                "ok": 2,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 66.5,
+                "p95": 590.5,
+                "p99": 590.5
+              },
+              "6": {
+                "offered": 2,
+                "ok": 2,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 58.5,
+                "p95": 590.5,
+                "p99": 590.5
+              },
+              "7": {
+                "offered": 2,
+                "ok": 2,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 40.5,
+                "p95": 590.5,
+                "p99": 590.5
+              }
+            },
+            "partitioned": true,
+            "ipRanges": [
+              [
+                125029,
+                2
+              ],
+              [
+                5975,
+                2
+              ],
+              [
+                17993,
+                2
+              ],
+              [
+                30011,
+                2
+              ],
+              [
+                42029,
+                2
+              ],
+              [
+                54047,
+                2
+              ],
+              [
+                66065,
+                2
+              ],
+              [
+                78083,
+                2
+              ]
+            ],
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:05.373Z",
-            "endedAt": "2026-12-14T00:14:10.940Z"
+            "startedAt": "2026-12-14T05:19:38.092Z",
+            "endedAt": "2026-12-14T05:19:43.972Z"
           },
           "su": {
             "label": "ramp-0.043:su",
             "op": "su",
             "rate": 0.21,
-            "agents": 1,
-            "offered": 2,
-            "ok": 2,
+            "agents": 8,
+            "offered": 8,
+            "ok": 8,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 2,
+            "maxLagMs": 8,
             "grants": 0,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 0.4,
+            "opsPerSec": 13.4,
             "seeds": [
-              2115872505
+              2206448329,
+              1342592801,
+              3876878087,
+              4257722913,
+              338938054,
+              4068404941,
+              1262025846,
+              2132710350
             ],
-            "p50": 56.5,
-            "p95": 100.5,
-            "p99": 100.5,
+            "p50": 589.5,
+            "p95": 590.5,
+            "p99": 590.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 2
+              "2026-12-14T05:19": 8
             },
             "okByShard": {
+              "0": 1,
+              "1": 1,
+              "2": 1,
+              "3": 1,
+              "4": 1,
+              "5": 1,
               "6": 1,
               "7": 1
             },
+            "offeredByShard": {
+              "0": 1,
+              "1": 1,
+              "2": 1,
+              "3": 1,
+              "4": 1,
+              "5": 1,
+              "6": 1,
+              "7": 1
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 589.5,
+                "p95": 589.5,
+                "p99": 589.5
+              },
+              "1": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 590.5,
+                "p95": 590.5,
+                "p99": 590.5
+              },
+              "2": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 589.5,
+                "p95": 589.5,
+                "p99": 589.5
+              },
+              "3": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 589.5,
+                "p95": 589.5,
+                "p99": 589.5
+              },
+              "4": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 590.5,
+                "p95": 590.5,
+                "p99": 590.5
+              },
+              "5": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 590.5,
+                "p95": 590.5,
+                "p99": 590.5
+              },
+              "6": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 74.5,
+                "p95": 74.5,
+                "p99": 74.5
+              },
+              "7": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 589.5,
+                "p95": 589.5,
+                "p99": 589.5
+              }
+            },
+            "partitioned": true,
+            "ipRanges": [
+              [
+                90101,
+                1
+              ],
+              [
+                102119,
+                1
+              ],
+              [
+                114137,
+                1
+              ],
+              [
+                126155,
+                1
+              ],
+              [
+                7101,
+                1
+              ],
+              [
+                19119,
+                1
+              ],
+              [
+                31137,
+                1
+              ],
+              [
+                43155,
+                1
+              ]
+            ],
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:05.373Z",
-            "endedAt": "2026-12-14T00:14:10.193Z"
+            "startedAt": "2026-12-14T05:19:38.092Z",
+            "endedAt": "2026-12-14T05:19:38.690Z"
           },
           "lk": {
             "label": "ramp-0.043:lk",
             "op": "lk",
             "rate": 19.95,
-            "agents": 2,
-            "offered": 120,
-            "ok": 120,
+            "agents": 8,
+            "offered": 122,
+            "ok": 122,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 3.7392578125,
+            "maxLagMs": 6,
             "grants": 0,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 20.2,
+            "opsPerSec": 20.7,
             "seeds": [
-              3721582954,
-              746404733
+              1755189423,
+              1141441696,
+              4091467328,
+              3839302391,
+              113929457,
+              2183882939,
+              97406325,
+              2506338511
             ],
             "p50": 11.5,
-            "p95": 65.5,
-            "p99": 100.5,
+            "p95": 251.5,
+            "p99": 592.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 120
+              "2026-12-14T05:19": 122
             },
             "okByShard": {
-              "0": 10,
+              "0": 12,
               "1": 17,
-              "2": 16,
-              "3": 12,
-              "4": 24,
-              "5": 13,
-              "6": 12,
+              "2": 17,
+              "3": 17,
+              "4": 19,
+              "5": 11,
+              "6": 13,
               "7": 16
             },
+            "offeredByShard": {
+              "0": 12,
+              "1": 17,
+              "2": 17,
+              "3": 17,
+              "4": 19,
+              "5": 11,
+              "6": 13,
+              "7": 16
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 12,
+                "ok": 12,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 10.5,
+                "p95": 85.5,
+                "p99": 85.5
+              },
+              "1": {
+                "offered": 17,
+                "ok": 17,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 8.5,
+                "p95": 235.5,
+                "p99": 235.5
+              },
+              "2": {
+                "offered": 17,
+                "ok": 17,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 16.5,
+                "p95": 251.5,
+                "p99": 251.5
+              },
+              "3": {
+                "offered": 17,
+                "ok": 17,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 16.5,
+                "p95": 251.5,
+                "p99": 251.5
+              },
+              "4": {
+                "offered": 19,
+                "ok": 19,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 7.5,
+                "p95": 592.5,
+                "p99": 592.5
+              },
+              "5": {
+                "offered": 11,
+                "ok": 11,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 15.5,
+                "p95": 592.5,
+                "p99": 592.5
+              },
+              "6": {
+                "offered": 13,
+                "ok": 13,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 11.5,
+                "p95": 592.5,
+                "p99": 592.5
+              },
+              "7": {
+                "offered": 16,
+                "ok": 16,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 7.5,
+                "p95": 592.5,
+                "p99": 592.5
+              }
+            },
+            "partitioned": true,
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:05.373Z",
-            "endedAt": "2026-12-14T00:14:11.307Z"
+            "startedAt": "2026-12-14T05:19:38.092Z",
+            "endedAt": "2026-12-14T05:19:43.995Z"
           },
           "r": {
             "label": "ramp-0.043:r",
             "op": "r",
             "rate": 4.99,
-            "agents": 1,
-            "offered": 30,
-            "ok": 30,
+            "agents": 8,
+            "offered": 34,
+            "ok": 34,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 3.97998046875,
-            "grants": 30,
+            "maxLagMs": 7,
+            "grants": 34,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 5.1,
+            "opsPerSec": 5.8,
             "seeds": [
-              1848686443
+              1302389307,
+              1632163518,
+              2926904363,
+              1979700007,
+              2868427802,
+              3562875932,
+              1481062068,
+              4068093329
             ],
-            "p50": 12.5,
-            "p95": 70.5,
-            "p99": 101.5,
+            "p50": 16.5,
+            "p95": 593.5,
+            "p99": 593.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 30
+              "2026-12-14T05:19": 34
             },
             "okByShard": {
-              "0": 5,
+              "0": 3,
               "1": 5,
-              "2": 2,
+              "2": 5,
               "3": 5,
-              "4": 6,
-              "5": 2,
-              "6": 1,
+              "4": 5,
+              "5": 3,
+              "6": 4,
               "7": 4
             },
+            "offeredByShard": {
+              "0": 3,
+              "1": 5,
+              "2": 5,
+              "3": 5,
+              "4": 5,
+              "5": 3,
+              "6": 4,
+              "7": 4
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 3,
+                "ok": 3,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 16.5,
+                "p95": 592.5,
+                "p99": 592.5
+              },
+              "1": {
+                "offered": 5,
+                "ok": 5,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 13.5,
+                "p95": 591.5,
+                "p99": 591.5
+              },
+              "2": {
+                "offered": 5,
+                "ok": 5,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 16.5,
+                "p95": 591.5,
+                "p99": 591.5
+              },
+              "3": {
+                "offered": 5,
+                "ok": 5,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 16.5,
+                "p95": 85.5,
+                "p99": 85.5
+              },
+              "4": {
+                "offered": 5,
+                "ok": 5,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 19.5,
+                "p95": 593.5,
+                "p99": 593.5
+              },
+              "5": {
+                "offered": 3,
+                "ok": 3,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 32.5,
+                "p95": 593.5,
+                "p99": 593.5
+              },
+              "6": {
+                "offered": 4,
+                "ok": 4,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 9.5,
+                "p95": 593.5,
+                "p99": 593.5
+              },
+              "7": {
+                "offered": 4,
+                "ok": 4,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 9.5,
+                "p95": 593.5,
+                "p99": 593.5
+              }
+            },
+            "partitioned": true,
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:05.373Z",
-            "endedAt": "2026-12-14T00:14:11.199Z"
+            "startedAt": "2026-12-14T05:19:38.092Z",
+            "endedAt": "2026-12-14T05:19:43.995Z"
           },
           "_probe": {
-            "rowsWritten": 148,
+            "rowsWritten": 304,
             "requests": {
-              "handle": 156,
-              "consume": 13,
-              "credentialHash": 24,
-              "lookupSession": 120,
+              "handle": 170,
+              "consume": 20,
+              "credentialHash": 32,
+              "lookupSession": 122,
               "invalidations": 6
             },
-            "requestsTotal": 319,
+            "requestsTotal": 350,
             "perShard": [
               {
                 "shard": 0,
-                "rowsWritten": 9,
+                "rowsWritten": 46,
                 "calls": {
-                  "handle": 20,
+                  "handle": 17,
+                  "consume": 3,
                   "credentialHash": 3,
-                  "lookupSession": 10,
-                  "consume": 1,
+                  "lookupSession": 12,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 1,
-                "rowsWritten": 18,
+                "rowsWritten": 30,
                 "calls": {
-                  "consume": 2,
-                  "credentialHash": 4,
-                  "handle": 29,
+                  "credentialHash": 5,
+                  "handle": 24,
                   "lookupSession": 17,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 2,
-                "rowsWritten": 4,
+                "rowsWritten": 38,
                 "calls": {
-                  "consume": 1,
-                  "credentialHash": 1,
-                  "handle": 14,
-                  "lookupSession": 16
+                  "consume": 3,
+                  "credentialHash": 3,
+                  "handle": 22,
+                  "lookupSession": 17,
+                  "invalidations": 1
                 }
               },
               {
                 "shard": 3,
-                "rowsWritten": 22,
+                "rowsWritten": 50,
                 "calls": {
-                  "handle": 17,
-                  "credentialHash": 2,
-                  "lookupSession": 12,
-                  "consume": 3,
+                  "consume": 6,
+                  "credentialHash": 3,
+                  "handle": 24,
+                  "lookupSession": 17,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 4,
-                "rowsWritten": 4,
+                "rowsWritten": 38,
                 "calls": {
-                  "consume": 1,
-                  "credentialHash": 2,
-                  "handle": 19,
-                  "lookupSession": 24,
+                  "credentialHash": 6,
+                  "consume": 2,
+                  "handle": 25,
+                  "lookupSession": 19,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 5,
-                "rowsWritten": 28,
+                "rowsWritten": 30,
                 "calls": {
-                  "credentialHash": 5,
-                  "handle": 19,
-                  "lookupSession": 13,
-                  "consume": 2,
-                  "invalidations": 1
-                }
-              },
-              {
-                "shard": 6,
-                "rowsWritten": 34,
-                "calls": {
-                  "credentialHash": 5,
-                  "handle": 19,
-                  "lookupSession": 12,
+                  "handle": 15,
+                  "credentialHash": 3,
+                  "lookupSession": 11,
+                  "invalidations": 1,
                   "consume": 1
                 }
               },
               {
-                "shard": 7,
-                "rowsWritten": 29,
+                "shard": 6,
+                "rowsWritten": 42,
                 "calls": {
-                  "credentialHash": 2,
-                  "handle": 19,
-                  "lookupSession": 16,
-                  "consume": 2,
-                  "invalidations": 1
+                  "credentialHash": 3,
+                  "handle": 20,
+                  "lookupSession": 13,
+                  "consume": 4
+                }
+              },
+              {
+                "shard": 7,
+                "rowsWritten": 30,
+                "calls": {
+                  "consume": 1,
+                  "credentialHash": 6,
+                  "handle": 23,
+                  "lookupSession": 16
                 }
               }
             ]
@@ -2124,341 +4374,1135 @@
       },
       {
         "u": 0.129,
-        "offeredPerSec": 141.7,
-        "okPerSec": 141.7,
+        "offeredPerSec": 144.5,
+        "okPerSec": 144.5,
         "served": 1,
         "errorRate": 0,
-        "gsP50": 13.5,
+        "gsP50": 8.5,
         "okByShard": {
-          "0": 107,
-          "1": 103,
-          "2": 121,
-          "3": 96,
-          "4": 107,
-          "5": 116,
-          "6": 86,
+          "0": 84,
+          "1": 117,
+          "2": 124,
+          "3": 124,
+          "4": 136,
+          "5": 75,
+          "6": 93,
           "7": 114
+        },
+        "offeredByShard": {
+          "0": 84,
+          "1": 117,
+          "2": 124,
+          "3": 124,
+          "4": 136,
+          "5": 75,
+          "6": 93,
+          "7": 114
+        },
+        "skippedByShard": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "failedByShard": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "servedByShard": {
+          "0": 1,
+          "1": 1,
+          "2": 1,
+          "3": 1,
+          "4": 1,
+          "5": 1,
+          "6": 1,
+          "7": 1
         },
         "ops": {
           "gs": {
             "label": "ramp-0.129:gs",
             "op": "gs",
             "rate": 59.86,
-            "agents": 5,
-            "offered": 360,
-            "ok": 360,
+            "agents": 8,
+            "offered": 363,
+            "ok": 363,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 4,
-            "grants": 360,
+            "maxLagMs": 7,
+            "grants": 363,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 60.6,
+            "opsPerSec": 60.4,
             "seeds": [
-              3396037558,
-              696186093,
-              1024692704,
-              3209649121,
-              133600455
+              1294018638,
+              3793451067,
+              1310084950,
+              563873223,
+              2482044245,
+              1992914918,
+              4240386644,
+              2147426682
             ],
-            "p50": 13.5,
-            "p95": 108.5,
-            "p99": 111.5,
+            "p50": 8.5,
+            "p95": 341.5,
+            "p99": 560.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 360
+              "2026-12-14T05:19": 363
             },
             "okByShard": {
-              "0": 48,
-              "1": 55,
-              "2": 55,
-              "3": 40,
-              "4": 43,
-              "5": 46,
-              "6": 33,
-              "7": 40
+              "0": 35,
+              "1": 49,
+              "2": 52,
+              "3": 52,
+              "4": 57,
+              "5": 31,
+              "6": 39,
+              "7": 48
             },
+            "offeredByShard": {
+              "0": 35,
+              "1": 49,
+              "2": 52,
+              "3": 52,
+              "4": 57,
+              "5": 31,
+              "6": 39,
+              "7": 48
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 35,
+                "ok": 35,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 6.5,
+                "p95": 475.5,
+                "p99": 611.5
+              },
+              "1": {
+                "offered": 49,
+                "ok": 49,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 8.5,
+                "p95": 406.5,
+                "p99": 611.5
+              },
+              "2": {
+                "offered": 52,
+                "ok": 52,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 8.5,
+                "p95": 417.5,
+                "p99": 611.5
+              },
+              "3": {
+                "offered": 52,
+                "ok": 52,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 10.5,
+                "p95": 301.5,
+                "p99": 532.5
+              },
+              "4": {
+                "offered": 57,
+                "ok": 57,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 8.5,
+                "p95": 335.5,
+                "p99": 560.5
+              },
+              "5": {
+                "offered": 31,
+                "ok": 31,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 19.5,
+                "p95": 362.5,
+                "p99": 458.5
+              },
+              "6": {
+                "offered": 39,
+                "ok": 39,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 7.5,
+                "p95": 341.5,
+                "p99": 497.5
+              },
+              "7": {
+                "offered": 48,
+                "ok": 48,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 6.5,
+                "p95": 362.5,
+                "p99": 525.5
+              }
+            },
+            "partitioned": true,
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:18.395Z",
-            "endedAt": "2026-12-14T00:14:24.340Z"
+            "startedAt": "2026-12-14T05:19:51.117Z",
+            "endedAt": "2026-12-14T05:19:57.125Z"
           },
           "si": {
             "label": "ramp-0.129:si",
             "op": "si",
             "rate": 5.99,
-            "agents": 2,
-            "offered": 36,
-            "ok": 36,
+            "agents": 8,
+            "offered": 40,
+            "ok": 40,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 4,
+            "maxLagMs": 5,
             "grants": 0,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 6.2,
+            "opsPerSec": 6.7,
             "seeds": [
-              2673714080,
-              2207826845
+              3075651834,
+              1142245212,
+              3237629346,
+              1567489522,
+              1258112791,
+              48305242,
+              3626985702,
+              1171190738
             ],
-            "p50": 93.5,
-            "p95": 106.5,
-            "p99": 139.5,
+            "p50": 60.5,
+            "p95": 361.5,
+            "p99": 361.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 36
+              "2026-12-14T05:19": 40
             },
             "okByShard": {
-              "0": 6,
-              "2": 5,
+              "0": 4,
+              "1": 5,
+              "2": 6,
               "3": 6,
-              "4": 2,
-              "5": 6,
-              "6": 3,
-              "7": 8
+              "4": 6,
+              "5": 4,
+              "6": 4,
+              "7": 5
             },
+            "offeredByShard": {
+              "0": 4,
+              "1": 5,
+              "2": 6,
+              "3": 6,
+              "4": 6,
+              "5": 4,
+              "6": 4,
+              "7": 5
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 4,
+                "ok": 4,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 44.5,
+                "p95": 361.5,
+                "p99": 361.5
+              },
+              "1": {
+                "offered": 5,
+                "ok": 5,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 48.5,
+                "p95": 361.5,
+                "p99": 361.5
+              },
+              "2": {
+                "offered": 6,
+                "ok": 6,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 79.5,
+                "p95": 361.5,
+                "p99": 361.5
+              },
+              "3": {
+                "offered": 6,
+                "ok": 6,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 79.5,
+                "p95": 361.5,
+                "p99": 361.5
+              },
+              "4": {
+                "offered": 6,
+                "ok": 6,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 43.5,
+                "p95": 360.5,
+                "p99": 360.5
+              },
+              "5": {
+                "offered": 4,
+                "ok": 4,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 49.5,
+                "p95": 360.5,
+                "p99": 360.5
+              },
+              "6": {
+                "offered": 4,
+                "ok": 4,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 50.5,
+                "p95": 360.5,
+                "p99": 360.5
+              },
+              "7": {
+                "offered": 5,
+                "ok": 5,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 45.5,
+                "p95": 360.5,
+                "p99": 360.5
+              }
+            },
+            "partitioned": true,
+            "ipRanges": [
+              [
+                26845,
+                4
+              ],
+              [
+                38863,
+                5
+              ],
+              [
+                50881,
+                6
+              ],
+              [
+                62899,
+                6
+              ],
+              [
+                74917,
+                6
+              ],
+              [
+                86935,
+                4
+              ],
+              [
+                98953,
+                4
+              ],
+              [
+                110971,
+                5
+              ]
+            ],
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:18.395Z",
-            "endedAt": "2026-12-14T00:14:24.166Z"
+            "startedAt": "2026-12-14T05:19:51.117Z",
+            "endedAt": "2026-12-14T05:19:57.072Z"
           },
           "su": {
             "label": "ramp-0.129:su",
             "op": "su",
             "rate": 0.62,
-            "agents": 1,
-            "offered": 4,
-            "ok": 4,
+            "agents": 8,
+            "offered": 8,
+            "ok": 8,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 3.290283203125,
+            "maxLagMs": 6,
             "grants": 0,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 0.8,
+            "opsPerSec": 13,
             "seeds": [
-              2093217620
+              3990565605,
+              753057346,
+              2937368317,
+              3884464452,
+              3775819672,
+              2634296883,
+              1107972432,
+              2115704919
             ],
-            "p50": 43.5,
-            "p95": 103.5,
-            "p99": 103.5,
+            "p50": 611.5,
+            "p95": 612.5,
+            "p99": 612.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 4
+              "2026-12-14T05:19": 8
             },
             "okByShard": {
               "0": 1,
+              "1": 1,
               "2": 1,
               "3": 1,
-              "4": 1
+              "4": 1,
+              "5": 1,
+              "6": 1,
+              "7": 1
             },
+            "offeredByShard": {
+              "0": 1,
+              "1": 1,
+              "2": 1,
+              "3": 1,
+              "4": 1,
+              "5": 1,
+              "6": 1,
+              "7": 1
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 360.5,
+                "p95": 360.5,
+                "p99": 360.5
+              },
+              "1": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 612.5,
+                "p95": 612.5,
+                "p99": 612.5
+              },
+              "2": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 612.5,
+                "p95": 612.5,
+                "p99": 612.5
+              },
+              "3": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 611.5,
+                "p95": 611.5,
+                "p99": 611.5
+              },
+              "4": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 611.5,
+                "p95": 611.5,
+                "p99": 611.5
+              },
+              "5": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 611.5,
+                "p95": 611.5,
+                "p99": 611.5
+              },
+              "6": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 611.5,
+                "p95": 611.5,
+                "p99": 611.5
+              },
+              "7": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 611.5,
+                "p95": 611.5,
+                "p99": 611.5
+              }
+            },
+            "partitioned": true,
+            "ipRanges": [
+              [
+                122989,
+                1
+              ],
+              [
+                3935,
+                1
+              ],
+              [
+                15953,
+                1
+              ],
+              [
+                27971,
+                1
+              ],
+              [
+                39989,
+                1
+              ],
+              [
+                52007,
+                1
+              ],
+              [
+                64025,
+                1
+              ],
+              [
+                76043,
+                1
+              ]
+            ],
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:18.395Z",
-            "endedAt": "2026-12-14T00:14:23.276Z"
+            "startedAt": "2026-12-14T05:19:51.117Z",
+            "endedAt": "2026-12-14T05:19:51.734Z"
           },
           "lk": {
             "label": "ramp-0.129:lk",
             "op": "lk",
             "rate": 59.86,
-            "agents": 4,
-            "offered": 360,
-            "ok": 360,
+            "agents": 8,
+            "offered": 363,
+            "ok": 363,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 4,
+            "maxLagMs": 7,
             "grants": 0,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 60.5,
+            "opsPerSec": 60.4,
             "seeds": [
-              3289137942,
-              657687935,
-              3732437311,
-              2268211493
+              2212749001,
+              1418358408,
+              2714570526,
+              2199508231,
+              687526177,
+              425030135,
+              3323329975,
+              1504847737
             ],
-            "p50": 5.5,
-            "p95": 106.5,
-            "p99": 113.5,
+            "p50": 7.5,
+            "p95": 406.5,
+            "p99": 611.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 360
+              "2026-12-14T05:19": 363
             },
             "okByShard": {
-              "0": 42,
-              "1": 38,
-              "2": 50,
-              "3": 41,
-              "4": 51,
-              "5": 46,
-              "6": 37,
-              "7": 55
+              "0": 35,
+              "1": 49,
+              "2": 52,
+              "3": 52,
+              "4": 57,
+              "5": 31,
+              "6": 39,
+              "7": 48
             },
+            "offeredByShard": {
+              "0": 35,
+              "1": 49,
+              "2": 52,
+              "3": 52,
+              "4": 57,
+              "5": 31,
+              "6": 39,
+              "7": 48
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 35,
+                "ok": 35,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 4.5,
+                "p95": 475.5,
+                "p99": 611.5
+              },
+              "1": {
+                "offered": 49,
+                "ok": 49,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 8.5,
+                "p95": 406.5,
+                "p99": 611.5
+              },
+              "2": {
+                "offered": 52,
+                "ok": 52,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 9.5,
+                "p95": 417.5,
+                "p99": 611.5
+              },
+              "3": {
+                "offered": 52,
+                "ok": 52,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 10.5,
+                "p95": 362.5,
+                "p99": 532.5
+              },
+              "4": {
+                "offered": 57,
+                "ok": 57,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 7.5,
+                "p95": 452.5,
+                "p99": 611.5
+              },
+              "5": {
+                "offered": 31,
+                "ok": 31,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 19.5,
+                "p95": 458.5,
+                "p99": 612.5
+              },
+              "6": {
+                "offered": 39,
+                "ok": 39,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 7.5,
+                "p95": 497.5,
+                "p99": 612.5
+              },
+              "7": {
+                "offered": 48,
+                "ok": 48,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 6.5,
+                "p95": 397.5,
+                "p99": 612.5
+              }
+            },
+            "partitioned": true,
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:18.395Z",
-            "endedAt": "2026-12-14T00:14:24.346Z"
+            "startedAt": "2026-12-14T05:19:51.117Z",
+            "endedAt": "2026-12-14T05:19:57.125Z"
           },
           "r": {
             "label": "ramp-0.129:r",
             "op": "r",
             "rate": 14.96,
-            "agents": 2,
-            "offered": 90,
-            "ok": 90,
+            "agents": 8,
+            "offered": 93,
+            "ok": 93,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 4,
-            "grants": 90,
+            "maxLagMs": 7,
+            "grants": 93,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 15.3,
+            "opsPerSec": 15.6,
             "seeds": [
-              1767128775,
-              3812902138
+              73208040,
+              2846459048,
+              1596267428,
+              3037089448,
+              953644858,
+              3662419303,
+              1554487831,
+              2008053208
             ],
-            "p50": 6.5,
-            "p95": 109.5,
-            "p99": 140.5,
+            "p50": 17.5,
+            "p95": 612.5,
+            "p99": 613.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 90
+              "2026-12-14T05:19": 93
             },
             "okByShard": {
-              "0": 10,
-              "1": 10,
-              "2": 10,
-              "3": 8,
-              "4": 10,
-              "5": 18,
-              "6": 13,
-              "7": 11
+              "0": 9,
+              "1": 13,
+              "2": 13,
+              "3": 13,
+              "4": 15,
+              "5": 8,
+              "6": 10,
+              "7": 12
             },
+            "offeredByShard": {
+              "0": 9,
+              "1": 13,
+              "2": 13,
+              "3": 13,
+              "4": 15,
+              "5": 8,
+              "6": 10,
+              "7": 12
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 9,
+                "ok": 9,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 13.5,
+                "p95": 612.5,
+                "p99": 612.5
+              },
+              "1": {
+                "offered": 13,
+                "ok": 13,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 10.5,
+                "p95": 612.5,
+                "p99": 612.5
+              },
+              "2": {
+                "offered": 13,
+                "ok": 13,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 14.5,
+                "p95": 611.5,
+                "p99": 611.5
+              },
+              "3": {
+                "offered": 13,
+                "ok": 13,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 14.5,
+                "p95": 613.5,
+                "p99": 613.5
+              },
+              "4": {
+                "offered": 15,
+                "ok": 15,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 35.5,
+                "p95": 612.5,
+                "p99": 612.5
+              },
+              "5": {
+                "offered": 8,
+                "ok": 8,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 36.5,
+                "p95": 612.5,
+                "p99": 612.5
+              },
+              "6": {
+                "offered": 10,
+                "ok": 10,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 21.5,
+                "p95": 612.5,
+                "p99": 612.5
+              },
+              "7": {
+                "offered": 12,
+                "ok": 12,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 8.5,
+                "p95": 362.5,
+                "p99": 362.5
+              }
+            },
+            "partitioned": true,
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:18.395Z",
-            "endedAt": "2026-12-14T00:14:24.283Z"
+            "startedAt": "2026-12-14T05:19:51.117Z",
+            "endedAt": "2026-12-14T05:19:57.091Z"
           },
           "_probe": {
-            "rowsWritten": 404,
+            "rowsWritten": 520,
             "requests": {
-              "handle": 462,
-              "consume": 35,
-              "credentialHash": 72,
-              "lookupSession": 360,
+              "handle": 480,
+              "consume": 40,
+              "credentialHash": 80,
+              "lookupSession": 363,
               "invalidations": 7
             },
-            "requestsTotal": 936,
+            "requestsTotal": 970,
             "perShard": [
               {
                 "shard": 0,
-                "rowsWritten": 82,
+                "rowsWritten": 44,
                 "calls": {
-                  "handle": 62,
-                  "credentialHash": 13,
-                  "lookupSession": 42,
-                  "consume": 7,
-                  "invalidations": 1
+                  "handle": 49,
+                  "consume": 2,
+                  "credentialHash": 7,
+                  "lookupSession": 35
                 }
               },
               {
                 "shard": 1,
-                "rowsWritten": 4,
+                "rowsWritten": 61,
                 "calls": {
-                  "consume": 1,
                   "credentialHash": 7,
-                  "handle": 65,
-                  "lookupSession": 38
+                  "handle": 67,
+                  "lookupSession": 49,
+                  "consume": 4,
+                  "invalidations": 1
                 }
               },
               {
                 "shard": 2,
-                "rowsWritten": 57,
+                "rowsWritten": 74,
                 "calls": {
-                  "consume": 3,
-                  "credentialHash": 6,
-                  "handle": 68,
-                  "lookupSession": 50,
+                  "consume": 6,
+                  "credentialHash": 10,
+                  "handle": 65,
+                  "lookupSession": 52,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 3,
-                "rowsWritten": 62,
+                "rowsWritten": 66,
                 "calls": {
-                  "handle": 52,
-                  "credentialHash": 9,
-                  "lookupSession": 41,
-                  "consume": 4,
+                  "consume": 5,
+                  "credentialHash": 10,
+                  "handle": 69,
+                  "lookupSession": 52,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 4,
-                "rowsWritten": 38,
+                "rowsWritten": 58,
                 "calls": {
-                  "consume": 3,
-                  "credentialHash": 9,
-                  "handle": 53,
-                  "lookupSession": 51,
+                  "credentialHash": 11,
+                  "consume": 2,
+                  "handle": 76,
+                  "lookupSession": 57,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 5,
-                "rowsWritten": 54,
+                "rowsWritten": 64,
                 "calls": {
-                  "credentialHash": 11,
-                  "handle": 60,
-                  "lookupSession": 46,
-                  "consume": 6,
-                  "invalidations": 1
+                  "handle": 42,
+                  "credentialHash": 13,
+                  "lookupSession": 31,
+                  "invalidations": 1,
+                  "consume": 5
                 }
               },
               {
                 "shard": 6,
-                "rowsWritten": 31,
+                "rowsWritten": 72,
                 "calls": {
-                  "credentialHash": 7,
-                  "handle": 46,
-                  "lookupSession": 37,
-                  "consume": 4,
-                  "invalidations": 1
+                  "credentialHash": 8,
+                  "handle": 50,
+                  "lookupSession": 39,
+                  "invalidations": 1,
+                  "consume": 8
                 }
               },
               {
                 "shard": 7,
-                "rowsWritten": 76,
+                "rowsWritten": 81,
                 "calls": {
-                  "credentialHash": 10,
-                  "handle": 56,
-                  "lookupSession": 55,
-                  "consume": 7,
+                  "consume": 8,
+                  "credentialHash": 14,
+                  "handle": 62,
+                  "lookupSession": 48,
                   "invalidations": 1
                 }
               }
@@ -2468,347 +5512,1137 @@
       },
       {
         "u": 0.171,
-        "offeredPerSec": 189.3,
-        "okPerSec": 189.3,
-        "served": 1,
+        "offeredPerSec": 190,
+        "okPerSec": 188.7,
+        "served": 0.993,
         "errorRate": 0,
-        "gsP50": 12.5,
+        "gsP50": 8.5,
         "okByShard": {
-          "0": 141,
-          "1": 173,
-          "2": 156,
-          "3": 127,
-          "4": 148,
-          "5": 121,
-          "6": 133,
-          "7": 137
+          "0": 110,
+          "1": 153,
+          "2": 159,
+          "3": 159,
+          "4": 178,
+          "5": 99,
+          "6": 124,
+          "7": 150
+        },
+        "offeredByShard": {
+          "0": 110,
+          "1": 155,
+          "2": 161,
+          "3": 161,
+          "4": 180,
+          "5": 99,
+          "6": 124,
+          "7": 150
+        },
+        "skippedByShard": {
+          "0": 0,
+          "1": 2,
+          "2": 2,
+          "3": 2,
+          "4": 2,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "failedByShard": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "servedByShard": {
+          "0": 1,
+          "1": 0.9871,
+          "2": 0.9876,
+          "3": 0.9876,
+          "4": 0.9889,
+          "5": 1,
+          "6": 1,
+          "7": 1
         },
         "ops": {
           "gs": {
             "label": "ramp-0.171:gs",
             "op": "gs",
             "rate": 79.34,
-            "agents": 7,
-            "offered": 483,
-            "ok": 483,
+            "agents": 9,
+            "offered": 479,
+            "ok": 476,
             "failed": 0,
-            "skipped": 0,
+            "skipped": 3,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 5,
-            "grants": 483,
+            "maxLagMs": 15,
+            "grants": 476,
             "renewals": 0,
             "errorRate": 0,
-            "skipRate": 0,
+            "skipRate": 0.0063,
             "lagRate": 0,
-            "opsPerSec": 80.3,
+            "opsPerSec": 79.9,
             "seeds": [
-              1261935142,
-              1968698119,
-              2566124216,
-              490413270,
-              30548560,
-              2924076192,
-              4232485888
+              2630466837,
+              394236126,
+              2150233899,
+              3948156566,
+              389138437,
+              234052189,
+              3645670343,
+              2361000315,
+              7663134
             ],
-            "p50": 12.5,
-            "p95": 77.5,
-            "p99": 103.5,
+            "p50": 8.5,
+            "p95": 385.5,
+            "p99": 605.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 483
+              "2026-12-14T05:20": 476
             },
             "okByShard": {
-              "0": 63,
-              "1": 67,
-              "2": 71,
-              "3": 62,
-              "4": 55,
-              "5": 53,
-              "6": 53,
-              "7": 59
+              "0": 46,
+              "1": 64,
+              "2": 67,
+              "3": 67,
+              "4": 76,
+              "5": 41,
+              "6": 52,
+              "7": 63
             },
+            "offeredByShard": {
+              "0": 46,
+              "1": 65,
+              "2": 68,
+              "3": 68,
+              "4": 76,
+              "5": 41,
+              "6": 52,
+              "7": 63
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 1,
+              "2": 1,
+              "3": 1,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 46,
+                "ok": 46,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 5.5,
+                "p95": 402.5,
+                "p99": 616.5
+              },
+              "1": {
+                "offered": 65,
+                "ok": 64,
+                "failed": 0,
+                "skipped": 1,
+                "late": 0,
+                "served": 0.9846,
+                "p50": 9.5,
+                "p95": 385.5,
+                "p99": 616.5
+              },
+              "2": {
+                "offered": 68,
+                "ok": 67,
+                "failed": 0,
+                "skipped": 1,
+                "late": 0,
+                "served": 0.9853,
+                "p50": 8.5,
+                "p95": 399.5,
+                "p99": 616.5
+              },
+              "3": {
+                "offered": 68,
+                "ok": 67,
+                "failed": 0,
+                "skipped": 1,
+                "late": 0,
+                "served": 0.9853,
+                "p50": 9.5,
+                "p95": 399.5,
+                "p99": 616.5
+              },
+              "4": {
+                "offered": 76,
+                "ok": 76,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 13.5,
+                "p95": 513.5,
+                "p99": 605.5
+              },
+              "5": {
+                "offered": 41,
+                "ok": 41,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 11.5,
+                "p95": 247.5,
+                "p99": 526.5
+              },
+              "6": {
+                "offered": 52,
+                "ok": 52,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 7.5,
+                "p95": 337.5,
+                "p99": 555.5
+              },
+              "7": {
+                "offered": 63,
+                "ok": 63,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 7.5,
+                "p95": 306.5,
+                "p99": 569.5
+              }
+            },
+            "partitioned": true,
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:31.435Z",
-            "endedAt": "2026-12-14T00:14:37.448Z"
+            "startedAt": "2026-12-14T05:20:04.157Z",
+            "endedAt": "2026-12-14T05:20:10.111Z"
           },
           "si": {
             "label": "ramp-0.171:si",
             "op": "si",
             "rate": 7.93,
-            "agents": 2,
-            "offered": 48,
-            "ok": 48,
+            "agents": 8,
+            "offered": 52,
+            "ok": 52,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 5,
+            "maxLagMs": 15,
             "grants": 0,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 8.2,
+            "opsPerSec": 8.8,
             "seeds": [
-              1933572568,
-              1869437689
+              2878544945,
+              2801867287,
+              26934611,
+              1280088872,
+              1516045489,
+              2880877987,
+              2640614581,
+              90234580
             ],
-            "p50": 82.5,
-            "p95": 102.5,
-            "p99": 142.5,
+            "p50": 54.5,
+            "p95": 615.5,
+            "p99": 615.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 48
+              "2026-12-14T05:20": 52
             },
             "okByShard": {
               "0": 5,
               "1": 7,
-              "2": 5,
+              "2": 7,
               "3": 7,
               "4": 8,
-              "5": 1,
+              "5": 5,
               "6": 6,
-              "7": 9
+              "7": 7
             },
+            "offeredByShard": {
+              "0": 5,
+              "1": 7,
+              "2": 7,
+              "3": 7,
+              "4": 8,
+              "5": 5,
+              "6": 6,
+              "7": 7
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 5,
+                "ok": 5,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 53.5,
+                "p95": 615.5,
+                "p99": 615.5
+              },
+              "1": {
+                "offered": 7,
+                "ok": 7,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 41.5,
+                "p95": 604.5,
+                "p99": 604.5
+              },
+              "2": {
+                "offered": 7,
+                "ok": 7,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 92.5,
+                "p95": 604.5,
+                "p99": 604.5
+              },
+              "3": {
+                "offered": 7,
+                "ok": 7,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 91.5,
+                "p95": 615.5,
+                "p99": 615.5
+              },
+              "4": {
+                "offered": 8,
+                "ok": 8,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 51.5,
+                "p95": 615.5,
+                "p99": 615.5
+              },
+              "5": {
+                "offered": 5,
+                "ok": 5,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 48.5,
+                "p95": 615.5,
+                "p99": 615.5
+              },
+              "6": {
+                "offered": 6,
+                "ok": 6,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 42.5,
+                "p95": 615.5,
+                "p99": 615.5
+              },
+              "7": {
+                "offered": 7,
+                "ok": 7,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 37.5,
+                "p95": 117.5,
+                "p99": 117.5
+              }
+            },
+            "partitioned": true,
+            "ipRanges": [
+              [
+                71751,
+                5
+              ],
+              [
+                83769,
+                7
+              ],
+              [
+                95787,
+                7
+              ],
+              [
+                107805,
+                7
+              ],
+              [
+                119823,
+                8
+              ],
+              [
+                769,
+                5
+              ],
+              [
+                12787,
+                6
+              ],
+              [
+                24805,
+                7
+              ]
+            ],
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:31.435Z",
-            "endedAt": "2026-12-14T00:14:37.315Z"
+            "startedAt": "2026-12-14T05:20:04.157Z",
+            "endedAt": "2026-12-14T05:20:10.071Z"
           },
           "su": {
             "label": "ramp-0.171:su",
             "op": "su",
             "rate": 0.82,
-            "agents": 1,
-            "offered": 5,
-            "ok": 5,
+            "agents": 8,
+            "offered": 8,
+            "ok": 8,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 5,
+            "maxLagMs": 4,
             "grants": 0,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 1,
+            "opsPerSec": 12.9,
             "seeds": [
-              1391310132
+              3434978497,
+              1269710522,
+              3277520612,
+              3191936838,
+              1729311220,
+              2108551693,
+              813614187,
+              3375755977
             ],
-            "p50": 39.5,
-            "p95": 142.5,
-            "p99": 142.5,
+            "p50": 615.5,
+            "p95": 616.5,
+            "p99": 616.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 5
+              "2026-12-14T05:20": 8
             },
             "okByShard": {
+              "0": 1,
+              "1": 1,
+              "2": 1,
               "3": 1,
+              "4": 1,
               "5": 1,
               "6": 1,
-              "7": 2
+              "7": 1
             },
+            "offeredByShard": {
+              "0": 1,
+              "1": 1,
+              "2": 1,
+              "3": 1,
+              "4": 1,
+              "5": 1,
+              "6": 1,
+              "7": 1
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 118.5,
+                "p95": 118.5,
+                "p99": 118.5
+              },
+              "1": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 615.5,
+                "p95": 615.5,
+                "p99": 615.5
+              },
+              "2": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 616.5,
+                "p95": 616.5,
+                "p99": 616.5
+              },
+              "3": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 616.5,
+                "p95": 616.5,
+                "p99": 616.5
+              },
+              "4": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 616.5,
+                "p95": 616.5,
+                "p99": 616.5
+              },
+              "5": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 615.5,
+                "p95": 615.5,
+                "p99": 615.5
+              },
+              "6": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 615.5,
+                "p95": 615.5,
+                "p99": 615.5
+              },
+              "7": {
+                "offered": 1,
+                "ok": 1,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 615.5,
+                "p95": 615.5,
+                "p99": 615.5
+              }
+            },
+            "partitioned": true,
+            "ipRanges": [
+              [
+                36823,
+                1
+              ],
+              [
+                48841,
+                1
+              ],
+              [
+                60859,
+                1
+              ],
+              [
+                72877,
+                1
+              ],
+              [
+                84895,
+                1
+              ],
+              [
+                96913,
+                1
+              ],
+              [
+                108931,
+                1
+              ],
+              [
+                120949,
+                1
+              ]
+            ],
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:31.435Z",
-            "endedAt": "2026-12-14T00:14:36.355Z"
+            "startedAt": "2026-12-14T05:20:04.157Z",
+            "endedAt": "2026-12-14T05:20:04.776Z"
           },
           "lk": {
             "label": "ramp-0.171:lk",
             "op": "lk",
             "rate": 79.34,
-            "agents": 6,
-            "offered": 480,
-            "ok": 480,
+            "agents": 8,
+            "offered": 479,
+            "ok": 474,
             "failed": 0,
-            "skipped": 0,
+            "skipped": 5,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 5,
+            "maxLagMs": 15,
             "grants": 0,
             "renewals": 0,
             "errorRate": 0,
-            "skipRate": 0,
+            "skipRate": 0.0104,
             "lagRate": 0,
-            "opsPerSec": 80.3,
+            "opsPerSec": 79.2,
             "seeds": [
-              2951658163,
-              4155692935,
-              2375343119,
-              1690978298,
-              2439785330,
-              1310300458
+              827407426,
+              2672635555,
+              1730062718,
+              2873391778,
+              3660231784,
+              429872924,
+              3436095182,
+              3153064106
             ],
-            "p50": 7.5,
-            "p95": 82.5,
-            "p99": 90.5,
+            "p50": 8.5,
+            "p95": 399.5,
+            "p99": 616.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 480
+              "2026-12-14T05:20": 474
             },
             "okByShard": {
-              "0": 61,
-              "1": 84,
-              "2": 64,
-              "3": 45,
-              "4": 69,
-              "5": 48,
-              "6": 54,
-              "7": 55
+              "0": 46,
+              "1": 64,
+              "2": 67,
+              "3": 67,
+              "4": 74,
+              "5": 41,
+              "6": 52,
+              "7": 63
             },
+            "offeredByShard": {
+              "0": 46,
+              "1": 65,
+              "2": 68,
+              "3": 68,
+              "4": 76,
+              "5": 41,
+              "6": 52,
+              "7": 63
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 1,
+              "2": 1,
+              "3": 1,
+              "4": 2,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 46,
+                "ok": 46,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 5.5,
+                "p95": 402.5,
+                "p99": 616.5
+              },
+              "1": {
+                "offered": 65,
+                "ok": 64,
+                "failed": 0,
+                "skipped": 1,
+                "late": 0,
+                "served": 0.9846,
+                "p50": 9.5,
+                "p95": 385.5,
+                "p99": 616.5
+              },
+              "2": {
+                "offered": 68,
+                "ok": 67,
+                "failed": 0,
+                "skipped": 1,
+                "late": 0,
+                "served": 0.9853,
+                "p50": 8.5,
+                "p95": 399.5,
+                "p99": 616.5
+              },
+              "3": {
+                "offered": 68,
+                "ok": 67,
+                "failed": 0,
+                "skipped": 1,
+                "late": 0,
+                "served": 0.9853,
+                "p50": 9.5,
+                "p95": 399.5,
+                "p99": 616.5
+              },
+              "4": {
+                "offered": 76,
+                "ok": 74,
+                "failed": 0,
+                "skipped": 2,
+                "late": 0,
+                "served": 0.9737,
+                "p50": 5.5,
+                "p95": 424.5,
+                "p99": 616.5
+              },
+              "5": {
+                "offered": 41,
+                "ok": 41,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 11.5,
+                "p95": 371.5,
+                "p99": 605.5
+              },
+              "6": {
+                "offered": 52,
+                "ok": 52,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 5.5,
+                "p95": 337.5,
+                "p99": 555.5
+              },
+              "7": {
+                "offered": 63,
+                "ok": 63,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 5.5,
+                "p95": 306.5,
+                "p99": 569.5
+              }
+            },
+            "partitioned": true,
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:31.435Z",
-            "endedAt": "2026-12-14T00:14:37.414Z"
+            "startedAt": "2026-12-14T05:20:04.157Z",
+            "endedAt": "2026-12-14T05:20:10.142Z"
           },
           "r": {
             "label": "ramp-0.171:r",
             "op": "r",
             "rate": 19.84,
-            "agents": 2,
-            "offered": 120,
-            "ok": 120,
+            "agents": 8,
+            "offered": 122,
+            "ok": 122,
             "failed": 0,
             "skipped": 0,
             "lagged": 0,
             "late": 0,
-            "maxLagMs": 5,
-            "grants": 120,
+            "maxLagMs": 4,
+            "grants": 122,
             "renewals": 0,
             "errorRate": 0,
             "skipRate": 0,
             "lagRate": 0,
-            "opsPerSec": 20.2,
+            "opsPerSec": 20.6,
             "seeds": [
-              912672887,
-              1426053582
+              4102505135,
+              3994528951,
+              665939195,
+              1645545248,
+              1416267828,
+              3042247954,
+              3933880328,
+              1875485244
             ],
             "p50": 6.5,
-            "p95": 73.5,
-            "p99": 142.5,
+            "p95": 334.5,
+            "p99": 618.5,
             "errors": {},
             "okByMinute": {
-              "2026-12-14T00:14": 120
+              "2026-12-14T05:20": 122
             },
             "okByShard": {
               "0": 12,
-              "1": 15,
-              "2": 16,
-              "3": 12,
-              "4": 16,
-              "5": 18,
-              "6": 19,
-              "7": 12
+              "1": 17,
+              "2": 17,
+              "3": 17,
+              "4": 19,
+              "5": 11,
+              "6": 13,
+              "7": 16
             },
+            "offeredByShard": {
+              "0": 12,
+              "1": 17,
+              "2": 17,
+              "3": 17,
+              "4": 19,
+              "5": 11,
+              "6": 13,
+              "7": 16
+            },
+            "skippedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "failedByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "lateByShard": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "byShard": {
+              "0": {
+                "offered": 12,
+                "ok": 12,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 4.5,
+                "p95": 148.5,
+                "p99": 148.5
+              },
+              "1": {
+                "offered": 17,
+                "ok": 17,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 7.5,
+                "p95": 318.5,
+                "p99": 318.5
+              },
+              "2": {
+                "offered": 17,
+                "ok": 17,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 5.5,
+                "p95": 334.5,
+                "p99": 334.5
+              },
+              "3": {
+                "offered": 17,
+                "ok": 17,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 5.5,
+                "p95": 618.5,
+                "p99": 618.5
+              },
+              "4": {
+                "offered": 19,
+                "ok": 19,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 34.5,
+                "p95": 618.5,
+                "p99": 618.5
+              },
+              "5": {
+                "offered": 11,
+                "ok": 11,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 45.5,
+                "p95": 616.5,
+                "p99": 616.5
+              },
+              "6": {
+                "offered": 13,
+                "ok": 13,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 23.5,
+                "p95": 616.5,
+                "p99": 616.5
+              },
+              "7": {
+                "offered": 16,
+                "ok": 16,
+                "failed": 0,
+                "skipped": 0,
+                "late": 0,
+                "served": 1,
+                "p50": 5.5,
+                "p95": 616.5,
+                "p99": 616.5
+              }
+            },
+            "partitioned": true,
             "agentColos": [
               null
             ],
-            "startedAt": "2026-12-14T00:14:31.435Z",
-            "endedAt": "2026-12-14T00:14:37.388Z"
+            "startedAt": "2026-12-14T05:20:04.157Z",
+            "endedAt": "2026-12-14T05:20:10.091Z"
           },
           "_probe": {
-            "rowsWritten": 532,
+            "rowsWritten": 628,
             "requests": {
-              "handle": 604,
-              "consume": 49,
-              "credentialHash": 96,
-              "lookupSession": 480,
+              "handle": 606,
+              "consume": 50,
+              "credentialHash": 104,
+              "lookupSession": 474,
               "invalidations": 8
             },
-            "requestsTotal": 1237,
+            "requestsTotal": 1242,
             "perShard": [
               {
                 "shard": 0,
-                "rowsWritten": 53,
+                "rowsWritten": 69,
                 "calls": {
-                  "handle": 74,
-                  "credentialHash": 13,
-                  "lookupSession": 61,
-                  "consume": 7,
+                  "handle": 58,
+                  "consume": 6,
+                  "credentialHash": 7,
+                  "lookupSession": 46,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 1,
-                "rowsWritten": 55,
+                "rowsWritten": 87,
                 "calls": {
-                  "consume": 4,
-                  "credentialHash": 12,
-                  "handle": 82,
-                  "lookupSession": 84,
+                  "credentialHash": 14,
+                  "handle": 79,
+                  "lookupSession": 64,
+                  "consume": 7,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 2,
-                "rowsWritten": 53,
+                "rowsWritten": 67,
                 "calls": {
-                  "consume": 7,
-                  "credentialHash": 11,
-                  "handle": 86,
-                  "lookupSession": 64,
+                  "consume": 4,
+                  "credentialHash": 13,
+                  "handle": 83,
+                  "lookupSession": 67,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 3,
-                "rowsWritten": 55,
+                "rowsWritten": 79,
                 "calls": {
-                  "handle": 78,
-                  "credentialHash": 17,
-                  "lookupSession": 45,
-                  "consume": 1,
+                  "consume": 5,
+                  "credentialHash": 14,
+                  "handle": 87,
+                  "lookupSession": 67,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 4,
-                "rowsWritten": 68,
+                "rowsWritten": 72,
                 "calls": {
-                  "consume": 7,
-                  "credentialHash": 9,
-                  "handle": 72,
-                  "lookupSession": 69,
+                  "credentialHash": 14,
+                  "consume": 4,
+                  "handle": 96,
+                  "lookupSession": 74,
                   "invalidations": 1
                 }
               },
               {
                 "shard": 5,
-                "rowsWritten": 61,
+                "rowsWritten": 69,
                 "calls": {
-                  "credentialHash": 7,
-                  "handle": 64,
-                  "lookupSession": 48,
-                  "consume": 9,
-                  "invalidations": 1
+                  "handle": 56,
+                  "credentialHash": 14,
+                  "lookupSession": 41,
+                  "invalidations": 1,
+                  "consume": 6
                 }
               },
               {
                 "shard": 6,
-                "rowsWritten": 74,
+                "rowsWritten": 78,
                 "calls": {
-                  "credentialHash": 9,
-                  "handle": 71,
-                  "lookupSession": 54,
-                  "consume": 7,
-                  "invalidations": 1
+                  "credentialHash": 12,
+                  "handle": 65,
+                  "lookupSession": 52,
+                  "invalidations": 1,
+                  "consume": 6
                 }
               },
               {
                 "shard": 7,
-                "rowsWritten": 113,
+                "rowsWritten": 107,
                 "calls": {
-                  "credentialHash": 18,
-                  "handle": 77,
-                  "lookupSession": 55,
-                  "consume": 7,
+                  "consume": 12,
+                  "credentialHash": 16,
+                  "handle": 82,
+                  "lookupSession": 63,
                   "invalidations": 1
                 }
               }
@@ -2818,71 +6652,205 @@
       }
     ]
   },
-  "finishedAt": "2026-12-14T00:14:42.962Z",
+  "finishedAt": "2026-12-14T05:20:16.390Z",
   "analytics": {
-    "readAt": "2026-12-14T00:14:42.964Z",
+    "readAt": "2026-12-14T05:20:16.391Z",
     "probeTotals": {
       "stubCalls": {
-        "handle": 1788,
+        "handle": 1836,
         "authStatus": 15,
-        "consume": 339,
-        "credentialHash": 724,
+        "consume": 356,
+        "credentialHash": 756,
         "signingKey": 8,
         "getJwks": 8,
-        "lookupSession": 1059,
+        "lookupSession": 1065,
         "benchProbe": 240,
+        "benchBurn": 80,
+        "benchColo": 16,
         "importAuthTables": 23,
         "reserve": 20,
         "deliver": 7,
-        "invalidations": 40
+        "invalidations": 41
       },
       "shards": [
         {
           "shard": 0,
-          "rowsWritten": 1523,
-          "statements": 5380
+          "rowsWritten": 1305,
+          "statements": 4666
         },
         {
           "shard": 1,
-          "rowsWritten": 1634,
-          "statements": 5741
+          "rowsWritten": 1645,
+          "statements": 5784
         },
         {
           "shard": 2,
-          "rowsWritten": 1561,
-          "statements": 5345
+          "rowsWritten": 1726,
+          "statements": 6106
         },
         {
           "shard": 3,
-          "rowsWritten": 1444,
-          "statements": 5028
+          "rowsWritten": 1775,
+          "statements": 6093
         },
         {
           "shard": 4,
-          "rowsWritten": 1480,
-          "statements": 5148
+          "rowsWritten": 1816,
+          "statements": 6769
         },
         {
           "shard": 5,
-          "rowsWritten": 1615,
-          "statements": 5105
+          "rowsWritten": 1264,
+          "statements": 4326
         },
         {
           "shard": 6,
-          "rowsWritten": 1387,
-          "statements": 4625
+          "rowsWritten": 1460,
+          "statements": 5275
         },
         {
           "shard": 7,
-          "rowsWritten": 1652,
-          "statements": 5082
+          "rowsWritten": 1749,
+          "statements": 6034
         }
       ]
     }
   },
+  "placements": {
+    "n": 8,
+    "users": 500,
+    "home": {
+      "0": 48,
+      "1": 68,
+      "2": 71,
+      "3": 71,
+      "4": 79,
+      "5": 43,
+      "6": 54,
+      "7": 66
+    },
+    "pad": {
+      "0": 63,
+      "1": 70,
+      "2": 61,
+      "3": 50,
+      "4": 59,
+      "5": 69,
+      "6": 61,
+      "7": 67
+    },
+    "limiter": {
+      "s-si": {
+        "0": 3,
+        "1": 1,
+        "2": 4,
+        "3": 1,
+        "4": 4,
+        "5": 2,
+        "6": 1
+      },
+      "s-su": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "4": 2,
+        "5": 1,
+        "7": 2
+      },
+      "ramp-0.043:si": {
+        "0": 4,
+        "1": 1,
+        "2": 1,
+        "3": 3,
+        "4": 3,
+        "5": 1,
+        "6": 3
+      },
+      "ramp-0.043:su": {
+        "0": 1,
+        "2": 2,
+        "3": 3,
+        "6": 1,
+        "7": 1
+      },
+      "ramp-0.129:si": {
+        "0": 2,
+        "1": 5,
+        "2": 7,
+        "3": 5,
+        "4": 2,
+        "5": 6,
+        "6": 8,
+        "7": 5
+      },
+      "ramp-0.129:su": {
+        "4": 1,
+        "5": 1,
+        "6": 1,
+        "7": 5
+      },
+      "ramp-0.171:si": {
+        "0": 7,
+        "1": 9,
+        "2": 3,
+        "3": 6,
+        "4": 3,
+        "5": 7,
+        "6": 5,
+        "7": 12
+      },
+      "ramp-0.171:su": {
+        "2": 1,
+        "3": 1,
+        "4": 1,
+        "6": 3,
+        "7": 2
+      }
+    },
+    "fixed": {
+      "smokeUser": {
+        "dir": 5,
+        "pad": 3
+      },
+      "smokeAddress": {
+        "signUp": 3,
+        "signIn": 0
+      },
+      "sampleAddresses": {
+        "0": 1,
+        "1": 2,
+        "2": 2,
+        "3": 1,
+        "4": 1,
+        "7": 3
+      },
+      "timingAgentAddresses": {
+        "0": 11,
+        "1": 21,
+        "2": 12,
+        "3": 19,
+        "4": 9,
+        "5": 16,
+        "6": 18,
+        "7": 14
+      },
+      "timingOrchestratorAddresses": {
+        "0": 11,
+        "1": 14,
+        "2": 15,
+        "3": 24,
+        "4": 10,
+        "5": 13,
+        "6": 14,
+        "7": 19
+      }
+    },
+    "sha256": "323d5f4de8db15f5fb83c1d90bf7925be027f66a6a55fc0e14f9405325432120",
+    "at": "2026-12-14T05:20:16.403Z"
+  },
   "teardown": {
     "account": "miniflare",
-    "at": "2026-12-14T00:14:43.005Z",
+    "at": "2026-12-14T05:20:16.446Z",
     "log": [
       "stopped ember-bench-auth-r8n8, ember-bench-auth-r8n8-loadgen"
     ],
