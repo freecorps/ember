@@ -3,6 +3,8 @@
 //
 //   bun docs/spikes/remote/scripts/auth-r8-analyze.ts        → evidence/auth-r8-analysis.json (remote evidence)
 //   bun docs/spikes/remote/scripts/auth-r8-analyze.ts --dry  → evidence/auth-r8-dry-analysis.json (the dry run's)
+//   bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2  → N = 8 from evidence/auth-r8-n8-run2.json (a
+//        labelled re-run, `auth-r8.ts run --n 8 --label run2`), N = 1 from auth-r8-n1.json; writes auth-r8-analysis-run2.json
 //
 // B1's method (auth-b1-analyze.ts), per Auth shard: every Auth object reports one `durableObjectsPeriodicGroups` event
 // per ~60 s period while active, stamped at the period's start; an event's period ends at most 60 s later or where
@@ -28,7 +30,11 @@ import { overMedian } from "../auth-r8/stats.ts";
 
 const DRY = process.argv.includes("--dry");
 const EVIDENCE = join(import.meta.dir, "../evidence");
-const file = (n: number) => join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-n${n}.json`);
+const labelAt = process.argv.indexOf("--label");
+const LABEL = labelAt >= 0 ? process.argv[labelAt + 1] : undefined;
+if (LABEL !== undefined && (DRY || !/^[a-z0-9][a-z0-9-]{0,30}$/.test(LABEL))) throw new Error("--label: a remote re-run's label ([a-z0-9-])");
+/** N = 1's evidence is the first run's; a label names N = 8's re-run (auth-r8.ts `--label`). */
+const file = (n: number) => join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-n${n}${LABEL && n === 8 ? `-${LABEL}` : ""}.json`);
 const r3 = (x: number | null | undefined) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 1000) / 1000);
 const median = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
@@ -356,7 +362,7 @@ if (a1 && a8) {
     return { u: r.u, shards, medianRatio: r3(med(ratios(shards))), medianRatioOrdinary: r3(med(ratios(shards.filter((x) => !slow.has(x.shard))))) };
   });
 }
-writeFileSync(join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-analysis.json`), JSON.stringify(out, null, 2) + "\n");
+writeFileSync(join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-analysis${LABEL ? `-${LABEL}` : ""}.json`), JSON.stringify(out, null, 2) + "\n");
 
 for (const [n, a] of Object.entries(out.n as Record<string, Ev>)) {
   console.log(`\nN = ${n} (${a.users} users): T ${a.T} ok/s, ${a.saturatedAt ?? "ramp never saturated"}`);
