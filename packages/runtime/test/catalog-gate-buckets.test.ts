@@ -11,7 +11,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirTest } from "../src/directory.ts";
 import type { Shard } from "../src/shard.ts";
-import { api, connect, hello, is, sleep, type Client } from "./helpers.ts";
+import { api, connect, hello, is, type Client } from "./helpers.ts";
 
 const N = 32;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "inc-gate" };
@@ -36,18 +36,158 @@ type Inner = {
   regGate: { inFlight: boolean; run(): Promise<{ ok: boolean }> };
   registerOnce(name: string): Promise<void>;
   registrationDue(): boolean;
+  enqueue(p: unknown): void;
+  armAlarm(): void;
+  dropHeld(ws: WebSocket, sid: string): void;
+  handleOne(ws: WebSocket, msg: { t: string; mid?: unknown }): Promise<void>;
+  registering: Promise<void> | null;
+  announcing: Promise<void> | null;
 };
 const inner = (i: Shard) => i as unknown as Inner;
 const meta = (name: string, k: string) => runInDurableObject(byName(name), (i: Shard) => inner(i).getMeta(k));
 const rows = (name: string, sql: string, ...p: SqlStorageValue[]) => runInDurableObject(byName(name), (_i: Shard, s) => s.storage.sql.exec(sql, ...p).toArray());
 const bodies = async (name: string) => (await rows(name, "SELECT body FROM messages ORDER BY rowid")).map((r) => r.body);
-/** Waits until no registration is in flight on `name` (the in-shard attempts take 250 ms). */
+/**
+ * Waits until no registration is in flight on `name`, whatever the runs' outcomes (a test that cares asserts its run's
+ * outcome itself): each pass awaits the run in flight, its rejection included, then looks again, since another trigger
+ * (a gated mutation, a retry) may have started the next run meanwhile. No timer: every pass awaits a real run.
+ */
 async function settled(name: string): Promise<void> {
-  for (let n = 0; n < 200; n++) {
-    if (!(await runInDurableObject(byName(name), (i: Shard) => inner(i).regGate.inFlight))) return;
-    await sleep(10);
-  }
-  throw new Error("the registration never settled");
+  await runInDurableObject(byName(name), async (i: Shard) => {
+    const gate = inner(i).regGate;
+    while (gate.inFlight) await gate.run().catch(() => {});
+  });
+}
+/**
+ * Runs `fn` inside `name`'s Durable Object and waits there for what it returns. A promise continues in the context that
+ * settled it (workerd), so the deferreds below are settled and awaited only in here: the shard's own work never runs in
+ * the test's context, and the test's socket I/O never runs in the shard's.
+ */
+const step = <T>(name: string, fn: (i: Shard) => Promise<T> | T): Promise<T> => runInDurableObject(byName(name), (i: Shard) => fn(i));
+/** A promise the test settles at the step it chooses (inside `step`). */
+type Deferred<T = void> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void };
+function deferred<T = void>(): Deferred<T> {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((ok, ko) => {
+    resolve = ok;
+    reject = ko;
+  });
+  return { promise, resolve, reject };
+}
+/**
+ * Each registration attempt's deadline, fired by the test (`dirTest.attemptDeadline`) in place of a timer: `fire(k)`
+ * fails attempt k as its deadline would; an attempt whose deadline is never fired waits for its own answer.
+ */
+function deadlines(): { fire(k: number): void } {
+  const all: Array<Deferred<never>> = [];
+  dirTest.attemptDeadline = () => {
+    const d = deferred<never>();
+    all.push(d);
+    return d.promise;
+  };
+  return {
+    fire: (k) => {
+      const d = all[k - 1];
+      // A step fired out of order fails loudly here, not as a TypeError.
+      if (!d) throw new Error(`test: attempt ${k}'s deadline is not armed yet (attempt ${k} was not sent)`);
+      d.reject(new Error(`test: attempt ${k}'s deadline`));
+    },
+  };
+}
+/**
+ * The mutations that reached `name`'s `enqueue` (where the gate holds them), counted on the current instance (an
+ * eviction drops the count): `arrived(n)` resolves once `n` did.
+ */
+async function arrivals(name: string): Promise<(n: number) => Promise<void>> {
+  let count = 0;
+  const waiting: Array<{ n: number; d: Deferred }> = [];
+  await step(name, (i) => {
+    const s = inner(i);
+    const enqueue = s.enqueue.bind(s);
+    s.enqueue = (p: unknown) => {
+      enqueue(p);
+      count++;
+      for (const w of waiting.filter((w) => count >= w.n)) {
+        waiting.splice(waiting.indexOf(w), 1);
+        w.d.resolve();
+      }
+    };
+  });
+  return (n) =>
+    step(name, () => {
+      if (count >= n) return;
+      const d = deferred();
+      waiting.push({ n, d });
+      return d.promise;
+    });
+}
+/** The first socket close `name`'s current instance handled (`webSocketClose`'s `dropHeld`): `dropped()` resolves after it. */
+async function drops(name: string): Promise<() => Promise<void>> {
+  const dropped = deferred();
+  await step(name, (i) => {
+    const s = inner(i);
+    const dropHeld = s.dropHeld.bind(s);
+    s.dropHeld = (ws: WebSocket, sid: string) => {
+      dropHeld(ws, sid);
+      dropped.resolve();
+    };
+  });
+  return () => step(name, () => dropped.promise);
+}
+let barrierQid = 1_000_000;
+/**
+ * Waits until the shard handled every frame `c` sent before: it handles one socket's frames in order (`chains`), so a
+ * query sent after them is answered after them. For frames that never reach `enqueue` (a cut socket's), or that wake an
+ * evicted shard (a `runInDurableObject` could wake it first).
+ */
+async function handled(c: Client): Promise<void> {
+  const qid = ++barrierQid;
+  c.send({ t: "q", qid, fn: "messages:list", args: { channel: "barrier" } });
+  await c.waitFor(is("qres", (m) => m.qid === qid));
+}
+/**
+ * A late ack driven step by step, with no wall-clock deadline (`dirTest.attemptDeadline`): `name`'s registration attempt
+ * 1 is out until the test fires its deadline (`fire(1)`, it then counts as failed) and `release`s it, then registers
+ * for real (`acked` once its ack is persisted); every later attempt runs `then(k)` and throws (the bucket cannot be
+ * reached), and has no deadline. Installed before the shard knows its name: the boot's registration run sends attempt
+ * 1 (`sent`). `queued` resolves once a mutation waits in `pending`. Used inside `step` only.
+ */
+async function lateAck(name: string, then?: (k: number, t: { release: () => void; acked: Promise<void> }) => Promise<void> | void) {
+  const deadline = deadlines();
+  const sent = deferred();
+  const release = deferred();
+  const acked = deferred();
+  const queued = deferred();
+  await runInDurableObject(byName(name), (i: Shard) => {
+    const s = inner(i);
+    const real = s.registerOnce.bind(s);
+    const enqueue = s.enqueue.bind(s);
+    let calls = 0;
+    s.registerOnce = async (n: string) => {
+      const k = ++calls;
+      if (k === 1) {
+        sent.resolve();
+        await release.promise;
+        await real(n);
+        acked.resolve();
+        return;
+      }
+      await then?.(k, { release: () => release.resolve(), acked: acked.promise });
+      throw new Error("test: the bucket cannot be reached");
+    };
+    s.enqueue = (p: unknown) => {
+      enqueue(p);
+      queued.resolve();
+    };
+  });
+  return {
+    sent: sent.promise,
+    queued: queued.promise,
+    acked: acked.promise,
+    release: () => release.resolve(),
+    fire: deadline.fire,
+  };
 }
 /** The period is over (time moved, not waited): its end in the past. */
 const endPeriod = (name: string) => runInDurableObject(byName(name), (i: Shard) => inner(i).setMeta("dir_reg_until", String(Date.now() - 1)));
@@ -74,6 +214,7 @@ afterEach(() => {
   delete dirTest.registerAttempts;
   delete dirTest.failRestoreRecord;
   delete dirTest.attemptMs;
+  delete dirTest.attemptDeadline;
   delete dirTest.registerShardCalls;
 });
 
@@ -171,25 +312,29 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
 
   it("an ack that arrives after its attempt's deadline commits what the failed period held, and clears the failure state", async () => {
     const name = fresh();
-    dirTest.attemptMs = 50;
-    // The first attempt hangs until the test releases it, then registers for real; the two others fail at once.
-    type Late = { released?: boolean };
-    await runInDurableObject(byName(name), (i: Shard) => {
-      const real = inner(i).registerOnce.bind(inner(i));
-      let calls = 0;
-      inner(i).registerOnce = async (n: string) => {
-        if (++calls > 1) throw new Error("test: the bucket cannot be reached");
-        while (!(i as unknown as Late).released) await sleep(5);
-        return real(n);
-      };
-    });
+    // Attempt 1 is out past its deadline; attempts 2 and 3 fail at once; the test releases attempt 1 once the run failed.
+    const late = await lateAck(name);
     const c = await socket(name);
+    await step(name, () => late.sent);
     send(c, 1, "m1");
-    await sleep(50);
-    await settled(name);
+    await step(name, () => late.queued);
+    const outcome = await step(name, async (i) => {
+      const run = inner(i).regGate.run();
+      late.fire(1);
+      const o = await run;
+      // The ack lands inside the failed period: its end is the test's (time moved, not waited), pushed an hour on in the
+      // turn that recorded it, so the period's own attempt cannot run (and close the socket) first.
+      inner(i).setMeta("dir_reg_until", String(Date.now() + 3_600_000));
+      inner(i).armAlarm();
+      return o;
+    });
+    expect(outcome).toMatchObject({ ok: false, kind: "entered" });
     expect(await meta(name, "dir_reg_backoff")).toBe("1000");
     expect(c.frames.filter((m) => m.t === "mres")).toEqual([]);
-    await runInDurableObject(byName(name), (i: Shard) => void ((i as unknown as Late).released = true));
+    await step(name, () => {
+      late.release();
+      return late.acked;
+    });
     const r = await c.waitFor(is("mres", (m) => m.mid === 1));
     expect((r as { ok: boolean }).ok).toBe(true);
     expect(await bodies(name)).toEqual(["m1"]);
@@ -202,28 +347,23 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
 
   it("a run that fails after an earlier attempt's late ack registered the shard commits what waited", async () => {
     const name = fresh();
-    dirTest.attemptMs = 1_000;
-    // Attempt 1 hangs past its deadline; attempt 2 releases it, waits for its ack to land, then fails, as does attempt 3.
-    type Late = { released?: boolean };
-    await runInDurableObject(byName(name), (i: Shard) => {
-      const real = inner(i).registerOnce.bind(inner(i));
-      const late = i as unknown as Late;
-      let calls = 0;
-      inner(i).registerOnce = async (n: string) => {
-        const k = ++calls;
-        if (k === 1) {
-          while (!late.released) await sleep(5);
-          return real(n);
-        }
-        if (k === 2) {
-          late.released = true;
-          while (inner(i).getMeta("dir_registered") === null) await sleep(5);
-        }
-        throw new Error("test: the bucket cannot be reached");
-      };
+    // Attempt 1 is out past its deadline; attempt 2 releases it, waits for its ack to land, then fails, as does attempt 3.
+    const late = await lateAck(name, async (k, t) => {
+      if (k !== 2) return;
+      t.release();
+      await t.acked;
     });
     const c = await socket(name);
+    await step(name, () => late.sent);
     send(c, 1, "m1");
+    await step(name, () => late.queued);
+    const outcome = await step(name, (i) => {
+      const run = inner(i).regGate.run();
+      late.fire(1);
+      return run;
+    });
+    // The run itself failed (its three attempts did), with the shard registered by attempt 1's late ack meanwhile.
+    expect(outcome).toMatchObject({ ok: false, kind: "entered" });
     const r = await c.waitFor(is("mres", (m) => m.mid === 1));
     expect((r as { ok: boolean }).ok).toBe(true);
     expect(await bodies(name)).toEqual(["m1"]);
@@ -233,74 +373,69 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
 
   it("a socket closed while a run is in flight after a late ack loses its entries: the run's settlement commits none of them", async () => {
     const name = fresh();
-    dirTest.attemptMs = 1_000;
-    // Attempt 1 hangs past its deadline; attempt 2 releases it, waits for its ack to land (the shard is registered while
+    // Attempt 1 is out past its deadline; attempt 2 releases it, waits for its ack to land (the shard is registered while
     // this run is still in flight), then for the test to close the socket, then fails, as does attempt 3.
-    type Late = { released?: boolean; closed?: boolean };
-    await runInDurableObject(byName(name), (i: Shard) => {
-      const real = inner(i).registerOnce.bind(inner(i));
-      const late = i as unknown as Late;
-      let calls = 0;
-      inner(i).registerOnce = async (n: string) => {
-        const k = ++calls;
-        if (k === 1) {
-          while (!late.released) await sleep(5);
-          return real(n);
-        }
-        if (k === 2) {
-          late.released = true;
-          while (!late.closed) await sleep(5);
-        }
-        throw new Error("test: the bucket cannot be reached");
-      };
+    const registered = deferred();
+    const proceed = deferred();
+    const late = await lateAck(name, async (k, t) => {
+      if (k !== 2) return;
+      t.release();
+      await t.acked;
+      registered.resolve();
+      await proceed.promise;
     });
+    const dropped = await drops(name);
     const c = await socket(name);
+    await step(name, () => late.sent);
     send(c, 1, "m1");
-    for (let n = 0; (await meta(name, "dir_registered")) === null; n++) {
-      if (n > 300) throw new Error("the late ack never landed");
-      await sleep(10);
-    }
+    await step(name, () => late.queued);
+    let run!: Promise<unknown>;
+    await step(name, (i) => {
+      run = inner(i).regGate.run();
+      late.fire(1);
+      return registered.promise;
+    });
+    expect(await meta(name, "dir_registered")).not.toBeNull();
     c.close();
-    await sleep(50);
+    await dropped();
     expect(await runInDurableObject(byName(name), (i: Shard) => inner(i).regGate.inFlight)).toBe(true);
-    await runInDurableObject(byName(name), (i: Shard) => void ((i as unknown as Late).closed = true));
-    await settled(name);
-    await sleep(20);
+    const outcome = await step(name, () => {
+      proceed.resolve();
+      return run;
+    });
+    expect(outcome).toMatchObject({ ok: false, kind: "entered" });
     expect(await bodies(name)).toEqual([]);
     expect(await runInDurableObject(byName(name), (i: Shard) => inner(i).pending.length)).toBe(0);
   });
 
   it("a run that throws (a meta write) after a late ack registered the shard still settles: what waited commits (I12)", async () => {
     const name = fresh();
-    dirTest.attemptMs = 1_000;
-    // Attempt 1 hangs past its deadline; attempt 2 releases it and waits for its ack to land; attempts 2 and 3 fail, and
+    // Attempt 1 is out past its deadline; attempt 2 releases it and waits for its ack to land; attempts 2 and 3 fail, and
     // recording the failure state then throws: the run rejects with no outcome while the shard is registered.
-    type Late = { released?: boolean };
-    await runInDurableObject(byName(name), (i: Shard) => {
+    const late = await lateAck(name, async (k, t) => {
+      if (k !== 2) return;
+      t.release();
+      await t.acked;
+    });
+    await step(name, (i) => {
       const s = inner(i);
-      const real = s.registerOnce.bind(s);
       const setMeta = s.setMeta.bind(s);
-      const late = i as unknown as Late;
-      let calls = 0;
-      s.registerOnce = async (n: string) => {
-        const k = ++calls;
-        if (k === 1) {
-          while (!late.released) await sleep(5);
-          return real(n);
-        }
-        if (k === 2) {
-          late.released = true;
-          while (s.getMeta("dir_registered") === null) await sleep(5);
-        }
-        throw new Error("test: the bucket cannot be reached");
-      };
       s.setMeta = (k: string, v: string) => {
         if (k === "dir_reg_backoff") throw new Error("test: the meta write failed");
         setMeta(k, v);
       };
     });
     const c = await socket(name);
+    await step(name, () => late.sent);
     send(c, 1, "m1");
+    await step(name, () => late.queued);
+    const outcome = await step(name, (i) => {
+      const run = inner(i).regGate.run();
+      late.fire(1);
+      return run;
+    });
+    // Recording the run's failure threw; it settles as the success the late ack made it.
+    expect(outcome).toEqual({ ok: true });
     const r = await c.waitFor(is("mres", (m) => m.mid === 1));
     expect((r as { ok: boolean }).ok).toBe(true);
     expect(await bodies(name)).toEqual(["m1"]);
@@ -400,9 +535,10 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     dirTest.failRegister = 3;
     const c = await socket(name);
     await settled(name);
+    const arrived = await arrivals(name);
     send(c, 1, "m1");
     send(c, 2, "m2");
-    await sleep(50);
+    await arrived(2);
     await settled(name);
     expect(c.frames.filter((m) => m.t === "mres")).toEqual([]);
     const state = await runInDurableObject(byName(name), async (i: Shard, s) => {
@@ -415,7 +551,8 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     expect(state.pending).toBe(2);
     // A mutation arriving inside the period is held too, without an attempt.
     send(c, 3, "m3");
-    await sleep(50);
+    await arrived(3);
+    await settled(name);
     expect(dirTest.registerAttempts).toBe(3);
     dirTest.failRegister = 0;
     await endPeriod(name);
@@ -434,10 +571,11 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     const a = await socket(name);
     const b = await socket(name);
     const idle = await socket(name);
+    const arrived = await arrivals(name);
     send(a, 1, "a1");
     send(b, 1, "b1");
     send(b, 2, "b2");
-    await sleep(50);
+    await arrived(3);
     await settled(name);
     const aClosed = closed(a);
     const bClosed = closed(b);
@@ -465,21 +603,32 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     const name = fresh();
     dirTest.failRegister = 1000;
     const c = await socket(name);
+    const arrived = await arrivals(name);
     send(c, 1, "held");
-    await sleep(50);
+    await arrived(1);
     await settled(name);
     // The next frame waits in its session check while the period ends.
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    await runInDurableObject(byName(name), (i: Shard) => {
-      const real = inner(i).checkSensitive.bind(i);
-      inner(i).checkSensitive = async (fn, att) => {
-        if (fn === "messages:send") await gate;
+    const checking = deferred();
+    const gate = deferred();
+    const done = deferred();
+    await step(name, (i) => {
+      const s = inner(i);
+      const real = s.checkSensitive.bind(i);
+      s.checkSensitive = async (fn, att) => {
+        if (fn === "messages:send") {
+          checking.resolve();
+          await gate.promise;
+        }
         return real(fn, att);
+      };
+      const handleOne = s.handleOne.bind(i);
+      s.handleOne = async (ws, msg) => {
+        await handleOne(ws, msg);
+        if (msg.t === "mut" && msg.mid === 2) done.resolve();
       };
     });
     send(c, 2, "later");
-    await sleep(30);
+    await step(name, () => checking.promise);
     const gone = closed(c);
     await endPeriod(name);
     await runDurableObjectAlarm(byName(name));
@@ -489,8 +638,11 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     await endPeriod(name);
     await runInDurableObject(byName(name), async (i: Shard) => void (await inner(i).regGate.run()));
     expect(await meta(name, "dir_registered")).not.toBeNull();
-    release();
-    await sleep(50);
+    // The frame leaves its session check and is handled to its end: dropped, as its socket is cut.
+    await step(name, () => {
+      gate.resolve();
+      return done.promise;
+    });
     expect(await bodies(name)).toEqual([]);
   });
 
@@ -499,12 +651,14 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     dirTest.failRegister = 1000;
     const a = await socket(name);
     const b = await socket(name);
+    const arrived = await arrivals(name);
+    const dropped = await drops(name);
     send(a, 1, "from-a");
     send(b, 1, "from-b");
-    await sleep(50);
+    await arrived(2);
     await settled(name);
     a.close();
-    for (let n = 0; n < 100 && (await runInDurableObject(byName(name), (i: Shard) => inner(i).pending.length)) !== 1; n++) await sleep(10);
+    await dropped();
     expect(await runInDurableObject(byName(name), (i: Shard) => inner(i).pending.length)).toBe(1);
     dirTest.failRegister = 0;
     await endPeriod(name);
@@ -518,15 +672,16 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     const name = fresh();
     dirTest.failRegister = 1000;
     const c = await socket(name);
+    const arrived = await arrivals(name);
     send(c, 1, "lost");
-    await sleep(50);
+    await arrived(1);
     await settled(name);
     // A hibernation eviction: memory (the held entry, the holders, the cut set) is gone; the socket and its attachment's
     // `hold` survive. A later mutation of that socket wakes the shard, whose boot scan cuts the socket first: the
     // mutation must not commit before the client resends the lost one.
     await evictDurableObject(byName(name));
     send(c, 2, "after");
-    await sleep(50);
+    await handled(c);
     expect(c.frames.filter((m) => m.t === "mres")).toEqual([]);
     await runInDurableObject(byName(name), (i: Shard) => {
       expect(inner(i).pending).toEqual([]);
@@ -534,27 +689,31 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
       expect(inner(i).cut.has(ws!)).toBe(true);
       expect([...inner(i).holders.values()]).toEqual(["lost"]);
     });
-    // The period's attempt hangs (the bucket never answers): the lost socket is closed at the period's end, before the
-    // attempt answers, since nothing of it can commit (BB3, row 28's 90 s, D-44).
-    dirTest.attemptMs = 2_000;
-    type Hang = { hung?: boolean };
-    await runInDurableObject(byName(name), (i: Shard) => {
+    // The period's attempt hangs (the bucket never answers) until the test fires its deadline: the lost socket is closed
+    // at the period's end, before the attempt answers, since nothing of it can commit (BB3, row 28's 90 s, D-44).
+    const deadline = deadlines();
+    const hung = deferred();
+    await step(name, (i) => {
       inner(i).registerOnce = () => {
-        (i as unknown as Hang).hung = true;
+        hung.resolve();
         return new Promise<void>(() => {});
       };
     });
     const gone = closed(c);
     await endPeriod(name);
     const alarm = runDurableObjectAlarm(byName(name));
-    for (let n = 0; !(await runInDurableObject(byName(name), (i: Shard) => (i as unknown as Hang).hung)); n++) {
-      if (n > 300) throw new Error("the period's attempt never started");
-      await sleep(5);
-    }
+    await step(name, () => hung.promise);
     // While that attempt is still out, the lost socket is already closed and no longer held.
     const during = await runInDurableObject(byName(name), (i: Shard) => ({ inFlight: inner(i).regGate.inFlight, holders: inner(i).holders.size }));
     expect(during).toEqual({ inFlight: true, holders: 0 });
     expect((await gone).code).toBe(1013);
+    // The attempt's deadline: the period's attempt fails.
+    const outcome = await step(name, (i) => {
+      const run = inner(i).regGate.run();
+      deadline.fire(1);
+      return run;
+    });
+    expect(outcome).toMatchObject({ ok: false, kind: "failed" });
     await alarm;
     expect(await bodies(name)).toEqual([]);
 
@@ -562,8 +721,9 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     const other = fresh();
     dirTest.failRegister = 1000;
     const d = await socket(other);
+    const arrivedOther = await arrivals(other);
     send(d, 1, "x");
-    await sleep(50);
+    await arrivedOther(1);
     await settled(other);
     const dGone = closed(d);
     dirTest.failRegister = 0;
@@ -652,7 +812,15 @@ describe("forward-or-refuse (catalog §4.2)", () => {
     await runDurableObjectAlarm(byName(name));
     expect(await meta(name, "catalog_registered")).not.toBeNull();
     expect(await meta(name, "dir_registered")).toBeNull();
-    await sleep(50); // nothing more goes out in the background
+    // Nothing more goes out in the background: no announcement, registration or gate run is left in flight.
+    await step(name, async (i) => {
+      const s = inner(i);
+      await Promise.all([s.announcing, s.registering, s.regGate.inFlight ? s.regGate.run() : null]);
+    });
+    // And none is left to start: the gate is idle after every run settles, and no re-registration is due (the alarm's
+    // idle retry has nothing to send), so no later trigger can add a call the assertion below would miss (Gitar).
+    await settled(name);
+    expect(await runInDurableObject(byName(name), (i: Shard) => ({ inFlight: inner(i).regGate.inFlight, due: inner(i).registrationDue() }))).toEqual({ inFlight: false, due: false });
     expect(dirTest.registerShardCalls).toEqual([{ shard: name, opts: { resync: true } }]);
     expect(await meta(name, "bcast_pending")).toBeNull();
     expect(await meta(name, "bcast_announced")).toBe("1");

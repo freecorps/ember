@@ -2649,7 +2649,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           .catch((e: unknown) => console.error(`ember: shard catalog gate of ${this.shardName}: settling a late ack`, e));
         return sent;
       },
-      timeout: (p, ms) => withTimeout(p, dirTest.attemptMs ?? ms, `${this.shardName}'s registration attempt`),
+      timeout: (p, ms) => (DIR_TEST_FLAG && dirTest.attemptDeadline ? Promise.race([p, dirTest.attemptDeadline()]) : withTimeout(p, dirTest.attemptMs ?? ms, `${this.shardName}'s registration attempt`)),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       now: () => Date.now(),
       random: () => Math.random(),
