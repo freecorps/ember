@@ -57,6 +57,12 @@ export const dirTest: {
   fenceAttemptMs?: number | undefined;
   /** A registration attempt's deadline in place of `GATE_ATTEMPT_MS` (a hung RPC, §5). */
   attemptMs?: number | undefined;
+  /**
+   * A registration attempt's deadline fired by the test in place of the timer (`attemptMs`, `GATE_ATTEMPT_MS`): called
+   * once per attempt, after the attempt is sent; the attempt fails when the promise it returns rejects. A test then
+   * orders an attempt's deadline against a late ack step by step, with no wall-clock wait.
+   */
+  attemptDeadline?: (() => Promise<never>) | undefined;
   /** The legacy table's deletion batch in place of `DELETE_BATCH` (§9.2). */
   deleteBatch?: number | undefined;
   /** When set, `global:main.registerShard` records each call it receives (its shard and options). */
