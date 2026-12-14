@@ -54,19 +54,28 @@ The harness changed after the N = 8 re-run's first attempt aborted
 - `abortedSteps`;
 - `--label`.
 
-Each local check below ran once, under its own acquisition of the heavy lock, and exited 0.
+Each local check below ran once, under its own acquisition of the heavy lock, and exited 0. They were run again
+after PR #425's first review round, with the app's Cache API off (Miniflare's no-op cache, as on `workers.dev`:
+below); the numbers are that run's.
+
+- **The Cache API off** (PR #425's review). The remote runs serve the app on `workers.dev`. There the auth refresh
+  path has no colo tier (`#tierFor`), so every `/token` without a grant (`r`) takes the Auth DO. Miniflare's cache is
+  on by default. With it, a session whose grant an earlier no-grant `/token` had cached was served by the Worker: the
+  sample check's 6–10 users and repeated draws. The probe then counted fewer DO `handle`s than `r`'s ok: 21 for 24 at
+  N = 1, and 23 for 24 in the first dry run's evidence. Those counts were correct, but for a path the remote run does
+  not have. With the cache off, `r`'s `handle` equals its ok at both N (24 of 24, 32 of 32).
 
 - **`dry`** (N = 1, then N = 8, one process; the same builds `cde7a77e44cd` and `bff298e535bb`):
-  - **Fixed steps.** They served everything offered: 186 of 186 ok at N = 1 and 242 of 242 at N = 8. None
+  - **Fixed steps.** They served everything offered: 186 of 186 ok at N = 1 and 252 of 252 at N = 8. None
     failed, skipped, lagged or ran late.
   - **Agents.** There were now 2 per shard in every fixed step: 16 agents at N = 1, 128 at N = 8 (each step 16).
     Every agent reported its timing. The alarm fired at most 5 ms after it was armed for, and the first tick left
-    at most 11 ms after `startAt`.
+    at most 10 ms after `startAt`.
   - **App shards' first contact.** All 16 answered `200 ok` at both N.
   - **The ramp.**
     - At N = 1 it served 5.8, 11.2 and 22.2 ops/s, all offered.
-    - At N = 8 it served 51, 144.7 and 189.2 of 190.2 ops/s. The last row is 99.47 %: 6 skips on shards 0, 2, 6
-      and 7, laptop noise as before.
+    - At N = 8 it served 50.7, 144.8 and 189.3 of 190 ops/s. The last row is 99.65 %: 4 skips on shards 0, 4 and
+      7, laptop noise as before.
     - The verdict is "incomplete" with T1 = 22.2 unsaturated, as it must be locally (verdict step u = 0.129,
       served 100 %).
   - **The exceptions' capture.** Its self-test passed. It folded 161 events (N = 1) and 241 (N = 8) into 3 messages
@@ -75,10 +84,10 @@ Each local check below ran once, under its own acquisition of the heavy lock, an
     startup's "Rate limiting could not determine a client IP" warning, outside any step. There were no capture
     problems.
 - **`decouple`**: its three rules held with 2 agents per shard.
-  - The slow shard (5) saturated at 0.40 of what it was offered, and every other shard served all of it in the
+  - The slow shard (5) saturated at 0.53 of what it was offered, and every other shard served all of it in the
     partitioned step.
-  - In the coupled step the others served 0.70–0.77.
-  - The calibration named shard 5 alone, at 2.99× the median, and none in the even case (max/median 1.08).
+  - In the coupled step the others served 0.79–0.87.
+  - The calibration named shard 5 alone, at 3.02× the median, and none in the even case (max/median 1.07).
 - **`teardown-test`**: all seven faults behaved as expected: exit codes 1, 2, 1, 143, 3, 143 and 3 forced.
 - **The analysis** (`auth-r8-analyze.ts --dry`) ran on the new evidence (`auth-r8-dry-analysis.json`). It also gives
   `--label` (the re-run's N = 8 file) a path.

@@ -386,6 +386,10 @@ and the agents only count where it went. New in R8:
   `exceptionsFailure` and does not stop the teardown.
 - Locally, the same fold runs over Miniflare's structured logs, behind a self-test (`exceptionsSelfTest`) that
   must pass before the measurement.
+
+**The dry run's app runs with the Cache API off** (Miniflare's no-op cache; PR #425's review). That is what
+`workers.dev`, where the remote runs serve it, gives the auth refresh path: no colo tier, so `r`'s `/token` without a
+grant always takes the Auth DO (`auth-shards-r8-dry.md`, "After the re-run's attempt 1").
 - The capture is evidence, not an abort rule. Cloudflare may sample a tail under load (open question).
 
 ## Calibration and colo
