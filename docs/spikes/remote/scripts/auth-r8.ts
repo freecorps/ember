@@ -998,6 +998,10 @@ class Run {
     // its 40 about 25 times: the only class with warm rows, and the one attempt 3 found ≈ 10 ms faster.
     const users = PLAN.elsewhere;
     const classes: Array<{ cls: UserClass; count: number }> = [{ cls: "here", count: Math.min(this.st.seeded ?? 0, users) }, ...(this.n > 1 ? [{ cls: "elsewhere" as const, count: Math.min(this.st.elsewhere ?? 0, users) }] : []), { cls: "unknown", count: users }];
+    // A class with no user (a state without `seeded`/`elsewhere`) would time `NaN` emails, an unknown user's path:
+    // refused before anything is armed, rather than clamped to a user that may not exist.
+    const empty = classes.filter((c) => !(c.count > 0)).map((c) => c.cls);
+    if (empty.length) throw new Error(`timing: no seeded user for ${empty.join(", ")} (state: seeded ${this.st.seeded ?? "unset"}, elsewhere ${this.st.elsewhere ?? "unset"})`);
     const per = PLAN.timingPerClass;
     const label = "t-agent";
     const startAt = this.nextStart(0, 5_000);
