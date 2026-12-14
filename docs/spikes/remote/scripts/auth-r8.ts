@@ -40,8 +40,8 @@
 
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { join, resolve } from "node:path";
-import { randomBytes } from "node:crypto";
+import { basename, join, resolve } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
 import * as esbuild from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "../../../../packages/cli/node_modules/miniflare/dist/src/index.js";
 import { loadProject, type Project } from "../../../../packages/cli/src/config.ts";
@@ -105,6 +105,16 @@ if (LABEL !== undefined && (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(LABEL) || phase ==
   process.exit(64);
 }
 const LABELLED = LABEL ? `-${LABEL}` : "";
+/**
+ * The N = 1 run whose ramp gives T1 to an N > 1 run (D-104): unlabelled (`auth-r8-n1.json`, run 1's) unless
+ * `--n1-label` names another. Not `--label`: attempt 2 of the re-run (`--label run2`) looked for `auth-r8-n1-run2.json`,
+ * found none, and failed at its ramp after the whole run. `run` now checks it before anything is created.
+ */
+const N1_LABEL = flag("n1-label");
+if (N1_LABEL !== undefined && !/^[a-z0-9][a-z0-9-]{0,30}$/.test(N1_LABEL)) {
+  console.error("--n1-label: [a-z0-9-], at most 31 characters");
+  process.exit(64);
+}
 if (INJECT !== undefined && (phase !== "dry" || !FAULTS.includes(INJECT))) {
   console.error(`--inject is the dry run's only, one of ${FAULTS.join(", ")}`);
   process.exit(64);
@@ -227,6 +237,8 @@ const nameOf = (n: number) => ({
   // An injected run writes outside the evidence (the teardown test aggregates it): never the dry run's files.
   ev: INJECT ? join(TMP, `auth-r8-inject-${INJECT}-n${n}.json`) : phase === "decouple" ? join(EVIDENCE, "auth-r8-dry-decouple.json") : join(EVIDENCE, `auth-r8${LOCAL ? "-dry" : ""}-n${n}${LABELLED}.json`),
 });
+/** The N = 1 evidence an N > 1 run's ramp is sized from (`--n1-label`, see above; the dry run's own locally). */
+const n1Evidence = () => (LOCAL ? nameOf(1).ev : join(EVIDENCE, `auth-r8-n1${N1_LABEL ? `-${N1_LABEL}` : ""}.json`));
 const assertBench = (name: string) => {
   if (!/^ember-bench-[a-z0-9-]+$/.test(name)) throw new Error(`refusing a resource not named ember-bench-*: ${name}`);
 };
@@ -1100,7 +1112,7 @@ class Run {
   /** The ramp's steps: N = 1, `rampU`; N > 1, sized from N = 1's evidence (see the plan, "The ramp at N = 8"). */
   rampPlan(): { us: number[]; mandatory: number[]; t1?: number; t1LowerBound?: boolean; uVerdict?: number } {
     if (this.n === 1) return { us: PLAN.rampU, mandatory: [] };
-    const n1 = nameOf(1).ev;
+    const n1 = n1Evidence();
     if (!existsSync(n1)) return { us: [], mandatory: [] };
     const rows = (JSON.parse(readFileSync(n1, "utf8")).ramp?.rows ?? []) as Ev[];
     const stopped = JSON.parse(readFileSync(n1, "utf8")).ramp?.stopped;
@@ -2281,6 +2293,17 @@ async function remote() {
     // A new run never writes over an earlier one's evidence or log (attempt 1 of the re-run wrote over run 1's).
     console.error(`refusing to start: ${existsSync(r.names.ev) ? r.names.ev : LOG_FILE} exists (an earlier run's); pass a new --label <name>`);
     process.exit(1);
+  }
+  if (phase === "run" && r.n > 1) {
+    // Before anything is created: an N > 1 run's ramp needs N = 1's saturated evidence (D-104's T1). Checked here, at
+    // no cost, not at the ramp after the whole run (attempt 2 of the re-run).
+    const plan = r.rampPlan();
+    if (!plan.us.length) {
+      console.error(`refusing to start: no saturated N = 1 ramp in ${n1Evidence()} (run N = 1 first, or pass --n1-label)`);
+      process.exit(1);
+    }
+    r.ev.n1Reference = { file: basename(n1Evidence()), sha256: createHash("sha256").update(readFileSync(n1Evidence())).digest("hex"), t1: plan.t1 ?? null, uVerdict: plan.uVerdict ?? null };
+    say(`N = 1 reference: ${r.ev.n1Reference.file}, T1 ${plan.t1} ok/s, verdict step u = ${plan.uVerdict}`);
   }
   if (phase === "run") {
     // Before anything is created: refuse while any ember-bench-* resource exists. Nothing of this run exists yet, so
