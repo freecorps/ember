@@ -130,6 +130,7 @@ import {
   parseRouteKey,
   place,
   queryShard,
+  isSessionTokenShape,
   ROUTE_KEY_HEADER,
   ROUTE_REDIRECT_HEADER,
   ROUTED_SHARD_HEADER,
@@ -371,14 +372,7 @@ const nfcLower = (v: string) => v.normalize("NFC").toLowerCase();
 type DirectTable = { name: string; col(field: string): string | undefined };
 type DirectNames = { user: DirectTable; session: DirectTable; account: DirectTable };
 
-/**
- * Better Auth session tokens are `generateId(32)` (32 alphanumerics), sent by the bearer plugin as is or signed
- * (`<token>.<sig>`, possibly URL-encoded). On Auth shards (#217 c) they are 33: `e` + a 3-character tag + 29
- * alphanumerics (docs/design/auth-sharding.md §2.2); accepted always (§15 row 1), so a Worker rolled back to this
- * version still accepts tagged tokens. The API-key plugin's default keys are `<prefix><64 letters>`, which never
- * match; a custom `customKeyGenerator` that issues exactly this shape is not accepted as a bearer (use its header).
- */
-export const isSessionTokenShape = (token: string) => /^[A-Za-z0-9]{32,33}(?:$|[.%])/.test(token);
+export { isSessionTokenShape };
 
 /** Instance of the Auth DO class (what `ctx.exports` / bindings see). */
 export type AuthDurableObject = DurableObject<AuthEnv> & AuthRpc & { readonly options: BetterAuthOptions; [OWN_ALARM]?(): boolean };
@@ -410,12 +404,20 @@ export interface EmberAuth {
    * for the background feed refreshes of `ember.refresh` mode `"worker"` (without it they run inline).
    */
   fetch(request: Request, env?: AuthEnv, ctx?: WaitUntil): Promise<Response | null>;
-  /** `EmberAuthHook.verify`: JWT → cookie-cache value → session token. */
+  /**
+   * `EmberAuthHook.verify`: JWT → cookie-cache value → session token. Like every `verify*` here: null when the token is
+   * invalid (forged, expired, ended, unknown, or not a credential at all: anything outside visible ASCII); throws an
+   * error with `code: "AuthUnavailable"` when it could not be checked (the session store or the signing keys out of
+   * reach, #424). A caller that is not the Ember Worker fails closed on that throw (a 500 unless it answers 503 itself).
+   */
   verify(token: string, o?: VerifyOptions): Promise<Identity | null>;
-  /** Always the authoritative DO lookup (revocation-exact). */
+  /** Always the authoritative DO lookup (revocation-exact). Null or `AuthUnavailable`, as `verify`. */
   verifySensitive(token: string): Promise<Identity | null>;
+  /** The request's bearer, cookie cache or session cookie. Null or `AuthUnavailable`, as `verify`. */
   verifyRequest(request: Request, o?: VerifyOptions): Promise<Identity | null>;
+  /** `verify` with how the token was checked (`via`). Null or `AuthUnavailable`, as `verify`. */
   verifyDetailed(token: string, o?: VerifyOptions): Promise<VerifyResult | null>;
+  /** `verifyRequest` with `via`. Null or `AuthUnavailable`, as `verify`. */
   verifyRequestDetailed(request: Request, o?: VerifyOptions): Promise<VerifyResult | null>;
   /**
    * Stub of the Auth DO (internal RPC): the real `DurableObjectStub`, so its direct calls are not counted as singleton
@@ -2286,7 +2288,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async lookupSession(q: SessionQuery): Promise<SessionInfo | null> {
       // In the router's scope (#217 c3a): an API key's lookup by its hash is answered here only for a key naming this
       // shard (review A-1 on #374), and a router failure throws, never a silent null.
-      const keys = "token" in q ? (apiKeyHeader && !isSessionTokenShape(q.token) ? new Headers({ [apiKeyHeader]: q.token }) : null) : "headers" in q ? asHeaders(q.headers) : null;
+      let keys: Headers | null;
+      try {
+        keys = "token" in q ? (apiKeyHeader && !isSessionTokenShape(q.token) ? new Headers({ [apiKeyHeader]: q.token }) : null) : "headers" in q ? asHeaders(q.headers) : null;
+      } catch {
+        // A value no header can carry (a newline, a NUL) is no credential: invalid, never "could not check" (#424).
+        return null;
+      }
       return bounded(() =>
         this.#routed(
           () => this.#lookupSession(q),
@@ -2335,11 +2343,23 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // One lookup per bearer, chosen by shape: a token that cannot be a session token goes to the API-key plugin
       // (which answers a session for its header and checks expiry, rate limits and remaining uses as for any
       // request), everything else to the bearer plugin. A miss is never retried the other way.
-      const headers =
-        "token" in q
-          ? new Headers(apiKeyHeader && !isSessionTokenShape(q.token) ? { [apiKeyHeader]: q.token } : { authorization: `Bearer ${q.token}` })
-          : asHeaders(q.headers);
-      const s = await this.session(headers).catch(() => null);
+      let headers: Headers;
+      try {
+        headers =
+          "token" in q
+            ? new Headers(apiKeyHeader && !isSessionTokenShape(q.token) ? { [apiKeyHeader]: q.token } : { authorization: `Bearer ${q.token}` })
+            : asHeaders(q.headers);
+      } catch {
+        // A value no header can carry (a newline, a NUL) is no credential: invalid, never "could not check" (#424).
+        return null;
+      }
+      // Better Auth's refusal of the credential (an `APIError` below 500: an invalid or rate-limited API key) is no
+      // session; anything else (storage, a 5xx) could not check it (#424): thrown, so the caller fails closed with a
+      // 503, never a 401.
+      const s = await this.session(headers).catch((e: unknown) => {
+        if (isAPIError(e) && e.statusCode < 500) return null;
+        throw e;
+      });
       return toSessionInfo(s);
     }
 

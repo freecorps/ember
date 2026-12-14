@@ -215,6 +215,24 @@ describe("API keys at N = 4 (D-71)", () => {
     expect(await onZero.json()).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("not routed here by that API key") });
   });
 
+  it("a bearer whose tag and shape disagree, or that no header can carry, is invalid (null), never a router refusal or a throw (#424)", async () => {
+    // A bearer whose part before its first `.` is 33 characters starting with a tag (bucket 1: shard 1) but that is not
+    // session-shaped (the 33rd is `-`): the Auth DO reads it as an API key, whose missing suffix names shard 0. Only a
+    // key of at least 64 characters reaches the router (the API-key plugin refuses a shorter one first): the lookup
+    // must reach the shard the router expects, so the answer is no session, never `AuthNotRoutable` (a 503).
+    const mixed = "e001" + "a".repeat(28) + "-";
+    expect(mixed.length).toBe(TAGGED_LENGTH);
+    expect(isSessionTokenShape(mixed)).toBe(false);
+    const long = `${mixed}.${"b".repeat(64)}`;
+    const routed = [long, `%65${long.slice(1)}`, `e002${"a".repeat(28)}-.${"b".repeat(64)}-e001xxxx`];
+    for (const t of routed) expect(t.length).toBeGreaterThanOrEqual(64);
+    for (const t of [...routed, mixed, `%65${mixed.slice(1)}`, "a\nb", "a\u0000b"]) {
+      for (const a of [shardsAuth, shardsLazy]) expect(await a.verifyDetailed(t)).toBeNull();
+    }
+    // The Auth DO itself, past the verifier's guard: a token no header can carry is no session, on any shard.
+    for (const k of [0, 1]) for (const t of ["a\nb", "a\u0000b"]) expect(await shardStub(k).lookupSession({ token: t })).toBeNull();
+  });
+
   it("at N = 1 an apiKey from @better-auth/api-key is accepted, and keys and tokens keep today's shape (review A F9)", async () => {
     const r = (await shardsN1Auth.api("signUpEmail", { body: { email: `${rnd()}@n1.test`, password: "password-123456", name: "N" } })) as { ok: true; value: { token: string; user: { id: string } } };
     expect(r.ok).toBe(true);

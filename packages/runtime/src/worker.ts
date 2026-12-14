@@ -1,4 +1,4 @@
-import { claimShardOf, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { claimShardOf, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
@@ -9,6 +9,7 @@ import { actionStorage, r2BucketOf, isR2Event, type FileRpc, type R2EventMessage
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
+import { labelOf, messageOf, reportFunctionError } from "./on-error.ts";
 import { metricsEnabled, recordCall } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type ShardStatus } from "./shard.ts";
@@ -100,6 +101,75 @@ const json = (body: unknown, status = 200) =>
   new Response(stringify(body), { status, headers: { "content-type": "application/json" } });
 
 const error = (status: number, code: string, message: string) => json({ ok: false, error: { code, message } }, status);
+
+/** `Retry-After` (seconds) of a 503 the platform caused (`unavailable`, `auth_unavailable`; #424). */
+export const PLATFORM_RETRY_AFTER_S = 1;
+
+/**
+ * The call a platform failure interrupted, as `onError` hears of it and the log names it (never the URL's query: it
+ * may carry `?token=`). `silent`: no function ran (a socket's upgrade): logged, not told to `onError`.
+ */
+type PlatformCall = { fn: string; kind: FunctionErrorKind; shard: string | null; silent?: true };
+
+/**
+ * The platform, not the caller, failed a request (#424): the auth hook threw while checking its token
+ * (`auth_unavailable`: the Auth DO's session lookup failed, so the token was neither found valid nor invalid), or a
+ * Durable Object stub's RPC threw (`unavailable`: an overloaded, reset or unreachable object). Thrown by `verify` and
+ * `rpc`, answered by `fetch`'s catch: 503 with `Retry-After`, told to `onError`. Never an application error: those
+ * are outcomes of the RPC, answered as before.
+ */
+class PlatformFailure extends Error {
+  constructor(
+    readonly code: "unavailable" | "auth_unavailable" | "internal",
+    readonly call: PlatformCall,
+    readonly thrown: unknown,
+  ) {
+    super(`${code}: ${messageOf(thrown)}`);
+    this.name = "PlatformFailure";
+  }
+}
+
+/** Whether a Durable Object stub marked `e` as worth retrying (Cloudflare sets `retryable` / `overloaded` on them). */
+const retryableThrow = (e: unknown): boolean => {
+  const x = e as { retryable?: unknown; overloaded?: unknown } | null;
+  return typeof x === "object" && x !== null && (x.retryable === true || x.overloaded === true);
+};
+
+/**
+ * What an exception out of a Durable Object stub's RPC is: `unavailable` (503, retry) when the platform raised it (the
+ * stub marked it retryable or overloaded, or it did not come from the object's own code: no `remote`), `internal`
+ * (500) when the object's own code threw it without such a mark (a bug or a deliberate refusal: retrying cannot help).
+ */
+const stubFailure = (e: unknown): "unavailable" | "internal" => (retryableThrow(e) || (e as { remote?: unknown } | null)?.remote !== true ? "unavailable" : "internal");
+
+/** `f()`, or a `PlatformFailure` when the Durable Object stub's RPC throws (#424; `stubFailure` says which). */
+async function rpc<T>(call: PlatformCall, f: () => Promise<T>): Promise<T> {
+  try {
+    return await f();
+  } catch (e) {
+    throw new PlatformFailure(stubFailure(e), call, e);
+  }
+}
+
+/** 503 `{ ok: false, error: { code, message } }` with `Retry-After`: the same call may be sent again (#424). */
+function retryLater(code: string, message: string): Response {
+  const res = error(503, code, message);
+  res.headers.set("retry-after", String(PLATFORM_RETRY_AFTER_S));
+  res.headers.set("cache-control", "no-store");
+  return res;
+}
+
+/** A C0 control character or DEL: in no credential, and never written to a log line as is. */
+const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
+
+/** A request's path for a log line (`failed`), never its query; "?" for a URL that does not parse. */
+function pathOf(request: Request): string {
+  try {
+    return new URL(request.url).pathname;
+  } catch {
+    return "?";
+  }
+}
 
 function bearer(request: Request, url: URL): string | null {
   const h = request.headers.get("authorization");
@@ -365,17 +435,46 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   /**
    * undefined = no token; null = invalid token (or, with `sensitive`, a session that is gone). `ctx`: the request's,
    * whose `waitUntil` keeps the hook's background work (the JWKS refresh after its TTL) alive past the response.
+   * A hook that throws could not check the token (the Auth DO's session lookup failed): never taken as invalid, it
+   * throws `PlatformFailure` `auth_unavailable` for `call` (#424), so the request fails closed with a 503, not a 401.
    */
-  const verify = async (token: string | null, sensitive = false, ctx?: ExecutionContext): Promise<Identity | null | undefined> => {
+  const verify = async (token: string | null, sensitive: boolean, ctx: ExecutionContext, call: PlatformCall): Promise<Identity | null | undefined> => {
     if (!token) return undefined;
     if (!config.auth) return null;
+    // A control character (a newline or NUL in `?token=`; no header carries one) is in no credential: invalid, before
+    // any hook, so a caller's malformed token is a 401, never a lookup that throws (503 + `onError`; #424).
+    if (CONTROL_CHAR.test(token)) return null;
     const opts: EmberAuthVerifyOptions = sensitive ? { sensitive: true } : {};
     if (typeof ctx?.waitUntil === "function") opts.waitUntil = (p) => ctx.waitUntil(p);
     try {
       return (await config.auth.verify(token, opts)) ?? null;
-    } catch {
-      return null;
+    } catch (e) {
+      throw new PlatformFailure("auth_unavailable", call, e);
     }
+  };
+
+  /**
+   * What `fetch` answers for an exception that reached it. A `PlatformFailure` (#424): 503 with `Retry-After`,
+   * `auth_unavailable` or `unavailable`, or 500 `internal` for a stub's permanent failure (`stubFailure`), told to
+   * `onError` with the platform's message and stack (the caller gets a fixed message). Anything else escaped by
+   * mistake (defence in depth: never Cloudflare's bare 1101): 503 `unavailable` when the stub marked it retryable or
+   * overloaded, else 500 `internal`; told to `onError` as the request's (`kind: "http"`). The log names the call (method
+   * and path, the shard), never the URL's query.
+   */
+  const failed = (request: Request, env: EmberEnv, ctx: ExecutionContext, e: unknown): Response => {
+    const known = e instanceof PlatformFailure ? e : null;
+    const thrown = known ? known.thrown : e;
+    const code = known?.code ?? (retryableThrow(e) ? "unavailable" : "internal");
+    const { silent, ...call }: PlatformCall = known ? known.call : { fn: `${labelOf(request.method, 16)} ${labelOf(pathOf(request))}`, kind: "http", shard: null };
+    // Names a request chose (the function, the shard) escaped and bounded, as `reportFunctionError` reports them.
+    console.error(`ember: ${call.kind} ${labelOf(call.fn)}${call.shard ? ` on ${labelOf(call.shard)}` : ""}: ${code}: ${labelOf(messageOf(thrown), 300)}`);
+    const report = silent ? undefined : reportFunctionError(config.app?.onError, env, { ...call, error: { code, message: messageOf(thrown) }, thrown });
+    if (report && typeof ctx?.waitUntil === "function") ctx.waitUntil(report);
+    if (code === "internal") return error(500, code, "internal error");
+    if (code === "auth_unavailable") return retryLater(code, "the session could not be checked: retry");
+    const where = call.shard ?? "the shard";
+    // Over HTTP a mutation carries no id the shard deduplicates: one that failed on the way may have committed.
+    return retryLater(code, call.kind === "mutation" ? `${where} did not answer; the mutation may have run: retry` : `${where} could not be reached: retry`);
   };
   const componentQueueFor = (name: string, env: EmberEnv): ComposedQueue | undefined => {
     if (!config.componentQueues?.length) return undefined;
@@ -453,8 +552,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const tok = bearer(request, url);
     const s = stub(env, shard);
     prewarm(env, ctx, shard, tok, false);
+    // One report for the request: its functions, as one label (escaped and bounded where it is logged or reported).
+    const call: PlatformCall = { fn: [...new Set(items.map((i) => i.fn))].join(", "), kind: "query", shard };
     // Queries are never `sensitive` (as in `POST /api/query`).
-    const identity = await verify(tok, false, ctx);
+    const identity = await verify(tok, false, ctx, call);
     if (identity === null) return error(401, "unauthenticated", "invalid token");
     reached(shard);
     const t0 = performance.now();
@@ -463,8 +564,15 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       outs = await (s as unknown as { queryBatch(shard: string, items: QueryBatchItem[], identity: Identity | null): Promise<MutationOutcome[]> }).queryBatch(shard, items, identity ?? null);
     } catch (e) {
       // A shard instance of the runtime before this endpoint (mid-deploy) has no `queryBatch`: one RPC per query.
-      if (!/queryBatch/.test(String((e as Error | null)?.message ?? ""))) throw e;
-      outs = await Promise.all(items.map(({ fn, args, ...o }) => s.query(shard, fn, args, identity ?? null, false, { caller: true, ...o })));
+      if (!/queryBatch/.test(String((e as Error | null)?.message ?? ""))) throw new PlatformFailure(stubFailure(e), call, e);
+      // Every query is sent, and settles, before the request answers: with `Promise.all` it answered at the first
+      // failure, while the other queries had not all been sent, or still ran on the shard.
+      outs = await rpc(call, async () => {
+        const all = await Promise.allSettled(items.map(({ fn, args, ...o }) => s.query(shard, fn, args, identity ?? null, false, { caller: true, ...o })));
+        const lost = all.find((r) => r.status === "rejected");
+        if (lost) throw lost.reason;
+        return all.map((r) => (r as PromiseFulfilledResult<MutationOutcome>).value);
+      });
     }
     // One RPC for all: each point gets its share of the wall time.
     const ms = (performance.now() - t0) / items.length;
@@ -523,10 +631,11 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (!shard) return error(400, "bad_shard", "shard must be <kind>:<key>");
     const s = stub(env, shard);
     const tok = bearer(request, url);
+    const call: PlatformCall = { fn: fnName, kind: "query", shard };
     const run = async (identity: Identity | null) => {
       reached(shard);
       const t0 = performance.now();
-      const out = await s.query(shard, fnName, args, identity, false, { caller: true });
+      const out = await rpc<MutationOutcome>(call, () => s.query(shard, fnName, args, identity, false, { caller: true }));
       recordCall(env, "query", fnName, shard, out, performance.now() - t0);
       const { metrics: _m, ...reply } = out;
       return { ok: out.ok, body: stringify(reply) };
@@ -538,7 +647,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       // Signed in (or claiming to be): never cached, anywhere; the same checks as POST (revocation in the shard). A
       // session cookie or another scheme only takes the call off the cache: the identity comes from a bearer token.
       prewarm(env, ctx, shard, tok, false);
-      const identity = await verify(tok, false, ctx);
+      const identity = await verify(tok, false, ctx, call);
       if (identity === null) return new Response(stringify({ ok: false, error: { code: "unauthenticated", message: "invalid token" } }), { status: 401, headers: { "content-type": "application/json", "cache-control": "private, no-store" } });
       const r = await run(identity ?? null);
       return send(r.body, r.ok, { "cache-control": "private, no-store" });
@@ -630,7 +739,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         // the client's token fetch — see EmberClientOptions.pipelineConnect.)
         const tok = bearer(request, url);
         prewarm(env, ctx, shard, tok, false);
-        const identity = await verify(tok, false, ctx);
+        // No function runs yet: a platform failure here is answered and logged (never the URL: it may carry the
+        // token), not told to `onError`.
+        const upgrade: PlatformCall = { fn: "GET /ws", kind: "http", shard, silent: true };
+        const identity = await verify(tok, false, ctx, upgrade);
         if (identity === null) return error(401, "unauthenticated", "invalid token");
         const headers = new Headers(request.headers);
         for (const k of [...headers.keys()]) if (k.startsWith("x-ember-")) headers.delete(k);
@@ -641,7 +753,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           headers.set("x-ember-token", bearer(request, url)!);
         }
         reached(shard);
-        return s.fetch(new Request(url, { headers }));
+        return rpc(upgrade, () => s.fetch(new Request(url, { headers })));
       }
 
       if (url.pathname.startsWith("/api/storage/")) return (await (await filesApi()).handleStorageRequest(request, url, storageDeps(env)))!;
@@ -843,6 +955,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const sensitive = kindPath !== "/api/query" && isSensitive(fnName);
         const tok = bearer(request, url);
         const spec = specOf(fnName);
+        const callKind = kindPath === "/api/query" ? "query" : kindPath === "/api/action" ? "action" : "mutation";
         // `shard: { org: fromAuth("org") }` and no shard named: the shard of the verified identity's claim. A named
         // shard that disagrees still reaches the function, which refuses it (`WrongShard`).
         let verified: { identity: Identity | undefined } | undefined;
@@ -850,7 +963,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           // Pre-warm the claim's shard while the token is verified (an unverified hint: the routing below uses the verified claim).
           const hint = kindPath === "/api/action" ? undefined : claimShardOf(spec, tok ? { subject: "", claims: unverifiedJwtPayload(tok) ?? {} } : null);
           if (hint && checkShard(hint)) prewarm(env, ctx, hint, tok, sensitive);
-          const identity = await verify(tok, sensitive, ctx);
+          const identity = await verify(tok, sensitive, ctx, { fn: fnName, kind: callKind, shard: null });
           if (identity === null) return error(401, "unauthenticated", "invalid token");
           if (!identity) return error(400, "Unauthenticated", `${fnName} runs in the "${spec.kind}" shard of the caller's ${spec.fromClaim} claim: not signed in`);
           const routed = claimShardOf(spec, identity);
@@ -864,10 +977,12 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         if (!shard) return error(400, "bad_shard", "shard must be <kind>:<key>");
         const args = body.args ?? {};
         if (typeof args !== "object" || args === null || Array.isArray(args)) return error(400, "bad_request", "args must be an object");
+        // A platform failure from here on (the token's check, the shard's RPC) is answered by `failed` (#424).
+        const call: PlatformCall = { fn: fnName, kind: callKind, shard };
 
         if (kindPath === "/api/action") {
           // Actions run here, in the Worker; they reach shards through ctx.runQuery/runMutation (RPC).
-          const identity = verified ? verified.identity : await verify(tok, sensitive, ctx);
+          const identity = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
           if (identity === null) return error(401, "unauthenticated", "invalid token");
           const runner = actions(env);
           // An unknown or invalid call fails here, before the shard is asked about the identity: it wakes no DO.
@@ -878,7 +993,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           }
           // The shard may hold this identity as revoked (`revokeSockets`): the action never starts with it.
           if (identity) {
-            const refused = await (stub(env, shard) as unknown as { checkIdentity(shard: string, identity: Identity): Promise<{ code: string; message: string; revoked?: true } | null> }).checkIdentity(shard, identity);
+            const refused = await rpc(call, () => (stub(env, shard) as unknown as { checkIdentity(shard: string, identity: Identity): Promise<{ code: string; message: string; revoked?: true } | null> }).checkIdentity(shard, identity));
             // `revoked` (#217 b4) passes through: the client retries with a fresh token.
             if (refused) return json({ ok: false, error: { code: refused.code, message: refused.message, ...(refused.revoked === true ? { revoked: true } : {}) } }, 401);
             reached(shard);
@@ -890,16 +1005,17 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const s = stub(env, shard);
         // Pre-warm while the token is verified (not awaited: the call below queues behind the boot).
         if (!verified) prewarm(env, ctx, shard, tok, sensitive);
-        const identity = verified ? verified.identity : await verify(tok, sensitive, ctx);
+        const identity = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
         if (identity === null) return error(401, "unauthenticated", "invalid token");
         reached(shard);
         // Wall time around the RPC (the DO's own clock does not advance during synchronous SQLite work): metrics.ts.
         const kind = kindPath === "/api/query" ? "query" : "mutation";
         const t0 = performance.now();
-        const out: MutationOutcome =
+        const out = await rpc<MutationOutcome>(call, () =>
           kind === "query"
-            ? await s.query(shard, fnName, args, identity ?? null, false, { caller: true, ...(resumeOf(body.resume) ?? {}), ...(body.warm === true ? { warm: true } : {}) })
-            : await s.mutation(shard, fnName, args, identity ?? null, false, { caller: true, gate: true });
+            ? s.query(shard, fnName, args, identity ?? null, false, { caller: true, ...(resumeOf(body.resume) ?? {}), ...(body.warm === true ? { warm: true } : {}) })
+            : s.mutation(shard, fnName, args, identity ?? null, false, { caller: true, gate: true }),
+        );
         recordCall(env, kind, fnName, shard, out, performance.now() - t0);
         // `gate` (catalog §5 step 4, BB4): the `buckets` layout's registration gate refused it; asked for only here, and
         // stripped here like `metrics`. 503 + `Retry-After` (the remaining period, whole seconds, at least 1).
@@ -917,8 +1033,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const hit = matchRoute(config.routes, request.method, url.pathname);
         if (hit && "methodMismatch" in hit) return error(405, "method_not_allowed", `${request.method} is not allowed on ${url.pathname}`);
         if (hit) {
-          // Optional auth: a valid bearer token sets ctx.auth; a missing or invalid one runs anonymous (webhooks).
-          const identity = (await verify(bearer(request, url), false, ctx)) ?? null;
+          // Optional auth: a valid bearer token sets ctx.auth; a missing or invalid one runs anonymous (webhooks). One
+          // that cannot be checked (#424) is a 503: never run anonymous for a caller who may be signed in.
+          const label = `http:${hit.route.method} ${hit.route.path ?? hit.route.pathPrefix + "*"}`;
+          const identity = (await verify(bearer(request, url), false, ctx, { fn: label, kind: "http", shard: null })) ?? null;
           return actions(env).runHttp(hit.route, request, identity, (p) => ctx.waitUntil(p));
         }
       }
@@ -1135,8 +1253,20 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     },
   };
   // Singleton guard (PLAN D16, singletons.ts): with metrics on, each entry point counts its singleton RPCs in a scope
-  // of its own (a queue message gets its own inside the batch's, see `queue`). Metrics off: called as is (no closure).
-  const { fetch: onFetch, scheduled: onScheduled, queue: onQueue, email: onEmail } = worker;
+  // of its own (a queue message gets its own inside the batch's, see `queue`). Metrics off: no scope.
+  const { fetch: serve, scheduled: onScheduled, queue: onQueue, email: onEmail } = worker;
+  // Nothing leaves `fetch` as an exception (#424): a platform failure, or anything else, is answered in JSON (`failed`).
+  const onFetch: EmberWorker["fetch"] = (request, env, ctx) =>
+    serve(request, env, ctx).catch((e: unknown) => {
+      try {
+        return failed(request, env, ctx, e);
+      } catch (again) {
+        // The answer to a failure failed too (defence in depth): still JSON, never Cloudflare's bare 1101; logged
+        // without the request (escaped and bounded, as every line `failed` writes).
+        console.error(`ember: answering a failed request failed: ${labelOf(messageOf(again), 300)}`);
+        return error(500, "internal", "internal error");
+      }
+    });
   worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => onFetch(request, env, ctx)) : onFetch(request, env, ctx));
   worker.scheduled = (controller, env, ctx) => (metricsEnabled(env) ? scoped(() => onScheduled(controller, env, ctx)) : onScheduled(controller, env, ctx));
   worker.queue = (batch, env, ctx) => (metricsEnabled(env) ? scoped(() => onQueue(batch, env, ctx)) : onQueue(batch, env, ctx));

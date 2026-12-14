@@ -136,6 +136,16 @@ export async function place(k: PlaceKey, key: string): Promise<number> {
   return ((mac[0]! << 8) | mac[1]!) % AUTH_BUCKETS;
 }
 
+/**
+ * Better Auth session tokens are `generateId(32)` (32 alphanumerics), sent by the bearer plugin as is or signed
+ * (`<token>.<sig>`, possibly URL-encoded). On Auth shards (#217 c) they are 33: `e` + a 3-character tag + 29
+ * alphanumerics (docs/design/auth-sharding.md §2.2); accepted always (§15 row 1), so a Worker rolled back to this
+ * version still accepts tagged tokens. The API-key plugin's default keys are `<prefix><64 letters>`, which never
+ * match; a custom `customKeyGenerator` that issues exactly this shape is not accepted as a bearer (use its header).
+ * The Auth DO's `lookupSession` reads a bearer by it, and `queryShard` routes one the same way.
+ */
+export const isSessionTokenShape = (token: string) => /^[A-Za-z0-9]{32,33}(?:$|[.%])/.test(token);
+
 /** The session token in a Better Auth session cookie or bearer value: the part before the signature, URL-decoded. */
 function tokenPart(v: string): string {
   let s = v.trim();
@@ -531,15 +541,17 @@ export function apiShard(input: { body?: unknown; query?: Record<string, unknown
 /**
  * The shard of a session lookup (`AuthRpc.lookupSession`): a JWT's `sid` by its tag (a session id, or an API key's id
  * for a key-minted JWT, both placed by their owner), a bearer by its tag (a session token) or its suffix (an API key),
- * the request headers as `routeShard` reads them; legacy values: shard 0.
+ * the request headers as `routeShard` reads them; legacy values: shard 0. A bearer's kind is the Auth DO's (#424):
+ * with API keys on, one that is not session-shaped (`isSessionTokenShape`) is an API key, routed by its suffix only,
+ * as `apiKeyShardOf` names the shard whose rows answer it; anything else is a session token, by its tag. A tag and a
+ * shape that disagree (a 33-character `e…` value ending in `-`) thus reach the shard the router expects, and a
+ * malformed credential answers no session there, never a router refusal.
  */
 export function queryShard(q: { sessionId: string } | { token: string } | { headers: [string, string][] }, o: { n: number; project: string; apiKeyHeader?: string | null }): number {
   if ("sessionId" in q) return shardOf(q.sessionId, o.n);
   if ("token" in q) {
-    const t = tokenPart(q.token);
-    if (bucketOfTag(t) !== undefined) return shardOf(t, o.n);
-    const v = bucketOfApiKey(q.token);
-    return v === undefined ? 0 : v % o.n;
+    if (o.apiKeyHeader && !isSessionTokenShape(q.token)) return (bucketOfApiKey(q.token.trim()) ?? 0) % o.n;
+    return shardOf(tokenPart(q.token), o.n);
   }
   return routeShard({ route: "/get-session", headers: new Headers(q.headers), project: o.project, n: o.n, apiKeyHeader: o.apiKeyHeader ?? null });
 }

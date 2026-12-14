@@ -135,7 +135,7 @@ import {
 import { REPLICA_APPLY_FN } from "./replication.ts";
 import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
-import { reportFunctionError } from "./on-error.ts";
+import { messageOf, reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
 import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
 import { parse, stableStringify, stringify } from "./wire.ts";
@@ -6251,7 +6251,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * `sensitive` mutations over a socket: the identity must still have a live session in the Auth DO (sign-out and
-   * revocation are immediate, not after the JWT's 5 minutes). Anonymous sockets run them anonymously.
+   * revocation are immediate, not after the JWT's 5 minutes). Anonymous sockets run them anonymously. A check that
+   * cannot be made (the hook threw: the session store out of reach) refuses the mutation as `auth_unavailable`, not as
+   * an ended session (#424): nothing runs, and the client may send it again.
    */
   private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string } | null> {
     if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return null;
@@ -6260,8 +6262,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let fresh: Identity | null = null;
     try {
       fresh = (await hook.verify(att.token, { sensitive: true, waitUntil: this.waitUntil })) ?? null;
-    } catch {
-      fresh = null;
+    } catch (e) {
+      const message = messageOf(e);
+      console.error(`ember: mutation ${fn} on ${this.shardName}: auth_unavailable: ${message}`);
+      this.reportError("mutation", fn, { code: "auth_unavailable", message });
+      return { code: "auth_unavailable", message: "the session could not be checked: retry" };
     }
     if (!fresh || fresh.subject !== att.identity.subject) return { code: "unauthenticated", message: "the session is no longer valid" };
     return null;

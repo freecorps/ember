@@ -2,8 +2,8 @@
 // §15 row 12): `POST keys/rotate`, `keys/rotate-once`, `keys/rotate-emergency` and `GET keys/rotate-emergency` pass each
 // shard's line through (`shards`), and a hook that throws `AuthRemoteUnavailable` with `missingShards` (a shard that did
 // not rotate, or did not confirm an emergency) is a 503 `auth_shards_missing` naming them, with the lines of the ones
-// that answered: never a 500 read as "nothing happened", never a success. Any other error is today's answer; N = 1
-// answers carry no `shards`.
+// that answered: never a 500 read as "nothing happened", never a success. Any other error is a JSON 500 `internal` (the
+// Worker's catch-all, #424: before it, keys/rotate let it escape `fetch`); N = 1 answers carry no `shards`.
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { defineSchema } from "@freecorps/ember-server";
@@ -65,13 +65,13 @@ describe("key operations at N Auth shards (level 38)", () => {
     }
   });
 
-  it("any other error is today's answer (an AuthRemoteUnavailable without missingShards too): keys/rotate throws it, the emergency routes a 500", async () => {
+  it("any other error (an AuthRemoteUnavailable without missingShards too) is a 500: keys/rotate's through the catch-all (#424), the emergency routes' their own", async () => {
     const other = Object.assign(new Error("AuthRemoteUnavailable: another call"), { code: "AuthRemoteUnavailable" });
     for (const err of [new Error("boom"), other]) {
       const failing: Hook = { rotateKeys: async () => Promise.reject(err), rotateKeysOnce: async () => Promise.reject(err), jwks: async () => Promise.reject(err) };
       for (const [path, method, body] of ROUTES) {
         if (path === "keys/rotate-emergency") expect((await call(failing, path, method, body)).status, `${method} ${path}`).toBe(500);
-        else await expect(call(failing, path, method, body), `${method} ${path}`).rejects.toBe(err);
+        else expect(await call(failing, path, method, body), `${method} ${path}`).toEqual({ status: 500, retryAfter: null, body: { ok: false, error: { code: "internal", message: "internal error" } } });
       }
     }
   });

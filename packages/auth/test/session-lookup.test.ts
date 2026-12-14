@@ -1,7 +1,8 @@
 /**
  * `remoteAuth({ sessionLookup })` (PLAN §22 L14): sensitive checks of an origin's JWT ask the origin whether the
  * session is alive, through the signed protocol of `@freecorps/ember-auth/session-lookup` (both sides here), or a
- * custom function. Fail closed on any doubt; non-sensitive verifies never call the origin. `remoteAuth` comes from the
+ * custom function. Fail closed on any doubt; non-sensitive verifies never call the origin. "Could not check" (the origin
+ * or its keys out of reach) throws `AuthUnavailable` (#424: the Worker answers 503, not 401); "invalid" stays null. `remoteAuth` comes from the
  * light entry (`@freecorps/ember-auth/remote`, what the generated SSO Worker imports); `/worker` re-exports it.
  */
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
@@ -142,7 +143,7 @@ describe("remoteAuth({ sessionLookup })", () => {
     expect(auth.sessionLookupStats()).toMatchObject({ lookups: 0 });
   });
 
-  it("fails closed with a log line on timeout, HTTP errors, a malformed answer, a wrong secret and no secret", async () => {
+  it("fails closed with a log line on timeout, HTTP errors, a malformed answer, a wrong secret and no secret: could not check, never null", async () => {
     const lines: string[] = [];
     const warn = console.warn;
     console.warn = (l: string) => void lines.push(l);
@@ -151,26 +152,26 @@ describe("remoteAuth({ sessionLookup })", () => {
       const live = new Map([["s1", { active: true }]]);
       const slow = fakeOrigin(live, { delayMs: 500 });
       const t0 = Date.now();
-      expect(await remote(slow.fetch, { timeoutMs: 50 }).auth.verify(token, { sensitive: true })).toBeNull();
+      await expect(remote(slow.fetch, { timeoutMs: 50 }).auth.verify(token, { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
       expect(Date.now() - t0).toBeLessThan(400);
       expect(lines.at(-1)).toMatch(/session lookup \(https:\/\/origin\.test\/ember\/session\) failed: no answer within 50 ms; sensitive call denied \(fail closed\)/);
 
-      expect(await remote(fakeOrigin(live, { status: 503 }).fetch).auth.verify(token, { sensitive: true })).toBeNull();
+      await expect(remote(fakeOrigin(live, { status: 503 }).fetch).auth.verify(token, { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
       expect(lines.at(-1)).toMatch(/HTTP 503/);
-      expect(await remote(fakeOrigin(live, { raw: { active: "yes" } }).fetch).auth.verify(token, { sensitive: true })).toBeNull();
+      await expect(remote(fakeOrigin(live, { raw: { active: "yes" } }).fetch).auth.verify(token, { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
       expect(lines.at(-1)).toMatch(/not \{ active: boolean \}/);
       // The origin refuses Ember's signature (secrets differ): 401, denied.
       const wrong = fakeOrigin(live, { secret: "the-origin-has-another-one" });
-      expect(await remote(wrong.fetch).auth.verify(token, { sensitive: true })).toBeNull();
+      await expect(remote(wrong.fetch).auth.verify(token, { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
       expect(wrong.calls).toEqual([{ rejected: "signature" }]);
       expect(lines.at(-1)).toMatch(/HTTP 401/);
       const throwing = (async () => {
         throw new Error("connection refused");
       }) as unknown as typeof fetch;
-      expect(await remote(throwing).auth.verify(token, { sensitive: true })).toBeNull();
+      await expect(remote(throwing).auth.verify(token, { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
       expect(lines.at(-1)).toMatch(/connection refused/);
       const noSecret = remoteAuth({ from: ORIGIN, jwks: { keys: [jwk] }, fetch: fakeOrigin(live).fetch, env: {}, sessionLookup: { url: LOOKUP } });
-      expect(await noSecret.verify(token, { sensitive: true })).toBeNull();
+      await expect(noSecret.verify(token, { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
       expect(lines.at(-1)).toMatch(/no secret \(set SESSION_LOOKUP_SECRET/);
       // The secret from env (`secretEnv`), as the generated Worker reads it.
       const fromEnv = remoteAuth({ from: ORIGIN, jwks: { keys: [jwk] }, fetch: fakeOrigin(live).fetch, env: { LOOKUP_KEY: SECRET }, sessionLookup: { url: LOOKUP, secretEnv: "LOOKUP_KEY" } });
@@ -209,8 +210,8 @@ describe("remoteAuth({ sessionLookup })", () => {
     console.warn = () => undefined;
     try {
       const t3 = await sign({ sub: "u1", sid: "s3" });
-      await f.verify(t3, { sensitive: true });
-      await f.verify(t3, { sensitive: true });
+      await expect(f.verify(t3, { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
+      await expect(f.verify(t3, { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
     } finally {
       console.warn = warn;
     }
@@ -234,10 +235,58 @@ describe("remoteAuth({ sessionLookup })", () => {
     console.warn = () => undefined;
     try {
       const hang = remoteAuth({ from: ORIGIN, jwks: { keys: [jwk] }, sessionLookup: { check: () => new Promise<never>(() => undefined), timeoutMs: 30 } });
-      expect(await hang.verify(await sign({ sub: "u1", sid: "ok" }), { sensitive: true })).toBeNull();
+      await expect(hang.verify(await sign({ sub: "u1", sid: "ok" }), { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
     } finally {
       console.warn = warn;
     }
+  });
+
+  it("a session token's lookup at the origin: a 5xx or 429 could not check it (AuthUnavailable), any other refusal is no session", async () => {
+    let status = 503;
+    const asked: string[] = [];
+    const origin = (async (input: RequestInfo | URL) => {
+      asked.push(new URL(String(input)).pathname);
+      return status === 200 ? Response.json(null) : new Response("x", { status });
+    }) as typeof globalThis.fetch;
+    const auth = remoteAuth({ from: ORIGIN, jwks: { keys: [jwk] }, fetch: origin });
+    await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
+    status = 429;
+    await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
+    for (status of [401, 403, 404, 200]) expect(await auth.verify("opaque-session-token")).toBeNull();
+    expect(asked).toHaveLength(6);
+  });
+
+  it("a 200 the origin's get-session would not answer (not JSON, neither null nor a session) could not check the token; a token no header can carry is invalid unasked", async () => {
+    let body: () => Response = () => new Response("<html>maintenance</html>", { status: 200 });
+    let asked = 0;
+    const origin = (async () => (asked++, body())) as typeof globalThis.fetch;
+    const auth = remoteAuth({ from: ORIGIN, jwks: { keys: [jwk] }, fetch: origin });
+    await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
+    body = () => Response.json({ ok: true });
+    await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
+    body = () => Response.json(null);
+    expect(await auth.verify("opaque-session-token")).toBeNull();
+    body = () => Response.json({ session: { id: "s1", expiresAt: new Date(Date.now() + 60_000).toISOString() }, user: { id: "u1" } });
+    expect(await auth.verify("opaque-session-token")).toMatchObject({ subject: "u1" });
+    expect(asked).toBe(4);
+    for (const t of ["a\nb", "a\u0000b", "a b"]) expect(await auth.verify(t)).toBeNull();
+    expect(asked).toBe(4);
+  });
+
+  it("no signing keys (a cold isolate without embedded keys, whose JWKS fetch fails): could not check; a token the keys refuse stays null", async () => {
+    let up = false;
+    const origin = (async (input: RequestInfo | URL) => {
+      if (!new URL(String(input)).pathname.endsWith("/jwks")) return new Response("not found", { status: 404 });
+      return up ? Response.json({ keys: [jwk] }) : new Response("down", { status: 503 });
+    }) as typeof globalThis.fetch;
+    const auth = remoteAuth({ from: ORIGIN, fetch: origin });
+    const token = await sign({ sub: "u1", sid: "s1" });
+    await expect(auth.verify(token)).rejects.toMatchObject({ code: "AuthUnavailable" });
+    up = true;
+    expect(await auth.verify(token)).toMatchObject({ subject: "u1" });
+    // Keys at hand: a forged signature is invalid, as before.
+    const [h, p] = token.split(".");
+    expect(await auth.verify(`${h}.${p}.${"A".repeat(86)}`)).toBeNull();
   });
 
   it("without sessionLookup a sensitive JWT check still fails closed", async () => {

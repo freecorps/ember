@@ -1,10 +1,12 @@
 /**
  * Ember's side of the session lookup (`remoteAuth({ sessionLookup })`, PLAN §22 L14): turns the origin's answer into
  * the verifier's `sessionCheck`. Fail closed: a timeout, a network error, a non-200 or a malformed answer denies the
- * sensitive call and logs one line. Answers are cached per session: positive ones for `cacheMs` (default 0, none),
+ * sensitive call and logs one line; it throws `AuthUnavailable` (could not check, #424: the Worker answers 503
+ * `auth_unavailable`), never false (an ended session, a 401). Answers are cached per session: positive ones for `cacheMs` (default 0, none),
  * negative ones until the JWT expires (a dead session does not come back). No Cloudflare APIs here.
  */
 import type { JWTPayload } from "jose";
+import { authUnavailable } from "./verify-core.ts";
 import {
   isSessionAlive,
   parseSessionLookupAnswer,
@@ -42,6 +44,8 @@ export type SessionLookupSettings =
   | (SessionLookupCommon & { check: SessionLookupFn });
 
 export const DEFAULT_SESSION_LOOKUP_TIMEOUT_MS = 2000;
+/** A lookup that got no answer (logged): why. */
+type Failed = { failed: string };
 /** Most cached answers per isolate. */
 export const MAX_CACHED_SESSIONS = 10_000;
 const MAX_CACHED = MAX_CACHED_SESSIONS;
@@ -64,13 +68,13 @@ export function createSessionCheck(settings: SessionLookupSettings, deps: Sessio
   const cacheMs = Math.max(0, common.cacheMs ?? 0);
   const target = sessionLookupTarget(settings);
   const cache = new Map<string, { alive: boolean; until: number }>();
-  const inflight = new Map<string, Promise<SessionLookupAnswer | null>>();
+  const inflight = new Map<string, Promise<SessionLookupAnswer | Failed>>();
   const stats = { lookups: 0, failures: 0, cacheHits: 0 };
 
-  const fail = (why: string): null => {
+  const fail = (why: string): Failed => {
     stats.failures++;
     log(`ember auth: session lookup (${target}) failed: ${why}; sensitive call denied (fail closed)`);
-    return null;
+    return { failed: why };
   };
 
   /**
@@ -93,7 +97,7 @@ export function createSessionCheck(settings: SessionLookupSettings, deps: Sessio
     return { signal: ctl.signal, within, done: () => clearTimeout(timer) };
   };
 
-  async function ask(claims: SessionLookupClaims): Promise<SessionLookupAnswer | null> {
+  async function ask(claims: SessionLookupClaims): Promise<SessionLookupAnswer | Failed> {
     stats.lookups++;
     const d = deadline();
     try {
@@ -152,7 +156,8 @@ export function createSessionCheck(settings: SessionLookupSettings, deps: Sessio
       inflight.set(key, p);
     }
     const answer = await p;
-    if (!answer) return false; // an error: never cached, the next call asks again
+    // An error: never cached (the next call asks again), and never an ended session: the check could not be made.
+    if ("failed" in answer) throw authUnavailable(`session lookup (${target}) failed: ${answer.failed}`);
     const t = now();
     const jwtExp = typeof claims.exp === "number" ? claims.exp * 1000 : t;
     const alive = isSessionAlive(answer, t);

@@ -66,6 +66,9 @@ export const input: EmberConfig = {
       if (token.split(".").length === 3) return remote.verify(token, opts);
       const [kind, subject, ms] = token.split(":");
       if (!subject) return null;
+      // `down:<subject>`: no check of this token can be made, sensitive or not (a session token whose lookup in the
+      // Auth DO throws). test/http-failure-status.test.ts.
+      if (kind === "down") throw new Error("injected: the Auth DO's lookupSession RPC failed");
       if (opts?.sensitive) {
         probes.sensitiveVerifies.push(token);
         if (probes.revoked.has(subject)) return null;

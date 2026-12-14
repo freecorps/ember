@@ -95,7 +95,56 @@ describe("HTTP calls and the JWT", () => {
       expect(w2.calls).toHaveLength(1);
       c2.close();
     });
+
+    it(`${name}: a 503 the platform caused (#424) fails the call with its code, and is never taken as a sign-out`, async () => {
+      for (const code of ["auth_unavailable", "unavailable"]) {
+        const ana = jwt("ana", 3600);
+        const w = worker();
+        let down = true;
+        const flaky = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (!down) return w.fetch(input, init);
+          w.calls.push({ path: new URL(String(input)).pathname, authorization: new Headers(init?.headers).get("authorization") });
+          return new Response(JSON.stringify({ ok: false, error: { code, message: "retry" } }), { status: 503, headers: { "retry-after": "1" } });
+        }) as typeof fetch;
+        const { c, fetched } = client(flaky, [ana, jwt("ana", 7200)]);
+        let changes = 0;
+        c.onIdentityChange(() => changes++);
+        const e = await call(c).catch((x: unknown) => x);
+        expect(e).toBeInstanceOf(EmberError);
+        expect([(e as EmberError).code, (e as EmberError).kind]).toEqual([code, "system"]);
+        // Not a 401: no renewal, no second send, no identity change; the next call goes with the same token.
+        expect(fetched).toEqual([ana]);
+        expect(w.calls).toHaveLength(1);
+        down = false;
+        expect(await call(c)).toBe(`Bearer ${ana}`);
+        expect(fetched).toEqual([ana]);
+        expect(changes).toBe(0);
+        c.close();
+      }
+    });
   }
+
+  it("an HTTP mutation's failure outcome follows the server (#424): unknown when it may have run, rejected when nothing ran", async () => {
+    const answers: Array<[number, string, "unknown" | "rejected"]> = [
+      [503, "unavailable", "unknown"],
+      [500, "internal", "unknown"],
+      [503, "auth_unavailable", "rejected"],
+      // The registration gate's 503 (`buckets` layout): nothing was written. Its code is `Unavailable`, capital U: a
+      // case-insensitive match would take it for the platform's `unavailable`.
+      [503, "Unavailable", "rejected"],
+      [400, "ValidationError", "rejected"],
+      [401, "unauthenticated", "rejected"],
+    ];
+    for (const [status, code, outcome] of answers) {
+      const fetch = (async () => new Response(JSON.stringify({ ok: false, error: { code, message: "x" } }), { status })) as unknown as typeof globalThis.fetch;
+      const { c } = client(fetch, [jwt("ana", 3600)]);
+      // No public path sends a mutation over HTTP today (they go over the socket): the helper every HTTP call uses.
+      const http = (c as unknown as { http(kind: "mutation", fn: string, args: Record<string, unknown>, shard: string): Promise<unknown> }).http.bind(c);
+      const e = (await http("mutation", "notes:add", {}, "global:main").catch((x: unknown) => x)) as EmberError;
+      expect([e.code, e.outcome], `${status} ${code}`).toEqual([code, outcome]);
+      c.close();
+    }
+  });
 
   it("a sign-in/out while the call was refused: not retried as the new identity", async () => {
     const a = jwt("ana", 3600);

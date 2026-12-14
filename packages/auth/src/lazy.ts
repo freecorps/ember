@@ -80,6 +80,7 @@ export interface EmberAuthLazy {
   Auth: new (ctx: DurableObjectState, env: AuthEnv) => DurableObject<AuthEnv> & AuthRpc;
   /** See `EmberAuth.fetch` (`ctx`: background feed refreshes in `ember.refresh` mode `"worker"`). */
   fetch(request: Request, env?: AuthEnv, ctx?: WaitUntil): Promise<Response | null>;
+  /** See `EmberAuth.verify`: null when invalid, `AuthUnavailable` thrown when it could not be checked (#424); every `verify*` alike. */
   verify(token: string, o?: VerifyOptions): Promise<Identity | null>;
   verifySensitive(token: string): Promise<Identity | null>;
   verifyRequest(request: Request, o?: VerifyOptions): Promise<Identity | null>;
