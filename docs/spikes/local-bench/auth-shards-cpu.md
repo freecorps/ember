@@ -136,7 +136,7 @@ the mean of the two middle values). Source: `evidence/auth-shards-cpu-min-analys
 | lk | 14 (8–18) | 16 (14–23) | (1.19, below drift) | (+3) | 215 → 238 | 1.36 / 1.36 |
 
 The unminified `keepNames` build gives the same ratios (1.10, 1.13, 1.25, 1.29; `-unminified-analysis.txt`). Its N = 8
-profiles carry 22–24 µs per op under `set scheduledTime`, which its N = 1 profiles and both minified builds do not have.
+profiles carry 11–24 µs per op under `set scheduledTime` (gs 24.1, r 24.1, si 21.8, su 11.2; none in lk), which its N = 1 profiles and both minified builds do not have.
 That is why the main run is minified. This run's source maps did not survive (later runs reused its build
 directories), so its per-function sections are pooled by function name, not source-attributed. The write-up uses only
 its ratios.
