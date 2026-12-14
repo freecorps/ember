@@ -314,7 +314,8 @@ if (a1 && a8) {
   // The verdict step was sized before the N = 8 run from some T1 (`rampPlan.t1`); judged against another T1 (a
   // diagnostic `--n1-label`), the block is not a verdict, and says so (review of #435).
   const stepT1 = (a8.rampPlan?.t1 ?? null) as number | null;
-  const t1Consistent = stepT1 !== null && T1 !== null && Math.abs(stepT1 - T1) < 1e-9;
+  // null when the N = 8 evidence does not record the T1 its step was sized from (unknown, not a mismatch).
+  const t1Consistent = stepT1 === null || T1 === null ? null : Math.abs(stepT1 - T1) < 1e-9;
   const t1Saturated = out.t1Draws ? out.t1Draws.allSaturated : !!a1.saturatedAt;
   out.verdict = {
     T1,
@@ -332,7 +333,7 @@ if (a1 && a8) {
     ratio: T1 && T8 ? r3(T8 / T1) : null,
     ratioIsLowerBound: !a8.saturatedAt,
     efficiency: T1 && T8 ? r3(T8 / (8 * T1)) : null,
-    result: !t1Consistent ? "not a verdict: T1 differs from the T1 the verdict step was sized from" : !t1Saturated || passed === null ? "incomplete" : passed ? "scales" : "does not scale",
+    result: t1Consistent === false ? "not a verdict: T1 differs from the T1 the verdict step was sized from" : !t1Saturated || passed === null ? "incomplete" : passed ? "scales" : "does not scale",
     // Per-operation scaling of the Auth CPU: 8 × t(N=1) / t(N=8) for each op (≥ 6 expected; below flags the op).
     perOpScaling: Object.fromEntries(Object.keys(a1.ops).map((op) => [op, a1.ops[op]?.doCpuMs && a8.ops[op]?.doCpuMs ? r3((8 * a1.ops[op].doCpuMs) / a8.ops[op].doCpuMs) : null])),
     // The fixed steps run each op at one rate at both N, so each N = 8 shard served 1/8 of N = 1's per-shard rate (gs:
