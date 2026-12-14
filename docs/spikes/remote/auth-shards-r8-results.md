@@ -352,3 +352,72 @@ that was faster. Attempt 2 (same harness) read nothing distinguishable, so the e
 pairs (N = 1 and 8) and attempts 2 and 3 were measured the old way, and are reported as such.
 
 Attempt 4 runs as `--label run2-attempt4`. R8's spend so far: run 1 ≈ $2.1, attempts 1–3 ≈ $0.74 + $0.82 + $0.82.
+
+## Re-run, attempt 4: the verdict (does not scale, 4.5×)
+
+Attempt 4 (`run --n 8 --label run2-attempt4`, from 0a2e67f5: #427, #429 and #430 in) ran on 2026-12-14 from 12:57 to
+14:45 UTC and completed (outcome `ok`, exit 0). N = 1 reference: `auth-r8-n1.json` (T1 405.1 ok/s, verdict step
+u = 2.35). Teardown verified by the harness and by a separate listing of the account (0 `ember-bench-*` scripts, 0
+Durable Object namespaces). Cost: 781,187 rows written, ≈ $1.02. Evidence: `evidence/auth-r8-n8-run2-attempt4.json`,
+`-attempt4-log.txt`; analysis: `evidence/auth-r8-analysis-run2-attempt4.json`
+(`bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4`).
+
+**Verdict (D-104): does not scale.** At the verdict step (u = 2.35) the 8 shards were offered 2,576.2 ops/s and
+served 1,813 ok/s (70.4 %), with 0 errors: **T8 / T1 = 4.48×**, efficiency 0.56. The bar: the verdict step offers
+≥ 6 × T1 / 0.95 and must serve ≥ 95 % of it with ≤ 1 % errors, i.e. sustain **≥ 6 × T1 = 2,430.6 ok/s** (the
+analysis' `requiredOkPerSec`). Run 1's was 3.6×.
+
+| Step | ok | failed | skipped | p50 / p99 (ms) |
+|---|---|---|---|---|
+| `gs` | 10,208 | 0 | 0 | 38.5 / 76.5 |
+| `r` | 10,208 | 0 | 0 | 43.5 / 74.5 |
+| `si` | 1,706 | 0 | 0 | 271.5 / 611.5 |
+| `su` | 688 | 0 | 0 | 239.5 / 741.5 |
+| `lk` | 25,510 | 0 | 0 | 27.5 / 61.5 |
+| `se` | 25,502 | 1 (503 `auth_unavailable`, #427's retryable answer) | 5 | 62.5 / 488.5 |
+| `gsW` | 10,209 | 0 | 0 | 5.5 / 17.5 |
+| `rW` | 10,207 | 0 | 0 | 5.5 / 15.5 |
+
+| Ramp u | offered (ops/s) | ok/s | served | served per shard (0 … 7) |
+|---|---|---|---|---|
+| 0.8 | 877.1 | 863.5 | 98.5 % | 99.7, 96.7, 100, 99.6, 98.8, 99.8, 100, 92.7 % |
+| **2.35** | **2,576.2** | **1,813** | **70.4 %** | 82.7, 45.9, 92.9, 66.3, 54.1, 89.9, 96.7, 32.8 % |
+
+- **Timing pairs: valid, nothing distinguishable** (all 6,000 samples 401; every p ≥ 0.17 at both vantages), with
+  every class now cycling the same 40 users (#430). Attempt 3's `elsewhere − here` reading did not recur.
+- **Calibration**: no shard over D-107's 1.4× (Cloudflare CPU per unit: max / median 1.33 at `cal-smoke`, 1.37 at
+  `cal-ramp`); colos 0 ATL, 1 ORD, 2 MIA, 3 MIA, 4 ATL, 5 MIA, 6 EWR, 7 ATL.
+
+### Why: two causes, both in run 1 too
+
+Auth DO CPU per mix op at matched per-shard rates, N = 8 ÷ N = 1 (the analysis' `matchedRate`):
+
+| | u | shards near N = 1's cost | shards far from it | median |
+|---|---|---|---|---|
+| Run 1 | 0.8 | 1, 2, 3, 4, 5, 6: 1.10–1.32× | 0, 7: 2.32×, 2.82× | 1.22× |
+| Run 1 | 2.35 | 1.09–1.26× | 0, 7: 2.31×, 2.35× | 1.17× |
+| Attempt 4 | 0.8 | 0, 2, 5, 6: 1.20–1.32× | 1, 3, 4, 7: 2.37–3.73× | 1.85× |
+| Attempt 4 | 2.35 | 0, 2, 5, 6: 1.32–1.53× | 1, 3, 4, 7: 1.95–3.96× | 1.74× |
+
+1. **Hosts that are slow for this workload, invisible to the calibration.** In both runs a set of shards paid 2–4×
+   N = 1's CPU per Auth operation from the start (two in run 1, four here), and they are the shards that served
+   least (7: 32.8 %, 1: 45.9 %, 4: 54.1 %). The calibration (a fixed JS and SQLite loop) rates the same shards only
+   1.2–1.4× slower than the median, so D-107's 1.4× rule flags none of them: the calibration does not stand for the
+   Auth workload's sensitivity to the host.
+2. **N > 1's own cost per operation.** On the shards near N = 1's cost, an operation costs 1.1–1.3× N = 1's at
+   u = 0.8 and 1.3–1.5× at u = 2.35. Part of it is rows: at N > 1 a seeded user writes 16 rows (12 at N = 1), a
+   sign-in 13 (9) and a sign-up 26 (16): the directory entry, the bindings and the reservations, which are what
+   sharding adds (auth-sharding.md §13, PERFORMANCE.md "rows per user"). But `gs`, `r`, `lk` and `se` write 0 rows
+   at both N and still cost 1.25–1.4× N = 1's on these shards, and they are ≈ 86 % of the mix's CPU. The product
+   code is the same at both N but for #427 (error paths only): N = 1 is run 1's (db16f170), N = 8 is 0a2e67f5. At ≈ 1.4×, eight shards that all behaved like the best ones would serve
+   ≈ 8 × 405.1 / 1.4 ≈ 2,315 ok/s, under the 2,430.6 bar; at run 1's 1.17× they would serve ≈ 2,770 and pass. So a
+   host-noise allowance alone would not make the target true.
+
+### D-109 (owner, 2026-12-14)
+
+- The verdict stands and is published: **does not scale (4.5×)**, beside run 1's 3.6×.
+- D-104's bar is kept (N = 8 sustains ≥ 6 × T1 at the verdict step: ≥ 95 % served of ≥ 6 × T1 / 0.95 offered). #250 stays open; v0.11.0 waits.
+- Next: profile and cut N > 1's CPU per Auth operation (a bounded local investigation), then one more remote run.
+- No host-noise allowance: no shard crossed the calibration's line, and the rule would be set after seeing the data.
+
+R8's spend: run 1 ≈ $2.1, the re-run's attempts ≈ $0.74, $0.82, $0.82 and $1.02; ≈ $5.5 in total.
