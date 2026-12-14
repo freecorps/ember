@@ -687,6 +687,7 @@ class Run {
    * shard's seed minute had reached the counters), which would have hidden 86 % of the seed's rows from the projection.
    */
   rowsPerUser(): number {
+    // An unsettled reading (`perUser: null`, settledRows' timeout) falls back to the plan's SEED_ROWS, never to 0.
     return Math.max(SEED_ROWS[this.n] ?? SEED_ROWS[8]!, this.ev.rowsPerSeededUser?.at(-1)?.perUser ?? 0);
   }
   /** Rows one imported user of `cls` writes: `rowsPerUser`, or the measured `elsewhere` cost (27.4, rounded up). */
@@ -1616,6 +1617,7 @@ async function settledRows(r: Run, fromMs: number, toMs: number) {
   // Not a failure: this number is a statistic (the budget counts the rows the run knows it wrote), and the analysis
   // recomputes it from the post-run analytics (`seedRowsSettled`). The calibrated N = 1 run (2026-12-14) seeded in one
   // 38-s period whose periodic event Cloudflare had not served 20 minutes later; the final read had all 480,000 rows.
+  // `last` is the 20th read's sum here (≥ 0): every pass either completes a read and sets it, or throws out of here.
   return { rows: last, settled: false as const };
 }
 
