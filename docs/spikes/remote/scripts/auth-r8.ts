@@ -677,7 +677,8 @@ class Run {
       body = { notJson: text.slice(0, 500) };
     }
     // Locally `request.cf.colo` is Miniflare's copy of Cloudflare's real `cf` for this machine: its location, dropped.
-    if (LOCAL && body && typeof body === "object" && "colo" in body) (body as Record<string, unknown>).colo = null;
+    // Remotely too: this process calls the probe directly, so its colo is the one nearest this machine (its location).
+    if (body && typeof body === "object" && "colo" in body) (body as Record<string, unknown>).colo = null;
     this.ev.alarmProbe = { platform: LOCAL ? "miniflare (workerd)" : "cloudflare", status: r.status, ms: Date.now() - t0, answer: body };
     say(`#413 probe (${this.ev.alarmProbe.platform}): ${r.status} in ${Date.now() - t0} ms`);
     if (!LOCAL) {
@@ -1154,13 +1155,30 @@ async function withHeavyLock<T>(fn: () => Promise<T>): Promise<T> {
 let token = "";
 let tokenAt = 0;
 let client: CfClient | null = null;
+/** A fresh OAuth token from wrangler (`wrangler auth token` refreshes an expired one). */
+function refreshToken() {
+  delete process.env.CLOUDFLARE_API_TOKEN;
+  token = resolveToken();
+  process.env.CLOUDFLARE_API_TOKEN = token;
+  tokenAt = Date.now();
+}
+/**
+ * Every API call goes out with the current token, and a 401 refreshes it and retries once. The first remote N = 1
+ * attempt (2026-12-14) ended 41 minutes in on a 401 `[10000] Authentication error` between two 20-minute refreshes:
+ * the OAuth token expired before the harness's own refresh came due.
+ */
+const authedFetch = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const go = () => fetch(url, { ...init, headers: { ...((init?.headers as Record<string, string>) ?? {}), authorization: `Bearer ${token}` } });
+  const r = await go();
+  if (r.status !== 401) return r;
+  say("cloudflare answered 401: refreshing the OAuth token and retrying once");
+  refreshToken();
+  return go();
+};
 const cf = (): CfClient => {
-  if (!client || Date.now() - tokenAt > 20 * 60_000) {
-    delete process.env.CLOUDFLARE_API_TOKEN;
-    token = resolveToken();
-    process.env.CLOUDFLARE_API_TOKEN = token;
-    tokenAt = Date.now();
-    client = new CfClient({ accountId: account, token });
+  if (!client || Date.now() - tokenAt > 10 * 60_000) {
+    refreshToken();
+    client = new CfClient({ accountId: account, token, fetch: authedFetch as typeof fetch });
   }
   return client;
 };
@@ -1172,7 +1190,7 @@ async function connect() {
   const picked = candidates.length === 1 ? candidates[0] : null;
   if (!picked) throw new Error(`refusing to pick a Cloudflare account: ${accounts.result?.length ?? 0} visible, ${candidates.length} named FreeCorps`);
   account = picked.id;
-  client = new CfClient({ accountId: account, token });
+  client = new CfClient({ accountId: account, token, fetch: authedFetch as typeof fetch });
   subdomain = ((await cf().request<{ subdomain?: string }>("GET", "/workers/subdomain")).result?.subdomain ?? "") as string;
   say(`account "${picked.name}"`);
 }
@@ -1572,7 +1590,9 @@ async function remoteDeploy(r: Run, dryRun = false) {
     } as never),
   );
   r.ev.deploy = { ms: Date.now() - started, at: new Date(started).toISOString(), versionId: (res as any)?.versionId ?? null, dryRun, log: lines };
-  r.placeKey = dryRun ? undefined : placeKeyAfterDeploy({ n: r.n, placeKeyOut: r.names.placeKeyOut, readFile: (p) => readFileSync(p, "utf8") });
+  // A dry-run deploy (the `build` phase) draws no place key: nothing to read back, and no layout to build.
+  if (dryRun) return;
+  r.placeKey = placeKeyAfterDeploy({ n: r.n, placeKeyOut: r.names.placeKeyOut, readFile: (p) => readFileSync(p, "utf8") });
   if (r.placeKey) learnt.push(r.placeKey);
   r.layout = await layoutOf(r.n, r.placeKey);
   r.url = `https://${r.names.worker}.${subdomain}.workers.dev`;
