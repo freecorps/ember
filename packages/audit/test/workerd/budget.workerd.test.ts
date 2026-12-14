@@ -56,7 +56,14 @@ async function deliver(): Promise<number> {
 
 const limits = { ...readerLimits };
 beforeAll(async () => {
-  for (const s of ORGS) await gm().registerShard(s);
+  // The 400 shards of the catalog, registered by `registerShard` itself, in one invocation of `global:main`: one
+  // RPC and one commit. As 400 RPCs, each was its own event and its own SQLite commit, which workerd syncs to disk
+  // (WAL, `synchronous` FULL): 400 fsyncs, nothing on a laptop, past the 20 s hook timeout on a loaded CI runner (#427).
+  const at = await runInDurableObject(gm(), async (instance: { registerShard(shard: string): Promise<unknown> }, state) => {
+    for (const s of ORGS) await instance.registerShard(s);
+    return state.storage.sql.exec(`SELECT COUNT(*) AS n FROM _ember_shard_directory WHERE kind = 'org'`).one().n;
+  });
+  expect(at).toBe(ORGS.length);
 });
 afterAll(() => {
   Object.assign(readerLimits, limits);
