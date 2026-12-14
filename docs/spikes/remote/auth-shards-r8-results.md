@@ -514,3 +514,41 @@ every named N = 1 ramp saturated, and `n1Reference` records each file's SHA-256 
 `t1Draws`. Checked before `draw3` finished: one label or none prints the reference as before (run 1: T1 405.1,
 u_v = 2.35, attempt 4's); three saturated files give their median; an unsaturated, missing, repeated or even-numbered
 list is refused (exit 1 or 64), nothing created.
+
+## D-110's third N = 1 draw (`draw3`): T1 = 358.7 ok/s
+
+`run --n 1 --label draw3` (2026-12-14 21:20–22:53 UTC, main at 2843087d, the code run 1 and `cal2` ran): complete,
+outcome `ok`, timing valid (4,000 samples, all 401), teardown verified (also by a separate listing). Cost: 551,151
+rows, ≈ $0.61. Its ramp saturated at u = 0.4: **358.7 ok/s**. D-110's T1 is the median of the three draws:
+
+| N = 1 run | T (ok/s) | Ramp CPU per op (u = 0.2) | CPU-s/s at the knee | `cal-ramp` CPU ms / unit |
+|---|---|---|---|---|
+| Run 1 | 405.1 | 1.73 ms | 0.693 | (none) |
+| `cal2` | 277.7 | 1.67 ms | 0.449 | 1.271 |
+| `draw3` | **358.7 (the median, T1)** | 1.96 ms | 0.712 | 1.577 |
+
+So the N = 8 run D-110 allows must sustain **≥ 6 × 358.7 = 2,152.2 ok/s**: its verdict step u_v = ⌈2,152.2 /
+(1,095.6 · 0.95) / 0.05⌉ · 0.05 = 2.10 (≈ 2,300.8 ok/s offered), ≥ 95 % served, ≤ 1 % errors. Against this T1, attempt 4's
+1,813 ok/s would be 5.05× (`auth-r8-analysis-run2-attempt4-n1-unlabelled-cal2-draw3.json`, whose `result` reads "not a
+verdict": attempt 4's step was sized from run 1's T1; its `uVerdict` 2.35 and `offeredAtVerdict` 2,576.2 are the step attempt 4
+ran, and `stepThisT1Sizes` beside them, u = 2.10 and 2,300.8 ok/s, is the step this T1 sizes, the D-110 run's).
+
+What the third draw adds to `cal2`'s finding: the N = 1 ceiling is the product of two host properties, and they move
+independently. `draw3`'s host gave the Auth DO run 1's CPU-s/s at the knee (0.712 against 0.693) but cost ≈ 15 % more
+CPU per operation (1.96 against 1.73 ms in the mix at u = 0.2; gs 3.63 against 3.02 ms in the fixed step); `cal2`'s
+cost about the same per operation as run 1's and stopped at 0.449 CPU-s/s. The calibration follows the first property
+(Cloudflare CPU per unit: `draw3` 1.577 against `cal2` 1.271, 1.24×, for 1.18× the CPU per operation) and not the
+second, which is why it could not flag `cal2`'s host.
+
+Two blemishes, neither a verdict input: the `r` fixed step had 4 failures (503 `unavailable`, all in one minute,
+21:51 UTC) and 354 skipped with p99 613 ms, a short stall of the single Auth DO (the tail recorded only canceled RPCs
+then, no exception); and Cloudflare's analytics totals read `workerRequests: 0` while the per-minute Worker invocations
+sum to 165,890 (the totals' Worker read came back empty; nothing in the verdict or the per-operation CPU reads it). The tail
+session dropped once during `cal-ramp` (1006, reopened in 5 s), recorded as a `problem`.
+
+Timing (`here` vs `unknown`, N = 1): nothing distinguishable at either vantage (agent p = 0.98; orchestrator p = 0.26).
+Across the three N = 1 draws the orchestrator's vantage read +2.1 ms (p = 0.015), −4.5 ms (p = 0.006) and +1.1 ms
+(p = 0.26): `cal2`'s reading was that vantage's noise.
+
+Evidence: `evidence/auth-r8-n1-draw3.json`, `-draw3-log.txt`, `auth-r8-analysis-run2-attempt4-n1-unlabelled-cal2-draw3.json`.
+
