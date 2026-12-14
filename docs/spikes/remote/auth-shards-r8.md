@@ -18,6 +18,20 @@ It reuses B1's method ([`auth-b1.md`](auth-b1.md), D-64) and B1's harness, exten
 **First remote run (2026-12-14): "does not scale", 3.6×.** Two of the eight shards ran about 2× slower and the load
 generator let them cap all eight. Results, diagnosis and what follows (D-107): [`auth-shards-r8-results.md`](auth-shards-r8-results.md).
 
+**The re-run (D-107): N = 8 only, ≈ $1.15, ≈ 0.85M rows, under the 1.0M hard stop.** N = 1's evidence (T1 = 405.1)
+stands and sizes it. The harness changed before it, the pass condition did not:
+
+- the load generator's agents are partitioned by home shard, so a slow shard skips only its own ticks, and every
+  step counts offered, served, skipped, failed and latency per shard ([The harness](#the-harness));
+- every shard runs a fixed calibration workload after the smoke and after the ramp, and reports its colo; the
+  analysis names any shard over 1.4× the median CPU per unit, and hosts are not re-drawn
+  ([Calibration and colo](#calibration-and-colo));
+- the analysis adds a matched-rate comparison and each shard's state at the verdict step;
+- the keyed placements are recorded before the place key is deleted; the budget counts the seed's rows as it
+  imports them; Cloudflare's invocations are read by `status` and `type`.
+
+Proved locally first ([`auth-shards-r8-dry.md`](auth-shards-r8-dry.md), "The decoupling test").
+
 | | N = 1 | N = 8 |
 |---|---|---|
 | Seeded users (D-103) | 40,000 | 40,000 |
@@ -41,17 +55,18 @@ generator let them cap all eight. Results, diagnosis and what follows (D-107): [
 4. [c4a-11: the timing pairs](#c4a-11-the-timing-pairs)
 5. [#413's probe](#413s-probe)
 6. [The harness](#the-harness)
-7. [The N > 1 adapter and the switch to `ember.shards`](#the-n--1-adapter-and-the-switch-to-embershards)
-8. [Seeding](#seeding)
-9. [Rows per seeded user (D-103)](#rows-per-seeded-user-d-103)
-10. [Budget and cost](#budget-and-cost)
-11. [Step order](#step-order)
-12. [Abort rules](#abort-rules)
-13. [Resources, DNS and D-66](#resources-dns-and-d-66)
-14. [Teardown and its verification](#teardown-and-its-verification)
-15. [Evidence](#evidence)
-16. [Reproduce](#reproduce)
-17. [Files](#files)
+7. [Calibration and colo](#calibration-and-colo)
+8. [The N > 1 adapter and the switch to `ember.shards`](#the-n--1-adapter-and-the-switch-to-embershards)
+9. [Seeding](#seeding)
+10. [Rows per seeded user (D-103)](#rows-per-seeded-user-d-103)
+11. [Budget and cost](#budget-and-cost)
+12. [Step order](#step-order)
+13. [Abort rules](#abort-rules)
+14. [Resources, DNS and D-66](#resources-dns-and-d-66)
+15. [Teardown and its verification](#teardown-and-its-verification)
+16. [Evidence](#evidence)
+17. [Reproduce](#reproduce)
+18. [Files](#files)
 
 ## What is measured
 
@@ -126,6 +141,10 @@ The analysis reports:
 Also recorded: client latency p50/p99 per step, the agents' colos, rows written and read per operation, DO requests
 per operation (invocation dataset), grants and renewals on the Worker paths.
 
+**Per shard (D-107, the re-run).** Every step and ramp row also records, per Auth shard: the ticks offered, served,
+skipped, failed and late, and the latency p50/p95/p99 (`byShard`, `offeredByShard`, `skippedByShard`,
+`failedByShard`, `servedByShard`). Run 1 counted completions per shard only, so a skip could not be placed.
+
 ## The scaling statement
 
 Written before the run. The analysis (`scripts/auth-r8-analyze.ts`) computes it and nothing else decides it.
@@ -159,7 +178,18 @@ the verdict step (CPU-s/s, max over mean) is reported as the diagnostic.
 - T8, the most the N = 8 ramp served, and T8 / T1. A lower bound if N = 8 never saturated, which is the expected
   case unless the efficiency step runs.
 - Per-operation scaling: 8 × t(N = 1) / t(N = 8) for each operation's Auth CPU. Flagged below 6. Sign-in, with the
-  pad and a remote `consume`, is the likeliest to flag.
+  pad and a remote `consume`, is the likeliest to flag. It is labelled **"at 1/N the per-shard rate"**
+  (`perOpScalingBasis`): a fixed step runs one rate at both N, so each N = 8 shard serves 1/8 of it, where fixed
+  per-call costs weigh more (run 1: `gs`, `r`, `lk` at 1.36–1.41× N = 1's CPU per op, against 1.15–1.20× at matched
+  rates).
+- **Matched rates** (`matchedRate`, D-107): each N = 8 ramp step's per-shard CPU per mix op against N = 1's ramp
+  interpolated at the same per-shard rate; the median over shards, with and without the calibration's slow shards.
+  On run 1's evidence: 1.22× at u = 0.8 and 1.17× at the verdict step.
+- **Each shard at the verdict step** (`verdict.shards`): offered, served, skipped, failed, its CPU-s/s against the
+  knee (`kneeCpuSPerS`: N = 1's CPU-s/s at the step where it stopped keeping up, 0.69 in run 1), its calibration
+  factor and colo. `saturatedShards` names a shard that served < 95 % of its ticks or ran at ≥ 90 % of the knee. The
+  knee is a CPU-s/s level, the same for every shard: run 1's slow shards saturated at 0.75–0.76 CPU-s/s, about
+  N = 1's, with half the ops. On run 1's evidence it names shards 0 and 7.
 - Whether a shard's CPU-s/s at the verdict step exceeds B1's C (0.61–0.71), which would mean it was at its knee.
 
 **Comparability.** N = 1 and N = 8 run the same build, at the same user count (40k), from the same agents' location,
@@ -259,7 +289,8 @@ Extended from B1's harness, file by file:
 | [`auth-r8/shim.ts`](auth-r8/shim.ts) | Bench-only stand-in for `@freecorps/ember-auth/lazy`: the bench routes, the adapter's settings, the dry run's probe | `auth-b1/shim.ts` |
 | [`auth-r8/derive.ts`](auth-r8/derive.ts) | Synthetic users: emails, ids, tokens, home and directory shard, from a seed key. Shared by the shim, the load generator and the orchestrator | B1's derivation, plus placement |
 | [`auth-r8/loadgen.ts`](auth-r8/loadgen.ts) | The open-loop load generator (Durable Object agents) | `workers/authgen-b1.js` |
-| [`auth-r8/stats.ts`](auth-r8/stats.ts) | Mann-Whitney U, the latency histogram | `local-bench/auth-shards-timing.ts` |
+| [`auth-r8/stats.ts`](auth-r8/stats.ts) | Mann-Whitney U, the latency histogram, the calibration's 1.4 × median rule | `local-bench/auth-shards-timing.ts` |
+| [`auth-r8/calibration.ts`](auth-r8/calibration.ts) | The calibration workload (D-107) | new |
 | [`scripts/auth-r8-analyze.ts`](scripts/auth-r8-analyze.ts) | Offline analysis and the verdict | `scripts/auth-b1-analyze.ts` |
 
 **How it builds and deploys.**
@@ -278,6 +309,26 @@ Extended from B1's harness, file by file:
   from the intended send time.
 - **At most 6 requests in flight per agent.** A tick that finds them all busy is `skipped`: the target is not
   keeping up.
+- **Agents are partitioned by home shard (D-107).** Run 1's agents drew users from every shard under one in-flight
+  cap, so requests stuck on two slow shards filled every agent's slots and the skips fell on all eight alike: one
+  slow shard capped all N. Now each agent of an op serves one shard k (`shard` in its task):
+  - per shard, ⌈rate_k / 12⌉ agents (15 for `lk` and `se`, 3–4 for sign-in and sign-up) at rate_k = rate × share_k,
+    so a saturated shard skips only its own agents' ticks;
+  - share_k is what a uniform draw over the op's targets gives shard k: the seeded users per home (`gs`, `r`, `si`,
+    `lk`), the minted sessions' homes (`se`), the primed sessions' homes (`gsW`, `rW`), 1/N for sign-ups. The rates,
+    the op mix, the step order and the users' distribution are the plan's; the agent count grows by the rounding up
+    per shard (≈ 96 agents for `gs` at the verdict step instead of 91);
+  - an agent draws its users uniformly among shard k's (it redraws until the user's home is k), so the users of
+    each shard are drawn as before;
+  - Each request is charged to one shard, known before it is sent: a session's or user's home (`gs`, `r`, `lk`,
+    `gsW`, `rW`, `se`: the shard of the session the check looks up). **Sign-in** is charged to the user's home (its
+    email's directory shard: the seeded users live there), where the session is written. **Sign-up** is charged to
+    its new email's directory shard D: the agent derives D before the request (`dirOf`), and the user, its directory
+    entry and its session are created there. Their secondary calls (A18's pad, the limiter's `consume` on the
+    address's shard, a remote directory step) go to other shards, by design, so a slow shard still slows other
+    shards' sign-ins a little: a property of the product, not of the harness;
+  - every tick is counted under its shard: offered, ok, failed, skipped, late, and a latency histogram.
+- **Run 1's shard-agnostic agent** is kept as `coupled: true`, for the local decoupling test's contrast only.
 - **A tick the agent itself sends over 50 ms late is `lagged`.** A step with > 1 % lagged ticks is invalid, because
   it measured the load generator.
 - **Requests in flight 2 s after the end are aborted** and counted `late`.
@@ -286,10 +337,37 @@ The agents are Durable Objects with the location hint `enam`. They drive the tar
 request goes through the Worker. At N = 8 each request's user lands on its real home shard: the Worker routes it,
 and the agents only count where it went. New in R8:
 
-- `okByShard`;
-- the `gsW`/`rW`/`prime` kinds (grants kept in each agent's storage);
+- `okByShard`, and since D-107 every tick per shard (above);
+- the `gsW`/`rW`/`prime` kinds (grants kept in each agent's storage; each agent primes and then serves its own
+  shard's sessions, `ids`);
 - the `timing` kind;
 - `relay` (the first contact from the agents' location).
+
+## Calibration and colo
+
+D-107, after run 1: two shards spent ≈ 2× the CPU of the others per unit of work, from their first boot, and the
+harness could not tell a slow host from a code path. The re-run measures it.
+
+- **The workload** ([`auth-r8/calibration.ts`](auth-r8/calibration.ts)): one unit is 500,000 xorshift steps (pure
+  JS) and one recursive CTE of 1,000 rows (SQLite, no table, no write). Each Auth shard runs it on demand
+  (`benchBurn`, in the shim: every R8 build, behind the bench routes' admin token, never in a package).
+- **When:** after the smoke (and #413's probe), and after the ramp, in otherwise idle minutes. It starts at :05 of a
+  minute at least 65 s after the last work, the shards one after another, 20 calls of 100 units each (2,000 units
+  per shard; a unit took 1.25 ms of wall time on the dry run's laptop, so ≈ 2.5 CPU-s per shard), and the run waits
+  65 s after it. So no other work shares a shard's ≈ 60-s periods with it.
+- **What it gives:** Cloudflare's per-object CPU (`durableObjectsPeriodicGroups`) in those periods over the units:
+  **CPU per unit per shard**. The analysis reports the median, max / median, and names every shard over 1.4× the
+  median (`calibration.<label>.slowShards`). It flags a shard whose periods overlap another window (`sharedWith`).
+- **Colo:** each shard's Durable Object fetches `https://cloudflare.com/cdn-cgi/trace` once and returns its `colo`.
+  These are the objects' datacenter codes, kept in the evidence. The orchestrator's own colo is never asked or
+  recorded (#413's probe already drops it).
+- **It only reports.** A slow shard is named, never aborted on or re-drawn: a slow host is a condition a real
+  deployment meets too (D-107). If one fails the bar again, the owner decides whether D-104 needs a host-noise
+  allowance, with this data.
+- **Cost:** ≈ 40 CPU-s and 320 calls over both calibrations; 0 rows written. Rows read, if Cloudflare counts a
+  CTE's: ≤ 32M ≈ $0.03. Wall time: ≈ 2 × 3 min, mostly the idle gaps.
+- **Locally** the shards have no CPU counter: the dry run reports the wall time per unit, timed by the Worker around
+  each call, and null colos (no Internet request from Miniflare).
 
 ## The N > 1 adapter and the switch to `ember.shards`
 
@@ -431,6 +509,20 @@ and 46.4u · 13 + 4.8u · 26 ≈ 728u at N = 8. A 55-s step writes ≈ 39,000·u
 | Agents, smoke, samples, mint, prime, the margin `K` | ≈ 25,000 | ≈ 30,000 |
 | **Total** | **≈ 0.60M**; ≈ 0.70M if the ramp ran to u = 0.8 | **≈ 0.83–0.85M**; ≈ 0.93–0.97M with the efficiency step |
 
+**The re-run (D-107): N = 8 only.** N = 1's evidence stands (T1 = 405.1, saturated at u = 0.4) and sizes it:
+u = 0.8 (warm), 2.35 (verdict), 3.1 (efficiency, only if it fits).
+
+| Item | Rows | Basis |
+|---|---|---|
+| Seed, 40k users + 40 `elsewhere` | ≈ 641,000 | 16 per user (run 1: 642,896 on the counters after the seed) |
+| Fixed steps, timing, agents, smoke, samples, mint, prime | ≈ 95,000 | run 1 |
+| Ramp: warm + verdict | ≈ 95,000 | ≈ 40,000·u per 55-s step |
+| Calibration (two) | 0 | reads only |
+| **Total** | **≈ 0.83–0.85M**, under the 1.0M hard stop (less the 30k margin) | run 1 at N = 8 wrote ≈ 775k |
+| Cost | **≈ $1.15** | run 1 at N = 8 ≈ $0.95; ≈ $0.10 of agents more (partitioned) and the calibration's idle minutes |
+
+The efficiency step (≈ 125,000 rows at u = 3.1) runs only if the live counters leave room for it, as before.
+
 **Cost formula** (PLAN §18's list prices, no allowance left, as B1):
 
 ```
@@ -456,7 +548,13 @@ generator, the probe), by Cloudflare's own counters (GraphQL `durableObjectsPeri
 - **Every 10k users during seeding.**
 - **After every step, and before every ramp step.**
 - The check is rows so far + rows ahead > 1.0M − 30k (the margin), or ≈ $ so far + ahead > $3.
-- When the counters lag, the rows the run knows it wrote serve as a floor.
+- **Rows so far = max(Cloudflare's counters, the rows the run knows it wrote).** The counters lag by minutes. In
+  run 1 they read 0 during the whole seed, so the stop held there on the projection of the rows ahead alone. The
+  known rows now count every batch as it is imported: imported users × the measured rows per seeded user (12 at
+  N = 1, 16 at N = 8, 28 for an `elsewhere` user; locally the probe's exact count replaces the estimate at the
+  seed's end), plus each finished step's estimate and its agents. The rows per user for projections never go below
+  the measured value: run 1's N = 8 reading during the run said 2.02, taken while one shard's seed minute alone had
+  reached the counters. Each check records which side it used (`budget[].basis`: `known` or `counters`).
 - A projection over the line stops the run: `BudgetStop`, then analytics and teardown. The N = 8 efficiency step
   is skipped instead, since it is optional.
 
@@ -481,17 +579,21 @@ Per run, `run --n 1`, then `run --n 8` once N = 1's evidence is in:
    - every shard's status. Each shard's object id is recorded.
    - Then the 16 app shards' first contact (not timed).
 7. **N = 1 only:** #413's probe, deployed, asked, deleted.
-8. **Budget check** (projection of the whole run).
-9. **Seed** 40k users in batches of 2,000, with a budget check every 10k. At N = 8, then the 40 `elsewhere` users.
-   Read the settled rows per seeded user from the counters.
-10. Seed digest and the sample check (≥ 1 user per shard).
-11. Idle minute.
-12. Fixed steps `gs`, `r`, `si`, `su`, `lk`, then the mint and `se`, then the prime and `gsW`, the prime and `rW`. A
+8. **Calibration** (D-107): 65 s idle, every shard's calibration workload and colo, 65 s idle.
+9. **Budget check** (projection of the whole run).
+10. **Seed** 40k users in batches of 2,000, with a budget check every 10k (on the rows imported so far, see "Budget
+    and cost"). At N = 8, then the 40 `elsewhere` users. Read the settled rows per seeded user from the counters.
+11. Seed digest and the sample check (≥ 1 user per shard).
+12. Idle minute.
+13. Fixed steps `gs`, `r`, `si`, `su`, `lk`, then the mint and `se`, then the prime and `gsW`, the prime and `rW`. A
     budget check after each.
-13. Timing pairs: the agent, then the orchestrator.
-14. Ramp. N = 1: u = 0.1 … 0.8 until saturation. N = 8: warm, verdict, then efficiency if it fits.
-15. Wait 3 min, read the analytics (per object, per period; invocations per minute; totals).
-16. Teardown and its verification.
+14. Timing pairs: the agent, then the orchestrator.
+15. Ramp. N = 1: u = 0.1 … 0.8 until saturation. N = 8: warm, verdict, then efficiency if it fits.
+16. **Calibration** again, as in 8.
+17. Wait 3 min, read the analytics (per object, per period; invocations per minute, colo, `status` and `type`;
+    totals).
+18. Record the keyed placements while the place key is still there (see "Teardown").
+19. Teardown and its verification.
 
 `resume` continues from the state file (`packages/cli/.tmp`, outside the repo) at the first step not done:
 
@@ -512,7 +614,7 @@ are removed with an explicit `destroy --n <N>`).
 
 | Rule | Where |
 |---|---|
-| Rows written so far + ahead > 1.0M − 30k, or $ > 3 (the hard stop) | before seeding, every 10k users, after every step, before every ramp step |
+| Rows written so far + ahead > 1.0M − 30k, or $ > 3 (the hard stop). Rows so far = max(Cloudflare's counters, the rows the run knows it wrote, every seed batch included) | before seeding, every 10k users, after every step, before every ramp step |
 | Smoke fails: the 4th sign-in is not 429, a grant is missing, the `sensitive` call fails, a shard misses its status | smoke |
 | A seed batch fails or imports fewer users than asked | seeding |
 | A sampled seeded user fails any check (its new session not on its home, a missing grant, `lookupSession` not found on its shard) | sample |
@@ -581,13 +683,22 @@ SIGTERM, before an async teardown could start (the teardown test's SIGTERM case 
 1. Wait for the armed agents to finish.
 2. Read the analytics (3 min after the last step, so the last periods are in), **in its own try**: a failure there
    is recorded (`analyticsFailure`) and the teardown runs anyway.
-3. List the account: Workers, DO namespaces, queues, R2 buckets, D1 databases, KV namespaces. Record the totals and
+3. Record the keyed placements (D-107), **in its own try**: the post-mortem of run 1 could not recompute them,
+   since the place key was gone. With K_place still in memory, `placements` in the evidence holds, as counts per
+   shard and one SHA-256 (never the key, an email or an address):
+   - each seeded user's home and A18's pad target for its sign-in;
+   - the limiter's shard (`place("rl:" + ip + "|" + path)`) of every client address the sign-in and sign-up agents
+     used, per step (`ipRanges` in each step's evidence);
+   - the fixed keys: the smoke user and address, the sample check's addresses, the timing pairs' addresses.
+4. List the account: Workers, DO namespaces, queues, R2 buckets, D1 databases, KV namespaces. Record the totals and
    every `ember-bench-*` name.
-4. `ember destroy` (the CLI's `destroy()`, `yes: true`) for the environment. Then `DELETE` each of the three Worker
+5. `ember destroy` (the CLI's `destroy()`, `yes: true`) for the environment. Then `DELETE` each of the three Worker
    names by name (`?force=true`), which reports "already gone" for the ones destroy removed. Each in its own try.
-5. List the account again. "Teardown verified" only if no `ember-bench-*` name remains in any of them; a failed
+6. List the account again. "Teardown verified" only if no `ember-bench-*` name remains in any of them; a failed
    listing counts as not verified.
-6. Only when verified: delete the local project directory and the place-key file (kept otherwise, for `destroy`).
+7. Only when verified: delete the local project directory. The place-key file (mode 0600, in the gitignored
+   `packages/cli/.tmp`, outside the evidence) is deleted only once the placements are in the evidence; otherwise it is
+   kept, and `placements --n <N>` records them later and then deletes it.
 
 **Loud on failure, and nothing lost.** The run's own outcome is recorded first, whatever the teardown does: the
 evidence's `outcome` (`ok`, `failure`, `budgetStop`, `analyticsFailure` or `signal`, with its message and its own exit
@@ -616,10 +727,11 @@ repo (`R8_SECRETS`, mode 0600).
 
 | File | Content |
 |---|---|
-| `evidence/auth-r8-n1.json`, `evidence/auth-r8-n8.json` | One run each: plan and mechanism, build digest, deploy log, smoke, #413's answer (N = 1), seeding (per batch: users per shard, wall time), rows per seeded user (counters), seed digest (SHA-256 of `i:home:dir`, count per home), sample checks (statuses and booleans), every step (rates, ok/failed/skipped/lagged/late, p50/p95/p99, ok per minute and per shard, grants, renewals, agents' colos), timing (medians, U, z, p, raw samples in ms and their digest), ramp rows, ramp plan (T1, u_v), budget checks, analytics (per Auth shard per period: CPU, active time, rows; invocations per minute and colo; totals), teardown inventories |
+| `evidence/auth-r8-n1.json`, `evidence/auth-r8-n8.json` | One run each: plan and mechanism, build digest, deploy log, smoke, #413's answer (N = 1), seeding (per batch: users per shard, wall time), rows per seeded user (counters), seed digest (SHA-256 of `i:home:dir`, count per home), sample checks (statuses and booleans), every step (rates, ok/failed/skipped/lagged/late, p50/p95/p99, ok per minute and per shard, grants, renewals, agents' colos), timing (medians, U, z, p, raw samples in ms and their digest), ramp rows, ramp plan (T1, u_v), budget checks, analytics (per Auth shard per period: CPU, active time, rows; invocations per minute and colo; totals), teardown inventories. **New for the re-run (D-107):** per step and ramp row, per shard: offered, ok, skipped, failed, late, p50/p95/p99 (`byShard`, `*ByShard`), and the sign-in and sign-up agents' address ranges (`ipRanges`); `calibration` (per label: per shard units, wall ms per call, colo); `placements` (counts per shard and a SHA-256); invocations by `status` and `type`; `budget[].basis` |
 | `evidence/auth-r8-n1-log.txt`, `evidence/auth-r8-n8-log.txt` | The logs, redacted |
 | `evidence/auth-r8-n1-attempt1.json`, `-attempt1-log.txt` | The first N = 1 attempt, ended on an expired OAuth token, torn down |
-| `evidence/auth-r8-analysis.json` | The analysis: per-op CPU at both N, ramps, the verdict, Q12, the timing pairs |
+| `evidence/auth-r8-analysis.json` | The analysis: per-op CPU at both N, ramps, the verdict, Q12, the timing pairs. New, additive (D-107): `calibration` (CPU per unit per shard, max / median, `slowShards`), `colos`, `invocationStatus` (per fixed step and in all), `matchedRate`, `verdict.perOpScalingBasis`, `verdict.shards`, `verdict.saturatedShards`, `verdict.kneeCpuSPerS`. Run 1's evidence lacks their inputs: they read null (or `unknown` statuses) there |
+| `evidence/auth-r8-dry-decouple.json`, `-dry-decouple-log.txt` | The local decoupling test (D-107): per shard, both steps, its rules, and the calibration before and with the knob |
 | `evidence/auth-r8-dry-*.json`, `-dry-log.txt`, `-dry-analysis.json` | The dry run (this PR) |
 | `evidence/auth-r8-seedrows.json`, `-seedrows-log.txt` | D-103's prerequisite (this PR) |
 | `evidence/auth-r8-dry-teardown.json`, `-dry-teardown-log.txt` | The teardown test: per fault, the exit, the teardown, what answered after (this PR) |
@@ -631,15 +743,16 @@ repo (`R8_SECRETS`, mode 0600).
 /tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts seedrows
 /tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts dry   # or dry --n 1
 /tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts teardown-test
+/tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts decouple
 bun docs/spikes/remote/scripts/auth-r8-analyze.ts --dry
 
 # Remote (the manager): a Cloudflare token for the FreeCorps account; R8_SECRETS a file outside the repo.
 export R8_SECRETS=~/.config/ember-bench/r8-secrets.json
 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts build --n 8   # dry-run deploy, no write
 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 1
-bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 8
+bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts run --n 8   # the re-run: N = 8 only
 bun docs/spikes/remote/scripts/auth-r8-analyze.ts
-# after a crash: resume --n <N>; analytics --n <N>; destroy --n <N>
+# after a crash: resume --n <N>; analytics --n <N>; placements --n <N> (no Cloudflare call); destroy --n <N>
 ```
 
 **Exit codes**, one per run, by precedence (the highest that applies). The evidence keeps the run's own outcome
@@ -677,6 +790,7 @@ the `mkdir` and the pid write), never removed: a lock is removed only by the pro
 
 - [`scripts/auth-r8.ts`](scripts/auth-r8.ts): the orchestrator.
 - [`scripts/auth-r8-analyze.ts`](scripts/auth-r8-analyze.ts): the analysis.
-- [`auth-r8/`](auth-r8/): the adapter, the shim, the derivation, the load generator, the statistics.
+- [`auth-r8/`](auth-r8/): the adapter, the shim, the derivation, the load generator, the statistics, the
+  calibration workload (`calibration.ts`).
 - [`auth-shards-r8-dry.md`](auth-shards-r8-dry.md): the local dry run.
 - `evidence/auth-r8-*`: as above.
