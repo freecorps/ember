@@ -160,6 +160,9 @@ const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined): Ide
  */
 export const authUnavailable = (why: string): Error => Object.assign(new Error(`AuthUnavailable: ${why}`), { name: "AuthUnavailable", code: "AuthUnavailable" });
 
+/** What a credential is made of (`verifyDetailed`): visible ASCII, nothing a header could refuse. */
+const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
+
 /** A JWKS fetch older than this is taken as lost (its request ended and cut it short): a new one may start. */
 const STUCK_REFRESH_MS = 10_000;
 
@@ -200,6 +203,11 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
   /** `raw` came from `jwks.fetch` (the issuer's current set), not from the deploy-time copy. */
   let fetched = false;
   let lastAttempt = 0;
+  /**
+   * The last fetch that settled failed (threw, or answered no usable set): an unknown `kid` then could not be checked
+   * (#424), not found invalid. Cleared by the next one that publishes a set.
+   */
+  let lastFailed = false;
   /** Start of the last TTL refresh: a failed or lost one is retried after `cooldown`, not per request. */
   let lastStale = -Infinity;
   let inflight: Promise<void> | null = null;
@@ -235,13 +243,18 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
       try {
         const next = await fetchKeys();
         // Superseded (taken as lost and a newer fetch started, or a `reset()` since): its older set is not published.
-        if (next && Array.isArray(next.keys) && mine === gen) {
+        if (mine === gen) {
+          if (!next || !Array.isArray(next.keys)) throw new Error("auth: the JWKS answered no key set");
           // Built first: a malformed set throws here and replaces nothing.
           set = createLocalJWKSet(next);
           raw = next;
           fetchedAt = now();
           fetched = true;
+          lastFailed = false;
         }
+      } catch (e) {
+        if (mine === gen) lastFailed = true;
+        throw e;
       } finally {
         // Only this fetch's own slot (a newer one may have replaced it).
         if (mine === gen) inflight = null;
@@ -304,12 +317,18 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
         if (staleRefreshDue()) {
           lastStale = now();
           await settledWithin(refresh(false), STUCK_REFRESH_MS);
-        } else if (now() - lastAttempt < cooldown) return null;
-        else await settledWithin(refresh(), STUCK_REFRESH_MS);
+        } else if (now() - lastAttempt < cooldown) {
+          // Within the cooldown of a fetch that failed: the kid could not be looked up (#424); of one that answered: unknown.
+          if (lastFailed) throw authUnavailable("unknown signing key, and the JWKS could not be refreshed");
+          return null;
+        } else await settledWithin(refresh(), STUCK_REFRESH_MS);
       }
       try {
         return (await jwtVerify(token, set, opts)).payload;
-      } catch {
+      } catch (e2) {
+        // Still the set that lacked the kid, because the refresh failed or never settled: could not check (#424). A
+        // refresh that answered without the kid, or a token the new set refuses: invalid.
+        if (set === used && (e2 as { code?: string }).code === "ERR_JWKS_NO_MATCHING_KEY" && (lastFailed || pending())) throw authUnavailable("unknown signing key, and the JWKS could not be refreshed");
         return null;
       }
     }
@@ -333,6 +352,7 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
       fetchedAt = raw ? now() : 0;
       fetched = false;
       lastAttempt = 0;
+      lastFailed = false;
       lastStale = -Infinity;
       // A fetch in flight from before the reset neither publishes its set nor holds the next refresh.
       gen++;
@@ -417,7 +437,9 @@ export function createVerifier(cfg: VerifierConfig) {
   }
 
   async function verifyDetailed(token: string, o: VerifyOptions = {}): Promise<VerifyResult | null> {
-    if (!token) return null;
+    // Session tokens, API keys, JWTs and cookie-cache values are visible ASCII: anything else (a newline or NUL from
+    // `?token=`, a space) is no credential, answered invalid before any lookup, never "could not check" (#424).
+    if (!token || !VISIBLE_ASCII.test(token)) return null;
     const sensitive = o.sensitive ?? cfg.sensitive ?? false;
     const kind = classifyToken(token);
     if (kind === "jwt") {

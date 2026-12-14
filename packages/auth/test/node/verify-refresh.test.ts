@@ -170,12 +170,12 @@ describe("JWKS refresh after the TTL", () => {
     expect(calls.fetch).toBe(2);
   });
 
-  it("without waitUntil, a stale set with an unknown kid refreshes in the request, at most once per cooldown", async () => {
+  it("without waitUntil, a stale set with an unknown kid refreshes in the request, at most once per cooldown; while it fails, the kid could not be checked (#424)", async () => {
     const { v, clock, calls } = setup(() => Promise.reject(new Error("Auth DO unavailable")));
     clock.t += TTL + 1;
     const token = await k2.sign("gil");
     for (let i = 0; i < 10; i++) {
-      expect(await v.verify(token)).toBeNull();
+      await expect(v.verify(token)).rejects.toMatchObject({ code: "AuthUnavailable" });
       clock.t += 1_000;
     }
     // The failed TTL refresh (1) and one unknown-kid fetch (2); then both wait for their cooldown.
@@ -285,6 +285,48 @@ describe("JWKS fetches in flight", () => {
     m.fetches[0]!.resolve({ keys: [k1.jwk] });
     expect((await r)?.subject).toBe("joao");
     await Promise.all(c.handed);
+  });
+});
+
+describe("could not check vs invalid (#424)", () => {
+  it("an unknown kid: invalid when the refresh answered without it, could not check while the refresh fails (and within its cooldown)", async () => {
+    let mode: "answer" | "fail" | "rotated" = "answer";
+    const { v, clock, calls } = setup(() => (mode === "fail" ? Promise.reject(new Error("Auth DO unavailable")) : Promise.resolve({ keys: mode === "rotated" ? [k1.jwk, k2.jwk] : [k1.jwk] })));
+    const token = await k2.sign("kai");
+    // The refresh answers, without k2: unknown, so invalid (null). Within its cooldown too, with no new fetch.
+    expect(await v.verify(token)).toBeNull();
+    expect(calls.fetch).toBe(1);
+    clock.t += 1_000;
+    expect(await v.verify(token)).toBeNull();
+    expect(calls.fetch).toBe(1);
+    // Past the cooldown the refresh fails: the kid could not be looked up. Within that one's cooldown, the same.
+    mode = "fail";
+    clock.t += COOLDOWN;
+    await expect(v.verify(token)).rejects.toMatchObject({ code: "AuthUnavailable" });
+    expect(calls.fetch).toBe(2);
+    clock.t += 1_000;
+    await expect(v.verify(token)).rejects.toMatchObject({ code: "AuthUnavailable" });
+    expect(calls.fetch).toBe(2);
+    // A held key's token keeps verifying through the outage, and a forged one stays invalid.
+    expect((await v.verify(await k1.sign("kai")))?.subject).toBe("kai");
+    const [h, p] = (await k1.sign("kai")).split(".");
+    expect(await v.verify(`${h}.${p}.${"A".repeat(86)}`)).toBeNull();
+    // The refresh answers again, now with k2: valid.
+    mode = "rotated";
+    clock.t += COOLDOWN;
+    expect((await v.verify(token))?.subject).toBe("kai");
+    expect(calls.fetch).toBe(3);
+  });
+
+  it("a token outside visible ASCII (a newline, a NUL, a space) is invalid before any lookup or fetch", async () => {
+    let lookups = 0;
+    const v = createVerifier({ jwks: { fetch: async () => ({ keys: [] }) }, lookup: async () => (lookups++, null) });
+    for (const t of ["a\nb", "a\u0000b", "a b", "a\rb", "aĀb", "x".repeat(32) + "\n"]) expect(await v.verifyDetailed(t)).toBeNull();
+    expect(lookups).toBe(0);
+    expect(v.stats().jwksFetches).toBe(0);
+    // A visible-ASCII opaque token is looked up as before.
+    expect(await v.verifyDetailed("x".repeat(32))).toBeNull();
+    expect(lookups).toBe(1);
   });
 });
 

@@ -62,7 +62,14 @@ export function remoteAuth(sso: SsoSettings) {
       // The origin out of reach (5xx, 429): could not check (#424), never "no session". Any other refusal: no session.
       if (r.status >= 500 || r.status === 429) throw authUnavailable(`get-session at ${base} answered HTTP ${r.status}`);
       if (!r.ok) return null;
-      return toSessionInfo(await r.json());
+      // A 200 the origin's get-session would not answer (not JSON, or neither null nor a session): could not check.
+      const body: unknown = await r.json().catch(() => {
+        throw authUnavailable(`get-session at ${base} answered a body that is not JSON`);
+      });
+      if (body === null) return null;
+      const info = toSessionInfo(body);
+      if (!info) throw authUnavailable(`get-session at ${base} answered a malformed session`);
+      return info;
     },
     ...(sessions ? { sessionCheck: sessions.check } : {}),
     ...(sso.sensitive !== undefined ? { sensitive: sso.sensitive } : {}),

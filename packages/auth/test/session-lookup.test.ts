@@ -256,6 +256,23 @@ describe("remoteAuth({ sessionLookup })", () => {
     expect(asked).toHaveLength(6);
   });
 
+  it("a 200 the origin's get-session would not answer (not JSON, neither null nor a session) could not check the token; a token no header can carry is invalid unasked", async () => {
+    let body: () => Response = () => new Response("<html>maintenance</html>", { status: 200 });
+    let asked = 0;
+    const origin = (async () => (asked++, body())) as typeof globalThis.fetch;
+    const auth = remoteAuth({ from: ORIGIN, jwks: { keys: [jwk] }, fetch: origin });
+    await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
+    body = () => Response.json({ ok: true });
+    await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
+    body = () => Response.json(null);
+    expect(await auth.verify("opaque-session-token")).toBeNull();
+    body = () => Response.json({ session: { id: "s1", expiresAt: new Date(Date.now() + 60_000).toISOString() }, user: { id: "u1" } });
+    expect(await auth.verify("opaque-session-token")).toMatchObject({ subject: "u1" });
+    expect(asked).toBe(4);
+    for (const t of ["a\nb", "a\u0000b", "a b"]) expect(await auth.verify(t)).toBeNull();
+    expect(asked).toBe(4);
+  });
+
   it("no signing keys (a cold isolate without embedded keys, whose JWKS fetch fails): could not check; a token the keys refuse stays null", async () => {
     let up = false;
     const origin = (async (input: RequestInfo | URL) => {

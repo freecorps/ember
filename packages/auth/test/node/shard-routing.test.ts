@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import {
   apiShard,
+  apiKeyShardOf,
   apiKeySuffix,
   AUTH_BUCKETS,
   AUTH_ROUTES,
@@ -13,6 +14,7 @@ import {
   bucketOfTag,
   importPlaceKey,
   isAuthShardCount,
+  isSessionTokenShape,
   keepHighBits,
   place,
   queryShard,
@@ -216,6 +218,23 @@ describe("request routing (§3.1 step 1b, step 6)", () => {
     expect(queryShard({ token: `ak_x${apiKeySuffix(9)}` }, o)).toBe(1);
     expect(queryShard({ headers: [["cookie", `acme.session_token=${t5}.s`]] }, o)).toBe(5);
     expect(queryShard({ headers: [] }, o)).toBe(0);
+  });
+
+  it("a bearer's lookup goes where the Auth DO's kind for it is answered: an API key by its suffix only, a session token by its tag (#424)", () => {
+    const o = { n, project, apiKeyHeader: "x-api-key" };
+    const keyShard = (t: string) => apiKeyShardOf({ headers: new Headers({ "x-api-key": t }), n, apiKeyHeader: "x-api-key" });
+    // Tag and shape disagree: not session-shaped, so the DO reads an API key; its suffix (none: shard 0) decides.
+    const mixed = "e005" + "a".repeat(28) + "-";
+    for (const t of [mixed, "%65005" + "a".repeat(28) + "-", `${mixed}${apiKeySuffix(9)}`, `ak_x${apiKeySuffix(9)}`, "ak_legacy"]) {
+      expect(isSessionTokenShape(t)).toBe(false);
+      expect(queryShard({ token: t }, o)).toBe(keyShard(t));
+    }
+    // Session-shaped: a session token, by its tag (an untagged one, shard 0), even with a suffix after the signature.
+    expect(queryShard({ token: `${t5}.sig` }, o)).toBe(5);
+    expect(queryShard({ token: `${"a".repeat(32)}.x${apiKeySuffix(9)}` }, o)).toBe(0);
+    // Without API keys every bearer is a session token.
+    expect(queryShard({ token: `ak_x${apiKeySuffix(9)}` }, { n, project, apiKeyHeader: null })).toBe(0);
+    expect(queryShard({ token: t5 }, { n, project, apiKeyHeader: null })).toBe(5);
   });
 
   it("the route table's skeleton: paths relative to basePath, each with at least one route key", () => {

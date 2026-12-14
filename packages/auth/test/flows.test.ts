@@ -525,6 +525,8 @@ describe("the function form, server-side calls, import", () => {
         delete o.session;
       }
       expect(await o.lookupSession({ token })).toBeNull();
+      // A value no header can carry (a newline, a NUL: what `?token=` may hold) is no credential: null, never a throw.
+      for (const t of ["a\nb", "a\u0000b", `${"x".repeat(70)}\n`]) expect(await o.lookupSession({ token: t })).toBeNull();
     });
   });
 

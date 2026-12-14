@@ -221,6 +221,11 @@ migrated, and that secret fields are hidden.
   loss of access use `revokeSockets` or a membership check in the shard.
 - `sensitive: true` mutations and actions recheck the session in the `Auth` object, so a signed-out session is refused
   even with a JWT that has not expired.
+- `verify`, `verifySensitive`, `verifyRequest` and their `*Detailed` forms (of `emberAuth`, `emberAuthLazy` and
+  `remoteAuth`) answer null for an invalid token and **throw** (`code: "AuthUnavailable"`) when the token could not be
+  checked: the `Auth` object, the origin or the signing keys out of reach. The Ember Worker answers that 503
+  `auth_unavailable`; code of your own that calls them (an HTTP action) fails closed on the throw, or answers 503
+  itself.
 - Passwords are hashed and verified in the Worker, not in the single `Auth` object (scrypt there would serialize every
   sign-in of the app). See [Password endpoints](#third-party-plugins) for plugins Ember does not know.
 - Outbound `fetch` from the `Auth` object (IdP discovery, token and JWKS calls, Stripe, haveIBeenPwned) is cut after
