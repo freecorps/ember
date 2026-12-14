@@ -306,7 +306,8 @@ async function runN(n: number, tag: string): Promise<Result> {
         rounds.push({ ops: k, ...samplesOf(profile), workerdMs: c1 - c0, file });
       }
       out.ops[op] = rounds;
-      const tick = tickOf(Object.values(out.ops).flat().concat(rounds));
+      // `out.ops` already holds this op's rounds: the tick is over every op this run has measured so far, each once.
+      const tick = tickOf(Object.values(out.ops).flat());
       const per = rounds.map((r) => (r.samples * tick) / r.ops).sort((a, b) => a - b);
       say(`  ${op}: Auth DO ${per[Math.floor(per.length / 2)]!.toFixed(0)} µs/op (${per[0]!.toFixed(0)}–${per.at(-1)!.toFixed(0)}), tick ${tick} µs, workerd ${(rounds.reduce((a, r) => a + r.workerdMs, 0) * 1000 / rounds.reduce((a, r) => a + r.ops, 0)).toFixed(0)} µs/op`);
     }
@@ -419,7 +420,14 @@ function sumMaps(files: Array<{ file: string; dir: string }>, ops: number, tick:
   return { self, incl };
 }
 
-const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
+/** The median; of an even count, the mean of the two middle values. */
+const median = (xs: number[]) => {
+  const s = [...xs].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
+};
+/** R8's mix (scripts/auth-r8.ts `MIX`): operations per second per unit u. */
+const MIX: Record<Op, number> = { gs: 464, r: 116, si: 46.4, su: 4.8, lk: 464 };
 
 function analyze(results: Result[]) {
   const byN = new Map<number, Result[]>();
@@ -444,6 +452,28 @@ function analyze(results: Result[]) {
     lines.push(`| ${op} | ${per.map((p, i) => `${meds[i]!.toFixed(0)} (${Math.min(...p).toFixed(0)}–${Math.max(...p).toFixed(0)})`).join(" | ")} | ${(meds.at(-1)! / meds[0]!).toFixed(2)} | ${wd.map((w) => w.toFixed(0)).join(" | ")} |`);
   }
   say("\n" + lines.join("\n"));
+  // The drift check: each pass of an N measured more than once (ORDER=aba), per op, and the larger over the smaller.
+  for (const n of ns) {
+    const runs = byN.get(n)!;
+    if (runs.length < 2) continue;
+    say(`\nN = ${n}, each pass: Auth DO µs/op, median (range)`);
+    say(`| op | ${runs.map((_, i) => `pass ${i + 1}`).join(" | ")} | larger / smaller median |`);
+    say(`|---|${runs.map(() => "---|").join("")}---|`);
+    for (const op of OPS) {
+      const per = runs.map((r) => (r.ops[op] ?? []).map((x) => (x.samples * tickOf(Object.values(r.ops).flat())) / x.ops));
+      if (per.some((p) => !p.length)) continue;
+      const meds = per.map(median);
+      say(`| ${op} | ${per.map((p, i) => `${meds[i]!.toFixed(0)} (${Math.min(...p).toFixed(0)}–${Math.max(...p).toFixed(0)})`).join(" | ")} | ${(Math.max(...meds) / Math.min(...meds)).toFixed(2)} |`);
+    }
+  }
+  // R8's mix, weighted by the medians above: µs per mix operation, and each op's share of the delta.
+  if (!WINDOWS && ns.length >= 2 && OPS.every((op) => MIX[op] !== undefined)) {
+    const medOf = (n: number, op: Op) => median(byN.get(n)!.flatMap((r) => (r.ops[op] ?? []).map((x) => (x.samples * tickOf(Object.values(r.ops).flat())) / x.ops)));
+    const total = OPS.reduce((a, op) => a + MIX[op], 0);
+    const mix = (n: number) => OPS.reduce((a, op) => a + MIX[op] * medOf(n, op), 0) / total;
+    const [a, b] = [ns[0]!, ns.at(-1)!];
+    say(`\nR8's mix (${OPS.map((op) => `${MIX[op]} ${op}`).join(", ")}): Auth DO ${mix(a).toFixed(1)} → ${mix(b).toFixed(1)} µs per mix op (${(mix(b) / mix(a)).toFixed(3)}×); share of the delta: ${OPS.map((op) => `${op} ${((100 * MIX[op] * (medOf(b, op) - medOf(a, op))) / total / (mix(b) - mix(a))).toFixed(1)}%`).join(", ")}`);
+  }
   if (WINDOWS) {
     // The warm-up curve: µs per op in each window, by ops served before it (cumulative).
     for (const op of OPS) {

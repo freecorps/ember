@@ -8,8 +8,9 @@ checks how much of the remote ratio that explains. Research only: nothing under 
 
 ## Answer in short
 
-- **Per-request work that only N > 1 does is real, but small**: locally +7% (gs), +13% (r), +25% (si, su), ~+10% (lk,
-  within noise) of the Auth DO's CPU per operation; the R8 mix's Auth DO CPU goes from 486 to 540 µs per mix operation
+- **Per-request work that only N > 1 does is real, but small**: locally +8% (gs), +13% (r), +25% (si), +26% (su)
+  of the Auth DO's CPU per operation (lk's ~14 µs is below the drift between its two N = 1 passes, so no lk ratio is
+  claimed); the R8 mix's Auth DO CPU goes from 486 to 540 µs per mix operation
   (1.11×). Most of it is plumbing around the request (the `#handle` header strip, the reservation scope's
   `sqlite_sequence` reads, the router's and adapter's wrappers, `place()`'s HMAC), not the sharding protocol itself.
 - **Per-shard background CPU (hypothesis 2) is not it**: R8's idle minute and the minutes between steps have no Auth DO
@@ -18,7 +19,8 @@ checks how much of the remote ratio that explains. Research only: nothing under 
 - **The extra DO invocations are the second source**: N = 8 calls the Auth DO 4 times per si (the request, the routed
   limiter `consume`, the credential hash and A18's pad hash) instead of 2, and 2 times per su instead of 1. Each costs
   ~0.22 ms of billed CPU on Cloudflare regardless of what it runs (fitted below).
-- **Together they predict remote ratios of 1.08 (gs), 1.12 (r), 1.34 (si), 1.30 (su), 1.03 (lk)**, a mix ratio of 1.11.
+- **Together they predict remote ratios of 1.08 (gs), 1.12 (r), 1.34 (si), 1.30 (su)**, a mix ratio of 1.11
+  (lk's 1.03 is the model's, not measured).
   R8's matched-rate comparison (`scripts/auth-r8-analyze.ts`, `matchedRate`: each N = 8 shard against N = 1's ramp at
   the *same* per-shard ok rate) found the ordinary shards at **1.20–1.32×** (attempt 4, u = 0.8, 109–111 ok/s per shard
   against N = 1's 109.5 ok/s point) and 1.10–1.32× (run 1). The code explains ~1.11× of it; **the remaining
@@ -65,7 +67,9 @@ Operations (R8's mix, synthetic users from `auth-r8/derive.ts`, 4000 seeded thro
 
 (The invocation counts come from the R8 shim's dry-run probe.) Each operation gets 400 warm-up operations, then 5
 rounds of 400 (si, su: 200; lk: 1200), each round its own profile. N = 1, then N = 8, then N = 1 again (`ORDER=aba`) to
-check drift: the two N = 1 passes agree within ~4% on every operation.
+check drift. The two N = 1 passes' medians agree within 2% on gs, r and si and 3% on su; **lk's do not (9 vs
+18 µs/op, 2.07×)**. At ~14 µs per op, lk is ~0.2 busy samples per operation, so its local ratio is not a measured effect
+and no conclusion here rests on it (see the drift table below).
 
 Attribution maps each sample's stack through the bundle's source map to `packages/auth/src/<file>:<line>` and charges
 the sample to its **innermost Ember auth frame** (Better Auth's, the platform's and GC samples without one are "no
@@ -80,7 +84,7 @@ Environment: Apple M3, macOS 27.2.1, Bun 1.4.2, workerd 1.20261103.1, Miniflare 
 # the main run (≈ 15 min; heavy: under the lock)
 LABEL=min ORDER=aba K=400 WARMUP=400 /tmp/claude-501/heavy.sh \
   bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-cpu.ts
-# re-read its profiles: the tables, then the attribution by innermost Ember frame
+# re-read its summary and profiles: the tables, the drift check and the mix, then the attribution by innermost Ember frame
 LABEL=min bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-cpu.ts analyze
 LABEL=min bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards-cpu.ts owned
 # the warm-up curves (fresh isolate, no warm-up)
@@ -91,26 +95,48 @@ MINIFY=0 LABEL=main ORDER=aba K=400 WARMUP=400 /tmp/claude-501/heavy.sh bun --co
 ```
 
 Profiles go to `packages/cli/.tmp/auth-cpu/profiles/` (not committed); summaries to
-`docs/spikes/local-bench/evidence/auth-shards-cpu-<LABEL>.json`. Evidence of this write-up: `evidence/auth-shards-cpu-min.{json,txt}`
-(the main run with its attribution), `-unminified.json`, `-warm.{json,txt}`, `-warm-si.{json,txt}`, `-warm-su.{json,txt}`.
+`docs/spikes/local-bench/evidence/auth-shards-cpu-<LABEL>.json`. Evidence of this write-up:
+
+- `evidence/auth-shards-cpu-min-analysis.txt`: the output of `analyze` then `owned` on the main run's saved summary and
+  profiles. **Every local number in the tables below comes from this file.**
+- `evidence/auth-shards-cpu-min.{json,txt}`: the main run's summary (per round: operations, busy samples, tick, workerd
+  CPU) and its log. The log's per-pass progress lines and its first table were printed before two fixes in the script.
+  The progress lines counted the current op's rounds twice in the tick median, which changed one pass's tick from 77 to
+  78 µs; that is where the log's gs 824 (793–914) differs from 814 (783–903). The table took the upper middle value as
+  the median of the 10 N = 1 rounds. The attribution in the log is byte-identical to the re-run's.
+- `-unminified.json` with `-unminified-analysis.txt` (the `keepNames` build), `-warm.{json,txt}`, `-warm-si.{json,txt}`,
+  `-warm-su.{json,txt}` (warm-up curves; their window tables never used either code path).
 
 ## Local result: Auth DO CPU per operation
 
-Main run (`min`), median (range) over 5 rounds; N = 1 pools both passes (10 rounds).
+Main run (`min`), median (range) over 5 rounds; N = 1 pools both passes (10 rounds; the median of an even count is
+the mean of the two middle values). Source: `evidence/auth-shards-cpu-min-analysis.txt`.
 
 | op | N = 1 µs/op | N = 8 µs/op | N8 / N1 | Δ µs/op | workerd µs/op N = 1 → 8 | remote N8 / N1 (run 1 / attempt 4) |
 |---|---|---|---|---|---|---|
-| gs | 822 (766–914) | 890 (854–972) | **1.08** | +68 | 1348 → 1510 | 1.40 / 1.32 |
+| gs | 822 (766–903) | 890 (854–972) | **1.08** | +68 | 1348 → 1510 | 1.40 / 1.32 |
 | r | 789 (767–894) | 892 (864–1008) | **1.13** | +103 | 1418 → 1620 | 1.35 / 1.25 |
 | si | 1022 (983–1265) | 1281 (1243–1434) | **1.25** | +259 | 38075 → 38810 | 2.04 / 1.91 |
 | su | 1195 (1147–1376) | 1508 (1494–1743) | **1.26** | +313 | 38460 → 39040 | 2.36 / 2.29 |
-| lk | 14 (8–18) | 16 (14–23) | ~1.1 | +3 | 215 → 238 | 1.36 / 1.36 |
+| lk | 14 (8–18) | 16 (14–23) | (1.19, below drift) | (+3) | 215 → 238 | 1.36 / 1.36 |
 
-The unminified `keepNames` build gives the same ratios (1.08, 1.13, 1.23, 1.29); its N = 8 profiles carry ~20 µs of
+The unminified `keepNames` build gives the same ratios (1.10, 1.13, 1.25, 1.29; `-unminified-analysis.txt`); its N = 8 profiles carry ~20 µs of
 esbuild's `__name` calls that the production build does not have, which is why the main run is minified.
 
 R8's mix per second (464 gs, 116 r, 46.4 si, 4.8 su, 464 lk + se on the lk path) weighs this into **486 → 540 µs of Auth
-DO CPU per mix operation, 1.11×**. Share of the mix's delta: gs 54%, r 21%, si 21%, su 3%, lk 2%.
+DO CPU per mix operation, 1.11×**. Share of the mix's delta: gs 54%, r 21%, si 21%, su 3%, lk 2% (lk's within drift).
+
+The drift check, N = 1's two passes (same file):
+
+| op | pass 1 | pass 2 | larger / smaller median |
+|---|---|---|---|
+| gs | 830 (766–875) | 814 (783–903) | 1.02 |
+| r | 778 (767–885) | 793 (788–894) | 1.02 |
+| si | 1019 (983–1265) | 1045 (986–1262) | 1.02 |
+| su | 1212 (1182–1376) | 1177 (1147–1362) | 1.03 |
+| lk | 9 (8–15) | 18 (13–18) | 2.07 |
+
+gs's N = 8 − N = 1 delta (+68 µs) is ~4× the gap between the N = 1 passes (16 µs), r's (+103) ~7×, si's ~10×, su's ~9×.
 
 ### Warm-up from a fresh isolate
 
@@ -129,7 +155,7 @@ minutes 2 and 3 (gs 1.29–1.38, si 1.74–1.84, su 1.88–1.96); it does not ex
 
 ## The N = 8 delta, attributed
 
-µs per operation, N = 8 − N = 1, by innermost Ember auth frame (the main run; `owned` totals: gs 835 → 909, r 804 →
+µs per operation, N = 8 − N = 1, by innermost Ember auth frame (`evidence/auth-shards-cpu-min-analysis.txt`, `owned`; totals: gs 835 → 909, r 804 →
 925, si 1069 → 1303, su 1223 → 1558, lk 13 → 18). Ranked by their weight in the mix (µs per mix operation, the R8
 mix's per-op weights; shares are of the profile's mix delta, 57.7 µs).
 
@@ -146,13 +172,13 @@ mix's per-op weights; shares are of the profile's mix delta, 57.7 µs).
 | 9 | placement's `aroundCreate` (`shards/placement.ts:140`) | 0 | 0 | +23 | +12 | 1.0 | 2% |
 | 10 | `#bodyKeys`' `request.clone().json()` (`worker.ts:959`) | 0 | 0 | 0 | +25 | 0.1 | 0% |
 | — | the refresh feed (`refresh/feed.ts`, mostly 369) | +5 | −3 | −16 | −18 | 1.2 | 2% (noise, shifts between lines) |
-| — | lk's whole delta (router scope 1499/1502, `#Ce` `worker.ts:2309`) | | | | | 2.1 | 4% |
+| — | lk's whole delta (router scope 1499/1502, `#Ce` `worker.ts:2309`; within drift) | | | | | 2.1 | 4% |
 | — | other (the rest of `worker.ts` at si/su, `shards/rate-limit.ts`, …) | | | | | 4.8 | 8% |
 | | **total (profile)** | +74 | +121 | +234 | +335 | 57.7 | 100% |
 
 Rows 1, 3, 4, 5 — request plumbing — are ~55% of the local delta; rows 6–9 are the sharding protocol's own work (the
 key's directory entry, its placement, the routed limiter) and are small in the mix because only si and su do them.
-lk's delta (+3–5 µs: the router's scope at 1499/1502 and `#Ce` at `worker.ts:2309`) is within its noise.
+lk's delta (+3–5 µs: the router's scope at 1499/1502 and `#Ce` at `worker.ts:2309`) is within its drift.
 
 ## Does local reproduce the remote ratios?
 
@@ -166,6 +192,11 @@ Not alone. A two-parameter model, fitted on R8's N = 1 gs and lk (attempt 4: 3.0
 | predicted N8 / N1 | 1.08 | 1.12 | 1.34 | 1.30 | 1.03 | 1.107 |
 | observed N8 / N1, fixed steps (run 1 / attempt 4) | 1.40 / 1.32 | 1.35 / 1.25 | 2.04 / 1.91 | 2.36 / 2.29 | 1.36 / 1.36 | — |
 | observed N8 / N1, matched rate, ordinary shards (run 1 / attempt 4, u = 0.8) | | | | | | 1.10–1.32 / 1.20–1.32 |
+
+The fit uses lk's N = 1 value only for the per-invocation term. Taking lk at either pass's value (9 or 18 µs) moves it
+to 0.236 or 0.204 ms. With lk's N = 8 value set equal to N = 1's (no lk delta at all), the predicted mix ratio is
+1.104–1.105 instead of 1.107, and gs, r, si, su are unchanged to two decimals. The predicted lk ratio (1.03) is the
+model's, not a measurement.
 
 (si and su at N = 1 are over-predicted: remotely their scrypt runs in the Worker, and the Auth DO's sign-in under Better
 Auth's own `await`s is cheaper than here; the ratios are what matters.) Of the predicted 1.107, 19.5 µs per mix
@@ -188,8 +219,8 @@ At u = 0.8 the ordinary shards ran at N = 1's own lowest ramp rate, so the per-i
 the time between requests are the same on both sides. Rate effects (cold caches and branch predictors between
 requests, V8's tier-up taking 8× longer in time) can still add to the fixed steps' ratios, and the warm-up curves show
 they do in a step's first minute. They cannot explain 1.20–1.32× at a matched rate. The code accounts for ~1.11×;
-the remaining **~1.08–1.19×** is not in the code path (lk's 1.36× at the fixed steps already said so: its DO code is
-the same at both N, +3 µs) and does not reproduce locally, where both N run on the same core.
+the remaining **~1.08–1.19×** is not in the code path that this profile measures, and it does not reproduce
+locally, where both N run on the same core.
 
 What R8 measured of the hosts supports this. N = 1's host was never calibrated, and on attempt 4's eight shards the
 matched-rate ratio follows the calibration (Cloudflare CPU ms per calibration unit, `cal-smoke` / `cal-ramp`):
@@ -281,9 +312,9 @@ more code is changed for the residual.
 
 ## What could not be reproduced locally
 
-- The ~1.08–1.19× residual at matched rates, common to every operation, lk included (the hosts; see the recommended
-  remote check). Locally both N run on one core.
+- The ~1.08–1.19× residual at matched rates (the hosts; see the recommended remote check). Locally both N run on one core.
 - Cloudflare's per-invocation billing (~0.22 ms here is fitted, not measured) and the 2–4× shards (attempt 4's 1, 3, 4,
   7; run 1's 0, 7), which are excluded from the ordinary ratios above and are a separate effect.
-- `se` was not driven separately: its DO side is lk's lookup.
+- `se` was not driven separately: its DO side is lk's lookup. lk itself is too small (~14 µs) to give a local ratio
+  above the drift between passes.
 - Absolute values: local Auth DO CPU is ~1/3.4 of billed CPU; only ratios and deltas transfer.
