@@ -1,0 +1,4040 @@
+{
+  "inventoryAtStart": {
+    "totals": {
+      "workers": 28,
+      "queues": 6,
+      "r2Buckets": 9,
+      "d1": 7,
+      "kv": 2,
+      "doNamespaces": 17
+    },
+    "emberBench": {
+      "workers": [],
+      "queues": [],
+      "r2Buckets": [],
+      "d1": [],
+      "kv": [],
+      "doNamespaces": []
+    }
+  },
+  "deploy": {
+    "ms": 12664,
+    "at": "2026-12-14T00:27:59.393Z",
+    "versionId": null,
+    "dryRun": false,
+    "log": [
+      "  auth /get-session: served in the Worker",
+      "deploy ember-bench-auth-r8n1: create (new DO classes: Shard, System, Auth)",
+      "  bundle 2022.7 KiB (main module 69.4 KiB + 51 chunks) sha256 48d68ec36a4c",
+      "  auth: https://ember-bench-auth-r8n1.<subdomain>.workers.dev (EMBER_AUTH_SECRET generated now)",
+      "  uploaded ember-bench-auth-r8n1 (created Shard, System, Auth)",
+      "  cron triggers: none",
+      "  auth: embedded the JWKS (1 key) as EMBER_AUTH_JWKS",
+      "\nember-bench-auth-r8n1 \u2192 https://ember-bench-auth-r8n1.<subdomain>.workers.dev",
+      "waiting for shards to migrate (schema 1917bce94278)...",
+      "  shards ready: global:main"
+    ]
+  },
+  "run": {
+    "n": 1,
+    "mode": "remote",
+    "startedAt": "2026-12-14T00:28:13.018Z",
+    "mechanism": "ember.shards",
+    "plan": {
+      "users": 40000,
+      "elsewhere": 40,
+      "seedBatch": 2000,
+      "rates": {
+        "gs": 60,
+        "r": 60,
+        "si": 10,
+        "su": 4,
+        "lk": 150,
+        "se": 150,
+        "gsW": 60,
+        "rW": 60
+      },
+      "stepMs": 170000,
+      "align": true,
+      "rampU": [
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.7,
+        0.8
+      ],
+      "rampMs": 55000,
+      "mint": 6000,
+      "prime": 3600,
+      "timingPerClass": 1000,
+      "hardRows": 1000000,
+      "marginRows": 30000,
+      "hardUsd": 3,
+      "idleMs": 60000
+    },
+    "mix": {
+      "gs": 464,
+      "si": 46.4,
+      "su": 4.8,
+      "lk": 464,
+      "r": 116
+    },
+    "rowsPerOp": {
+      "gs": 0,
+      "r": 0,
+      "si": 13,
+      "su": 22,
+      "lk": 0,
+      "se": 0,
+      "gsW": 0,
+      "rW": 0,
+      "timing": 4
+    }
+  },
+  "firstContactColo": "EWR",
+  "firstAuthContact": {
+    "status": 200,
+    "colo": "ORD"
+  },
+  "smoke": {
+    "signUp": 200,
+    "signIns": [
+      200,
+      200,
+      200,
+      429
+    ],
+    "rateLimited": true,
+    "token": 200,
+    "grant": true,
+    "workerToken": 200,
+    "jwtParts": 3,
+    "sensitive": {
+      "status": 200,
+      "ok": true,
+      "error": null
+    },
+    "shards": 1,
+    "shardsAnswering": 1
+  },
+  "warmShards": {
+    "label": "warm-shards:se",
+    "op": "se",
+    "rate": 4,
+    "agents": 1,
+    "offered": 32,
+    "ok": 32,
+    "failed": 0,
+    "skipped": 0,
+    "lagged": 0,
+    "late": 0,
+    "maxLagMs": 0,
+    "grants": 0,
+    "renewals": 0,
+    "errorRate": 0,
+    "skipRate": 0,
+    "lagRate": 0,
+    "opsPerSec": 4.1,
+    "seeds": [
+      2443344315
+    ],
+    "p50": 60.5,
+    "p95": 293.5,
+    "p99": 341.5,
+    "errors": {},
+    "okByMinute": {
+      "2026-12-14T00:29": 32
+    },
+    "okByShard": {
+      "0": 32
+    },
+    "agentColos": [
+      "ATL"
+    ],
+    "startedAt": "2026-12-14T00:29:00.000Z",
+    "endedAt": "2026-12-14T00:29:07.805Z"
+  },
+  "alarmProbe": {
+    "platform": "cloudflare",
+    "status": 200,
+    "ms": 24133,
+    "answer": {
+      "at": "2026-12-14T00:31:41.177Z",
+      "colo": null,
+      "cases": [
+        {
+          "mode": "plain",
+          "started": {
+            "start": null,
+            "info": {
+              "isRetry": false,
+              "retryCount": 0
+            },
+            "startedAt": 1797208277446
+          },
+          "peek": {
+            "held": true,
+            "midRun": null,
+            "afterSet": null
+          },
+          "after": {
+            "runs": [
+              {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797208277446,
+                "end": null
+              }
+            ],
+            "alarm": null
+          }
+        },
+        {
+          "mode": "setDuringRun",
+          "started": {
+            "start": null,
+            "info": {
+              "isRetry": false,
+              "retryCount": 0
+            },
+            "startedAt": 1797208279384
+          },
+          "peek": {
+            "held": true,
+            "midRun": null,
+            "afterSet": 60000
+          },
+          "after": {
+            "runs": [
+              {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797208279384,
+                "end": 59855
+              }
+            ],
+            "alarm": 58592
+          }
+        },
+        {
+          "mode": "setDuringRunThenThrow",
+          "started": {
+            "start": null,
+            "info": {
+              "isRetry": false,
+              "retryCount": 0
+            },
+            "startedAt": 1797208281511
+          },
+          "peek": {
+            "held": true,
+            "midRun": null,
+            "afterSet": 60000
+          },
+          "after": {
+            "runs": [
+              {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797208281511,
+                "end": 59857
+              }
+            ],
+            "alarm": 44531
+          }
+        },
+        {
+          "mode": "rearmSameTime",
+          "runs": [
+            {
+              "start": null,
+              "info": {
+                "isRetry": false,
+                "retryCount": 0
+              },
+              "startedAt": 1797208297688,
+              "afterSet": 0
+            },
+            {
+              "start": null,
+              "info": {
+                "isRetry": false,
+                "retryCount": 0
+              },
+              "startedAt": 1797208297758
+            }
+          ],
+          "alarm": null
+        }
+      ]
+    }
+  },
+  "budget": [
+    {
+      "at": "before seeding",
+      "when": "2026-12-14T00:31:45.677Z",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "doRequests": 0,
+      "workerRequests": 0,
+      "activeS": 0,
+      "usd": 0,
+      "knownRows": 8,
+      "aheadRows": 693402
+    },
+    {
+      "at": "seeding at 10000",
+      "when": "2026-12-14T00:31:55.045Z",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "doRequests": 0,
+      "workerRequests": 0,
+      "activeS": 0,
+      "usd": 0,
+      "knownRows": 8,
+      "aheadRows": 573402
+    },
+    {
+      "at": "seeding at 20000",
+      "when": "2026-12-14T00:32:04.361Z",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "doRequests": 0,
+      "workerRequests": 0,
+      "activeS": 0,
+      "usd": 0,
+      "knownRows": 8,
+      "aheadRows": 453402
+    },
+    {
+      "at": "seeding at 30000",
+      "when": "2026-12-14T00:32:13.187Z",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "doRequests": 0,
+      "workerRequests": 0,
+      "activeS": 0,
+      "usd": 0,
+      "knownRows": 8,
+      "aheadRows": 333402
+    },
+    {
+      "at": "seeding at 40000",
+      "when": "2026-12-14T00:32:21.401Z",
+      "rowsWritten": 0,
+      "rowsRead": 0,
+      "doRequests": 0,
+      "workerRequests": 0,
+      "activeS": 0,
+      "usd": 0,
+      "knownRows": 8,
+      "aheadRows": 213402
+    },
+    {
+      "at": "after s-gs",
+      "when": "2026-12-14T00:43:02.798Z",
+      "rowsWritten": 481115,
+      "rowsRead": 238184,
+      "doRequests": 8410,
+      "workerRequests": 0,
+      "activeS": 747,
+      "usd": 0.484,
+      "knownRows": 480048,
+      "aheadRows": 213402
+    },
+    {
+      "at": "after s-r",
+      "when": "2026-12-14T00:47:03.205Z",
+      "rowsWritten": 481130,
+      "rowsRead": 377481,
+      "doRequests": 18945,
+      "workerRequests": 0,
+      "activeS": 1766,
+      "usd": 0.487,
+      "knownRows": 480088,
+      "aheadRows": 213402
+    },
+    {
+      "at": "after s-si",
+      "when": "2026-12-14T00:51:04.632Z",
+      "rowsWritten": 491961,
+      "rowsRead": 431621,
+      "doRequests": 23577,
+      "workerRequests": 0,
+      "activeS": 2528,
+      "usd": 0.5,
+      "knownRows": 502212,
+      "aheadRows": 191302
+    },
+    {
+      "at": "after s-su",
+      "when": "2026-12-14T00:55:02.825Z",
+      "rowsWritten": 504172,
+      "rowsRead": 443201,
+      "doRequests": 24593,
+      "workerRequests": 0,
+      "activeS": 2990,
+      "usd": 0.513,
+      "knownRows": 517188,
+      "aheadRows": 176342
+    },
+    {
+      "at": "after s-lk",
+      "when": "2026-12-14T00:59:02.951Z",
+      "rowsWritten": 507354,
+      "rowsRead": 482011,
+      "doRequests": 45686,
+      "workerRequests": 0,
+      "activeS": 4412,
+      "usd": 0.522,
+      "knownRows": 517268,
+      "aheadRows": 176342
+    },
+    {
+      "at": "after s-se",
+      "when": "2026-12-14T01:04:04.116Z",
+      "rowsWritten": 507438,
+      "rowsRead": 614179,
+      "doRequests": 98359,
+      "workerRequests": 0,
+      "activeS": 7689,
+      "usd": 0.535,
+      "knownRows": 517348,
+      "aheadRows": 176342
+    }
+  ],
+  "seeding": [
+    {
+      "cls": "here",
+      "from": 0,
+      "to": 40000,
+      "imported": 40000,
+      "skippedRows": 0,
+      "perShard": {
+        "0": 40000
+      },
+      "wallMs": 35724,
+      "slowestBatchMs": 1610
+    }
+  ],
+  "rowsPerSeededUser": [
+    {
+      "from": 0,
+      "to": 40000,
+      "rows": 480000,
+      "perUser": 12
+    }
+  ],
+  "seedDigest": {
+    "users": 40000,
+    "perHome": {
+      "0": 40000
+    },
+    "sha256": "2e2820c495b7bb52f53c09afb6eabab976f950adceeda69f9ed52e0fd2321168"
+  },
+  "seedChecks": [
+    {
+      "at": "2026-12-14T00:37:31.641Z",
+      "users": 6,
+      "shardsCovered": 1,
+      "rows": [
+        {
+          "home": 0,
+          "signIn": 200,
+          "newSessionOnHome": true,
+          "getSession": 200,
+          "sameUser": true,
+          "grant": true,
+          "token": 200,
+          "jwtParts": 3,
+          "lookupOnHome": true
+        },
+        {
+          "home": 0,
+          "signIn": 200,
+          "newSessionOnHome": true,
+          "getSession": 200,
+          "sameUser": true,
+          "grant": true,
+          "token": 200,
+          "jwtParts": 3,
+          "lookupOnHome": true
+        },
+        {
+          "home": 0,
+          "signIn": 200,
+          "newSessionOnHome": true,
+          "getSession": 200,
+          "sameUser": true,
+          "grant": true,
+          "token": 200,
+          "jwtParts": 3,
+          "lookupOnHome": true
+        },
+        {
+          "home": 0,
+          "signIn": 200,
+          "newSessionOnHome": true,
+          "getSession": 200,
+          "sameUser": true,
+          "grant": true,
+          "token": 200,
+          "jwtParts": 3,
+          "lookupOnHome": true
+        },
+        {
+          "home": 0,
+          "signIn": 200,
+          "newSessionOnHome": true,
+          "getSession": 200,
+          "sameUser": true,
+          "grant": true,
+          "token": 200,
+          "jwtParts": 3,
+          "lookupOnHome": true
+        },
+        {
+          "home": 0,
+          "signIn": 200,
+          "newSessionOnHome": true,
+          "getSession": 200,
+          "sameUser": true,
+          "grant": true,
+          "token": 200,
+          "jwtParts": 3,
+          "lookupOnHome": true
+        }
+      ]
+    }
+  ],
+  "idle": {
+    "start": "2026-12-14T00:38:00.000Z",
+    "ms": 60000
+  },
+  "steps": {
+    "gs": {
+      "label": "s-gs:gs",
+      "op": "gs",
+      "rate": 60,
+      "agents": 5,
+      "offered": 10200,
+      "ok": 10199,
+      "failed": 0,
+      "skipped": 1,
+      "lagged": 0,
+      "late": 0,
+      "maxLagMs": 0,
+      "grants": 10199,
+      "renewals": 0,
+      "errorRate": 0,
+      "skipRate": 0.0001,
+      "lagRate": 0,
+      "opsPerSec": 60,
+      "seeds": [
+        3384136912,
+        3870226536,
+        714413879,
+        1127216140,
+        1519964298
+      ],
+      "p50": 39.5,
+      "p95": 65.5,
+      "p99": 90.5,
+      "errors": {},
+      "okByMinute": {
+        "2026-12-14T00:40": 3299,
+        "2026-12-14T00:41": 3600,
+        "2026-12-14T00:42": 3300
+      },
+      "okByShard": {
+        "0": 10199
+      },
+      "agentColos": [
+        "ATL",
+        "EWR",
+        "MIA",
+        "ORD"
+      ],
+      "startedAt": "2026-12-14T00:40:05.000Z",
+      "endedAt": "2026-12-14T00:42:54.984Z"
+    },
+    "r": {
+      "label": "s-r:r",
+      "op": "r",
+      "rate": 60,
+      "agents": 5,
+      "offered": 10200,
+      "ok": 10200,
+      "failed": 0,
+      "skipped": 0,
+      "lagged": 0,
+      "late": 0,
+      "maxLagMs": 0,
+      "grants": 10200,
+      "renewals": 0,
+      "errorRate": 0,
+      "skipRate": 0,
+      "lagRate": 0,
+      "opsPerSec": 60,
+      "seeds": [
+        235295408,
+        3701079020,
+        2598720984,
+        3649466260,
+        4122808964
+      ],
+      "p50": 38.5,
+      "p95": 62.5,
+      "p99": 76.5,
+      "errors": {},
+      "okByMinute": {
+        "2026-12-14T00:44": 3300,
+        "2026-12-14T00:45": 3600,
+        "2026-12-14T00:46": 3300
+      },
+      "okByShard": {
+        "0": 10200
+      },
+      "agentColos": [
+        "ATL",
+        "EWR",
+        "IAD",
+        "MIA"
+      ],
+      "startedAt": "2026-12-14T00:44:05.000Z",
+      "endedAt": "2026-12-14T00:46:54.973Z"
+    },
+    "si": {
+      "label": "s-si:si",
+      "op": "si",
+      "rate": 10,
+      "agents": 3,
+      "offered": 1701,
+      "ok": 1701,
+      "failed": 0,
+      "skipped": 0,
+      "lagged": 0,
+      "late": 0,
+      "maxLagMs": 0,
+      "grants": 0,
+      "renewals": 0,
+      "errorRate": 0,
+      "skipRate": 0,
+      "lagRate": 0,
+      "opsPerSec": 10,
+      "seeds": [
+        3120021577,
+        3112106778,
+        1273241688
+      ],
+      "p50": 202.5,
+      "p95": 251.5,
+      "p99": 274.5,
+      "errors": {},
+      "okByMinute": {
+        "2026-12-14T00:48": 552,
+        "2026-12-14T00:49": 600,
+        "2026-12-14T00:50": 549
+      },
+      "okByShard": {
+        "0": 1701
+      },
+      "agentColos": [
+        "EWR",
+        "IAD",
+        "MIA"
+      ],
+      "startedAt": "2026-12-14T00:48:05.000Z",
+      "endedAt": "2026-12-14T00:50:55.005Z"
+    },
+    "su": {
+      "label": "s-su:su",
+      "op": "su",
+      "rate": 4,
+      "agents": 2,
+      "offered": 680,
+      "ok": 680,
+      "failed": 0,
+      "skipped": 0,
+      "lagged": 0,
+      "late": 0,
+      "maxLagMs": 0,
+      "grants": 0,
+      "renewals": 0,
+      "errorRate": 0,
+      "skipRate": 0,
+      "lagRate": 0,
+      "opsPerSec": 4,
+      "seeds": [
+        259754959,
+        2833335738
+      ],
+      "p50": 169.5,
+      "p95": 204.5,
+      "p99": 215.5,
+      "errors": {},
+      "okByMinute": {
+        "2026-12-14T00:52": 220,
+        "2026-12-14T00:53": 240,
+        "2026-12-14T00:54": 220
+      },
+      "okByShard": {
+        "0": 680
+      },
+      "agentColos": [
+        "EWR"
+      ],
+      "startedAt": "2026-12-14T00:52:05.000Z",
+      "endedAt": "2026-12-14T00:54:54.669Z"
+    },
+    "lk": {
+      "label": "s-lk:lk",
+      "op": "lk",
+      "rate": 150,
+      "agents": 10,
+      "offered": 25500,
+      "ok": 25500,
+      "failed": 0,
+      "skipped": 0,
+      "lagged": 0,
+      "late": 0,
+      "maxLagMs": 0,
+      "grants": 0,
+      "renewals": 0,
+      "errorRate": 0,
+      "skipRate": 0,
+      "lagRate": 0,
+      "opsPerSec": 150,
+      "seeds": [
+        2316588193,
+        3865883835,
+        1313490012,
+        2720486556,
+        1204384640,
+        1735931146,
+        1150097997,
+        1482932291,
+        310672947,
+        777317536
+      ],
+      "p50": 14.5,
+      "p95": 51.5,
+      "p99": 57.5,
+      "errors": {},
+      "okByMinute": {
+        "2026-12-14T00:56": 8250,
+        "2026-12-14T00:57": 9000,
+        "2026-12-14T00:58": 8250
+      },
+      "okByShard": {
+        "0": 25500
+      },
+      "agentColos": [
+        "EWR",
+        "IAD",
+        "MIA",
+        "ORD"
+      ],
+      "startedAt": "2026-12-14T00:56:05.000Z",
+      "endedAt": "2026-12-14T00:58:54.980Z"
+    },
+    "se": {
+      "label": "s-se:se",
+      "op": "se",
+      "rate": 150,
+      "agents": 10,
+      "offered": 25500,
+      "ok": 25500,
+      "failed": 0,
+      "skipped": 0,
+      "lagged": 0,
+      "late": 0,
+      "maxLagMs": 0,
+      "grants": 0,
+      "renewals": 0,
+      "errorRate": 0,
+      "skipRate": 0,
+      "lagRate": 0,
+      "opsPerSec": 150,
+      "seeds": [
+        5130178,
+        349344908,
+        301968473,
+        1691823713,
+        3362637046,
+        289427293,
+        4051799689,
+        385705665,
+        1155991037,
+        1042712356
+      ],
+      "p50": 67.5,
+      "p95": 90.5,
+      "p99": 160.5,
+      "errors": {},
+      "okByMinute": {
+        "2026-12-14T01:01": 8250,
+        "2026-12-14T01:02": 9000,
+        "2026-12-14T01:03": 8250
+      },
+      "okByShard": {
+        "0": 25500
+      },
+      "agentColos": [
+        "ATL",
+        "EWR",
+        "IAD",
+        "MIA",
+        "ORD"
+      ],
+      "startedAt": "2026-12-14T01:01:05.000Z",
+      "endedAt": "2026-12-14T01:03:55.012Z"
+    },
+    "gsW": {
+      "label": "s-gsW:gsW",
+      "op": "gsW",
+      "rate": 60,
+      "agents": 5,
+      "offered": 10200,
+      "ok": 10200,
+      "failed": 0,
+      "skipped": 0,
+      "lagged": 0,
+      "late": 0,
+      "maxLagMs": 0,
+      "grants": 10200,
+      "renewals": 0,
+      "errorRate": 0,
+      "skipRate": 0,
+      "lagRate": 0,
+      "opsPerSec": 60,
+      "seeds": [
+        272581381,
+        837901649,
+        3846770857,
+        1060079472,
+        1727371163
+      ],
+      "p50": 5.5,
+      "p95": 11.5,
+      "p99": 14.5,
+      "errors": {},
+      "okByMinute": {
+        "2026-12-14T01:06": 3300,
+        "2026-12-14T01:07": 3600,
+        "2026-12-14T01:08": 3300
+      },
+      "okByShard": {
+        "0": 10200
+      },
+      "agentColos": [
+        "ATL",
+        "EWR",
+        "MIA"
+      ],
+      "startedAt": "2026-12-14T01:06:05.000Z",
+      "endedAt": "2026-12-14T01:08:54.926Z"
+    }
+  },
+  "failure": {
+    "reason": "GET /workers/durable_objects/namespaces?per_page=1000 \u2192 401: [10000] Authentication error",
+    "at": "2026-12-14T01:08:59.766Z",
+    "seeded": 40000,
+    "steps": [
+      "gs",
+      "r",
+      "si",
+      "su",
+      "lk",
+      "se",
+      "gsW"
+    ]
+  },
+  "analytics": {
+    "readAt": "2026-12-14T01:12:03.623Z",
+    "authEvents": [
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:28:09Z",
+        "cpuMs": 108.941,
+        "activeMs": 411.808,
+        "rowsWritten": 79,
+        "rowsRead": 240
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:28:36Z",
+        "cpuMs": 182.083,
+        "activeMs": 1948.18,
+        "rowsWritten": 39,
+        "rowsRead": 861
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:29:00Z",
+        "cpuMs": 16.182,
+        "activeMs": 558.457,
+        "rowsWritten": 0,
+        "rowsRead": 828
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:31:45Z",
+        "cpuMs": 11270.985,
+        "activeMs": 21393.474,
+        "rowsWritten": 480000,
+        "rowsRead": 121684
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:37:26Z",
+        "cpuMs": 191.539,
+        "activeMs": 4040.679,
+        "rowsWritten": 54,
+        "rowsRead": 1019
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:40:05Z",
+        "cpuMs": 12431.527,
+        "activeMs": 49305.663,
+        "rowsWritten": 0,
+        "rowsRead": 54902
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:41:05Z",
+        "cpuMs": 12309.546,
+        "activeMs": 49195.822,
+        "rowsWritten": 0,
+        "rowsRead": 54000
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:42:05Z",
+        "cpuMs": 10474.281,
+        "activeMs": 40961.906,
+        "rowsWritten": 0,
+        "rowsRead": 44850
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:44:05Z",
+        "cpuMs": 11957.047,
+        "activeMs": 48186.95,
+        "rowsWritten": 0,
+        "rowsRead": 47632
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:45:05Z",
+        "cpuMs": 12158.428,
+        "activeMs": 47358.845,
+        "rowsWritten": 0,
+        "rowsRead": 46800
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:46:05Z",
+        "cpuMs": 9870.319,
+        "activeMs": 39525.954,
+        "rowsWritten": 0,
+        "rowsRead": 38935
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:48:05Z",
+        "cpuMs": 2121.159,
+        "activeMs": 40668.703,
+        "rowsWritten": 5418,
+        "rowsRead": 7992
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:49:05Z",
+        "cpuMs": 1933.758,
+        "activeMs": 40876.411,
+        "rowsWritten": 5400,
+        "rowsRead": 7200
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:50:05Z",
+        "cpuMs": 1644.607,
+        "activeMs": 34373.375,
+        "rowsWritten": 4491,
+        "rowsRead": 5986
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:52:05Z",
+        "cpuMs": 961.74,
+        "activeMs": 9458.484,
+        "rowsWritten": 3872,
+        "rowsRead": 3186
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:53:05Z",
+        "cpuMs": 857.247,
+        "activeMs": 9596.632,
+        "rowsWritten": 3840,
+        "rowsRead": 2400
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:54:05Z",
+        "cpuMs": 691.847,
+        "activeMs": 7729.812,
+        "rowsWritten": 3168,
+        "rowsRead": 1980
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:56:05Z",
+        "cpuMs": 2283.488,
+        "activeMs": 49988.217,
+        "rowsWritten": 0,
+        "rowsRead": 18816
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:57:05Z",
+        "cpuMs": 2289.264,
+        "activeMs": 50712.261,
+        "rowsWritten": 0,
+        "rowsRead": 18000
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T00:58:05Z",
+        "cpuMs": 1802.298,
+        "activeMs": 42020.705,
+        "rowsWritten": 0,
+        "rowsRead": 14948
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T01:00:00Z",
+        "cpuMs": 17336.63,
+        "activeMs": 24075.428,
+        "rowsWritten": 0,
+        "rowsRead": 78767
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T01:01:05Z",
+        "cpuMs": 2466.677,
+        "activeMs": 56321.628,
+        "rowsWritten": 0,
+        "rowsRead": 18788
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T01:02:05Z",
+        "cpuMs": 2413.471,
+        "activeMs": 56853.991,
+        "rowsWritten": 0,
+        "rowsRead": 17998
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T01:03:05Z",
+        "cpuMs": 1951.1,
+        "activeMs": 46849.224,
+        "rowsWritten": 0,
+        "rowsRead": 14978
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T01:05:00Z",
+        "cpuMs": 12587.231,
+        "activeMs": 41017.392,
+        "rowsWritten": 0,
+        "rowsRead": 54767
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T01:06:05Z",
+        "cpuMs": 99.434,
+        "activeMs": 1464.441,
+        "rowsWritten": 0,
+        "rowsRead": 1236
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T01:07:05Z",
+        "cpuMs": 21.897,
+        "activeMs": 1398.591,
+        "rowsWritten": 0,
+        "rowsRead": 440
+      },
+      {
+        "shard": 0,
+        "t": "2026-12-14T01:08:05Z",
+        "cpuMs": 18.075,
+        "activeMs": 1408.696,
+        "rowsWritten": 0,
+        "rowsRead": 368
+      }
+    ],
+    "otherNamespaces": [
+      {
+        "t": "2026-12-14T00:28:11Z",
+        "ns": "Shard",
+        "cpuMs": 9.709,
+        "activeMs": 179.038,
+        "rowsWritten": 49,
+        "rowsRead": 318
+      },
+      {
+        "t": "2026-12-14T00:28:11Z",
+        "ns": "System",
+        "cpuMs": 0.884,
+        "activeMs": 128.104,
+        "rowsWritten": 8,
+        "rowsRead": 5
+      },
+      {
+        "t": "2026-12-14T00:28:13Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.956,
+        "activeMs": 441.586,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:28:14Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.958,
+        "activeMs": 221.497,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:28:16Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.092,
+        "activeMs": 282.832,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:28:18Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.068,
+        "activeMs": 150.824,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:28:19Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.003,
+        "activeMs": 215.805,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:28:21Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.964,
+        "activeMs": 615.95,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:28:39Z",
+        "ns": "Shard",
+        "cpuMs": 4.17,
+        "activeMs": 33.416,
+        "rowsWritten": 17,
+        "rowsRead": 75
+      },
+      {
+        "t": "2026-12-14T00:28:39Z",
+        "ns": "Shard",
+        "cpuMs": 12.909,
+        "activeMs": 180.616,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:28:39Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.147,
+        "activeMs": 181.679,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:28:57Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 27.299,
+        "activeMs": 14125.934,
+        "rowsWritten": 2,
+        "rowsRead": 3
+      },
+      {
+        "t": "2026-12-14T00:29:00Z",
+        "ns": "Shard",
+        "cpuMs": 15.204,
+        "activeMs": 100.715,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:00Z",
+        "ns": "Shard",
+        "cpuMs": 6.857,
+        "activeMs": 827.662,
+        "rowsWritten": 45,
+        "rowsRead": 100
+      },
+      {
+        "t": "2026-12-14T00:29:00Z",
+        "ns": "Shard",
+        "cpuMs": 15.12,
+        "activeMs": 303.929,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:00Z",
+        "ns": "Shard",
+        "cpuMs": 15.056,
+        "activeMs": 155.581,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:00Z",
+        "ns": "Shard",
+        "cpuMs": 14.375,
+        "activeMs": 207.4,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:01Z",
+        "ns": "Shard",
+        "cpuMs": 13.978,
+        "activeMs": 114.708,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:01Z",
+        "ns": "Shard",
+        "cpuMs": 23.475,
+        "activeMs": 85.604,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:01Z",
+        "ns": "Shard",
+        "cpuMs": 16.687,
+        "activeMs": 113.682,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:02Z",
+        "ns": "Shard",
+        "cpuMs": 12.291,
+        "activeMs": 131.412,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:02Z",
+        "ns": "Shard",
+        "cpuMs": 19.199,
+        "activeMs": 124.673,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:02Z",
+        "ns": "Shard",
+        "cpuMs": 18.162,
+        "activeMs": 128.323,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:03Z",
+        "ns": "Shard",
+        "cpuMs": 5.609,
+        "activeMs": 143.446,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:03Z",
+        "ns": "Shard",
+        "cpuMs": 15.415,
+        "activeMs": 92.513,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:05Z",
+        "ns": "Shard",
+        "cpuMs": 14.042,
+        "activeMs": 106.632,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:05Z",
+        "ns": "Shard",
+        "cpuMs": 12.634,
+        "activeMs": 109.073,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:29:07Z",
+        "ns": "Shard",
+        "cpuMs": 19.036,
+        "activeMs": 122.689,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T00:39:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.379,
+        "activeMs": 179.372,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:39:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.104,
+        "activeMs": 175.702,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:39:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.488,
+        "activeMs": 182.753,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:39:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.735,
+        "activeMs": 163.04,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:39:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.04,
+        "activeMs": 201.091,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:40:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 308.762,
+        "activeMs": 60000.02,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:40:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 321.3,
+        "activeMs": 59999.983,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:40:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 663.625,
+        "activeMs": 60000.023,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:40:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 588.402,
+        "activeMs": 60000.012,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:40:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 355.439,
+        "activeMs": 60000.012,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:41:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 335.122,
+        "activeMs": 60000.045,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:41:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 321.625,
+        "activeMs": 60000.062,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:41:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 307.878,
+        "activeMs": 60000.046,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:41:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 595.281,
+        "activeMs": 60000.045,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:41:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 615.903,
+        "activeMs": 60000.087,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:42:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 554.059,
+        "activeMs": 56108.678,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:42:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 287.355,
+        "activeMs": 56120.264,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:42:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 288.542,
+        "activeMs": 56115.946,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:42:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 278.823,
+        "activeMs": 56106.087,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:42:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 574.025,
+        "activeMs": 56126.103,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:43:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.868,
+        "activeMs": 188.237,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:43:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:43:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:43:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.134,
+        "activeMs": 183.637,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:43:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.908,
+        "activeMs": 356.71,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:43:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:43:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:43:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:43:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.793,
+        "activeMs": 165.902,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:43:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.715,
+        "activeMs": 176.686,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:44:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 295.891,
+        "activeMs": 60000.027,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:44:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 284.739,
+        "activeMs": 60000.017,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:44:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 268.872,
+        "activeMs": 60000.004,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:44:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 616.144,
+        "activeMs": 60000.045,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:44:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 309.438,
+        "activeMs": 60000.001,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:45:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 598.756,
+        "activeMs": 60000.062,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:45:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 299.34,
+        "activeMs": 60000.034,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:45:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 283.99,
+        "activeMs": 60000.026,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:45:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 276.204,
+        "activeMs": 60000.042,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:45:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 323.936,
+        "activeMs": 60000.032,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:46:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 262.221,
+        "activeMs": 56115.058,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:46:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 527.275,
+        "activeMs": 56127.425,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:46:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 297.101,
+        "activeMs": 56124.95,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:46:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 273.538,
+        "activeMs": 56110.155,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:46:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 251.723,
+        "activeMs": 56135.276,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:47:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:47:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:47:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:47:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:47:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:47:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.776,
+        "activeMs": 163.325,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:47:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.839,
+        "activeMs": 171.697,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:47:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.691,
+        "activeMs": 163.341,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:48:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 82.395,
+        "activeMs": 60000.021,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:48:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 81.213,
+        "activeMs": 60000.013,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:48:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 84.652,
+        "activeMs": 60000.019,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:49:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 85.424,
+        "activeMs": 60000.032,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:49:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 81.345,
+        "activeMs": 60000.039,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:49:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 81.318,
+        "activeMs": 60000.066,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:50:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 77.623,
+        "activeMs": 56127.649,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:50:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 70.565,
+        "activeMs": 56118.355,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:50:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 78.99,
+        "activeMs": 56108.788,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:51:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:51:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:51:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:51:05Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.874,
+        "activeMs": 161.06,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:51:05Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.66,
+        "activeMs": 169.854,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:52:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 47.481,
+        "activeMs": 59999.964,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:52:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 48.93,
+        "activeMs": 60000.01,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:53:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 49.229,
+        "activeMs": 60000.033,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:53:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 53.053,
+        "activeMs": 60000.031,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:54:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 44.896,
+        "activeMs": 56115.363,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:54:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 41.823,
+        "activeMs": 56129.579,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:55:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.757,
+        "activeMs": 209.484,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.91,
+        "activeMs": 206.803,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.864,
+        "activeMs": 166.399,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.918,
+        "activeMs": 165.628,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.791,
+        "activeMs": 196.422,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.704,
+        "activeMs": 163.034,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.796,
+        "activeMs": 165.999,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.855,
+        "activeMs": 169.687,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.704,
+        "activeMs": 222.945,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:55:03Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0.702,
+        "activeMs": 172.8,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:56:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 367.836,
+        "activeMs": 60000.011,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:56:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 359.861,
+        "activeMs": 60000.016,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:56:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 342.621,
+        "activeMs": 60000,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:56:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 342.341,
+        "activeMs": 60000.006,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:56:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 387.272,
+        "activeMs": 59999.988,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:56:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 368.698,
+        "activeMs": 60000.014,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:56:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 354.833,
+        "activeMs": 60000.012,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:56:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 353.888,
+        "activeMs": 59999.94,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:56:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 364.58,
+        "activeMs": 60000.013,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:56:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 371.668,
+        "activeMs": 60000.019,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T00:57:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 372.232,
+        "activeMs": 60000.029,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:57:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 349.312,
+        "activeMs": 60000.031,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:57:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 369.255,
+        "activeMs": 60000.027,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:57:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 394.556,
+        "activeMs": 60000.055,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:57:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 391.853,
+        "activeMs": 60000.057,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:57:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 378.856,
+        "activeMs": 60000.047,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:57:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 360.833,
+        "activeMs": 60000.035,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:57:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 349.235,
+        "activeMs": 60000.03,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:57:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 393.547,
+        "activeMs": 60000.022,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:57:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 372.49,
+        "activeMs": 60000.032,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:58:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 316.501,
+        "activeMs": 56106.903,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:58:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 318.416,
+        "activeMs": 56106.548,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:58:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 346.885,
+        "activeMs": 56113.563,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:58:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 343.322,
+        "activeMs": 56109.183,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:58:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 331.229,
+        "activeMs": 56107.289,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:58:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 327.641,
+        "activeMs": 56108.067,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:58:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 302.397,
+        "activeMs": 56108.551,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:58:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 318.987,
+        "activeMs": 56136.275,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:58:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 296.696,
+        "activeMs": 56115.467,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:58:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 319.518,
+        "activeMs": 56108.544,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T00:59:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:59:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:59:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:59:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:59:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:59:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:59:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:59:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:59:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T00:59:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 39.802,
+        "activeMs": 21657.321,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 40.327,
+        "activeMs": 19502.763,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 35.101,
+        "activeMs": 17416.611,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 34.895,
+        "activeMs": 18428.509,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 92.542,
+        "activeMs": 23900.43,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 47.119,
+        "activeMs": 19352.803,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 61.003,
+        "activeMs": 23813.166,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 43.41,
+        "activeMs": 18748.109,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 41.241,
+        "activeMs": 23870.824,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 67.445,
+        "activeMs": 19824.079,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 46.777,
+        "activeMs": 19223.196,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 39.15,
+        "activeMs": 19320.033,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 37.809,
+        "activeMs": 18671.313,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 39.563,
+        "activeMs": 17640.826,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 59.403,
+        "activeMs": 19528,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 41.255,
+        "activeMs": 19239.158,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 43.263,
+        "activeMs": 19635.078,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 49.231,
+        "activeMs": 19858.037,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 76.127,
+        "activeMs": 19957.168,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 38.658,
+        "activeMs": 17805.272,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 38.784,
+        "activeMs": 19546.756,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 89.429,
+        "activeMs": 19631.206,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 41.476,
+        "activeMs": 20930.074,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 36.475,
+        "activeMs": 19605.012,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 40.069,
+        "activeMs": 19537.133,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 38.822,
+        "activeMs": 19013.234,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 39.408,
+        "activeMs": 19762.486,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 45.5,
+        "activeMs": 19815.161,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 40.48,
+        "activeMs": 19282.188,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 47.015,
+        "activeMs": 19516.638,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 38.965,
+        "activeMs": 19627.543,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 36.09,
+        "activeMs": 19310.694,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 90.391,
+        "activeMs": 19344.928,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 37.374,
+        "activeMs": 19533.498,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 73.139,
+        "activeMs": 22924.997,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 39.766,
+        "activeMs": 19423.898,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 40.112,
+        "activeMs": 17993.637,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 72.52,
+        "activeMs": 23616.826,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 41.247,
+        "activeMs": 21272.498,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 41.136,
+        "activeMs": 19393.429,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 40.533,
+        "activeMs": 21234.279,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 38.952,
+        "activeMs": 23521.631,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 84.147,
+        "activeMs": 23473.763,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 41.545,
+        "activeMs": 19459.27,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 40.985,
+        "activeMs": 21093.926,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 67.805,
+        "activeMs": 23236.338,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:01Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 49.193,
+        "activeMs": 19491.859,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 39.068,
+        "activeMs": 20739.707,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 40.235,
+        "activeMs": 18009.624,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 40.335,
+        "activeMs": 19089.064,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:25Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.928,
+        "activeMs": 473.334,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:25Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 3.171,
+        "activeMs": 441.127,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:25Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 2.054,
+        "activeMs": 457.657,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:25Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 3.75,
+        "activeMs": 205.262,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:25Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.856,
+        "activeMs": 294.108,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:25Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 2.457,
+        "activeMs": 257.119,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:25Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 4.283,
+        "activeMs": 506.065,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:25Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 2.207,
+        "activeMs": 489.989,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:26Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.912,
+        "activeMs": 480.729,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:00:26Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 2.411,
+        "activeMs": 526.247,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:01:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 326.978,
+        "activeMs": 60000.003,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T01:01:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 349.991,
+        "activeMs": 60000.014,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T01:01:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 299.708,
+        "activeMs": 60000.009,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T01:01:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 631.555,
+        "activeMs": 60000.014,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T01:01:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 332.349,
+        "activeMs": 60000.019,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T01:01:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 561.546,
+        "activeMs": 60000.088,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T01:01:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 343.465,
+        "activeMs": 60000.015,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T01:01:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 314.108,
+        "activeMs": 59999.991,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T01:01:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 319.463,
+        "activeMs": 60000.007,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T01:01:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 319.439,
+        "activeMs": 60000,
+        "rowsWritten": 0,
+        "rowsRead": 1
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 215.868,
+        "activeMs": 9596.908,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 187.985,
+        "activeMs": 9399.575,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 246.368,
+        "activeMs": 10804.937,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 228.489,
+        "activeMs": 10807.011,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 214.772,
+        "activeMs": 9482.787,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 218.782,
+        "activeMs": 10399.353,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 498.455,
+        "activeMs": 11465.323,
+        "rowsWritten": 51,
+        "rowsRead": 259
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 243.51,
+        "activeMs": 10027.966,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 211.602,
+        "activeMs": 8838.251,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 208.703,
+        "activeMs": 11854.185,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 216.323,
+        "activeMs": 13741.575,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 231.789,
+        "activeMs": 10373.127,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 185.774,
+        "activeMs": 9495.956,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 231.513,
+        "activeMs": 10985.959,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 5.587,
+        "activeMs": 56.92,
+        "rowsWritten": 3,
+        "rowsRead": 88
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 169.389,
+        "activeMs": 8037.094,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:01:05Z",
+        "ns": "Shard",
+        "cpuMs": 234.751,
+        "activeMs": 8957.006,
+        "rowsWritten": 0,
+        "rowsRead": 86
+      },
+      {
+        "t": "2026-12-14T01:02:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 561.254,
+        "activeMs": 60000.067,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 313.541,
+        "activeMs": 60000.025,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 677.048,
+        "activeMs": 60000.072,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 340.463,
+        "activeMs": 60000.06,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 329.084,
+        "activeMs": 60000.04,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 331.251,
+        "activeMs": 60000.202,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 332.955,
+        "activeMs": 60000.058,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 354.831,
+        "activeMs": 60000.039,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 318.975,
+        "activeMs": 60000.037,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 364.741,
+        "activeMs": 60000.124,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 171.942,
+        "activeMs": 9627.863,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 161.58,
+        "activeMs": 13163.905,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 166.23,
+        "activeMs": 12063.059,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 193.674,
+        "activeMs": 9168.394,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 205.418,
+        "activeMs": 10176.556,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 181.408,
+        "activeMs": 10682.663,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 181.029,
+        "activeMs": 9278.684,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 366.633,
+        "activeMs": 11038.511,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 164.643,
+        "activeMs": 8915.762,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 162.855,
+        "activeMs": 10041.538,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 189.775,
+        "activeMs": 10632.773,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 180.935,
+        "activeMs": 10145.15,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 173.108,
+        "activeMs": 9273.127,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 208.193,
+        "activeMs": 9530.407,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 159.908,
+        "activeMs": 9458.409,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:02:05Z",
+        "ns": "Shard",
+        "cpuMs": 184.827,
+        "activeMs": 8656.43,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 288.127,
+        "activeMs": 56121.638,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:03:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 295.275,
+        "activeMs": 56125.507,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:03:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 502.285,
+        "activeMs": 56110.383,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:03:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 555.286,
+        "activeMs": 56134.734,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:03:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 282.22,
+        "activeMs": 56125.812,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:03:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 277.259,
+        "activeMs": 56087.76,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:03:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 291.67,
+        "activeMs": 56123.393,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:03:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 314.473,
+        "activeMs": 56125.052,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:03:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 270.112,
+        "activeMs": 56121.121,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:03:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 320.591,
+        "activeMs": 56126.133,
+        "rowsWritten": 2,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 161.117,
+        "activeMs": 7597.083,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 147.583,
+        "activeMs": 7999.216,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 135.819,
+        "activeMs": 9890.524,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 158.357,
+        "activeMs": 8804.18,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 147.997,
+        "activeMs": 7882.42,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 150.32,
+        "activeMs": 11502.047,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 131.103,
+        "activeMs": 7486.786,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 134.032,
+        "activeMs": 7412.717,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 160.198,
+        "activeMs": 8778.313,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 331.119,
+        "activeMs": 9985.318,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 143.944,
+        "activeMs": 7877.66,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 137.833,
+        "activeMs": 7364.952,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 155.81,
+        "activeMs": 6777.11,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 139.161,
+        "activeMs": 6921.916,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 145.545,
+        "activeMs": 8703.544,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:03:05Z",
+        "ns": "Shard",
+        "cpuMs": 168.854,
+        "activeMs": 7874.778,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:04:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:04:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:04:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:04:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:04:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:04:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:04:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:04:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:04:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:04:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:05:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 240.557,
+        "activeMs": 23284.615,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:05:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 256.894,
+        "activeMs": 41539.208,
+        "rowsWritten": 2,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:05:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 222.276,
+        "activeMs": 38717.825,
+        "rowsWritten": 2,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:05:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 219.705,
+        "activeMs": 39614.836,
+        "rowsWritten": 2,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:05:00Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 404.369,
+        "activeMs": 18979.023,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:05:41Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 2.956,
+        "activeMs": 168.518,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:05:41Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 1.986,
+        "activeMs": 382.492,
+        "rowsWritten": 1,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:06:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 294.272,
+        "activeMs": 60000,
+        "rowsWritten": 0,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:06:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 272.124,
+        "activeMs": 60000.007,
+        "rowsWritten": 0,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:06:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 312.642,
+        "activeMs": 60000.008,
+        "rowsWritten": 0,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:06:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 576.245,
+        "activeMs": 60000.02,
+        "rowsWritten": 0,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:06:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 343.69,
+        "activeMs": 60000.006,
+        "rowsWritten": 0,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:07:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 308.903,
+        "activeMs": 60000.055,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:07:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 315.951,
+        "activeMs": 60000.038,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:07:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 282.334,
+        "activeMs": 60000.039,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:07:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 577.171,
+        "activeMs": 60000.068,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:07:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 370.893,
+        "activeMs": 60000.049,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:08:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 288.981,
+        "activeMs": 56125.675,
+        "rowsWritten": 3,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:08:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 266.461,
+        "activeMs": 56114.873,
+        "rowsWritten": 3,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:08:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 489.051,
+        "activeMs": 56110.221,
+        "rowsWritten": 3,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:08:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 254.97,
+        "activeMs": 56120.766,
+        "rowsWritten": 3,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:08:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 316.182,
+        "activeMs": 56108.752,
+        "rowsWritten": 3,
+        "rowsRead": 2
+      },
+      {
+        "t": "2026-12-14T01:09:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:09:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:09:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:09:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      },
+      {
+        "t": "2026-12-14T01:09:02Z",
+        "ns": "loadgen:Agent",
+        "cpuMs": 0,
+        "activeMs": 0,
+        "rowsWritten": 0,
+        "rowsRead": 0
+      }
+    ],
+    "authInvocations": [
+      {
+        "minute": "2026-12-14T00:28:00Z",
+        "colo": "MIA",
+        "requests": 20,
+        "errors": 12
+      },
+      {
+        "minute": "2026-12-14T00:50:00Z",
+        "colo": "MIA",
+        "requests": 1101,
+        "errors": 552
+      },
+      {
+        "minute": "2026-12-14T00:52:00Z",
+        "colo": "MIA",
+        "requests": 222,
+        "errors": 222
+      },
+      {
+        "minute": "2026-12-14T00:58:00Z",
+        "colo": "MIA",
+        "requests": 8245,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T01:06:00Z",
+        "colo": "MIA",
+        "requests": 45,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T01:05:00Z",
+        "colo": "MIA",
+        "requests": 3600,
+        "errors": 2894
+      },
+      {
+        "minute": "2026-12-14T00:32:00Z",
+        "colo": "MIA",
+        "requests": 11,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T00:29:00Z",
+        "colo": "MIA",
+        "requests": 32,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T00:48:00Z",
+        "colo": "MIA",
+        "requests": 1100,
+        "errors": 548
+      },
+      {
+        "minute": "2026-12-14T00:37:00Z",
+        "colo": "MIA",
+        "requests": 30,
+        "errors": 18
+      },
+      {
+        "minute": "2026-12-14T00:42:00Z",
+        "colo": "MIA",
+        "requests": 3286,
+        "errors": 3286
+      },
+      {
+        "minute": "2026-12-14T01:03:00Z",
+        "colo": "MIA",
+        "requests": 8271,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T01:01:00Z",
+        "colo": "MIA",
+        "requests": 8242,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T01:08:00Z",
+        "colo": "MIA",
+        "requests": 43,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T00:56:00Z",
+        "colo": "MIA",
+        "requests": 8279,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T01:02:00Z",
+        "colo": "MIA",
+        "requests": 8996,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T00:57:00Z",
+        "colo": "MIA",
+        "requests": 8976,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T00:45:00Z",
+        "colo": "MIA",
+        "requests": 3596,
+        "errors": 3596
+      },
+      {
+        "minute": "2026-12-14T00:53:00Z",
+        "colo": "MIA",
+        "requests": 239,
+        "errors": 239
+      },
+      {
+        "minute": "2026-12-14T00:46:00Z",
+        "colo": "MIA",
+        "requests": 3299,
+        "errors": 3299
+      },
+      {
+        "minute": "2026-12-14T01:07:00Z",
+        "colo": "MIA",
+        "requests": 50,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T00:31:00Z",
+        "colo": "MIA",
+        "requests": 9,
+        "errors": 0
+      },
+      {
+        "minute": "2026-12-14T00:41:00Z",
+        "colo": "MIA",
+        "requests": 3611,
+        "errors": 3611
+      },
+      {
+        "minute": "2026-12-14T00:54:00Z",
+        "colo": "MIA",
+        "requests": 219,
+        "errors": 219
+      },
+      {
+        "minute": "2026-12-14T00:44:00Z",
+        "colo": "MIA",
+        "requests": 3305,
+        "errors": 3305
+      },
+      {
+        "minute": "2026-12-14T00:49:00Z",
+        "colo": "MIA",
+        "requests": 1201,
+        "errors": 601
+      },
+      {
+        "minute": "2026-12-14T01:00:00Z",
+        "colo": "MIA",
+        "requests": 6000,
+        "errors": 4403
+      },
+      {
+        "minute": "2026-12-14T00:40:00Z",
+        "colo": "MIA",
+        "requests": 3302,
+        "errors": 3302
+      }
+    ],
+    "windows": [
+      {
+        "label": "warm-shards",
+        "op": "se",
+        "start": "2026-12-14T00:29:00.000Z",
+        "end": "2026-12-14T00:29:08.000Z"
+      },
+      {
+        "label": "idle",
+        "op": "idle",
+        "start": "2026-12-14T00:38:00.000Z",
+        "end": "2026-12-14T00:39:00.000Z"
+      },
+      {
+        "label": "s-gs",
+        "op": "gs",
+        "start": "2026-12-14T00:40:05.000Z",
+        "end": "2026-12-14T00:42:55.000Z"
+      },
+      {
+        "label": "s-r",
+        "op": "r",
+        "start": "2026-12-14T00:44:05.000Z",
+        "end": "2026-12-14T00:46:55.000Z"
+      },
+      {
+        "label": "s-si",
+        "op": "si",
+        "start": "2026-12-14T00:48:05.000Z",
+        "end": "2026-12-14T00:50:55.000Z"
+      },
+      {
+        "label": "s-su",
+        "op": "su",
+        "start": "2026-12-14T00:52:05.000Z",
+        "end": "2026-12-14T00:54:55.000Z"
+      },
+      {
+        "label": "s-lk",
+        "op": "lk",
+        "start": "2026-12-14T00:56:05.000Z",
+        "end": "2026-12-14T00:58:55.000Z"
+      },
+      {
+        "label": "s-mint",
+        "op": "mint",
+        "start": "2026-12-14T01:00:00.003Z",
+        "end": "2026-12-14T01:00:25.069Z"
+      },
+      {
+        "label": "s-se",
+        "op": "se",
+        "start": "2026-12-14T01:01:05.000Z",
+        "end": "2026-12-14T01:03:55.000Z"
+      },
+      {
+        "label": "p-gsW-be8620",
+        "op": "prime",
+        "start": "2026-12-14T01:05:00.002Z",
+        "end": "2026-12-14T01:05:41.772Z"
+      },
+      {
+        "label": "s-gsW",
+        "op": "gsW",
+        "start": "2026-12-14T01:06:05.000Z",
+        "end": "2026-12-14T01:08:55.000Z"
+      }
+    ],
+    "totals": {
+      "rowsWritten": 507483,
+      "rowsRead": 686008,
+      "doRequests": 111166,
+      "workerRequests": 0,
+      "activeS": 9518,
+      "usd": 0.54
+    }
+  },
+  "teardown": {
+    "account": "cloudflare",
+    "at": "2026-12-14T01:12:28.762Z",
+    "log": [
+      "  deleted worker ember-bench-auth-r8n1",
+      "DELETE ember-bench-auth-r8n1: 10007 (already gone)",
+      "DELETE ember-bench-auth-r8n1-loadgen: deleted",
+      "DELETE ember-bench-auth-r8n1-alarm: 10007 (already gone)"
+    ],
+    "inventoryBefore": {
+      "totals": {
+        "workers": 30,
+        "queues": 6,
+        "r2Buckets": 9,
+        "d1": 7,
+        "kv": 2,
+        "doNamespaces": 21
+      },
+      "emberBench": {
+        "workers": [
+          "ember-bench-auth-r8n1",
+          "ember-bench-auth-r8n1-loadgen"
+        ],
+        "queues": [],
+        "r2Buckets": [],
+        "d1": [],
+        "kv": [],
+        "doNamespaces": [
+          "ember-bench-auth-r8n1-loadgen:ember-bench-auth-r8n1-loadgen_Agent",
+          "ember-bench-auth-r8n1:ember-bench-auth-r8n1_System",
+          "ember-bench-auth-r8n1:ember-bench-auth-r8n1_Shard",
+          "ember-bench-auth-r8n1:ember-bench-auth-r8n1_Auth"
+        ]
+      }
+    },
+    "inventoryAfter": {
+      "totals": {
+        "workers": 28,
+        "queues": 6,
+        "r2Buckets": 9,
+        "d1": 7,
+        "kv": 2,
+        "doNamespaces": 17
+      },
+      "emberBench": {
+        "workers": [],
+        "queues": [],
+        "r2Buckets": [],
+        "d1": [],
+        "kv": [],
+        "doNamespaces": []
+      }
+    },
+    "left": [],
+    "verified": true
+  },
+  "outcome": {
+    "kind": "failure",
+    "code": 1,
+    "message": "GET /workers/durable_objects/namespaces?per_page=1000 \u2192 401: [10000] Authentication error"
+  },
+  "exit": {
+    "code": 1,
+    "failure": "GET /workers/durable_objects/namespaces?per_page=1000 \u2192 401: [10000] Authentication error",
+    "analyticsFailed": false
+  }
+}

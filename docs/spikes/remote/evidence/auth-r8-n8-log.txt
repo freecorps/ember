@@ -1,0 +1,76 @@
+[2026-12-14T02:38:51.743Z] account "FreeCorps"
+[2026-12-14T02:39:00.655Z] load generator up
+[2026-12-14T02:39:02.849Z]   deploy   auth /get-session: served in the Worker
+[2026-12-14T02:39:03.707Z]   deploy deploy ember-bench-auth-r8n8: create (new DO classes: Shard, System, Auth)
+[2026-12-14T02:39:03.707Z]   deploy   bundle 2022.8 KiB (main module 69.5 KiB + 51 chunks) sha256 fe0435d8ef12
+[2026-12-14T02:39:03.707Z]   deploy   auth: https://ember-bench-auth-r8n8.<subdomain>.workers.dev (EMBER_AUTH_SECRET generated now)
+[2026-12-14T02:39:03.709Z]   deploy   auth: EMBER_AUTH_PLACE_KEY generated and written to <redacted>/ember-bench-auth-r8n8-place-key (keep it: it is never rotated, and `ember auth shards restore-place-key` needs it if the secret is lost)
+[2026-12-14T02:39:07.694Z]   deploy   uploaded ember-bench-auth-r8n8 (created Shard, System, Auth)
+[2026-12-14T02:39:08.718Z]   deploy   cron triggers: none
+[2026-12-14T02:39:12.166Z]   deploy   auth: embedded the JWKS (8 keys) as EMBER_AUTH_JWKS
+[2026-12-14T02:39:12.166Z]   deploy 
+ember-bench-auth-r8n8 → https://ember-bench-auth-r8n8.<subdomain>.workers.dev
+[2026-12-14T02:39:12.168Z]   deploy waiting for shards to migrate (schema 1917bce94278)...
+[2026-12-14T02:39:13.184Z]   deploy   shards ready: global:main
+[2026-12-14T02:39:14.083Z] run 7b4fdd at N = 8 (remote), 40000 users, hard stop 1000000 rows
+[2026-12-14T02:39:45.889Z] smoke: {"signUp":200,"signIns":[200,200,200,429],"rateLimited":true,"token":200,"grant":true,"workerToken":200,"jwtParts":3,"sensitive":{"status":200,"ok":true,"error":null},"shards":8,"shardsAnswering":8}
+[2026-12-14T02:40:12.156Z] warm-shards se: 32 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 32 at 4/s, p50 90.5 p99 390.5 ms, by shard {"7":32} 
+[2026-12-14T02:40:15.559Z] budget at before seeding: 0 rows written (counters), 8 counted, ≈ $0.00; ahead ≈ 849906 rows
+[2026-12-14T02:40:16.521Z] seed here: 2000 / 40000 (slowest shard 844 ms)
+[2026-12-14T02:40:22.734Z] budget at seeding at 10000: 0 rows written (counters), 8 counted, ≈ $0.00; ahead ≈ 689906 rows
+[2026-12-14T02:40:23.500Z] seed here: 12000 / 40000 (slowest shard 654 ms)
+[2026-12-14T02:40:29.889Z] budget at seeding at 20000: 0 rows written (counters), 8 counted, ≈ $0.00; ahead ≈ 529906 rows
+[2026-12-14T02:40:30.665Z] seed here: 22000 / 40000 (slowest shard 678 ms)
+[2026-12-14T02:40:36.910Z] budget at seeding at 30000: 0 rows written (counters), 8 counted, ≈ $0.00; ahead ≈ 369906 rows
+[2026-12-14T02:40:37.797Z] seed here: 32000 / 40000 (slowest shard 817 ms)
+[2026-12-14T02:40:43.772Z] budget at seeding at 40000: 0 rows written (counters), 8 counted, ≈ $0.00; ahead ≈ 209906 rows
+[2026-12-14T02:40:43.774Z] seeded here 0 → 40000: {"cls":"here","from":0,"to":40000,"imported":40000,"skippedRows":0,"perShard":{"0":4998,"1":5012,"2":4970,"3":5065,"4":4941,"5":4993,"6":5050,"7":4971},"wallMs":28212,"slowestBatchMs":973}
+[2026-12-14T02:53:52.020Z] rows per seeded user (Cloudflare's counters): 2.02
+[2026-12-14T02:53:53.043Z] seed elsewhere: 40 / 40 (slowest shard 760 ms)
+[2026-12-14T02:53:53.043Z] seeded elsewhere 0 → 40: {"cls":"elsewhere","from":0,"to":40,"imported":40,"skippedRows":0,"perShard":{"0":2,"1":8,"2":3,"3":4,"4":4,"5":4,"6":10,"7":5},"wallMs":1023,"slowestBatchMs":760}
+[2026-12-14T02:53:54.115Z] seed digest: {"users":40000,"perHome":{"0":4998,"1":5012,"2":4970,"3":5065,"4":4941,"5":4993,"6":5050,"7":4971},"sha256":"6a67dcc3e695891ab1b1cf262010b402a1e8514910bf9811092977b0d5307d24"}
+[2026-12-14T02:54:06.388Z] seeded sample ok: 10 users over 8 shard(s)
+[2026-12-14T02:59:59.354Z] s-gs gs: 10200 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 10200 at 60/s, p50 47.5 p99 127.5 ms, by shard {"0":1193,"1":1155,"2":1321,"3":1345,"4":1300,"5":1319,"6":1254,"7":1313}, 10200 grants 
+[2026-12-14T03:00:07.145Z] budget at after s-gs: 642896 rows written (counters), 642896 counted, ≈ $0.65; ahead ≈ 209906 rows
+[2026-12-14T03:03:59.302Z] s-r r: 10199 ok / 0 failed / 1 skipped / 0 late / 0 lagged of 10200 at 60/s, p50 51.5 p99 89.5 ms, by shard {"0":1228,"1":1331,"2":1258,"3":1258,"4":1290,"5":1280,"6":1353,"7":1201}, 10199 grants 
+[2026-12-14T03:04:02.430Z] budget at after s-r: 643471 rows written (counters), 643471 counted, ≈ $0.65; ahead ≈ 209906 rows
+[2026-12-14T03:07:59.343Z] s-si si: 1701 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 1701 at 10/s, p50 250.5 p99 385.5 ms, by shard {"0":212,"1":219,"2":233,"3":206,"4":203,"5":205,"6":209,"7":214} 
+[2026-12-14T03:08:02.906Z] budget at after s-si: 654396 rows written (counters), 662293 counted, ≈ $0.67; ahead ≈ 187806 rows
+[2026-12-14T03:11:59.306Z] s-su su: 680 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 680 at 4/s, p50 207.5 p99 414.5 ms, by shard {"0":107,"1":93,"2":75,"3":84,"4":76,"5":92,"6":83,"7":70} 
+[2026-12-14T03:12:04.904Z] budget at after s-su: 668589 rows written (counters), 679989 counted, ≈ $0.69; ahead ≈ 170126 rows
+[2026-12-14T03:15:59.435Z] s-lk lk: 25500 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 25500 at 150/s, p50 29.5 p99 80.5 ms, by shard {"0":3223,"1":3158,"2":3230,"3":3169,"4":3179,"5":3183,"6":3230,"7":3128} 
+[2026-12-14T03:16:03.046Z] budget at after s-lk: 672495 rows written (counters), 680069 counted, ≈ $0.70; ahead ≈ 170126 rows
+[2026-12-14T03:17:11.160Z] s-mint: minted 6000 / 6000 JWTs
+[2026-12-14T03:20:59.440Z] s-se se: 25500 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 25500 at 150/s, p50 57.5 p99 107.5 ms, by shard {"0":3050,"1":3125,"2":3295,"3":3172,"4":3204,"5":3116,"6":3225,"7":3313} 
+[2026-12-14T03:21:04.161Z] budget at after s-se: 672633 rows written (counters), 680149 counted, ≈ $0.71; ahead ≈ 170126 rows
+[2026-12-14T03:22:33.144Z] gsW: primed 3600 of 3600 sessions with a DO-path grant []
+[2026-12-14T03:25:59.359Z] s-gsW gsW: 10200 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 10200 at 60/s, p50 5.5 p99 20.5 ms, by shard {"0":1189,"1":1260,"2":1234,"3":1288,"4":1270,"5":1304,"6":1360,"7":1295}, 10200 grants 
+[2026-12-14T03:26:04.501Z] budget at after s-gsW: 672663 rows written (counters), 680189 counted, ≈ $0.71; ahead ≈ 170126 rows
+[2026-12-14T03:27:34.309Z] rW: primed 3600 of 3600 sessions with a DO-path grant []
+[2026-12-14T03:30:59.316Z] s-rW rW: 10200 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 10200 at 60/s, p50 5.5 p99 16.5 ms, by shard {"0":1188,"1":1333,"2":1335,"3":1261,"4":1311,"5":1232,"6":1296,"7":1244}, 10200 grants 
+[2026-12-14T03:30:59.796Z] cloudflare answered 401: refreshing the OAuth token and retrying once
+[2026-12-14T03:31:06.034Z] budget at after s-rW: 672688 rows written (counters), 680229 counted, ≈ $0.72; ahead ≈ 170126 rows
+[2026-12-14T04:14:28.278Z] timing pairs (1000 per class): {"agent":{"elsewhereVsUnknown":{"n":[1000,1000],"medians":[261,259],"diffMs":2,"z":0.4,"p":0.688,"distinguishable":false},"elsewhereVsHere":{"n":[1000,1000],"medians":[261,260],"diffMs":1,"z":-0.12,"p":0.905,"distinguishable":false},"hereVsUnknown":{"n":[1000,1000],"medians":[260,259],"diffMs":1,"z":0.5,"p":0.617,"distinguishable":false},"samplesSha256":"39586755e50a979d9a988ced7b3ea30ea56f58e2b6e16dea75c38932e9522e40"},"orchestrator":{"elsewhereVsUnknown":{"n":[1000,1000],"medians":[581.513,580.406],"diffMs":1.107,"z":0.16,"p":0.875,"distinguishable":false},"elsewhereVsHere":{"n":[1000,1000],"medians":[581.513,582.626],"diffMs":-1.113,"z":-0.36,"p":0.718,"distinguishable":false},"hereVsUnknown":{"n":[1000,1000],"medians":[582.626,580.406],"diffMs":2.22,"z":0.53,"p":0.594,"distinguishable":false},"samplesSha256":"4308f577baaf880b9e8e0079b52dde57937e5b5edaf92b501cb1839dfd0a2480"}} 
+[2026-12-14T04:14:33.855Z] budget at after timing: 704161 rows written (counters), 704229 counted, ≈ $0.78; ahead ≈ 146126 rows
+[2026-12-14T04:14:36.120Z] budget at before ramp u=0.8: 704161 rows written (counters), 704229 counted, ≈ $0.78; ahead ≈ 126126 rows
+[2026-12-14T04:16:01.927Z] ramp-0.8 gs: 20414 ok / 0 failed / 15 skipped / 0 late / 0 lagged of 20429 at 371.2/s, p50 49.5 p99 804.5 ms, by shard {"0":2643,"1":2540,"2":2490,"3":2561,"4":2511,"5":2538,"6":2606,"7":2525}, 20414 grants 
+[2026-12-14T04:16:02.421Z] ramp-0.8 si: 2048 ok / 0 failed / 2 skipped / 0 late / 0 lagged of 2050 at 37.12/s, p50 313.5 p99 1905 ms, by shard {"0":225,"1":268,"2":260,"3":262,"4":244,"5":262,"6":264,"7":263} 
+[2026-12-14T04:16:02.742Z] ramp-0.8 su: 212 ok / 0 failed / 0 skipped / 0 late / 0 lagged of 212 at 3.84/s, p50 223.5 p99 1015 ms, by shard {"0":23,"1":33,"2":29,"3":27,"4":22,"5":28,"6":25,"7":25} 
+[2026-12-14T04:16:03.446Z] ramp-0.8 lk: 20410 ok / 0 failed / 15 skipped / 0 late / 0 lagged of 20425 at 371.2/s, p50 44.5 p99 549.5 ms, by shard {"0":2526,"1":2508,"2":2595,"3":2550,"4":2547,"5":2520,"6":2684,"7":2480} 
+[2026-12-14T04:16:03.876Z] ramp-0.8 r: 5103 ok / 0 failed / 1 skipped / 0 late / 0 lagged of 5104 at 92.8/s, p50 44.5 p99 766.5 ms, by shard {"0":642,"1":657,"2":618,"3":678,"4":632,"5":597,"6":635,"7":644}, 5103 grants 
+[2026-12-14T04:16:03.877Z] ramp u=0.8: offered 876.7/s, ok 876.1/s (99.9 %), gs p50 49.5 ms, by shard {"0":6059,"1":6006,"2":5992,"3":6078,"4":5956,"5":5945,"6":6214,"7":5937}
+[2026-12-14T04:16:07.214Z] budget at before ramp u=2.35: 704641 rows written (counters), 736869 counted, ≈ $0.83; ahead ≈ 94094 rows
+[2026-12-14T04:18:03.077Z] ramp-2.35 gs: 32670 ok / 0 failed / 27390 skipped / 0 late / 0 lagged of 60060 at 1090.4/s, p50 64.5 p99 6285 ms, by shard {"0":4158,"1":4126,"2":4037,"3":4173,"4":4007,"5":3902,"6":4088,"7":4179}, 32670 grants 
+[2026-12-14T04:18:03.857Z] ramp-2.35 si: 3667 ok / 0 failed / 2353 skipped / 0 late / 0 lagged of 6020 at 109.04/s, p50 798.5 p99 10000 ms, by shard {"0":446,"1":469,"2":442,"3":467,"4":451,"5":489,"6":454,"7":449} 
+[2026-12-14T04:18:04.139Z] ramp-2.35 su: 568 ok / 0 failed / 56 skipped / 0 late / 0 lagged of 624 at 11.28/s, p50 346.5 p99 6995 ms, by shard {"0":80,"1":59,"2":71,"3":78,"4":75,"5":60,"6":72,"7":73} 
+[2026-12-14T04:18:05.942Z] ramp-2.35 lk: 34776 ok / 0 failed / 25230 skipped / 0 late / 0 lagged of 60006 at 1090.4/s, p50 49.5 p99 4225 ms, by shard {"0":4446,"1":4384,"2":4253,"3":4288,"4":4254,"5":4318,"6":4461,"7":4372} 
+[2026-12-14T04:18:06.654Z] ramp-2.35 r: 8443 ok / 0 failed / 6553 skipped / 0 late / 0 lagged of 14996 at 272.6/s, p50 60.5 p99 6595 ms, by shard {"0":1057,"1":1027,"2":1118,"3":1083,"4":1003,"5":1063,"6":1072,"7":1020}, 8443 grants 
+[2026-12-14T04:18:06.654Z] ramp u=2.35: offered 2576.5/s, ok 1456.8/s (56.5 %), gs p50 64.5 ms, by shard {"0":10187,"1":10065,"2":9921,"3":10089,"4":9790,"5":9832,"6":10147,"7":10093}
+[2026-12-14T04:18:06.658Z] ramp stopped at u=2.35 (served < 95 % of the offered load)
+[2026-12-14T04:21:12.529Z] analytics read: {"events":1884,"totals":{"rowsWritten":774916,"rowsRead":2790351,"doRequests":290029,"workerRequests":242308,"activeS":33750,"usd":0.947}}
+[2026-12-14T04:21:16.767Z] inventory before teardown (ember-bench-*): {"workers":["ember-bench-auth-r8n8","ember-bench-auth-r8n8-loadgen"],"queues":[],"r2Buckets":[],"d1":[],"kv":[],"doNamespaces":["ember-bench-auth-r8n8-loadgen:ember-bench-auth-r8n8-loadgen_Agent","ember-bench-auth-r8n8:ember-bench-auth-r8n8_Shard","ember-bench-auth-r8n8:ember-bench-auth-r8n8_System","ember-bench-auth-r8n8:ember-bench-auth-r8n8_Auth"]}
+[2026-12-14T04:21:27.497Z]   destroy   deleted worker ember-bench-auth-r8n8
+[2026-12-14T04:21:28.358Z] DELETE ember-bench-auth-r8n8: 10007 (already gone)
+[2026-12-14T04:21:29.473Z] DELETE ember-bench-auth-r8n8-loadgen: deleted
+[2026-12-14T04:21:30.417Z] DELETE ember-bench-auth-r8n8-alarm: 10007 (already gone)
+[2026-12-14T04:21:34.786Z] teardown verified: no ember-bench-* resource remains (cloudflare); outcome ok
