@@ -11,6 +11,26 @@ import { appEnv } from "./config.ts";
 /** An error's message for a log line or a report: its first 300 characters. */
 export const messageOf = (e: unknown): string => String((e as Error | null)?.message ?? e).slice(0, 300);
 
+/**
+ * A name a request chose (a function, a shard, a method and path) as a log line or a report carries it (#424): control
+ * characters escaped (no forged log line), at most `max` characters (no megabyte of it per failing request).
+ */
+export function labelOf(s: string, max = 200): string {
+  const clean = s.replace(/[\x00-\x1f\x7f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+/** What a report carries of a message and a stack: bounded, whatever the thrower put in them. */
+const MAX_REPORT_MESSAGE = 1_000;
+const MAX_REPORT_STACK = 4_096;
+
+/** A stack for a report: its first line (which repeats the message) cut like the message, the whole bounded. */
+function stackOf(stack: string): string {
+  const nl = stack.indexOf("\n");
+  const head = nl === -1 ? stack : stack.slice(0, nl);
+  return ((head.length > MAX_REPORT_MESSAGE ? `${head.slice(0, MAX_REPORT_MESSAGE)}…` : head) + (nl === -1 ? "" : stack.slice(nl))).slice(0, MAX_REPORT_STACK);
+}
+
 export interface FailedCall {
   fn: string;
   kind: FunctionErrorKind;
@@ -27,9 +47,19 @@ export interface FailedCall {
  */
 export function reportFunctionError(onError: FunctionErrorHandler | undefined, env: Record<string, unknown>, call: FailedCall, now = Date.now()): Promise<void> | undefined {
   if (!onError || !isReportableError(call.error)) return undefined;
-  const stack = call.thrown instanceof Error && typeof call.thrown.stack === "string" ? call.thrown.stack : undefined;
-  const report = { fn: call.fn, kind: call.kind, shard: call.shard ?? "", code: call.error.code, message: call.error.message ?? "", ...(stack ? { stack } : {}), at: now };
-  const failed = (e: unknown) => console.error(`ember: onError failed for ${call.fn}: ${e instanceof Error ? e.message : String(e)}`);
+  const stack = call.thrown instanceof Error && typeof call.thrown.stack === "string" ? stackOf(call.thrown.stack) : undefined;
+  const message = call.error.message ?? "";
+  // The function and shard as the request named them: escaped and bounded (`labelOf`), as are the message and stack.
+  const report = {
+    fn: labelOf(call.fn),
+    kind: call.kind,
+    shard: labelOf(call.shard ?? ""),
+    code: labelOf(call.error.code, 100),
+    message: message.length > MAX_REPORT_MESSAGE ? `${message.slice(0, MAX_REPORT_MESSAGE)}…` : message,
+    ...(stack ? { stack } : {}),
+    at: now,
+  };
+  const failed = (e: unknown) => console.error(`ember: onError failed for ${report.fn}: ${messageOf(e)}`);
   try {
     const out = onError(report, appEnv(env));
     return out && typeof (out as Promise<void>).then === "function" ? Promise.resolve(out).then(() => undefined, failed) : undefined;

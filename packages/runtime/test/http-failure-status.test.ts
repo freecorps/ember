@@ -16,6 +16,7 @@
 import { runInDurableObject, SELF } from "cloudflare:test";
 import type { FunctionErrorReport } from "@freecorps/ember-server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { labelOf, reportFunctionError } from "../src/on-error.ts";
 import { PLATFORM_RETRY_AFTER_S } from "../src/worker.ts";
 import { api, connect, hello, is, shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -61,13 +62,21 @@ async function counted(shard: string, method: Method) {
   return probe;
 }
 
-/** `defineApp({ onError })` for this test: the reports it hears. */
+/**
+ * `defineApp({ onError })` for this test: the reports it hears. It swaps the test Worker's one config (the Worker reads
+ * no other) and `afterEach` puts it back: the tests of this file run one at a time (none is `concurrent`), and a second
+ * swap in one test is refused rather than stacked.
+ */
+let swapped = false;
 function onErrorReports(): FunctionErrorReport[] {
+  if (swapped) throw new Error("onErrorReports: already swapped in this test");
+  swapped = true;
   const prev = config.app!;
   const reports: FunctionErrorReport[] = [];
   config.app = Object.freeze({ ...prev, onError: (r: FunctionErrorReport) => void reports.push(r) });
   restores.push(() => {
     config.app = prev;
+    swapped = false;
   });
   return reports;
 }
@@ -123,8 +132,12 @@ describe("a Shard RPC that throws (#424, 1): 503 unavailable, never an exception
     await failing(shard, "queryBatch", () => Object.assign(new Error('The RPC receiver does not implement the method "queryBatch".'), { remote: true }));
     const each = await failing(shard, "query");
     expectRetryable(await call("/api/query/batch", body, "good:rpc"), "unavailable");
-    // The fallback ran (the first failed query fails the request; the other may not have been sent yet).
-    expect(each.calls).toBeGreaterThan(0);
+    // The fallback ran, every query settled before the request failed, and the failure was told under the batch's label.
+    expect(each.calls).toBe(2);
+    expect(reports.map((x) => [x.fn, x.kind, x.shard, x.code, x.message])).toEqual([
+      ["auth:whoami, messages:list", "query", shard, "unavailable", expect.stringContaining("injected: Durable Object reset")],
+      ["auth:whoami, messages:list", "query", shard, "unavailable", expect.stringContaining("injected: Durable Object reset")],
+    ]);
   });
 
   it("GET /api/query/<fn> of a cacheable query, signed in or anonymous", async () => {
@@ -201,6 +214,44 @@ describe("a Shard RPC that throws (#424, 1): 503 unavailable, never an exception
     ]);
   });
 
+  it("a function name the caller chose reaches the log and onError escaped and bounded, never as sent (a forged line, a megabyte)", async () => {
+    const shard = "org:unknown-fn";
+    const reports = onErrorReports();
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
+    restores.push(() => spy.mockRestore());
+    // The shard decides which functions exist (the Worker's map may be another version's mid-deploy): the name is
+    // passed on, and the token's failed check is reported under it.
+    const forged = "x\nember: forged line " + "y".repeat(100_000);
+    for (const path of ["/api/query", "/api/mutation", "/api/action"]) expectRetryable(await call(path, { fn: forged, args: {}, shard }, "down:frank"), "auth_unavailable");
+    expectRetryable(await call("/api/query/batch", { shard, queries: [{ fn: "auth:whoami", args: {} }, { fn: forged, args: {} }] }, "down:frank"), "auth_unavailable");
+    expect(reports).toHaveLength(4);
+    for (const r of reports) {
+      expect(r.fn.length).toBeLessThanOrEqual(201);
+      expect(r.fn).not.toContain("\n");
+      expect(r.fn).toContain("\\x0aember: forged line");
+    }
+    expect(reports[3]!.fn.startsWith("auth:whoami, x\\x0aember")).toBe(true);
+    expect(lines).toHaveLength(4);
+    for (const l of lines) {
+      expect(l).not.toContain("\n");
+      expect(l.length).toBeLessThan(700);
+    }
+  });
+
+  it("what onError and the log get of a request's names, a message and a stack is escaped and bounded", async () => {
+    expect(labelOf("a\nb\u0000c\u007f")).toBe("a\\x0ab\\x00c\\x7f");
+    expect(labelOf("z".repeat(500))).toBe(`${"z".repeat(200)}…`);
+    const seen: FunctionErrorReport[] = [];
+    const thrown = new Error("m".repeat(50_000));
+    await reportFunctionError((r) => void seen.push(r), {}, { fn: "f\nforged", kind: "query", shard: "org:x", error: { code: "Error", message: "m".repeat(50_000) }, thrown });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.fn).toBe("f\\x0aforged");
+    expect(seen[0]!.message.length).toBeLessThanOrEqual(1_001);
+    expect(seen[0]!.stack!.length).toBeLessThanOrEqual(4_096);
+    expect(seen[0]!.stack!.split("\n")[0]!.length).toBeLessThanOrEqual(1_001);
+  });
+
   it("an application error is still the function's outcome: its status and code unchanged, not reported as a platform failure", async () => {
     const reports = onErrorReports();
     const r = await call("/api/query", { fn: "typed:me", args: {}, shard: "errors:rpc-ok" });
@@ -248,6 +299,37 @@ describe("a token the auth hook could not check (#424, 2): 503 auth_unavailable,
     expectRetryable(await call("/tally/dashboard/shadowed", undefined, "down:frank", "GET"), "auth_unavailable");
     const ws = await SELF.fetch(`http://ember/ws?shard=${shard}&token=down:frank`, { headers: { Upgrade: "websocket" } });
     expect([ws.status, ((await ws.json()) as { error: { code: string } }).error.code]).toEqual([503, "auth_unavailable"]);
+  });
+
+  it("a token no header could carry (a newline, a NUL in `?token=`) is invalid: 401, never a check that throws, nothing told to onError", async () => {
+    const shard = "org:auth-malformed";
+    const reports = onErrorReports();
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
+    restores.push(() => spy.mockRestore());
+    const queries = await counted(shard, "query");
+    // `down:` would make the hook throw: a control character answers before any hook runs.
+    for (const tok of ["down:a%0Ab", "down:a%00b", "down:a%0D%0Aforged", "a%0Ab"]) {
+      for (const [path, body] of [
+        ["/api/query", { fn: "auth:whoami", args: {}, shard }],
+        ["/api/mutation", { fn: "auth:transfer", args: { amount: 1 }, shard }],
+        ["/api/action", { fn: "auth:wipe", args: {}, shard }],
+        ["/api/query/batch", { shard, queries: [{ fn: "auth:whoami", args: {} }] }],
+        ["/api/query", { fn: "tenant:list", args: {} }],
+      ] as const) {
+        const r = await call(`${path}?token=${tok}`, body);
+        expect(r).toMatchObject({ status: 401, retryAfter: null, body: { ok: false, error: { code: "unauthenticated", message: "invalid token" } } });
+      }
+      expect((await call(`/api/query/cached:who?shard=${shard}&token=${tok}`, undefined, undefined, "GET")).status).toBe(401);
+      // An HTTP route runs anonymous with an invalid token, as before.
+      expect((await SELF.fetch(`http://ember/tally/dashboard/shadowed?token=${tok}`)).status).toBe(200);
+      const ws = await SELF.fetch(`http://ember/ws?shard=${shard}&token=${tok}`, { headers: { Upgrade: "websocket" } });
+      expect(ws.status).toBe(401);
+      await ws.body?.cancel();
+    }
+    expect(queries.calls).toBe(0);
+    expect(reports).toEqual([]);
+    expect(lines).toEqual([]);
   });
 
   it("an invalid token still answers 401 unauthenticated 'invalid token', exactly as before", async () => {

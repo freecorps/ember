@@ -9,7 +9,7 @@ import { actionStorage, r2BucketOf, isR2Event, type FileRpc, type R2EventMessage
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
-import { messageOf, reportFunctionError } from "./on-error.ts";
+import { labelOf, messageOf, reportFunctionError } from "./on-error.ts";
 import { metricsEnabled, recordCall } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type ShardStatus } from "./shard.ts";
@@ -157,6 +157,18 @@ function retryLater(code: string, message: string): Response {
   res.headers.set("retry-after", String(PLATFORM_RETRY_AFTER_S));
   res.headers.set("cache-control", "no-store");
   return res;
+}
+
+/** A C0 control character or DEL: in no credential, and never written to a log line as is. */
+const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
+
+/** A request's path for a log line (`failed`), never its query; "?" for a URL that does not parse. */
+function pathOf(request: Request): string {
+  try {
+    return new URL(request.url).pathname;
+  } catch {
+    return "?";
+  }
 }
 
 function bearer(request: Request, url: URL): string | null {
@@ -429,6 +441,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   const verify = async (token: string | null, sensitive: boolean, ctx: ExecutionContext, call: PlatformCall): Promise<Identity | null | undefined> => {
     if (!token) return undefined;
     if (!config.auth) return null;
+    // A control character (a newline or NUL in `?token=`; no header carries one) is in no credential: invalid, before
+    // any hook, so a caller's malformed token is a 401, never a lookup that throws (503 + `onError`; #424).
+    if (CONTROL_CHAR.test(token)) return null;
     const opts: EmberAuthVerifyOptions = sensitive ? { sensitive: true } : {};
     if (typeof ctx?.waitUntil === "function") opts.waitUntil = (p) => ctx.waitUntil(p);
     try {
@@ -450,8 +465,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const known = e instanceof PlatformFailure ? e : null;
     const thrown = known ? known.thrown : e;
     const code = known?.code ?? (retryableThrow(e) ? "unavailable" : "internal");
-    const { silent, ...call }: PlatformCall = known ? known.call : { fn: `${request.method} ${new URL(request.url).pathname}`, kind: "http", shard: null };
-    console.error(`ember: ${call.kind} ${call.fn}${call.shard ? ` on ${call.shard}` : ""}: ${code}: ${messageOf(thrown)}`);
+    const { silent, ...call }: PlatformCall = known ? known.call : { fn: `${labelOf(request.method, 16)} ${labelOf(pathOf(request))}`, kind: "http", shard: null };
+    // Names a request chose (the function, the shard) escaped and bounded, as `reportFunctionError` reports them.
+    console.error(`ember: ${call.kind} ${labelOf(call.fn)}${call.shard ? ` on ${labelOf(call.shard)}` : ""}: ${code}: ${labelOf(messageOf(thrown), 300)}`);
     const report = silent ? undefined : reportFunctionError(config.app?.onError, env, { ...call, error: { code, message: messageOf(thrown) }, thrown });
     if (report && typeof ctx?.waitUntil === "function") ctx.waitUntil(report);
     if (code === "internal") return error(500, code, "internal error");
@@ -536,7 +552,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const tok = bearer(request, url);
     const s = stub(env, shard);
     prewarm(env, ctx, shard, tok, false);
-    // One report for the request: its functions, as one label.
+    // One report for the request: its functions, as one label (escaped and bounded where it is logged or reported).
     const call: PlatformCall = { fn: [...new Set(items.map((i) => i.fn))].join(", "), kind: "query", shard };
     // Queries are never `sensitive` (as in `POST /api/query`).
     const identity = await verify(tok, false, ctx, call);
@@ -549,7 +565,13 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     } catch (e) {
       // A shard instance of the runtime before this endpoint (mid-deploy) has no `queryBatch`: one RPC per query.
       if (!/queryBatch/.test(String((e as Error | null)?.message ?? ""))) throw new PlatformFailure(stubFailure(e), call, e);
-      outs = await rpc(call, () => Promise.all(items.map(({ fn, args, ...o }) => s.query(shard, fn, args, identity ?? null, false, { caller: true, ...o }))));
+      // Every call settles before the first failure is thrown: none is left rejecting unobserved.
+      outs = await rpc(call, async () => {
+        const all = await Promise.allSettled(items.map(({ fn, args, ...o }) => s.query(shard, fn, args, identity ?? null, false, { caller: true, ...o })));
+        const lost = all.find((r) => r.status === "rejected");
+        if (lost) throw lost.reason;
+        return all.map((r) => (r as PromiseFulfilledResult<MutationOutcome>).value);
+      });
     }
     // One RPC for all: each point gets its share of the wall time.
     const ms = (performance.now() - t0) / items.length;
@@ -1233,7 +1255,15 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   // of its own (a queue message gets its own inside the batch's, see `queue`). Metrics off: no scope.
   const { fetch: serve, scheduled: onScheduled, queue: onQueue, email: onEmail } = worker;
   // Nothing leaves `fetch` as an exception (#424): a platform failure, or anything else, is answered in JSON (`failed`).
-  const onFetch: EmberWorker["fetch"] = (request, env, ctx) => serve(request, env, ctx).catch((e: unknown) => failed(request, env, ctx, e));
+  const onFetch: EmberWorker["fetch"] = (request, env, ctx) =>
+    serve(request, env, ctx).catch((e: unknown) => {
+      try {
+        return failed(request, env, ctx, e);
+      } catch {
+        // The answer to a failure failed too (defence in depth): still JSON, never Cloudflare's bare 1101.
+        return error(500, "internal", "internal error");
+      }
+    });
   worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => onFetch(request, env, ctx)) : onFetch(request, env, ctx));
   worker.scheduled = (controller, env, ctx) => (metricsEnabled(env) ? scoped(() => onScheduled(controller, env, ctx)) : onScheduled(controller, env, ctx));
   worker.queue = (batch, env, ctx) => (metricsEnabled(env) ? scoped(() => onQueue(batch, env, ctx)) : onQueue(batch, env, ctx));
