@@ -492,3 +492,12 @@ is not a uniform shuffle: simulated, it moves the classes' mean positions by ≈
 4.5 ms from drift.)
 
 Evidence: `evidence/auth-r8-n1-cal2.json`, `-cal2-log.txt`, `auth-r8-analysis-run2-attempt4-n1-cal2.json`.
+
+### D-110 (owner, 2026-12-14): T1 is the median of three N = 1 draws
+
+Asked with the table above, before any further run: R8's T1 becomes the median of three N = 1 runs on the same code:
+run 1's (405.1 ok/s), `cal2`'s (277.7) and one new N = 1 run (`run --n 1 --label draw3`), the rule fixed before that
+run starts. Then one N = 8 run, after #434 (the N > 1 CPU cuts) merges, judged at 6 × that T1, D-104's rule otherwise
+unchanged: its verdict step sized from that T1 (u_v = ⌈6 · T1 / (1095.6 · 0.95)⌉), ≥ 95 % of the offered load served,
+≤ 1 % errors. A draw outside [277.7, 405.1] makes T1 the nearer of the two. This amends D-104's single-run T1 and
+D-109's "the bar is kept"; the 6× target, the mix and the pass rule are D-104's.
