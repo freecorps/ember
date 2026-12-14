@@ -1,77 +1,252 @@
-// What `POST /api/mutation` answers when the platform, not the caller, fails (R8's N = 8 re-run, attempt 1, its `se`
-// step: 12 × `500 error code: 1101` and 3 × `401 invalid token` with valid JWTs; docs/spikes/remote/auth-shards-r8-results.md).
+// What the Worker answers when the platform, not the caller, fails a request (#424; found by R8's N = 8 re-run,
+// attempt 1, its `se` step: 12 × `500 error code: 1101` and 3 × `401 invalid token` with valid JWTs;
+// docs/spikes/remote/auth-shards-r8-results.md).
 //
-// Both cases are product findings reported by that investigation, not fixed in its slice. They are written as
-// `it.fails`: each test states the answer the runtime should give, and passes today only because the runtime does not
-// give it. When the fix lands, the `.fails` goes (the test then fails until it is removed: a reminder, not a silent pass).
+// 1. An exception from a Shard's RPC (an overloaded, reset or unreachable Durable Object: what Cloudflare's stubs
+//    throw) is answered 503 `unavailable` with `Retry-After`, in Ember's JSON shape, and told to `onError`: never an
+//    exception out of `fetch` (Cloudflare's bare 1101).
+// 2. A token the auth hook could not check (it threw: the Auth DO's `lookupSession` RPC failed) is answered 503
+//    `auth_unavailable` with `Retry-After`: fail-closed (nothing runs), but not 401 "invalid token", which a client
+//    may take as a sign-out. A token found invalid still answers 401 exactly as before.
 //
-// 1. An exception from the app Shard's RPC (an overloaded, reset or unreachable Durable Object: what Cloudflare's
-//    stubs throw) is not caught in `worker.ts`'s `/api/mutation` branch: it escapes `fetch`, and Cloudflare answers
-//    its own `500 error code: 1101`, with no JSON body, no `Retry-After`, and nothing for `onError`. Expected: a
-//    structured, retryable 5xx (`{ ok: false, error: { code } }`).
-// 2. A `sensitive` verify whose session check throws (the Auth DO's `lookupSession` RPC failed) is mapped to
-//    `null` by the Worker's `verify` (`catch { return null }`), so the caller gets `401 unauthenticated "invalid
-//    token"`: a client that signs out on a 401 signs a valid user out on an Auth DO hiccup. Fail-closed is right (the
-//    mutation must not run); the status is not. Expected: a 503 that says the check could not be made.
+// The RPC failures are injected by replacing the Shard's method on its prototype (RPC dispatches through it) for one
+// test; the auth failures by tokens of the test worker's hook (test/worker.ts): `unreachable:<subject>` throws on a
+// sensitive check only, `down:<subject>` on every check.
 import { runInDurableObject, SELF } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
-import { api, shardStub } from "./helpers.ts";
+import type { FunctionErrorReport } from "@freecorps/ember-server";
+import { afterEach, describe, expect, it } from "vitest";
+import { PLATFORM_RETRY_AFTER_S } from "../src/worker.ts";
+import { api, connect, hello, is, shardStub } from "./helpers.ts";
+import { config } from "./worker.ts";
 
-type Proto = { mutation: (...a: unknown[]) => Promise<unknown> };
+type Method = "query" | "queryBatch" | "mutation" | "checkIdentity" | "inspect";
+type Proto = Record<Method, (...a: unknown[]) => Promise<unknown>>;
 
-describe("platform failures on POST /api/mutation (R8 re-run, attempt 1)", () => {
-  it.fails("a Shard RPC that throws answers a structured 5xx, not an exception out of fetch (Cloudflare's 1101)", async () => {
-    const shard = "org:rpc-throws";
-    // Boot the shard, then make its `mutation` RPC throw for this test only (the prototype: RPC dispatches through it).
-    const stub = shardStub(shard);
-    const proto = await runInDurableObject(stub, (instance) => Object.getPrototypeOf(instance) as Proto);
-    const original = proto.mutation;
-    proto.mutation = async () => {
-      throw new Error("injected: Durable Object reset because its code was updated");
-    };
-    let res: Response;
-    try {
-      res = await SELF.fetch("http://ember/api/mutation", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer good:rpc" }, body: JSON.stringify({ fn: "auth:transfer", args: { amount: 1 }, shard }) });
-    } finally {
-      proto.mutation = original;
-    }
-    expect(res.status).toBeGreaterThanOrEqual(500);
-    const body = (await res.json()) as { ok?: boolean; error?: { code?: unknown } };
-    expect(body.ok).toBe(false);
-    expect(typeof body.error?.code).toBe("string");
+const restores: Array<() => void> = [];
+afterEach(() => {
+  while (restores.length) restores.pop()!();
+});
+
+/** The Shard's `method` throws, for this test (every shard: they share the prototype); `calls` counts the calls. */
+async function failing(shard: string, method: Method, thrown: () => unknown = () => new Error("injected: Durable Object reset because its code was updated")) {
+  const proto = await runInDurableObject(shardStub(shard), (instance) => Object.getPrototypeOf(instance) as Proto);
+  const original = proto[method];
+  const probe = { calls: 0 };
+  proto[method] = async () => {
+    probe.calls++;
+    throw thrown();
+  };
+  restores.push(() => {
+    proto[method] = original;
+  });
+  return probe;
+}
+
+/** Counts the Shard's `method` calls, running them as usual. */
+async function counted(shard: string, method: Method) {
+  const proto = await runInDurableObject(shardStub(shard), (instance) => Object.getPrototypeOf(instance) as Proto);
+  const original = proto[method];
+  const probe = { calls: 0 };
+  proto[method] = function (this: unknown, ...a: unknown[]) {
+    probe.calls++;
+    return original.apply(this, a);
+  };
+  restores.push(() => {
+    proto[method] = original;
+  });
+  return probe;
+}
+
+/** `defineApp({ onError })` for this test: the reports it hears. */
+function onErrorReports(): FunctionErrorReport[] {
+  const prev = config.app!;
+  const reports: FunctionErrorReport[] = [];
+  config.app = Object.freeze({ ...prev, onError: (r: FunctionErrorReport) => void reports.push(r) });
+  restores.push(() => {
+    config.app = prev;
+  });
+  return reports;
+}
+
+async function call(path: string, body: unknown, token?: string, method = "POST") {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await SELF.fetch(`http://ember${path}`, { method, headers, ...(method === "GET" ? {} : { body: JSON.stringify(body) }) });
+  const text = await res.text();
+  return { status: res.status, retryAfter: res.headers.get("retry-after"), cacheControl: res.headers.get("cache-control"), body: JSON.parse(text) as { ok?: boolean; value?: unknown; error?: { code?: unknown; message?: unknown } } };
+}
+
+/** A 503 the platform caused: `code`, `Retry-After`, Ember's JSON shape, never stored by a cache. */
+function expectRetryable(r: Awaited<ReturnType<typeof call>>, code: string) {
+  expect(r).toMatchObject({ status: 503, retryAfter: String(PLATFORM_RETRY_AFTER_S), cacheControl: "no-store", body: { ok: false, error: { code } } });
+  expect(typeof r.body.error?.message).toBe("string");
+}
+
+describe("a Shard RPC that throws (#424, 1): 503 unavailable, never an exception out of fetch", () => {
+  it("POST /api/mutation, told to onError with the platform's message", async () => {
+    const shard = "org:rpc-throws-mutation";
+    const reports = onErrorReports();
+    const probe = await failing(shard, "mutation");
+    const r = await call("/api/mutation", { fn: "auth:transfer", args: { amount: 1 }, shard }, "good:rpc");
+    expectRetryable(r, "unavailable");
+    // The caller is told the outcome is unknown (an HTTP mutation has no id the shard deduplicates).
+    expect(r.body.error?.message).toContain("may have run");
+    expect(probe.calls).toBe(1);
+    expect(reports).toEqual([expect.objectContaining({ fn: "auth:transfer", kind: "mutation", shard, code: "unavailable", message: expect.stringContaining("injected: Durable Object reset") })]);
   });
 
-  it.fails("a sensitive verify that cannot reach the session store answers 503, not 401 'invalid token'", async () => {
-    const r = await api("mutation", { fn: "auth:transfer", args: { amount: 1 }, shard: "org:sensitive-unreachable" }, "unreachable:frank");
-    expect(r.status).toBe(503);
-    expect(r.body.ok).toBe(false);
+  it("POST /api/query and POST /api/query/<fn>", async () => {
+    const shard = "org:rpc-throws-query";
+    const reports = onErrorReports();
+    await failing(shard, "query");
+    expectRetryable(await call("/api/query", { fn: "auth:whoami", args: {}, shard }, "good:rpc"), "unavailable");
+    expectRetryable(await call(`/api/query/auth:whoami?shard=${shard}`, {}), "unavailable");
+    expect(reports.map((x) => [x.fn, x.kind, x.shard, x.code])).toEqual([
+      ["auth:whoami", "query", shard, "unavailable"],
+      ["auth:whoami", "query", shard, "unavailable"],
+    ]);
   });
 
-  it("today: the same two cases, as the runtime answers them", async () => {
-    // (2) as measured in R8: 401 unauthenticated "invalid token".
-    const r = await api("mutation", { fn: "auth:transfer", args: { amount: 1 }, shard: "org:sensitive-unreachable" }, "unreachable:frank");
-    expect(r).toMatchObject({ status: 401, body: { ok: false, error: { code: "unauthenticated", message: "invalid token" } } });
-    // (1): the exception leaves the Worker's fetch (workerd's test harness rethrows it; Cloudflare answers 1101).
-    const shard = "org:rpc-throws-today";
-    const stub = shardStub(shard);
-    const proto = await runInDurableObject(stub, (instance) => Object.getPrototypeOf(instance) as Proto);
-    const original = proto.mutation;
-    proto.mutation = async () => {
-      throw new Error("injected: Durable Object reset because its code was updated");
+  it("POST /api/query/batch, and its one-RPC-per-query fallback", async () => {
+    const shard = "org:rpc-throws-batch";
+    const reports = onErrorReports();
+    await failing(shard, "queryBatch");
+    const body = { shard, queries: [{ fn: "auth:whoami", args: {} }, { fn: "messages:list", args: { channel: "c" } }] };
+    expectRetryable(await call("/api/query/batch", body, "good:rpc"), "unavailable");
+    expect(reports.map((x) => [x.fn, x.kind, x.shard, x.code])).toEqual([["auth:whoami, messages:list", "query", shard, "unavailable"]]);
+    // A shard of the runtime before `queryBatch` (mid-deploy), whose `query` then fails as well.
+    restores.pop()!();
+    await failing(shard, "queryBatch", () => new Error('The RPC receiver does not implement the method "queryBatch".'));
+    const each = await failing(shard, "query");
+    expectRetryable(await call("/api/query/batch", body, "good:rpc"), "unavailable");
+    // The fallback ran (the first failed query fails the request; the other may not have been sent yet).
+    expect(each.calls).toBeGreaterThan(0);
+  });
+
+  it("GET /api/query/<fn> of a cacheable query, signed in or anonymous", async () => {
+    const shard = "org:rpc-throws-get";
+    await failing(shard, "query");
+    const url = `/api/query/cached:who?shard=${shard}`;
+    expectRetryable(await call(url, undefined, "good:rpc", "GET"), "unavailable");
+    expectRetryable(await call(url, undefined, undefined, "GET"), "unavailable");
+  });
+
+  it("POST /api/action: the shard's identity check before the action starts", async () => {
+    const shard = "org:rpc-throws-action";
+    const reports = onErrorReports();
+    await failing(shard, "checkIdentity");
+    expectRetryable(await call("/api/action", { fn: "auth:wipe", args: {}, shard }, "good:rpc"), "unavailable");
+    expect(reports.map((x) => [x.fn, x.kind, x.shard, x.code])).toEqual([["auth:wipe", "action", shard, "unavailable"]]);
+  });
+
+  it("the socket's upgrade", async () => {
+    const shard = "org:rpc-throws-ws";
+    const proto = await runInDurableObject(shardStub(shard), (instance) => Object.getPrototypeOf(instance) as { fetch(r: Request): Promise<Response> });
+    const original = proto.fetch;
+    proto.fetch = async () => {
+      throw new Error("injected: Durable Object is overloaded");
     };
-    try {
-      const out = await SELF.fetch("http://ember/api/mutation", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer good:rpc" }, body: JSON.stringify({ fn: "auth:transfer", args: { amount: 1 }, shard }) }).then(
-        async (res) => ({ status: res.status, text: await res.text() }),
-        (e: unknown) => ({ thrown: String(e) }),
-      );
-      // Either way, no structured answer: a rejection here, or a 500 without Ember's JSON body.
-      if ("thrown" in out) expect(out.thrown).toContain("injected");
-      else {
-        expect(out.status).toBe(500);
-        expect(out.text).not.toContain('"ok":false');
-      }
-    } finally {
-      proto.mutation = original;
+    restores.push(() => {
+      proto.fetch = original;
+    });
+    const res = await SELF.fetch(`http://ember/ws?shard=${shard}`, { headers: { Upgrade: "websocket" } });
+    expect([res.status, res.headers.get("retry-after"), ((await res.json()) as { error: { code: string } }).error.code]).toEqual([503, "1", "unavailable"]);
+  });
+
+  it("an application error is still the function's outcome: its status and code unchanged, not reported as a platform failure", async () => {
+    const reports = onErrorReports();
+    const r = await call("/api/query", { fn: "typed:me", args: {}, shard: "errors:rpc-ok" });
+    expect(r).toMatchObject({ status: 400, retryAfter: null, body: { ok: false, error: { code: "Unauthenticated" } } });
+    expect(reports).toEqual([]);
+  });
+});
+
+describe("a token the auth hook could not check (#424, 2): 503 auth_unavailable, fail-closed, never 401", () => {
+  it("a sensitive mutation: 503, and the mutation never reaches the shard", async () => {
+    const shard = "org:sensitive-unreachable";
+    const reports = onErrorReports();
+    const mutations = await counted(shard, "mutation");
+    const r = await call("/api/mutation", { fn: "auth:transfer", args: { amount: 1 }, shard }, "unreachable:frank");
+    expectRetryable(r, "auth_unavailable");
+    expect(mutations.calls).toBe(0);
+    expect(reports).toEqual([expect.objectContaining({ fn: "auth:transfer", kind: "mutation", shard, code: "auth_unavailable", message: expect.stringContaining("lookupSession") })]);
+    // The same token, not sensitive: verified as usual.
+    expect(await api("query", { fn: "auth:whoami", args: {}, shard }, "unreachable:frank")).toMatchObject({ status: 200, body: { value: "frank" } });
+  });
+
+  it("a sensitive action: 503, and the action never starts", async () => {
+    const shard = "org:sensitive-unreachable-action";
+    const checks = await counted(shard, "checkIdentity");
+    expectRetryable(await call("/api/action", { fn: "auth:wipe", args: {}, shard }, "unreachable:frank"), "auth_unavailable");
+    expect(checks.calls).toBe(0);
+  });
+
+  it("a fromAuth function, whose shard comes from the token: 503 before any shard is chosen", async () => {
+    const reports = onErrorReports();
+    expectRetryable(await call("/api/query", { fn: "tenant:list", args: {} }, "down:frank"), "auth_unavailable");
+    expect(reports.map((x) => [x.fn, x.kind, x.shard, x.code])).toEqual([["tenant:list", "query", "", "auth_unavailable"]]);
+  });
+
+  it("every other path that checks a token: query, batch, GET, an HTTP route, the socket's upgrade", async () => {
+    const shard = "org:auth-down";
+    const queries = await counted(shard, "query");
+    expectRetryable(await call("/api/query", { fn: "auth:whoami", args: {}, shard }, "down:frank"), "auth_unavailable");
+    expectRetryable(await call("/api/query/batch", { shard, queries: [{ fn: "auth:whoami", args: {} }] }, "down:frank"), "auth_unavailable");
+    expectRetryable(await call(`/api/query/cached:who?shard=${shard}`, undefined, "down:frank", "GET"), "auth_unavailable");
+    expect(queries.calls).toBe(0);
+    // An HTTP route runs anonymous without a token, or with an invalid one; with one that cannot be checked, not at all.
+    expect((await SELF.fetch("http://ember/tally/dashboard/shadowed")).status).toBe(200);
+    expect((await SELF.fetch("http://ember/tally/dashboard/shadowed", { headers: { authorization: "Bearer nope:x" } })).status).toBe(200);
+    expectRetryable(await call("/tally/dashboard/shadowed", undefined, "down:frank", "GET"), "auth_unavailable");
+    const ws = await SELF.fetch(`http://ember/ws?shard=${shard}&token=down:frank`, { headers: { Upgrade: "websocket" } });
+    expect([ws.status, ((await ws.json()) as { error: { code: string } }).error.code]).toEqual([503, "auth_unavailable"]);
+  });
+
+  it("an invalid token still answers 401 unauthenticated 'invalid token', exactly as before", async () => {
+    const shard = "org:auth-invalid";
+    for (const [path, body] of [
+      ["/api/query", { fn: "auth:whoami", args: {}, shard }],
+      ["/api/mutation", { fn: "auth:transfer", args: { amount: 1 }, shard }],
+      ["/api/query/batch", { shard, queries: [{ fn: "auth:whoami", args: {} }] }],
+    ] as const) {
+      const r = await call(path, body, "nope:frank");
+      expect(r).toMatchObject({ status: 401, retryAfter: null, body: { ok: false, error: { code: "unauthenticated", message: "invalid token" } } });
     }
+  });
+
+  it("over a socket: a sensitive mutation whose session check cannot be made is refused as auth_unavailable, not as an ended session", async () => {
+    const shard = "org:sensitive-unreachable-ws";
+    const reports = onErrorReports();
+    const c = await connect(shard, { token: "unreachable:gina" });
+    try {
+      await hello(c);
+      c.send({ t: "mut", mid: 1, fn: "auth:transfer", args: { amount: 2 } });
+      expect(await c.waitFor(is("mres", (m) => m.mid === 1))).toMatchObject({ ok: false, error: { code: "auth_unavailable" } });
+      expect(reports).toEqual([expect.objectContaining({ fn: "auth:transfer", kind: "mutation", shard, code: "auth_unavailable" })]);
+      // Not sensitive: runs.
+      c.send({ t: "mut", mid: 2, fn: "messages:send", args: { channel: "c", body: "still" } });
+      expect(await c.waitFor(is("mres", (m) => m.mid === 2))).toMatchObject({ ok: true });
+    } finally {
+      c.close();
+    }
+  });
+});
+
+describe("defence in depth: anything else that escapes fetch is answered in JSON", () => {
+  it("500 internal for an unexpected throw, 503 unavailable for one the stub marked retryable; told to onError", async () => {
+    const reports = onErrorReports();
+    const shard = "org:escapes";
+    const admin = { authorization: "Bearer admin-secret" };
+    await failing(shard, "inspect", () => new Error("injected: a bug"));
+    const bug = await SELF.fetch(`http://ember/api/_ember/inspect?shard=${shard}`, { headers: admin });
+    expect([bug.status, await bug.json()]).toEqual([500, { ok: false, error: { code: "internal", message: "internal error" } }]);
+    restores.pop()!();
+    await failing(shard, "inspect", () => Object.assign(new Error("injected: overloaded"), { retryable: true, overloaded: true }));
+    const busy = await SELF.fetch(`http://ember/api/_ember/inspect?shard=${shard}`, { headers: admin });
+    expect([busy.status, busy.headers.get("retry-after"), ((await busy.json()) as { error: { code: string } }).error.code]).toEqual([503, "1", "unavailable"]);
+    expect(reports.map((x) => [x.fn, x.kind, x.code])).toEqual([
+      ["GET /api/_ember/inspect", "http", "internal"],
+      ["GET /api/_ember/inspect", "http", "unavailable"],
+    ]);
   });
 });
