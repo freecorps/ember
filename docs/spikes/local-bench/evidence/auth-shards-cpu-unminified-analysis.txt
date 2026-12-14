@@ -1,4 +1,10 @@
-# LABEL=main (MINIFY=0, keepNames; evidence auth-shards-cpu-unminified.json): `analyze` on the saved summary and profiles (after the tick and median fixes)
+# LABEL=main (MINIFY=0, keepNames; evidence auth-shards-cpu-unminified.json): `analyze` on the saved summary and profiles.
+# The tables of µs/op, the drift check and the mix need no source map and are this run's results.
+# The per-function "N = 8 − N = 1" sections below are NOT source-attributed: this run's build directories
+# (packages/cli/.tmp/auth-cpu/app-p<i>-n<N>, with the chunks' .map files) were overwritten by later runs, so no map
+# matches its chunks. Every bundle frame is keyed `name (unmapped chunk.js)`: pooled by function name (keepNames keeps
+# them), never by generated position. Functions that share a name are pooled together. The write-up takes only this
+# run's ratios; the attribution comes from auth-shards-cpu-min-analysis.txt, whose frames are all source-mapped.
 
 | op | N = 1: Auth DO µs/op, median (range) | N = 8: Auth DO µs/op, median (range) | ratio | N = 1: workerd µs/op | N = 8: workerd µs/op |
 |---|---|---|---|---|---|
@@ -21,395 +27,364 @@ R8's mix (464 gs, 116 r, 46.4 si, 4.8 su, 464 lk): Auth DO 518.0 → 581.0 µs p
 
 ### gs: N = 8 − N = 1, µs per op
 inclusive (top 45 by delta):
-     118.7       0.0 →    118.7  (anonymous) chunk-JV5BTQJR.js:1354
-     100.6       0.0 →    100.6  #grantFor chunk-UGNHYRIZ.js:7309
       88.5     886.2 →    974.6  (root)
-      83.7       0.0 →     83.7  #handleRefresh chunk-UGNHYRIZ.js:7097
-      82.9       0.0 →     82.9  (anonymous) chunk-UGNHYRIZ.js:1695
-      64.6       0.0 →     64.6  (anonymous) chunk-OFCO5MO7.js:11557
-      42.7       0.0 →     42.7  (anonymous) chunk-UGNHYRIZ.js:1762
+      56.3     467.5 →    523.8  (anonymous) (unmapped chunk.js)
       40.5      11.1 →     51.6  run
-      38.6       0.0 →     38.6  (anonymous) chunk-OFCO5MO7.js:1862
-      37.8       0.0 →     37.8  noopWithSpan chunk-ACMJFZHP.js:434
-      36.9       0.0 →     36.9  (anonymous) chunk-ACMJFZHP.js:993
-      36.7       0.0 →     36.7  route chunk-UGNHYRIZ.js:5124
-      36.7       0.0 →     36.7  __name chunk-QUHQFUVP.js:2
-      36.5       0.0 →     36.5  setCookieCache chunk-JV5BTQJR.js:2558
-      35.5       0.0 →     35.5  getEndpoints chunk-OFCO5MO7.js:11488
-      35.3       0.0 →     35.3  fromB64url chunk-UGNHYRIZ.js:2912
-      35.3       0.0 →     35.3  out.<computed> chunk-UGNHYRIZ.js:5662
-      32.0       0.0 →     32.0  sealBody chunk-Z6DJMJU4.js:41
-      30.1       0.0 →     30.1  #handle chunk-UGNHYRIZ.js:7000
-      29.3       0.0 →     29.3  (anonymous) chunk-UGNHYRIZ.js:5687
-      28.9       0.0 →     28.9  (anonymous) chunk-OFCO5MO7.js:3063
-      28.7       0.0 →     28.7  (anonymous) chunk-OFCO5MO7.js:11314
-      28.6       0.0 →     28.6  here chunk-UGNHYRIZ.js:4949
-      28.5       0.0 →     28.5  guarded chunk-UGNHYRIZ.js:4976
-      28.5       0.0 →     28.5  (anonymous) chunk-JV5BTQJR.js:1522
-      28.0       0.0 →     28.0  (anonymous) chunk-UGNHYRIZ.js:4951
-      28.0       0.0 →     28.0  setSessionData chunk-UGNHYRIZ.js:2967
-      27.9       0.0 →     27.9  (anonymous) chunk-JV5BTQJR.js:2198
-      25.5       0.0 →     25.5  (anonymous) chunk-UGNHYRIZ.js:1862
-      25.3       0.0 →     25.3  #point chunk-UGNHYRIZ.js:6673
-      25.1       0.0 →     25.1  readFeedPoint chunk-EKMDDBMM.js:5376
-      25.1       0.0 →     25.1  grantBodyFor chunk-UGNHYRIZ.js:2980
-      24.9       0.0 →     24.9  exec chunk-UGNHYRIZ.js:1739
-      24.8       0.0 →     24.8  (anonymous) chunk-ACMJFZHP.js:585
-      24.5       0.0 →     24.5  signGrant chunk-7T7WCUU4.js:190
+      36.7       0.0 →     36.7  route (unmapped chunk.js)
+      35.3       0.0 →     35.3  out.<computed> (unmapped chunk.js)
+      29.7       0.4 →     30.1  #handle (unmapped chunk.js)
+      28.6       0.0 →     28.6  here (unmapped chunk.js)
+      28.5       0.0 →     28.5  guarded (unmapped chunk.js)
       24.1       0.0 →     24.1  set scheduledTime
-      23.1       0.0 →     23.1  resolveSigningKey chunk-EKMDDBMM.js:1346
-      22.9       0.0 →     22.9  (anonymous) chunk-EKMDDBMM.js:846
-      21.7       0.0 →     21.7  (anonymous) chunk-ACMJFZHP.js:1041
-      21.1       0.0 →     21.1  findOne chunk-UGNHYRIZ.js:2007
-      21.1       0.0 →     21.1  addRoute chunk-JV5BTQJR.js:1952
-      21.0       0.0 →     21.0  (anonymous) chunk-OFCO5MO7.js:10604
-      21.0       0.0 →     21.0  (fn) chunk-UGNHYRIZ.js:5055
-      18.7       0.0 →     18.7  handle chunk-UGNHYRIZ.js:6995
-      18.7       0.0 →     18.7  proto.<computed> chunk-UGNHYRIZ.js:6165
+      23.7      11.9 →     35.6  (fn) (unmapped chunk.js)
+      18.1       0.6 →     18.7  handle (unmapped chunk.js)
+      18.0       0.7 →     18.7  proto.<computed> (unmapped chunk.js)
+      17.9       0.9 →     18.8  handle (unmapped index.js)
+      15.8       0.0 →     15.8  inRequest (unmapped chunk.js)
+      10.4       0.0 →     10.4  #routed (unmapped chunk.js)
+       9.8      90.9 →    100.6  #grantFor (unmapped chunk.js)
+       9.3      28.5 →     37.8  noopWithSpan (unmapped chunk.js)
+       6.6      29.9 →     36.5  setCookieCache (unmapped chunk.js)
+       5.0       2.5 →      7.5  Request
+       4.8      20.2 →     25.1  grantBodyFor (unmapped chunk.js)
+       4.7      19.8 →     24.5  signGrant (unmapped chunk.js)
+       4.7      20.3 →     25.1  readFeedPoint (unmapped chunk.js)
+       4.4      20.9 →     25.3  #point (unmapped chunk.js)
+       3.5       2.3 →      5.8  dispatchAuthEndpoint (unmapped chunk.js)
+       3.3      80.3 →     83.7  #handleRefresh (unmapped chunk.js)
+       3.0       0.0 →      3.0  end (unmapped chunk.js)
+       3.0       3.1 →      6.0  readClaimsVersion (unmapped chunk.js)
+       2.7      29.3 →     32.0  sealBody (unmapped chunk.js)
+       2.6       0.3 →      2.9  splitPath (unmapped chunk.js)
+       2.5       0.0 →      2.5  splitRoute (unmapped chunk.js)
+       2.4      14.9 →     17.3  rawDecrypt (unmapped chunk.js)
+       2.4      10.7 →     13.1  init (unmapped chunk.js)
+       2.3      33.2 →     35.5  getEndpoints (unmapped chunk.js)
+       2.3      34.4 →     36.7  __name (unmapped chunk.js)
+       2.3       0.0 →      2.3  verify (unmapped chunk.js)
+       2.1       5.9 →      8.0  #wroteRow (unmapped chunk.js)
+       1.9      22.9 →     24.9  exec (unmapped chunk.js)
+       1.8      14.8 →     16.6  pipe (unmapped chunk.js)
+       1.6       4.9 →      6.5  URL
+       1.6       2.6 →      4.2  CompressionStream
+       1.4       6.7 →      8.1  findMany (unmapped chunk.js)
+       1.3       1.7 →      3.0  object (unmapped chunk.js)
+       1.2      11.0 →     12.2  jwtPayload (unmapped chunk.js)
+       1.2      17.4 →     18.6  Headers
+       1.2       0.0 →      1.2  classify (unmapped chunk.js)
 self (top 30 by delta):
-      61.4       0.0 →     61.4  (anonymous) chunk-JV5BTQJR.js:1354
-      32.8       0.0 →     32.8  fromB64url chunk-UGNHYRIZ.js:2912
+      35.2     204.2 →    239.4  (anonymous) (unmapped chunk.js)
       24.1       0.0 →     24.1  set scheduledTime
-      18.5       0.0 →     18.5  __name chunk-QUHQFUVP.js:2
-      16.7       0.0 →     16.7  addRoute chunk-JV5BTQJR.js:1952
-      16.0       0.0 →     16.0  (anonymous) chunk-EKMDDBMM.js:5142
-      15.4       0.0 →     15.4  #live chunk-UGNHYRIZ.js:7185
-      15.4       0.0 →     15.4  pipe chunk-Z6DJMJU4.js:20
-      15.1       0.0 →     15.1  signGrant chunk-7T7WCUU4.js:190
-      14.3       0.0 →     14.3  (anonymous) chunk-UGNHYRIZ.js:1695
-      12.9       0.0 →     12.9  feedHead chunk-EKMDDBMM.js:5206
-      12.8       0.0 →     12.8  setCookieCache chunk-JV5BTQJR.js:2558
-      12.6       0.0 →     12.6  exec chunk-UGNHYRIZ.js:1739
-      10.7       0.0 →     10.7  #handleRefresh chunk-UGNHYRIZ.js:7097
-      10.4       0.0 →     10.4  (anonymous) chunk-7T7WCUU4.js:169
-       9.8       0.0 →      9.8  #handle chunk-UGNHYRIZ.js:7000
-       8.6       0.0 →      8.6  strictSessionRequest chunk-EKMDDBMM.js:4686
-       8.0       0.0 →      8.0  (anonymous) chunk-UGNHYRIZ.js:3554
-       7.6       0.0 →      7.6  getColorDepth chunk-BWFEWUFW.js:886
-       7.1       0.0 →      7.1  (anonymous) chunk-JV5BTQJR.js:960
-       7.1       0.0 →      7.1  filterOutputFields chunk-JV5BTQJR.js:192
-       7.0       0.0 →      7.0  init chunk-BWFEWUFW.js:2035
-       6.5       0.0 →      6.5  (anonymous) chunk-JV5BTQJR.js:195
-       6.4       0.0 →      6.4  (anonymous) chunk-JV5BTQJR.js:2198
+       9.5       0.3 →      9.8  #handle (unmapped chunk.js)
        6.0       6.1 →     12.1  run
-       5.8       0.0 →      5.8  safeStringify chunk-JV5BTQJR.js:1165
-       5.8       0.0 →      5.8  (anonymous) chunk-JV5BTQJR.js:2219
-       5.5       0.0 →      5.5  (anonymous) chunk-ACMJFZHP.js:586
-       5.4       0.0 →      5.4  (anonymous) chunk-EKMDDBMM.js:846
-       5.3       0.0 →      5.3  (anonymous) chunk-EKMDDBMM.js:4715
+       5.0       2.5 →      7.5  Request
+       3.9       0.6 →      4.5  dispatchAuthEndpoint (unmapped chunk.js)
+       3.5      11.6 →     15.1  signGrant (unmapped chunk.js)
+       3.3       9.5 →     12.8  setCookieCache (unmapped chunk.js)
+       2.8       0.0 →      2.8  inRequest (unmapped chunk.js)
+       2.6       0.3 →      2.9  splitPath (unmapped chunk.js)
+       2.6       0.0 →      2.6  route (unmapped chunk.js)
+       1.7      13.7 →     15.4  pipe (unmapped chunk.js)
+       1.6       4.9 →      6.5  URL
+       1.6       2.6 →      4.2  CompressionStream
+       1.2      17.4 →     18.6  Headers
+       1.2      17.2 →     18.5  __name (unmapped chunk.js)
+       1.2       0.0 →      1.2  verify (unmapped chunk.js)
+       0.8      11.7 →     12.6  exec (unmapped chunk.js)
+       0.8       3.3 →      4.2  base64Encode (unmapped chunk.js)
+       0.7       0.3 →      1.0  getFieldName (unmapped chunk.js)
+       0.7       0.0 →      0.7  segmentKey (unmapped chunk.js)
+       0.7      18.9 →     19.6  exec
+       0.7      13.4 →     14.1  (anonymous)
+       0.7       2.8 →      3.5  parseCookies2 (unmapped chunk.js)
+       0.7       0.0 →      0.7  apiKeyShardOf (unmapped chunk.js)
+       0.7       0.0 →      0.7  out.<computed> (unmapped chunk.js)
+       0.7       4.5 →      5.1  hash16 (unmapped chunk.js)
+       0.7       0.0 →      0.7  #serveOrg (unmapped chunk.js)
+       0.7       0.0 →      0.7  __getCurrentEndpointContext (unmapped chunk.js)
+       0.6       1.1 →      1.7  delete
 
 ### r: N = 8 − N = 1, µs per op
 inclusive (top 45 by delta):
-     131.7       0.0 →    131.7  (anonymous) chunk-JV5BTQJR.js:1354
      109.3     884.9 →    994.2  (root)
-      98.4       0.0 →     98.4  #grantFor chunk-UGNHYRIZ.js:7309
-      79.4       0.0 →     79.4  (anonymous) chunk-UGNHYRIZ.js:1695
-      78.1       0.0 →     78.1  #handleRefresh chunk-UGNHYRIZ.js:7097
-      60.3       0.0 →     60.3  (anonymous) chunk-OFCO5MO7.js:11557
-      52.1       0.0 →     52.1  #serve chunk-UGNHYRIZ.js:7083
-      37.2       0.0 →     37.2  (anonymous) chunk-UGNHYRIZ.js:1762
-      36.9       0.0 →     36.9  noopWithSpan chunk-ACMJFZHP.js:434
-      36.3       0.0 →     36.3  fromB64url chunk-UGNHYRIZ.js:2912
-      36.2       0.0 →     36.2  route chunk-UGNHYRIZ.js:5124
-      35.8       0.0 →     35.8  (anonymous) chunk-JV5BTQJR.js:2198
-      35.3       0.0 →     35.3  out.<computed> chunk-UGNHYRIZ.js:5662
-      34.5       0.0 →     34.5  #handle chunk-UGNHYRIZ.js:7000
-      33.5       0.0 →     33.5  (anonymous) chunk-ACMJFZHP.js:993
-      33.2       0.0 →     33.2  (anonymous) chunk-OFCO5MO7.js:1862
-      33.0       0.0 →     33.0  (anonymous) chunk-JV5BTQJR.js:1522
+      49.3     473.6 →    522.9  (anonymous) (unmapped chunk.js)
+      36.2       0.0 →     36.2  route (unmapped chunk.js)
+      35.3       0.0 →     35.3  out.<computed> (unmapped chunk.js)
+      34.3       0.2 →     34.5  #handle (unmapped chunk.js)
       32.6      11.9 →     44.6  run
-      32.3       0.0 →     32.3  __name chunk-QUHQFUVP.js:2
-      31.6       0.0 →     31.6  sealBody chunk-Z6DJMJU4.js:41
-      29.9       0.0 →     29.9  guarded chunk-UGNHYRIZ.js:4976
-      29.9       0.0 →     29.9  here chunk-UGNHYRIZ.js:4949
-      29.8       0.0 →     29.8  (anonymous) chunk-ACMJFZHP.js:585
-      29.7       0.0 →     29.7  setSessionData chunk-UGNHYRIZ.js:2967
-      29.4       0.0 →     29.4  (anonymous) chunk-UGNHYRIZ.js:4951
-      28.5       0.0 →     28.5  proto.<computed> chunk-UGNHYRIZ.js:6165
-      28.5       0.0 →     28.5  handle chunk-UGNHYRIZ.js:6995
-      28.1       0.4 →     28.5  handle index.js:2338
-      27.7       0.0 →     27.7  setCookieCache chunk-JV5BTQJR.js:2558
-      27.0       0.0 →     27.0  addRoute chunk-JV5BTQJR.js:1952
-      26.8       0.0 →     26.8  (anonymous) chunk-OFCO5MO7.js:3063
-      26.5       0.0 →     26.5  (anonymous) chunk-UGNHYRIZ.js:1862
-      24.6       0.0 →     24.6  signGrant chunk-7T7WCUU4.js:190
-      24.4       0.0 →     24.4  (anonymous) chunk-OFCO5MO7.js:11314
-      24.3       0.0 →     24.3  (anonymous) chunk-EKMDDBMM.js:846
+      29.9       0.0 →     29.9  guarded (unmapped chunk.js)
+      29.9       0.0 →     29.9  here (unmapped chunk.js)
+      28.1       0.3 →     28.5  proto.<computed> (unmapped chunk.js)
+      28.1       0.4 →     28.5  handle (unmapped index.js)
+      28.0       0.4 →     28.5  handle (unmapped chunk.js)
       24.1       0.0 →     24.1  set scheduledTime
-      23.9       0.0 →     23.9  (anonymous) chunk-UGNHYRIZ.js:5687
-      23.1       0.0 →     23.1  getEndpoints chunk-OFCO5MO7.js:11488
-      22.4       0.0 →     22.4  grantBodyFor chunk-UGNHYRIZ.js:2980
-      22.0       0.0 →     22.0  answerJwt chunk-UGNHYRIZ.js:2928
-      21.6       0.0 →     21.6  findOne chunk-UGNHYRIZ.js:2007
-      21.6       0.0 →     21.6  (fn) chunk-UGNHYRIZ.js:5055
-      20.9       0.0 →     20.9  (anonymous) chunk-ACMJFZHP.js:1041
-      20.5       0.0 →     20.5  resolveSigningKey chunk-EKMDDBMM.js:1346
-      19.7       0.0 →     19.7  createSignature chunk-HRTEF3JG.js:1419
-self (top 30 by delta):
-      70.6       0.0 →     70.6  (anonymous) chunk-JV5BTQJR.js:1354
-      33.7       0.0 →     33.7  fromB64url chunk-UGNHYRIZ.js:2912
-      24.1       0.0 →     24.1  set scheduledTime
-      17.7       0.0 →     17.7  #handle chunk-UGNHYRIZ.js:7000
-      17.2       0.0 →     17.2  __name chunk-QUHQFUVP.js:2
-      16.4       0.0 →     16.4  (anonymous) chunk-UGNHYRIZ.js:1695
-      15.6       0.0 →     15.6  #live chunk-UGNHYRIZ.js:7185
-      15.1       0.0 →     15.1  signGrant chunk-7T7WCUU4.js:190
-      14.7       0.0 →     14.7  pipe chunk-Z6DJMJU4.js:20
-      13.3       0.0 →     13.3  (anonymous) chunk-UGNHYRIZ.js:1862
+      19.3       9.0 →     28.3  (fn) (unmapped chunk.js)
       12.4      97.4 →    109.8  (garbage collector)
-      12.3       0.0 →     12.3  strictSessionRequest chunk-EKMDDBMM.js:4686
-      12.1       0.0 →     12.1  addRoute chunk-JV5BTQJR.js:1952
-      11.5       0.0 →     11.5  #handleRefresh chunk-UGNHYRIZ.js:7097
       10.7      71.4 →     82.1  (program)
-      10.0       0.0 →     10.0  (anonymous) chunk-7T7WCUU4.js:169
-       9.3       0.0 →      9.3  filterOutputFields chunk-JV5BTQJR.js:192
-       9.3       0.0 →      9.3  setCookieCache chunk-JV5BTQJR.js:2558
-       9.2       0.0 →      9.2  (anonymous) chunk-EKMDDBMM.js:5142
-       8.4       0.0 →      8.4  splitPath chunk-JV5BTQJR.js:1926
-       8.4       0.0 →      8.4  (anonymous) chunk-JV5BTQJR.js:2198
-       8.2       0.0 →      8.2  getColorDepth chunk-BWFEWUFW.js:886
-       7.5       0.0 →      7.5  (anonymous) chunk-JV5BTQJR.js:2219
-       7.5       0.0 →      7.5  runWithEndpointContext chunk-OFCO5MO7.js:197
-       7.5       0.0 →      7.5  (anonymous) chunk-JV5BTQJR.js:960
-       6.3       0.0 →      6.3  (anonymous) chunk-JV5BTQJR.js:195
-       5.8       0.0 →      5.8  (anonymous) chunk-EKMDDBMM.js:4715
+      10.3       0.0 →     10.3  inRequest (unmapped chunk.js)
+       6.2       0.0 →      6.2  #routed (unmapped chunk.js)
+       5.8      31.1 →     36.9  noopWithSpan (unmapped chunk.js)
+       5.6      92.8 →     98.4  #grantFor (unmapped chunk.js)
        5.4       3.5 →      8.9  Request
-       5.4       0.0 →      5.4  (anonymous) chunk-ACMJFZHP.js:586
-       5.4       0.0 →      5.4  (anonymous) chunk-EKMDDBMM.js:846
+       4.3      25.4 →     29.7  setSessionData (unmapped chunk.js)
+       4.2      15.7 →     19.9  Headers
+       3.4       1.9 →      5.3  dispatchAuthEndpoint (unmapped chunk.js)
+       3.4      21.2 →     24.6  signGrant (unmapped chunk.js)
+       3.2       0.0 →      3.2  end (unmapped chunk.js)
+       3.2       8.9 →     12.1  toResponse (unmapped chunk.js)
+       2.8      33.5 →     36.3  fromB64url (unmapped chunk.js)
+       2.7      13.2 →     15.9  copyHeaders (unmapped chunk.js)
+       2.5      15.5 →     18.0  filterOutputFields (unmapped chunk.js)
+       2.2      24.8 →     27.0  addRoute (unmapped chunk.js)
+       2.0      10.1 →     12.1  signJWT (unmapped chunk.js)
+       2.0       4.1 →      6.0  onRequest (unmapped chunk.js)
+       2.0       6.0 →      8.0  #syntheticAt (unmapped chunk.js)
+       2.0       6.0 →      8.0  box.classify (unmapped chunk.js)
+       1.9       2.7 →      4.6  onRequestRateLimit (unmapped chunk.js)
+       1.9      17.4 →     19.3  exec
+       1.9       4.7 →      6.6  sign (unmapped chunk.js)
+       1.8      17.9 →     19.7  createSignature (unmapped chunk.js)
+       1.6       2.4 →      4.1  resolveRateLimitConfig (unmapped chunk.js)
+       1.5      13.3 →     14.8  (anonymous)
+       1.5       3.3 →      4.8  deriveKey
+       1.5      12.9 →     14.4  captureHook (unmapped chunk.js)
+       1.5       2.9 →      4.4  delete
+       1.4       4.7 →      6.1  withFetchTimeout (unmapped chunk.js)
+       1.3       0.0 →      1.3  verify (unmapped chunk.js)
+self (top 30 by delta):
+      31.9     223.6 →    255.5  (anonymous) (unmapped chunk.js)
+      24.1       0.0 →     24.1  set scheduledTime
+      17.6       0.1 →     17.7  #handle (unmapped chunk.js)
+      12.4      97.4 →    109.8  (garbage collector)
+      10.7      71.4 →     82.1  (program)
+       5.4       3.5 →      8.9  Request
+       4.2      15.7 →     19.9  Headers
+       3.1       0.4 →      3.5  dispatchAuthEndpoint (unmapped chunk.js)
+       2.8      12.2 →     15.1  signGrant (unmapped chunk.js)
+       2.4      31.3 →     33.7  fromB64url (unmapped chunk.js)
+       1.9       7.3 →      9.2  run
+       1.9      17.4 →     19.3  exec
+       1.6       0.0 →      1.6  route (unmapped chunk.js)
+       1.6       0.0 →      1.6  inRequest (unmapped chunk.js)
+       1.5      13.3 →     14.8  (anonymous)
+       1.5       3.3 →      4.8  deriveKey
+       1.5       2.9 →      4.4  delete
+       1.3       8.0 →      9.3  filterOutputFields (unmapped chunk.js)
+       1.2       5.4 →      6.5  Response
+       1.1       6.4 →      7.5  runWithEndpointContext (unmapped chunk.js)
+       1.0       7.4 →      8.4  splitPath (unmapped chunk.js)
+       1.0       4.3 →      5.3  URL
+       0.8       2.4 →      3.2  setSessionData (unmapped chunk.js)
+       0.8       4.0 →      4.8  tryDecode2 (unmapped chunk.js)
+       0.8       0.0 →      0.8  classify (unmapped chunk.js)
+       0.8       0.3 →      1.0  getFieldName (unmapped chunk.js)
+       0.7       3.8 →      4.5  toAuthEndpoints (unmapped chunk.js)
+       0.7       2.3 →      3.0  createSignature (unmapped chunk.js)
+       0.7       3.3 →      4.0  get
+       0.7       2.5 →      3.2  json
 
 ### si: N = 8 − N = 1, µs per op
 inclusive (top 45 by delta):
      284.2    1083.5 →   1367.7  (root)
-     158.5       0.0 →    158.5  (anonymous) chunk-UGNHYRIZ.js:1695
-     130.7       0.0 →    130.7  (anonymous) chunk-OFCO5MO7.js:11557
-     113.5       0.0 →    113.5  route chunk-UGNHYRIZ.js:5124
-     107.3       0.0 →    107.3  noopWithSpan chunk-ACMJFZHP.js:434
-     100.6       0.0 →    100.6  out.<computed> chunk-UGNHYRIZ.js:5662
-      98.7       0.0 →     98.7  (anonymous) chunk-JV5BTQJR.js:1354
-      97.8       0.0 →     97.8  here chunk-UGNHYRIZ.js:4949
-      95.5       0.0 →     95.5  (anonymous) chunk-UGNHYRIZ.js:1762
-      95.2       0.0 →     95.2  guarded chunk-UGNHYRIZ.js:4976
-      82.4       0.0 →     82.4  (anonymous) chunk-UGNHYRIZ.js:4951
-      77.2       0.0 →     77.2  getEndpoints chunk-OFCO5MO7.js:11488
-      74.9       0.0 →     74.9  (anonymous) chunk-UGNHYRIZ.js:1862
-      69.8       0.0 →     69.8  findMany chunk-UGNHYRIZ.js:2013
-      67.2       0.0 →     67.2  create chunk-UGNHYRIZ.js:1997
-      64.0       0.0 →     64.0  (anonymous) chunk-ACMJFZHP.js:1041
-      63.4       0.0 →     63.4  (anonymous) chunk-UGNHYRIZ.js:3844
-      62.6       0.0 →     62.6  (anonymous) chunk-JV5BTQJR.js:2293
-      62.4       0.0 →     62.4  (anonymous) chunk-ACMJFZHP.js:585
-      61.7       0.0 →     61.7  (anonymous) chunk-UGNHYRIZ.js:3880
-      60.4       0.0 →     60.4  (anonymous) chunk-UGNHYRIZ.js:3835
-      59.5       0.0 →     59.5  (anonymous) chunk-UGNHYRIZ.js:1755
-      59.2       0.0 →     59.2  (anonymous) chunk-UGNHYRIZ.js:1864
-      58.8       0.0 →     58.8  (anonymous) chunk-ACMJFZHP.js:870
-      58.8       0.0 →     58.8  #homeOf chunk-UGNHYRIZ.js:7453
-      57.6       0.0 →     57.6  (anonymous) chunk-UGNHYRIZ.js:2003
-      56.3       0.0 →     56.3  #handle chunk-UGNHYRIZ.js:7000
-      55.7       0.0 →     55.7  (anonymous) chunk-UGNHYRIZ.js:6300
-      55.3       0.0 →     55.3  own chunk-UGNHYRIZ.js:3597
+     157.7     780.9 →    938.6  (anonymous) (unmapped chunk.js)
+     113.5       0.0 →    113.5  route (unmapped chunk.js)
+     100.6       0.0 →    100.6  out.<computed> (unmapped chunk.js)
+      97.8       0.0 →     97.8  here (unmapped chunk.js)
+      95.2       0.0 →     95.2  guarded (unmapped chunk.js)
+      58.5       0.3 →     58.8  #homeOf (unmapped chunk.js)
+      55.1       2.8 →     57.8  own (unmapped chunk.js)
+      54.8       1.5 →     56.3  #handle (unmapped chunk.js)
       54.4      66.9 →    121.4  run
-      54.0       0.0 →     54.0  runWithEndpointContext chunk-OFCO5MO7.js:197
-      53.7       0.0 →     53.7  (anonymous) chunk-JV5BTQJR.js:2219
-      49.8       0.0 →     49.8  (anonymous) chunk-JV5BTQJR.js:2198
-      47.6       0.0 →     47.6  #handleRefresh chunk-UGNHYRIZ.js:7097
-      47.4       0.0 →     47.4  exec chunk-UGNHYRIZ.js:1739
-      44.1       0.0 →     44.1  setCookieCache chunk-JV5BTQJR.js:2558
-      44.0       0.0 →     44.0  (anonymous) chunk-ACMJFZHP.js:993
       43.6      45.8 →     89.4  (garbage collector)
-      43.0       0.0 →     43.0  (anonymous) chunk-UGNHYRIZ.js:3433
-      42.2       0.0 →     42.2  (anonymous) chunk-ACMJFZHP.js:1073
-      41.8       0.0 →     41.8  (anonymous) chunk-ACMJFZHP.js:633
-      41.4       0.0 →     41.4  (anonymous) chunk-ACMJFZHP.js:785
-      39.3       0.0 →     39.3  (anonymous) chunk-OFCO5MO7.js:2122
-      39.3       0.0 →     39.3  (anonymous) chunk-OFCO5MO7.js:11314
-      39.0       0.0 →     39.0  proto.<computed> chunk-UGNHYRIZ.js:6165
-self (top 30 by delta):
-      47.6       0.0 →     47.6  (anonymous) chunk-JV5BTQJR.js:1354
-      43.6      45.8 →     89.4  (garbage collector)
-      42.7       0.0 →     42.7  (anonymous) chunk-UGNHYRIZ.js:3433
+      35.9       0.0 →     35.9  aroundCreate (unmapped chunk.js)
+      35.0      32.7 →     67.8  (fn) (unmapped chunk.js)
+      34.5       0.0 →     34.5  consume (unmapped chunk.js)
+      34.0       0.0 →     34.0  inRequest (unmapped chunk.js)
+      33.3       5.7 →     39.0  proto.<computed> (unmapped chunk.js)
+      32.2       3.1 →     35.3  handle (unmapped index.js)
+      31.8       2.3 →     34.2  handle (unmapped chunk.js)
+      24.6       0.0 →     24.6  place (unmapped chunk.js)
       21.8       0.0 →     21.8  set scheduledTime
       20.9     113.2 →    134.1  (program)
-      19.7       0.0 →     19.7  (anonymous) chunk-JV5BTQJR.js:2219
-      19.4       0.0 →     19.4  getColorDepth chunk-BWFEWUFW.js:886
-      19.3       0.0 →     19.3  init chunk-BWFEWUFW.js:2035
-      18.7       0.0 →     18.7  (anonymous) chunk-UGNHYRIZ.js:1695
-      18.6       0.0 →     18.6  place chunk-KIISZQUT.js:86
-      17.4       0.0 →     17.4  addRoute chunk-JV5BTQJR.js:1952
-      16.6       0.0 →     16.6  (anonymous) chunk-UGNHYRIZ.js:3554
-      16.1       0.0 →     16.1  #handle chunk-UGNHYRIZ.js:7000
-      15.6       0.0 →     15.6  setCookieCache chunk-JV5BTQJR.js:2558
+      18.7       0.0 →     18.7  apply (unmapped chunk.js)
+      15.6       0.0 →     15.6  #routed (unmapped chunk.js)
+      10.6       0.0 →     10.6  withKeys (unmapped chunk.js)
+      10.3      10.7 →     20.9  __name (unmapped chunk.js)
+       8.9       0.0 →      8.9  Request
+       8.8       0.0 →      8.8  resolveDirectory (unmapped chunk.js)
+       8.6      12.1 →     20.6  (anonymous)
+       7.1       0.0 →      7.1  pin (unmapped chunk.js)
+       6.2       0.0 →      6.2  classify (unmapped chunk.js)
+       5.4      71.8 →     77.2  getEndpoints (unmapped chunk.js)
+       4.6       3.8 →      8.4  dispatchAuthEndpoint (unmapped chunk.js)
+       4.6       0.0 →      4.6  randomAlnum (unmapped chunk.js)
+       4.5       0.0 →      4.5  generateId (unmapped chunk.js)
+       4.2       0.0 →      4.2  sessionIds (unmapped chunk.js)
+       4.2       0.0 →      4.2  end (unmapped chunk.js)
+       3.7       0.0 →      3.7  authStub (unmapped chunk.js)
+       3.7       0.0 →      3.7  count (unmapped chunk.js)
+       3.5       0.0 →      3.5  uncountedAuthStub (unmapped chunk.js)
+       2.9       0.0 →      2.9  #bodyKeys (unmapped chunk.js)
+       2.8       3.0 →      5.8  sign
+       2.7      23.6 →     26.3  runValidation (unmapped chunk.js)
+       2.7       0.0 →      2.7  countSingletonCall (unmapped chunk.js)
+       2.5       7.8 →     10.3  get (unmapped chunk.js)
+       2.5       0.0 →      2.5  bucketOfTag (unmapped chunk.js)
+self (top 30 by delta):
+      74.2     310.7 →    384.8  (anonymous) (unmapped chunk.js)
+      43.6      45.8 →     89.4  (garbage collector)
+      21.8       0.0 →     21.8  set scheduledTime
+      20.9     113.2 →    134.1  (program)
+      18.6       0.0 →     18.6  place (unmapped chunk.js)
+      15.4       0.7 →     16.1  #handle (unmapped chunk.js)
       15.1      10.8 →     25.9  run
-      14.9       0.0 →     14.9  apply chunk-EN3NKLQ4.js:93
-      13.9       0.0 →     13.9  (anonymous) chunk-UGNHYRIZ.js:1862
-      12.9       0.0 →     12.9  __name chunk-QUHQFUVP.js:2
-      12.7       0.0 →     12.7  splitPath chunk-JV5BTQJR.js:1926
-      10.8       0.0 →     10.8  (anonymous) chunk-JV5BTQJR.js:960
-      10.7       0.0 →     10.7  (anonymous) chunk-JV5BTQJR.js:2198
-      10.5       0.0 →     10.5  (anonymous) chunk-ACMJFZHP.js:172
-       9.9       0.0 →      9.9  (anonymous) chunk-ACMJFZHP.js:585
-       9.2       0.0 →      9.2  (anonymous) chunk-ACMJFZHP.js:586
-       9.0       0.0 →      9.0  (anonymous) chunk-ACMJFZHP.js:541
-       8.9       0.0 →      8.9  getEndpoints chunk-OFCO5MO7.js:11488
+      14.9       0.0 →     14.9  apply (unmapped chunk.js)
        8.9       0.0 →      8.9  Request
        8.6      12.1 →     20.6  (anonymous)
-       8.0       0.0 →      8.0  toAuthEndpoints chunk-OFCO5MO7.js:11397
-       7.2       0.0 →      7.2  getEnvVar chunk-BWFEWUFW.js:772
+       8.2       0.0 →      8.2  inRequest (unmapped chunk.js)
+       6.2       0.0 →      6.2  route (unmapped chunk.js)
+       6.2       0.0 →      6.2  aroundCreate (unmapped chunk.js)
+       6.0       6.9 →     12.9  __name (unmapped chunk.js)
+       4.6       0.0 →      4.6  randomAlnum (unmapped chunk.js)
+       4.2       1.3 →      5.5  dispatchAuthEndpoint (unmapped chunk.js)
+       2.8       0.0 →      2.8  classify (unmapped chunk.js)
+       2.8       3.0 →      5.8  sign
+       2.5       0.0 →      2.5  bucketOfTag (unmapped chunk.js)
+       2.3       6.6 →      8.9  getEndpoints (unmapped chunk.js)
+       2.2       4.8 →      7.0  get (unmapped chunk.js)
+       2.2       0.0 →      2.2  parseRouteKey (unmapped chunk.js)
+       2.2       0.0 →      2.2  countSingletonCall (unmapped chunk.js)
+       2.0       3.7 →      5.7  get
+       2.0       1.3 →      3.3  getStore
+       1.8       1.1 →      2.9  createWithHooks (unmapped chunk.js)
+       1.7       9.2 →     10.9  toArray
+       1.6       0.0 →      1.6  here (unmapped chunk.js)
+       1.6       3.9 →      5.5  create (unmapped chunk.js)
+       1.5       0.2 →      1.7  importKey
 
 ### su: N = 8 − N = 1, µs per op
 inclusive (top 45 by delta):
      371.8    1242.6 →   1614.5  (root)
-     157.2       0.0 →    157.2  (anonymous) chunk-UGNHYRIZ.js:1695
-     140.4       0.0 →    140.4  own chunk-UGNHYRIZ.js:3597
-     132.4       0.0 →    132.4  (anonymous) chunk-OFCO5MO7.js:11557
-     129.1       0.0 →    129.1  (anonymous) chunk-UGNHYRIZ.js:1864
-     127.8       0.0 →    127.8  (anonymous) chunk-UGNHYRIZ.js:2003
-     114.5       0.0 →    114.5  create chunk-UGNHYRIZ.js:1997
-     112.1       0.0 →    112.1  (anonymous) chunk-UGNHYRIZ.js:6300
-     107.5       0.0 →    107.5  (anonymous) chunk-ACMJFZHP.js:870
-      98.1       0.0 →     98.1  (anonymous) chunk-UGNHYRIZ.js:1835
-      92.3       0.0 →     92.3  (anonymous) chunk-UGNHYRIZ.js:1762
-      91.6       0.0 →     91.6  #handle chunk-UGNHYRIZ.js:7000
-      89.5       0.0 →     89.5  (anonymous) chunk-JV5BTQJR.js:1354
+     190.7     811.6 →   1002.3  (anonymous) (unmapped chunk.js)
+     141.2       2.9 →    144.1  own (unmapped chunk.js)
+      90.3       1.3 →     91.6  #handle (unmapped chunk.js)
       88.7      79.6 →    168.2  run
-      83.8       0.0 →     83.8  exec chunk-UGNHYRIZ.js:1739
-      78.3       0.0 →     78.3  out.<computed> chunk-UGNHYRIZ.js:5662
-      75.2       0.0 →     75.2  route chunk-UGNHYRIZ.js:5124
-      74.6       0.0 →     74.6  getEndpoints chunk-OFCO5MO7.js:11488
-      67.5       0.0 →     67.5  noopWithSpan chunk-ACMJFZHP.js:434
-      66.1       0.0 →     66.1  (anonymous) chunk-ACMJFZHP.js:1041
-      64.6       0.0 →     64.6  (anonymous) chunk-UGNHYRIZ.js:3844
-      63.7       0.0 →     63.7  (anonymous) chunk-UGNHYRIZ.js:3880
-      63.0       0.0 →     63.0  proto.<computed> chunk-UGNHYRIZ.js:6165
-      62.3       0.0 →     62.3  (anonymous) chunk-UGNHYRIZ.js:3835
-      62.1       0.0 →     62.1  handle chunk-UGNHYRIZ.js:6995
-      61.1       0.0 →     61.1  aroundCreate chunk-UGNHYRIZ.js:4016
-      61.0       2.5 →     63.5  handle index.js:2338
-      60.9       0.0 →     60.9  (anonymous) chunk-UGNHYRIZ.js:1755
+      78.3       0.0 →     78.3  out.<computed> (unmapped chunk.js)
+      75.2       0.0 →     75.2  route (unmapped chunk.js)
+      61.1       0.0 →     61.1  aroundCreate (unmapped chunk.js)
+      61.0       2.5 →     63.5  handle (unmapped index.js)
+      60.9       2.1 →     63.0  proto.<computed> (unmapped chunk.js)
       60.6      40.7 →    101.3  (garbage collector)
-      60.3       0.0 →     60.3  here chunk-UGNHYRIZ.js:4949
-      57.9       0.0 →     57.9  guarded chunk-UGNHYRIZ.js:4976
-      53.4       0.0 →     53.4  formatTransactionId chunk-ACMJFZHP.js:1307
-      52.8       0.0 →     52.8  (anonymous) chunk-JV5BTQJR.js:2198
-      52.1       0.0 →     52.1  (anonymous) chunk-UGNHYRIZ.js:3554
-      52.0       0.0 →     52.0  #handleRefresh chunk-UGNHYRIZ.js:7097
-      51.7       0.0 →     51.7  (anonymous) chunk-JV5BTQJR.js:2293
-      51.1       0.0 →     51.1  (anonymous) chunk-UGNHYRIZ.js:4951
-      50.3       0.0 →     50.3  getColorDepth chunk-BWFEWUFW.js:886
-      50.1       0.0 →     50.1  (anonymous) chunk-UGNHYRIZ.js:2136
-      49.3       0.0 →     49.3  (anonymous) chunk-ACMJFZHP.js:1073
-      48.1       0.0 →     48.1  (anonymous) chunk-UGNHYRIZ.js:4018
-      47.9       0.0 →     47.9  inRequest chunk-UGNHYRIZ.js:3620
-      45.3       0.0 →     45.3  setCookieCache chunk-JV5BTQJR.js:2558
-      42.9       0.0 →     42.9  findMany chunk-UGNHYRIZ.js:2013
-      42.8       0.0 →     42.8  (anonymous) chunk-JV5BTQJR.js:2219
+      60.3       0.0 →     60.3  here (unmapped chunk.js)
+      60.1       2.0 →     62.1  handle (unmapped chunk.js)
+      57.9       0.0 →     57.9  guarded (unmapped chunk.js)
+      53.6       0.0 →     53.6  inRequest (unmapped chunk.js)
+      41.0       0.0 →     41.0  consume (unmapped chunk.js)
+      30.3       0.0 →     30.3  #routed (unmapped chunk.js)
+      28.0       0.0 →     28.0  #bodyKeys (unmapped chunk.js)
+      27.2     113.3 →    140.5  (program)
+      26.6       0.0 →     26.6  place (unmapped chunk.js)
+      24.8       0.0 →     24.8  transaction (unmapped chunk.js)
+      24.3     114.3 →    138.6  exec
+      23.5       0.0 →     23.5  apply (unmapped chunk.js)
+      22.7     192.8 →    215.4  (anonymous)
+      21.6       0.0 →     21.6  scoped (unmapped chunk.js)
+      20.5       0.0 →     20.5  rerunning (unmapped chunk.js)
+      19.0      12.7 →     31.6  __name (unmapped chunk.js)
+      15.8       0.5 →     16.2  runValidation (unmapped chunk.js)
+      14.7      99.8 →    114.5  create (unmapped chunk.js)
+      13.7       0.0 →     13.7  colocate (unmapped chunk.js)
+      11.3       0.0 →     11.3  w.transaction (unmapped chunk.js)
+      11.2       0.0 →     11.2  set scheduledTime
+      10.4       0.0 →     10.4  resolveDirectory (unmapped chunk.js)
+       8.9       0.0 →      8.9  classify (unmapped chunk.js)
+       8.8       0.0 →      8.8  pin (unmapped chunk.js)
+       8.4       0.0 →      8.4  Request
+       7.2       3.4 →     10.6  sign
+       7.1       0.0 →      7.1  resolveIn (unmapped chunk.js)
+       7.0       0.0 →      7.0  generateId (unmapped chunk.js)
+       6.9       0.0 →      6.9  end (unmapped chunk.js)
+       6.8       0.0 →      6.8  bind (unmapped chunk.js)
+       6.5       1.3 →      7.9  set compatibilityFlags
+       5.9       0.0 →      5.9  withKeys (unmapped chunk.js)
+       5.0      37.9 →     42.9  findMany (unmapped chunk.js)
+       4.8       0.9 →      5.7  getStore
 self (top 30 by delta):
       60.6      40.7 →    101.3  (garbage collector)
-      42.3       0.0 →     42.3  (anonymous) chunk-JV5BTQJR.js:1354
-      33.0       0.0 →     33.0  (anonymous) chunk-UGNHYRIZ.js:3554
-      31.0       0.0 →     31.0  getColorDepth chunk-BWFEWUFW.js:886
+      32.8     306.3 →    339.1  (anonymous) (unmapped chunk.js)
       27.2     113.3 →    140.5  (program)
       25.4     169.1 →    194.5  (anonymous)
       24.3     114.3 →    138.6  exec
-      21.2       0.0 →     21.2  (anonymous) chunk-JV5BTQJR.js:2219
-      19.3       0.0 →     19.3  apply chunk-EN3NKLQ4.js:93
-      19.0       0.0 →     19.0  init chunk-BWFEWUFW.js:2035
-      18.6       0.0 →     18.6  __name chunk-QUHQFUVP.js:2
-      18.2       0.0 →     18.2  addRoute chunk-JV5BTQJR.js:1952
-      17.4       0.0 →     17.4  setCookieCache chunk-JV5BTQJR.js:2558
-      16.8       0.0 →     16.8  #handle chunk-UGNHYRIZ.js:7000
+      19.3       0.0 →     19.3  apply (unmapped chunk.js)
+      16.2       0.6 →     16.8  #handle (unmapped chunk.js)
       15.6      14.8 →     30.4  run
-      15.6       0.0 →     15.6  (anonymous) chunk-UGNHYRIZ.js:1695
-      13.7       0.0 →     13.7  splitPath chunk-JV5BTQJR.js:1926
-      13.7       0.0 →     13.7  place chunk-KIISZQUT.js:86
-      13.6       0.0 →     13.6  colocate chunk-UGNHYRIZ.js:3423
-      13.4       0.0 →     13.4  (anonymous) chunk-ACMJFZHP.js:870
-      12.2       0.0 →     12.2  (anonymous) chunk-ACMJFZHP.js:541
-      12.2       0.0 →     12.2  exec chunk-UGNHYRIZ.js:1739
-      11.8       0.0 →     11.8  (anonymous) chunk-JV5BTQJR.js:2198
+      13.7       0.0 →     13.7  place (unmapped chunk.js)
+      13.6       0.0 →     13.6  colocate (unmapped chunk.js)
       11.2       0.0 →     11.2  set scheduledTime
-      11.2       0.0 →     11.2  aroundCreate chunk-UGNHYRIZ.js:4016
-      11.0       0.0 →     11.0  #bodyKeys chunk-UGNHYRIZ.js:6402
-      10.4       0.0 →     10.4  feedHead chunk-EKMDDBMM.js:5206
-       9.2       0.0 →      9.2  (anonymous) chunk-ACMJFZHP.js:586
-       9.1       0.0 →      9.1  getEnvVar chunk-BWFEWUFW.js:772
-       8.9       0.0 →      8.9  create chunk-UGNHYRIZ.js:1997
+      11.2       0.0 →     11.2  aroundCreate (unmapped chunk.js)
+      11.0       0.0 →     11.0  #bodyKeys (unmapped chunk.js)
+       9.8       8.7 →     18.6  __name (unmapped chunk.js)
+       8.4       0.0 →      8.4  Request
+       7.4       0.0 →      7.4  inRequest (unmapped chunk.js)
+       7.2       3.4 →     10.6  sign
+       6.8       0.0 →      6.8  bind (unmapped chunk.js)
+       6.5       1.3 →      7.9  set compatibilityFlags
+       5.8       0.0 →      5.8  route (unmapped chunk.js)
+       4.8       0.9 →      5.7  getStore
+       4.8       0.0 →      4.8  randomAlnum (unmapped chunk.js)
+       4.5       0.0 →      4.5  classify (unmapped chunk.js)
+       3.4       0.0 →      3.4  countSingletonCall (unmapped chunk.js)
+       3.3      14.1 →     17.4  setCookieCache (unmapped chunk.js)
+       3.2      11.4 →     14.6  Headers
+       3.1       7.9 →     11.0  json
+       3.0       1.7 →      4.7  get (unmapped chunk.js)
+       3.0       9.5 →     12.6  clone
+       2.9       1.3 →      4.2  dispatchAuthEndpoint (unmapped chunk.js)
 
 ### lk: N = 8 − N = 1, µs per op
 inclusive (top 45 by delta):
-      12.8       0.0 →     12.8  proto.<computed> chunk-UGNHYRIZ.js:6165
-      12.7       0.0 →     12.7  lookupSession chunk-UGNHYRIZ.js:7529
-      12.7       0.0 →     12.7  (anonymous) chunk-UGNHYRIZ.js:6104
-      12.2       0.0 →     12.2  (anonymous) chunk-UGNHYRIZ.js:7537
-      12.1       0.0 →     12.1  inRequest chunk-UGNHYRIZ.js:5508
-      12.1       0.0 →     12.1  #routed chunk-UGNHYRIZ.js:6471
-      11.3       0.0 →     11.3  (anonymous) chunk-UGNHYRIZ.js:5511
-      10.6       0.0 →     10.6  (anonymous) chunk-UGNHYRIZ.js:7538
-      10.4       0.0 →     10.4  #lookupSession chunk-UGNHYRIZ.js:7546
+      12.1       0.0 →     12.1  inRequest (unmapped chunk.js)
+       4.3       7.8 →     12.1  #routed (unmapped chunk.js)
        4.0       8.6 →     12.6  run
-       3.7       9.2 →     12.9  lookupSession index.js:2350
+       3.9       8.8 →     12.7  (anonymous) (unmapped chunk.js)
+       3.8       9.0 →     12.8  proto.<computed> (unmapped chunk.js)
+       3.7       9.0 →     12.7  lookupSession (unmapped chunk.js)
+       3.7       9.2 →     12.9  lookupSession (unmapped index.js)
+       2.8       7.6 →     10.4  #lookupSession (unmapped chunk.js)
        0.8       0.8 →      1.6  toArray
        0.7       3.6 →      4.3  exec
        0.7       1.0 →      1.7  (anonymous)
-       0.4       0.0 →      0.4  (anonymous) chunk-5LFLYRCJ.js:51
-       0.2       0.0 →      0.2  (anonymous) chunk-UGNHYRIZ.js:6082
-       0.2       0.0 →      0.2  (anonymous) chunk-UGNHYRIZ.js:4832
-       0.1       0.0 →      0.1  (anonymous) chunk-UGNHYRIZ.js:6016
-       0.1       0.0 →      0.1  (anonymous) chunk-UGNHYRIZ.js:7436
-       0.1       0.0 →      0.1  queryShard chunk-KIISZQUT.js:386
-       0.1       0.0 →      0.1  bucketOfTag chunk-KIISZQUT.js:24
-       0.1       0.0 →      0.1  (anonymous) chunk-KIISZQUT.js:30
-       0.1       0.0 →      0.1  note chunk-EN3NKLQ4.js:152
-       0.0       0.0 →      0.0  #roll chunk-EN3NKLQ4.js:145
-       0.0       0.0 →      0.0  names chunk-UGNHYRIZ.js:7429
+       0.1       0.0 →      0.1  queryShard (unmapped chunk.js)
+       0.1       0.0 →      0.1  bucketOfTag (unmapped chunk.js)
+       0.1       0.0 →      0.1  note (unmapped chunk.js)
+       0.0       0.0 →      0.0  #roll (unmapped chunk.js)
+       0.0       0.0 →      0.0  names (unmapped chunk.js)
        0.0       2.5 →      2.5  (program)
-      -0.0       0.0 →      0.0  names chunk-LAEP5V5I.js:7429
-      -0.0       0.0 →      0.0  #misrouted chunk-LAEP5V5I.js:6940
-      -0.0       0.0 →      0.0  (anonymous) chunk-6OIAB7VK.js:621
-      -0.0       0.0 →      0.0  installFetchTimeout chunk-6OIAB7VK.js:632
-      -0.0       0.0 →      0.0  get inner index.js:2325
-      -0.0       0.0 →      0.0  (anonymous) chunk-LAEP5V5I.js:6082
-      -0.1       0.1 →      0.0  (anonymous) chunk-LAEP5V5I.js:7436
+      -0.0       0.0 →      0.0  #misrouted (unmapped chunk.js)
+      -0.0       0.0 →      0.0  installFetchTimeout (unmapped chunk.js)
+      -0.0       0.0 →      0.0  get inner (unmapped index.js)
       -0.1      18.3 →     18.1  (root)
-      -0.2       0.2 →      0.0  (anonymous) chunk-LAEP5V5I.js:6016
-      -0.3       0.3 →      0.0  (anonymous) chunk-EAOVPEFV.js:51
       -4.6       5.6 →      1.0  (garbage collector)
-      -7.6       7.6 →      0.0  #lookupSession chunk-LAEP5V5I.js:7546
-      -7.7       7.7 →      0.0  (anonymous) chunk-LAEP5V5I.js:7538
-      -7.8       7.8 →      0.0  #routed chunk-LAEP5V5I.js:6471
-      -7.9       7.9 →      0.0  (anonymous) chunk-LAEP5V5I.js:7537
-      -8.8       8.8 →      0.0  withFetchTimeout chunk-6OIAB7VK.js:674
-      -8.8       8.8 →      0.0  (anonymous) chunk-LAEP5V5I.js:6104
-      -9.0       9.0 →      0.0  lookupSession chunk-LAEP5V5I.js:7529
-      -9.0       9.0 →      0.0  proto.<computed> chunk-LAEP5V5I.js:6165
+      -8.8       8.8 →      0.0  withFetchTimeout (unmapped chunk.js)
 self (top 30 by delta):
-       3.4       0.0 →      3.4  #lookupSession chunk-UGNHYRIZ.js:7546
+       0.9       2.5 →      3.4  #lookupSession (unmapped chunk.js)
        0.8       0.8 →      1.6  run
        0.8       0.8 →      1.6  toArray
        0.7       3.6 →      4.3  exec
        0.7       1.0 →      1.7  (anonymous)
-       0.4       0.0 →      0.4  (anonymous) chunk-5LFLYRCJ.js:51
-       0.2       0.0 →      0.2  (anonymous) chunk-UGNHYRIZ.js:7538
-       0.2       0.0 →      0.2  (anonymous) chunk-UGNHYRIZ.js:4832
-       0.1       0.0 →      0.1  (anonymous) chunk-UGNHYRIZ.js:6016
-       0.1       0.0 →      0.1  (anonymous) chunk-UGNHYRIZ.js:7436
-       0.1       0.0 →      0.1  inRequest chunk-UGNHYRIZ.js:5508
-       0.1       0.0 →      0.1  proto.<computed> chunk-UGNHYRIZ.js:6165
-       0.1       0.0 →      0.1  (anonymous) chunk-UGNHYRIZ.js:6082
-       0.1       0.0 →      0.1  (anonymous) chunk-UGNHYRIZ.js:5511
-       0.1       0.0 →      0.1  lookupSession chunk-UGNHYRIZ.js:7529
-       0.1       0.0 →      0.1  (anonymous) chunk-UGNHYRIZ.js:6104
-       0.1       0.0 →      0.1  queryShard chunk-KIISZQUT.js:386
-       0.1       0.0 →      0.1  #routed chunk-UGNHYRIZ.js:6471
-       0.1       0.0 →      0.1  (anonymous) chunk-UGNHYRIZ.js:7537
-       0.1       0.0 →      0.1  bucketOfTag chunk-KIISZQUT.js:24
-       0.0       0.0 →      0.0  #roll chunk-EN3NKLQ4.js:145
-       0.0       0.0 →      0.0  note chunk-EN3NKLQ4.js:152
-       0.0       0.0 →      0.0  names chunk-UGNHYRIZ.js:7429
+       0.5       0.9 →      1.4  (anonymous) (unmapped chunk.js)
+       0.1       0.0 →      0.1  inRequest (unmapped chunk.js)
+       0.1       0.0 →      0.1  proto.<computed> (unmapped chunk.js)
+       0.1       0.0 →      0.1  queryShard (unmapped chunk.js)
+       0.1       0.0 →      0.1  bucketOfTag (unmapped chunk.js)
+       0.0       0.0 →      0.0  #roll (unmapped chunk.js)
+       0.0       0.0 →      0.0  note (unmapped chunk.js)
+       0.0       0.0 →      0.0  names (unmapped chunk.js)
        0.0       2.5 →      2.5  (program)
-      -0.0       0.0 →      0.0  names chunk-LAEP5V5I.js:7429
-      -0.0       0.0 →      0.0  #misrouted chunk-LAEP5V5I.js:6940
-      -0.0       0.0 →      0.0  (anonymous) chunk-6OIAB7VK.js:621
-      -0.0       0.0 →      0.0  get inner index.js:2325
-      -0.0       0.0 →      0.0  (anonymous) chunk-LAEP5V5I.js:6082
-      -0.0       0.0 →      0.0  proto.<computed> chunk-LAEP5V5I.js:6165
+      -0.0       0.0 →      0.0  #misrouted (unmapped chunk.js)
+      -0.0       0.1 →      0.1  #routed (unmapped chunk.js)
+      -0.0       0.0 →      0.0  get inner (unmapped index.js)
+      -0.0       0.1 →      0.1  lookupSession (unmapped index.js)
+      -0.1       0.1 →      0.0  withFetchTimeout (unmapped chunk.js)
+      -0.2       0.3 →      0.1  lookupSession (unmapped chunk.js)
+      -4.6       5.6 →      1.0  (garbage collector)

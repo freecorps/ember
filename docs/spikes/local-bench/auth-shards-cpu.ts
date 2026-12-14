@@ -375,7 +375,12 @@ function mapsOf(dir: string): Map<string, Decoded | null> {
   if (!m) maps.set(dir, (m = new Map()));
   return m;
 }
-/** A frame's function as `name original/file.ts:line` (the source map of its build), else its generated position. */
+/**
+ * A frame's function as `name original/file.ts:line` (the source map of its build). A frame the map cannot place (no
+ * map beside the chunk, no segment on its line, a source index the map does not list) is pooled under its name and the
+ * kind of file it ran in, `name (unmapped chunk.js)`: never its generated position, which differs between the N = 1 and
+ * N = 8 builds and would make the same function a gain in one and a loss in the other.
+ */
 function keyOf(f: Frame, dir: string): string {
   // Minified names (one or two characters) say nothing: the source position names the function.
   const fn = f.functionName.length > 2 ? f.functionName : f.functionName ? "(fn)" : "(anonymous)";
@@ -385,12 +390,12 @@ function keyOf(f: Frame, dir: string): string {
   if (!m.has(base)) m.set(base, existsSync(join(dir, `${base}.map`)) ? decodeMap(join(dir, `${base}.map`)) : null);
   const d = m.get(base);
   const segs = d?.lines[f.lineNumber];
-  if (!d || !segs?.length) return `${fn} ${base}:${f.lineNumber + 1}`;
+  const unmapped = `${fn} (unmapped ${base.replace(/-[A-Z0-9]{8}\.js$/, ".js")})`;
+  if (!d || !segs?.length) return unmapped;
   let best = segs[0]!;
   for (const s of segs) if (s[0] <= f.columnNumber) best = s;
   const source = d.sources[best[1]];
-  // A source index the map does not list: the generated position, as for a frame without a map.
-  return source === undefined ? `${fn} ${base}:${f.lineNumber + 1}` : `${fn} ${source}:${best[2] + 1}`;
+  return source === undefined ? unmapped : `${fn} ${source}:${best[2] + 1}`;
 }
 
 /** Per function key: self and inclusive samples (each sample counted once per distinct key on its stack). */

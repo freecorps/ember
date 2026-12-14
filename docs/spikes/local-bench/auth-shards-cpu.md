@@ -111,7 +111,9 @@ Profiles go to `packages/cli/.tmp/auth-cpu/profiles/` (not committed); summaries
 `docs/spikes/local-bench/evidence/auth-shards-cpu-<LABEL>.json`. Evidence of this write-up:
 
 - `evidence/auth-shards-cpu-min-analysis.txt`: the output of `analyze` then `owned` on the main run's saved summary and
-  profiles. **Every local number in the tables below comes from this file.**
+  profiles. **Every local number in the tables below comes from this file.** Every frame in it is source-mapped:
+  `stacks` finds no stack with an unmapped frame for any op at either N, so its N = 8 − N = 1 rows compare the same
+  source positions.
 - `evidence/auth-shards-cpu-min.{json,txt}`: the main run's summary (per round: operations, busy samples, tick, workerd
   CPU) and its log. The log's per-pass progress lines and its first table were printed before two fixes in the script.
   The progress lines counted the current op's rounds twice in the tick median, which changed one pass's tick from 77 to
@@ -133,8 +135,11 @@ the mean of the two middle values). Source: `evidence/auth-shards-cpu-min-analys
 | su | 1195 (1147–1376) | 1508 (1494–1743) | **1.26** | +313 | 38460 → 39040 | 2.36 / 2.29 |
 | lk | 14 (8–18) | 16 (14–23) | (1.19, below drift) | (+3) | 215 → 238 | 1.36 / 1.36 |
 
-The unminified `keepNames` build gives the same ratios (1.10, 1.13, 1.25, 1.29; `-unminified-analysis.txt`); its N = 8 profiles carry ~20 µs of
-esbuild's `__name` calls that the production build does not have, which is why the main run is minified.
+The unminified `keepNames` build gives the same ratios (1.10, 1.13, 1.25, 1.29; `-unminified-analysis.txt`). Its N = 8
+profiles carry 22–24 µs per op under `set scheduledTime`, which its N = 1 profiles and both minified builds do not have.
+That is why the main run is minified. This run's source maps did not survive (later runs reused its build
+directories), so its per-function sections are pooled by function name, not source-attributed. The write-up uses only
+its ratios.
 
 R8's mix per second (464 gs, 116 r, 46.4 si, 4.8 su, 464 lk + se on the lk path) weighs this into **486 → 540 µs of Auth
 DO CPU per mix operation, 1.11×**. Share of the mix's delta: gs 54%, r 21%, si 21%, su 3%, lk 2% (lk's within drift).
