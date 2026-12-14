@@ -18,6 +18,12 @@
 //              stays under its own hard stop (1.0M rows written, every namespace, Cloudflare's counters).
 //   resume     REMOTE: continue --n's run from its state file (steps already measured are kept).
 //   analytics  REMOTE: read Cloudflare's per-object counters for --n's windows (also after teardown).
+//   placements OFFLINE: --n's keyed placements into its evidence from the kept place-key file, then the file is
+//              deleted (`finish` does it at the end of every run; this is for a run whose placements failed).
+//   decouple   LOCAL. The load generator's decoupling test (D-107): N = 8 on Miniflare, one shard made slow by the
+//              probe build's knob, a step with the partitioned agents and one with run 1's shard-agnostic agents;
+//              the partitioned step must leave the other 7 shards serving everything they are offered. Writes
+//              evidence/auth-r8-dry-decouple.json.
 //   destroy    REMOTE: teardown of --n's resources, verified by listing the account.
 //   teardown-test  LOCAL. The teardown's own test: one child `dry --n 1 --inject <fault>` per fault (a failure
 //              mid-seed, the hard stop, a failed analytics read, SIGTERM mid-seed, a failure whose teardown leaves one
@@ -49,10 +55,11 @@ import { WORKER_BUILD_OPTIONS } from "../../../../packages/cli/src/worker-bundle
 import { miniflareOptions } from "../../../../packages/cli/src/local.ts";
 import { defaultHasher } from "../../../../packages/auth/src/password.ts";
 import { authConfigEmber, configureBuild, deployExtras, MECHANISM, placeKeyAfterDeploy } from "../auth-r8/adapter.ts";
-import { credsOf, dirOf, layoutOf, sha256, type Layout, type UserClass } from "../auth-r8/derive.ts";
-import { shardOf } from "../../../../packages/auth/src/routing.ts";
+import { credsOf, dirOf, emailOf, homeOf, ipOf, layoutOf, sha256, type Layout, type UserClass } from "../auth-r8/derive.ts";
+import { BURN_JS_STEPS, BURN_SQL_ROWS } from "../auth-r8/calibration.ts";
+import { place, shardOf } from "../../../../packages/auth/src/routing.ts";
 import { spawn } from "node:child_process";
-import { mergeHist, pair, pctOf } from "../auth-r8/stats.ts";
+import { mergeHist, overMedian, pair, pctOf } from "../auth-r8/stats.ts";
 
 const REPO = resolve(import.meta.dir, "../../../..");
 const SHIM = join(import.meta.dir, "../auth-r8/shim.ts");
@@ -69,9 +76,9 @@ const flag = (name: string) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 ? argv[i + 1] : undefined;
 };
-const LOCAL = phase === "dry" || phase === "seedrows" || phase === "teardown-test";
-if (!["dry", "seedrows", "teardown-test", "build", "run", "resume", "analytics", "destroy"].includes(phase)) {
-  console.error("usage: auth-r8.ts dry [--n 1|8] | seedrows | teardown-test | build | run | resume | analytics | destroy  [--n 1|8]");
+const LOCAL = phase === "dry" || phase === "seedrows" || phase === "teardown-test" || phase === "decouple";
+if (!["dry", "seedrows", "teardown-test", "decouple", "build", "run", "resume", "analytics", "placements", "destroy"].includes(phase)) {
+  console.error("usage: auth-r8.ts dry [--n 1|8] | seedrows | teardown-test | decouple | build | run | resume | analytics | placements | destroy  [--n 1|8]");
   process.exit(64);
 }
 /** The teardown test's faults (`teardown-test` passes one to each child `dry`). Never accepted remotely. */
@@ -113,6 +120,9 @@ interface Plan {
   marginRows: number;
   hardUsd: number;
   idleMs: number;
+  /** The calibration (D-107): per shard, `calCalls` calls of `calUnits` units each (shim.ts `benchBurn`). */
+  calUnits: number;
+  calCalls: number;
 }
 const REMOTE: Plan = {
   users: 40_000,
@@ -130,6 +140,8 @@ const REMOTE: Plan = {
   marginRows: 30_000,
   hardUsd: 3,
   idleMs: 60_000,
+  calUnits: 100,
+  calCalls: 20,
 };
 const DRY: Plan = {
   users: 500,
@@ -147,6 +159,8 @@ const DRY: Plan = {
   marginRows: 2_000,
   hardUsd: 1,
   idleMs: 2_000,
+  calUnits: 20,
+  calCalls: 5,
 };
 const PLAN = LOCAL ? DRY : REMOTE;
 /**
@@ -159,6 +173,10 @@ const ROWS_PER_OP: Record<number, Record<string, number>> = {
   8: { gs: 0, r: 0, si: 13, su: 26, lk: 0, se: 0, gsW: 0, rW: 0, timing: 4 },
 };
 const AGENT_ROWS = 8; // per agent task: the task, its alarm, its result and the deletes
+/** Rows per seeded user, measured locally through the seed route (evidence/auth-r8-seedrows.json; D-103). */
+const SEED_ROWS: Record<number, number> = { 1: 12, 8: 16 };
+/** Rows per `elsewhere` user (27.4 measured, the remote directory reservation), rounded up. */
+const ELSEWHERE_ROWS = 28;
 const PER_AGENT: Record<string, number> = { getSession: 12, refresh: 12, getSessionW: 12, refreshW: 12, lookup: 15, sensitive: 15, signIn: 4, signUp: 3 };
 const KIND: Record<string, string> = { gs: "getSession", r: "refresh", si: "signIn", su: "signUp", lk: "lookup", se: "sensitive", gsW: "getSessionW", rW: "refreshW" };
 const SE_SHARDS = 16;
@@ -179,14 +197,14 @@ const nameOf = (n: number) => ({
   state: join(TMP, `ember-bench-auth-r8n${n}-state.json`),
   placeKeyOut: join(TMP, `ember-bench-auth-r8n${n}-place-key`),
   // An injected run writes outside the evidence (the teardown test aggregates it): never the dry run's files.
-  ev: INJECT ? join(TMP, `auth-r8-inject-${INJECT}-n${n}.json`) : join(EVIDENCE, `auth-r8${LOCAL ? "-dry" : ""}-n${n}.json`),
+  ev: INJECT ? join(TMP, `auth-r8-inject-${INJECT}-n${n}.json`) : phase === "decouple" ? join(EVIDENCE, "auth-r8-dry-decouple.json") : join(EVIDENCE, `auth-r8${LOCAL ? "-dry" : ""}-n${n}.json`),
 });
 const assertBench = (name: string) => {
   if (!/^ember-bench-[a-z0-9-]+$/.test(name)) throw new Error(`refusing a resource not named ember-bench-*: ${name}`);
 };
 const LOG_FILE = INJECT
   ? join(TMP, `auth-r8-inject-${INJECT}-log.txt`)
-  : join(EVIDENCE, phase === "seedrows" ? "auth-r8-seedrows-log.txt" : phase === "teardown-test" ? "auth-r8-dry-teardown-log.txt" : LOCAL ? "auth-r8-dry-log.txt" : `auth-r8-n${N}-log.txt`);
+  : join(EVIDENCE, phase === "seedrows" ? "auth-r8-seedrows-log.txt" : phase === "teardown-test" ? "auth-r8-dry-teardown-log.txt" : phase === "decouple" ? "auth-r8-dry-decouple-log.txt" : LOCAL ? "auth-r8-dry-log.txt" : `auth-r8-n${N}-log.txt`);
 
 const secretsFile = process.env.R8_SECRETS;
 const secrets: Record<string, string> = !LOCAL && secretsFile && existsSync(secretsFile) ? JSON.parse(readFileSync(secretsFile, "utf8")) : {};
@@ -214,7 +232,7 @@ const redact = (s: string) => {
     .replace(/\b(?:198\.1[89]|10)\.\d+\.\d+\.\d+\b/g, "<ip>")
     .replace(/\/Users\/[^\s"']+/g, "<path>");
 };
-const logLines: string[] = existsSync(LOG_FILE) && phase !== "dry" && phase !== "seedrows" ? readFileSync(LOG_FILE, "utf8").split("\n").filter(Boolean) : [];
+const logLines: string[] = existsSync(LOG_FILE) && phase !== "dry" && phase !== "seedrows" && phase !== "decouple" ? readFileSync(LOG_FILE, "utf8").split("\n").filter(Boolean) : [];
 const say = (...xs: unknown[]) => {
   const line = redact(`[${new Date().toISOString()}] ` + xs.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "));
   logLines.push(line);
@@ -384,30 +402,91 @@ class Run {
     return Math.ceil((t - sec * 1000) / 60_000) * 60_000 + sec * 1000;
   }
 
-  /** One step: every op's agents armed for `startAt`, collected once done; probe deltas around it when local. */
-  async runStep(label: string, ops: Record<string, Record<string, unknown> & { rate: number; kind: string }>, startAt: number, durationMs: number, ramp?: number) {
+  /**
+   * Each shard's part of an op's ticks (D-107): the share a uniform draw over the op's targets gives it, so the
+   * partitioned agents offer each shard what run 1's shard-agnostic agents offered it on average. Seeded users
+   * (`gs`, `r`, `si`, `lk`): the seed's users per home; `creds` (`se`): the sessions' homes; `ids` (`gsW`, `rW`): the
+   * primed sessions' homes; sign-ups: 1/N each (a new email's directory shard is uniform under the keyed hash).
+   */
+  async sharesOf(t: Record<string, unknown> & { kind: string }): Promise<Array<{ shard: number; share: number; creds?: unknown[] | undefined; ids?: number[] | undefined }>> {
+    const all = { creds: Array.isArray(t.creds) ? (t.creds as unknown[]) : undefined, ids: Array.isArray(t.ids) ? (t.ids as number[]) : undefined };
+    if (this.n === 1) return [{ shard: 0, share: 1, ...all }];
+    const shards = Array.from({ length: this.n }, (_, k) => k);
+    if (all.creds) {
+      const by = shards.map((k) => all.creds!.filter((c) => (c as { home: number }).home === k));
+      return shards.map((k) => ({ shard: k, share: by[k]!.length / all.creds!.length, creds: by[k]! }));
+    }
+    if (all.ids) {
+      const homes = await this.homesOf(all.ids);
+      const by = shards.map((k) => all.ids!.filter((_, x) => homes[x] === k));
+      return shards.map((k) => ({ shard: k, share: by[k]!.length / all.ids!.length, ids: by[k]! }));
+    }
+    if (t.kind === "signUp") return shards.map((k) => ({ shard: k, share: 1 / this.n }));
+    const perHome = this.ev.seedDigest?.perHome as Record<string, number> | undefined;
+    const users = Object.values(perHome ?? {}).reduce((a, b) => a + b, 0);
+    if (!perHome || !users) throw new Error(`${t.kind}: the seed digest (users per home) is needed to split the step by shard`);
+    return shards.map((k) => ({ shard: k, share: (perHome[k] ?? 0) / users }));
+  }
+  /** Home shards of seeded users `ids` (derived, as the agents derive them). */
+  async homesOf(ids: number[]): Promise<number[]> {
+    return Promise.all(ids.map(async (i) => (await homeOf(this.layout, this.run, i)).home));
+  }
+  /**
+   * The step's agents for one op. Partitioned by home shard (D-107): per shard k, ⌈rate_k / PER_AGENT⌉ agents at
+   * rate_k = rate × share_k, each with `shard: k` (its in-flight cap is that shard's alone). `coupled` builds run 1's
+   * shard-agnostic agents instead (⌈rate / PER_AGENT⌉ agents drawing every shard): the decoupling test's contrast.
+   * `name(shard, j)`: the agent's name (the Worker-path steps reuse their prime's agents, and so their grants).
+   */
+  async agentsOf(t: Record<string, unknown> & { kind: string; rate: number }, coupled: boolean, name: (shard: number | null, j: number) => string) {
+    const out: Array<{ agent: string; rate: number; extra: Record<string, unknown> }> = [];
+    if (coupled) {
+      const nAgents = Math.max(1, Math.ceil(t.rate / (PER_AGENT[t.kind] ?? 10)));
+      const part = <T,>(xs: unknown, j: number) => (Array.isArray(xs) ? (xs as T[]).filter((_, i) => i % nAgents === j) : undefined);
+      for (let j = 0; j < nAgents; j++) {
+        const creds = part<unknown>(t.creds, j);
+        const ids = part<number>(t.ids, j);
+        out.push({ agent: name(null, j), rate: t.rate / nAgents, extra: { coupled: true, ...(creds ? { creds: creds.slice(0, 1200) } : {}), ...(ids ? { ids } : {}) } });
+      }
+      return out;
+    }
+    for (const part of await this.sharesOf(t)) {
+      const rate = t.rate * part.share;
+      if (!(rate > 0)) continue;
+      const nAgents = Math.max(1, Math.ceil(rate / (PER_AGENT[t.kind] ?? 10)));
+      for (let j = 0; j < nAgents; j++) {
+        const extra: Record<string, unknown> = { shard: part.shard };
+        let r = rate / nAgents;
+        if (part.creds) extra.creds = part.creds.filter((_, i) => i % nAgents === j).slice(0, 1200);
+        if (part.ids) {
+          // The agent's sessions, and a rate in proportion to them: every primed session is asked as often.
+          const ids = part.ids.filter((_, i) => i % nAgents === j);
+          extra.ids = ids;
+          r = (t.rate * ids.length) / (t.ids as number[]).length;
+        }
+        out.push({ agent: name(part.shard, j), rate: r, extra });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * One step: every op's agents armed for `startAt`, collected once done; probe deltas around it when local.
+   * `coupled`: run 1's shard-agnostic agents (the decoupling test's contrast only).
+   */
+  async runStep(label: string, ops: Record<string, Record<string, unknown> & { rate: number; kind: string }>, startAt: number, durationMs: number, ramp?: number, o: { coupled?: boolean } = {}) {
     const tasks: any[] = [];
     const byOp: Record<string, string[]> = {};
     let ipSlot = 0;
     for (const [op, t] of Object.entries(ops)) {
       if (!(t.rate > 0)) continue;
-      const nAgents = Math.max(1, Math.ceil(t.rate / (PER_AGENT[t.kind] ?? 10)));
-      const creds = Array.isArray(t.creds) ? (t.creds as unknown[]) : null;
-      for (let j = 0; j < nAgents; j++) {
-        const agent = `${label}-${op}-${j}-${this.nonce}`;
-        (byOp[op] ??= []).push(agent);
-        const extra: Record<string, unknown> = {};
+      const primeLabel = typeof t.primeLabel === "string" ? t.primeLabel : null;
+      const agents = await this.agentsOf(t, !!o.coupled, (shard, j) => (primeLabel ? `${primeLabel}-k${shard}-${j}` : `${label}-${op}-${shard === null ? "c" : `k${shard}`}-${j}-${this.nonce}`));
+      for (const [j, a] of agents.entries()) {
+        (byOp[op] ??= []).push(a.agent);
+        const extra: Record<string, unknown> = { ...a.extra };
         if (typeof t.prefix === "string") extra.prefix = `${t.prefix}-${this.nonce}-${j}`;
-        if (creds) extra.creds = creds.filter((_, i) => i % nAgents === j).slice(0, 1200);
-        if (typeof t.lo === "number" && typeof t.hi === "number") {
-          // The Worker-path steps: agent j owns the j-th slice of the primed sessions (`prime` used the same names).
-          const span = Math.floor(((t.hi as number) - (t.lo as number)) / nAgents);
-          extra.lo = (t.lo as number) + j * span;
-          extra.hi = extra.lo as number + span;
-          extra.agentPrimed = `${t.primeLabel}-${j}`;
-        }
-        tasks.push({ ...this.base(), ...t, ...extra, rate: t.rate / nAgents, agent: (extra.agentPrimed as string) ?? agent, step: label, startAt, durationMs, seed: randomBytes(4).readUInt32LE() || 1, ipBase: (ipSlot++ * 7919 + this.agentSeq++ * 4099) % 131072 });
-        if (extra.agentPrimed) byOp[op]![byOp[op]!.length - 1] = extra.agentPrimed as string;
+        const { ids: _ids, creds: _creds, primeLabel: _p, ...rest } = t;
+        tasks.push({ ...this.base(), ...rest, ...extra, rate: a.rate, agent: a.agent, step: label, startAt, durationMs, seed: randomBytes(4).readUInt32LE() || 1, ipBase: (ipSlot++ * 7919 + this.agentSeq++ * 4099) % 131072 });
       }
     }
     const before = await this.probe();
@@ -433,7 +512,8 @@ class Run {
       if (failedAgents.length) throw new Error(`${label} ${op}: ${failedAgents.length} agent(s) failed: ${String(failedAgents[0].failedAgent).slice(0, 300)}`);
       out[op] = summarize(`${label}:${op}`, op, ops[op]!.rate, startAt, rs);
       const s = out[op];
-      say(`${label} ${op}: ${s.ok} ok / ${s.failed} failed / ${s.skipped} skipped / ${s.late} late / ${s.lagged} lagged of ${s.offered} at ${s.rate}/s, p50 ${s.p50} p99 ${s.p99} ms, by shard ${JSON.stringify(s.okByShard)}${s.grants ? `, ${s.grants} grants` : ""}`, Object.keys(s.errors).length ? s.errors : "");
+      const skips = Object.entries(s.skippedByShard as Record<string, number>).filter(([, c]) => c > 0);
+      say(`${label} ${op}: ${s.ok} ok / ${s.failed} failed / ${s.skipped} skipped / ${s.late} late / ${s.lagged} lagged of ${s.offered} at ${s.rate}/s, p50 ${s.p50} p99 ${s.p99} ms, by shard ${JSON.stringify(s.okByShard)}${skips.length ? `, skipped by shard ${JSON.stringify(Object.fromEntries(skips))}` : ""}${s.grants ? `, ${s.grants} grants` : ""}`, Object.keys(s.errors).length ? s.errors : "");
       if (s.lagRate > 0.01) throw new Error(`${label} ${op}: ${s.lagged} of ${s.offered} ticks sent over 50 ms late by the agents themselves: the step measured the load generator`);
     }
     // The probe (local): rows and RPCs of every Auth shard during the step, once the queues between shards drained.
@@ -492,6 +572,9 @@ class Run {
       if (!r.ok) throw new Error(`seed ${cls} at ${i}: ${r.error}`);
       imported += r.imported?.user ?? 0;
       skippedRows += r.skipped ?? 0;
+      // The rows this batch wrote, as the run knows them (item 7 of D-107's slice): Cloudflare's counters lag minutes,
+      // so during the seed they read ≈ 0 and only this floor keeps the hard stop on rows actually written.
+      this.knownRows += (r.imported?.user ?? 0) * this.seedRowsPer(cls);
       for (const [k, c] of Object.entries(r.perShard as Record<string, number>)) perShard[k] = (perShard[k] ?? 0) + c;
       batchMs.push(r.maxShardMs);
       this.save({ [key]: i + count } as Partial<State>);
@@ -503,7 +586,9 @@ class Run {
         await sleep(120_000); // the handler tears down and exits
       }
       // Every 10k users remotely: the counters must not run ahead of what the rows per user predicts.
-      if (!LOCAL && cls === "here" && ((i + count) % 10_000 === 0 || i + count === target)) await this.budget(`seeding at ${i + count}`, (target - i - count) * this.rowsPerUser() + this.trafficAhead());
+      // Locally the same check runs on the known rows (`localBudget`), so the dry run records the seed's floor
+      // (`seedrows` imports more than the dry plan's scaled stop allows, and is no run: it skips the check).
+      if (cls === "here" && phase !== "seedrows" && ((i + count) % 10_000 === 0 || i + count === target)) await this.check(`seeding at ${i + count}`, (target - i - count) * this.rowsPerUser() + this.trafficAhead());
     }
     // A resumed seed may re-send the batch that committed before the crash: the import skips its rows (3 per user).
     if (imported + skippedRows / 3 !== target - from) throw new Error(`seed ${cls}: ${imported} imported and ${skippedRows} rows skipped for ${target - from} users`);
@@ -513,18 +598,27 @@ class Run {
       const d = probeDelta(before, (await this.probe())!);
       out.rowsWritten = d.rowsWritten;
       out.rowsPerUser = +(d.rowsWritten / (target - from)).toFixed(3);
+      // Locally the probe counts the seed's rows exactly: they replace the estimate in the floor.
+      if (!d.void) this.knownRows += d.rowsWritten - imported * this.seedRowsPer(cls);
       out.rowsPerShard = d.perShard.map((s) => s.rowsWritten);
       out.requests = d.requests;
     }
     (this.ev.seeding ??= []).push(out);
     say(`seeded ${cls} ${from} → ${target}:`, out);
-    this.knownRows += (target - from) * this.rowsPerUser();
     this.flush();
     return { from, started, ended: Date.now() };
   }
-  /** Rows per seeded user: the dry run's probe at this N (auth-shards-r8-dry.md), corrected by the run's own counters. */
+  /**
+   * Rows per seeded user for the projections: the measured value (`SEED_ROWS`, evidence/auth-r8-seedrows.json), or the
+   * run's own settled counters when they read more. Never less: run 1's N = 8 reading during the run said 2.02 (one
+   * shard's seed minute had reached the counters), which would have hidden 86 % of the seed's rows from the projection.
+   */
   rowsPerUser(): number {
-    return this.ev.rowsPerSeededUser?.at(-1)?.perUser ?? (this.n === 1 ? 12 : 16);
+    return Math.max(SEED_ROWS[this.n] ?? SEED_ROWS[8]!, this.ev.rowsPerSeededUser?.at(-1)?.perUser ?? 0);
+  }
+  /** Rows one imported user of `cls` writes: `rowsPerUser`, or the measured `elsewhere` cost (27.4, rounded up). */
+  seedRowsPer(cls: UserClass): number {
+    return cls === "here" ? this.rowsPerUser() : ELSEWHERE_ROWS;
   }
 
   /** The seed's digest: SHA-256 over "i:home:dir" for every seeded user, and the count per home shard. */
@@ -688,6 +782,40 @@ class Run {
     this.flush();
   }
 
+  /**
+   * The calibration (D-107): the same fixed workload on every Auth shard, one shard after another, in otherwise idle
+   * minutes, so Cloudflare's per-object CPU for those minutes (`durableObjectsPeriodicGroups`) is CPU per unit per shard
+   * (`auth-r8-analyze.ts`). Remotely it starts at :05 of a minute at least 65 s after the last work and the run waits
+   * 65 s after it, so no other work shares a shard's periods with it. Each shard also reports its own colo (its object's
+   * `cdn-cgi/trace`; the dry run's are null: no Internet request from Miniflare). The orchestrator's own colo is never
+   * asked. It only reports: a slow shard is named in the analysis, never re-drawn (D-107).
+   */
+  async calibrate(label: string) {
+    const cal = (this.ev.calibration ??= {});
+    if (cal[label]) return;
+    const startAt = LOCAL ? Date.now() : this.nextStart(5, 65_000);
+    await sleep(Math.max(0, startAt - Date.now()));
+    const t0 = Date.now();
+    const shards: Ev[] = [];
+    for (let k = 0; k < this.n; k++) {
+      const b = await this.bench("burn", { shard: k, units: PLAN.calUnits, calls: PLAN.calCalls });
+      // Wall time per unit without the first call, which pays the JIT's warm-up (locally all shards share one isolate,
+      // so the first shard measured paid it alone: 1.1–1.25× the others in the first dry run). Cloudflare's CPU counter
+      // includes it, ≈ 1 % of 2,000 units.
+      const later = (b.callMs as number[]).slice(1);
+      const wall = later.reduce((a, x) => a + x, 0);
+      shards.push({ shard: k, units: b.units, callMs: b.callMs, wallMsPerUnit: later.length ? +(wall / (later.length * PLAN.calUnits)).toFixed(4) : null, colo: b.colo ?? null });
+    }
+    const t1 = Date.now();
+    const windows = [...(this.st.windows ?? [])].filter((w) => w.label !== label);
+    windows.push({ label, op: "calibrate", start: t0, end: t1 });
+    this.save({ windows });
+    cal[label] = { startedAt: new Date(t0).toISOString(), endedAt: new Date(t1).toISOString(), unitsPerCall: PLAN.calUnits, calls: PLAN.calCalls, unit: { jsSteps: BURN_JS_STEPS, sqlRows: BURN_SQL_ROWS }, shards };
+    say(`calibration ${label}: wall ms per unit by shard ${JSON.stringify(Object.fromEntries(shards.map((x) => [x.shard, x.wallMsPerUnit])))}, colo by shard ${JSON.stringify(Object.fromEntries(shards.map((x) => [x.shard, x.colo])))}`);
+    this.flush();
+    if (!LOCAL) await sleep(Math.max(0, t1 + 65_000 - Date.now()));
+  }
+
   opTask(op: string, extra: Record<string, unknown> = {}) {
     const users = this.st.seeded ?? PLAN.users;
     const t: Record<string, unknown> & { kind: string; rate: number } = { kind: KIND[op]!, rate: PLAN.rates[op] ?? 0, users, password, admin: adminToken, fn: "bench:check", ...extra };
@@ -718,21 +846,23 @@ class Run {
       const span = PLAN.prime;
       for (const op of ["gsW", "rW"]) {
         if (steps[op]) continue;
-        const nAgents = Math.max(1, Math.ceil((PLAN.rates[op] ?? 1) / PER_AGENT[KIND[op]!]!));
         const primeLabel = `p-${op}-${this.nonce}`;
         const lo = op === "gsW" ? 0 : span;
-        const per = Math.floor(span / nAgents);
+        // The step's sessions, split by home shard and over the agents as the step will split them (`agentsOf`): the
+        // prime's agents are the step's, by name, so each keeps the grants it primed.
+        const task = this.opTask(op, { ids: Array.from({ length: span }, (_, i) => lo + i), primeLabel });
+        const agents = await this.agentsOf(task, false, (shard, j) => `${primeLabel}-k${shard}-${j}`);
         const primeAt = this.nextStart(0, 5_000);
         await sleep(Math.max(0, primeAt - Date.now()));
         const t0 = Date.now();
-        const r = await this.lg("/start", { target: this.url, hint: HINT, tasks: Array.from({ length: nAgents }, (_, j) => ({ ...this.base(), kind: "prime", agent: `${primeLabel}-${j}`, step: primeLabel, lo: lo + j * per, hi: lo + (j + 1) * per })) });
+        const r = await this.lg("/start", { target: this.url, hint: HINT, tasks: agents.map((a) => ({ ...this.base(), kind: "prime", agent: a.agent, step: primeLabel, ids: a.extra.ids })) });
         const primed = r.results.reduce((a, x) => a + (x?.primed ?? 0), 0);
-        say(`${op}: primed ${primed} of ${per * nAgents} sessions with a DO-path grant`, r.results.flatMap((x) => Object.entries(x?.errors ?? {})).slice(0, 3));
-        if (primed < per * nAgents * 0.99) throw new Error(`${op}: only ${primed} sessions primed`);
+        say(`${op}: primed ${primed} of ${span} sessions with a DO-path grant (${agents.length} agents)`, r.results.flatMap((x) => Object.entries(x?.errors ?? {})).slice(0, 3));
+        if (primed < span * 0.99) throw new Error(`${op}: only ${primed} sessions primed`);
         const windows = [...(this.st.windows ?? [])].filter((w) => w.label !== primeLabel);
         windows.push({ label: primeLabel, op: "prime", start: t0, end: Date.now() });
         this.save({ windows });
-        steps[op] = one(await this.runStep(`s-${op}`, { [op]: this.opTask(op, { lo, hi: lo + per * nAgents, primeLabel }) }, this.nextStart(), D));
+        steps[op] = one(await this.runStep(`s-${op}`, { [op]: task }, this.nextStart(), D));
         await this.afterStep(`s-${op}`);
       }
     }
@@ -842,13 +972,22 @@ class Run {
       const secs = PLAN.rampMs / 1000;
       const p50 = out.gs?.p50 ?? null;
       baseP50 ??= p50;
-      const okByShard: Record<string, number> = {};
-      for (const s of all as any[]) for (const [k, c] of Object.entries(s.okByShard as Record<string, number>)) okByShard[k] = (okByShard[k] ?? 0) + c;
-      const row = { u, offeredPerSec: +(offered / secs).toFixed(1), okPerSec: +(ok / secs).toFixed(1), served: offered ? +(ok / offered).toFixed(4) : 0, errorRate: offered ? +(failed / offered).toFixed(4) : 0, gsP50: p50, okByShard, ops: out };
+      // Per shard, over every op of the step (D-107): offered, served, skipped and failed.
+      const sumBy = (f: "okByShard" | "offeredByShard" | "skippedByShard" | "failedByShard") => {
+        const m: Record<string, number> = {};
+        for (const s of all as any[]) for (const [k, c] of Object.entries((s[f] ?? {}) as Record<string, number>)) m[k] = (m[k] ?? 0) + c;
+        return m;
+      };
+      const okByShard = sumBy("okByShard");
+      const offeredByShard = sumBy("offeredByShard");
+      const skippedByShard = sumBy("skippedByShard");
+      const failedByShard = sumBy("failedByShard");
+      const servedByShard = Object.fromEntries(Object.entries(offeredByShard).map(([k, c]) => [k, c ? +((okByShard[k] ?? 0) / c).toFixed(4) : null]));
+      const row = { u, offeredPerSec: +(offered / secs).toFixed(1), okPerSec: +(ok / secs).toFixed(1), served: offered ? +(ok / offered).toFixed(4) : 0, errorRate: offered ? +(failed / offered).toFixed(4) : 0, gsP50: p50, okByShard, offeredByShard, skippedByShard, failedByShard, servedByShard, ops: out };
       const stop = row.errorRate > 0.01 ? "errors > 1 %" : row.served < SERVED_MIN ? "served < 95 % of the offered load" : baseP50 && p50 && p50 > 5 * baseP50 ? "gs p50 > 5 × the first step's" : null;
       pt.rows.push(row);
       if (stop) pt.stopped = `u=${u}: ${stop}`;
-      say(`ramp u=${u}: offered ${row.offeredPerSec}/s, ok ${row.okPerSec}/s (${(row.served * 100).toFixed(1)} %), gs p50 ${p50} ms, by shard ${JSON.stringify(okByShard)}`);
+      say(`ramp u=${u}: offered ${row.offeredPerSec}/s, ok ${row.okPerSec}/s (${(row.served * 100).toFixed(1)} %), gs p50 ${p50} ms, by shard ${JSON.stringify(okByShard)}, served by shard ${JSON.stringify(servedByShard)}`);
       this.flush();
       if (stop) {
         say(`ramp stopped at u=${u} (${stop})`);
@@ -905,8 +1044,9 @@ class Run {
     const s = await spend(this);
     const rows = Math.max(s.rowsWritten, Math.round(this.knownRows));
     const usd = s.usd + Math.max(0, rows - s.rowsWritten) / 1e6;
-    (this.ev.budget ??= []).push({ at, when: new Date().toISOString(), ...s, knownRows: Math.round(this.knownRows), aheadRows: Math.round(ahead) });
-    say(`budget at ${at}: ${s.rowsWritten} rows written (counters), ${rows} counted, ≈ $${usd.toFixed(2)}; ahead ≈ ${Math.round(ahead)} rows`);
+    // The hard stop takes max(counters, known): `basis` says which one it was.
+    (this.ev.budget ??= []).push({ at, when: new Date().toISOString(), ...s, knownRows: Math.round(this.knownRows), rows, basis: rows > s.rowsWritten ? "known" : "counters", aheadRows: Math.round(ahead) });
+    say(`budget at ${at}: ${s.rowsWritten} rows written (counters), ${Math.round(this.knownRows)} known, ${rows} counted (${rows > s.rowsWritten ? "known" : "counters"}), ≈ $${usd.toFixed(2)}; ahead ≈ ${Math.round(ahead)} rows`);
     this.flush();
     if (rows + ahead > PLAN.hardRows - PLAN.marginRows || usd + ahead / 1e6 > PLAN.hardUsd) throw new BudgetStop(`budget at ${at}: ${rows} rows + ${Math.round(ahead)} ahead > ${PLAN.hardRows - PLAN.marginRows} (hard stop ${PLAN.hardRows} less ${PLAN.marginRows}), ≈ $${usd.toFixed(2)}`);
   }
@@ -929,6 +1069,7 @@ class Run {
       await this.smoke();
       if (this.n === 1) await this.alarmProbe();
     }
+    await this.calibrate("cal-smoke");
     await this.check("before seeding", PLAN.users * this.rowsPerUser() + this.trafficAhead());
     const seeded = await this.seed(PLAN.users);
     if (seeded && !LOCAL) {
@@ -959,6 +1100,7 @@ class Run {
     this.ev.rampPlan = rp;
     if (this.n > 1 && !rp.us.length) throw new Error("N > 1's ramp needs N = 1's evidence with a saturated ramp (run N = 1 first)");
     await this.ramp(rp.us, rp.mandatory);
+    await this.calibrate("cal-ramp");
     this.save({ session: { ...this.st.session!, end: Date.now() } });
     this.ev.finishedAt = new Date().toISOString();
     this.flush();
@@ -1057,6 +1199,17 @@ function summarize(label: string, op: string, rate: number, startAt: number, don
   }
   const hist = mergeHist(done.map((x) => x.hist));
   const end = Math.max(startAt + 1, ...done.map((x) => x.endedAt ?? 0));
+  // Per shard (D-107): every tick under the shard it targeted, the latency of its completions.
+  type Counts = { offered: number; ok: number; failed: number; skipped: number; late: number; hist: Record<string, number> };
+  const shardsIn: Record<string, Counts[]> = {};
+  for (const x of done) for (const [k, c] of Object.entries((x.byShard ?? {}) as Record<string, Counts>)) (shardsIn[k] ??= []).push(c);
+  const byShard: Record<string, { offered: number; ok: number; failed: number; skipped: number; late: number; served: number | null; p50: number | null; p95: number | null; p99: number | null }> = {};
+  for (const [k, cs] of Object.entries(shardsIn)) {
+    const t = (f: keyof Omit<Counts, "hist">) => cs.reduce((a, c) => a + (c[f] ?? 0), 0);
+    const h = mergeHist(cs.map((c) => c.hist));
+    byShard[k] = { offered: t("offered"), ok: t("ok"), failed: t("failed"), skipped: t("skipped"), late: t("late"), served: t("offered") ? +(t("ok") / t("offered")).toFixed(4) : null, p50: pctOf(h, 50), p95: pctOf(h, 95), p99: pctOf(h, 99) };
+  }
+  const flat = (f: "offered" | "skipped" | "failed" | "late") => Object.fromEntries(Object.entries(byShard).map(([k, c]) => [k, c[f]]));
   return {
     label,
     op,
@@ -1082,6 +1235,14 @@ function summarize(label: string, op: string, rate: number, startAt: number, don
     errors,
     okByMinute,
     okByShard,
+    offeredByShard: flat("offered"),
+    skippedByShard: flat("skipped"),
+    failedByShard: flat("failed"),
+    lateByShard: flat("late"),
+    byShard,
+    partitioned: done.every((x) => x.shard !== undefined),
+    // Sign-in and sign-up agents' client addresses (`ipOf(base, 0 … used − 1)`): the limiter's placements (`placements`).
+    ...(done.some((x) => x.ipUsed) ? { ipRanges: done.filter((x) => x.ipUsed).map((x) => [x.ipBase, x.ipUsed]) } : {}),
     agentColos: [...new Set(done.map((x) => x.colo))].sort(),
     startedAt: new Date(startAt).toISOString(),
     endedAt: new Date(end).toISOString(),
@@ -1222,12 +1383,17 @@ async function periodicEvents(fromMs: number, toMs: number, ns: string[]) {
     .map((g) => ({ t: g.dimensions.datetime as string, ns: g.dimensions.namespaceId as string, objectId: g.dimensions.objectId as string, cpuMs: g.sum.cpuTime / 1000, activeMs: g.sum.activeTime / 1000, rowsWritten: g.sum.rowsWritten as number, rowsRead: g.sum.rowsRead as number }))
     .sort((x, y) => x.t.localeCompare(y.t));
 }
+/**
+ * Durable Object invocations per minute, colo, `status` and `type` (D-107: run 1's `errors` were `clientDisconnected` on
+ * `jsrpc`, which only these two dimensions tell apart; auth-shards-r8-results.md). A minute's rows sum to what the
+ * per-minute, per-colo rows of run 1 held, so the analysis's per-minute sums read both.
+ */
 async function invocations(fromMs: number, toMs: number, ns: string[]) {
   const a = await gql(
-    `query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsInvocationsAdaptiveGroups(limit:10000,filter:{namespaceId_in:$n,datetime_geq:$s,datetime_leq:$e}){sum{requests errors} dimensions{namespaceId datetimeMinute coloCode}}}}}`,
+    `query($a:String!,$s:Time!,$e:Time!,$n:[String!]){viewer{accounts(filter:{accountTag:$a}){durableObjectsInvocationsAdaptiveGroups(limit:10000,filter:{namespaceId_in:$n,datetime_geq:$s,datetime_leq:$e}){sum{requests errors} dimensions{namespaceId datetimeMinute coloCode status type}}}}}`,
     { s: new Date(fromMs).toISOString(), e: new Date(toMs).toISOString(), n: ns },
   );
-  return (a.durableObjectsInvocationsAdaptiveGroups as any[]).map((x) => ({ minute: x.dimensions.datetimeMinute as string, ns: x.dimensions.namespaceId as string, colo: x.dimensions.coloCode as string, requests: x.sum.requests as number, errors: x.sum.errors as number }));
+  return (a.durableObjectsInvocationsAdaptiveGroups as any[]).map((x) => ({ minute: x.dimensions.datetimeMinute as string, ns: x.dimensions.namespaceId as string, colo: x.dimensions.coloCode as string, status: (x.dimensions.status ?? null) as string | null, type: (x.dimensions.type ?? null) as string | null, requests: x.sum.requests as number, errors: x.sum.errors as number }));
 }
 async function workerRequests(r: Run, fromMs: number, toMs: number) {
   const a = await gql(
@@ -1352,6 +1518,84 @@ async function cloudflareDestroy(r: Run): Promise<string[]> {
   return lines;
 }
 
+// ------------------------------------------------------------------ the keyed placements (D-107)
+
+/**
+ * The placements a post-mortem needs K_place for, computed before the key file is deleted (run 1's could not be
+ * recomputed: `finish` had deleted the key). Counts per shard and SHA-256 digests only; never the key, an email or
+ * an address:
+ * - `home` and `pad`: per seeded user, its home (its email's directory shard) and A18's pad target for its sign-in
+ *   (`packages/auth/src/shards/route.ts` `pad`: the shard after the answering one, keyed by `pad:` + the email);
+ * - `limiter`: per sign-in and sign-up step, the shards of the client addresses the agents used (`place("rl:" + key)`,
+ *   `shards/rate-limit.ts`, the key Better Auth 1.7's `createRateLimitKey(ip, path)` makes: `<ip>|<path>`);
+ * - `fixed`: the run's fixed keys: the smoke user (directory, pad) and address, the sample check's addresses, the
+ *   timing pairs' addresses (both vantages);
+ * - `sha256`: over every `i:home:pad` line, then every limiter line, so a holder of the key can check a recomputation.
+ * At N = 1 nothing is keyed.
+ */
+async function recordPlacements(r: Run): Promise<void> {
+  if (r.n === 1) {
+    r.ev.placements = { n: 1, keyed: false };
+    return;
+  }
+  if (!r.placeKey && existsSync(r.names.placeKeyOut)) {
+    r.placeKey = placeKeyAfterDeploy({ n: r.n, placeKeyOut: r.names.placeKeyOut, readFile: (p) => readFileSync(p, "utf8") });
+    if (r.placeKey) learnt.push(r.placeKey);
+  }
+  r.run ||= r.st.run ?? "";
+  if (!r.placeKey || !r.run) {
+    r.ev.placements = { n: r.n, skipped: !r.placeKey ? "no place key (nothing deployed)" : "no run (nothing seeded)" };
+    return;
+  }
+  const layout = await layoutOf(r.n, r.placeKey);
+  const K = layout.placeKey!;
+  const n = r.n;
+  const count = (xs: number[]) => {
+    const m: Record<number, number> = {};
+    for (const x of xs) m[x] = (m[x] ?? 0) + 1;
+    return m;
+  };
+  const dirOfEmail = async (email: string) => (await place(K, "email:" + email.toLowerCase())) % n;
+  const padOf = async (email: string, k: number) => (k + 1 + ((await place(K, `pad:${JSON.stringify({ email: email.toLowerCase() })}`)) % (n - 1))) % n;
+  const rlOf = async (ip: string, path: string) => (await place(K, `rl:${ip}|${path}`)) % n;
+  const users = r.st.seeded ?? 0;
+  const lines: string[] = [];
+  const homes: number[] = [];
+  const pads: number[] = [];
+  for (let i = 0; i < users; i++) {
+    const email = emailOf(r.run, i);
+    const home = await dirOfEmail(email);
+    const pad = await padOf(email, home);
+    homes.push(home);
+    pads.push(pad);
+    lines.push(`${i}:${home}:${pad}`);
+  }
+  // The limiter: each sign-in and sign-up step's addresses, agent by agent (`ipRanges`: base and addresses used).
+  const limiter: Record<string, Record<number, number>> = {};
+  const steps: Array<[string, Ev]> = [...Object.entries((r.ev.steps ?? {}) as Record<string, Ev>).map(([op, x]) => [`s-${op}`, x] as [string, Ev]), ...((r.ev.ramp?.rows ?? []) as Ev[]).flatMap((row) => Object.entries(row.ops ?? {}).filter(([op]) => op !== "_probe").map(([op, x]) => [`ramp-${row.u}:${op}`, x as Ev] as [string, Ev]))];
+  for (const [label, x] of steps) {
+    if (!x?.ipRanges || !(x.op === "si" || x.op === "su")) continue;
+    const path = x.op === "si" ? "/sign-in/email" : "/sign-up/email";
+    const shards: number[] = [];
+    for (const [base, used] of x.ipRanges as Array<[number, number]>) for (let k = 0; k < used; k++) shards.push(await rlOf(ipOf(base, k), path));
+    limiter[label] = count(shards);
+    lines.push(`rl:${label}:${shards.join(",")}`);
+  }
+  const smokeEmail = `bench-${r.run}-smoke@example.com`;
+  const smokeDir = await dirOfEmail(smokeEmail);
+  const sampleAddresses = ((r.ev.seedChecks ?? []) as Ev[]).reduce((a, c) => a + (c.users ?? 0), 0);
+  const timingSent = r.ev.timing?.done ? (r.ev.timing.classes?.length ?? 0) * (r.ev.timing.perClass ?? 0) : 0;
+  const fixed = {
+    smokeUser: { dir: smokeDir, pad: await padOf(smokeEmail, smokeDir) },
+    smokeAddress: { signUp: await rlOf("198.19.255.1", "/sign-up/email"), signIn: await rlOf("198.19.255.1", "/sign-in/email") },
+    sampleAddresses: count(await Promise.all(Array.from({ length: sampleAddresses }, (_, k) => rlOf(`198.19.254.${k + 1}`, "/sign-in/email")))),
+    timingAgentAddresses: count(await Promise.all(Array.from({ length: timingSent }, (_, k) => rlOf(ipOf(40_000, k), "/sign-in/email")))),
+    timingOrchestratorAddresses: count(await Promise.all(Array.from({ length: timingSent }, (_, k) => rlOf(`198.19.${100 + ((k >> 8) & 63)}.${k & 255}`, "/sign-in/email")))),
+  };
+  r.ev.placements = { n, users, home: count(homes), pad: count(pads), limiter, fixed, sha256: await sha256(lines.join("\n")), at: new Date().toISOString() };
+  say("placements recorded:", { home: r.ev.placements.home, pad: r.ev.placements.pad, limiterSteps: Object.keys(limiter).length });
+}
+
 // ------------------------------------------------------------------ the one end of every run
 
 type Inventory = { totals: Record<string, number>; emberBench: Record<string, string[]> };
@@ -1454,6 +1698,13 @@ async function finish(r: Run, account: Account, failure: unknown, o: { analytics
       say(`ANALYTICS FAILED (the teardown runs anyway): ${(e as Error).message}`);
     }
   }
+  // The keyed placements, while the key is still here (D-107): in their own try, the teardown runs anyway.
+  try {
+    await recordPlacements(r);
+  } catch (e) {
+    r.ev.placementsFailure = { reason: redact(String((e as Error).message ?? e)).slice(0, 300) };
+    say(`placements failed (the place key is kept for a later \`placements --n ${r.n}\`): ${(e as Error).message}`);
+  }
   let before: Inventory | null = null;
   let after: Inventory | null = null;
   let log: string[] = [];
@@ -1492,7 +1743,9 @@ async function finish(r: Run, account: Account, failure: unknown, o: { analytics
   } else say(`teardown verified: no ember-bench-* resource remains (${account.kind}); outcome ${outcome.kind}`);
   if (!left.length) {
     rmSync(r.names.root, { recursive: true, force: true });
-    rmSync(r.names.placeKeyOut, { force: true });
+    // The key goes only once its placements are in the evidence (else `placements --n` recomputes them later).
+    if (r.ev.placements) rmSync(r.names.placeKeyOut, { force: true });
+    else if (existsSync(r.names.placeKeyOut)) say(`the place key is kept (mode 0600, gitignored state) until \`placements --n ${r.n}\` records the placements`);
   }
   // Precedence (the plan's "Reproduce"): 3 (a leftover) > the signal's 130/143/129 > 2 (the hard stop) > 1 > 0.
   const code = left.length ? 3 : sig ? SIGNAL_EXIT[sig] : outcome.code;
@@ -1638,6 +1891,91 @@ async function dryRun() {
   }
   flushLog();
   process.exit(code);
+}
+
+/**
+ * The load generator's decoupling test (D-107), locally: N = 8, one shard made slow by the probe build's knob (its
+ * `handle` and `lookupSession` calls one at a time, `serviceMs` each: at most 1000 / serviceMs per second, far below what
+ * it is offered, so it saturates by construction), then the same `gs` + `lk` step twice: with the partitioned agents
+ * (the harness as it runs now) and with run 1's shard-agnostic agents (`coupled`, the contrast). It passes when, with
+ * the partitioned agents, the slow shard skipped ticks (it saturated: the step tested something) and every other shard
+ * served every tick it was offered (no skip, failure or late request), and when, with run 1's agents, the other shards
+ * skipped too (the coupling this test exists to catch). Both rules are counts, with a margin of orders of magnitude:
+ * the slow shard is offered ≈ 3 × what it can serve, and the others ≈ 6 requests per second each, a few ms apiece.
+ * The calibration runs before the knob and with it (its units cost `burnFactor` times as much on the slow shard): its
+ * wall time per unit is reported per shard, with the shards over 1.4 × the median named, as the analysis names them.
+ */
+const DECOUPLE = { users: 400, slowShard: 5, serviceMs: 250, burnFactor: 3, rate: 48, stepMs: 12_000 };
+async function decouple() {
+  const r = new Run(8);
+  const code = await runWithTeardown(r, { ...miniflareAccount, analytics: async () => {} }, async () => {
+    await r.startLocal();
+    r.run = randomBytes(3).toString("hex");
+    r.hash = await defaultHasher.hash(password);
+    r.ev.run = { n: 8, mode: "decouple (Miniflare)", startedAt: new Date().toISOString(), mechanism: MECHANISM, decouple: DECOUPLE };
+    await r.ready();
+    await r.seed(DECOUPLE.users);
+    r.ev.seedDigest = await r.seedDigest();
+    const slow = (serviceMs: number) => r.bench("slow", { shard: DECOUPLE.slowShard, serviceMs, burnFactor: serviceMs ? DECOUPLE.burnFactor : 1 });
+    await r.calibrate("cal-even");
+    await slow(DECOUPLE.serviceMs);
+    await r.calibrate("cal-slow");
+    const ops = { gs: { ...r.opTask("gs"), rate: DECOUPLE.rate }, lk: { ...r.opTask("lk"), rate: DECOUPLE.rate } };
+    const steps: Record<string, Ev> = {};
+    for (const mode of ["partitioned", "coupled"] as const) {
+      await slow(DECOUPLE.serviceMs);
+      steps[mode] = await r.runStep(`decouple-${mode}`, ops, r.nextStart(), DECOUPLE.stepMs, undefined, { coupled: mode === "coupled" });
+      // Off between steps: the calls still queued on the slow shard go through at once, so each step starts clean.
+      await slow(0);
+    }
+    // Per shard, over both ops: offered, ok, skipped, failed, late.
+    const perShard = (out: Ev) => {
+      const t: Record<string, { offered: number; ok: number; skipped: number; failed: number; late: number }> = {};
+      for (const [op, x] of Object.entries(out)) {
+        if (op === "_probe") continue;
+        for (const [k, c] of Object.entries((x.byShard ?? {}) as Record<string, Ev>)) {
+          const a = (t[k] ??= { offered: 0, ok: 0, skipped: 0, failed: 0, late: 0 });
+          for (const f of ["offered", "ok", "skipped", "failed", "late"] as const) a[f] += c[f] ?? 0;
+        }
+      }
+      return t;
+    };
+    const part = perShard(steps.partitioned!);
+    const coup = perShard(steps.coupled!);
+    const S = String(DECOUPLE.slowShard);
+    const others = (t: typeof part) => Object.entries(t).filter(([k]) => k !== S);
+    const rules = {
+      slowShardSaturated: (part[S]?.skipped ?? 0) > 0,
+      othersServedAllOffered: others(part).length === 7 && others(part).every(([, c]) => c.offered > 0 && c.ok === c.offered && c.skipped === 0 && c.failed === 0 && c.late === 0),
+      coupledOthersSkipped: others(coup).reduce((a, [, c]) => a + c.skipped, 0) > 0,
+    };
+    const served = (t: typeof part) => Object.fromEntries(Object.entries(t).map(([k, c]) => [k, c.offered ? +(c.ok / c.offered).toFixed(4) : null]));
+    const cal = (label: string) => overMedian(Object.fromEntries(((r.ev.calibration?.[label]?.shards ?? []) as Ev[]).map((x) => [x.shard, x.wallMsPerUnit])));
+    r.ev.decouple = {
+      slowShard: DECOUPLE.slowShard,
+      partitioned: { perShard: part, servedByShard: served(part) },
+      coupled: { perShard: coup, servedByShard: served(coup) },
+      calibration: { basis: "wall ms per unit (local)", even: cal("cal-even"), slow: cal("cal-slow") },
+      rules,
+      ok: Object.values(rules).every(Boolean),
+    };
+    say("decoupling test:", { rules, partitioned: served(part), coupled: served(coup), calibration: r.ev.decouple.calibration });
+    r.flush();
+    if (!r.ev.decouple.ok) throw new Error(`decoupling test failed: ${JSON.stringify(rules)}`);
+  });
+  flushLog();
+  process.exit(code);
+}
+
+/** `placements --n`: the keyed placements from the kept key file (`finish` failed to record them), then the key goes. */
+async function placementsPhase() {
+  const r = new Run(N);
+  await recordPlacements(r);
+  r.flush();
+  if (r.ev.placements && !r.ev.placements.skipped) {
+    rmSync(r.names.placeKeyOut, { force: true });
+    say(`placements recorded for N = ${N}; the place key file is deleted`);
+  }
 }
 
 async function seedRows() {
@@ -1804,6 +2142,8 @@ async function remote() {
 }
 
 if (phase === "dry") await dryRun();
+else if (phase === "decouple") await decouple();
+else if (phase === "placements") await placementsPhase();
 else if (phase === "seedrows") await seedRows();
 else if (phase === "teardown-test") await teardownTest();
 else await remote();

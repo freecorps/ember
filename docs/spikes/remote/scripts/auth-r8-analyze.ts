@@ -11,9 +11,20 @@
 // limiter `consume`, the directory, the pad), so the per-operation figure is the step's CPU over every shard divided
 // by the step's operations; the per-shard split (CPU-s/s, and per its own operations) is reported beside it.
 // The dry run has no CPU counter: its per-operation rows and Auth requests come from the probe (scripts/auth-r8.ts).
+//
+// Added for the re-run (D-107); every new field is additive, and run 1's evidence (which has none of their inputs)
+// still analyses, with them null:
+// - `calibration`: per shard, CPU per calibration unit (its periods overlapping the calibration window), its colo, the
+//   max over the median, and the shards over 1.4 × the median (`slowShards`); the dry run's basis is wall time;
+// - `invocationStatus`: Cloudflare's invocations per `status|type`, per fixed step and in all (run 1: "unknown");
+// - per shard in every step and ramp row: offered, served, skipped and failed (the partitioned load generator's);
+// - across N: `matchedRate` (N = 8's per-shard CPU per mix op against N = 1's ramp interpolated at the same per-shard
+//   rate), `verdict.perOpScalingBasis` (the fixed steps ran each N = 8 shard at 1/N of the rate), and
+//   `verdict.shards` (each shard at the verdict step against the knee, with its calibration factor).
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { overMedian } from "../auth-r8/stats.ts";
 
 const DRY = process.argv.includes("--dry");
 const EVIDENCE = join(import.meta.dir, "../evidence");
@@ -97,6 +108,7 @@ function analyze(n: number, ev: Ev) {
       failed: step.failed,
       skipped: step.skipped,
       okByShard: step.okByShard,
+      byShard: step.byShard ?? null,
       rate: step.rate,
       grants: step.grants ?? 0,
       renewals: step.renewals ?? 0,
@@ -126,6 +138,10 @@ function analyze(n: number, ev: Ev) {
       errorRate: row.errorRate,
       gsP50: row.gsP50,
       okByShard: row.okByShard,
+      offeredByShard: row.offeredByShard ?? null,
+      skippedByShard: row.skippedByShard ?? null,
+      failedByShard: row.failedByShard ?? null,
+      servedByShard: row.servedByShard ?? null,
       cpuSPerSByShard: perShard,
       cpuSPerSTotal: loads.length ? r3(loads.reduce((a, b) => a + b, 0)) : null,
       maxOverMean: mean ? r3(Math.max(...loads) / mean) : null,
@@ -171,7 +187,62 @@ function analyze(n: number, ev: Ev) {
     return { rows, perUser: r3(rows / users), shards: new Set(evs.map((e) => e.shard)).size, minutes: [lo, hi] };
   })();
 
-  return { n, users: ev.seedDigest?.users ?? null, seedPerHome: ev.seedDigest?.perHome ?? null, rowsPerSeededUser: ev.rowsPerSeededUser ?? ev.seeding?.map((s: Ev) => s.rowsPerUser) ?? null, seedRowsSettled, ops, ramp, T, saturatedAt, rampPlan: ev.rampPlan ?? null, q12, timing: ev.timing ? { agent: ev.timing.agent, orchestrator: ev.timing.orchestrator, statuses: { agent: ev.timing.agentStatuses, orchestrator: ev.timing.orchestratorStatuses } } : null, alarmProbe: ev.alarmProbe ?? null, totals: ev.analytics?.totals ?? null, budgetStop: ev.budgetStop ?? null, failure: ev.failure ?? null };
+  // The calibration (D-107): each shard's CPU in its periods overlapping the calibration window, over its units. The
+  // harness leaves ≥ 65 s idle on either side, so those periods hold the calibration alone; `sharedWith` names any
+  // other window a period overlaps (then the shard's figure is an upper bound).
+  const windows = ((ev.analytics?.windows ?? []) as Ev[]).map((w) => ({ label: w.label as string, s: Date.parse(w.start), e: Date.parse(w.end) }));
+  const calibration = Object.fromEntries(
+    Object.entries((ev.calibration ?? {}) as Record<string, Ev>).map(([label, c]) => {
+      const start = Date.parse(c.startedAt);
+      const end = Date.parse(c.endedAt);
+      const shards = ((c.shards ?? []) as Ev[]).map((x) => {
+        const evs = (byShard.get(x.shard) ?? []).filter((e) => Math.min(e.until, end) - Math.max(e.at, start) > 0);
+        const cpuMs = evs.length ? evs.reduce((a, e) => a + e.cpuMs, 0) : null;
+        const sharedWith = [...new Set(evs.flatMap((e) => windows.filter((w) => w.label !== label && Math.min(e.until, w.e) - Math.max(e.at, w.s) > 0).map((w) => w.label)))];
+        return { shard: x.shard as number, colo: (x.colo ?? null) as string | null, units: x.units as number, wallMsPerUnit: (x.wallMsPerUnit ?? null) as number | null, cpuMs: r3(cpuMs), cpuMsPerUnit: cpuMs === null ? null : r3(cpuMs / x.units), periods: evs.length, sharedWith };
+      });
+      const cpu = shards.some((x) => x.cpuMsPerUnit !== null);
+      const rule = overMedian(Object.fromEntries(shards.map((x) => [x.shard, cpu ? x.cpuMsPerUnit : x.wallMsPerUnit])));
+      return [label, { basis: cpu ? "Cloudflare CPU ms per unit" : "wall ms per unit (local, no CPU counter)", unit: c.unit ?? null, shards, median: r3(rule.median), max: r3(rule.max), maxOverMedian: rule.maxOverMedian, ratio: rule.ratio, slowShards: rule.over, clean: shards.every((x) => !x.sharedWith.length) }];
+    }),
+  );
+  // Each shard's calibration factor (its value over the median), from the last calibration (after the ramp, else after
+  // the smoke), and its colo.
+  const lastCal = (calibration["cal-ramp"] ?? calibration["cal-smoke"] ?? null) as Ev | null;
+  const calFactor: Record<string, number | null> = {};
+  const colos: Record<string, string | null> = {};
+  for (const x of (lastCal?.shards ?? []) as Ev[]) {
+    const v = lastCal!.basis.startsWith("Cloudflare") ? x.cpuMsPerUnit : x.wallMsPerUnit;
+    calFactor[x.shard] = v !== null && lastCal!.median ? r3(v / lastCal!.median) : null;
+    colos[x.shard] = x.colo;
+  }
+  for (const c of Object.values(calibration) as Ev[]) for (const x of c.shards as Ev[]) colos[x.shard] ??= x.colo;
+
+  // Cloudflare's invocations by `status|type` (D-107; run 1 queried neither: "unknown|unknown"), per fixed step (its
+  // whole minutes, as `requestsPerOp`) and over every minute read.
+  const statusKey = (x: Ev) => `${x.status ?? "unknown"}|${x.type ?? "unknown"}`;
+  const byStatus = (rows: Ev[]) => {
+    const out: Record<string, { requests: number; errors: number }> = {};
+    for (const x of rows) {
+      const o = (out[statusKey(x)] ??= { requests: 0, errors: 0 });
+      o.requests += x.requests ?? 0;
+      o.errors += x.errors ?? 0;
+    }
+    return out;
+  };
+  const invocationStatus = DRY
+    ? null
+    : {
+        all: byStatus(inv as Ev[]),
+        steps: Object.fromEntries(
+          Object.entries((ev.steps ?? {}) as Record<string, Ev>).map(([op, s]) => {
+            const whole = new Set(Object.entries((s.okByMinute ?? {}) as Record<string, number>).filter(([, c]) => c >= 0.9 * s.rate * 50).map(([m]) => m));
+            return [op, byStatus((inv as Ev[]).filter((x) => whole.has(x.minute.slice(0, 16))))];
+          }),
+        ),
+      };
+
+  return { n, users: ev.seedDigest?.users ?? null, seedPerHome: ev.seedDigest?.perHome ?? null, rowsPerSeededUser: ev.rowsPerSeededUser ?? ev.seeding?.map((s: Ev) => s.rowsPerUser) ?? null, seedRowsSettled, ops, ramp, T, saturatedAt, rampPlan: ev.rampPlan ?? null, q12, timing: ev.timing ? { agent: ev.timing.agent, orchestrator: ev.timing.orchestrator, statuses: { agent: ev.timing.agentStatuses, orchestrator: ev.timing.orchestratorStatuses } } : null, alarmProbe: ev.alarmProbe ?? null, totals: ev.analytics?.totals ?? null, budgetStop: ev.budgetStop ?? null, failure: ev.failure ?? null, calibration, calFactor, colos, invocationStatus, placements: ev.placements ?? null, rampMs: ev.run?.plan?.rampMs ?? 55_000 };
 }
 
 const out: Ev = { dry: DRY, at: new Date().toISOString(), n: {} };
@@ -203,8 +274,63 @@ if (a1 && a8) {
     result: !a1.saturatedAt || passed === null ? "incomplete" : passed ? "scales" : "does not scale",
     // Per-operation scaling of the Auth CPU: 8 × t(N=1) / t(N=8) for each op (≥ 6 expected; below flags the op).
     perOpScaling: Object.fromEntries(Object.keys(a1.ops).map((op) => [op, a1.ops[op]?.doCpuMs && a8.ops[op]?.doCpuMs ? r3((8 * a1.ops[op].doCpuMs) / a8.ops[op].doCpuMs) : null])),
+    // The fixed steps run each op at one rate at both N, so each N = 8 shard served 1/8 of N = 1's per-shard rate (gs:
+    // 7.5/s per shard against 60/s): fixed per-call costs weigh more there. `matchedRate` compares at equal rates.
+    perOpScalingBasis: "at 1/N the per-shard rate",
     mixSum: MIX_SUM,
   };
+
+  // At the verdict step, per shard: what it was offered and served (the partitioned load generator's counts; run 1's
+  // agents counted completions only), its CPU-s/s against the knee, and its calibration factor. The knee is N = 1's
+  // CPU-s/s at the ramp step where it stopped keeping up (C): a CPU-s/s level, which a slow host reaches with fewer ops
+  // (run 1: shards 0 and 7, 2 × the CPU per unit, saturated at 0.75–0.76 against N = 1's 0.69). A shard is named
+  // `saturated` when it served < 95 % of its offered ticks, or ran at ≥ 90 % of the knee.
+  const stopU = Number(/^u=([\d.]+)/.exec(String(a1.saturatedAt ?? ""))?.[1] ?? NaN);
+  const knee = (a1.ramp.find((r: Ev) => r.u === stopU)?.cpuSPerSTotal ?? null) as number | null;
+  if (row) {
+    const shards = Object.keys({ ...(row.okByShard ?? {}), ...(row.cpuSPerSByShard ?? {}) }).map((k) => {
+      const cpu = (row.cpuSPerSByShard?.[k] ?? null) as number | null;
+      const offered = (row.offeredByShard?.[k] ?? null) as number | null;
+      const ok = (row.okByShard?.[k] ?? null) as number | null;
+      const served = offered ? r3((ok ?? 0) / offered) : null;
+      return { shard: Number(k), offered, ok, served, skipped: (row.skippedByShard?.[k] ?? null) as number | null, failed: (row.failedByShard?.[k] ?? null) as number | null, cpuSPerS: cpu, kneeCpuSPerS: knee, cpuOverKnee: cpu !== null && knee ? r3(cpu / knee) : null, calibrationFactor: a8.calFactor?.[k] ?? null, colo: a8.colos?.[k] ?? null };
+    });
+    out.verdict.kneeCpuSPerS = knee;
+    out.verdict.shards = shards;
+    out.verdict.saturatedShards = shards.filter((x) => (x.served !== null && x.served < SERVED_MIN) || (x.cpuOverKnee !== null && x.cpuOverKnee >= 0.9)).map((x) => x.shard);
+    out.verdict.slowShards = (a8.calibration?.["cal-ramp"] ?? a8.calibration?.["cal-smoke"])?.slowShards ?? null;
+  }
+
+  // Matched rates: each N = 8 ramp step's per-shard CPU per mix op (CPU-s/s over the ops it served, per second) against
+  // N = 1's ramp interpolated (linearly, between its two nearest steps by rate) at that same per-shard rate. N = 8's
+  // per-shard CPU includes work for other shards' ops (the pad, a remote `consume`, the directory), which balances
+  // over shards in the symmetric mix; the median over shards is the figure, with and without the calibration's slow
+  // shards. Outside N = 1's range the nearest step is used and the point is flagged.
+  const n1 = (a1.ramp as Ev[]).filter((r) => r.okPerSec > 0 && r.cpuSPerSTotal !== null).map((r) => ({ rate: r.okPerSec as number, ms: (1000 * r.cpuSPerSTotal) / r.okPerSec })).sort((x, y) => x.rate - y.rate);
+  const at1 = (rate: number): { ms: number; extrapolated: boolean } | null => {
+    if (!n1.length) return null;
+    if (rate <= n1[0]!.rate) return { ms: n1[0]!.ms, extrapolated: rate < n1[0]!.rate };
+    if (rate >= n1.at(-1)!.rate) return { ms: n1.at(-1)!.ms, extrapolated: rate > n1.at(-1)!.rate };
+    const j = n1.findIndex((p) => p.rate >= rate);
+    const [p, q] = [n1[j - 1]!, n1[j]!];
+    return { ms: p.ms + ((q.ms - p.ms) * (rate - p.rate)) / (q.rate - p.rate), extrapolated: false };
+  };
+  const slow = new Set<number>(out.verdict.slowShards ?? []);
+  const med = (xs: number[]) => {
+    const s = [...xs].sort((a, b) => a - b);
+    return s.length ? (s.length % 2 ? s[(s.length - 1) / 2]! : (s[s.length / 2 - 1]! + s[s.length / 2]!) / 2) : null;
+  };
+  out.matchedRate = (a8.ramp as Ev[]).map((r) => {
+    const secs = a8.rampMs / 1000;
+    const shards = Object.entries((r.cpuSPerSByShard ?? {}) as Record<string, number | null>).map(([k, cpu]) => {
+      const rate = (r.okByShard?.[k] ?? 0) / secs;
+      const ms8 = cpu !== null && rate > 0 ? (1000 * cpu) / rate : null;
+      const base = rate > 0 ? at1(rate) : null;
+      return { shard: Number(k), okPerSec: r3(rate), cpuMsPerOp: r3(ms8), n1CpuMsPerOp: r3(base?.ms ?? null), ratio: ms8 !== null && base ? r3(ms8 / base.ms) : null, extrapolated: base?.extrapolated ?? null };
+    });
+    const ratios = (xs: typeof shards) => xs.map((x) => x.ratio).filter((x): x is number => x !== null);
+    return { u: r.u, shards, medianRatio: r3(med(ratios(shards))), medianRatioOrdinary: r3(med(ratios(shards.filter((x) => !slow.has(x.shard))))) };
+  });
 }
 writeFileSync(join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-analysis.json`), JSON.stringify(out, null, 2) + "\n");
 
@@ -214,6 +340,9 @@ for (const [n, a] of Object.entries(out.n as Record<string, Ev>)) {
     console.log(`  ${String(s.op).padEnd(5)} cpu ${s.doCpuMs} ms [${s.doCpuMsMin}–${s.doCpuMsMax}] (${s.minutes} min) rows/op ${s.rowsWrittenPerOp ?? s.probe?.rowsPerOk} auth req/op ${s.probe?.authRequestsPerOk ?? "-"}  p50 ${s.p50} p99 ${s.p99}  ok ${s.ok} fail ${s.failed} skip ${s.skipped} by shard ${JSON.stringify(s.okByShard)}`);
   for (const r of a.ramp) console.log(`  ramp u=${r.u}: ${r.okPerSec}/${r.offeredPerSec}/s (${r.served}), cpu ${r.cpuSPerSTotal} s/s, max/mean ${r.maxOverMean}, ok max/mean ${r.okMaxOverMean}, gs p50 ${r.gsP50}`);
   console.log("  Q12:", JSON.stringify(a.q12));
+  for (const [label, c] of Object.entries((a.calibration ?? {}) as Record<string, Ev>)) console.log(`  calibration ${label} (${c.basis}): median ${c.median}, max/median ${c.maxOverMedian}, slow shards ${JSON.stringify(c.slowShards)}${c.clean ? "" : " (a period shared with another window)"}, by shard ${JSON.stringify(Object.fromEntries((c.shards as Ev[]).map((x) => [x.shard, x.cpuMsPerUnit ?? x.wallMsPerUnit])))}, colos ${JSON.stringify(Object.fromEntries((c.shards as Ev[]).map((x) => [x.shard, x.colo])))}`);
+  if (a.invocationStatus) console.log("  invocations by status|type:", JSON.stringify(a.invocationStatus.all));
   if (a.timing) console.log("  timing:", JSON.stringify(a.timing.agent), JSON.stringify(a.timing.orchestrator));
 }
 if (out.verdict) console.log("\nverdict:", JSON.stringify(out.verdict));
+for (const m of (out.matchedRate ?? []) as Ev[]) console.log(`matched rate u=${m.u}: N = 8 / N = 1 CPU per mix op, median ${m.medianRatio} (without the slow shards ${m.medianRatioOrdinary})`);

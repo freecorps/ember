@@ -63,3 +63,24 @@ export function pctOf(h: Hist, p: number): number | null {
   }
   return null;
 }
+
+/** The middle of `xs` (the mean of the two middle values for an even count), or null. */
+export function middle(xs: number[]): number | null {
+  const s = [...xs].sort((a, b) => a - b);
+  if (!s.length) return null;
+  return s.length % 2 ? s[(s.length - 1) / 2]! : (s[s.length / 2 - 1]! + s[s.length / 2]!) / 2;
+}
+
+/** The calibration's rule (D-107): the keys whose value is over `ratio` × the median of all, with max / median. */
+export function overMedian(byKey: Record<string, number | null>, ratio = 1.4) {
+  const known = Object.entries(byKey).filter((e): e is [string, number] => typeof e[1] === "number" && Number.isFinite(e[1]));
+  const med = middle(known.map(([, v]) => v));
+  const max = known.length ? Math.max(...known.map(([, v]) => v)) : null;
+  return {
+    median: med,
+    max,
+    maxOverMedian: med && max !== null ? +(max / med).toFixed(3) : null,
+    ratio,
+    over: med ? known.filter(([, v]) => v > ratio * med).map(([k]) => Number(k)) : [],
+  };
+}
