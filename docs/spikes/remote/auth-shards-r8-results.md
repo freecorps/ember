@@ -251,3 +251,46 @@ restart like this one would abort attempt 2 too, so attempt 2 would end in an ab
 than in a lag rule. Whether to re-run a fixed step once after a load-generator restart is an open question for the
 owner. The local checks of the changes are in [`auth-shards-r8-dry.md`](auth-shards-r8-dry.md), "After the re-run's
 attempt 1".
+
+## Re-run, attempt 2 (failed at the ramp: harness)
+
+Attempt 2 (`run --n 8 --label run2`, from ef2641fb: the product code was still run 1's, `git log db16f170..ef2641fb -- packages/` touches only `packages/runtime/test/`, without #427's fix for attempt 1's `se` failures) ran on 2026-12-14
+from 08:55 to 10:32 UTC. It seeded 40,000 users (16 rows each, 640,000 rows), ran the calibration, every fixed step
+and the timing step, then stopped where the ramp starts: the harness looked for N = 1's evidence under the run's own
+label (`auth-r8-n1-run2.json`), found none, and could not size the ramp. The analytics were read, the exceptions
+captured, and the teardown verified (no `ember-bench-*` resource left). Cost: 697,318 rows written, ≈ $0.82. There
+is no ramp, so **no verdict and no N = 8 number** from this attempt either. Evidence:
+`evidence/auth-r8-n8-run2-attempt2.json` and `-attempt2-log.txt`.
+
+What it did measure, all on the same 8 shards:
+
+| Step | ok | failed | skipped | lagged | late | p50 / p99 (ms) |
+|---|---|---|---|---|---|---|
+| `gs` | 10,210 | 0 | 0 | 0 | 0 | 39.5 / 91.5 |
+| `r` | 10,210 | 0 | 0 | 0 | 0 | 43.5 / 96.5 |
+| `si` | 1,704 | 0 | 0 | 0 | 0 | 250.5 / 402.5 |
+| `su` | 688 | 0 | 0 | 0 | 0 | 202.5 / 438.5 |
+| `lk` | 25,510 | 0 | 0 | 0 | 0 | 42.5 / 92.5 |
+| `se` | 25,508 | 0 | 0 | 0 | 0 | 58.5 / 105.5 |
+| `gsW` | 10,205 | 0 | 0 | 0 | 0 | 5.5 / 11.5 |
+| `rW` | 10,205 | 0 | 0 | 0 | 0 | 4.5 / 8.5 |
+
+- **Every fixed step was fully served**: each offered op was answered, with 0 failed, skipped, lagged or late,
+  including `se` (15 failures in attempt 1; #427, merged after this attempt started, fixes the status those platform failures got, not their cause, so 0 here is this run's placement, not the fix) and `rW` (aborted in attempt 1 by a load-generator reset,
+  which did not recur).
+- **Calibration** (`cal-smoke`, 2,000 units per shard): 2.15–2.91 ms per unit, the slowest shard (0, ORD) at 1.17×
+  the median. No shard is over D-107's 1.4×: unlike run 1, no slow host was drawn. Colos: 0 ORD, 1 EWR, 2 MIA, 3 ATL,
+  4 MIA, 5 MIA, 6 EWR, 7 MIA.
+- **Timing**: here, elsewhere and unknown are not distinguishable (1,000 samples each; agent medians 244–248 ms,
+  every p > 0.2).
+- **Exceptions**: the tail saw 8,832 events, all `rpc(Auth)` with outcome `canceled`, which is the caller going away
+  after its answer (run 1's `clientDisconnected`, "Errors in Cloudflare's invocation counts"), not a failure. 5,662
+  of them fell in the timing step and carry Better Auth's expected warnings for its probes ("Invalid password"
+  3,778, "User not found" 1,884); 3,146 carry no message, mostly in `gs`, `r`, `si` and `su`; 24 carry Better Auth's
+  "could not determine a client IP" warning. `problems` is empty.
+
+The cause is a #425 bug: `--label` named the N = 8 run's files and, through the same helper, the N = 1 file its ramp
+reads. Nothing checked it until the ramp. The fix: an N > 1 run reads `auth-r8-n1.json` unless `--n1-label` names
+another, refuses to start before anything is created when that file has no saturated ramp, and records which file it
+used (`n1Reference`: name, SHA-256, T1, the verdict step). Attempt 3 runs as `--label run2-attempt3` on a main that has #427, with the same
+acceptance targets. R8's spend so far: run 1 ≈ $2.1, attempt 1 ≈ $0.74, attempt 2 ≈ $0.82.
