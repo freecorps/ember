@@ -10,11 +10,12 @@
 //    may take as a sign-out. A token found invalid still answers 401 exactly as before.
 //
 // The RPC failures are injected by replacing the Shard's method on its prototype (RPC dispatches through it) for one
-// test; the auth failures by tokens of the test worker's hook (test/worker.ts): `unreachable:<subject>` throws on a
+// test, throwing what Cloudflare's stubs throw for a platform failure (`retryable` or `overloaded` set); a throw of the
+// object's own code without those marks (`remote`) is a permanent failure, 500 `internal`; the auth failures by tokens of the test worker's hook (test/worker.ts): `unreachable:<subject>` throws on a
 // sensitive check only, `down:<subject>` on every check.
 import { runInDurableObject, SELF } from "cloudflare:test";
 import type { FunctionErrorReport } from "@freecorps/ember-server";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PLATFORM_RETRY_AFTER_S } from "../src/worker.ts";
 import { api, connect, hello, is, shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -27,14 +28,17 @@ afterEach(() => {
   while (restores.length) restores.pop()!();
 });
 
-/** The Shard's `method` throws, for this test (every shard: they share the prototype); `calls` counts the calls. */
-async function failing(shard: string, method: Method, thrown: () => unknown = () => new Error("injected: Durable Object reset because its code was updated")) {
+/** What a platform failure of a Durable Object looks like to its caller (Cloudflare marks it `retryable`). */
+const reset = () => Object.assign(new Error("injected: Durable Object reset because its code was updated"), { retryable: true });
+
+/** The Shard's `method` fails, for this test (every shard: they share the prototype); `calls` counts the calls. */
+async function failing(shard: string, method: Method, thrown: () => unknown = reset) {
   const proto = await runInDurableObject(shardStub(shard), (instance) => Object.getPrototypeOf(instance) as Proto);
   const original = proto[method];
   const probe = { calls: 0 };
-  proto[method] = async () => {
+  proto[method] = () => {
     probe.calls++;
-    throw thrown();
+    return Promise.reject(thrown());
   };
   restores.push(() => {
     proto[method] = original;
@@ -116,7 +120,7 @@ describe("a Shard RPC that throws (#424, 1): 503 unavailable, never an exception
     expect(reports.map((x) => [x.fn, x.kind, x.shard, x.code])).toEqual([["auth:whoami, messages:list", "query", shard, "unavailable"]]);
     // A shard of the runtime before `queryBatch` (mid-deploy), whose `query` then fails as well.
     restores.pop()!();
-    await failing(shard, "queryBatch", () => new Error('The RPC receiver does not implement the method "queryBatch".'));
+    await failing(shard, "queryBatch", () => Object.assign(new Error('The RPC receiver does not implement the method "queryBatch".'), { remote: true }));
     const each = await failing(shard, "query");
     expectRetryable(await call("/api/query/batch", body, "good:rpc"), "unavailable");
     // The fallback ran (the first failed query fails the request; the other may not have been sent yet).
@@ -143,14 +147,58 @@ describe("a Shard RPC that throws (#424, 1): 503 unavailable, never an exception
     const shard = "org:rpc-throws-ws";
     const proto = await runInDurableObject(shardStub(shard), (instance) => Object.getPrototypeOf(instance) as { fetch(r: Request): Promise<Response> });
     const original = proto.fetch;
-    proto.fetch = async () => {
-      throw new Error("injected: Durable Object is overloaded");
-    };
+    proto.fetch = () => Promise.reject(Object.assign(new Error("injected: Durable Object is overloaded"), { overloaded: true }));
     restores.push(() => {
       proto.fetch = original;
     });
     const res = await SELF.fetch(`http://ember/ws?shard=${shard}`, { headers: { Upgrade: "websocket" } });
     expect([res.status, res.headers.get("retry-after"), ((await res.json()) as { error: { code: string } }).error.code]).toEqual([503, "1", "unavailable"]);
+  });
+
+  it("a throw of the object's own code without a retry mark is permanent: 500 internal, no Retry-After, told to onError", async () => {
+    const shard = "org:rpc-throws-permanent";
+    const reports = onErrorReports();
+    const bug = () => Object.assign(new Error("injected: a bug in the shard"), { remote: true });
+    await failing(shard, "mutation", bug);
+    await failing(shard, "queryBatch", bug);
+    for (const r of [await call("/api/mutation", { fn: "auth:transfer", args: { amount: 1 }, shard }, "good:rpc"), await call("/api/query/batch", { shard, queries: [{ fn: "auth:whoami", args: {} }] }, "good:rpc")]) {
+      expect(r).toMatchObject({ status: 500, retryAfter: null, body: { ok: false, error: { code: "internal", message: "internal error" } } });
+    }
+    expect(reports.map((x) => [x.fn, x.kind, x.shard, x.code, x.message])).toEqual([
+      ["auth:transfer", "mutation", shard, "internal", "injected: a bug in the shard"],
+      ["auth:whoami", "query", shard, "internal", "injected: a bug in the shard"],
+    ]);
+  });
+
+  it("a token in the URL (`?token=`) never reaches the log nor onError, on the socket's upgrade or anywhere else", async () => {
+    const reports = onErrorReports();
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
+    restores.push(() => spy.mockRestore());
+    const secret = "down:frank-secret-token";
+    const shard = "org:token-in-url";
+    // The auth check fails on the upgrade, then the shard's own fetch.
+    const ws = await SELF.fetch(`http://ember/ws?shard=${shard}&token=${secret}`, { headers: { Upgrade: "websocket" } });
+    expect(ws.status).toBe(503);
+    const proto = await runInDurableObject(shardStub(shard), (instance) => Object.getPrototypeOf(instance) as { fetch(r: Request): Promise<Response> });
+    const original = proto.fetch;
+    proto.fetch = () => Promise.reject(Object.assign(new Error("injected: Durable Object is overloaded"), { overloaded: true }));
+    restores.push(() => {
+      proto.fetch = original;
+    });
+    expect((await SELF.fetch(`http://ember/ws?shard=${shard}&token=good:frank-secret-token`, { headers: { Upgrade: "websocket" } })).status).toBe(503);
+    // The catch-all, and a call whose token comes in the query.
+    await failing(shard, "inspect", () => new Error("injected: a bug"));
+    expect((await SELF.fetch(`http://ember/api/_ember/inspect?shard=${shard}&token=${secret}`, { headers: { authorization: "Bearer admin-secret" } })).status).toBe(500);
+    expect((await SELF.fetch(`http://ember/api/query?token=${secret}`, { method: "POST", body: JSON.stringify({ fn: "auth:whoami", args: {}, shard }) })).status).toBe(503);
+    expect(lines.length).toBeGreaterThanOrEqual(4);
+    expect(lines.filter((l) => l.includes("frank-secret-token"))).toEqual([]);
+    expect(lines.filter((l) => l.includes("GET /ws on org:token-in-url"))).toHaveLength(2);
+    expect(JSON.stringify(reports)).not.toContain("frank-secret-token");
+    expect(reports.map((x) => [x.fn, x.code])).toEqual([
+      ["GET /api/_ember/inspect", "internal"],
+      ["auth:whoami", "auth_unavailable"],
+    ]);
   });
 
   it("an application error is still the function's outcome: its status and code unchanged, not reported as a platform failure", async () => {

@@ -8,6 +8,9 @@
 import { isReportableError, type FunctionErrorHandler, type FunctionErrorKind } from "@freecorps/ember-server";
 import { appEnv } from "./config.ts";
 
+/** An error's message for a log line or a report: its first 300 characters. */
+export const messageOf = (e: unknown): string => String((e as Error | null)?.message ?? e).slice(0, 300);
+
 export interface FailedCall {
   fn: string;
   kind: FunctionErrorKind;
