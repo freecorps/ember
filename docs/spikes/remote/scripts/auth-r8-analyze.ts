@@ -5,6 +5,9 @@
 //   bun docs/spikes/remote/scripts/auth-r8-analyze.ts --dry  → evidence/auth-r8-dry-analysis.json (the dry run's)
 //   bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2  → N = 8 from evidence/auth-r8-n8-run2.json (a
 //        labelled re-run, `auth-r8.ts run --n 8 --label run2`), N = 1 from auth-r8-n1.json; writes auth-r8-analysis-run2.json
+//   bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4 --n1-label cal2  → N = 1 from
+//        evidence/auth-r8-n1-cal2.json instead (a labelled N = 1 run, `auth-r8.ts run --n 1 --label cal2`); writes
+//        auth-r8-analysis-run2-attempt4-n1-cal2.json (or auth-r8-analysis-n1-cal2.json without `--label`)
 //
 // B1's method (auth-b1-analyze.ts), per Auth shard: every Auth object reports one `durableObjectsPeriodicGroups` event
 // per ~60 s period while active, stamped at the period's start; an event's period ends at most 60 s later or where
@@ -35,8 +38,17 @@ const LABEL = labelAt >= 0 ? process.argv[labelAt + 1] : undefined;
 // `--label` given without its value must not fall back to the unlabelled files (run 1's).
 if (labelAt >= 0 && (LABEL === undefined || LABEL.startsWith("--"))) throw new Error("--label needs a value ([a-z0-9-])");
 if (LABEL !== undefined && (DRY || !/^[a-z0-9][a-z0-9-]{0,30}$/.test(LABEL))) throw new Error("--label: a remote re-run's label ([a-z0-9-])");
-/** N = 1's evidence is the first run's; a label names N = 8's re-run (auth-r8.ts `--label`). */
-const file = (n: number) => join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-n${n}${LABEL && n === 8 ? `-${LABEL}` : ""}.json`);
+const n1At = process.argv.indexOf("--n1-label");
+const N1_LABEL = n1At >= 0 ? process.argv[n1At + 1] : undefined;
+if (n1At >= 0 && (N1_LABEL === undefined || N1_LABEL.startsWith("--"))) throw new Error("--n1-label needs a value ([a-z0-9-])");
+if (N1_LABEL !== undefined && (DRY || !/^[a-z0-9][a-z0-9-]{0,30}$/.test(N1_LABEL))) throw new Error("--n1-label: a remote N = 1 run's label ([a-z0-9-])");
+/** N = 1's evidence is the first run's unless `--n1-label` names another; `--label` names N = 8's re-run (auth-r8.ts `--label`). */
+const file = (n: number) => {
+  const label = n === 8 ? LABEL : n === 1 ? N1_LABEL : undefined;
+  return join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-n${n}${label ? `-${label}` : ""}.json`);
+};
+// A named file that is missing is an error, never a silent analysis of the other N alone.
+for (const [n, label] of [[8, LABEL], [1, N1_LABEL]] as const) if (label !== undefined && !existsSync(file(n))) throw new Error(`no evidence at ${file(n)}`);
 const r3 = (x: number | null | undefined) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 1000) / 1000);
 const median = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
@@ -364,7 +376,7 @@ if (a1 && a8) {
     return { u: r.u, shards, medianRatio: r3(med(ratios(shards))), medianRatioOrdinary: r3(med(ratios(shards.filter((x) => !slow.has(x.shard))))) };
   });
 }
-writeFileSync(join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-analysis${LABEL ? `-${LABEL}` : ""}.json`), JSON.stringify(out, null, 2) + "\n");
+writeFileSync(join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-analysis${LABEL ? `-${LABEL}` : ""}${N1_LABEL ? `-n1-${N1_LABEL}` : ""}.json`), JSON.stringify(out, null, 2) + "\n");
 
 for (const [n, a] of Object.entries(out.n as Record<string, Ev>)) {
   console.log(`\nN = ${n} (${a.users} users): T ${a.T} ok/s, ${a.saturatedAt ?? "ramp never saturated"}`);

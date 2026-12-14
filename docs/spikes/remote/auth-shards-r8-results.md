@@ -436,3 +436,59 @@ budget counts the rows the run knows it wrote, and the analysis recomputes it af
 now records `settled: false` and the run goes on. Teardown verified (also by a separate listing). Cost: 481,117 rows,
 ≈ $0.48. Its only measurement: `cal-smoke` on a MIA host, 2.41 wall ms per unit (attempt 4's ordinary N = 8 shards:
 2.25–2.45). Evidence: `evidence/auth-r8-n1-cal.json`, `-cal-log.txt`. Attempt 2 runs as `--label cal2`.
+
+## Calibrated N = 1 diagnostic (D-109), attempt 2: same code, same CPU per operation, a 31 % lower ceiling
+
+`run --n 1 --label cal2` (2026-12-14 19:47–21:12 UTC, main at 2843087d, the code attempt 4 ran plus harness-only
+changes) completed: outcome `ok`, every fixed step 0 failed, timing valid (all 4,000 samples 401), teardown verified
+(also by a separate listing). Cost: 540,209 rows, ≈ $0.64. It does not replace run 1's N = 1 as T1's reference
+(D-104); it measures how much one N = 1 draw can move. Analysis: `auth-r8-analyze.ts --label run2-attempt4
+--n1-label cal2` (`--n1-label` is new: N = 1 from `auth-r8-n1-cal2.json`), → `auth-r8-analysis-run2-attempt4-n1-cal2.json`.
+
+| | Run 1's N = 1 (T1, D-104) | `cal2`'s N = 1 |
+|---|---|---|
+| Fixed steps, Auth DO CPU per op (ms): gs / r / si / su / lk / se | 3.018 / 3.118 / 3.038 / 3.270 / 0.266 / 0.264 | 3.024 / 3.056 / 2.982 / 3.838 / 0.215 / 0.212 |
+| Ramp u = 0.1: ok/s, CPU-s/s, CPU per op | 109.5, 0.199, 1.82 ms | 109.5, 0.205, 1.87 ms |
+| Ramp u = 0.2 | 219.2 (100 %), 0.379, 1.73 ms | 218.0 (99.5 %), 0.364, 1.67 ms |
+| Ramp u = 0.3 | 328.7 (100 %), 0.542, 1.65 ms | **277.7 (84.5 %, saturated)**, **0.449**, 1.62 ms |
+| Ramp u = 0.4 | **405.1 (92.4 %, saturated)**, **0.693**, 1.71 ms | (not run) |
+| Saturation: T, the Auth DO's CPU-s/s there | 405.1 ok/s, 0.693 | 277.7 ok/s, 0.449 |
+| Calibration (Cloudflare CPU ms per unit; wall ms per unit) | none (run 1 predates it) | `cal-smoke` 1.733, 3.08; `cal-ramp` 1.271, 2.37; MIA |
+
+What it shows:
+
+- **The CPU per operation is the same** (within 2–4 % in the ramp mix and in gs, r, si; su +17 %, lk and se −20 %,
+  small operations). The code did not change between the runs, and neither did what it costs.
+- **The ceiling is not**: 277.7 against 405.1 ok/s (−31 %). One Auth DO saturated at 0.449 CPU-s/s on `cal2`'s host
+  and at 0.693 on run 1's. A Durable Object runs on one thread, so its ceiling is the CPU per operation times the
+  share of a core its host gives it; that share is what moved.
+- **The calibration did not see it.** `cal2`'s host was among the cheapest per unit (1.271 CPU ms per unit at
+  `cal-ramp`; attempt 4's eight shards: 1.265–2.147, median 1.571). The calibration measures what a unit costs, not
+  the share of a core the object gets under sustained load, so it cannot flag a host like this one.
+- **At N = 8 every shard got run 1's share, not `cal2`'s**: at the verdict step each shard burned 0.681–0.733 CPU-s/s
+  (run 1's knee 0.693). Attempt 4's shortfall against run 1 is the CPU per operation on some of its hosts (matched
+  rate, per shard, against run 1: 1.20–3.96×), not their share.
+
+What it means for the verdict, stated, not applied (D-104 fixes T1 = 405.1; D-109 keeps the bar and grants no
+host-noise allowance; changing either is the owner's):
+
+| N = 1 reference | T1 | T8 / T1 (attempt 4, T8 = 1,813) | 6 × T1 |
+|---|---|---|---|
+| Run 1 (the bar) | 405.1 | **4.48×** | 2,430.6 |
+| `cal2` | 277.7 | 6.53× | 1,666.2 |
+| The two draws' mean | 341.4 | 5.31× | 2,048.4 |
+
+The analysis file computes its `verdict` block against `cal2`'s T1 (6.53×) mechanically; that block is not R8's
+verdict, which stays "does not scale (4.48×)" against run 1's T1. What the two N = 1 draws show is that T1 from one
+host moves by about a third with the code and its cost unchanged, while T8 is the sum of eight draws.
+
+Timing (`here` vs `unknown`, N = 1, so Better Auth's own wrong-password path and no A18 pad): the agent's vantage reads
+nothing (medians 202 / 201 ms, p = 0.65); the orchestrator's, over the public Internet, reads `here` 4.5 ms faster
+(p = 0.006, below α = 0.01). Run 1's N = 1, same vantage, read the opposite sign (`here` 2.1 ms slower, p = 0.015);
+attempt 4 at N = 8 read nothing at either vantage (every p ≥ 0.17). An effect that changes sign between runs at the
+noisiest vantage only, and that the in-Cloudflare vantage does not see in either run, is noise at that vantage, not a
+timing leak; it is recorded as measured. (The orchestrator's sample order comes from a random-comparator sort, which
+is not a uniform shuffle: simulated, it moves the classes' mean positions by ≈ 2 % of the run, too little to make
+4.5 ms from drift.)
+
+Evidence: `evidence/auth-r8-n1-cal2.json`, `-cal2-log.txt`, `auth-r8-analysis-run2-attempt4-n1-cal2.json`.
