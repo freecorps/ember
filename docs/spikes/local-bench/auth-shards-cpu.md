@@ -19,14 +19,19 @@ checks how much of the remote ratio that explains. Research only: nothing under 
   limiter `consume`, the credential hash and A18's pad hash) instead of 2, and 2 times per su instead of 1. Each costs
   ~0.22 ms of billed CPU on Cloudflare regardless of what it runs (fitted below).
 - **Together they predict remote ratios of 1.08 (gs), 1.12 (r), 1.34 (si), 1.30 (su), 1.03 (lk)**, a mix ratio of 1.11.
-  R8 observed 1.25–1.4 for gs, r, lk and ~1.9–2.4 for si, su. The rest, a ~1.2–1.25× factor that hits lk as hard as gs
-  although lk's DO code barely changes, does not come from the code path and does not reproduce locally. It is either
-  the hosts (the N = 1 shard's host was never calibrated; R8's calibration found ordinary N = 8 hosts at 0.80–0.89 and
-  slow ones at 1.11–1.37) or something that scales with each isolate serving 1/8 of the request rate (cold caches and
-  branch predictors between requests, slower JIT tier-up). The next remote step below separates the two.
+  R8's matched-rate comparison (`scripts/auth-r8-analyze.ts`, `matchedRate`: each N = 8 shard against N = 1's ramp at
+  the *same* per-shard ok rate) found the ordinary shards at **1.20–1.32×** (attempt 4, u = 0.8, 109–111 ok/s per shard
+  against N = 1's 109.5 ok/s point) and 1.10–1.32× (run 1). The code explains ~1.11× of it; **the remaining
+  ~1.08–1.19× at matched rates points to the hosts**. The per-isolate rate is equal there, so rate effects (cold caches
+  between requests, slower JIT tier-up in time) cannot explain it; they can only add to the fixed steps' per-op ratios
+  (1.25–1.4 for gs, r, lk; 1.9–2.4 for si, su), where each N = 8 shard serves 1/8 of N = 1's rate. N = 1's host was
+  never calibrated, and across attempt 4's eight shards the matched-rate ratio follows the calibration (`cal-ramp`: ordinary
+  shards at 1.27–1.40 Cloudflare CPU ms per unit: 1.20–1.32×; the other four at 1.74–2.15: 2.37–3.73×). So N = 8's ordinary
+  hosts may be slower than N = 1's, or contended (attempt 4 put three shards in ATL and three in MIA). The remote check
+  below is an N = 1 run with the same calibration.
 - **Fixes**: four code changes (A–D) remove ~23 µs of the 53 µs local mix delta, about −80 µs of billed CPU per mix
-  operation on Cloudflare (−3 to −4% at N = 8), taking a 1.40 ratio to about 1.36. None of them touches a security
-  property. They do not, alone, reach D-104's ~1.33.
+  operation on Cloudflare (−3 to −4% at N = 8). None of them touches a security property. On their own they do not get
+  N = 8 to D-104's bar (see "Expected total").
 
 ## Method
 
@@ -119,7 +124,7 @@ Same shape at both N, per operation served (µs/op per window, gs; evidence `-wa
 si and su settle after ~25 operations (si 1574/2054 µs for the first 25, then ~1050–1130 / ~1340–1390; su
 1796/2369, then ~1210–1270 / ~1580–1690). Warm-up is the same per operation at both N, so in time an N = 8 shard, at 1/8
 of the rate, takes 8× longer: at R8's gs rate of 7.5/s per shard, ~800 operations is the first ~2 minutes of a step.
-That explains why R8's per-minute ratios are higher in minute 1 (gs 1.39–1.45, si 2.26–2.37, su 2.69–2.98) than in
+That explains why R8's per-minute ratios at the fixed steps (each N = 8 shard at 1/8 of N = 1's rate) are higher in minute 1 (gs 1.39–1.45, si 2.26–2.37, su 2.69–2.98) than in
 minutes 2 and 3 (gs 1.29–1.38, si 1.74–1.84, su 1.88–1.96); it does not explain minutes 2 and 3.
 
 ## The N = 8 delta, attributed
@@ -159,26 +164,57 @@ Not alone. A two-parameter model, fitted on R8's N = 1 gs and lk (attempt 4: 3.0
 | predicted remote N = 1 (ms) | 3.02 | 2.91 | 3.92 | 4.29 | 0.27 | 1.88 |
 | observed remote N = 1 (ms, attempt 4) | 3.02 | 3.12 | 3.04 | 3.27 | 0.266 | ~1.67–1.82 |
 | predicted N8 / N1 | 1.08 | 1.12 | 1.34 | 1.30 | 1.03 | 1.107 |
-| observed N8 / N1 (run 1 / attempt 4) | 1.40 / 1.32 | 1.35 / 1.25 | 2.04 / 1.91 | 2.36 / 2.29 | 1.36 / 1.36 | ~1.3–1.4 |
+| observed N8 / N1, fixed steps (run 1 / attempt 4) | 1.40 / 1.32 | 1.35 / 1.25 | 2.04 / 1.91 | 2.36 / 2.29 | 1.36 / 1.36 | — |
+| observed N8 / N1, matched rate, ordinary shards (run 1 / attempt 4, u = 0.8) | | | | | | 1.10–1.32 / 1.20–1.32 |
 
 (si and su at N = 1 are over-predicted: remotely their scrypt runs in the Worker, and the Auth DO's sign-in under Better
 Auth's own `await`s is cheaper than here; the ratios are what matters.) Of the predicted 1.107, 19.5 µs per mix
 operation is the extra invocations (si 2 → 4, su 1 → 2) and the rest is row 1–10's code.
 
-What is left, ~1.2–1.25×, is **multiplicative and the same for lk**, whose billed CPU is ~95% per-invocation overhead and
-whose DO code is the same at both N (+3 µs). No code path explains a 1.36× on lk. It does not reproduce locally, where
-both N run on the same core at the same rate. Two explanations fit R8's data and are separable remotely:
+**The residual at matched rates points to the hosts.** The per-op ratios above come from R8's fixed steps, where each
+N = 8 shard serves 1/8 of N = 1's rate. R8's `matchedRate` (`scripts/auth-r8-analyze.ts:336–376`) removes that
+difference: it compares each N = 8 shard's Cloudflare CPU per mix operation with N = 1's ramp interpolated at the
+same per-shard ok rate. From the analysis JSONs (`evidence/auth-r8-analysis.json` for run 1,
+`auth-r8-analysis-run2-attempt4.json` for attempt 4):
 
-1. **Host speed.** R8 calibrated the N = 8 shards' hosts (ordinary 0.80–0.89, slow 1.11–1.37) but never the N = 1
-   shard's. If N = 1's host was fast, every N = 8 ratio carries the difference.
-2. **Rate per isolate.** Each N = 8 shard serves 1/8 of the requests; between two requests (133 ms at gs's rate) other
-   tenants' work leaves the core's caches and branch predictors cold, and V8's tier-up takes 8× longer in time (the warm-up
-   curves above). This would hit every operation by the same factor, lk included.
+| | N = 1 point | N = 8 ordinary shards | ratio | N = 8 other shards | ratio |
+|---|---|---|---|---|---|
+| attempt 4, u = 0.8 | 109.5 ok/s, 1.817 ms/op | 0, 2, 5, 6: 109.2–111.1 ok/s, 2.18–2.41 ms/op | 1.20–1.32 | 1, 3, 4, 7: 97.9–110.9 ok/s, 4.31–6.77 ms/op | 2.37–3.73 |
+| run 1, u = 0.8 | 109.5 ok/s, 1.817 ms/op | 1–6: 108.1–113.0 ok/s, 2.00–2.40 ms/op | 1.10–1.32 | 0, 7: 2.32, 2.82 | |
+| attempt 4, u = 2.35 | interpolated, 1.66–1.69 ms/op | 0, 2, 5, 6: 267–310 ok/s, 2.20–2.59 ms/op | 1.32–1.53 | 1, 3, 4, 7 | 1.95–3.96 |
+| run 1, u = 2.35 | interpolated, 1.76 ms/op | 1–6: 178–185 ok/s | 1.09–1.26 | 0, 7: 2.31, 2.35 | |
 
-**Recommended remote check** (one short run, no code change): N = 1 driven at 1/8 of R8's rate, with the N = 1
-shard's host calibrated like the N = 8 ones. If N = 1 at 1/8 rate shows the same ~1.25×, it is (2) and it is a property of
-spreading load over 8 isolates, not something Ember's code can remove; if the calibration shows a fast host, it is (1)
-and the bench's threshold should compare like hosts.
+At u = 0.8 the ordinary shards ran at N = 1's own lowest ramp rate, so the per-isolate rate, warm-up per second and
+the time between requests are the same on both sides. Rate effects (cold caches and branch predictors between
+requests, V8's tier-up taking 8× longer in time) can still add to the fixed steps' ratios, and the warm-up curves show
+they do in a step's first minute. They cannot explain 1.20–1.32× at a matched rate. The code accounts for ~1.11×;
+the remaining **~1.08–1.19×** is not in the code path (lk's 1.36× at the fixed steps already said so: its DO code is
+the same at both N, +3 µs) and does not reproduce locally, where both N run on the same core.
+
+What R8 measured of the hosts supports this. N = 1's host was never calibrated, and on attempt 4's eight shards the
+matched-rate ratio follows the calibration (Cloudflare CPU ms per calibration unit, `cal-smoke` / `cal-ramp`):
+
+| shard (colo) | 6 (EWR) | 2 (MIA) | 5 (MIA) | 0 (ATL) | 3 (MIA) | 7 (ATL) | 1 (ORD) | 4 (ATL) |
+|---|---|---|---|---|---|---|---|---|
+| ms per unit | 1.289 / 1.265 | 1.241 / 1.326 | 1.346 / 1.400 | 1.292 / 1.396 | 1.854 / 1.742 | 1.873 / 1.982 | 1.993 / 2.074 | 2.130 / 2.147 |
+| matched-rate ratio, u = 0.8 | 1.20 | 1.27 | 1.25 | 1.32 | 2.37 | 3.73 | 3.19 | 2.79 |
+
+Between the two groups (medians, `cal-ramp`), a calibration unit ~1.4× costlier goes with an Auth operation ~2.4×
+costlier, so the Auth workload is more sensitive
+to the host than the calibration loop (as auth-shards-r8-results.md notes). That makes a 10–20% host difference
+between N = 1's host and the ordinary N = 8 hosts enough for the residual. Two forms fit: N = 8's ordinary hosts are
+slower than N = 1's, or they are contended (attempt 4 put shards 0, 4 and 7 in ATL and 2, 3 and 5 in MIA, though a
+shared colo does not mean a shared machine). The ratio rising from u = 0.8 to u = 2.35 on attempt 4's ordinary shards
+(1.20–1.32 → 1.32–1.53, while N = 1's cost per op falls with rate) fits contention better than a fixed host speed,
+but one run cannot tell.
+
+**Recommended remote check** (no code change): an N = 1 run with the calibration the N = 8 runs have (`cal-smoke`
+and `cal-ramp`), then N = 1's Cloudflare CPU per calibration unit compared with attempt 4's ordinary shards
+(1.24–1.35 ms at `cal-smoke`, 1.27–1.40 at `cal-ramp`). If N = 1's unit is ~10–20% cheaper, the host explains the
+residual: normalized per calibration unit, the ordinary shards' matched-rate ratio falls to the code's ~1.1×, and
+R8's comparison should be made between like hosts. If N = 1's unit is the same as theirs, the hosts are not slower,
+and the residual is contention or something not yet found. A run that places N = 8's shards in distinct colos would
+separate that next.
 
 ## Proposed fixes, in recommended order
 
@@ -232,14 +268,22 @@ slice does not recommend one. Rows 6 and 8 (the directory lookups, the RPC) are 
 pad, and must stay symmetric if made cheaper.
 
 **Expected total**: A–D ≈ 23 µs of the 53 µs local mix delta (A 10, B 5, C 5, D 1, part of GC), ≈ −80 µs billed per mix
-operation at N = 8, −3 to −4%. At an observed 1.40 that is ≈ 1.36; D-104's threshold needs ≈ 1.33. The remaining gap
-is the residual factor above, which the remote check should explain before more code is changed for it.
+operation at N = 8, −3 to −4%.
+
+Measured against D-104's bar, which is N = 8 sustaining ≥ 6 × T1 = 2,430.6 ok/s (≥ 95 % served of a step offering
+≥ 6 × T1 / 0.95): suppose eight shards that all behave alike, each CPU-bound at T1 / ρ, where ρ is N = 8's CPU per mix
+operation over N = 1's at the verdict rate. They sustain 8 × 405.1 / ρ ok/s, which meets the bar only if ρ ≤ 8 × 405.1 /
+2,430.6 ≈ 1.33. That assumes perfect balance and capacity inversely proportional to CPU per operation, the same
+estimate auth-shards-r8-results.md makes. At attempt 4's ordinary shards at the verdict step (ρ = 1.32–1.53), A–D move ρ
+by about −0.05 (e.g. 1.40 → ≈ 1.35). That alone does not get there. Run 1's ordinary shards (1.09–1.26) were already
+under it. Which of the two is the real baseline is the host question above, so the remote check should come before
+more code is changed for the residual.
 
 ## What could not be reproduced locally
 
-- The ~1.2–1.25× multiplicative residual common to every operation, lk included (host speed or rate per isolate; see
-  the recommended remote check).
-- Cloudflare's per-invocation billing (~0.22 ms here is fitted, not measured) and the slow-host shards (R8's shards with
-  calibration 1.11–1.37 are excluded from the ordinary ratios above and are a separate effect).
+- The ~1.08–1.19× residual at matched rates, common to every operation, lk included (the hosts; see the recommended
+  remote check). Locally both N run on one core.
+- Cloudflare's per-invocation billing (~0.22 ms here is fitted, not measured) and the 2–4× shards (attempt 4's 1, 3, 4,
+  7; run 1's 0, 7), which are excluded from the ordinary ratios above and are a separate effect.
 - `se` was not driven separately: its DO side is lk's lookup.
 - Absolute values: local Auth DO CPU is ~1/3.4 of billed CPU; only ratios and deltas transfer.
