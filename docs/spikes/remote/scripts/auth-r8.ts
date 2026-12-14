@@ -802,9 +802,13 @@ class Run {
       // Wall time per unit without the first call, which pays the JIT's warm-up (locally all shards share one isolate,
       // so the first shard measured paid it alone: 1.1–1.25× the others in the first dry run). Cloudflare's CPU counter
       // includes it, ≈ 1 % of 2,000 units.
+      // A failed call (`failedAt`, by the shim) costs its sample only; its partial CPU, if any, stays in the periods,
+      // so the analysis marks the shard (`failedCalls`) and its CPU per unit as an upper bound.
+      const failedAt = (b.failedAt ?? []) as number[];
       const later = (b.callMs as number[]).slice(1);
       const wall = later.reduce((a, x) => a + x, 0);
-      shards.push({ shard: k, units: b.units, callMs: b.callMs, wallMsPerUnit: later.length ? +(wall / (later.length * PLAN.calUnits)).toFixed(4) : null, colo: b.colo ?? null });
+      if (failedAt.length) say(`calibration ${label}: shard ${k}: ${failedAt.length} of ${PLAN.calCalls} calls failed: ${JSON.stringify(b.errors ?? [])}`);
+      shards.push({ shard: k, units: b.units, callMs: b.callMs, failedCalls: failedAt.length, wallMsPerUnit: later.length ? +(wall / (later.length * PLAN.calUnits)).toFixed(4) : null, colo: b.colo ?? null });
     }
     const t1 = Date.now();
     const windows = [...(this.st.windows ?? [])].filter((w) => w.label !== label);
@@ -1218,6 +1222,8 @@ function summarize(label: string, op: string, rate: number, startAt: number, don
     offered,
     ok,
     failed: sum("failed"),
+    // Failures with no shard (a coupled agent's draw that threw): in `failed`, in no `byShard` entry.
+    unattributed: sum("unattributed"),
     skipped: sum("skipped"),
     lagged: sum("lagged"),
     late: sum("late"),

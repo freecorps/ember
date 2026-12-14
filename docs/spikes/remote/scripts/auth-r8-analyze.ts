@@ -199,7 +199,9 @@ function analyze(n: number, ev: Ev) {
         const evs = (byShard.get(x.shard) ?? []).filter((e) => Math.min(e.until, end) - Math.max(e.at, start) > 0);
         const cpuMs = evs.length ? evs.reduce((a, e) => a + e.cpuMs, 0) : null;
         const sharedWith = [...new Set(evs.flatMap((e) => windows.filter((w) => w.label !== label && Math.min(e.until, w.e) - Math.max(e.at, w.s) > 0).map((w) => w.label)))];
-        return { shard: x.shard as number, colo: (x.colo ?? null) as string | null, units: x.units as number, wallMsPerUnit: (x.wallMsPerUnit ?? null) as number | null, cpuMs: r3(cpuMs), cpuMsPerUnit: cpuMs === null ? null : r3(cpuMs / x.units), periods: evs.length, sharedWith };
+        // `failedCalls`: burn calls that threw (their partial CPU, if any, is in the periods: the figure is then an upper
+        // bound). No completed unit: no figure, rather than a division by 0.
+        return { shard: x.shard as number, colo: (x.colo ?? null) as string | null, units: x.units as number, failedCalls: (x.failedCalls ?? 0) as number, wallMsPerUnit: (x.wallMsPerUnit ?? null) as number | null, cpuMs: r3(cpuMs), cpuMsPerUnit: cpuMs === null || !(x.units > 0) ? null : r3(cpuMs / x.units), periods: evs.length, sharedWith };
       });
       const cpu = shards.some((x) => x.cpuMsPerUnit !== null);
       const rule = overMedian(Object.fromEntries(shards.map((x) => [x.shard, cpu ? x.cpuMsPerUnit : x.wallMsPerUnit])));
@@ -213,31 +215,48 @@ function analyze(n: number, ev: Ev) {
   const colos: Record<string, string | null> = {};
   for (const x of (lastCal?.shards ?? []) as Ev[]) {
     const v = lastCal!.basis.startsWith("Cloudflare") ? x.cpuMsPerUnit : x.wallMsPerUnit;
-    calFactor[x.shard] = v !== null && lastCal!.median ? r3(v / lastCal!.median) : null;
-    colos[x.shard] = x.colo;
+    calFactor[String(x.shard)] = v !== null && lastCal!.median ? r3(v / lastCal!.median) : null;
+    colos[String(x.shard)] = x.colo;
   }
-  for (const c of Object.values(calibration) as Ev[]) for (const x of c.shards as Ev[]) colos[x.shard] ??= x.colo;
+  for (const c of Object.values(calibration) as Ev[]) for (const x of c.shards as Ev[]) colos[String(x.shard)] ??= x.colo;
 
-  // Cloudflare's invocations by `status|type` (D-107; run 1 queried neither: "unknown|unknown"), per fixed step (its
-  // whole minutes, as `requestsPerOp`) and over every minute read.
+  // Cloudflare's invocations by `status|type` (D-107), per fixed step (its whole minutes, as `requestsPerOp`) and over
+  // every minute read. Cloudflare's `errors` counts every invocation whose status is not `success`, which includes
+  // `clientDisconnected`: on `jsrpc`, the caller's side of an RPC that had returned its result, not a failed
+  // operation. Run 1 queried neither dimension ("unknown|unknown"), and its `errors` were that: ≈ every `gs`/`r`/`su`
+  // invocation, with 0 failed operations in the load generator. So `errors` is never read as failures here: each key
+  // says whether its status is one (`failure`: null when the status was not queried), `failureErrors` sums the keys
+  // that are, and each step carries the load generator's own `ok` and `failed` beside Cloudflare's figures.
+  const NOT_FAILURES = new Set(["success", "clientDisconnected"]);
   const statusKey = (x: Ev) => `${x.status ?? "unknown"}|${x.type ?? "unknown"}`;
   const byStatus = (rows: Ev[]) => {
-    const out: Record<string, { requests: number; errors: number }> = {};
+    const out: Record<string, { requests: number; errors: number; failure: boolean | null }> = {};
     for (const x of rows) {
-      const o = (out[statusKey(x)] ??= { requests: 0, errors: 0 });
+      const o = (out[statusKey(x)] ??= { requests: 0, errors: 0, failure: x.status == null ? null : !NOT_FAILURES.has(x.status) });
       o.requests += x.requests ?? 0;
       o.errors += x.errors ?? 0;
     }
     return out;
   };
+  const failureErrors = (by: ReturnType<typeof byStatus>) => {
+    const xs = Object.values(by);
+    return xs.some((x) => x.failure === null) ? null : xs.filter((x) => x.failure).reduce((a, x) => a + x.errors, 0);
+  };
+  const statusQueried = (inv as Ev[]).some((x) => x.status != null);
   const invocationStatus = DRY
     ? null
     : {
+        statusQueried,
+        errorsMeaning: statusQueried
+          ? "Cloudflare's errors: invocations whose status is not success; `failure` marks the statuses that are failures (all but success and clientDisconnected)"
+          : "status and type not queried in this run: Cloudflare's errors are invocations whose status is not success, clientDisconnected included (run 1's: clientDisconnected on jsrpc), not failed operations; the load generator's `failed` counts those",
         all: byStatus(inv as Ev[]),
+        failureErrors: failureErrors(byStatus(inv as Ev[])),
         steps: Object.fromEntries(
           Object.entries((ev.steps ?? {}) as Record<string, Ev>).map(([op, s]) => {
             const whole = new Set(Object.entries((s.okByMinute ?? {}) as Record<string, number>).filter(([, c]) => c >= 0.9 * s.rate * 50).map(([m]) => m));
-            return [op, byStatus((inv as Ev[]).filter((x) => whole.has(x.minute.slice(0, 16))))];
+            const by = byStatus((inv as Ev[]).filter((x) => whole.has(x.minute.slice(0, 16))));
+            return [op, { byStatus: by, failureErrors: failureErrors(by), loadgen: { ok: s.ok ?? null, failed: s.failed ?? null } }];
           }),
         ),
       };
@@ -293,7 +312,7 @@ if (a1 && a8) {
       const offered = (row.offeredByShard?.[k] ?? null) as number | null;
       const ok = (row.okByShard?.[k] ?? null) as number | null;
       const served = offered ? r3((ok ?? 0) / offered) : null;
-      return { shard: Number(k), offered, ok, served, skipped: (row.skippedByShard?.[k] ?? null) as number | null, failed: (row.failedByShard?.[k] ?? null) as number | null, cpuSPerS: cpu, kneeCpuSPerS: knee, cpuOverKnee: cpu !== null && knee ? r3(cpu / knee) : null, calibrationFactor: a8.calFactor?.[k] ?? null, colo: a8.colos?.[k] ?? null };
+      return { shard: Number(k), offered, ok, served, skipped: (row.skippedByShard?.[k] ?? null) as number | null, failed: (row.failedByShard?.[k] ?? null) as number | null, cpuSPerS: cpu, kneeCpuSPerS: knee, cpuOverKnee: cpu !== null && knee ? r3(cpu / knee) : null, calibrationFactor: a8.calFactor?.[String(k)] ?? null, colo: a8.colos?.[String(k)] ?? null };
     });
     out.verdict.kneeCpuSPerS = knee;
     out.verdict.shards = shards;
@@ -306,6 +325,9 @@ if (a1 && a8) {
   // per-shard CPU includes work for other shards' ops (the pad, a remote `consume`, the directory), which balances
   // over shards in the symmetric mix; the median over shards is the figure, with and without the calibration's slow
   // shards. Outside N = 1's range the nearest step is used and the point is flagged.
+  // N = 1 has one Auth shard, so its `cpuSPerSTotal` (the sum over shards) is that shard's CPU-s/s: the same per-shard
+  // quantity as N = 8's `cpuSPerSByShard`.
+  if (a1.n !== 1 || Object.keys(a1.ramp[0]?.cpuSPerSByShard ?? { 0: 0 }).length > 1) throw new Error("matchedRate: N = 1's evidence must hold one shard");
   const n1 = (a1.ramp as Ev[]).filter((r) => r.okPerSec > 0 && r.cpuSPerSTotal !== null).map((r) => ({ rate: r.okPerSec as number, ms: (1000 * r.cpuSPerSTotal) / r.okPerSec })).sort((x, y) => x.rate - y.rate);
   const at1 = (rate: number): { ms: number; extrapolated: boolean } | null => {
     if (!n1.length) return null;
@@ -321,6 +343,8 @@ if (a1 && a8) {
     return s.length ? (s.length % 2 ? s[(s.length - 1) / 2]! : (s[s.length / 2 - 1]! + s[s.length / 2]!) / 2) : null;
   };
   out.matchedRate = (a8.ramp as Ev[]).map((r) => {
+    // Each shard's ok/s over the row's own duration: every ramp row, the one that stopped the ramp included, runs the
+    // full `rampMs` (`runStep(..., PLAN.rampMs, u)` in the harness, whose `okPerSec` is the row's ok over that too).
     const secs = a8.rampMs / 1000;
     const shards = Object.entries((r.cpuSPerSByShard ?? {}) as Record<string, number | null>).map(([k, cpu]) => {
       const rate = (r.okByShard?.[k] ?? 0) / secs;

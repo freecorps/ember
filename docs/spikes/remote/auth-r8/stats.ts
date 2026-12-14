@@ -79,8 +79,9 @@ export function overMedian(byKey: Record<string, number | null>, ratio = 1.4) {
   return {
     median: med,
     max,
-    maxOverMedian: med && max !== null ? +(max / med).toFixed(3) : null,
+    // A median of 0 (nothing measured) gives no ratio and names no shard, as no median does.
+    maxOverMedian: med !== null && med > 0 && max !== null ? +(max / med).toFixed(3) : null,
     ratio,
-    over: med ? known.filter(([, v]) => v > ratio * med).map(([k]) => Number(k)) : [],
+    over: med !== null && med > 0 ? known.filter(([, v]) => v > ratio * med).map(([k]) => Number(k)) : [],
   };
 }

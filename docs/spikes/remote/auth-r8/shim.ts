@@ -214,18 +214,28 @@ export const emberAuthLazy: typeof realEmberAuthLazy = (config, settings) => {
     // Worker (its clock advances on the call's I/O: wall time, the dry run's stand-in for Cloudflare's CPU counter),
     // then the shard's own colo.
     if (route === "/_bench/burn" && request.method === "POST") {
-      const b = (await request.json()) as { shard: number; units: number; calls: number };
-      if (!(Number.isInteger(b.shard) && b.shard >= 0 && b.shard < layout.n && Number.isInteger(b.calls) && b.calls > 0 && b.calls <= 200)) return json({ error: "bad burn" }, 400);
+      const b = (await request.json().catch(() => null)) as { shard: number; units: number; calls: number } | null;
+      if (!(b && Number.isInteger(b.shard) && b.shard >= 0 && b.shard < layout.n && Number.isInteger(b.units) && b.units > 0 && b.units <= 10_000 && Number.isInteger(b.calls) && b.calls > 0 && b.calls <= 200)) return json({ error: "bad burn" }, 400);
       const stub = stubOf<{ benchBurn(u: number): Promise<{ units: number; check: number }>; benchColo(): Promise<string | null> }>(env, b.shard);
       const ns = env[BINDING] as DurableObjectNamespace;
+      // Per call: a failed call (an eviction, a reset) is counted and its message kept, the samples taken so far stay.
+      // `callMs` and `units` hold the calls that completed, in order; `failedAt` the indexes of the ones that did not.
       const callMs: number[] = [];
+      const failedAt: number[] = [];
+      const errors: string[] = [];
       let units = 0;
       for (let i = 0; i < b.calls; i++) {
         const t0 = Date.now();
-        units += (await stub.benchBurn(b.units)).units;
-        callMs.push(Date.now() - t0);
+        try {
+          units += (await stub.benchBurn(b.units)).units;
+          callMs.push(Date.now() - t0);
+        } catch (e) {
+          failedAt.push(i);
+          if (errors.length < 3) errors.push(String(e).slice(0, 200));
+        }
       }
-      return json({ shard: b.shard, objectId: ns.idFromName(authShardName(INSTANCE, b.shard)).toString(), units, callMs, colo: await stub.benchColo() });
+      const colo = await stub.benchColo().catch(() => null);
+      return json({ shard: b.shard, objectId: ns.idFromName(authShardName(INSTANCE, b.shard)).toString(), units, callMs, failedAt, errors, colo });
     }
     if (route === "/_bench/slow" && request.method === "POST") {
       if (!sharded.probe) return json({ error: "no probe in this build" }, 404);

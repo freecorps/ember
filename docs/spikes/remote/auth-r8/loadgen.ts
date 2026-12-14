@@ -64,7 +64,7 @@ function recorder() {
   const okByShard: Record<number, number> = {};
   const byShard: Record<number, ShardCounts> = {};
   const errors: Record<string, number> = {};
-  const n = { ok: 0, failed: 0, skipped: 0, lagged: 0, late: 0, maxLagMs: 0, grants: 0, renewals: 0 };
+  const n = { ok: 0, failed: 0, unattributed: 0, skipped: 0, lagged: 0, late: 0, maxLagMs: 0, grants: 0, renewals: 0 };
   const sh = (k: number) => (byShard[k] ??= { offered: 0, ok: 0, failed: 0, skipped: 0, late: 0, hist: {} });
   return {
     /** A tick, counted under the shard it targets (resolved before the in-flight check: a skip names its shard). */
@@ -80,10 +80,12 @@ function recorder() {
       s.ok++;
       s.hist[b] = (s.hist[b] ?? 0) + 1;
     },
-    fail(k: string, shard: number) {
+    /** A failed op; `shard` null when the tick never resolved a shard (a coupled agent's draw that threw). */
+    fail(k: string, shard: number | null) {
       n.failed++;
       errors[k] = (errors[k] ?? 0) + 1;
-      sh(shard).failed++;
+      if (shard === null) n.unattributed++;
+      else sh(shard).failed++;
     },
     skip(shard: number) {
       n.skipped++;
@@ -284,8 +286,11 @@ async function makeOp(target: string, task: Task, layout: Layout, want: number |
       // directory entry and its session are created (D-c3). The slot is charged to D; the limiter's `consume` on the
       // address's shard is a secondary call, as for sign-in. A partitioned agent draws candidate emails (its own
       // `prefix`, a counter) until one's D is its shard: D is uniform under the keyed hash, so each shard gets 1/N of
-      // the rate, as the shard-agnostic agents gave it. `task.prefix` is unique per agent, step and orchestrator
-      // process, so `k` restarting at 0 never repeats an email. Addresses take their own counter, one per request sent.
+      // the rate, as the shard-agnostic agents gave it. Emails are unique: `task.prefix` is unique per agent, step and
+      // orchestrator process (the orchestrator appends its nonce and the agent's index), and `k` counts this agent's
+      // candidates, sent or rejected, so no (prefix, k) repeats. They differ from the seeded users' `bench-<run>-<i>`
+      // on purpose: a sign-up creates a new user. Its shard is `dirOf` of the very email it sends, the hash the server
+      // places it by. Addresses take their own counter, one per request sent.
       return {
         ipUsed,
         async next() {
@@ -386,8 +391,8 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
       try {
         prep = await op.next();
       } catch (e) {
-        rec.offer(-1);
-        rec.fail(String(e).slice(0, 120), -1);
+        // No shard to charge: counted in `failed` and `unattributed` (and in `offered`), never as a shard in `byShard`.
+        rec.fail(String(e).slice(0, 120), null);
         continue;
       }
     }
@@ -412,7 +417,10 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
   const bound = new Promise<"timeout">((ok) => setTimeout(() => ok("timeout"), Math.max(0, end + DRAIN_MS + 1_000 - Date.now())));
   const settled = await Promise.race([Promise.allSettled([...pending.keys()]).then(() => "settled" as const), bound]);
   clearTimeout(timer);
-  if (settled === "timeout") for (const shard of pending.values()) rec.late(shard);
+  if (settled === "timeout") {
+    for (const shard of pending.values()) rec.late(shard);
+    pending.clear();
+  }
   const out = { ...rec.out(), offered: k, seed: task.seed, startedAt: start, endedAt: Date.now(), ...(want !== undefined ? { shard: want } : { coupled: true }), ...(task.ipBase !== undefined ? { ipBase: task.ipBase, ipUsed: op.ipUsed() } : {}) };
   for (const f of atEnd) await f();
   return out;
