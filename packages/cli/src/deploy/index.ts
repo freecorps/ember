@@ -15,6 +15,9 @@ import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueN
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
 import { buildMetadata, componentBindings, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, redactMetadata, versionMetadata, type CurrentState, type DeployPlan, type WorkerMetadata } from "./plan.ts";
 import { waitForShards, type WaitOptions } from "./wait.ts";
+import { interactive } from "../prompt.ts";
+import { AUTH_SHARDS_VAR, decideAuthShards, handOverPlaceKey, liveAuthShards, PLACE_KEY_SECRET, releasePlaceKeyOut, type AuthShardsDecision, type PlaceKeyFile } from "./auth-shards.ts";
+import { authShardsStatus } from "../auth-shards.ts";
 import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredPartitionQueues, drainingValue, isPartitionReserved, prunePartitionQueues, QUEUE_PARTITIONS_VAR, readDeploymentGate, scanPartitionQueues, versionReader, wirePartitionQueues, type LiveBindings, type PartitionState, type PartitionSpec, type PruneResult } from "./partitions.ts";
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
@@ -68,6 +71,11 @@ export interface DeployOptions {
   env?: string;
   dryRun?: boolean;
   gradual?: number;
+  /** The first deploy at `ember.shards` > 1 writes the generated `EMBER_AUTH_PLACE_KEY` here (0600; refused when the file exists). */
+  placeKeyOut?: string;
+  /** May it show that key on the terminal instead (default: `interactive()`), and how (default: stdout, never `log`). */
+  interactive?: boolean;
+  printSecret?: (line: string) => void;
   message?: string;
   /** Injected for tests. */
   fetch?: typeof fetch;
@@ -306,6 +314,16 @@ async function listShardNamespace(client: CfClient, worker: string): Promise<str
 }
 
 export async function deploy(project: Project, opts: DeployOptions = {}): Promise<DeployResult> {
+  // `--place-key-out`'s file, created at the Auth shards' decision: removed (while empty) when the deploy ends before writing it.
+  const held: { file?: PlaceKeyFile } = {};
+  try {
+    return await deployOnce(project, opts, held);
+  } finally {
+    releasePlaceKeyOut(held.file);
+  }
+}
+
+async function deployOnce(project: Project, opts: DeployOptions, held: { file?: PlaceKeyFile }): Promise<DeployResult> {
   const log = opts.log ?? ((l: string) => console.log(l));
   const env = resolveEnv(project, opts.env);
   const c = project.config;
@@ -361,6 +379,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_SEEN_VAR)) throw new Error(`ember.json vars: ${E2EE_SEEN_VAR} is set by ember deploy (the app has used .e2ee()); remove it`);
   // EMBER_LOCAL_DEV marks `ember dev` (Better Auth's rate limiter off): never on a deployed Worker.
   if (env.config.vars && Object.hasOwn(env.config.vars, LOCAL_DEV_VAR)) throw new Error(`ember.json vars: ${LOCAL_DEV_VAR} marks the Worker \`ember dev\` runs (it turns Better Auth's rate limiter off); remove it`);
+  for (const name of [AUTH_SHARDS_VAR, PLACE_KEY_SECRET]) if (env.config.vars && Object.hasOwn(env.config.vars, name)) throw new Error(`ember.json vars: ${name} is set by ember deploy from ember.shards (auth.config.ts); remove it`);
   if (env.config.vars && Object.hasOwn(env.config.vars, QUEUE_PARTITIONS_VAR)) throw new Error(`ember.json vars: ${QUEUE_PARTITIONS_VAR} is set by ember deploy from "queues.partitions"; remove it`);
   // EMBER_ACTIONS_<i> / EMBER_INDEXING_<i> / EMBER_QUEUE_DRAINING: the queue partitions' bindings, before any Cloudflare call.
   const dirVars = Object.keys(env.config.vars ?? {}).filter(isDirectoryReserved);
@@ -436,11 +455,11 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
    * Local auth (PLAN §9): EMBER_AUTH_SECRET is generated on the first deploy and then only kept (`keep_bindings`):
    * re-sending it would log everybody out. EMBER_AUTH_URL (issuer / baseURL) is a plain var sent every time.
    */
-  const withAuth = (input: typeof metaInput, current: CurrentState, url: string) => {
+  const withAuth = (input: typeof metaInput, current: CurrentState, url: string, shards: AuthShardsDecision = { vars: {} }) => {
     if (!localAuth) return { input, generated: false };
-    const vars = { ...(input.vars ?? {}) };
+    const vars = { ...(input.vars ?? {}), ...shards.vars };
     vars.EMBER_AUTH_URL ??= url;
-    const secrets: Record<string, string> = { ...("secrets" in input ? input.secrets : {}) };
+    const secrets: Record<string, string> = { ...("secrets" in input ? input.secrets : {}), ...(shards.placeKey ? { [PLACE_KEY_SECRET]: shards.placeKey } : {}) };
     const generated = !(current.secrets ?? []).includes("EMBER_AUTH_SECRET");
     if (generated) secrets.EMBER_AUTH_SECRET = randomBytes(32).toString("base64url");
     return { input: { ...input, vars, ...(Object.keys(secrets).length ? { secrets } : {}) }, generated };
@@ -541,9 +560,10 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     // `.replicated()` tables: the layout, its bucket and the floor need global:main's status and R2, which a dry run does
     // not touch: the real deploy decides them (and refuses there, before uploading, when the floor says so).
     if (schemaReplicated) log("  replicas: the layout is decided by the real deploy (it reads the registry and global:main, and creates the R2 bucket)");
+    if (build.authShards) log(`  auth shards: ember.shards ${build.authShards.n}${build.authShards.locationHint ? ` (${build.authShards.locationHint})` : ""} is checked by the real deploy (it reads the Worker; the first deploy at N > 1 generates EMBER_AUTH_PLACE_KEY)`);
     const schemaHistory = await dryRunSchemaHistory();
     reportSchemaHistory(schemaHistory, true);
-    return { plan, versionId: null, url: null, dryRun: true, ...(schemaHistory ? { schemaHistory } : {}) };
+    return { plan: { ...plan, metadata: redactMetadata(plan.metadata) }, versionId: null, url: null, dryRun: true, ...(schemaHistory ? { schemaHistory } : {}) };
   }
 
   if (!accountId) throw new Error(`No Cloudflare account: set "account" in ember.json or CLOUDFLARE_ACCOUNT_ID.`);
@@ -596,6 +616,32 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     const sub = await client.request<{ subdomain?: string }>("GET", "/workers/subdomain");
     return sub.success && sub.result?.subdomain ? `https://${worker}.${sub.result.subdomain}.workers.dev` : null;
   };
+  // Auth shards (#217 c6d, deploy/auth-shards.ts): N sticky, the place key generated once; refused here, before any write.
+  const authShards = localAuth
+    ? await decideAuthShards({
+        want: build.authShards,
+        exists: current.exists,
+        secrets: current.secrets ?? [],
+        live: () => liveAuthShards(client, worker, current.activeVersions.map((v) => v.version_id)),
+        gradual: opts.gradual !== undefined,
+        ...(opts.placeKeyOut !== undefined ? { placeKeyOut: opts.placeKeyOut } : {}),
+        interactive: opts.interactive ?? interactive(),
+        env: env.name,
+        ...(adminToken
+          ? {
+              records: async () => {
+                const url = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
+                if (!url) throw new Error("auth: no deployment URL to read the Auth shards' boot records: pass --url; nothing was uploaded");
+                return authShardsStatus({ url, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
+              },
+            }
+          : {}),
+      })
+    : { vars: {} };
+  if (authShards.placeKeyFile) held.file = authShards.placeKeyFile;
+  if (build.authShards && build.auth?.kind === "local" && build.auth.profileSync !== false && build.auth.syncShard === "global:main") {
+    log(`  warning: profile sync delivers every user change to global:main, one mutation each (≈ 1,000/s, shared with all it serves): with ${build.authShards.n} Auth shards, sign-ups above that queue there (D-c16); set auth.syncShard in ember.json to another shard`);
+  }
   // `.e2ee()` guards (docs/design/e2ee.md §7.1), also before anything is created or uploaded: every shard of the
   // catalog plans this schema (with the flags) against its documents. Apps without `.e2ee()` (and no flag) skip it.
   let e2eeReport: E2eeGuardReport | undefined;
@@ -691,7 +737,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   } else if (refreshOpts && current.exists) {
     const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
     if (!adminToken || !base) log(`  warning: auth claimsVersion not checked (${!adminToken ? "no EMBER_ADMIN_TOKEN" : "no deployment URL: pass --url"})`);
-    else for (const w of await claimsVersionWarnings({ url: base, adminToken, refresh: refreshOpts, ...(opts.fetch ? { fetch: opts.fetch } : {}) })) log(`  ${w}`);
+    else for (const w of await claimsVersionWarnings({ url: base, adminToken, refresh: refreshOpts, env: env.name, ...(opts.fetch ? { fetch: opts.fetch } : {}) })) log(`  ${w}`);
   }
   // The allowance is never built for an upload the guard did not fully check (CodeRabbit advisory a, round 7): a
   // schema-less prebuilt input (nothing to plan), a first deploy (no Worker to ask), or any path above that did not
@@ -793,7 +839,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     }
     for (const n of replicatedDeployNotes({ tables: schemaTables }, byKind, replicas.layout === "pull" ? "pull" : "push")) log(`  ${n.warning ? "warning" : "note"}: ${n.text}`);
   }
-  const { input: authed, generated } = withAuth(metaInput, current, authUrl ?? "");
+  const { input: authed, generated } = withAuth(metaInput, current, authUrl ?? "", authShards);
   if (filesOn && !workersDev) workersDev = await subdomain();
   const { input, credentials: filesCreds } = await withFiles(authed, current, workersDev, client);
   const authJwks = localAuth && !(current.secrets ?? []).includes("EMBER_AUTH_JWKS");
@@ -801,6 +847,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   const plan = planDeploy({ worker, current, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
   // Whether the deploy leaves the new version sharing traffic (a gradual split), not merely whether `--gradual` was
   // passed: `planDeploy` deploys at 100% when it ignores the flag (a first deploy, an exports change, `--gradual 100`).
+  let shownPlan = plan;
   const splitDeploy = () => plan.steps.some((x) => x.kind === "deploy" && x.versions.length > 1);
   printPlan(plan, build, log, false);
   if (localAuth) log(`  auth: ${authUrl} (EMBER_AUTH_SECRET ${generated ? "generated now" : "kept from the previous deploy"})`);
@@ -886,6 +933,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       if (opts.gradual !== undefined) throw new Error("internal: a migration deploys to 100%");
       if (build.sha256 !== locked.bundleHash) throw new Error(`the bundle built here (${build.sha256.slice(0, 12)}) is not the deployed version's (${locked.bundleHash.slice(0, 12)}); nothing was uploaded`);
     }
+    // The result carries no secret value (callers keep results as evidence: P-1 on #420); the upload below sends them.
+    shownPlan = { ...plan, metadata: redactMetadata(plan.metadata) };
+    if (authShards.placeKey) handOverPlaceKey(authShards.placeKey, { ...(authShards.placeKeyFile ? { placeKeyFile: authShards.placeKeyFile } : {}), print: opts.printSecret ?? ((l) => void process.stdout.write(`${l}\n`)), log });
     for (const step of plan.steps) {
       switch (step.kind) {
         case "upload-script": {
@@ -1093,9 +1143,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
     };
     const shards = await waitForShards(w);
-    return { plan, versionId, url, dryRun: false, shards, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
+    return { plan: shownPlan, versionId, url, dryRun: false, shards, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
   }
-  return { plan, versionId, url, dryRun: false, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
+  return { plan: shownPlan, versionId, url, dryRun: false, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
 }
 
 

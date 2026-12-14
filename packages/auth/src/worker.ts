@@ -9,7 +9,7 @@
  *   export default createEmberWorker({ ..., auth });   // auth.verify(token)
  *   // and in fetch: (await auth.fetch(request, env)) ?? <ember routes>
  */
-import { OWN_ALARM } from "./own-alarm.ts";
+import { AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
@@ -143,7 +143,8 @@ import {
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { ownsVerification } from "./shards/probe.ts";
 import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type ConsumeRpcAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
-import { testShardsOf, type RouteTrace } from "./shards/flag.ts";
+import { bootLines, checkBootRecord, shardsChanged, type ShardsBootRecord, type ShardZero } from "./shards/boot.ts";
+import { deployedMismatch, placeKeyIn, testShardsOf, withShardsOption, type RouteTrace } from "./shards/flag.ts";
 import { createPlacement } from "./shards/placement.ts";
 import { authReplicaSpec } from "./codegen.ts";
 import { createRefs, REF_TABLES, refsDDL, repSpecOf, type RefAddAnswer, type RefAddMsg, type Refs, type RepState } from "./shards/refs.ts";
@@ -549,20 +550,23 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const baseURLOf = (env: AuthEnv) =>
     settings.baseURL ?? stringEnv(env, "EMBER_AUTH_URL") ?? (typeof config.baseURL === "string" ? config.baseURL : undefined);
 
-  // Auth shards (#217 c1): only under the internal `testShards` flag with N > 1; null otherwise, and then every stub,
-  // option and hook below is exactly today's. The flag's refresh knobs apply at every N (tests only; none in production).
-  const { layout, refreshKnobs } = testShardsOf(settings);
+  // Auth shards (#217 c1, c6d): `ember.shards` > 1 (or the internal `testShards` flag's N > 1); null otherwise, and then
+  // every stub, option and hook below is exactly today's. The flag's refresh knobs apply at every N (tests only).
+  const { layout, refreshKnobs } = withShardsOption(testShardsOf(settings), (config as { ember?: { shards?: number; locationHint?: string } }).ember);
   const at = (shard: number): AuthShardAt | undefined =>
     layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}), ...(layout.observeRpc ? { observe: (m: string) => layout.observeRpc!(shard, m) } : {}) } : undefined;
   const stubOf = (env: AuthEnv, shard = 0): AuthRpc => authStub<AuthRpc>(env, bindingName, instance, at(shard));
   const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
   let placeKey: Promise<PlaceKey> | null = null;
-  // Imported once per isolate; a failure is not cached (the next create tries again).
-  const placeKeyOf = (key: string): Promise<PlaceKey> =>
-    (placeKey ??= importPlaceKey(key).catch((e: unknown) => {
-      placeKey = null;
-      throw e;
-    }));
+  // Imported once per isolate (the flag's key, else the `EMBER_AUTH_PLACE_KEY` secret); a failure is not cached (the
+  // next create tries again).
+  const placeKeyOf = (): Promise<PlaceKey> =>
+    (placeKey ??= Promise.resolve()
+      .then(() => importPlaceKey(placeKeyIn(layout!, getEnv())))
+      .catch((e: unknown) => {
+        placeKey = null;
+        throw e;
+      }));
 
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
   /** The shard a session lookup goes to (§3.1 step 1): 0 without shards. */
@@ -581,7 +585,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   };
   /** The Worker's routing of `<basePath>/*` at N > 1 (`shards/route.ts`, shared with `emberAuthLazy`). */
   const routeHost: RouteHost | null = layout
-    ? { n: layout.n, project: settings.project, apiKeyHeader, placeKey: () => placeKeyOf(layout.placeKey), secret: (env) => secretOf(settings, env as AuthEnv), stub: (env, k) => stubOf(env as AuthEnv, k), stats: { padFailures: 0 } }
+    ? { n: layout.n, project: settings.project, apiKeyHeader, placeKey: placeKeyOf, secret: (env) => secretOf(settings, env as AuthEnv), stub: (env, k) => stubOf(env as AuthEnv, k), stats: { padFailures: 0 } }
     : null;
 
   const planStore = new AsyncLocalStorage<PasswordPlan | undefined>();
@@ -662,6 +666,23 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #directory: Directory | null = null;
     /** The adapter's router (§4.1, #217 c3a): on an Auth shard only; null at N = 1. */
     #adapterRouter: Router | null = null;
+    /** The boot record (§11.1, #217 c6d), and why this object serves nothing (its boot stopped before `migrate()`). */
+    #bootRecord: ShardsBootRecord | null = null;
+    #stop: { why: string } | null = null;
+
+    // #217 c6d: once the boot refused (`AuthShardsChanged`), every method serves nothing but the status, and the alarm
+    // does nothing (no retry).
+    static {
+      const proto = Auth.prototype as unknown as Record<string, (...a: unknown[]) => unknown>;
+      for (const m of Object.getOwnPropertyNames(Auth.prototype)) {
+        const f = Object.getOwnPropertyDescriptor(Auth.prototype, m)?.value as unknown;
+        if (typeof f !== "function" || ["constructor", "boot", "authStatus", "fetch"].includes(m)) continue;
+        proto[m] = function (this: Auth, ...a: unknown[]) {
+          if (!this.#stop) return (f as (...a: unknown[]) => unknown).apply(this, a);
+          return m === "alarm" ? Promise.resolve() : Promise.reject(shardsChanged(this.#stop.why));
+        };
+      }
+    }
 
     constructor(ctx: DurableObjectState, env: AuthEnv, opts?: { deferBoot?: boolean }) {
       super(ctx, env);
@@ -671,7 +692,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ? createPlacement({
             n: layout.n,
             self: this.#shard ?? null,
-            placeKey: () => placeKeyOf(layout.placeKey),
+            placeKey: placeKeyOf,
             pin: (model, v, draw) => (this.#adapterRouter ? this.#adapterRouter.pin(model, v, draw) : draw()),
             // §6.2 (#217 c5a1): the organization hooks' registration with a user's home, through the router.
             refAdd: (userId) => (this.#adapterRouter ? this.#adapterRouter.refAdd(userId) : Promise.reject(notRoutable("refAdd on an object that is no Auth shard"))),
@@ -727,7 +748,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           ? createRouter({
               n: layout.n,
               self,
-              placeKey: () => placeKeyOf(layout.placeKey),
+              placeKey: placeKeyOf,
               sql: ctx.storage.sql,
               keys: () => this.#dir().keys,
               remote: async (k, op) => {
@@ -829,7 +850,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               rateLimitStorage: routedRateLimit({
                 n: layout.n,
                 self,
-                placeKey: () => placeKeyOf(layout.placeKey),
+                placeKey: placeKeyOf,
                 local: (m) => this.#consumeLocal(m),
                 remote: (k, m) => authStub<AuthRpc>(env, bindingName, instance, at(k)).consume(m),
               }),
@@ -844,7 +865,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         this.#directory = createDirectory({
           n: layout.n,
           self,
-          placeKey: () => placeKeyOf(layout.placeKey),
+          placeKey: placeKeyOf,
           sql: ctx.storage.sql,
           tx: (fn) => ctx.storage.transactionSync(fn),
           now: () => Date.now(),
@@ -1033,6 +1054,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.#directory !== null;
     }
 
+    /** Why this shard serves nothing (§11.1, #217 c6d), or null: the runtime's outbox wrap refuses its own calls too. */
+    [AUTH_STOPPED](): string | null {
+      return this.#stop?.why ?? null;
+    }
+
     /** The runtime's profile sync at N > 1 (#217 c5c): this shard's consistent read; undefined at N = 1. Not an RPC. */
     [APP_SYNC](): AppSyncShard | undefined {
       return this.#appSync ?? undefined;
@@ -1081,6 +1107,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
+      // §11.1 (#217 c6d): N, the index and K_place are sticky; read (and written at a shard's first boot) before anything else.
+      // `placeKey` is read only at N > 1 (`checkBootRecord`), so `layout` is set where it runs. From `ember.shards` only, a
+      // shard k > 0's first boot asks shard 0's record (m-B3 on #420; shard 0 never asks, so no cycle).
+      const zero = layout?.record === undefined ? {} : { shardZero: () => stubOf(this.env, 0).authStatus() as unknown as Promise<ShardZero> };
+      const b = await checkBootRecord(this.ctx.storage.sql, { n: layout?.n ?? 1, k: this.#shard, ...(layout?.locationHint ? { h: layout.locationHint } : {}), placeKey: () => placeKeyIn(layout!, getEnv()), deployed: deployedMismatch(layout, getEnv()), ...zero });
+      this.#bootRecord = b.record;
+      this.#stop = b.refused === null ? null : { why: b.refused };
+      if (this.#stop) return console.error(`ember: auth ${shardsChanged(this.#stop.why).message}`);
       this.#refresh = refreshSettingsOf(settings, config, this.options);
       this.#body = this.#refresh?.getSession ? { hidden: new Set(outputSchemaOf(this.options)[2]) } : null;
       // Q12 against Better Auth's resolved options (a plugin's `init`): decided in #358's one read (`#tokenServed`),
@@ -1473,6 +1507,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * shard (N > 1) an `AuthShardStatus`: the key status and this shard's own lines (§9, #217 c6).
      */
     async authStatus(): Promise<AuthKeyStatus> {
+      // A refused shard (§11.1) answers why, and its record's N and fingerprint, nothing else (its boot read nothing more).
+      if (this.#stop) {
+        if (typeof this.#shard !== "number") throw shardsChanged(this.#stop.why);
+        const r = this.#bootRecord;
+        return { grantKey: "unreadable", wrappedUnder: null, shard: this.#shard, shardsChanged: this.#stop.why, ...(r ? bootLines(r) : {}) } as AuthKeyStatus;
+      }
       const status = await this.#keyStatus();
       if (typeof this.#shard !== "number") return status;
       const sql = this.ctx.storage.sql;
@@ -1495,6 +1535,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(this.#refresh && this.#serving ? { feedPages: this.#feedPages() } : {}),
         sensitiveRate: this.#sensitive.rate(now),
         authBusy: this.#busy,
+        ...(this.#bootRecord ? bootLines(this.#bootRecord) : {}),
       };
       return shard;
     }
@@ -2150,7 +2191,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      */
     async #homeOf(kind: string, key: string): Promise<number | undefined> {
       if (!layout || typeof this.#shard !== "number") return undefined;
-      if ((await place(await placeKeyOf(layout.placeKey), `${kind}:${key}`)) % layout.n !== this.#shard) return undefined;
+      if ((await place(await placeKeyOf(), `${kind}:${key}`)) % layout.n !== this.#shard) return undefined;
       return dirHome(this.ctx.storage.sql, this.#shard, kind, key);
     }
 
@@ -2230,7 +2271,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Auth shards (D-c9): one rate-limit consume, on the shard `place("rl:" + key) mod N` names (`shards/rate-limit.ts`). */
     async consume(m: RateLimitConsume): Promise<ConsumeRpcAnswer> {
       if (!layout || typeof this.#shard !== "number") throw notRoutable("consume reached an object that is no Auth shard");
-      const refused = this.#misrouted((await place(await placeKeyOf(layout.placeKey), `rl:${m.key}`)) % layout.n, "consume");
+      const refused = this.#misrouted((await place(await placeKeyOf(), `rl:${m.key}`)) % layout.n, "consume");
       // A value, not a throw: the caller tells it from an unreachable shard by its shape (`routedRateLimit`).
       if (refused) return { misrouted: refused.message };
       return bounded(() => this.#consumeLocal(m));

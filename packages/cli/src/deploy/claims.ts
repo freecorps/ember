@@ -61,11 +61,11 @@ type Status = {
 };
 
 /** The lines `ember deploy` prints: a claimsRollout too short for the live sessions, a third bump, D-b22's scale. */
-export async function claimsVersionWarnings(o: { url: string; adminToken: string; refresh: RefreshDeployOptions; fetch?: typeof fetch }): Promise<string[]> {
+export async function claimsVersionWarnings(o: { url: string; adminToken: string; refresh: RefreshDeployOptions; fetch?: typeof fetch; env?: string }): Promise<string[]> {
   let body: Status;
   try {
     // The admin token goes only to https (http only to this machine) (CWE-319): a refused URL is a "not checked".
-    const r = await (o.fetch ?? fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${o.adminToken}` } });
+    const r = await (o.fetch ?? fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${o.adminToken}`, ...(o.env ? { "x-ember-env": o.env } : {}) } });
     body = (await r.json().catch(() => ({}))) as Status;
     if (!r.ok || !body.ok) return [`warning: auth claimsVersion not checked (GET /api/_ember/auth/status answered HTTP ${r.status})`];
   } catch (e) {
@@ -79,7 +79,7 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
   if (missing.length) {
     out.push(
       `warning: auth claimsVersion checked on ${lines.length} of ${lines.length + missing.length} Auth shards: ${missing.map((k) => `shard ${k}`).join(", ")} did not answer. ` +
-        "The lines below are the answering shards' (their live sessions summed, their scale each); the missing shards' claims version, rollout, sessions and scale were not checked",
+        "The lines below are the answering shards' (the busiest one's live sessions, their scale each); the missing shards' claims version, rollout, sessions and scale were not checked",
     );
   }
   const cvs = (Array.isArray(body.shards) ? body.shards : []).flatMap((l) => (typeof l.claimsVersion?.cv === "string" ? [{ shard: String(l.shard), cv: l.claimsVersion.cv }] : []));
@@ -102,8 +102,9 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
   // An older auth package or a DO that does not serve the mode yet reports no record: nothing to compare. An unchanged
   // version makes no new one: no rollout to size and no third version, so `previousOpen` matters only for a bump.
   if (typeof cv === "string" && withoutEpoch(cv) !== expected) {
-    const answered = lines.filter((l) => typeof l.sessions === "number");
-    const n = typeof body.sessions === "number" ? body.sessions : missing.length && answered.length ? answered.reduce((t, l) => t + (l.sessions as number), 0) : null;
+    // At N > 1 each Auth shard rolls its own sessions out at ROLLOUT_RATE (§7.2, c6a-6): the busiest shard's are measured.
+    const top = lines.filter((l) => typeof l.sessions === "number").reduce<(typeof lines)[number] | null>((a, l) => (a && (a.sessions as number) >= (l.sessions as number) ? a : l), null);
+    const n = lines.length ? ((top?.sessions as number | undefined) ?? null) : typeof body.sessions === "number" ? body.sessions : null;
     // Both sides in ms: claimsRollout against ceil(n · 1000 / ROLLOUT_RATE), the time n live sessions take at that rate.
     const w = o.refresh.claimsRollout;
     // Q12 turned on or off adds or drops only the `~b` suffix: the Auth DO takes no rollout for it (W null, G11).
@@ -123,7 +124,7 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
     }
     if (!toggled && w !== "auto" && n !== null && w < Math.ceil((n * 1000) / ROLLOUT_RATE)) {
       out.push(
-        `warning: auth claimsVersion ${cv} → ${expected} with claimsRollout ${w} ms: ${n} live sessions${typeof body.sessions === "number" ? "" : " (on the Auth shards that answered)"} renew at the Auth DO within it, ` +
+        `warning: auth claimsVersion ${cv} → ${expected} with claimsRollout ${w} ms: ${n} live sessions ${top ? `on Auth shard ${String(top.shard)} (the busiest${missing.length ? " of those that answered" : ""}; each shard renews its own) renew at that shard` : "renew at the Auth DO"} within it, ` +
           `more than ${ROLLOUT_RATE}/s on top of the steady load (docs/design/auth-refresh.md §6.3); "auto" spreads them at ${ROLLOUT_RATE}/s`,
       );
     }

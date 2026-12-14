@@ -38,20 +38,29 @@ describe("claimsVersionWarnings", () => {
     const line = (shard: number, cv: string, o: Record<string, unknown> = {}) => ({ shard, claimsVersion: record({ cv }), ...o });
     // One shard missing: no tier-wide sums; the answering shards' sessions and scale are still checked (re-check B m-B2).
     const partial = { ok: true, claimsVersion: record(), shards: [line(0, "1", { sessions: 9_000, reconfirmRate: 250, beyondSupportedScale: true }), line(2, "1", { sessions: 6_000, reconfirmRate: 1, beyondSupportedScale: false })], missingShards: [{ shard: 1, error: "late" }] };
-    const head = "warning: auth claimsVersion checked on 2 of 3 Auth shards: shard 1 did not answer. The lines below are the answering shards' (their live sessions summed, their scale each); the missing shards' claims version, rollout, sessions and scale were not checked";
+    const head = "warning: auth claimsVersion checked on 2 of 3 Auth shards: shard 1 did not answer. The lines below are the answering shards' (the busiest one's live sessions, their scale each); the missing shards' claims version, rollout, sessions and scale were not checked";
     const scale = "warning: auth reconfirmation renewals on Auth shard 0 at 250.0/s, beyond the supported scale of Worker refresh (240/s, docs/design/auth-refresh.md D-b22): raise ember.refresh.reconfirmAfter";
     expect((await warn(partial, { claimsVersion: "1", claimsRollout: 1_000 })).w).toEqual([head, scale]);
-    // A bump: 15,000 sessions on the answering shards need 100 s at 150/s.
+    // A bump: each shard renews its own sessions at 150/s (§7.2, c6a-6): shard 0's 9,000 need 60 s.
     expect((await warn(partial, { claimsVersion: "2", claimsRollout: 1_000 })).w).toEqual([
       head,
-      expect.stringMatching(/^warning: auth claimsVersion 1 → 2 with claimsRollout 1000 ms: 15000 live sessions \(on the Auth shards that answered\) renew/),
+      "warning: auth claimsVersion 1 → 2 with claimsRollout 1000 ms: 9000 live sessions on Auth shard 0 (the busiest of those that answered; each shard renews its own) renew at that shard within it, more than 150/s on top of the steady load (docs/design/auth-refresh.md §6.3); \"auto\" spreads them at 150/s",
       scale,
     ]);
+    expect((await warn(partial, { claimsVersion: "2", claimsRollout: 60_000 })).w).toEqual([head, scale]);
     const apart = { ok: true, claimsVersion: record(), sessions: 1, shards: [line(0, "1"), line(1, "2")] };
     expect((await warn(apart, { claimsVersion: "1", claimsRollout: 1_000 })).w).toEqual([
       "warning: Auth shards report different claims versions (shard 0: 1; shard 1: 2): a boot in progress or a shard on another build; compared against the lowest answering shard's",
     ]);
     expect((await warn({ ...apart, shards: [line(0, "1"), line(1, "1")] }, { claimsVersion: "1", claimsRollout: 1_000 })).w).toEqual([]);
+  });
+
+  it("N Auth shards (#217 c6d, c6a-6): the rollout window is each shard's, so the busiest shard's sessions are measured, never the sum", async () => {
+    const line = (shard: number, sessions: number) => ({ shard, claimsVersion: record(), sessions, reconfirmRate: 0, beyondSupportedScale: false });
+    // 4 × 9,000 = 36,000 sessions (240 s at 150/s) but 60 s per shard: a 60 s window suffices.
+    const all = { ok: true, claimsVersion: record(), sessions: 36_000, shards: [line(0, 9_000), line(1, 9_000), line(2, 9_000), line(3, 9_000)] };
+    expect((await warn(all, { claimsVersion: "2", claimsRollout: 60_000 })).w).toEqual([]);
+    expect((await warn(all, { claimsVersion: "2", claimsRollout: 59_999 })).w).toEqual([expect.stringMatching(/: 9000 live sessions on Auth shard 0 \(the busiest; each shard renews its own\) renew at that shard within it/)]);
   });
 
   it("a bump whose claimsRollout is shorter than the live sessions at 150/s; auto never is", async () => {
@@ -183,11 +192,11 @@ async function deployed(build: { auth: AuthMode; authRefresh?: RefreshDeployOpti
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "app", account: "acc", compatibilityDate: "2026-10-01", environments: { prod: {} } }, null, 2));
   const project = loadProject(dir);
-  const asked: Array<{ url: string; auth: string | null }> = [];
+  const asked: Array<{ url: string; auth: string | null; env: string | null }> = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     if (url.pathname === "/api/_ember/auth/status") {
-      asked.push({ url: url.href, auth: new Headers(init?.headers).get("authorization") });
+      asked.push({ url: url.href, auth: new Headers(init?.headers).get("authorization"), env: new Headers(init?.headers).get("x-ember-env") });
       return new Response(JSON.stringify({ ok: true, grantKey: "ok", wrappedUnder: 0, claimsVersion: record(), sessions: 15_000, reconfirmRate: 0, beyondSupportedScale: false }), { headers: { "content-type": "application/json" } });
     }
     // A local-auth deploy reads the new Worker's JWKS (a no-op `sleep` would turn its retry loop into a spin).
@@ -213,7 +222,7 @@ describe("ember deploy: the claims version check", () => {
   it("a --prebuilt deploy is checked too: the build carries ember/auth.config.ts's refresh options", async () => {
     const t = await deployed({ auth: null, authRefresh: { claimsVersion: "2", claimsRollout: 1_000 } });
     await t.go({ adminToken: "t0ken", e2eeGuardUrl: "https://app.example.com" });
-    expect(t.asked).toEqual([{ url: "https://app.example.com/api/_ember/auth/status", auth: "Bearer t0ken" }]);
+    expect(t.asked).toEqual([{ url: "https://app.example.com/api/_ember/auth/status", auth: "Bearer t0ken", env: "prod" }]);
     expect(t.lines).toContainEqual(expect.stringMatching(/^ {2}warning: auth claimsVersion 1 → 2 with claimsRollout 1000 ms: 15000 live sessions/));
   });
 

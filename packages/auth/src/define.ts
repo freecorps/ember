@@ -15,6 +15,7 @@ import { installFetchTimeout } from "./fetch-timeout.ts";
 import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
 import type { ReservedClaim } from "./refresh/claims.ts";
 import { claimsVersionOf, refreshOptionsOf, type RefreshSettings } from "./refresh/options.ts";
+import { isAuthShardCount } from "./routing.ts";
 
 // Before auth.config.ts builds its clients (it imports defineAuth first): one that captures `globalThis.fetch` when
 // built, like the Stripe SDK's `createFetchHttpClient()`, then gets the bounded fetch (`ember.fetchTimeoutMs`).
@@ -27,6 +28,15 @@ export type AuthSession = {
 };
 
 export interface EmberAuthExtras {
+  /**
+   * Auth shards (docs/design/auth-sharding.md §2.1, §11.1): N, a power of two from 1 to 64; default 1. Sticky: set it
+   * before an environment's first deploy, which generates the `EMBER_AUTH_PLACE_KEY` secret; `ember deploy` refuses a
+   * change on an existing environment (moving one to N > 1 is #332). At N > 1 some plugins and options are refused
+   * (§8), and ids, session tokens and JWT kids are 33 characters.
+   */
+  shards?: number;
+  /** One Cloudflare location hint for every Auth shard (D-c17): only with `shards` > 1, and sticky with it. */
+  locationHint?: string;
   /**
    * Extra JWT claims (keep them small: they ride along with every request / socket). Registered JWT names (`iss`,
    * `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) are dropped: Ember sets them itself.
@@ -168,6 +178,7 @@ function defineAuthValue<const O extends DefineAuthInput>(options: O): EmberAuth
     if (pluginIds.has(p.id)) throw new Error(`defineAuth: plugin "${p.id}" is listed twice`);
     pluginIds.add(p.id);
   }
+  if (((options as { ember?: { shards?: number } }).ember?.shards ?? 1) > 1) assertShardable(options);
   return Object.freeze({ ...options, __emberAuth: true as const }) as unknown as EmberAuthConfig<O & BetterAuthOptions, ClaimsOfOptions<O>>;
 }
 
@@ -183,6 +194,39 @@ function assertEmberExtras(ember: unknown): void {
   }
   fetchTimeoutMsOf(e.fetchTimeoutMs, "defineAuth");
   refreshOptionsOf(e as { refresh?: unknown; jwtTtl?: unknown }, "defineAuth");
+  if (e.shards !== undefined && !isAuthShardCount(e.shards)) throw new Error(`defineAuth: ember.shards must be a power of two from 1 to 64 (got ${String(e.shards)})`);
+  if (e.locationHint !== undefined) {
+    if (!LOCATION_HINTS.includes(e.locationHint as string)) throw new Error(`defineAuth: ember.locationHint must be one of ${LOCATION_HINTS.join(", ")}`);
+    if ((e.shards ?? 1) === 1) throw new Error("defineAuth: ember.locationHint applies only with ember.shards > 1");
+  }
+}
+
+/** Cloudflare's Durable Object location hints: `@freecorps/ember-server`'s `LOCATION_HINTS`, which the CLI's record check uses (a test holds them equal). */
+const LOCATION_HINTS: readonly string[] = ["wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me"];
+
+/** The plugins §8 refuses at N > 1, with the reason the refusal gives. */
+const UNSHARDABLE: Record<string, string> = {
+  scim: "a group change spans users on many Auth shards in one transaction",
+  "oauth-provider": "its authorization codes carry no shard tag",
+  oidc: "its authorization codes carry no shard tag",
+  "oidc-provider": "its authorization codes carry no shard tag",
+  mcp: "its authorization codes carry no shard tag",
+  "device-authorization": "a device code and its approving user need one owner",
+  "oauth-proxy": "it forwards OAuth state Ember has not audited",
+  "oauth-popup": "it forwards OAuth state Ember has not audited",
+};
+/** The plugin ids §8 audited for N > 1. */
+const SHARDABLE = new Set(["organization", "admin", "two-factor", "passkey", "api-key", "sso", "magic-link", "email-otp", "phone-number", "username", "anonymous", "multi-session", "jwt", "bearer", "expo", "stripe", "siwe", "generic-oauth", "one-tap", "one-time-token", "custom-session", "have-i-been-pwned", "captcha", "open-api", "last-login-method", "additional-fields"]);
+
+/** D-c10 (§8, §15 row 4): what `ember.shards` > 1 refuses. Nothing is checked at N = 1. */
+function assertShardable(options: DefineAuthInput): void {
+  const refuse = (what: string, why: string) => new Error(`defineAuth: ${what} is not supported with ember.shards > 1 (${why}); see docs/design/auth-sharding.md §8`);
+  for (const p of options.plugins ?? []) {
+    if (UNSHARDABLE[p.id] !== undefined) throw refuse(`plugin "${p.id}"`, UNSHARDABLE[p.id]!);
+    if (!SHARDABLE.has(p.id)) throw refuse(`plugin "${p.id}"`, "not audited for Auth shards");
+    if (p.id === "anonymous" && typeof (p as { options?: { generateRandomEmail?: unknown } }).options?.generateRandomEmail === "function") throw refuse('plugin "anonymous" with a custom generateRandomEmail', "a custom email generator is not audited across Auth shards");
+  }
+  if ((options as { advanced?: { database?: { generateId?: unknown } } }).advanced?.database?.generateId !== undefined) throw refuse("advanced.database.generateId", "ids carry their Auth shard's tag");
 }
 
 /** A valid `ember.fetchTimeoutMs` as milliseconds (0: no bound); anything else throws, so a typo never turns it off. */

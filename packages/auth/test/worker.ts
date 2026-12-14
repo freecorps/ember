@@ -714,6 +714,27 @@ export const rerunAuth = emberAuth(
 );
 export const RerunAuth = rerunAuth.Auth;
 
+/**
+ * #217 c6d: the public option, no test flag (`ember.shards: 2` with a hint; `EMBER_AUTH_PLACE_KEY` from the test vars)
+ * on `AUTH_OPTION`, both entry points (test/shards-option.test.ts).
+ */
+export const optionConfig = defineAuth({ emailAndPassword: { enabled: true }, ember: { shards: 2, locationHint: "weur" } });
+export const optionAuth = emberAuth(optionConfig, { project: "acme", binding: "AUTH_OPTION" });
+export const optionLazy = emberAuthLazy(async () => ({ default: optionConfig }), { project: "acme", binding: "AUTH_OPTION", static: authStaticSettings(optionConfig)! });
+export const OptionAuth = optionAuth.Auth;
+
+/**
+ * B-1 on #420: a build at `ember.shards: 4` deployed without `ember deploy` (an older CLI, wrangler) over an environment
+ * at 2: the Worker's `EMBER_AUTH_SHARDS` is `skewRecord.value` (the old record, or none), on `AUTH_SKEW`.
+ */
+export const skewRecord: { value: string | undefined } = { value: "2@weur" };
+const skewEnv = new Proxy(env as unknown as Record<string, unknown>, { get: (t, p) => (p === "EMBER_AUTH_SHARDS" ? skewRecord.value : Reflect.get(t, p)) });
+const skewConfig = defineAuth({ emailAndPassword: { enabled: true }, ember: { shards: 4, locationHint: "weur" } });
+export const skewAuth = emberAuth(skewConfig, { project: "acme", binding: "AUTH_SKEW", env: skewEnv as never });
+/** The same build's lazy entry (the generated Worker's), whose routing checks the var too (review B m-B2 on #420). */
+export const skewLazy = emberAuthLazy(async () => ({ default: skewConfig }), { project: "acme", binding: "AUTH_SKEW", env: skewEnv as never, static: authStaticSettings(skewConfig)! });
+export const SkewAuth = skewAuth.Auth;
+
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */
 export const pwUserEvents: { event: string; user: Record<string, unknown> }[] = [];
 

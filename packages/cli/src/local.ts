@@ -1,5 +1,7 @@
 // Local runtime: the bundled Worker in Miniflare (workerd), SQLite-backed DOs persisted under .ember/.
 
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { convertV4MiniflareOptions, Miniflare, type MiniflareOptions } from "miniflare";
 import { doClasses, runtimeVersion, type WorkerBuild } from "./build.ts";
@@ -72,6 +74,20 @@ export function remoteBindingOptions(r: RemoteBindings): Record<string, unknown>
   };
 }
 
+/**
+ * `ember dev` at `ember.shards` > 1 (#217 c6d): a place key generated on this machine at the first run and kept in the
+ * state directory (`.ember/auth-place-key`, mode 0600), so the local Auth shards keep their boot record across runs.
+ * It never leaves the machine and is never printed.
+ */
+function devPlaceKey(project: Project): string {
+  const file = join(project.stateDir, "auth-place-key");
+  if (existsSync(file)) return readFileSync(file, "utf8").trim();
+  const key = randomBytes(32).toString("hex");
+  mkdirSync(project.stateDir, { recursive: true });
+  writeFileSync(file, `${key}\n`, { mode: 0o600 });
+  return key;
+}
+
 export function miniflareOptions(project: Project, build: WorkerBuild, opts: LocalOptions = {}): MiniflareOptions {
   const c = project.config;
   const localAuth = build.auth?.kind === "local";
@@ -82,6 +98,8 @@ export function miniflareOptions(project: Project, build: WorkerBuild, opts: Loc
     ? {
         EMBER_AUTH_SECRET: `ember-dev-only-secret-${c.project}-do-not-use-in-production`,
         ...(opts.port ? { EMBER_AUTH_URL: `http://${host}:${opts.port}` } : {}),
+        // `ember.shards` (#217 c6d): the key kept on this machine, and the record `ember deploy` writes (B-1 on #420).
+        ...(build.authShards ? { EMBER_AUTH_PLACE_KEY: devPlaceKey(project), EMBER_AUTH_SHARDS: `${build.authShards.n}${build.authShards.locationHint ? `@${build.authShards.locationHint}` : ""}` } : {}),
       }
     : {};
   // Miniflare 5 takes a new config shape; the v4 (flat) options are converted by miniflare itself.

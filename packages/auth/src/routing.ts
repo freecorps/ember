@@ -101,6 +101,22 @@ export async function importPlaceKey(raw: Uint8Array | string): Promise<PlaceKey
   return crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 }
 
+/**
+ * The fingerprint of `K_place` (#217 c6d, §11.1) each Auth shard records at its first boot and `ember auth shards
+ * restore-place-key` compares: 16 bytes of SHA-256 over a label and the key's 32 bytes, as hex. The same key in hex or
+ * base64url gives the same one; it reveals nothing of the key.
+ */
+export async function placeKeyFingerprint(raw: string): Promise<string> {
+  const key = decodeKey(raw);
+  if (key.length !== 32) throw new Error("auth: the placement key K_place is 32 bytes");
+  const label = new TextEncoder().encode("ember-auth-place-key-fingerprint\0");
+  const msg = new Uint8Array(label.length + 32);
+  msg.set(label);
+  msg.set(key, label.length);
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", msg));
+  return Array.from(h.subarray(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function decodeKey(s: string): Uint8Array<ArrayBuffer> {
   if (/^[0-9a-f]{64}$/i.test(s)) return Uint8Array.from(s.match(/../g)!, (h) => parseInt(h, 16));
   const b64 = s.replace(/-/g, "+").replace(/_/g, "/");

@@ -247,6 +247,12 @@ export interface AuthStaticSettings {
    * `sameStaticSettings` tells apart).
    */
   disabledPaths?: DisabledPaths | null;
+  /**
+   * `ember.shards` (#217 c6d, §2.1), only when above 1, with `ember.locationHint` when set: the Worker routes with them
+   * before Better Auth loads, and the full path refuses to construct when the config resolves to other values.
+   */
+  shards?: number;
+  locationHint?: string;
 }
 
 export interface AuthWorkerSettings {
@@ -289,7 +295,7 @@ export function staticSettingsOfResolved(config: {
   plugins?: readonly { id?: unknown }[] | undefined;
   emailAndPassword?: { password?: { hash?: unknown; verify?: unknown } | undefined } | undefined;
   advanced?: { ipAddress?: unknown } | undefined;
-  ember?: { passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown } | undefined;
+  ember?: { passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined } | undefined;
 }): AuthStaticSettings {
   const pw = config.emailAndPassword?.password;
   const ipAddress = ipAddressOf(config.advanced?.ipAddress);
@@ -299,6 +305,8 @@ export function staticSettingsOfResolved(config: {
   // Auth's substring test); a value Better Auth cannot read (null here) turns the refresh off (`refreshStaticOf`).
   const d = disabledPathsOf(config.disabledPaths);
   const disabledPaths = d === null || typeof d === "string" ? d : [...new Set(d)].sort();
+  const shards = config.ember?.shards ?? 1;
+  const hint = config.ember?.locationHint;
   return {
     basePath: config.basePath ?? DEFAULT_BASE_PATH,
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
@@ -312,6 +320,7 @@ export function staticSettingsOfResolved(config: {
     },
     ...(refresh ? { refresh } : {}),
     ...(disabledPaths === null || disabledPaths.length ? { disabledPaths } : {}),
+    ...(shards > 1 ? { shards, ...(hint ? { locationHint: hint } : {}) } : {}),
   };
 }
 

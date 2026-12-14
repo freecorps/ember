@@ -33,12 +33,12 @@ export const ALLOWED = {
   sessionCheck: {
     expect: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.lookupSession"] },
     reason: "a bearer token that is not a JWT (a session token) is looked up in the Auth DO, on every request that carries one",
-    removedBy: "#217",
+    removedBy: "by design (D-b3); one Auth DO at N = 1, the token's Auth shard at N > 1 (#217 c)",
   },
   jwksFetch: {
     expect: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.getJwks"] },
     reason: "a Worker isolate without an embedded JWKS (EMBER_AUTH_JWKS) fetches the Auth DO's keys on its first JWT (then every 15 min, or on an unknown kid)",
-    removedBy: "#217",
+    removedBy: "by design (D-b3); one Auth DO at N = 1, the token's Auth shard at N > 1 (#217 c)",
   },
   routedToGlobal: {
     expect: { counts: { global: 1, system: 0, auth: 0 }, calls: ["global.query"] },
