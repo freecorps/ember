@@ -40,7 +40,7 @@
 
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import * as esbuild from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "../../../../packages/cli/node_modules/miniflare/dist/src/index.js";
@@ -2302,7 +2302,7 @@ async function remote() {
       console.error(`refusing to start: no saturated N = 1 ramp in ${n1Evidence()} (run N = 1 first, or pass --n1-label)`);
       process.exit(1);
     }
-    r.ev.n1Reference = { file: n1Evidence().slice(EVIDENCE.length + 1), sha256: createHash("sha256").update(readFileSync(n1Evidence())).digest("hex"), t1: plan.t1 ?? null, uVerdict: plan.uVerdict ?? null };
+    r.ev.n1Reference = { file: basename(n1Evidence()), sha256: createHash("sha256").update(readFileSync(n1Evidence())).digest("hex"), t1: plan.t1 ?? null, uVerdict: plan.uVerdict ?? null };
     say(`N = 1 reference: ${r.ev.n1Reference.file}, T1 ${plan.t1} ok/s, verdict step u = ${plan.uVerdict}`);
   }
   if (phase === "run") {
