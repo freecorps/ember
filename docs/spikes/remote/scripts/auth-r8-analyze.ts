@@ -32,6 +32,8 @@ const DRY = process.argv.includes("--dry");
 const EVIDENCE = join(import.meta.dir, "../evidence");
 const labelAt = process.argv.indexOf("--label");
 const LABEL = labelAt >= 0 ? process.argv[labelAt + 1] : undefined;
+// `--label` given without its value must not fall back to the unlabelled files (run 1's).
+if (labelAt >= 0 && (LABEL === undefined || LABEL.startsWith("--"))) throw new Error("--label needs a value ([a-z0-9-])");
 if (LABEL !== undefined && (DRY || !/^[a-z0-9][a-z0-9-]{0,30}$/.test(LABEL))) throw new Error("--label: a remote re-run's label ([a-z0-9-])");
 /** N = 1's evidence is the first run's; a label names N = 8's re-run (auth-r8.ts `--label`). */
 const file = (n: number) => join(EVIDENCE, `auth-r8${DRY ? "-dry" : ""}-n${n}${LABEL && n === 8 ? `-${LABEL}` : ""}.json`);

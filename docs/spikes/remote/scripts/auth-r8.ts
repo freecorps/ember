@@ -73,9 +73,16 @@ const TMP = join(REPO, "packages/cli/.tmp");
 
 const argv = process.argv.slice(2);
 const phase = argv[0] ?? "";
+/** A value flag (`--n 8`, `--label run2`, `--inject seed`); one given without its value is a usage error (exit 64). */
 const flag = (name: string) => {
   const i = argv.indexOf(`--${name}`);
-  return i >= 0 ? argv[i + 1] : undefined;
+  if (i < 0) return undefined;
+  const v = argv[i + 1];
+  if (v === undefined || v.startsWith("--")) {
+    console.error(`--${name} needs a value`);
+    process.exit(64);
+  }
+  return v;
 };
 const LOCAL = phase === "dry" || phase === "seedrows" || phase === "teardown-test" || phase === "decouple";
 if (!["dry", "seedrows", "teardown-test", "decouple", "build", "run", "resume", "analytics", "placements", "destroy"].includes(phase)) {
@@ -372,7 +379,13 @@ class Run {
       const t = log.timestamp > 1e14 ? Math.floor(log.timestamp / 1000) : log.timestamp;
       fold(agg, { outcome: log.level, scriptName: script, eventTimestamp: t, exceptions: [], logs: [{ level: log.level, message: [log.message], timestamp: t }], event: null }, redact);
     };
-    const app = new Miniflare({ ...miniflareOptions(project, build, { persist: false, port, vars: { EMBER_ADMIN_TOKEN: adminToken, EMBER_LOCAL_DEV: "0" } }), handleStructuredLogs: logsTo(this.names.worker) } as never);
+    const appOptions = miniflareOptions(project, build, { persist: false, port, vars: { EMBER_ADMIN_TOKEN: adminToken, EMBER_LOCAL_DEV: "0" } }) as unknown as { workers: Array<{ dev?: Record<string, unknown> }> };
+    // The Cache API off (Miniflare's no-op cache), as on `workers.dev`, where the remote runs serve the app: there the
+    // auth refresh path has no colo tier (`#tierFor`), so every `/token` without a grant (`r`) takes the Auth DO. With
+    // Miniflare's cache on, a session whose grant an earlier no-grant `/token` cached (the sample check, a repeat draw)
+    // was served by the Worker, and the probe counted fewer DO `handle`s than `r`'s ok (22 for 24: PR #425's review).
+    for (const w of appOptions.workers) w.dev = { ...w.dev, cacheAPI: false };
+    const app = new Miniflare({ ...appOptions, handleStructuredLogs: logsTo(this.names.worker) } as never);
     this.starting.push(app);
     this.url = (await app.ready).href.replace(/\/$/, "");
     this.localResources.push({ name: this.names.worker, url: this.url });

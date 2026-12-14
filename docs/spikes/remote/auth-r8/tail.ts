@@ -216,6 +216,7 @@ export class TailCapture {
   readonly agg: TailAgg;
   #open = new Map<string, { id: string; ws: WebSocket }>();
   #stopped = false;
+  #timers = new Set<ReturnType<typeof setTimeout>>();
   constructor(
     readonly o: {
       scripts: string[];
@@ -235,10 +236,24 @@ export class TailCapture {
     this.agg.startedAt = new Date().toISOString();
     for (const s of this.o.scripts) await this.#openOne(s);
   }
+  /** A reopen, tracked so `stop()` clears it: a pending timer would hold the orchestrator's exit after its teardown. */
+  #later(script: string, ms: number): void {
+    if (this.#stopped) return;
+    const t = setTimeout(() => {
+      this.#timers.delete(t);
+      void this.#openOne(script);
+    }, ms);
+    this.#timers.add(t);
+  }
   async #openOne(script: string): Promise<void> {
     if (this.#stopped) return;
     try {
       const { id, url } = await this.o.create(script, [{ outcome: TAIL_OUTCOMES }]);
+      // `stop()` ran while this session was being created: delete it, never open it.
+      if (this.#stopped) {
+        await this.o.remove(script, id).catch((e: unknown) => this.#problem(`${script}: the tail session could not be deleted (${(e as Error).message})`));
+        return;
+      }
       // Bun's WebSocket takes `protocols` and `headers`; Cloudflare's tail answers only `trace-v1`.
       const ws = new WebSocket(url, { protocols: ["trace-v1"], headers: { "user-agent": "ember-bench-r8" } } as never);
       this.#open.set(script, { id, ws });
@@ -257,16 +272,18 @@ export class TailCapture {
         this.#problem(`${script}: the tail session closed (${c.code}); reopening in 5 s, events in between are not seen`);
         this.#open.delete(script);
         void this.o.remove(script, id).catch(() => undefined);
-        setTimeout(() => void this.#openOne(script), 5_000);
+        this.#later(script, 5_000);
       });
     } catch (e) {
       this.#problem(`${script}: the tail session could not be opened (${(e as Error).message}); retrying in 30 s`);
-      setTimeout(() => void this.#openOne(script), 30_000);
+      this.#later(script, 30_000);
     }
   }
   /** Closes every session and deletes it; the windows place each event in its step. */
   async stop(windows: Array<{ label: string; start: number; end: number }> = []): Promise<TailAgg> {
     this.#stopped = true;
+    for (const t of this.#timers) clearTimeout(t);
+    this.#timers.clear();
     for (const [script, { id, ws }] of this.#open) {
       try {
         ws.close();

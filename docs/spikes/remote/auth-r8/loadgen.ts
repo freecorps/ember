@@ -569,37 +569,37 @@ export class Agent extends DurableObject<Env> {
     const job = await this.ctx.storage.get<{ target: string; task: Task }>("task");
     if (!job) return;
     const { target, task } = job;
-    let result: Record<string, unknown>;
-    // The attempt, marked before any load: an alarm that runs again for the same task (its first invocation was cut
-    // short: the object reset, Cloudflare retried the alarm) must not replay the step. Its first invocation's counts
-    // went with the object, so the agent reports the restart as its failure, which the orchestrator's abort names.
-    const attempt = ((await this.ctx.storage.get<number>(`attempt:${task.step}`)) ?? 0) + 1;
-    await this.ctx.storage.put(`attempt:${task.step}`, attempt);
-    if (attempt > 1 || info?.isRetry === true) {
-      const into = typeof task.startAt === "number" ? alarmAt - task.startAt : null;
-      const restarted = { attempt, retryCount: info?.retryCount ?? null, at: new Date(alarmAt).toISOString(), intoStepMs: into };
-      result = { kind: task.kind, restarted, failedAgent: `restarted: its alarm ran again (attempt ${attempt}${info?.retryCount !== undefined ? `, retry ${info.retryCount}` : ""}) ${into === null ? "" : `${(into / 1000).toFixed(1)} s into the step `}after its object was reset; the first invocation's counts were lost with it`, shard: task.shard ?? null, colo: await colo(task) };
+    // Disarmed whatever happens below (one `finally` for every path, the restart's included): a retried alarm must never
+    // run the step's load again. Only a reset of the object skips the `finally`, and that is the restart case below.
+    try {
+      // The attempt, marked before any load: an alarm that runs again for the same task (its first invocation was cut
+      // short: the object reset, Cloudflare retried the alarm) must not replay the step. Its first invocation's counts
+      // went with the object, so the agent reports the restart as its failure, which the orchestrator's abort names.
+      const attempt = ((await this.ctx.storage.get<number>(`attempt:${task.step}`)) ?? 0) + 1;
+      await this.ctx.storage.put(`attempt:${task.step}`, attempt);
+      let result: Record<string, unknown>;
+      if (attempt > 1 || info?.isRetry === true) {
+        const into = typeof task.startAt === "number" ? alarmAt - task.startAt : null;
+        const restarted = { attempt, retryCount: info?.retryCount ?? null, at: new Date(alarmAt).toISOString(), intoStepMs: into };
+        result = { kind: task.kind, restarted, failedAgent: `restarted: its alarm ran again (attempt ${attempt}${info?.retryCount !== undefined ? `, retry ${info.retryCount}` : ""}) ${into === null ? "" : `${(into / 1000).toFixed(1)} s into the step `}after its object was reset; the first invocation's counts were lost with it`, shard: task.shard ?? null };
+        result.colo = await colo(task).catch(() => null);
+      } else {
+        try {
+          const layout = await layoutOf(task.n ?? 1, task.placeKey);
+          // Beside the step, never before its first tick (bounded anyway).
+          const where = colo(task);
+          result = task.kind === "timing" ? { kind: "timing", ...(await runTiming(target, task, layout)), colo: await where } : { kind: task.kind, ...(await runFixedRate(target, task, layout, this.ctx.storage, alarmAt)), colo: await where };
+        } catch (e) {
+          result = { kind: task.kind, failedAgent: String(e && (e as Error).stack ? (e as Error).stack : e).slice(0, 400) };
+        }
+      }
+      // A failed write leaves a marker (a small one, which a full write's failure does not imply), so `/collect`
+      // answers "lost", not null.
       try {
         await this.ctx.storage.put(`result:${task.step}`, result);
-      } finally {
-        await this.ctx.storage.delete("task");
+      } catch (e) {
+        await this.ctx.storage.put(`result:${task.step}`, { kind: task.kind, failedAgent: `result write failed: ${String(e).slice(0, 200)}` }).catch(() => {});
       }
-      return;
-    }
-    try {
-      const layout = await layoutOf(task.n ?? 1, task.placeKey);
-      // Beside the step, never before its first tick (bounded anyway).
-      const where = colo(task);
-      result = task.kind === "timing" ? { kind: "timing", ...(await runTiming(target, task, layout)), colo: await where } : { kind: task.kind, ...(await runFixedRate(target, task, layout, this.ctx.storage, alarmAt)), colo: await where };
-    } catch (e) {
-      result = { kind: task.kind, failedAgent: String(e && (e as Error).stack ? (e as Error).stack : e).slice(0, 400) };
-    }
-    // Disarmed whatever happens to the write: a retried alarm must never run the step's load again. A failed write
-    // leaves a marker (a small one, which a full write's failure does not imply), so `/collect` answers "lost", not null.
-    try {
-      await this.ctx.storage.put(`result:${task.step}`, result);
-    } catch (e) {
-      await this.ctx.storage.put(`result:${task.step}`, { kind: task.kind, failedAgent: `result write failed: ${String(e).slice(0, 200)}` }).catch(() => {});
     } finally {
       await this.ctx.storage.delete("task");
     }
