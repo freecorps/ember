@@ -38,6 +38,7 @@
  * enumerated in `test/node/shard-refs-orders.test.ts`.
  */
 import { APIError } from "better-auth/api";
+import { inList } from "../adapter.ts";
 import { ORG_USER_REFS, USER_JOURNAL_TABLE, type SqlLike, type TableSpec } from "../ddl.ts";
 import { notRoutable, shardOf } from "../routing.ts";
 import { enqueue, QUEUE_TABLE, SQL_NOW_MS, type QueueMsg } from "./queues.ts";
@@ -428,11 +429,11 @@ export function createRefs(h: RefsHost) {
     /** The member-user copy's rows of `ids` (§6.3), by id: the user rows as their homes stored them. */
     copied(ids: readonly string[]): Map<string, Record<string, unknown>> {
       const out = new Map<string, Record<string, unknown>>();
-      for (let i = 0; i < ids.length; i += 90) {
-        const part = ids.slice(i, i + 90);
-        for (const r of sql.exec(`SELECT "id", "row" FROM "${COPY}" WHERE "id" IN (${part.map(() => "?").join(", ")})`, ...part).toArray()) {
-          out.set(String(r.id), JSON.parse(String(r.row)) as Record<string, unknown>);
-        }
+      if (!ids.length) return out;
+      // The ids as one bound parameter where JSON carries them exactly (`inList`, #307: Durable Object SQL binds at most 100).
+      const list = inList(ids);
+      for (const r of sql.exec(`SELECT "id", "row" FROM "${COPY}" WHERE "id" IN ${list.sql}`, ...list.params).toArray()) {
+        out.set(String(r.id), JSON.parse(String(r.row)) as Record<string, unknown>);
       }
       return out;
     },

@@ -55,8 +55,6 @@ export const sqlStorageExecutor = (
   transaction,
 });
 
-/** Durable Object SQL takes at most 100 bound parameters per statement. */
-const MAX_IN = 90;
 
 export type DOSqliteAdapterConfig = {
   debugLogs?: DBAdapterDebugLogOption;
@@ -181,6 +179,27 @@ const toSqlValue = (v: unknown): SqlValue => {
   return v as SqlValue;
 };
 
+/** A value JSON carries as the same SQLite value: NULL, a finite number, or TEXT with no lone surrogate (`u`: a pair is one code point). */
+const jsonExact = (v: SqlValue) => v === null || (typeof v === "number" && Number.isFinite(v)) || (typeof v === "string" && !/[\uD800-\uDFFF]/u.test(v));
+
+/**
+ * The right side of `IN`/`NOT IN` for `values` (already `toSqlValue`'s) as ONE bound parameter (#307): Durable Object
+ * SQL binds at most 100 parameters per statement, so a list bound value by value failed past 98 or so (an
+ * organization's members' users in `get-full-organization`, `/sso/providers`' memberships). `json_each` hands each value
+ * back as the SQLite type it was bound as before: a JSON string as TEXT (a Date is already its ISO text), a JSON integer
+ * as INTEGER (a boolean is already 0/1), any other number as REAL, `null` as NULL; and `x IN (SELECT value …)` compares
+ * as `x = value`, the same affinity rules as `x IN (?, …)`. A value JSON would change (a blob, a non-finite number, a
+ * lone surrogate) is bound on its own, after the JSON part (`UNION ALL SELECT ?`), so only those values cost a parameter
+ * each and the rest of the list still binds as one; a list of only such values is bound value by value, as before.
+ */
+export function inList(values: readonly SqlValue[]): { sql: string; params: SqlValue[] } {
+  const exact = values.filter(jsonExact);
+  if (exact.length === values.length) return { sql: "(SELECT value FROM json_each(?))", params: [JSON.stringify(values)] };
+  const rest = values.filter((v) => !jsonExact(v));
+  if (!exact.length) return { sql: `(${rest.map(() => "?").join(", ")})`, params: rest };
+  return { sql: `(SELECT value FROM json_each(?)${rest.map(() => " UNION ALL SELECT ?").join("")})`, params: [JSON.stringify(exact), ...rest] };
+}
+
 /**
  * `applyJoins` at N > 1 (#217 c3a): the joined rows read through the router, so each lookup goes to its rows' shard
  * (one-to-one: `on.to IN (…)`, split by tag; one-to-many: `on.to = ?` per row, bounded by its `LIMIT`).
@@ -196,14 +215,12 @@ async function routedJoins(rows: Record<string, unknown>[], join: JoinConfig, ro
         if (v !== null) keys.set(keyOf(v), v);
       }
       const found = new Map<string, Record<string, unknown>>();
+      // One read for every key: the list is one bound parameter on each shard (`inList`, #307).
       const values = [...keys.values()];
-      for (let i = 0; i < values.length; i += MAX_IN) {
-        const part = values.slice(i, i + MAX_IN);
-        const joined = (await routed.findMany({ model: joinModel, modelKey, where: [{ field: j.on.to, operator: "in", value: part, connector: "AND" }] })) as Record<string, unknown>[];
-        for (const r of joined) {
-          const k = keyOf(r[j.on.to]);
-          if (!found.has(k)) found.set(k, r);
-        }
+      const joined = values.length ? ((await routed.findMany({ model: joinModel, modelKey, where: [{ field: j.on.to, operator: "in", value: values, connector: "AND" }] })) as Record<string, unknown>[]) : [];
+      for (const r of joined) {
+        const k = keyOf(r[j.on.to]);
+        if (!found.has(k)) found.set(k, r);
       }
       for (const row of rows) {
         const v = toSqlValue(row[j.on.from]);
@@ -334,8 +351,9 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               case "in":
               case "not_in": {
                 const arr = Array.isArray(value) ? value : [value];
-                expr = `${lhs} ${w.operator === "in" ? "IN" : "NOT IN"} (${arr.map(() => "?").join(", ")})`;
-                params.push(...arr.map(norm));
+                const list = inList(arr.map(norm));
+                expr = `${lhs} ${w.operator === "in" ? "IN" : "NOT IN"} ${list.sql}`;
+                params.push(...list.params);
                 break;
               }
               // instr/substr instead of LIKE: SQLite LIKE is ASCII-case-insensitive
@@ -409,9 +427,10 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               }
               const found = new Map<string, Record<string, unknown>>();
               const values = [...keys.values()];
-              for (let i = 0; i < values.length; i += MAX_IN) {
-                const part = values.slice(i, i + MAX_IN);
-                const { rows: joined } = await runRead(`SELECT * FROM ${q(joinModel)} WHERE ${q(j.on.to)} IN (${part.map(() => "?").join(", ")}) ORDER BY rowid`, part);
+              if (values.length) {
+                // One lookup for every key: the list is one bound parameter (`inList`, #307).
+                const list = inList(values);
+                const { rows: joined } = await runRead(`SELECT * FROM ${q(joinModel)} WHERE ${q(j.on.to)} IN ${list.sql} ORDER BY rowid`, list.params);
                 for (const r of joined) {
                   const k = keyOf(r[j.on.to]);
                   if (!found.has(k)) found.set(k, r);

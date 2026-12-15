@@ -61,6 +61,7 @@ const ISOLATED_AUTH = [
   "test/flows.test.ts",
   "test/org-endpoints.test.ts",
   "test/org-refs.test.ts",
+  "test/org-many-members.test.ts",
   "test/refresh-shards.test.ts",
   "test/rerun.test.ts",
   "test/shards.test.ts",
