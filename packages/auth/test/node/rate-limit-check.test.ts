@@ -96,7 +96,7 @@ describe("earlyRateLimitCheck parity against Better Auth", () => {
     expect(Math.abs(earlyRetry - baRetry)).toBeLessThanOrEqual(1);
   });
 
-  it("normalizes IPv6 addresses to /64 (same bucket across host bits) and honors custom ipv6Subnet", async () => {
+  it("normalizes IPv6 addresses to the default /64 (same bucket across host bits)", async () => {
     const w = await makeWorld();
     for (let i = 1; i <= 3; i++) {
       expect(await earlyRateLimitCheck(jsonPost("/sign-in/email", {}, { "cf-connecting-ip": `2001:db8:abcd:1::${i}` }), w.ctx, w.consume)).toBeNull();

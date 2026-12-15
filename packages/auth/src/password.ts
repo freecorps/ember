@@ -35,100 +35,20 @@ export type PasswordPlan = {
   rateLimitChecked?: true;
 };
 
-/**
- * Plain, RPC-serializable snapshot of a password request passed to the Auth DO so Better Auth's own rate limiter runs
- * before Worker-side scrypt hashing (#288).
- */
-export type RateLimitRequest = {
-  url: string;
-  method: string;
-  headers: [string, string][];
-  body?: string;
-};
-
-/** Plain, RPC-serializable HTTP response returned by the Auth DO when an early rate-limit check refuses a request. */
-export type SerializedResponse = {
-  status: number;
-  statusText: string;
-  headers: [string, string][];
-  body: string;
-};
-
-/**
- * Answer of `Auth.credentialHash(lookup, rateLimit?)`:
- * - without `rateLimit`: `string | null | { home: number }`;
- * - with `rateLimit`: `{ response }` when refused before lookup/hashing (429, 404 from `disabledPaths`, 503
- *   `AUTH_BUSY`, 500 `AuthMisrouted`), `{ home, rateLimitChecked: true }` on an N > 1 home redirect, or
- *   `{ hash, rateLimitChecked: true }` when allowed (counted once).
- */
-export type CredentialHashResult =
-  | string
-  | null
-  | { home: number; rateLimitChecked?: true }
-  | { hash: string | null; rateLimitChecked: true }
-  | { response: SerializedResponse };
-
-/** Answer of `Auth.rateLimitCheck(request)`: a serialized refusal response, or null when allowed (counted once). */
-export type RateLimitCheckResult = SerializedResponse | null;
-
-export const deserializeResponse = (r: SerializedResponse): Response =>
-  new Response(r.body, { status: r.status, statusText: r.statusText, headers: r.headers });
-
-export const rateLimitRequestOf = (request: Request, body?: string): RateLimitRequest => ({
-  url: request.url,
-  method: request.method,
-  headers: [...request.headers.entries()],
-  ...(body !== undefined ? { body } : {}),
-});
-
-/**
- * During `ember deploy --gradual`, a newer Worker may call `rateLimitCheck` on an older Auth DO that does not implement
- * it yet: fall through to `handle` (where Better Auth's own limiter still runs, unskipped). Any other error propagates.
- */
-export const isMissingRateLimitCheckRpc = (e: unknown): boolean =>
-  e instanceof TypeError && /does not implement.*rateLimitCheck|is not a function/i.test(e.message);
-
-export type PasswordPlanPrecheck = {
-  /** Combined rate-limit check + credential lookup (one DO RPC on verify paths). */
-  lookupWithRateLimit?: (by: CredentialLookup, rl: RateLimitRequest) => Promise<{ response: Response } | { hash: string | null; rateLimitChecked: boolean }>;
-  /** Rate-limit check for password paths that make no credential lookup (hash-only or verify with missing key). */
-  checkRateLimit?: (rl: RateLimitRequest) => Promise<{ response: Response } | { rateLimitChecked: boolean }>;
-  /** Already checked on an earlier shard (N > 1 redirect) or before lazy fallback: never consume a second time. */
-  alreadyChecked?: boolean;
-};
-
-/** Narrow Auth DO stub methods needed to run the early rate-limit check at N = 1. */
-export type PasswordPrecheckStub = {
-  credentialHash(lookup: CredentialLookup, rateLimit?: RateLimitRequest): Promise<CredentialHashResult>;
-  rateLimitCheck?: (request: RateLimitRequest) => Promise<RateLimitCheckResult>;
-};
-
-/** Build a `PasswordPlanPrecheck` against an N = 1 Auth DO stub (gradual-deploy safe against older DOs). */
-export function precheckForStub(stub: PasswordPrecheckStub, alreadyChecked = false): PasswordPlanPrecheck {
-  return {
-    alreadyChecked,
-    async lookupWithRateLimit(by, rl) {
-      const res = await stub.credentialHash(by, rl);
-      if (res !== null && typeof res === "object") {
-        if ("response" in res) return { response: deserializeResponse(res.response) };
-        if ("hash" in res) return { hash: res.hash, rateLimitChecked: res.rateLimitChecked };
-      }
-      // Older Auth DO (ignored the 2nd argument): `handle` must still run Better Auth's limiter.
-      return { hash: typeof res === "string" ? res : null, rateLimitChecked: false };
-    },
-    async checkRateLimit(rl) {
-      if (!stub.rateLimitCheck) return { rateLimitChecked: false };
-      try {
-        const res = await stub.rateLimitCheck(rl);
-        if (res) return { response: deserializeResponse(res) };
-        return { rateLimitChecked: true };
-      } catch (e) {
-        if (isMissingRateLimitCheckRpc(e)) return { rateLimitChecked: false };
-        throw e;
-      }
-    },
-  };
-}
+export {
+  deserializeResponse,
+  isMissingRateLimitCheckRpc,
+  precheckForStub,
+  rateLimitRequestOf,
+  type CredentialHashResult,
+  type PasswordPlanPrecheck,
+  type PasswordPrecheckStub,
+  type PrecheckHooks,
+  type RateLimitCheckResult,
+  type RateLimitRequest,
+  type SerializedResponse,
+} from "./rate-limit-precheck.ts";
+import { rateLimitRequestOf, type PasswordPlanPrecheck } from "./rate-limit-precheck.ts";
 
 /**
  * What `Auth.credentialHash` looks the stored hash up by. `username` and `phoneNumber` are newer than the others: an

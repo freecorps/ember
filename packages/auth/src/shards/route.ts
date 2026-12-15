@@ -26,7 +26,8 @@ import {
   type AuthRouteOptions,
   type PlaceKey,
 } from "../routing.ts";
-import type { CredentialLookup, PasswordPlan, PasswordPlanPrecheck } from "../password.ts";
+import type { CredentialLookup, PasswordPlan } from "../password.ts";
+import { precheckForStub, type PasswordPlanPrecheck } from "../rate-limit-precheck.ts";
 import { withoutInternalHeaders } from "../refresh/wire.ts";
 import type { AuthRpc } from "../worker.ts";
 
@@ -537,51 +538,21 @@ export async function routedFetch(
       if (k === r.shard && !("headers" in by)) await pad(host, env, k, by);
       return h;
     };
+    // One precheck for both entry points (`precheckForStub`); here it also follows the redirect and pads (A18).
     const precheck: PasswordPlanPrecheck | undefined =
       checkEarly || rateLimitChecked
-        ? {
-            alreadyChecked: rateLimitChecked,
-            async lookupWithRateLimit(by, rl) {
-              const h = await stub.credentialHash(by, rl);
-              if (h !== null && typeof h === "object") {
-                if ("response" in h) {
-                  return {
-                    response: new Response(h.response.body, {
-                      status: h.response.status,
-                      statusText: h.response.statusText,
-                      headers: h.response.headers,
-                    }),
-                  };
-                }
-                if ("home" in h) {
-                  if (h.rateLimitChecked) rateLimitChecked = true;
-                  throw new HomeRedirect(h.home);
-                }
-                if ("hash" in h) {
-                  if (h.rateLimitChecked) rateLimitChecked = true;
-                  if (k === r.shard && !("headers" in by)) await pad(host, env, k, by);
-                  return { hash: h.hash, rateLimitChecked: h.rateLimitChecked };
-                }
-              }
-              // Older Auth DO (ignored the 2nd argument): still pad, and `handle` runs Better Auth's limiter.
+        ? precheckForStub(stub, rateLimitChecked, {
+            onChecked: () => {
+              rateLimitChecked = true;
+            },
+            onHome: (home) => {
+              throw new HomeRedirect(home);
+            },
+            // A18's pad (`pad`): never on the redirect's re-send, nor for a session's lookup (no home).
+            afterLookup: async (by) => {
               if (k === r.shard && !("headers" in by)) await pad(host, env, k, by);
-              return { hash: typeof h === "string" ? h : null, rateLimitChecked: false };
             },
-            async checkRateLimit(rl) {
-              if (!stub.rateLimitCheck) return { rateLimitChecked: false };
-              try {
-                const res = await stub.rateLimitCheck(rl);
-                if (res) {
-                  return { response: new Response(res.body, { status: res.status, statusText: res.statusText, headers: res.headers }) };
-                }
-                rateLimitChecked = true;
-                return { rateLimitChecked: true };
-              } catch (e) {
-                if (e instanceof TypeError && /does not implement.*rateLimitCheck|is not a function/i.test(e.message)) return { rateLimitChecked: false };
-                throw e;
-              }
-            },
-          }
+          })
         : undefined;
     try {
       const planned = planOf ? await planOf(req, lookup, precheck) : { request: req, plan: undefined };
