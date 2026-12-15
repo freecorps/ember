@@ -4519,9 +4519,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * commit's (`recordCommit`) and an import batch's (`importBatch`, #371). It logs one row per change to a replicated
    * table, so a `true` is exactly "this write logged one": the publisher's cap and turn need nothing else. Throws
    * `Unavailable` under `ember replicas migrate`'s pause and `LimitExceeded` past the pull layout's cap, which roll the
-   * write back.
+   * write back. `ember dev`'s write-rate advice is for app writes: an import (a one-off bulk load) passes `advise: false`.
    */
-  private logReplicatedWrite(changes: readonly RowChange[], now: number): boolean {
+  private logReplicatedWrite(changes: readonly RowChange[], now: number, advise = true): boolean {
     if (!(this.replicated.size && this.isReplicatedSource && logReplicated(this.driver, this.replicated, changes, now) > 0)) return false;
     // `ember replicas migrate`'s pause (§11.3 step 3).
     this.refuseIfPaused();
@@ -4533,7 +4533,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       pub.cap.check(this.driver, this.cfg.schema.manifest, pub.groups(), changes);
       pub.schedule();
     }
-    if (this.devPerf && !pub?.committed) this.replicatedAdvice(changes as RowChange[], now);
+    if (advise && this.devPerf && !pub?.committed) this.replicatedAdvice(changes as RowChange[], now);
     return true;
   }
 
@@ -7301,7 +7301,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // `global:main`'s `.replicated()` tables (#371): a batch logs its changes as a commit does (both layouts deliver them
     // from the log), inside its transaction, so the migration's pause and the pull layout's cap refuse it whole.
     let logged = false;
-    const onChanges = this.replicated.has(o.table) && this.isReplicatedSource ? (changes: RowChange[]) => void (logged = this.logReplicatedWrite(changes, Date.now()) || logged) : undefined;
+    const onChanges = this.replicated.has(o.table) && this.isReplicatedSource ? (changes: RowChange[]) => void (logged = this.logReplicatedWrite(changes, Date.now(), false) || logged) : undefined;
     const out = this.importOp(shard, true, () => {
       const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, { ...(o.strict ? { strict: true } : {}), ...(onChanges ? { onChanges } : {}) }) : { written: 0, invalid: [] };
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes, onChanges ? { onChanges } : {}) : { deleted: 0 };

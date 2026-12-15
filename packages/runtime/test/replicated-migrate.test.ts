@@ -680,6 +680,23 @@ describe("ember import into a replicated table (#371)", () => {
     for (const s of shards) expect(await q<string[]>(s, "t:rates")).toEqual(["CHF=5", "EUR=1"]);
   });
 
+  it("pull: an import batch that would grow a group past the cap fails whole with LimitExceeded, as a commit does", async () => {
+    replicasTest.maxRows = 2;
+    try {
+      await pullEnvironment(); // the publisher reads the knob when global:main starts
+      expect((await importApi("begin", { shard: "global:main", tables: ["rates"] })).body.ok).toBe(true);
+      const seq0 = await logSeq();
+      const over = await importApi("batch", { shard: "global:main", table: "rates", docs: [rate("USD", 2), rate("CHF", 5)] });
+      expect(over.body).toMatchObject({ ok: false, error: { code: "LimitExceeded", message: expect.stringContaining("above the pull layout's cap of 2 rows") } });
+      expect(await q<string[]>("global:main", "t:rates")).toEqual(["EUR=1"]);
+      expect(await logSeq()).toBe(seq0);
+      expect((await importApi("batch", { shard: "global:main", table: "rates", docs: [rate("USD", 2)] })).body).toMatchObject({ ok: true, value: { written: 1 } });
+      expect(await logSeq()).toBe(seq0 + 1);
+    } finally {
+      delete replicasTest.maxRows;
+    }
+  });
+
   it("the migration's pause refuses an import into a replicated table whole (nothing written, counted); others go on", async () => {
     const shards = await pushEnvironment();
     expect((await importApi("begin", { shard: "global:main", tables: ["rates", "notes"] })).body.ok).toBe(true);
