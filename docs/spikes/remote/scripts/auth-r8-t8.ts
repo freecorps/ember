@@ -26,7 +26,7 @@ const arg = (name: string) => {
 const LABEL = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const labels = arg("--labels").split(",");
 const n1 = arg("--n1-label").split(",");
-if (labels.length % 2 === 0 || new Set(labels).size !== labels.length || labels.some((l) => !LABEL.test(l))) throw new Error("--labels: an odd number of distinct N = 8 run labels ([a-z0-9-]), comma-separated");
+if (labels.length !== 3 || new Set(labels).size !== labels.length || labels.some((l) => !LABEL.test(l))) throw new Error("--labels: three distinct N = 8 run labels ([a-z0-9-]), comma-separated (D-111)");
 if (n1.some((l) => !LABEL.test(l))) throw new Error("--n1-label: the N = 1 labels each draw was analysed with ([a-z0-9-]), comma-separated");
 
 const sha = (f: string) => createHash("sha256").update(readFileSync(f)).digest("hex");
@@ -57,7 +57,8 @@ for (const key of ["T1", "n1Files", "uVerdict"] as const)
 
 const verdicts = draws.every((d) => d.result === "scales" || d.result === "does not scale");
 const byT8 = [...draws].sort((x, y) => (x.T8 ?? -1) - (y.T8 ?? -1));
-const median = byT8[(byT8.length - 1) / 2]!;
+// The median T8 only over draws that are all verdicts: a non-verdict draw has no T8 to rank.
+const median = verdicts ? byT8[(byT8.length - 1) / 2]! : null;
 const T1 = draws[0]!.T1;
 const scalingDraws = draws.filter((d) => d.result === "scales").length;
 const out = {
@@ -67,13 +68,13 @@ const out = {
   uVerdict: draws[0]!.uVerdict,
   requiredOkPerSec: T1 === null ? null : +(6 * T1).toFixed(3),
   draws: draws.map(({ n1Files: _, ...d }) => d),
-  medianT8Draw: median.label,
-  T8: median.T8,
-  ratio: T1 && median.T8 ? +(median.T8 / T1).toFixed(3) : null,
+  medianT8Draw: median?.label ?? null,
+  T8: median?.T8 ?? null,
+  ratio: T1 !== null && T1 > 0 && median?.T8 != null ? +(median.T8 / T1).toFixed(3) : null,
   scalingDraws,
   result: !verdicts ? "incomplete" : scalingDraws * 2 > draws.length ? "scales" : "does not scale",
 };
 const file = join(EVIDENCE, `auth-r8-t8-${labels.join("-")}.json`);
 writeFileSync(file, JSON.stringify(out, null, 2) + "\n");
-console.log(`T8 (D-111): ${draws.map((d) => `${d.label} ${d.T8} (${d.result})`).join(", ")} → median T8 ${out.T8} (${median.label}), ${out.ratio}× T1 ${T1}; ${out.scalingDraws} of ${draws.length} scale → ${out.result}`);
+console.log(`T8 (D-111): ${draws.map((d) => `${d.label} ${d.T8} (${d.result})`).join(", ")} → median T8 ${out.T8} (${median?.label ?? "none: not every draw is a verdict"}), ${out.ratio}× T1 ${T1}; ${out.scalingDraws} of ${draws.length} scale → ${out.result}`);
 console.log(`wrote ${file}`);

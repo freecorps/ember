@@ -664,8 +664,8 @@ Auth DO CPU per mix op at matched per-shard rates, N = 8 ÷ N = 1 (`matchedRate`
    like `cal2`'s single Auth DO (0.449), a host that gave the object less than the others did, whatever the cost per
    operation.
 
-**Counterfactual (inferred, not measured).** Had every shard served as shards 3 and 7 did (≈ 99.6 %), the verdict
-step would have served ≈ 2,293 ok/s, over the 2,152.2 bar; had every shard cost what shards 0, 1, 2, 4 and 5 did and
+**Counterfactual (inferred, not measured).** Had every shard served as shards 3 and 7 did (99.5 and 99.8 %, mean
+99.65 %), the verdict step would have served ≈ 2,294 ok/s, over the 2,152.2 bar; had every shard cost what shards 0, 1, 2, 4 and 5 did and
 stopped where they did (≈ 85 %), ≈ 1,960 ok/s. So the result turns on which hosts the eight objects land on, the
 same finding as the N = 1 draws (`cal2`, `draw3`), now inside one N = 8 run.
 
