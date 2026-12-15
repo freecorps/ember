@@ -58,6 +58,12 @@ export type SealedInbound = {
   /** What the message row holds in clear for each file: the id (refcount), no name, the sealed type and size. */
   attachments: Array<{ filename: string; contentType: string; file: FileId; size: number }>;
   raw?: FileId;
+  /**
+   * The same content and files sealed again into a new envelope bound to another id (#292: the component chose an id
+   * whose µs another message took first; the AAD binds the id, so it is a new envelope, never the old one relabelled).
+   * `zeroAccessInbound()` always gives it; a custom sealer without it is called again in full.
+   */
+  reseal?: (doc: { shard: string; table: string; docId: string }) => Promise<E2eeEnvelope>;
 };
 
 export type ZeroAccessSealer = (o: {
@@ -86,17 +92,19 @@ export function zeroAccessInbound(): ZeroAccessSealer {
       file: files[i]!.ref,
     }));
     const fields: Record<string, unknown> = { subject: content.subject, text: content.text, attachments, ...(content.html !== undefined ? { html: content.html } : {}), ...(raw ? { raw: raw.ref } : {}) };
-    const sealed = await sealToPublicKey({
-      doc,
-      scope: key.scope,
-      epoch: key.epoch,
-      wkm: key.wkm,
-      publicKey: key.publicKey,
-      fields,
-      files: [...(raw ? [raw.id] : []), ...files.map((f) => f!.id)],
-    });
+    const seal = (d: { shard: string; table: string; docId: string }) =>
+      sealToPublicKey({
+        doc: d,
+        scope: key.scope,
+        epoch: key.epoch,
+        wkm: key.wkm,
+        publicKey: key.publicKey,
+        fields,
+        files: [...(raw ? [raw.id] : []), ...files.map((f) => f!.id)],
+      });
     return {
-      sealed,
+      sealed: await seal(doc),
+      reseal: seal,
       attachments: files.map((f) => ({ filename: "", contentType: E2EE_FILE_CONTENT_TYPE, file: f!.id as FileId, size: f!.sealedSize })),
       ...(raw ? { raw: raw.id as FileId } : {}),
     };

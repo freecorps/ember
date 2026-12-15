@@ -3,9 +3,9 @@
 // database, the full-text index, the files or the onInbound hook; a client with the private key opens it (provenance
 // "zero-access", never "member"); without the sealer the message is refused, never stored in clear. Plus the `#k=`
 // link email helper.
-import { createFunctionHandle } from "@freecorps/ember-server";
+import { createFunctionHandle, idMicros, makeIdMicros, MAX_ID_SKEW_MS } from "@freecorps/ember-server";
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { email, SEALED_SUBJECT, setEmailZeroAccess } from "../src/index.ts";
 import { generateLinkPassword, openInboundFile, openInboundMessage, secureLinkEmail, zeroAccessInbound } from "../src/e2ee.ts";
 import { inboxHarness, probe } from "./harness.ts";
@@ -201,6 +201,188 @@ describe("zero-access inbound", () => {
     expect(() => h.ingest(att("", SEALED_TYPE, { contentId: "logo-do-banco@acme" }))).toThrow(/Content-ID or inline flag in clear/);
     expect(() => h.ingest(att("", SEALED_TYPE, { inline: true }))).toThrow(/Content-ID or inline flag in clear/);
     expect(() => h.ingest(att("", SEALED_TYPE, { inline: false }))).toThrow(/Content-ID or inline flag in clear/);
+  });
+});
+
+// #292: a sealed message's id is chosen before sealing (the AAD binds it), and compact storage keeps one document per µs
+// of a table: ids of messages sealed in one millisecond must never share a µs, and a µs another isolate took first is
+// sealed again under a fresh id (never lost). The harness clock stands still, so every delivery here is in one ms.
+describe("zero-access inbound ids in one millisecond (#292)", () => {
+  const all = (h: H) => threads(h).flatMap((t) => h.query("@email/lib:thread", { threadId: t._id }).messages as any[]);
+  const opens = async (m: any, secretKey: Uint8Array) => (await openInboundMessage(m, { key: { wkm: "hpke-x25519", secretKey }, scope: "mailbox:support" })).subject;
+
+  test("N messages delivered concurrently to one shard in one millisecond: all stored, each opens under its own id", async () => {
+    const { h, keys, store } = zeroHarness();
+    setEmailZeroAccess(zeroAccessInbound());
+    const N = 8;
+    const out = await Promise.allSettled(Array.from({ length: N }, () => deliver(h, store)));
+    expect(out.map((r) => (r.status === "fulfilled" ? r.value : `threw: ${(r.reason as Error).message}`))).toEqual(Array(N).fill(null));
+    const ms = all(h).filter((m) => m.direction === "inbound");
+    expect(ms).toHaveLength(N);
+    expect(new Set(ms.map((m) => m._id)).size).toBe(N);
+    expect(new Set(ms.map((m) => idMicros(m._id))).size).toBe(N);
+    // Every id is of the delivery's millisecond (the clock stood still) or a later one when the µs ran past 999 (the
+    // sequence is the isolate's, shared by this file's tests), within the engine's skew; every envelope opens under it.
+    for (const m of ms) {
+      const ahead = idMicros(m._id)! / 1000 - h.now();
+      expect(ahead).toBeGreaterThanOrEqual(0);
+      expect(ahead).toBeLessThan(MAX_ID_SKEW_MS);
+    }
+    for (const m of ms) expect(await opens(m, keys.secretKey)).toBe(SECRET);
+  });
+
+  test("a µs another isolate took first: sealed again under a fresh id, same files, nothing lost or orphaned", async () => {
+    const { h, keys, blobs, store } = zeroHarness();
+    const real = zeroAccessInbound();
+    const docs: string[] = [];
+    let sealerCalls = 0;
+    let raced = false;
+    // Another isolate delivers a message into the very µs this one picked, between the seal and the insert.
+    setEmailZeroAccess(async (o) => {
+      sealerCalls++;
+      docs.push(o.doc.docId);
+      const sealedOut = await real(o);
+      const out = { ...sealedOut, reseal: (d: typeof o.doc) => (docs.push(d.docId), sealedOut.reseal!(d)) };
+      if (!raced) {
+        raced = true;
+        const micros = idMicros(o.doc.docId)!;
+        const other = makeIdMicros(o.doc.table, micros, Math.random);
+        const theirs = await real({ ...o, doc: { ...o.doc, docId: other } });
+        h.ingest({ sealed: theirs.sealed, subject: "", text: "", attachments: theirs.attachments, raw: theirs.raw, id: other, messageId: "other-isolate@x.test" });
+      }
+      return out;
+    });
+    expect(await deliver(h, store)).toBeNull();
+    const ms = all(h).filter((m) => m.direction === "inbound");
+    expect(ms).toHaveLength(2);
+    const mine = ms.find((m) => m.messageIdHeader !== "other-isolate@x.test")!;
+    // Sealed under the taken id, then again under a fresh one (another µs: never one this isolate handed out), the
+    // stored id; the files once.
+    expect(sealerCalls).toBe(1);
+    expect(docs).toHaveLength(2);
+    expect(idMicros(docs.at(-1)!)).not.toBe(idMicros(docs[0]!));
+    expect(mine._id).toBe(docs.at(-1));
+    expect(await opens(mine, keys.secretKey)).toBe(SECRET);
+    // The envelope was sealed again, not the files: each file stored once, every one referenced.
+    expect(blobs.size).toBe(4);
+    const refs = h.driver.exec(`SELECT refcount FROM _files`).rows.map((r) => Number(r.refcount));
+    expect(refs).toEqual(Array(4).fill(1));
+  });
+
+  test("a sealer without reseal: the whole message sealed again; the first attempt's files left unreferenced", async () => {
+    const { h, keys, blobs, store } = zeroHarness();
+    const real = zeroAccessInbound();
+    const docs: string[] = [];
+    let raced = false;
+    setEmailZeroAccess(async (o) => {
+      docs.push(o.doc.docId);
+      const { reseal: _drop, ...out } = await real(o);
+      if (!raced) {
+        raced = true;
+        const other = makeIdMicros(o.doc.table, idMicros(o.doc.docId)!, Math.random);
+        const theirs = await real({ ...o, doc: { ...o.doc, docId: other } });
+        h.ingest({ sealed: theirs.sealed, subject: "", text: "", attachments: theirs.attachments, raw: theirs.raw, id: other, messageId: "other-isolate@x.test" });
+      }
+      return out;
+    });
+    expect(await deliver(h, store)).toBeNull();
+    const ms = all(h).filter((m) => m.direction === "inbound");
+    expect(ms).toHaveLength(2);
+    const mine = ms.find((m) => m.messageIdHeader !== "other-isolate@x.test")!;
+    expect(docs).toHaveLength(2);
+    expect(mine._id).toBe(docs.at(-1));
+    expect(await opens(mine, keys.secretKey)).toBe(SECRET);
+    // Every attempt stored its two files (and the rival two); only the last attempt's are referenced (the files GC
+    // takes the others).
+    expect(blobs.size).toBe(2 * docs.length + 2);
+    const refs = h.driver.exec(`SELECT refcount FROM _files ORDER BY refcount`).rows.map((r) => Number(r.refcount));
+    expect(refs).toEqual([...Array(2 * docs.length - 2).fill(0), 1, 1, 1, 1]);
+  });
+
+  test("bounded: every fresh µs taken too → five offers, then the engine's DocumentExists out of email() (no loop)", async () => {
+    const { h, store } = zeroHarness();
+    const real = zeroAccessInbound();
+    const offered: string[] = [];
+    let rival = 0;
+    // A rival takes the µs of every id this delivery is sealed under, before its insert.
+    const take = async (o: Parameters<ReturnType<typeof zeroAccessInbound>>[0], docId: string) => {
+      offered.push(docId);
+      const other = makeIdMicros(o.doc.table, idMicros(docId)!, Math.random);
+      const theirs = await real({ ...o, doc: { ...o.doc, docId: other } });
+      // A fresh µs is never one this isolate handed out in that millisecond, so each rival's slot is free.
+      h.ingest({ sealed: theirs.sealed, subject: "", text: "", attachments: theirs.attachments, raw: theirs.raw, id: other, messageId: `rival-${rival++}@x.test` });
+    };
+    setEmailZeroAccess(async (o) => {
+      const out = await real(o);
+      await take(o, o.doc.docId);
+      return { ...out, reseal: async (d: typeof o.doc) => (await take(o, d.docId), out.reseal!(d)) };
+    });
+    await expect(deliver(h, store)).rejects.toMatchObject({ code: "DocumentExists", data: { slot: true } });
+    expect(offered).toHaveLength(5);
+    // Only the rivals were stored.
+    expect(all(h).filter((m) => m.direction === "inbound").every((m) => m.messageIdHeader.startsWith("rival-"))).toBe(true);
+  });
+
+  test("a fresh µs is never one the isolate's sequence hands out next: the next message of that millisecond lands at once", async () => {
+    const { h, keys, store } = zeroHarness();
+    h.advance(10_000); // a millisecond no earlier test of this file gave ids in (the sequence is the isolate's)
+    const real = zeroAccessInbound();
+    const sealedUnder: string[][] = [];
+    let raced = false;
+    setEmailZeroAccess(async (o) => {
+      const mine = [o.doc.docId];
+      sealedUnder.push(mine);
+      const out = await real(o);
+      if (!raced) {
+        raced = true;
+        const other = makeIdMicros(o.doc.table, idMicros(o.doc.docId)!, Math.random);
+        const theirs = await real({ ...o, doc: { ...o.doc, docId: other } });
+        h.ingest({ sealed: theirs.sealed, subject: "", text: "", attachments: theirs.attachments, raw: theirs.raw, id: other, messageId: "other-isolate@x.test" });
+      }
+      return { ...out, reseal: (d: typeof o.doc) => (mine.push(d.docId), out.reseal!(d)) };
+    });
+    // The µs draws (`1 + r % 999`): 10 starts the sequence, 11 is the fresh one after the race, 100 is spare. Only the
+    // id picker draws into a one-element Uint16Array; every other draw (the sealing's) goes to the real source.
+    const draws = [9, 10, 99];
+    const original = crypto.getRandomValues.bind(crypto);
+    const spy = vi.spyOn(crypto, "getRandomValues").mockImplementation(((a: ArrayBufferView) => {
+      if (a instanceof Uint16Array && a.length === 1 && draws.length) {
+        a[0] = draws.shift()!;
+        return a;
+      }
+      return original(a as Uint8Array<ArrayBuffer>);
+    }) as typeof crypto.getRandomValues);
+    try {
+      expect(await deliver(h, store)).toBeNull();
+      expect(await deliver(h, store)).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+    // The first: µs 10 (taken by the rival), then the fresh 11. The second: the sequence's next free µs, 12, sealed
+    // once (a sequence that ignored the fresh 11 would offer it, meet the first message there and seal again).
+    expect(sealedUnder.map((ids) => ids.map((id) => idMicros(id)! % 1000))).toEqual([[10, 11], [12]]);
+    const ms = all(h).filter((m) => m.direction === "inbound" && m.messageIdHeader !== "other-isolate@x.test");
+    expect(ms.map((m) => m._id).sort()).toEqual([sealedUnder[0]![1]!, sealedUnder[1]![0]!].sort());
+    for (const m of ms) expect(await opens(m, keys.secretKey)).toBe(SECRET);
+  });
+
+  test("a plaintext message and a sealed one in the same millisecond both land (µs 0 is the engine's)", async () => {
+    const { h, keys, store } = zeroHarness();
+    setEmailZeroAccess(zeroAccessInbound());
+    h.ingest({ subject: "plain", messageId: "plain@x.test" });
+    // An engine-generated id (a message stored in clear, outbound or inbound) of a new ms takes its µs 0: here one
+    // that joins the existing conversation (no thread insert before it in that ms).
+    h.advance(1);
+    const joined = h.ingest({ subject: "plain", messageId: "plain2@x.test" });
+    expect(joined.newThread).toBe(false);
+    expect(idMicros(joined.messageId)).toBe(h.now() * 1000);
+    expect(await deliver(h, store)).toBeNull();
+    h.ingest({ subject: "plain", messageId: "plain3@x.test" });
+    const ms = all(h).filter((m) => m.direction === "inbound");
+    expect(ms).toHaveLength(4);
+    expect(new Set(ms.map((m) => idMicros(m._id))).size).toBe(4);
+    const sealed = ms.find((m) => m.sealed)!;
+    expect(await opens(sealed, keys.secretKey)).toBe(SECRET);
   });
 });
 

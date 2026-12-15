@@ -95,13 +95,18 @@ export type EmailInstallConfig = {
   zeroAccess?: { key: string; requireSealed?: boolean };
 };
 
-/** What `setEmailZeroAccess` takes (structurally `ZeroAccessSealer` of `@freecorps/ember-email/e2ee`). */
+/**
+ * What `setEmailZeroAccess` takes (structurally `ZeroAccessSealer` of `@freecorps/ember-email/e2ee`). `reseal`, when
+ * the sealer gives it, seals the same content and files again under another id (#292: the id the message was sealed
+ * under had its µs taken); without it the component calls the sealer again (the first attempt's files are then left
+ * unreferenced, for the files GC).
+ */
 export type InboundSealer = (o: {
   doc: { shard: string; table: string; docId: string };
   key: { scope: string; epoch: number; wkm: "hpke-x25519" | "hpke-x25519-mlkem768"; publicKey: Uint8Array };
   content: { subject: string; text: string; html?: string; attachments: Array<{ filename: string; contentType: string; content: Uint8Array; contentId?: string; inline?: boolean }>; raw?: Uint8Array };
   store: (bytes: Uint8Array, contentType: string) => Promise<FileId>;
-}) => Promise<{ sealed: unknown; attachments: Array<{ filename: string; contentType: string; file: FileId; size: number }>; raw?: FileId }>;
+}) => Promise<{ sealed: unknown; attachments: Array<{ filename: string; contentType: string; file: FileId; size: number }>; raw?: FileId; reseal?: (doc: { shard: string; table: string; docId: string }) => Promise<unknown> }>;
 
 /** Sealers by install name (a function cannot be part of the install config, which holds values). */
 const sealers = new Map<string, InboundSealer>();
@@ -2915,8 +2920,22 @@ async function onEmail(ctx: ActCtx, message: import("@freecorps/ember-server").I
       return;
     }
     if (sealedArgs) {
-      await ctx.runMutation(unsafeRef<"mutation">("lib:ingest"), { message: { ...inboundArgs(route, message, from, p, screened), ...sealedArgs } });
-      return;
+      const base = inboundArgs(route, message, from, p, screened);
+      for (let sealed = sealedArgs, attempt = 1; ; attempt++) {
+        try {
+          await ctx.runMutation(unsafeRef<"mutation">("lib:ingest"), { message: { ...base, ...sealed.args } });
+          return;
+        } catch (e) {
+          // Another message took this id's µs first (#292): sealed again under a fresh id, since the AAD binds it.
+          if (!slotTaken(e) || attempt >= SEAL_ATTEMPTS) throw e;
+          const again = await sealed.again();
+          if (again === "refuse") {
+            message.setReject("Mailbox unavailable");
+            return;
+          }
+          sealed = again;
+        }
+      }
     }
   }
   // The raw message and the attachments are stored concurrently.
@@ -2973,7 +2992,7 @@ type ZeroAccessKey = Parameters<InboundSealer>[0]["key"] | { sealed: false } | n
  * `requireSealed`), "refuse" when the mailbox wants sealing and it cannot be done (the key query failed, no key under
  * `requireSealed`, no sealer registered, no files bucket, a failure): never stored in clear then.
  */
-async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, bytes: Uint8Array, p: Parsed, canStore: boolean): Promise<Partial<IngestArgs> | null | "refuse"> {
+async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, bytes: Uint8Array, p: Parsed, canStore: boolean): Promise<SealedArgs | null | "refuse"> {
   const za = c.zeroAccess!;
   let answer: ZeroAccessKey;
   try {
@@ -3021,25 +3040,97 @@ async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, b
   const shard = c.shard ?? "global:main";
   // The physical table (`<install path joined by $>$messages`): the id prefix and the AAD both name it.
   const table = `${name.split("/").join("$")}$messages`;
-  const id = makeIdMicros(table, ctx.now * 1000, Math.random);
-  try {
-    const out = await sealer({
-      doc: { shard, table, docId: id },
-      key,
-      content: {
-        subject: p.subject,
-        text: p.text,
-        ...(p.html ? { html: p.html } : {}),
-        attachments: p.attachments.map((a) => ({ filename: a.filename, contentType: a.contentType, content: a.content, ...(a.contentId ? { contentId: a.contentId } : {}), ...(a.inline ? { inline: true } : {}) })),
-        ...(c.storeRaw !== false ? { raw: bytes } : {}),
-      },
-      store: (b, contentType) => ctx.storage.store(b, { contentType }),
-    });
-    return { id, sealed: out.sealed, subject: "", text: "", attachments: out.attachments, ...(out.raw ? { raw: out.raw } : {}), droppedAttachments: p.droppedAttachments };
-  } catch (e) {
+  const content = {
+    subject: p.subject,
+    text: p.text,
+    ...(p.html ? { html: p.html } : {}),
+    attachments: p.attachments.map((a) => ({ filename: a.filename, contentType: a.contentType, content: a.content, ...(a.contentId ? { contentId: a.contentId } : {}), ...(a.inline ? { inline: true } : {}) })),
+    ...(c.storeRaw !== false ? { raw: bytes } : {}),
+  };
+  const store = (b: Uint8Array, contentType: string) => ctx.storage.store(b, { contentType });
+  const refused = (e: unknown): "refuse" => {
     console.error(`ember email: sealing an inbound message for ${mailbox} failed: ${(e as Error).message}`);
     return "refuse";
+  };
+  /** Sealed (the files stored, the envelope bound to `id`) → the ingest args, and how to seal it again under another id. */
+  const sealedUnder = (id: string, out: Awaited<ReturnType<InboundSealer>>, sealed: unknown): SealedArgs => ({
+    args: { id, sealed, subject: "", text: "", attachments: out.attachments, ...(out.raw ? { raw: out.raw } : {}), droppedAttachments: p.droppedAttachments },
+    again: async () => {
+      const next = inboundId(table, ctx.now, true);
+      try {
+        // The same files under a new envelope when the sealer can; else the whole message sealed again.
+        if (out.reseal) return sealedUnder(next, out, await out.reseal({ shard, table, docId: next }));
+        const fresh = await sealer({ doc: { shard, table, docId: next }, key, content, store });
+        return sealedUnder(next, fresh, fresh.sealed);
+      } catch (e) {
+        return refused(e);
+      }
+    },
+  });
+  const id = inboundId(table, ctx.now);
+  try {
+    const out = await sealer({ doc: { shard, table, docId: id }, key, content, store });
+    return sealedUnder(id, out, out.sealed);
+  } catch (e) {
+    return refused(e);
   }
+}
+
+/** A sealed inbound message: its ingest args (id included), and the same message sealed again under a fresh id. */
+type SealedArgs = { args: Partial<IngestArgs>; again: () => Promise<SealedArgs | "refuse"> };
+
+/** Times a sealed inbound message is offered to `lib:ingest` (the first id, then fresh ones whose µs another took). */
+const SEAL_ATTEMPTS = 5;
+
+/** `DocumentExists { slot: true }`: another document holds that µs of the table; this id was never written. */
+function slotTaken(e: unknown): boolean {
+  const x = e as { code?: unknown; data?: { slot?: unknown } } | null;
+  return x?.code === "DocumentExists" && x.data?.slot === true;
+}
+
+/**
+ * The millisecond this isolate gives sealed inbound message ids in, per physical table (`inboundId`): the sequence's
+ * last µs (0 before its first) and every µs handed out in it, the sequence's and the fresh ones.
+ */
+const inboundSlots = new Map<string, { ms: number; us: number; used: Set<number> }>();
+
+/** A µs in 1–999 that `s` has not handed out (a random one, else the next free one after it; `s.used` has room). */
+function freeMicro(s: { used: Set<number> }): number {
+  const r = new Uint16Array(1);
+  crypto.getRandomValues(r);
+  let us = 1 + (r[0]! % 999);
+  for (let i = 0; s.used.has(us) && i < 999; i++) us = (us % 999) + 1;
+  return us;
+}
+
+/**
+ * The id of a sealed inbound message, chosen before sealing (the envelope's AAD binds it), in the engine's format
+ * (`makeIdMicros`). Compact storage keeps one document per µs of a table (`DocumentExists { slot: true }` otherwise,
+ * #292), so: a new millisecond starts at a random µs in 1–999 (µs 0 is where the engine's own ids of a new
+ * millisecond go: a message stored in clear, an outbound one); the same millisecond as this isolate's last id (or one
+ * up to 1 s earlier: the clock stepped back) takes the next µs this isolate has not handed out, and past 999 the next
+ * millisecond at a random µs. Two isolates in one millisecond collide ~1 in 1,000 per pair, and the caller seals
+ * again under a `fresh` id: a random µs of that millisecond this isolate has not handed out, the sequence left where it
+ * is (the other isolate's sequence follows the µs it took, so ours would keep meeting it). Either way, two ids of one
+ * isolate never share a µs.
+ */
+function inboundId(table: string, nowMs: number, fresh = false): string {
+  const clock = Math.max(0, Math.floor(nowMs));
+  let s = inboundSlots.get(table);
+  if (!s || !(clock <= s.ms && clock > s.ms - 1000)) inboundSlots.set(table, (s = { ms: clock, us: 0, used: new Set() }));
+  let us = 0;
+  if (!fresh && s.us > 0) {
+    us = s.us + 1;
+    while (us <= 999 && s.used.has(us)) us++;
+  }
+  if (us === 0 || us > 999 || s.used.size >= 999) {
+    // A random µs: a fresh id, the sequence's start, or the next millisecond once this one is used up.
+    if (us > 999 || s.used.size >= 999) inboundSlots.set(table, (s = { ms: s.ms + 1, us: 0, used: new Set() }));
+    us = freeMicro(s);
+  }
+  if (!fresh) s.us = us;
+  s.used.add(us);
+  return makeIdMicros(table, s.ms * 1000 + us, Math.random);
 }
 
 const MAX_SCREEN_HEADERS = 100;
