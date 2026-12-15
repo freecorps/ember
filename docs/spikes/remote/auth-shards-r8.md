@@ -841,6 +841,8 @@ bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4 --n1-lab
 # D-110: --n1-label unlabelled,cal2,draw3 (an odd number of distinct labels; `unlabelled` is auth-r8-n1.json): T1 is the
 # median of their T1s, every one must have saturated, and n1Reference records each file, its SHA-256 and T1. The
 # analyzer takes the same list: bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label <x> --n1-label unlabelled,cal2,draw3
+# D-111: T8 is the median of three N = 8 draws, each analysed as above; then:
+# bun docs/spikes/remote/scripts/auth-r8-t8.ts --labels d110-attempt2,d111-draw2,d111-draw3 --n1-label unlabelled,cal2,draw3
 # after a crash: resume --n <N>; analytics --n <N>; placements --n <N> (no Cloudflare call); destroy --n <N>
 # (with the run's --label). A run whose evidence or log exists refuses to start: a new attempt needs a new label.
 ```

@@ -669,3 +669,14 @@ step would have served ≈ 2,293 ok/s, over the 2,152.2 bar; had every shard cos
 stopped where they did (≈ 85 %), ≈ 1,960 ok/s. So the result turns on which hosts the eight objects land on, the
 same finding as the N = 1 draws (`cal2`, `draw3`), now inside one N = 8 run.
 
+### D-111 (owner, 2026-12-15): T8 is the median of three N = 8 draws
+
+After this verdict the owner chose to treat T8 as D-110 treats T1: **the median of three N = 8 draws**, this run
+(`d110-attempt2`) counting as draw 1. Each draw is one `run --n 8 --label <x> --n1-label unlabelled,cal2,draw3` on the
+same T1 (358.7 ok/s) and the same verdict step (u = 2.10), analysed alone by `auth-r8-analyze.ts`, and judged by
+D-104's rule at that step; `scripts/auth-r8-t8.ts` reads the three analyses, refuses draws with different T1s, N = 1
+files or steps, and judges the median draw by T8. Since every draw runs the same step, the median draw scales exactly
+when at least two of the three do: with draw 1 at 5.74×, **both new draws must sustain ≥ 2,152.2 ok/s** (≥ 95 %
+served at u = 2.10, ≤ 1 % errors). D-104's rule is otherwise unchanged. Draws 2 and 3 run as `--label d111-draw2`
+and `--label d111-draw3`, one after the other, each torn down and verified before the next.
+
