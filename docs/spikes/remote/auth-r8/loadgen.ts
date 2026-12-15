@@ -35,6 +35,12 @@
 //     tick left against `startAt`, the first and last lagged tick), its errors per minute (`errorsByMinute`) and, for
 //     `sensitive`, its failures per app shard (`failedByTarget`), so a lagging agent or a failing shard is named;
 //   - the colo lookup runs beside the step, bounded (3 s), never before its first tick.
+// New after D-110's N = 8 run (auth-shards-r8-results.md, "D-110's N = 8 run, attempt 1"): its timing agent ran its
+// 3,000 sequential samples in one alarm invocation, and Cloudflare reset the object 899 s into it, the 15-minute limit
+// on an alarm's wall time. Now `timing` runs in chunks: each alarm invocation stops starting samples after `chunkMs`
+// (5 minutes remotely), stores its progress (`timing:<step>`: the next index, the samples, the statuses) and re-arms
+// the alarm at once; the next invocation goes on from that index in the same seeded order. Each chunk marks its own
+// attempt (`attempt:<step>:c<chunk>`), so a reset inside a chunk is still reported as `restarted`, never replayed.
 //
 // POST /start   { target, hint, tasks: [{ agent, step, kind, ... }] }   → { results: [{ armed } | inline answer] }
 // POST /collect { step, agents: [name] }                                 → { results: [result | null] }
@@ -463,7 +469,17 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
  * The c4a-11 pairs: `perClass` wrong-password sign-ins per class, one at a time, in a seeded interleaved order, each
  * from its own address. Every sample is the request's wall time on this agent's clock, in ms.
  */
-async function runTiming(target: string, task: Task, layout: Layout) {
+type TimingProgress = { next: number; k: number; chunk: number; samples: Record<string, number[]>; statuses: Record<string, number>; chunkEnds: number[] };
+/** A timing chunk's default wall budget: far from the 15-minute alarm limit, with one sample's worst case to spare. */
+const TIMING_CHUNK_MS = 300_000;
+
+/**
+ * One chunk of the pairs: from `p.next` in the seeded order until the order ends or `chunkMs` of wall time has passed
+ * since the alarm fired (a sample in flight finishes). Returns the result when the order is done, else null (the
+ * caller stores `p` and re-arms).
+ */
+async function runTiming(target: string, task: Task, layout: Layout, p: TimingProgress, alarmAt: number) {
+  const chunkMs = typeof task.chunkMs === "number" && task.chunkMs > 0 ? task.chunkMs : TIMING_CHUNK_MS;
   const rand = rng(task.seed);
   const order: Array<{ cls: UserClass; i: number }> = [];
   for (const c of task.classes as Array<{ cls: UserClass; count: number }>) for (let j = 0; j < task.perClass; j++) order.push({ cls: c.cls, i: j % c.count });
@@ -471,23 +487,28 @@ async function runTiming(target: string, task: Task, layout: Layout) {
     const x = Math.floor(rand() * (j + 1));
     [order[j], order[x]] = [order[x]!, order[j]!];
   }
-  const samples: Record<string, number[]> = {};
-  const statuses: Record<string, number> = {};
-  let k = 0;
+  const { samples, statuses } = p;
   const wrong = `wrong-${task.seed}-password`;
-  for (const { cls, i } of order) {
+  while (p.next < order.length) {
+    if (Date.now() - alarmAt >= chunkMs) {
+      p.chunkEnds.push(p.next);
+      p.chunk++;
+      return null;
+    }
+    const { cls, i } = order[p.next]!;
     const t = performance.now();
     const r = await fetch(`${target}/api/auth/sign-in/email`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: target, "x-bench-ip": ipOf(task.ipBase, k++) },
+      headers: { "content-type": "application/json", origin: target, "x-bench-ip": ipOf(task.ipBase, p.k++) },
       body: JSON.stringify({ email: emailOf(task.run, i, cls), password: wrong }),
     });
     await r.arrayBuffer();
     const ms = performance.now() - t;
     statuses[`${cls} ${r.status}`] = (statuses[`${cls} ${r.status}`] ?? 0) + 1;
     (samples[cls] ??= []).push(+ms.toFixed(3));
+    p.next++;
   }
-  return { samples, statuses, seed: task.seed };
+  return { samples, statuses, seed: task.seed, chunks: p.chunk + 1, chunkEnds: p.chunkEnds };
 }
 
 async function runPrime(target: string, task: Task, layout: Layout, storage: DurableObjectStorage) {
@@ -560,7 +581,8 @@ export class Agent extends DurableObject<Env> {
     if (task.kind === "sensitive" && !(Array.isArray(task.creds) && task.creds.length && task.creds.every((c: any) => typeof c?.jwt === "string" && typeof c?.appShard === "string"))) throw new Error(`task ${task.agent}/${task.step}: sensitive needs creds ({ jwt, appShard, home })`);
     const alarmFor = Math.max(Date.now() + 50, (task.startAt ?? Date.now()) - 3000);
     await this.ctx.storage.put("task", { target, task: { ...task, alarmFor } });
-    await this.ctx.storage.delete([`result:${task.step}`, `attempt:${task.step}`]);
+    const stale = [...(await this.ctx.storage.list({ prefix: `attempt:${task.step}:c` })).keys()];
+    await this.ctx.storage.delete([`result:${task.step}`, `attempt:${task.step}`, `timing:${task.step}`, ...stale]);
     await this.ctx.storage.setAlarm(alarmFor);
     return { armed: true };
   }
@@ -569,30 +591,48 @@ export class Agent extends DurableObject<Env> {
     const job = await this.ctx.storage.get<{ target: string; task: Task }>("task");
     if (!job) return;
     const { target, task } = job;
+    // A timing task's progress across its chunks (none before its first chunk); its chunk names the attempt's key.
+    const progress = task.kind === "timing" ? ((await this.ctx.storage.get<TimingProgress>(`timing:${task.step}`)) ?? { next: 0, k: 0, chunk: 0, samples: {}, statuses: {}, chunkEnds: [] }) : null;
+    const attemptKey = progress && progress.chunk > 0 ? `attempt:${task.step}:c${progress.chunk}` : `attempt:${task.step}`;
+    let rearmed = false;
     // Disarmed whatever happens below (one `finally` for every path, the restart's included): a retried alarm must never
     // run the step's load again. Only a reset of the object skips the `finally`, and that is the restart case below.
     try {
       // The attempt, marked before any load: an alarm that runs again for the same task (its first invocation was cut
       // short: the object reset, Cloudflare retried the alarm) must not replay the step. Its first invocation's counts
       // went with the object, so the agent reports the restart as its failure, which the orchestrator's abort names.
-      const attempt = ((await this.ctx.storage.get<number>(`attempt:${task.step}`)) ?? 0) + 1;
-      await this.ctx.storage.put(`attempt:${task.step}`, attempt);
-      let result: Record<string, unknown>;
+      const attempt = ((await this.ctx.storage.get<number>(attemptKey)) ?? 0) + 1;
+      await this.ctx.storage.put(attemptKey, attempt);
+      let result: Record<string, unknown> | null;
       if (attempt > 1 || info?.isRetry === true) {
         const into = typeof task.startAt === "number" ? alarmAt - task.startAt : null;
         const restarted = { attempt, retryCount: info?.retryCount ?? null, at: new Date(alarmAt).toISOString(), intoStepMs: into };
-        result = { kind: task.kind, restarted, failedAgent: `restarted: its alarm ran again (attempt ${attempt}${info?.retryCount !== undefined ? `, retry ${info.retryCount}` : ""}) ${into === null ? "" : `${(into / 1000).toFixed(1)} s into the step `}after its object was reset; the first invocation's counts were lost with it`, shard: task.shard ?? null };
+        result = { kind: task.kind, restarted, ...(progress ? { chunk: progress.chunk, samplesDone: progress.next } : {}), failedAgent: `restarted: its alarm ran again (attempt ${attempt}${info?.retryCount !== undefined ? `, retry ${info.retryCount}` : ""}) ${into === null ? "" : `${(into / 1000).toFixed(1)} s into the step `}after its object was reset; the first invocation's counts were lost with it`, shard: task.shard ?? null };
         result.colo = await colo(task).catch(() => null);
       } else {
         try {
           const layout = await layoutOf(task.n ?? 1, task.placeKey);
           // Beside the step, never before its first tick (bounded anyway).
           const where = colo(task);
-          result = task.kind === "timing" ? { kind: "timing", ...(await runTiming(target, task, layout)), colo: await where } : { kind: task.kind, ...(await runFixedRate(target, task, layout, this.ctx.storage, alarmAt)), colo: await where };
+          if (progress) {
+            const done = await runTiming(target, task, layout, progress, alarmAt);
+            result = done ? { kind: "timing", ...done, colo: await where } : null;
+            if (!done) {
+              // The next chunk: its progress stored, this chunk's attempt marker dropped (the next chunk marks its own),
+              // then the alarm re-armed at once (one implicit transaction). The colo lookup is the last chunk's.
+              await this.ctx.storage.put(`timing:${task.step}`, progress);
+              await this.ctx.storage.delete(attemptKey);
+              await this.ctx.storage.setAlarm(Date.now());
+              rearmed = true;
+              await where.catch(() => null);
+            }
+          } else result = { kind: task.kind, ...(await runFixedRate(target, task, layout, this.ctx.storage, alarmAt)), colo: await where };
         } catch (e) {
           result = { kind: task.kind, failedAgent: String(e && (e as Error).stack ? (e as Error).stack : e).slice(0, 400) };
         }
       }
+      // A chunk that re-armed has no result yet.
+      if (result === null) return;
       // A failed write leaves a marker (a small one, which a full write's failure does not imply), so `/collect`
       // answers "lost", not null.
       try {
@@ -601,7 +641,7 @@ export class Agent extends DurableObject<Env> {
         await this.ctx.storage.put(`result:${task.step}`, { kind: task.kind, failedAgent: `result write failed: ${String(e).slice(0, 200)}` }).catch(() => {});
       }
     } finally {
-      await this.ctx.storage.delete("task");
+      if (!rearmed) await this.ctx.storage.delete("task");
     }
   }
   async result(step: string) {
