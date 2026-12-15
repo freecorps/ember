@@ -428,11 +428,10 @@ export function createRefs(h: RefsHost) {
     /** The member-user copy's rows of `ids` (§6.3), by id: the user rows as their homes stored them. */
     copied(ids: readonly string[]): Map<string, Record<string, unknown>> {
       const out = new Map<string, Record<string, unknown>>();
-      for (let i = 0; i < ids.length; i += 90) {
-        const part = ids.slice(i, i + 90);
-        for (const r of sql.exec(`SELECT "id", "row" FROM "${COPY}" WHERE "id" IN (${part.map(() => "?").join(", ")})`, ...part).toArray()) {
-          out.set(String(r.id), JSON.parse(String(r.row)) as Record<string, unknown>);
-        }
+      if (!ids.length) return out;
+      // The ids as one bound parameter (#307: Durable Object SQL binds at most 100); user ids are text.
+      for (const r of sql.exec(`SELECT "id", "row" FROM "${COPY}" WHERE "id" IN (SELECT value FROM json_each(?))`, JSON.stringify(ids)).toArray()) {
+        out.set(String(r.id), JSON.parse(String(r.row)) as Record<string, unknown>);
       }
       return out;
     },

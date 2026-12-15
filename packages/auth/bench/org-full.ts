@@ -88,8 +88,9 @@ async function seed(m: Mode, size: number) {
 }
 
 // 1,000 members in one organization (Better Auth's default `membershipLimit` is 100). Each read asks a page of 90, not
-// the default 100: at 99 members or more, Better Auth's `user where id in (…)` binds one variable per id plus LIMIT and
-// OFFSET, past Durable Object SQL's 100 (#307, open; at N = 1 as at N = 4).
+// the default 100: before #307's fix, Better Auth's `user where id in (…)` bound one variable per id plus LIMIT and
+// OFFSET, past Durable Object SQL's 100 at 99 members or more. The adapter binds the list as one parameter now; the page
+// stays 90 so the rows compare with the runs recorded before it.
 MEMBERSHIP_LIMIT.n = 2_000;
 const PAGE = 90;
 
