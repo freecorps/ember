@@ -1032,7 +1032,13 @@ class Run {
     const statuses: Record<string, number> = {};
     const order: Array<{ cls: UserClass; i: number }> = [];
     for (const c of classes) for (let j = 0; j < per; j++) order.push({ cls: c.cls, i: j % c.count });
-    order.sort(() => Math.random() - 0.5);
+    // Fisher–Yates. Until D-110's attempt 2 this was `sort(() => Math.random() - 0.5)`, a biased shuffle: in Bun the
+    // classes' mean positions differed by up to ≈ 180 of 3,000 samples, so a drift over this ≈ 30-minute loop could
+    // weigh on one class more than another.
+    for (let j = order.length - 1; j > 0; j--) {
+      const x = Math.floor(Math.random() * (j + 1));
+      [order[j], order[x]] = [order[x]!, order[j]!];
+    }
     let k = 0;
     for (const { cls, i } of order) {
       const email = `bench-${this.run}-${cls === "here" ? "" : cls === "elsewhere" ? "x" : "z"}${i}@example.com`;
