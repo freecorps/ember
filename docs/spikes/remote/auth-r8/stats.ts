@@ -119,6 +119,118 @@ export function stratifiedPair(a: number[], aStrata: Array<number | null>, b: nu
   };
 }
 
+/** Samples grouped by stratum (null strata dropped), as `stratifiedPair` groups them. */
+function byStratum(xs: number[], ks: Array<number | null>): Map<number, number[]> {
+  const m = new Map<number, number[]>();
+  xs.forEach((x, j) => {
+    const k = ks[j];
+    if (k === null || k === undefined) return;
+    if (!m.has(k)) m.set(k, []);
+    m.get(k)!.push(x);
+  });
+  return m;
+}
+
+/** The Hodges–Lehmann shift of `a` over `b`: the median of every difference a_i − b_j (the rank test's own estimate). */
+export function hlShift(a: number[], b: number[]): number {
+  const d = new Float64Array(a.length * b.length);
+  let n = 0;
+  for (const x of a) for (const y of b) d[n++] = x - y;
+  d.sort();
+  return n % 2 ? d[(n - 1) / 2]! : (d[n / 2 - 1]! + d[n / 2]!) / 2;
+}
+
+type Strata = Array<{ a: number[]; b: number[]; w: number }>;
+
+function strataOf(a: number[], aStrata: Array<number | null>, b: number[], bStrata: Array<number | null>): Strata {
+  const ga = byStratum(a, aStrata);
+  const gb = byStratum(b, bStrata);
+  const out: Strata = [];
+  for (const k of [...ga.keys()].sort((x, y) => x - y)) {
+    const xa = ga.get(k)!;
+    const xb = gb.get(k);
+    if (!xb?.length) continue;
+    out.push({ a: xa, b: xb, w: (xa.length * xb.length) / (xa.length + xb.length + 1) });
+  }
+  return out;
+}
+
+const pooledShift = (st: Strata) => {
+  let ws = 0;
+  let wd = 0;
+  for (const s of st) {
+    ws += s.w;
+    wd += s.w * hlShift(s.a, s.b);
+  }
+  return ws > 0 ? wd / ws : null;
+};
+
+/** n draws with replacement from xs. */
+const draw = (xs: number[], n: number, rnd: () => number) => Array.from({ length: n }, () => xs[Math.floor(rnd() * xs.length)]!);
+
+/**
+ * The size of a c4a-11 pair's difference, not only its test (#444's review): the stratified shift (each stratum's
+ * Hodges–Lehmann shift, averaged with van Elteren's weights, the strata `stratifiedPair` uses) and its percentile
+ * bootstrap interval, resampling each class within each stratum (`reps` draws, seeded, so the interval reproduces).
+ */
+export function shiftInterval(a: number[], aStrata: Array<number | null>, b: number[], bStrata: Array<number | null>, opts: { reps?: number; seed?: number; level?: number } = {}) {
+  const reps = opts.reps ?? 1000;
+  const level = opts.level ?? 0.95;
+  const st = strataOf(a, aStrata, b, bStrata);
+  const rnd = mulberry(opts.seed ?? 1);
+  const boot: number[] = [];
+  for (let r = 0; r < reps; r++) {
+    const v = pooledShift(st.map((s) => ({ a: draw(s.a, s.a.length, rnd), b: draw(s.b, s.b.length, rnd), w: s.w })));
+    if (v !== null) boot.push(v);
+  }
+  boot.sort((x, y) => x - y);
+  // No stratum holds both classes: no shift and no interval (null, as `stratifiedPair`'s diffMs).
+  const q = (f: number) => (boot.length ? +boot[Math.min(boot.length - 1, Math.max(0, Math.floor(f * boot.length)))]!.toFixed(3) : null);
+  const shift = pooledShift(st);
+  return { shiftMs: shift === null ? null : +shift.toFixed(3), lowMs: q((1 - level) / 2), highMs: q(1 - (1 - level) / 2), level, reps, strata: st.length };
+}
+
+/**
+ * The smallest shift the deciding test detects (#444's review): under the null, each class is drawn with replacement
+ * from its stratum's pooled samples (both classes, so the shard effects stay and no class difference does), `a`'s
+ * draws are moved by δ, and `stratifiedPair` judges at `alpha`; the power at δ is the share of `reps` draws it calls
+ * distinguishable. Every δ uses the same seed (common random numbers), so the curve is monotone up to its noise.
+ * `mdeMs` is the first δ on the grid (0, `stepMs`, …, `maxMs`) whose power reaches `power`, null if none does.
+ */
+export function detectableShift(a: number[], aStrata: Array<number | null>, b: number[], bStrata: Array<number | null>, opts: { alpha?: number; power?: number; reps?: number; seed?: number; stepMs?: number; maxMs?: number } = {}) {
+  const alpha = opts.alpha ?? 0.01;
+  const target = opts.power ?? 0.8;
+  const reps = opts.reps ?? 200;
+  const step = opts.stepMs ?? 0.5;
+  const max = opts.maxMs ?? 40;
+  const st = strataOf(a, aStrata, b, bStrata);
+  const curve: Record<string, number> = {};
+  let mde: number | null = null;
+  for (let delta = 0; delta <= max + 1e-9; delta += step) {
+    const rnd = mulberry(opts.seed ?? 2);
+    let hits = 0;
+    for (let r = 0; r < reps; r++) {
+      const xa: number[] = [];
+      const ka: number[] = [];
+      const xb: number[] = [];
+      const kb: number[] = [];
+      st.forEach((s, k) => {
+        const pool = [...s.a, ...s.b];
+        for (const x of draw(pool, s.a.length, rnd)) (xa.push(x + delta), ka.push(k));
+        for (const x of draw(pool, s.b.length, rnd)) (xb.push(x), kb.push(k));
+      });
+      if (stratifiedPair(xa, ka, xb, kb, alpha).distinguishable) hits++;
+    }
+    const pw = hits / reps;
+    curve[delta.toFixed(1)] = pw;
+    if (pw >= target) {
+      mde = +delta.toFixed(1);
+      break;
+    }
+  }
+  return { mdeMs: mde, alpha, power: target, reps, stepMs: step, curve };
+}
+
 /** Per class, arrays parallel to its `samples`: the attribution the stratified tables read (D-113). */
 export type ClassAttribution = { i: number[]; pos: number[]; dir: number[]; home: Array<number | null>; pad?: Array<number | null>; rl?: Array<number | null> };
 
@@ -145,8 +257,8 @@ export function stratifiedTables(samples: Record<string, number[]>, attribution:
   return out;
 }
 
-/** A seeded PRNG (mulberry32) for the self-test's synthetic samples. */
-function mulberry(seed: number) {
+/** A seeded PRNG (mulberry32) for the self-test's synthetic samples and the resampling below. */
+export function mulberry(seed: number) {
   let s = seed >>> 0;
   return () => {
     s = (s + 0x6d2b79f5) >>> 0;

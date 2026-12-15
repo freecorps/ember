@@ -760,3 +760,62 @@ is "does not scale"**, whatever draw 3 would read. Draw 3 has not been run.
   one timing-focused remote run then compares the classes within each shard. If existing and unknown users are
   distinguishable within a shard, that is a security finding, fixed before the release.
 
+## D-113's timing-only run (`d113-timing`): no c4a-11 difference detected, draw 2's size excluded
+
+`timing --n 8 --label d113-timing` (main at 69d88c9c, #443's harness: each class's users balanced per directory
+shard, every sample attributed, the van Elteren test within directory shards deciding) ran on 2026-12-15 from 14:02
+to 14:55 UTC and completed (outcome `ok`, exit 0). Teardown verified by the harness and by a separate listing of the
+account (0 `ember-bench-*` scripts, 0 Durable Object namespaces). Cost: 92,285 rows written, ≈ $0.12 (estimated
+≈ $0.15). Evidence: `evidence/auth-r8-n8-d113-timing.json`, `-d113-timing-log.txt`, analysis
+`evidence/auth-r8-analysis-d113-timing.json` (`bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label
+d113-timing`; its recomputation of the stratified tables from the raw samples matches the harness'). Users: 4,000
+seeded, 63 `elsewhere`; each class had 5 users on every directory shard, so 125 samples per class per shard at each
+vantage; all 6,000 samples answered 401. Agent in MIA (3 chunks); shards 0 ATL, 1 EWR, 2 EWR, 3 ATL, 4 MIA, 5 ORD,
+6 ORD, 7 ATL.
+
+| Pair | agent, by directory shard (decides) | agent, unstratified | orchestrator, by directory shard | orchestrator, unstratified |
+|---|---|---|---|---|
+| `here − unknown` | +0.25 ms, p = 0.34 | +5 ms, p = 0.37 | +1.1 ms, p = 0.79 | −1.3 ms, p = 0.69 |
+| `elsewhere − unknown` | −1.6 ms, p = 0.71 | +1 ms, p = 0.94 | −1.8 ms, p = 0.14 | −4.8 ms, p = 0.12 |
+| `elsewhere − here` | −1.9 ms, p = 0.29 | −4 ms, p = 0.32 | −2.9 ms, p = 0.27 | −3.4 ms, p = 0.24 |
+
+By home shard (the pairs with `elsewhere`) nothing reads either (every p ≥ 0.10).
+
+**The size of each difference** (#444's review: a test that does not reject does not show the absence of a
+difference). `bun docs/spikes/remote/scripts/auth-r8-timing-power.ts --label d113-timing` writes
+`evidence/auth-r8-power-d113-timing.json`. Per pair and vantage it gives three things, all seeded:
+- the stratified shift by directory shard: each shard's Hodges–Lehmann shift, averaged with van Elteren's weights;
+- its 95 % bootstrap interval, resampling each class within each shard, 2,000 draws;
+- the smallest shift the deciding test (α 0.01) detects with 80 % power on these samples. For this, each class is
+  drawn from its shard's pooled samples, and the first class is moved by δ, 400 draws per δ.
+
+| Pair | agent: shift, 95 % interval | agent: detectable at 80 % | orchestrator: shift, 95 % interval | orchestrator: detectable at 80 % |
+|---|---|---|---|---|
+| `here − unknown` | +0.9 ms, [−1.5, +3.5] | 4 ms | −0.5 ms, [−4.9, +3.8] | 7.5 ms |
+| `elsewhere − unknown` | −0.8 ms, [−3.1, +1.6] | 4.5 ms | −3.3 ms, [−7.8, +1.3] | 7.5 ms |
+| `elsewhere − here` | −1.9 ms, [−4.3, +0.5] | 4.5 ms | −2.7 ms, [−7.1, +2.3] | 7.5 ms |
+
+**c4a-11: no difference detected** at either vantage: by directory shard (the deciding test), by home shard, or
+unstratified (every p ≥ 0.10). This is absence of detection, not proof of equivalence. What the run does bound is
+the size of the gap:
+- The existence pairs (`here − unknown`, `elsewhere − unknown`) have 95 % intervals with upper ends of +1.3 to +3.8 ms.
+- The deciding test would have caught, with 80 % power, a shift of 4 to 4.5 ms at the agent and 7.5 ms at the
+  orchestrator.
+
+So draw 2's existence readings are excluded with the classes balanced per shard. Those readings were, at the agent,
++18 ms and +12 ms, and at the orchestrator, +7.0 ms and +5.9 ms. A gap under the intervals' upper ends (+3.8 ms at most)
+is not ruled out by this run. It resolves shifts down to 4–4.5 ms at the agent and 7.5 ms at the orchestrator, so
+resolving smaller gaps would take a larger run, down to the floor that remote jitter sets.
+
+**Draw 2's cause is a hypothesis this run supports, not one it tested.** The hypothesis is placement: the classes'
+uneven mixes of shards, and so of colos and hosts. In draw 2, `here` had 20 of its 40 users on EWR shards and
+`unknown` had 16, the agent was in MIA, and two shards cost 1.6× per operation. This run balanced the classes and the
+gap went away. No run re-created draw 2's unbalanced design to bring the gap back, so the cause is the likely one,
+not a measured one.
+
+**D-113 is settled with no security fix** on this evidence: no difference within shards, and draw 2's size excluded.
+D-113's rule, set before the run, was a difference detected within a shard; it set no equivalence margin, so the
+intervals above are the bound this run gives, not a margin it meets.
+v0.11.0 can ship. The account-existence question stays as c4a-11 left it: a residual gap smaller than this run's
+resolution (4–4.5 ms at the agent, 7.5 ms at the orchestrator) is not excluded.
+

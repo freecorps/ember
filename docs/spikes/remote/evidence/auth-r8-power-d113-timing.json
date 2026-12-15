@@ -1,0 +1,203 @@
+{
+  "label": "d113-timing",
+  "method": {
+    "shift": "per directory shard the Hodges–Lehmann shift (median of every a_i − b_j), averaged with van Elteren's weights n_a·n_b/(N+1)",
+    "interval": "percentile bootstrap, each class resampled within each directory shard, 2000 draws, seed 113",
+    "detectable": "the deciding test (van Elteren by directory shard, α 0.01) on null draws (each class drawn from its shard's pooled samples) with the first class moved by δ; 400 draws per δ, seed 213, δ from 0 by 0.5 ms; the first δ with power ≥ 0.8"
+  },
+  "agent": {
+    "samplesSha256": "28726dd94ce61bf4894f8cab8bf10d35712595dfa91c3812518c65373d60ae8a",
+    "byDir": {
+      "hereVsUnknown": {
+        "shiftMs": 0.875,
+        "lowMs": -1.5,
+        "highMs": 3.5,
+        "level": 0.95,
+        "reps": 2000,
+        "strata": 8,
+        "mdeMs": 4,
+        "mde": {
+          "mdeMs": 4,
+          "alpha": 0.01,
+          "power": 0.8,
+          "reps": 400,
+          "stepMs": 0.5,
+          "curve": {
+            "0.0": 0,
+            "0.5": 0.0225,
+            "1.0": 0.055,
+            "1.5": 0.0875,
+            "2.0": 0.185,
+            "2.5": 0.325,
+            "3.0": 0.485,
+            "3.5": 0.6625,
+            "4.0": 0.8
+          }
+        }
+      },
+      "elsewhereVsUnknown": {
+        "shiftMs": -0.75,
+        "lowMs": -3.125,
+        "highMs": 1.625,
+        "level": 0.95,
+        "reps": 2000,
+        "strata": 8,
+        "mdeMs": 4.5,
+        "mde": {
+          "mdeMs": 4.5,
+          "alpha": 0.01,
+          "power": 0.8,
+          "reps": 400,
+          "stepMs": 0.5,
+          "curve": {
+            "0.0": 0.01,
+            "0.5": 0.02,
+            "1.0": 0.05,
+            "1.5": 0.0825,
+            "2.0": 0.1525,
+            "2.5": 0.265,
+            "3.0": 0.4,
+            "3.5": 0.57,
+            "4.0": 0.73,
+            "4.5": 0.8325
+          }
+        }
+      },
+      "elsewhereVsHere": {
+        "shiftMs": -1.875,
+        "lowMs": -4.25,
+        "highMs": 0.5,
+        "level": 0.95,
+        "reps": 2000,
+        "strata": 8,
+        "mdeMs": 4.5,
+        "mde": {
+          "mdeMs": 4.5,
+          "alpha": 0.01,
+          "power": 0.8,
+          "reps": 400,
+          "stepMs": 0.5,
+          "curve": {
+            "0.0": 0.01,
+            "0.5": 0.015,
+            "1.0": 0.0425,
+            "1.5": 0.0875,
+            "2.0": 0.1825,
+            "2.5": 0.3125,
+            "3.0": 0.445,
+            "3.5": 0.6175,
+            "4.0": 0.7525,
+            "4.5": 0.8525
+          }
+        }
+      }
+    }
+  },
+  "orchestrator": {
+    "samplesSha256": "3b0ebf9bcf188e0acf913f4ff8b20dce3ab9d07513a5e22951bfb5e9e0c17149",
+    "byDir": {
+      "hereVsUnknown": {
+        "shiftMs": -0.472,
+        "lowMs": -4.89,
+        "highMs": 3.755,
+        "level": 0.95,
+        "reps": 2000,
+        "strata": 8,
+        "mdeMs": 7.5,
+        "mde": {
+          "mdeMs": 7.5,
+          "alpha": 0.01,
+          "power": 0.8,
+          "reps": 400,
+          "stepMs": 0.5,
+          "curve": {
+            "0.0": 0.005,
+            "0.5": 0.0075,
+            "1.0": 0.0225,
+            "1.5": 0.04,
+            "2.0": 0.06,
+            "2.5": 0.0975,
+            "3.0": 0.1575,
+            "3.5": 0.2175,
+            "4.0": 0.2725,
+            "4.5": 0.375,
+            "5.0": 0.46,
+            "5.5": 0.5275,
+            "6.0": 0.6175,
+            "6.5": 0.7025,
+            "7.0": 0.775,
+            "7.5": 0.8175
+          }
+        }
+      },
+      "elsewhereVsUnknown": {
+        "shiftMs": -3.269,
+        "lowMs": -7.795,
+        "highMs": 1.299,
+        "level": 0.95,
+        "reps": 2000,
+        "strata": 8,
+        "mdeMs": 7.5,
+        "mde": {
+          "mdeMs": 7.5,
+          "alpha": 0.01,
+          "power": 0.8,
+          "reps": 400,
+          "stepMs": 0.5,
+          "curve": {
+            "0.0": 0.0175,
+            "0.5": 0.02,
+            "1.0": 0.0425,
+            "1.5": 0.0525,
+            "2.0": 0.0725,
+            "2.5": 0.1075,
+            "3.0": 0.1375,
+            "3.5": 0.1775,
+            "4.0": 0.2575,
+            "4.5": 0.33,
+            "5.0": 0.43,
+            "5.5": 0.5125,
+            "6.0": 0.6,
+            "6.5": 0.6875,
+            "7.0": 0.7875,
+            "7.5": 0.8375
+          }
+        }
+      },
+      "elsewhereVsHere": {
+        "shiftMs": -2.672,
+        "lowMs": -7.106,
+        "highMs": 2.264,
+        "level": 0.95,
+        "reps": 2000,
+        "strata": 8,
+        "mdeMs": 7.5,
+        "mde": {
+          "mdeMs": 7.5,
+          "alpha": 0.01,
+          "power": 0.8,
+          "reps": 400,
+          "stepMs": 0.5,
+          "curve": {
+            "0.0": 0.0175,
+            "0.5": 0.01,
+            "1.0": 0.0325,
+            "1.5": 0.0475,
+            "2.0": 0.0675,
+            "2.5": 0.1,
+            "3.0": 0.145,
+            "3.5": 0.2075,
+            "4.0": 0.285,
+            "4.5": 0.375,
+            "5.0": 0.4475,
+            "5.5": 0.53,
+            "6.0": 0.62,
+            "6.5": 0.715,
+            "7.0": 0.795,
+            "7.5": 0.85
+          }
+        }
+      }
+    }
+  }
+}
