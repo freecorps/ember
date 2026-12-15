@@ -1,14 +1,16 @@
 // D-111 (owner, 2026-12-15): T8 is the median of three N = 8 draws, as D-110 made T1 the median of three N = 1 draws.
 // Each draw is one `auth-r8.ts run --n 8 --label <x> --n1-label unlabelled,cal2,draw3`, analysed alone by
 // `auth-r8-analyze.ts --label <x> --n1-label unlabelled,cal2,draw3` against the same T1. This script reads those
-// analyses and judges the median draw:
+// analyses and judges the draws:
 //
 //   bun docs/spikes/remote/scripts/auth-r8-t8.ts --labels d110-attempt2,d111-draw2,d111-draw3 --n1-label unlabelled,cal2,draw3
 //
-// writes evidence/auth-r8-t8-<labels>.json. Every draw ran the same verdict step (u_v, sized from the same T1), so a
-// draw that scales (≥ 95 % served at u_v) has a higher T8 than one that does not: the median draw by T8 scales exactly
-// when at least two of the three do. A draw whose analysis is not a verdict ("incomplete", or "not a verdict" against
-// another T1) makes the result "incomplete"; draws sized from different T1s or steps are refused.
+// writes evidence/auth-r8-t8-<labels>.json. Each draw is judged by D-104's rule at its verdict step (≥ 95 % served and
+// ≤ 1 % errors); the result is the median of those outcomes, i.e. "scales" when a majority of the draws scale (two of
+// three). It is counted, not read off the draw with the median T8: a draw can serve ≥ 95 % and still fail on errors, so
+// T8's order alone does not decide it (review of #440). T8 is reported as the draws' median. A draw whose analysis is
+// not a verdict ("incomplete", or "not a verdict" against another T1) makes the result "incomplete"; draws sized from
+// different T1s or steps are refused.
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -57,6 +59,7 @@ const verdicts = draws.every((d) => d.result === "scales" || d.result === "does 
 const byT8 = [...draws].sort((x, y) => (x.T8 ?? -1) - (y.T8 ?? -1));
 const median = byT8[(byT8.length - 1) / 2]!;
 const T1 = draws[0]!.T1;
+const scalingDraws = draws.filter((d) => d.result === "scales").length;
 const out = {
   rule: "median of the N = 8 draws (D-111); each draw judged by D-104 at its verdict step against D-110's T1",
   T1,
@@ -64,13 +67,13 @@ const out = {
   uVerdict: draws[0]!.uVerdict,
   requiredOkPerSec: T1 === null ? null : +(6 * T1).toFixed(3),
   draws: draws.map(({ n1Files: _, ...d }) => d),
-  medianDraw: median.label,
+  medianT8Draw: median.label,
   T8: median.T8,
   ratio: T1 && median.T8 ? +(median.T8 / T1).toFixed(3) : null,
-  scalingDraws: draws.filter((d) => d.result === "scales").length,
-  result: verdicts ? median.result : "incomplete",
+  scalingDraws,
+  result: !verdicts ? "incomplete" : scalingDraws * 2 > draws.length ? "scales" : "does not scale",
 };
 const file = join(EVIDENCE, `auth-r8-t8-${labels.join("-")}.json`);
 writeFileSync(file, JSON.stringify(out, null, 2) + "\n");
-console.log(`T8 (D-111): ${draws.map((d) => `${d.label} ${d.T8} (${d.result})`).join(", ")} → median ${median.label}: T8 ${out.T8}, ${out.ratio}× T1 ${T1}; ${out.scalingDraws} of ${draws.length} scale → ${out.result}`);
+console.log(`T8 (D-111): ${draws.map((d) => `${d.label} ${d.T8} (${d.result})`).join(", ")} → median T8 ${out.T8} (${median.label}), ${out.ratio}× T1 ${T1}; ${out.scalingDraws} of ${draws.length} scale → ${out.result}`);
 console.log(`wrote ${file}`);

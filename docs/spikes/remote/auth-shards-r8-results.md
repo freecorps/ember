@@ -675,8 +675,8 @@ After this verdict the owner chose to treat T8 as D-110 treats T1: **the median 
 (`d110-attempt2`) counting as draw 1. Each draw is one `run --n 8 --label <x> --n1-label unlabelled,cal2,draw3` on the
 same T1 (358.7 ok/s) and the same verdict step (u = 2.10), analysed alone by `auth-r8-analyze.ts`, and judged by
 D-104's rule at that step; `scripts/auth-r8-t8.ts` reads the three analyses, refuses draws with different T1s, N = 1
-files or steps, and judges the median draw by T8. Since every draw runs the same step, the median draw scales exactly
-when at least two of the three do: with draw 1 at 5.74×, **both new draws must sustain ≥ 2,152.2 ok/s** (≥ 95 %
-served at u = 2.10, ≤ 1 % errors). D-104's rule is otherwise unchanged. Draws 2 and 3 run as `--label d111-draw2`
+files or steps, and takes the median of the three outcomes: the result scales when at least two of the three draws
+do (counted, since a draw can serve ≥ 95 % and still fail on errors), and T8 is reported as the draws' median. With
+draw 1 at 5.74×, **both new draws must pass** (≥ 95 % served at u = 2.10, ≤ 1 % errors, so ≥ 2,152.2 ok/s). D-104's rule is otherwise unchanged. Draws 2 and 3 run as `--label d111-draw2`
 and `--label d111-draw3`, one after the other, each torn down and verified before the next.
 
