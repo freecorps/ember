@@ -8,7 +8,9 @@
 //              by the CLI exactly as the deploy builds it (codegen + buildWorker, the shim aliased, the adapter's
 //              define), the load generator bundled and served, then every step of a run but the deploy and the DNS
 //              (none is needed: workers.dev, D-66), with the counting probe in place of Cloudflare's counters. Writes
-//              evidence/auth-r8-dry-n<N>.json and auth-r8-dry-log.txt. Touches no Cloudflare resource.
+//              evidence/auth-r8-dry-n<N>.json and auth-r8-dry-log.txt (with `--label <x>`: auth-r8-dry-n<N>-<x>.json
+//              and auth-r8-dry[-n<N>]-<x>-log.txt, so the committed dry evidence stays as it is). `--timing-only` is
+//              the `timing` phase's local twin. Touches no Cloudflare resource.
 //   seedrows   LOCAL. Rows written per seeded user through the seed route at N = 1 and N = 8 (D-103's prerequisite,
 //              SEEDROWS_USERS, default 4,000), probe as PR #415's. Appends to evidence/auth-r8-seedrows.json.
 //   build      REMOTE build only: `ember deploy --dry-run` for --n (no Cloudflare write).
@@ -16,7 +18,12 @@
 //              app with the CLI's own `deploy()`; #413's probe (N = 1 run only); smoke; seeds 40k users; the fixed
 //              steps, the timing pairs and the ramp; reads Cloudflare's counters; tears down and verifies. Each run
 //              stays under its own hard stop (1.0M rows written, every namespace, Cloudflare's counters).
-//   resume     REMOTE: continue --n's run from its state file (steps already measured are kept).
+//   timing     REMOTE, for --n (D-113): the timing pairs alone. The same refusals, deploy, smoke, `cal-smoke`, budget
+//              hard stop, teardown and evidence names as `run`, but it seeds only what the balanced pairs need
+//              (TIMING_USERS users and the `elsewhere` users that fill every directory shard) and runs no fixed step,
+//              ramp or `cal-ramp`. Prints its cost estimate first (≈ $0.15 against the full run's ≈ $1).
+//   resume     REMOTE: continue --n's run from its state file (steps already measured are kept); a `timing` run's
+//              resume takes `--timing-only`.
 //   analytics  REMOTE: read Cloudflare's per-object counters for --n's windows (also after teardown).
 //   placements OFFLINE: --n's keyed placements into its evidence from the kept place-key file, then the file is
 //              deleted (`finish` does it at the end of every run; this is for a run whose placements failed).
@@ -59,7 +66,7 @@ import { credsOf, dirOf, emailOf, homeOf, ipOf, layoutOf, sha256, type Layout, t
 import { BURN_JS_STEPS, BURN_SQL_ROWS } from "../auth-r8/calibration.ts";
 import { place, shardOf } from "../../../../packages/auth/src/routing.ts";
 import { spawn } from "node:child_process";
-import { mergeHist, overMedian, pair, pctOf } from "../auth-r8/stats.ts";
+import { mergeHist, overMedian, pair, pctOf, stratifiedSelfTest, stratifiedTables, type ClassAttribution } from "../auth-r8/stats.ts";
 import { fold, byWindow, newAgg, selfTest as tailSelfTest, TailCapture, type TailAgg } from "../auth-r8/tail.ts";
 
 const REPO = resolve(import.meta.dir, "../../../..");
@@ -85,8 +92,17 @@ const flag = (name: string) => {
   return v;
 };
 const LOCAL = phase === "dry" || phase === "seedrows" || phase === "teardown-test" || phase === "decouple";
-if (!["dry", "seedrows", "teardown-test", "decouple", "build", "run", "resume", "analytics", "placements", "destroy"].includes(phase)) {
-  console.error("usage: auth-r8.ts dry [--n 1|8] | seedrows | teardown-test | decouple | build | run | resume | analytics | placements | destroy  [--n 1|8]");
+if (!["dry", "seedrows", "teardown-test", "decouple", "build", "run", "timing", "resume", "analytics", "placements", "destroy"].includes(phase)) {
+  console.error("usage: auth-r8.ts dry [--n 1|8] [--timing-only] [--label x] | seedrows | teardown-test | decouple | build | run | timing | resume [--timing-only] | analytics | placements | destroy  [--n 1|8] [--label x]");
+  process.exit(64);
+}
+/**
+ * D-113's timing-focused mode: the `timing` phase remotely, `dry --timing-only` its local twin, `resume --timing-only`
+ * a `timing` run's resume (its state says which it was; a mismatch is refused).
+ */
+const TIMING_ONLY = phase === "timing" || argv.includes("--timing-only");
+if (argv.includes("--timing-only") && phase !== "dry" && phase !== "resume") {
+  console.error("--timing-only: `dry` (the timing phase's local twin) or `resume` (a timing run's) only");
   process.exit(64);
 }
 /** The teardown test's faults (`teardown-test` passes one to each child `dry`). Never accepted remotely. */
@@ -100,8 +116,9 @@ const INJECT = flag("inject") as Fault | undefined;
  * `destroy` take the same label to find them.
  */
 const LABEL = flag("label");
-if (LABEL !== undefined && (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(LABEL) || phase === "dry" || phase === "seedrows" || phase === "teardown-test" || phase === "decouple")) {
-  console.error("--label: a remote run's, [a-z0-9-], at most 31 characters");
+// `dry` takes one too (D-113): its evidence and log then go to new files, never over the committed dry evidence.
+if (LABEL !== undefined && (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(LABEL) || phase === "seedrows" || phase === "teardown-test" || phase === "decouple" || INJECT !== undefined)) {
+  console.error("--label: a remote run's or a dry run's (not an injected one), [a-z0-9-], at most 31 characters");
   process.exit(64);
 }
 const LABELLED = LABEL ? `-${LABEL}` : "";
@@ -139,8 +156,13 @@ const SERVED_MIN = 0.95;
 
 interface Plan {
   users: number;
-  /** `elsewhere` users seeded for the timing pairs (N > 1). */
+  /**
+   * The timing pairs' users per class at N = 1 (`here` 0 … k − 1, `unknown` 0 … k − 1). Before D-113 also the
+   * `elsewhere` users seeded at N > 1; now N > 1 uses `timingPerShard` per directory shard instead.
+   */
   elsewhere: number;
+  /** D-113: at N > 1, each class's timing users per directory shard (5: 40 per class at N = 8). */
+  timingPerShard: number;
   seedBatch: number;
   /** The fixed steps: operation → rate (/s). */
   rates: Record<string, number>;
@@ -165,6 +187,7 @@ interface Plan {
 const REMOTE: Plan = {
   users: 40_000,
   elsewhere: 40,
+  timingPerShard: 5,
   seedBatch: 2_000,
   rates: { gs: 60, r: 60, si: 10, su: 4, lk: 150, se: 150, gsW: 60, rW: 60 },
   stepMs: 3 * 60_000 - 10_000,
@@ -184,6 +207,7 @@ const REMOTE: Plan = {
 const DRY: Plan = {
   users: 500,
   elsewhere: 20,
+  timingPerShard: 5,
   seedBatch: 250,
   rates: { gs: 4, r: 4, si: 2, su: 1, lk: 6, se: 6, gsW: 4, rW: 4 },
   stepMs: 6_000,
@@ -192,7 +216,8 @@ const DRY: Plan = {
   rampMs: 6_000,
   mint: 60,
   prime: 80,
-  timingPerClass: 40,
+  // 80: two samples per user at N = 8 (5 per shard × 8 = 40 users per class), four at N = 1 (20 users per class).
+  timingPerClass: 80,
   hardRows: 60_000,
   marginRows: 2_000,
   hardUsd: 1,
@@ -200,7 +225,13 @@ const DRY: Plan = {
   calUnits: 20,
   calCalls: 5,
 };
-const PLAN = LOCAL ? DRY : REMOTE;
+/**
+ * The `timing` phase seeds only what the balanced pairs need (D-113): a few thousand `here` users, far more than the 5
+ * per directory shard it draws (the first users of each shard in index order), so no shard can come up short; the
+ * `elsewhere` users are seeded as needed (`elsewhereTarget`). The dry run's twin keeps the dry plan.
+ */
+const TIMING_USERS = 4_000;
+const PLAN: Plan = LOCAL ? DRY : TIMING_ONLY ? { ...REMOTE, users: TIMING_USERS } : REMOTE;
 /** The dry run's timing chunk (loadgen.ts `chunkMs`): short, so the dry run crosses several chunks. */
 const TIMING_CHUNK_MS_LOCAL = 1_000;
 /**
@@ -248,13 +279,14 @@ const nameOf = (n: number) => ({
   ev: INJECT ? join(TMP, `auth-r8-inject-${INJECT}-n${n}.json`) : phase === "decouple" ? join(EVIDENCE, "auth-r8-dry-decouple.json") : join(EVIDENCE, `auth-r8${LOCAL ? "-dry" : ""}-n${n}${LABELLED}.json`),
 });
 /** The N = 1 evidence an N > 1 run's ramp is sized from (`--n1-label`, see above; the dry run's own locally). */
-const n1Files = () => (LOCAL ? [nameOf(1).ev] : N1_LABELS.map((l) => join(EVIDENCE, `auth-r8-n1${l ? `-${l}` : ""}.json`)));
+// A labelled dry N = 8 (`dry --n 8 --label x`) without its own labelled N = 1 sizes its ramp from the committed one.
+const n1Files = () => (LOCAL ? [existsSync(nameOf(1).ev) ? nameOf(1).ev : join(EVIDENCE, "auth-r8-dry-n1.json")] : N1_LABELS.map((l) => join(EVIDENCE, `auth-r8-n1${l ? `-${l}` : ""}.json`)));
 const assertBench = (name: string) => {
   if (!/^ember-bench-[a-z0-9-]+$/.test(name)) throw new Error(`refusing a resource not named ember-bench-*: ${name}`);
 };
 const LOG_FILE = INJECT
   ? join(TMP, `auth-r8-inject-${INJECT}-log.txt`)
-  : join(EVIDENCE, phase === "seedrows" ? "auth-r8-seedrows-log.txt" : phase === "teardown-test" ? "auth-r8-dry-teardown-log.txt" : phase === "decouple" ? "auth-r8-dry-decouple-log.txt" : LOCAL ? "auth-r8-dry-log.txt" : `auth-r8-n${N}${LABELLED}-log.txt`);
+  : join(EVIDENCE, phase === "seedrows" ? "auth-r8-seedrows-log.txt" : phase === "teardown-test" ? "auth-r8-dry-teardown-log.txt" : phase === "decouple" ? "auth-r8-dry-decouple-log.txt" : LOCAL ? `auth-r8-dry${LABEL && flag("n") ? `-n${flag("n")}` : ""}${LABELLED}-log.txt` : `auth-r8-n${N}${LABELLED}-log.txt`);
 
 const secretsFile = process.env.R8_SECRETS;
 const secrets: Record<string, string> = !LOCAL && secretsFile && existsSync(secretsFile) ? JSON.parse(readFileSync(secretsFile, "utf8")) : {};
@@ -285,7 +317,7 @@ const redact = (s: string) => {
     .replace(/\b(?:198\.1[89]\.\d+\.\d+|10\.\d+\.\d+\.\d+)\b/g, "<ip>")
     .replace(/\/Users\/[^\s"']+/g, "<path>");
 };
-const logLines: string[] = existsSync(LOG_FILE) && phase !== "dry" && phase !== "seedrows" && phase !== "decouple" && phase !== "run" ? readFileSync(LOG_FILE, "utf8").split("\n").filter(Boolean) : [];
+const logLines: string[] = existsSync(LOG_FILE) && phase !== "dry" && phase !== "seedrows" && phase !== "decouple" && phase !== "run" && phase !== "timing" ? readFileSync(LOG_FILE, "utf8").split("\n").filter(Boolean) : [];
 const say = (...xs: unknown[]) => {
   const line = redact(`[${new Date().toISOString()}] ` + xs.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "));
   logLines.push(line);
@@ -300,7 +332,9 @@ const flushLog = () => {
 
 type Ev = Record<string, any>;
 type Window = { label: string; op: string; start: number; end: number; ramp?: number };
-type State = { namespaces?: Record<string, string>; objects?: Record<string, number>; windows?: Window[]; session?: { start: number; end?: number }; run?: string; seeded?: number; elsewhere?: number; done?: string[] };
+type State = { namespaces?: Record<string, string>; objects?: Record<string, number>; windows?: Window[]; session?: { start: number; end?: number }; run?: string; seeded?: number; elsewhere?: number; done?: string[]; timingOnly?: boolean };
+/** A timing user (D-113): its index in its class, its directory shard, its home (null: `unknown`), its pad shard. */
+type TimingUser = { i: number; dir: number; home: number | null; pad: number | null };
 
 // ------------------------------------------------------------------ one run (a deployment at one N)
 
@@ -334,8 +368,8 @@ class Run {
 
   constructor(readonly n: number) {
     this.names = nameOf(n);
-    this.ev = LOCAL || phase === "run" || !existsSync(this.names.ev) ? {} : JSON.parse(readFileSync(this.names.ev, "utf8"));
-    this.st = LOCAL || phase === "run" || !existsSync(this.names.state) ? {} : JSON.parse(readFileSync(this.names.state, "utf8"));
+    this.ev = LOCAL || phase === "run" || phase === "timing" || !existsSync(this.names.ev) ? {} : JSON.parse(readFileSync(this.names.ev, "utf8"));
+    this.st = LOCAL || phase === "run" || phase === "timing" || !existsSync(this.names.state) ? {} : JSON.parse(readFileSync(this.names.state, "utf8"));
   }
   save(s: Partial<State>) {
     this.st = { ...this.st, ...s };
@@ -999,25 +1033,89 @@ class Run {
   }
 
   /**
+   * The `elsewhere` users to seed at N > 1 (D-113): the fewest, from index 0, that put `timingPerShard` of them on every
+   * directory shard (their homes, D + 1, then balance too). Derived, so a resume asks for the same count.
+   */
+  async elsewhereTarget(): Promise<number> {
+    const k = PLAN.timingPerShard;
+    const per = new Array<number>(this.n).fill(0);
+    let full = 0;
+    for (let i = 0; i < SCAN_LIMIT; i++) {
+      const d = (await homeOf(this.layout, this.run, i, "elsewhere")).dir;
+      if (++per[d]! === k) full++;
+      if (full === this.n) return i + 1;
+    }
+    throw new Error(`elsewhere: ${SCAN_LIMIT} emails do not put ${k} on every directory shard (counts ${JSON.stringify(per)})`);
+  }
+
+  /**
+   * Each class's timing users (D-113), with their shards. N = 1, as before: users 0 … k − 1 of `here` (k = `PLAN.elsewhere`,
+   * at most the seeded count) and of `unknown`. N > 1, balanced per directory shard: per class the first
+   * `timingPerShard` users of each directory shard in index order, `here` among the seeded users, `elsewhere` among the
+   * seeded `elsewhere` users (homes D + 1), `unknown` among the never-created emails; a shard a class cannot fill
+   * refuses the step before anything is armed. Each user's pad shard (A18: the one more `credentialHash` a sign-in
+   * answered on its directory shard makes; none for `elsewhere`, which is redirected, and none at N = 1).
+   */
+  async timingUsers(): Promise<{ perShard: number | null; lists: Array<{ cls: UserClass; users: TimingUser[] }> }> {
+    const classes: UserClass[] = this.n > 1 ? ["here", "elsewhere", "unknown"] : ["here", "unknown"];
+    if (this.n === 1) {
+      const users = PLAN.elsewhere;
+      const lists = classes.map((cls) => {
+        const count = cls === "here" ? Math.min(this.st.seeded ?? 0, users) : users;
+        return { cls, users: Array.from({ length: count }, (_, i): TimingUser => ({ i, dir: 0, home: cls === "unknown" ? null : 0, pad: null })) };
+      });
+      // A class with no user (a state without `seeded`) would time `NaN` emails, an unknown user's path: refused before
+      // anything is armed, rather than clamped to a user that may not exist.
+      const empty = lists.filter((l) => !l.users.length).map((l) => l.cls);
+      if (empty.length) throw new Error(`timing: no seeded user for ${empty.join(", ")} (state: seeded ${this.st.seeded ?? "unset"})`);
+      return { perShard: null, lists };
+    }
+    const k = PLAN.timingPerShard;
+    const limit: Record<UserClass, number> = { here: this.st.seeded ?? 0, elsewhere: this.st.elsewhere ?? 0, unknown: SCAN_LIMIT };
+    const lists: Array<{ cls: UserClass; users: TimingUser[] }> = [];
+    const short: string[] = [];
+    for (const cls of classes) {
+      const per = new Array<number>(this.n).fill(0);
+      const users: TimingUser[] = [];
+      for (let i = 0; i < limit[cls] && users.length < k * this.n; i++) {
+        const at = await homeOf(this.layout, this.run, i, cls);
+        if (per[at.dir]! >= k) continue;
+        per[at.dir]!++;
+        users.push({ i, dir: at.dir, home: cls === "unknown" ? null : at.home, pad: cls === "elsewhere" ? null : await padShard(this.layout, emailOf(this.run, i, cls), at.dir) });
+      }
+      if (users.length < k * this.n) short.push(`${cls}: ${per.map((c, d) => (c < k ? `shard ${d} ${c}` : null)).filter(Boolean).join(", ")} of ${k} (of ${limit[cls]} users)`);
+      users.sort((a, b) => a.dir - b.dir || a.i - b.i);
+      lists.push({ cls, users });
+    }
+    if (short.length) throw new Error(`timing: a directory shard holds fewer than ${k} users of a class, refused before anything is armed: ${short.join("; ")}`);
+    return { perShard: k, lists };
+  }
+
+  /**
    * The c4a-11 pairs (D-83): wrong-password sign-ins per class, from an agent near the shards (its clock advances on
    * I/O only) and from this process (µs clock, the public Internet's path). N = 1: registered against unknown.
+   * D-113: every class cycles its `timingUsers` (at N > 1 the same number on every directory shard), both vantages the
+   * same lists, every user as often; every sample is attributed (`attribution`: per vantage and class, arrays parallel
+   * to `samples`: the user `i`, its position in that vantage's order `pos`, `dir`, `home`, `pad`, and `rl`, the shard of
+   * its client address's limiter key), and each pair is also tested within directory shards (`stratified`).
    */
   async timing() {
     if (this.ev.timing?.done) return;
-    // Every class cycles the same users (`PLAN.elsewhere`, 40 remotely), as the local c4a-11 measurement does and as the
-    // plan says (D-83). Before attempt 4, `here` and `unknown` drew 1,000 distinct emails each while `elsewhere` reused
-    // its 40 about 25 times: the only class with warm rows, and the one attempt 3 found ≈ 10 ms faster.
-    const users = PLAN.elsewhere;
-    const classes: Array<{ cls: UserClass; count: number }> = [{ cls: "here", count: Math.min(this.st.seeded ?? 0, users) }, ...(this.n > 1 ? [{ cls: "elsewhere" as const, count: Math.min(this.st.elsewhere ?? 0, users) }] : []), { cls: "unknown", count: users }];
-    // A class with no user (a state without `seeded`/`elsewhere`) would time `NaN` emails, an unknown user's path:
-    // refused before anything is armed, rather than clamped to a user that may not exist.
-    const empty = classes.filter((c) => !(c.count > 0)).map((c) => c.cls);
-    if (empty.length) throw new Error(`timing: no seeded user for ${empty.join(", ")} (state: seeded ${this.st.seeded ?? "unset"}, elsewhere ${this.st.elsewhere ?? "unset"})`);
+    // Every class cycles the same number of users, as the local c4a-11 measurement does and as the plan says (D-83).
+    // Before attempt 4, `here` and `unknown` drew 1,000 distinct emails each while `elsewhere` reused its 40 about 25
+    // times: the only class with warm rows, and the one attempt 3 found ≈ 10 ms faster.
     const per = PLAN.timingPerClass;
+    const { perShard, lists } = await this.timingUsers();
+    const uneven = lists.filter((l) => per % l.users.length !== 0);
+    if (uneven.length) throw new Error(`timing: ${per} samples per class do not cycle ${uneven.map((l) => `${l.cls}'s ${l.users.length} users`).join(", ")} equally`);
+    const classes = lists.map((l) => ({ cls: l.cls, count: l.users.length, ids: l.users.map((u) => u.i) }));
+    const userOf = new Map(lists.flatMap((l) => l.users.map((u) => [`${l.cls}:${u.i}`, u] as const)));
+    say(`timing users${perShard ? ` (${perShard} per directory shard)` : ""}:`, Object.fromEntries(lists.map((l) => [l.cls, { users: l.users.length, byDir: countBy(l.users.map((u) => u.dir)), byHome: countBy(l.users.map((u) => u.home)) }])));
     const label = "t-agent";
     const startAt = this.nextStart(0, 5_000);
     const before = await this.probe();
-    const r = await this.lg("/start", { target: this.url, hint: HINT, tasks: [{ ...this.base(), kind: "timing", agent: `${label}-${this.nonce}`, step: label, classes, perClass: per, ipBase: 40_000, seed: randomBytes(4).readUInt32LE() || 1, startAt, ...(LOCAL ? { chunkMs: TIMING_CHUNK_MS_LOCAL } : {}) }] });
+    const agentSeed = randomBytes(4).readUInt32LE() || 1;
+    const r = await this.lg("/start", { target: this.url, hint: HINT, tasks: [{ ...this.base(), kind: "timing", agent: `${label}-${this.nonce}`, step: label, classes, perClass: per, ipBase: 40_000, seed: agentSeed, startAt, ...(LOCAL ? { chunkMs: TIMING_CHUNK_MS_LOCAL } : {}) }] });
     if (!r.results[0]?.armed) throw new Error(`timing agent not armed: ${JSON.stringify(r.results[0]).slice(0, 200)}`);
     let agent: any = null;
     // The agent runs in chunks (loadgen.ts), so its whole run may pass the 15-minute alarm limit: up to an hour here.
@@ -1027,11 +1125,27 @@ class Run {
     }
     if (!agent) throw new Error(`timing agent ${label}-${this.nonce}: no result within the wait (720 polls); a chunk that never re-armed, or a slow loop`);
     if (agent.failedAgent) throw new Error(`timing agent: ${JSON.stringify(agent).slice(0, 300)}`);
-    // This process's vantage: the same classes, its own seeded order, addresses from another range.
+    // The agent's own attribution must be the orchestrator's: every sample a listed user, every user as often, each
+    // user's shards as derived here. A mismatch is a harness defect, never a timing result.
+    for (const { cls, users } of lists) {
+      const s = (agent.samples?.[cls] ?? []) as number[];
+      const ids = (agent.ids?.[cls] ?? []) as number[];
+      const pos = (agent.pos?.[cls] ?? []) as number[];
+      if (s.length !== per || ids.length !== per || pos.length !== per) throw new Error(`timing agent: ${cls}: ${s.length} samples, ${ids.length} ids, ${pos.length} positions for ${per}`);
+      const times = countBy(ids);
+      if (users.some((u) => times[u.i] !== per / users.length) || Object.keys(times).length !== users.length) throw new Error(`timing agent: ${cls}: its users were not each sampled ${per / users.length} times`);
+      for (const u of users) {
+        const a = agent.placements?.[cls]?.[u.i];
+        if (!a || a.dir !== u.dir || a.home !== u.home) throw new Error(`timing agent: ${cls} user ${u.i}: the agent derived ${JSON.stringify(a ?? null)}, this process dir ${u.dir} home ${u.home}`);
+      }
+    }
+    // This process's vantage: the same classes and users, its own random order, addresses from another range.
     const local: Record<string, number[]> = {};
+    const localIds: Record<string, number[]> = {};
+    const localPos: Record<string, number[]> = {};
     const statuses: Record<string, number> = {};
     const order: Array<{ cls: UserClass; i: number }> = [];
-    for (const c of classes) for (let j = 0; j < per; j++) order.push({ cls: c.cls, i: j % c.count });
+    for (const c of classes) for (let j = 0; j < per; j++) order.push({ cls: c.cls, i: c.ids[j % c.ids.length]! });
     // Fisher–Yates. Until D-110's attempt 2 this was `sort(() => Math.random() - 0.5)`, a biased shuffle: in Bun the
     // classes' mean positions differed by up to ≈ 180 of 3,000 samples, so a drift over this ≈ 30-minute loop could
     // weigh on one class more than another.
@@ -1041,14 +1155,28 @@ class Run {
     }
     let k = 0;
     for (const { cls, i } of order) {
-      const email = `bench-${this.run}-${cls === "here" ? "" : cls === "elsewhere" ? "x" : "z"}${i}@example.com`;
+      const email = emailOf(this.run, i, cls);
       const t = performance.now();
-      const res = await fetch(`${this.url}/api/auth/sign-in/email`, { method: "POST", headers: { "content-type": "application/json", origin: this.url, "x-bench-ip": `198.19.${100 + ((k >> 8) & 63)}.${k++ & 255}` }, body: JSON.stringify({ email, password: `wrong-${this.nonce}` }) });
+      const res = await fetch(`${this.url}/api/auth/sign-in/email`, { method: "POST", headers: { "content-type": "application/json", origin: this.url, "x-bench-ip": orchestratorIp(k) }, body: JSON.stringify({ email, password: `wrong-${this.nonce}` }) });
       await res.arrayBuffer();
       (local[cls] ??= []).push(+(performance.now() - t).toFixed(3));
+      (localIds[cls] ??= []).push(i);
+      (localPos[cls] ??= []).push(k++);
       statuses[`${cls} ${res.status}`] = (statuses[`${cls} ${res.status}`] ?? 0) + 1;
     }
+    // Per sample: the user's shards (from the lists) and its address's limiter shard (`rl:<ip>|/sign-in/email`, the key
+    // `recordPlacements` uses; the agent's `k`-th address is `ipOf(40_000, k)` and its `k` is the sample's position).
+    const attribute = async (ids: Record<string, number[]>, pos: Record<string, number[]>, ipAt: (k: number) => string) => {
+      const out: Record<string, ClassAttribution> = {};
+      for (const { cls } of lists) {
+        const us = (ids[cls] ?? []).map((i) => userOf.get(`${cls}:${i}`)!);
+        out[cls] = { i: ids[cls] ?? [], pos: pos[cls] ?? [], dir: us.map((u) => u.dir), home: us.map((u) => u.home), pad: us.map((u) => u.pad), rl: await Promise.all((pos[cls] ?? []).map((p) => rlShard(this.layout, ipAt(p)))) };
+      }
+      return out;
+    };
+    const attribution = { agent: await attribute(agent.ids, agent.pos, (p) => ipOf(40_000, p)), orchestrator: await attribute(localIds, localPos, orchestratorIp) };
     const tables: Ev = {};
+    const stratified: Ev = {};
     for (const [where, samples] of [["agent", agent.samples], ["orchestrator", local]] as const) {
       const s = samples as Record<string, number[]>;
       tables[where] = {
@@ -1056,7 +1184,10 @@ class Run {
         hereVsUnknown: pair(s.here ?? [], s.unknown ?? []),
         samplesSha256: await sha256(JSON.stringify(s)),
       };
+      stratified[where] = stratifiedTables(s, attribution[where]);
     }
+    // Samples per directory shard, per class and vantage: the balance as sent.
+    const balance = Object.fromEntries((["agent", "orchestrator"] as const).map((where) => [where, Object.fromEntries(lists.map(({ cls }) => [cls, { byDir: countBy(attribution[where][cls]!.dir), byHome: countBy(attribution[where][cls]!.home) }]))]));
     const after = await this.probe();
     // A window for the exceptions' attribution (its wrong-password sign-ins log `Invalid password`/`User not found`):
     // from the agent's alarm, armed 3 s before `startAt` (loadgen.ts), its untimed loop starting at once.
@@ -1064,12 +1195,38 @@ class Run {
     windows.push({ label: "timing", op: "timing", start: startAt - 3_000, end: Date.now() });
     this.save({ windows });
     const bad = Object.keys({ ...agent.statuses, ...statuses }).filter((k) => !k.endsWith(" 401"));
-    this.ev.timing = { done: true, perClass: per, classes: classes.map((c) => c.cls), agentColo: agent.colo, agentChunks: agent.chunks ?? null, agentChunkEnds: agent.chunkEnds ?? null, agentStatuses: agent.statuses, orchestratorStatuses: statuses, ...tables, ...(before && after ? { probe: probeDelta(before, after) } : {}), samples: { agent: agent.samples, orchestrator: local }, ...(bad.length ? { invalid: timingInvalid(bad) } : {}) };
-    say(`timing pairs (${per} per class):`, { agent: tables.agent, orchestrator: tables.orchestrator }, bad.length ? `non-401 answers: ${bad.join(", ")}` : "");
+    this.ev.timing = {
+      done: true,
+      perClass: per,
+      classes: classes.map((c) => c.cls),
+      // D-113 (additive: evidence before it has none of these).
+      design: perShard ? `balanced: ${perShard} users per class on every directory shard` : "N = 1: users 0 … k − 1 per class",
+      usersPerShard: perShard,
+      users: Object.fromEntries(lists.map((l) => [l.cls, l.users])),
+      agentSeed,
+      decides: "stratified.<vantage>.<pair>.byDir (van Elteren within directory shards), p < 0.01",
+      agentColo: agent.colo,
+      agentChunks: agent.chunks ?? null,
+      agentChunkEnds: agent.chunkEnds ?? null,
+      agentStatuses: agent.statuses,
+      orchestratorStatuses: statuses,
+      ...tables,
+      stratified,
+      balance,
+      ...(before && after ? { probe: probeDelta(before, after) } : {}),
+      samples: { agent: agent.samples, orchestrator: local },
+      attribution,
+      ...(bad.length ? { invalid: timingInvalid(bad) } : {}),
+    };
+    const brief = (t: Ev | null) => (t ? { diffMs: t.diffMs, z: t.z, p: t.p, distinguishable: t.distinguishable } : null);
+    const stratBrief = Object.fromEntries(Object.entries(stratified).map(([where, t]) => [where, Object.fromEntries(Object.entries((t ?? {}) as Ev).map(([k, v]) => [k, { byDir: brief(v?.byDir ?? null), ...(v?.byHome ? { byHome: brief(v.byHome) } : {}) }]))]));
+    say(`timing pairs (${per} per class), unstratified:`, { agent: tables.agent, orchestrator: tables.orchestrator }, bad.length ? `non-401 answers: ${bad.join(", ")}` : "");
+    say("timing pairs, stratified (van Elteren; byDir decides):", stratBrief);
     this.knownRows += classes.length * per * 2 * (ROWS_PER_OP[this.n]?.timing ?? 0);
     this.flush();
-    // Not thrown here: the run fails on it after the ramp (`run`), so the timing guard no longer costs the verdict.
-    if (bad.length) say(`timing pairs invalid: ${this.ev.timing.invalid}; the run goes on to the ramp and fails after it`);
+    // Not thrown here: a full run fails on it after the ramp (`run`), so the timing guard no longer costs the verdict;
+    // the `timing` phase fails on it right after (the same rule).
+    if (bad.length) say(`timing pairs invalid: ${this.ev.timing.invalid}; the run fails on it at its end`);
   }
 
   /** The ramp: Q2's full mix in its proportions, one step per u, until the shards stop keeping up. */
@@ -1133,9 +1290,29 @@ class Run {
 
   trafficAhead(): number {
     const done = this.ev.steps ?? {};
-    const fixed = Object.entries(PLAN.rates).filter(([op]) => !done[op]).reduce((a, [op, rate]) => a + (ROWS_PER_OP[this.n]?.[op] ?? 0) * rate * (PLAN.stepMs / 1000), 0);
+    // The `timing` phase (D-113) runs no fixed step and no ramp: only the pairs are ahead of it.
+    const fixed = TIMING_ONLY ? 0 : Object.entries(PLAN.rates).filter(([op]) => !done[op]).reduce((a, [op, rate]) => a + (ROWS_PER_OP[this.n]?.[op] ?? 0) * rate * (PLAN.stepMs / 1000), 0);
     const timing = this.ev.timing?.done ? 0 : (this.n > 1 ? 3 : 2) * PLAN.timingPerClass * 2 * (ROWS_PER_OP[this.n]?.timing ?? 0);
-    return Math.round(fixed + timing + this.rampAhead(this.rampPlan().mandatory.length ? this.rampPlan().mandatory : this.rampPlan().us, -1) + 20_000);
+    const ramp = TIMING_ONLY ? 0 : this.rampAhead(this.rampPlan().mandatory.length ? this.rampPlan().mandatory : this.rampPlan().us, -1);
+    return Math.round(fixed + timing + ramp + 20_000);
+  }
+  /**
+   * The `timing` phase's cost before it starts (D-113), at `spend`'s list prices: rows written (the seed, the
+   * `elsewhere` users at twice the minimum the shards need, the pairs, and `trafficAhead`'s 20k margin for the smoke,
+   * the sample check, the calibration and the agents), Durable Object requests (≈ 4 per wrong-password sign-in: the
+   * directory's `credentialHash`, the pad's or the home's, the limiter's `consume`, `handle`; the seed's imports), the
+   * Auth shards' wall time while the pairs run (≈ 0.35 s per sample, every shard held active) and the Worker requests.
+   */
+  costEstimate() {
+    const classes = this.n > 1 ? 3 : 2;
+    const samples = classes * PLAN.timingPerClass * 2;
+    const elsewhere = this.n > 1 ? 2 * PLAN.timingPerShard * this.n : 0;
+    const rows = PLAN.users * this.rowsPerUser() + elsewhere * ELSEWHERE_ROWS + samples * (ROWS_PER_OP[this.n]?.timing ?? 0) + 20_000;
+    const doRequests = samples * 4 + Math.ceil(PLAN.users / PLAN.seedBatch) * this.n * 2 + this.n * PLAN.calCalls + 2_000;
+    const activeS = this.n * (samples * 0.35 + 600);
+    const workerRequests = samples + 2_000;
+    const usd = rows / 1e6 + doRequests * 0.15e-6 + activeS * 0.125 * 12.5e-6 + workerRequests * 0.3e-6;
+    return { rows: Math.round(rows), doRequests, activeS: Math.round(activeS), workerRequests, usd: +usd.toFixed(3), fullRunUsd: 1.03, basis: "list prices as `spend`; the full run's ≈ $1.03 is D-111's draw 2" };
   }
   /** The ramp's steps: N = 1, `rampU`; N > 1, sized from N = 1's evidence (see the plan, "The ramp at N = 8"). */
   rampPlan(): { us: number[]; mandatory: number[]; t1?: number; t1LowerBound?: boolean; uVerdict?: number; draws?: Array<{ file: string; t1: number }> } {
@@ -1194,25 +1371,38 @@ class Run {
       const t = tailSelfTest(redact);
       this.ev.exceptionsSelfTest = { ok: t.ok, checks: t.checks };
       if (!t.ok) throw new Error(`the exceptions' capture failed its self-test: ${JSON.stringify(t.checks)}`);
+      // The stratified c4a-11 test on synthetic samples (D-113; also `bun test auth-r8/stats.test.ts`).
+      const st = stratifiedSelfTest();
+      this.ev.timingStatsSelfTest = st;
+      if (!st.ok) throw new Error(`the stratified timing test failed its self-test: ${JSON.stringify(st.checks)}`);
     }
     if (!resume) {
       this.run = randomBytes(3).toString("hex");
-      this.save({ run: this.run, session: { start: Date.now() }, seeded: 0, elsewhere: 0, windows: [] });
-      this.ev.run = { n: this.n, mode: LOCAL ? "dry (Miniflare)" : "remote", startedAt: new Date().toISOString(), mechanism: MECHANISM, plan: { ...PLAN }, mix: MIX, rowsPerOp: ROWS_PER_OP[this.n] };
+      this.save({ run: this.run, session: { start: Date.now() }, seeded: 0, elsewhere: 0, windows: [], timingOnly: TIMING_ONLY });
+      this.ev.run = { n: this.n, mode: `${LOCAL ? "dry (Miniflare)" : "remote"}${TIMING_ONLY ? ", timing only (D-113)" : ""}`, timingOnly: TIMING_ONLY, startedAt: new Date().toISOString(), mechanism: MECHANISM, plan: { ...PLAN }, mix: MIX, rowsPerOp: ROWS_PER_OP[this.n] };
       say(`run ${this.run} at N = ${this.n} (${this.ev.run.mode}), ${PLAN.users} users, hard stop ${PLAN.hardRows} rows`);
     } else {
       this.run = this.st.run!;
+      if (!!this.st.timingOnly !== TIMING_ONLY) throw new Error(`resume: the state is a ${this.st.timingOnly ? "`timing`" : "`run`"} run's; resume it ${this.st.timingOnly ? "with" : "without"} --timing-only`);
       say(`resume run ${this.run} at N = ${this.n}: ${this.st.seeded} seeded, steps done ${Object.keys(this.ev.steps ?? {}).join(", ") || "none"}`);
+    }
+    if (TIMING_ONLY) {
+      this.ev.costEstimate = this.costEstimate();
+      say(`timing only (D-113): estimated cost ≈ $${this.ev.costEstimate.usd} (${this.ev.costEstimate.rows} rows written, ${this.ev.costEstimate.doRequests} DO requests, ${this.ev.costEstimate.activeS} DO active-s), against the full run's ≈ $${this.ev.costEstimate.fullRunUsd}`);
     }
     if (!resume) {
       await this.ready();
       await this.smoke();
-      if (this.n === 1) await this.alarmProbe();
+      // #413's probe was the N = 1 run's; the timing-only mode does not repeat it.
+      if (this.n === 1 && !TIMING_ONLY) await this.alarmProbe();
     }
     await this.calibrate("cal-smoke");
     await this.check("before seeding", PLAN.users * this.rowsPerUser() + this.trafficAhead());
     const seeded = await this.seed(PLAN.users);
-    if (seeded && !LOCAL) {
+    // The timing-only mode does not wait up to 20 minutes for the seed's settled counters: its budget counts the rows
+    // it knows it wrote (SEED_ROWS per user), and the post-run analytics have the counters anyway.
+    if (seeded && !LOCAL && TIMING_ONLY) (this.ev.rowsPerSeededUser ??= []).push({ from: seeded.from, to: PLAN.users, perUser: null, source: "not read (timing only)" });
+    else if (seeded && !LOCAL) {
       const r = await settledRows(this, seeded.started, seeded.ended);
       if (r.settled) {
         const perUser = +(r.rows / (PLAN.users - seeded.from)).toFixed(2);
@@ -1223,13 +1413,24 @@ class Run {
         say(`rows per seeded user: Cloudflare's counters did not settle within 20 minutes (last read ${r.rows}); the analysis reads them after the run`);
       }
     } else if (seeded) (this.ev.rowsPerSeededUser ??= []).push({ from: seeded.from, to: PLAN.users, perUser: this.ev.seeding?.at(-1)?.rowsPerUser ?? null, source: "probe" });
-    if (this.n > 1) await this.seed(PLAN.elsewhere, "elsewhere");
+    // D-113: enough `elsewhere` users that every directory shard holds `timingPerShard` of them.
+    if (this.n > 1) await this.seed(await this.elsewhereTarget(), "elsewhere");
     this.ev.seedDigest = await this.seedDigest();
     say("seed digest:", this.ev.seedDigest);
     await this.verifySample();
     this.flush();
     // The teardown test's analytics fault needs a run that succeeded, not a whole one: it stops here.
     if (INJECT === "analytics") return;
+    if (TIMING_ONLY) {
+      // D-113's timing-focused mode: the pairs alone, then the same end as a full run (its abort rule included).
+      await this.timing();
+      await this.afterStep("timing");
+      this.save({ session: { ...this.st.session!, end: Date.now() } });
+      this.ev.finishedAt = new Date().toISOString();
+      this.flush();
+      if (this.ev.timing?.invalid) throw new Error(this.ev.timing.invalid);
+      return;
+    }
     if (!this.ev.idle) {
       const startAt = this.nextStart(0);
       const windows = [...(this.st.windows ?? [])].filter((w) => w.label !== "idle");
@@ -1253,6 +1454,29 @@ class Run {
     // ramp to one 503 out of 6,000 samples: a platform failure answered as #427 answers it).
     if (this.ev.timing?.invalid) throw new Error(this.ev.timing.invalid);
   }
+}
+
+/** How far the timing users' scans go (D-113): emails per class tried before a shard that cannot be filled refuses. */
+const SCAN_LIMIT = 10_000;
+/** Counts per value (shards, users): `{ value: count }`. */
+const countBy = (xs: Array<number | null>): Record<string, number> => {
+  const m: Record<string, number> = {};
+  for (const x of xs) m[String(x)] = (m[String(x)] ?? 0) + 1;
+  return m;
+};
+/** The orchestrator's timing address for its `k`-th sample (198.19.100.0 onwards; the agent's are `ipOf(40_000, k)`). */
+const orchestratorIp = (k: number) => `198.19.${100 + ((k >> 8) & 63)}.${k & 255}`;
+/**
+ * A18's pad shard for a sign-in its directory shard `k` answered itself (`packages/auth/src/shards/route.ts` `pad`): the
+ * shard after `k`, keyed by `pad:` + the lowercased email. Null at N = 1 (no pad).
+ */
+async function padShard(layout: Layout, email: string, k: number): Promise<number | null> {
+  if (layout.n === 1) return null;
+  return (k + 1 + ((await place(layout.placeKey!, `pad:${JSON.stringify({ email: email.toLowerCase() })}`)) % (layout.n - 1))) % layout.n;
+}
+/** The shard of a sign-in's limiter bucket for client address `ip` (`rl:<ip>|/sign-in/email`, as `recordPlacements`). */
+async function rlShard(layout: Layout, ip: string): Promise<number> {
+  return layout.n === 1 ? 0 : (await place(layout.placeKey!, `rl:${ip}|/sign-in/email`)) % layout.n;
 }
 
 /** The timing abort rule's reason: a sample that is not a 401 did not time the wrong-password path. */
@@ -1807,7 +2031,7 @@ async function recordPlacements(r: Run): Promise<void> {
     smokeAddress: { signUp: await rlOf("198.19.255.1", "/sign-up/email"), signIn: await rlOf("198.19.255.1", "/sign-in/email") },
     sampleAddresses: count(await Promise.all(Array.from({ length: sampleAddresses }, (_, k) => rlOf(`198.19.254.${k + 1}`, "/sign-in/email")))),
     timingAgentAddresses: count(await Promise.all(Array.from({ length: timingSent }, (_, k) => rlOf(ipOf(40_000, k), "/sign-in/email")))),
-    timingOrchestratorAddresses: count(await Promise.all(Array.from({ length: timingSent }, (_, k) => rlOf(`198.19.${100 + ((k >> 8) & 63)}.${k & 255}`, "/sign-in/email")))),
+    timingOrchestratorAddresses: count(await Promise.all(Array.from({ length: timingSent }, (_, k) => rlOf(orchestratorIp(k), "/sign-in/email")))),
   };
   r.ev.placements = { n, users, home: count(homes), pad: count(pads), limiter, fixed, sha256: await sha256(lines.join("\n")), at: new Date().toISOString() };
   say("placements recorded:", { home: r.ev.placements.home, pad: r.ev.placements.pad, limiterSteps: Object.keys(limiter).length });
@@ -2339,7 +2563,9 @@ async function remote() {
   }
   if (phase === "destroy") process.exit(await finish(r, cloudflareAccount, null, { analytics: false }));
   if (phase === "analytics") return void (await analyticsPhase(r));
-  if (phase === "run" && (existsSync(r.names.ev) || existsSync(LOG_FILE))) {
+  // `timing` (D-113) starts as `run` does: the same refusals, inventory and deploy; only `run` needs N = 1's evidence.
+  const starts = phase === "run" || phase === "timing";
+  if (starts && (existsSync(r.names.ev) || existsSync(LOG_FILE))) {
     // A new run never writes over an earlier one's evidence or log (attempt 1 of the re-run wrote over run 1's).
     console.error(`refusing to start: ${existsSync(r.names.ev) ? r.names.ev : LOG_FILE} exists (an earlier run's); pass a new --label <name>`);
     process.exit(1);
@@ -2357,7 +2583,7 @@ async function remote() {
     r.ev.n1Reference = files.length === 1 ? { file: files[0]!.file, sha256: files[0]!.sha256, t1: plan.t1 ?? null, uVerdict: plan.uVerdict ?? null } : { files, rule: "median (D-110)", t1: plan.t1 ?? null, uVerdict: plan.uVerdict ?? null };
     say(`N = 1 reference: ${files.map((f) => `${f.file} (T1 ${f.t1})`).join(", ")}${files.length > 1 ? ", median" : ""} → T1 ${plan.t1} ok/s, verdict step u = ${plan.uVerdict}`);
   }
-  if (phase === "run") {
+  if (starts) {
     // Before anything is created: refuse while any ember-bench-* resource exists. Nothing of this run exists yet, so
     // this refusal tears nothing down (those resources are not this run's to delete: `destroy --n` is explicit).
     const inv = await inventory();
@@ -2370,7 +2596,7 @@ async function remote() {
   }
   process.exit(
     await runWithTeardown(r, cloudflareAccount, async () => {
-      if (phase === "run") {
+      if (starts) {
         await deployLoadgen(r);
         await remoteDeploy(r);
         await namespaces(r);

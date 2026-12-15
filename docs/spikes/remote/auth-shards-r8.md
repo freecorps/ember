@@ -238,7 +238,7 @@ a time, the classes interleaved in a seeded random order, each from its own clie
 **Classes:**
 
 - `here`: a seeded user whose email's directory shard D is its home;
-- `elsewhere` (N = 8 only): 40 users seeded on D + 1 mod 8, so the email's shard answers through the redirect (the
+- `elsewhere` (N = 8 only): users seeded on D + 1 mod 8, so the email's shard answers through the redirect (the
   `x` prefix of `derive.ts`);
 - `unknown`: an email nobody registered.
 
@@ -249,9 +249,10 @@ a time, the classes interleaved in a seeded random order, each from its own clie
 | 8 | elsewhere − unknown (A18's pair); elsewhere − here |
 | 1 | here − unknown (N = 1's own gap, the yardstick) |
 
-- 1,000 samples per class.
-- **Users are reused within a class:** every class cycles the same number of users, 40 (`PLAN.elsewhere`; 20 in the
-  dry run): 1,000 samples is ≈ 25 wrong-password sign-ins per user, `here` and `unknown` included. That times the
+- 1,000 samples per class (80 in the dry run).
+- **Users are reused within a class:** every class cycles the same number of users, 40 (at N = 1 `PLAN.elsewhere`,
+  20 in the dry run; at N > 1 5 per directory shard, see below): 1,000 samples is 25 wrong-password sign-ins per
+  user, `here` and `unknown` included. That times the
   same path every time: Better Auth has no per-account lockout (only the two-factor plugin counts failures, and the
   app does not enable it), and its limiter keys by client address, which is new per sample. The local c4a-11
   measurement reused its 40 users per class the same way. **Until the re-run's attempt 3** the harness did not do
@@ -275,6 +276,80 @@ since then the samples do not time the wrong-password path. Each request has its
 per-address rule never fires.
 
 Raw samples are in the evidence (numbers only); their SHA-256 sits next to each table.
+
+### Balanced per shard, attributed per sample, tested within shards (D-113)
+
+D-111's draw 2 read every pair distinguishable at both vantages (`here − unknown` +18 ms at the agent, p = 2·10⁻⁸),
+where draw 1, on the same code, read +2 ms (p = 0.47). Each class's sign-ins go to the shards their emails hash to,
+and the shards sit in different colos on hosts of different speeds (up to 1.6× in CPU per operation): in draw 2,
+with the agent in MIA, `here` had 20 of its 40 users on EWR shards and `unknown` 16. The samples did not record which
+user or shard each one hit, so the evidence could not tell an account-existence oracle from placement
+([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "D-111's draw 2" and "D-112 and D-113"). Since D-113:
+
+**Balanced classes (N > 1).** Each class's users are chosen so that every directory shard holds the same number,
+`timingPerShard` = 5 (40 per class at N = 8):
+
+- `here`: among the seeded users, in index order, the first 5 whose email's directory shard is D, for every D;
+- `unknown`: the same over the never-created `z` emails;
+- `elsewhere`: the run seeds the fewest `x` users, from index 0, that put 5 on every directory shard
+  (`elsewhereTarget`; 69 on average at N = 8, 51–94 in 90 % of draws; before D-113 a fixed 40), then picks 5 per D.
+  Their homes are D + 1, so the homes balance too.
+
+A shard a class cannot fill refuses the step before anything is armed. Both vantages cycle the same lists, every user
+equally often (1,000 / 40 = 25 times; the harness refuses a count that does not divide). N = 1 is unchanged: users
+0 … 39 of `here` and `unknown`.
+
+**Attribution.** For every sample the evidence records, per vantage and class, in arrays parallel to `samples`
+(`timing.attribution.<agent|orchestrator>.<class>`):
+
+| Field | Meaning |
+|---|---|
+| `i` | the user's index in its class (`derive.ts`'s `emailOf(run, i, class)`) |
+| `pos` | the sample's position in that vantage's interleaved order (0 … 2,999) |
+| `dir` | the email's directory shard |
+| `home` | the user's home shard: `dir` for `here`, `dir + 1` for `elsewhere`, null for `unknown` |
+| `pad` | A18's pad shard (the one more `credentialHash` a sign-in its directory shard answered itself makes: `here` and `unknown`); null for `elsewhere` (redirected, no pad) and at N = 1 |
+| `rl` | the shard of the sample's limiter bucket (`rl:<address>\|/sign-in/email`; the address is new per sample) |
+
+Beside them: `timing.users` (each class's list: `i`, `dir`, `home`, `pad`), `timing.balance` (samples per directory
+and home shard, per class and vantage), `timing.agentSeed` (the agent's order is reproducible from it) and
+`timing.design`. Shard numbers and user indices only: no email, key or token. The agent records `i` and `pos` itself
+and derives each user's `dir` and `home` with its own copy of `derive.ts`; the orchestrator refuses the result if any
+of them differs from its own lists, or if any user was not sampled exactly as often as the others.
+
+**The stratified test.** Each pair, at each vantage, is tested within directory shards with van Elteren's stratified
+rank-sum test (`auth-r8/stats.ts` `stratifiedPair`): per shard s, the same Mann-Whitney U as the unstratified test
+(normal approximation, tie correction); then T = Σ_s (U_s − n1_s·n2_s/2) / (N_s + 1), with variance
+Σ_s σ_s² / (N_s + 1)², z = T / √Var, two-sided p. Ranks are only compared within a shard, so a slower colo or host
+cannot read as a class difference. It reports, per pair and vantage (`timing.stratified.<vantage>.<pair>`):
+
+- `byDir`: per shard, both medians, their difference, z and p (`strata`, diagnostics: one test per shard, no
+  multiplicity correction); pooled, the difference (the shards' median differences weighted n1·n2/(N + 1), as the
+  test weighs them), the median of the shards' differences, z, p and "distinguishable" at p < 0.01;
+- `byHome` (the pairs with `elsewhere`): the same, by home shard. `unknown` has no home; it is grouped by the shard
+  that answers it, its directory shard.
+
+**Which test decides.** The stratified test by directory shard (`byDir`), per pair and vantage, at p < 0.01 (the same
+alpha as before). `here − unknown` and `elsewhere − unknown` distinguishable there, at either vantage, is the reading
+D-113 calls an existence oracle. The unstratified tables (`timing.agent`, `timing.orchestrator`) stay as they were,
+beside it, so the size of the placement confound is visible: the two disagree by about that much. `byHome` and the
+per-shard rows are diagnostics. Older evidence has no attribution: its stratified tables read null.
+
+The statistic is checked on synthetic samples (fixed seeds; `bun test docs/spikes/remote/auth-r8/stats.test.ts`, and
+`stratifiedSelfTest` in every dry run, recorded in the evidence JSON as the top-level `timingStatsSelfTest`, not
+in the log): shard offsets alone with uneven class
+mixes read distinguishable unstratified and not stratified (and ≤ 6 of 200 draws stratified, alpha 0.01); a 2-ms
+per-class shift reads distinguishable stratified in 50 of 50 draws.
+
+**The timing-only mode** (`auth-r8.ts timing --n 8 --label <x>`): D-113's remote run. The same refusals (existing
+`ember-bench-*` resources, existing evidence or log), deploy, smoke, `cal-smoke` (each shard's colo and CPU per unit),
+D-66, budget hard stop, `runWithTeardown`, teardown verification and evidence names as `run`; it seeds 4,000 users
+(`TIMING_USERS`) and the `elsewhere` users the shards need, runs the pairs exactly as `run` does, reads the analytics
+and the exceptions, and tears down. No fixed step, no ramp, no `cal-ramp`, no #413 probe. Its abort rule is the
+same: any non-401 answer makes the timing invalid and the run fails. Estimated at the start and recorded
+(`costEstimate`): remotely, with 4,000 users, ≈ 110k rows written, ≈ $0.15, against the full run's ≈ $1.03;
+≈ 45 minutes. Its local twin is `dry --n 8 --timing-only`, which keeps the dry plan's 500 users (`DRY.users`), so the
+estimate it prints is lower (≈ $0.043, 32,160 rows, in `auth-r8-dry-n8-timing-only-log.txt`).
 
 ## #413's probe
 
@@ -811,6 +886,7 @@ repo (`R8_SECRETS`, mode 0600).
 | `evidence/auth-r8-n1-draw3.json`, `-draw3-log.txt`, `auth-r8-analysis-run2-attempt4-n1-unlabelled-cal2-draw3.json` | D-110's third N = 1 draw (`--label draw3`): complete, T 358.7 ok/s, the median of the three and so T1 (2,152.2 ok/s to sustain at N = 8, u_v = 2.10); the analysis of the three draws against attempt 4 ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "D-110's third N = 1 draw") |
 | `evidence/auth-r8-n8-d110.json`, `-d110-log.txt` | D-110's N = 8 run, attempt 1 (`--label d110`): every fixed step served, then failed at the timing pairs because the timing agent's single alarm passed Cloudflare's 15-minute limit (a harness defect, now chunked); no ramp, no verdict ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "D-110's N = 8 run, attempt 1") |
 | `evidence/auth-r8-dry-n8-chunks.json`, `-chunks-log.txt` | The chunked timing agent's local `dry --n 8` (1 s chunks): 4 chunks, 120 samples, all 401, teardown verified; kept apart from `auth-r8-dry-n8.json`, which `auth-shards-r8-dry.md` cites |
+| `evidence/auth-r8-dry-n8-timing-attr.json`, `auth-r8-dry-n8-timing-attr-log.txt`, `auth-r8-dry-analysis-timing-attr.json`; `evidence/auth-r8-dry-n8-timing-only.json`, `auth-r8-dry-n8-timing-only-log.txt`, `auth-r8-dry-analysis-timing-only.json` | D-113's harness on Miniflare: `dry --n 8 --label timing-attr` (the whole run) and `dry --n 8 --timing-only --label timing-only` (the timing-only mode's twin). Balanced timing users (5 per directory shard per class), every sample attributed and 401, the stratified tables beside the unstratified ones, `timingStatsSelfTest`, teardown verified; the analyses recompute the stratified tables from the samples (`stratifiedMatchesHarness`). New, additive fields in `timing`: `design`, `usersPerShard`, `users`, `agentSeed`, `decides`, `stratified`, `balance`, `attribution`; and `costEstimate` (timing only) |
 | `evidence/auth-r8-n8-d110-attempt2.json`, `-d110-attempt2-log.txt`, `auth-r8-analysis-d110-attempt2-n1-unlabelled-cal2-draw3.json` | D-110's N = 8 run, attempt 2 (`--label d110-attempt2`): complete; T8 2,058.7 ok/s at u = 2.10 (89.4 % served, 0 errors) against T1 358.7: 5.74×, **does not scale** under D-104 with D-110's T1 ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "D-110's N = 8 run, attempt 2") |
 | `evidence/auth-r8-n8-d111-draw2.json`, `-d111-draw2-log.txt`, `auth-r8-analysis-d111-draw2-n1-unlabelled-cal2-draw3.json` | D-111's draw 2 (`--label d111-draw2`): complete; 2,173.4 ok/s at u = 2.10 (6.06× T1) but 94.4 % served, so **does not scale** under D-104's rule; shards 2 and 4 at 1.62–1.63× N = 1's CPU per op; timing pairs distinguishable at both vantages, open ([`auth-shards-r8-results.md`](auth-shards-r8-results.md), "D-111's draw 2") |
 | `evidence/auth-r8-n1-attempt1.json`, `-attempt1-log.txt` | The first N = 1 attempt, ended on an expired OAuth token, torn down |
@@ -826,9 +902,14 @@ repo (`R8_SECRETS`, mode 0600).
 # Local, no Cloudflare: under the heavy lock (one run per acquisition).
 /tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts seedrows
 /tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts dry   # or dry --n 1
+# --label <x> writes auth-r8-dry-n<N>-<x>.json and its log instead of the committed dry evidence (D-113); --timing-only
+# is the timing phase's local twin:
+/tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts dry --n 8 --timing-only --label timing-only
+bun test docs/spikes/remote/auth-r8/stats.test.ts   # the stratified timing test on synthetic samples
 /tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts teardown-test
 /tmp/claude-501/heavy.sh env R8_HEAVY_HELD=1 bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts decouple
 bun docs/spikes/remote/scripts/auth-r8-analyze.ts --dry
+bun docs/spikes/remote/scripts/auth-r8-analyze.ts --dry --label timing-only   # a labelled dry run → auth-r8-dry-analysis-timing-only.json
 
 # Remote (the manager): a Cloudflare token for the FreeCorps account; R8_SECRETS a file outside the repo.
 export R8_SECRETS=~/.config/ember-bench/r8-secrets.json
@@ -844,8 +925,12 @@ bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label run2-attempt4 --n1-lab
 # analyzer takes the same list: bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label <x> --n1-label unlabelled,cal2,draw3
 # D-111: T8 is the median of three N = 8 draws, each analysed as above; then:
 # bun docs/spikes/remote/scripts/auth-r8-t8.ts --labels d110-attempt2,d111-draw2,d111-draw3 --n1-label unlabelled,cal2,draw3
+# D-113: the timing pairs alone (balanced per directory shard, attributed per sample, tested within shards), ≈ $0.15:
+bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r8.ts timing --n 8 --label <x>
+bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label <x>   # its timing pairs (no verdict: timingOnly)
 # after a crash: resume --n <N>; analytics --n <N>; placements --n <N> (no Cloudflare call); destroy --n <N>
-# (with the run's --label). A run whose evidence or log exists refuses to start: a new attempt needs a new label.
+# (with the run's --label; a timing run's resume adds --timing-only). A run whose evidence or log exists refuses to
+# start: a new attempt needs a new label.
 ```
 
 **Exit codes**, one per run, by precedence (the highest that applies). The evidence keeps the run's own outcome
