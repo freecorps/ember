@@ -657,6 +657,19 @@ describe("ember import into a replicated table (#371)", () => {
     await pushed(shards, ["CHF=6", "EUR=1"]);
   });
 
+  it("push: one call with documents and deletes logs both parts (two transactions) and delivers them", async () => {
+    const shards = await pushEnvironment();
+    expect((await importApi("begin", { shard: "global:main", tables: ["rates"] })).body.ok).toBe(true);
+    const usd = rate("USD", 2);
+    expect((await importApi("batch", { shard: "global:main", table: "rates", docs: [usd] })).body.ok).toBe(true);
+    await pushed(shards, ["EUR=1", "USD=2"]);
+    const seq0 = await logSeq();
+    const r = await importApi("batch", { shard: "global:main", table: "rates", docs: [rate("GBP", 3)], deletes: [usd._id] });
+    expect(r.body).toMatchObject({ ok: true, value: { written: 1, deleted: 1 } });
+    expect(await logSeq()).toBe(seq0 + 2);
+    await pushed(shards, ["EUR=1", "GBP=3"]);
+  });
+
   it("pull: an import's documents are published as a delta of the group (no new snapshot) and every target pulls them", async () => {
     const shards = await pullEnvironment();
     const h0 = await published();
