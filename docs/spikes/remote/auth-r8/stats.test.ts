@@ -1,6 +1,6 @@
 // `bun test docs/spikes/remote/auth-r8/stats.test.ts`: the c4a-11 pairs' stratified test (D-113), on synthetic samples.
 import { describe, expect, test } from "bun:test";
-import { mannWhitney, pair, stratifiedPair, stratifiedSelfTest, stratifiedTables } from "./stats.ts";
+import { detectableShift, hlShift, mannWhitney, pair, shiftInterval, stratifiedPair, stratifiedSelfTest, stratifiedTables } from "./stats.ts";
 
 /** Synthetic latencies: shard k adds `3k` ms (placement), `shift` ms for the class, σ `sd` Gaussian noise, whole ms. */
 function synth(seed: number, counts: number[], shift: number, sd = 5) {
@@ -104,5 +104,37 @@ describe("stratified c4a-11 pairs (van Elteren)", () => {
     expect(t.hereVsUnknown!.byHome).toBeUndefined();
     expect(t.elsewhereVsUnknown!.byHome!.strataUsed).toBe(2);
     expect(stratifiedTables(samples, undefined)).toBeNull();
+  });
+});
+
+describe("the size of a pair's difference (#444's review)", () => {
+  test("Hodges–Lehmann shift: the median of every pairwise difference", () => {
+    expect(hlShift([10, 11, 12], [1, 2, 3])).toBe(9);
+    expect(hlShift([1, 2], [1, 2])).toBe(0);
+  });
+
+  test("the interval covers a known class shift under uneven placement, and 0 when there is none", () => {
+    const a = synth(31, UNEVEN, 4);
+    const b = synth(32, [...UNEVEN].reverse(), 0);
+    const ci = shiftInterval(a.v, a.k, b.v, b.k, { reps: 300, seed: 7 });
+    expect(ci.lowMs).toBeLessThan(4);
+    expect(ci.highMs).toBeGreaterThan(4);
+    expect(ci.lowMs).toBeGreaterThan(0);
+    const c = synth(33, UNEVEN, 0);
+    const d = synth(34, [...UNEVEN].reverse(), 0);
+    const ci0 = shiftInterval(c.v, c.k, d.v, d.k, { reps: 300, seed: 7 });
+    expect(ci0.lowMs).toBeLessThan(0);
+    expect(ci0.highMs).toBeGreaterThan(0);
+  });
+
+  test("the detectable shift: no power at 0, 80 % at a shift a 5 ms noise and 125 samples per shard resolve", () => {
+    const a = synth(41, FLAT, 0);
+    const b = synth(42, FLAT, 0);
+    const d = detectableShift(a.v, a.k, b.v, b.k, { reps: 100, seed: 3, stepMs: 0.25, maxMs: 3 });
+    expect(d.curve["0.0"]!).toBeLessThanOrEqual(0.05);
+    // σ 5 ms, 1,000 per class: the rank test's 80 % / α 0.01 shift is ≈ 3.4·σ·√(2/1000)·√(π/3) ≈ 0.78 ms.
+    expect(d.mdeMs).not.toBeNull();
+    expect(d.mdeMs!).toBeGreaterThanOrEqual(0.5);
+    expect(d.mdeMs!).toBeLessThanOrEqual(1.25);
   });
 });

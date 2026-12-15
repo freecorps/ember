@@ -760,7 +760,7 @@ is "does not scale"**, whatever draw 3 would read. Draw 3 has not been run.
   one timing-focused remote run then compares the classes within each shard. If existing and unknown users are
   distinguishable within a shard, that is a security finding, fixed before the release.
 
-## D-113's timing-only run (`d113-timing`): c4a-11 not distinguishable, draw 2's reading was placement
+## D-113's timing-only run (`d113-timing`): no c4a-11 difference detected, draw 2's size excluded
 
 `timing --n 8 --label d113-timing` (main at 69d88c9c, #443's harness: each class's users balanced per directory
 shard, every sample attributed, the van Elteren test within directory shards deciding) ran on 2026-12-15 from 14:02
@@ -781,9 +781,38 @@ vantage; all 6,000 samples answered 401. Agent in MIA (3 chunks); shards 0 ATL, 
 
 By home shard (the pairs with `elsewhere`) nothing reads either (every p ≥ 0.10).
 
-**c4a-11: not distinguishable** at either vantage, by directory shard (the test that decides), by home shard, or
-unstratified. With every class on the same shards, existing and unknown users answer a wrong-password sign-in alike.
-Draw 2's +7 to +18 ms came from the classes' uneven mixes of shards, and so of colos and hosts (in that run `here`
-had 20 of its 40 users on EWR shards and `unknown` 16, with the agent in MIA, and two shards cost 1.6× per
-operation); it was not an existence oracle. **D-113 is settled, with no security fix needed**, and v0.11.0 can ship.
+**The size of each difference** (#444's review: a test that does not reject does not show the absence of a
+difference). `bun docs/spikes/remote/scripts/auth-r8-timing-power.ts --label d113-timing` writes
+`evidence/auth-r8-power-d113-timing.json`. Per pair and vantage it gives three things, all seeded:
+- the stratified shift by directory shard: each shard's Hodges–Lehmann shift, averaged with van Elteren's weights;
+- its 95 % bootstrap interval, resampling each class within each shard, 2,000 draws;
+- the smallest shift the deciding test (α 0.01) detects with 80 % power on these samples. For this, each class is
+  drawn from its shard's pooled samples, and the first class is moved by δ, 400 draws per δ.
+
+| Pair | agent: shift, 95 % interval | agent: detectable at 80 % | orchestrator: shift, 95 % interval | orchestrator: detectable at 80 % |
+|---|---|---|---|---|
+| `here − unknown` | +0.9 ms, [−1.5, +3.5] | 4 ms | −0.5 ms, [−4.9, +3.8] | 7.5 ms |
+| `elsewhere − unknown` | −0.8 ms, [−3.1, +1.6] | 4.5 ms | −3.3 ms, [−7.8, +1.3] | 7.5 ms |
+| `elsewhere − here` | −1.9 ms, [−4.3, +0.5] | 4.5 ms | −2.7 ms, [−7.1, +2.3] | 7.5 ms |
+
+**c4a-11: no difference detected** at either vantage: by directory shard (the deciding test), by home shard, or
+unstratified (every p ≥ 0.10). This is absence of detection, not proof of equivalence. What the run does bound is
+the size of the gap:
+- The existence pairs (`here − unknown`, `elsewhere − unknown`) have 95 % intervals with upper ends of +1.3 to +3.8 ms.
+- The deciding test would have caught, with 80 % power, a shift of 4 to 4.5 ms at the agent and 7.5 ms at the
+  orchestrator.
+
+So draw 2's existence readings are excluded with the classes balanced per shard. Those readings were, at the agent,
++18 ms and +12 ms, and at the orchestrator, +7.0 ms and +5.9 ms. A gap smaller than the interval's upper end
+(≈ 4 ms over the Internet) is not ruled out by this run, nor by any finite remote run.
+
+**Draw 2's cause is a hypothesis this run supports, not one it tested.** The hypothesis is placement: the classes'
+uneven mixes of shards, and so of colos and hosts. In draw 2, `here` had 20 of its 40 users on EWR shards and
+`unknown` had 16, the agent was in MIA, and two shards cost 1.6× per operation. This run balanced the classes and the
+gap went away. No run re-created draw 2's unbalanced design to bring the gap back, so the cause is the likely one,
+not a measured one.
+
+**D-113 is settled with no security fix** on this evidence: no difference within shards, and draw 2's size excluded.
+v0.11.0 can ship. The account-existence question stays as c4a-11 left it: a residual gap under ≈ 4 ms is below what
+a remote run of this size resolves.
 
