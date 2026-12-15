@@ -3088,37 +3088,49 @@ function slotTaken(e: unknown): boolean {
   return x?.code === "DocumentExists" && x.data?.slot === true;
 }
 
-/** The last µs this isolate gave a sealed inbound message id, per physical table (`inboundId`). */
-const inboundSlots = new Map<string, { ms: number; us: number }>();
+/**
+ * The millisecond this isolate gives sealed inbound message ids in, per physical table (`inboundId`): the sequence's
+ * last µs (0 before its first) and every µs handed out in it, the sequence's and the fresh ones.
+ */
+const inboundSlots = new Map<string, { ms: number; us: number; used: Set<number> }>();
+
+/** A µs in 1–999 that `s` has not handed out (a random one, else the next free one after it; `s.used` has room). */
+function freeMicro(s: { used: Set<number> }): number {
+  const r = new Uint16Array(1);
+  crypto.getRandomValues(r);
+  let us = 1 + (r[0]! % 999);
+  for (let i = 0; s.used.has(us) && i < 999; i++) us = (us % 999) + 1;
+  return us;
+}
 
 /**
  * The id of a sealed inbound message, chosen before sealing (the envelope's AAD binds it), in the engine's format
  * (`makeIdMicros`). Compact storage keeps one document per µs of a table (`DocumentExists { slot: true }` otherwise,
  * #292), so: a new millisecond starts at a random µs in 1–999 (µs 0 is where the engine's own ids of a new
  * millisecond go: a message stored in clear, an outbound one); the same millisecond as this isolate's last id (or one
- * up to 1 s earlier: the clock stepped back) takes the next µs, and past 999 the next millisecond at a random µs. Two
- * messages of one isolate never share a µs; two isolates in one millisecond collide ~1 in 1,000 per pair, and the
- * caller seals again under a `fresh` id (a random µs of the clock's millisecond, the sequence left as it is).
+ * up to 1 s earlier: the clock stepped back) takes the next µs this isolate has not handed out, and past 999 the next
+ * millisecond at a random µs. Two isolates in one millisecond collide ~1 in 1,000 per pair, and the caller seals
+ * again under a `fresh` id: a random µs of that millisecond this isolate has not handed out, the sequence left where it
+ * is (the other isolate's sequence follows the µs it took, so ours would keep meeting it). Either way, two ids of one
+ * isolate never share a µs.
  */
 function inboundId(table: string, nowMs: number, fresh = false): string {
-  const r = new Uint16Array(1);
-  crypto.getRandomValues(r);
-  const random = 1 + (r[0]! % 999);
-  let ms = Math.max(0, Math.floor(nowMs));
-  let us = random;
-  if (!fresh) {
-    const last = inboundSlots.get(table);
-    if (last && ms <= last.ms && ms > last.ms - 1000) {
-      ms = last.ms;
-      us = last.us + 1;
-      if (us > 999) {
-        ms += 1;
-        us = random;
-      }
-    }
-    inboundSlots.set(table, { ms, us });
+  const clock = Math.max(0, Math.floor(nowMs));
+  let s = inboundSlots.get(table);
+  if (!s || !(clock <= s.ms && clock > s.ms - 1000)) inboundSlots.set(table, (s = { ms: clock, us: 0, used: new Set() }));
+  let us = 0;
+  if (!fresh && s.us > 0) {
+    us = s.us + 1;
+    while (us <= 999 && s.used.has(us)) us++;
   }
-  return makeIdMicros(table, ms * 1000 + us, Math.random);
+  if (us === 0 || us > 999 || s.used.size >= 999) {
+    // A random µs: a fresh id, the sequence's start, or the next millisecond once this one is used up.
+    if (us > 999 || s.used.size >= 999) inboundSlots.set(table, (s = { ms: s.ms + 1, us: 0, used: new Set() }));
+    us = freeMicro(s);
+  }
+  if (!fresh) s.us = us;
+  s.used.add(us);
+  return makeIdMicros(table, s.ms * 1000 + us, Math.random);
 }
 
 const MAX_SCREEN_HEADERS = 100;
