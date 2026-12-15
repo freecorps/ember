@@ -7,6 +7,7 @@
  * `advanced.skipTrailingSlashes`), no route for the method.
  */
 import { addRoute, createRouter, findRoute } from "rou3";
+import { authBasePath } from "./types.ts";
 
 type Endpoint = { path?: unknown; options?: { method?: unknown; metadata?: { SERVER_ONLY?: unknown } } };
 
@@ -18,7 +19,7 @@ export type AuthRoutes = (request: Request, basePath: string, skipTrailingSlashe
  * `||`, so an empty `basePath` is the default there.
  */
 export function routerBasePath(baseURL: string | undefined, basePath: string | undefined): string {
-  return baseURL ? new URL(baseURL).pathname : basePath || "/api/auth";
+  return baseURL ? new URL(baseURL).pathname : authBasePath(basePath);
 }
 
 /** From `auth.api` (Better Auth copies each endpoint's `path` and `options` onto it: `toAuthEndpoints`). */

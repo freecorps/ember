@@ -20,8 +20,9 @@ const SITEVERIFY = "https://siteverify.test/turnstile/v0/siteverify";
 function pluginGate(settings: TurnstileSettings | true, options: TurnstileGateOptions) {
   const s: TurnstileSettings = settings === true ? {} : settings;
   const secretEnv = s.secretEnv ?? "TURNSTILE_SECRET_KEY";
+  // The plugin reads `ctx.options`, which Better Auth's `createAuthContext` built with `basePath || "/api/auth"` (#293).
   const ctxOptions = {
-    basePath: options.basePath,
+    basePath: options.basePath || "/api/auth",
     advanced: { ...options.advanced, ipAddress: { ...options.advanced?.ipAddress, ipAddressHeaders: clientIpHeaders(options.advanced?.ipAddress?.ipAddressHeaders) } },
   };
   const logger = { error: () => {}, warn: () => {}, info: () => {}, debug: () => {} };
@@ -156,6 +157,8 @@ describe("Turnstile gate: parity with Better Auth's captcha plugin", () => {
     }
     await both({ options: { basePath: "/auth" }, path: "/auth/sign-in/email" });
     await both({ options: {}, path: "/api/auth/sign-in/email" });
+    // #293: an empty base path is the default one, so the default endpoints stay gated.
+    expect((await both({ options: { basePath: "" }, path: "/api/auth/sign-in/email" })).res?.status).toBe(403);
   });
 
   it("missing token, missing secret", async () => {

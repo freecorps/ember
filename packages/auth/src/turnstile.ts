@@ -16,6 +16,7 @@
  * the same fake siteverify.
  */
 import { clientIpHeaders } from "./client-ip.ts";
+import { authBasePath } from "./types.ts";
 
 /** Worker secret holding the Turnstile secret key. */
 export const TURNSTILE_SECRET_ENV = "TURNSTILE_SECRET_KEY";
@@ -75,7 +76,8 @@ const logger = {
 export function turnstileGate(settings: TurnstileSettings | true, options: TurnstileGateOptions): Gate {
   const s: TurnstileSettings = settings === true ? {} : settings;
   const secretEnv = s.secretEnv ?? TURNSTILE_SECRET_ENV;
-  const basePath = options.basePath ?? "/api/auth";
+  // As the plugin reads it in Better Auth: `ctx.options.basePath`, already resolved by `createAuthContext` (#293).
+  const basePath = authBasePath(options.basePath);
   // The client IP as the Auth DO reads it (`client-ip.ts`): `cf-connecting-ip` unless the config names headers, never
   // the client-chosen `x-forwarded-for` by default (an empty list counts as unset).
   const ip: TurnstileIpAddressOptions = {

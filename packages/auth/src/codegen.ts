@@ -12,7 +12,7 @@ import { feedDDL } from "./refresh/feed.ts";
 import { betterAuthPath, disabledPathsOf, workerRefreshOffReason } from "./disabled-paths.ts";
 import { getSessionStaticOf, type GetSessionStatic } from "./refresh/get-session-static.ts";
 import { refreshOptionsOf } from "./refresh/options.ts";
-import { DEFAULT_BASE_PATH } from "./types.ts";
+import { authBasePath } from "./types.ts";
 import { refreshSettingsOf } from "./refresh/test-flag.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
 
@@ -150,7 +150,7 @@ export function authRefreshNotes(config: EmberAuthConfig | EmberAuthFactory | Be
   if (refreshOptionsOf(resolved.ember, "auth")?.mode !== "worker") return [];
   const off = workerRefreshOffReason(resolved.disabledPaths, "/token");
   if (off !== null) return [refreshOffLine(off)];
-  const basePath = resolved.basePath ?? DEFAULT_BASE_PATH;
+  const basePath = authBasePath(resolved.basePath);
   const d = disabledPathsOf(resolved.disabledPaths);
   return (typeof d === "string" || d === null ? [] : d)
     .filter((p) => betterAuthPath(p, basePath) === "/token")

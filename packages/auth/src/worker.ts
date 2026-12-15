@@ -25,7 +25,7 @@ import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
-import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
+import { baseSecretOf, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
   defaultHasher,
@@ -163,7 +163,7 @@ import { deferSends } from "./shards/sends.ts";
 import { watchAccountCreateHooks } from "./shards/write-first.ts";
 import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
-import type { Identity } from "./types.ts";
+import { authBasePath, type Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
 import { listSessions, listShardUsers, listUsers, revokeClaims, revokeSessions, type AdminAdapter, type AdminSession, type AdminUser, type ShardUsersPage, type UserList, type UserListQuery, type UserPosition, type UserQuery } from "./admin.ts";
 
@@ -540,7 +540,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const config = resolveAuthConfig(input, getEnv());
   const bindingName = settings.binding ?? "AUTH";
   const instance = settings.instance ?? "auth";
-  const basePath = config.basePath ?? DEFAULT_BASE_PATH;
+  const basePath = authBasePath(config.basePath);
   const configRules = (config as { ember?: { passwordRules?: unknown } }).ember?.passwordRules;
   const rules: Record<string, PasswordRule> = {
     ...PASSWORD_RULES,

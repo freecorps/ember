@@ -8,7 +8,7 @@ import { env as workerEnv } from "cloudflare:workers";
 import type { JSONWebKeySet } from "jose";
 import type { AuthEnv } from "./define.ts";
 import { createSessionCheck, type SessionLookupSettings } from "./remote-session.ts";
-import { DEFAULT_BASE_PATH } from "./types.ts";
+import { authBasePath } from "./types.ts";
 import { authUnavailable, createVerifier, toSessionInfo, type VerifyOptions } from "./verify-core.ts";
 
 export interface SsoSettings {
@@ -38,7 +38,7 @@ export interface SsoSettings {
  */
 export function remoteAuth(sso: SsoSettings) {
   const doFetch = sso.fetch ?? ((input: RequestInfo, init?: RequestInit) => fetch(input, init));
-  const base = sso.from.replace(/\/+$/, "") + (sso.basePath ?? DEFAULT_BASE_PATH);
+  const base = sso.from.replace(/\/+$/, "") + authBasePath(sso.basePath);
   const issuer = sso.issuer === undefined ? new URL(sso.from).origin : sso.issuer;
   const sessions = sso.sessionLookup
     ? createSessionCheck(sso.sessionLookup, { fetch: doFetch as typeof fetch, env: () => sso.env ?? (workerEnv as unknown as AuthEnv) })
