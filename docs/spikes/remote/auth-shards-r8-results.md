@@ -724,7 +724,8 @@ rounded up to 0.05 so that 95 % served implies ≥ 6 × T1: at u = 2.10, 95 % is
 
 - **Five shards ran below N = 1's CPU per operation** (0.70–0.97×) and served 99.4–100 %; shard 6 ran at 1.11× and
   served 98.8 %. The median over all eight is 0.94× at u = 2.10 and 1.05× at u = 0.7. N > 1's own overhead does not
-  show on these six.
+  show on these six: shard 6's 1.11× is inside the spread of the N = 1 draws' own CPU per operation (1.67–1.96 ms at
+  u = 0.2, a 1.17× range).
 - **Two shards, 2 and 4, cost 1.62–1.63×** and stopped at N = 1's CPU ceiling (0.725 and 0.728 CPU-s/s against
   `draw3`'s 0.712), serving 79 %. This time the calibration did see them: `cal-ramp` rates shard 2 at 1.53× the
   median (over D-107's 1.4×: the analysis' `n.8.calibration.cal-ramp.slowShards` is `[2]`, and so is
@@ -753,7 +754,8 @@ is "does not scale"**, whatever draw 3 would read. Draw 3 has not been run.
   (5.74×, 89.4 % served) and 2 (6.06× T1, 94.4 % served) both miss the bar, so R8's result is "does not scale" and
   draw 3 is not run. #250 closes with this exit criterion recorded as unmet. What the draws show is carried to a
   milestone-2 issue: the Auth DO's sensitivity to the host (on the shards whose host kept N = 1's cost per operation,
-  N = 8 served ≥ 98.8 %, with one exception; the hosts that cost 1.3–1.6× capped their shard at N = 1's ceiling).
+  N = 8 served ≥ 98.8 %, with one exception; the hosts whose CPU per operation at the verdict step was 1.28–1.63×
+  N = 1's, by the analysis' `matchedRate`, capped their shard at N = 1's ceiling).
 - **D-113: c4a-11's open reading is settled before v0.11.0 ships.** The timing harness records each sample's user,
   directory shard and home shard, and draws each class's users so that every shard holds the same number of each;
   one timing-focused remote run then compares the classes within each shard. If existing and unknown users are
