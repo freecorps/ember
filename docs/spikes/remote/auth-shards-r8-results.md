@@ -722,11 +722,13 @@ rounded up to 0.05 so that 95 % served implies ≥ 6 × T1: at u = 2.10, 95 % is
 | 6 | MIA | 98.8 % | 1.11× | 0.657 | 1.08 |
 | 7 | EWR | 99.9 % | 0.85× | 0.511 | 1.00 |
 
-- **Six shards ran at or below N = 1's CPU per operation** (0.70–1.11×; the median over all eight, 0.94× at u = 2.10
-  and 1.05× at u = 0.7) and served 98.8–100 %. N > 1's own overhead does not show on them.
+- **Five shards ran below N = 1's CPU per operation** (0.70–0.97×) and served 99.4–100 %; shard 6 ran at 1.11× and
+  served 98.8 %. The median over all eight is 0.94× at u = 2.10 and 1.05× at u = 0.7. N > 1's own overhead does not
+  show on these six.
 - **Two shards, 2 and 4, cost 1.62–1.63×** and stopped at N = 1's CPU ceiling (0.725 and 0.728 CPU-s/s against
   `draw3`'s 0.712), serving 79 %. This time the calibration did see them: `cal-ramp` rates shard 2 at 1.53× the
-  median (over D-107's 1.4×, `slowShards: [2]`) and shard 4 at 1.33×.
+  median (over D-107's 1.4×: the analysis' `n.8.calibration.cal-ramp.slowShards` is `[2]`, and so is
+  `verdict.slowShards`) and shard 4 at 1.33×.
 - Draw 1 had five such shards out of eight, draw 2 two. In both, the shards that kept N = 1's cost per operation
   served ≥ 98.8 %, except draw 1's shard 6, which stopped at 0.437 CPU-s/s (a host that gave the object less CPU, a
   different symptom).
