@@ -760,3 +760,30 @@ is "does not scale"**, whatever draw 3 would read. Draw 3 has not been run.
   one timing-focused remote run then compares the classes within each shard. If existing and unknown users are
   distinguishable within a shard, that is a security finding, fixed before the release.
 
+## D-113's timing-only run (`d113-timing`): c4a-11 not distinguishable, draw 2's reading was placement
+
+`timing --n 8 --label d113-timing` (main at 69d88c9c, #443's harness: each class's users balanced per directory
+shard, every sample attributed, the van Elteren test within directory shards deciding) ran on 2026-12-15 from 14:02
+to 14:55 UTC and completed (outcome `ok`, exit 0). Teardown verified by the harness and by a separate listing of the
+account (0 `ember-bench-*` scripts, 0 Durable Object namespaces). Cost: 92,285 rows written, ≈ $0.12 (estimated
+≈ $0.15). Evidence: `evidence/auth-r8-n8-d113-timing.json`, `-d113-timing-log.txt`, analysis
+`evidence/auth-r8-analysis-d113-timing.json` (`bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label
+d113-timing`; its recomputation of the stratified tables from the raw samples matches the harness'). Users: 4,000
+seeded, 63 `elsewhere`; each class had 5 users on every directory shard, so 125 samples per class per shard at each
+vantage; all 6,000 samples answered 401. Agent in MIA (3 chunks); shards 0 ATL, 1 EWR, 2 EWR, 3 ATL, 4 MIA, 5 ORD,
+6 ORD, 7 ATL.
+
+| Pair | agent, by directory shard (decides) | agent, unstratified | orchestrator, by directory shard | orchestrator, unstratified |
+|---|---|---|---|---|
+| `here − unknown` | +0.25 ms, p = 0.34 | +5 ms, p = 0.37 | +1.1 ms, p = 0.79 | −1.3 ms, p = 0.69 |
+| `elsewhere − unknown` | −1.6 ms, p = 0.71 | +1 ms, p = 0.94 | −1.8 ms, p = 0.14 | −4.8 ms, p = 0.12 |
+| `elsewhere − here` | −1.9 ms, p = 0.29 | −4 ms, p = 0.32 | −2.9 ms, p = 0.27 | −3.4 ms, p = 0.24 |
+
+By home shard (the pairs with `elsewhere`) nothing reads either (every p ≥ 0.10).
+
+**c4a-11: not distinguishable** at either vantage, by directory shard (the test that decides), by home shard, or
+unstratified. With every class on the same shards, existing and unknown users answer a wrong-password sign-in alike.
+Draw 2's +7 to +18 ms came from the classes' uneven mixes of shards, and so of colos and hosts (in that run `here`
+had 20 of its 40 users on EWR shards and `unknown` 16, with the agent in MIA, and two shards cost 1.6× per
+operation); it was not an existence oracle. **D-113 is settled, with no security fix needed**, and v0.11.0 can ship.
+

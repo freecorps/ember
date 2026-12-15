@@ -1,0 +1,2548 @@
+{
+  "dry": false,
+  "at": "2026-12-15T14:55:15.467Z",
+  "n": {
+    "1": {
+      "n": 1,
+      "users": 40000,
+      "seedPerHome": {
+        "0": 40000
+      },
+      "rowsPerSeededUser": [
+        {
+          "from": 0,
+          "to": 40000,
+          "rows": 480000,
+          "perUser": 12
+        }
+      ],
+      "seedRowsSettled": {
+        "rows": 480000,
+        "perUser": 12,
+        "shards": 1,
+        "minutes": [
+          "2026-12-14T01:17",
+          "2026-12-14T01:18"
+        ]
+      },
+      "ops": {
+        "gs": {
+          "op": "gs",
+          "minutes": 3,
+          "doCpuMs": 3.018,
+          "doCpuMsMin": 2.991,
+          "doCpuMsMax": 3.179,
+          "rowsWrittenPerOp": 0,
+          "probe": null,
+          "perShard": {
+            "0": {
+              "cpuSPerS": 0.184,
+              "okShare": 1,
+              "cpuMsPerOwnOp": 3.067
+            }
+          },
+          "p50": 42.5,
+          "p99": 141.5,
+          "ok": 10200,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 10200
+          },
+          "byShard": null,
+          "rate": 60,
+          "grants": 10200,
+          "renewals": 0
+        },
+        "r": {
+          "op": "r",
+          "minutes": 3,
+          "doCpuMs": 3.118,
+          "doCpuMsMin": 3.033,
+          "doCpuMsMax": 3.121,
+          "rowsWrittenPerOp": 0,
+          "probe": null,
+          "perShard": {
+            "0": {
+              "cpuSPerS": 0.186,
+              "okShare": 1,
+              "cpuMsPerOwnOp": 3.094
+            }
+          },
+          "p50": 36.5,
+          "p99": 63.5,
+          "ok": 10200,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 10200
+          },
+          "byShard": null,
+          "rate": 60,
+          "grants": 10200,
+          "renewals": 0
+        },
+        "si": {
+          "op": "si",
+          "minutes": 3,
+          "doCpuMs": 3.038,
+          "doCpuMsMin": 2.885,
+          "doCpuMsMax": 3.238,
+          "rowsWrittenPerOp": 9,
+          "probe": null,
+          "perShard": {
+            "0": {
+              "cpuSPerS": 0.031,
+              "okShare": 1,
+              "cpuMsPerOwnOp": 3.064
+            }
+          },
+          "p50": 177.5,
+          "p99": 387.5,
+          "ok": 1701,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 1701
+          },
+          "byShard": null,
+          "rate": 10,
+          "grants": 0,
+          "renewals": 0
+        },
+        "su": {
+          "op": "su",
+          "minutes": 3,
+          "doCpuMs": 3.27,
+          "doCpuMsMin": 3.243,
+          "doCpuMsMax": 3.879,
+          "rowsWrittenPerOp": 16,
+          "probe": null,
+          "perShard": {
+            "0": {
+              "cpuSPerS": 0.014,
+              "okShare": 1,
+              "cpuMsPerOwnOp": 3.477
+            }
+          },
+          "p50": 211.5,
+          "p99": 290.5,
+          "ok": 680,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 680
+          },
+          "byShard": null,
+          "rate": 4,
+          "grants": 0,
+          "renewals": 0
+        },
+        "lk": {
+          "op": "lk",
+          "minutes": 3,
+          "doCpuMs": 0.266,
+          "doCpuMsMin": 0.261,
+          "doCpuMsMax": 0.268,
+          "rowsWrittenPerOp": 0,
+          "probe": null,
+          "perShard": {
+            "0": {
+              "cpuSPerS": 0.04,
+              "okShare": 1,
+              "cpuMsPerOwnOp": 0.265
+            }
+          },
+          "p50": 39.5,
+          "p99": 61.5,
+          "ok": 25500,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 25500
+          },
+          "byShard": null,
+          "rate": 150,
+          "grants": 0,
+          "renewals": 0
+        },
+        "se": {
+          "op": "se",
+          "minutes": 3,
+          "doCpuMs": 0.264,
+          "doCpuMsMin": 0.26,
+          "doCpuMsMax": 0.264,
+          "rowsWrittenPerOp": 0,
+          "probe": null,
+          "perShard": {
+            "0": {
+              "cpuSPerS": 0.039,
+              "okShare": 1,
+              "cpuMsPerOwnOp": 0.262
+            }
+          },
+          "p50": 49.5,
+          "p99": 161.5,
+          "ok": 25498,
+          "failed": 0,
+          "skipped": 2,
+          "okByShard": {
+            "0": 25498
+          },
+          "byShard": null,
+          "rate": 150,
+          "grants": 0,
+          "renewals": 0
+        },
+        "gsW": {
+          "op": "gsW",
+          "minutes": 3,
+          "doCpuMs": 0.006,
+          "doCpuMsMin": 0.005,
+          "doCpuMsMax": 0.009,
+          "rowsWrittenPerOp": 0,
+          "probe": null,
+          "perShard": {
+            "0": {
+              "cpuSPerS": 0,
+              "okShare": 1,
+              "cpuMsPerOwnOp": 0.007
+            }
+          },
+          "p50": 5.5,
+          "p99": 14.5,
+          "ok": 10200,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 10200
+          },
+          "byShard": null,
+          "rate": 60,
+          "grants": 10200,
+          "renewals": 0
+        },
+        "rW": {
+          "op": "rW",
+          "minutes": 3,
+          "doCpuMs": 0.006,
+          "doCpuMsMin": 0.005,
+          "doCpuMsMax": 0.026,
+          "rowsWrittenPerOp": 0,
+          "probe": null,
+          "perShard": {
+            "0": {
+              "cpuSPerS": 0.001,
+              "okShare": 1,
+              "cpuMsPerOwnOp": 0.013
+            }
+          },
+          "p50": 4.5,
+          "p99": 10.5,
+          "ok": 10200,
+          "failed": 0,
+          "skipped": 0,
+          "okByShard": {
+            "0": 10200
+          },
+          "byShard": null,
+          "rate": 60,
+          "grants": 10200,
+          "renewals": 0
+        }
+      },
+      "ramp": [
+        {
+          "u": 0.1,
+          "offeredPerSec": 109.5,
+          "okPerSec": 109.5,
+          "served": 1,
+          "errorRate": 0,
+          "gsP50": 35.5,
+          "okByShard": {
+            "0": 6025
+          },
+          "offeredByShard": null,
+          "skippedByShard": null,
+          "failedByShard": null,
+          "servedByShard": null,
+          "cpuSPerSByShard": {
+            "0": 0.199
+          },
+          "cpuSPerSTotal": 0.199,
+          "maxOverMean": 1,
+          "okMaxOverMean": 1,
+          "probe": null
+        },
+        {
+          "u": 0.2,
+          "offeredPerSec": 219.2,
+          "okPerSec": 219.2,
+          "served": 1,
+          "errorRate": 0,
+          "gsP50": 55.5,
+          "okByShard": {
+            "0": 12056
+          },
+          "offeredByShard": null,
+          "skippedByShard": null,
+          "failedByShard": null,
+          "servedByShard": null,
+          "cpuSPerSByShard": {
+            "0": 0.379
+          },
+          "cpuSPerSTotal": 0.379,
+          "maxOverMean": 1,
+          "okMaxOverMean": 1,
+          "probe": null
+        },
+        {
+          "u": 0.3,
+          "offeredPerSec": 328.7,
+          "okPerSec": 328.7,
+          "served": 0.9999,
+          "errorRate": 0,
+          "gsP50": 76.5,
+          "okByShard": {
+            "0": 18076
+          },
+          "offeredByShard": null,
+          "skippedByShard": null,
+          "failedByShard": null,
+          "servedByShard": null,
+          "cpuSPerSByShard": {
+            "0": 0.542
+          },
+          "cpuSPerSTotal": 0.542,
+          "maxOverMean": 1,
+          "okMaxOverMean": 1,
+          "probe": null
+        },
+        {
+          "u": 0.4,
+          "offeredPerSec": 438.3,
+          "okPerSec": 405.1,
+          "served": 0.9242,
+          "errorRate": 0,
+          "gsP50": 299.5,
+          "okByShard": {
+            "0": 22281
+          },
+          "offeredByShard": null,
+          "skippedByShard": null,
+          "failedByShard": null,
+          "servedByShard": null,
+          "cpuSPerSByShard": {
+            "0": 0.693
+          },
+          "cpuSPerSTotal": 0.693,
+          "maxOverMean": 1,
+          "okMaxOverMean": 1,
+          "probe": null
+        }
+      ],
+      "T": 405.1,
+      "saturatedAt": "u=0.4: served < 95 % of the offered load",
+      "rampPlan": {
+        "us": [
+          0.1,
+          0.2,
+          0.3,
+          0.4,
+          0.5,
+          0.6,
+          0.7,
+          0.8
+        ],
+        "mandatory": []
+      },
+      "q12": {
+        "gs": {
+          "authRequestsPerOp": 1,
+          "p50": 42.5,
+          "p99": 141.5,
+          "grants": 10200,
+          "renewals": 0,
+          "ok": 10200
+        },
+        "gsW": {
+          "authRequestsPerOp": 0.013,
+          "p50": 5.5,
+          "p99": 14.5,
+          "grants": 10200,
+          "renewals": 0,
+          "ok": 10200
+        },
+        "r": {
+          "authRequestsPerOp": 1,
+          "p50": 36.5,
+          "p99": 63.5,
+          "grants": 10200,
+          "renewals": 0,
+          "ok": 10200
+        },
+        "rW": {
+          "authRequestsPerOp": 0.013,
+          "p50": 4.5,
+          "p99": 10.5,
+          "grants": 10200,
+          "renewals": 0,
+          "ok": 10200
+        }
+      },
+      "timing": {
+        "agent": {
+          "hereVsUnknown": {
+            "n": [
+              1000,
+              1000
+            ],
+            "medians": [
+              170,
+              170
+            ],
+            "diffMs": 0,
+            "z": 1.69,
+            "p": 0.0918,
+            "distinguishable": false
+          },
+          "samplesSha256": "4a13d08d8dc6c000f6d35c873bfcfec4916e8ebac5fe826495e4c4d30bac09d5"
+        },
+        "orchestrator": {
+          "hereVsUnknown": {
+            "n": [
+              1000,
+              1000
+            ],
+            "medians": [
+              437.336,
+              435.241
+            ],
+            "diffMs": 2.095,
+            "z": 2.43,
+            "p": 0.0153,
+            "distinguishable": false
+          },
+          "samplesSha256": "64c44ff6227a22fa6908d0dc9f1e0811d746a5f9cafc24e45855bb19e907ffde"
+        },
+        "statuses": {
+          "agent": {
+            "unknown 401": 1000,
+            "here 401": 1000
+          },
+          "orchestrator": {
+            "unknown 401": 1000,
+            "here 401": 1000
+          }
+        },
+        "invalid": null,
+        "design": null,
+        "usersPerShard": null,
+        "decides": null,
+        "agentColo": "IAD",
+        "agentSeed": null,
+        "balance": null,
+        "stratified": null,
+        "stratifiedMatchesHarness": null
+      },
+      "timingOnly": false,
+      "alarmProbe": {
+        "platform": "cloudflare",
+        "status": 200,
+        "ms": 23790,
+        "answer": {
+          "at": "2026-12-14T01:17:40.933Z",
+          "colo": null,
+          "cases": [
+            {
+              "mode": "plain",
+              "started": {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797211037386
+              },
+              "peek": {
+                "held": true,
+                "midRun": null,
+                "afterSet": null
+              },
+              "after": {
+                "runs": [
+                  {
+                    "start": null,
+                    "info": {
+                      "isRetry": false,
+                      "retryCount": 0
+                    },
+                    "startedAt": 1797211037386,
+                    "end": null
+                  }
+                ],
+                "alarm": null
+              }
+            },
+            {
+              "mode": "setDuringRun",
+              "started": {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797211039319
+              },
+              "peek": {
+                "held": true,
+                "midRun": null,
+                "afterSet": 60000
+              },
+              "after": {
+                "runs": [
+                  {
+                    "start": null,
+                    "info": {
+                      "isRetry": false,
+                      "retryCount": 0
+                    },
+                    "startedAt": 1797211039319,
+                    "end": 59848
+                  }
+                ],
+                "alarm": 58600
+              }
+            },
+            {
+              "mode": "setDuringRunThenThrow",
+              "started": {
+                "start": null,
+                "info": {
+                  "isRetry": false,
+                  "retryCount": 0
+                },
+                "startedAt": 1797211041424
+              },
+              "peek": {
+                "held": true,
+                "midRun": null,
+                "afterSet": 60000
+              },
+              "after": {
+                "runs": [
+                  {
+                    "start": null,
+                    "info": {
+                      "isRetry": false,
+                      "retryCount": 0
+                    },
+                    "startedAt": 1797211041424,
+                    "end": 59873
+                  }
+                ],
+                "alarm": 44672
+              }
+            },
+            {
+              "mode": "rearmSameTime",
+              "runs": [
+                {
+                  "start": null,
+                  "info": {
+                    "isRetry": false,
+                    "retryCount": 0
+                  },
+                  "startedAt": 1797211057473,
+                  "afterSet": 0
+                },
+                {
+                  "start": null,
+                  "info": {
+                    "isRetry": false,
+                    "retryCount": 0
+                  },
+                  "startedAt": 1797211057546
+                }
+              ],
+              "alarm": null
+            }
+          ]
+        }
+      },
+      "totals": {
+        "rowsWritten": 551133,
+        "rowsRead": 1309985,
+        "doRequests": 184299,
+        "workerRequests": 0,
+        "activeS": 18362,
+        "usd": 0.609
+      },
+      "budgetStop": null,
+      "failure": null,
+      "calibration": {},
+      "calFactor": {},
+      "colos": {},
+      "invocationStatus": {
+        "statusQueried": false,
+        "errorsMeaning": "status and type not queried in this run: Cloudflare's errors are invocations whose status is not success, clientDisconnected included (run 1's: clientDisconnected on jsrpc), not failed operations; the load generator's `failed` counts those",
+        "all": {
+          "unknown|unknown": {
+            "requests": 158057,
+            "errors": 48942,
+            "failure": null
+          }
+        },
+        "failureErrors": null,
+        "steps": {
+          "gs": {
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 10200,
+                "errors": 10200,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
+            }
+          },
+          "r": {
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 10200,
+                "errors": 10200,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
+            }
+          },
+          "si": {
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 3402,
+                "errors": 1257,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 1701,
+              "failed": 0
+            }
+          },
+          "su": {
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 680,
+                "errors": 680,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 680,
+              "failed": 0
+            }
+          },
+          "lk": {
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 25500,
+                "errors": 0,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 25500,
+              "failed": 0
+            }
+          },
+          "se": {
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 25499,
+                "errors": 0,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 25498,
+              "failed": 0
+            }
+          },
+          "gsW": {
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 137,
+                "errors": 0,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
+            }
+          },
+          "rW": {
+            "byStatus": {
+              "unknown|unknown": {
+                "requests": 137,
+                "errors": 0,
+                "failure": null
+              }
+            },
+            "failureErrors": null,
+            "loadgen": {
+              "ok": 10200,
+              "failed": 0
+            }
+          }
+        }
+      },
+      "placements": null,
+      "rampMs": 55000
+    },
+    "8": {
+      "n": 8,
+      "users": 4000,
+      "seedPerHome": {
+        "0": 519,
+        "1": 516,
+        "2": 491,
+        "3": 489,
+        "4": 496,
+        "5": 501,
+        "6": 506,
+        "7": 482
+      },
+      "rowsPerSeededUser": [
+        {
+          "from": 0,
+          "to": 4000,
+          "perUser": null,
+          "source": "not read (timing only)"
+        }
+      ],
+      "seedRowsSettled": {
+        "rows": 66779,
+        "perUser": 16.695,
+        "shards": 8,
+        "minutes": [
+          "2026-12-15T14:08",
+          "2026-12-15T14:08"
+        ]
+      },
+      "ops": {},
+      "ramp": [],
+      "T": null,
+      "saturatedAt": null,
+      "rampPlan": null,
+      "q12": {
+        "gs": {
+          "authRequestsPerOp": null,
+          "p50": null,
+          "p99": null,
+          "grants": null,
+          "renewals": null,
+          "ok": null
+        },
+        "gsW": {
+          "authRequestsPerOp": null,
+          "p50": null,
+          "p99": null,
+          "grants": null,
+          "renewals": null,
+          "ok": null
+        },
+        "r": {
+          "authRequestsPerOp": null,
+          "p50": null,
+          "p99": null,
+          "grants": null,
+          "renewals": null,
+          "ok": null
+        },
+        "rW": {
+          "authRequestsPerOp": null,
+          "p50": null,
+          "p99": null,
+          "grants": null,
+          "renewals": null,
+          "ok": null
+        }
+      },
+      "timing": {
+        "agent": {
+          "elsewhereVsUnknown": {
+            "n": [
+              1000,
+              1000
+            ],
+            "medians": [
+              249,
+              248
+            ],
+            "diffMs": 1,
+            "z": -0.07,
+            "p": 0.94,
+            "distinguishable": false
+          },
+          "elsewhereVsHere": {
+            "n": [
+              1000,
+              1000
+            ],
+            "medians": [
+              249,
+              253
+            ],
+            "diffMs": -4,
+            "z": -1,
+            "p": 0.318,
+            "distinguishable": false
+          },
+          "hereVsUnknown": {
+            "n": [
+              1000,
+              1000
+            ],
+            "medians": [
+              253,
+              248
+            ],
+            "diffMs": 5,
+            "z": 0.89,
+            "p": 0.373,
+            "distinguishable": false
+          },
+          "samplesSha256": "28726dd94ce61bf4894f8cab8bf10d35712595dfa91c3812518c65373d60ae8a"
+        },
+        "orchestrator": {
+          "elsewhereVsUnknown": {
+            "n": [
+              1000,
+              1000
+            ],
+            "medians": [
+              574.711,
+              579.482
+            ],
+            "diffMs": -4.771,
+            "z": -1.54,
+            "p": 0.122,
+            "distinguishable": false
+          },
+          "elsewhereVsHere": {
+            "n": [
+              1000,
+              1000
+            ],
+            "medians": [
+              574.711,
+              578.137
+            ],
+            "diffMs": -3.426,
+            "z": -1.19,
+            "p": 0.235,
+            "distinguishable": false
+          },
+          "hereVsUnknown": {
+            "n": [
+              1000,
+              1000
+            ],
+            "medians": [
+              578.137,
+              579.482
+            ],
+            "diffMs": -1.345,
+            "z": -0.39,
+            "p": 0.693,
+            "distinguishable": false
+          },
+          "samplesSha256": "3b0ebf9bcf188e0acf913f4ff8b20dce3ab9d07513a5e22951bfb5e9e0c17149"
+        },
+        "statuses": {
+          "agent": {
+            "unknown 401": 1000,
+            "elsewhere 401": 1000,
+            "here 401": 1000
+          },
+          "orchestrator": {
+            "here 401": 1000,
+            "unknown 401": 1000,
+            "elsewhere 401": 1000
+          }
+        },
+        "invalid": null,
+        "design": "balanced: 5 users per class on every directory shard",
+        "usersPerShard": 5,
+        "decides": "stratified.<vantage>.<pair>.byDir (van Elteren within directory shards), p < 0.01",
+        "agentColo": "MIA",
+        "agentSeed": 3845231023,
+        "balance": {
+          "agent": {
+            "here": {
+              "byDir": {
+                "0": 125,
+                "1": 125,
+                "2": 125,
+                "3": 125,
+                "4": 125,
+                "5": 125,
+                "6": 125,
+                "7": 125
+              },
+              "byHome": {
+                "0": 125,
+                "1": 125,
+                "2": 125,
+                "3": 125,
+                "4": 125,
+                "5": 125,
+                "6": 125,
+                "7": 125
+              }
+            },
+            "elsewhere": {
+              "byDir": {
+                "0": 125,
+                "1": 125,
+                "2": 125,
+                "3": 125,
+                "4": 125,
+                "5": 125,
+                "6": 125,
+                "7": 125
+              },
+              "byHome": {
+                "0": 125,
+                "1": 125,
+                "2": 125,
+                "3": 125,
+                "4": 125,
+                "5": 125,
+                "6": 125,
+                "7": 125
+              }
+            },
+            "unknown": {
+              "byDir": {
+                "0": 125,
+                "1": 125,
+                "2": 125,
+                "3": 125,
+                "4": 125,
+                "5": 125,
+                "6": 125,
+                "7": 125
+              },
+              "byHome": {
+                "null": 1000
+              }
+            }
+          },
+          "orchestrator": {
+            "here": {
+              "byDir": {
+                "0": 125,
+                "1": 125,
+                "2": 125,
+                "3": 125,
+                "4": 125,
+                "5": 125,
+                "6": 125,
+                "7": 125
+              },
+              "byHome": {
+                "0": 125,
+                "1": 125,
+                "2": 125,
+                "3": 125,
+                "4": 125,
+                "5": 125,
+                "6": 125,
+                "7": 125
+              }
+            },
+            "elsewhere": {
+              "byDir": {
+                "0": 125,
+                "1": 125,
+                "2": 125,
+                "3": 125,
+                "4": 125,
+                "5": 125,
+                "6": 125,
+                "7": 125
+              },
+              "byHome": {
+                "0": 125,
+                "1": 125,
+                "2": 125,
+                "3": 125,
+                "4": 125,
+                "5": 125,
+                "6": 125,
+                "7": 125
+              }
+            },
+            "unknown": {
+              "byDir": {
+                "0": 125,
+                "1": 125,
+                "2": 125,
+                "3": 125,
+                "4": 125,
+                "5": 125,
+                "6": 125,
+                "7": 125
+              },
+              "byHome": {
+                "null": 1000
+              }
+            }
+          }
+        },
+        "stratified": {
+          "agent": {
+            "elsewhereVsUnknown": {
+              "byDir": {
+                "test": "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+                "strataUsed": 8,
+                "skipped": [],
+                "n": [
+                  1000,
+                  1000
+                ],
+                "diffMs": -1.625,
+                "medianOfDiffsMs": -0.5,
+                "z": 0.38,
+                "p": 0.705,
+                "distinguishable": false,
+                "strata": {
+                  "0": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      264,
+                      230
+                    ],
+                    "diffMs": 34,
+                    "z": 9.67,
+                    "p": 0,
+                    "distinguishable": true
+                  },
+                  "1": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      289,
+                      274
+                    ],
+                    "diffMs": 15,
+                    "z": 5.28,
+                    "p": 1.27e-7,
+                    "distinguishable": true
+                  },
+                  "2": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      243,
+                      283
+                    ],
+                    "diffMs": -40,
+                    "z": -9.84,
+                    "p": 0,
+                    "distinguishable": true
+                  },
+                  "3": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      201,
+                      232
+                    ],
+                    "diffMs": -31,
+                    "z": -8.38,
+                    "p": 0,
+                    "distinguishable": true
+                  },
+                  "4": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      247,
+                      205
+                    ],
+                    "diffMs": 42,
+                    "z": 11.82,
+                    "p": 0,
+                    "distinguishable": true
+                  },
+                  "5": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      275,
+                      263
+                    ],
+                    "diffMs": 12,
+                    "z": 5,
+                    "p": 5.77e-7,
+                    "distinguishable": true
+                  },
+                  "6": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      240,
+                      272
+                    ],
+                    "diffMs": -32,
+                    "z": -9.08,
+                    "p": 0,
+                    "distinguishable": true
+                  },
+                  "7": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      223,
+                      236
+                    ],
+                    "diffMs": -13,
+                    "z": -3.4,
+                    "p": 0.00067,
+                    "distinguishable": true
+                  }
+                }
+              },
+              "byHome": {
+                "test": "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+                "strataUsed": 8,
+                "skipped": [],
+                "n": [
+                  1000,
+                  1000
+                ],
+                "diffMs": -1.625,
+                "medianOfDiffsMs": -0.5,
+                "z": -0.77,
+                "p": 0.441,
+                "distinguishable": false,
+                "strata": {
+                  "0": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      223,
+                      230
+                    ],
+                    "diffMs": -7,
+                    "z": -1.65,
+                    "p": 0.0986,
+                    "distinguishable": false
+                  },
+                  "1": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      264,
+                      274
+                    ],
+                    "diffMs": -10,
+                    "z": -2.83,
+                    "p": 0.00462,
+                    "distinguishable": true
+                  },
+                  "2": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      289,
+                      283
+                    ],
+                    "diffMs": 6,
+                    "z": 1.92,
+                    "p": 0.0552,
+                    "distinguishable": false
+                  },
+                  "3": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      243,
+                      232
+                    ],
+                    "diffMs": 11,
+                    "z": 2.79,
+                    "p": 0.00525,
+                    "distinguishable": true
+                  },
+                  "4": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      201,
+                      205
+                    ],
+                    "diffMs": -4,
+                    "z": -1.55,
+                    "p": 0.121,
+                    "distinguishable": false
+                  },
+                  "5": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      247,
+                      263
+                    ],
+                    "diffMs": -16,
+                    "z": -4.31,
+                    "p": 0.0000162,
+                    "distinguishable": true
+                  },
+                  "6": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      275,
+                      272
+                    ],
+                    "diffMs": 3,
+                    "z": 1.72,
+                    "p": 0.085,
+                    "distinguishable": false
+                  },
+                  "7": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      240,
+                      236
+                    ],
+                    "diffMs": 4,
+                    "z": 1.73,
+                    "p": 0.083,
+                    "distinguishable": false
+                  }
+                }
+              }
+            },
+            "elsewhereVsHere": {
+              "byDir": {
+                "test": "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+                "strataUsed": 8,
+                "skipped": [],
+                "n": [
+                  1000,
+                  1000
+                ],
+                "diffMs": -1.875,
+                "medianOfDiffsMs": -5,
+                "z": -1.07,
+                "p": 0.285,
+                "distinguishable": false,
+                "strata": {
+                  "0": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      264,
+                      236
+                    ],
+                    "diffMs": 28,
+                    "z": 8.84,
+                    "p": 0,
+                    "distinguishable": true
+                  },
+                  "1": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      289,
+                      273
+                    ],
+                    "diffMs": 16,
+                    "z": 4.74,
+                    "p": 0.00000218,
+                    "distinguishable": true
+                  },
+                  "2": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      243,
+                      272
+                    ],
+                    "diffMs": -29,
+                    "z": -8.62,
+                    "p": 0,
+                    "distinguishable": true
+                  },
+                  "3": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      201,
+                      229
+                    ],
+                    "diffMs": -28,
+                    "z": -7.35,
+                    "p": 1.99e-13,
+                    "distinguishable": true
+                  },
+                  "4": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      247,
+                      204
+                    ],
+                    "diffMs": 43,
+                    "z": 10.54,
+                    "p": 0,
+                    "distinguishable": true
+                  },
+                  "5": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      275,
+                      275
+                    ],
+                    "diffMs": 0,
+                    "z": 1.75,
+                    "p": 0.08,
+                    "distinguishable": false
+                  },
+                  "6": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      240,
+                      275
+                    ],
+                    "diffMs": -35,
+                    "z": -9.19,
+                    "p": 0,
+                    "distinguishable": true
+                  },
+                  "7": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      223,
+                      233
+                    ],
+                    "diffMs": -10,
+                    "z": -3.74,
+                    "p": 0.000185,
+                    "distinguishable": true
+                  }
+                }
+              },
+              "byHome": {
+                "test": "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+                "strataUsed": 8,
+                "skipped": [],
+                "n": [
+                  1000,
+                  1000
+                ],
+                "diffMs": -1.875,
+                "medianOfDiffsMs": -1.5,
+                "z": -1.6,
+                "p": 0.11,
+                "distinguishable": false,
+                "strata": {
+                  "0": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      223,
+                      236
+                    ],
+                    "diffMs": -13,
+                    "z": -3.92,
+                    "p": 0.0000897,
+                    "distinguishable": true
+                  },
+                  "1": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      264,
+                      273
+                    ],
+                    "diffMs": -9,
+                    "z": -2.86,
+                    "p": 0.00427,
+                    "distinguishable": true
+                  },
+                  "2": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      289,
+                      272
+                    ],
+                    "diffMs": 17,
+                    "z": 4.85,
+                    "p": 0.00000123,
+                    "distinguishable": true
+                  },
+                  "3": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      243,
+                      229
+                    ],
+                    "diffMs": 14,
+                    "z": 3.62,
+                    "p": 0.000294,
+                    "distinguishable": true
+                  },
+                  "4": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      201,
+                      204
+                    ],
+                    "diffMs": -3,
+                    "z": -1.87,
+                    "p": 0.0613,
+                    "distinguishable": false
+                  },
+                  "5": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      247,
+                      275
+                    ],
+                    "diffMs": -28,
+                    "z": -7.14,
+                    "p": 9.36e-13,
+                    "distinguishable": true
+                  },
+                  "6": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      275,
+                      275
+                    ],
+                    "diffMs": 0,
+                    "z": 1.32,
+                    "p": 0.186,
+                    "distinguishable": false
+                  },
+                  "7": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      240,
+                      233
+                    ],
+                    "diffMs": 7,
+                    "z": 1.47,
+                    "p": 0.141,
+                    "distinguishable": false
+                  }
+                }
+              }
+            },
+            "hereVsUnknown": {
+              "byDir": {
+                "test": "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+                "strataUsed": 8,
+                "skipped": [],
+                "n": [
+                  1000,
+                  1000
+                ],
+                "diffMs": 0.25,
+                "medianOfDiffsMs": -1,
+                "z": 0.96,
+                "p": 0.339,
+                "distinguishable": false,
+                "strata": {
+                  "0": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      236,
+                      230
+                    ],
+                    "diffMs": 6,
+                    "z": 2.08,
+                    "p": 0.0376,
+                    "distinguishable": false
+                  },
+                  "1": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      273,
+                      274
+                    ],
+                    "diffMs": -1,
+                    "z": 0.2,
+                    "p": 0.845,
+                    "distinguishable": false
+                  },
+                  "2": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      272,
+                      283
+                    ],
+                    "diffMs": -11,
+                    "z": -2.62,
+                    "p": 0.00869,
+                    "distinguishable": true
+                  },
+                  "3": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      229,
+                      232
+                    ],
+                    "diffMs": -3,
+                    "z": -1.17,
+                    "p": 0.243,
+                    "distinguishable": false
+                  },
+                  "4": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      204,
+                      205
+                    ],
+                    "diffMs": -1,
+                    "z": 0.41,
+                    "p": 0.678,
+                    "distinguishable": false
+                  },
+                  "5": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      275,
+                      263
+                    ],
+                    "diffMs": 12,
+                    "z": 3.14,
+                    "p": 0.00166,
+                    "distinguishable": true
+                  },
+                  "6": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      275,
+                      272
+                    ],
+                    "diffMs": 3,
+                    "z": 0.29,
+                    "p": 0.776,
+                    "distinguishable": false
+                  },
+                  "7": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      233,
+                      236
+                    ],
+                    "diffMs": -3,
+                    "z": 0.38,
+                    "p": 0.706,
+                    "distinguishable": false
+                  }
+                }
+              }
+            }
+          },
+          "orchestrator": {
+            "elsewhereVsUnknown": {
+              "byDir": {
+                "test": "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+                "strataUsed": 8,
+                "skipped": [],
+                "n": [
+                  1000,
+                  1000
+                ],
+                "diffMs": -1.815,
+                "medianOfDiffsMs": 2.013,
+                "z": -1.47,
+                "p": 0.143,
+                "distinguishable": false,
+                "strata": {
+                  "0": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      593.29,
+                      568.549
+                    ],
+                    "diffMs": 24.741,
+                    "z": 1.86,
+                    "p": 0.0633,
+                    "distinguishable": false
+                  },
+                  "1": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      594.126,
+                      587.661
+                    ],
+                    "diffMs": 6.465,
+                    "z": 0.28,
+                    "p": 0.776,
+                    "distinguishable": false
+                  },
+                  "2": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      563.051,
+                      588.843
+                    ],
+                    "diffMs": -25.792,
+                    "z": -3.34,
+                    "p": 0.000843,
+                    "distinguishable": true
+                  },
+                  "3": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      562.268,
+                      564.708
+                    ],
+                    "diffMs": -2.44,
+                    "z": -1.34,
+                    "p": 0.181,
+                    "distinguishable": false
+                  },
+                  "4": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      573.365,
+                      564.58
+                    ],
+                    "diffMs": 8.785,
+                    "z": 2.8,
+                    "p": 0.00512,
+                    "distinguishable": true
+                  },
+                  "5": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      595.767,
+                      587.306
+                    ],
+                    "diffMs": 8.461,
+                    "z": 0.76,
+                    "p": 0.446,
+                    "distinguishable": false
+                  },
+                  "6": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      567.845,
+                      596.099
+                    ],
+                    "diffMs": -28.254,
+                    "z": -4.76,
+                    "p": 0.00000198,
+                    "distinguishable": true
+                  },
+                  "7": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      562.243,
+                      568.73
+                    ],
+                    "diffMs": -6.487,
+                    "z": -0.42,
+                    "p": 0.677,
+                    "distinguishable": false
+                  }
+                }
+              },
+              "byHome": {
+                "test": "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+                "strataUsed": 8,
+                "skipped": [],
+                "n": [
+                  1000,
+                  1000
+                ],
+                "diffMs": -1.815,
+                "medianOfDiffsMs": -1.271,
+                "z": -1.63,
+                "p": 0.102,
+                "distinguishable": false,
+                "strata": {
+                  "0": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      562.243,
+                      568.549
+                    ],
+                    "diffMs": -6.306,
+                    "z": -0.53,
+                    "p": 0.595,
+                    "distinguishable": false
+                  },
+                  "1": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      593.29,
+                      587.661
+                    ],
+                    "diffMs": 5.629,
+                    "z": -0.13,
+                    "p": 0.898,
+                    "distinguishable": false
+                  },
+                  "2": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      594.126,
+                      588.843
+                    ],
+                    "diffMs": 5.283,
+                    "z": -0.13,
+                    "p": 0.895,
+                    "distinguishable": false
+                  },
+                  "3": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      563.051,
+                      564.708
+                    ],
+                    "diffMs": -1.657,
+                    "z": -0.64,
+                    "p": 0.523,
+                    "distinguishable": false
+                  },
+                  "4": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      562.268,
+                      564.58
+                    ],
+                    "diffMs": -2.312,
+                    "z": -0.34,
+                    "p": 0.737,
+                    "distinguishable": false
+                  },
+                  "5": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      573.365,
+                      587.306
+                    ],
+                    "diffMs": -13.941,
+                    "z": -1.72,
+                    "p": 0.0851,
+                    "distinguishable": false
+                  },
+                  "6": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      595.767,
+                      596.099
+                    ],
+                    "diffMs": -0.332,
+                    "z": -0.78,
+                    "p": 0.438,
+                    "distinguishable": false
+                  },
+                  "7": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      567.845,
+                      568.73
+                    ],
+                    "diffMs": -0.885,
+                    "z": -0.36,
+                    "p": 0.721,
+                    "distinguishable": false
+                  }
+                }
+              }
+            },
+            "elsewhereVsHere": {
+              "byDir": {
+                "test": "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+                "strataUsed": 8,
+                "skipped": [],
+                "n": [
+                  1000,
+                  1000
+                ],
+                "diffMs": -2.919,
+                "medianOfDiffsMs": 0.615,
+                "z": -1.11,
+                "p": 0.267,
+                "distinguishable": false,
+                "strata": {
+                  "0": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      593.29,
+                      566.788
+                    ],
+                    "diffMs": 26.502,
+                    "z": 2.46,
+                    "p": 0.014,
+                    "distinguishable": false
+                  },
+                  "1": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      594.126,
+                      577.552
+                    ],
+                    "diffMs": 16.574,
+                    "z": 1.21,
+                    "p": 0.227,
+                    "distinguishable": false
+                  },
+                  "2": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      563.051,
+                      593.775
+                    ],
+                    "diffMs": -30.724,
+                    "z": -3.83,
+                    "p": 0.000127,
+                    "distinguishable": true
+                  },
+                  "3": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      562.268,
+                      561.437
+                    ],
+                    "diffMs": 0.831,
+                    "z": -0.06,
+                    "p": 0.952,
+                    "distinguishable": false
+                  },
+                  "4": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      573.365,
+                      566.195
+                    ],
+                    "diffMs": 7.17,
+                    "z": 2.59,
+                    "p": 0.00965,
+                    "distinguishable": true
+                  },
+                  "5": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      595.767,
+                      595.367
+                    ],
+                    "diffMs": 0.4,
+                    "z": -0.49,
+                    "p": 0.626,
+                    "distinguishable": false
+                  },
+                  "6": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      567.845,
+                      600.408
+                    ],
+                    "diffMs": -32.563,
+                    "z": -4.57,
+                    "p": 0.00000479,
+                    "distinguishable": true
+                  },
+                  "7": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      562.243,
+                      573.785
+                    ],
+                    "diffMs": -11.542,
+                    "z": -0.44,
+                    "p": 0.663,
+                    "distinguishable": false
+                  }
+                }
+              },
+              "byHome": {
+                "test": "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+                "strataUsed": 8,
+                "skipped": [],
+                "n": [
+                  1000,
+                  1000
+                ],
+                "diffMs": -2.919,
+                "medianOfDiffsMs": -4.236,
+                "z": -1.48,
+                "p": 0.139,
+                "distinguishable": false,
+                "strata": {
+                  "0": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      562.243,
+                      566.788
+                    ],
+                    "diffMs": -4.545,
+                    "z": -0.42,
+                    "p": 0.675,
+                    "distinguishable": false
+                  },
+                  "1": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      593.29,
+                      577.552
+                    ],
+                    "diffMs": 15.738,
+                    "z": 0.62,
+                    "p": 0.534,
+                    "distinguishable": false
+                  },
+                  "2": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      594.126,
+                      593.775
+                    ],
+                    "diffMs": 0.351,
+                    "z": -0.59,
+                    "p": 0.557,
+                    "distinguishable": false
+                  },
+                  "3": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      563.051,
+                      561.437
+                    ],
+                    "diffMs": 1.614,
+                    "z": 0.56,
+                    "p": 0.577,
+                    "distinguishable": false
+                  },
+                  "4": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      562.268,
+                      566.195
+                    ],
+                    "diffMs": -3.927,
+                    "z": -0.5,
+                    "p": 0.616,
+                    "distinguishable": false
+                  },
+                  "5": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      573.365,
+                      595.367
+                    ],
+                    "diffMs": -22.002,
+                    "z": -2.91,
+                    "p": 0.00358,
+                    "distinguishable": true
+                  },
+                  "6": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      595.767,
+                      600.408
+                    ],
+                    "diffMs": -4.641,
+                    "z": -0.68,
+                    "p": 0.498,
+                    "distinguishable": false
+                  },
+                  "7": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      567.845,
+                      573.785
+                    ],
+                    "diffMs": -5.94,
+                    "z": -0.27,
+                    "p": 0.788,
+                    "distinguishable": false
+                  }
+                }
+              }
+            },
+            "hereVsUnknown": {
+              "byDir": {
+                "test": "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+                "strataUsed": 8,
+                "skipped": [],
+                "n": [
+                  1000,
+                  1000
+                ],
+                "diffMs": 1.104,
+                "medianOfDiffsMs": 2.962,
+                "z": -0.27,
+                "p": 0.79,
+                "distinguishable": false,
+                "strata": {
+                  "0": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      566.788,
+                      568.549
+                    ],
+                    "diffMs": -1.761,
+                    "z": -0.36,
+                    "p": 0.717,
+                    "distinguishable": false
+                  },
+                  "1": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      577.552,
+                      587.661
+                    ],
+                    "diffMs": -10.109,
+                    "z": -0.91,
+                    "p": 0.362,
+                    "distinguishable": false
+                  },
+                  "2": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      593.775,
+                      588.843
+                    ],
+                    "diffMs": 4.932,
+                    "z": 0.52,
+                    "p": 0.6,
+                    "distinguishable": false
+                  },
+                  "3": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      561.437,
+                      564.708
+                    ],
+                    "diffMs": -3.271,
+                    "z": -1.22,
+                    "p": 0.222,
+                    "distinguishable": false
+                  },
+                  "4": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      566.195,
+                      564.58
+                    ],
+                    "diffMs": 1.615,
+                    "z": 0.21,
+                    "p": 0.836,
+                    "distinguishable": false
+                  },
+                  "5": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      595.367,
+                      587.306
+                    ],
+                    "diffMs": 8.061,
+                    "z": 1.15,
+                    "p": 0.249,
+                    "distinguishable": false
+                  },
+                  "6": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      600.408,
+                      596.099
+                    ],
+                    "diffMs": 4.309,
+                    "z": -0.08,
+                    "p": 0.935,
+                    "distinguishable": false
+                  },
+                  "7": {
+                    "n": [
+                      125,
+                      125
+                    ],
+                    "medians": [
+                      573.785,
+                      568.73
+                    ],
+                    "diffMs": 5.055,
+                    "z": -0.06,
+                    "p": 0.953,
+                    "distinguishable": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        "stratifiedMatchesHarness": true
+      },
+      "timingOnly": true,
+      "alarmProbe": null,
+      "totals": {
+        "rowsWritten": 92285,
+        "rowsRead": 16239169,
+        "doRequests": 24047,
+        "workerRequests": 0,
+        "activeS": 3251,
+        "usd": 0.117
+      },
+      "budgetStop": null,
+      "failure": null,
+      "calibration": {
+        "cal-smoke": {
+          "basis": "Cloudflare CPU ms per unit",
+          "unit": {
+            "jsSteps": 500000,
+            "sqlRows": 1000
+          },
+          "shards": [
+            {
+              "shard": 0,
+              "colo": "ATL",
+              "units": 2000,
+              "failedCalls": 0,
+              "wallMsPerUnit": 2.7505,
+              "cpuMs": 3037.019,
+              "cpuMsPerUnit": 1.519,
+              "periods": 1,
+              "sharedWith": []
+            },
+            {
+              "shard": 1,
+              "colo": "EWR",
+              "units": 2000,
+              "failedCalls": 0,
+              "wallMsPerUnit": 3.06,
+              "cpuMs": 3084.841,
+              "cpuMsPerUnit": 1.542,
+              "periods": 3,
+              "sharedWith": []
+            },
+            {
+              "shard": 2,
+              "colo": "EWR",
+              "units": 2000,
+              "failedCalls": 0,
+              "wallMsPerUnit": 2.5842,
+              "cpuMs": 2796.424,
+              "cpuMsPerUnit": 1.398,
+              "periods": 1,
+              "sharedWith": []
+            },
+            {
+              "shard": 3,
+              "colo": "ATL",
+              "units": 2000,
+              "failedCalls": 0,
+              "wallMsPerUnit": 2.8179,
+              "cpuMs": 3063.19,
+              "cpuMsPerUnit": 1.532,
+              "periods": 2,
+              "sharedWith": []
+            },
+            {
+              "shard": 4,
+              "colo": "MIA",
+              "units": 2000,
+              "failedCalls": 0,
+              "wallMsPerUnit": 2.4595,
+              "cpuMs": 2901.605,
+              "cpuMsPerUnit": 1.451,
+              "periods": 1,
+              "sharedWith": []
+            },
+            {
+              "shard": 5,
+              "colo": "ORD",
+              "units": 2000,
+              "failedCalls": 0,
+              "wallMsPerUnit": 2.5174,
+              "cpuMs": 2334.675,
+              "cpuMsPerUnit": 1.167,
+              "periods": 1,
+              "sharedWith": []
+            },
+            {
+              "shard": 6,
+              "colo": "ORD",
+              "units": 2000,
+              "failedCalls": 0,
+              "wallMsPerUnit": 2.6289,
+              "cpuMs": 2794.501,
+              "cpuMsPerUnit": 1.397,
+              "periods": 1,
+              "sharedWith": []
+            },
+            {
+              "shard": 7,
+              "colo": "ATL",
+              "units": 2000,
+              "failedCalls": 0,
+              "wallMsPerUnit": 2.4784,
+              "cpuMs": 2712.424,
+              "cpuMsPerUnit": 1.356,
+              "periods": 1,
+              "sharedWith": []
+            }
+          ],
+          "median": 1.425,
+          "max": 1.542,
+          "maxOverMedian": 1.082,
+          "ratio": 1.4,
+          "slowShards": [],
+          "clean": true
+        }
+      },
+      "calFactor": {
+        "0": 1.066,
+        "1": 1.082,
+        "2": 0.981,
+        "3": 1.075,
+        "4": 1.018,
+        "5": 0.819,
+        "6": 0.98,
+        "7": 0.952
+      },
+      "colos": {
+        "0": "ATL",
+        "1": "EWR",
+        "2": "EWR",
+        "3": "ATL",
+        "4": "MIA",
+        "5": "ORD",
+        "6": "ORD",
+        "7": "ATL"
+      },
+      "invocationStatus": {
+        "statusQueried": true,
+        "errorsMeaning": "Cloudflare's errors: invocations whose status is not success; `failure` marks the statuses that are failures (all but success and clientDisconnected)",
+        "all": {
+          "clientDisconnected|jsrpc": {
+            "requests": 6038,
+            "errors": 6038,
+            "failure": false
+          },
+          "success|jsrpc": {
+            "requests": 17637,
+            "errors": 0,
+            "failure": false
+          },
+          "success|alarm": {
+            "requests": 87,
+            "errors": 0,
+            "failure": false
+          }
+        },
+        "failureErrors": 0,
+        "steps": {}
+      },
+      "placements": {
+        "n": 8,
+        "users": 4000,
+        "home": {
+          "0": 519,
+          "1": 516,
+          "2": 491,
+          "3": 489,
+          "4": 496,
+          "5": 501,
+          "6": 506,
+          "7": 482
+        },
+        "pad": {
+          "0": 474,
+          "1": 530,
+          "2": 509,
+          "3": 509,
+          "4": 490,
+          "5": 517,
+          "6": 503,
+          "7": 468
+        },
+        "limiter": {},
+        "fixed": {
+          "smokeUser": {
+            "dir": 3,
+            "pad": 7
+          },
+          "smokeAddress": {
+            "signUp": 2,
+            "signIn": 7
+          },
+          "sampleAddresses": {
+            "0": 2,
+            "3": 1,
+            "4": 3,
+            "5": 2,
+            "6": 2
+          },
+          "timingAgentAddresses": {
+            "0": 401,
+            "1": 389,
+            "2": 408,
+            "3": 345,
+            "4": 377,
+            "5": 343,
+            "6": 361,
+            "7": 376
+          },
+          "timingOrchestratorAddresses": {
+            "0": 378,
+            "1": 370,
+            "2": 381,
+            "3": 397,
+            "4": 375,
+            "5": 364,
+            "6": 365,
+            "7": 370
+          }
+        },
+        "sha256": "46f97c5edf5058005468e2d13f8cf80de9dcb5456a2a4b2cf30eb0db10f8345e",
+        "at": "2026-12-15T14:54:39.581Z"
+      },
+      "rampMs": 55000
+    }
+  },
+  "timingOnly": {
+    "n": 8,
+    "note": "a timing-only run (D-113): no steps, no ramp, no verdict"
+  }
+}
