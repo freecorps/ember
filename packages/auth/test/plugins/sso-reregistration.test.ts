@@ -177,8 +177,8 @@ describe("sso: another sign-in method's providerId is never an SSO provider's", 
     const upstream = (await register(owner.c, "credential")).reg;
     expect(upstream.status, upstream.text).toBe(422);
     expect(await providerRows("credential")).toBe(0);
-    // auth.config.ts configures no socialProviders, and genericOAuth's ids are none of these.
-    for (const providerId of ["apple", "gitlab", "linkedin"]) {
+    // auth.config.ts configures no socialProviders, and genericOAuth's ids are none of these; `passkey` is an installed plugin's id.
+    for (const providerId of ["apple", "gitlab", "linkedin", "passkey"]) {
       const { reg } = await register(owner.c, providerId);
       expect(reg.status, `${providerId}: ${reg.text}`).toBe(422);
       expect(reg.json).toMatchObject({ code: "SSO_PROVIDER_ID_IN_USE" });
@@ -192,7 +192,8 @@ describe("sso: another sign-in method's providerId is never an SSO provider's", 
       socialProviders: { "my-social": { clientId: "c", clientSecret: "s" } },
       plugins: [genericOAuth({ config: [{ providerId: "corp-oauth", clientId: "c", clientSecret: "s", authorizationUrl: "https://idp.test/a", tokenUrl: "https://idp.test/t" }] })],
     } as unknown as BetterAuthOptions);
-    for (const id of ["credential", "google", "github", "apple", "microsoft", "my-social", "corp-oauth"]) expect(ids).toContain(id);
+    for (const id of ["credential", "email-otp", "magic-link", "phone-number", "anonymous", "siwe", "google", "github", "apple", "microsoft", "my-social", "corp-oauth", "generic-oauth"]) expect(ids).toContain(id);
+    expect(ids).not.toContain("sso");
     expect(ids).not.toContain("oidc-anything");
   });
 });

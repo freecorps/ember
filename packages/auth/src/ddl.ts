@@ -405,17 +405,26 @@ export function ssoGuardDDL(options: BetterAuthOptions): string[] {
 }
 
 /**
- * The account providerIds of the other sign-in methods, which an SSO provider may not take: `credential`, every social
- * provider Better Auth ships (configured or not: one enabled later would share the id), the app's own
- * `socialProviders` keys and genericOAuth's providers. A plugin that writes accounts under another id the app picks is
- * not covered; the `ins` rule still refuses that id once it has an account.
+ * Better Auth's own non-social account providerIds (sso's `BUILT_IN_ACCOUNT_PROVIDER_IDS`, 1.7.28, which its
+ * `/sso/register` refuses too): kept here so a provider row written by any other path is refused as well.
+ */
+const BUILT_IN_ACCOUNT_PROVIDER_IDS = ["credential", "email-otp", "magic-link", "phone-number", "anonymous", "siwe"];
+
+/**
+ * The account providerIds of the other sign-in methods, which an SSO provider may not take, even before any account
+ * carries them (Mira 4933454095: a provider row first, then the method's accounts, then the row's deletion): Better
+ * Auth's built-in ids, every social provider it ships (configured or not: one enabled later would share the id), the
+ * app's own `socialProviders` keys, genericOAuth's providers and every installed plugin's own id (the id a plugin
+ * names its accounts by). A plugin writing accounts under an id that is none of these is not covered before its first
+ * account; the `ins` rule refuses that id from then on.
  */
 export function ssoReservedProviderIds(options: BetterAuthOptions): string[] {
   const generic = (options.plugins ?? []).flatMap((p) => {
     const config = p.id === "generic-oauth" ? (p.options as { config?: unknown } | undefined)?.config : undefined;
     return Array.isArray(config) ? config.map((c) => (c as { providerId?: unknown }).providerId).filter((id): id is string => typeof id === "string") : [];
   });
-  return [...new Set(["credential", ...socialProviderList, ...Object.keys(options.socialProviders ?? {}), ...generic])].sort();
+  const plugins = (options.plugins ?? []).map((p) => p.id).filter((id): id is string => typeof id === "string" && id !== "sso");
+  return [...new Set([...BUILT_IN_ACCOUNT_PROVIDER_IDS, ...socialProviderList, ...Object.keys(options.socialProviders ?? {}), ...generic, ...plugins])].sort();
 }
 
 /** No sso plugin, or Auth shards (N > 1): the triggers `ssoGuardDDL` installs are dropped. */
