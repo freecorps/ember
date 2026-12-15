@@ -101,7 +101,7 @@ describe("compact index (D-84)", () => {
           const t = r();
           asked.push(t < 0.5 ? keys[Math.floor(r() * keys.length)]! : t < 0.8 ? hashOf(r, keys[Math.floor(r() * keys.length)]) : hashOf(r));
         }
-        const scan = rowsHit({ n, closed: true, at: 0, rows }, from, head, asked);
+        const scan = rowsHit({ n, rows }, from, head, asked);
         expect(compactHit(c, n, from, head, asked), `seed ${seed}, from ${from}, head ${head}`).toBe(scan);
         checked++;
         if (scan) hits++;
@@ -145,7 +145,7 @@ describe("compact index (D-84)", () => {
         const from = bound(r, 5);
         const head = bound(r, 5);
         const asked = [keys[Math.floor(r() * keys.length)]!, hashOf(r, keys[0])];
-        expect(compactHit(merged, 5, from, head, asked), `seed ${seed}`).toBe(rowsHit({ n: 5, closed: false, at: 0, rows }, from, head, asked));
+        expect(compactHit(merged, 5, from, head, asked), `seed ${seed}`).toBe(rowsHit({ n: 5, rows }, from, head, asked));
       }
     }
   });
@@ -176,7 +176,7 @@ describe("compact index (D-84)", () => {
     wellFormed(c, rows);
     const all = { from: -1, head: PAGE_SIZE * 6 };
     expect(compactHit(c, 5, all.from + 5 * PAGE_SIZE, all.head, [stranger])).toBe(true);
-    expect(compactHit(c, 5, all.from + 5 * PAGE_SIZE, all.head, [stranger])).toBe(rowsHit({ n: 5, closed: false, at: 0, rows }, all.from + 5 * PAGE_SIZE, all.head, [stranger]));
+    expect(compactHit(c, 5, all.from + 5 * PAGE_SIZE, all.head, [stranger])).toBe(rowsHit({ n: 5, rows }, all.from + 5 * PAGE_SIZE, all.head, [stranger]));
     expect(c.digest).toBe(compactRows(rows).digest);
   });
 
