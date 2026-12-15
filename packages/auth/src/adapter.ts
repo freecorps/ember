@@ -14,7 +14,8 @@ import { createAdapterFactory, type DBAdapterDebugLogOption } from "@better-auth
 import type { CleanedWhere, CustomAdapter, JoinConfig } from "@better-auth/core/db/adapter";
 import type { BetterAuthOptions } from "better-auth";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
-import { tableSpecs, usesNumericIds } from "./ddl.ts";
+import { APIError } from "better-auth/api";
+import { SSO_PROVIDER_ID_IN_USE, tableSpecs, usesNumericIds } from "./ddl.ts";
 import { notRoutable } from "./routing.ts";
 import type { InnerAdapter, Router } from "./shards/router.ts";
 
@@ -25,6 +26,17 @@ export type ExecResult = {
   /** SQLite's `changes()` right after the statement (rows it changed itself: no cascades, triggers or indexes). */
   changes?: number;
 };
+/**
+ * `ssoGuardDDL`'s refusal (#408): an `ssoProvider` row whose providerId accounts still use. Answered as `/sso/register`
+ * answers a providerId that another provider row holds (422), with its own code; any other error is rethrown as is.
+ */
+function ssoRefusal(e: unknown): never {
+  if (e instanceof Error && e.message.includes(SSO_PROVIDER_ID_IN_USE)) {
+    throw new APIError("UNPROCESSABLE_ENTITY", { code: SSO_PROVIDER_ID_IN_USE, message: "This providerId is still used by linked accounts; choose another providerId" });
+  }
+  throw e;
+}
+
 export interface SqlExecutor {
   /** `o.changes`: also answer `changes` (only asked of an executor with `reportsChanges`). */
   exec(query: string, params: SqlValue[], o?: { changes?: boolean }): ExecResult | Promise<ExecResult>;
@@ -461,7 +473,12 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
                 : `INSERT INTO ${q(model)} DEFAULT VALUES RETURNING *`;
             const step = dir && dir.keyColumns(model).size > 0 ? await dir.prepareWrite(model, Object.fromEntries(entries), undefined, { inTransaction }) : null;
             const params = floor !== null ? [floor, ...entries.map(([, v]) => toSqlValue(v))] : entries.map(([, v]) => toSqlValue(v));
-            const { rows } = step ? await keyed(async () => step(), async (x) => x.exec(sql, params)) : await exec.exec(sql, params);
+            let rows: ExecResult["rows"];
+            try {
+              ({ rows } = step ? await keyed(async () => step(), async (x) => x.exec(sql, params)) : await exec.exec(sql, params));
+            } catch (e) {
+              ssoRefusal(e);
+            }
             if (rows[0]) config.onCreate?.(model, rows[0]);
             return rows[0] as any;
           },

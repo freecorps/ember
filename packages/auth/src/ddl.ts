@@ -361,6 +361,48 @@ export function userJournalDropDDL(): string[] {
   return ["create", "update", "delete"].map((e) => `DROP TRIGGER IF EXISTS "${USER_JOURNAL_TABLE}_${e}"`);
 }
 
+/** The SSO guard's refusal (`ssoGuardDDL`), which the adapter answers as a 422 with this code. */
+export const SSO_PROVIDER_ID_IN_USE = "SSO_PROVIDER_ID_IN_USE";
+const SSO_GUARD = "_ember_sso_provider";
+const SSO_GUARD_TRIGGERS = ["ins", "upd", "del", "moved"] as const;
+
+/**
+ * sso (`@better-auth/sso`) at N = 1 (#408): an SSO callback signs in whoever owns `(providerId, accountId)`, and
+ * `/sso/register` only checks that no `ssoProvider` row has the providerId. So a provider's accounts go with its row,
+ * whatever deletes it, and a providerId that accounts still use cannot be taken:
+ * - `del`: an `ssoProvider` row deleted (the user deletion's `ON DELETE CASCADE` on `ssoProvider.userId`, or any other
+ *   path) deletes the `account` rows of its providerId, as `/sso/delete-provider` does in its own transaction;
+ * - `ins`: a new row whose providerId some `account` row carries is refused (`SSO_PROVIDER_ID_IN_USE`): accounts an
+ *   earlier provider row left (a database from before `del`), or another sign-in method's;
+ * - `upd` and `moved`: a providerId changed in place is both (refused when in use, the old one's accounts deleted).
+ * Run on every boot (drop + create in one transaction), like `userJournalDDL`. Auth shards (N > 1) drop them: there an
+ * account and its provider live on different shards, and #408's per-provider registry covers them.
+ */
+export function ssoGuardDDL(options: BetterAuthOptions): string[] {
+  const specs = tableSpecs(options);
+  const sso = specs.find((t) => t.key === "ssoProvider");
+  const account = specs.find((t) => t.key === "account");
+  const pid = sso?.columns.find((c) => c.field === "providerId");
+  const apid = account?.columns.find((c) => c.field === "providerId");
+  if (!sso || !account || !pid || !apid) return ssoGuardDropDDL();
+  const t = q(sso.name);
+  const p = q(pid.name);
+  const inUse = (row: "NEW") => `SELECT RAISE(ABORT, '${SSO_PROVIDER_ID_IN_USE}') WHERE EXISTS (SELECT 1 FROM ${q(account.name)} WHERE ${q(apid.name)} = ${row}.${p});`;
+  const release = `DELETE FROM ${q(account.name)} WHERE ${q(apid.name)} = OLD.${p};`;
+  const body: Record<(typeof SSO_GUARD_TRIGGERS)[number], string> = {
+    ins: `BEFORE INSERT ON ${t} BEGIN ${inUse("NEW")} END`,
+    upd: `BEFORE UPDATE OF ${p} ON ${t} WHEN NEW.${p} IS NOT OLD.${p} BEGIN ${inUse("NEW")} END`,
+    moved: `AFTER UPDATE OF ${p} ON ${t} WHEN NEW.${p} IS NOT OLD.${p} BEGIN ${release} END`,
+    del: `AFTER DELETE ON ${t} BEGIN ${release} END`,
+  };
+  return SSO_GUARD_TRIGGERS.flatMap((w) => [`DROP TRIGGER IF EXISTS "${SSO_GUARD}_${w}"`, `CREATE TRIGGER "${SSO_GUARD}_${w}" ${body[w]}`]);
+}
+
+/** No sso plugin, or Auth shards (N > 1): the triggers `ssoGuardDDL` installs are dropped. */
+export function ssoGuardDropDDL(): string[] {
+  return SSO_GUARD_TRIGGERS.map((w) => `DROP TRIGGER IF EXISTS "${SSO_GUARD}_${w}"`);
+}
+
 /** Table written by the replication triggers; the runtime gets its name from `authReplicaSpec(config).journal`. */
 export const REPLICA_JOURNAL_TABLE = "_ember_replica_journal";
 
