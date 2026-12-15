@@ -552,3 +552,35 @@ Across the three N = 1 draws the orchestrator's vantage read +2.1 ms (p = 0.015)
 
 Evidence: `evidence/auth-r8-n1-draw3.json`, `-draw3-log.txt`, `auth-r8-analysis-run2-attempt4-n1-unlabelled-cal2-draw3.json`.
 
+## D-110's N = 8 run, attempt 1 (failed at the timing pairs: harness)
+
+`run --n 8 --label d110 --n1-label unlabelled,cal2,draw3` (2026-12-14 22:53 to 2026-12-15 00:06 UTC, main at dda769da,
+#434's CPU cuts in) found its N = 1 reference before creating anything (`n1Reference`: the three draws' files and
+SHA-256, rule "median (D-110)", T1 358.7 ok/s, u_v = 2.10). It seeded 40,000 users, ran the calibration and every
+fixed step, then failed at the timing pairs. The analytics were read, the exceptions captured, and the teardown
+verified, by the harness and by a separate listing of the account (0 `ember-bench-*` scripts, 0 Durable Object
+namespaces). Cost: 684,951 rows written, ≈ $0.79. **No ramp, no verdict.**
+
+| Step | ok | failed | skipped | lagged | late |
+|---|---|---|---|---|---|
+| `gs`, `r`, `si`, `su`, `lk`, `se`, `gsW`, `rW` | all offered | 0 | 0 | 0 | 0 |
+
+- **Calibration** (`cal-smoke`): 2.39–3.25 wall ms per unit, the slowest shard at 1.23× the median.
+- **The failure**: the load generator's timing agent ran all 3,000 sequential samples (3 classes × 1,000) in one
+  alarm invocation. Cloudflare reset its object 899.1 s into the step, which is the 15-minute wall limit on an
+  alarm, and retried the alarm. The retry reported `restarted` (attempt 2, retry 1), as the re-run's attempt 1 fix
+  intended: nothing was replayed, and the run failed on it. The tail saw 2,830 wrong-password sign-ins (1,882
+  `Invalid password`, 948 `User not found`) before the reset, so ≈ 318 ms per sample. Attempts 3 and 4's agents took
+  ≈ 693 s and ≈ 657 s for the same 3,000 samples, under the limit; this host's loop was ≈ 37 % slower, over it.
+- **The fix** (`loadgen.ts`): `timing` runs in chunks. Each alarm invocation stops starting samples after 5 minutes,
+  stores its progress (the next index in the seeded order, the samples, the statuses) and re-arms the alarm at once;
+  the next invocation goes on from there. Each chunk marks its own attempt, so a reset inside a chunk is still
+  reported as `restarted` and never replayed. The result records `chunks` and `chunkEnds`, and the evidence's
+  `timing.agentChunks` and `timing.agentChunkEnds`. The orchestrator waits up to an hour for the agent (was ≈ 33
+  minutes). The dry run uses 1 s chunks so it crosses several: `dry --n 8` ran 4 chunks (ends at 30, 60, 91 of 120
+  samples, all 401).
+
+The run is re-attempted with the fix as `--label d110-attempt2`, the same D-110 run (the same T1 and the same step).
+
+Evidence: `evidence/auth-r8-n8-d110.json`, `-d110-log.txt`.
+

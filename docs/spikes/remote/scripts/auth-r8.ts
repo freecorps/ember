@@ -201,6 +201,8 @@ const DRY: Plan = {
   calCalls: 5,
 };
 const PLAN = LOCAL ? DRY : REMOTE;
+/** The dry run's timing chunk (loadgen.ts `chunkMs`): short, so the dry run crosses several chunks. */
+const TIMING_CHUNK_MS_LOCAL = 1_000;
 /**
  * Rows written per operation (every namespace), for the budget's projections. The dry run's probe (auth-shards-r8-dry.md:
  * sign-in 9 at both N, sign-up 16 at N = 1 and 20 at N = 8, a wrong-password sign-in 4, every read path 0) plus B1's
@@ -1015,10 +1017,11 @@ class Run {
     const label = "t-agent";
     const startAt = this.nextStart(0, 5_000);
     const before = await this.probe();
-    const r = await this.lg("/start", { target: this.url, hint: HINT, tasks: [{ ...this.base(), kind: "timing", agent: `${label}-${this.nonce}`, step: label, classes, perClass: per, ipBase: 40_000, seed: randomBytes(4).readUInt32LE() || 1, startAt }] });
+    const r = await this.lg("/start", { target: this.url, hint: HINT, tasks: [{ ...this.base(), kind: "timing", agent: `${label}-${this.nonce}`, step: label, classes, perClass: per, ipBase: 40_000, seed: randomBytes(4).readUInt32LE() || 1, startAt, ...(LOCAL ? { chunkMs: TIMING_CHUNK_MS_LOCAL } : {}) }] });
     if (!r.results[0]?.armed) throw new Error(`timing agent not armed: ${JSON.stringify(r.results[0]).slice(0, 200)}`);
     let agent: any = null;
-    for (let i = 0; i < 400 && !agent; i++) {
+    // The agent runs in chunks (loadgen.ts), so its whole run may pass the 15-minute alarm limit: up to an hour here.
+    for (let i = 0; i < 720 && !agent; i++) {
       await sleep(LOCAL ? 1_000 : 5_000);
       agent = (await this.lg("/collect", { step: label, agents: [`${label}-${this.nonce}`] })).results[0];
     }
@@ -1054,7 +1057,7 @@ class Run {
     windows.push({ label: "timing", op: "timing", start: startAt - 3_000, end: Date.now() });
     this.save({ windows });
     const bad = Object.keys({ ...agent.statuses, ...statuses }).filter((k) => !k.endsWith(" 401"));
-    this.ev.timing = { done: true, perClass: per, classes: classes.map((c) => c.cls), agentColo: agent.colo, agentStatuses: agent.statuses, orchestratorStatuses: statuses, ...tables, ...(before && after ? { probe: probeDelta(before, after) } : {}), samples: { agent: agent.samples, orchestrator: local }, ...(bad.length ? { invalid: timingInvalid(bad) } : {}) };
+    this.ev.timing = { done: true, perClass: per, classes: classes.map((c) => c.cls), agentColo: agent.colo, agentChunks: agent.chunks ?? null, agentChunkEnds: agent.chunkEnds ?? null, agentStatuses: agent.statuses, orchestratorStatuses: statuses, ...tables, ...(before && after ? { probe: probeDelta(before, after) } : {}), samples: { agent: agent.samples, orchestrator: local }, ...(bad.length ? { invalid: timingInvalid(bad) } : {}) };
     say(`timing pairs (${per} per class):`, { agent: tables.agent, orchestrator: tables.orchestrator }, bad.length ? `non-401 answers: ${bad.join(", ")}` : "");
     this.knownRows += classes.length * per * 2 * (ROWS_PER_OP[this.n]?.timing ?? 0);
     this.flush();
