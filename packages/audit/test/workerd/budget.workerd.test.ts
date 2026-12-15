@@ -13,7 +13,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readerLimits } from "../../../runtime/src/directory-reader.ts";
-import worker, { probes } from "./budget-worker.ts";
+import worker, { probes, withOrgShards } from "./budget-worker.ts";
 
 const DAY = 86_400_000;
 const CAP = 60;
@@ -37,7 +37,10 @@ const due = (states: string[], at = Date.now()) =>
 
 /**
  * Runs `global:main`'s alarm, then delivers each action job it handed over to the queue consumer as its own batch (one
- * invocation each, as R18's consumer ran them). The `org` shards' archive jobs are dropped: the test counts the run.
+ * invocation each, as R18's consumer ran them). The test counts the run, not the `org` shards' archives: the fan-out's
+ * `enqueueJob` on each reaches one storage-less object (`withOrgShards`), an RPC counted like any other, rather than
+ * 400 Shards each booting a SQLite database and committing every scheduling (most of the run, past the timeout on a
+ * loaded CI runner).
  */
 async function deliver(): Promise<number> {
   // The shard dispatches from its alarm, which may also fire by itself: wait (bounded) for what is due to be handed over.
@@ -49,7 +52,7 @@ async function deliver(): Promise<number> {
   probes.actions = [];
   for (const msg of mine) {
     const message = { id: msg.jobId, body: msg, attempts: 1, timestamp: new Date(), ack() {}, retry() {} };
-    await worker.queue!({ queue: "ember-actions", messages: [message] } as never, env as never, {} as never);
+    await worker.queue!({ queue: "ember-actions", messages: [message] } as never, withOrgShards(env) as never, {} as never);
   }
   return mine.length;
 }
