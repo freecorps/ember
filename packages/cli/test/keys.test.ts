@@ -4,8 +4,9 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CloudflareApiError } from "../src/deploy/cf.ts";
 import { EMBER_AUTH_JWKS_BUDGET, embeddedJwks, embeddedJwksNote } from "../src/auth-jwks.ts";
-import { generations, keysStatus, keysStatusExitCode, planRotation, rotateKeys } from "../src/keys.ts";
+import { generations, keysStatus, keysStatusExitCode, planRotation, PRUNE_LOSS, rotateKeys } from "../src/keys.ts";
 import { main } from "../src/main.ts";
 import { cleanup, sampleProject } from "./helpers.ts";
 
@@ -213,9 +214,15 @@ describe("key rotation by secret generation", () => {
    * rotation calls, counted from 0, as in a rollout or a rollback) has no `keys/rotate-once` (404 `not_found`, nothing
    * minted), and its `keys/rotate` ignores the id, mints at every call and answers no keys. The public `/api/auth/jwks`
    * is the serving isolate's cache, which keeps the set embedded at deploy.
+   *
+   * `prune` (default true): the run passes `--prune-old-generations`, so the tests of the confirmation that gates a
+   * deletion see one; `prune: false` is the default rotation, which deletes nothing (#299).
    */
   function deployment(o: {
     names: string[];
+    prune?: boolean;
+    /** The Cloudflare API refuses every secret write (the Worker at its cap on variables and secrets). */
+    putFails?: "cap" | "network";
     stale?: number;
     confirms?: boolean;
     statusEndpoint?: "missing" | "unsupported";
@@ -279,6 +286,8 @@ describe("key rotation by secret generation", () => {
           return names.map((name) => ({ name, type: "secret_text" }));
         }
         log.push(`${method} ${body?.name ?? path.split("/").pop()}`);
+        if (method === "PUT" && o.putFails === "network") throw new TypeError("fetch failed");
+        if (method === "PUT" && o.putFails) throw new CloudflareApiError("PUT /workers/scripts/w/secrets", 400, [{ code: 10053, message: "too many environment variables and secrets" }]);
         if (method === "PUT") {
           names = [...new Set([...names, body.name])];
           puts[body.name] = body.text;
@@ -381,13 +390,62 @@ describe("key rotation by secret generation", () => {
     }) as typeof fetch;
     const logs: string[] = [];
     const rotate = (kinds: Array<"auth-secret" | "jwt"> = ["auth-secret"]) =>
-      rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds, yes: true, fetch: fetchImpl, log: (l) => void logs.push(l), sleep: async () => {} });
+      rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds, yes: true, ...(o.prune !== false && kinds.includes("auth-secret") ? { pruneOldGenerations: true } : {}), fetch: fetchImpl, log: (l) => void logs.push(l), sleep: async () => {} });
     const jwksSecret = () => (JSON.parse(puts.EMBER_AUTH_JWKS!) as { keys: Array<{ kid: string }> }).keys.map((k) => k.kid);
     return { client, fetchImpl, rotate, log, logs, ids, jwksSecret, names: () => names, minted: () => minted };
   }
   const R123 = ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2"];
 
-  it("--auth-secret three times: preflight, one rotation, JWKS refreshed, the confirmation read, then the deletions", async () => {
+  it("#299: --auth-secret three times keeps every generation by default: no deletion, each older one named as kept", async () => {
+    const d = deployment({ names: ["EMBER_AUTH_SECRET"], prune: false });
+    for (const n of [1, 2, 3]) {
+      d.log.length = 0;
+      d.logs.length = 0;
+      const r = await d.rotate();
+      expect(r.authSecret).toEqual({ added: `EMBER_AUTH_SECRET_R${n}`, removed: [] });
+      expect(r.jwt?.wrappedUnder).toBe(n);
+      expect(d.log).toEqual([`status → ${n - 1}`, `PUT EMBER_AUTH_SECRET_R${n}`, "rotate", "PUT EMBER_AUTH_JWKS", `status → ${n}`]);
+      const older = ["EMBER_AUTH_SECRET", ...Array.from({ length: n - 1 }, (_, i) => `EMBER_AUTH_SECRET_R${i + 1}`)];
+      expect(d.logs.join("\n")).toContain(`auth-secret: kept ${older.join(", ")} bound: they decrypt what Better Auth encrypted under them (2FA secrets and backup codes, OAuth tokens under encryptOAuthTokens; #299)`);
+      expect(d.logs.join("\n")).not.toMatch(/prune|unreadable/);
+    }
+    expect(d.names().sort()).toEqual(["EMBER_AUTH_JWKS", "EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3"]);
+  });
+
+  it("#299: --prune-old-generations needs --auth-secret and --yes, and warns up front, naming what becomes unreadable", async () => {
+    const d = deployment({ names: R123 });
+    const base = { client: d.client, worker: "w", url: "https://w.example", adminToken: "a", fetch: d.fetchImpl, log: () => {}, sleep: async () => {} };
+    await expect(rotateKeys({ ...base, kinds: ["auth-secret"], pruneOldGenerations: true })).rejects.toThrow(
+      /^--prune-old-generations deletes older EMBER_AUTH_SECRET generations: .*two-factor TOTP secrets and backup codes.*account\.encryptOAuthTokens.*; pass --yes to proceed$/,
+    );
+    await expect(rotateKeys({ ...base, kinds: ["jwt"], yes: true, pruneOldGenerations: true })).rejects.toThrow(/--prune-old-generations goes with --auth-secret/);
+    await expect(rotateKeys({ ...base, kinds: ["jwt"], emergency: true, yes: true, pruneOldGenerations: true })).rejects.toThrow(/--prune-old-generations goes with --auth-secret/);
+    expect(d.log).toEqual([]);
+    const r = await d.rotate();
+    expect(r.authSecret).toEqual({ added: "EMBER_AUTH_SECRET_R3", removed: ["EMBER_AUTH_SECRET_R1"] });
+    expect(d.logs[0]).toBe(`  warning: --prune-old-generations: EMBER_AUTH_SECRET_R1 will be deleted once the Auth DO confirms EMBER_AUTH_SECRET_R3; ${PRUNE_LOSS}`);
+    expect(d.logs.join("\n")).toContain(`auth-secret: pruned EMBER_AUTH_SECRET_R1 (--prune-old-generations): ${PRUNE_LOSS}`);
+    expect(d.logs.join("\n")).toContain("auth-secret: kept EMBER_AUTH_SECRET, EMBER_AUTH_SECRET_R2 bound");
+    // keys status refuses it (a rotate flag).
+    await expect(main(["keys", "status", "--prune-old-generations"])).rejects.toThrow(/takes no --prune-old-generations/);
+  });
+
+  it("#299: a Worker at Cloudflare's cap on variables and secrets: refused, nothing deleted, nobody signed out, and the message says how to make room", async () => {
+    for (const prune of [false, true]) {
+      const d = deployment({ names: R123, putFails: "cap", prune });
+      const err = await d.rotate().then(() => null, (e: Error) => e);
+      expect(err?.message).toMatch(/^keys rotate --auth-secret: EMBER_AUTH_SECRET_R3 could not be written \(.*too many environment variables.*\); the auth secret was not changed and nobody was signed out\. The Worker has 4 secrets, 3 of them EMBER_AUTH_SECRET generations, all kept\. If Cloudflare refused it for the Worker's limit on variables and secrets \(64 on Workers Free, 128 on Workers Paid/);
+      expect(err?.message).toMatch(/No generation is deleted to make room/);
+      expect(d.log.filter((l) => l.startsWith("DELETE") || l === "rotate")).toEqual([]);
+      expect(d.names()).toEqual(expect.arrayContaining(R123));
+    }
+    // No answer from Cloudflare: the write may have landed, so the message never says nothing changed.
+    const lost = await deployment({ names: R123, putFails: "network", prune: false }).rotate().then(() => null, (e: Error) => e);
+    expect(lost?.message).toMatch(/EMBER_AUTH_SECRET_R3 could not be written \(fetch failed\); it may have been written: check with `ember keys status`/);
+    expect(lost?.message).not.toMatch(/nobody was signed out/);
+  });
+
+  it("--auth-secret --prune-old-generations three times: preflight, one rotation, JWKS refreshed, the confirmation read, then the deletions", async () => {
     const d = deployment({ names: ["EMBER_AUTH_SECRET"] });
     for (const [n, removed] of [[1, []], [2, []], [3, ["EMBER_AUTH_SECRET_R1"]]] as const) {
       d.log.length = 0;
@@ -412,7 +470,7 @@ describe("key rotation by secret generation", () => {
     const err = await d.rotate().then(() => null, (e: Error) => e);
     expect(err?.message).toMatch(/has not confirmed generation 3 \(its key material is wrapped under generation 2\); EMBER_AUTH_SECRET_R3 is bound and signs; kept EMBER_AUTH_SECRET_R1\./);
     // No by-hand deletion (`ember env rm` refuses EMBER_* names): they stay bound until the next confirmed rotation.
-    expect(err?.message).toMatch(/EMBER_AUTH_SECRET_R1 stays bound: that is safe \(older generations only decrypt; EMBER_AUTH_SECRET_R3 signs\), and the next --auth-secret rotation that is confirmed deletes it \(read #299 first/);
+    expect(err?.message).toMatch(/EMBER_AUTH_SECRET_R1 stays bound: that is safe \(older generations only decrypt; EMBER_AUTH_SECRET_R3 signs\); only a later --auth-secret --prune-old-generations rotation that is confirmed deletes it\./);
     expect(err?.message).not.toMatch(/env rm|by hand/);
     expect(err?.message).toMatch(/Do not run --auth-secret again/);
     expect(err?.message).not.toMatch(/run the rotation again/);
@@ -434,6 +492,11 @@ describe("key rotation by secret generation", () => {
     expect(err?.message).toMatch(/no older generation was due for deletion/);
     expect(err?.message).not.toMatch(/stays? bound/);
     expect(err?.message).not.toMatch(/kept :|kept\s*\./);
+    // The default rotation (#299): the stop message says every older generation stays.
+    const keep = deployment({ names: R123, confirms: false, prune: false });
+    const stop = await keep.rotate().then(() => null, (e: Error) => e);
+    expect(stop?.message).toMatch(/EMBER_AUTH_SECRET_R3 is bound and signs; every older generation stays bound\. /);
+    expect(stop?.message).not.toMatch(/kept|prune/);
   });
 
   it("preflight: an older runtime (404) or auth package (501) is refused before any change", async () => {
@@ -735,8 +798,8 @@ describe("key rotation by secret generation", () => {
     const answer = (body: unknown, status = 200) => (async () => Response.json(body, { status })) as unknown as typeof fetch;
     const client = { call: async () => [{ name: "EMBER_AUTH_SECRET" }, { name: "EMBER_AUTH_SECRET_R2" }, { name: "EMBER_AUTH_SECRET_R3" }] } as any;
     const base = { client, worker: "w", url: "https://w.example", adminToken: "a", log: (l: string) => void lines.push(l) };
-    expect(await keysStatus({ ...base, fetch: answer({ ok: true, grantKey: "ok", wrappedUnder: 3 }) })).toEqual({ grantKey: "ok", wrappedUnder: 3, newestGeneration: 3 });
-    expect(lines.join("\n")).toMatch(/grant key: ok\n.*generation 3 \(newest bound: 3\)$/);
+    expect(await keysStatus({ ...base, fetch: answer({ ok: true, grantKey: "ok", wrappedUnder: 3 }) })).toEqual({ grantKey: "ok", wrappedUnder: 3, newestGeneration: 3, boundGenerations: [0, 2, 3] });
+    expect(lines.join("\n")).toMatch(/grant key: ok\n.*generation 3 \(newest bound: 3\)\n  auth secret generations bound: 0, 2, 3 \(the newest signs; every older one decrypts what was encrypted under it\)$/);
     lines.length = 0;
     await keysStatus({ ...base, fetch: answer({ ok: true, grantKey: "unreadable", wrappedUnder: 1 }) });
     expect(lines.join("\n")).toMatch(/grant key: unreadable/);

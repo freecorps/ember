@@ -3,8 +3,9 @@
 //
 // Worker secrets are write-only, so a rotation never reads a value back: secrets rotate by *generation*. `<NAME>` is
 // generation 0 and `<NAME>_R<n>` generation n; the runtime signs with the highest generation and verifies with every
-// one still bound. A rotation uploads generation n+1 and deletes the generations older than n (the previous one keeps
-// verifying what was signed before — download URLs live ≤ TTL + 5 min, cookies until the next rotation).
+// one still bound. A `--files` rotation uploads generation n+1 and deletes the generations older than n (the previous
+// one keeps verifying what was signed before — download URLs live ≤ TTL + 5 min). An `--auth-secret` rotation keeps
+// every older generation unless `--prune-old-generations` is given (#299).
 //
 //   --jwt          new JWT signing key (Auth DO); old keys stay in /api/auth/jwks for Better Auth's grace period (30 d),
 //                  so tokens already issued (5 min TTL) keep verifying; EMBER_AUTH_JWKS is refreshed from the Auth
@@ -29,18 +30,24 @@
 //                  sessions (they are signed with the old secret); generation 0 stays bound as Better Auth's legacy
 //                  key, used only to decrypt key material encrypted before the first rotation. Needs --yes.
 //                  A preflight (`GET /api/_ember/auth/status`) refuses before any change against a runtime or auth
-//                  package that cannot report its key material. Older generations are deleted last, once the Auth DO
+//                  package that cannot report its key material. Every older generation stays bound (#299): Better
+//                  Auth decrypts 2FA TOTP secrets and backup codes, and OAuth tokens under `encryptOAuthTokens`, with
+//                  the generation they were written under, and never re-encrypts them. The run ends once the Auth DO
 //                  confirms (`wrappedUnder`, polled read-only after one rotation) that its readable key material is
-//                  wrapped under the new one (docs/design/auth-refresh.md §4.3, D-b12). That covers the JWT and grant
-//                  keys only: other data Better Auth encrypts under an older generation is not re-wrapped (#299).
-//                  Rotations must not run concurrently (a generation is re-listed right before it is written).
+//                  wrapped under the new one (docs/design/auth-refresh.md §4.3, D-b12). Rotations must not run
+//                  concurrently (a generation is re-listed right before it is written).
+//   --auth-secret --prune-old-generations --yes
+//                  the old behaviour, opt-in: after that confirmation, deletes the generations older than the previous
+//                  one (generation 0 stays). A warning first names what becomes unreadable (`PRUNE_LOSS`). Each
+//                  generation is a Worker secret, and Cloudflare caps a Worker at 64 (Free) / 128 (Paid) variables and
+//                  secrets together: a write refused there is reported as such, nothing deleted.
 //
 // `ember keys status`: the Auth DO's key material (`GET /api/_ember/auth/status`); non-zero exit when the grant key is
 // unreadable.
 
 import { createHash, randomBytes } from "node:crypto";
 import { embeddedJwksNote, embeddedJwksOf, publicJwk } from "./auth-jwks.ts";
-import type { CfClient } from "./deploy/cf.ts";
+import { CloudflareApiError, type CfClient } from "./deploy/cf.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 
 export type RotateKind = "jwt" | "files" | "auth-secret";
@@ -57,6 +64,11 @@ export interface RotateOptions {
   emergency?: boolean;
   /** With `emergency`: finish one that committed, rotating nothing (`resumeEmergency`). */
   resume?: boolean;
+  /**
+   * With `--auth-secret` and `yes`: delete the generations older than the previous one once the rotation is confirmed
+   * (generation 0 stays). Off by default: data Better Auth encrypted under them becomes unreadable (#299).
+   */
+  pruneOldGenerations?: boolean;
   fetch?: typeof fetch;
   log?: (line: string) => void;
   sleep?: (ms: number) => Promise<void>;
@@ -84,6 +96,18 @@ export function planRotation(secretNames: string[], name: string, keep0 = false)
   };
 }
 
+/**
+ * What deleting an `EMBER_AUTH_SECRET` generation makes unreadable for good (#299): Better Auth decrypts with the
+ * generation a value was encrypted under and never re-encrypts it.
+ */
+export const PRUNE_LOSS =
+  "data Better Auth encrypted under a deleted generation becomes unreadable for good: two-factor TOTP secrets and backup codes " +
+  "(users who enrolled while it was current can no longer pass two-factor), account OAuth tokens stored with `account.encryptOAuthTokens`, " +
+  "and anything else a plugin encrypts with the auth secret; nothing re-encrypts them yet (#299)";
+
+/** Cloudflare's cap on a Worker's environment variables and secrets together. */
+const WORKER_VARS_CAP = "64 on Workers Free, 128 on Workers Paid, variables and secrets together";
+
 async function secretNames(client: CfClient, worker: string): Promise<string[]> {
   return ((await client.call<Array<{ name: string }>>("GET", `/workers/scripts/${worker}/secrets`)) ?? []).map((s) => s.name);
 }
@@ -104,9 +128,15 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   const f = o.fetch ?? fetch;
   const out: RotateResult = {};
   const kinds = new Set(o.kinds.length ? o.kinds : (["jwt"] as RotateKind[]));
+  if (o.pruneOldGenerations && !kinds.has("auth-secret")) {
+    throw new Error("--prune-old-generations goes with --auth-secret: ember keys rotate --auth-secret --prune-old-generations --yes");
+  }
   if (o.emergency) {
     if (kinds.size !== 1 || !kinds.has("jwt")) throw new Error("--emergency goes with --jwt alone (not --files or --auth-secret)");
     return { jwt: await rotateEmergency(o, log, sleep, f) };
+  }
+  if (o.pruneOldGenerations && !o.yes) {
+    throw new Error(`--prune-old-generations deletes older EMBER_AUTH_SECRET generations: ${PRUNE_LOSS}; pass --yes to proceed`);
   }
   if (kinds.has("auth-secret") && !o.yes) {
     throw new Error("--auth-secret signs every user out of cookie sessions (they are signed with the old secret); pass --yes to proceed");
@@ -236,20 +266,39 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   if (kinds.has("auth-secret")) {
     if (!names.includes("EMBER_AUTH_SECRET")) throw new Error("--auth-secret: this Worker has no EMBER_AUTH_SECRET (no local Auth DO)");
     const plan = planRotation(names, "EMBER_AUTH_SECRET", true);
+    // #299: older generations stay bound unless the operator opts in to deleting them.
+    const remove = o.pruneOldGenerations ? plan.remove : [];
+    const older = generations(names, "EMBER_AUTH_SECRET").map((g) => g.name);
+    if (o.pruneOldGenerations) {
+      log(`  warning: --prune-old-generations: ${remove.length ? `${remove.join(", ")} will be deleted` : "no generation is due for deletion"} once the Auth DO confirms ${plan.next}; ${PRUNE_LOSS}`);
+    }
     // Right before the write: a generation another run added meanwhile would be overwritten (rotations must not run
     // concurrently; D-b12 keeps the grant key through it, but the newest JWT key would be lost).
     const fresh = await secretNames(o.client, o.worker);
     if (fresh.includes(plan.next) || planRotation(fresh, "EMBER_AUTH_SECRET", true).next !== plan.next) {
       throw new Error(`keys rotate --auth-secret: ${plan.next} appeared meanwhile: another rotation is running or just ran (rotations must not run concurrently); the auth secret was not changed`);
     }
-    await putSecret(o.client, o.worker, plan.next, randomBytes(32).toString("base64url"));
+    try {
+      await putSecret(o.client, o.worker, plan.next, randomBytes(32).toString("base64url"));
+    } catch (e) {
+      // Never a deletion to make room: the operator decides (#299). A refusal Cloudflare answered wrote nothing; a
+      // request that got no answer may have (then `ember keys status` lists the generations bound).
+      const refused = e instanceof CloudflareApiError;
+      throw new Error(
+        `keys rotate --auth-secret: ${plan.next} could not be written (${(e as Error).message}); ` +
+          (refused ? "the auth secret was not changed and nobody was signed out. " : `it may have been written: check with \`ember keys status\` before anything else. `) +
+          `The Worker has ${fresh.length} secrets, ${older.length} of them EMBER_AUTH_SECRET generations, all kept. If Cloudflare refused it for the Worker's limit on variables and secrets (${WORKER_VARS_CAP}), ` +
+          `free a slot (\`ember env rm\` an app secret or var you no longer need) and run it again. No generation is deleted to make room: ` +
+          `--prune-old-generations deletes only after the new generation is confirmed (before that the grant key could become unreadable), and ${PRUNE_LOSS}`,
+      );
+    }
     log(`  auth-secret: ${plan.next} signs from now on; cookie sessions signed before are invalid`);
     const gen = Number(plan.next.slice("EMBER_AUTH_SECRET_R".length));
-    const kept = plan.remove.length ? `kept ${plan.remove.join(", ")}` : "no older generation was due for deletion";
-    // No command deletes an EMBER_* secret by hand (`ember env rm` refuses managed names): the older generations stay
-    // bound, which is safe (they only decrypt; the new one signs), until the next confirmed rotation deletes them.
-    const leftBound = plan.remove.length
-      ? ` ${plan.remove.join(", ")} stay${plan.remove.length === 1 ? "s" : ""} bound: that is safe (older generations only decrypt; ${plan.next} signs), and the next --auth-secret rotation that is confirmed deletes ${plan.remove.length === 1 ? "it" : "them"} (read #299 first: other encrypted data may still need them).`
+    const kept = remove.length ? `kept ${remove.join(", ")}` : o.pruneOldGenerations || !older.length ? "no older generation was due for deletion" : "every older generation stays bound";
+    // No command deletes an EMBER_* secret by hand (`ember env rm` refuses managed names): the generations
+    // --prune-old-generations would have deleted stay bound, which is safe (they only decrypt; the new one signs).
+    const leftBound = remove.length
+      ? ` ${remove.join(", ")} stay${remove.length === 1 ? "s" : ""} bound: that is safe (older generations only decrypt; ${plan.next} signs); only a later --auth-secret --prune-old-generations rotation that is confirmed deletes ${remove.length === 1 ? "it" : "them"}.`
       : "";
     // Do not repeat the rotation: a second --auth-secret adds another generation and signs everyone out again.
     const next = `Wait for the new version to serve and check \`ember keys status\`: it should name generation ${gen} with the grant key not unreadable.${leftBound} Do not run --auth-secret again to finish this one: it would sign everyone out again`;
@@ -311,10 +360,14 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     }
     out.jwt = { ...out.jwt!, wrappedUnder: last.wrappedUnder };
     // Deleting a generation is safe for the JWT and grant keys only: other data Better Auth encrypts under it (2FA
-    // secrets, encrypted OAuth tokens) is not re-wrapped (#299).
-    for (const n of plan.remove) await o.client.call("DELETE", `/workers/scripts/${o.worker}/secrets/${n}`);
-    out.authSecret = { added: plan.next, removed: plan.remove };
-    if (plan.remove.length) log(`  auth-secret: removed ${plan.remove.join(", ")} (see #299: data other than the JWT and grant keys may still need them)`);
+    // secrets and backup codes, encrypted OAuth tokens) is not re-encrypted (#299). Only on --prune-old-generations.
+    for (const n of remove) await o.client.call("DELETE", `/workers/scripts/${o.worker}/secrets/${n}`);
+    out.authSecret = { added: plan.next, removed: remove };
+    if (remove.length) log(`  auth-secret: pruned ${remove.join(", ")} (--prune-old-generations): ${PRUNE_LOSS}`);
+    const stays = older.filter((n) => !remove.includes(n));
+    if (stays.length) {
+      log(`  auth-secret: kept ${stays.join(", ")} bound: they decrypt what Better Auth encrypted under them (2FA secrets and backup codes, OAuth tokens under encryptOAuthTokens; #299)`);
+    }
     names = await secretNames(o.client, o.worker);
   }
   if (kinds.has("jwt") && !out.jwt) {
@@ -838,6 +891,8 @@ export interface KeysStatus {
   wrappedUnder: number | null;
   /** The newest `EMBER_AUTH_SECRET` generation bound to the Worker, when the Cloudflare client was given. */
   newestGeneration?: number;
+  /** Every `EMBER_AUTH_SECRET` generation bound to the Worker, oldest first (same condition). */
+  boundGenerations?: number[];
   /** N Auth shards: the ones that did not answer (`grantKey` is then the answering shards' worst, not the tier's). */
   missingShards?: number[];
 }
@@ -859,7 +914,10 @@ export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
   if (o.client && o.worker) {
     try {
       const gens = generations(await secretNames(o.client, o.worker), "EMBER_AUTH_SECRET");
-      if (gens.length) out.newestGeneration = gens[gens.length - 1]!.gen;
+      if (gens.length) {
+        out.newestGeneration = gens[gens.length - 1]!.gen;
+        out.boundGenerations = gens.map((g) => g.gen);
+      }
     } catch (e) {
       log(`  (the bound generations could not be listed: ${(e as Error).message})`);
     }
@@ -867,6 +925,10 @@ export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
   const partial = st.missing.length ? ` on the Auth shards that answered; unknown on shard ${st.missing.join(", ")} (no answer)` : "";
   log(`  grant key: ${grantKey === "absent" ? "none yet (Worker-side refresh not used)" : grantKey}${partial}`);
   log(`  key material wrapped under: ${wrappedUnder === null ? "-" : `auth secret generation ${wrappedUnder}`}${out.newestGeneration !== undefined ? ` (newest bound: ${out.newestGeneration})` : ""}`);
+  if (out.boundGenerations) {
+    // #299: the older ones still decrypt what Better Auth encrypted under them (2FA secrets, encrypted OAuth tokens).
+    log(`  auth secret generations bound: ${out.boundGenerations.join(", ")} (the newest signs; every older one decrypts what was encrypted under it)`);
+  }
   if (wrappedUnder !== null && out.newestGeneration !== undefined && wrappedUnder < out.newestGeneration) {
     log("  note: older than the newest bound generation; the Auth DO re-wraps it at its next boot or key rotation. Do not delete older generations by hand");
   }
