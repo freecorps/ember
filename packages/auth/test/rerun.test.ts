@@ -206,4 +206,12 @@ describe("the re-run on 2 Auth shards (#217 c3b)", () => {
     expect(await sql(O, `SELECT "status" FROM "invitation" WHERE "id" = ?`, inv.id)).toEqual([{ status: "accepted" }]);
     expect(await sql(H, `SELECT "activeOrganizationId", "activeTeamId" FROM "session" WHERE "userId" = ?`, inviteeId)).toEqual([{ activeOrganizationId: org.id, activeTeamId: team.id }]);
   });
+
+  it("#408: N = 1's sso guard triggers (`ssoGuardDDL`) are not installed on Auth shards", async () => {
+    for (let k = 0; k < N; k++) {
+      await stub(k).stats();
+      expect(await sql(k, `SELECT name FROM sqlite_master WHERE type = 'trigger' AND substr(name, 1, 20) = '_ember_sso_provider_'`)).toEqual([]);
+      expect((await sql(k, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ssoProvider'`)).length).toBe(1);
+    }
+  });
 });

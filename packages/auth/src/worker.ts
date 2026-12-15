@@ -18,7 +18,7 @@ import { getCookieCache } from "better-auth/cookies";
 import { getAuthTables } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
-import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
+import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
@@ -1204,9 +1204,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         storage.transactionSync(() => this.#ref().repVersion(rep.version));
         await this.#armAt(Date.now());
       }
-      if (triggersCurrent(storage.sql, [...user, ...replica])) return;
+      // sso (#408): a provider's accounts go with its row and a providerId in use is not taken again; N = 1 only.
+      const sso = layout ? ssoGuardDropDDL() : ssoGuardDDL(this.options);
+      if (triggersCurrent(storage.sql, [...user, ...replica, ...sso])) return;
       if (user.length) storage.transactionSync(() => { for (const stmt of user) storage.sql.exec(stmt); });
       storage.transactionSync(() => { for (const stmt of replica) storage.sql.exec(stmt); });
+      storage.transactionSync(() => { for (const stmt of sso) storage.sql.exec(stmt); });
     }
 
     /**

@@ -14,7 +14,8 @@ import { createAdapterFactory, type DBAdapterDebugLogOption } from "@better-auth
 import type { CleanedWhere, CustomAdapter, JoinConfig } from "@better-auth/core/db/adapter";
 import type { BetterAuthOptions } from "better-auth";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
-import { tableSpecs, usesNumericIds } from "./ddl.ts";
+import { APIError } from "better-auth/api";
+import { SSO_PROVIDER_ID_IN_USE, tableSpecs, usesNumericIds } from "./ddl.ts";
 import { notRoutable } from "./routing.ts";
 import type { InnerAdapter, Router } from "./shards/router.ts";
 
@@ -25,6 +26,17 @@ export type ExecResult = {
   /** SQLite's `changes()` right after the statement (rows it changed itself: no cascades, triggers or indexes). */
   changes?: number;
 };
+/**
+ * `ssoGuardDDL`'s refusal (#408): an `ssoProvider` row whose providerId accounts still use. Answered as `/sso/register`
+ * answers a providerId that another provider row holds (422), with its own code; any other error is rethrown as is.
+ */
+function ssoRefusal(e: unknown): never {
+  if (e instanceof Error && e.message.includes(SSO_PROVIDER_ID_IN_USE)) {
+    throw new APIError("UNPROCESSABLE_ENTITY", { code: SSO_PROVIDER_ID_IN_USE, message: "This providerId is still used by linked accounts or by another sign-in method; choose another providerId" });
+  }
+  throw e;
+}
+
 export interface SqlExecutor {
   /** `o.changes`: also answer `changes` (only asked of an executor with `reportsChanges`). */
   exec(query: string, params: SqlValue[], o?: { changes?: boolean }): ExecResult | Promise<ExecResult>;
@@ -480,7 +492,12 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
                 : `INSERT INTO ${q(model)} DEFAULT VALUES RETURNING *`;
             const step = dir && dir.keyColumns(model).size > 0 ? await dir.prepareWrite(model, Object.fromEntries(entries), undefined, { inTransaction }) : null;
             const params = floor !== null ? [floor, ...entries.map(([, v]) => toSqlValue(v))] : entries.map(([, v]) => toSqlValue(v));
-            const { rows } = step ? await keyed(async () => step(), async (x) => x.exec(sql, params)) : await exec.exec(sql, params);
+            let rows: ExecResult["rows"];
+            try {
+              ({ rows } = step ? await keyed(async () => step(), async (x) => x.exec(sql, params)) : await exec.exec(sql, params));
+            } catch (e) {
+              ssoRefusal(e);
+            }
             if (rows[0]) config.onCreate?.(model, rows[0]);
             return rows[0] as any;
           },
@@ -530,9 +547,15 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               // The step checks the row as the write's transaction reads it: prepareWrite awaited outside it.
               if (step) bind = async (x) => step(await read(x));
             }
-            const { rows } = await keyed(bind, async (x) =>
-              x.exec(`UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")} WHERE ${oneRow(model, modelKey, where, w)} RETURNING *`, [...entries.map(([, v]) => toSqlValue(v)), ...w.params]),
-            );
+            let rows: ExecResult["rows"];
+            try {
+              ({ rows } = await keyed(bind, async (x) =>
+                x.exec(`UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")} WHERE ${oneRow(model, modelKey, where, w)} RETURNING *`, [...entries.map(([, v]) => toSqlValue(v)), ...w.params]),
+              ));
+            } catch (e) {
+              // The `upd` trigger's refusal answers as the create's (Mira 4933252189).
+              ssoRefusal(e);
+            }
             return (rows[0] ?? null) as any;
           },
           async updateMany({ model, modelKey = model, where, update }) {
@@ -543,10 +566,15 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             const sets = Object.entries(update).some(([k, v]) => v !== null && v !== undefined && !!dir && dir.keyColumns(model).has(k));
             if (sets) throw notRoutable(`updateMany sets a directory key of ${model} on Auth shards; set it row by row with update`);
             const w = whereSql(modelKey, where);
-            const { rowsWritten } = await run(
-              `UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")}${w.sql}`,
-              [...entries.map(([, v]) => toSqlValue(v)), ...w.params],
-            );
+            let rowsWritten: number;
+            try {
+              ({ rowsWritten } = await run(
+                `UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")}${w.sql}`,
+                [...entries.map(([, v]) => toSqlValue(v)), ...w.params],
+              ));
+            } catch (e) {
+              ssoRefusal(e);
+            }
             return rowsWritten;
           },
           async delete({ model, modelKey = model, where }) {

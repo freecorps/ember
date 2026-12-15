@@ -8,6 +8,7 @@
 import type { BetterAuthOptions } from "better-auth";
 import type { BetterAuthDBSchema, DBFieldAttribute } from "@better-auth/core/db";
 import { getAuthTablesWithResolvedIndexes } from "@better-auth/core/db/internal";
+import { socialProviderList } from "@better-auth/core/social-providers";
 
 export type ColumnSpec = {
   name: string;
@@ -359,6 +360,76 @@ export function userJournalDDL(options: BetterAuthOptions, hidden: ReadonlySet<s
  */
 export function userJournalDropDDL(): string[] {
   return ["create", "update", "delete"].map((e) => `DROP TRIGGER IF EXISTS "${USER_JOURNAL_TABLE}_${e}"`);
+}
+
+/** The SSO guard's refusal (`ssoGuardDDL`), which the adapter answers as a 422 with this code. */
+export const SSO_PROVIDER_ID_IN_USE = "SSO_PROVIDER_ID_IN_USE";
+const SSO_GUARD = "_ember_sso_provider";
+const SSO_GUARD_TRIGGERS = ["ins", "upd", "del", "moved"] as const;
+
+/**
+ * sso (`@better-auth/sso`) at N = 1 (#408): an SSO callback signs in whoever owns `(providerId, accountId)`, and
+ * `/sso/register` only checks that no `ssoProvider` row has the providerId. So a provider's accounts go with its row,
+ * whatever deletes it, and a providerId that accounts still use cannot be taken:
+ * - `del`: an `ssoProvider` row deleted (the user deletion's `ON DELETE CASCADE` on `ssoProvider.userId`, or any other
+ *   path) deletes the `account` rows of its providerId, as `/sso/delete-provider` does in its own transaction;
+ * - `ins`: a new row whose providerId some `account` row carries is refused (`SSO_PROVIDER_ID_IN_USE`): accounts an
+ *   earlier provider row left (a database from before `del`), or another sign-in method's. So is the id of another
+ *   sign-in method (`ssoReservedProviderIds`) even before it has an account: `del` deletes every account of the id, and
+ *   an SSO provider under a social provider's id would also assert that provider's subjects (Gitar 4933197606);
+ * - `upd` and `moved`: a providerId changed in place is both (refused when in use, the old one's accounts deleted).
+ * Run on every boot (drop + create in one transaction), like `userJournalDDL`. Auth shards (N > 1) drop them: there an
+ * account and its provider live on different shards, and #408's per-provider registry covers them.
+ */
+export function ssoGuardDDL(options: BetterAuthOptions): string[] {
+  const reserved = ssoReservedProviderIds(options);
+  const specs = tableSpecs(options);
+  const sso = specs.find((t) => t.key === "ssoProvider");
+  const account = specs.find((t) => t.key === "account");
+  const pid = sso?.columns.find((c) => c.field === "providerId");
+  const apid = account?.columns.find((c) => c.field === "providerId");
+  if (!sso || !account || !pid || !apid) return ssoGuardDropDDL();
+  const t = q(sso.name);
+  const p = q(pid.name);
+  const ids = reserved.map((id) => `'${id.replaceAll("'", "''")}'`).join(", ");
+  const inUse = (row: "NEW") =>
+    `SELECT RAISE(ABORT, '${SSO_PROVIDER_ID_IN_USE}') WHERE ${row}.${p} IN (${ids}) OR EXISTS (SELECT 1 FROM ${q(account.name)} WHERE ${q(apid.name)} = ${row}.${p});`;
+  const release = `DELETE FROM ${q(account.name)} WHERE ${q(apid.name)} = OLD.${p};`;
+  const body: Record<(typeof SSO_GUARD_TRIGGERS)[number], string> = {
+    ins: `BEFORE INSERT ON ${t} BEGIN ${inUse("NEW")} END`,
+    upd: `BEFORE UPDATE OF ${p} ON ${t} WHEN NEW.${p} IS NOT OLD.${p} BEGIN ${inUse("NEW")} END`,
+    moved: `AFTER UPDATE OF ${p} ON ${t} WHEN NEW.${p} IS NOT OLD.${p} BEGIN ${release} END`,
+    del: `AFTER DELETE ON ${t} BEGIN ${release} END`,
+  };
+  return SSO_GUARD_TRIGGERS.flatMap((w) => [`DROP TRIGGER IF EXISTS "${SSO_GUARD}_${w}"`, `CREATE TRIGGER "${SSO_GUARD}_${w}" ${body[w]}`]);
+}
+
+/**
+ * Better Auth's own non-social account providerIds (sso's `BUILT_IN_ACCOUNT_PROVIDER_IDS`, 1.7.28, which its
+ * `/sso/register` refuses too): kept here so a provider row written by any other path is refused as well.
+ */
+const BUILT_IN_ACCOUNT_PROVIDER_IDS = ["credential", "email-otp", "magic-link", "phone-number", "anonymous", "siwe"];
+
+/**
+ * The account providerIds of the other sign-in methods, which an SSO provider may not take, even before any account
+ * carries them (Mira 4933454095: a provider row first, then the method's accounts, then the row's deletion): Better
+ * Auth's built-in ids, every social provider it ships (configured or not: one enabled later would share the id), the
+ * app's own `socialProviders` keys, genericOAuth's providers and every installed plugin's own id (the id a plugin
+ * names its accounts by). A plugin writing accounts under an id that is none of these is not covered before its first
+ * account; the `ins` rule refuses that id from then on.
+ */
+export function ssoReservedProviderIds(options: BetterAuthOptions): string[] {
+  const generic = (options.plugins ?? []).flatMap((p) => {
+    const config = p.id === "generic-oauth" ? (p.options as { config?: unknown } | undefined)?.config : undefined;
+    return Array.isArray(config) ? config.map((c) => (c as { providerId?: unknown }).providerId).filter((id): id is string => typeof id === "string") : [];
+  });
+  const plugins = (options.plugins ?? []).map((p) => p.id).filter((id): id is string => typeof id === "string" && id !== "sso");
+  return [...new Set([...BUILT_IN_ACCOUNT_PROVIDER_IDS, ...socialProviderList, ...Object.keys(options.socialProviders ?? {}), ...generic, ...plugins])].sort();
+}
+
+/** No sso plugin, or Auth shards (N > 1): the triggers `ssoGuardDDL` installs are dropped. */
+export function ssoGuardDropDDL(): string[] {
+  return SSO_GUARD_TRIGGERS.map((w) => `DROP TRIGGER IF EXISTS "${SSO_GUARD}_${w}"`);
 }
 
 /** Table written by the replication triggers; the runtime gets its name from `authReplicaSpec(config).journal`. */
