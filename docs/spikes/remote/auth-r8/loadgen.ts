@@ -618,10 +618,13 @@ export class Agent extends DurableObject<Env> {
             const done = await runTiming(target, task, layout, progress, alarmAt);
             result = done ? { kind: "timing", ...done, colo: await where } : null;
             if (!done) {
-              // The next chunk: its progress stored, then the alarm re-armed at once (one implicit transaction).
+              // The next chunk: its progress stored, this chunk's attempt marker dropped (the next chunk marks its own),
+              // then the alarm re-armed at once (one implicit transaction). The colo lookup is the last chunk's.
               await this.ctx.storage.put(`timing:${task.step}`, progress);
+              await this.ctx.storage.delete(attemptKey);
               await this.ctx.storage.setAlarm(Date.now());
               rearmed = true;
+              await where.catch(() => null);
             }
           } else result = { kind: task.kind, ...(await runFixedRate(target, task, layout, this.ctx.storage, alarmAt)), colo: await where };
         } catch (e) {
