@@ -9,6 +9,8 @@ declare namespace Cloudflare {
     AUTH_RL_LOCAL: DurableObjectNamespace;
     AUTH_RL_NAMED: DurableObjectNamespace;
     AUTH_RL_LAZY: DurableObjectNamespace;
+    AUTH_RL_CUSTOM: DurableObjectNamespace;
+    AUTH_RL_MEMORY: DurableObjectNamespace;
     AUTH_REFRESH: DurableObjectNamespace;
     AUTH_REFRESH_LAZY: DurableObjectNamespace;
     AUTH_REFRESH_R1: DurableObjectNamespace;

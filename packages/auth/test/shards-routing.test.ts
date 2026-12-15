@@ -516,4 +516,56 @@ describe("the limiter on Auth shards (D-c9, D-c14)", () => {
     // Counted once, on the shard that answered it: the email's directory shard (`spread`).
     expect(await busy()).toEqual({ ...before, [(own + 1) % N]: before[(own + 1) % N]! + 1 });
   });
+
+  it("refused sign-in and sign-up at N = 4 (#288): 0 scrypt, 0 handle, 0 pad, counted once on place(rl:key) mod N", async () => {
+    const signInIp = "198.51.100.81";
+    const emails = await spread();
+    const statuses: number[] = [];
+    for (let i = 0; i < 3; i++) statuses.push((await signIn(signInIp, emails[i]!)).status);
+    // 4th sign-in: refused before scrypt, before A18 pad, before handle.
+    SHARDS_RPCS.length = 0;
+    const w0 = shardsRlAuth.workerStats();
+    const r4 = await signIn(signInIp, emails[3]!);
+    statuses.push(r4.status);
+    expect(statuses).toEqual([401, 401, 401, 429]);
+    expect(r4.json).toEqual({ message: "Too many requests. Please try again later." });
+    expect(Number(r4.headers.get("x-retry-after"))).toBeGreaterThan(0);
+    expect(shardsRlAuth.workerStats().workerVerifies - w0.workerVerifies).toBe(0);
+    expect(shardsRlAuth.workerStats().workerHashes - w0.workerHashes).toBe(0);
+    expect(SHARDS_RPCS.filter(([, m]) => m === "handle")).toEqual([]);
+    // Only the single credentialHash on directory shard 3 (no A18 pad on a second shard).
+    expect(SHARDS_RPCS.filter(([, m]) => m === "credentialHash")).toEqual([[3, "credentialHash"]]);
+    const ownIn = await dirOf("rl", `${signInIp}|/sign-in/email`, RL_KEY);
+    expect(await rlSql<{ key: string; count: number }>(ownIn, `SELECT "key", "count" FROM "rateLimit" WHERE "key" = ?`, `${signInIp}|/sign-in/email`)).toEqual([
+      { key: `${signInIp}|/sign-in/email`, count: 3 },
+    ]);
+
+    // Same on /sign-up/email (hash-only): 3 allowed then 429 with 0 scrypt and 0 handle.
+    const signUpIp = "198.51.100.82";
+    const suEmails = await spread();
+    const suStatuses: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const r = await new Client().req("/api/auth/sign-up/email", {
+        headers: { "x-auth": "shards-rl", "cf-connecting-ip": signUpIp },
+        body: { email: suEmails[i]!, password: PASSWORD, name: `S${i}` },
+      });
+      suStatuses.push(r.status);
+    }
+    SHARDS_RPCS.length = 0;
+    const w1 = shardsRlAuth.workerStats();
+    const su4 = await new Client().req("/api/auth/sign-up/email", {
+      headers: { "x-auth": "shards-rl", "cf-connecting-ip": signUpIp },
+      body: { email: suEmails[3]!, password: PASSWORD, name: "S3" },
+    });
+    suStatuses.push(su4.status);
+    expect(suStatuses).toEqual([200, 200, 200, 429]);
+    expect(su4.json).toEqual({ message: "Too many requests. Please try again later." });
+    expect(shardsRlAuth.workerStats().workerHashes - w1.workerHashes).toBe(0);
+    expect(SHARDS_RPCS.filter(([, m]) => m === "handle")).toEqual([]);
+    expect(SHARDS_RPCS.filter(([, m]) => m === "rateLimitCheck")).toEqual([[3, "rateLimitCheck"]]);
+    const ownUp = await dirOf("rl", `${signUpIp}|/sign-up/email`, RL_KEY);
+    expect(await rlSql<{ key: string; count: number }>(ownUp, `SELECT "key", "count" FROM "rateLimit" WHERE "key" = ?`, `${signUpIp}|/sign-up/email`)).toEqual([
+      { key: `${signUpIp}|/sign-up/email`, count: 3 },
+    ]);
+  });
 });

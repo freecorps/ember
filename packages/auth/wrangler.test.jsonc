@@ -15,6 +15,8 @@
       { "name": "AUTH_RL_LOCAL", "class_name": "LocalRateLimitAuth" },
       { "name": "AUTH_RL_NAMED", "class_name": "NamedLocalRateLimitAuth" },
       { "name": "AUTH_RL_LAZY", "class_name": "LazyRateLimitAuth" },
+      { "name": "AUTH_RL_CUSTOM", "class_name": "CustomRateLimitAuth" },
+      { "name": "AUTH_RL_MEMORY", "class_name": "MemoryRateLimitAuth" },
       { "name": "AUTH_REFRESH", "class_name": "RefreshAuth" },
       { "name": "AUTH_REFRESH_LAZY", "class_name": "LazyRefreshAuth" },
       { "name": "AUTH_REFRESH_R1", "class_name": "RotatedRefreshAuth" },
@@ -45,7 +47,8 @@
     { "tag": "v12", "new_sqlite_classes": ["ShardsOffAuth"] },
     { "tag": "v13", "new_sqlite_classes": ["ShardsRefreshAuth"] },
     { "tag": "v14", "new_sqlite_classes": ["OptionAuth"] },
-    { "tag": "v15", "new_sqlite_classes": ["SkewAuth"] }
+    { "tag": "v15", "new_sqlite_classes": ["SkewAuth"] },
+    { "tag": "v16", "new_sqlite_classes": ["CustomRateLimitAuth", "MemoryRateLimitAuth"] }
   ],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",

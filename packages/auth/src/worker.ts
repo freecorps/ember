@@ -31,11 +31,17 @@ import {
   defaultHasher,
   LocalHashError,
   PASSWORD_RULES,
+  precheckForStub,
   preparePasswordPlan,
+  type CredentialHashResult,
   type CredentialLookup,
   type PasswordPlan,
   type PasswordRule,
+  type RateLimitCheckResult,
+  type RateLimitRequest,
+  type SerializedResponse,
 } from "./password.ts";
+import { earlyRateLimitCheck, type EarlyRateLimitContext } from "./rate-limit-check.ts";
 import {
   allKids,
   drainJwks,
@@ -249,8 +255,16 @@ export interface AuthRpc {
   /**
    * The stored password hash of the user a lookup names, or null. Auth shards (#217 c4a, §3.1 step 2): on the key's
    * directory shard, `{ home }` when another shard holds the user (the Worker asks there, and sends the request there).
+   * With `rateLimit` (#288): checks Better Auth's rate limiter first and returns `{ response }` on refusal (429 / 404 /
+   * 503 / 500), or `{ home, rateLimitChecked: true }` / `{ hash, rateLimitChecked: true }` when allowed (counted once).
    */
-  credentialHash(lookup: CredentialLookup): Promise<string | null | { home: number }>;
+  credentialHash(lookup: CredentialLookup, rateLimit?: RateLimitRequest): Promise<CredentialHashResult>;
+  /**
+   * Early rate-limit check before Worker-side password hashing on hash-only password paths (#288). Runs Better Auth's
+   * own limiter (same rules, IP resolution, storage, and shard routing at N > 1) and returns the serialized refusal
+   * response (429 / 404 / 503 / 500) or null when allowed (counted once).
+   */
+  rateLimitCheck(request: RateLimitRequest): Promise<RateLimitCheckResult>;
   /** Auth shards (#217 c4a, §3.1 step 5): whether this shard holds a live verification row for a token-only link. */
   ownsVerification(kind: AuthProbeKind, token: string): Promise<boolean>;
   /**
@@ -478,9 +492,10 @@ export interface EmberAuth {
   staticSettings: AuthStaticSettings;
   /**
    * `fetch` for a request that already passed the Turnstile gate (`lazy.ts`, which gates without loading Better Auth):
-   * the rest of the same handler. Tokens are single-use, so the gate must not run twice.
+   * the rest of the same handler. Tokens are single-use, so the gate must not run twice. `rateLimitChecked` carries
+   * whether an early rate-limit check already consumed the request's slot before a lazy fallback (#288).
    */
-  fetchGated(request: Request, env?: AuthEnv, ctx?: WaitUntil): Promise<Response | null>;
+  fetchGated(request: Request, env?: AuthEnv, ctx?: WaitUntil, rateLimitChecked?: boolean): Promise<Response | null>;
 }
 
 /** `EmberAuth.workerStats()`. */
@@ -603,6 +618,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     : null;
 
   const planStore = new AsyncLocalStorage<PasswordPlan | undefined>();
+  /** Sentinel response for `storage: "memory"` early rate-limit probes (#288): stops `auth.handler` right after `onRequestRateLimit`. */
+  const rateLimitProbeStore = new AsyncLocalStorage<Response>();
   /**
    * The sessions a JWT-minting answer used (§2.2): captured only from the hook runs of the request `#handleRefresh`
    * handed to Better Auth (`request`), never from a nested `auth.api` call made inside it (no `ctx.request`, or another
@@ -855,7 +872,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(localSync ? { onUserChange: (event, user) => localSync(event, user, { storage: ctx.storage, env }) } : {}),
         // Only `ember dev` sets it (never EMBER_ENV, which `ember deploy --env local` would also produce).
         ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
-        routable: (request) => this.#routable(request),
+        routable: (request) => (planStore.getStore()?.rateLimitChecked ? false : this.#routable(request)),
+        rateLimitProbe: () => rateLimitProbeStore.getStore(),
         // Only with the refresh on: an app without `ember.refresh` adds no hook.
         ...(refreshOnOf(settings, config) ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: captureInto } } : {}),
         ...(placement ? { shards: placement } : {}),
@@ -2209,8 +2227,53 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
     #names: DirectNames | null | undefined;
 
-    async credentialHash(lookup: CredentialLookup): Promise<string | null | { home: number }> {
-      return bounded(() => this.#credentialHash(lookup));
+    /**
+     * Early rate-limit check before Worker-side password hashing (#288). Runs Better Auth's own rules and storage
+     * (local SQLite at N = 1, `routedRateLimit` at N > 1, `secondary-storage`, `customStorage`, and Better Auth's
+     * handler with `rateLimitProbe` for `storage: "memory"`). Returns the serialized refusal response (429, 404 from
+     * `disabledPaths`, or 503 `AUTH_BUSY` / 500 `AuthMisrouted` at N > 1), or null when allowed (counted once).
+     */
+    async #checkRateLimit(rl: RateLimitRequest): Promise<SerializedResponse | null> {
+      if (this.options.rateLimit?.enabled === false) return null;
+      const req = new Request(rl.url, {
+        method: rl.method,
+        headers: rl.headers,
+        ...(rl.body !== undefined && rl.method !== "GET" && rl.method !== "HEAD" ? { body: rl.body } : {}),
+      });
+      const serialize = async (res: Response): Promise<SerializedResponse> => {
+        if (res.status === 503 && typeof this.#shard === "number") this.#busy++;
+        return { status: res.status, statusText: res.statusText, headers: [...res.headers.entries()], body: await res.text() };
+      };
+      const ctx = (await this.auth.$context) as unknown as EarlyRateLimitContext;
+      let checked: SerializedResponse | null | "memory";
+      try {
+        checked = await earlyRateLimitCheck(req, ctx, (key, rule) => this.#consumer(key, rule));
+      } catch (e) {
+        if (!layout) throw e;
+        return serialize(busyAnswer(e));
+      }
+      if (checked !== "memory") return checked;
+      const sentinel = new Response(null, { status: 204 });
+      const res = await rateLimitProbeStore.run(sentinel, () => this.#authHandler(req));
+      if (res === sentinel) return null;
+      return serialize(res);
+    }
+
+    async credentialHash(lookup: CredentialLookup, rateLimit?: RateLimitRequest): Promise<CredentialHashResult> {
+      return bounded(async () => {
+        if (rateLimit) {
+          const refused = await this.#checkRateLimit(rateLimit);
+          if (refused) return { response: refused };
+          const h = await this.#credentialHash(lookup);
+          if (h !== null && typeof h === "object") return { home: h.home, rateLimitChecked: true };
+          return { hash: h, rateLimitChecked: true };
+        }
+        return this.#credentialHash(lookup);
+      });
+    }
+
+    async rateLimitCheck(request: RateLimitRequest): Promise<RateLimitCheckResult> {
+      return bounded(() => this.#checkRateLimit(request));
     }
 
     /**
@@ -2666,7 +2729,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       )
     : null;
 
-  async function fetchHandler(request: Request, env: AuthEnv = getEnv(), gated = false, ctx?: WaitUntil): Promise<Response | null> {
+  async function fetchHandler(request: Request, env: AuthEnv = getEnv(), gated = false, ctx?: WaitUntil, rateLimitChecked = false): Promise<Response | null> {
     const url = new URL(request.url);
     if (!isAuthPath(url.pathname, staticSettings)) return null;
     // Never a client's routing headers, on any path (§2.1, review A-1).
@@ -2689,14 +2752,19 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     // Captcha next: a rejected request costs no password hash and never reaches the DO.
     const rejected = gate && !gated && !isJwksRequest(request, route) ? await gate(request, env) : null;
     if (rejected) return rejected;
+    // #288: check Better Auth's limiter before scrypt unless rate limiting is statically off (`rateLimit.enabled: false`,
+    // or `ember dev` without an explicit `enabled: true`).
+    const earlyRateLimit = config.rateLimit?.enabled === true || (config.rateLimit?.enabled !== false && env[LOCAL_DEV_VAR] !== "1");
     // Auth shards (§3): the shard the route names, passed via `AuthHandleOptions` so that shard can check it (§2.1).
     if (routeHost) {
       const deliver = shardedPaths ? (req: Request, k: number, plan: PasswordPlan | undefined, routing: AuthRouteOptions) => shardedPaths.send(req, k, env, ctx, plan, routing) : undefined;
-      return routedFetch(routeHost, request, route, env, (req, lookup) => preparePasswordPlan(req, route, countingHasher, lookup, rules), deliver);
+      return routedFetch(routeHost, request, route, env, (req, lookup, precheck) => preparePasswordPlan(req, route, countingHasher, lookup, rules, precheck), deliver, { early: earlyRateLimit, alreadyChecked: rateLimitChecked });
     }
     const stub = stubOf(env);
     // At N = 1 no answer names a home (`credentialHash` answers `{ home }` only on an Auth shard).
-    const { request: forward, plan } = await preparePasswordPlan(request, route, countingHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules);
+    const precheck = earlyRateLimit || rateLimitChecked ? precheckForStub(stub, rateLimitChecked) : undefined;
+    const { request: forward, plan, response } = await preparePasswordPlan(request, route, countingHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules, precheck);
+    if (response) return withoutInternalHeaders(response);
     if (refreshPath) return refreshPath.send(forward, env, ctx, plan);
     return withoutInternalHeaders(await stub.handle(forward, plan));
   }
@@ -2706,7 +2774,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** The `Auth` Durable Object class: export it from the Worker entry under the binding's class name. */
     Auth,
     fetch: (request: Request, env?: AuthEnv, ctx?: WaitUntil) => fetchHandler(request, env, false, ctx),
-    fetchGated: (request: Request, env?: AuthEnv, ctx?: WaitUntil) => fetchHandler(request, env, true, ctx),
+    fetchGated: (request: Request, env?: AuthEnv, ctx?: WaitUntil, rateLimitChecked?: boolean) => fetchHandler(request, env, true, ctx, rateLimitChecked),
     /** `EmberAuthHook.verify`: JWT → cookie-cache value → session token. */
     verify: (token: string, o?: VerifyOptions): Promise<Identity | null> => getVerifier().verify(token, o),
     verifySensitive: (token: string) => getVerifier().verify(token, { sensitive: true }),
