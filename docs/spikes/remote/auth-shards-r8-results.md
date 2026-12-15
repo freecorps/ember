@@ -803,8 +803,9 @@ the size of the gap:
   orchestrator.
 
 So draw 2's existence readings are excluded with the classes balanced per shard. Those readings were, at the agent,
-+18 ms and +12 ms, and at the orchestrator, +7.0 ms and +5.9 ms. A gap smaller than the interval's upper end
-(≈ 4 ms over the Internet) is not ruled out by this run, nor by any finite remote run.
++18 ms and +12 ms, and at the orchestrator, +7.0 ms and +5.9 ms. A gap under the intervals' upper ends (+3.8 ms at most)
+is not ruled out by this run. It resolves shifts down to 4–4.5 ms at the agent and 7.5 ms at the orchestrator, so
+resolving smaller gaps would take a larger run, down to the floor that remote jitter sets.
 
 **Draw 2's cause is a hypothesis this run supports, not one it tested.** The hypothesis is placement: the classes'
 uneven mixes of shards, and so of colos and hosts. In draw 2, `here` had 20 of its 40 users on EWR shards and
@@ -813,6 +814,8 @@ gap went away. No run re-created draw 2's unbalanced design to bring the gap bac
 not a measured one.
 
 **D-113 is settled with no security fix** on this evidence: no difference within shards, and draw 2's size excluded.
-v0.11.0 can ship. The account-existence question stays as c4a-11 left it: a residual gap under ≈ 4 ms is below what
-a remote run of this size resolves.
+D-113's rule, set before the run, was a difference detected within a shard; it set no equivalence margin, so the
+intervals above are the bound this run gives, not a margin it meets.
+v0.11.0 can ship. The account-existence question stays as c4a-11 left it: a residual gap smaller than this run's
+resolution (4–4.5 ms at the agent, 7.5 ms at the orchestrator) is not excluded.
 
