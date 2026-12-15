@@ -32,7 +32,7 @@ const MAX_BYTES = 2048;
 /** What the server takes in one body (a single histogram may go over MAX_BYTES, never over this). */
 const MAX_BATCH_BYTES = 4096;
 
-const SDK = "0.10.0";
+const SDK = "0.11.0";
 
 function platform(): "web" | "react-native" | "node" | "other" {
   const g = globalThis as { navigator?: { product?: string }; document?: unknown; process?: { versions?: { node?: string } } };

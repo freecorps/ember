@@ -1,6 +1,7 @@
 // Real-user latency (contracts.md "RUM"), opt-in: one draw per client; a drawn session announces feature "rum",
 // measures connect / rtt / ack / first_value per shard kind and DO colo, and posts small histograms to
 // /api/_ember/rum (on close here). Nothing personal: no shard key, client id, args or user.
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { anyApi, keyValueSnapshotCache, type FunctionReference } from "../src/index.ts";
 import { RumCollector, rumBucket } from "../src/rum.ts";
@@ -47,7 +48,9 @@ describe("RUM", () => {
     const post = sink.posts[0]!;
     expect([post.url, post.type, post.keepalive]).toEqual(["https://ember.test/api/_ember/rum", "text/plain", true]);
     const batch = JSON.parse(post.body) as { v: number; r: number; p: string; s: string; h: Array<{ m: string; k: string; c: string; b: Array<[number, number]> }> };
-    expect([batch.v, batch.r, batch.p]).toEqual([1, 0.1, "node"]);
+    // `s` is the SDK version the client package ships as (the release bump must move both).
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    expect([batch.v, batch.r, batch.p, batch.s]).toEqual([1, 0.1, "node", pkg.version]);
     expect(batch.h.map((x) => x.m).sort()).toEqual(["ack", "connect", "first_value", "rtt"]);
     for (const x of batch.h) {
       expect([x.k, x.c]).toEqual(["org", "GRU"]);
