@@ -83,7 +83,8 @@ You can also start the workflow by hand (Actions → release → Run workflow). 
 
    **A trusted publisher that looks right but is refused.** In v0.11.0 the 9 packages first published for v0.10.0
    with `NPM_TOKEN` failed with `ENEEDAUTH` (`need auth ... npm adduser`). Their trusted publisher matched the
-   working packages' exactly, but it had never been used. Removing and recreating it fixed them:
+   working packages' exactly, but it had never been used, and re-running the failed job failed the same way. Removing
+   and recreating it fixed them:
    `npm trust revoke <package> --id <id>`, then
    `npm trust github <package> --file release.yml --repo freecorps/ember --allow-publish --allow-stage-publish -y`.
    After a package's first token publish, set up its trusted publisher and let the next release confirm it, or
