@@ -93,9 +93,17 @@ describe("DO SQLite adapter: statements", () => {
         expect(l.params).toBe(1);
       }
       expect(log[10]!.params).toBe(4);
-      // A list JSON would change (a lone surrogate) is bound value by value, as before.
+      // A value JSON would change (a lone surrogate) is bound on its own; the rest of the list stays one parameter, so
+      // 150 values with one such value bind 2 (#447's review), and a list of only such values binds value by value.
       log.length = 0;
-      expect(await count([{ field: "id", value: ["u1", "\uD800"], operator: "in" }])).toBe(1);
+      const odd = [...range.map((i) => `u${i}`), "\uD800"];
+      expect(await count([{ field: "id", value: odd, operator: "in" }])).toBe(150);
+      expect(await count([{ field: "id", value: odd, operator: "not_in" }])).toBe(10);
+      for (const l of log.slice(-2)) {
+        expect(l.sql).toMatch(/ (NOT )?IN \(SELECT value FROM json_each\(\?\) UNION ALL SELECT \?\)$/);
+        expect(l.params).toBe(2);
+      }
+      expect(await count([{ field: "id", value: ["\uD800", "\uDC00"], operator: "in" }])).toBe(0);
       expect(log.at(-1)!.sql).toMatch(/ IN \(\?, \?\)$/);
     });
   });

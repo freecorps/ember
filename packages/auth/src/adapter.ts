@@ -188,12 +188,16 @@ const jsonExact = (v: SqlValue) => v === null || (typeof v === "number" && Numbe
  * organization's members' users in `get-full-organization`, `/sso/providers`' memberships). `json_each` hands each value
  * back as the SQLite type it was bound as before: a JSON string as TEXT (a Date is already its ISO text), a JSON integer
  * as INTEGER (a boolean is already 0/1), any other number as REAL, `null` as NULL; and `x IN (SELECT value …)` compares
- * as `x = value`, the same affinity rules as `x IN (?, …)`. A list JSON would change (a blob, a non-finite number, a
- * lone surrogate) is bound value by value, as before.
+ * as `x = value`, the same affinity rules as `x IN (?, …)`. A value JSON would change (a blob, a non-finite number, a
+ * lone surrogate) is bound on its own, after the JSON part (`UNION ALL SELECT ?`), so only those values cost a parameter
+ * each and the rest of the list still binds as one; a list of only such values is bound value by value, as before.
  */
 export function inList(values: readonly SqlValue[]): { sql: string; params: SqlValue[] } {
-  if (values.every(jsonExact)) return { sql: "(SELECT value FROM json_each(?))", params: [JSON.stringify(values)] };
-  return { sql: `(${values.map(() => "?").join(", ")})`, params: [...values] };
+  const exact = values.filter(jsonExact);
+  if (exact.length === values.length) return { sql: "(SELECT value FROM json_each(?))", params: [JSON.stringify(values)] };
+  const rest = values.filter((v) => !jsonExact(v));
+  if (!exact.length) return { sql: `(${rest.map(() => "?").join(", ")})`, params: rest };
+  return { sql: `(SELECT value FROM json_each(?)${rest.map(() => " UNION ALL SELECT ?").join("")})`, params: [JSON.stringify(exact), ...rest] };
 }
 
 /**
