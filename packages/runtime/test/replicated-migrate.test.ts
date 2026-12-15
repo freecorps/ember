@@ -725,6 +725,13 @@ describe("ember import into a replicated table (#371)", () => {
     expect(await q<string[]>("global:main", "t:rates")).toEqual(["EUR=1", "GBP=3"]);
     expect(await logSeq()).toBe(seq0);
     expect((await admin("migration")).body).toMatchObject({ paused: { refused: 2 } });
+    // One call with documents and deletes: the documents' transaction is refused first, so the call ends there (the
+    // deletes never run): nothing written, nothing logged, one refusal counted.
+    const both = await importApi("batch", { shard: "global:main", table: "rates", docs: [rate("USD", 2)], deletes: [kept._id] });
+    expect(both.body).toMatchObject({ ok: false, error: { code: "Unavailable" } });
+    expect(await q<string[]>("global:main", "t:rates")).toEqual(["EUR=1", "GBP=3"]);
+    expect(await logSeq()).toBe(seq0);
+    expect((await admin("migration")).body).toMatchObject({ paused: { refused: 3 } });
     // A table that is not replicated imports during the pause.
     expect((await importApi("batch", { shard: "global:main", table: "notes", docs: [{ _id: makeId("notes", Date.now(), rnd), _creationTime: Date.now(), body: "n" }] })).body).toMatchObject({ ok: true, value: { written: 1 } });
     // Once the pause ends the same batch imports and reaches every target.
