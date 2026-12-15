@@ -745,3 +745,15 @@ not part of the verdict, per "The scaling statement").
 **What D-111 now says.** Draws 1 and 2 both do not scale, so at most one of the three can: **R8's result under D-111
 is "does not scale"**, whatever draw 3 would read. Draw 3 has not been run.
 
+### D-112 and D-113 (owner, 2026-12-15)
+
+- **D-112: R8 ends "does not scale".** Under D-104's rule with D-110's T1 and D-111's majority of draws, draws 1
+  (5.74×, 89.4 % served) and 2 (6.06× T1, 94.4 % served) both miss the bar, so R8's result is "does not scale" and
+  draw 3 is not run. #250 closes with this exit criterion recorded as unmet. What the draws show is carried to a
+  milestone-2 issue: the Auth DO's sensitivity to the host (on the shards whose host kept N = 1's cost per operation,
+  N = 8 served ≥ 98.8 %, with one exception; the hosts that cost 1.3–1.6× capped their shard at N = 1's ceiling).
+- **D-113: c4a-11's open reading is settled before v0.11.0 ships.** The timing harness records each sample's user,
+  directory shard and home shard, and draws each class's users so that every shard holds the same number of each;
+  one timing-focused remote run then compares the classes within each shard. If existing and unknown users are
+  distinguishable within a shard, that is a security finding, fixed before the release.
+
