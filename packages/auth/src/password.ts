@@ -28,7 +28,27 @@ export type PasswordPlan = {
   hashes: [password: string, hash: string][];
   /** (stored hash, candidate password) → result computed in the Worker. */
   verdicts: { hash: string; password: string; ok: boolean }[];
+  /**
+   * Set when the Worker already checked (and consumed once) Better Auth's rate limiter on the Auth DO before hashing
+   * (#288). `Auth.handle` skips `onRequestRateLimit` for this request so it is never counted twice.
+   */
+  rateLimitChecked?: true;
 };
+
+export {
+  deserializeResponse,
+  isMissingRateLimitCheckRpc,
+  precheckForStub,
+  rateLimitRequestOf,
+  type CredentialHashResult,
+  type PasswordPlanPrecheck,
+  type PasswordPrecheckStub,
+  type PrecheckHooks,
+  type RateLimitCheckResult,
+  type RateLimitRequest,
+  type SerializedResponse,
+} from "./rate-limit-precheck.ts";
+import { rateLimitRequestOf, type PasswordPlanPrecheck } from "./rate-limit-precheck.ts";
 
 /**
  * What `Auth.credentialHash` looks the stored hash up by. `username` and `phoneNumber` are newer than the others: an
@@ -57,7 +77,8 @@ export const emptyPlan = (): PasswordPlan => ({ hashes: [], verdicts: [] });
 
 /**
  * Build the plan for a request in the Worker. Returns the (re-readable) request to forward and the
- * plan, or `plan: undefined` when the endpoint needs no password work.
+ * plan, or `plan: undefined` when the endpoint needs no password work, or `response` when an early
+ * rate-limit check refused the request before any scrypt work ran (#288).
  */
 export async function preparePasswordPlan(
   request: Request,
@@ -65,7 +86,8 @@ export async function preparePasswordPlan(
   hasher: PasswordHooks,
   lookup: (by: CredentialLookup) => Promise<string | null>,
   rules: Record<string, PasswordRule> = PASSWORD_RULES,
-): Promise<{ request: Request; plan: PasswordPlan | undefined }> {
+  precheck?: PasswordPlanPrecheck,
+): Promise<{ request: Request; plan: PasswordPlan | undefined; response?: Response }> {
   const rule = rules[route];
   if (!rule || request.method !== "POST") return { request, plan: undefined };
   if (!(request.headers.get("content-type") ?? "").includes("application/json")) return { request, plan: undefined };
@@ -79,29 +101,54 @@ export async function preparePasswordPlan(
   } catch {
     return { request: forward, plan: undefined };
   }
-  const plan = emptyPlan();
-  const jobs: Promise<void>[] = [];
+  const toHash: string[] = [];
   for (const field of rule.hash ?? []) {
     const pw = body[field];
-    if (typeof pw === "string" && pw.length > 0 && pw.length <= 1024) {
-      jobs.push(hasher.hash(pw).then((h) => void plan.hashes.push([pw, h])));
-    }
+    if (typeof pw === "string" && pw.length > 0 && pw.length <= 1024) toHash.push(pw);
   }
   const v = rule.verify;
   const candidate = v ? body[v.field] : undefined;
-  if (v && typeof candidate === "string" && candidate.length <= 1024) {
-    jobs.push(
-      (async () => {
-        const key = lookupOf(v, body, request);
-        const stored = key ? await lookup(key) : null;
-        if (stored) {
-          plan.verdicts.push({ hash: stored, password: candidate, ok: await hasher.verify({ hash: stored, password: candidate }) });
-        } else if (candidate.length > 0) {
-          // Better Auth hashes the candidate to equalize timing when the user is unknown.
-          plan.hashes.push([candidate, await hasher.hash(candidate)]);
-        }
-      })(),
-    );
+  const hasVerify = !!(v && typeof candidate === "string" && candidate.length <= 1024);
+  const key = hasVerify ? lookupOf(v!, body, request) : null;
+  const willVerify = hasVerify && (key !== null || (candidate as string).length > 0);
+  if (toHash.length === 0 && !willVerify) {
+    return { request: forward, plan: precheck?.alreadyChecked ? { ...emptyPlan(), rateLimitChecked: true } : undefined };
+  }
+
+  let rateLimitChecked = precheck?.alreadyChecked === true;
+  let stored: string | null = null;
+  if (key !== null) {
+    if (!rateLimitChecked && precheck?.lookupWithRateLimit) {
+      const res = await precheck.lookupWithRateLimit(key, rateLimitRequestOf(request, text));
+      if ("response" in res) return { request: forward, plan: undefined, response: res.response };
+      stored = res.hash;
+      rateLimitChecked = res.rateLimitChecked;
+    } else {
+      stored = await lookup(key);
+    }
+  } else if (!rateLimitChecked && precheck?.checkRateLimit) {
+    const res = await precheck.checkRateLimit(rateLimitRequestOf(request, text));
+    if ("response" in res) return { request: forward, plan: undefined, response: res.response };
+    rateLimitChecked = res.rateLimitChecked;
+  }
+
+  const plan = emptyPlan();
+  if (rateLimitChecked) plan.rateLimitChecked = true;
+  const jobs: Promise<void>[] = [];
+  for (const pw of toHash) {
+    jobs.push(hasher.hash(pw).then((h) => void plan.hashes.push([pw, h])));
+  }
+  if (hasVerify) {
+    if (stored) {
+      jobs.push(
+        hasher.verify({ hash: stored, password: candidate as string }).then((ok) => {
+          plan.verdicts.push({ hash: stored, password: candidate as string, ok });
+        }),
+      );
+    } else if ((candidate as string).length > 0) {
+      // Better Auth hashes the candidate to equalize timing when the user is unknown.
+      jobs.push(hasher.hash(candidate as string).then((h) => void plan.hashes.push([candidate as string, h])));
+    }
   }
   await Promise.all(jobs);
   return { request: forward, plan };

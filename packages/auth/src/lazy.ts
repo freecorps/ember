@@ -338,6 +338,9 @@ export function emberAuthLazy(
     credentialHash(...args: Parameters<AuthRpc["credentialHash"]>) {
       return this.inner.credentialHash(...args);
     }
+    rateLimitCheck(...args: Parameters<AuthRpc["rateLimitCheck"]>) {
+      return this.inner.rateLimitCheck(...args);
+    }
     ownsVerification(...args: Parameters<AuthRpc["ownsVerification"]>) {
       return this.inner.ownsVerification(...args);
     }
@@ -477,17 +480,20 @@ export function emberAuthLazy(
       }
       // The config's own password hooks: hashed with them (the token, if any, is spent: no second gate).
       if (light.hasher !== "default") return (await loadOnce()).fetchGated(request, env, ctx);
-      const { defaultHasher, preparePasswordPlan } = await import("./password.ts");
+      const { defaultHasher, precheckForStub, preparePasswordPlan } = await import("./password.ts");
       // A load during the gate (or that import) may have found a divergence (`active` is then null): the runtime
       // config's hasher, past the gate already (no second gate, the token is spent).
       if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
-      if (routeHost) return routedFetch(routeHost, request, route, env, (req, lookup) => preparePasswordPlan(req, route, defaultHasher, lookup, rules), deliverOf(env, ctx));
+      if (routeHost) {
+        return routedFetch(routeHost, request, route, env, (req, lookup, precheck) => preparePasswordPlan(req, route, defaultHasher, lookup, rules, precheck), deliverOf(env, ctx), { early: true });
+      }
       const r = routed(request, route);
       const stub = stubOf(env, r.shard);
-      const { request: forward, plan } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules);
+      const { request: forward, plan, response } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules, precheckForStub(stub));
+      if (response) return withoutInternalHeaders(response);
       // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
-      // hooks. `forward` still carries the body; past the gate already.
-      if (!active) return (await loadOnce()).fetchGated(forward, env, ctx);
+      // hooks. `forward` still carries the body; past the gate already (and past the limiter if already checked).
+      if (!active) return (await loadOnce()).fetchGated(forward, env, ctx, plan?.rateLimitChecked);
       return send(forward, env, ctx, plan, r.shard, r.opts);
     },
     verify: async (token, o) => (await getVerifier()).verify(token, o),

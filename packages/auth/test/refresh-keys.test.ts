@@ -491,7 +491,7 @@ describe("#298: more than 100 jwks rows in the Auth DO", () => {
 
 describe("the lazy Auth class forwards every argument", () => {
   it("each RPC reaches the full class with all the arguments it was given", async () => {
-    const methods = ["handle", "credentialHash", "lookupSession", "getJwks", "stats", "userForSync", "rotateJwks", "rotateJwksOnce", "signingKey", "authStatus", "api", "importUsers", "importAuthTables", "adminUsers", "adminSessions", "adminRevoke"] as const;
+    const methods = ["handle", "credentialHash", "rateLimitCheck", "lookupSession", "getJwks", "stats", "userForSync", "rotateJwks", "rotateJwksOnce", "signingKey", "authStatus", "api", "importUsers", "importAuthTables", "adminUsers", "adminSessions", "adminRevoke"] as const;
     const args = ["a", { b: 1 }, ["c"], "extra"];
     await runInDurableObject(stubOf(env.AUTH_REFRESH_LAZY, `forward-${rnd()}`), async (instance) => {
       const lazy = instance as unknown as Record<string, (...a: unknown[]) => Promise<unknown>> & { inner: Record<string, unknown> };

@@ -561,9 +561,9 @@ export class ShardsAuth extends shardsAuth.Auth {
     if (fail === "after") throw new Error(`test: Auth shard ${this.#k}'s answer was lost`);
     return r;
   }
-  override async credentialHash(lookup: Parameters<InstanceType<typeof shardsAuth.Auth>["credentialHash"]>[0]) {
+  override async credentialHash(...args: Parameters<InstanceType<typeof shardsAuth.Auth>["credentialHash"]>) {
     if (this.#k !== undefined && SHARDS_DOWN.credentialHash.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);
-    return super.credentialHash(lookup);
+    return super.credentialHash(...args);
   }
   override async authStatus() {
     if (this.#k !== undefined && SHARDS_DOWN.authStatus.has(this.#k)) throw new Error(`test: Auth shard ${this.#k} is down`);
@@ -780,6 +780,24 @@ export class NamedLocalRateLimitAuth extends rlNamedAuth.Auth {
 }
 export const rlLazyAuth = emberAuthLazy(async () => ({ default: rateLimitConfig }), { project: "rl", binding: "AUTH_RL_LAZY" });
 export const LazyRateLimitAuth = rlLazyAuth.Auth;
+const customRateLimitConfig = defineAuth({
+  emailAndPassword: { enabled: true },
+  rateLimit: {
+    customRules: {
+      "/sign-in/email": { window: 10, max: 2 },
+      "/sign-up/email": false,
+      "/change-password": (req) => (req.headers.get("x-tight") === "1" ? { window: 10, max: 1 } : { window: 10, max: 5 }),
+    },
+  },
+});
+export const rlCustomAuth = emberAuth(customRateLimitConfig, { project: "rl", binding: "AUTH_RL_CUSTOM" });
+export const CustomRateLimitAuth = rlCustomAuth.Auth;
+const memoryRateLimitConfig = defineAuth({
+  emailAndPassword: { enabled: true },
+  rateLimit: { storage: "memory" },
+});
+export const rlMemoryAuth = emberAuth(memoryRateLimitConfig, { project: "rl", binding: "AUTH_RL_MEMORY" });
+export const MemoryRateLimitAuth = rlMemoryAuth.Auth;
 
 /**
  * Plain SQLite DO for the adapter conformance suite (no Better Auth instance, no boot DDL), and where the config's
@@ -813,6 +831,8 @@ export default {
       : which === "rl-local" ? rlLocalAuth
       : which === "rl-named" ? rlNamedAuth
       : which === "rl-lazy" ? rlLazyAuth
+      : which === "rl-custom" ? rlCustomAuth
+      : which === "rl-memory" ? rlMemoryAuth
       : which === "shards" ? shardsAuth
       : which === "shards-lazy" ? shardsLazy
       : which === "shards-disabled" ? shardsDisabledAuth

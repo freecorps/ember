@@ -27,6 +27,7 @@ import {
   type PlaceKey,
 } from "../routing.ts";
 import type { CredentialLookup, PasswordPlan } from "../password.ts";
+import { precheckForStub, type PasswordPlanPrecheck } from "../rate-limit-precheck.ts";
 import { withoutInternalHeaders } from "../refresh/wire.ts";
 import type { AuthRpc } from "../worker.ts";
 
@@ -37,7 +38,9 @@ const FLOW_MAX_AGE = 600;
 const HOME_MAX_AGE = 400 * 24 * 3600;
 
 /** What the Worker calls on a shard to route (`AuthRpc`'s routing part). */
-export type RouteStub = Pick<AuthRpc, "handle" | "credentialHash" | "ownsVerification">;
+export type RouteStub = Pick<AuthRpc, "handle" | "credentialHash" | "ownsVerification"> & {
+  rateLimitCheck?: AuthRpc["rateLimitCheck"];
+};
 
 export interface RouteHost {
   n: number;
@@ -496,8 +499,12 @@ class HomeRedirect {
 /** The answer a redirect is: only the header, which the Worker reads and never forwards (§3). */
 const redirectTo = (k: number) => new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(k) } });
 
-/** Prepares the password plan for a request, with the credential lookup it is given (`preparePasswordPlan`). */
-export type PlanOf = (request: Request, lookup: (by: CredentialLookup) => Promise<string | null>) => Promise<{ request: Request; plan: PasswordPlan | undefined }>;
+/** Prepares the password plan for a request, with the credential lookup and optional early rate-limit precheck. */
+export type PlanOf = (
+  request: Request,
+  lookup: (by: CredentialLookup) => Promise<string | null>,
+  precheck?: PasswordPlanPrecheck,
+) => Promise<{ request: Request; plan: PasswordPlan | undefined; response?: Response }>;
 
 /**
  * A `<basePath>/*` request at N > 1, from both Worker entry points (`emberAuth`, `emberAuthLazy`; review A-1 on #374):
@@ -513,22 +520,45 @@ export async function routedFetch(
   planOf: PlanOf | null,
   /** `ember.refresh` mode `"worker"` (#217 c4b): the shard's refresh path sends the request and reads its answer. */
   deliver?: (request: Request, shard: number, plan: PasswordPlan | undefined, routing: AuthRouteOptions) => Promise<Response>,
+  /** #288: check Better Auth's rate limiter before Worker-side hashing, without counting twice across a redirect. */
+  rateLimit?: { early?: boolean; alreadyChecked?: boolean },
 ): Promise<Response> {
   const r = await routeRequest(host, request, route, env);
+  let rateLimitChecked = rateLimit?.alreadyChecked === true;
+  const checkEarly = rateLimit?.early === true;
   return sendRouted(host, r, env, async (req, k, routing) => {
     const stub = host.stub(env, k);
-    try {
-      const { request: forward, plan } = planOf
-        ? await planOf(req, async (by) => {
-            const h = await stub.credentialHash(by);
-            if (h !== null && typeof h === "object") throw new HomeRedirect(h.home);
+    const lookup = async (by: CredentialLookup): Promise<string | null> => {
+      const h = await stub.credentialHash(by);
+      if (h !== null && typeof h === "object") {
+        if ("home" in h) throw new HomeRedirect(h.home);
+        return "hash" in h ? h.hash : null;
+      }
+      // A18's pad (`pad`): never on the redirect's re-send, nor for a session's lookup (no home).
+      if (k === r.shard && !("headers" in by)) await pad(host, env, k, by);
+      return h;
+    };
+    // One precheck for both entry points (`precheckForStub`); here it also follows the redirect and pads (A18).
+    const precheck: PasswordPlanPrecheck | undefined =
+      checkEarly || rateLimitChecked
+        ? precheckForStub(stub, rateLimitChecked, {
+            onChecked: () => {
+              rateLimitChecked = true;
+            },
+            onHome: (home) => {
+              throw new HomeRedirect(home);
+            },
             // A18's pad (`pad`): never on the redirect's re-send, nor for a session's lookup (no home).
-            if (k === r.shard && !("headers" in by)) await pad(host, env, k, by);
-            return h;
+            afterLookup: async (by) => {
+              if (k === r.shard && !("headers" in by)) await pad(host, env, k, by);
+            },
           })
-        : { request: req, plan: undefined };
+        : undefined;
+    try {
+      const planned = planOf ? await planOf(req, lookup, precheck) : { request: req, plan: undefined };
+      if (planned.response) return withoutInternalHeaders(planned.response);
       // The refresh path's `answer` strips them itself; stripped again here, so no delivery can leak them (Mira 4862857192).
-      return withoutInternalHeaders(deliver ? await deliver(forward, k, plan, routing) : await stub.handle(forward, plan, routing));
+      return withoutInternalHeaders(deliver ? await deliver(planned.request, k, planned.plan, routing) : await stub.handle(planned.request, planned.plan, routing));
     } catch (e) {
       if (e instanceof HomeRedirect) return redirectTo(e.home);
       throw e;

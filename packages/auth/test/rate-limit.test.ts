@@ -6,14 +6,22 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { Client, rnd } from "./helpers.ts";
+import { rlAuth, rlCustomAuth, rlLazyAuth, rlMemoryAuth } from "./worker.ts";
 
-type Which = "rl" | "rl-local" | "rl-named" | "rl-lazy";
+type Which = "rl" | "rl-local" | "rl-named" | "rl-lazy" | "rl-custom" | "rl-memory";
 const PASSWORD = "correct horse battery staple";
 let last = 0;
 /** A fresh documentation-range address (RFC 5737), so tests never share a bucket. */
 const ip = (net = "198.51.100") => `${net}.${(last = (last % 254) + 1)}`;
 const ns = (which: Which): DurableObjectNamespace =>
-  ({ rl: env.AUTH_RL, "rl-local": env.AUTH_RL_LOCAL, "rl-named": env.AUTH_RL_NAMED, "rl-lazy": env.AUTH_RL_LAZY })[which];
+  ({
+    rl: env.AUTH_RL,
+    "rl-local": env.AUTH_RL_LOCAL,
+    "rl-named": env.AUTH_RL_NAMED,
+    "rl-lazy": env.AUTH_RL_LAZY,
+    "rl-custom": env.AUTH_RL_CUSTOM,
+    "rl-memory": env.AUTH_RL_MEMORY,
+  })[which];
 const stub = (which: Which) => ns(which).get(ns(which).idFromName("auth"));
 
 async function signUp(which: Which, email: string, client = new Client()) {
@@ -144,5 +152,249 @@ describe("Better Auth rate limiting, deployed defaults (#285)", () => {
     for (let n = 0; n < 6; n++) statuses.push((await signIn("rl-local", email, { "cf-connecting-ip": one })).status);
     expect(statuses).toEqual([200, 200, 200, 200, 200, 200]);
     expect((await rows("rl-local")).filter((r) => r.key.startsWith(`${one}|`))).toEqual([]);
+  });
+});
+
+describe("rate-limit check before password hashing (#288)", () => {
+  const ORIGIN = "http://localhost:8787";
+  const spyBinding = (binding: keyof typeof env) => {
+    const calls: string[] = [];
+    const real = env[binding] as DurableObjectNamespace;
+    const wrapped = {
+      ...(env as unknown as Record<string, unknown>),
+      [binding]: {
+        idFromName: (n: string) => real.idFromName(n),
+        get: (id: DurableObjectId) => {
+          const s = real.get(id) as unknown as Record<string, unknown>;
+          return new Proxy(s, {
+            get: (_t, k) =>
+              typeof k !== "string" || k === "then"
+                ? undefined
+                : (...a: unknown[]) => {
+                    calls.push(k);
+                    return (s[k] as (...x: unknown[]) => unknown)(...a);
+                  },
+          });
+        },
+      },
+    } as never;
+    return { calls, env: wrapped };
+  };
+
+  const directPost = async (a: typeof rlAuth | typeof rlLazyAuth, path: string, body: unknown, headers: Record<string, string>, e: Record<string, unknown>) => {
+    const res = await a.fetch(
+      new Request(`${ORIGIN}/api/auth${path}`, {
+        method: "POST",
+        headers: { origin: ORIGIN, "content-type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      }),
+      e as never,
+    );
+    return { status: res!.status, statusText: res!.statusText, headers: res!.headers, json: await res!.json() };
+  };
+
+  it("refused sign-in (429) never runs scrypt, makes 1 DO RPC (no handle), and never reveals password correctness", async () => {
+    const email = `rl-nohash-in-${rnd()}@x.test`;
+    await signUp("rl", email);
+    const attacker = ip();
+    const spy = spyBinding("AUTH_RL");
+
+    // 3 allowed requests: each runs 1 verify and 2 RPCs (credentialHash + handle), counted once.
+    for (let i = 0; i < 3; i++) {
+      spy.calls.length = 0;
+      const w0 = rlAuth.workerStats();
+      const r = await directPost(rlAuth, "/sign-in/email", { email, password: PASSWORD }, { "cf-connecting-ip": attacker }, spy.env);
+      expect(r.status).toBe(200);
+      expect(spy.calls).toEqual(["credentialHash", "handle"]);
+      expect(rlAuth.workerStats().workerVerifies - w0.workerVerifies).toBe(1);
+    }
+
+    // 4th (right password) and 5th (wrong password): identical 429, 0 scrypt, 1 RPC (credentialHash only, no handle).
+    for (const pw of [PASSWORD, "wrong-password-123"]) {
+      spy.calls.length = 0;
+      const w0 = rlAuth.workerStats();
+      const d0 = await rlAuth.stub().stats();
+      const r = await directPost(rlAuth, "/sign-in/email", { email, password: pw }, { "cf-connecting-ip": attacker }, spy.env);
+      expect(r.status).toBe(429);
+      expect(r.statusText).toBe("Too Many Requests");
+      expect(r.json).toEqual({ message: "Too many requests. Please try again later." });
+      expect(Number(r.headers.get("x-retry-after"))).toBeGreaterThan(0);
+      expect(Number(r.headers.get("x-retry-after"))).toBeLessThanOrEqual(10);
+      expect(spy.calls).toEqual(["credentialHash"]);
+      expect(rlAuth.workerStats().workerVerifies - w0.workerVerifies).toBe(0);
+      expect(rlAuth.workerStats().workerHashes - w0.workerHashes).toBe(0);
+      const d1 = await rlAuth.stub().stats();
+      expect(d1.localHashes - d0.localHashes).toBe(0);
+    }
+
+    // Still counted exactly 3 in the DO's SQLite.
+    const row = (await rows("rl")).find((x) => x.key === `${attacker}|/sign-in/email`);
+    expect(row).toEqual({ key: `${attacker}|/sign-in/email`, count: 3 });
+  });
+
+  it("refused sign-up (429) never runs scrypt and makes 1 DO RPC (rateLimitCheck only, no handle)", async () => {
+    const attacker = ip();
+    const spy = spyBinding("AUTH_RL");
+    for (let i = 0; i < 3; i++) {
+      spy.calls.length = 0;
+      const w0 = rlAuth.workerStats();
+      const r = await directPost(rlAuth, "/sign-up/email", { email: `rl-su-${i}-${rnd()}@x.test`, password: PASSWORD, name: "U" }, { "cf-connecting-ip": attacker }, spy.env);
+      expect(r.status).toBe(200);
+      expect(spy.calls).toEqual(["rateLimitCheck", "handle"]);
+      expect(rlAuth.workerStats().workerHashes - w0.workerHashes).toBe(1);
+    }
+
+    spy.calls.length = 0;
+    const w0 = rlAuth.workerStats();
+    const d0 = await rlAuth.stub().stats();
+    const r = await directPost(rlAuth, "/sign-up/email", { email: `rl-su-4-${rnd()}@x.test`, password: PASSWORD, name: "U" }, { "cf-connecting-ip": attacker }, spy.env);
+    expect(r.status).toBe(429);
+    expect(r.json).toEqual({ message: "Too many requests. Please try again later." });
+    expect(Number(r.headers.get("x-retry-after"))).toBeGreaterThan(0);
+    expect(spy.calls).toEqual(["rateLimitCheck"]);
+    expect(rlAuth.workerStats().workerHashes - w0.workerHashes).toBe(0);
+    expect((await rlAuth.stub().stats()).localHashes - d0.localHashes).toBe(0);
+    expect((await rows("rl")).find((x) => x.key === `${attacker}|/sign-up/email`)).toEqual({ key: `${attacker}|/sign-up/email`, count: 3 });
+  });
+
+  it("refused change-password (429) skips BOTH newPassword hash and currentPassword verify with 1 DO RPC", async () => {
+    const email = `rl-cp-${rnd()}@x.test`;
+    const client = await signUp("rl", email);
+    const attacker = ip();
+    const spy = spyBinding("AUTH_RL");
+
+    let cur = PASSWORD;
+    for (let i = 0; i < 3; i++) {
+      const next = `${PASSWORD}-${i}`;
+      spy.calls.length = 0;
+      const w0 = rlAuth.workerStats();
+      const r = await directPost(
+        rlAuth,
+        "/change-password",
+        { currentPassword: cur, newPassword: next },
+        { "cf-connecting-ip": attacker, cookie: client.cookieHeader() },
+        spy.env,
+      );
+      expect(r.status).toBe(200);
+      expect(spy.calls).toEqual(["credentialHash", "handle"]);
+      expect(rlAuth.workerStats().workerHashes - w0.workerHashes).toBe(1);
+      expect(rlAuth.workerStats().workerVerifies - w0.workerVerifies).toBe(1);
+      cur = next;
+    }
+
+    spy.calls.length = 0;
+    const w0 = rlAuth.workerStats();
+    const r = await directPost(
+      rlAuth,
+      "/change-password",
+      { currentPassword: cur, newPassword: "new-password-after-limit" },
+      { "cf-connecting-ip": attacker, cookie: client.cookieHeader() },
+      spy.env,
+    );
+    expect(r.status).toBe(429);
+    expect(r.json).toEqual({ message: "Too many requests. Please try again later." });
+    expect(spy.calls).toEqual(["credentialHash"]);
+    expect(rlAuth.workerStats().workerHashes - w0.workerHashes).toBe(0);
+    expect(rlAuth.workerStats().workerVerifies - w0.workerVerifies).toBe(0);
+    expect((await rows("rl")).find((x) => x.key === `${attacker}|/change-password`)).toEqual({ key: `${attacker}|/change-password`, count: 3 });
+  });
+
+  it("emberAuthLazy refuses the 4th sign-in and sign-up with 1 DO RPC and 0 scrypt", async () => {
+    const email = `rl-lazy-288-${rnd()}@x.test`;
+    await signUp("rl-lazy", email);
+    const attacker = ip();
+    const spy = spyBinding("AUTH_RL_LAZY");
+
+    for (let i = 0; i < 3; i++) {
+      const r = await directPost(rlLazyAuth, "/sign-in/email", { email, password: PASSWORD }, { "cf-connecting-ip": attacker }, spy.env);
+      expect(r.status).toBe(200);
+    }
+    spy.calls.length = 0;
+    const d0 = await rlLazyAuth.stub().stats();
+    const r4 = await directPost(rlLazyAuth, "/sign-in/email", { email, password: PASSWORD }, { "cf-connecting-ip": attacker }, spy.env);
+    expect(r4.status).toBe(429);
+    expect(r4.json).toEqual({ message: "Too many requests. Please try again later." });
+    expect(spy.calls).toEqual(["credentialHash"]);
+    const d1 = await rlLazyAuth.stub().stats();
+    expect([d1.plannedVerifies - d0.plannedVerifies, d1.plannedHashes - d0.plannedHashes, d1.localHashes - d0.localHashes]).toEqual([0, 0, 0]);
+  });
+
+  it("customRules (object max, false exemption, and dynamic function rule) are honoured before hashing", async () => {
+    const email = `rl-custom-${rnd()}@x.test`;
+    const c = new Client();
+    // /sign-up/email is exempt (false): 5 sign-ups from the same IP all succeed and write 0 rateLimit rows.
+    const signupIp = ip();
+    for (let i = 0; i < 5; i++) {
+      const target = i === 0 ? c : new Client();
+      const r = await target.req("/api/auth/sign-up/email", {
+        body: { email: i === 0 ? email : `rl-custom-${i}-${rnd()}@x.test`, password: PASSWORD, name: "C" },
+        headers: { "x-auth": "rl-custom", "cf-connecting-ip": signupIp },
+      });
+      expect(r.status).toBe(200);
+    }
+    expect((await rows("rl-custom")).filter((x) => x.key === `${signupIp}|/sign-up/email`)).toEqual([]);
+
+    // /sign-in/email has custom max: 2 -> 2 allowed, 3rd is 429 with 0 scrypt.
+    const signinIp = ip();
+    const statuses: number[] = [];
+    for (let i = 0; i < 2; i++) statuses.push((await signIn("rl-custom", email, { "cf-connecting-ip": signinIp })).status);
+    const w0 = rlCustomAuth.workerStats();
+    const refusedIn = await signIn("rl-custom", email, { "cf-connecting-ip": signinIp });
+    statuses.push(refusedIn.status);
+    expect(statuses).toEqual([200, 200, 429]);
+    expect(rlCustomAuth.workerStats().workerVerifies - w0.workerVerifies).toBe(0);
+    expect(rlCustomAuth.workerStats().workerHashes - w0.workerHashes).toBe(0);
+
+    // /change-password function rule: with x-tight: 1 -> max 1, 2nd is 429 with 0 scrypt.
+    const cpIp = ip();
+    const cp1 = await c.req("/api/auth/change-password", {
+      body: { currentPassword: PASSWORD, newPassword: `${PASSWORD}-next` },
+      headers: { "x-auth": "rl-custom", "cf-connecting-ip": cpIp, "x-tight": "1" },
+    });
+    expect(cp1.status).toBe(200);
+    const w1 = rlCustomAuth.workerStats();
+    const cp2 = await c.req("/api/auth/change-password", {
+      body: { currentPassword: `${PASSWORD}-next`, newPassword: `${PASSWORD}-third` },
+      headers: { "x-auth": "rl-custom", "cf-connecting-ip": cpIp, "x-tight": "1" },
+    });
+    expect(cp2.status).toBe(429);
+    expect(rlCustomAuth.workerStats().workerHashes - w1.workerHashes).toBe(0);
+    expect(rlCustomAuth.workerStats().workerVerifies - w1.workerVerifies).toBe(0);
+  });
+
+  it("IPv6 addresses in the same /64 share a bucket and refuse the 4th without scrypt", async () => {
+    const email = `rl-v6-${rnd()}@x.test`;
+    await signUp("rl", email);
+    const prefix = `2001:db8:288:${(++last).toString(16)}`;
+    for (let i = 1; i <= 3; i++) {
+      expect((await signIn("rl", email, { "cf-connecting-ip": `${prefix}::${i}` })).status).toBe(200);
+    }
+    const w0 = rlAuth.workerStats();
+    const r4 = await signIn("rl", email, { "cf-connecting-ip": `${prefix}::99` });
+    expect(r4.status).toBe(429);
+    expect(rlAuth.workerStats().workerVerifies - w0.workerVerifies).toBe(0);
+    expect(rlAuth.workerStats().workerHashes - w0.workerHashes).toBe(0);
+  });
+
+  it("storage: 'memory' also refuses the 4th sign-in with 1 DO RPC and 0 scrypt", async () => {
+    const email = `rl-mem-${rnd()}@x.test`;
+    const up = await new Client().req("/api/auth/sign-up/email", {
+      body: { email, password: PASSWORD, name: "M" },
+      headers: { "x-auth": "rl-memory", "cf-connecting-ip": ip("192.0.2") },
+    });
+    expect(up.status).toBe(200);
+    const attacker = ip();
+    const spy = spyBinding("AUTH_RL_MEMORY");
+    for (let i = 0; i < 3; i++) {
+      expect((await directPost(rlMemoryAuth, "/sign-in/email", { email, password: PASSWORD }, { "cf-connecting-ip": attacker }, spy.env)).status).toBe(200);
+    }
+    spy.calls.length = 0;
+    const w0 = rlMemoryAuth.workerStats();
+    const r4 = await directPost(rlMemoryAuth, "/sign-in/email", { email, password: PASSWORD }, { "cf-connecting-ip": attacker }, spy.env);
+    expect(r4.status).toBe(429);
+    expect(r4.json).toEqual({ message: "Too many requests. Please try again later." });
+    expect(spy.calls).toEqual(["credentialHash"]);
+    expect(rlMemoryAuth.workerStats().workerVerifies - w0.workerVerifies).toBe(0);
+    expect(rlMemoryAuth.workerStats().workerHashes - w0.workerHashes).toBe(0);
   });
 });

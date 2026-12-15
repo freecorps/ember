@@ -79,6 +79,12 @@ export interface ResolveOptions {
    * the app's): each key counted on its own shard (`shards/rate-limit.ts`).
    */
   rateLimitStorage?: { consume(key: string, rule: { window: number; max: number }): Promise<{ allowed: boolean; retryAfter: number | null }> };
+  /**
+   * Internal (Auth DO only, #288): first plugin's `onRequest` hook. Used only when `rateLimit.storage === "memory"`
+   * without `customStorage` (where Better Auth's in-memory `Map` is module-private) so an early rate-limit check can
+   * run Better Auth's `onRequestRateLimit` and stop before any other plugin's `onRequest`, routing, or endpoint.
+   */
+  rateLimitProbe?: () => Response | undefined;
 }
 
 export interface SessionCapture {
@@ -174,6 +180,20 @@ function profileSyncPlugin(onUserChange: UserChangeHook): BetterAuthPlugin {
   return {
     id: "ember-profile-sync",
     init: () => ({ options: { databaseHooks: { user: { create: hook("create"), update: hook("update"), delete: hook("delete") } } } }),
+  } as BetterAuthPlugin;
+}
+
+/** The id of the plugin `rateLimitProbe` installs (#288). */
+export const RATE_LIMIT_PROBE_PLUGIN = "ember-rate-limit-probe";
+
+/** First plugin when `rateLimitProbe` is given (#288): stops `auth.handler` right after `onRequestRateLimit`. */
+function rateLimitProbePlugin(probe: () => Response | undefined): BetterAuthPlugin {
+  return {
+    id: RATE_LIMIT_PROBE_PLUGIN,
+    onRequest: async () => {
+      const response = probe();
+      return response ? { response } : undefined;
+    },
   } as BetterAuthPlugin;
 }
 
@@ -362,6 +382,7 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   // `update` would otherwise reach the outbox before the `create` (an upserting `users.sync` would end on the stale row).
   const onUserChange = r.onUserChange;
   if (onUserChange) plugins.unshift(profileSyncPlugin(onUserChange));
+  if (r.rateLimitProbe) plugins.unshift(rateLimitProbePlugin(r.rateLimitProbe));
   const windows = rateLimitWindowsPlugin(options.rateLimit?.customRules, r.routable);
   if (windows) plugins.push(windows);
 
