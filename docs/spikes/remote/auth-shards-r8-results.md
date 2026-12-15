@@ -680,3 +680,83 @@ do (counted, since a draw can serve ≥ 95 % and still fail on errors), and T8 i
 draw 1 at 5.74×, **both new draws must pass** (≥ 95 % served at u = 2.10, ≤ 1 % errors, so ≥ 2,152.2 ok/s). D-104's rule is otherwise unchanged. Draws 2 and 3 run as `--label d111-draw2`
 and `--label d111-draw3`, one after the other, each torn down and verified before the next.
 
+## D-111's draw 2 (`d111-draw2`): does not scale (6.06× T1, but 94.4 % served)
+
+`run --n 8 --label d111-draw2 --n1-label unlabelled,cal2,draw3` (main at 36a87997, the code draw 1 ran) ran on
+2026-12-15 from 02:35 to 04:33 UTC and completed (outcome `ok`, exit 0), on the same T1 (358.7 ok/s, the same three
+N = 1 files and digests) and the same verdict step (u = 2.10). Teardown verified by the harness and by a separate
+listing of the account (0 `ember-bench-*` scripts, 0 Durable Object namespaces). Cost: 785,719 rows written,
+≈ $1.03. Evidence: `evidence/auth-r8-n8-d111-draw2.json`, `-d111-draw2-log.txt`, analysis
+`evidence/auth-r8-analysis-d111-draw2-n1-unlabelled-cal2-draw3.json`.
+
+**Verdict (D-104's rule, D-110's T1): does not scale.** At u = 2.10 the 8 shards were offered 2,301.7 ops/s and
+served **2,173.4 ok/s (94.4 %)**, with 0 errors. That is **6.06× T1**, above 6 × 358.7 = 2,152.2 ok/s, but the rule
+written before the run ("The scaling statement") is that the verdict step serves ≥ 95 % of what it offers, and u_v is
+rounded up to 0.05 so that 95 % served implies ≥ 6 × T1: at u = 2.10, 95 % is 2,186.6 ok/s. The draw missed it by
+13.2 ok/s (0.6 points). The analysis' `result` is "does not scale" and `t1Consistent` true.
+
+| Step | ok | failed | skipped | p50 / p99 (ms) |
+|---|---|---|---|---|
+| `gs` | 10,206 | 0 | 0 | 36.5 / 147.5 |
+| `r` | 10,206 | 0 | 0 | 41.5 / 149.5 |
+| `si` | 1,708 | 0 | 0 | 275.5 / 649.5 |
+| `su` | 688 | 0 | 0 | 230.5 / 541.5 |
+| `lk` | 25,510 | 0 | 0 | 28.5 / 57.5 |
+| `se` | 25,510 | 0 | 0 | 56.5 / 107.5 |
+| `gsW` | 10,204 | 0 | 0 | 6.5 / 13.5 |
+| `rW` | 10,206 | 0 | 0 | 5.5 / 13.5 |
+
+| Ramp u | offered (ops/s) | ok/s | served | served per shard (0 … 7) |
+|---|---|---|---|---|
+| 0.7 | 767.4 | 767.0 | 99.95 % | 99.9, 100, 100, 100, 99.7, 100, 100, 100 % |
+| **2.10** | **2,301.7** | **2,173.4** | **94.4 %** | 100, 99.7, 78.7, 99.4, 79.1, 99.7, 98.8, 99.9 % |
+
+| Shard | colo | served at u = 2.10 | N = 8 ÷ N = 1 CPU per op | CPU-s/s | calibration factor (`cal-ramp`) |
+|---|---|---|---|---|---|
+| 0 | ATL | 100 % | 0.85× | 0.509 | 0.98 |
+| 1 | MIA | 99.7 % | 0.92× | 0.534 | 1.00 |
+| 2 | MIA | 78.7 % | 1.62× | 0.725 | 1.53 |
+| 3 | EWR | 99.4 % | 0.97× | 0.574 | 0.95 |
+| 4 | MIA | 79.1 % | 1.63× | 0.728 | 1.33 |
+| 5 | EWR | 99.7 % | 0.70× | 0.426 | 1.00 |
+| 6 | MIA | 98.8 % | 1.11× | 0.657 | 1.08 |
+| 7 | EWR | 99.9 % | 0.85× | 0.511 | 1.00 |
+
+- **Five shards ran below N = 1's CPU per operation** (0.70–0.97×) and served 99.4–100 %; shard 6 ran at 1.11× and
+  served 98.8 %. The median over all eight is 0.94× at u = 2.10 and 1.05× at u = 0.7. N > 1's own overhead does not
+  show on the five; shard 6 paid 11 % more, against 62–63 % on shards 2 and 4.
+- **Two shards, 2 and 4, cost 1.62–1.63×** and stopped at N = 1's CPU ceiling (0.725 and 0.728 CPU-s/s against
+  `draw3`'s 0.712), serving 79 %. This time the calibration did see them: `cal-ramp` rates shard 2 at 1.53× the
+  median (over D-107's 1.4×: the analysis' `n.8.calibration.cal-ramp.slowShards` is `[2]`, and so is
+  `verdict.slowShards`) and shard 4 at 1.33×.
+- Draw 1 had five such shards out of eight, draw 2 two. In both, the shards that kept N = 1's cost per operation
+  served ≥ 98.8 %, except draw 1's shard 6, which stopped at 0.437 CPU-s/s (a host that gave the object less CPU, a
+  different symptom).
+
+**Timing pairs: valid (3 chunks, ends at 1,056 and 2,096; all 6,000 samples 401), and this time distinguishable at
+both vantages.** Agent (colo MIA): `here − unknown` +18 ms (medians 292 against 274, p = 2.1 · 10⁻⁸),
+`elsewhere − unknown` +12 ms (p = 0.00043), `elsewhere − here` −6 ms (p = 0.012). Orchestrator: `here − unknown`
++7.0 ms (p = 4.4 · 10⁻⁶), `elsewhere − unknown` +5.9 ms (p = 0.00024). Draw 1, on the same code, read +2 ms
+(p = 0.47) at the agent. Each class's sign-ins go to the shard its email hashes to, and the three classes cover
+different mixes of shards and so of colos: in draw 2, with the agent in MIA, `here`'s 40 users had 20 on EWR shards
+and 15 on MIA ones, `unknown`'s 16 and 19. A class whose users sit farther from the agent is slower whatever the
+code does, so these readings do not separate an existence oracle from that placement. The samples do not record
+which user or shard each one went to, so this evidence cannot settle it: c4a-11's reading is **open** (reported,
+not part of the verdict, per "The scaling statement").
+
+**What D-111 now says.** Draws 1 and 2 both do not scale, so at most one of the three can: **R8's result under D-111
+is "does not scale"**, whatever draw 3 would read. Draw 3 has not been run.
+
+### D-112 and D-113 (owner, 2026-12-15)
+
+- **D-112: R8 ends "does not scale".** Under D-104's rule with D-110's T1 and D-111's majority of draws, draws 1
+  (5.74×, 89.4 % served) and 2 (6.06× T1, 94.4 % served) both miss the bar, so R8's result is "does not scale" and
+  draw 3 is not run. #250 closes with this exit criterion recorded as unmet. What the draws show is carried to a
+  milestone-2 issue: the Auth DO's sensitivity to the host (on the shards whose host kept N = 1's cost per operation,
+  N = 8 served ≥ 98.8 %, with one exception; the hosts whose CPU per operation at the verdict step was 1.28–1.63×
+  N = 1's, by the analysis' `matchedRate`, capped their shard at N = 1's ceiling).
+- **D-113: c4a-11's open reading is settled before v0.11.0 ships.** The timing harness records each sample's user,
+  directory shard and home shard, and draws each class's users so that every shard holds the same number of each;
+  one timing-focused remote run then compares the classes within each shard. If existing and unknown users are
+  distinguishable within a shard, that is a security finding, fixed before the release.
+
