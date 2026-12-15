@@ -77,7 +77,18 @@ You can also start the workflow by hand (Actions → release → Run workflow). 
    Trusted publisher → GitHub Actions. Set organization `freecorps`, repository `ember`, workflow `release.yml`.
    npm >= 11.5.1 (bundled with Node 24) then publishes with the job's OIDC token (`id-token: write`), and you can
    delete `NPM_TOKEN`. Restricting the publish to a GitHub environment is optional hardening (add `environment:`
-   to the job and the same name in npm).
+   to the job and the same name in npm). From a terminal, `npm trust list|github|revoke <package>` does the same
+   (npm 11.19 has it; each call asks for 2FA in the browser, which can be skipped for 5 minutes). It needs a terminal:
+   without one, npm stops with `EOTP` instead of waiting.
+
+   **A trusted publisher that looks right but is refused.** In v0.11.0 the 9 packages first published for v0.10.0
+   with `NPM_TOKEN` failed with `ENEEDAUTH` (`need auth ... npm adduser`). Their trusted publisher matched the
+   working packages' exactly, but it had never been used, and re-running the failed job failed the same way. Removing
+   and recreating it fixed them:
+   `npm trust revoke <package> --id <id>`, then
+   `npm trust github <package> --file release.yml --repo freecorps/ember --allow-publish --allow-stage-publish -y`.
+   After a package's first token publish, set up its trusted publisher and let the next release confirm it, or
+   recreate it before that release.
 
 Both options publish with provenance.
 
