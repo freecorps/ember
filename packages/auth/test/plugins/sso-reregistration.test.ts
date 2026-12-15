@@ -7,7 +7,12 @@
  * of the same providerId, with another client at the IdP, would then be the one asserting those accounts' subjects.
  */
 import { env, runInDurableObject } from "cloudflare:test";
+import { sso as ssoPlugin } from "@better-auth/sso";
+import type { BetterAuthOptions } from "better-auth";
+import { genericOAuth } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
+import { doSqliteAdapter, sqlStorageExecutor } from "../../src/adapter.ts";
+import { ssoReservedProviderIds } from "../../src/ddl.ts";
 import { authTablesManifest } from "../../src/codegen.ts";
 import config from "./auth.config.ts";
 import { IDP, idp } from "./fakes.ts";
@@ -123,6 +128,20 @@ describe("sso: a providerId still used by accounts is not re-registered", () => 
     const pid = col("ssoProvider", "providerId");
     await expect(sql(`UPDATE "${sso}" SET "${pid}" = ? WHERE "${pid}" = ?`, providerId, fresh)).rejects.toThrow(/SSO_PROVIDER_ID_IN_USE/);
     expect(await providerRows(fresh)).toBe(1);
+    // Through the adapter (update and updateMany), the refusal is the documented 422, not a raw SQLite error (Mira 4933252189).
+    const refusals = await runInDurableObject(env.AUTH.get(env.AUTH.idFromName("auth")), async (_o, state) => {
+      const a = doSqliteAdapter(sqlStorageExecutor(state.storage.sql))({ secret: "x".repeat(32), plugins: [ssoPlugin()] } as unknown as BetterAuthOptions);
+      const out: unknown[] = [];
+      for (const run of [
+        () => a.update({ model: "ssoProvider", where: [{ field: "providerId", value: fresh }], update: { providerId } }),
+        () => a.updateMany({ model: "ssoProvider", where: [{ field: "providerId", value: fresh }], update: { providerId } }),
+      ]) {
+        out.push(await run().then(() => "written", (e: { statusCode?: number; body?: { code?: string } }) => ({ status: e.statusCode, code: e.body?.code })));
+      }
+      return out;
+    });
+    expect(refusals).toEqual([{ status: 422, code: "SSO_PROVIDER_ID_IN_USE" }, { status: 422, code: "SSO_PROVIDER_ID_IN_USE" }]);
+    expect(await providerRows(fresh)).toBe(1);
   });
 
   it("/sso/delete-provider deletes the provider's accounts: a re-registration gets a new user, not the old one", async () => {
@@ -147,5 +166,33 @@ describe("sso: a providerId still used by accounts is not re-registered", () => 
     expect((await accountsOf(providerId)).length).toBe(1);
     const attacker = await signedUp("rereg-attacker", "Attacker");
     expect((await register(attacker.c, providerId)).reg.status).toBe(422);
+  });
+});
+
+describe("sso: another sign-in method's providerId is never an SSO provider's", () => {
+  it("a social provider's id is refused before any account carries it, even one the app has not configured; others register", async () => {
+    const owner = await signedUp("rereg-reserved", "Owner");
+    // sso's own /sso/register refuses `credential` and the providers the app configured (its reserved list);
+    // the trigger refuses those too, and also a social provider Better Auth ships that the app has not configured (yet).
+    const upstream = (await register(owner.c, "credential")).reg;
+    expect(upstream.status, upstream.text).toBe(422);
+    expect(await providerRows("credential")).toBe(0);
+    // auth.config.ts configures no socialProviders, and genericOAuth's ids are none of these.
+    for (const providerId of ["apple", "gitlab", "linkedin"]) {
+      const { reg } = await register(owner.c, providerId);
+      expect(reg.status, `${providerId}: ${reg.text}`).toBe(422);
+      expect(reg.json).toMatchObject({ code: "SSO_PROVIDER_ID_IN_USE" });
+      expect(await providerRows(providerId)).toBe(0);
+    }
+    expect((await register(owner.c, `oidc-${rnd()}`)).reg.status).toBe(200);
+  });
+
+  it("the reserved list: credential, every social provider Better Auth ships, the app's socialProviders and genericOAuth's ids", () => {
+    const ids = ssoReservedProviderIds({
+      socialProviders: { "my-social": { clientId: "c", clientSecret: "s" } },
+      plugins: [genericOAuth({ config: [{ providerId: "corp-oauth", clientId: "c", clientSecret: "s", authorizationUrl: "https://idp.test/a", tokenUrl: "https://idp.test/t" }] })],
+    } as unknown as BetterAuthOptions);
+    for (const id of ["credential", "google", "github", "apple", "microsoft", "my-social", "corp-oauth"]) expect(ids).toContain(id);
+    expect(ids).not.toContain("oidc-anything");
   });
 });

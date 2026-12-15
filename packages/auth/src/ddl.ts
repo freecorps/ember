@@ -8,6 +8,7 @@
 import type { BetterAuthOptions } from "better-auth";
 import type { BetterAuthDBSchema, DBFieldAttribute } from "@better-auth/core/db";
 import { getAuthTablesWithResolvedIndexes } from "@better-auth/core/db/internal";
+import { socialProviderList } from "@better-auth/core/social-providers";
 
 export type ColumnSpec = {
   name: string;
@@ -373,12 +374,15 @@ const SSO_GUARD_TRIGGERS = ["ins", "upd", "del", "moved"] as const;
  * - `del`: an `ssoProvider` row deleted (the user deletion's `ON DELETE CASCADE` on `ssoProvider.userId`, or any other
  *   path) deletes the `account` rows of its providerId, as `/sso/delete-provider` does in its own transaction;
  * - `ins`: a new row whose providerId some `account` row carries is refused (`SSO_PROVIDER_ID_IN_USE`): accounts an
- *   earlier provider row left (a database from before `del`), or another sign-in method's;
+ *   earlier provider row left (a database from before `del`), or another sign-in method's. So is the id of another
+ *   sign-in method (`ssoReservedProviderIds`) even before it has an account: `del` deletes every account of the id, and
+ *   an SSO provider under a social provider's id would also assert that provider's subjects (Gitar 4933197606);
  * - `upd` and `moved`: a providerId changed in place is both (refused when in use, the old one's accounts deleted).
  * Run on every boot (drop + create in one transaction), like `userJournalDDL`. Auth shards (N > 1) drop them: there an
  * account and its provider live on different shards, and #408's per-provider registry covers them.
  */
 export function ssoGuardDDL(options: BetterAuthOptions): string[] {
+  const reserved = ssoReservedProviderIds(options);
   const specs = tableSpecs(options);
   const sso = specs.find((t) => t.key === "ssoProvider");
   const account = specs.find((t) => t.key === "account");
@@ -387,7 +391,9 @@ export function ssoGuardDDL(options: BetterAuthOptions): string[] {
   if (!sso || !account || !pid || !apid) return ssoGuardDropDDL();
   const t = q(sso.name);
   const p = q(pid.name);
-  const inUse = (row: "NEW") => `SELECT RAISE(ABORT, '${SSO_PROVIDER_ID_IN_USE}') WHERE EXISTS (SELECT 1 FROM ${q(account.name)} WHERE ${q(apid.name)} = ${row}.${p});`;
+  const ids = reserved.map((id) => `'${id.replaceAll("'", "''")}'`).join(", ");
+  const inUse = (row: "NEW") =>
+    `SELECT RAISE(ABORT, '${SSO_PROVIDER_ID_IN_USE}') WHERE ${row}.${p} IN (${ids}) OR EXISTS (SELECT 1 FROM ${q(account.name)} WHERE ${q(apid.name)} = ${row}.${p});`;
   const release = `DELETE FROM ${q(account.name)} WHERE ${q(apid.name)} = OLD.${p};`;
   const body: Record<(typeof SSO_GUARD_TRIGGERS)[number], string> = {
     ins: `BEFORE INSERT ON ${t} BEGIN ${inUse("NEW")} END`,
@@ -396,6 +402,20 @@ export function ssoGuardDDL(options: BetterAuthOptions): string[] {
     del: `AFTER DELETE ON ${t} BEGIN ${release} END`,
   };
   return SSO_GUARD_TRIGGERS.flatMap((w) => [`DROP TRIGGER IF EXISTS "${SSO_GUARD}_${w}"`, `CREATE TRIGGER "${SSO_GUARD}_${w}" ${body[w]}`]);
+}
+
+/**
+ * The account providerIds of the other sign-in methods, which an SSO provider may not take: `credential`, every social
+ * provider Better Auth ships (configured or not: one enabled later would share the id), the app's own
+ * `socialProviders` keys and genericOAuth's providers. A plugin that writes accounts under another id the app picks is
+ * not covered; the `ins` rule still refuses that id once it has an account.
+ */
+export function ssoReservedProviderIds(options: BetterAuthOptions): string[] {
+  const generic = (options.plugins ?? []).flatMap((p) => {
+    const config = p.id === "generic-oauth" ? (p.options as { config?: unknown } | undefined)?.config : undefined;
+    return Array.isArray(config) ? config.map((c) => (c as { providerId?: unknown }).providerId).filter((id): id is string => typeof id === "string") : [];
+  });
+  return [...new Set(["credential", ...socialProviderList, ...Object.keys(options.socialProviders ?? {}), ...generic])].sort();
 }
 
 /** No sso plugin, or Auth shards (N > 1): the triggers `ssoGuardDDL` installs are dropped. */
