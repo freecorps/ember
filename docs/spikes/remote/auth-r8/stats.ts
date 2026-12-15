@@ -1,8 +1,11 @@
 // R8's statistics: the c4a-11 pairs' test (the same as docs/spikes/local-bench/auth-shards-timing.ts, so the remote
 // classes are judged as the local ones were), the latency histograms' percentiles (B1's buckets) and medians.
 
-/** Two-sided Mann-Whitney U, normal approximation with the tie correction: { u, z, p }. */
-export function mannWhitney(a: number[], b: number[]): { u: number; z: number; p: number } {
+/**
+ * Two-sided Mann-Whitney U, normal approximation with the tie correction: { u, z, p }, and `sigma` (U's standard
+ * deviation under the null, with the tie correction), which the stratified test below weighs per stratum.
+ */
+export function mannWhitney(a: number[], b: number[]): { u: number; z: number; p: number; sigma: number } {
   const all = [...a.map((v) => ({ v, g: 0 })), ...b.map((v) => ({ v, g: 1 }))].sort((x, y) => x.v - y.v);
   const ranks = new Array<number>(all.length);
   let ties = 0;
@@ -21,7 +24,7 @@ export function mannWhitney(a: number[], b: number[]): { u: number; z: number; p
   const nn = n1 + n2;
   const sigma = Math.sqrt(((n1 * n2) / 12) * (nn + 1 - ties / (nn * (nn - 1))));
   const z = sigma > 0 ? (u - (n1 * n2) / 2) / sigma : 0;
-  return { u, z, p: 2 * (1 - phi(Math.abs(z))) };
+  return { u, z, p: 2 * (1 - phi(Math.abs(z))), sigma };
 }
 
 /** The standard normal CDF (Abramowitz and Stegun 26.2.17). */
@@ -41,6 +44,159 @@ export function pair(a: number[], b: number[], alpha = 0.01) {
   const ma = median(a);
   const mb = median(b);
   return { n: [a.length, b.length], medians: [ma, mb], diffMs: ma !== null && mb !== null ? +(ma - mb).toFixed(3) : null, z: +m.z.toFixed(2), p: +m.p.toPrecision(3), distinguishable: m.p < alpha };
+}
+
+/**
+ * The c4a-11 pair within strata (D-113): van Elteren's stratified Wilcoxon rank-sum test. Per stratum s (a shard), the
+ * same rank test as `pair` (U_s, its null mean n1·n2 / 2 and its tie-corrected σ_s); then
+ *   T = Σ_s (U_s − n1_s·n2_s / 2) / (N_s + 1),   Var T = Σ_s σ_s² / (N_s + 1)²,   z = T / √Var T,
+ * two-sided p from z, "distinguishable" at `alpha` as `pair`. Ranks are only ever compared within a stratum, so a
+ * difference between strata (one shard's colo or host slower than another's) cannot read as a difference between the
+ * classes, whatever mix of strata each class has. `strata` holds each stratum's own `pair` (a diagnostic: one test per
+ * shard, no multiplicity correction); a stratum where either class has no sample is left out (`skipped`).
+ * `diffMs` is the pooled difference: the strata's median differences averaged with van Elteren's weights
+ * n1_s·n2_s / (N_s + 1); `medianOfDiffsMs` the median of the strata's differences.
+ */
+export function stratifiedPair(a: number[], aStrata: Array<number | null>, b: number[], bStrata: Array<number | null>, alpha = 0.01) {
+  if (a.length !== aStrata.length || b.length !== bStrata.length) throw new Error("stratifiedPair: every sample needs its stratum");
+  const group = (xs: number[], ks: Array<number | null>) => {
+    const m = new Map<number, number[]>();
+    xs.forEach((x, j) => {
+      const k = ks[j];
+      if (k === null || k === undefined) return;
+      if (!m.has(k)) m.set(k, []);
+      m.get(k)!.push(x);
+    });
+    return m;
+  };
+  const ga = group(a, aStrata);
+  const gb = group(b, bStrata);
+  const keys = [...new Set([...ga.keys(), ...gb.keys()])].sort((x, y) => x - y);
+  const strata: Record<string, ReturnType<typeof pair>> = {};
+  const skipped: number[] = [];
+  let t = 0;
+  let v = 0;
+  let wSum = 0;
+  let wDiff = 0;
+  const diffs: number[] = [];
+  const used = [0, 0];
+  for (const k of keys) {
+    const xa = ga.get(k) ?? [];
+    const xb = gb.get(k) ?? [];
+    if (!xa.length || !xb.length) {
+      skipped.push(k);
+      continue;
+    }
+    const m = mannWhitney(xa, xb);
+    const nn = xa.length + xb.length;
+    t += (m.u - (xa.length * xb.length) / 2) / (nn + 1);
+    v += (m.sigma * m.sigma) / ((nn + 1) * (nn + 1));
+    const s = pair(xa, xb, alpha);
+    strata[k] = s;
+    used[0] += xa.length;
+    used[1] += xb.length;
+    if (s.diffMs !== null) {
+      const w = (xa.length * xb.length) / (nn + 1);
+      wSum += w;
+      wDiff += w * s.diffMs;
+      diffs.push(s.diffMs);
+    }
+  }
+  const z = v > 0 ? t / Math.sqrt(v) : 0;
+  const p = 2 * (1 - phi(Math.abs(z)));
+  const md = middle(diffs);
+  return {
+    test: "van Elteren (rank sum within each stratum, weights 1/(N_s + 1))",
+    strataUsed: Object.keys(strata).length,
+    skipped,
+    n: used,
+    diffMs: wSum > 0 ? +(wDiff / wSum).toFixed(3) : null,
+    medianOfDiffsMs: md === null ? null : +md.toFixed(3),
+    z: +z.toFixed(2),
+    p: +p.toPrecision(3),
+    distinguishable: p < alpha,
+    strata,
+  };
+}
+
+/** Per class, arrays parallel to its `samples`: the attribution the stratified tables read (D-113). */
+export type ClassAttribution = { i: number[]; pos: number[]; dir: number[]; home: Array<number | null>; pad?: Array<number | null>; rl?: Array<number | null> };
+
+/**
+ * One vantage's stratified tables (D-113): every pair `pair` judges, by directory shard (`byDir`, the test that decides)
+ * and, for the pairs with `elsewhere`, by home shard (`byHome`: `here` and `elsewhere` by their home, `unknown`, which
+ * has none, by the shard that answers it, its directory shard). Null when a class lacks its attribution (evidence from
+ * before D-113).
+ */
+export function stratifiedTables(samples: Record<string, number[]>, attribution: Record<string, ClassAttribution> | undefined, alpha = 0.01) {
+  if (!attribution) return null;
+  const has = (c: string) => Array.isArray(samples[c]) && !!attribution[c] && attribution[c]!.dir.length === samples[c]!.length;
+  const by = (c: string, key: "dir" | "home") => (key === "home" && c === "unknown" ? attribution[c]!.dir : attribution[c]![key]);
+  const one = (x: string, y: string, homes: boolean) => {
+    if (!has(x) || !has(y)) return null;
+    return { byDir: stratifiedPair(samples[x]!, by(x, "dir"), samples[y]!, by(y, "dir"), alpha), ...(homes ? { byHome: stratifiedPair(samples[x]!, by(x, "home"), samples[y]!, by(y, "home"), alpha) } : {}) };
+  };
+  const out: Record<string, unknown> = {};
+  if (samples.elsewhere) {
+    out.elsewhereVsUnknown = one("elsewhere", "unknown", true);
+    out.elsewhereVsHere = one("elsewhere", "here", true);
+  }
+  out.hereVsUnknown = one("here", "unknown", false);
+  return out;
+}
+
+/** A seeded PRNG (mulberry32) for the self-test's synthetic samples. */
+function mulberry(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * The stratified test on synthetic samples (D-113), fixed seeds, run by the dry run (`timingStatsSelfTest` in its
+ * evidence) and by `stats.test.ts`. Eight shards whose latency differs by shard alone (0 to 21 ms, a colo or host
+ * effect), Gaussian noise (σ 5 ms) rounded to whole ms (the agent's clock, so ties too):
+ * - `placement`: the classes identical within each shard, but `a` has 4× `b`'s samples on the slow half of the shards
+ *   and `b` 4× on the fast half: the unstratified test must read it distinguishable, the stratified one not;
+ * - `shift`: 125 samples per shard each, `a` 2 ms slower within every shard: the stratified test must read it;
+ * - `null`: 125 per shard each, no shift: neither may read it.
+ */
+export function stratifiedSelfTest() {
+  const offset = (k: number) => 3 * k;
+  const gen = (seed: number, counts: number[], shift: number) => {
+    const rnd = mulberry(seed);
+    const gauss = () => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.PI * rnd());
+    const v: number[] = [];
+    const k: number[] = [];
+    counts.forEach((c, shard) => {
+      for (let j = 0; j < c; j++) {
+        v.push(Math.round(200 + offset(shard) + shift + 5 * gauss()));
+        k.push(shard);
+      }
+    });
+    return { v, k };
+  };
+  const uneven = [50, 50, 50, 50, 200, 200, 200, 200];
+  const flat = Array.from({ length: 8 }, () => 125);
+  const cases = {
+    placement: { a: gen(11, uneven, 0), b: gen(12, [...uneven].reverse(), 0), want: { unstratified: true, stratified: false } },
+    shift: { a: gen(21, flat, 2), b: gen(22, flat, 0), want: { stratified: true } },
+    null: { a: gen(31, flat, 0), b: gen(32, flat, 0), want: { unstratified: false, stratified: false } },
+  };
+  const checks: Record<string, { unstratified: { diffMs: number | null; z: number; p: number; distinguishable: boolean }; stratified: { diffMs: number | null; z: number; p: number; distinguishable: boolean }; want: Record<string, boolean>; ok: boolean }> = {};
+  for (const [name, c] of Object.entries(cases)) {
+    const u = pair(c.a.v, c.b.v);
+    const s = stratifiedPair(c.a.v, c.a.k, c.b.v, c.b.k);
+    const want = c.want as { unstratified?: boolean; stratified?: boolean };
+    const ok = (want.unstratified === undefined || u.distinguishable === want.unstratified) && (want.stratified === undefined || s.distinguishable === want.stratified);
+    checks[name] = { unstratified: { diffMs: u.diffMs, z: u.z, p: u.p, distinguishable: u.distinguishable }, stratified: { diffMs: s.diffMs, z: s.z, p: s.p, distinguishable: s.distinguishable }, want, ok };
+  }
+  return { ok: Object.values(checks).every((c) => c.ok), checks };
 }
 
 export type Hist = Record<string, number>;
