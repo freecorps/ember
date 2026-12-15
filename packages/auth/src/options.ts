@@ -183,10 +183,13 @@ function profileSyncPlugin(onUserChange: UserChangeHook): BetterAuthPlugin {
   } as BetterAuthPlugin;
 }
 
+/** The id of the plugin `rateLimitProbe` installs (#288). */
+export const RATE_LIMIT_PROBE_PLUGIN = "ember-rate-limit-probe";
+
 /** First plugin when `rateLimitProbe` is given (#288): stops `auth.handler` right after `onRequestRateLimit`. */
 function rateLimitProbePlugin(probe: () => Response | undefined): BetterAuthPlugin {
   return {
-    id: "ember-rate-limit-probe",
+    id: RATE_LIMIT_PROBE_PLUGIN,
     onRequest: async () => {
       const response = probe();
       return response ? { response } : undefined;

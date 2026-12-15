@@ -210,10 +210,15 @@ describe("earlyRateLimitCheck parity against Better Auth", () => {
       ),
     );
     const secCtx = (await secAuth.$context) as unknown as EarlyRateLimitContext;
+    // `secondaryStorage.increment` counts, never the database consume (Mira 4933813038: that it is not called is the point).
+    const unused = async (): Promise<never> => {
+      throw new Error("the database consume must not run under secondary-storage");
+    };
     for (let i = 0; i < 3; i++) {
-      expect(await earlyRateLimitCheck(jsonPost("/sign-in/email", {}, { "cf-connecting-ip": ip }), secCtx, w.consume)).toBeNull();
+      expect(await earlyRateLimitCheck(jsonPost("/sign-in/email", {}, { "cf-connecting-ip": ip }), secCtx, unused)).toBeNull();
     }
-    expect(await earlyRateLimitCheck(jsonPost("/sign-in/email", {}, { "cf-connecting-ip": ip }), secCtx, w.consume)).toMatchObject({ status: 429 });
+    expect(await earlyRateLimitCheck(jsonPost("/sign-in/email", {}, { "cf-connecting-ip": ip }), secCtx, unused)).toMatchObject({ status: 429 });
+    expect(count).toBe(4);
   });
 
   it("DEFAULT_SPECIAL_RULES covers Better Auth's password/email special paths", () => {

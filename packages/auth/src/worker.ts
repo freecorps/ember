@@ -22,7 +22,7 @@ import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, t
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
-import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
 import { baseSecretOf, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
@@ -2253,6 +2253,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return serialize(busyAnswer(e));
       }
       if (checked !== "memory") return checked;
+      // The probe plugin is what stops the handler right after the limiter: without it the run below would serve the
+      // whole request. `resolveAuthOptions` installs it first whenever the DO passes `rateLimitProbe` (always); an
+      // options object without it is a bug, refused rather than served twice (Mira 4933812998).
+      if (this.options.plugins?.[0]?.id !== RATE_LIMIT_PROBE_PLUGIN) throw new Error("Auth: the rate-limit probe plugin is not Better Auth's first plugin (#288)");
       const sentinel = new Response(null, { status: 204 });
       const res = await rateLimitProbeStore.run(sentinel, () => this.#authHandler(req));
       if (res === sentinel) return null;
