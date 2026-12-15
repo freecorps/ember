@@ -53,6 +53,13 @@ function bundleSamlify(): string {
   return outfile;
 }
 
+// `EMBER_FEED_COUNT_ROWS=12960000`: the feed's live count at its full limit (refresh-live-count.test.ts).
+// `EMBER_LIVE_TURNSTILE=1`: test/turnstile.test.ts against Cloudflare's live siteverify instead of its local fake (#265).
+const authTestBindings = {
+  EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "",
+  EMBER_LIVE_TURNSTILE: process.env.EMBER_LIVE_TURNSTILE ?? "",
+};
+
 // Files that exercise multi-shard Auth DOs (AUTH_SHARDS / AUTH_RERUN) or evict the default "auth" DO and therefore
 // require fresh DO/storage isolation.
 const ISOLATED_AUTH = [
@@ -94,8 +101,7 @@ export default defineConfig({
     projects: [
       {
         extends: true,
-        // `EMBER_FEED_COUNT_ROWS=12960000`: the feed's live count at its full limit (refresh-live-count.test.ts).
-        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "" } } })],
+        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: authTestBindings } })],
         // samlify for the sso plugin of `AUTH_RERUN` (#217 c3b's SAML sign-in across shards, test/rerun.test.ts).
         resolve: { alias: { samlify } },
         test: {
@@ -107,7 +113,7 @@ export default defineConfig({
       },
       {
         extends: true,
-        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { EMBER_FEED_COUNT_ROWS: process.env.EMBER_FEED_COUNT_ROWS ?? "" } } })],
+        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: authTestBindings } })],
         resolve: { alias: { samlify } },
         test: {
           name: "auth-isolated",
