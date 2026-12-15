@@ -7,9 +7,11 @@
   "durable_objects": {
     "bindings": [
       { "name": "SHARD", "class_name": "Shard" },
-      { "name": "SYSTEM", "class_name": "System" }
+      { "name": "SYSTEM", "class_name": "System" },
+      // The `org` shards, as the fan-out reaches them: one storage-less instance (budget-worker.ts `OrgShards`).
+      { "name": "ORG_SHARDS", "class_name": "OrgShards" }
     ]
   },
   "r2_buckets": [{ "binding": "EMBER_FILES", "bucket_name": "ember-audit-budget-it" }],
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "OrgShards"] }]
 }
