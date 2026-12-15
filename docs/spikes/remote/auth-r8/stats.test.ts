@@ -127,6 +127,12 @@ describe("the size of a pair's difference (#444's review)", () => {
     expect(ci0.highMs).toBeGreaterThan(0);
   });
 
+  test("no stratum with both classes: no shift and no interval, and no detectable shift", () => {
+    const ci = shiftInterval([1, 2, 3], [0, 0, 0], [4, 5, 6], [1, 1, 1], { reps: 10 });
+    expect([ci.shiftMs, ci.lowMs, ci.highMs, ci.strata]).toEqual([null, null, null, 0]);
+    expect(detectableShift([1, 2, 3], [0, 0, 0], [4, 5, 6], [1, 1, 1], { reps: 5, maxMs: 1 }).mdeMs).toBeNull();
+  });
+
   test("the detectable shift: no power at 0, 80 % at a shift a 5 ms noise and 125 samples per shard resolve", () => {
     const a = synth(41, FLAT, 0);
     const b = synth(42, FLAT, 0);

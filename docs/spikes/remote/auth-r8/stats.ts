@@ -184,9 +184,10 @@ export function shiftInterval(a: number[], aStrata: Array<number | null>, b: num
     if (v !== null) boot.push(v);
   }
   boot.sort((x, y) => x - y);
-  const q = (f: number) => boot[Math.min(boot.length - 1, Math.max(0, Math.floor(f * boot.length)))]!;
+  // No stratum holds both classes: no shift and no interval (null, as `stratifiedPair`'s diffMs).
+  const q = (f: number) => (boot.length ? +boot[Math.min(boot.length - 1, Math.max(0, Math.floor(f * boot.length)))]!.toFixed(3) : null);
   const shift = pooledShift(st);
-  return { shiftMs: shift === null ? null : +shift.toFixed(3), lowMs: +q((1 - level) / 2).toFixed(3), highMs: +q(1 - (1 - level) / 2).toFixed(3), level, reps, strata: st.length };
+  return { shiftMs: shift === null ? null : +shift.toFixed(3), lowMs: q((1 - level) / 2), highMs: q(1 - (1 - level) / 2), level, reps, strata: st.length };
 }
 
 /**
