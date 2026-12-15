@@ -517,6 +517,38 @@ describe("the limiter on Auth shards (D-c9, D-c14)", () => {
     expect(await busy()).toEqual({ ...before, [(own + 1) % N]: before[(own + 1) % N]! + 1 });
   });
 
+  it("a sign-in through a home redirect counts once, on place(rl:key) mod N, and the 4th is refused before the redirect (#288, Mira 4933900292)", async () => {
+    // A user homed on shard 3 whose email's directory shard is 1: every sign-in asks shard 1, which names the home.
+    let email = "";
+    for (;;) {
+      email = `${rnd()}@rl.test`;
+      if ((await dirOf("email", email, RL_KEY)) === 1) break;
+    }
+    const res = await raw(3, "AUTH_SHARDS_RL").handle(
+      new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": "3" }, body: JSON.stringify({ email, password: PASSWORD, name: "R" }) }),
+    );
+    expect(res.status).toBe(200);
+    await eventually(async () => expect(await rlSql(1, `SELECT "home", "state" FROM "_ember_auth_dir" WHERE "kind" = 'email' AND "key" = ?`, email)).toEqual([{ home: 3, state: 2 }]));
+
+    const ip = "198.51.100.83";
+    const statuses: number[] = [];
+    const routes: string[][] = [];
+    for (let i = 0; i < 4; i++) {
+      SHARDS_RPCS.length = 0;
+      statuses.push((await signIn(ip, email)).status);
+      routes.push(SHARDS_RPCS.filter(([, m]) => m === "credentialHash" || m === "handle").map(([k, m]) => `${m}@${k}`));
+    }
+    // One budget, counted once per request: the directory shard's early check takes the slot (the bucket lives on
+    // place(rl:key) mod N, whichever shard asks), and the home shard does not count the re-send again. A second count
+    // there would refuse the 2nd sign-in already ([200, 429, …]).
+    expect(statuses).toEqual([200, 200, 200, 429]);
+    expect(routes.slice(0, 3)).toEqual([0, 1, 2].map(() => ["credentialHash@1", "credentialHash@3", "handle@3"]));
+    // The 4th is refused on the directory shard, before the redirect: the home shard never sees it.
+    expect(routes[3]).toEqual(["credentialHash@1"]);
+    const key = `${ip}|/sign-in/email`;
+    expect(await rlSql<{ count: number }>(await dirOf("rl", key, RL_KEY), `SELECT "count" FROM "rateLimit" WHERE "key" = ?`, key)).toEqual([{ count: 3 }]);
+  });
+
   it("refused sign-in and sign-up at N = 4 (#288): 0 scrypt, 0 handle, 0 pad, counted once on place(rl:key) mod N", async () => {
     const signInIp = "198.51.100.81";
     const emails = await spread();
