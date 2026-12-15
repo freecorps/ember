@@ -20,7 +20,9 @@ export { Shard, System } from "@freecorps/ember-runtime";
  * arithmetic is unchanged.
  */
 export class OrgShards extends DurableObject {
-  async enqueueJob(_shard: string, job: JobInput): Promise<{ id: string | null }> {
+  async enqueueJob(shard: string, job: JobInput): Promise<{ id: string | null }> {
+    // Recorded, so the test still sees which `org` shards the fan-out scheduled (this object runs in the test's isolate).
+    probes.orgJobs.push(shard);
     return { id: job.jobId ?? null };
   }
 }
@@ -35,7 +37,7 @@ export function withOrgShards(env: Cloudflare.Env): Cloudflare.Env {
   const SHARD = new Proxy(real, {
     get(target, prop) {
       if (prop === "idFromName") return (name: string) => (name.startsWith("org:") ? orgs : target.idFromName(name));
-      if (prop === "get") return (id: DurableObjectId, o?: DurableObjectNamespaceGetDurableObjectOptions) => (id === orgs ? env.ORG_SHARDS.get(orgs) : target.get(id, o));
+      if (prop === "get") return (id: DurableObjectId, o?: DurableObjectNamespaceGetDurableObjectOptions) => (orgs.equals(id) ? env.ORG_SHARDS.get(orgs) : target.get(id, o));
       const v = Reflect.get(target, prop) as unknown;
       // A native binding's methods want the binding itself as `this`.
       return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
@@ -45,7 +47,7 @@ export function withOrgShards(env: Cloudflare.Env): Cloudflare.Env {
 }
 
 /** The action jobs the shards dispatched, in order. */
-export const probes = { actions: [] as ActionJobMessage[] };
+export const probes = { actions: [] as ActionJobMessage[], orgJobs: [] as string[] };
 
 const schema = defineSchema({ tables: { notes: defineTable({ text: v.string() }) } });
 
