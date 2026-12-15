@@ -350,7 +350,7 @@ describe("zero-access inbound ids in one millisecond (#292)", () => {
         a[0] = draws.shift()!;
         return a;
       }
-      return original(a as Uint8Array);
+      return original(a as Uint8Array<ArrayBuffer>);
     }) as typeof crypto.getRandomValues);
     try {
       expect(await deliver(h, store)).toBeNull();
