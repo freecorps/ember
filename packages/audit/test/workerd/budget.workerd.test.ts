@@ -128,8 +128,8 @@ describe("the audit fan-out against an exhausted budget (R18's behavior, under t
       [15, 56, 56, 57, false, null],
     ]);
     expect((await row())!).toMatchObject({ running: false, trying: false });
-    // Every `org` shard had its archive scheduled at least once, and nothing else was (pages that ran out schedule
-    // some again: the archive's job id makes that idempotent on a real Shard).
+    // Every `org` shard had its archive scheduled at least once, and nothing else was. Pages that ran out had already
+    // scheduled some shards, and the retry schedules them again: the set, not the count, is what the run guarantees.
     expect([...new Set(probes.orgJobs)].sort()).toEqual(ORGS);
   });
 });
