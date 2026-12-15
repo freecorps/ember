@@ -78,7 +78,8 @@ export interface RefreshPathOptions {
   instance?: string;
   /**
    * Auth shards (#217 c4b, docs/design/auth-sharding.md §7.2): accept a shard k > 0's scaled spill filter of
-   * 2¹⁹·P bits (P = 4 or 8) read at its own width. Every path keeps its pages in the compact index (`compact.ts`, #384).
+   * 2¹⁹·P bits (P = 4 or 8) read at its own width, and the per-shard refused colo cap. Despite its name (from c4b, when
+   * it also chose the page index) it no longer touches pages: every path keeps them in the compact index (`compact.ts`, #384).
    */
   compact?: boolean;
   /**
@@ -129,8 +130,8 @@ const STUCK_MS = 10_000;
 const POLL_MS = 10;
 
 type Snapshot = Omit<AuthFeedPage, "n" | "closed" | "rows" | "mac">;
-/** A page copy: its wire rows sorted by key in the compact index (`compact`, whose `rows` they are); `compact` is optional only for `rowsHit` tests. */
-type Copy = { n: number; closed: boolean; at: number; rows: Uint8Array; compact?: CompactRows };
+/** A page copy: its wire rows sorted by key in the compact index (`compact`, whose `rows` they are), at every N (#384). */
+type Copy = { n: number; closed: boolean; at: number; rows: Uint8Array; compact: CompactRows };
 type Coverage = "missing" | "clean" | "exact" | "spill";
 type FeedKeys = { kid: string; kg: CryptoKey; kc: CryptoKey; kf: CryptoKey; kb: CryptoKey };
 type Key = { imp: ImportedSigningKey; ep: string; seq: number; at: number; p0: number; fetchedAt: number; hk: Uint8Array; hkx: Uint8Array };
@@ -191,8 +192,11 @@ const sameBytes = (a: Uint8Array, b: Uint8Array, off: number) => {
   return true;
 };
 
-/** Whether `rows` (one page `n`) hold a row in `(from, head]` for one of `hashes`. */
-export function rowsHit(c: Copy, from: number, head: number, hashes: Uint8Array[]): boolean {
+/**
+ * Whether `rows` (one page `n`, in `seq` order) hold a row in `(from, head]` for one of `hashes`: (b)'s linear scan, no
+ * longer on any path since #384; the reference `refresh-compact.test.ts` checks `compactHit` against.
+ */
+export function rowsHit(c: { n: number; rows: Uint8Array }, from: number, head: number, hashes: Uint8Array[]): boolean {
   for (let o = 0; o + ROW_BYTES <= c.rows.length; o += ROW_BYTES) {
     const seq = c.n * PAGE_SIZE + ((c.rows[o]! << 8) | c.rows[o + 1]!);
     if (seq <= from || seq > head) continue;
@@ -1042,7 +1046,7 @@ export class RefreshPath {
     for (let n = pageOf(Math.max(from, P.floor)); n <= top; n++) {
       const c = this.pages.get(n);
       if (!c || (n < top && !c.closed)) return "missing";
-      if (!hit && (c.compact ? compactHit(c.compact, c.n, from, P.head, hashes) : rowsHit(c, from, P.head, hashes))) hit = "exact";
+      if (!hit && compactHit(c.compact, c.n, from, P.head, hashes)) hit = "exact";
     }
     if (from < P.floor) {
       const f = this.filter;
