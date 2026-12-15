@@ -32,7 +32,7 @@ const VERDICT: Record<string, string | null> = { [PASS]: null, [FAIL]: "invalid-
 /** The live endpoint's answer to one siteverify body (the table above). */
 export function siteverifyAnswer(body: { secret?: unknown; response?: unknown }): Response {
   const secret = typeof body.secret === "string" ? body.secret : "";
-  if (!(secret in VERDICT)) return Response.json({ "error-codes": ["invalid-input-secret"], success: false, messages: [] }, { status: 400 });
+  if (!Object.hasOwn(VERDICT, secret)) return Response.json({ "error-codes": ["invalid-input-secret"], success: false, messages: [] }, { status: 400 });
   if (typeof body.response !== "string" || body.response === "") return Response.json({ "error-codes": ["missing-input-response"], success: false, messages: [] });
   const code = VERDICT[secret];
   const metadata = { result_with_testing_key: true };
