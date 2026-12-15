@@ -14,25 +14,36 @@ const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replica
 // `runtime` (an environment created before slice 8) and a new environment in `replicas` (born bucketed, #218 slice 8,
 // and in the pull layout, #220 slice 3), each with its own exact expectations.
 const GUARD_BOTH = "test/singleton-guard.test.ts";
-// Recorded CI durations (seconds, including cold-import cost) for balanced `--shard=i/n` packing.
+// Recorded CI durations (seconds, including cold-import cost) for balanced `--shard=i/n` packing: the mean per file
+// over two green runs on main (49573189445, 49579524772), every file at 2 s or more; any other file counts as 1.5 s (each
+// took under 2 s). Packed with these, the four shards come to 189, 119, 105 and 102 s of tests, the first being
+// directory-acceptance alone.
+// Re-record when a file grows past that: an unlisted 190 s file packed as 4 s put shard 1 past its 10-minute job
+// timeout on a slow runner (#447).
 const RUNTIME_WEIGHTS: Record<string, number> = {
-  "test/queue-partitions.test.ts": 38,
-  "test/singleton-guard.test.ts": 28,
-  "test/rows-written.test.ts": 26,
-  "test/replicated-pull-shard.test.ts": 22,
-  "test/catalog-gate-buckets.test.ts": 22,
-  "test/singleton-guard-pull.test.ts": 11,
-  "test/replicated-publish-inert.test.ts": 9,
-  "test/replicated-migrate.test.ts": 9,
-  "test/scheduler.test.ts": 8,
-  "test/dedup-ring.test.ts": 7,
-  "test/directory-reader.test.ts": 7,
-  "test/ephemeral.test.ts": 7,
-  "test/directory-migrate.test.ts": 7,
-  "test/lease-batch.test.ts": 6,
-  "test/perf-counters.test.ts": 5,
-  "test/shared-cache.test.ts": 4,
+  "test/directory-acceptance.test.ts": 189,
+  "test/directory-acceptance-list.test.ts": 108,
+  "test/queue-partitions.test.ts": 34,
+  "test/singleton-guard.test.ts": 23,
+  "test/rows-written.test.ts": 18,
+  "test/replicated-pull-shard.test.ts": 16,
+  "test/catalog-gate-buckets.test.ts": 8,
+  "test/directory-reader.test.ts": 6,
+  "test/scheduler.test.ts": 6,
+  "test/directory-root-loss.test.ts": 5,
+  "test/lease-batch.test.ts": 5,
+  "test/singleton-guard-pull.test.ts": 5,
+  "test/directory-reports.test.ts": 4,
   "test/files.test.ts": 4,
+  "test/perf-counters.test.ts": 4,
+  "test/replicated-migrate.test.ts": 4,
+  "test/shared-cache.test.ts": 4,
+  "test/directory-migrate.test.ts": 3,
+  "test/restore.test.ts": 3,
+  "test/auth-inbox.test.ts": 2,
+  "test/auth.test.ts": 2,
+  "test/dedup-ring.test.ts": 2,
+  "test/replicated-publish.test.ts": 2,
 };
 
 export default defineConfig({
@@ -51,7 +62,7 @@ export default defineConfig({
     testTimeout: 20_000,
     hookTimeout: 20_000,
     fileParallelism: false,
-    sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 4) },
+    sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 1.5) },
     projects: [
       { extends: true, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON] } },
       { extends: true, define: { __EMBER_DIR_TEST__: "true" }, test: { name: "catalog", include: CATALOG_FLAG_ON } },
