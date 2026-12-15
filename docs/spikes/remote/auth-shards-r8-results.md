@@ -578,9 +578,11 @@ namespaces). Cost: 684,951 rows written, ≈ $0.79. **No ramp, no verdict.**
   reported as `restarted` and never replayed. The result records `chunks` and `chunkEnds`, and the evidence's
   `timing.agentChunks` and `timing.agentChunkEnds`. The orchestrator waits up to an hour for the agent (was ≈ 33
   minutes). The dry run uses 1 s chunks so it crosses several: `dry --n 8` ran 4 chunks (ends at 30, 60, 91 of 120
-  samples, all 401).
+  samples, all 401), kept as `evidence/auth-r8-dry-n8-chunks.json` and `-chunks-log.txt` (the dry run's usual files
+  stay those `auth-shards-r8-dry.md` cites).
 
 The run is re-attempted with the fix as `--label d110-attempt2`, the same D-110 run (the same T1 and the same step).
 
-Evidence: `evidence/auth-r8-n8-d110.json`, `-d110-log.txt`.
+Evidence: `evidence/auth-r8-n8-d110.json`, `-d110-log.txt`; the fix's dry run `evidence/auth-r8-dry-n8-chunks.json`,
+`-chunks-log.txt`.
 

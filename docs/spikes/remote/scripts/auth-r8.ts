@@ -1025,7 +1025,8 @@ class Run {
       await sleep(LOCAL ? 1_000 : 5_000);
       agent = (await this.lg("/collect", { step: label, agents: [`${label}-${this.nonce}`] })).results[0];
     }
-    if (!agent || agent.failedAgent) throw new Error(`timing agent: ${JSON.stringify(agent).slice(0, 300)}`);
+    if (!agent) throw new Error(`timing agent ${label}-${this.nonce}: no result within the wait (720 polls); a chunk that never re-armed, or a slow loop`);
+    if (agent.failedAgent) throw new Error(`timing agent: ${JSON.stringify(agent).slice(0, 300)}`);
     // This process's vantage: the same classes, its own seeded order, addresses from another range.
     const local: Record<string, number[]> = {};
     const statuses: Record<string, number> = {};
