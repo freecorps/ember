@@ -652,7 +652,8 @@ describe("N = 1 compact index (#384)", () => {
     // Live grant mints with identical claims, iat, and exp, and every adopted page holds its compact index in place.
     const r1 = await refresh(path, tokenRequest({ token, grant: g0 }));
     expect(r1.minted).toBe(true);
-    expect(path.pages.size).toBe(3);
+    // The pages the grant's range needs (the fake's floor is 0 here); asserted by page, not by count (Mira 4933551516).
+    for (const n of [0, 1, 2]) expect(path.pages.has(n), `page ${n}`).toBe(true);
     for (const c of path.pages.values()) {
       expect(c.compact).toBeDefined();
       expect(c.compact!.rows).toBe(c.rows);
