@@ -5,9 +5,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openGrant, type GrantPayload } from "../../src/refresh/grant.ts";
-import { PAGE_SIZE } from "../../src/refresh/wire.ts";
-import type { RefreshPath } from "../../src/refresh/worker-path.ts";
-import { A, FakeAuth, gate, makePath, refresh, S, SETTLED, T0, TOKEN, tokenRequest, turnsUntil, waitUntil, type Clock, type PathOver } from "./refresh-fake-do.ts";
+import { FILTER_BYTES, PAGE_SIZE, ROW_BYTES } from "../../src/refresh/wire.ts";
+import { sharedRefreshPath, type RefreshPath } from "../../src/refresh/worker-path.ts";
+import { A, FakeAuth, gate, makePath, pathOptions, refresh, S, SETTLED, T0, TOKEN, tokenRequest, turnsUntil, waitUntil, type Clock, type PathOver } from "./refresh-fake-do.ts";
 
 let clock: Clock;
 let fake: FakeAuth;
@@ -626,5 +626,76 @@ describe("transport and counters", () => {
     expect(path.stats.refreshFallbacks).toMatchObject({ "client-fresh": 1, "no-grant": 1 });
     expect(Object.values(path.stats.refreshFallbacks).reduce((a, b) => a + b, 0)).toBe(2);
     expect(path.stats.feedReads).toEqual({ do: 0, colo: 0 });
+  });
+});
+
+describe("N = 1 compact index (#384)", () => {
+  it("N = 1's sharedRefreshPath indexes every page in the compact index and preserves claims, expiry, and revocation on untagged ids", async () => {
+    // Untagged Better Auth-style ids and tokens (no shard tag at N = 1).
+    const token = "untaggedSessionToken0123456789abcd";
+    const otherToken = "otherUntaggedToken0123456789abcdef";
+    const sid = "session_untagged_1";
+    const sub = "user_untagged_1";
+    const otherSid = "session_untagged_2";
+    const otherSub = "user_untagged_2";
+    const claims = { email: "n1@example.com", role: "member" };
+
+    // Build an N = 1 path exactly as worker.ts / lazy.ts do (no `compact: true` option).
+    const path = sharedRefreshPath({ binding: "AUTH_COMPACT_N1", instance: "auth" }, pathOptions(fake, clock, { cache: () => null }));
+
+    // Grant issued on page 0; advance across two full closed pages into an open page 2.
+    const g0 = await fake.grant(token, { sid, sub, p: claims });
+    const gOther = await fake.grant(otherToken, { sid: otherSid, sub: otherSub, p: { email: "other@example.com" } });
+    fake.advance(2 * PAGE_SIZE + 50);
+    clock.t += 2_000;
+
+    // Live grant mints with identical claims, iat, and exp, and every adopted page holds its compact index in place.
+    const r1 = await refresh(path, tokenRequest({ token, grant: g0 }));
+    expect(r1.minted).toBe(true);
+    expect(path.pages.size).toBe(3);
+    for (const c of path.pages.values()) {
+      expect(c.compact).toBeDefined();
+      expect(c.compact!.rows).toBe(c.rows);
+      // Rows are sorted by their first 32-bit key prefix.
+      for (let o = ROW_BYTES; o < c.rows.length; o += ROW_BYTES) {
+        const pPrev = new DataView(c.rows.buffer, c.rows.byteOffset + o - ROW_BYTES + 2, 4).getUint32(0);
+        const pCur = new DataView(c.rows.buffer, c.rows.byteOffset + o + 2, 4).getUint32(0);
+        expect(pPrev).toBeLessThanOrEqual(pCur);
+      }
+    }
+    const { payload, protectedHeader } = await fake.verify(r1.jwt);
+    expect(protectedHeader).toEqual({ alg: "EdDSA", kid: "j1" });
+    expect(payload.email).toBe("n1@example.com");
+    expect(payload.role).toBe("member");
+    expect(payload.sub).toBe(sub);
+    expect(payload.iat).toBe(Math.floor((clock.t - S) / 1000));
+    expect(payload.exp).toBe(payload.iat! + 300);
+    expect(await payloadOf(r1.grant!)).toMatchObject({ sid, sub, seq: fake.head, at: clock.t, iat: payload.iat, p: claims });
+
+    // Open-page suffix merge: append session revocation on open page 2, refresh snapshot, check exact invalidation.
+    fake.write(`s:${sid}`);
+    clock.t += A;
+    expect((await refresh(path, tokenRequest({ token, grant: r1.grant! }))).reason).toBe("invalidated");
+    expect(path.pages.get(2)!.compact!.rows).toBe(path.pages.get(2)!.rows);
+    // Unaffected session still mints.
+    expect((await refresh(path, tokenRequest({ token: otherToken, grant: gOther }))).minted).toBe(true);
+
+    // User revocation on a closed page: grant issued before revocation is refused after closing the page.
+    const gBeforeUserRev = await fake.grant(otherToken, { sid: otherSid, sub: otherSub, p: { email: "other@example.com" } });
+    fake.write(`u:${otherSub}`);
+    fake.advance(PAGE_SIZE);
+    clock.t += A;
+    expect((await refresh(path, tokenRequest({ token: otherToken, grant: gBeforeUserRev }))).reason).toBe("invalidated");
+
+    // N = 1 still enforces the full 2²³-bit spill filter width (scaled P = 4 filters are N > 1 only).
+    const cleanToken = "cleanUntaggedToken0123456789abcdef";
+    fake.floor = PAGE_SIZE;
+    fake.spill = { from: 0, keys: ["s:other"] };
+    fake.filterBytes = FILTER_BYTES / 4;
+    const scaled = makePath(fake, clock, { cache: () => null });
+    expect((await refresh(scaled, tokenRequest({ token: cleanToken, grant: await fake.grant(cleanToken, { sid: "clean_s", sub: "clean_u", seq: 10 }) }))).minted).toBe(false);
+    fake.filterBytes = FILTER_BYTES;
+    const full = makePath(fake, clock, { cache: () => null });
+    expect((await refresh(full, tokenRequest({ token: cleanToken, grant: await fake.grant(cleanToken, { sid: "clean_s", sub: "clean_u", seq: 10 }) }))).minted).toBe(true);
   });
 });

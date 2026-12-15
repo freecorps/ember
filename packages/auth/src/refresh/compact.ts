@@ -1,11 +1,12 @@
 /**
- * The compact isolate index of a feed page at N > 1 (docs/design/auth-sharding.md §7.2, #217 c4b, D-84): the page's
+ * The compact isolate index of a feed page (docs/design/auth-sharding.md §7.2, #217 c4b, #384): the page's
  * own wire rows, `(seq − 4096n as u16, Kf(k)[0..12])`, 14 bytes each, reordered by key and searched by bisection. It
  * is built once per page copy from the rows the DO already sends, so nothing changes on the wire or in the DO, and it
  * costs what the rows cost (57,344 bytes for a full page). The open page's newer copies only append rows in `seq`
  * order, so a newer copy sorts only its new rows and merges them in.
  *
- * N = 1 keeps (b)'s linear scan (`rowsHit` in `worker-path.ts`, D-84). No imports beyond the wire constants.
+ * Used at every N (both N = 1 and N > 1); `rowsHit` in `worker-path.ts` remains as the reference scan for property
+ * tests. No imports beyond the wire constants.
  */
 import { PAGE_SIZE, ROW_BYTES } from "./wire.ts";
 

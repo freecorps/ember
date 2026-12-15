@@ -77,8 +77,8 @@ export interface RefreshPathOptions {
   /** The Auth DO the colo keys name (`sharedRefreshPath` passes `<binding>/<instance name>`). */
   instance?: string;
   /**
-   * Auth shards (#217 c4b, docs/design/auth-sharding.md §7.2): pages kept in the compact index (`compact.ts`), and a
-   * spill filter of 2¹⁹·P bits read at its own width. Absent at N = 1, which keeps (b)'s scan (D-84).
+   * Auth shards (#217 c4b, docs/design/auth-sharding.md §7.2): accept a shard k > 0's scaled spill filter of
+   * 2¹⁹·P bits (P = 4 or 8) read at its own width. Every path keeps its pages in the compact index (`compact.ts`, #384).
    */
   compact?: boolean;
   /**
@@ -129,7 +129,7 @@ const STUCK_MS = 10_000;
 const POLL_MS = 10;
 
 type Snapshot = Omit<AuthFeedPage, "n" | "closed" | "rows" | "mac">;
-/** A page copy: its wire rows in `seq` order, or at N > 1 the same rows sorted by key (`compact`, whose `rows` they are). */
+/** A page copy: its wire rows sorted by key in the compact index (`compact`, whose `rows` they are); `compact` is optional only for `rowsHit` tests. */
 type Copy = { n: number; closed: boolean; at: number; rows: Uint8Array; compact?: CompactRows };
 type Coverage = "missing" | "clean" | "exact" | "spill";
 type FeedKeys = { kid: string; kg: CryptoKey; kc: CryptoKey; kf: CryptoKey; kb: CryptoKey };
@@ -1020,9 +1020,9 @@ export class RefreshPath {
     }
     const ex = this.pages.get(p.n);
     if (!ex || (!ex.closed && (p.closed || p.at >= ex.at))) {
-      // At N > 1 the copy is kept sorted (§7.2); a newer copy of the open page merges only its new rows into the older.
-      const compact = this.#o.compact ? compactRows(rows, ex?.compact) : undefined;
-      this.pages.set(p.n, compact ? { n: p.n, closed: p.closed, at: p.at, rows: compact.rows, compact } : { n: p.n, closed: p.closed, at: p.at, rows });
+      // Every copy is kept sorted in the compact index (`compact.ts`, #384); a newer copy of the open page merges only its new rows into the older.
+      const compact = compactRows(rows, ex?.compact);
+      this.pages.set(p.n, { n: p.n, closed: p.closed, at: p.at, rows: compact.rows, compact });
     }
     if (containsHead && (!P || other || p.at > P.at || (p.at === P.at && p.head > P.head))) {
       const { n: _n, closed: _c, rows: _r, mac: _m, ...snap } = p;
