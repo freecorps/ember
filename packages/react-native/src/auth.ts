@@ -56,7 +56,7 @@ export type AuthState =
 export interface EmberAuthClientOptions {
   /** Deployment URL (the Worker that serves `/api/auth/*`). */
   url: string;
-  /** Default `/api/auth`. */
+  /** Default `/api/auth` (also for an empty string, as Better Auth and the server resolve it). */
   basePath?: string;
   /** Default: SecureStore on iOS/Android, localStorage on web. */
   tokenStore?: TokenStore;
@@ -211,7 +211,8 @@ export class EmberAuthClient {
 
   constructor(private readonly opts: EmberAuthClientOptions) {
     const url = opts.url.replace(/\/+$/, "").replace(/^ws(s?):/, "http$1:");
-    this.base = url + (opts.basePath ?? "/api/auth");
+    // `||` as Better Auth and the server resolve it (#293): an empty basePath is the default too.
+    this.base = url + (opts.basePath || "/api/auth");
     this.origin = opts.origin === undefined ? new URL(url).origin : opts.origin;
     this.store = opts.tokenStore ?? defaultTokenStore();
     const f = opts.fetch ?? globalThis.fetch;

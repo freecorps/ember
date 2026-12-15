@@ -13,7 +13,7 @@ import type { TurnstileIpAddressOptions } from "./turnstile.ts";
 import { disabledPathsOf, workerRefreshOffReason, type DisabledPaths } from "./disabled-paths.ts";
 import { getSessionStaticOf, type GetSessionStatic } from "./refresh/get-session-static.ts";
 import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
-import { DEFAULT_BASE_PATH } from "./types.ts";
+import { authBasePath } from "./types.ts";
 import { createVerifier, type SessionInfo, type SessionQuery, type Verifier } from "./verify.ts";
 import { JwksUnavailable } from "./verify-core.ts";
 import { bucketOfTag } from "./routing.ts";
@@ -308,7 +308,7 @@ export function staticSettingsOfResolved(config: {
   const shards = config.ember?.shards ?? 1;
   const hint = config.ember?.locationHint;
   return {
-    basePath: config.basePath ?? DEFAULT_BASE_PATH,
+    basePath: authBasePath(config.basePath),
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
     cookieStrategy: config.session?.cookieCache?.strategy === "jwe" ? "jwe" : "compact",
     ...(config.plugins?.some((p) => p?.id === "oauth-provider") ? { issuerMetadata: true as const } : {}),

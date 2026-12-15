@@ -27,6 +27,8 @@ declare namespace Cloudflare {
     EMBER_AUTH_URL: string;
     AUTH_TEST_BLOCKED: string;
     EMBER_FEED_COUNT_ROWS: string;
+    /** `EMBER_LIVE_TURNSTILE=1`: test/turnstile.test.ts against Cloudflare's live siteverify (#265). */
+    EMBER_LIVE_TURNSTILE: string;
     /** `bun run bench:refresh-prune`: fresh objects measured (bench/refresh-prune.ts). */
     PRUNE_BENCH_RUNS?: string;
   }

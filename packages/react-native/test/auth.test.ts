@@ -313,3 +313,19 @@ describe("jwtExpMs", () => {
     expect(jwtExpMs(`a.${btoa('{"exp":"soon"}')}.b`)).toBeNull();
   });
 });
+
+describe("EmberAuthClient basePath", () => {
+  it("an empty basePath is the default, as Better Auth and the server resolve it (#293); a custom one is kept", async () => {
+    for (const [basePath, path] of [["", "/api/auth/sign-in/email"], [undefined, "/api/auth/sign-in/email"], ["/auth", "/auth/sign-in/email"]] as const) {
+      const urls: string[] = [];
+      const fetch = vi.fn(async (input: RequestInfo | URL) => {
+        urls.push(new URL(String(input)).pathname);
+        return new Response(JSON.stringify({ code: "INVALID_EMAIL_OR_PASSWORD", message: "Invalid email or password" }), { status: 401, headers: { "content-type": "application/json" } });
+      });
+      const auth = createEmberAuthClient({ url: "https://app.example.com/", ...(basePath === undefined ? {} : { basePath }), fetch, tokenStore: secureTokenStore({ secureStore: fakeSecureStore() }), validateOnLoad: false });
+      await auth.ready();
+      await auth.signInEmail({ email: "a@x.test", password: "pw" }).catch(() => null);
+      expect(urls, String(basePath)).toContain(path);
+    }
+  });
+});

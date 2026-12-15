@@ -16,6 +16,7 @@ import { rebuildApiKey } from "./shards/api-key.ts";
 import type { ShardHooks } from "./shards/placement.ts";
 
 import { DEFAULT_BASE_PATH, jwtIssuer } from "./settings.ts";
+import { authBasePath } from "./types.ts";
 
 export { DEFAULT_BASE_PATH, jwtIssuer };
 export const DEFAULT_JWT_TTL = "5m";
@@ -366,7 +367,7 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
 
   const out: BetterAuthOptions = {
     ...options,
-    basePath: options.basePath ?? DEFAULT_BASE_PATH,
+    basePath: authBasePath(options.basePath),
     plugins,
     advanced: {
       ...options.advanced,
