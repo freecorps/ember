@@ -20,7 +20,7 @@ import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./
 import { BACKFILL_START, classicTables, toClassic } from "./migrate.ts";
 import type { SchemaManifest } from "./schema.ts";
 import { sha256 } from "./sha256.ts";
-import type { Doc } from "./types.ts";
+import type { Doc, RowChange } from "./types.ts";
 
 /** `_ember_meta` key: tables written by import batches since the last `finish()` (JSON array). */
 const TOUCHED_META = "import_touched";
@@ -34,6 +34,12 @@ export type ImportFinishResult = { staged: Array<{ table: string; index: string 
 export type ImportHashPage = { count: number; sum: string; next: number | null };
 export type ImportExportPage = { docs: unknown[]; next: number | null };
 export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number };
+/**
+ * Called inside a batch's transaction, after its writes, with one change per document it changed (`before`/`after` as
+ * stored; a document written again unchanged is left out), when there is one. A throw rolls the whole batch back. The
+ * runtime passes it for `global:main`'s `.replicated()` tables, which log their changes as a commit does (#371).
+ */
+export type ImportChanges = (changes: RowChange[]) => void;
 
 export interface ImporterDeps {
   driver: SqlDriver;
@@ -198,7 +204,7 @@ export class Importer {
    * table number) and `_creationTime`; fields are validated against the schema. Invalid documents are reported and
    * skipped, unless `strict` (then nothing is written and `ValidationError` lists them).
    */
-  documents(table: string, docs: unknown[], o: { strict?: boolean } = {}): ImportBatchResult {
+  documents(table: string, docs: unknown[], o: { strict?: boolean; onChanges?: ImportChanges } = {}): ImportBatchResult {
     this.d.ensureMigrated();
     const t = this.appTable(table);
     if (!classicTables(this.d.driver).has(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
@@ -218,15 +224,28 @@ export class Importer {
     }
     if (good.length) {
       this.d.driver.transaction(() => {
+        const ids = o.onChanges ? [...new Set(good.map((d) => d._id as string))] : [];
+        const before = o.onChanges ? this.docsById(table, layout, ids) : null;
         this.upsert(table, layout, keys, good);
         this.touch(table);
+        if (o.onChanges && before) {
+          const after = this.docsById(table, layout, ids);
+          const changes: RowChange[] = [];
+          for (const id of ids) {
+            const b = before.get(id) ?? null;
+            const a = after.get(id) ?? null;
+            if (b && a && encodeJsonStable(b) === encodeJsonStable(a)) continue;
+            changes.push({ table, id, before: b, after: a });
+          }
+          if (changes.length) o.onChanges(changes);
+        }
       });
     }
     return { written: good.length, invalid };
   }
 
   /** Deletes documents by id (delta mode). Derived state follows at `finish()`. */
-  delete(table: string, ids: string[]): { deleted: number } {
+  delete(table: string, ids: string[], o: { onChanges?: ImportChanges } = {}): { deleted: number } {
     this.d.ensureMigrated();
     const t = this.appTable(table);
     if (!classicTables(this.d.driver).has(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
@@ -234,13 +253,17 @@ export class Importer {
     if (!list.length) return { deleted: 0 };
     return this.d.driver.transaction(() => {
       let deleted = 0;
+      const before = o.onChanges ? this.docsById(table, tableLayout(table, t), list) : null;
+      const changes: RowChange[] = [];
       for (const chunk of jsonChunks(list.map((x) => JSON.stringify(x)))) {
         const r = this.rows(`DELETE FROM ${q(table)} WHERE "_id" IN (SELECT value FROM json_each(?)) RETURNING "_id"`, chunk);
         deleted += r.length;
+        if (before) for (const x of r) changes.push({ table, id: String(x._id), before: before.get(String(x._id)) ?? null, after: null });
         // External indexes (Vectorize, AI Search) drop a document their delivery no longer finds.
         for (const spec of t.indexes) if (isExternalKind(this.d.kinds.get(spec.kind))) for (const x of r) outboxEnqueue((s, ...p) => this.d.driver.exec(s, ...p), table, spec.name, String(x._id));
       }
       this.touch(table);
+      if (o.onChanges && changes.length) o.onChanges(changes);
       return { deleted };
     });
   }
@@ -371,6 +394,18 @@ export class Importer {
   }
 
   // ---------------------------------------------------------------------------------------------- internals
+
+  /** The documents of `table` with these ids, as stored (`decodeRow`, as a snapshot reads them). */
+  private docsById(table: string, layout: Layout, ids: string[]): Map<string, Doc> {
+    const out = new Map<string, Doc>();
+    for (const chunk of jsonChunks(ids.map((x) => JSON.stringify(x)))) {
+      for (const r of this.rows(`SELECT * FROM ${q(table)} WHERE "_id" IN (SELECT value FROM json_each(?))`, chunk)) {
+        const doc = decodeRow(layout, r) as Doc;
+        out.set(String(doc._id), doc);
+      }
+    }
+    return out;
+  }
 
   private touched(): Set<string> {
     try {
