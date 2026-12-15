@@ -79,7 +79,7 @@ export function stratifiedPair(a: number[], aStrata: Array<number | null>, b: nu
   let wSum = 0;
   let wDiff = 0;
   const diffs: number[] = [];
-  const used = [0, 0];
+  const used: [number, number] = [0, 0];
   for (const k of keys) {
     const xa = ga.get(k) ?? [];
     const xb = gb.get(k) ?? [];

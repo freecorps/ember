@@ -10,6 +10,8 @@
 //        auth-r8-analysis-run2-attempt4-n1-cal2.json (or auth-r8-analysis-n1-cal2.json without `--label`)
 //   … --n1-label unlabelled,cal2,draw3  → D-110: T1 is the median of the three N = 1 runs' T (`unlabelled` is
 //        auth-r8-n1.json); `t1Draws` records each; `n.1` is the median draw's analysis; → …-n1-unlabelled-cal2-draw3.json
+//   … --label <x> of a `timing` run (D-113, `auth-r8.ts timing --n 8 --label <x>`): its timing pairs only (no steps, no
+//        ramp: no verdict, `timingOnly`); `--dry --label <x>` reads a labelled dry run (auth-r8-dry-n8-<x>.json)
 //
 // B1's method (auth-b1-analyze.ts), per Auth shard: every Auth object reports one `durableObjectsPeriodicGroups` event
 // per ~60 s period while active, stamped at the period's start; an event's period ends at most 60 s later or where
@@ -30,11 +32,14 @@
 // - across N: `matchedRate` (N = 8's per-shard CPU per mix op against N = 1's ramp interpolated at the same per-shard
 //   rate), `verdict.perOpScalingBasis` (the fixed steps ran each N = 8 shard at 1/N of the rate), and
 //   `verdict.shards` (each shard at the verdict step against the knee, with its calibration factor).
+// Added for D-113 (additive; evidence before it reads null there): the timing pairs' `stratified` tables, recomputed
+// from the samples and their per-sample attribution with the harness's own code (`auth-r8/stats.ts`), and
+// `stratifiedMatchesHarness` (the recomputation equals what the harness wrote); `design`, `usersPerShard`, `balance`.
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { overMedian } from "../auth-r8/stats.ts";
+import { overMedian, stratifiedTables } from "../auth-r8/stats.ts";
 
 const DRY = process.argv.includes("--dry");
 const EVIDENCE = join(import.meta.dir, "../evidence");
@@ -42,7 +47,8 @@ const labelAt = process.argv.indexOf("--label");
 const LABEL = labelAt >= 0 ? process.argv[labelAt + 1] : undefined;
 // `--label` given without its value must not fall back to the unlabelled files (run 1's).
 if (labelAt >= 0 && (LABEL === undefined || LABEL.startsWith("--"))) throw new Error("--label needs a value ([a-z0-9-])");
-if (LABEL !== undefined && (DRY || !/^[a-z0-9][a-z0-9-]{0,30}$/.test(LABEL))) throw new Error("--label: a remote re-run's label ([a-z0-9-])");
+// `--dry --label x`: a labelled dry run (`auth-r8.ts dry --label x`, D-113), N = 1 from the committed dry N = 1.
+if (LABEL !== undefined && !/^[a-z0-9][a-z0-9-]{0,30}$/.test(LABEL)) throw new Error("--label: a run's label ([a-z0-9-])");
 const n1At = process.argv.indexOf("--n1-label");
 const N1_LABEL = n1At >= 0 ? process.argv[n1At + 1] : undefined;
 if (n1At >= 0 && (N1_LABEL === undefined || N1_LABEL.startsWith("--"))) throw new Error("--n1-label needs a value ([a-z0-9-])");
@@ -70,6 +76,29 @@ const MIX_SUM = 1095.6;
 
 type AuthEvent = { t: string; shard: number | null; cpuMs: number; activeMs: number; rowsWritten: number; rowsRead: number };
 type Ev = Record<string, any>;
+
+/**
+ * The timing pairs as the harness wrote them, plus D-113's stratified tables recomputed from the raw samples and their
+ * attribution (null for evidence before D-113, which has no attribution).
+ */
+function timingOf(t: Ev) {
+  const stratified = t.attribution ? { agent: stratifiedTables(t.samples?.agent ?? {}, t.attribution.agent), orchestrator: stratifiedTables(t.samples?.orchestrator ?? {}, t.attribution.orchestrator) } : null;
+  return {
+    agent: t.agent,
+    orchestrator: t.orchestrator,
+    statuses: { agent: t.agentStatuses, orchestrator: t.orchestratorStatuses },
+    invalid: t.invalid ?? null,
+    design: t.design ?? null,
+    usersPerShard: t.usersPerShard ?? null,
+    decides: t.decides ?? null,
+    agentColo: t.agentColo ?? null,
+    agentSeed: t.agentSeed ?? null,
+    balance: t.balance ?? null,
+    stratified,
+    // The harness's tables and this recomputation from the same samples must agree (null: nothing to compare).
+    stratifiedMatchesHarness: stratified && t.stratified ? JSON.stringify(stratified) === JSON.stringify(t.stratified) : null,
+  };
+}
 
 function analyze(n: number, ev: Ev) {
   const byShard = new Map<number, (AuthEvent & { at: number; until: number })[]>();
@@ -287,7 +316,7 @@ function analyze(n: number, ev: Ev) {
         ),
       };
 
-  return { n, users: ev.seedDigest?.users ?? null, seedPerHome: ev.seedDigest?.perHome ?? null, rowsPerSeededUser: ev.rowsPerSeededUser ?? ev.seeding?.map((s: Ev) => s.rowsPerUser) ?? null, seedRowsSettled, ops, ramp, T, saturatedAt, rampPlan: ev.rampPlan ?? null, q12, timing: ev.timing ? { agent: ev.timing.agent, orchestrator: ev.timing.orchestrator, statuses: { agent: ev.timing.agentStatuses, orchestrator: ev.timing.orchestratorStatuses }, invalid: ev.timing.invalid ?? null } : null, alarmProbe: ev.alarmProbe ?? null, totals: ev.analytics?.totals ?? null, budgetStop: ev.budgetStop ?? null, failure: ev.failure ?? null, calibration, calFactor, colos, invocationStatus, placements: ev.placements ?? null, rampMs: ev.run?.plan?.rampMs ?? 55_000 };
+  return { n, users: ev.seedDigest?.users ?? null, seedPerHome: ev.seedDigest?.perHome ?? null, rowsPerSeededUser: ev.rowsPerSeededUser ?? ev.seeding?.map((s: Ev) => s.rowsPerUser) ?? null, seedRowsSettled, ops, ramp, T, saturatedAt, rampPlan: ev.rampPlan ?? null, q12, timing: ev.timing ? timingOf(ev.timing) : null, timingOnly: !!ev.run?.timingOnly, alarmProbe: ev.alarmProbe ?? null, totals: ev.analytics?.totals ?? null, budgetStop: ev.budgetStop ?? null, failure: ev.failure ?? null, calibration, calFactor, colos, invocationStatus, placements: ev.placements ?? null, rampMs: ev.run?.plan?.rampMs ?? 55_000 };
 }
 
 const out: Ev = { dry: DRY, at: new Date().toISOString(), n: {} };
@@ -302,7 +331,9 @@ if (draws.length) {
 if (existsSync(file(8))) out.n[8] = analyze(8, JSON.parse(readFileSync(file(8), "utf8")));
 const a1 = out.n[1];
 const a8 = out.n[8];
-if (a1 && a8) {
+// A `timing` run (D-113) has no steps and no ramp: no verdict, its timing pairs only.
+if (a8?.timingOnly) out.timingOnly = { n: 8, note: "a timing-only run (D-113): no steps, no ramp, no verdict" };
+if (a1 && a8 && !a8.timingOnly) {
   // The verdict (auth-shards-r8.md "The scaling statement"): N = 1's ramp must have saturated (else T1 is a lower
   // bound and the verdict is "incomplete"); N = 8 passes when its verdict step u_v = ⌈6·T1 / (1095.6 · 0.95)⌉ served
   // ≥ 95 % with ≤ 1 % errors, i.e. it sustained ≥ 6 × T1.
@@ -413,7 +444,16 @@ for (const [n, a] of Object.entries(out.n as Record<string, Ev>)) {
   console.log("  Q12:", JSON.stringify(a.q12));
   for (const [label, c] of Object.entries((a.calibration ?? {}) as Record<string, Ev>)) console.log(`  calibration ${label} (${c.basis}): median ${c.median}, max/median ${c.maxOverMedian}, slow shards ${JSON.stringify(c.slowShards)}${c.clean ? "" : " (a period shared with another window)"}, by shard ${JSON.stringify(Object.fromEntries((c.shards as Ev[]).map((x) => [x.shard, x.cpuMsPerUnit ?? x.wallMsPerUnit])))}, colos ${JSON.stringify(Object.fromEntries((c.shards as Ev[]).map((x) => [x.shard, x.colo])))}`);
   if (a.invocationStatus) console.log("  invocations by status|type:", JSON.stringify(a.invocationStatus.all));
-  if (a.timing) console.log(`  timing${a.timing.invalid ? ` (INVALID: ${a.timing.invalid})` : ""}:`, JSON.stringify(a.timing.agent), JSON.stringify(a.timing.orchestrator));
+  if (a.timing) console.log(`  timing${a.timing.invalid ? ` (INVALID: ${a.timing.invalid})` : ""} unstratified:`, JSON.stringify(a.timing.agent), JSON.stringify(a.timing.orchestrator));
+  if (a.timing?.stratified) {
+    console.log(`  timing design: ${a.timing.design}; decides: ${a.timing.decides}; recomputation matches the harness: ${a.timing.stratifiedMatchesHarness}`);
+    const brief = (x: Ev | undefined) => (x ? `${x.diffMs} ms, z ${x.z}, p ${x.p}${x.distinguishable ? " DISTINGUISHABLE" : ""}` : "-");
+    for (const [where, t] of Object.entries(a.timing.stratified as Record<string, Ev | null>))
+      for (const [p, v] of Object.entries((t ?? {}) as Record<string, Ev | null>)) {
+        const u = a.timing[where]?.[p];
+        console.log(`    ${where} ${p}: unstratified ${brief(u)} | by dir ${brief(v?.byDir)}${v?.byHome ? ` | by home ${brief(v.byHome)}` : ""}`);
+      }
+  }
 }
 if (out.t1Draws) console.log("\nT1 draws (D-110):", JSON.stringify(out.t1Draws));
 if (out.verdict) console.log("\nverdict:", JSON.stringify(out.verdict));

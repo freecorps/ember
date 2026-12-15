@@ -41,6 +41,11 @@
 // (5 minutes remotely), stores its progress (`timing:<step>`: the next index, the samples, the statuses) and re-arms
 // the alarm at once; the next invocation goes on from that index in the same seeded order. Each chunk marks its own
 // attempt (`attempt:<step>:c<chunk>`), so a reset inside a chunk is still reported as `restarted`, never replayed.
+// New for D-113 (auth-shards-r8.md "c4a-11: the timing pairs"): a timing class may name its users (`ids`, the
+// orchestrator's per-shard balanced lists; without them, users 0 … count − 1 as before), and the result attributes every
+// sample: per class, arrays parallel to `samples` with the user index (`ids`) and the sample's position in the seeded
+// order (`pos`), and per class each user's directory and home shard as this agent derives them (`placements`), which the
+// orchestrator checks against its own.
 //
 // POST /start   { target, hint, tasks: [{ agent, step, kind, ... }] }   → { results: [{ armed } | inline answer] }
 // POST /collect { step, agents: [name] }                                 → { results: [result | null] }
@@ -56,7 +61,7 @@
 //   signUp      { run, password, prefix, ipBase, n, placeKey? }  POST /api/auth/sign-up/email of a new user
 //   lookup      { key, users, run, n, placeKey?, admin }  `Auth.lookupSession` of a random seeded session id
 //   sensitive   { creds: [{ jwt, appShard, home }], fn }  POST /api/mutation of a `sensitive: true` mutation
-//   timing      { run, n, placeKey?, classes: [{ cls, count }], perClass, ipBase }  (untimed loop; see above)
+//   timing      { run, n, placeKey?, classes: [{ cls, count, ids? }], perClass, ipBase }  (untimed loop; see above)
 // Inline kinds (answered by /start): prime { key, run, n, placeKey?, ids } → { primed, errors }; mint { key, run,
 // n, placeKey?, ids } → { jwts, errors }; relay { path, method?, headers?, body? } → { status, body }.
 import { DurableObject } from "cloudflare:workers";
@@ -469,7 +474,7 @@ async function runFixedRate(target: string, task: Task, layout: Layout, storage:
  * The c4a-11 pairs: `perClass` wrong-password sign-ins per class, one at a time, in a seeded interleaved order, each
  * from its own address. Every sample is the request's wall time on this agent's clock, in ms.
  */
-type TimingProgress = { next: number; k: number; chunk: number; samples: Record<string, number[]>; statuses: Record<string, number>; chunkEnds: number[] };
+type TimingProgress = { next: number; k: number; chunk: number; samples: Record<string, number[]>; statuses: Record<string, number>; chunkEnds: number[]; ids?: Record<string, number[]>; pos?: Record<string, number[]> };
 /** A timing chunk's default wall budget: far from the 15-minute alarm limit, with one sample's worst case to spare. */
 const TIMING_CHUNK_MS = 300_000;
 
@@ -482,12 +487,16 @@ async function runTiming(target: string, task: Task, layout: Layout, p: TimingPr
   const chunkMs = typeof task.chunkMs === "number" && task.chunkMs > 0 ? task.chunkMs : TIMING_CHUNK_MS;
   const rand = rng(task.seed);
   const order: Array<{ cls: UserClass; i: number }> = [];
-  for (const c of task.classes as Array<{ cls: UserClass; count: number }>) for (let j = 0; j < task.perClass; j++) order.push({ cls: c.cls, i: j % c.count });
+  // A class's users: its `ids` (D-113's balanced lists), else users 0 … count − 1; cycled, so each is sampled as often.
+  const classes = task.classes as Array<{ cls: UserClass; count: number; ids?: number[] }>;
+  for (const c of classes) for (let j = 0; j < task.perClass; j++) order.push({ cls: c.cls, i: Array.isArray(c.ids) && c.ids.length ? c.ids[j % c.ids.length]! : j % c.count });
   for (let j = order.length - 1; j > 0; j--) {
     const x = Math.floor(rand() * (j + 1));
     [order[j], order[x]] = [order[x]!, order[j]!];
   }
   const { samples, statuses } = p;
+  const ids = (p.ids ??= {});
+  const pos = (p.pos ??= {});
   const wrong = `wrong-${task.seed}-password`;
   while (p.next < order.length) {
     if (Date.now() - alarmAt >= chunkMs) {
@@ -506,9 +515,18 @@ async function runTiming(target: string, task: Task, layout: Layout, p: TimingPr
     const ms = performance.now() - t;
     statuses[`${cls} ${r.status}`] = (statuses[`${cls} ${r.status}`] ?? 0) + 1;
     (samples[cls] ??= []).push(+ms.toFixed(3));
+    (ids[cls] ??= []).push(i);
+    (pos[cls] ??= []).push(p.next);
     p.next++;
   }
-  return { samples, statuses, seed: task.seed, chunks: p.chunk + 1, chunkEnds: p.chunkEnds };
+  // Each user's shards as this agent derives them (dir; home: null for an `unknown` email, which has none).
+  const placements: Record<string, Record<number, { dir: number; home: number | null }>> = {};
+  for (const c of classes)
+    for (const i of new Set(ids[c.cls] ?? [])) {
+      const at = await homeOf(layout, task.run, i, c.cls);
+      (placements[c.cls] ??= {})[i] = { dir: at.dir, home: c.cls === "unknown" ? null : at.home };
+    }
+  return { samples, statuses, ids, pos, placements, seed: task.seed, chunks: p.chunk + 1, chunkEnds: p.chunkEnds };
 }
 
 async function runPrime(target: string, task: Task, layout: Layout, storage: DurableObjectStorage) {
@@ -578,6 +596,8 @@ export class Agent extends DurableObject<Env> {
     // A malformed task fails its arm, not every request of its step.
     if ((task.kind === "getSessionW" || task.kind === "refreshW") && !(Array.isArray(task.ids) && task.ids.length)) throw new Error(`task ${task.agent}/${task.step}: ${task.kind} needs ids`);
     if (task.kind !== "timing") wantOf(task, layout);
+    if (task.kind === "timing" && !(Array.isArray(task.classes) && task.classes.length && task.classes.every((c: any) => (Array.isArray(c?.ids) ? c.ids.length > 0 && c.ids.every((i: unknown) => Number.isInteger(i) && (i as number) >= 0) : Number.isInteger(c?.count) && c.count > 0))))
+      throw new Error(`task ${task.agent}/${task.step}: timing needs classes, each with ids or a positive count`);
     if (task.kind === "sensitive" && !(Array.isArray(task.creds) && task.creds.length && task.creds.every((c: any) => typeof c?.jwt === "string" && typeof c?.appShard === "string"))) throw new Error(`task ${task.agent}/${task.step}: sensitive needs creds ({ jwt, appShard, home })`);
     const alarmFor = Math.max(Date.now() + 50, (task.startAt ?? Date.now()) - 3000);
     await this.ctx.storage.put("task", { target, task: { ...task, alarmFor } });
