@@ -266,28 +266,34 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   if (kinds.has("auth-secret")) {
     if (!names.includes("EMBER_AUTH_SECRET")) throw new Error("--auth-secret: this Worker has no EMBER_AUTH_SECRET (no local Auth DO)");
     const plan = planRotation(names, "EMBER_AUTH_SECRET", true);
-    // #299: older generations stay bound unless the operator opts in to deleting them.
-    const remove = o.pruneOldGenerations ? plan.remove : [];
-    const older = generations(names, "EMBER_AUTH_SECRET").map((g) => g.name);
-    if (o.pruneOldGenerations) {
-      log(`  warning: --prune-old-generations: ${remove.length ? `${remove.join(", ")} will be deleted` : "no generation is due for deletion"} once the Auth DO confirms ${plan.next}; ${PRUNE_LOSS}`);
-    }
     // Right before the write: a generation another run added meanwhile would be overwritten (rotations must not run
     // concurrently; D-b12 keeps the grant key through it, but the newest JWT key would be lost).
     const fresh = await secretNames(o.client, o.worker);
-    if (fresh.includes(plan.next) || planRotation(fresh, "EMBER_AUTH_SECRET", true).next !== plan.next) {
+    const freshPlan = planRotation(fresh, "EMBER_AUTH_SECRET", true);
+    if (fresh.includes(plan.next) || freshPlan.next !== plan.next) {
       throw new Error(`keys rotate --auth-secret: ${plan.next} appeared meanwhile: another rotation is running or just ran (rotations must not run concurrently); the auth secret was not changed`);
+    }
+    // #299: older generations stay bound unless the operator opts in to deleting them. Both lists from the listing
+    // the write is checked against, so every message names the generations bound at write time (Mira 4933239721).
+    const remove = o.pruneOldGenerations ? freshPlan.remove : [];
+    const older = generations(fresh, "EMBER_AUTH_SECRET").map((g) => g.name);
+    if (o.pruneOldGenerations) {
+      // The loss warning only when a generation is due for deletion (Gitar 4933191061).
+      log(remove.length
+        ? `  warning: --prune-old-generations: ${remove.join(", ")} will be deleted once the Auth DO confirms ${plan.next}; ${PRUNE_LOSS}`
+        : `  --prune-old-generations: no generation is due for deletion once the Auth DO confirms ${plan.next}`);
     }
     try {
       await putSecret(o.client, o.worker, plan.next, randomBytes(32).toString("base64url"));
     } catch (e) {
-      // Never a deletion to make room: the operator decides (#299). A refusal Cloudflare answered wrote nothing; a
-      // request that got no answer may have (then `ember keys status` lists the generations bound).
-      const refused = e instanceof CloudflareApiError;
+      // Never a deletion to make room: the operator decides (#299). A 4xx refusal Cloudflare answered wrote nothing; a
+      // 5xx (an edge timeout can come after the write landed) or a request that got no answer may have (then
+      // `ember keys status` lists the generations bound) (Gitar 4933190794).
+      const refused = e instanceof CloudflareApiError && e.status >= 400 && e.status < 500;
       throw new Error(
         `keys rotate --auth-secret: ${plan.next} could not be written (${(e as Error).message}); ` +
           (refused ? "the auth secret was not changed and nobody was signed out. " : `it may have been written: check with \`ember keys status\` before anything else. `) +
-          `The Worker has ${fresh.length} secrets, ${older.length} of them EMBER_AUTH_SECRET generations, all kept. If Cloudflare refused it for the Worker's limit on variables and secrets (${WORKER_VARS_CAP}), ` +
+          `The Worker has ${fresh.length} secrets bound (vars not counted), ${older.length} of them EMBER_AUTH_SECRET generations, all kept. If Cloudflare refused it for the Worker's limit on variables and secrets (${WORKER_VARS_CAP}), ` +
           `free a slot (\`ember env rm\` an app secret or var you no longer need) and run it again. No generation is deleted to make room: ` +
           `--prune-old-generations deletes only after the new generation is confirmed (before that the grant key could become unreadable), and ${PRUNE_LOSS}`,
       );
@@ -361,7 +367,21 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     out.jwt = { ...out.jwt!, wrappedUnder: last.wrappedUnder };
     // Deleting a generation is safe for the JWT and grant keys only: other data Better Auth encrypts under it (2FA
     // secrets and backup codes, encrypted OAuth tokens) is not re-encrypted (#299). Only on --prune-old-generations.
-    for (const n of remove) await o.client.call("DELETE", `/workers/scripts/${o.worker}/secrets/${n}`);
+    // A failed deletion names what was deleted and what stays bound: the rotation itself is done (Mira 4933239747).
+    const pruned: string[] = [];
+    for (const n of remove) {
+      try {
+        await o.client.call("DELETE", `/workers/scripts/${o.worker}/secrets/${n}`);
+      } catch (e) {
+        const left = remove.filter((x) => !pruned.includes(x));
+        throw new Error(
+          `keys rotate --auth-secret: the rotation is confirmed and ${plan.next} signs, but pruning failed (${(e as Error).message}): ` +
+            `${pruned.length ? `deleted ${pruned.join(", ")}; ` : ""}still bound: ${left.join(", ")}. That is safe (older generations only decrypt); ` +
+            `only a later --auth-secret --prune-old-generations rotation that is confirmed deletes ${left.length === 1 ? "it" : "them"} (it signs everyone out again). Do not run --auth-secret again to finish this one`,
+        );
+      }
+      pruned.push(n);
+    }
     out.authSecret = { added: plan.next, removed: remove };
     if (remove.length) log(`  auth-secret: pruned ${remove.join(", ")} (--prune-old-generations): ${PRUNE_LOSS}`);
     const stays = older.filter((n) => !remove.includes(n));

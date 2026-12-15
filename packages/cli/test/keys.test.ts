@@ -222,7 +222,9 @@ describe("key rotation by secret generation", () => {
     names: string[];
     prune?: boolean;
     /** The Cloudflare API refuses every secret write (the Worker at its cap on variables and secrets). */
-    putFails?: "cap" | "network";
+    putFails?: "cap" | "network" | "gateway";
+    /** The Cloudflare API refuses deleting this secret (a prune that fails half way). */
+    deleteFails?: string;
     stale?: number;
     confirms?: boolean;
     statusEndpoint?: "missing" | "unsupported";
@@ -287,6 +289,8 @@ describe("key rotation by secret generation", () => {
         }
         log.push(`${method} ${body?.name ?? path.split("/").pop()}`);
         if (method === "PUT" && o.putFails === "network") throw new TypeError("fetch failed");
+        if (method === "PUT" && o.putFails === "gateway") throw new CloudflareApiError("PUT /workers/scripts/w/secrets", 504, []);
+        if (method === "DELETE" && o.deleteFails && path.endsWith(`/${o.deleteFails}`)) throw new CloudflareApiError(`DELETE /workers/scripts/w/secrets/${o.deleteFails}`, 500, []);
         if (method === "PUT" && o.putFails) throw new CloudflareApiError("PUT /workers/scripts/w/secrets", 400, [{ code: 10053, message: "too many environment variables and secrets" }]);
         if (method === "PUT") {
           names = [...new Set([...names, body.name])];
@@ -434,7 +438,7 @@ describe("key rotation by secret generation", () => {
     for (const prune of [false, true]) {
       const d = deployment({ names: R123, putFails: "cap", prune });
       const err = await d.rotate().then(() => null, (e: Error) => e);
-      expect(err?.message).toMatch(/^keys rotate --auth-secret: EMBER_AUTH_SECRET_R3 could not be written \(.*too many environment variables.*\); the auth secret was not changed and nobody was signed out\. The Worker has 4 secrets, 3 of them EMBER_AUTH_SECRET generations, all kept\. If Cloudflare refused it for the Worker's limit on variables and secrets \(64 on Workers Free, 128 on Workers Paid/);
+      expect(err?.message).toMatch(/^keys rotate --auth-secret: EMBER_AUTH_SECRET_R3 could not be written \(.*too many environment variables.*\); the auth secret was not changed and nobody was signed out\. The Worker has 4 secrets bound \(vars not counted\), 3 of them EMBER_AUTH_SECRET generations, all kept\. If Cloudflare refused it for the Worker's limit on variables and secrets \(64 on Workers Free, 128 on Workers Paid/);
       expect(err?.message).toMatch(/No generation is deleted to make room/);
       expect(d.log.filter((l) => l.startsWith("DELETE") || l === "rotate")).toEqual([]);
       expect(d.names()).toEqual(expect.arrayContaining(R123));
@@ -443,6 +447,22 @@ describe("key rotation by secret generation", () => {
     const lost = await deployment({ names: R123, putFails: "network", prune: false }).rotate().then(() => null, (e: Error) => e);
     expect(lost?.message).toMatch(/EMBER_AUTH_SECRET_R3 could not be written \(fetch failed\); it may have been written: check with `ember keys status`/);
     expect(lost?.message).not.toMatch(/nobody was signed out/);
+    // A 5xx answer (an edge timeout can come after the write landed) is no proof of a refusal (Gitar 4933190794).
+    const gateway = await deployment({ names: R123, putFails: "gateway", prune: false }).rotate().then(() => null, (e: Error) => e);
+    expect(gateway?.message).toMatch(/EMBER_AUTH_SECRET_R3 could not be written \(.*504.*\); it may have been written: check with `ember keys status`/);
+    expect(gateway?.message).not.toMatch(/the auth secret was not changed|nobody was signed out/);
+  });
+
+  it("#299: --prune-old-generations with nothing due warns of no loss; a deletion that fails names what was deleted and what stays bound", async () => {
+    const none = deployment({ names: ["EMBER_AUTH_SECRET"] });
+    await none.rotate();
+    expect(none.logs[0]).toBe("  --prune-old-generations: no generation is due for deletion once the Auth DO confirms EMBER_AUTH_SECRET_R1");
+    expect(none.logs.join("\n")).not.toContain(PRUNE_LOSS);
+    const d = deployment({ names: ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3"], deleteFails: "EMBER_AUTH_SECRET_R2" });
+    const err = await d.rotate().then(() => null, (e: Error) => e);
+    expect(err?.message).toMatch(/^keys rotate --auth-secret: the rotation is confirmed and EMBER_AUTH_SECRET_R4 signs, but pruning failed \(.*500.*\): deleted EMBER_AUTH_SECRET_R1; still bound: EMBER_AUTH_SECRET_R2\. That is safe/);
+    expect(d.names()).toEqual(expect.arrayContaining(["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3", "EMBER_AUTH_SECRET_R4"]));
+    expect(d.names()).not.toContain("EMBER_AUTH_SECRET_R1");
   });
 
   it("--auth-secret --prune-old-generations three times: preflight, one rotation, JWKS refreshed, the confirmation read, then the deletions", async () => {
