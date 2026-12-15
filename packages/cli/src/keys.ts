@@ -373,11 +373,14 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
       try {
         await o.client.call("DELETE", `/workers/scripts/${o.worker}/secrets/${n}`);
       } catch (e) {
-        const left = remove.filter((x) => !pruned.includes(x));
+        // Only a 4xx refusal proves this one was not deleted; a 5xx or no answer may have deleted it (Gitar 4933366094).
+        const refused = e instanceof CloudflareApiError && e.status >= 400 && e.status < 500;
+        const left = remove.filter((x) => !pruned.includes(x) && (refused || x !== n));
         throw new Error(
           `keys rotate --auth-secret: the rotation is confirmed and ${plan.next} signs, but pruning failed (${(e as Error).message}): ` +
-            `${pruned.length ? `deleted ${pruned.join(", ")}; ` : ""}still bound: ${left.join(", ")}. That is safe (older generations only decrypt); ` +
-            `only a later --auth-secret --prune-old-generations rotation that is confirmed deletes ${left.length === 1 ? "it" : "them"} (it signs everyone out again). Do not run --auth-secret again to finish this one`,
+            `${pruned.length ? `deleted ${pruned.join(", ")}; ` : ""}${refused ? "" : `${n} may or may not have been deleted (\`ember keys status\` lists the generations bound); `}` +
+            `${left.length ? `still bound: ${left.join(", ")}. That is safe (older generations only decrypt); only a later --auth-secret --prune-old-generations rotation that is confirmed deletes ${left.length === 1 ? "it" : "them"} (it signs everyone out again). ` : ""}` +
+            `Do not run --auth-secret again to finish this one`,
         );
       }
       pruned.push(n);

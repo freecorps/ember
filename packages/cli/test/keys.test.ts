@@ -225,6 +225,8 @@ describe("key rotation by secret generation", () => {
     putFails?: "cap" | "network" | "gateway";
     /** The Cloudflare API refuses deleting this secret (a prune that fails half way). */
     deleteFails?: string;
+    /** The status of that refusal (default 500). */
+    deleteStatus?: number;
     stale?: number;
     confirms?: boolean;
     statusEndpoint?: "missing" | "unsupported";
@@ -290,7 +292,7 @@ describe("key rotation by secret generation", () => {
         log.push(`${method} ${body?.name ?? path.split("/").pop()}`);
         if (method === "PUT" && o.putFails === "network") throw new TypeError("fetch failed");
         if (method === "PUT" && o.putFails === "gateway") throw new CloudflareApiError("PUT /workers/scripts/w/secrets", 504, []);
-        if (method === "DELETE" && o.deleteFails && path.endsWith(`/${o.deleteFails}`)) throw new CloudflareApiError(`DELETE /workers/scripts/w/secrets/${o.deleteFails}`, 500, []);
+        if (method === "DELETE" && o.deleteFails && path.endsWith(`/${o.deleteFails}`)) throw new CloudflareApiError(`DELETE /workers/scripts/w/secrets/${o.deleteFails}`, o.deleteStatus ?? 500, []);
         if (method === "PUT" && o.putFails) throw new CloudflareApiError("PUT /workers/scripts/w/secrets", 400, [{ code: 10053, message: "too many environment variables and secrets" }]);
         if (method === "PUT") {
           names = [...new Set([...names, body.name])];
@@ -460,7 +462,13 @@ describe("key rotation by secret generation", () => {
     expect(none.logs.join("\n")).not.toContain(PRUNE_LOSS);
     const d = deployment({ names: ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3"], deleteFails: "EMBER_AUTH_SECRET_R2" });
     const err = await d.rotate().then(() => null, (e: Error) => e);
-    expect(err?.message).toMatch(/^keys rotate --auth-secret: the rotation is confirmed and EMBER_AUTH_SECRET_R4 signs, but pruning failed \(.*500.*\): deleted EMBER_AUTH_SECRET_R1; still bound: EMBER_AUTH_SECRET_R2\. That is safe/);
+    // A 5xx: the failed one may have been deleted, so it is not named as bound (Gitar 4933366094).
+    expect(err?.message).toMatch(/^keys rotate --auth-secret: the rotation is confirmed and EMBER_AUTH_SECRET_R4 signs, but pruning failed \(.*500.*\): deleted EMBER_AUTH_SECRET_R1; EMBER_AUTH_SECRET_R2 may or may not have been deleted \(`ember keys status` lists the generations bound\); Do not run --auth-secret again/);
+    expect(err?.message).not.toMatch(/still bound/);
+    // A 4xx refusal: it was not deleted, and is named as bound.
+    const refused = deployment({ names: ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3"], deleteFails: "EMBER_AUTH_SECRET_R2", deleteStatus: 403 });
+    const err4 = await refused.rotate().then(() => null, (e: Error) => e);
+    expect(err4?.message).toMatch(/\(.*403.*\): deleted EMBER_AUTH_SECRET_R1; still bound: EMBER_AUTH_SECRET_R2\. That is safe/);
     expect(d.names()).toEqual(expect.arrayContaining(["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3", "EMBER_AUTH_SECRET_R4"]));
     expect(d.names()).not.toContain("EMBER_AUTH_SECRET_R1");
   });
