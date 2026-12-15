@@ -727,8 +727,9 @@ rounded up to 0.05 so that 95 % served implies ≥ 6 × T1: at u = 2.10, 95 % is
 - **Two shards, 2 and 4, cost 1.62–1.63×** and stopped at N = 1's CPU ceiling (0.725 and 0.728 CPU-s/s against
   `draw3`'s 0.712), serving 79 %. This time the calibration did see them: `cal-ramp` rates shard 2 at 1.53× the
   median (over D-107's 1.4×, `slowShards: [2]`) and shard 4 at 1.33×.
-- Draw 1 had five such shards out of eight, draw 2 two. In both, every shard that kept N = 1's cost per operation
-  served ≥ 98.8 % (draw 1: shards 3 and 7; shard 6 there stopped low on CPU, a different symptom).
+- Draw 1 had five such shards out of eight, draw 2 two. In both, the shards that kept N = 1's cost per operation
+  served ≥ 98.8 %, except draw 1's shard 6, which stopped at 0.437 CPU-s/s (a host that gave the object less CPU, a
+  different symptom).
 
 **Timing pairs: valid (3 chunks, ends at 1,056 and 2,096; all 6,000 samples 401), and this time distinguishable at
 both vantages.** Agent (colo MIA): `here − unknown` +18 ms (medians 292 against 274, p = 2.1 · 10⁻⁸),
