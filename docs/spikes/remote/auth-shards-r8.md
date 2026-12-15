@@ -336,7 +336,8 @@ beside it, so the size of the placement confound is visible: the two disagree by
 per-shard rows are diagnostics. Older evidence has no attribution: its stratified tables read null.
 
 The statistic is checked on synthetic samples (fixed seeds; `bun test docs/spikes/remote/auth-r8/stats.test.ts`, and
-`stratifiedSelfTest` in every dry run, recorded as `timingStatsSelfTest`): shard offsets alone with uneven class
+`stratifiedSelfTest` in every dry run, recorded in the evidence JSON as the top-level `timingStatsSelfTest`, not
+in the log): shard offsets alone with uneven class
 mixes read distinguishable unstratified and not stratified (and ≤ 6 of 200 draws stratified, alpha 0.01); a 2-ms
 per-class shift reads distinguishable stratified in 50 of 50 draws.
 
@@ -346,8 +347,9 @@ D-66, budget hard stop, `runWithTeardown`, teardown verification and evidence na
 (`TIMING_USERS`) and the `elsewhere` users the shards need, runs the pairs exactly as `run` does, reads the analytics
 and the exceptions, and tears down. No fixed step, no ramp, no `cal-ramp`, no #413 probe. Its abort rule is the
 same: any non-401 answer makes the timing invalid and the run fails. Estimated at the start and recorded
-(`costEstimate`): ≈ 110k rows written, ≈ $0.15, against the full run's ≈ $1.03; ≈ 45 minutes. Its local twin is
-`dry --n 8 --timing-only`.
+(`costEstimate`): remotely, with 4,000 users, ≈ 110k rows written, ≈ $0.15, against the full run's ≈ $1.03;
+≈ 45 minutes. Its local twin is `dry --n 8 --timing-only`, which keeps the dry plan's 500 users (`DRY.users`), so the
+estimate it prints is lower (≈ $0.043, 32,160 rows, in `auth-r8-dry-n8-timing-only-log.txt`).
 
 ## #413's probe
 
