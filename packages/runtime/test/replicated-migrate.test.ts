@@ -7,9 +7,11 @@
 // names: an abort before step 6 (targets ignore unmarked heads, push keeps delivering every row) and a restore of
 // global:main to before step 6 after the commit (the boot re-commits pull and clears the pause). The CLI's side
 // (preconditions, record, crash and resume): packages/cli/test/replicas-migrate.test.ts.
+// Also `ember import` into a replicated table (#371): its batches log their rows as a commit does, so push delivers
+// them, the pull layout publishes them as a delta, and the migration's pause refuses them whole.
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { defineSchema, defineShard, defineTable, mutation, query, v, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
+import { defineSchema, defineShard, defineTable, makeId, mutation, query, seededRandom, v, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
 import { HEAD_KEY, Publisher, replicasTest, type Head } from "../src/replicated-publish.ts";
@@ -78,6 +80,19 @@ async function admin(path: string, body?: unknown): Promise<{ status: number; bo
   await waitOnExecutionContext(ctx);
   return { status: res.status, body: (await res.json()) as Record<string, unknown> & { error?: { code: string } } };
 }
+/** `ember import`'s admin endpoints (`/api/_ember/import/<path>`), as the CLI calls them. */
+async function importApi(path: string, body: unknown): Promise<{ status: number; body: { ok: boolean; value?: Record<string, unknown>; error?: { code: string; message: string } } }> {
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(new Request(`http://ember/api/_ember/import/${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer admin-secret" }, body: JSON.stringify(body) }), env as never, ctx);
+  await waitOnExecutionContext(ctx);
+  return { status: res.status, body: (await res.json()) as { ok: boolean; value?: Record<string, unknown>; error?: { code: string; message: string } } };
+}
+const rnd = seededRandom(371);
+/** A `rates` document with its own id, as an import carries one. */
+const rate = (base: string, r: number) => ({ _id: makeId("rates", Date.now(), rnd), _creationTime: Date.now(), base, rate: r });
+/** The last seq `global:main`'s log assigned (rows a drain or a turn collected included). */
+const logSeq = () => runInDurableObject(gm(), (_i: Shard, st) => Number(st.storage.sql.exec("SELECT coalesce(max(seq), 0) AS s FROM sqlite_sequence WHERE name = '_ember_bcast_log'").one().s));
+
 /** A deploy: every object restarts with the layout the deploy's var names (the knob stands in for the var). */
 async function deploy(layout: "migrating" | "pull" | null, shards: string[]): Promise<void> {
   replicasTest.layout = layout;
@@ -163,6 +178,30 @@ async function pushEnvironment(): Promise<string[]> {
   expect((await write("t:setRate", { base: "EUR", rate: 1 })).ok).toBe(true);
   for (const s of shards) await q(s, "t:rates"); // the first call registers: push creates its target
   await pushed(shards, ["EUR=1"]);
+  return shards;
+}
+
+/** A new environment in the pull layout (D-73): global:main wiped, the bucket empty, every object restarted with `pull`. */
+async function pullEnvironment(): Promise<string[]> {
+  await runInDurableObject(gm(), async (_i: Shard, st) => {
+    await st.storage.deleteAlarm();
+    await st.storage.deleteAll();
+  });
+  await evictDurableObject(gm()).catch((e: unknown) => {
+    if (!/not currently running/.test(String(e))) throw e;
+  });
+  forgetVerifiedInIsolate(gm().id.toString());
+  let page: R2Objects | null = null;
+  do {
+    page = await env.EMBER_REPLICAS.list(page?.truncated ? { cursor: page.cursor } : {});
+    if (page.objects.length) await env.EMBER_REPLICAS.delete(page.objects.map((o) => o.key));
+  } while (page.truncated);
+  const shards = [target(), target()];
+  await deploy("pull", shards);
+  expect((await write("t:setRate", { base: "EUR", rate: 1 })).ok).toBe(true);
+  expect(await published()).toMatchObject({ layout: "pull" });
+  fake += STALENESS_MS;
+  for (const s of shards) expect(await q<string[]>(s, "t:rates")).toEqual(["EUR=1"]);
   return shards;
 }
 
@@ -591,5 +630,76 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     expect(await admin("migration", { resume: true, lineage: [h0.tl[0] + 1, h0.tl[1]] })).toMatchObject({ status: 409, body: { error: { code: "not_verified", message: expect.stringContaining("is not the verified") } } });
     expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull", lineage: h0.tl });
     expect(await meta()).toEqual([{ k: "pub_layout", v: "pull" }]);
+  });
+});
+
+describe("ember import into a replicated table (#371)", () => {
+  it("push: an import's documents and deletes enter the log and reach every target; a non-replicated import logs nothing", async () => {
+    const shards = await pushEnvironment();
+    expect((await importApi("begin", { shard: "global:main", tables: ["rates", "notes"] })).body.ok).toBe(true);
+    // A table that is not replicated: written as before, nothing logged.
+    const seq0 = await logSeq();
+    const notes = await importApi("batch", { shard: "global:main", table: "notes", docs: [{ _id: makeId("notes", Date.now(), rnd), _creationTime: Date.now(), body: "imported" }] });
+    expect(notes).toMatchObject({ status: 200, body: { ok: true, value: { written: 1, invalid: [], deleted: 0 } } });
+    expect(await q<number>("global:main", "t:notes")).toBe(1);
+    expect(await logSeq()).toBe(seq0);
+
+    const [usd, chf] = [rate("USD", 2), rate("CHF", 5)];
+    const r = await importApi("batch", { shard: "global:main", table: "rates", docs: [usd, chf] });
+    expect(r).toMatchObject({ status: 200, body: { ok: true, value: { written: 2, invalid: [], deleted: 0 } } });
+    expect(await logSeq()).toBe(seq0 + 2); // one log row per document, as a commit's changes
+    await pushed(shards, ["CHF=5", "EUR=1", "USD=2"]);
+    // An import's update and delete (delta mode) are delivered the same way; a document sent again unchanged logs nothing.
+    expect((await importApi("batch", { shard: "global:main", table: "rates", docs: [usd, { ...chf, rate: 6 }], deletes: [] })).body.ok).toBe(true);
+    expect(await logSeq()).toBe(seq0 + 3);
+    expect((await importApi("batch", { shard: "global:main", table: "rates", deletes: [usd._id] })).body).toMatchObject({ ok: true, value: { deleted: 1 } });
+    expect(await logSeq()).toBe(seq0 + 4);
+    await pushed(shards, ["CHF=6", "EUR=1"]);
+  });
+
+  it("pull: an import's documents are published as a delta of the group (no new snapshot) and every target pulls them", async () => {
+    const shards = await pullEnvironment();
+    const h0 = await published();
+    const g0 = Object.values(h0.groups)[0]!;
+    expect((await importApi("begin", { shard: "global:main", tables: ["rates"] })).body.ok).toBe(true);
+    const usd = rate("USD", 2);
+    expect((await importApi("batch", { shard: "global:main", table: "rates", docs: [usd, rate("CHF", 5)] })).body).toMatchObject({ ok: true, value: { written: 2 } });
+    const h1 = await published();
+    const g1 = Object.values(h1.groups)[0]!;
+    expect(g1.seq).toBeGreaterThan(g0.seq);
+    expect(g1.base).toBe(g0.base); // the log's normal path: a delta, not the next snapshot
+    fake += STALENESS_MS;
+    for (const s of shards) {
+      expect(await q<string[]>(s, "t:rates")).toEqual(["CHF=5", "EUR=1", "USD=2"]);
+      expect(await held(s)).toContainEqual({ source: "global:main#pull", seq: g1.seq });
+    }
+    expect((await importApi("batch", { shard: "global:main", table: "rates", deletes: [usd._id] })).body).toMatchObject({ ok: true, value: { deleted: 1 } });
+    const h2 = await published();
+    expect(Object.values(h2.groups)[0]!.base).toBe(g0.base);
+    fake += STALENESS_MS;
+    for (const s of shards) expect(await q<string[]>(s, "t:rates")).toEqual(["CHF=5", "EUR=1"]);
+  });
+
+  it("the migration's pause refuses an import into a replicated table whole (nothing written, counted); others go on", async () => {
+    const shards = await pushEnvironment();
+    expect((await importApi("begin", { shard: "global:main", tables: ["rates", "notes"] })).body.ok).toBe(true);
+    const kept = rate("GBP", 3);
+    expect((await importApi("batch", { shard: "global:main", table: "rates", docs: [kept] })).body.ok).toBe(true);
+    await pushed(shards, ["EUR=1", "GBP=3"]);
+    expect((await admin("migration", { pause: true })).body).toMatchObject({ ok: true, paused: { refused: 0 } });
+    const seq0 = await logSeq();
+    const refused = await importApi("batch", { shard: "global:main", table: "rates", docs: [rate("USD", 2)] });
+    expect(refused.body).toEqual({ ok: false, error: { code: "Unavailable", message: expect.stringMatching(/^ember: replicated tables are paused for `ember replicas migrate`/) } });
+    const del = await importApi("batch", { shard: "global:main", table: "rates", deletes: [kept._id] });
+    expect(del.body).toMatchObject({ ok: false, error: { code: "Unavailable" } });
+    expect(await q<string[]>("global:main", "t:rates")).toEqual(["EUR=1", "GBP=3"]);
+    expect(await logSeq()).toBe(seq0);
+    expect((await admin("migration")).body).toMatchObject({ paused: { refused: 2 } });
+    // A table that is not replicated imports during the pause.
+    expect((await importApi("batch", { shard: "global:main", table: "notes", docs: [{ _id: makeId("notes", Date.now(), rnd), _creationTime: Date.now(), body: "n" }] })).body).toMatchObject({ ok: true, value: { written: 1 } });
+    // Once the pause ends the same batch imports and reaches every target.
+    expect((await admin("migration", { abort: true })).body.ok).toBe(true);
+    expect((await importApi("batch", { shard: "global:main", table: "rates", docs: [rate("USD", 2)] })).body).toMatchObject({ ok: true, value: { written: 1 } });
+    await pushed(shards, ["EUR=1", "GBP=3", "USD=2"]);
   });
 });

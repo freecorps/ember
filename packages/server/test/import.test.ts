@@ -284,6 +284,40 @@ describe("engine import", () => {
   });
 });
 
+describe("import changes (onChanges, #371)", () => {
+  test("one change per document a batch changed, as stored, inside its transaction; unchanged ones are left out", () => {
+    const { engine, sql } = setup();
+    engine.importer.begin({ foreignIds, tables: ["orgs"] });
+    const [a, b] = [orgId(), orgId()];
+    const seen: Array<Array<{ id: string; before: Doc | null; after: Doc | null }>> = [];
+    const onChanges = (c: Array<{ table: string; id: string; before: Doc | null; after: Doc | null }>) => {
+      for (const x of c) expect(x.table).toBe("orgs");
+      seen.push(c.map(({ id, before, after }) => ({ id, before, after })));
+    };
+    // `b` twice in one batch: its last state, once.
+    expect(engine.importer.documents("orgs", [{ _id: a, _creationTime: 1.5, name: "A" }, { _id: b, _creationTime: 2, name: "B0" }, { _id: b, _creationTime: 2, name: "B" }], { onChanges }).written).toBe(3);
+    expect(seen).toEqual([[{ id: a, before: null, after: { _id: a, _creationTime: 1.5, name: "A" } }, { id: b, before: null, after: { _id: b, _creationTime: 2, name: "B" } }]]);
+    // Written again: `a` unchanged (left out), `b` changed.
+    seen.length = 0;
+    engine.importer.documents("orgs", [{ _id: a, _creationTime: 1.5, name: "A" }, { _id: b, _creationTime: 2, name: "B2" }], { onChanges });
+    expect(seen).toEqual([[{ id: b, before: { _id: b, _creationTime: 2, name: "B" }, after: { _id: b, _creationTime: 2, name: "B2" } }]]);
+    seen.length = 0;
+    engine.importer.documents("orgs", [{ _id: a, _creationTime: 1.5, name: "A" }], { onChanges });
+    expect(seen).toEqual([]);
+    // Deletes: the documents that were there, with their last state; an unknown id is not a change.
+    expect(engine.importer.delete("orgs", [a, orgId()], { onChanges }).deleted).toBe(1);
+    expect(seen).toEqual([[{ id: a, before: { _id: a, _creationTime: 1.5, name: "A" }, after: null }]]);
+    // A throw rolls the whole batch back: nothing written, nothing deleted.
+    const refuse = () => {
+      throw new Error("refused");
+    };
+    expect(() => engine.importer.documents("orgs", [{ _id: orgId(), _creationTime: 3, name: "C" }], { onChanges: refuse })).toThrow("refused");
+    expect(() => engine.importer.delete("orgs", [b], { onChanges: refuse })).toThrow("refused");
+    expect(sql(`SELECT "_id", "name" FROM "orgs" ORDER BY "_id"`)).toEqual([{ _id: b, name: "B2" }]);
+    expect(sql(`SELECT "value" FROM "_ember_meta" WHERE key = 'import_touched'`)).toEqual([{ value: JSON.stringify(["orgs"]) }]);
+  });
+});
+
 describe("local execution", () => {
   const ls = localSchema(schema.manifest);
   const t1 = taskId();

@@ -4514,6 +4514,29 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     while (this.pending.length) this.commitBatch(this.pending.splice(0, max));
   }
 
+  /**
+   * `.replicated()` tables: the source's log rows commit with the write (replicated.ts), inside its transaction: a
+   * commit's (`recordCommit`) and an import batch's (`importBatch`, #371). It logs one row per change to a replicated
+   * table, so a `true` is exactly "this write logged one": the publisher's cap and turn need nothing else. Throws
+   * `Unavailable` under `ember replicas migrate`'s pause and `LimitExceeded` past the pull layout's cap, which roll the
+   * write back.
+   */
+  private logReplicatedWrite(changes: readonly RowChange[], now: number): boolean {
+    if (!(this.replicated.size && this.isReplicatedSource && logReplicated(this.driver, this.replicated, changes, now) > 0)) return false;
+    // `ember replicas migrate`'s pause (§11.3 step 3).
+    this.refuseIfPaused();
+    this.bcastNew = true;
+    this.nextBcastAt = undefined;
+    const pub = this.publisher;
+    if (pub) {
+      // The pull layout's cap (Q6).
+      pub.cap.check(this.driver, this.cfg.schema.manifest, pub.groups(), changes);
+      pub.schedule();
+    }
+    if (this.devPerf && !pub?.committed) this.replicatedAdvice(changes as RowChange[], now);
+    return true;
+  }
+
   /** Writes version bump, change log, scheduled and cancelled jobs. Must run inside a transaction. */
   private recordCommit(changes: RowChange[], jobs: Job[], cancelled: string[] = [], outcomes: OutcomeEntry[] = []): number {
     let v = this.version;
@@ -4523,21 +4546,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // A commit may append to the outbox (external indexes) or the broadcast log (`.replicated()`).
       this.nextOutboxAt = undefined;
       this.nextBcastAt = undefined;
-      // `.replicated()` tables: the source's log row commits with the write (replicated.ts). It logs one row per change to
-      // a replicated table, so `> 0` is exactly "this commit wrote one": the publisher's cap and turn need nothing else.
-      if (this.replicated.size && this.isReplicatedSource && logReplicated(this.driver, this.replicated, changes, now) > 0) {
-        // `ember replicas migrate`'s pause (§11.3 step 3): throws `Unavailable`, which rolls the commit back.
-        this.refuseIfPaused();
-        this.bcastNew = true;
-        this.nextBcastAt = undefined;
-        const pub = this.publisher;
-        if (pub) {
-          // The pull layout's cap (Q6): throws `LimitExceeded`, which rolls the commit back.
-          pub.cap.check(this.driver, this.cfg.schema.manifest, pub.groups(), changes);
-          pub.schedule();
-        }
-        if (this.devPerf && !pub?.committed) this.replicatedAdvice(changes, now);
-      }
+      this.logReplicatedWrite(changes, now);
       // One upsert per commit: the ring slot of version v replaces version v - ring (and carries the version, the
       // socket mutations' outcomes and the pending acks).
       const ring = this.ringColumns(v, outcomes, now);
@@ -7289,11 +7298,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<FileResult<ImportBatchResult & { deleted: number }>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
-    return this.importOp(shard, true, () => {
-      const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, o.strict ? { strict: true } : {}) : { written: 0, invalid: [] };
-      const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes) : { deleted: 0 };
+    // `global:main`'s `.replicated()` tables (#371): a batch logs its changes as a commit does (both layouts deliver them
+    // from the log), inside its transaction, so the migration's pause and the pull layout's cap refuse it whole.
+    let logged = false;
+    const onChanges = this.replicated.has(o.table) && this.isReplicatedSource ? (changes: RowChange[]) => void (logged = this.logReplicatedWrite(changes, Date.now()) || logged) : undefined;
+    const out = this.importOp(shard, true, () => {
+      const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, { ...(o.strict ? { strict: true } : {}), ...(onChanges ? { onChanges } : {}) }) : { written: 0, invalid: [] };
+      const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes, onChanges ? { onChanges } : {}) : { deleted: 0 };
       return { ...r, deleted: d.deleted };
     });
+    // The push drain or the publisher's turn, as after a commit that logged (the documents' transaction may have committed
+    // while the deletes' was refused).
+    if (logged) this.armAlarm();
+    return out;
   }
 
   async importFiles(shard: string, rows: ImportFileRow[]): Promise<FileResult<{ written: number }>> {
