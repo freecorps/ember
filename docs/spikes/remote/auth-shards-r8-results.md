@@ -586,3 +586,97 @@ The run is re-attempted with the fix as `--label d110-attempt2`, the same D-110 
 Evidence: `evidence/auth-r8-n8-d110.json`, `-d110-log.txt`; the fix's dry run `evidence/auth-r8-dry-n8-chunks.json`,
 `-chunks-log.txt`.
 
+## D-110's N = 8 run, attempt 2: the verdict (does not scale, 5.74×)
+
+`run --n 8 --label d110-attempt2 --n1-label unlabelled,cal2,draw3` (main at 36a87997: #434's CPU cuts and #439's
+chunked timing agent in) ran on 2026-12-15 from 00:27 to 02:26 UTC and completed (outcome `ok`, exit 0). N = 1
+reference: the median of the three draws (`n1Reference`: files, SHA-256, rule "median (D-110)"), **T1 = 358.7 ok/s**,
+verdict step u = 2.10. Teardown verified by the harness and by a separate listing of the account (0 `ember-bench-*`
+scripts, 0 Durable Object namespaces). Cost: 784,071 rows written, ≈ $1.03. Evidence:
+`evidence/auth-r8-n8-d110-attempt2.json`, `-d110-attempt2-log.txt`; analysis:
+`evidence/auth-r8-analysis-d110-attempt2-n1-unlabelled-cal2-draw3.json`
+(`bun docs/spikes/remote/scripts/auth-r8-analyze.ts --label d110-attempt2 --n1-label unlabelled,cal2,draw3`).
+
+**Verdict (D-104 with D-110's T1): does not scale.** At the verdict step (u = 2.10) the 8 shards were offered 2,302.1
+ops/s and served 2,058.7 ok/s (89.4 %), with 0 errors: **T8 / T1 = 5.74×**, efficiency 0.72. The bar: ≥ 95 % served,
+≤ 1 % errors, **≥ 6 × T1 = 2,152.2 ok/s**. Against the same T1, attempt 4's 1,813 ok/s was 5.05×; against its own T1,
+4.48×. The analysis' `t1Consistent` is true (the step was sized from this T1).
+
+| Step | ok | failed | skipped | p50 / p99 (ms) |
+|---|---|---|---|---|
+| `gs` | 10,208 | 0 | 0 | 45.5 / 70.5 |
+| `r` | 10,208 | 0 | 0 | 40.5 / 74.5 |
+| `si` | 1,708 | 0 | 0 | 291.5 / 506.5 |
+| `su` | 688 | 0 | 0 | 256.5 / 682.5 |
+| `lk` | 25,510 | 0 | 0 | 38.5 / 64.5 |
+| `se` | 25,508 | 0 | 0 | 61.5 / 106.5 |
+| `gsW` | 10,210 | 0 | 0 | 6.5 / 60.5 |
+| `rW` | 10,206 | 0 | 0 | 5.5 / 12.5 |
+
+| Ramp u | offered (ops/s) | ok/s | served | served per shard (0 … 7) |
+|---|---|---|---|---|
+| 0.7 | 767.4 | 766.4 | 99.9 % | 99.8, 99.9, 99.9, 100, 99.4, 99.9, 100, 100 % |
+| **2.10** | **2,302.1** | **2,058.7** | **89.4 %** | 83.7, 85.2, 79.8, 99.5, 91.0, 87.6, 88.7, 99.8 % |
+
+Every failure to serve was a skip (the load generator's in-flight cap), none an error.
+
+- **Timing pairs: valid**, in 3 chunks (ends at 1,007 and 2,011 of 3,000 samples; #439's fix, its first remote use),
+  all 6,000 samples 401. At the agent's vantage (near the shards) nothing is distinguishable (every p ≥ 0.47). At the
+  orchestrator's (this process, over the public Internet, medians ≈ 545 ms) `elsewhere − unknown` read +5.1 ms
+  (p = 0.0012) and `elsewhere − here` +4.3 ms (p = 0.019). Across the four N = 8 runs that recorded it the
+  orchestrator's `elsewhere − unknown` read +1.1, −3.4, +4.1 and +5.1 ms, and the agent's +2, −10 (p = 0.04), −4
+  and +2 ms: a difference whose sign changes from run to run, not a stable one. One harness defect found on the
+  way and fixed here: the orchestrator shuffled its order with `sort(() => Math.random() - 0.5)`, a biased shuffle
+  (in Bun its classes' mean positions differed by up to ≈ 180 of 3,000), now a Fisher–Yates.
+- **Calibration**: no slow shard (Cloudflare CPU per unit: max / median 1.16 at `cal-smoke`, 1.14 at `cal-ramp`);
+  colos 0 EWR, 1 EWR, 2 EWR, 3 MIA, 4 IAD, 5 EWR, 6 MIA, 7 EWR. The tail session dropped once (1006, reopened in
+  5 s), recorded as a `problem`.
+
+### Why: what the shards that served less have in common
+
+Auth DO CPU per mix op at matched per-shard rates, N = 8 ÷ N = 1 (`matchedRate`; N = 1's CPU per op ≈ 2.0 ms):
+
+| u | near N = 1's cost | above it | median |
+|---|---|---|---|
+| 0.7 | 3, 6, 7: 1.05–1.07× | 0, 1, 2, 4, 5: 1.22–1.38× | 1.26× |
+| 2.10 | 3, 6, 7: 0.85–1.00× | 0, 1, 2, 4, 5: 1.28–1.51× | 1.32× |
+
+| Shard | colo | served at u = 2.10 | CPU per op (ms) | CPU-s/s | calibration factor |
+|---|---|---|---|---|---|
+| 0 | EWR | 83.7 % | 2.74 | 0.672 | 1.14 |
+| 1 | EWR | 85.2 % | 2.78 | 0.684 | 1.08 |
+| 2 | EWR | 79.8 % | 2.99 | 0.686 | 1.01 |
+| 3 | MIA | 99.5 % | 2.08 | 0.609 | 0.96 |
+| 4 | IAD | 91.0 % | 2.61 | 0.687 | 1.02 |
+| 5 | EWR | 87.6 % | 2.77 | 0.681 | 0.99 |
+| 6 | MIA | 88.7 % | 1.72 | 0.437 | 0.96 |
+| 7 | EWR | 99.8 % | 1.93 | 0.548 | 0.97 |
+
+1. **#434's cut shows on some hosts, not on others.** Shards 3, 6 and 7 ran the mix at N = 1's CPU per operation
+   (0.85–1.07×): on them N > 1's own overhead is gone, as the local measurement after #434 predicted (1.07×). Shards
+   0, 1, 2, 4 and 5 ran the same code and the same mix at 1.22–1.51×. Their calibration factors (0.99–1.14) do not
+   separate them from shards 3 and 7 (0.96–0.97): as in `cal2` and `draw3`, the calibration does not follow the
+   Auth workload's cost on a host.
+2. **The costlier shards stopped at N = 1's CPU ceiling.** Shards 0, 1, 2, 4 and 5 used 0.67–0.69 CPU-s/s at the
+   verdict step, against `draw3`'s knee of 0.712, and served 80–91 %. Shards 3 and 7, cheaper per operation, served
+   ≥ 99.5 % below that ceiling (0.61 and 0.55 CPU-s/s).
+3. **One shard stopped below it.** Shard 6 served 88.7 % at 0.437 CPU-s/s, with the cheapest operations of all:
+   like `cal2`'s single Auth DO (0.449), a host that gave the object less than the others did, whatever the cost per
+   operation.
+
+**Counterfactual (inferred, not measured).** Had every shard served as shards 3 and 7 did (99.5 and 99.8 %, mean
+99.65 %), the verdict step would have served ≈ 2,294 ok/s, over the 2,152.2 bar; had every shard cost what shards 0, 1, 2, 4 and 5 did and
+stopped where they did (≈ 85 %), ≈ 1,960 ok/s. So the result turns on which hosts the eight objects land on, the
+same finding as the N = 1 draws (`cal2`, `draw3`), now inside one N = 8 run.
+
+### D-111 (owner, 2026-12-15): T8 is the median of three N = 8 draws
+
+After this verdict the owner chose to treat T8 as D-110 treats T1: **the median of three N = 8 draws**, this run
+(`d110-attempt2`) counting as draw 1. Each draw is one `run --n 8 --label <x> --n1-label unlabelled,cal2,draw3` on the
+same T1 (358.7 ok/s) and the same verdict step (u = 2.10), analysed alone by `auth-r8-analyze.ts`, and judged by
+D-104's rule at that step; `scripts/auth-r8-t8.ts` reads the three analyses, refuses draws with different T1s, N = 1
+files or steps, and takes the median of the three outcomes: the result scales when at least two of the three draws
+do (counted, since a draw can serve ≥ 95 % and still fail on errors), and T8 is reported as the draws' median. With
+draw 1 at 5.74×, **both new draws must pass** (≥ 95 % served at u = 2.10, ≤ 1 % errors, so ≥ 2,152.2 ok/s). D-104's rule is otherwise unchanged. Draws 2 and 3 run as `--label d111-draw2`
+and `--label d111-draw3`, one after the other, each torn down and verified before the next.
+
