@@ -6074,7 +6074,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const due = this.due;
     this.warmAll();
     let ran: string[] = [];
-    let out: { v: number; changes: RowChange[]; leftDue: number } | null = null;
+    let out: { v: number; changes: RowChange[]; leftDue: number; cmds: boolean } | null = null;
     let point: Parameters<Shard["emitAfterCommit"]>[1][number] | null = null;
     try {
       out = this.driver.transaction(() => {
@@ -6097,7 +6097,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const lease = leaseOf(r.value, r.scheduled);
         const leftDue = due.postCheck(item, ran, now, Math.max(now, Date.now()), lease);
         due.batchDone(item, item.ids, true);
-        return { v: this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []), changes: r.changes, leftDue };
+        return { v: this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []), changes: r.changes, leftDue, cmds: !!r.authCommands };
       });
     } catch (e) {
       this.ringPending = null;
@@ -6125,6 +6125,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return;
     }
     due.committed(item, ran.length, out.leftDue);
+    // #235: as after a job's commit; this same alarm turn sends them, after its due batches.
+    if (out.cmds) this.authCommandsWritten();
     this.applyRing();
     if (out.changes.length) this.lastWrite = Date.now();
     this.version = out.v;
