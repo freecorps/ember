@@ -32,6 +32,23 @@ await t.finishScheduled();     // or every job left
   that shard reads an empty table and `ctx.db.replicaStatus(table).state` is `pending`. `ctx.shards.list/fanOut` in
   actions go over the shards the test has used.
 
+## Due indexes: `.due()`
+
+`t.advance(ms)` runs due turns and jobs in time order, in every shard the test has used:
+
+```ts
+const id = await t.mutation(api.sessions.create, { ttl: 60_000 });   // expiresAt = now + 60 s
+await t.advance(60_000);                                             // internal.sessions.expire received it
+expect(await t.query(api.sessions.get, { id })).toBeNull();
+```
+
+- `t.finishScheduled()` delivers the rows due by the clock its jobs reach. It never jumps to a row's time: use `advance`.
+- `t.due.run()` runs what is due at the current clock (with `options.clock`, move your clock first).
+- `t.due.rows()` lists the rows a delivery left behind: `retry` (with the time of the next attempt), `parked` or
+  `leased`, with `lastError`. A handler that throws does not fail `advance`; assert `t.due.rows()` is empty.
+
+Batches, retries, bisection, parking and leases are the runtime's own code. Crashes are not emulated.
+
 ## Files: `ctx.storage`
 
 `ctx.storage` of actions and HTTP actions (`store`, `get`, `getUrl`, `getMetadata`, `delete`, `generateUploadUrl`)
