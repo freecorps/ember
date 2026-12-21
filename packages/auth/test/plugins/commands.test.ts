@@ -4,13 +4,17 @@
  * come back through `onComplete`. Each crash boundary of §5.4 that exists at one Auth DO is a real one: the object is
  * aborted at that point (`ctx.abort()`), its storage kept. Synthetic data only.
  */
-import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { APIError } from "better-auth/api";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { COMMAND_CUTOFF_MS, commandsTest, SEEN_RETENTION_MS, type AuthCommandIn, type AuthCommandOut } from "../../src/commands.ts";
+import { getCurrentAdapter } from "@better-auth/core/context";
+import { COMMAND_CUTOFF_MS, commandsTest, HOOK_FAILED_MS, HOOK_FAILED_TRIES, SEEN_RETENTION_MS, type AuthCommandIn, type AuthCommandOut } from "../../src/commands.ts";
+import { currentFetchTimeoutMs } from "../../src/fetch-timeout.ts";
+import { AUTH_BUSY } from "../../src/shards/reservations.ts";
 import type { AuthRpc } from "../../src/worker.ts";
 import { ember, ORIGIN } from "./auth.config.ts";
-import { query, rnd, signedUp, sleep } from "./helpers.ts";
+import { profilesUntil, query, rnd, signedUp, sleep } from "./helpers.ts";
+import { privateState, stateful } from "./shapes.ts";
 import { commandGate, COMMANDS, SHARD, shardsOutboxLazy, type CommandCall } from "./worker.ts";
 
 type Row = Record<string, SqlStorageValue>;
@@ -20,6 +24,7 @@ type Result = { id: string; ok: boolean; result?: Record<string, unknown>; error
 afterEach(() => {
   commandGate.on = undefined;
   delete commandsTest.afterPrepare;
+  delete commandsTest.deadlineMs;
   ember.userHook = null;
   vi.restoreAllMocks();
 });
@@ -87,6 +92,12 @@ describe("commands apply through Better Auth", () => {
     expect(await onShard(`SELECT * FROM "_ember_auth_cmd_pairs"`)).toEqual([]);
   });
 
+  it("a user a command created and renamed reaches the app's profile sync on its own", async () => {
+    const [c] = await issue([createUser({ name: "Synced" })]);
+    await issue([{ model: "user", op: "update", where: byId(c!.rowId), data: { name: "Renamed" } }]);
+    await profilesUntil(c!.rowId, (p) => p.at(-1)?.user.name === "Renamed");
+  });
+
   it("a mutation that fails leaves no command", async () => {
     const c = createUser();
     await issue([c], { fail: true });
@@ -135,7 +146,7 @@ describe("commands apply through Better Auth", () => {
       createUser(),
     ]);
     const r = await settled(ids.map((c) => c.id));
-    expect(r.map((x) => x.error?.code ?? "ok")).toEqual(["ok", "USER_ALREADY_EXISTS", "ValidationError", "ValidationError", "ValidationError", "ValidationError", "ok"]);
+    expect(r.map((x) => x.error?.code ?? "ok")).toEqual(["ok", "USER_ALREADY_EXISTS", "ValidationError", "ValidationError", "ValidationError", "CommandRefused", "ok"]);
   });
 
   it("no result carries a secret: a session's token stays in the Auth DO", async () => {
@@ -345,6 +356,174 @@ describe("exactly once across crashes (§5.4)", () => {
   });
 });
 
+/** M2 on PR #477: Better Auth runs with the app's own plugin objects, never copies of them. */
+it("plugins that keep state on `this` in `init`, or in a #private field, serve requests and run their hooks for a command", async () => {
+  const one = env.AUTH_SHAPES.get(env.AUTH_SHAPES.idFromName("auth"));
+  const two = env.AUTH_SHAPES.get(env.AUTH_SHAPES.idFromName("another"));
+  // Two Auth objects of one isolate start at once, over the same plugin objects.
+  for (const res of await Promise.all([one, two].map((s) => s.fetch(`${ORIGIN}/api/auth/ok`)))) expect(res.status, await res.text()).toBe(200);
+  for (const s of [one, two]) {
+    const [a] = (await (s as unknown as AuthRpc).applyCommands(SHARD, [wire(createUser())])) as AuthCommandOut[];
+    expect(a).toMatchObject({ ok: true, result: { name: "private stateful Synthetic" } });
+  }
+  // The objects are as the app made them: `init` is the prototype's again.
+  expect(Object.hasOwn(privateState, "init")).toBe(false);
+  expect(stateful.init.toString()).toContain("this.ready = true");
+});
+
+describe("a database hook that hangs or always throws (§4.4)", () => {
+  const failsOf = (id: string) => onAuth(`SELECT * FROM "_ember_auth_cmd_hook_fails" WHERE "id" = ?`, id);
+
+  it("a hook past the command's deadline: rolled back and retried, and what it was left doing writes nothing", async () => {
+    commandsTest.deadlineMs = 200;
+    const c = wire(createUser());
+    const ghost = newUser();
+    let bound = 0;
+    let late: unknown;
+    let done = () => {};
+    const left = new Promise<void>((r) => (done = r));
+    ember.userHook = async (_op, user) => {
+      if (user.email !== c.data.email) return;
+      bound = currentFetchTimeoutMs();
+      const db = await getCurrentAdapter(null as never);
+      await sleep(600);
+      late = await db.create({ model: "user", data: ghost }).then(() => "written", (e: unknown) => e);
+      done();
+    };
+    const [a] = await apply([c]);
+    expect(a).toEqual({ id: c.id, retry: expect.stringContaining("deadline") });
+    // The hook's own fetches are bounded as in any entry point.
+    expect(bound).toBeGreaterThan(0);
+    // The DO goes on while the hook left behind still runs.
+    expect((await apply([wire(createUser())]))[0]).toMatchObject({ ok: true });
+    await left;
+    expect(String(late)).toContain("deadline");
+    expect(await usersByEmail(ghost.email)).toEqual([]);
+    expect(await usersByEmail(c.data.email)).toEqual([]);
+    // A timeout never ends a command.
+    expect(await failsOf(c.id)).toEqual([]);
+    ember.userHook = null;
+    expect((await apply([c]))[0]).toMatchObject({ ok: true });
+  });
+
+  it("an after hook past the deadline delays the answer no longer; the command is applied", async () => {
+    commandsTest.deadlineMs = 200;
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const revoke = ember.revoke;
+    const { user } = await signedUp("cmd-after");
+    const [s] = await onAuth(`SELECT "id" FROM "session" WHERE "userId" = ?`, user.id);
+    ember.revoke = () => new Promise(() => {});
+    try {
+      expect(await apply([wire({ model: "session", op: "delete", where: byId(String(s!.id)) })])).toMatchObject([{ ok: true }]);
+    } finally {
+      ember.revoke = revoke;
+    }
+    expect(logged.mock.calls.flat().join(" ")).toContain("an after hook failed");
+  });
+
+  it("a hook that always throws: HookFailed after 10 tries and 10 minutes, then the pair moves on", async () => {
+    const [bad, good] = [createUser(), createUser()];
+    ember.userHook = async (_op, user) => {
+      if (user.email === bad.data!.email) throw new Error("synthetic hook bug");
+    };
+    const ids = (await issue([bad, good])).map((c) => c.id);
+    // Often enough, not for long enough: still transient, and the pair waits.
+    await vi.waitFor(async () => expect(Number((await failsOf(ids[0]!))[0]?.n)).toBeGreaterThan(HOOK_FAILED_TRIES), { timeout: 10_000 });
+    expect(await resultsOf(ids)).toEqual([[], []]);
+    await onAuth(`UPDATE "_ember_auth_cmd_hook_fails" SET "since" = "since" - ? WHERE "id" = ?`, HOOK_FAILED_MS, ids[0]!);
+    const [failed, ok] = await settled(ids);
+    expect(failed).toMatchObject({ ok: false, error: { code: "HookFailed", message: expect.stringMatching(/user create\.before database hook of the app threw \d+ times over 10 minutes: synthetic hook bug/) } });
+    expect(ok).toMatchObject({ ok: true });
+    expect(await usersByEmail(bad.data!.email)).toEqual([]);
+    expect(await seenOf(ids[0]!)).toHaveLength(1);
+    expect(await failsOf(ids[0]!)).toEqual([]);
+  });
+
+  it("10 minutes but fewer than 10 tries is transient; the stored HookFailed answers a re-send even once the hook is fixed", async () => {
+    const c = wire(createUser());
+    ember.userHook = async () => Promise.reject(new Error("synthetic hook bug"));
+    expect((await apply([c]))[0]).toMatchObject({ retry: expect.stringContaining("synthetic hook bug") });
+    await onAuth(`UPDATE "_ember_auth_cmd_hook_fails" SET "since" = "since" - ?, "n" = ? WHERE "id" = ?`, HOOK_FAILED_MS, HOOK_FAILED_TRIES - 2, c.id);
+    expect((await apply([c]))[0]).toHaveProperty("retry");
+    const [failed] = await apply([c]);
+    expect(codeOf(failed)).toBe("HookFailed");
+    ember.userHook = null;
+    expect((await apply([c]))[0]).toEqual(failed);
+    expect(await usersByEmail(c.data.email)).toEqual([]);
+  });
+
+  it("a storage error, a timeout or AUTH_BUSY passed on by a hook never counts; a constraint its own write broke does", async () => {
+    const taken = newUser();
+    await apply([wire({ model: "user", op: "create", data: taken })]);
+    const db = () => getCurrentAdapter(null as never);
+    const outcome = async (hook: () => Promise<unknown>) => {
+      const c = wire(createUser());
+      ember.userHook = async () => void (await hook());
+      const [a] = await apply([c]);
+      expect(a).toHaveProperty("retry");
+      return (await failsOf(c.id)).length;
+    };
+    await onAuth(`ALTER TABLE "passkey" RENAME TO "passkey_away"`);
+    try {
+      expect(await outcome(async () => (await db()).findMany({ model: "passkey" })), "storage").toBe(0);
+    } finally {
+      await onAuth(`ALTER TABLE "passkey_away" RENAME TO "passkey"`);
+    }
+    expect(await outcome(async () => Promise.reject(new DOMException("synthetic", "TimeoutError"))), "timeout").toBe(0);
+    expect(await outcome(async () => Promise.reject(new APIError("SERVICE_UNAVAILABLE", { code: AUTH_BUSY, message: "busy" }))), "busy").toBe(0);
+    expect(await outcome(async () => (await db()).create({ model: "user", data: taken })), "constraint").toBe(1);
+    expect(await outcome(async () => Promise.reject(new APIError("BAD_GATEWAY", { message: "5xx" }))), "5xx").toBe(1);
+  });
+});
+
+/**
+ * §5.5: the app shard restored to a point in time. Local workerd has no PITR, so the platform's part is played here as in
+ * packages/runtime/test/restore.test.ts: the restore is scheduled on a fake, the database is put back to what it held at
+ * the bookmark, the object restarts, and the real `restoreFinish` runs. The Auth DO is not restored.
+ */
+it("an app shard restored to an earlier point sends its commands again: one effect, the first result, one onComplete", async () => {
+  type RestoreRpc = { bookmarkNow(shard: string, reason: string): Promise<{ bookmark: string }>; restorePrepare(shard: string, bookmark: string, label: string): Promise<{ undo: string; rows: unknown[]; nonce: string; instance: string }>; restoreFinish(shard: string, info: unknown): Promise<unknown> };
+  const rpc = () => shard() as unknown as RestoreRpc;
+  // The bookmark: the command written, not sent.
+  let hold = true;
+  commandGate.on = (call) => (hold ? Promise.reject(new Error("test: held")) : call.run());
+  const [before, after] = [createUser(), createUser()];
+  const [a] = await issue([before]);
+  const { bookmark } = await rpc().bookmarkNow(SHARD, "manual:test");
+  const pending = await onShard(`SELECT * FROM "_ember_auth_commands"`);
+  expect(pending.map((r) => r.id)).toEqual([a!.id]);
+  // After it: the command applied and recorded, and another one issued, applied and recorded.
+  hold = false;
+  const [first] = await settled([a!.id]);
+  expect(first).toMatchObject({ ok: true, result: { id: a!.rowId } });
+  const [b] = await issue([after]);
+  await settled([b!.id]);
+
+  await runInDurableObject(shard(), (_i, state) => {
+    (state.storage as unknown as { onNextSessionRestoreBookmark(b: string): Promise<string> }).onNextSessionRestoreBookmark = async () => bookmark;
+  });
+  const prepared = await rpc().restorePrepare(SHARD, bookmark, "test");
+  await runInDurableObject(shard(), (_i, state) =>
+    state.storage.transactionSync(() => {
+      const { sql } = state.storage;
+      sql.exec(`DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'`);
+      sql.exec(`DELETE FROM "commandResults"`);
+      for (const r of pending) sql.exec(`INSERT INTO "_ember_auth_commands" (${Object.keys(r).map((k) => `"${k}"`).join(", ")}) VALUES (${Object.keys(r).map(() => "?").join(", ")})`, ...Object.values(r));
+    }),
+  );
+  await evictDurableObject(shard());
+  const sent: string[] = [];
+  commandGate.on = (call) => (sent.push(...call.batch.map((c) => c.id)), call.run());
+  await rpc().restoreFinish(SHARD, { ...prepared, bookmark, label: "test" });
+
+  expect(await settled([a!.id])).toEqual([first]);
+  expect(sent).toEqual([a!.id]);
+  expect(await usersByEmail(before.data!.email)).toHaveLength(1);
+  // The command issued after the bookmark: unknown to the restored shard, its effect stays (the Auth DO was not restored).
+  expect(await resultsOf([b!.id])).toEqual([[]]);
+  expect(await usersByEmail(after.data!.email)).toHaveLength(1);
+});
+
 describe("retention and the cutoff (§5.2)", () => {
   it("a command past the cutoff that has no `seen` entry is CommandExpired and never applied", async () => {
     commandGate.on = () => Promise.reject(new Error("test: the Auth DO is down"));
@@ -413,7 +592,8 @@ describe("what slice 1 refuses, in the Auth DO itself (until slice 3's tenant ch
     expect(await usersByEmail(c.data!.email)).toEqual([]);
   });
 
-  it.each(["account", "verification", "twoFactor", "jwks"])("%s rows, whatever the operation", async (model) => {
+  // An allowlist: a plugin's credential table is refused without being named anywhere.
+  it.each(["account", "verification", "twoFactor", "jwks", "passkey", "apikey", "deviceCode", "oauthAccessToken", "constructor", "nope"])("%s rows, whatever the operation", async (model) => {
     const out = await apply([
       wire({ model, op: "create", data: { id: "x" } }),
       wire({ model, op: "update", where: byId("x"), data: { value: "x" } }),

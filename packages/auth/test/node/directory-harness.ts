@@ -39,7 +39,8 @@ import { SSO_INDEX, SSO_SET } from "../../src/shards/sso-domains.ts";
 import { bodyKeys, createDirectory, type Directory, type DirectoryRpc } from "../../src/shards/reservations.ts";
 import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Router, type RouterHost } from "../../src/shards/router.ts";
 import { deferSends } from "../../src/shards/sends.ts";
-import { watchAccountCreateHooks } from "../../src/shards/write-first.ts";
+import { captureDatabaseHooks } from "../../src/plugin-hooks.ts";
+import { writeFirstOf } from "../../src/shards/write-first.ts";
 
 export const KEY = "0f".repeat(32);
 const SECRET = "directory-secret-directory-secret-directory-0123456789";
@@ -643,8 +644,9 @@ export async function cluster(
     if (!c.keys.length) c.keys = keySpecsOf(specs);
     // RC17: the send callbacks wrapped before `betterAuth()` reads the options, as the Auth DO does (`worker.ts`).
     if (router && !ro?.eagerSends) deferSends(options);
-    if (router) writeFirst = watchAccountCreateHooks(options);
-    auth = betterAuth(options);
+    const hooks = captureDatabaseHooks(options);
+    if (router) writeFirst = writeFirstOf(hooks);
+    auth = hooks.start(() => betterAuth(options));
     return Object.assign(shard, { auth, api: auth.api as unknown as Record<string, Endpoint>, dir, refs: refs!, mirror: mirror! });
   }
 

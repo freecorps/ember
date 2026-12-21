@@ -11,6 +11,7 @@ import { emberAuth, type ProfileSyncHook } from "../../src/worker.ts";
 import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN } from "./auth.config.ts";
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
 import * as app from "./app.ts";
+import { shapes } from "./shapes.ts";
 
 export { Shard, System } from "@freecorps/ember-runtime";
 
@@ -99,6 +100,10 @@ export class ShardsHookAuth extends shardsHook.Auth {
     hookAlarms.push({ at: await this.ctx.storage.getAlarm(), endedAt: Date.now(), hooked: hookEvents.length > events });
   }
 }
+
+/** M2 on PR #477: an Auth DO at N = 1 whose plugins keep state on `this` (`shapes.ts`). */
+export const shapesAuth = emberAuth({ emailAndPassword: { enabled: true }, baseURL: ORIGIN, trustedOrigins: [ORIGIN], plugins: shapes }, { project: "plug-shapes", binding: "AUTH_SHAPES" });
+export const ShapesAuth = shapesAuth.Auth;
 
 /** #235: the commands' sender, with short waits (`commands.test.ts`). */
 export const COMMANDS = { batch: 4, timeoutMs: 400, backoffBaseMs: 20, backoffMaxMs: 100 };

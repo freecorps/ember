@@ -166,8 +166,9 @@ import { LIST_DEPTH, tierStatus, tierUsers, WindowRate, type AuthShardStatus } f
 import { needsShardsOptIn, tierJwks, tierRotate, withStaticFingerprint } from "./shards/keys.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
-import { watchAccountCreateHooks } from "./shards/write-first.ts";
-import { captureDatabaseHooks, createCommandApplier, type AuthCommandIn, type AuthCommandOut, type CommandContext, type DatabaseHooksEntry } from "./commands.ts";
+import { writeFirstOf } from "./shards/write-first.ts";
+import { captureDatabaseHooks, type CapturedHooks } from "./plugin-hooks.ts";
+import { createCommandApplier, type AuthCommandIn, type AuthCommandOut, type CommandContext } from "./commands.ts";
 import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import { authBasePath, type Identity } from "./types.ts";
@@ -666,7 +667,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     readonly options: BetterAuthOptions;
     /** `user` fields that never leave the DO (`hidden.ts`). */
     private hiddenUser: ReadonlySet<string> = new Set();
-    #databaseHooks: () => DatabaseHooksEntry[] = () => [];
+    /** Better Auth's database hooks (`plugin-hooks.ts`): what the Auth commands write through (#235). */
+    readonly #databaseHooks: CapturedHooks;
     private counters = { localHashes: 0, plannedHashes: 0, plannedVerifies: 0, grantKeyUnreadable: 0, tokenSelfInvalidations: 0, claimsDrift: 0 };
     /** Logged once per wake (§2.5, §2.6). */
     #driftLogged = false;
@@ -947,14 +949,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
       // options themselves, before `betterAuth()` reads them, so its context holds the wrappers from the start (a throw
       // here fails the construction: never unwrapped senders at N > 1).
-      if (router) {
-        deferSends(this.options);
-        writeFirst = watchAccountCreateHooks(this.options);
-      }
-      // Auth commands write through the same database hooks as a request (#235, `commands.ts`).
+      if (router) deferSends(this.options);
       this.#databaseHooks = captureDatabaseHooks(this.options);
+      if (router) writeFirst = writeFirstOf(this.#databaseHooks);
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
-      this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
+      this.auth = this.#databaseHooks.start(() => bounded(() => betterAuth(this.options))) as unknown as AuthInstance;
       const userFields = getAuthTables(this.options).user?.fields ?? {};
       this.hiddenUser = hiddenFieldsOf("user", userFields, hiddenUserFieldsOf(config));
       if (!opts?.deferBoot) void ctx.blockConcurrencyWhile(() => this.boot());
@@ -2708,7 +2707,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         hiddenUserFields: hiddenUserFieldsOf(config),
         sharded: !!layout,
       });
-      return this.#commands.apply(source, batch);
+      const commands = this.#commands;
+      return bounded(() => commands.apply(source, batch));
     }
 
     async stats(): Promise<AuthStats> {
