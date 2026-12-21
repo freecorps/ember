@@ -17,7 +17,11 @@ import { installSingletonHook, singletonScope, singletonScopesReady } from "./si
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
+import { installModuleEnv } from "./module-env.ts";
 import { parse, stringify } from "./wire.ts";
+
+// The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
+installModuleEnv();
 
 /** An action job message's args: `argsJson` (wire text, int64 tagged) when set, else `args`. */
 const jobArgs = (job: ActionJobMessage): unknown => (typeof job.argsJson === "string" ? parse(job.argsJson) : job.args) ?? {};

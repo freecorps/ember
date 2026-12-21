@@ -37,6 +37,11 @@ export type EmberErrorCode =
   | "WrongShard"
   /** An action read a declared env var (`defineApp({ env })`) that is not set or invalid. */
   | "EnvMissing"
+  /**
+   * A query or mutation read the module-level `env` (`./_generated/server`) for a var not listed in
+   * `defineApp({ publicEnv })`. `data`: `{ name }`.
+   */
+  | "EnvNotPublic"
   /** `defineTriggers` / `createEngine({ triggers })` naming a table that is not the app's, or a trigger that is not a function. */
   | "InvalidTrigger"
   /** Triggers ran more than the per-mutation cap (a trigger whose writes keep firing triggers). */

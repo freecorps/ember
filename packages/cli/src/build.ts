@@ -8,7 +8,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { constants as vmConstants, runInThisContext } from "node:vm";
-import { cronList } from "@freecorps/ember-server";
+import { cronList, setEnvSource } from "@freecorps/ember-server";
 import * as esbuild from "esbuild";
 import type { AuthStaticSettings } from "@freecorps/ember-auth";
 import type { RefreshDeployOptions } from "./deploy/claims.ts";
@@ -443,11 +443,18 @@ export async function loadProjectCode(project: Project, files = discover(project
     }
   }
   let mod: EvalExports;
-  if (cjs !== null) mod = evaluateCjs(cjs, join(outDir, "ember-eval.cjs"));
-  else {
-    const esm = await esbuild.build({ ...options, format: "esm" });
-    inputs = bundledInputs(esm.metafile);
-    mod = await importEsm(outDir, esm.outputFiles[0]!.text);
+  // The module-level `env` (#245) while the code is evaluated here: the shell's environment, and an unset var reads as
+  // "" (module scope often builds clients from secrets this machine does not have: `new Client(env.KEY)`).
+  const previousEnv = setEnvSource(() => process.env, { placeholders: true });
+  try {
+    if (cjs !== null) mod = evaluateCjs(cjs, join(outDir, "ember-eval.cjs"));
+    else {
+      const esm = await esbuild.build({ ...options, format: "esm" });
+      inputs = bundledInputs(esm.metafile);
+      mod = await importEsm(outDir, esm.outputFiles[0]!.text);
+    }
+  } finally {
+    setEnvSource(previousEnv.source, { placeholders: previousEnv.placeholders === true });
   }
   return { files, schema: mod.schema, crons: cronList(mod.crons), authConfig: mod.authConfig, app: mod.app, http: mod.http, triggers: mod.triggers, importConfig: mod.importConfig, modules: mod.modules, inputs };
 }

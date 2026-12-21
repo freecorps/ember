@@ -43,6 +43,7 @@ import {
   replicatedGroupOf,
   replicatedSnapshot,
   seededRandom,
+  setEnvSource,
   replicatedTablesOf,
   REPLICATED_SOURCE,
   shardKindOf,
@@ -100,7 +101,10 @@ export interface EmberTestOptions {
   triggers?: TriggersDefinition;
   /** Shard of calls that name none and do not route. Default `global:main`. */
   defaultShard?: string;
-  /** `ctx.env` of actions. */
+  /**
+   * `ctx.env` of actions, and what the module-level `env` of `./_generated/server` reads once this harness is created
+   * (it is one per process: the last harness given `env` wins; without one it reads `process.env`).
+   */
   env?: Record<string, unknown>;
   /**
    * `ember/ember.config.ts`'s default export (`defineApp().use(component, ...)`): its components are composed in, and
@@ -231,6 +235,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     if (!external) own = Math.max(own, t);
   };
   const defaultShard = options.defaultShard ?? "global:main";
+  if (options.env) {
+    const env = { ...options.env };
+    setEnvSource(() => env);
+  }
   const engines = new Map<string, Engine>();
   /** Each shard's catalog `registeredAt`: the test clock's time of its first touch (deterministic, catalog W23). */
   const touched = new Map<string, number>();
