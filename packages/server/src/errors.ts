@@ -7,6 +7,10 @@ export type EmberErrorCode =
   /** More documents read in one transaction than `limits.documentsRead` (16 384 by default). */
   | "TooManyDocumentsRead"
   | "TooManyWrites"
+  /** More bytes of documents read in one transaction than `limits.bytesRead` (16 MiB by default). */
+  | "TooManyBytesRead"
+  /** More bytes of documents written in one mutation than `limits.bytesWritten` (16 MiB by default). */
+  | "TooManyBytesWritten"
   | "DocumentTooLarge"
   | "SchemaError"
   | "MigrationRefused"
@@ -271,6 +275,8 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "TooManyReads",
   "TooManyWrites",
   "TooManyDocumentsRead",
+  "TooManyBytesRead",
+  "TooManyBytesWritten",
   "DocumentTooLarge",
   "LimitExceeded",
   "IndexNotReady",

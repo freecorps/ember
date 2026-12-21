@@ -227,7 +227,13 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
       throw unsupported("ctx.scheduler.list");
     },
   };
-  const ctx = { db, auth: authApi(identity), fail: failApi(fn), now: o.now ?? Date.now(), storage, scheduler, runQuery };
+  // The server's transaction budget: a replica has none.
+  const meta = {
+    getTransactionMetrics: () => {
+      throw unsupported("ctx.meta.getTransactionMetrics");
+    },
+  };
+  const ctx = { db, auth: authApi(identity), fail: failApi(fn), now: o.now ?? Date.now(), storage, scheduler, runQuery, meta };
   // `authorize` (a query whose result is shared by every authorized caller) runs first here too: same outcome.
   if (fn.authorize) {
     const r = fn.authorize(ctx, a);

@@ -8,9 +8,10 @@
 // The batches of a job and the cursor commit together, so a crash re-runs them (the job is retried) and a thrown
 // batch is undone alone: the batches before it in the job commit with the cursor after them (status failed; `start`
 // resumes from that batch). A job over the shard's per-transaction limits (TooManyReads / TooManyWrites /
-// TooManyDocumentsRead) spends its transaction: the step fails as a whole and the scheduler retries the job. The retry
-// sees `attempts > 0` (ctx.scheduler.get) and, instead of running the same work again, lowers it and schedules a fresh
-// job: first to one batch per job (`stepBatches`), then halving the batch size, down to 1 document.
+// TooManyDocumentsRead / TooManyBytesRead / TooManyBytesWritten) spends its transaction: the step fails as a whole and
+// the scheduler retries the job. The retry sees `attempts > 0` (ctx.scheduler.get) and, instead of running the same
+// work again, lowers it and schedules a fresh job: first to one batch per job (`stepBatches`), then halving the batch
+// size, down to 1 document.
 // The budget counts documents, not time: the Workers clock does not move during synchronous code, and the shard's
 // row limits are what a transaction can run into.
 
@@ -168,7 +169,7 @@ function priorAttempts(ctx: Ctx, job: string | undefined): number {
   }
 }
 
-const LIMIT_ERRORS = new Set(["TooManyReads", "TooManyWrites", "TooManyDocumentsRead"]);
+const LIMIT_ERRORS = new Set(["TooManyReads", "TooManyWrites", "TooManyDocumentsRead", "TooManyBytesRead", "TooManyBytesWritten"]);
 
 /** Batches a job may run with batches of `size` (the cap `stepBatches` and the document budget). */
 const batchesFor = (r: Row, size: number) => Math.max(1, Math.min(r.stepBatches ?? STEP_BATCHES, Math.floor(STEP_DOCUMENTS / Math.max(1, size))));

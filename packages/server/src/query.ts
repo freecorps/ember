@@ -133,7 +133,14 @@ export interface TableRuntime {
  * `row`: the SQL row it was decoded from (the engine's scans), for a mutation's read cache. `match`: whether the row
  * passes the run's `.filter()`, when the env decided it (a filter pushed to SQLite); undefined: `passes` decides.
  */
-export type ScannedRow = { key: Uint8Array; doc: Doc; row?: SqlRow | undefined; match?: boolean | undefined };
+export type ScannedRow = {
+  key: Uint8Array;
+  doc: Doc;
+  row?: SqlRow | undefined;
+  match?: boolean | undefined;
+  /** The bytes of the row's data columns as read (`sqlValueBytes` each): the engine's scans tell them. */
+  bytes?(): number;
+};
 
 /**
  * What a query needs from the running transaction. The engine implements it over SQL (`sqlScan`); offline
@@ -158,6 +165,11 @@ export interface QueryEnv {
   isStaged(table: string, index: string): boolean;
   kinds: ReadonlyMap<string, IndexKind>;
   getById(id: string): Doc | null;
+  /**
+   * Told each row a scan keeps (it passed the `.filter()`, if any): the engine counts its bytes (`Limits.bytesRead`).
+   * The rows a `.filter()` drops are not told, so the count is the same whether SQLite or JS decided the filter.
+   */
+  returned?(row: ScannedRow): void;
   /** Counters of the run (`ember dev` feedback): absent when nobody asked. */
   profile?: QueryProfile;
 }
@@ -442,6 +454,7 @@ export class QueryImpl {
     const docs: Doc[] = [];
     // The matching rows: their keys (a cursor needs one) are read only where used (compact format 3 computes them).
     const matched: ScannedRow[] = [];
+    const returned = env.returned;
     let stoppedAt: Uint8Array | undefined;
     if (want === 0) stoppedAt = asc ? lo : hi;
     let curLo = lo;
@@ -464,6 +477,7 @@ export class QueryImpl {
         }
         docs.push(row.doc);
         matched.push(row);
+        if (returned) returned(row);
         if (docs.length >= want) {
           stoppedAt = row.key;
           break;
@@ -487,6 +501,19 @@ export class QueryImpl {
 const noKey = (): undefined => undefined;
 
 // ------------------------------------------------------------------------------------------------ SQL backend
+
+/**
+ * The bytes of one stored value, as `Limits.bytesRead` counts them: a string its length (UTF-16 code units, read off
+ * the string: nothing is encoded), a number 8, a BLOB its length, NULL 0.
+ */
+export const sqlValueBytes = (x: SqlValue | bigint | undefined): number => (typeof x === "string" ? x.length : x == null ? 0 : typeof x === "object" ? x.byteLength : 8);
+
+/** The bytes of the data columns (`layout.dataColumns`) of a row read as an object (`sqlValueBytes` each). */
+export function rowBytes(row: SqlRow, columns: readonly string[]): number {
+  let n = 0;
+  for (let i = 0; i < columns.length; i++) n += sqlValueBytes(row[columns[i]!]);
+  return n;
+}
 
 /** `SqlDriver.execRaw` through the transaction's counters: rows as arrays, in the statement's column order. */
 export type RawExec = (sql: string, ...params: SqlValue[]) => SqlValue[][];
@@ -593,6 +620,9 @@ class SqlScannedRow implements ScannedRow {
   get doc(): Doc {
     return (this.decoded ??= this.t.decode(this.raw));
   }
+  bytes(): number {
+    return rowBytes(this.raw, this.t.layout.dataColumns);
+  }
 }
 
 /** `SqlScannedRow` over a row read as an array (`ScanOptions.raw`): `layout.dataColumns` from `base`. */
@@ -611,6 +641,13 @@ class RawScannedRow implements ScannedRow {
   }
   get doc(): Doc {
     return (this.decoded ??= decodeValues(this.t.layout, this.vals, this.base));
+  }
+  bytes(): number {
+    const { vals, base } = this;
+    const end = base + this.t.layout.dataColumns.length;
+    let n = 0;
+    for (let i = base; i < end; i++) n += sqlValueBytes(vals[i]);
+    return n;
   }
 }
 
@@ -822,7 +859,10 @@ function creationScan(
   }
 }
 
-/** The SQL behind `QueryEnv.pluginQuery`: the kind's own `query` (FTS5 for search). */
+/**
+ * The SQL behind `QueryEnv.pluginQuery`: the kind's own `query` (FTS5 for search). `decoded`: told each row the kind
+ * decodes, with its document.
+ */
 export function sqlPluginQuery(
   exec: (sql: string, ...params: SqlValue[]) => SqlRow[],
   kind: IndexKind,
@@ -830,7 +870,15 @@ export function sqlPluginQuery(
   spec: IndexSpec,
   arg: unknown,
   limit?: number,
+  decoded?: (row: SqlRow, doc: Doc) => void,
 ): { docs: Doc[]; data?: unknown } {
   if (!kind.query) throw new EmberError("QueryError", `Index kind ${kind.kind} cannot be queried in a query/mutation`);
-  return kind.query({ layout: t.layout, spec, exec, decode: t.decode, ...(limit === undefined ? {} : { limit }) }, arg);
+  const decode = decoded
+    ? (row: SqlRow): Doc => {
+        const doc = t.decode(row);
+        decoded(row, doc);
+        return doc;
+      }
+    : t.decode;
+  return kind.query({ layout: t.layout, spec, exec, decode, ...(limit === undefined ? {} : { limit }) }, arg);
 }

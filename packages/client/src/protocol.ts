@@ -88,6 +88,8 @@ export type ErrorCode =
   | "TooManyReads"
   | "TooManyDocumentsRead"
   | "TooManyWrites"
+  | "TooManyBytesRead"
+  | "TooManyBytesWritten"
   | "DocumentTooLarge"
   /** A write would grow a `.replicated()` group past the pull layout's cap (#220) */
   | "LimitExceeded"
