@@ -70,6 +70,9 @@ export class DoSqlDriver implements SqlDriver {
    */
   readOnly: { code: string; message: string; data?: unknown } | null = null;
 
+  /** Called after a `transaction()` (or savepoint) rolled back, before its error propagates: in-memory copies are stale. */
+  onRollback: (() => void) | null = null;
+
   constructor(private readonly storage: DurableObjectStorage) {}
 
   exec(sql: string, ...params: SqlValue[]): SqlExecResult {
@@ -138,19 +141,24 @@ export class DoSqlDriver implements SqlDriver {
 
   transaction<T>(fn: () => T): T {
     this.counters.transactions++;
-    return this.storage.transactionSync(() => {
-      this.depth++;
-      try {
-        const r = fn();
-        if (isThenable(r)) {
-          // Swallow the eventual rejection; the error below is the one that matters.
-          Promise.resolve(r).catch(() => {});
-          throw new TypeError("SqlDriver.transaction: callback returned a Promise; mutations must be synchronous");
+    try {
+      return this.storage.transactionSync(() => {
+        this.depth++;
+        try {
+          const r = fn();
+          if (isThenable(r)) {
+            // Swallow the eventual rejection; the error below is the one that matters.
+            Promise.resolve(r).catch(() => {});
+            throw new TypeError("SqlDriver.transaction: callback returned a Promise; mutations must be synchronous");
+          }
+          return r;
+        } finally {
+          this.depth--;
         }
-        return r;
-      } finally {
-        this.depth--;
-      }
-    });
+      });
+    } catch (e) {
+      this.onRollback?.();
+      throw e;
+    }
   }
 }

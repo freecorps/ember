@@ -137,6 +137,7 @@ import {
 import { REPLICA_APPLY_FN } from "./replication.ts";
 import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
+import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, leaseOf, type DueInspection, type DueItem } from "./due.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
 import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
@@ -193,6 +194,12 @@ const NEXT_DUE_JOBS_SQL = nextDueJobsSql("?2");
 class BatchCut extends Error {
   constructor(readonly size: number) {
     super("batch cut");
+  }
+}
+/** Thrown inside `runDueBatch`'s transaction: the due handler threw (or returned an invalid lease), so it is undone. */
+class DueThrown extends Error {
+  constructor(readonly error: { code: string; message: string }) {
+    super(error.message);
   }
 }
 /** Due mutation jobs run in one transaction (one change-log row, one publish), at most this many. */
@@ -670,6 +677,8 @@ export interface ShardInspection {
     alarmBcastReads: number;
     /** `_ember_rt_meta` reads (`next_maint`, `backfill`) by `armAlarm`. */
     alarmMetaReads: number;
+    /** Due indexes' minimums read (due-indexes.md §3.1, §3.2): by an arm, a due turn or `inspect`. */
+    alarmDueReads: number;
     /** Subscriptions restored by a wake (dormant) that have since run. */
     warmed: number;
     /** `_files` rows removed by GC (since boot). */
@@ -713,6 +722,8 @@ export interface ShardInspection {
   ephemeral: { channels: number; members: number; joins: number; messages: number; delivered: number; refused: number; timedOut: number };
   /** Statements and rows by kind since this object instance started (`DoSqlDriver.counters`). */
   sql: SqlCounters;
+  /** The due bindings (due-indexes.md §10): next time, entries by state, deferral, counters since the start. */
+  due: DueInspection[];
 }
 
 interface QueryEntry {
@@ -1000,6 +1011,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly storageOpts: FileStoreOptions;
   private readonly files: FileStore;
   private engine!: Engine;
+  /** Due indexes (due.ts, docs/design/due-indexes.md): made at boot from the schema's bindings. */
+  private due!: DueIndexes;
   private version = 0;
   private epoch = "";
   private shardName: string | null = null;
@@ -1396,6 +1409,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ...this.e2eeAllowOpt(),
     });
     this.index = createMatchIndex<string>(this.cfg.schema);
+    this.due = this.openDue();
     this.refused = null;
 
     if (deployId && deployMark !== undefined) {
@@ -1408,8 +1422,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // (migrate.ts); a brand-new shard learns its name with its first request, and has nothing to migrate yet.
     this.shardName = this.getMeta("shard");
     let migrated = false;
+    const from = this.getMeta("schema_version");
     if (!cached) {
-      const from = this.getMeta("schema_version");
       // A runtime upgrade may have storage work for an unchanged schema (classic tables -> compact storage).
       if (from !== schemaVersion || this.engine.storageBehind()) {
         try {
@@ -1460,6 +1474,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     this.epoch = epoch;
 
+    // Due bindings the deploy removed or redefined leave nothing behind (due-indexes.md §6.2), nor does state a rollback
+    // left unmaintained (§5.1). In the boot's synchronous part, so it is durable with the migration.
+    if (migrated && !this.refused) {
+      this.due.resetStore();
+      this.driver.transaction(() => this.due.migrated(from, schemaVersion, Date.now(), [...(this.metaCache?.keys() ?? [])]));
+    }
     if (migrated) await this.recordBookmark("migrate");
     if (migrated) this.ctx.waitUntil(this.reportCatalog(true));
     // The bucket's report (catalog §7.1, F11): due once after each migration, at `migrated_at + hash(name) mod 1 h`. A
@@ -1472,7 +1492,44 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.dirBootScan();
     this.catalogBoot();
     // After a migration (possibly fixing an earlier refusal, during which the alarm stood down) re-arm for jobs too.
-    if (!this.refused && (migrated || this.getMeta("backfill") !== null)) this.armAlarm();
+    // Due bindings too (§6.1): the first boot of a runtime that delivers them finds rows no alarm was ever set for, and a
+    // boot after a crash finds the marker.
+    if (!this.refused && (migrated || this.due.active || this.getMeta("backfill") !== null)) await this.armAtBoot(migrated || this.getMeta("backfill") !== null);
+  }
+
+  /**
+   * The boot's arm: only ever moves the stored alarm earlier. Not every subsystem's next time is known yet (a target's
+   * puller is made by the shard's first request, `global:main`'s publisher boots in its first turn), so a later or absent
+   * target here says nothing about an alarm one of them set: overwritten, its subscribers would wait for the hourly tick.
+   * An alarm nobody needs any more fires once and its turn arms from the tables. `all`: every known candidate (a
+   * migration, a backfill), else the due bindings' alone.
+   */
+  private async armAtBoot(all: boolean): Promise<void> {
+    const now = Date.now();
+    const candidates = all ? this.alarmCandidates(now) : this.due.candidates(now);
+    if (!candidates.length) return;
+    const target = Math.min(Math.max(Math.min(...candidates), now), now + MAX_ALARM_AHEAD_MS);
+    const stored = await this.ctx.storage.getAlarm();
+    // `lastArmed` stays unknown: the first arm after the boot sets its own target.
+    if (stored === null || stored > target) await this.ctx.storage.setAlarm(target);
+  }
+
+  private openDue(): DueIndexes {
+    const due = new DueIndexes(
+      {
+        driver: this.driver,
+        getMeta: (k) => this.getMeta(k),
+        setMeta: (k, v) => this.setMeta(k, v),
+        deleteMeta: (k) => this.deleteMeta(k),
+        policy: { backoff: (n) => this.backoff(n), maxAttempts: this.cfg.scheduler?.maxAttempts ?? 5 },
+        indexReady: (table, index) => this.engine.indexReady(table, index),
+        jobLive: (id) => this.driver.exec(`SELECT 1 AS x FROM _jobs WHERE job_id = ? AND state NOT IN ${TERMINAL_STATES}`, id).rows.length > 0,
+        inTransaction: () => this.driver.depth > 0,
+      },
+      this.cfg.schema.manifest,
+    );
+    this.driver.onRollback = due.active ? () => due.rolledBack() : null;
+    return due;
   }
 
   /**
@@ -1498,6 +1555,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const err = errInfo(runtimeSchemaTooNew(stored), "RuntimeSchemaTooNew");
     // An engine is still built (no I/O): every path that runs functions checks `refused` first.
     this.engine = create({ schema: this.cfg.schema, functions: this.cfg.functions, driver: this.driver, now: () => Date.now(), random: Math.random, storage: this.storageOpts });
+    this.due = this.openDue();
     this.index = createMatchIndex<string>(this.cfg.schema);
     this.refused = err;
     // The choke point: from here on the driver runs single SELECTs only, so a write no check below foresaw throws this
@@ -2213,7 +2271,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.catalogGate = null;
       }
       if (ok && !this.gatedOnCatalog()) {
+        this.due.clearGate();
         this.drain();
+        if (this.due.needsArm) this.armAlarm();
         return;
       }
       const waiting = this.pending.splice(0, this.pending.length);
@@ -2709,6 +2769,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
       }
       this.holders.clear();
+      this.due.clearGate();
       this.drain();
       this.armAlarm();
       return;
@@ -4573,6 +4634,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.nextOutboxAt = undefined;
       this.nextBcastAt = undefined;
       this.logReplicatedWrite(changes, now);
+      this.due.onChanges(changes);
       // One upsert per commit: the ring slot of version v replaces version v - ring (and carries the version, the
       // socket mutations' outcomes and the pending acks).
       const ring = this.ringColumns(v, outcomes, now);
@@ -4636,7 +4698,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
     let changes: RowChange[] = [];
     let hasJobs = false;
-    /** The batch wrote something the alarm depends on: jobs, `_files` rows, the outbox or `next_maint`. */
+    /** The batch wrote something the alarm depends on: jobs, `_files` rows, the outbox, `next_maint` or a due time. */
     let alarmInputs = false;
     /** Per executed item: rows (the batch's counters split evenly: one transaction) and result size. */
     let perItem: Array<{ rowsRead: number; rowsWritten: number; bytesOut?: () => number; error: { code: string } | null; usage?: Usage | undefined }> = [];
@@ -4706,7 +4768,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         hasJobs = res.jobs > 0 || changes.length > 0;
         // #235: Auth commands written by the batch: their tables exist now, and their pair is due.
         if (res.cmds) this.authCommandsWritten();
-        alarmInputs = res.jobs > 0 || res.files || this.touchesExternal(changes) || this.maintNew || this.bcastNew || res.cmds > 0;
+        alarmInputs = res.jobs > 0 || res.files || this.touchesExternal(changes) || this.maintNew || this.bcastNew || res.cmds > 0 || this.due.needsArm;
         this.maintNew = false;
       } catch (e) {
         this.ringPending = null;
@@ -4812,7 +4874,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const r = this.retains(fn)
       ? this.driver.exec("UPDATE _jobs SET state = 'canceled', dedup_key = NULL, run_at = ?, updated_at = ? WHERE job_id = ? AND state IN ('pending', 'dispatched') RETURNING id", now, now, jobId)
       : this.driver.exec("DELETE FROM _jobs WHERE job_id = ? AND state IN ('pending', 'dispatched') RETURNING id", jobId);
-    if (r.rows.length) this.jobChanged(jobId);
+    if (r.rows.length) {
+      this.jobChanged(jobId);
+      this.due.jobEnded(jobId, now);
+    }
     return r.rows.length > 0;
   }
 
@@ -4823,6 +4888,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.retains(job.fn as string)) this.driver.exec("UPDATE _jobs SET state = 'success', dedup_key = NULL, run_at = ?, updated_at = ?, attempts = attempts + 1, last_error = NULL WHERE id = ?", now, now, job.id as number);
     else this.driver.exec("DELETE FROM _jobs WHERE id = ?", job.id as number);
     this.jobChanged(job.job_id as string | null);
+    this.due.jobEnded(job.job_id as string | null, now);
   }
 
   /**
@@ -4948,6 +5014,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.nextMaintAt = undefined;
     this.backfillDue = undefined;
     this.reportTimes = undefined;
+    this.due.reset();
   }
 
   /**
@@ -4961,6 +5028,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Refused by RuntimeSchemaTooNew: nothing is read from the newer runtime's tables, no alarm is set or deleted.
     if (this.runtimeAhead) return;
     const now = Date.now();
+    const candidates = this.alarmCandidates(now, jobsOnly);
+    if (!candidates.length) {
+      if (this.lastArmed !== null) {
+        this.lastArmed = null;
+        void this.ctx.storage.deleteAlarm();
+      }
+      return;
+    }
+    // A refused shard runs nothing in its alarm, so every arm keeps the floor its alarm uses: without it, a call in
+    // between (a settled action, a file operation) would bring the alarm back to an overdue job for a turn that does nothing.
+    const floor = notBefore ?? (this.refused ? now + REFUSED_ALARM_MS : 0);
+    const target = Math.max(Math.min(Math.min(...candidates), now + MAX_ALARM_AHEAD_MS), floor);
+    if (this.lastArmed === target) return;
+    this.lastArmed = target;
+    // Issued in program order: the last call reflects the latest table state.
+    void this.ctx.storage.setAlarm(target);
+  }
+
+  /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armAtBoot`). */
+  private alarmCandidates(now: number, jobsOnly = false): number[] {
     this.maintNew = false;
     this.alarmStats.alarmArms++;
     const candidates: number[] = [];
@@ -5035,21 +5122,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const at = pl.alarmAt(this.pullLive(pl));
       if (at !== null) candidates.push(Math.max(at, now));
     }
-    if (!candidates.length) {
-      if (this.lastArmed !== null) {
-        this.lastArmed = null;
-        void this.ctx.storage.deleteAlarm();
-      }
-      return;
-    }
-    // A refused shard runs nothing in its alarm, so every arm keeps the floor its alarm uses: without it, a call in
-    // between (a settled action, a file operation) would bring the alarm back to an overdue job for a turn that does nothing.
-    const floor = notBefore ?? (this.refused ? now + REFUSED_ALARM_MS : 0);
-    const target = Math.max(Math.min(Math.min(...candidates), now + MAX_ALARM_AHEAD_MS), floor);
-    if (this.lastArmed === target) return;
-    this.lastArmed = target;
-    // Issued in program order: the last call reflects the latest table state.
-    void this.ctx.storage.setAlarm(target);
+    // Due indexes (due-indexes.md §3.4). On a refused migration they are not read (its tables may lack a binding's index),
+    // but the shard keeps an alarm for them (§6.2): the deploy that fixes the schema wakes no shard whose bindings it
+    // leaves as they were, so without one a row would wait for the next request.
+    if (!this.refused) for (const at of this.due.candidates(now)) candidates.push(Math.max(at, now));
+    else if (this.due.active) candidates.push(now + REFUSED_ALARM_MS);
+    return candidates;
   }
 
   private backoff(attempts: number): number {
@@ -5072,7 +5150,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       dispatchedAt === undefined
         ? this.driver.exec("UPDATE _jobs SET attempts = ?, state = ?, run_at = ?, last_error = ?, updated_at = ? WHERE id = ?", ...args)
         : this.driver.exec("UPDATE _jobs SET attempts = ?, state = ?, run_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND state = 'dispatched' AND updated_at = ? RETURNING id", ...args, dispatchedAt);
-    if (dispatchedAt === undefined || r.rows.length) this.jobChanged(job.job_id as string | null);
+    if (dispatchedAt === undefined || r.rows.length) {
+      this.jobChanged(job.job_id as string | null);
+      if (final) this.due.jobEnded(job.job_id as string | null, now);
+    }
   }
 
   /**
@@ -5824,6 +5905,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
     }
     if (!settled) return;
+    // A settled job released the rows it leased (due-indexes.md §8.2): their next time may come first.
+    if (this.due.needsArm) arm = true;
     if (!arm) {
       this.nextJobAt = known;
       return;
@@ -5852,6 +5935,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.resetAlarmCache();
     this.alarmBudget = invocationBudget();
     let ran = 0;
+    /** The catalog registration failed in this turn (the due turn does not ask again). */
+    let gateFailed = false;
     let commands: Promise<void> | undefined;
     try {
       if (this.refused) {
@@ -5898,7 +5983,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           // stays pending (no attempt counted) and the alarm tries again later. Action jobs go on (their writes are
           // mutations, gated on their own). Re-select after awaiting so a job canceled during registration never runs.
           if (this.gatedOnCatalog()) {
-            if (!(await this.catalogReadyForJobs())) this.deferMutationJobs(Date.now());
+            if (!(await this.catalogReadyForJobs())) {
+              gateFailed = true;
+              this.deferMutationJobs(Date.now());
+            }
             continue;
           }
           const batch = room > 1 ? this.dueRun(now, Math.min(MUTATION_JOB_GROUP, room), (j) => j.kind !== "action") : [job];
@@ -5907,6 +5995,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           else this.runMutationJob(job);
         }
       }
+      if (this.due.active) await this.dueTurn(gateFailed);
       if (this.cfg.auth?.appSync) await this.authInboxTurn();
       // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
       // neither maintenance nor the outbox nor publishing. It never rejects, and records in its own transactions.
@@ -5936,6 +6025,113 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.lastArmed = undefined;
     this.resetAlarmCache();
     this.armAlarm();
+  }
+
+  /**
+   * The due turn (due-indexes.md §4), after the due jobs. A marker a crash left is recorded first (§4.4). Then at most
+   * one batch per binding with due rows, made durable together (the marker and the fallback alarm, ONE
+   * `storage.sync()`) before any handler runs, and run one transaction each, with no await between them. The alarm's own
+   * end re-arms, so a binding with rows left runs its next batch in the next turn.
+   */
+  private async dueTurn(gateFailed: boolean): Promise<void> {
+    const due = this.due;
+    const left = due.marker();
+    const crashes = left ? this.driver.transaction(() => due.recordCrash(left, Date.now())) : 0;
+    // An import is writing (§6.4): nothing is delivered before it ends.
+    if (due.heldByImport(Date.now())) return;
+    due.releaseImport();
+    if (!due.hasRunnable(Date.now())) return;
+    if (this.gatedOnCatalog()) {
+      // Gated (§4.1): nothing selected, nothing charged. A deferral still ahead is not asked about again.
+      if (due.deferredByGate(Date.now())) return;
+      if (gateFailed || !(await this.catalogReadyForJobs())) return due.deferGate(Date.now() + CATALOG_JOB_RETRY_MS);
+    }
+    due.clearGate();
+    const t = Date.now();
+    const items = this.driver.transaction(() => due.select(t));
+    if (!items.length) return;
+    const fallback = t + dueFallbackMs(crashes);
+    this.driver.transaction(() => due.writeMarker(items, crashes));
+    this.lastArmed = fallback;
+    void this.ctx.storage.setAlarm(fallback);
+    if (DUE_TEST_FLAG) dueTest.onFallback?.(t, fallback);
+    const synced = DUE_TEST_FLAG && dueTest.skipSync ? undefined : this.ctx.storage.sync();
+    if (DUE_TEST_FLAG && dueTest.duringSync) await dueTest.duringSync();
+    await synced;
+    const points: Parameters<Shard["emitAfterCommit"]>[1] = [];
+    for (const item of items) this.runDueBatch(item, points);
+    // Once per turn: with metrics on, the points wait for a sync of their own.
+    this.emitAfterCommit("job", points);
+  }
+
+  /**
+   * One batch in one transaction (§4.2 step 3): the re-check at its own `now`, the handler, the post-check at
+   * `max(now, Date.now())`, the marker, and the commit's rows, as a mutation job's. A failure (step 4) rolls it back: the
+   * replicated cap runs the first half again at once (one row alone is charged), the replication pause defers the
+   * binding uncharged, anything else is recorded by a second transaction (§5.3).
+   */
+  private runDueBatch(item: DueItem, points: Parameters<Shard["emitAfterCommit"]>[1]): void {
+    const due = this.due;
+    this.warmAll();
+    let ran: string[] = [];
+    let out: { v: number; changes: RowChange[]; leftDue: number; cmds: boolean } | null = null;
+    let point: Parameters<Shard["emitAfterCommit"]>[1][number] | null = null;
+    try {
+      out = this.driver.transaction(() => {
+        const now = Date.now();
+        due.clearPause(item, now);
+        ran = due.recheck(item, now);
+        if (!ran.length) {
+          due.batchDone(item, item.ids, false);
+          return null;
+        }
+        const r0 = this.driver.rowsRead;
+        const w0 = this.driver.rowsWritten;
+        due.running = { key: item.b.key, ids: new Set(ran) };
+        const [r] = this.engine.runMutationBatch([{ name: item.b.fn, args: { ids: ran, now }, ctx: SYSTEM }]);
+        if (!r) throw new Error("engine returned no result");
+        point = { fn: item.b.fn, at: now, error: r.ok ? null : r.error, rowsRead: this.driver.rowsRead - r0, rowsWritten: this.driver.rowsWritten - w0, usage: r.ok ? r.usage : undefined };
+        if (DUE_TEST_FLAG && dueTest.kill?.(item.b.key, ran)) this.ctx.abort("test: the isolate died in a due batch");
+        if (!r.ok) throw new DueThrown(r.error);
+        this.limitAdvice(item.b.fn, r.usage);
+        const lease = leaseOf(r.value, r.scheduled);
+        const leftDue = due.postCheck(item, ran, now, Math.max(now, Date.now()), lease);
+        due.batchDone(item, item.ids, true);
+        return { v: this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []), changes: r.changes, leftDue, cmds: !!r.authCommands };
+      });
+    } catch (e) {
+      this.ringPending = null;
+      due.running = null;
+      const error = e instanceof DueThrown ? e.error : errInfo(e, "internal");
+      // The pause refuses any size: `isCapError` holds for it too, and halving would run the handler at 8, 4, 2 and 1 rows.
+      const paused = isPauseError(e);
+      const half = !paused && isCapError(e) && ran.length > 1 ? ran.slice(0, Math.ceil(ran.length / 2)) : null;
+      this.driver.transaction(() => {
+        // The cap: the rest waits for the next turn, uncharged and out of the marker.
+        if (half) return due.batchDone(item, item.ids.filter((id) => !half.includes(id)), false);
+        if (paused) due.pause(item, Date.now() + ((e.data as UnavailableData | undefined)?.retryAfterMs ?? PAUSE_RETRY_MS));
+        else due.recordThrown(item, ran, Date.now(), `${error.code}: ${error.message}`);
+        due.batchDone(item, item.ids, !paused);
+      });
+      if (half) return this.runDueBatch({ b: item.b, ids: half }, points);
+      // Refused after its handler ran (an invalid lease, the commit): the execution failed all the same.
+      if (point) point = { ...(point as (typeof points)[number]), error, usage: undefined };
+    } finally {
+      due.running = null;
+    }
+    if (point) points.push(point);
+    if (!out) {
+      this.ringPending = null;
+      return;
+    }
+    due.committed(item, ran.length, out.leftDue);
+    // #235: as after a job's commit; this same alarm turn sends them, after its due batches.
+    if (out.cmds) this.authCommandsWritten();
+    this.applyRing();
+    if (out.changes.length) this.lastWrite = Date.now();
+    this.version = out.v;
+    this.publish(out.v, out.changes);
+    if (this.touchesExternal(out.changes)) this.kickOutbox();
   }
 
   /**
@@ -7074,11 +7270,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     for (const m of this.subs.values()) subs += m.size;
     // Refused by RuntimeSchemaTooNew: the counters of this instance only; the newer runtime's tables are not read.
     const ahead = this.runtimeAhead !== null;
+    const alarmDueReads = this.due.reads;
     return {
       version: this.version,
       epoch: this.epoch,
       shard: this.shardName,
-      stats: { ...this.stats, ...this.alarmStats, batchSizes: [...this.stats.batchSizes] },
+      stats: { ...this.stats, ...this.alarmStats, alarmDueReads, batchSizes: [...this.stats.batchSizes] },
       subs,
       queries: this.queries.size,
       shared: [...this.queries.values()].filter((e) => e.shared).length,
@@ -7095,6 +7292,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       rows: { read: this.driver.rowsRead, written: this.driver.rowsWritten },
       sql,
       ephemeral: { ...this.eph.counts(), ...this.eph.stats },
+      due: ahead || this.refused ? [] : this.due.inspect(),
     };
   }
 
@@ -7446,6 +7644,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     this.replicatedAfterRestore();
     this.lastArmed = undefined;
+    this.due.resetStore();
     this.resetAlarmCache();
     this.armAlarm();
     this.kickOutbox();
@@ -7518,16 +7717,38 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   async importBegin(shard: string, o: { foreignIds?: ForeignIds; tables: string[] }): Promise<FileResult<{ converted: string[] }>> {
-    return (await this.importGate(shard)) ?? this.importOp(shard, true, () => this.engine.importer.begin(o));
+    const gated = await this.importGate(shard);
+    if (gated) return gated;
+    const r = this.importOp(shard, true, () => this.engine.importer.begin(o));
+    if (r.ok) this.holdDue();
+    // The tables are in classic storage from here on.
+    this.due.resetStore();
+    if (this.due.needsArm) this.armAlarm();
+    return r;
+  }
+
+  /**
+   * An import's call (due-indexes.md §6.4): the due bindings wait for its end, or 15 minutes after its last call. Their
+   * handlers read tables a later batch may bring: a missing reference must not look like a deleted one.
+   */
+  private holdDue(): void {
+    if (!this.refused) this.due.holdForImport(Date.now());
   }
 
   async importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<FileResult<ImportBatchResult & { deleted: number }>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
+    this.holdDue();
     // `global:main`'s `.replicated()` tables (#371): a batch logs its changes as a commit does (both layouts deliver them
     // from the log), inside its transaction, so the migration's pause and the pull layout's cap refuse it whole.
     let logged = false;
-    const onChanges = this.replicated.has(o.table) && this.isReplicatedSource ? (changes: RowChange[]) => void (logged = this.logReplicatedWrite(changes, Date.now(), false) || logged) : undefined;
+    const log = this.replicated.has(o.table) && this.isReplicatedSource;
+    // A due binding with entries or a marker applies its write rules (due-indexes.md §5.4); its minimum is read again.
+    const dueRules = !this.refused && this.due.importNeedsChanges(o.table);
+    const onChanges = log || dueRules ? (changes: RowChange[]) => {
+      if (log) logged = this.logReplicatedWrite(changes, Date.now(), false) || logged;
+      if (dueRules) this.due.onChanges(changes);
+    } : undefined;
     const out = this.importOp(shard, true, () => {
       const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, { ...(o.strict ? { strict: true } : {}), ...(onChanges ? { onChanges } : {}) }) : { written: 0, invalid: [] };
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes, onChanges ? { onChanges } : {}) : { deleted: 0 };
@@ -7535,18 +7756,27 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     });
     // The push drain or the publisher's turn, as after a commit that logged (the documents' transaction may have committed
     // while the deletes' was refused).
-    if (logged) this.armAlarm();
+    this.due.dropCaches(o.table);
+    if (logged || this.due.needsArm) this.armAlarm();
     return out;
   }
 
   async importFiles(shard: string, rows: ImportFileRow[]): Promise<FileResult<{ written: number }>> {
-    return (await this.importGate(shard)) ?? this.importOp(shard, true, () => this.engine.importer.files(rows));
+    const gated = await this.importGate(shard);
+    if (gated) return gated;
+    this.holdDue();
+    const r = this.importOp(shard, true, () => this.engine.importer.files(rows));
+    if (this.due.needsArm) this.armAlarm();
+    return r;
   }
 
   /** Derived state after the batches; staged indexes are filled by the alarm's backfill. */
   async importFinish(shard: string): Promise<FileResult<ImportFinishResult>> {
     const r = this.importOp(shard, true, () => this.engine.importer.finish());
     if (r.ok && r.value.staged.length) this.setMeta("backfill", "1");
+    this.due.resetStore();
+    // Failed, it is called again: the rows still wait for it.
+    if (r.ok) this.due.releaseImport();
     this.lastArmed = undefined;
     this.resetAlarmCache();
     this.armAlarm();

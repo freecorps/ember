@@ -107,6 +107,8 @@ export const DIST_CONSTANTS: Record<string, Array<{ file: string; from: string; 
     { file: "dist/directory.js", from: 'typeof __EMBER_DIR_TEST__ === "boolean" && __EMBER_DIR_TEST__', to: "false", name: "__EMBER_DIR_TEST__" },
     // The replicated tables' publisher (#220 slice 1, replicated-snapshots.md Appendix C): inert until slice 3.
     { file: "dist/replicated-publish.js", from: 'typeof __EMBER_REPLICAS_TEST__ === "boolean" && __EMBER_REPLICAS_TEST__', to: "false", name: "__EMBER_REPLICAS_TEST__" },
+    // The due turn's test seams (#247): never in a published runtime.
+    { file: "dist/due.js", from: 'typeof __EMBER_DUE_TEST__ === "boolean" && __EMBER_DUE_TEST__', to: "false", name: "__EMBER_DUE_TEST__" },
   ],
 };
 

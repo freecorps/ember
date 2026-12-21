@@ -375,6 +375,8 @@ export interface Engine {
   storageBehind(): boolean;
   /** Fills up to `limit` rows of a staged index (call until `done`). */
   backfillStep(limit?: number): BackfillProgress;
+  /** Whether a db index of `table` is ready: not staged (being backfilled after a schema change, `IndexNotReady`). */
+  indexReady(table: string, index: string): boolean;
   runQuery(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: RunQueryOptions): QueryResult;
   runMutation(name: FnArg, args?: unknown, ctx?: AuthCtx): MutationResult;
   /**
@@ -861,6 +863,10 @@ class EngineImpl implements Engine {
       t.compact = t.storage.compact;
       t.v3 = t.storage.v3;
     }
+  }
+
+  indexReady(table: string, index: string): boolean {
+    return !this.staged.has(`${table}\u0000${index}`);
   }
 
   backfillStep(limit = 500): BackfillProgress {
