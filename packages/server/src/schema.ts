@@ -29,6 +29,7 @@ import { BLIND_INDEX_PREFIX, checkE2eeIndex, E2EE_FIELD, resolveE2ee, storedDocu
 import type { E2eeEnvelope } from "./e2ee-envelope.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { layoutOf } from "./layout.ts";
+import { isLiteralSet } from "./variants.ts";
 export { writeShapeOf } from "./variants.ts";
 import { searchIndexKind } from "./search.ts";
 import { vectorIndexKind } from "./vector.ts";
@@ -241,7 +242,6 @@ function variantsOf(shape: Shape, where: string): ObjectShape[] {
   return shape.members.flatMap((m) => variantsOf(m, where));
 }
 
-const isLiteralSet = (s: Shape): boolean => s.kind === "literal" || (s.kind === "union" && s.members.every((m) => m.kind === "literal"));
 const literalsOf = (s: Shape): Shape[] => (s.kind === "union" ? s.members : [s]);
 
 /**

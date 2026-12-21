@@ -16,6 +16,7 @@ import {
   mergeVariants,
   mutationGeneric,
   overlayReader,
+  preflightMigration,
   prepareLocalDatabase,
   runLocalMutation,
   sqlLocalReader,
@@ -239,4 +240,110 @@ describe("union table: migrations", () => {
     expect(migrate(s, schema2)).toBe("ok");
     expect(code(() => s.insert(schema2, { kind: "view", page: "/", durationMs: 1 }))).toBe("ok");
   });
+});
+
+describe("union table: what the planner checks in place, and what it does not", () => {
+  // Every type change of a union table's field other than a literal set narrowing is planned as on an object table:
+  // refused while the table has data (the row check validates shapes, it is not a type migration).
+  const users = defineTable({ name: v.string() });
+  const posts = defineTable({ title: v.string() });
+  const schemaWith = (union: boolean, ref: Parameters<typeof v.object>[0][string]) =>
+    defineSchema({
+      tables: {
+        users,
+        posts,
+        events: union
+          ? defineTable(v.union(v.object({ kind: v.literal("a"), ref }), v.object({ kind: v.literal("b") })))
+          : defineTable({ kind: v.literal("a"), ref }),
+      },
+    });
+  function run(union: boolean, from: Parameters<typeof v.object>[0][string], to: Parameters<typeof v.object>[0][string], ref: (ids: { user: string; post: string }) => unknown) {
+    const driver = createNodeSqliteDriver();
+    const before = schemaWith(union, from);
+    const engine = createEngine({ schema: before, driver });
+    engine.migrate();
+    const user = engine.runMutation(mutationGeneric((ctx) => ctx.db.insert("users", { name: "u" })) as any).value as string;
+    const post = engine.runMutation(mutationGeneric((ctx) => ctx.db.insert("posts", { title: "p" })) as any).value as string;
+    engine.runMutation(mutationGeneric((ctx) => ctx.db.insert("events", { kind: "a", ref: ref({ user, post }) } as any)) as any);
+    return code(() => createEngine({ schema: schemaWith(union, to), driver }).migrate());
+  }
+  const cases: Array<[string, Parameters<typeof v.object>[0][string], Parameters<typeof v.object>[0][string], (ids: { user: string; post: string }) => unknown]> = [
+    ["a string becoming an id", v.string(), v.id("users"), () => "hello"],
+    ["an id of another table", v.id("users"), v.id("posts"), ({ user }) => user],
+    ["a string becoming a file", v.string(), v.file(), () => "hello"],
+    ["a union of ids narrowed", v.union(v.id("users"), v.id("posts")), v.id("users"), ({ post }) => post],
+    ["an id inside a _json field", v.optional(v.array(v.id("users"))), v.optional(v.array(v.id("posts"))), ({ user }) => [user]],
+  ];
+  for (const [name, from, to, ref] of cases) {
+    test(`${name}: refused as on an object table`, () => {
+      const object = run(false, from, to, ref);
+      expect(object).toMatch(/^MigrationRefused: .*field ref changes type; the table has data, so this needs an explicit data migration/s);
+      // The union table gives the same refusal (and, its write shape narrowing too, the count of documents outside it).
+      const union = run(true, from, to, ref);
+      expect(union.startsWith(object)).toBe(true);
+      expect(union.slice(object.length)).toMatch(/^(\n {2}events: the table's variants change but 1 document\(s\) match none of the new ones .*)?$/);
+    });
+  }
+
+  test("a variant added without a nullable field the others require: refused with the variant hint, applied once it declares it", () => {
+    const deletedAt = v.nullable(v.number());
+    const a = v.object({ kind: v.literal("a"), deletedAt });
+    const c = v.object({ kind: v.literal("c"), deletedAt });
+    const before = defineSchema({ tables: { events: defineTable(v.union(a, c)) } });
+    const without = defineSchema({ tables: { events: defineTable(v.union(a, c, v.object({ kind: v.literal("b") }))) } });
+    const declared = defineSchema({ tables: { events: defineTable(v.union(a, c, v.object({ kind: v.literal("b"), deletedAt }))) } });
+    // No data: the table is rebuilt (nothing to move).
+    const empty = createNodeSqliteDriver();
+    createEngine({ schema: before, driver: empty }).migrate();
+    expect(code(() => createEngine({ schema: without, driver: empty }).migrate())).toBe("ok");
+
+    const driver = createNodeSqliteDriver();
+    const engine = createEngine({ schema: before, driver });
+    engine.migrate();
+    engine.runMutation(mutationGeneric((ctx) => ctx.db.insert("events", { kind: "a", deletedAt: null } as any)) as any);
+    const refused = createEngine({ schema: without, driver }).planMigration().steps.filter((x) => x.op === "refuse");
+    expect(refused).toEqual([
+      {
+        op: "refuse",
+        table: "events",
+        field: "deletedAt",
+        reason:
+          "field deletedAt moves from a column to JSON; a union table stores each field one way for all its variants, and the table has data (a storage move is refused while it has any document): declare deletedAt with the same validator in the new variant (in every variant): a nullable field that one variant lacks or declares optional merges as optional and nullable, which only _json stores",
+      },
+    ]);
+    expect(code(() => createEngine({ schema: declared, driver }).migrate())).toBe("ok");
+
+    // The other way: the last variant without it removed, so the merged field would become a column.
+    const d2 = createNodeSqliteDriver();
+    createEngine({ schema: without, driver: d2 }).migrate();
+    createEngine({ schema: without, driver: d2 }).runMutation(mutationGeneric((ctx) => ctx.db.insert("events", { kind: "a", deletedAt: 1 } as any)) as any);
+    expect(code(() => createEngine({ schema: before, driver: d2 }).migrate())).toMatch(/field deletedAt moves from JSON to a column; .*keep deletedAt optional in one of the variants/);
+  });
+
+  test("the row check is bounded at 100,000 documents: checked up to it, refused past it in preflight and at boot", () => {
+    const driver = createNodeSqliteDriver();
+    const engine = createEngine({ schema: schema3, driver });
+    engine.migrate();
+    // In transactions of 5,000 (an engine transaction writes at most 8,192 rows).
+    for (let n = 0; n < 100_000; n += 5_000) {
+      engine.runMutation(mutationGeneric((ctx) => {
+        for (let i = n; i < n + 5_000; i++) ctx.db.insert("events", { kind: "click", page: "/", x: i, y: 0 });
+      }) as any);
+    }
+    // Removing the scroll variant narrows the write shape: checked (every document is a click).
+    const preflight = () => preflightMigration(driver, schema2.manifest, schema2.indexKinds, {});
+    expect(preflight().status).toBe("ok");
+    expect(createEngine({ schema: schema2, driver }).planMigration().ok).toBe(true);
+
+    engine.runMutation(mutationGeneric((ctx) => ctx.db.insert("events", { kind: "click", page: "/", x: -1, y: 0 })) as any);
+    const over = /the table's variants change but it has more than 100000 documents, too many to check while deploying .*keep the old variant, or move the documents to a new table/;
+    const r = preflight();
+    expect(r.status).toBe("refused");
+    if (r.status === "unchecked") throw new Error("unreachable");
+    expect(r.steps).toContainEqual(expect.objectContaining({ op: "refuse", table: "events", reason: expect.stringMatching(over) }));
+    // Boot: the same plan, refused before reading a document.
+    expect(code(() => createEngine({ schema: schema2, driver }).migrate())).toMatch(over);
+    // Adding a variant (a widening) needs no row check: applied at any size.
+    expect(code(() => createEngine({ schema: schema3, driver }).migrate())).toBe("ok");
+  }, 60_000);
 });

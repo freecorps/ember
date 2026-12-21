@@ -74,35 +74,58 @@ not yet transformed or routed) is a separate, earlier warning: it validates them
 
 ## Migration planner
 
-The merged document is diffed field by field as today, so **adding a variant** reads as new optional fields (a noop
-in `_json`, or `addColumn`), fields that become optional, and a discriminator widened by a new literal (a widening, a
-noop). **Removing a variant** reads as removed fields (refused while documents still hold them) and fields that become
-required (refused with the count of documents missing them), as for any object table.
+The merged document is diffed field by field as today, so **adding a variant** usually reads as new optional fields
+(a noop in `_json`, or `addColumn`), fields that become optional, and a discriminator widened by a new literal (a
+widening, a noop). **Removing a variant** reads as removed fields (refused while documents still hold them) and fields
+that become required (refused with the count of documents missing them), as for any object table.
 
 One more rule covers what the merged document does not show. It applies when the old write shape accepts a value the
 new one does not (`shapeAccepts(old, new)` is false: a variant removed or tightened, or an object table becoming a
-union that does not cover all its documents), or when a merged field narrows in place. Narrowing in place means the
-same storage with a narrower type, such as the discriminator losing the removed variant's literal. If the table has
-data, the planner then decodes every row with the stored layout and validates it against the new write shape:
+union that does not cover all its documents), or when a merged **literal set** narrows in place. Narrowing in place
+means the same storage, old and new types both literal sets (a literal or a union of literals), the new one smaller:
+the discriminator losing the removed variant's literal, say. If the table has data, the planner then decodes every row
+with the stored layout and validates it against the new write shape, ids resolved as the engine resolves them under
+the new schema (`idPrefix`, then the shard's foreign-id map):
 
-- none fails: a noop ("every document matches one of the new ones"). A merged field that narrowed in place is
+- none fails: a noop ("every document matches one of the new ones"). A merged literal set that narrowed in place is
   accepted then, since a document matching a variant fits every merged field. On an object table the same narrowing
   is still refused outright, as before;
 - some fail: a refusal with their count. The two-step flow is to keep the variant, migrate the data, then remove the
   variant;
 - a replica table (`.replicated()` copy, `auth:*`): a rebuild and resync, as for its other changes.
 
-This scan runs in the migration's transaction, once per shard, only on such a change. Its cost is one pass over the
-table, in batches of 1,000 rows by `_rowid`.
+**Any other type change is planned as on an object table**: refused while the table has data. That includes a string
+becoming `v.id()` or `v.file()`, an id of another table, a union of ids narrowed, and any change inside a `_json` field
+(an id in an array, say). The row check validates shapes; it is not a type migration (a `v.file()` field's values must
+be refcounted, an id must point at its table), so it never stands in for one.
+
+**The check is bounded: `VARIANT_CHECK_MAX_ROWS` = 100,000 documents** (`migrate.ts`). It runs in the deploy's
+preflight and again in the migration's transaction when each shard boots on the new schema, where it shares the
+Durable Object's CPU budget with the rest of the boot. Decoding and validating a document costs about 1.7 µs on SQLite,
+so 100,000 documents is well under a second, while 10M would be about 17 s and could fail the boot on every wake
+until a rollback. Past the bound (found with one `LIMIT 1 OFFSET 100000` probe, no scan), the change is refused in
+preflight, and at boot the same plan refuses before reading a document. The way forward is to keep the old variant,
+or to move the documents to a new table with an explicit data migration. A widening (adding a variant) runs no row
+check, so it is applied at any size.
 
 The storage rules stay those of every table. A merged field that moves between `_json` and a column is refused while
-the table has data, whatever the documents hold. An example is a nullable field that becomes required in the merged
-document because the variant that made it optional was removed. The property test models this rule explicitly.
+the table has data, whatever the documents hold, and no data migration lifts that while the table has any document.
+On a union table such a move comes from a change of optionality, and the refusal names the way around it:
+
+- **Adding a variant without a nullable field** the others require makes the merged field optional and nullable,
+  which only `_json` stores (a column cannot tell `null` from absent). The hint: declare the field with the same
+  validator in the new variant.
+- **Removing the last variant without it** (or that declared it optional) makes it required and nullable, a column.
+  The hint: keep it optional in one of the remaining variants.
+
+The property test models both rules (storage moves, and type changes other than widenings and literal sets).
 
 ## Existing rows, old clients, old shards
 
 - **Existing rows** are never rewritten. Turning an object table into a union, or adding a variant, needs no data
-  migration. Narrowing is checked as above.
+  migration, except that a variant that leaves out a nullable field the others require is refused while the table
+  has data (a storage move, above: declare the field in the new variant). Narrowing is checked as above, up to
+  100,000 documents.
 - **DDL**: the merged fields get columns by the usual layout rules. A union table and the object table with the same
   merged fields have the same DDL.
 - **Wire, `runLocalQuery`, offline caches**: documents are plain objects, so nothing changes on the wire or in stored

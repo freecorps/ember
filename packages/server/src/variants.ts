@@ -7,6 +7,9 @@ import type { TableManifest } from "./schema.ts";
 // per write would compile on every write.
 const unions = new WeakMap<readonly ObjectShape[], Shape>();
 
+/** A literal or a union of literals: the one kind of field whose type may differ between variants (their set merges). */
+export const isLiteralSet = (s: Shape): boolean => s.kind === "literal" || (s.kind === "union" && s.members.every((m) => m.kind === "literal"));
+
 /** The shape a write to `t` must match: the union of its variants (a union table), or its document. */
 export function writeShapeOf(t: Pick<TableManifest, "document" | "variants">): Shape {
   const variants = t.variants;
