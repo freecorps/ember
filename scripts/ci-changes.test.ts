@@ -24,6 +24,7 @@ describe("ci-changes", () => {
     expect(r.test_rest).toBe(false);
     expect(r.test_directory_model).toBe(false);
     expect(r.test_replicated_model).toBe(false);
+    expect(r.test_convex_corpus).toBe(false);
   });
 
   test("the replicated tables' model check runs on its own paths (#220)", () => {
@@ -45,6 +46,29 @@ describe("ci-changes", () => {
     expect(detectChanges([".github/workflows/ci.yml"], workspaces).test_replicated_model).toBe(true);
     expect(detectChanges(["docs/design/replicated-snapshots.md"], workspaces).test_replicated_model).toBe(false);
     expect(detectChanges(null, workspaces).test_replicated_model).toBe(true);
+  });
+
+  test("the Convex corpus ratchet runs on its own paths (#246)", () => {
+    for (const f of [
+      "packages/cli/src/migrate/analyze.ts",
+      "packages/cli/src/codegen/index.ts",
+      "packages/cli/src/build.ts",
+      "packages/cli/test/corpus/baselines.json",
+      "packages/cli/test/corpus/manifest.json",
+      "packages/cli/test/fixtures/convex-app/convex/notes.ts",
+      "packages/server/src/index.ts",
+      "packages/values/src/index.ts",
+    ]) {
+      expect(detectChanges([f], workspaces).test_convex_corpus, f).toBe(true);
+    }
+    for (const f of ["packages/cli/src/deploy/preflight.ts", "packages/cli/test/migrate-convex.test.ts", "packages/runtime/src/shard.ts", "docs/migrate-from-convex.md"]) {
+      expect(detectChanges([f], workspaces).test_convex_corpus, f).toBe(false);
+    }
+    // scripts/convex-corpus*.ts and the workflow have no workspace owner: every job runs.
+    expect(detectChanges(["scripts/convex-corpus.ts"], workspaces).test_convex_corpus).toBe(true);
+    expect(detectChanges([".github/workflows/ci.yml"], workspaces).test_convex_corpus).toBe(true);
+    expect(detectChanges(null, workspaces).test_convex_corpus).toBe(true);
+    expect(detectChanges(["docs/PLAN.md"], workspaces).test_convex_corpus).toBe(false);
   });
 
   test("the directory model check runs on its own paths, not on the runtime gate (#218, D-25)", () => {
